@@ -113,7 +113,7 @@ enum Resource<'a> {
     Rtsp(Vec<Cow<'a, [u8]>>),
     Http(Vec<Cow<'a, [u8]>>),
     Moq(&'a TrackNamespace),
-    Srt(Option<&'a str>),
+    Srt(Option<Cow<'a, str>>),
     Rist(Option<&'a str>),
 }
 
@@ -174,11 +174,15 @@ impl<'a> Remote<'a> {
     }
 
     fn srt(target: &'a srt_proto::SrtTargetUrl) -> Self {
-        Self::new(
-            &target.host,
-            target.port,
-            Resource::Srt(target.stream_id.as_deref()),
-        )
+        let resource =
+            target
+                .stream_id
+                .as_deref()
+                .map(|raw| match srt_formats::SrtStreamId::parse(raw) {
+                    Ok(sid) => Cow::Owned(sid.resource),
+                    Err(_) => Cow::Borrowed(raw.trim().trim_start_matches('/')),
+                });
+        Self::new(&target.host, target.port, Resource::Srt(resource))
     }
 
     fn rist(target: &'a rist_proto::RistTargetUrl) -> Self {
@@ -511,5 +515,42 @@ mod tests {
             ]);
             assert_eq!(plan.unwrap_err(), expected);
         }
+    }
+
+    #[test]
+    fn srt_streamid_credentials_and_key_order_do_not_hide_duplicate_or_cycle() {
+        let writer = transfer(
+            false,
+            "a",
+            "srt://example.org:9000?streamid=#!::r=live/cam,m=publish,u=alice,s=tok1",
+        );
+        let reordered = "srt://EXAMPLE.org:9000?streamid=#!::s=tok2,m=publish,u=bob,r=/live/cam";
+        let pull_same = "srt://example.org:9000?streamid=#!::m=request,r=live/cam,u=viewer,s=tok3";
+        let plain_same = "srt://example.org:9000?streamid=/live/cam";
+
+        assert_eq!(
+            RelayPlan::try_new(vec![
+                ("one".into(), writer.clone()),
+                ("two".into(), transfer(false, "b", reordered)),
+            ])
+            .unwrap_err(),
+            PlanError::DuplicateTarget
+        );
+        assert_eq!(
+            RelayPlan::try_new(vec![
+                ("one".into(), writer.clone()),
+                ("two".into(), transfer(false, "b", plain_same)),
+            ])
+            .unwrap_err(),
+            PlanError::DuplicateTarget
+        );
+        assert_eq!(
+            RelayPlan::try_new(vec![
+                ("one".into(), writer),
+                ("two".into(), transfer(true, "a", pull_same)),
+            ])
+            .unwrap_err(),
+            PlanError::Cycle
+        );
     }
 }

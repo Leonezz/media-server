@@ -136,7 +136,7 @@ jobs:
             check_deps "$package" 'stream-center|stream-relay'
           done
           check_deps stream-center 'stream-relay|client-utils|[a-z0-9-]+-client'
-          for package in http-server rtmp-server rtsp-server webrtc-server moq-server; do
+          for package in http-server rtmp-server rtsp-server webrtc-server moq-server srt-server rist-server; do
             check_deps "$package" 'stream-relay|rtmp-client|rtsp-client|httpflv-client|httpfmp4-client|mpegts-client|hls-client|dash-client|cmaf-client|webrtc-client|moq-client|srt-client|rist-client'
           done
           cargo check --target-dir "$MIN_TARGET" -p stream-relay --no-default-features

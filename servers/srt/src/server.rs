@@ -459,12 +459,26 @@ async fn handle_conclusion(
     let (app, stream) = sid.split_app_stream().map_err(|_| SrtRejectReason::Peer)?;
     let stream_id = StreamIdentifier::new(app.to_owned(), stream.to_owned())
         .map_err(|_| SrtRejectReason::Peer)?;
+    if sid.mode == SrtStreamMode::Bidirectional {
+        return Err(SrtRejectReason::Peer);
+    }
     let credential = build_credential(&sid)?;
     let session_id = Uuid::now_v7().to_string();
     let meta = RequestMeta::new(AuthProtocol::Srt, Some(peer_addr), Some(session_id.clone()));
 
-    // Acquire StreamCenter resource BEFORE running accept_conclusion / emitting Conclusion success.
-    let (resource, stream_key) = match sid.mode {
+    // Authorize first so unauthenticated callers cannot force PBKDF2 work.
+    enum AuthorizedAction {
+        Publish {
+            stream: StreamIdentifier,
+            grant: server_utils::auth::Grant,
+        },
+        Play {
+            stream: StreamIdentifier,
+            options: PlaybackOptions,
+            grant: server_utils::auth::Grant,
+        },
+    }
+    let authorized = match sid.mode {
         SrtStreamMode::Publish => {
             let auth = authorize(
                 &admission,
@@ -475,8 +489,58 @@ async fn handle_conclusion(
             .await
             .map_err(|_| SrtRejectReason::Peer)?;
             let (_, intent, grant) = auth.into_parts();
-            let stream_key = intent.stream.to_string();
-            let mut req = PublishRequest::new(PublishProtocol::SRT, intent.stream);
+            AuthorizedAction::Publish {
+                stream: intent.stream,
+                grant,
+            }
+        }
+        SrtStreamMode::Request => {
+            let auth = authorize(
+                &admission,
+                meta,
+                PlayIntent {
+                    stream: stream_id,
+                    options: PlaybackOptions::default(),
+                },
+                &credential,
+            )
+            .await
+            .map_err(|_| SrtRejectReason::Peer)?;
+            let (_, intent, grant) = auth.into_parts();
+            AuthorizedAction::Play {
+                stream: intent.stream,
+                options: intent.options,
+                grant,
+            }
+        }
+        SrtStreamMode::Bidirectional => return Err(SrtRejectReason::Peer),
+    };
+
+    let mut engine_cfg = SrtSessionConfig::listener(local_socket_id, local_ip, peer_addr.ip());
+    engine_cfg.passphrase = config.passphrase;
+    engine_cfg.require_encryption = config.require_encryption;
+    engine_cfg.key_len = config.key_len;
+    engine_cfg.latency_ms = config.latency_ms;
+    engine_cfg.idle_timeout = config.idle_timeout;
+    engine_cfg.tlpktdrop = config.tlpktdrop;
+    let initial_seq = SeqNumber::from_masked(hs.initial_packet_seq);
+
+    // Validate HaiCrypt passphrase and KMREQ parameters BEFORE touching StreamCenter.
+    let (engine, initial_actions) = tokio::task::spawn_blocking(move || {
+        let mut engine = SrtSessionEngine::new(engine_cfg, initial_seq, now);
+        match engine.accept_conclusion(&hs, now) {
+            Ok(actions) => Ok((engine, actions)),
+            Err(reason) => Err(reason),
+        }
+    })
+    .await
+    .map_err(|_| SrtRejectReason::System)??;
+
+    // Acquire StreamCenter resource only after authentication and crypto negotiation succeed.
+    let (resource, stream_key) = match authorized {
+        AuthorizedAction::Publish { stream, grant } => {
+            let stream_key = stream.to_string();
+            let mut req = PublishRequest::new(PublishProtocol::SRT, stream);
             req.endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_addr));
             let publication = match center.publish(req).await {
                 Ok(p) => p,
@@ -500,22 +564,13 @@ async fn handle_conclusion(
                 stream_key,
             )
         }
-        SrtStreamMode::Request => {
-            let auth = authorize(
-                &admission,
-                meta,
-                PlayIntent {
-                    stream: stream_id,
-                    options: PlaybackOptions::default(),
-                },
-                &credential,
-            )
-            .await
-            .map_err(|_| SrtRejectReason::Peer)?;
-            let (_, intent, grant) = auth.into_parts();
-            let stream_key = intent.stream.to_string();
-            let mut req =
-                SubscribeRequest::current(PlayProtocol::SRT, intent.stream, intent.options);
+        AuthorizedAction::Play {
+            stream,
+            options,
+            grant,
+        } => {
+            let stream_key = stream.to_string();
+            let mut req = SubscribeRequest::current(PlayProtocol::SRT, stream, options);
             req.endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_addr));
             let subscription = match center.subscribe(req).await {
                 Ok(s) => s,
@@ -567,35 +622,6 @@ async fn handle_conclusion(
                 },
                 stream_key,
             )
-        }
-        SrtStreamMode::Bidirectional => return Err(SrtRejectReason::Peer),
-    };
-
-    let mut engine_cfg = SrtSessionConfig::listener(local_socket_id, local_ip, peer_addr.ip());
-    engine_cfg.passphrase = config.passphrase;
-    engine_cfg.require_encryption = config.require_encryption;
-    engine_cfg.key_len = config.key_len;
-    engine_cfg.latency_ms = config.latency_ms;
-    engine_cfg.idle_timeout = config.idle_timeout;
-    engine_cfg.tlpktdrop = config.tlpktdrop;
-    let initial_seq = SeqNumber::from_masked(hs.initial_packet_seq);
-
-    // Offload PBKDF2 / RFC 3394 unwrap inside accept_conclusion to blocking pool under hs_permit.
-    let accept_res = tokio::task::spawn_blocking(move || {
-        let mut engine = SrtSessionEngine::new(engine_cfg, initial_seq, now);
-        match engine.accept_conclusion(&hs, now) {
-            Ok(actions) => Ok((engine, actions)),
-            Err(reason) => Err(reason),
-        }
-    })
-    .await
-    .map_err(|_| SrtRejectReason::System)?;
-
-    let (engine, initial_actions) = match accept_res {
-        Ok(pair) => pair,
-        Err(reason) => {
-            resource.close(&session_id).await;
-            return Err(reason);
         }
     };
     record_handshake("established");
@@ -676,6 +702,75 @@ mod tests {
         assert_eq!(
             build_credential(&mk(None, Some("bad token"))),
             Err(SrtRejectReason::BadSecret)
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_passphrase_leaves_no_stream_center_side_effects() {
+        use srt_proto::SrtAction;
+
+        let (handle, mut center_rx) = stream_center::test_support::channel();
+        let stop = CancellationToken::new();
+
+        let local_ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let peer_addr = SocketAddr::new(local_ip, 55555);
+        let now = Instant::now();
+
+        let mut caller_cfg = SrtSessionConfig::caller(101, local_ip, local_ip);
+        caller_cfg.passphrase = Some(srt_proto::Passphrase::try_new("caller-secret-pass").unwrap());
+        caller_cfg.stream_id = Some("#!::r=live/check,m=publish".to_owned());
+        let mut caller = SrtSessionEngine::new(caller_cfg, SeqNumber::new(1).unwrap(), now);
+        let _ = caller.start(now).unwrap();
+        let ind = SrtSessionEngine::build_induction_response(local_ip, 202, 0x1234, 101, 1, 0);
+        let SrtAction::SendPacket(SrtPacket::Control(ctrl)) =
+            caller.on_packet(ind, now).unwrap().remove(0)
+        else {
+            panic!("expected conclusion");
+        };
+        let SrtControlCif::Handshake(hs) = ctrl.cif else {
+            panic!("expected handshake");
+        };
+
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let registry: SharedRegistry = Arc::new(Mutex::new(SessionRegistry::default()));
+        let session_sem = Arc::new(Semaphore::new(2));
+        let hs_sem = Arc::new(Semaphore::new(2));
+        let pending_guard = PendingGuard {
+            registry: registry.clone(),
+            key: (peer_addr, 101),
+            local_socket_id: 202,
+            ip: local_ip,
+            active: true,
+        };
+        let config = SrtServerConfig {
+            address: local_ip,
+            port: 0,
+            ..Default::default()
+        }
+        .with_passphrase(srt_proto::Passphrase::try_new("server-secret-pass").unwrap());
+
+        let res = handle_conclusion(
+            sock,
+            local_ip,
+            peer_addr,
+            202,
+            *hs,
+            config,
+            handle,
+            AdmissionService::local_development(),
+            None,
+            registry,
+            pending_guard,
+            session_sem.try_acquire_owned().unwrap(),
+            hs_sem.try_acquire_owned().unwrap(),
+            stop.clone(),
+            now,
+        )
+        .await;
+        assert_eq!(res, Err(SrtRejectReason::BadSecret));
+        assert!(
+            center_rx.try_recv().is_err(),
+            "rejected Conclusion must send zero Publish/Subscribe commands to StreamCenter"
         );
     }
 }

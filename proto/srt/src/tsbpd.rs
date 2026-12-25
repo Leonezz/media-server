@@ -121,6 +121,14 @@ impl TsbpdReceiver {
         self.packets.len()
     }
 
+    pub fn dropped_ranges_len(&self) -> usize {
+        self.dropped_ranges.len()
+    }
+
+    fn max_dropped_ranges(&self) -> usize {
+        self.capacity.max(256)
+    }
+
     pub fn next_deliver_seq(&self) -> SeqNumber {
         self.next_deliver_seq
     }
@@ -143,9 +151,26 @@ impl TsbpdReceiver {
         self.tombstone_end_covering(ext).is_some()
     }
 
-    fn insert_tombstone(&mut self, mut start: u64, mut end: u64) {
-        if start > end {
-            return;
+    fn can_insert_tombstone(&self, start: u64, end: u64) -> bool {
+        if self.dropped_ranges.len() < self.max_dropped_ranges() {
+            return true;
+        }
+        let merges_prev = self
+            .dropped_ranges
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(_, &prev_e)| prev_e.saturating_add(1) >= start);
+        let merges_next = self
+            .dropped_ranges
+            .range(start..=end.saturating_add(1))
+            .next()
+            .is_some();
+        merges_prev || merges_next
+    }
+
+    fn insert_tombstone(&mut self, mut start: u64, mut end: u64) -> bool {
+        if start > end || !self.can_insert_tombstone(start, end) {
+            return false;
         }
         // Merge with an interval starting at or before `start` that overlaps or touches `start`.
         if let Some((&prev_s, &prev_e)) = self.dropped_ranges.range(..=start).next_back()
@@ -165,6 +190,7 @@ impl TsbpdReceiver {
             self.dropped_ranges.remove(&k);
         }
         self.dropped_ranges.insert(start, end);
+        true
     }
 
     fn count_tombstoned_in(&self, start: u64, end_exclusive: u64) -> u64 {
@@ -431,7 +457,8 @@ impl TsbpdReceiver {
     }
 
     /// Handle an incoming `DROPREQ` range `[first, last]` from the sender.
-    /// Supports ranges beyond `capacity` (up to `SEQ_HALF / 2`) using coalesced tombstones.
+    /// Clips ranges starting below `next_deliver_seq`, rejects non-head ranges outside the
+    /// receive window (`capacity`), and enforces a strict cap on `dropped_ranges.len()`.
     pub fn apply_drop_req(&mut self, first: SeqNumber, last: SeqNumber) {
         if last.is_before(self.next_deliver_seq) {
             return;
@@ -440,12 +467,22 @@ impl TsbpdReceiver {
         if !(0..=SEQ_HALF / 2).contains(&end_off) {
             return;
         }
-        let start_off = first.diff(self.next_deliver_seq).max(0);
+        let raw_start_off = first.diff(self.next_deliver_seq);
+        if raw_start_off < -(SEQ_HALF / 2) {
+            return;
+        }
+        let start_off = raw_start_off.max(0);
         if start_off > end_off {
+            return;
+        }
+        if start_off > 0 && end_off >= self.capacity as i32 {
             return;
         }
         let start_ext = self.next_deliver_ext + start_off as u64;
         let end_ext = self.next_deliver_ext + end_off as u64;
+        if start_ext > self.next_deliver_ext && !self.can_insert_tombstone(start_ext, end_ext) {
+            return;
+        }
 
         let mut removed_missing = Vec::new();
         for (&k, _) in self.missing.range(start_ext..=end_ext) {
@@ -474,7 +511,7 @@ impl TsbpdReceiver {
                 self.highest_ext = Some(end_ext);
             }
         } else {
-            self.insert_tombstone(start_ext, end_ext);
+            let _ = self.insert_tombstone(start_ext, end_ext);
         }
     }
 
@@ -529,11 +566,21 @@ impl TsbpdReceiver {
         compact_nak_entries(&due)
     }
 
-    /// Earliest instant when the next buffered packet becomes due for delivery.
+    /// Earliest instant when the next deliverable packet becomes due for delivery.
+    /// When `tlpktdrop` is disabled and the head-of-line sequence is missing, returns `None`
+    /// so callers wait for retransmission or `DROPREQ` instead of busy-spinning on later packets.
     pub fn next_delivery_deadline(&self) -> Option<Instant> {
-        self.packets
-            .first_key_value()
-            .map(|(_, entry)| entry.delivery_at)
+        if self.tlpktdrop {
+            return self
+                .packets
+                .first_key_value()
+                .map(|(_, entry)| entry.delivery_at);
+        }
+        let mut head = self.next_deliver_ext;
+        while let Some(end) = self.tombstone_end_covering(head) {
+            head = end.saturating_add(1);
+        }
+        self.packets.get(&head).map(|entry| entry.delivery_at)
     }
 
     pub fn has_missing(&self) -> bool {

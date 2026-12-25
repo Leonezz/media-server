@@ -27,3 +27,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 wire-codec = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+codec-aac = { workspace = true }
+codec-common = { workspace = true }

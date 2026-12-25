@@ -204,6 +204,15 @@ impl AppConfig {
                 rist.address,
                 rist.port,
             )))?;
+            if rist.profile == RistProfile::Simple
+                && rist.port != 0
+                && let Some(rtcp_port) = rist.port.checked_add(1)
+            {
+                self.check_relay_listener(RelayListener::Rist(SocketAddr::new(
+                    rist.address,
+                    rtcp_port,
+                )))?;
+            }
         }
         for (protocol, ip) in tcp
             .into_iter()

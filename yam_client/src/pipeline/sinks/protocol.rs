@@ -315,6 +315,10 @@ pub fn spawn_protocol_push_sink(
                             push.send_frame(&frame).await?;
                             frames_consumed += 1;
                         }
+                        ready = push.wait_io() => {
+                            ready?;
+                            push.drain_incoming().await?;
+                        }
                     }
                 }
                 let encrypted = push.is_encrypted();
@@ -349,6 +353,10 @@ pub fn spawn_protocol_push_sink(
                             bytes_sent += frame.payload_bytes_len() as u64;
                             push.send_frame(&frame).await?;
                             frames_consumed += 1;
+                        }
+                        ready = push.wait_io() => {
+                            ready?;
+                            push.drain_incoming().await?;
                         }
                     }
                 }

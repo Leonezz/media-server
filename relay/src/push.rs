@@ -197,6 +197,10 @@ impl Push {
                             let Some(frame) = maybe else { break; };
                             push.send_frame(&frame).await?;
                         }
+                        ready = push.wait_io() => {
+                            ready?;
+                            push.drain_incoming().await?;
+                        }
                     }
                 }
                 push.finish().await?;
@@ -217,6 +221,10 @@ impl Push {
                         maybe = rx.recv() => {
                             let Some(frame) = maybe else { break; };
                             push.send_frame(&frame).await?;
+                        }
+                        ready = push.wait_io() => {
+                            ready?;
+                            push.drain_incoming().await?;
                         }
                     }
                 }

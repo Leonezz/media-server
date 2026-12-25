@@ -51,8 +51,7 @@ const MAX_TS_CHUNK: usize = 7 * 188;
 const SESSION_CHANNEL_CAPACITY: usize = 1024;
 const PEER_COOLDOWN: Duration = Duration::from_millis(500);
 const MAX_COOLDOWN_ENTRIES: usize = 4096;
-const UNVERIFIED_EGRESS_MAX_PACKETS: usize = 64;
-const UNVERIFIED_EGRESS_MAX_BYTES: usize = 64 * 1024;
+const HANDSHAKE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn profile_label(profile: RistProfile) -> &'static str {
     match profile {
@@ -516,24 +515,11 @@ async fn exec_actions(
     obs: &RistSessionObs,
     ts_out: &mut Vec<Bytes>,
     send_failures: &mut FailureCount,
-    egress_gate: Option<&mut (bool, usize, usize)>,
 ) -> bool {
     let mut closed = false;
-    let mut gate = egress_gate;
     for act in actions {
         match act {
             RistAction::SendGre(b) | RistAction::SendRtp(b) => {
-                if let Some((verified, pkts, bytes)) = gate.as_deref_mut()
-                    && !*verified
-                {
-                    if *pkts >= UNVERIFIED_EGRESS_MAX_PACKETS
-                        || bytes.saturating_add(b.len()) > UNVERIFIED_EGRESS_MAX_BYTES
-                    {
-                        continue;
-                    }
-                    *pkts += 1;
-                    *bytes += b.len();
-                }
                 match peers.rtp_or_gre.send_to(&b, peers.peer_rtp_or_gre).await {
                     Ok(_) => obs.record_tx(),
                     Err(err) => {
@@ -550,17 +536,6 @@ async fn exec_actions(
             }
             RistAction::SendRtcp(b) => {
                 if let (Some(sock), Some(peer)) = (peers.rtcp, peers.peer_rtcp) {
-                    if let Some((verified, pkts, bytes)) = gate.as_deref_mut()
-                        && !*verified
-                    {
-                        if *pkts >= UNVERIFIED_EGRESS_MAX_PACKETS
-                            || bytes.saturating_add(b.len()) > UNVERIFIED_EGRESS_MAX_BYTES
-                        {
-                            continue;
-                        }
-                        *pkts += 1;
-                        *bytes += b.len();
-                    }
                     match sock.send_to(&b, peer).await {
                         Ok(_) => obs.record_tx(),
                         Err(err) => {
@@ -698,7 +673,7 @@ async fn run_ingest_session(
         peer_rtcp,
     };
     let mut closed = match first_acts {
-        Ok(acts) => exec_actions(peers, acts, &obs, &mut ts_out, &mut send_failures, None).await,
+        Ok(acts) => exec_actions(peers, acts, &obs, &mut ts_out, &mut send_failures).await,
         Err(err) => {
             if tracing::enabled!(tracing::Level::DEBUG) {
                 let report = DiagnosticReport::capture(&err);
@@ -761,7 +736,6 @@ async fn run_ingest_session(
                             &obs,
                             &mut ts_out,
                             &mut send_failures,
-                            None,
                         )
                         .await;
                     }
@@ -791,7 +765,6 @@ async fn run_ingest_session(
                             &obs,
                             &mut ts_out,
                             &mut send_failures,
-                            None,
                         )
                         .await;
                     }
@@ -863,41 +836,6 @@ async fn run_egress_session(
         }
     };
     let (_, intent, grant) = auth.into_parts();
-    let mut sub_req = SubscribeRequest::current(PlayProtocol::RIST, intent.stream, intent.options);
-    sub_req.endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_rtp));
-    let mut sub = match center.subscribe(sub_req).await {
-        Ok(s) => s,
-        Err(err) => {
-            lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
-            if tracing::enabled!(tracing::Level::WARN) {
-                let report = DiagnosticReport::capture(&err);
-                tracing::warn!(
-                    operation = "rist.subscribe",
-                    session_id,
-                    code = report.code(),
-                    error = %report,
-                    "failed to subscribe for RIST egress"
-                );
-            }
-            return;
-        }
-    };
-    let mut muxer = match MpegTsMuxer::new(MpegTsMuxConfig::default()) {
-        Ok(m) => m,
-        Err(err) => {
-            if tracing::enabled!(tracing::Level::ERROR) {
-                let report = DiagnosticReport::capture(&err);
-                tracing::error!(operation = "rist.mux_init", session_id, code = report.code(), error = %report);
-            }
-            if let Err(close_err) = sub.close().await
-                && tracing::enabled!(tracing::Level::DEBUG)
-            {
-                let report = DiagnosticReport::capture(&close_err);
-                tracing::debug!(operation = "rist.subscription_close", session_id, code = report.code(), error = %report);
-            }
-            return;
-        }
-    };
 
     let (tx, mut rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
     {
@@ -940,7 +878,6 @@ async fn run_egress_session(
     let mut ts_buf = BytesMut::new();
     let mut send_failures = FailureCount::default();
     let mut pkt_failures = FailureCount::default();
-    let mut egress_gate = (false, 0usize, 0usize);
     let peers = PeerSockets {
         rtp_or_gre: &rtp_or_gre,
         rtcp: rtcp.as_deref(),
@@ -962,6 +899,101 @@ async fn run_egress_session(
         let report = DiagnosticReport::capture(&err);
         tracing::debug!(operation = "rist.egress_first_gre", session_id, code = report.code(), error = %report);
     }
+
+    // Confirm peer reachability with a single minimal echo challenge before subscribing
+    // or transmitting media frames. This prevents UDP amplification AND avoids truncating
+    // an initial HD keyframe mid-GOP behind a fixed unverified byte cap.
+    if let Ok(challenge) = engine.build_echo_challenge() {
+        let _ = exec_actions(
+            peers,
+            vec![challenge],
+            &obs,
+            &mut ts_out,
+            &mut send_failures,
+        )
+        .await;
+    }
+    let confirm_deadline =
+        tokio::time::Instant::now() + HANDSHAKE_CONFIRM_TIMEOUT.min(config.idle_timeout);
+    let mut confirmed = false;
+    while !confirmed {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = grant.expired() => return,
+            _ = tokio::time::sleep_until(confirm_deadline) => {
+                tracing::debug!(
+                    operation = "rist.egress_unconfirmed",
+                    session_id,
+                    "dropped unconfirmed RIST egress peer before subscribing"
+                );
+                return;
+            }
+            msg = rx.recv() => {
+                let Some(dgram) = msg else { return; };
+                obs.record_rx();
+                let res = match dgram {
+                    InboundDatagram::RtpOrGre { now, bytes } if config.profile == RistProfile::Main => {
+                        engine.on_gre_datagram(bytes, now)
+                    }
+                    InboundDatagram::RtpOrGre { .. } => continue,
+                    InboundDatagram::Rtcp { now, bytes } => engine.on_rtcp_datagram(bytes, now),
+                };
+                match res {
+                    Ok(acts) => {
+                        confirmed = true;
+                        if exec_actions(peers, acts, &obs, &mut ts_out, &mut send_failures).await {
+                            return;
+                        }
+                        ts_out.clear();
+                    }
+                    Err(err) => {
+                        if let Some(count) = pkt_failures.record()
+                            && tracing::enabled!(tracing::Level::DEBUG)
+                        {
+                            let report = DiagnosticReport::capture(&err);
+                            tracing::debug!(operation = "rist.egress_confirm", session_id, count, code = report.code(), error = %report);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sub_req = SubscribeRequest::current(PlayProtocol::RIST, intent.stream, intent.options);
+    sub_req.endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_rtp));
+    let mut sub = match center.subscribe(sub_req).await {
+        Ok(s) => s,
+        Err(err) => {
+            lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
+            if tracing::enabled!(tracing::Level::WARN) {
+                let report = DiagnosticReport::capture(&err);
+                tracing::warn!(
+                    operation = "rist.subscribe",
+                    session_id,
+                    code = report.code(),
+                    error = %report,
+                    "failed to subscribe for RIST egress"
+                );
+            }
+            return;
+        }
+    };
+    let mut muxer = match MpegTsMuxer::new(MpegTsMuxConfig::default()) {
+        Ok(m) => m,
+        Err(err) => {
+            if tracing::enabled!(tracing::Level::ERROR) {
+                let report = DiagnosticReport::capture(&err);
+                tracing::error!(operation = "rist.mux_init", session_id, code = report.code(), error = %report);
+            }
+            if let Err(close_err) = sub.close().await
+                && tracing::enabled!(tracing::Level::DEBUG)
+            {
+                let report = DiagnosticReport::capture(&close_err);
+                tracing::debug!(operation = "rist.subscription_close", session_id, code = report.code(), error = %report);
+            }
+            return;
+        }
+    };
 
     let mut closed = false;
     while !closed {
@@ -998,7 +1030,6 @@ async fn run_egress_session(
                                         &obs,
                                         &mut ts_out,
                                         &mut send_failures,
-                                        Some(&mut egress_gate),
                                     )
                                     .await;
                                 }
@@ -1035,15 +1066,12 @@ async fn run_egress_session(
                 };
                 match res {
                     Ok(acts) => {
-                        // A second valid control/keepalive packet from the peer proves reachability.
-                        egress_gate.0 = true;
                         closed = exec_actions(
                             peers,
                             acts,
                             &obs,
                             &mut ts_out,
                             &mut send_failures,
-                            Some(&mut egress_gate),
                         )
                         .await;
                     }
@@ -1066,7 +1094,6 @@ async fn run_egress_session(
                             &obs,
                             &mut ts_out,
                             &mut send_failures,
-                            Some(&mut egress_gate),
                         )
                         .await;
                     }

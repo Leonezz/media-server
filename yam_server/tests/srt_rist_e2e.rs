@@ -337,7 +337,8 @@ async fn srt_loopback_plaintext_aes128_aes256_badsecret_auth_and_obs() {
         if pass_str.is_some() {
             let wrong_secret = "WRONG_SECRET_MARKER_99";
             let bad_url = format!(
-                "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=publish&passphrase={wrong_secret}"
+                "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=publish&passphrase={wrong_secret}&pbkeylen={}",
+                key_len.as_bytes()
             );
             let err = match SrtPushSession::connect(
                 SrtTargetUrl::parse(&bad_url).unwrap(),
@@ -1438,6 +1439,253 @@ async fn srt_pull_delivers_frames_before_stop_without_eof_drain() {
     assert!(received >= 5);
 
     feed.abort();
+    stop.cancel();
+    let _ = srv_task.await;
+    let _ = c_task.await;
+}
+
+#[tokio::test]
+async fn rist_egress_delivers_large_initial_hd_keyframe_and_blocks_spoofed_first_packet() {
+    for (profile, p_num) in [(RistProfile::Main, 1), (RistProfile::Simple, 0)] {
+        let mut center = StreamCenter::new();
+        let stop = CancellationToken::new();
+        let c_stop = stop.clone();
+        let handle = center.handle();
+        let c_task = tokio::spawn(async move { center.run_until(c_stop.cancelled()).await });
+        let stream_id = StreamIdentifier::new("live".into(), "hd_key".into()).unwrap();
+
+        let srv = PreparedRistServer::bind(
+            RistServerConfig {
+                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: 0,
+                profile,
+                mode: RistServerMode::Egress,
+                app: "live".into(),
+                stream: "hd_key".into(),
+                idle_timeout: Duration::from_secs(3),
+                ..Default::default()
+            },
+            handle.clone(),
+            AdmissionService::local_development(),
+            None,
+        )
+        .await
+        .unwrap();
+        let egress_addr = srv.local_addr();
+        let egress_rtcp = srv.rtcp_local_addr();
+        let srv_task = tokio::spawn(srv.run_until(stop.clone()));
+
+        let pub_handle = handle
+            .publish(stream_center::events::PublishRequest::new(
+                stream_center::stream_source::PublishProtocol::RIST,
+                stream_id.clone(),
+            ))
+            .await
+            .unwrap();
+
+        // A single spoofed handshake packet MUST receive only the tiny echo challenge,
+        // NOT media frames and NOT create a StreamCenter subscription.
+        let spoofer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        match profile {
+            RistProfile::Main => {
+                use wire_codec::{ByteWriter, WireEncode};
+                let mut ka = BytesMut::new();
+                rist_formats::GrePacket::keepalive(Bytes::from_static(
+                    rist_formats::DEFAULT_KEEPALIVE_BODY,
+                ))
+                .encode(&mut ByteWriter::new(&mut ka))
+                .unwrap();
+                spoofer.send_to(&ka, egress_addr).await.unwrap();
+            }
+            RistProfile::Simple => {
+                use wire_codec::{ByteWriter, WireEncode};
+                let mut buf = BytesMut::new();
+                let mut w = ByteWriter::new(&mut buf);
+                let mut rr = rtp_formats::rtcp::receiver_report::RtcpReceiverReport::default();
+                rr.sender_ssrc = 0x1111_2222;
+                rr.encode(&mut w).unwrap();
+                let sdes = rtp_formats::rtcp::sdes::RtcpSourceDescriptionPacket::builder()
+                    .cname(0x1111_2222, "spoofer".to_owned())
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                sdes.encode(&mut w).unwrap();
+                spoofer.send_to(&buf, egress_rtcp.unwrap()).await.unwrap();
+            }
+        }
+        let mut echo_buf = [0u8; 2048];
+        let (echo_n, _) = timeout(Duration::from_secs(1), spoofer.recv_from(&mut echo_buf))
+            .await
+            .expect("expected echo challenge")
+            .unwrap();
+        assert!(
+            echo_n <= 128,
+            "echo challenge must stay tiny, got {echo_n}B"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            handle.describe(&stream_id).await.unwrap().subscriber_count,
+            0,
+            "{profile:?}: unconfirmed peer must not subscribe to StreamCenter"
+        );
+
+        // Build an initial HD keyframe (~120 KiB, well above the old 64 KiB cap).
+        let (sps_nal, pps_nal, idr_nal, _p_nal, vcfg) = make_test_video_config();
+        let mut big_idr_body = idr_nal.body.to_vec();
+        big_idr_body.resize(120 * 1024, 0x55);
+        let big_idr_nal = codec_h264::nalu::NalUnit {
+            header: idr_nal.header,
+            body: Bytes::from(big_idr_body),
+        };
+        let cfg_frame = MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        };
+        let key_frame = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(0),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![sps_nal, pps_nal, big_idr_nal],
+            },
+        };
+
+        let mut mux_check = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
+        let mut mux_buf = BytesMut::new();
+        mux_check.push_frame(&cfg_frame, &mut mux_buf).unwrap();
+        mux_check.push_frame(&key_frame, &mut mux_buf).unwrap();
+        assert!(
+            mux_buf.len() >= 120 * 1024,
+            "muxer produced {} bytes",
+            mux_buf.len()
+        );
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+        let (tx, mut rx) = mpsc::channel(64);
+        let url = format!("rist://{egress_addr}?profile={p_num}");
+        let pull_task = tokio::spawn(async move {
+            let mut sink = TokioMpscMediaSink::new(tx);
+            RistClient::default()
+                .pull(&url, &mut sink, Some(&mut ctrl_rx))
+                .await
+        });
+
+        // Wait for the confirmed client to subscribe, then emit the 120 KiB keyframe immediately.
+        let mut subscribed = false;
+        for _ in 0..40 {
+            if handle.describe(&stream_id).await.unwrap().subscriber_count >= 1 {
+                subscribed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            subscribed,
+            "{profile:?}: confirmed client did not subscribe"
+        );
+        pub_handle.send(cfg_frame).await.unwrap();
+        pub_handle.send(key_frame).await.unwrap();
+        // Send trailing frames past StreamCenter's 50ms mix-queue hold window so the
+        // 120 KiB initial keyframe flushes immediately to the confirmed subscriber.
+        for ts_ms in [40u64, 80, 120] {
+            pub_handle
+                .send(MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::AVC,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+                    ),
+                    payload: VideoFrameUnit::H264 {
+                        nal_units: vec![idr_nal.clone()],
+                    },
+                })
+                .await
+                .unwrap();
+        }
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let _ = ctrl_tx.send(client_utils::sink::ClientControl::Stop).await;
+        let report = timeout(Duration::from_secs(2), pull_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            report.bytes_received >= 120 * 1024,
+            "{profile:?}: expected >= 120 KiB delivered without truncation, got {report:?}"
+        );
+        while rx.try_recv().is_ok() {}
+        let _ = pub_handle.close().await;
+        stop.cancel();
+        let _ = srv_task.await;
+        let _ = c_task.await;
+    }
+}
+
+#[tokio::test]
+async fn srt_push_wait_io_keeps_idle_session_alive_past_idle_timeout() {
+    let mut center = StreamCenter::new();
+    let stop = CancellationToken::new();
+    let c_stop = stop.clone();
+    let handle = center.handle();
+    let c_task = tokio::spawn(async move { center.run_until(c_stop.cancelled()).await });
+
+    let srv = PreparedSrtServer::bind(
+        SrtServerConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            idle_timeout: Duration::from_millis(1200),
+            latency_ms: 60,
+            ..Default::default()
+        },
+        handle.clone(),
+        AdmissionService::local_development(),
+        None,
+    )
+    .await
+    .unwrap();
+    let port = srv.bound_port();
+    let srv_task = tokio::spawn(srv.run_until(stop.clone()));
+
+    let pub_url = SrtTargetUrl::parse(&format!(
+        "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/idle_ka,m=publish&latency=60&timeout=2000"
+    ))
+    .unwrap();
+    let mut push = SrtPushSession::connect(pub_url, SrtClientConfig::default())
+        .await
+        .unwrap();
+
+    // Upstream stays completely idle longer than server idle_timeout (1.2s).
+    let idle_end = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < idle_end {
+        tokio::select! {
+            _ = tokio::time::sleep_until(idle_end) => break,
+            ready = push.wait_io() => {
+                ready.unwrap();
+                push.drain_incoming().await.unwrap();
+            }
+        }
+    }
+
+    // Stream must still be alive in StreamCenter (not dropped by idle timeout).
+    let sub = handle
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::SRT,
+            StreamIdentifier::new("live".into(), "idle_ka".into()).unwrap(),
+            PlaybackOptions::default(),
+        ))
+        .await;
+    assert!(
+        sub.is_ok(),
+        "idle SRT push session must stay alive via keepalives"
+    );
+    if let Ok(s) = sub {
+        let _ = s.close().await;
+    }
+    push.finish().await.unwrap();
     stop.cancel();
     let _ = srv_task.await;
     let _ = c_task.await;

@@ -1,7 +1,7 @@
 //! Pure Sans-I/O RIST session engine reusing `rtp-session` (`LossDetector`, `PacketHistory`, `RtpTrivialSequencer`).
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -39,6 +39,14 @@ const DEFAULT_RTCP_INTERVAL: Duration = Duration::from_millis(200);
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1000);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REXMIT_PER_RTCP: usize = 256;
+const MIN_REXMIT_COOLDOWN: Duration = Duration::from_millis(25);
+const MAX_REXMIT_PER_SEQ: u32 = 4;
+
+#[derive(Debug, Clone, Copy)]
+struct RexmitState {
+    last_at: Instant,
+    count: u32,
+}
 
 /// Convert a signed nanosecond PTS/DTS into a wrapping 90 kHz RTP timestamp using `i128` arithmetic.
 pub fn rtp_timestamp_90khz(pts_ns: i128, start_offset: u32) -> u32 {
@@ -138,6 +146,7 @@ pub struct RistSessionEngine {
     cfg: RistSessionConfig,
     next_seq: u16,
     history: PacketHistory,
+    rexmit_state: HashMap<u16, RexmitState>,
     loss_detector: LossDetector,
     sequencer: RtpTrivialSequencer,
     gap_watchdog: SequencerGapWatchdog,
@@ -160,6 +169,7 @@ impl RistSessionEngine {
         Self {
             next_seq: initial_seq,
             history: PacketHistory::new(DEFAULT_HISTORY_CAPACITY),
+            rexmit_state: HashMap::new(),
             loss_detector: LossDetector::new(512).with_max_age(max_age),
             sequencer: RtpTrivialSequencer::new_realtime(512),
             gap_watchdog: SequencerGapWatchdog::new(max_age),
@@ -246,6 +256,7 @@ impl RistSessionEngine {
             .ssrc(original_ssrc(self.cfg.sender_ssrc))
             .build();
         let pkt = RtpTrivialPacket::new(hdr, payload);
+        self.rexmit_state.remove(&seq);
         self.history.record(pkt.clone());
         let raw = Self::encode_rtp(&pkt)?;
         self.sent_packets += 1;
@@ -422,16 +433,41 @@ impl RistSessionEngine {
             return Err(RistProtoError::InvalidPacket("malformed RTCP datagram"));
         }
 
-        // Retransmit matched packets using odd SSRC (`retransmit_ssrc`).
+        // Retransmit matched packets using odd SSRC (`retransmit_ssrc`), enforcing
+        // per-sequence cooldown and max retransmission count to prevent amplification.
         let mut actions = Vec::new();
         for seq in missing_seqs {
-            if let Some(orig) = self.history.get(seq) {
-                let mut rex = orig.clone();
-                rex.header.ssrc = retransmit_ssrc(orig.header.ssrc);
-                let raw = Self::encode_rtp(&rex)?;
-                actions.push(self.emit_rtp(raw)?);
-                self.rexmit_packets += 1;
+            let Some(orig) = self.history.get(seq) else {
+                continue;
+            };
+            if let Some(state) = self.rexmit_state.get(&seq)
+                && (state.count >= MAX_REXMIT_PER_SEQ
+                    || now.saturating_duration_since(state.last_at) < MIN_REXMIT_COOLDOWN)
+            {
+                continue;
             }
+            if !self.rexmit_state.contains_key(&seq)
+                && self.rexmit_state.len() >= DEFAULT_HISTORY_CAPACITY
+            {
+                self.rexmit_state
+                    .retain(|s, _| self.history.get(*s).is_some());
+            }
+            let count = self
+                .rexmit_state
+                .get(&seq)
+                .map_or(1, |s| s.count.saturating_add(1));
+            self.rexmit_state.insert(
+                seq,
+                RexmitState {
+                    last_at: now,
+                    count,
+                },
+            );
+            let mut rex = orig.clone();
+            rex.header.ssrc = retransmit_ssrc(orig.header.ssrc);
+            let raw = Self::encode_rtp(&rex)?;
+            actions.push(self.emit_rtp(raw)?);
+            self.rexmit_packets += 1;
         }
         Ok(actions)
     }
@@ -454,6 +490,21 @@ impl RistSessionEngine {
         let mut writer = ByteWriter::new(&mut buf);
         self.encode_rr_sdes(&mut writer)?;
         self.emit_rtcp(buf.freeze())
+    }
+
+    /// Build a minimal reachability echo challenge (GRE keepalive for Main, RR+SDES for Simple).
+    pub fn build_echo_challenge(&self) -> RistProtoResult<RistAction> {
+        match self.cfg.profile {
+            RistProfile::Main => {
+                let gre =
+                    GrePacket::keepalive(Bytes::from_static(rist_formats::DEFAULT_KEEPALIVE_BODY));
+                let mut buf =
+                    BytesMut::with_capacity(4 + rist_formats::DEFAULT_KEEPALIVE_BODY.len());
+                gre.encode(&mut ByteWriter::new(&mut buf))?;
+                Ok(RistAction::SendGre(buf.freeze()))
+            }
+            RistProfile::Simple => self.build_heartbeat_rtcp_action(),
+        }
     }
 
     fn build_nack_action(

@@ -99,6 +99,7 @@ mod tests {
 
         let mut listener_cfg = SrtSessionConfig::listener(202, ip, ip);
         listener_cfg.passphrase = Some(pass);
+        listener_cfg.key_len = KmKeyLen::Aes256;
         let mut listener = SrtSessionEngine::new(listener_cfg, SeqNumber::new(500).unwrap(), t0);
 
         // Induction
@@ -227,6 +228,7 @@ mod tests {
         // Wrong passphrase -> BadSecret rejection.
         let mut wrong_cfg = SrtSessionConfig::listener(303, ip, ip);
         wrong_cfg.passphrase = Some(Passphrase::try_new("wrong-passphrase-123").unwrap());
+        wrong_cfg.key_len = KmKeyLen::Aes256;
         let mut wrong_listener = SrtSessionEngine::new(wrong_cfg, SeqNumber::new(1).unwrap(), t0);
         assert_eq!(
             wrong_listener.accept_conclusion(&c_cif, t0).unwrap_err(),
@@ -711,5 +713,411 @@ mod tests {
         assert_eq!(l.rtt_us(), 30_000);
         assert_ne!(csprng_socket_id().unwrap(), 0);
         let _ = csprng_initial_seq().unwrap();
+    }
+
+    fn connect_pair(
+        caller_cfg: SrtSessionConfig,
+        listener_cfg: SrtSessionConfig,
+        seq: u32,
+        t0: Instant,
+    ) -> (SrtSessionEngine, SrtSessionEngine) {
+        let ip = caller_cfg.local_ip;
+        let cid = caller_cfg.local_socket_id;
+        let lid = listener_cfg.local_socket_id;
+        let mut caller = SrtSessionEngine::new(caller_cfg, SeqNumber::new(seq).unwrap(), t0);
+        let mut listener = SrtSessionEngine::new(listener_cfg, SeqNumber::new(seq).unwrap(), t0);
+        let _ = caller.start(t0).unwrap();
+        let ind = SrtSessionEngine::build_induction_response(ip, lid, 0x4444, cid, seq, 0);
+        let SrtAction::SendPacket(SrtPacket::Control(ctrl)) =
+            caller.on_packet(ind, t0).unwrap().remove(0)
+        else {
+            panic!("expected conclusion");
+        };
+        let SrtControlCif::Handshake(hs) = ctrl.cif else {
+            panic!("expected handshake");
+        };
+        let rsp = listener
+            .accept_conclusion(&hs, t0)
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        caller.on_packet(rsp, t0).unwrap();
+        (caller, listener)
+    }
+
+    #[test]
+    fn out_of_order_packet_never_spins_full_ack_deadline() {
+        let t0 = Instant::now();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (mut caller, mut listener) = connect_pair(
+            SrtSessionConfig::caller(10, ip, ip),
+            SrtSessionConfig::listener(20, ip, ip),
+            100,
+            t0,
+        );
+
+        // Drop seq 100, deliver only seq 101 (out-of-order).
+        let _p100 = caller
+            .send_payload(Bytes::from_static(b"p100"), t0)
+            .unwrap();
+        let p101 = caller
+            .send_payload(Bytes::from_static(b"p101"), t0 + Duration::from_millis(2))
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        listener
+            .on_packet(p101, t0 + Duration::from_millis(2))
+            .unwrap();
+
+        // Contiguous ACK prefix cannot advance, so the 10ms full-ACK deadline must not arm.
+        assert!(
+            listener.next_deadline(t0 + Duration::from_millis(2)) > t0 + Duration::from_millis(12)
+        );
+
+        // Even after advancing past 10ms (and across multiple ticks), poll() always leaves next_deadline > now.
+        for ms in [15u64, 30, 50, 150, 500] {
+            let now = t0 + Duration::from_millis(ms);
+            let _ = listener.poll(now).unwrap();
+            assert!(
+                listener.next_deadline(now) > now,
+                "next_deadline <= now at {ms}ms"
+            );
+        }
+    }
+
+    #[test]
+    fn tlpktdrop_false_returns_none_deadline_when_head_missing() {
+        let t0 = Instant::now();
+        let mut r = TsbpdReceiver::new(
+            64,
+            Duration::from_millis(40),
+            false,
+            SeqNumber::new(10).unwrap(),
+        );
+        // Receive seq 11 while head-of-line seq 10 is missing.
+        let _ = r
+            .insert(
+                SeqNumber::new(11).unwrap(),
+                0,
+                Bytes::from_static(b"later"),
+                t0,
+            )
+            .unwrap();
+        assert_eq!(r.next_delivery_deadline(), None);
+        // Even far past delivery_at, deadline remains None and nothing is skipped.
+        assert!(r.poll_deliver(t0 + Duration::from_secs(5)).is_empty());
+        assert_eq!(r.next_delivery_deadline(), None);
+
+        // Once head-of-line seq 10 arrives, delivery deadline becomes Some.
+        let _ = r
+            .insert(
+                SeqNumber::new(10).unwrap(),
+                0,
+                Bytes::from_static(b"head"),
+                t0 + Duration::from_millis(5),
+            )
+            .unwrap();
+        assert!(r.next_delivery_deadline().is_some());
+    }
+
+    #[test]
+    fn dropreq_alternating_single_seq_stays_strictly_bounded() {
+        let mut r = TsbpdReceiver::new(
+            64,
+            Duration::from_millis(40),
+            true,
+            SeqNumber::new(0).unwrap(),
+        );
+        // Alternating single-seq DROPREQs spanning far beyond both capacity and 256.
+        for i in (1u32..4000).step_by(2) {
+            let s = SeqNumber::new(i).unwrap();
+            r.apply_drop_req(s, s);
+        }
+        assert!(
+            r.dropped_ranges_len() <= 256,
+            "dropped_ranges grew unboundedly: {}",
+            r.dropped_ranges_len()
+        );
+        // Specifically, non-head DROPREQs outside capacity=64 must all be rejected.
+        assert!(r.dropped_ranges_len() <= 32);
+
+        // Larger capacity (1024) also stays bounded by capacity.max(256).
+        let mut r_large = TsbpdReceiver::new(
+            1024,
+            Duration::from_millis(40),
+            true,
+            SeqNumber::new(0).unwrap(),
+        );
+        for i in (1u32..10_000).step_by(2) {
+            let s = SeqNumber::new(i).unwrap();
+            r_large.apply_drop_req(s, s);
+        }
+        assert!(r_large.dropped_ranges_len() <= 1024);
+
+        // Wrapped-around garbage first seq before next_deliver_seq must not drop head.
+        let mut r_wrap = TsbpdReceiver::new(
+            64,
+            Duration::from_millis(40),
+            true,
+            SeqNumber::new(100).unwrap(),
+        );
+        let far_future = SeqNumber::new(100 + (srt_formats::SEQ_HALF as u32) + 50).unwrap();
+        r_wrap.apply_drop_req(far_future, SeqNumber::new(105).unwrap());
+        assert_eq!(r_wrap.next_deliver_seq(), SeqNumber::new(100).unwrap());
+    }
+
+    #[test]
+    fn responder_rejects_kmreq_cipher_and_key_len_downgrade() {
+        let t0 = Instant::now();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let pass = Passphrase::try_new("super-secret-pass").unwrap();
+
+        let make_conclusion = |cipher: KmCipher, key_len: KmKeyLen| {
+            let mut c_cfg = SrtSessionConfig::caller(101, ip, ip);
+            c_cfg.passphrase = Some(pass.clone());
+            c_cfg.cipher = cipher;
+            c_cfg.key_len = key_len;
+            let mut c = SrtSessionEngine::new(c_cfg, SeqNumber::new(1).unwrap(), t0);
+            let _ = c.start(t0).unwrap();
+            let ind = SrtSessionEngine::build_induction_response(ip, 202, 0x5555, 101, 1, 0);
+            let SrtAction::SendPacket(SrtPacket::Control(ctrl)) =
+                c.on_packet(ind, t0).unwrap().remove(0)
+            else {
+                panic!("expected conclusion");
+            };
+            let SrtControlCif::Handshake(hs) = ctrl.cif else {
+                panic!("expected hs");
+            };
+            hs
+        };
+
+        // Listener expects AES-256-GCM; reject AES-128-GCM and AES-256-CTR.
+        let make_listener = || {
+            let mut l_cfg = SrtSessionConfig::listener(202, ip, ip);
+            l_cfg.passphrase = Some(pass.clone());
+            l_cfg.cipher = KmCipher::AesGcm;
+            l_cfg.key_len = KmKeyLen::Aes256;
+            SrtSessionEngine::new(l_cfg, SeqNumber::new(1).unwrap(), t0)
+        };
+        let hs_key_downgrade = make_conclusion(KmCipher::AesGcm, KmKeyLen::Aes128);
+        assert_eq!(
+            make_listener()
+                .accept_conclusion(&hs_key_downgrade, t0)
+                .unwrap_err(),
+            SrtRejectReason::Unsecure
+        );
+        let hs_cipher_downgrade = make_conclusion(KmCipher::AesCtr, KmKeyLen::Aes256);
+        assert_eq!(
+            make_listener()
+                .accept_conclusion(&hs_cipher_downgrade, t0)
+                .unwrap_err(),
+            SrtRejectReason::Unsecure
+        );
+
+        // Rendezvous responder also rejects KMREQ downgrade.
+        let mut r_cfg = SrtSessionConfig::caller(50, ip, ip);
+        r_cfg.mode = SrtMode::Rendezvous;
+        r_cfg.passphrase = Some(pass.clone());
+        r_cfg.cipher = KmCipher::AesGcm;
+        r_cfg.key_len = KmKeyLen::Aes256;
+        let mut rdv = SrtSessionEngine::new(r_cfg, SeqNumber::new(1).unwrap(), t0);
+        let _ = rdv.start(t0).unwrap();
+        let pkt = SrtPacket::Control(srt_formats::SrtControlPacket {
+            header: srt_formats::ControlPacketHeader {
+                control_type: srt_formats::ControlType::Handshake,
+                subtype: 0,
+                type_specific_info: 0,
+                timestamp_us: 0,
+                dst_socket_id: 50,
+            },
+            cif: SrtControlCif::Handshake(hs_key_downgrade),
+        });
+        let acts = rdv.on_packet(pkt, t0).unwrap();
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, SrtAction::Closed(Some(SrtRejectReason::Unsecure))))
+        );
+    }
+
+    #[test]
+    fn key_refresh_preannounces_and_flips_only_after_matching_kmrsp() {
+        let t0 = Instant::now();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let pass = Passphrase::try_new("super-secret-pass").unwrap();
+        let mut c_cfg = SrtSessionConfig::caller(111, ip, ip);
+        c_cfg.passphrase = Some(pass.clone());
+        c_cfg.cipher = KmCipher::AesGcm;
+        c_cfg.key_len = KmKeyLen::Aes128;
+        let mut l_cfg = SrtSessionConfig::listener(222, ip, ip);
+        l_cfg.passphrase = Some(pass);
+        l_cfg.cipher = KmCipher::AesGcm;
+        l_cfg.key_len = KmKeyLen::Aes128;
+        let (mut caller, mut listener) = connect_pair(c_cfg, l_cfg, 1, t0);
+
+        let km_req = caller
+            .initiate_key_refresh(t0)
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+
+        // Before KMRSP arrives, sender MUST stay on Even slot.
+        let pkt_before = caller
+            .send_payload(
+                Bytes::from_static(b"still-even"),
+                t0 + Duration::from_millis(5),
+            )
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            pkt_before,
+            SrtPacket::Data(ref d) if d.header.encryption == srt_formats::KeySpec::Even
+        ));
+        // Listener that has NOT received KMREQ yet still decrypts it cleanly!
+        listener
+            .on_packet(pkt_before, t0 + Duration::from_millis(5))
+            .unwrap();
+
+        // Retransmit KMREQ after retry interval when KMRSP hasn't arrived.
+        let retry_km = caller
+            .poll(t0 + Duration::from_millis(260))
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(p) => Some(p),
+                _ => None,
+            })
+            .expect("expected KMREQ retransmission");
+        assert!(matches!(
+            retry_km,
+            SrtPacket::Control(ref c) if matches!(c.cif, SrtControlCif::KmReq(_))
+        ));
+
+        // Mismatched KMRSP must NOT flip active_key.
+        let SrtPacket::Control(ref req_ctrl) = km_req else {
+            panic!("expected control");
+        };
+        let SrtControlCif::KmReq(srt_formats::KmPayload::Message(ref req_msg)) = req_ctrl.cif
+        else {
+            panic!("expected KmReq message");
+        };
+        let mut wrong_msg = req_msg.clone();
+        wrong_msg.wrapped_keys = srt_formats::RedactedWrappedKeys(Bytes::from(vec![0u8; 24]));
+        let wrong_rsp = SrtPacket::Control(srt_formats::SrtControlPacket {
+            header: srt_formats::ControlPacketHeader {
+                control_type: srt_formats::ControlType::UserDefined,
+                subtype: 4,
+                type_specific_info: 0,
+                timestamp_us: 0,
+                dst_socket_id: 111,
+            },
+            cif: SrtControlCif::KmRsp(srt_formats::KmPayload::Message(wrong_msg)),
+        });
+        caller
+            .on_packet(wrong_rsp, t0 + Duration::from_millis(265))
+            .unwrap();
+        let pkt_after_wrong = caller
+            .send_payload(
+                Bytes::from_static(b"still-even-2"),
+                t0 + Duration::from_millis(270),
+            )
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            pkt_after_wrong,
+            SrtPacket::Data(ref d) if d.header.encryption == srt_formats::KeySpec::Even
+        ));
+
+        // Now deliver KMREQ to listener and feed matching KMRSP back to caller -> flips to Odd!
+        let km_rsp = listener
+            .on_packet(retry_km, t0 + Duration::from_millis(275))
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        caller
+            .on_packet(km_rsp, t0 + Duration::from_millis(280))
+            .unwrap();
+        let pkt_odd = caller
+            .send_payload(
+                Bytes::from_static(b"now-odd"),
+                t0 + Duration::from_millis(285),
+            )
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            pkt_odd,
+            SrtPacket::Data(ref d) if d.header.encryption == srt_formats::KeySpec::Odd
+        ));
+        listener
+            .on_packet(pkt_odd, t0 + Duration::from_millis(290))
+            .unwrap();
+
+        // KMRSP(Error) during a subsequent refresh aborts pending key and leaves Odd active.
+        let _ = caller
+            .initiate_key_refresh(t0 + Duration::from_millis(300))
+            .unwrap();
+        let err_rsp = SrtPacket::Control(srt_formats::SrtControlPacket {
+            header: srt_formats::ControlPacketHeader {
+                control_type: srt_formats::ControlType::UserDefined,
+                subtype: 4,
+                type_specific_info: 0,
+                timestamp_us: 0,
+                dst_socket_id: 111,
+            },
+            cif: SrtControlCif::KmRsp(srt_formats::KmPayload::Error(
+                srt_formats::KmErrorCode::BadSecret,
+            )),
+        });
+        assert!(
+            caller
+                .on_packet(err_rsp, t0 + Duration::from_millis(305))
+                .is_err()
+        );
+        let pkt_still_odd = caller
+            .send_payload(
+                Bytes::from_static(b"stay-odd"),
+                t0 + Duration::from_millis(310),
+            )
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            pkt_still_odd,
+            SrtPacket::Data(ref d) if d.header.encryption == srt_formats::KeySpec::Odd
+        ));
     }
 }

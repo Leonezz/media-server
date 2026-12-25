@@ -398,4 +398,57 @@ mod tests {
         // Unsupported multi-link weight parameter rejected explicitly.
         assert!(RistTargetUrl::parse("rist://127.0.0.1:1968?weight=5").is_err());
     }
+
+    #[test]
+    fn duplicate_nacks_enforce_per_sequence_cooldown_and_max_count() {
+        use bytes::BytesMut;
+        use rist_formats::{RistRangeNack, RistSeqRange, original_ssrc};
+        use wire_codec::{ByteWriter, WireEncode};
+
+        let t0 = Instant::now();
+        let mut tx = RistSessionEngine::new(
+            RistSessionConfig::new(RistProfile::Simple, 0x4444_0000),
+            50,
+            t0,
+        );
+        let _ = tx
+            .send_ts_payload(Bytes::from_static(b"p50"), 0, t0)
+            .unwrap();
+        let mut nack_buf = BytesMut::new();
+        RistRangeNack {
+            sender_ssrc: 0x9999_0000,
+            media_ssrc: original_ssrc(0x4444_0000),
+            ranges: vec![RistSeqRange {
+                start: 50,
+                additional: 0,
+            }],
+        }
+        .encode(&mut ByteWriter::new(&mut nack_buf))
+        .unwrap();
+        let nack = nack_buf.freeze();
+
+        // Blasting 10 duplicate NACKs within cooldown emits only 1 retransmission.
+        let mut sent = 0usize;
+        for ms in 0..10u64 {
+            sent += tx
+                .on_rtcp_datagram(nack.clone(), t0 + Duration::from_millis(ms))
+                .unwrap()
+                .len();
+        }
+        assert_eq!(sent, 1);
+
+        // After cooldown windows, allowed up to MAX_REXMIT_PER_SEQ (4 total), then capped.
+        for step in 1..=6u64 {
+            let at = t0 + Duration::from_millis(step * 30);
+            let _ = tx.on_rtcp_datagram(nack.clone(), at).unwrap();
+        }
+        assert_eq!(tx.rexmit_packets, 4);
+
+        // Even far later, capped seq stays suppressed until sequence wrap overwrites it.
+        assert!(
+            tx.on_rtcp_datagram(nack, t0 + Duration::from_secs(10))
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

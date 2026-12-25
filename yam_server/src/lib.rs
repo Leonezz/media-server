@@ -287,6 +287,9 @@ impl Application {
             .await
             .map_err(|error| AppError::service("RIST", "prepare", error))?;
             config.check_relay_listener(RelayListener::Rist(server.local_addr()))?;
+            if let Some(rtcp_addr) = server.rtcp_local_addr() {
+                config.check_relay_listener(RelayListener::Rist(rtcp_addr))?;
+            }
             Some(server)
         } else {
             None

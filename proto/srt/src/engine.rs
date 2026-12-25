@@ -10,8 +10,9 @@ use bytes::Bytes;
 use srt_formats::{
     AckCif, ControlPacketHeader, ControlType, DataPacketHeader, DropReqCif, HandshakeCif,
     HandshakeType, HsExtension, HsV5Capabilities, KeySpec, KmCipher, KmErrorCode, KmKeyLen,
-    KmPayload, MsgNumber, NakCif, PacketPosition, SRT_MAGIC_CODE, SeqNumber, SrtControlCif,
-    SrtControlPacket, SrtDataPacket, SrtPacket, SrtRejectReason, hs_ext_flags, srt_flags,
+    KmMessage, KmPayload, MsgNumber, NakCif, PacketPosition, SRT_MAGIC_CODE, SeqNumber,
+    SrtControlCif, SrtControlPacket, SrtDataPacket, SrtPacket, SrtRejectReason, hs_ext_flags,
+    srt_flags,
 };
 
 use crate::{
@@ -31,6 +32,8 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1000);
 const FULL_ACK_INTERVAL: Duration = Duration::from_millis(10);
 const DEFAULT_NAK_INTERVAL: Duration = Duration::from_millis(25);
 const HS_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const KM_REFRESH_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_KM_REFRESH_ATTEMPTS: u32 = 20;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_millis(5000);
 const MAX_REXMIT_PER_NAK: usize = 64;
 const MAX_INFLIGHT_ACKS: usize = 64;
@@ -107,6 +110,13 @@ pub enum SrtState {
     Closed,
 }
 
+struct PendingKmRefresh {
+    key_spec: KeySpec,
+    km_msg: KmMessage,
+    last_sent_at: Instant,
+    attempts: u32,
+}
+
 pub struct SrtSessionEngine {
     cfg: SrtSessionConfig,
     state: SrtState,
@@ -119,6 +129,7 @@ pub struct SrtSessionEngine {
     negotiated_latency_ms: u16,
     remote_stream_id: Option<String>,
     crypto: Option<HaicryptContext>,
+    pending_km_refresh: Option<PendingKmRefresh>,
     km_initiated_by_peer: bool,
     peer_km_confirmed: bool,
     rdv_responded: bool,
@@ -155,6 +166,7 @@ impl SrtSessionEngine {
             negotiated_latency_ms: cfg.latency_ms,
             remote_stream_id: None,
             crypto: None,
+            pending_km_refresh: None,
             km_initiated_by_peer: false,
             peer_km_confirmed: false,
             rdv_responded: false,
@@ -202,7 +214,7 @@ impl SrtSessionEngine {
     }
 
     fn has_unacked_recv(&self) -> bool {
-        self.unacked_recv_packets > 0 || self.recv_buf.next_ack_seq() != self.last_acked_seq
+        self.recv_buf.next_ack_seq() != self.last_acked_seq
     }
 
     fn tlpktdrop_max_age(&self) -> Duration {
@@ -500,6 +512,9 @@ impl SrtSessionEngine {
                 let Some(pass) = &self.cfg.passphrase else {
                     return Err(SrtRejectReason::BadSecret);
                 };
+                if km.cipher != self.cfg.cipher || km.key_len != self.cfg.key_len {
+                    return Err(SrtRejectReason::Unsecure);
+                }
                 match HaicryptContext::from_km_message(km, pass) {
                     Ok(ctx) => {
                         self.crypto = Some(ctx);
@@ -517,6 +532,9 @@ impl SrtSessionEngine {
                     }
                     let key_len = KmKeyLen::from_encryption_field(hs.encryption_field)
                         .ok_or(SrtRejectReason::Crypto)?;
+                    if key_len != self.cfg.key_len {
+                        return Err(SrtRejectReason::Unsecure);
+                    }
                     let ctx = HaicryptContext::generate(key_len, self.cfg.cipher)
                         .map_err(|_| SrtRejectReason::Crypto)?;
                     self.crypto = Some(ctx);
@@ -605,7 +623,21 @@ impl SrtSessionEngine {
         ))])
     }
 
-    /// Initiate a post-handshake HaiCrypt key refresh (`KMREQ`) rotating the inactive Even/Odd slot.
+    fn build_km_req_packet(&self, km: KmMessage, now: Instant) -> SrtPacket {
+        SrtPacket::Control(SrtControlPacket {
+            header: ControlPacketHeader {
+                control_type: ControlType::UserDefined,
+                subtype: 3,
+                type_specific_info: 0,
+                timestamp_us: self.timestamp_us(now),
+                dst_socket_id: self.peer_socket_id,
+            },
+            cif: SrtControlCif::KmReq(KmPayload::Message(km)),
+        })
+    }
+
+    /// Pre-announce a post-handshake HaiCrypt key refresh (`KMREQ`) in the inactive Even/Odd slot.
+    /// Sending continues on the current active key until a matching `KMRSP` confirms the new slot.
     pub fn initiate_key_refresh(&mut self, now: Instant) -> SrtProtoResult<Vec<SrtAction>> {
         if self.state != SrtState::Connected {
             return Err(SrtProtoError::Closed);
@@ -613,21 +645,31 @@ impl SrtSessionEngine {
         let (Some(pass), Some(ctx)) = (&self.cfg.passphrase, self.crypto.as_mut()) else {
             return Err(SrtProtoError::Crypto("encryption not active"));
         };
-        ctx.rotate_inactive_key()?;
-        let km = ctx.build_km_message(pass)?;
+        let km = if let Some(pending) = &mut self.pending_km_refresh {
+            pending.last_sent_at = now;
+            pending.attempts = pending.attempts.saturating_add(1);
+            pending.km_msg.clone()
+        } else {
+            let key_spec = ctx.prepare_inactive_key()?;
+            let km = match ctx.build_km_message_for(key_spec, pass) {
+                Ok(km) => km,
+                Err(err) => {
+                    ctx.abort_pending_key();
+                    return Err(err);
+                }
+            };
+            self.pending_km_refresh = Some(PendingKmRefresh {
+                key_spec,
+                km_msg: km.clone(),
+                last_sent_at: now,
+                attempts: 1,
+            });
+            km
+        };
         self.last_send_at = now;
-        Ok(vec![SrtAction::SendPacket(SrtPacket::Control(
-            SrtControlPacket {
-                header: ControlPacketHeader {
-                    control_type: ControlType::UserDefined,
-                    subtype: 3,
-                    type_specific_info: 0,
-                    timestamp_us: self.timestamp_us(now),
-                    dst_socket_id: self.peer_socket_id,
-                },
-                cif: SrtControlCif::KmReq(KmPayload::Message(km)),
-            },
-        ))])
+        Ok(vec![SrtAction::SendPacket(
+            self.build_km_req_packet(km, now),
+        )])
     }
 
     /// Feed one decoded inbound SRT packet into the engine.
@@ -800,8 +842,30 @@ impl SrtSessionEngine {
             }
             SrtControlCif::KmRsp(km) => {
                 self.last_recv_at = now;
-                if matches!(km, KmPayload::Error(_)) {
-                    return Err(SrtProtoError::Crypto("peer rejected KM refresh"));
+                match km {
+                    KmPayload::Error(_) => {
+                        self.pending_km_refresh = None;
+                        if let Some(ctx) = self.crypto.as_mut() {
+                            ctx.abort_pending_key();
+                        }
+                        return Err(SrtProtoError::Crypto("peer rejected KM refresh"));
+                    }
+                    KmPayload::Message(msg) => {
+                        let matches = self.pending_km_refresh.as_ref().is_some_and(|pending| {
+                            msg.key_spec == pending.key_spec
+                                && msg.cipher == pending.km_msg.cipher
+                                && msg.key_len == pending.km_msg.key_len
+                                && msg.auth == pending.km_msg.auth
+                                && msg.salt.0 == pending.km_msg.salt.0
+                                && msg.wrapped_keys.0 == pending.km_msg.wrapped_keys.0
+                        });
+                        if matches
+                            && let Some(pending) = self.pending_km_refresh.take()
+                            && let Some(ctx) = self.crypto.as_mut()
+                        {
+                            let _ = ctx.commit_pending_key(pending.key_spec);
+                        }
+                    }
                 }
                 Ok(Vec::new())
             }
@@ -900,6 +964,20 @@ impl SrtSessionEngine {
                         SrtAction::Closed(Some(SrtRejectReason::BadSecret)),
                     ]);
                 };
+                if km.cipher != self.cfg.cipher || km.key_len != self.cfg.key_len {
+                    let rej = Self::build_rejection(
+                        self.cfg.local_socket_id,
+                        hs.srt_socket_id,
+                        SrtRejectReason::Unsecure,
+                        self.cfg.local_ip,
+                        self.timestamp_us(now),
+                    );
+                    self.state = SrtState::Closed;
+                    return Ok(vec![
+                        SrtAction::SendPacket(rej),
+                        SrtAction::Closed(Some(SrtRejectReason::Unsecure)),
+                    ]);
+                }
                 match HaicryptContext::from_km_message(km, pass) {
                     Ok(ctx) => {
                         self.crypto = Some(ctx);
@@ -1235,10 +1313,9 @@ impl SrtSessionEngine {
                     actions.push(SrtAction::DeliverPayload(payload));
                 }
 
-                // Periodic full ACK only when unacked receive progress exists.
-                if self.has_unacked_recv()
-                    && now.saturating_duration_since(self.last_full_ack_at) >= FULL_ACK_INTERVAL
-                {
+                // Periodic full ACK only when contiguous ACK prefix can advance;
+                // always advance `last_full_ack_at` and clear stale unacked counts.
+                if now.saturating_duration_since(self.last_full_ack_at) >= FULL_ACK_INTERVAL {
                     let ack_seq = self.recv_buf.next_ack_seq();
                     if ack_seq != self.last_acked_seq {
                         self.last_acked_seq = ack_seq;
@@ -1265,8 +1342,23 @@ impl SrtSessionEngine {
                             }),
                         )));
                         self.last_send_at = now;
+                    } else {
+                        self.unacked_recv_packets = 0;
                     }
                     self.last_full_ack_at = now;
+                }
+
+                // Retransmit unconfirmed pre-announced key refresh (`KMREQ`) until matching `KMRSP`.
+                if let Some(ref mut pending) = self.pending_km_refresh
+                    && pending.attempts < MAX_KM_REFRESH_ATTEMPTS
+                    && now.saturating_duration_since(pending.last_sent_at)
+                        >= KM_REFRESH_RETRY_INTERVAL
+                {
+                    pending.attempts += 1;
+                    pending.last_sent_at = now;
+                    let km = pending.km_msg.clone();
+                    actions.push(SrtAction::SendPacket(self.build_km_req_packet(km, now)));
+                    self.last_send_at = now;
                 }
 
                 // Periodic NAK driven by measured RTT.
@@ -1332,6 +1424,11 @@ impl SrtSessionEngine {
                 let mut d = idle.min(self.last_send_at + KEEPALIVE_INTERVAL);
                 if self.has_unacked_recv() {
                     d = d.min(self.last_full_ack_at + FULL_ACK_INTERVAL);
+                }
+                if let Some(ref pending) = self.pending_km_refresh
+                    && pending.attempts < MAX_KM_REFRESH_ATTEMPTS
+                {
+                    d = d.min((pending.last_sent_at + KM_REFRESH_RETRY_INTERVAL).max(now));
                 }
                 if self.recv_buf.has_missing() {
                     d = d.min(self.last_nak_at + self.nak_interval());

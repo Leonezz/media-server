@@ -20,12 +20,16 @@ use mpegts_adapter::{MpegTsDemuxConfig, MpegTsMuxConfig, MpegTsMuxer, MpegTsStre
 use mpegts_client::MpegTsTapDemuxEngine;
 use rist_formats::GrePacket;
 use rist_proto::{
-    RistAction, RistProfile, RistProtoError, RistRole, RistSessionConfig, RistSessionEngine,
-    RistTargetUrl, rtp_timestamp_90khz,
+    MP2T_PAYLOAD_TYPE, RistAction, RistProfile, RistProtoError, RistRole, RistSessionConfig,
+    RistSessionEngine, RistTargetUrl, rtp_timestamp_90khz,
 };
 use rtp_formats::{
     packet::RtpTrivialPacket,
-    rtcp::{receiver_report::RtcpReceiverReport, sdes::RtcpSourceDescriptionPacket},
+    rtcp::{
+        compound_packet::{RtcpCompoundPacket, RtcpValidationMode},
+        receiver_report::RtcpReceiverReport,
+        sdes::RtcpSourceDescriptionPacket,
+    },
 };
 use tokio::{
     net::{UdpSocket, lookup_host},
@@ -235,6 +239,32 @@ fn build_hello_rr(sender_ssrc: u32) -> RistClientResult<Bytes> {
     Ok(buf.freeze())
 }
 
+fn is_valid_rist_handshake(profile: RistProfile, bytes: Bytes) -> bool {
+    match profile {
+        RistProfile::Main => {
+            let Ok(gre) = GrePacket::decode_exact(bytes) else {
+                return false;
+            };
+            if gre.is_keepalive() {
+                return true;
+            }
+            let Some((_src, _dst, inner)) = gre.split_reduced_overhead() else {
+                return false;
+            };
+            if inner.len() >= 2 && matches!(inner[1], 200..=207) {
+                RtcpCompoundPacket::decode_exact_with_mode(inner, RtcpValidationMode::Compound)
+                    .is_ok()
+            } else {
+                RtpTrivialPacket::decode_exact(inner)
+                    .is_ok_and(|pkt| pkt.header.payload_type() == MP2T_PAYLOAD_TYPE)
+            }
+        }
+        RistProfile::Simple => {
+            RtcpCompoundPacket::decode_exact_with_mode(bytes, RtcpValidationMode::Compound).is_ok()
+        }
+    }
+}
+
 pub struct RistClient<T: WireTap = NoopTap> {
     config: RistClientConfig,
     tap: T,
@@ -315,6 +345,7 @@ impl<T: WireTap> RistClient<T> {
         let mut tap_seq = TapSequencer::new();
 
         // Announce ourselves to a remote Listener in Caller pull mode.
+        let mut handshake_echo_sent = target.role != RistRole::Caller;
         if target.role == RistRole::Caller {
             match target.profile {
                 RistProfile::Main => {
@@ -398,6 +429,33 @@ impl<T: WireTap> RistClient<T> {
                         let res = match target.profile {
                             RistProfile::Main => {
                                 emit_gre_tap(&mut self.tap, &mut tap_seq, now, TapDir::Rx, raw.clone());
+                                if !handshake_echo_sent
+                                    && let Ok(gre) = GrePacket::decode_exact(raw.clone())
+                                    && (gre.is_keepalive()
+                                        || gre.split_reduced_overhead().is_some_and(|(_, _, inner)| {
+                                            inner.len() >= 2 && matches!(inner[1], 200..=207)
+                                        }))
+                                {
+                                    handshake_echo_sent = true;
+                                    let mut ka_buf = BytesMut::with_capacity(4);
+                                    if GrePacket::keepalive(Bytes::from_static(
+                                        rist_formats::DEFAULT_KEEPALIVE_BODY,
+                                    ))
+                                    .encode(&mut ByteWriter::new(&mut ka_buf))
+                                    .is_ok()
+                                    {
+                                        let ka = ka_buf.freeze();
+                                        if rtp_or_gre.send_to(&ka, from).await.is_ok() {
+                                            emit_gre_tap(
+                                                &mut self.tap,
+                                                &mut tap_seq,
+                                                Instant::now(),
+                                                TapDir::Tx,
+                                                ka,
+                                            );
+                                        }
+                                    }
+                                }
                                 engine.on_gre_datagram(raw, now)
                             }
                             RistProfile::Simple => {
@@ -449,7 +507,28 @@ impl<T: WireTap> RistClient<T> {
                             emit_rtcp_tap(&mut self.tap, &mut tap_seq, now, TapDir::Rx, rl, from, raw.clone());
                         }
                         match engine.on_rtcp_datagram(raw, now) {
-                            Ok(a) => a,
+                            Ok(a) => {
+                                if !handshake_echo_sent
+                                    && let (Some(sock), Ok(rr)) =
+                                        (&rtcp, build_hello_rr(engine.sender_ssrc()))
+                                {
+                                    handshake_echo_sent = true;
+                                    if sock.send_to(&rr, from).await.is_ok()
+                                        && let Some(rl) = rtcp_local
+                                    {
+                                        emit_rtcp_tap(
+                                            &mut self.tap,
+                                            &mut tap_seq,
+                                            Instant::now(),
+                                            TapDir::Tx,
+                                            rl,
+                                            from,
+                                            rr,
+                                        );
+                                    }
+                                }
+                                a
+                            }
                             Err(err) => {
                                 if let Some(count) = pkt_failures.record()
                                     && tracing::enabled!(tracing::Level::DEBUG)
@@ -674,18 +753,32 @@ impl RistPushSession {
             (RistProfile::Main, RistRole::Listener) => {
                 let s = UdpSocket::bind(resolved).await?;
                 let mut buf = vec![0u8; 2048];
-                let (_, peer) = tokio::time::timeout(connect_timeout, s.recv_from(&mut buf))
-                    .await
-                    .map_err(|_| RistClientError::Proto(RistProtoError::Timeout))??;
+                let deadline = tokio::time::Instant::now() + connect_timeout;
+                let peer = loop {
+                    let (n, peer) = tokio::time::timeout_at(deadline, s.recv_from(&mut buf))
+                        .await
+                        .map_err(|_| RistClientError::Proto(RistProtoError::Timeout))??;
+                    let raw = Bytes::copy_from_slice(&buf[..n]);
+                    if is_valid_rist_handshake(RistProfile::Main, raw) {
+                        break peer;
+                    }
+                };
                 (s, None, peer, None)
             }
             (RistProfile::Simple, RistRole::Listener) => {
                 let (rtp, rtcp) = bind_simple_pair(resolved.ip(), resolved.port()).await?;
                 let mut buf = vec![0u8; 2048];
-                let (_, prtcp) = tokio::time::timeout(connect_timeout, rtcp.recv_from(&mut buf))
-                    .await
-                    .map_err(|_| RistClientError::Proto(RistProtoError::Timeout))??;
-                let prtp = SocketAddr::new(prtcp.ip(), prtcp.port().saturating_sub(1));
+                let deadline = tokio::time::Instant::now() + connect_timeout;
+                let prtcp = loop {
+                    let (n, prtcp) = tokio::time::timeout_at(deadline, rtcp.recv_from(&mut buf))
+                        .await
+                        .map_err(|_| RistClientError::Proto(RistProtoError::Timeout))??;
+                    let raw = Bytes::copy_from_slice(&buf[..n]);
+                    if prtcp.port() > 0 && is_valid_rist_handshake(RistProfile::Simple, raw) {
+                        break prtcp;
+                    }
+                };
+                let prtp = SocketAddr::new(prtcp.ip(), prtcp.port() - 1);
                 (rtp, Some(rtcp), prtp, Some(prtcp))
             }
         };
@@ -756,6 +849,27 @@ impl RistPushSession {
             let chunk = self.ts_buf.split_to(take).freeze();
             let acts = self.engine.send_ts_payload(chunk, self.last_rtp_ts, now)?;
             self.exec_send(acts).await?;
+        }
+        Ok(())
+    }
+
+    /// Wait until either UDP socket becomes readable or the next engine timer deadline fires.
+    /// Cancel-safe for use inside `tokio::select!` alongside an upstream frame receiver.
+    pub async fn wait_io(&self) -> RistClientResult<()> {
+        let sleep_to = tokio::time::Instant::from_std(self.engine.next_deadline(Instant::now()));
+        tokio::select! {
+            r = self.rtp_or_gre.readable() => {
+                r?;
+            }
+            r = async {
+                match &self.rtcp {
+                    Some(s) => s.readable().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                r?;
+            }
+            _ = tokio::time::sleep_until(sleep_to) => {}
         }
         Ok(())
     }
@@ -833,7 +947,11 @@ impl RistPushSession {
         let now = Instant::now();
         if now >= self.engine.next_deadline(now) {
             let acts = self.engine.poll(now)?;
+            let closed = acts.iter().any(|a| matches!(a, RistAction::Closed));
             self.exec_send(acts).await?;
+            if closed {
+                return Err(RistClientError::Proto(RistProtoError::Timeout));
+            }
         }
         Ok(())
     }
@@ -918,5 +1036,81 @@ impl RistPushSession {
 
     pub async fn finish(self) -> RistClientResult<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn push_listener_ignores_invalid_udp_datagrams_before_binding_peer() {
+        // Main profile: garbage UDP must be ignored, valid GRE keepalive binds the real peer.
+        let main_probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let main_port = main_probe.local_addr().unwrap().port();
+        drop(main_probe);
+        let main_target =
+            RistTargetUrl::parse(&format!("rist://@127.0.0.1:{main_port}?profile=1")).unwrap();
+        let cfg = RistClientConfig {
+            read_idle_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let task = tokio::spawn(RistPushSession::connect(main_target, cfg));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest: SocketAddr = format!("127.0.0.1:{main_port}").parse().unwrap();
+        attacker.send_to(b"garbage-packet", dest).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let real_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let real_addr = real_peer.local_addr().unwrap();
+        let mut ka_buf = BytesMut::new();
+        GrePacket::keepalive(Bytes::from_static(rist_formats::DEFAULT_KEEPALIVE_BODY))
+            .encode(&mut ByteWriter::new(&mut ka_buf))
+            .unwrap();
+        real_peer.send_to(&ka_buf, dest).await.unwrap();
+
+        let session = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.peer_addr(), real_addr);
+
+        // Simple profile: garbage RTCP must be ignored, valid compound RR+SDES binds real peer.
+        let simple_rtp_probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut simple_port = simple_rtp_probe.local_addr().unwrap().port();
+        if simple_port == u16::MAX {
+            simple_port -= 2;
+        }
+        drop(simple_rtp_probe);
+        let simple_target =
+            RistTargetUrl::parse(&format!("rist://@127.0.0.1:{simple_port}?profile=0")).unwrap();
+        let cfg2 = RistClientConfig {
+            read_idle_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let task2 = tokio::spawn(RistPushSession::connect(simple_target, cfg2));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let rtcp_dest: SocketAddr = format!("127.0.0.1:{}", simple_port + 1).parse().unwrap();
+        attacker.send_to(b"not-rtcp", rtcp_dest).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let real_rtcp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let real_rtcp_addr = real_rtcp.local_addr().unwrap();
+        let hello = build_hello_rr(0x1234_5678).unwrap();
+        real_rtcp.send_to(&hello, rtcp_dest).await.unwrap();
+
+        let session2 = tokio::time::timeout(Duration::from_secs(2), task2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            session2.peer_addr(),
+            SocketAddr::new(real_rtcp_addr.ip(), real_rtcp_addr.port() - 1)
+        );
     }
 }

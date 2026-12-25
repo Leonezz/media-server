@@ -1107,6 +1107,44 @@ fn relay_self_dial_identifies_task_and_winning_source_without_disclosing_url() {
 }
 
 #[test]
+fn rist_simple_mode_checks_relay_collision_on_rtcp_port_plus_one() {
+    let raw = r#"[{"id":"rist-loop","direction":"pull","app":"live","stream":"cam","url":"rist://127.0.0.1:5001/live/cam?profile=0"}]"#;
+    let err = load(
+        &[],
+        &[
+            ("YAM_ACCESS_MODE", "local-development"),
+            ("YAM_RIST_ENABLE", "true"),
+            ("YAM_RIST_PROFILE", "simple"),
+            ("YAM_RIST_PORT", "5000"),
+            ("YAM_RELAY_JOBS", raw),
+        ],
+    )
+    .unwrap()
+    .validate()
+    .unwrap_err();
+    let msg = err.public_message();
+    assert!(
+        msg.contains("relay.jobs") && msg.contains("index=0"),
+        "{msg}"
+    );
+
+    // Main profile uses only port 5000, so targeting 5001 is allowed.
+    load(
+        &[],
+        &[
+            ("YAM_ACCESS_MODE", "local-development"),
+            ("YAM_RIST_ENABLE", "true"),
+            ("YAM_RIST_PROFILE", "main"),
+            ("YAM_RIST_PORT", "5000"),
+            ("YAM_RELAY_JOBS", raw),
+        ],
+    )
+    .unwrap()
+    .validate()
+    .unwrap();
+}
+
+#[test]
 fn relay_write_opt_in_is_local_only_and_manual_templates_cannot_target_listeners() {
     let error = rejected(load(
         &[],

@@ -286,6 +286,7 @@ pub struct HaicryptContext {
     even_sek: Option<Vec<u8>>,
     odd_sek: Option<Vec<u8>>,
     active_key: KeySpec,
+    pending_key: Option<KeySpec>,
 }
 
 impl fmt::Debug for HaicryptContext {
@@ -295,6 +296,7 @@ impl fmt::Debug for HaicryptContext {
             .field("cipher", &self.cipher)
             .field("auth", &self.auth)
             .field("active_key", &self.active_key)
+            .field("pending_key", &self.pending_key)
             .finish_non_exhaustive()
     }
 }
@@ -332,6 +334,7 @@ impl HaicryptContext {
             even_sek: Some(sek),
             odd_sek: None,
             active_key: KeySpec::Even,
+            pending_key: None,
         })
     }
 
@@ -343,20 +346,32 @@ impl HaicryptContext {
         self.active_key
     }
 
+    pub fn pending_key(&self) -> Option<KeySpec> {
+        self.pending_key
+    }
+
     pub fn build_km_message(&self, passphrase: &Passphrase) -> SrtProtoResult<KmMessage> {
-        let sek = match self.active_key {
+        self.build_km_message_for(self.active_key, passphrase)
+    }
+
+    pub fn build_km_message_for(
+        &self,
+        key_spec: KeySpec,
+        passphrase: &Passphrase,
+    ) -> SrtProtoResult<KmMessage> {
+        let sek = match key_spec {
             KeySpec::Even => self.even_sek.as_deref(),
             KeySpec::Odd => self.odd_sek.as_deref(),
             _ => None,
         }
-        .ok_or(SrtProtoError::Crypto("missing active SEK"))?;
+        .ok_or(SrtProtoError::Crypto("missing SEK for key slot"))?;
         let mut kek = derive_kek(passphrase, &self.salt, self.key_len);
         let wrapped = aes_kw_wrap(&kek, sek);
         scrub_bytes(&mut kek);
         let wrapped = wrapped?;
         Ok(KmMessage {
             sign: KM_SIGNATURE,
-            key_spec: self.active_key,
+            key_spec,
             keki: 0,
             cipher: self.cipher,
             auth: self.auth,
@@ -416,6 +431,7 @@ impl HaicryptContext {
             even_sek,
             odd_sek,
             active_key,
+            pending_key: None,
         })
     }
 
@@ -489,31 +505,61 @@ impl HaicryptContext {
         self.auth
     }
 
-    /// Generate a fresh SEK for the inactive slot (Even <-> Odd) without discarding the active slot.
-    pub fn rotate_inactive_key(&mut self) -> SrtProtoResult<()> {
+    /// Generate a fresh SEK in the inactive slot (Even <-> Odd) without flipping `active_key`.
+    /// Call [`Self::commit_pending_key`] only after receiving a matching `KMRSP`.
+    pub fn prepare_inactive_key(&mut self) -> SrtProtoResult<KeySpec> {
         let mut sek = vec![0u8; self.key_len.as_bytes()];
         let rng = ring::rand::SystemRandom::new();
         ring::rand::SecureRandom::fill(&rng, &mut sek)
             .map_err(|_| SrtProtoError::Crypto("failed to generate rotated SEK"))?;
-        match self.active_key {
+        let next = match self.active_key {
             KeySpec::Even => {
                 if let Some(mut old) = self.odd_sek.replace(sek) {
                     scrub_bytes(&mut old);
                 }
-                self.active_key = KeySpec::Odd;
+                KeySpec::Odd
             }
             KeySpec::Odd => {
                 if let Some(mut old) = self.even_sek.replace(sek) {
                     scrub_bytes(&mut old);
                 }
-                self.active_key = KeySpec::Even;
+                KeySpec::Even
             }
             _ => {
                 scrub_bytes(&mut sek);
                 return Err(SrtProtoError::Crypto("invalid active key slot"));
             }
+        };
+        self.pending_key = Some(next);
+        Ok(next)
+    }
+
+    /// Flip `active_key` to `confirmed_spec` when it matches the pending pre-announced key slot.
+    pub fn commit_pending_key(&mut self, confirmed_spec: KeySpec) -> bool {
+        if self.pending_key != Some(confirmed_spec) {
+            return false;
         }
-        Ok(())
+        self.active_key = confirmed_spec;
+        self.pending_key = None;
+        true
+    }
+
+    /// Scrub and discard any unconfirmed pre-announced SEK without affecting `active_key`.
+    pub fn abort_pending_key(&mut self) {
+        let Some(pending) = self.pending_key.take() else {
+            return;
+        };
+        if pending == self.active_key {
+            return;
+        }
+        let slot = match pending {
+            KeySpec::Even => self.even_sek.take(),
+            KeySpec::Odd => self.odd_sek.take(),
+            _ => None,
+        };
+        if let Some(mut old) = slot {
+            scrub_bytes(&mut old);
+        }
     }
 
     fn key_for(&self, key_spec: KeySpec) -> SrtProtoResult<&[u8]> {
