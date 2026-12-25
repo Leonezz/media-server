@@ -40,6 +40,8 @@ use services_owner::ServiceTasks;
 mod live;
 #[path = "relay_sessions/negotiation.rs"]
 mod negotiation;
+#[path = "relay_sessions/runtime.rs"]
+mod runtime;
 #[path = "relay_sessions/supervised.rs"]
 mod supervised;
 

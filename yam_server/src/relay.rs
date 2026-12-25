@@ -7,10 +7,12 @@ use stream_relay::{Direction, JobPhase, RelayService};
 use tokio::time::Instant;
 
 pub(crate) fn status_getter(service: &RelayService) -> RelayStatusGetter {
-    let jobs = service.monitors();
+    let handle = service.handle();
     Arc::new(move || {
         let now = Instant::now();
-        jobs.iter()
+        handle
+            .monitors()
+            .into_iter()
             .map(|job| {
                 let status = job.snapshot();
                 let phase = match status.phase {
@@ -24,7 +26,7 @@ pub(crate) fn status_getter(service: &RelayService) -> RelayStatusGetter {
                     JobPhase::Stopped => "stopped",
                 };
                 RelayJobInfo {
-                    id: job.id.clone(),
+                    id: job.id,
                     direction: match job.direction {
                         Direction::Pull => "pull",
                         Direction::Push => "push",

@@ -19,7 +19,7 @@ async fn wait(status: &mut JobMonitor, phase: JobPhase) -> JobStatus {
     }
 }
 
-async fn feed_until(publisher: &Publication, done: impl Future<Output = ()>) {
+pub(super) async fn feed_until(publisher: &Publication, done: impl Future<Output = ()>) {
     let config = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into();
     feed_audio_until(publisher, config, done).await;
 }
@@ -267,6 +267,7 @@ async fn authorization_failure_is_terminal_and_does_not_end_the_service() {
     .unwrap();
     let service = RelayService::new(node.center.clone(), plan);
     let mut denied = service.watch("denied").unwrap();
+    let control = service.handle();
     let mut standby = service.watch("standby").unwrap();
     let stop = CancellationToken::new();
     let check = async {
@@ -282,6 +283,27 @@ async fn authorization_failure_is_terminal_and_does_not_end_the_service() {
         assert_eq!(state.last_error, Some("http.status"));
         assert!(!format!("{state:?}").contains("hidden"));
         wait(&mut standby, JobPhase::Waiting).await;
+        // A retained directory entry must not keep an impossible wait alive.
+        let ended = timeout(
+            Duration::from_millis(200),
+            denied.wait_for(|s| s.phase == JobPhase::Delivering),
+        )
+        .await
+        .expect("failed revision never delivers again");
+        assert!(matches!(
+            ended,
+            Err(stream_relay::JobWaitError::Terminated(JobPhase::Failed))
+        ));
+        let restarted = control
+            .start(
+                "denied",
+                denied.revision,
+                tokio::time::Instant::now() + LIMIT,
+            )
+            .await
+            .unwrap();
+        assert_ne!(restarted.revision, denied.revision);
+        assert_eq!(denied.snapshot().phase, JobPhase::Failed);
         stop.cancel();
     };
     let (result, ()) = timeout(LIMIT, async {
