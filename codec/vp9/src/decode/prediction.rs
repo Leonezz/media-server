@@ -48,6 +48,12 @@ impl Transform {
         4 << self.tx
     }
 
+    pub fn contains(self, plane: usize, x: usize, y: usize) -> bool {
+        self.plane == plane
+            && (self.x..self.x + self.side()).contains(&x)
+            && (self.y..self.y + self.side()).contains(&y)
+    }
+
     pub fn mode(self, block: &Block) -> u8 {
         if self.plane == 0 {
             block.mode_at(self.x, self.y)
@@ -62,12 +68,10 @@ impl Surface {
         let n = tx.side();
         let mut values = [0; 32 * 32];
         let dst = &mut values[..n * n];
-        let cells = self.recording.cells.as_mut().map(|p| &mut p[tx.plane]);
         let stride = self.frame.planes[tx.plane].stride;
         let offset = tx.y * stride + tx.x;
-        let at = |i: usize| offset + i / n * stride + i % n;
         if block.mode.is_inter() {
-            let mut cells = cells;
+            let mut cells = self.recording.transform(tx, stride);
             for (list, &r) in block
                 .mode
                 .ref_frame
@@ -81,7 +85,7 @@ impl Surface {
                 let inter = Inter::new(&self.frame, reference, block, tx, list);
                 inter.render(tx, |i, sample| {
                     if let Some(record) = &mut cells {
-                        record[at(i)].inter[list] = sample;
+                        record.at(i).inter[list] = sample;
                     }
                     dst[i] = if list == 0 {
                         sample
@@ -111,7 +115,7 @@ impl Surface {
 impl Inspection {
     /// Inspect a position in the selected plane's own sample coordinates.
     pub fn prediction(&self, plane: usize, x: usize, y: usize) -> Option<Vec<Prediction>> {
-        let samples = self.samples.as_ref()?;
+        let samples = self.samples.as_ref().ok()?;
         let frame = &samples.before;
         let source = frame.planes.get(plane)?;
         if x >= source.width || y >= source.height {
@@ -127,7 +131,7 @@ impl Inspection {
             y: y / n * n,
             tx: size,
         };
-        let observed = &samples.planes[plane][y * source.stride + x];
+        let observed = samples.cell(plane, x, y)?;
         let mut inputs = Vec::new();
         if !block.mode.is_inter() {
             let mut reads = Vec::new();

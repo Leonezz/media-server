@@ -7,7 +7,7 @@ use analyzer_playback::{
     regions::{EvidenceError, Resampling, SampleEvidence, SampleStage},
 };
 use codec_av1::decode::{
-    Cell, Frame, Samples, Upscale, matrix_level,
+    Cell, Frame, SampleError, Samples, Upscale, matrix_level,
     tiles::{self, Leaf},
 };
 
@@ -138,12 +138,11 @@ impl Map {
             .layout
             .point(component, point)
             .ok_or(EvidenceError::OutsidePicture)?;
-        let s = self.inspection.samples.as_ref().ok_or_else(|| {
-            if self.inspection.samples_limited() {
-                EvidenceError::Budget
-            } else {
-                EvidenceError::NotCaptured
-            }
+        let s = self.inspection.samples.as_ref().map_err(|e| match e {
+            SampleError::NotRequested => EvidenceError::NotCaptured,
+            SampleError::Budget => EvidenceError::Budget,
+            SampleError::OutsidePicture { .. } => EvidenceError::OutsidePicture,
+            SampleError::MissingTransform => EvidenceError::Unverified,
         })?;
         let plane = component as usize;
         let scale = self.scale(component);
@@ -154,10 +153,13 @@ impl Map {
             .ok_or(EvidenceError::Unverified)?;
         let rect = transform(tx);
         let selected = index(rect, (x, y));
-        let p = &s.before.planes[plane];
         let cells: Vec<_> = positions(rect)
-            .map(|(x, y)| s.reconstruction.cells[plane][y * p.stride + x])
-            .collect();
+            .map(|(x, y)| {
+                s.cell(plane, x, y)
+                    .copied()
+                    .ok_or(EvidenceError::NotCaptured)
+            })
+            .collect::<Result<_, _>>()?;
         let pre_filter = patch(&s.before, plane, rect);
         let max = (1i32 << s.before.bit_depth) - 1;
         if !cells

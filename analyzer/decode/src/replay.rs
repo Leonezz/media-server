@@ -9,6 +9,8 @@ use analyzer_playback::{DecodePurpose, FrameError, MAX_ANALYSIS_RECORDS};
 use crate::errors::VideoIssue;
 use wire_codec::{InspectFocus, InspectOptions, WireCodecError, WireDecodeWith, WireInspectWith};
 
+pub(super) mod region;
+
 fn same_timeline(a: &Sample, b: &Sample) -> bool {
     a.track == b.track && a.description == b.description && a.epoch == b.epoch
 }
@@ -62,7 +64,7 @@ fn continuous(a: Option<Sample>, b: Option<Sample>) -> bool {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Display {
     pub trigger: DecodeActionId,
     pub picture: PictureId,

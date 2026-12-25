@@ -4,11 +4,15 @@
 
 use std::{ops::Range, sync::Arc};
 
-use crate::seq::{Av1ColorConfig, Av1SequenceHeader};
+use crate::{
+    headers::FrameHeader,
+    seq::{Av1ColorConfig, Av1SequenceHeader},
+};
 
 use super::{
     Frame,
-    filters::Stages,
+    filters::{Stages, Upscale},
+    frame::Area,
     inter::Prediction,
     tiles::{Cdef, Leaf, Restoration, Tile, Transform},
 };
@@ -19,6 +23,26 @@ pub enum Capture {
     Off,
     Blocks,
     Samples,
+    /// One transform at the selected component's output coordinates,
+    /// before any display conversion but after horizontal super-resolution.
+    Point {
+        plane: usize,
+        x: u32,
+        y: u32,
+    },
+}
+
+/// Failure to record sample history does not invalidate the reconstructed picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SampleError {
+    #[error("Sample history was not requested")]
+    NotRequested,
+    #[error("Sample ({x}, {y}) is outside output plane {plane}")]
+    OutsidePicture { plane: usize, x: u32, y: u32 },
+    #[error("No transform covers the requested sample")]
+    MissingTransform,
+    #[error("Sample recording exceeded its budget or could not be allocated")]
+    Budget,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -39,12 +63,26 @@ pub struct Samples {
     pub before: Frame,
     pub stages: Stages,
     pub(super) references: [Option<Arc<Frame>>; 8],
-    pub reconstruction: Recording,
+    pub(super) reconstruction: Recording,
+}
+
+impl Samples {
+    /// Padded coordinates in the coded plane. A point observation owns
+    /// only its transform, even if the rest of the picture was decoded.
+    pub fn cell(&self, plane: usize, x: usize, y: usize) -> Option<&Cell> {
+        let p = self.before.planes.get(plane)?;
+        if x >= p.stride || y >= p.data.len() / p.stride {
+            return None;
+        }
+        let i = self.reconstruction.index(plane, p.stride, x, y)?;
+        self.reconstruction.cells[plane].get(i)
+    }
 }
 
 #[derive(Debug)]
-pub struct Recording {
-    pub cells: Box<[Vec<Cell>]>,
+pub(super) struct Recording {
+    cells: Box<[Vec<Cell>]>,
+    focus: Option<Area>,
     predictions: Vec<Prediction>,
     prediction_limit: usize,
     blocks: Vec<Range<usize>>,
@@ -59,35 +97,105 @@ impl Recording {
         frame: &Frame,
         output_width: usize,
         count: usize,
+        focus: Option<Area>,
         limit: usize,
     ) -> Option<usize> {
         // Charge cells and the pre-filter, deblocked and CDEF surfaces at
         // coded size. The final resampling stage uses the wider output grid.
         let coded = frame.planes.iter().map(|p| p.data.len()).sum::<usize>();
         let output = frame.padded_samples(output_width)?;
-        let base = coded
-            .checked_mul(size_of::<Cell>() + 3 * size_of::<u16>())?
+        let cells = focus.map_or(coded, |a| a.w * a.h);
+        let base = cells
+            .checked_mul(size_of::<Cell>())?
+            .checked_add(coded.checked_mul(3 * size_of::<u16>())?)?
             .checked_add(output.checked_mul(size_of::<u16>())?)?
             .checked_add(count.checked_mul(size_of::<Range<usize>>())?)?;
         Some(limit.checked_sub(base)? / size_of::<Prediction>())
     }
 
-    pub(super) fn new(frame: &Frame, output_width: usize, tiles: &[Tile]) -> Option<Self> {
+    pub(super) fn new(
+        frame: &Frame,
+        header: &FrameHeader,
+        tiles: &[Tile],
+        capture: Capture,
+    ) -> Result<Self, SampleError> {
+        let focus = match capture {
+            Capture::Off | Capture::Blocks => return Err(SampleError::NotRequested),
+            Capture::Samples => None,
+            Capture::Point { plane, x, y } => {
+                let outside = SampleError::OutsidePicture { plane, x, y };
+                let src = frame.planes.get(plane).ok_or(outside)?;
+                let (sx, _) = frame.color.subsampling(plane);
+                if x as usize >= header.upscaled_width.div_ceil(1 << sx) || y as usize >= src.height
+                {
+                    return Err(outside);
+                }
+                let x = Upscale::new(header, sx as u32).coded(x) as usize;
+                let y = y as usize;
+                let area = tiles
+                    .iter()
+                    .flat_map(|t| &t.transforms)
+                    .filter(|tx| usize::from(tx.plane) == plane)
+                    .map(|tx| Area::transform(tx, frame.color))
+                    .find(|a| a.contains(plane, x, y))
+                    .ok_or(SampleError::MissingTransform)?;
+                Some(area)
+            }
+        };
         let count = tiles.iter().map(|tile| tile.blocks.len()).sum::<usize>();
-        let prediction_limit = Self::prediction_budget(frame, output_width, count, Self::LIMIT)?;
+        let prediction_limit =
+            Self::prediction_budget(frame, header.upscaled_width, count, focus, Self::LIMIT)
+                .ok_or(SampleError::Budget)?;
         let mut cells = vec![Vec::new(); frame.planes.len()].into_boxed_slice();
-        for (buffer, plane) in cells.iter_mut().zip(&frame.planes) {
-            buffer.try_reserve_exact(plane.data.len()).ok()?;
-            buffer.resize(plane.data.len(), Cell::default());
+        for (i, (buffer, plane)) in cells.iter_mut().zip(&frame.planes).enumerate() {
+            let len = match focus {
+                Some(a) if a.plane == i => a.w * a.h,
+                Some(_) => continue,
+                None => plane.data.len(),
+            };
+            buffer
+                .try_reserve_exact(len)
+                .map_err(|_| SampleError::Budget)?;
+            buffer.resize(len, Cell::default());
         }
         let mut blocks = Vec::new();
-        blocks.try_reserve_exact(count).ok()?;
-        Some(Self {
+        blocks
+            .try_reserve_exact(count)
+            .map_err(|_| SampleError::Budget)?;
+        Ok(Self {
             cells,
+            focus,
             predictions: Vec::new(),
             prediction_limit,
             blocks,
         })
+    }
+
+    #[inline]
+    fn index(&self, plane: usize, stride: usize, x: usize, y: usize) -> Option<usize> {
+        if let Some(a) = self.focus {
+            if !a.contains(plane, x, y) {
+                return None;
+            }
+            return Some((y - a.y) * a.w + x - a.x);
+        }
+        Some(y * stride + x)
+    }
+
+    #[inline]
+    pub(super) fn cell_mut(
+        &mut self,
+        plane: usize,
+        stride: usize,
+        x: usize,
+        y: usize,
+    ) -> Option<&mut Cell> {
+        let index = self.index(plane, stride, x, y)?;
+        Some(&mut self.cells[plane][index])
+    }
+
+    pub(super) fn observes(&self, area: Area) -> bool {
+        self.focus.is_none_or(|focus| focus.intersects(area))
     }
 
     pub(super) fn begin(&mut self) {
@@ -95,24 +203,27 @@ impl Recording {
         self.blocks.push(n..n);
     }
 
-    pub(super) fn observe(&mut self, prediction: Prediction) -> bool {
-        // The observer must never make an otherwise valid picture fail.
-        let Some(block) = self.blocks.last_mut() else {
-            return false;
-        };
+    pub(super) fn observe(&mut self, prediction: Prediction) -> Result<(), SampleError> {
+        if !self.observes(prediction.area) {
+            return Ok(());
+        }
+        let block = self
+            .blocks
+            .last_mut()
+            .ok_or(SampleError::MissingTransform)?;
         let len = self.predictions.len();
         if len >= self.prediction_limit {
-            return false;
+            return Err(SampleError::Budget);
         }
         if len == self.predictions.capacity() {
             let additional = len.max(256).min(self.prediction_limit - len);
-            if self.predictions.try_reserve_exact(additional).is_err() {
-                return false;
-            }
+            self.predictions
+                .try_reserve_exact(additional)
+                .map_err(|_| SampleError::Budget)?;
         }
         self.predictions.push(prediction);
         block.end += 1;
-        true
+        Ok(())
     }
 
     pub(super) fn predictions(&self, block: usize) -> Option<&[Prediction]> {
@@ -139,8 +250,7 @@ impl Location {
 pub struct Inspection {
     pub superblock: usize,
     pub tiles: Vec<Tile>,
-    pub samples: Option<Samples>,
-    samples_limited: bool,
+    pub samples: Result<Samples, SampleError>,
     color: Av1ColorConfig,
     sizes: [(usize, usize); 3],
     map: [Vec<Location>; 3],
@@ -155,8 +265,7 @@ impl Inspection {
         width: usize,
         height: usize,
         tiles: Vec<Tile>,
-        capture: Capture,
-        samples: Option<Samples>,
+        samples: Result<Samples, SampleError>,
     ) -> Self {
         let color = seq.color_config;
         let sizes = std::array::from_fn(|p| {
@@ -211,7 +320,6 @@ impl Inspection {
                 64
             },
             tiles,
-            samples_limited: capture == Capture::Samples && samples.is_none(),
             samples,
             color,
             sizes,
@@ -226,7 +334,7 @@ impl Inspection {
     /// recording exceeded its budget or could not be allocated. Block-only
     /// requests never report a limit.
     pub fn samples_limited(&self) -> bool {
-        self.samples_limited
+        matches!(self.samples, Err(SampleError::Budget))
     }
 
     pub fn block_count(&self) -> usize {
@@ -321,10 +429,14 @@ mod tests {
     #[test]
     fn omitted_recordings_are_distinct_from_unrequested_samples() {
         let seq = crate::headers::tests::sequence();
-        for request in [Capture::Blocks, Capture::Samples] {
-            let inspected = Inspection::new(&seq, 66, 50, Vec::new(), request, None);
-            assert_eq!(inspected.samples_limited(), request == Capture::Samples);
-            assert!(inspected.samples.is_none());
+        for error in [
+            SampleError::NotRequested,
+            SampleError::Budget,
+            SampleError::MissingTransform,
+        ] {
+            let inspected = Inspection::new(&seq, 66, 50, Vec::new(), Err(error));
+            assert_eq!(inspected.samples_limited(), error == SampleError::Budget);
+            assert_eq!(inspected.samples.unwrap_err(), error);
         }
     }
 
@@ -339,19 +451,19 @@ mod tests {
         assert_eq!(frame.padded_samples(97), Some(coded));
         assert_eq!(frame.padded_samples(194), Some(scaled));
         assert_eq!(
-            Recording::prediction_budget(&frame, 194, 3, samples - 1),
+            Recording::prediction_budget(&frame, 194, 3, None, samples - 1),
             None
         );
         assert_eq!(
-            Recording::prediction_budget(&frame, 194, 3, samples),
+            Recording::prediction_budget(&frame, 194, 3, None, samples),
             Some(0)
         );
         assert_eq!(
-            Recording::prediction_budget(&frame, 194, 3, samples + size_of::<Prediction>()),
+            Recording::prediction_budget(&frame, 194, 3, None, samples + size_of::<Prediction>()),
             Some(1)
         );
         assert_eq!(
-            Recording::prediction_budget(&frame, usize::MAX, 3, usize::MAX),
+            Recording::prediction_budget(&frame, usize::MAX, 3, None, usize::MAX),
             None
         );
     }

@@ -25,7 +25,7 @@ pub struct Prediction {
     pub shifts: [u32; 3],
     pub warp: Option<Warp>,
     pub overlap: Option<Overlap>,
-    area: Area,
+    pub(super) area: Area,
     start: [i64; 2],
     step: [i64; 2],
     filters: [usize; 2],
@@ -148,8 +148,7 @@ impl Prediction {
     }
 
     pub fn contains(&self, plane: usize, x: usize, y: usize) -> bool {
-        let a = self.area;
-        a.plane == plane && (a.x..a.x + a.w).contains(&x) && (a.y..a.y + a.h).contains(&y)
+        self.area.contains(plane, x, y)
     }
 
     pub fn overlap_weight(&self, x: usize, y: usize) -> Option<i32> {
@@ -271,10 +270,11 @@ fn record(ctx: &mut Context<'_>, prediction: Prediction) {
     if let Some(slot) = prediction.slot {
         ctx.result.used |= 1 << slot;
     }
-    if let Some(rec) = &mut ctx.result.recording
-        && !rec.observe(prediction)
+    if let Ok(rec) = &mut ctx.result.recording
+        && let Err(error) = rec.observe(prediction)
     {
-        ctx.result.recording = None;
+        // Discard partial observations while preserving the picture and the reason.
+        ctx.result.recording = Err(error);
     }
 }
 
@@ -386,6 +386,12 @@ fn region(
     }
     let frame = &mut ctx.result.frame;
     let stride = frame.planes[area.plane].stride;
+    let mut recording = ctx
+        .result
+        .recording
+        .as_mut()
+        .ok()
+        .filter(|rec| rec.observes(area));
     for y in 0..area.h {
         for x in 0..area.w {
             let (u, v) = (area.x + x, area.y + y);
@@ -418,8 +424,9 @@ fn region(
                 round2(a, post)
             };
             frame.planes[area.plane].set(u, v, sample.clamp(0, max) as u16);
-            if let Some(rec) = &mut ctx.result.recording {
-                let cell = &mut rec.cells[area.plane][v * stride + u];
+            if let Some(rec) = &mut recording
+                && let Some(cell) = rec.cell_mut(area.plane, stride, u, v)
+            {
                 cell.inter = [a, second];
                 cell.weight = weight as u8;
             }

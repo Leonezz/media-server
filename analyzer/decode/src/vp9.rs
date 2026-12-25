@@ -3,12 +3,14 @@
 use std::sync::Arc;
 
 use analyzer_core::{
-    AnalysisSession, FrameId, MediaFrame, SourceId, SubUnitId,
+    AnalysisSession, FrameId, MediaFrame, SubUnitId,
     presentation::{ActionKind, DecodeAction, PictureId},
 };
 use analyzer_playback::{
     BlockMap, ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError, PlaneLayout,
     VideoPlanes,
+    dependencies::Point,
+    reconstruction::Component,
     regions::{PictureUse, PictureUses},
 };
 use codec_vp9::{
@@ -23,7 +25,11 @@ use wire_codec::WireDecodeWith;
 
 use crate::{
     errors::VideoIssue,
-    replay::{Display, Replay, ReplayGoal, Seek, start},
+    replay::{
+        Display, Replay, ReplayGoal, Seek,
+        region::{PointReplay, Selection, Source},
+        start,
+    },
     video::{DecodePurpose, PictureDecoder},
 };
 
@@ -62,9 +68,7 @@ pub(super) fn inspect_unit(
 }
 
 struct Map {
-    source_id: SourceId,
-    revision: u64,
-    picture: PictureId,
+    source: Source,
     unit: SubUnitId,
     before: Slots,
     after: Slots,
@@ -159,11 +163,26 @@ impl PictureDecoder for Vp9Decoder {
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, FrameError> {
+        let capture = match purpose {
+            DecodePurpose::Thumbnail => Capture::Off,
+            DecodePurpose::Preview(_) => Capture::Samples,
+            DecodePurpose::Analysis => Capture::Map,
+        };
         let display =
             Display::resolve(s, target.id, purpose).map_err(|e| e.at(target.id, "vp9.display"))?;
-        self.advance(s, target, Some((display, purpose)), &mut cancelled, blocked)?
-            .frame
-            .ok_or_else(|| VideoIssue::Invalid("Missing VP9 display").at(target.id, "vp9.output"))
+        self.advance(
+            s,
+            target,
+            Some(Selection {
+                display,
+                purpose,
+                capture,
+            }),
+            &mut cancelled,
+            blocked,
+        )?
+        .frame
+        .ok_or_else(|| VideoIssue::Invalid("Missing VP9 display").at(target.id, "vp9.output"))
     }
 
     fn scan_pictures(
@@ -191,26 +210,20 @@ impl Vp9Decoder {
         &mut self,
         s: &AnalysisSession,
         target: &MediaFrame,
-        selection: Option<(Display, DecodePurpose)>,
+        selection: Option<Selection<Capture>>,
         cancelled: &mut dyn FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<Output, FrameError> {
         let config = configuration(s, target.id).map_err(|e| e.at(target.id, "vp9.config"))?;
-        let capture = match selection {
-            Some((_, DecodePurpose::Preview(_))) => Capture::Samples,
-            Some((_, DecodePurpose::Analysis)) => Capture::Map,
-            _ => Capture::Off,
-        };
-        let display = selection.map(|(d, _)| d);
+        let capture = selection.map_or(Capture::Off, |s| s.capture);
+        let display = selection.map(|s| s.display);
         let seek = Seek {
             session: s,
             target,
             observe_from: display
                 .filter(|_| capture != Capture::Off)
                 .map_or(target.id, |d| d.record),
-            goal: ReplayGoal::Picture(
-                selection.map_or(DecodePurpose::Analysis, |(_, purpose)| purpose),
-            ),
+            goal: ReplayGoal::Picture(selection.map_or(DecodePurpose::Analysis, |s| s.purpose)),
         };
         let mut output = Output::default();
         let mut observation = None;
@@ -279,11 +292,18 @@ impl Vp9Decoder {
                                     references,
                                 });
                             }
-                            if let Some(inspection) = read.inspection {
+                            if let (Some(inspection), Some(display)) = (read.inspection, display) {
+                                if picture != display.picture {
+                                    return Err(
+                                        "Sample producer disagrees with the action index".into()
+                                    );
+                                }
                                 observation = Some(Map {
-                                    source_id: s.source_id,
-                                    revision: s.revision,
-                                    picture,
+                                    source: Source {
+                                        source_id: s.source_id,
+                                        revision: s.revision,
+                                        display,
+                                    },
                                     unit,
                                     before,
                                     after: read.after,
@@ -303,7 +323,8 @@ impl Vp9Decoder {
                         if origin != d.picture
                             || (capture != Capture::Off
                                 && !observation.as_ref().is_some_and(|m| {
-                                    m.picture == origin && Arc::ptr_eq(&m.frame, &read.frame)
+                                    m.source.display.picture == origin
+                                        && Arc::ptr_eq(&m.frame, &read.frame)
                                 }))
                         {
                             return Err("VP9 display and reconstruction identities differ".into());
@@ -325,6 +346,44 @@ impl Vp9Decoder {
             },
         )?;
         Ok(output)
+    }
+}
+
+impl PointReplay for Map {
+    fn source(&self) -> Source {
+        self.source
+    }
+
+    fn same_reconstruction(&self, other: &Self) -> bool {
+        self.unit == other.unit
+            && self.before == other.before
+            && self.after == other.after
+            && self.redisplay == other.redisplay
+    }
+
+    fn render_point(
+        session: &AnalysisSession,
+        target: &MediaFrame,
+        display: Display,
+        component: Component,
+        (x, y): Point,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<DecodedVideoFrame, FrameError> {
+        let selection = Selection {
+            display,
+            purpose: DecodePurpose::Analysis,
+            capture: Capture::Point {
+                plane: component as usize,
+                x: x as usize,
+                y: y as usize,
+            },
+        };
+        Vp9Decoder::default()
+            .advance(session, target, Some(selection), cancelled, &mut None)?
+            .frame
+            .ok_or_else(|| {
+                VideoIssue::Invalid("Missing VP9 point reconstruction").at(target.id, "vp9.point")
+            })
     }
 }
 

@@ -312,7 +312,7 @@ fn segmented_decode_and_trace_share_pixels_references_and_fields() {
         assert_eq!(plain.header, frame.header);
         assert_eq!(frame.header, Vp9FrameHeader::inspect(input).unwrap());
         assert!(plain.inspection.is_none());
-        assert!(frame.inspection.unwrap().samples.is_some());
+        assert!(frame.inspection.unwrap().samples.is_ok());
         assert_eq!(frame.used_slots, id as u8);
         assert_eq!(frame.before, [id.checked_sub(1); 8]);
         assert_eq!(frame.after, plain.after);
@@ -403,7 +403,10 @@ fn four_tiles_use_big_endian_sizes_and_reset_the_boolean_interval() {
         },
     )
     .unwrap();
-    let blocks = plain.inspection.unwrap().blocks;
+    let inspection = plain.inspection.unwrap();
+    assert!(matches!(inspection.samples, Err(SampleError::NotRequested)));
+    assert!(!inspection.samples_limited());
+    let blocks = inspection.blocks;
     let traced = decoded.inspection.unwrap().blocks;
     assert_eq!(blocks.len(), traced.len());
     let scopes = t
@@ -694,6 +697,56 @@ fn failed_or_cancelled_frames_never_replace_the_redisplay_source() {
     let next = Decoded::decode_with_exact(INTER, request(&mut d, 5, &mut || false)).unwrap();
     assert_eq!(next.after[0], Some(5));
     assert_eq!(next.after[1..], [Some(1); 7]);
+}
+
+#[test]
+fn invalid_point_does_not_consume_the_sample_budget_or_damage_references() {
+    for (plane, x, y) in [(3, 0, 0), (0, 512, 0), (1, 256, 0), (2, 0, 64)] {
+        let mut decoder = Decoder::new();
+        let frame = Decoded::decode_with_exact(
+            TILES,
+            FrameRequest {
+                capture: Capture::Point { plane, x, y },
+                ..request(&mut decoder, 0, &mut || false)
+            },
+        )
+        .unwrap();
+        let inspection = frame.inspection.unwrap();
+        assert!(!inspection.samples_limited());
+        assert!(
+            matches!(inspection.samples, Err(e) if e == SampleError::OutsidePicture { plane, x, y })
+        );
+        assert!(inspection.block(0, 0).is_some());
+        assert!(frame.frame.planes[0].visible().flatten().all(|&v| v == 126));
+        assert_eq!(decoder.origin(0), Some(&0));
+    }
+}
+
+#[test]
+fn point_capture_keeps_only_the_requested_transform_and_preserves_all_tiles() {
+    let mut decoder = Decoder::new();
+    let frame = Decoded::decode_with_exact(
+        TILES,
+        FrameRequest {
+            capture: Capture::Point {
+                plane: 1,
+                x: 255,
+                y: 63,
+            },
+            ..request(&mut decoder, 0, &mut || false)
+        },
+    )
+    .unwrap();
+    let inspection = frame.inspection.unwrap();
+    assert!(!inspection.samples_limited());
+    let samples = inspection.samples.unwrap();
+    assert_eq!(samples.cell(1, 255, 63).unwrap().prediction, 128);
+    assert!(samples.cell(1, 0, 0).is_none());
+    assert!(samples.cell(0, 255, 63).is_none());
+    assert!(samples.cell(2, 255, 63).is_none());
+    assert!(samples.cell(1, usize::MAX, usize::MAX).is_none());
+    assert!(frame.frame.planes[0].visible().flatten().all(|&v| v == 126));
+    assert_eq!(decoder.origin(0), Some(&0));
 }
 
 #[test]

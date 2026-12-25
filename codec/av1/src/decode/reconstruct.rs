@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::{
     Frame,
     frame::Area,
-    inspect::{Capture, Recording},
+    inspect::{Capture, Recording, SampleError},
     inter, intra,
     quant::Quantizer,
     tiles::{Leaf, Tile, TileError, Transform},
@@ -17,7 +17,7 @@ use crate::{headers::FrameHeader, seq::Av1SequenceHeader};
 
 pub(super) struct Reconstructed {
     pub frame: Frame,
-    pub recording: Option<Recording>,
+    pub recording: Result<Recording, SampleError>,
     pub used: u8,
 }
 
@@ -80,11 +80,7 @@ pub(super) fn picture(
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Reconstructed, TileError> {
     let frame = Frame::new(header.width, header.height, seq.color_config)?;
-    let recording = if capture == Capture::Samples {
-        Recording::new(&frame, header.upscaled_width, tiles)
-    } else {
-        None
-    };
+    let recording = Recording::new(&frame, header, tiles, capture);
     let mut ctx = Context {
         seq,
         header,
@@ -103,7 +99,7 @@ pub(super) fn picture(
             if cancelled() {
                 return Err(TileError::Cancelled);
             }
-            if let Some(rec) = &mut ctx.result.recording {
+            if let Ok(rec) = &mut ctx.result.recording {
                 rec.begin();
             }
             if block.inter {
@@ -140,9 +136,14 @@ impl Context<'_> {
         } = area;
         let picture = &mut self.result.frame;
         let depth = picture.bit_depth;
-        let capture = &mut self.result.recording;
+        let mut capture = self
+            .result
+            .recording
+            .as_mut()
+            .ok()
+            .filter(|rec| rec.observes(area));
         if !b.inter {
-            intra::predict(picture, b, tx, predictor, capture.as_mut())?;
+            intra::predict(picture, b, tx, predictor, capture.as_deref_mut())?;
         }
         let surface = &mut picture.planes[plane];
         if b.inter && levels.is_empty() && capture.is_none() {
@@ -151,13 +152,14 @@ impl Context<'_> {
         if let Some(kind) = tx.kind {
             let q = Quantizer::new(&self.header.quant, plane, b.qindex, depth, b.lossless);
             q.expand(levels, residual, w, h, kind);
-            if let Some(rec) = capture {
+            if let Some(rec) = &mut capture {
                 let tw = w.min(32);
                 for (i, &level) in levels.iter().enumerate() {
                     let (u, v) = (i % tw, i / tw);
-                    let cell = &mut rec.cells[plane][(y + v) * surface.stride + x + u];
-                    cell.level = level;
-                    cell.dequantized = residual[v * w + u];
+                    if let Some(cell) = rec.cell_mut(plane, surface.stride, x + u, y + v) {
+                        cell.level = level;
+                        cell.dequantized = residual[v * w + u];
+                    }
                 }
             }
             transform::inverse(residual, tx.size, kind, b.lossless, depth);
@@ -176,8 +178,9 @@ impl Context<'_> {
                     predictor[i]
                 };
                 surface.data[index] = (pred + residual[i]).clamp(0, max) as u16;
-                if let Some(rec) = capture {
-                    let cell = &mut rec.cells[plane][index];
+                if let Some(rec) = &mut capture
+                    && let Some(cell) = rec.cell_mut(plane, surface.stride, x + col, y + row)
+                {
                     cell.prediction = pred as u16;
                     cell.residual = residual[i];
                 }

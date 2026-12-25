@@ -34,7 +34,8 @@ use crate::{
 
 use control::{Filter, Header, Settings};
 pub use picture::{
-    BLOCK_8X8, Block, Capture, Cell, Frame, FramePlane, Inspection, MiInfo, Mv, Samples,
+    BLOCK_8X8, Block, Capture, Cell, Frame, FramePlane, Inspection, MiInfo, Mv, SampleError,
+    Samples,
 };
 pub use prediction::{Prediction, Read, Source, Tap};
 use probabilities::Model;

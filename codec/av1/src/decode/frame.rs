@@ -135,6 +135,20 @@ pub(super) struct Area {
 }
 
 impl Area {
+    pub fn contains(self, plane: usize, x: usize, y: usize) -> bool {
+        self.plane == plane
+            && (self.x..self.x + self.w).contains(&x)
+            && (self.y..self.y + self.h).contains(&y)
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        self.plane == other.plane
+            && self.x < other.x + other.w
+            && other.x < self.x + self.w
+            && self.y < other.y + other.h
+            && other.y < self.y + self.h
+    }
+
     pub fn block(b: &super::tiles::Leaf, plane: usize, color: Av1ColorConfig) -> Self {
         let (sx, sy) = color.subsampling(plane);
         Self {
