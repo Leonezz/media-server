@@ -77,21 +77,8 @@ fn display_duration(
     if first_us <= 0 || frame.kind == FrameKind::Audio {
         return None;
     }
-    let graph = session.presentation();
-    let last = graph
-        .actions_for_record(frame.id)
-        .filter(|a| {
-            matches!(
-                a.kind,
-                analyzer_core::presentation::ActionKind::Reconstruct(_)
-            )
-        })
-        .filter_map(|a| session.action_last_record(a.id))
-        .find(|&id| id > frame.id)?;
+    let last = session.picture_continuation(frame.id)?;
     let next = session.frame(last)?;
-    if graph.continuation_of(next) != Some(frame.id) {
-        return None;
-    }
     let second = session.frame_time(last)?;
     let offset = second
         .checked_micros()?

@@ -7,6 +7,7 @@ use analyzer_core::{
 };
 use analyzer_inputs::{DecoderParameters, codecs};
 use analyzer_playback::MAX_ANALYSIS_RECORDS;
+use bytes::Bytes;
 
 mod description;
 mod h26x;
@@ -33,28 +34,21 @@ pub struct Configuration {
 pub struct Request<'a> {
     session: &'a AnalysisSession,
     key: Configuration,
-    description: Description<'a>,
+    description: Description,
     anchor: FrameId,
     prores: Option<description::ProRes>,
     target: FrameId,
 }
 
-/// Borrowed coded bytes, with an optional reconstructed envelope. Times are
+/// Shared coded bytes, with an optional reconstructed envelope. Times are
 /// signed nanoseconds. A container without a decode clock supplies no DTS.
 #[non_exhaustive]
-pub struct Sample<'a> {
+pub struct Sample {
     pub id: FrameId,
-    pub bytes: &'a [u8],
+    pub bytes: Bytes,
     pub prefix: Option<[u8; 8]>,
     pub pts: i64,
     pub dts: Option<i64>,
-}
-
-impl Sample<'_> {
-    // All samples have already been bounded by the initial plan.
-    fn len(&self) -> usize {
-        self.bytes.len() + self.prefix.as_ref().map_or(0, |p| p.len())
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -66,10 +60,10 @@ pub struct Position {
 }
 
 #[non_exhaustive]
-pub struct Replay<'a> {
+pub struct Replay {
     pub position: Position,
     pub resume: bool,
-    pub samples: Vec<Sample<'a>>,
+    pub samples: Vec<Sample>,
     remaining_records: usize,
     remaining_bytes: usize,
 }
@@ -107,7 +101,7 @@ impl<'a> Request<'a> {
         self.key.output
     }
 
-    pub fn description(&self) -> &Description<'a> {
+    pub fn description(&self) -> &Description {
         &self.description
     }
 
@@ -138,7 +132,10 @@ impl<'a> Request<'a> {
 
     pub fn new(session: &'a AnalysisSession, target: FrameId) -> Option<Self> {
         let frame = session.frame(target)?;
-        if !intact(frame) || session.presentation().has_display(target) == Some(false) {
+        if !intact(frame)
+            || frame.payload_range.len() > MAX_SAMPLE
+            || session.presentation().has_display(target) == Some(false)
+        {
             return None;
         }
         let binding = session.sample_binding(frame);
@@ -199,7 +196,7 @@ impl<'a> Request<'a> {
         &self,
         following: usize,
         cancelled: &mut dyn FnMut() -> bool,
-    ) -> Option<Vec<Sample<'a>>> {
+    ) -> Option<Vec<Sample>> {
         let Replay {
             mut samples,
             mut position,
@@ -222,16 +219,14 @@ impl<'a> Request<'a> {
             if request.key != self.key || request.anchor != self.anchor {
                 break;
             }
-            let Some(replay) = request.plan(Some(position), cancelled) else {
+            let Some(replay) = request.plan_with_budget(Some(position), remaining_bytes, cancelled)
+            else {
                 break;
             };
             if !replay.resume || replay.samples.len() != 1 {
                 break;
             }
-            let Some(bytes) = remaining_bytes.checked_sub(replay.samples[0].len()) else {
-                break;
-            };
-            remaining_bytes = bytes;
+            remaining_bytes = replay.remaining_bytes;
             position = replay.position;
             samples.extend(replay.samples);
         }
@@ -244,7 +239,17 @@ impl<'a> Request<'a> {
         &self,
         current: Option<Position>,
         cancelled: &mut dyn FnMut() -> bool,
-    ) -> Option<Replay<'a>> {
+    ) -> Option<Replay> {
+        self.plan_with_budget(current, MAX_REPLAY_BYTES, cancelled)
+    }
+
+    // Charge a cross-chunk sample before materializing it, even during prefetch.
+    fn plan_with_budget(
+        &self,
+        current: Option<Position>,
+        mut remaining: usize,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Option<Replay> {
         let session = self.session;
         let ids = session.track_frames(self.key.track);
         let end = ids.partition_point(|&id| id <= self.target);
@@ -270,7 +275,6 @@ impl<'a> Request<'a> {
             return None;
         }
         let mut samples = Vec::with_capacity(count);
-        let mut remaining = MAX_REPLAY_BYTES;
         for &id in ids.range(first..end) {
             if cancelled() {
                 return None;
@@ -337,7 +341,10 @@ impl<'a> Request<'a> {
             remaining = remaining.checked_sub(len)?;
             samples.push(Sample {
                 id,
-                bytes: session.source.as_slice().get(frame.payload_range.clone())?,
+                bytes: session
+                    .source
+                    .slice_bytes(frame.payload_range.clone())
+                    .ok()?,
                 prefix,
                 pts,
                 dts,

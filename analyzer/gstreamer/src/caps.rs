@@ -41,7 +41,7 @@ fn profile(value: H26xProfile) -> Option<&'static str> {
     }
 }
 
-pub(super) fn input(batch: &Batch<'_>) -> gst::Caps {
+pub(super) fn input(batch: &Batch) -> gst::Caps {
     let [w, h] = batch.source.size;
     let (mime, format) = batch.codec.stream();
     gst::Caps::builder(mime)
@@ -52,7 +52,7 @@ pub(super) fn input(batch: &Batch<'_>) -> gst::Caps {
         .field("height", h as i32)
         .field(
             "codec_data",
-            gst::Buffer::from_slice(batch.source.initialization.to_vec()),
+            gst::Buffer::from_slice(batch.source.initialization.clone()),
         )
         .build()
 }

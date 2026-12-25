@@ -128,8 +128,13 @@ fn check_indexed(session: &AnalysisSession, frame: &MediaFrame) -> Result<bool, 
         let parameters = session
             .avc_parameter_sets(id)
             .ok_or(DecodeError::Invalid("missing parameter sets"))?;
-        let nal = session.source.slice(unit.byte_range.clone())?;
-        match (Slice { nal, parameters }).check_configuration() {
+        let bytes = session.source.slice_bytes(unit.byte_range.clone())?;
+        match (Slice {
+            nal: &bytes,
+            parameters,
+        })
+        .check_configuration()
+        {
             Ok(Some(_))
                 if !session
                     .picture_references(frame.id)

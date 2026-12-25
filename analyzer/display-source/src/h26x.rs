@@ -3,7 +3,9 @@
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, PictureDetails};
 use analyzer_inputs::{DecoderParameters, codecs};
 
-use crate::{Request, valid_size};
+use bytes::Bytes;
+
+use crate::{Request, description::MAX_ENTRY, limits::MAX_SAMPLE, valid_size};
 
 /// Profile syntax of the active SPS. A hardware backend can negotiate its
 /// own profile names without reading bytes from the container again.
@@ -21,10 +23,10 @@ pub enum H26xProfile {
 }
 
 /// Original avcC or hvcC record and the visible 4:2:0 sample layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct H26x420<'a> {
-    pub initialization: &'a [u8],
+pub struct H26x420 {
+    pub initialization: Bytes,
     pub size: [u32; 2],
     pub depth: u8,
     pub profile: H26xProfile,
@@ -44,11 +46,12 @@ impl Picture {
         match frame.codec.id()? {
             codecs::AVC_ID => {
                 let first = picture.slices.first()?.sub_unit_id;
-                let nal = session
-                    .source
-                    .as_slice()
-                    .get(session.sub_unit(first)?.byte_range.clone())?;
-                let (header, sps) = session.avc_parameter_sets(first)?.parse_slice(nal).ok()?;
+                let range = &session.sub_unit(first)?.byte_range;
+                if range.len() > MAX_SAMPLE {
+                    return None;
+                }
+                let nal = session.source.slice_bytes(range.clone()).ok()?;
+                let (header, sps) = session.avc_parameter_sets(first)?.parse_slice(&nal).ok()?;
                 // With no high-profile fields AVC infers 4:2:0 at eight bits.
                 let luma = sps.get_bit_depth_luma_minus8().unwrap_or(0);
                 let chroma = sps.get_bit_depth_chroma_minus8().unwrap_or(0);
@@ -116,16 +119,12 @@ pub fn prefer_native_cold_still(session: &AnalysisSession, id: FrameId) -> bool 
     })
 }
 
-impl<'a> Request<'a> {
+impl Request<'_> {
     /// A decoder accepting a complete sample entry can use `description`
     /// directly. A decoder accepting codec data must use the bound record.
-    pub fn h26x_420(&self) -> Option<H26x420<'a>> {
+    pub fn h26x_420(&self) -> Option<H26x420> {
         let config = self.session.frame(self.key.binding.configuration?)?;
-        let initialization = self
-            .session
-            .source
-            .as_slice()
-            .get(config.payload_range.clone())?;
+        let initialization = self.session.sample_bytes(config, MAX_ENTRY).ok()?;
         let picture = Picture::at(self.session, self.target)?;
         let [w, h] = picture.size;
         let depth = picture.planar_depth?;

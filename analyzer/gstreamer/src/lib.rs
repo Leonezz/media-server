@@ -74,7 +74,7 @@ impl DisplayBackend for Renderer {
         let batch = Batch::prepare(session, &request, record, cancelled)?;
         match pipeline::decode(batch, bounds, cancelled) {
             Ok(mut images) => {
-                self.cooldown.succeeded();
+                self.cooldown.succeeded(key);
                 let target = images.remove(&record)?;
                 if cancelled() {
                     return None;

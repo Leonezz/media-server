@@ -108,7 +108,7 @@ pub(super) fn format(
 
 pub(super) fn sample(
     format: &CMVideoFormatDescription,
-    data: &Sample<'_>,
+    data: &Sample,
 ) -> Result<(CFRetained<CMSampleBuffer>, CMTime), Failure> {
     let prefix = data.prefix.as_ref().map_or(&[][..], |p| p.as_slice());
     let len = prefix.len() + data.bytes.len();
@@ -132,7 +132,7 @@ pub(super) fn sample(
     let block = unsafe { owned(block)? };
     // Complete a body-only sample directly in CoreMedia storage. The
     // stored payload and all of its physical ranges remain untouched.
-    for (offset, bytes) in [(0, prefix), (prefix.len(), data.bytes)] {
+    for (offset, bytes) in [(0, prefix), (prefix.len(), data.bytes.as_ref())] {
         if let Some(first) = bytes.first() {
             // SAFETY: Each source lives through its synchronous copy. The
             // disjoint destination ranges exactly cover the allocation.

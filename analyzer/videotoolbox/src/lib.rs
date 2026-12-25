@@ -115,7 +115,7 @@ impl DisplayBackend for Renderer {
         let deadline = now + REPLAY_TIMEOUT;
         match self.replay(&request, replay, bounds, deadline, cancelled) {
             Ok(surface) => {
-                self.cooldown.succeeded();
+                self.cooldown.succeeded(request.key());
                 Some(surface)
             }
             Err(Failure::Cancelled) => None,
@@ -139,7 +139,7 @@ impl Renderer {
     fn replay(
         &mut self,
         request: &Request<'_>,
-        replay: Replay<'_>,
+        replay: Replay,
         bounds: DisplayBounds,
         deadline: Instant,
         cancelled: &mut dyn FnMut() -> bool,

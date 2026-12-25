@@ -40,8 +40,8 @@ impl Codec {
     }
 }
 
-pub(super) struct Unit<'a> {
-    pub bytes: &'a [u8],
+pub(super) struct Unit {
+    pub sample: Sample,
     pub pts: u64,
     pub dts: Option<u64>,
     pub key: bool,
@@ -76,18 +76,18 @@ impl Timeline {
     }
 }
 
-pub(super) struct Batch<'a> {
-    pub source: H26x420<'a>,
+pub(super) struct Batch {
+    pub source: H26x420,
     pub codec: Codec,
     pub output: PlaneFormat,
-    pub units: Vec<Unit<'a>>,
+    pub units: Vec<Unit>,
     pub timeline: Timeline,
 }
 
-impl<'a> Batch<'a> {
+impl Batch {
     pub fn prepare(
-        session: &'a AnalysisSession,
-        request: &Request<'a>,
+        session: &AnalysisSession,
+        request: &Request<'_>,
         target: FrameId,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<Self> {
@@ -112,15 +112,14 @@ impl<'a> Batch<'a> {
         let mut timeline = Timeline::default();
         let mut units = Vec::with_capacity(samples.len());
         let mut retained = 0;
-        for Sample {
-            id,
-            bytes,
-            pts,
-            dts,
-            prefix,
-            ..
-        } in samples
-        {
+        for sample in samples {
+            let Sample {
+                id,
+                pts,
+                dts,
+                prefix,
+                ..
+            } = sample;
             if cancelled() || prefix.is_some() {
                 return None;
             }
@@ -146,7 +145,7 @@ impl<'a> Batch<'a> {
                 retained += 1;
             }
             units.push(Unit {
-                bytes,
+                sample,
                 pts,
                 dts: match dts {
                     Some(v) => Some(stamp(v)?),

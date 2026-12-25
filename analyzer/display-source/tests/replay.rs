@@ -6,6 +6,51 @@ mod support;
 use support::{element, matroska_hevc, matroska_hevc_with_tail, prores_samples};
 
 #[test]
+fn chunked_replay_shares_local_ranges_and_joins_only_split_samples() {
+    use analyzer_core::ByteSource;
+    use analyzer_inputs::MovieInventory;
+
+    let raw = include_bytes!("support/contradict.mp4").as_slice();
+    let mut session = Inputs::from_bytes("clip.mp4", raw.into(), None).unwrap();
+    let id = FrameId(1);
+    let entry = session.mp4_description(id).unwrap().range.clone();
+    let config = session.frames[0].payload_range.clone();
+    let sample = session.frames[1].payload_range.clone();
+    // One extra chunk makes a contiguous view require copying the whole capture.
+    session.source = ByteSource::from_chunks("clip", vec![raw.into(), vec![0; 4096].into()]);
+    let request = Request::new(&session, id).unwrap();
+    let Description::Iso(header) = request.description() else {
+        panic!()
+    };
+    assert_eq!(header.as_ptr(), raw[entry.clone()].as_ptr());
+    assert_eq!(
+        request.h26x_420().unwrap().initialization.as_ptr(),
+        raw[config.clone()].as_ptr()
+    );
+    let planned = request.plan(None, &mut || false).unwrap();
+    assert_eq!(
+        planned.samples[0].bytes.as_ptr(),
+        raw[sample.clone()].as_ptr()
+    );
+
+    for split in [config.start + 1, sample.start + 1] {
+        session.source =
+            ByteSource::from_chunks("clip", vec![raw[..split].into(), raw[split..].into()]);
+        let request = Request::new(&session, id).unwrap();
+        let Description::Iso(header) = request.description() else {
+            panic!()
+        };
+        assert_eq!(&header[..], &raw[entry.clone()]);
+        assert_eq!(
+            request.h26x_420().unwrap().initialization,
+            &raw[config.clone()]
+        );
+        let planned = request.plan(None, &mut || false).unwrap();
+        assert_eq!(planned.samples[0].bytes, &raw[sample.clone()]);
+    }
+}
+
+#[test]
 fn replay_is_bound_to_the_source_revision_and_validated_before_submission() {
     let bytes = include_bytes!("../../decode/tests/vp9-422.mp4");
     let open = || Inputs::from_bytes("movie.mp4", bytes.as_slice().into(), None).unwrap();
@@ -432,7 +477,13 @@ fn a_device_failure_defers_only_the_same_replay_configuration() {
     assert!(!cooldown.blocked(key(&matroska_hevc(), 1), now));
     session.revision += 1;
     assert!(!cooldown.blocked(key(&session, 1), now));
-    cooldown.succeeded();
+    let other = key(&session, 1);
+    cooldown.failed(other, now);
+    assert!(cooldown.blocked(first, now));
+    cooldown.succeeded(other);
+    assert!(!cooldown.blocked(other, now));
+    assert!(cooldown.blocked(first, now));
+    cooldown.succeeded(first);
     assert!(!cooldown.blocked(first, now));
 }
 

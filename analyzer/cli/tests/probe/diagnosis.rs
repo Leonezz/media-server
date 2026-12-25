@@ -248,6 +248,32 @@ fn extract_time_bounds_and_damaged_record_policy_are_explicit() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn pts_clips_include_the_last_displayed_pictures_continuation() {
+    let dir = tempfile::tempdir().unwrap();
+    for (end, pictures) in [("40ms", 1), ("280ms", 7)] {
+        let output = dir.path().join(format!("clip-{end}.mp4"));
+        let path = output.to_str().unwrap();
+        let clip = report(&[
+            "extract",
+            "../decode/tests/paff-samples.mp4",
+            "--from",
+            "0ms",
+            "--to",
+            end,
+            "--require-complete",
+            "--output",
+            path,
+        ]);
+        assert_eq!(clip["data"]["matched_timed_records"], pictures);
+        assert_eq!(clip["data"]["output"]["tracks"][0]["records"], pictures * 2);
+        let checked = report(&["doctor", path, "--decode", "--require-complete"]);
+        assert_eq!(checked["coverage"]["decode"]["checked"], pictures);
+        assert_eq!(checked["coverage"]["decode"]["failed"], 0);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn split_fields_report_a_clip_ending_after_the_first_field_as_incomplete() {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("partial.mp4");

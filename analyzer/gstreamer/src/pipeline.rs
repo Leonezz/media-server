@@ -40,7 +40,7 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    fn new(batch: &Batch<'_>, name: &str) -> Result<Self, Failure> {
+    fn new(batch: &Batch, name: &str) -> Result<Self, Failure> {
         gst::init().map_err(Failure::Init)?;
         let decoder = gst::ElementFactory::make(name)
             .build()
@@ -84,10 +84,9 @@ impl Pipeline {
         })
     }
 
-    fn push(&self, unit: Unit<'_>) -> Result<(), Failure> {
-        // The driver can keep the input beyond push_buffer. Do not borrow
-        // the source mapping, even if the eventual render is cancelled.
-        let mut buffer = gst::Buffer::from_slice(unit.bytes.to_vec());
+    fn push(&self, unit: Unit) -> Result<(), Failure> {
+        // GStreamer retains the bounded Bytes owner even if rendering is cancelled.
+        let mut buffer = gst::Buffer::from_slice(unit.sample.bytes);
         let b = buffer.get_mut().ok_or(Failure::Missing)?;
         let pts = gst::ClockTime::from_nseconds(unit.pts);
         b.set_pts(pts);
@@ -104,7 +103,7 @@ impl Pipeline {
 
     fn run(
         &self,
-        batch: Batch<'_>,
+        batch: Batch,
         bounds: DisplayBounds,
         limit: &mut Deadline<'_>,
     ) -> Result<Images, Failure> {
@@ -174,7 +173,7 @@ impl<'a> Deadline<'a> {
 }
 
 pub(super) fn decode(
-    batch: Batch<'_>,
+    batch: Batch,
     bounds: DisplayBounds,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Images, Failure> {

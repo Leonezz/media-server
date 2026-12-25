@@ -467,6 +467,20 @@ impl AnalysisSession {
         Some(self.sub_unit(*action.units.last()?)?.frame_id)
     }
 
+    /// The last continuation supplying a picture owned by this record.
+    /// A later hidden picture with its own action does not extend this one.
+    pub fn picture_continuation(&self, owner: FrameId) -> Option<FrameId> {
+        let graph = self.presentation();
+        graph
+            .actions_for_record(owner)
+            .filter(|a| matches!(a.kind, ActionKind::Reconstruct(_)))
+            .filter_map(|a| self.action_last_record(a.id))
+            .filter(|&id| {
+                id > owner && self.frame(id).and_then(|f| graph.continuation_of(f)) == Some(owner)
+            })
+            .max()
+    }
+
     /// Each origin remains in its own source coordinate system. Never
     /// replace disjoint units with their bounding byte range.
     pub fn action_spans(&self, id: DecodeActionId) -> impl Iterator<Item = SourceSpan> + '_ {

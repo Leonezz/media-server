@@ -236,11 +236,28 @@ fn device_avc_reordered_playback_and_seeks_agree() {
 #[test]
 #[ignore = "requires an HEVC Main 10 hardware plugin and a physical decoder"]
 fn device_main10_uses_the_coded_hlg_signal() {
-    let session = clip();
+    // Two Main 10 pictures. The SPS says HLG, the container says PQ.
+    // The smaller RExt fixture cannot negotiate Main 10 on D3D11 or VA.
+    let session = Inputs::from_bytes(
+        "hlg-main10.mp4",
+        include_bytes!("../../display-source/tests/support/hlg-main10.mp4")
+            .as_slice()
+            .into(),
+        None,
+    )
+    .unwrap();
     let target = FrameId(1);
     let request = Request::new(&session, target).unwrap();
     let batch = Batch::prepare(&session, &request, target, &mut || false).unwrap();
     let size = batch.source.size;
+    assert!(matches!(
+        batch.source.profile,
+        analyzer_display_source::H26xProfile::Hevc {
+            space: 0,
+            idc: 2,
+            ..
+        }
+    ));
     assert_eq!(
         batch.output,
         analyzer_playback::display::PlaneFormat::P010Le
@@ -256,6 +273,23 @@ fn device_main10_uses_the_coded_hlg_signal() {
     let (w, h, bytes) = frames.remove(&target).unwrap().into_bgra();
     assert_eq!([w, h], size);
     assert!(bytes.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+    // Probe the neutral ramp against native reconstruction, including midtones
+    // where accidentally applying the PQ transfer function is visible.
+    for (x, level) in [
+        (12, 0),
+        (83, 21),
+        (120, 58),
+        (156, 102),
+        (218, 172),
+        (242, 255),
+    ] {
+        let start = (60 * w as usize + x) * 4;
+        let pixel = &bytes[start..start + 3];
+        assert!(
+            pixel.iter().all(|v| v.abs_diff(level) <= 2),
+            "x={x} {pixel:?}"
+        );
+    }
 }
 
 #[test]

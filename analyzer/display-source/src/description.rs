@@ -1,12 +1,11 @@
 //! Prepare a platform description from indexed input. Preserve original
 //! sample entries and codec records, including configuration changes.
-use std::borrow::Cow;
-
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, SampleBinding, VideoColor};
 use analyzer_inputs::{
     MatroskaSession, Movie, MovieInventory, codecs, ingest::mp4::Mp4DescriptionStatus,
 };
 
+use bytes::Bytes;
 use codec_prores::{Alpha, Chroma, Framing, ProResFrame};
 
 /// A fixed plane layout also fixes the visible extent. Reject a backend
@@ -19,7 +18,7 @@ pub enum RequiredOutput {
     Yuva444([u16; 2]),
 }
 
-const MAX_ENTRY: usize = 1 << 20;
+pub(super) const MAX_ENTRY: usize = 1 << 20;
 
 fn configuration<'a>(
     session: &'a AnalysisSession,
@@ -44,8 +43,8 @@ pub struct Derived {
 /// A display backend receives an ISO sample entry or a codec-specific
 /// initialization record and dimensions. Keep the original declaration
 /// intact in each case. Matroska has no ISO sample-entry header.
-pub enum Description<'a> {
-    Iso(&'a [u8]),
+pub enum Description {
+    Iso(Bytes),
     /// Matroska V_PRORES has a FourCC, without an initialization atom.
     Bare {
         width: i32,
@@ -53,7 +52,7 @@ pub enum Description<'a> {
     },
     Private {
         atom: &'static str,
-        data: Cow<'a, [u8]>,
+        data: Bytes,
         derived: Option<Derived>,
         width: i32,
         height: i32,
@@ -70,9 +69,9 @@ pub(super) struct ProRes {
     pub color: VideoColor,
 }
 
-impl<'a> Description<'a> {
+impl Description {
     pub(super) fn resolve(
-        session: &'a AnalysisSession,
+        session: &AnalysisSession,
         frame: &MediaFrame,
         binding: SampleBinding,
         anchor: FrameId,
@@ -87,7 +86,7 @@ impl<'a> Description<'a> {
             {
                 return None;
             }
-            let entry = session.source.as_slice().get(description.range.clone())?;
+            let entry = session.source.slice_bytes(description.range.clone()).ok()?;
             return Some((description.format, Self::Iso(entry)));
         }
         let sample = session.matroska_sample(frame.id)?;
@@ -120,7 +119,7 @@ impl<'a> Description<'a> {
                 *b"vp09",
                 Self::Private {
                     atom: "vpcC",
-                    data: Cow::Owned(init.vpcc),
+                    data: init.vpcc.into(),
                     width,
                     height,
                     derived: Some(Derived {
@@ -142,13 +141,13 @@ impl<'a> Description<'a> {
         };
         let data = session
             .source
-            .as_slice()
-            .get(config.payload_range.clone())?;
+            .slice_bytes(config.payload_range.clone())
+            .ok()?;
         Some((
             format,
             Self::Private {
                 atom,
-                data: Cow::Borrowed(data),
+                data,
                 derived: None,
                 width,
                 height,

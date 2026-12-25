@@ -121,7 +121,7 @@ impl Decoder {
 
     pub fn submit(
         &mut self,
-        data: &Sample<'_>,
+        data: &Sample,
         show: bool,
     ) -> Result<Option<CFRetained<CVImageBuffer>>, Failure> {
         let (sample, pts) = media::sample(&self.format, data)?;

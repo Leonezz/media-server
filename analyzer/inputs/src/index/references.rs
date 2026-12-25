@@ -20,6 +20,17 @@ use imbl::HashMap;
 use std::sync::Arc;
 use yams_diagnostics::Diagnostic;
 
+fn hevc_header(source: &ByteSource, unit: &SubUnit) -> Option<HevcNaluHeader> {
+    let range = &unit.byte_range;
+    if range.len() < HevcNaluHeader::LEN || range.end > source.len() {
+        return None;
+    }
+    let bytes = source
+        .slice_bytes(range.start..range.start + HevcNaluHeader::LEN)
+        .ok()?;
+    HevcNaluHeader::from_bytes([bytes[0], bytes[1]]).ok()
+}
+
 fn marking(value: codec_h264::slice::RefMarking) -> RefMarking {
     use codec_h264::slice::{Mmco as Op, RefMarking as Mark};
     match value {
@@ -139,11 +150,7 @@ impl ReferenceIndex {
                     };
                     // Enhancement-layer slices and end markers do not advance
                     // the base-layer DPB. Leave malformed headers to the parser.
-                    let range = &unit.byte_range;
-                    if range.len() >= HevcNaluHeader::LEN
-                        && let Ok(bytes) =
-                            source.slice_bytes(range.start..range.start + HevcNaluHeader::LEN)
-                        && let Ok(header) = HevcNaluHeader::from_bytes([bytes[0], bytes[1]])
+                    if let Some(header) = hevc_header(source, unit)
                         && header.layer_id != HevcLayerId::BASE
                     {
                         continue;
@@ -537,11 +544,8 @@ impl DecoderParameters for AnalysisSession {
             .is_some_and(|p| p.single_layer_configuration)
             && frame.sub_units.iter().all(|&unit| {
                 self.sub_unit(unit)
-                    .and_then(|u| self.source.as_slice().get(u.byte_range.clone()))
-                    .is_some_and(|nal| {
-                        HevcNaluHeader::from_prefix(nal)
-                            .is_ok_and(|h| h.layer_id == HevcLayerId::BASE)
-                    })
+                    .and_then(|u| hevc_header(&self.source, u))
+                    .is_some_and(|h| h.layer_id == HevcLayerId::BASE)
             })
     }
 }
