@@ -645,6 +645,14 @@ impl SrtSessionEngine {
         let (Some(pass), Some(ctx)) = (&self.cfg.passphrase, self.crypto.as_mut()) else {
             return Err(SrtProtoError::Crypto("encryption not active"));
         };
+        if self
+            .pending_km_refresh
+            .as_ref()
+            .is_some_and(|pending| pending.attempts >= MAX_KM_REFRESH_ATTEMPTS)
+        {
+            self.pending_km_refresh = None;
+            ctx.abort_pending_key();
+        }
         let km = if let Some(pending) = &mut self.pending_km_refresh {
             pending.last_sent_at = now;
             pending.attempts = pending.attempts.saturating_add(1);
@@ -816,7 +824,20 @@ impl SrtSessionEngine {
                     KmPayload::Message(msg) => match (&self.cfg.passphrase, self.crypto.as_mut()) {
                         (None, _) => KmPayload::Error(KmErrorCode::NoSecret),
                         (Some(pass), Some(ctx)) => match ctx.apply_km_refresh(&msg, pass) {
-                            Ok(()) => KmPayload::Message(msg),
+                            Ok(()) => {
+                                let overlaps_pending =
+                                    self.pending_km_refresh.as_ref().is_some_and(|pending| {
+                                        msg.key_spec == pending.key_spec
+                                            || msg.key_spec == KeySpec::InvalidOrBoth
+                                    });
+                                if overlaps_pending {
+                                    // Peer overwrote the pending slot; drop local pending state
+                                    // without scrubbing the peer's newly installed SEK so a stale
+                                    // KMRSP cannot promote the peer's key as active_key.
+                                    self.pending_km_refresh = None;
+                                }
+                                KmPayload::Message(msg)
+                            }
                             Err(SrtProtoError::BadSecret) => {
                                 KmPayload::Error(KmErrorCode::BadSecret)
                             }
@@ -1348,17 +1369,24 @@ impl SrtSessionEngine {
                     self.last_full_ack_at = now;
                 }
 
-                // Retransmit unconfirmed pre-announced key refresh (`KMREQ`) until matching `KMRSP`.
+                // Retransmit unconfirmed pre-announced key refresh (`KMREQ`) until matching `KMRSP`,
+                // then abort the stale pending key once `MAX_KM_REFRESH_ATTEMPTS` is exhausted.
                 if let Some(ref mut pending) = self.pending_km_refresh
-                    && pending.attempts < MAX_KM_REFRESH_ATTEMPTS
                     && now.saturating_duration_since(pending.last_sent_at)
                         >= KM_REFRESH_RETRY_INTERVAL
                 {
-                    pending.attempts += 1;
-                    pending.last_sent_at = now;
-                    let km = pending.km_msg.clone();
-                    actions.push(SrtAction::SendPacket(self.build_km_req_packet(km, now)));
-                    self.last_send_at = now;
+                    if pending.attempts < MAX_KM_REFRESH_ATTEMPTS {
+                        pending.attempts += 1;
+                        pending.last_sent_at = now;
+                        let km = pending.km_msg.clone();
+                        actions.push(SrtAction::SendPacket(self.build_km_req_packet(km, now)));
+                        self.last_send_at = now;
+                    } else {
+                        self.pending_km_refresh = None;
+                        if let Some(ctx) = self.crypto.as_mut() {
+                            ctx.abort_pending_key();
+                        }
+                    }
                 }
 
                 // Periodic NAK driven by measured RTT.
@@ -1425,9 +1453,7 @@ impl SrtSessionEngine {
                 if self.has_unacked_recv() {
                     d = d.min(self.last_full_ack_at + FULL_ACK_INTERVAL);
                 }
-                if let Some(ref pending) = self.pending_km_refresh
-                    && pending.attempts < MAX_KM_REFRESH_ATTEMPTS
-                {
+                if let Some(ref pending) = self.pending_km_refresh {
                     d = d.min((pending.last_sent_at + KM_REFRESH_RETRY_INTERVAL).max(now));
                 }
                 if self.recv_buf.has_missing() {

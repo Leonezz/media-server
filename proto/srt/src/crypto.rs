@@ -464,6 +464,9 @@ impl HaicryptContext {
                 if let Some(mut old) = self.even_sek.replace(raw) {
                     scrub_bytes(&mut old);
                 }
+                if self.pending_key == Some(KeySpec::Even) {
+                    self.pending_key = None;
+                }
                 Ok(())
             }
             KeySpec::Odd => {
@@ -473,6 +476,9 @@ impl HaicryptContext {
                 }
                 if let Some(mut old) = self.odd_sek.replace(raw) {
                     scrub_bytes(&mut old);
+                }
+                if self.pending_key == Some(KeySpec::Odd) {
+                    self.pending_key = None;
                 }
                 Ok(())
             }
@@ -488,6 +494,7 @@ impl HaicryptContext {
                 if let Some(mut old) = self.odd_sek.replace(odd) {
                     scrub_bytes(&mut old);
                 }
+                self.pending_key = None;
                 Ok(())
             }
             KeySpec::Unencrypted => {

@@ -345,7 +345,6 @@ impl<T: WireTap> RistClient<T> {
         let mut tap_seq = TapSequencer::new();
 
         // Announce ourselves to a remote Listener in Caller pull mode.
-        let mut handshake_echo_sent = target.role != RistRole::Caller;
         if target.role == RistRole::Caller {
             match target.profile {
                 RistProfile::Main => {
@@ -429,33 +428,6 @@ impl<T: WireTap> RistClient<T> {
                         let res = match target.profile {
                             RistProfile::Main => {
                                 emit_gre_tap(&mut self.tap, &mut tap_seq, now, TapDir::Rx, raw.clone());
-                                if !handshake_echo_sent
-                                    && let Ok(gre) = GrePacket::decode_exact(raw.clone())
-                                    && (gre.is_keepalive()
-                                        || gre.split_reduced_overhead().is_some_and(|(_, _, inner)| {
-                                            inner.len() >= 2 && matches!(inner[1], 200..=207)
-                                        }))
-                                {
-                                    handshake_echo_sent = true;
-                                    let mut ka_buf = BytesMut::with_capacity(4);
-                                    if GrePacket::keepalive(Bytes::from_static(
-                                        rist_formats::DEFAULT_KEEPALIVE_BODY,
-                                    ))
-                                    .encode(&mut ByteWriter::new(&mut ka_buf))
-                                    .is_ok()
-                                    {
-                                        let ka = ka_buf.freeze();
-                                        if rtp_or_gre.send_to(&ka, from).await.is_ok() {
-                                            emit_gre_tap(
-                                                &mut self.tap,
-                                                &mut tap_seq,
-                                                Instant::now(),
-                                                TapDir::Tx,
-                                                ka,
-                                            );
-                                        }
-                                    }
-                                }
                                 engine.on_gre_datagram(raw, now)
                             }
                             RistProfile::Simple => {
@@ -507,28 +479,7 @@ impl<T: WireTap> RistClient<T> {
                             emit_rtcp_tap(&mut self.tap, &mut tap_seq, now, TapDir::Rx, rl, from, raw.clone());
                         }
                         match engine.on_rtcp_datagram(raw, now) {
-                            Ok(a) => {
-                                if !handshake_echo_sent
-                                    && let (Some(sock), Ok(rr)) =
-                                        (&rtcp, build_hello_rr(engine.sender_ssrc()))
-                                {
-                                    handshake_echo_sent = true;
-                                    if sock.send_to(&rr, from).await.is_ok()
-                                        && let Some(rl) = rtcp_local
-                                    {
-                                        emit_rtcp_tap(
-                                            &mut self.tap,
-                                            &mut tap_seq,
-                                            Instant::now(),
-                                            TapDir::Tx,
-                                            rl,
-                                            from,
-                                            rr,
-                                        );
-                                    }
-                                }
-                                a
-                            }
+                            Ok(a) => a,
                             Err(err) => {
                                 if let Some(count) = pkt_failures.record()
                                     && tracing::enabled!(tracing::Level::DEBUG)

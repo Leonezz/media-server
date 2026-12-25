@@ -1120,4 +1120,251 @@ mod tests {
             SrtPacket::Data(ref d) if d.header.encryption == srt_formats::KeySpec::Odd
         ));
     }
+
+    #[test]
+    fn key_refresh_clears_pending_after_max_attempts_and_mints_fresh_sek() {
+        let t0 = Instant::now();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let pass = Passphrase::try_new("super-secret-pass").unwrap();
+        let mut c_cfg = SrtSessionConfig::caller(311, ip, ip);
+        c_cfg.passphrase = Some(pass.clone());
+        c_cfg.cipher = KmCipher::AesGcm;
+        c_cfg.key_len = KmKeyLen::Aes128;
+        c_cfg.idle_timeout = Duration::from_secs(30);
+        let mut l_cfg = SrtSessionConfig::listener(422, ip, ip);
+        l_cfg.passphrase = Some(pass);
+        l_cfg.cipher = KmCipher::AesGcm;
+        l_cfg.key_len = KmKeyLen::Aes128;
+        l_cfg.idle_timeout = Duration::from_secs(30);
+        let (mut caller, _listener) = connect_pair(c_cfg, l_cfg, 1, t0);
+
+        let first_km = match caller
+            .initiate_key_refresh(t0)
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(SrtPacket::Control(c)) => Some(c.cif),
+                _ => None,
+            })
+            .expect("expected initial KMREQ")
+        {
+            SrtControlCif::KmReq(srt_formats::KmPayload::Message(msg)) => msg,
+            other => panic!("expected KmReq message, got {other:?}"),
+        };
+
+        // Attempts 2..=20 retransmit the same KMREQ.
+        for step in 1..=19u64 {
+            let acts = caller.poll(t0 + Duration::from_millis(260 * step)).unwrap();
+            let retry_km = acts
+                .into_iter()
+                .find_map(|a| match a {
+                    SrtAction::SendPacket(SrtPacket::Control(c)) => match c.cif {
+                        SrtControlCif::KmReq(srt_formats::KmPayload::Message(msg)) => Some(msg),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("expected KMREQ retry");
+            assert_eq!(retry_km.wrapped_keys.0, first_km.wrapped_keys.0);
+        }
+
+        // Poll after attempt 20 clears pending_km_refresh and emits no further KMREQ retry.
+        let exhausted_acts = caller.poll(t0 + Duration::from_millis(260 * 20)).unwrap();
+        assert!(!exhausted_acts.iter().any(|a| matches!(
+            a,
+            SrtAction::SendPacket(SrtPacket::Control(c))
+                if matches!(c.cif, SrtControlCif::KmReq(_))
+        )));
+
+        // A subsequent initiate_key_refresh() must mint a brand-new SEK instead of replaying stale km_msg.
+        let fresh_km = match caller
+            .initiate_key_refresh(t0 + Duration::from_millis(260 * 21))
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(SrtPacket::Control(c)) => Some(c.cif),
+                _ => None,
+            })
+            .expect("expected fresh KMREQ")
+        {
+            SrtControlCif::KmReq(srt_formats::KmPayload::Message(msg)) => msg,
+            other => panic!("expected KmReq message, got {other:?}"),
+        };
+        assert_ne!(fresh_km.wrapped_keys.0, first_km.wrapped_keys.0);
+    }
+
+    #[test]
+    fn simultaneous_kmreq_overwrite_prevents_stale_kmrsp_promotion() {
+        let t0 = Instant::now();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let pass = Passphrase::try_new("super-secret-pass").unwrap();
+        let mut c_cfg = SrtSessionConfig::caller(511, ip, ip);
+        c_cfg.passphrase = Some(pass.clone());
+        c_cfg.cipher = KmCipher::AesGcm;
+        c_cfg.key_len = KmKeyLen::Aes128;
+        let mut l_cfg = SrtSessionConfig::listener(622, ip, ip);
+        l_cfg.passphrase = Some(pass.clone());
+        l_cfg.cipher = KmCipher::AesGcm;
+        l_cfg.key_len = KmKeyLen::Aes128;
+        let (mut caller, mut listener) = connect_pair(c_cfg, l_cfg, 1, t0);
+
+        // Both peers simultaneously initiate a refresh for the inactive Odd slot.
+        let caller_kmreq = caller
+            .initiate_key_refresh(t0)
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(SrtPacket::Control(c)) => match c.cif {
+                    SrtControlCif::KmReq(srt_formats::KmPayload::Message(msg)) => Some(msg),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("expected caller KMREQ");
+        let listener_kmreq = listener
+            .initiate_key_refresh(t0)
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(p) => Some(p),
+                _ => None,
+            })
+            .expect("expected listener KMREQ");
+
+        // Incoming valid KMREQ from listener overwrites caller's Odd slot and clears pending state
+        // without scrubbing listener's newly installed SEK.
+        let listener_kmrsp = caller
+            .on_packet(listener_kmreq, t0 + Duration::from_millis(5))
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(p) => Some(p),
+                _ => None,
+            })
+            .expect("expected KMRSP for listener KMREQ");
+
+        // A stale KMRSP matching caller's original KMREQ must NOT promote listener's SEK as active_key.
+        let stale_rsp = SrtPacket::Control(srt_formats::SrtControlPacket {
+            header: srt_formats::ControlPacketHeader {
+                control_type: srt_formats::ControlType::UserDefined,
+                subtype: 4,
+                type_specific_info: 0,
+                timestamp_us: 0,
+                dst_socket_id: 511,
+            },
+            cif: SrtControlCif::KmRsp(srt_formats::KmPayload::Message(caller_kmreq.clone())),
+        });
+        caller
+            .on_packet(stale_rsp, t0 + Duration::from_millis(10))
+            .unwrap();
+
+        let caller_pkt = caller
+            .send_payload(
+                Bytes::from_static(b"stay-on-even"),
+                t0 + Duration::from_millis(15),
+            )
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            caller_pkt,
+            SrtPacket::Data(ref d) if d.header.encryption == srt_formats::KeySpec::Even
+        ));
+
+        // Listener commits Odd and sends encrypted data; caller MUST still decrypt it cleanly.
+        listener
+            .on_packet(listener_kmrsp, t0 + Duration::from_millis(20))
+            .unwrap();
+        let listener_odd_pkt = listener
+            .send_payload(
+                Bytes::from_static(b"listener-odd-ok"),
+                t0 + Duration::from_millis(25),
+            )
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            listener_odd_pkt,
+            SrtPacket::Data(ref d) if d.header.encryption == srt_formats::KeySpec::Odd
+        ));
+        let mut delivered = caller
+            .on_packet(listener_odd_pkt, t0 + Duration::from_millis(30))
+            .unwrap();
+        delivered.extend(caller.poll(t0 + Duration::from_millis(200)).unwrap());
+        assert!(delivered.iter().any(|a| matches!(
+            a,
+            SrtAction::DeliverPayload(p) if p.as_ref() == b"listener-odd-ok"
+        )));
+
+        // Also verify KeySpec::InvalidOrBoth clears pending state for Odd slot.
+        let second_caller_kmreq = caller
+            .initiate_key_refresh(t0 + Duration::from_millis(210))
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(SrtPacket::Control(c)) => match c.cif {
+                    SrtControlCif::KmReq(srt_formats::KmPayload::Message(msg)) => Some(msg),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("expected second caller KMREQ");
+        let kek = derive_kek(&pass, &second_caller_kmreq.salt.0, KmKeyLen::Aes128);
+        let dual_wrapped = aes_kw_wrap(&kek, &[0xAB; 32]).unwrap();
+        let dual_msg = srt_formats::KmMessage {
+            key_spec: srt_formats::KeySpec::InvalidOrBoth,
+            wrapped_keys: srt_formats::RedactedWrappedKeys(Bytes::from(dual_wrapped)),
+            ..second_caller_kmreq.clone()
+        };
+        let dual_req = SrtPacket::Control(srt_formats::SrtControlPacket {
+            header: srt_formats::ControlPacketHeader {
+                control_type: srt_formats::ControlType::UserDefined,
+                subtype: 3,
+                type_specific_info: 0,
+                timestamp_us: 0,
+                dst_socket_id: 511,
+            },
+            cif: SrtControlCif::KmReq(srt_formats::KmPayload::Message(dual_msg)),
+        });
+        caller
+            .on_packet(dual_req, t0 + Duration::from_millis(215))
+            .unwrap();
+        let stale_rsp_2 = SrtPacket::Control(srt_formats::SrtControlPacket {
+            header: srt_formats::ControlPacketHeader {
+                control_type: srt_formats::ControlType::UserDefined,
+                subtype: 4,
+                type_specific_info: 0,
+                timestamp_us: 0,
+                dst_socket_id: 511,
+            },
+            cif: SrtControlCif::KmRsp(srt_formats::KmPayload::Message(second_caller_kmreq)),
+        });
+        caller
+            .on_packet(stale_rsp_2, t0 + Duration::from_millis(220))
+            .unwrap();
+        let still_even_pkt = caller
+            .send_payload(
+                Bytes::from_static(b"still-even-after-dual"),
+                t0 + Duration::from_millis(225),
+            )
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                SrtAction::SendPacket(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            still_even_pkt,
+            SrtPacket::Data(ref d) if d.header.encryption == srt_formats::KeySpec::Even
+        ));
+    }
 }

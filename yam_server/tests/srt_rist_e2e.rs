@@ -1483,50 +1483,141 @@ async fn rist_egress_delivers_large_initial_hd_keyframe_and_blocks_spoofed_first
             .await
             .unwrap();
 
-        // A single spoofed handshake packet MUST receive only the tiny echo challenge,
-        // NOT media frames and NOT create a StreamCenter subscription.
-        let spoofer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        match profile {
-            RistProfile::Main => {
-                use wire_codec::{ByteWriter, WireEncode};
-                let mut ka = BytesMut::new();
-                rist_formats::GrePacket::keepalive(Bytes::from_static(
-                    rist_formats::DEFAULT_KEEPALIVE_BODY,
-                ))
-                .encode(&mut ByteWriter::new(&mut ka))
-                .unwrap();
-                spoofer.send_to(&ka, egress_addr).await.unwrap();
-            }
-            RistProfile::Simple => {
-                use wire_codec::{ByteWriter, WireEncode};
-                let mut buf = BytesMut::new();
-                let mut w = ByteWriter::new(&mut buf);
-                let mut rr = rtp_formats::rtcp::receiver_report::RtcpReceiverReport::default();
-                rr.sender_ssrc = 0x1111_2222;
-                rr.encode(&mut w).unwrap();
-                let sdes = rtp_formats::rtcp::sdes::RtcpSourceDescriptionPacket::builder()
-                    .cname(0x1111_2222, "spoofer".to_owned())
-                    .unwrap()
-                    .build()
+        // Bind a second independent egress server B to test cross-server challenge reflection.
+        let srv_b = PreparedRistServer::bind(
+            RistServerConfig {
+                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: 0,
+                profile,
+                mode: RistServerMode::Egress,
+                app: "live".into(),
+                stream: "hd_key".into(),
+                idle_timeout: Duration::from_secs(3),
+                ..Default::default()
+            },
+            handle.clone(),
+            AdmissionService::local_development(),
+            None,
+        )
+        .await
+        .unwrap();
+        let egress_b_addr = srv_b.local_addr();
+        let egress_b_rtcp = srv_b.rtcp_local_addr();
+        let srv_b_task = tokio::spawn(srv_b.run_until(stop.clone()));
+
+        // Helper building a first-packet probe for Main (GRE keepalive) and Simple (RR+SDES).
+        let make_first_probe = || -> Bytes {
+            use wire_codec::{ByteWriter, WireEncode};
+            match profile {
+                RistProfile::Main => {
+                    let mut ka = BytesMut::new();
+                    rist_formats::GrePacket::keepalive(Bytes::from_static(
+                        rist_formats::DEFAULT_KEEPALIVE_BODY,
+                    ))
+                    .encode(&mut ByteWriter::new(&mut ka))
                     .unwrap();
-                sdes.encode(&mut w).unwrap();
-                spoofer.send_to(&buf, egress_rtcp.unwrap()).await.unwrap();
+                    ka.freeze()
+                }
+                RistProfile::Simple => {
+                    let mut buf = BytesMut::new();
+                    let mut w = ByteWriter::new(&mut buf);
+                    let mut rr = rtp_formats::rtcp::receiver_report::RtcpReceiverReport::default();
+                    rr.sender_ssrc = 0x1111_2222;
+                    rr.encode(&mut w).unwrap();
+                    let sdes = rtp_formats::rtcp::sdes::RtcpSourceDescriptionPacket::builder()
+                        .cname(0x1111_2222, "spoofer".to_owned())
+                        .unwrap()
+                        .build()
+                        .unwrap();
+                    sdes.encode(&mut w).unwrap();
+                    buf.freeze()
+                }
             }
-        }
+        };
+
+        let spoofer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let spoof_dst_a = match profile {
+            RistProfile::Main => egress_addr,
+            RistProfile::Simple => egress_rtcp.unwrap(),
+        };
+        let spoof_dst_b = match profile {
+            RistProfile::Main => egress_b_addr,
+            RistProfile::Simple => egress_b_rtcp.unwrap(),
+        };
+        // 1) First spoofed packet MUST receive only the tiny ECHO_REQUEST challenge, NOT subscribe.
+        let first_probe = make_first_probe();
+        spoofer.send_to(&first_probe, spoof_dst_a).await.unwrap();
         let mut echo_buf = [0u8; 2048];
         let (echo_n, _) = timeout(Duration::from_secs(1), spoofer.recv_from(&mut echo_buf))
             .await
-            .expect("expected echo challenge")
+            .expect("expected echo challenge from server A")
             .unwrap();
         assert!(
             echo_n <= 128,
             "echo challenge must stay tiny, got {echo_n}B"
         );
+        let challenge_a = Bytes::copy_from_slice(&echo_buf[..echo_n]);
+
+        // 2) Second blind spoofed keepalive / RTCP packet (and RTP-in-GRE for Main) MUST NOT confirm.
+        spoofer.send_to(&first_probe, spoof_dst_a).await.unwrap();
+        if profile == RistProfile::Main {
+            use wire_codec::{ByteWriter, WireEncode};
+            let rtp = rtp_formats::packet::RtpTrivialPacket::new(
+                rtp_formats::header::RtpHeaderBuilder::new(
+                    rtp_formats::header::PayloadType::try_from(rist_proto::MP2T_PAYLOAD_TYPE)
+                        .unwrap(),
+                )
+                .sequence_number(1)
+                .ssrc(0x1111_2222)
+                .build(),
+                Bytes::from_static(&[0x47; 188]),
+            );
+            let mut rtp_buf = BytesMut::new();
+            rtp.encode(&mut ByteWriter::new(&mut rtp_buf)).unwrap();
+            let mut gre_rtp = BytesMut::new();
+            rist_formats::GrePacket::reduced_overhead(5000, 1968, &rtp_buf)
+                .encode(&mut ByteWriter::new(&mut gre_rtp))
+                .unwrap();
+            spoofer.send_to(&gre_rtp, spoof_dst_a).await.unwrap();
+        }
+        // Echoing server A's request back verbatim (subtype=2 instead of subtype=3) MUST NOT confirm.
+        spoofer.send_to(&challenge_a, spoof_dst_a).await.unwrap();
+
+        // 3) Simulated cross-server reflection: trigger server B's challenge, synthesize a valid
+        // ECHO_RESPONSE to server B's token, and send both to server A -> MUST NOT confirm server A.
+        let reflector = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        reflector.send_to(&first_probe, spoof_dst_b).await.unwrap();
+        let (echo_b_n, _) = timeout(Duration::from_secs(1), reflector.recv_from(&mut echo_buf))
+            .await
+            .expect("expected echo challenge from server B")
+            .unwrap();
+        let challenge_b = Bytes::copy_from_slice(&echo_buf[..echo_b_n]);
+        let mut peer_engine = rist_proto::RistSessionEngine::new(
+            rist_proto::RistSessionConfig::new(profile, 0x7777_8888),
+            1,
+            std::time::Instant::now(),
+        );
+        let resp_b_acts = match profile {
+            RistProfile::Main => peer_engine
+                .on_gre_datagram(challenge_b.clone(), std::time::Instant::now())
+                .unwrap(),
+            RistProfile::Simple => peer_engine
+                .on_rtcp_datagram(challenge_b.clone(), std::time::Instant::now())
+                .unwrap(),
+        };
+        let resp_b_wire = match resp_b_acts.into_iter().next().unwrap() {
+            rist_proto::RistAction::SendGre(b) if profile == RistProfile::Main => b,
+            rist_proto::RistAction::SendRtcp(b) if profile == RistProfile::Simple => b,
+            other => panic!("unexpected echo response action: {other:?}"),
+        };
+        spoofer.send_to(&challenge_b, spoof_dst_a).await.unwrap();
+        spoofer.send_to(&resp_b_wire, spoof_dst_a).await.unwrap();
+
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(
             handle.describe(&stream_id).await.unwrap().subscriber_count,
             0,
-            "{profile:?}: unconfirmed peer must not subscribe to StreamCenter"
+            "{profile:?}: unconfirmed/reflected peer must not subscribe to StreamCenter"
         );
 
         // Build an initial HD keyframe (~120 KiB, well above the old 64 KiB cap).
@@ -1619,6 +1710,104 @@ async fn rist_egress_delivers_large_initial_hd_keyframe_and_blocks_spoofed_first
         );
         while rx.try_recv().is_ok() {}
         let _ = pub_handle.close().await;
+        stop.cancel();
+        let _ = srv_task.await;
+        let _ = srv_b_task.await;
+        let _ = c_task.await;
+    }
+}
+
+#[tokio::test]
+async fn rist_egress_unconfirmed_timeout_sets_cooldown() {
+    use wire_codec::{ByteWriter, WireEncode};
+
+    for profile in [RistProfile::Main, RistProfile::Simple] {
+        let mut center = StreamCenter::new();
+        let stop = CancellationToken::new();
+        let c_stop = stop.clone();
+        let handle = center.handle();
+        let c_task = tokio::spawn(async move { center.run_until(c_stop.cancelled()).await });
+
+        let srv = PreparedRistServer::bind(
+            RistServerConfig {
+                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: 0,
+                profile,
+                mode: RistServerMode::Egress,
+                app: "live".into(),
+                stream: "cooldown_test".into(),
+                idle_timeout: Duration::from_millis(250),
+                ..Default::default()
+            },
+            handle.clone(),
+            AdmissionService::local_development(),
+            None,
+        )
+        .await
+        .unwrap();
+        let dst = match profile {
+            RistProfile::Main => srv.local_addr(),
+            RistProfile::Simple => srv.rtcp_local_addr().unwrap(),
+        };
+        let srv_task = tokio::spawn(srv.run_until(stop.clone()));
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let probe = match profile {
+            RistProfile::Main => {
+                let mut ka = BytesMut::new();
+                rist_formats::GrePacket::keepalive(Bytes::from_static(
+                    rist_formats::DEFAULT_KEEPALIVE_BODY,
+                ))
+                .encode(&mut ByteWriter::new(&mut ka))
+                .unwrap();
+                ka.freeze()
+            }
+            RistProfile::Simple => {
+                let mut buf = BytesMut::new();
+                let mut w = ByteWriter::new(&mut buf);
+                let mut rr = rtp_formats::rtcp::receiver_report::RtcpReceiverReport::default();
+                rr.sender_ssrc = 0x2222_3334;
+                rr.encode(&mut w).unwrap();
+                rtp_formats::rtcp::sdes::RtcpSourceDescriptionPacket::builder()
+                    .cname(0x2222_3334, "unconfirmed".to_owned())
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .encode(&mut w)
+                    .unwrap();
+                buf.freeze()
+            }
+        };
+
+        // Initial probe receives a challenge.
+        peer.send_to(&probe, dst).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, _) = timeout(Duration::from_secs(1), peer.recv_from(&mut buf))
+            .await
+            .expect("expected initial echo challenge")
+            .unwrap();
+        assert!(n > 0);
+
+        // Let HANDSHAKE_CONFIRM_TIMEOUT (capped by idle_timeout = 250ms) fire without replying.
+        tokio::time::sleep(Duration::from_millis(320)).await;
+
+        // Immediately after timeout, the peer must be in cooldown (500ms) and get no challenge.
+        peer.send_to(&probe, dst).await.unwrap();
+        let cooldown_recv = timeout(Duration::from_millis(200), peer.recv_from(&mut buf)).await;
+        assert!(
+            cooldown_recv.is_err(),
+            "{profile:?}: timed-out unconfirmed peer must be placed on cooldown"
+        );
+
+        // After the 500ms cooldown expires, the same peer can initiate a fresh challenge again.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        peer.send_to(&probe, dst).await.unwrap();
+        let (n2, _) = timeout(Duration::from_secs(1), peer.recv_from(&mut buf))
+            .await
+            .expect("expected challenge after cooldown expired")
+            .unwrap();
+        assert!(n2 > 0);
+
         stop.cancel();
         let _ = srv_task.await;
         let _ = c_task.await;

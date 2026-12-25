@@ -60,14 +60,18 @@ fn profile_label(profile: RistProfile) -> &'static str {
     }
 }
 
-fn random_u32() -> u32 {
-    let mut buf = [0u8; 4];
+fn random_csprng<const N: usize>() -> RistServerResult<[u8; N]> {
+    let mut buf = [0u8; N];
     let rng = ring::rand::SystemRandom::new();
-    if ring::rand::SecureRandom::fill(&rng, &mut buf).is_ok() {
-        u32::from_be_bytes(buf)
-    } else {
-        Uuid::now_v7().as_u128() as u32
-    }
+    ring::rand::SecureRandom::fill(&rng, &mut buf).map_err(|_| {
+        RistServerError::Proto(rist_proto::RistProtoError::InvalidPacket("CSPRNG failure"))
+    })?;
+    Ok(buf)
+}
+
+fn random_even_ssrc() -> RistServerResult<u32> {
+    let raw = u32::from_be_bytes(random_csprng::<4>()?) & !1;
+    Ok(if raw == 0 { 2 } else { raw })
 }
 
 fn frame_pts_ns(frame: &MediaFrame) -> Option<i128> {
@@ -103,6 +107,9 @@ fn validate_first_packet(
                 RtcpCompoundPacket::decode_exact_with_mode(inner, RtcpValidationMode::Compound)
                     .is_ok()
             } else {
+                if mode == RistServerMode::Egress {
+                    return false;
+                }
                 RtpTrivialPacket::decode_exact(inner)
                     .is_ok_and(|pkt| pkt.header.payload_type() == MP2T_PAYLOAD_TYPE)
             }
@@ -486,7 +493,6 @@ impl PreparedRistServer {
                             peer_rtp,
                             peer_rtcp,
                             is_rtcp,
-                            raw,
                             now,
                             cancel,
                         )
@@ -802,7 +808,6 @@ async fn run_egress_session(
     peer_rtp: SocketAddr,
     peer_rtcp: Option<SocketAddr>,
     from_rtcp: bool,
-    first_bytes: Bytes,
     now: Instant,
     cancel: CancellationToken,
 ) {
@@ -867,12 +872,35 @@ async fn run_egress_session(
         profile_label(config.profile),
         "play",
     );
-    let mut cfg = RistSessionConfig::new(config.profile, 0x5249_5356);
+    let (sender_ssrc, initial_seq, rtp_ts_offset, echo_nonce) = match (
+        random_even_ssrc(),
+        random_csprng::<2>(),
+        random_csprng::<4>(),
+        random_csprng::<8>(),
+    ) {
+        (Ok(ssrc), Ok(seq), Ok(ts), Ok(nonce)) => {
+            (ssrc, u16::from_be_bytes(seq), u32::from_be_bytes(ts), nonce)
+        }
+        (Err(err), _, _, _) | (_, Err(err), _, _) | (_, _, Err(err), _) | (_, _, _, Err(err)) => {
+            lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
+            if tracing::enabled!(tracing::Level::ERROR) {
+                let report = DiagnosticReport::capture(&err);
+                tracing::error!(
+                    operation = "rist.egress_rng",
+                    session_id,
+                    code = report.code(),
+                    error = %report,
+                    "failed to generate CSPRNG tokens for RIST egress session"
+                );
+            }
+            return;
+        }
+    };
+    let mut cfg = RistSessionConfig::new(config.profile, sender_ssrc);
     cfg.virt_dst_port = config.virt_dst_port;
     cfg.buffer_ms = config.buffer_ms;
     cfg.idle_timeout = config.idle_timeout;
-    let mut engine = RistSessionEngine::new(cfg, (random_u32() & 0xFFFF) as u16, now);
-    let rtp_ts_offset = random_u32();
+    let mut engine = RistSessionEngine::new(cfg, initial_seq, now);
     let mut last_rtp_ts = rtp_ts_offset;
     let mut ts_out = Vec::new();
     let mut ts_buf = BytesMut::new();
@@ -885,33 +913,37 @@ async fn run_egress_session(
         peer_rtcp,
     };
 
-    if from_rtcp {
-        if let Err(err) = engine.on_rtcp_datagram(first_bytes, now)
-            && tracing::enabled!(tracing::Level::DEBUG)
-        {
-            let report = DiagnosticReport::capture(&err);
-            tracing::debug!(operation = "rist.egress_first_rtcp", session_id, code = report.code(), error = %report);
+    // Confirm peer reachability with a single RTCP APP("RIST") ECHO_REQUEST carrying a
+    // per-session CSPRNG sender_ssrc and 64-bit nonce before subscribing or transmitting
+    // media frames. This prevents UDP amplification, off-path bypass, and cross-server
+    // reflection while avoiding truncating an initial HD keyframe mid-GOP.
+    let challenge = match engine.build_echo_challenge(echo_nonce) {
+        Ok(c) => c,
+        Err(err) => {
+            lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
+            if tracing::enabled!(tracing::Level::WARN) {
+                let report = DiagnosticReport::capture(&err);
+                tracing::warn!(
+                    operation = "rist.egress_challenge",
+                    session_id,
+                    code = report.code(),
+                    error = %report,
+                    "failed to build RIST egress echo challenge"
+                );
+            }
+            return;
         }
-    } else if config.profile == RistProfile::Main
-        && let Err(err) = engine.on_gre_datagram(first_bytes, now)
-        && tracing::enabled!(tracing::Level::DEBUG)
+    };
+    if exec_actions(
+        peers,
+        vec![challenge],
+        &obs,
+        &mut ts_out,
+        &mut send_failures,
+    )
+    .await
     {
-        let report = DiagnosticReport::capture(&err);
-        tracing::debug!(operation = "rist.egress_first_gre", session_id, code = report.code(), error = %report);
-    }
-
-    // Confirm peer reachability with a single minimal echo challenge before subscribing
-    // or transmitting media frames. This prevents UDP amplification AND avoids truncating
-    // an initial HD keyframe mid-GOP behind a fixed unverified byte cap.
-    if let Ok(challenge) = engine.build_echo_challenge() {
-        let _ = exec_actions(
-            peers,
-            vec![challenge],
-            &obs,
-            &mut ts_out,
-            &mut send_failures,
-        )
-        .await;
+        return;
     }
     let confirm_deadline =
         tokio::time::Instant::now() + HANDSHAKE_CONFIRM_TIMEOUT.min(config.idle_timeout);
@@ -921,6 +953,7 @@ async fn run_egress_session(
             _ = cancel.cancelled() => return,
             _ = grant.expired() => return,
             _ = tokio::time::sleep_until(confirm_deadline) => {
+                lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
                 tracing::debug!(
                     operation = "rist.egress_unconfirmed",
                     session_id,
@@ -931,29 +964,29 @@ async fn run_egress_session(
             msg = rx.recv() => {
                 let Some(dgram) = msg else { return; };
                 obs.record_rx();
-                let res = match dgram {
-                    InboundDatagram::RtpOrGre { now, bytes } if config.profile == RistProfile::Main => {
-                        engine.on_gre_datagram(bytes, now)
+                let verified = match dgram {
+                    InboundDatagram::RtpOrGre { now, bytes }
+                        if config.profile == RistProfile::Main =>
+                    {
+                        engine.confirm_echo_response(bytes, &echo_nonce, now)
                     }
                     InboundDatagram::RtpOrGre { .. } => continue,
-                    InboundDatagram::Rtcp { now, bytes } => engine.on_rtcp_datagram(bytes, now),
+                    InboundDatagram::Rtcp { now, bytes }
+                        if config.profile == RistProfile::Simple =>
+                    {
+                        engine.confirm_echo_response(bytes, &echo_nonce, now)
+                    }
+                    InboundDatagram::Rtcp { .. } => continue,
                 };
-                match res {
-                    Ok(acts) => {
-                        confirmed = true;
-                        if exec_actions(peers, acts, &obs, &mut ts_out, &mut send_failures).await {
-                            return;
-                        }
-                        ts_out.clear();
-                    }
-                    Err(err) => {
-                        if let Some(count) = pkt_failures.record()
-                            && tracing::enabled!(tracing::Level::DEBUG)
-                        {
-                            let report = DiagnosticReport::capture(&err);
-                            tracing::debug!(operation = "rist.egress_confirm", session_id, count, code = report.code(), error = %report);
-                        }
-                    }
+                if verified {
+                    confirmed = true;
+                } else if let Some(count) = pkt_failures.record() {
+                    tracing::debug!(
+                        operation = "rist.egress_confirm",
+                        session_id,
+                        count,
+                        "rejected non-matching RIST egress handshake response"
+                    );
                 }
             }
         }

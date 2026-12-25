@@ -7,8 +7,9 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use rist_formats::{
-    GrePacket, MAX_RIST_NACK_RANGES, RistRangeNack, RistSeqRange, is_retransmitted_ssrc,
-    original_ssrc, retransmit_ssrc,
+    GrePacket, MAX_RIST_NACK_RANGES, RIST_APP_NAME, RIST_APP_SUBTYPE_ECHO_REQUEST,
+    RIST_APP_SUBTYPE_ECHO_RESPONSE, RIST_APP_SUBTYPE_RANGE_NACK, RIST_ECHO_PAYLOAD_LEN,
+    RistRangeNack, RistSeqRange, is_retransmitted_ssrc, original_ssrc, retransmit_ssrc,
 };
 use rtp_formats::{
     header::{PayloadType, RtpHeaderBuilder},
@@ -18,8 +19,11 @@ use rtp_formats::{
     },
     rtcp::{
         RtcpPacket,
+        app::RtcpAppPacket,
+        common_header::RtcpCommonHeader,
         compound_packet::{RtcpCompoundPacket, RtcpValidationMode},
         feedback::{NackEntry, RtcpFeedbackPacket, RtcpNackPacket},
+        payload_types::RtcpPayloadType,
         receiver_report::RtcpReceiverReport,
         sdes::RtcpSourceDescriptionPacket,
     },
@@ -46,6 +50,43 @@ const MAX_REXMIT_PER_SEQ: u32 = 4;
 struct RexmitState {
     last_at: Instant,
     count: u32,
+}
+
+fn constant_time_eq_8(a: &[u8], b: &[u8; 8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn encode_echo_app(
+    writer: &mut ByteWriter<'_>,
+    subtype: u8,
+    ssrc: u32,
+    nonce: [u8; 8],
+    delay: u32,
+) -> RistProtoResult<()> {
+    let mut payload = BytesMut::with_capacity(RIST_ECHO_PAYLOAD_LEN);
+    payload.extend_from_slice(&nonce);
+    payload.extend_from_slice(&delay.to_be_bytes());
+    let pkt = RtcpAppPacket {
+        header: RtcpCommonHeader {
+            version: 2,
+            padding: false,
+            count: subtype,
+            payload_type: RtcpPayloadType::App,
+            length: 5,
+        },
+        ssrc,
+        name: RIST_APP_NAME,
+        payload: payload.freeze(),
+    };
+    pkt.encode(writer)?;
+    Ok(())
 }
 
 /// Convert a signed nanosecond PTS/DTS into a wrapping 90 kHz RTP timestamp using `i128` arithmetic.
@@ -359,6 +400,7 @@ impl RistSessionEngine {
         let expected_ssrc = original_ssrc(self.cfg.sender_ssrc);
         let mut seen = HashSet::new();
         let mut missing_seqs = Vec::new();
+        let mut echo_req: Option<(u32, [u8; 8])> = None;
         let mut push_seq = |seq: u16| -> bool {
             if seen.insert(seq) {
                 missing_seqs.push(seq);
@@ -375,8 +417,8 @@ impl RistSessionEngine {
             'packets: for p in compound.packets() {
                 match p {
                     RtcpPacket::App(app)
-                        if app.name == rist_formats::RIST_APP_NAME
-                            && app.header.count == 0
+                        if app.name == RIST_APP_NAME
+                            && app.header.count == RIST_APP_SUBTYPE_RANGE_NACK
                             && app.payload.len() >= 4
                             && app.payload.len().is_multiple_of(4) =>
                     {
@@ -399,6 +441,17 @@ impl RistSessionEngine {
                                     break 'packets;
                                 }
                             }
+                        }
+                    }
+                    RtcpPacket::App(app)
+                        if app.name == RIST_APP_NAME
+                            && app.header.count == RIST_APP_SUBTYPE_ECHO_REQUEST
+                            && app.payload.len() == RIST_ECHO_PAYLOAD_LEN =>
+                    {
+                        if echo_req.is_none() {
+                            let mut nonce = [0u8; 8];
+                            nonce.copy_from_slice(&app.payload[..8]);
+                            echo_req = Some((app.ssrc, nonce));
                         }
                     }
                     RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(nack))
@@ -469,6 +522,9 @@ impl RistSessionEngine {
             actions.push(self.emit_rtp(raw)?);
             self.rexmit_packets += 1;
         }
+        if let Some((echo_ssrc, nonce)) = echo_req {
+            actions.push(self.build_echo_response_action(echo_ssrc, nonce)?);
+        }
         Ok(actions)
     }
 
@@ -492,19 +548,90 @@ impl RistSessionEngine {
         self.emit_rtcp(buf.freeze())
     }
 
-    /// Build a minimal reachability echo challenge (GRE keepalive for Main, RR+SDES for Simple).
-    pub fn build_echo_challenge(&self) -> RistProtoResult<RistAction> {
-        match self.cfg.profile {
+    fn build_echo_response_action(
+        &self,
+        echo_ssrc: u32,
+        nonce: [u8; 8],
+    ) -> RistProtoResult<RistAction> {
+        let mut buf = BytesMut::with_capacity(52);
+        let mut writer = ByteWriter::new(&mut buf);
+        self.encode_rr_sdes(&mut writer)?;
+        encode_echo_app(
+            &mut writer,
+            RIST_APP_SUBTYPE_ECHO_RESPONSE,
+            echo_ssrc,
+            nonce,
+            0,
+        )?;
+        self.emit_rtcp(buf.freeze())
+    }
+
+    /// Build a VSF TR-06-1 / TR-06-2 RTCP `APP("RIST")` echo request carrying an unpredictable
+    /// 64-bit `nonce` and this session's `sender_ssrc` (wrapped in GRE for Main Profile).
+    pub fn build_echo_challenge(&self, nonce: [u8; 8]) -> RistProtoResult<RistAction> {
+        let mut buf = BytesMut::with_capacity(52);
+        let mut writer = ByteWriter::new(&mut buf);
+        self.encode_rr_sdes(&mut writer)?;
+        encode_echo_app(
+            &mut writer,
+            RIST_APP_SUBTYPE_ECHO_REQUEST,
+            original_ssrc(self.cfg.sender_ssrc),
+            nonce,
+            0,
+        )?;
+        self.emit_rtcp(buf.freeze())
+    }
+
+    /// Verify an inbound handshake response against this session's `sender_ssrc` and
+    /// `expected_nonce`.
+    ///
+    /// Rejects GRE keepalives, RTP-in-GRE packets, bare RR/SDES packets, echoed requests,
+    /// and responses carrying a different SSRC or nonce (preventing off-path bypass and
+    /// cross-server reflection).
+    pub fn confirm_echo_response(
+        &mut self,
+        bytes: Bytes,
+        expected_nonce: &[u8; 8],
+        now: Instant,
+    ) -> bool {
+        let rtcp_bytes = match self.cfg.profile {
             RistProfile::Main => {
-                let gre =
-                    GrePacket::keepalive(Bytes::from_static(rist_formats::DEFAULT_KEEPALIVE_BODY));
-                let mut buf =
-                    BytesMut::with_capacity(4 + rist_formats::DEFAULT_KEEPALIVE_BODY.len());
-                gre.encode(&mut ByteWriter::new(&mut buf))?;
-                Ok(RistAction::SendGre(buf.freeze()))
+                let Ok(gre) = GrePacket::decode_exact(bytes) else {
+                    return false;
+                };
+                if gre.is_keepalive() {
+                    return false;
+                }
+                let Some((_src, _dst, inner)) = gre.split_reduced_overhead() else {
+                    return false;
+                };
+                if inner.len() < 2 || !matches!(inner[1], 200..=207) {
+                    return false;
+                }
+                inner
             }
-            RistProfile::Simple => self.build_heartbeat_rtcp_action(),
+            RistProfile::Simple => bytes,
+        };
+        let Ok(compound) =
+            RtcpCompoundPacket::decode_exact_with_mode(rtcp_bytes, RtcpValidationMode::Compound)
+        else {
+            return false;
+        };
+        let expected_ssrc = original_ssrc(self.cfg.sender_ssrc);
+        let matched = compound.packets().iter().any(|p| match p {
+            RtcpPacket::App(app) => {
+                app.header.count == RIST_APP_SUBTYPE_ECHO_RESPONSE
+                    && app.name == RIST_APP_NAME
+                    && app.ssrc == expected_ssrc
+                    && app.payload.len() == RIST_ECHO_PAYLOAD_LEN
+                    && constant_time_eq_8(&app.payload[..8], expected_nonce)
+            }
+            _ => false,
+        });
+        if matched {
+            self.last_recv_at = now;
         }
+        matched
     }
 
     fn build_nack_action(

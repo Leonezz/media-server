@@ -10,6 +10,10 @@ use crate::errors::{RistFormatError, RistFormatResult};
 
 pub const RTCP_PT_APP: u8 = 204;
 pub const RIST_APP_NAME: [u8; 4] = *b"RIST";
+pub const RIST_APP_SUBTYPE_RANGE_NACK: u8 = 0;
+pub const RIST_APP_SUBTYPE_ECHO_REQUEST: u8 = 2;
+pub const RIST_APP_SUBTYPE_ECHO_RESPONSE: u8 = 3;
+pub const RIST_ECHO_PAYLOAD_LEN: usize = 12;
 pub const MAX_RIST_NACK_RANGES: usize = 256;
 
 /// Missing RTP sequence range: `start` plus `additional` consecutive packets (`0` = 1 packet).
@@ -89,12 +93,12 @@ impl RistRangeNack {
             })?;
             let p = bc.bit(Self::F.padding)?;
             bc.try_map_bits(Self::F.subtype, 5, |raw| {
-                if raw != 0 {
+                if raw != u64::from(RIST_APP_SUBTYPE_RANGE_NACK) {
                     Err(RistFormatError::InvalidRtcpApp(
                         "expected RTCP APP subtype 0",
                     ))
                 } else {
-                    Ok(0u8)
+                    Ok(RIST_APP_SUBTYPE_RANGE_NACK)
                 }
             })?;
             bc.try_map_bits(Self::F.payload_type, 8, |raw| {

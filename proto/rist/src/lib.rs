@@ -451,4 +451,201 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn echo_challenge_response_rejects_spoofs_and_requires_matching_ssrc_and_nonce() {
+        use bytes::BytesMut;
+        use rist_formats::{
+            DEFAULT_KEEPALIVE_BODY, GrePacket, RIST_APP_NAME, RIST_APP_SUBTYPE_ECHO_REQUEST,
+            RIST_APP_SUBTYPE_ECHO_RESPONSE,
+        };
+        use rtp_formats::{
+            header::{PayloadType, RtpHeaderBuilder},
+            rtcp::{
+                app::RtcpAppPacket, common_header::RtcpCommonHeader,
+                payload_types::RtcpPayloadType, receiver_report::RtcpReceiverReport,
+                sdes::RtcpSourceDescriptionPacket,
+            },
+        };
+        use wire_codec::{ByteWriter, WireEncode};
+
+        let t0 = Instant::now();
+        let nonce_a = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+        let nonce_b = [0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10];
+
+        for profile in [RistProfile::Main, RistProfile::Simple] {
+            let mut srv_a =
+                RistSessionEngine::new(RistSessionConfig::new(profile, 0x1020_3040), 1, t0);
+            let srv_b = RistSessionEngine::new(RistSessionConfig::new(profile, 0x5060_7080), 1, t0);
+            let mut client =
+                RistSessionEngine::new(RistSessionConfig::new(profile, 0x7080_90A0), 1, t0);
+
+            let challenge_a = match srv_a.build_echo_challenge(nonce_a).unwrap() {
+                RistAction::SendGre(b) if profile == RistProfile::Main => b,
+                RistAction::SendRtcp(b) if profile == RistProfile::Simple => b,
+                other => panic!("unexpected challenge action for {profile:?}: {other:?}"),
+            };
+            let challenge_b = match srv_b.build_echo_challenge(nonce_b).unwrap() {
+                RistAction::SendGre(b) if profile == RistProfile::Main => b,
+                RistAction::SendRtcp(b) if profile == RistProfile::Simple => b,
+                other => panic!("unexpected challenge action for {profile:?}: {other:?}"),
+            };
+
+            // Reject echoed request (subtype=2 instead of subtype=3).
+            assert!(!srv_a.confirm_echo_response(challenge_a.clone(), &nonce_a, t0));
+            // Reject cross-server challenge and response (server B's ssrc + nonce).
+            assert!(!srv_a.confirm_echo_response(challenge_b.clone(), &nonce_a, t0));
+            let resp_b = match profile {
+                RistProfile::Main => client.on_gre_datagram(challenge_b, t0).unwrap(),
+                RistProfile::Simple => client.on_rtcp_datagram(challenge_b, t0).unwrap(),
+            };
+            let resp_b_bytes = match resp_b.into_iter().next().unwrap() {
+                RistAction::SendGre(b) if profile == RistProfile::Main => b,
+                RistAction::SendRtcp(b) if profile == RistProfile::Simple => b,
+                other => panic!("unexpected response action: {other:?}"),
+            };
+            assert!(!srv_a.confirm_echo_response(resp_b_bytes, &nonce_a, t0));
+
+            // Reject bare RR+SDES without ECHO_RESPONSE.
+            let mut bare = BytesMut::new();
+            let mut w = ByteWriter::new(&mut bare);
+            let mut rr = RtcpReceiverReport::default();
+            rr.sender_ssrc = 0x1020_3040;
+            rr.encode(&mut w).unwrap();
+            RtcpSourceDescriptionPacket::builder()
+                .cname(0x1020_3040, "spoofer".to_owned())
+                .unwrap()
+                .build()
+                .unwrap()
+                .encode(&mut w)
+                .unwrap();
+            let bare_wire = match profile {
+                RistProfile::Main => {
+                    let mut g = BytesMut::new();
+                    GrePacket::reduced_overhead(5001, 1969, &bare)
+                        .encode(&mut ByteWriter::new(&mut g))
+                        .unwrap();
+                    g.freeze()
+                }
+                RistProfile::Simple => bare.freeze(),
+            };
+            assert!(!srv_a.confirm_echo_response(bare_wire, &nonce_a, t0));
+
+            if profile == RistProfile::Main {
+                // Reject GRE keepalive and RTP-in-GRE.
+                let mut ka = BytesMut::new();
+                GrePacket::keepalive(Bytes::from_static(DEFAULT_KEEPALIVE_BODY))
+                    .encode(&mut ByteWriter::new(&mut ka))
+                    .unwrap();
+                assert!(!srv_a.confirm_echo_response(ka.freeze(), &nonce_a, t0));
+
+                let rtp = RtpTrivialPacket::new(
+                    RtpHeaderBuilder::new(PayloadType::try_from(MP2T_PAYLOAD_TYPE).unwrap())
+                        .sequence_number(1)
+                        .ssrc(0x1020_3040)
+                        .build(),
+                    Bytes::from_static(&[0x47; 188]),
+                );
+                let mut rtp_buf = BytesMut::new();
+                rtp.encode(&mut ByteWriter::new(&mut rtp_buf)).unwrap();
+                let mut gre_rtp = BytesMut::new();
+                GrePacket::reduced_overhead(5000, 1968, &rtp_buf)
+                    .encode(&mut ByteWriter::new(&mut gre_rtp))
+                    .unwrap();
+                assert!(!srv_a.confirm_echo_response(gre_rtp.freeze(), &nonce_a, t0));
+            }
+
+            // Valid matching nonce with wrong SSRC fails.
+            let mut wrong_ssrc_buf = BytesMut::new();
+            let mut w = ByteWriter::new(&mut wrong_ssrc_buf);
+            let mut rr = RtcpReceiverReport::default();
+            rr.sender_ssrc = 0x7080_90A0;
+            rr.encode(&mut w).unwrap();
+            RtcpSourceDescriptionPacket::builder()
+                .cname(0x7080_90A0, "peer".to_owned())
+                .unwrap()
+                .build()
+                .unwrap()
+                .encode(&mut w)
+                .unwrap();
+            let mut payload = BytesMut::with_capacity(12);
+            payload.extend_from_slice(&nonce_a);
+            payload.extend_from_slice(&0u32.to_be_bytes());
+            RtcpAppPacket {
+                header: RtcpCommonHeader {
+                    version: 2,
+                    padding: false,
+                    count: RIST_APP_SUBTYPE_ECHO_RESPONSE,
+                    payload_type: RtcpPayloadType::App,
+                    length: 5,
+                },
+                ssrc: 0xDEAD_BEE0,
+                name: RIST_APP_NAME,
+                payload: payload.freeze(),
+            }
+            .encode(&mut w)
+            .unwrap();
+            let wrong_ssrc_wire = match profile {
+                RistProfile::Main => {
+                    let mut g = BytesMut::new();
+                    GrePacket::reduced_overhead(5001, 1969, &wrong_ssrc_buf)
+                        .encode(&mut ByteWriter::new(&mut g))
+                        .unwrap();
+                    g.freeze()
+                }
+                RistProfile::Simple => wrong_ssrc_buf.freeze(),
+            };
+            assert!(!srv_a.confirm_echo_response(wrong_ssrc_wire, &nonce_a, t0));
+
+            // Real client echoing challenge_a succeeds.
+            let resp_a = match profile {
+                RistProfile::Main => client.on_gre_datagram(challenge_a, t0).unwrap(),
+                RistProfile::Simple => client.on_rtcp_datagram(challenge_a, t0).unwrap(),
+            };
+            assert_eq!(resp_a.len(), 1);
+            let resp_a_bytes = match resp_a.into_iter().next().unwrap() {
+                RistAction::SendGre(b) if profile == RistProfile::Main => b,
+                RistAction::SendRtcp(b) if profile == RistProfile::Simple => b,
+                other => panic!("unexpected response action: {other:?}"),
+            };
+            assert!(srv_a.confirm_echo_response(resp_a_bytes, &nonce_a, t0));
+
+            // Multiple ECHO_REQUESTs packed into one compound RTCP emit at most one response.
+            let mut multi = BytesMut::new();
+            let mut w = ByteWriter::new(&mut multi);
+            let mut rr = RtcpReceiverReport::default();
+            rr.sender_ssrc = 0x1020_3040;
+            rr.encode(&mut w).unwrap();
+            RtcpSourceDescriptionPacket::builder()
+                .cname(0x1020_3040, "peer".to_owned())
+                .unwrap()
+                .build()
+                .unwrap()
+                .encode(&mut w)
+                .unwrap();
+            for n in [nonce_a, nonce_b] {
+                let mut pl = BytesMut::with_capacity(12);
+                pl.extend_from_slice(&n);
+                pl.extend_from_slice(&0u32.to_be_bytes());
+                RtcpAppPacket {
+                    header: RtcpCommonHeader {
+                        version: 2,
+                        padding: false,
+                        count: RIST_APP_SUBTYPE_ECHO_REQUEST,
+                        payload_type: RtcpPayloadType::App,
+                        length: 5,
+                    },
+                    ssrc: 0x1020_3040,
+                    name: RIST_APP_NAME,
+                    payload: pl.freeze(),
+                }
+                .encode(&mut w)
+                .unwrap();
+            }
+            assert_eq!(
+                client.on_rtcp_datagram(multi.freeze(), t0).unwrap().len(),
+                1
+            );
+        }
+    }
 }
