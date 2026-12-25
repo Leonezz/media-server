@@ -9,16 +9,25 @@ use wire_codec::{
 
 use crate::{
     errors::{DashFormatError, DashFormatResult, NumberError},
-    mpd::Mpd,
+    mpd::{MPD_NAMESPACE, Mpd},
     types::{
         AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, ContentType, IsoDuration,
         Latency, MpdType, Period, Representation, SegmentTemplate, SegmentTimelineEntry,
-        ServiceDescription, UtcTiming, register_service_id,
+        ServiceDescription, ServiceScope, UtcTiming, register_service_id,
     },
 };
 
 /// Maximum allowed total XML element nesting depth across known MPD elements and skipped extensions.
 pub const MAX_XML_DEPTH: usize = 64;
+
+// Accept the namespace-free documents used by existing clients. An explicitly
+// bound extension never inherits DASH semantics through its local name.
+fn dash_name<'a>(xml: &XmlReader<'_>, tag: &StartTag<'a>) -> DashFormatResult<Option<&'a str>> {
+    Ok(match xml.element_namespace(tag)?.as_deref() {
+        None | Some(MPD_NAMESPACE) => Some(tag.local_name()),
+        Some(_) => None,
+    })
+}
 
 /// Parse an MPEG-DASH / LL-DASH XML MPD on the zero-overhead production path (`PlainTextReader`).
 pub fn parse_mpd(input: &str) -> DashFormatResult<Mpd> {
@@ -43,7 +52,7 @@ fn decode_mpd_inner<'a, C: TextCursor<'a>>(
     let Some(root_tag) = xml.next_child(c, Mpd::F.unknown_element)? else {
         return Err(DashFormatError::MissingRootMpd);
     };
-    if root_tag.local_name() != "MPD" {
+    if dash_name(xml, &root_tag)? != Some("MPD") {
         let byte_offset = c.byte_offset_of(root_tag.name);
         c.try_map_str::<(), _, _>(Mpd::F.mpd_type, root_tag.name, |_| {
             Err(DashFormatError::UnexpectedTag {
@@ -140,11 +149,11 @@ fn decode_mpd_inner<'a, C: TextCursor<'a>>(
 
     if !root_tag.self_closing {
         while let Some(child) = xml.next_child(c, Mpd::F.unknown_element)? {
-            match child.local_name() {
-                "BaseURL" => {
+            match dash_name(xml, &child)? {
+                Some("BaseURL") => {
                     base_url = Some(read_base_url_cursor(c, xml, child, Mpd::F.base_url)?);
                 }
-                "ServiceDescription" => {
+                Some("ServiceDescription") => {
                     let sd = xml.element(
                         c,
                         Mpd::F.service_description,
@@ -157,7 +166,7 @@ fn decode_mpd_inner<'a, C: TextCursor<'a>>(
                     sd_idx += 1;
                     service_descriptions.push(sd);
                 }
-                "UTCTiming" => {
+                Some("UTCTiming") => {
                     let utc = xml.element(
                         c,
                         Mpd::F.utc_timing,
@@ -168,14 +177,11 @@ fn decode_mpd_inner<'a, C: TextCursor<'a>>(
                     utc_idx += 1;
                     utc_timings.push(utc);
                 }
-                "Period" => {
-                    let period = xml.element(
-                        c,
-                        Mpd::F.period,
-                        Some(period_idx),
-                        child,
-                        decode_period_cursor,
-                    )?;
+                Some("Period") => {
+                    let period =
+                        xml.element(c, Mpd::F.period, Some(period_idx), child, |c, xml, tag| {
+                            decode_period_cursor(c, xml, tag, &mut service_ids)
+                        })?;
                     period_idx += 1;
                     periods.push(period);
                 }
@@ -221,6 +227,7 @@ fn decode_service_description_cursor<'a, C: TextCursor<'a>>(
 ) -> DashFormatResult<ServiceDescription> {
     let f = &ServiceDescription::F;
     let mut id = None;
+    let mut scopes = Vec::new();
     let mut latencies = Vec::new();
     let mut unknown_attr_idx = 0u32;
     let mut unknown_elem_idx = 0u32;
@@ -253,24 +260,35 @@ fn decode_service_description_cursor<'a, C: TextCursor<'a>>(
     })?;
     if !tag.self_closing {
         while let Some(child) = xml.next_child(c, f.unknown_element)? {
-            if child.local_name() == "Latency" {
-                let index = latencies.len() as u32;
-                latencies.push(xml.element(
+            match dash_name(xml, &child)? {
+                Some("Scope") => scopes.push(xml.element(
+                    c,
+                    f.scopes,
+                    Some(scopes.len() as u32),
+                    child,
+                    decode_service_scope,
+                )?),
+                Some("Latency") => latencies.push(xml.element(
                     c,
                     f.latencies,
-                    Some(index),
+                    Some(latencies.len() as u32),
                     child,
                     decode_latency_cursor,
-                )?);
-            } else {
-                let child_span = xml.skip(c, &child, f.unknown_element)?;
-                c.record_str_indexed(f.unknown_element, unknown_elem_idx, child_span);
-                unknown_elem_idx += 1;
+                )?),
+                _ => {
+                    let child_span = xml.skip(c, &child, f.unknown_element)?;
+                    c.record_str_indexed(f.unknown_element, unknown_elem_idx, child_span);
+                    unknown_elem_idx += 1;
+                }
             }
         }
     }
 
-    Ok(ServiceDescription { id, latencies })
+    Ok(ServiceDescription {
+        id,
+        scopes,
+        latencies,
+    })
 }
 
 fn decode_latency_cursor<'a, C: TextCursor<'a>>(
@@ -357,6 +375,7 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     xml: &mut XmlReader<'a>,
     tag: StartTag<'a>,
+    service_ids: &mut BTreeSet<u32>,
 ) -> DashFormatResult<Period> {
     let f = &Period::F;
     let mut id = None;
@@ -364,6 +383,7 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
     let mut duration = None;
     let mut base_url = None;
     let mut segment_template = None;
+    let mut service_descriptions = Vec::new();
     let mut adaptation_sets = Vec::new();
     let mut unknown_attr_idx = 0u32;
     let mut unknown_elem_idx = 0u32;
@@ -387,11 +407,11 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
 
     if !tag.self_closing {
         while let Some(child) = xml.next_child(c, f.unknown_element)? {
-            match child.local_name() {
-                "BaseURL" => {
+            match dash_name(xml, &child)? {
+                Some("BaseURL") => {
                     base_url = Some(read_base_url_cursor(c, xml, child, f.base_url)?);
                 }
-                "SegmentTemplate" => {
+                Some("SegmentTemplate") => {
                     segment_template = Some(xml.element(
                         c,
                         f.segment_template,
@@ -400,7 +420,14 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
                         decode_segment_template_cursor,
                     )?);
                 }
-                "AdaptationSet" => {
+                Some("ServiceDescription") => service_descriptions.push(xml.element(
+                    c,
+                    f.service_descriptions,
+                    Some(service_descriptions.len() as u32),
+                    child,
+                    |c, xml, tag| decode_service_description_cursor(c, xml, tag, service_ids),
+                )?),
+                Some("AdaptationSet") => {
                     let aset = xml.element(
                         c,
                         f.adaptation_sets,
@@ -426,10 +453,61 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
         duration,
         base_url,
         segment_template,
+        service_descriptions,
         adaptation_sets,
     };
-    period.validate_template_timing()?;
+    period.validate_template_timing().inspect_err(|error| {
+        if let DashFormatError::InvalidAttribute {
+            name: "SegmentTemplate@duration",
+            byte_offset: Some(offset),
+            ..
+        } = error
+        {
+            c.inspect_with_tracer(|tracer| {
+                tracer.invalidate_field_at(SegmentTemplate::F.duration, *offset, error)
+            });
+        }
+    })?;
     Ok(period)
+}
+
+// Scope and AudioChannelConfiguration share the XML DescriptorType grammar.
+// Use their own field handles so inspection keeps each element's semantics.
+struct DescriptorFields {
+    element: &'static str,
+    scheme_attribute: &'static str,
+    scheme_id_uri: FieldSpec,
+    value: FieldSpec,
+    id: FieldSpec,
+    unknown_attribute: FieldSpec,
+    unknown_element: FieldSpec,
+}
+
+fn decode_service_scope<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    xml: &mut XmlReader<'a>,
+    tag: StartTag<'a>,
+) -> DashFormatResult<ServiceScope> {
+    let f = &ServiceScope::F;
+    let (scheme_id_uri, value, id) = decode_descriptor(
+        c,
+        xml,
+        tag,
+        DescriptorFields {
+            element: "Scope",
+            scheme_attribute: "Scope@schemeIdUri",
+            scheme_id_uri: f.scheme_id_uri,
+            value: f.value,
+            id: f.id,
+            unknown_attribute: f.unknown_attribute,
+            unknown_element: f.unknown_element,
+        },
+    )?;
+    Ok(ServiceScope {
+        scheme_id_uri,
+        value,
+        id,
+    })
 }
 
 fn decode_audio_channel_configuration<'a, C: TextCursor<'a>>(
@@ -438,6 +516,33 @@ fn decode_audio_channel_configuration<'a, C: TextCursor<'a>>(
     tag: StartTag<'a>,
 ) -> DashFormatResult<AudioChannelConfiguration> {
     let f = &AudioChannelConfiguration::F;
+    let (scheme_id_uri, value, id) = decode_descriptor(
+        c,
+        xml,
+        tag,
+        DescriptorFields {
+            element: "AudioChannelConfiguration",
+            scheme_attribute: "AudioChannelConfiguration@schemeIdUri",
+            scheme_id_uri: f.scheme_id_uri,
+            value: f.value,
+            id: f.id,
+            unknown_attribute: f.unknown_attribute,
+            unknown_element: f.unknown_element,
+        },
+    )?;
+    Ok(AudioChannelConfiguration {
+        scheme_id_uri,
+        value,
+        id,
+    })
+}
+
+fn decode_descriptor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    xml: &mut XmlReader<'a>,
+    tag: StartTag<'a>,
+    f: DescriptorFields,
+) -> DashFormatResult<(String, Option<String>, Option<String>)> {
     let mut scheme_id_uri = None;
     let mut value = None;
     let mut id = None;
@@ -449,7 +554,7 @@ fn decode_audio_channel_configuration<'a, C: TextCursor<'a>>(
                     c,
                     f.scheme_id_uri,
                     attr,
-                    "AudioChannelConfiguration@schemeIdUri",
+                    f.scheme_attribute,
                 )?);
             }
             "value" => value = Some(record_attribute(c, f.value, attr)?),
@@ -468,14 +573,14 @@ fn decode_audio_channel_configuration<'a, C: TextCursor<'a>>(
             index += 1;
         }
     }
-    Ok(AudioChannelConfiguration {
-        scheme_id_uri: scheme_id_uri.ok_or(DashFormatError::MissingAttribute {
-            element: "AudioChannelConfiguration",
+    Ok((
+        scheme_id_uri.ok_or(DashFormatError::MissingAttribute {
+            element: f.element,
             name: "schemeIdUri",
         })?,
         value,
         id,
-    })
+    ))
 }
 
 fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
@@ -550,11 +655,11 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
 
     if !tag.self_closing {
         while let Some(child) = xml.next_child(c, f.unknown_element)? {
-            match child.local_name() {
-                "BaseURL" => {
+            match dash_name(xml, &child)? {
+                Some("BaseURL") => {
                     base_url = Some(read_base_url_cursor(c, xml, child, f.base_url)?);
                 }
-                "SegmentTemplate" => {
+                Some("SegmentTemplate") => {
                     segment_template = Some(xml.element(
                         c,
                         f.segment_template,
@@ -563,7 +668,7 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
                         decode_segment_template_cursor,
                     )?);
                 }
-                "AudioChannelConfiguration" => {
+                Some("AudioChannelConfiguration") => {
                     audio_channel_configurations.push(xml.element(
                         c,
                         f.audio_channel_configurations,
@@ -572,7 +677,7 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
                         decode_audio_channel_configuration,
                     )?);
                 }
-                "Representation" => {
+                Some("Representation") => {
                     let rep = xml.element(
                         c,
                         f.representations,
@@ -669,8 +774,8 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
 
     if !tag.self_closing {
         while let Some(child) = xml.next_child(c, f.unknown_element)? {
-            match child.local_name() {
-                "AudioChannelConfiguration" => {
+            match dash_name(xml, &child)? {
+                Some("AudioChannelConfiguration") => {
                     audio_channel_configurations.push(xml.element(
                         c,
                         f.audio_channel_configurations,
@@ -679,10 +784,10 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
                         decode_audio_channel_configuration,
                     )?);
                 }
-                "BaseURL" => {
+                Some("BaseURL") => {
                     base_url = Some(read_base_url_cursor(c, xml, child, f.base_url)?);
                 }
-                "SegmentTemplate" => {
+                Some("SegmentTemplate") => {
                     segment_template = Some(xml.element(
                         c,
                         f.segment_template,
@@ -727,25 +832,14 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
     tag: StartTag<'a>,
 ) -> DashFormatResult<SegmentTemplate> {
     let f = &SegmentTemplate::F;
-    let mut timescale = 1u64;
-    let mut has_timescale = false;
-    let mut duration = None;
-    let mut start_number = 1u64;
-    let mut has_start_number = false;
-    let mut initialization = None;
-    let mut media = None;
-    let mut presentation_time_offset = None;
-    let mut availability_time_offset = None;
-    let mut availability_time_complete = None;
-    let mut timeline = Vec::new();
+    let mut template = SegmentTemplate::default();
     let mut unknown_attr_idx = 0u32;
     let mut unknown_elem_idx = 0u32;
-    let mut s_idx = 0u32;
 
     for attr in &tag.attrs {
         match attr.name {
             "timescale" => {
-                timescale = c
+                template.timescale = c
                     .try_map_uint_str(f.timescale, attr.raw, |_| {
                         let v = attr
                             .value
@@ -761,30 +855,60 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                         Ok((v, v))
                     })
                     .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?;
-                has_timescale = true;
+                template.has_timescale = true;
             }
             "duration" => {
-                duration = Some(parse_unsigned_int_cursor(c, f.duration, attr, "duration")?)
+                template.duration =
+                    Some(parse_unsigned_int_cursor(c, f.duration, attr, "duration")?);
+                template.offsets.duration = c.byte_offset_of(attr.raw);
+            }
+            "k" => {
+                template.k = Some(
+                    c.try_map_uint_str(f.k, attr.raw, |_| {
+                        let value = attr
+                            .value
+                            .parse::<u64>()
+                            .map_err(|e| DashFormatError::number("SegmentTemplate@k", e))?;
+                        if value == 0 {
+                            return Err(DashFormatError::number(
+                                "SegmentTemplate@k",
+                                NumberError::Positive,
+                            ));
+                        }
+                        Ok((value, value))
+                    })
+                    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
+                );
+                template.offsets.k = c.byte_offset_of(attr.raw);
             }
             "endNumber" => {
-                check_timing_extension(
+                template.end_number = Some(parse_uint_cursor(
                     c,
                     f.end_number,
                     attr,
                     "SegmentTemplate@endNumber",
-                    None::<u64>,
-                )?;
+                )?);
+                template.offsets.end_number = c.byte_offset_of(attr.raw);
+            }
+            "endSubNumber" => {
+                template.end_sub_number = Some(parse_uint_cursor(
+                    c,
+                    f.end_sub_number,
+                    attr,
+                    "SegmentTemplate@endSubNumber",
+                )?);
+                template.offsets.end_sub_number = c.byte_offset_of(attr.raw);
             }
             "startNumber" => {
-                start_number = parse_uint_cursor(c, f.start_number, attr, "startNumber")?;
-                has_start_number = true;
+                template.start_number = parse_uint_cursor(c, f.start_number, attr, "startNumber")?;
+                template.has_start_number = true;
             }
             "initialization" => {
-                initialization = Some(record_attribute(c, f.initialization, attr)?);
+                template.initialization = Some(record_attribute(c, f.initialization, attr)?);
             }
-            "media" => media = Some(record_attribute(c, f.media, attr)?),
+            "media" => template.media = Some(record_attribute(c, f.media, attr)?),
             "presentationTimeOffset" => {
-                presentation_time_offset = Some(parse_uint_cursor(
+                template.presentation_time_offset = Some(parse_uint_cursor(
                     c,
                     f.presentation_time_offset,
                     attr,
@@ -792,7 +916,7 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                 )?);
             }
             "availabilityTimeOffset" => {
-                availability_time_offset = Some(parse_f64_cursor(
+                template.availability_time_offset = Some(parse_f64_cursor(
                     c,
                     f.availability_time_offset,
                     attr,
@@ -800,7 +924,7 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                 )?);
             }
             "availabilityTimeComplete" => {
-                availability_time_complete = Some(parse_bool_cursor(
+                template.availability_time_complete = Some(parse_bool_cursor(
                     c,
                     f.availability_time_complete,
                     attr,
@@ -816,26 +940,14 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
 
     if !tag.self_closing {
         while let Some(child) = xml.next_child(c, f.unknown_element)? {
-            if child.local_name() == "SegmentTimeline" {
-                if !child.self_closing {
-                    while let Some(s_tag) = xml.next_child(c, f.unknown_element)? {
-                        if s_tag.local_name() == "S" {
-                            let entry = xml.element(
-                                c,
-                                f.timeline_entry,
-                                Some(s_idx),
-                                s_tag,
-                                decode_timeline_entry_cursor,
-                            )?;
-                            s_idx += 1;
-                            timeline.push(entry);
-                        } else {
-                            let s_span = xml.skip(c, &s_tag, f.unknown_element)?;
-                            c.record_str_indexed(f.unknown_element, unknown_elem_idx, s_span);
-                            unknown_elem_idx += 1;
-                        }
-                    }
-                }
+            if dash_name(xml, &child)? == Some("SegmentTimeline") {
+                decode_segment_timeline_cursor(
+                    c,
+                    xml,
+                    child,
+                    &mut template,
+                    &mut unknown_elem_idx,
+                )?;
             } else {
                 let child_span = xml.skip(c, &child, f.unknown_element)?;
                 c.record_str_indexed(f.unknown_element, unknown_elem_idx, child_span);
@@ -844,77 +956,93 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
         }
     }
 
-    Ok(SegmentTemplate {
-        timescale,
-        has_timescale,
-        duration,
-        start_number,
-        has_start_number,
-        initialization,
-        media,
-        presentation_time_offset,
-        availability_time_offset,
-        availability_time_complete,
-        timeline,
-    })
+    Ok(template)
 }
 
-// Timing extensions must not silently turn into sequential, fixed-duration
-// requests. Only the default sequence size is equivalent to a single segment.
-fn check_timing_extension<'a, C, N>(
+fn decode_segment_timeline_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
-    field: FieldSpec,
-    attr: &Attribute<'a>,
-    name: &'static str,
-    supported: Option<N>,
-) -> DashFormatResult<()>
-where
-    C: TextCursor<'a>,
-    N: Copy
-        + Into<u64>
-        + InspectLabel
-        + PartialEq
-        + std::str::FromStr<Err = std::num::ParseIntError>,
-{
-    c.try_map_uint_str(field, attr.raw, |_| {
-        let value = attr
-            .value
-            .parse::<N>()
-            .map_err(|e| DashFormatError::number(name, e))?;
-        if Some(value) != supported {
-            return Err(DashFormatError::UnsupportedTimelineAttribute {
-                name,
-                byte_offset: None,
-            });
+    xml: &mut XmlReader<'a>,
+    tag: StartTag<'a>,
+    template: &mut SegmentTemplate,
+    unknown: &mut u32,
+) -> DashFormatResult<()> {
+    let f = &SegmentTemplate::F;
+    let offset = c.byte_offset_of(tag.name);
+    let invalid = |detail| DashFormatError::InvalidAttribute {
+        name: "SegmentTimeline",
+        detail,
+        byte_offset: offset,
+    };
+    if !template.timeline.is_empty() {
+        let error = invalid("only one SegmentTimeline is allowed per template");
+        return c.try_map_str(f.timeline, tag.name, |_| Err(error));
+    }
+    if !tag.self_closing {
+        while let Some(child) = xml.next_child(c, f.unknown_element)? {
+            match dash_name(xml, &child)? {
+                Some("S") => {
+                    let entry = xml.element(
+                        c,
+                        f.timeline_entry,
+                        Some(template.timeline.len() as u32),
+                        child,
+                        |sc, xml, tag| {
+                            decode_timeline_entry_cursor(
+                                sc,
+                                xml,
+                                tag,
+                                &mut template.offsets.timeline,
+                            )
+                        },
+                    )?;
+                    template.timeline.push(entry);
+                }
+                Some("Pattern") => {
+                    template.patterns.push(xml.element(
+                        c,
+                        f.patterns,
+                        Some(template.patterns.len() as u32),
+                        child,
+                        decode_pattern_cursor,
+                    )?);
+                }
+                _ => {
+                    let span = xml.skip(c, &child, f.unknown_element)?;
+                    c.record_str_indexed(f.unknown_element, *unknown, span);
+                    *unknown += 1;
+                }
+            }
         }
-        Ok((value.into(), value))
-    })
-    .map(|_| ())
-    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))
+    }
+    if template.timeline.is_empty() {
+        return c.try_map_str(f.timeline, tag.name, |_| {
+            Err(invalid("at least one S entry is required"))
+        });
+    }
+    Ok(())
 }
 
 fn decode_timeline_entry_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     xml: &mut XmlReader<'a>,
     tag: StartTag<'a>,
+    first_extension: &mut Option<usize>,
 ) -> DashFormatResult<SegmentTimelineEntry> {
     let f = &SegmentTimelineEntry::F;
-    let mut t = None;
-    let mut d = None;
-    let mut r = None;
+    let mut entry = SegmentTimelineEntry::default();
     let mut unknown_attr_idx = 0u32;
 
     for attr in &tag.attrs {
         match attr.name {
-            "t" => t = Some(parse_uint_cursor(c, f.t, attr, "S@t")?),
-            "d" => d = Some(parse_uint_cursor(c, f.d, attr, "S@d")?),
-            "p" => check_timing_extension(c, f.p, attr, "S@p", None::<u32>)?,
-            "pE" => check_timing_extension(c, f.p_e, attr, "S@pE", None::<u32>)?,
-            "ssp" => check_timing_extension(c, f.ssp, attr, "S@ssp", None::<u32>)?,
-            "k" => check_timing_extension(c, f.k, attr, "S@k", Some(1u32))?,
-            "n" => check_timing_extension(c, f.n, attr, "S@n", None::<u64>)?,
+            "t" => entry.t = Some(parse_uint_cursor(c, f.t, attr, "S@t")?),
+            "d" => entry.d = Some(parse_uint_cursor(c, f.d, attr, "S@d")?),
+            "p" => entry.p = Some(parse_uint_cursor(c, f.p, attr, "S@p")?),
+            "pE" => entry.p_e = Some(parse_uint_cursor(c, f.p_e, attr, "S@pE")?),
+            "ssp" => entry.ssp = Some(parse_uint_cursor(c, f.ssp, attr, "S@ssp")?),
+            "k" => entry.k = Some(parse_uint_cursor(c, f.k, attr, "S@k")?),
+            "n" => entry.n = Some(parse_uint_cursor(c, f.n, attr, "S@n")?),
             "r" => {
-                r = Some(
+                entry.r = Some(
                     c.try_map_int_str(f.r, attr.raw, |_| {
                         let value = attr
                             .value
@@ -933,14 +1061,138 @@ fn decode_timeline_entry_cursor<'a, C: TextCursor<'a>>(
     }
 
     xml.skip(c, &tag, SegmentTemplate::F.unknown_element)?;
-    Ok(SegmentTimelineEntry {
-        t,
-        d: d.ok_or(DashFormatError::MissingAttribute {
-            element: "S",
-            name: "d",
-        })?,
-        r,
-    })
+    entry
+        .validate()
+        .map_err(|error| pin_timing_error(c, &tag, error))?;
+    if first_extension.is_none()
+        && let Some(name) = entry.non_sequential_attribute()
+    {
+        *first_extension = timing_attribute_offset(c, &tag, name);
+    }
+    Ok(entry)
+}
+
+fn timing_attribute_offset<'a>(
+    c: &impl TextCursor<'a>,
+    tag: &StartTag<'a>,
+    name: &'static str,
+) -> Option<usize> {
+    let (_, attribute) = name.split_once('@')?;
+    let attr = tag.attrs.iter().find(|attr| attr.name == attribute)?;
+    c.byte_offset_of(attr.raw)
+}
+
+fn pin_timing_error<'a>(
+    c: &mut impl TextCursor<'a>,
+    tag: &StartTag<'a>,
+    error: DashFormatError,
+) -> DashFormatError {
+    let name = match error {
+        DashFormatError::InvalidAttribute { name, .. } => name,
+        DashFormatError::InvalidNumber { context, .. } => context,
+        _ => return error,
+    };
+    let field = match name {
+        "S@p" => SegmentTimelineEntry::F.p,
+        "S@pE" => SegmentTimelineEntry::F.p_e,
+        "S@k" => SegmentTimelineEntry::F.k,
+        "P@k" => crate::types::SegmentPatternRun::F.k,
+        _ => return error,
+    };
+    let offset = timing_attribute_offset(c, tag, name);
+    if let Some(offset) = offset {
+        c.inspect_with_tracer(|tracer| tracer.invalidate_field_at(field, offset, &error));
+    }
+    error.at_byte(offset)
+}
+
+fn decode_pattern_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    xml: &mut XmlReader<'a>,
+    tag: StartTag<'a>,
+) -> DashFormatResult<crate::types::SegmentPattern> {
+    use crate::types::SegmentPattern;
+
+    let f = &SegmentPattern::F;
+    let mut id = None;
+    let mut runs = Vec::new();
+    let mut unknown = 0;
+    for attr in &tag.attrs {
+        if attr.name == "id" {
+            id = Some(parse_uint_cursor(c, f.id, attr, "Pattern@id")?);
+        } else {
+            c.record_str_indexed(f.unknown_attribute, unknown, attr.raw);
+            unknown += 1;
+        }
+    }
+    let id = id.ok_or(DashFormatError::MissingAttribute {
+        element: "Pattern",
+        name: "id",
+    })?;
+    if !tag.self_closing {
+        let mut unknown = 0;
+        while let Some(child) = xml.next_child(c, f.unknown_element)? {
+            if dash_name(xml, &child)? == Some("P") {
+                runs.push(xml.element(
+                    c,
+                    f.runs,
+                    Some(runs.len() as u32),
+                    child,
+                    decode_pattern_run_cursor,
+                )?);
+            } else {
+                let span = xml.skip(c, &child, f.unknown_element)?;
+                c.record_str_indexed(f.unknown_element, unknown, span);
+                unknown += 1;
+            }
+        }
+    }
+    if runs.is_empty() {
+        let byte_offset = c.byte_offset_of(tag.name);
+        c.try_map_str::<(), _, _>(f.runs, tag.name, |_| {
+            Err(DashFormatError::InvalidAttribute {
+                name: "Pattern",
+                detail: "at least one P entry is required",
+                byte_offset,
+            })
+        })?;
+    }
+    Ok(SegmentPattern { id, runs })
+}
+
+fn decode_pattern_run_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    xml: &mut XmlReader<'a>,
+    tag: StartTag<'a>,
+) -> DashFormatResult<crate::types::SegmentPatternRun> {
+    use crate::types::SegmentPatternRun;
+
+    let f = &SegmentPatternRun::F;
+    let mut run = SegmentPatternRun::default();
+    let mut unknown = 0;
+    for attr in &tag.attrs {
+        match attr.name {
+            "d" => run.d = Some(parse_uint_cursor(c, f.d, attr, "P@d")?),
+            "r" => run.r = Some(parse_uint_cursor(c, f.r, attr, "P@r")?),
+            "k" => run.k = Some(parse_uint_cursor(c, f.k, attr, "P@k")?),
+            "ssp" => run.ssp = Some(parse_uint_cursor(c, f.ssp, attr, "P@ssp")?),
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown, attr.raw);
+                unknown += 1;
+            }
+        }
+    }
+    if !tag.self_closing {
+        let mut unknown = 0;
+        while let Some(child) = xml.next_child(c, f.unknown_element)? {
+            let span = xml.skip(c, &child, f.unknown_element)?;
+            c.record_str_indexed(f.unknown_element, unknown, span);
+            unknown += 1;
+        }
+    }
+    run.validate()
+        .map_err(|error| pin_timing_error(c, &tag, error))?;
+    Ok(run)
 }
 
 struct TextLabel(String);

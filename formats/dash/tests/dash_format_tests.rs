@@ -176,6 +176,7 @@ fn static_vod_mpd_roundtrip() {
             duration: Some(IsoDuration::try_from_secs_f64(12.5).unwrap()),
             base_url: None,
             segment_template: None,
+            service_descriptions: Vec::new(),
             adaptation_sets: vec![AdaptationSet {
                 id: Some(0),
                 content_type: Some(ContentType::Video),
@@ -200,6 +201,7 @@ fn static_vod_mpd_roundtrip() {
                     availability_time_offset: None,
                     availability_time_complete: None,
                     timeline: Vec::new(),
+                    ..Default::default()
                 }),
                 representations: vec![
                     Representation {
@@ -254,6 +256,7 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
         base_url: None,
         service_descriptions: vec![ServiceDescription {
             id: 0,
+            scopes: Vec::new(),
             latencies: vec![Latency {
                 reference_id: None,
                 target_ms: Some(750),
@@ -271,6 +274,7 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
             duration: None,
             base_url: None,
             segment_template: None,
+            service_descriptions: Vec::new(),
             adaptation_sets: vec![AdaptationSet {
                 id: Some(0),
                 content_type: Some(ContentType::Video),
@@ -310,15 +314,17 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
                             timeline: vec![
                                 SegmentTimelineEntry {
                                     t: Some(20_000),
-                                    d: 2000,
-                                    r: None,
+                                    d: Some(2000),
+                                    ..Default::default()
                                 },
                                 SegmentTimelineEntry {
                                     t: Some(22_000),
-                                    d: 2000,
+                                    d: Some(2000),
                                     r: Some(1),
+                                    ..Default::default()
                                 },
                             ],
+                            ..Default::default()
                         }),
                     },
                     Representation {
@@ -345,9 +351,10 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
                             availability_time_complete: Some(false),
                             timeline: vec![SegmentTimelineEntry {
                                 t: Some(20_000),
-                                d: 2000,
-                                r: None,
+                                d: Some(2000),
+                                ..Default::default()
                             }],
+                            ..Default::default()
                         }),
                     },
                 ],
@@ -1017,10 +1024,20 @@ fn template_cannot_combine_duration_and_timeline_across_levels() {
                 error,
                 DashFormatError::InvalidAttribute {
                     name: "SegmentTemplate@duration",
+                    byte_offset,
                     ..
-                }
+                } if byte_offset == mixed.find("2")
             ));
         }
+        let path = if key == "timescale" {
+            "period[0].segment_template.duration"
+        } else {
+            "period[0].adaptation_sets[0].representations[0].segment_template.duration"
+        };
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        assert_eq!(report.tree.diagnostics[0].span, node.span);
         assert!(report.tree.find_by_path("period[0].adaptation_sets[0].representations[0].segment_template.timeline_entry[0].d").is_some());
     }
     let mut mpd = Mpd::parse(xml).unwrap();
@@ -1032,6 +1049,81 @@ fn template_cannot_combine_duration_and_timeline_across_levels() {
             ..
         })
     ));
+}
+
+#[test]
+fn inherited_timeline_conflict_marks_only_the_actual_duration_token() {
+    use wire_codec::{BitHit, InspectTextReader, PlainTextReader, TextCursor};
+
+    let xml = r#"<MPD profiles="p" minBufferTime="PT1S"><Period id="前">
+      <AdaptationSet><SegmentTemplate duration="&#50;"/></AdaptationSet>
+      <AdaptationSet><SegmentTemplate><SegmentTimeline><S d="2"/></SegmentTimeline></SegmentTemplate>
+        <Representation id="r" bandwidth="2"><SegmentTemplate duration="&#50;"/></Representation>
+      </AdaptationSet></Period></MPD>"#;
+    let mut plain = PlainTextReader::new(xml);
+    let mut traced = InspectTextReader::new_root(Mpd::SCHEMA.root, xml);
+    let error = Mpd::decode_text(&mut plain).unwrap_err();
+    let result = Mpd::decode_text(&mut traced);
+    assert_eq!(plain.current_offset(), traced.current_offset());
+    let report = traced.finish(result);
+    for err in [error, report.parsed.unwrap_err()] {
+        assert!(matches!(
+            err,
+            DashFormatError::InvalidAttribute { name: "SegmentTemplate@duration", byte_offset, .. }
+                if byte_offset == xml.rfind("&#50;")
+        ));
+    }
+    for path in [
+        "period[0].adaptation_sets[0].segment_template.duration",
+        "period[0].adaptation_sets[1].segment_template.timeline_entry[0].d",
+    ] {
+        assert_eq!(
+            report.tree.find_by_path(path).unwrap().status,
+            NodeStatus::Ok
+        );
+    }
+    let node = report
+        .tree
+        .find_by_path("period[0].adaptation_sets[1].representations[0].segment_template.duration")
+        .unwrap();
+    assert_eq!(node.status, NodeStatus::Invalid);
+    assert_eq!(&xml[node.span.byte_range()], "&#50;");
+    assert_eq!(
+        report.tree.node_at_bit(node.span.start),
+        BitHit::Node(node.id)
+    );
+    assert_eq!(report.tree.diagnostics.len(), 1);
+    assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+    assert_eq!(report.tree.diagnostics[0].span, node.span);
+}
+
+#[test]
+fn empty_segment_timeline_is_not_an_omitted_timing_declaration() {
+    for timeline in [
+        "<SegmentTimeline/>",
+        "<SegmentTimeline>  </SegmentTimeline>",
+        r#"<SegmentTimeline><Pattern id="1"><P d="2"/></Pattern></SegmentTimeline>"#,
+    ] {
+        for duration in ["", r#"duration="2""#] {
+            let xml = format!(
+                r#"<MPD profiles="p" minBufferTime="PT1S"><Period id="分段"><SegmentTemplate {duration}>{timeline}</SegmentTemplate></Period></MPD>"#
+            );
+            let report = Mpd::inspect_text(&xml);
+            for error in [Mpd::parse(&xml).unwrap_err(), report.parsed.unwrap_err()] {
+                assert!(matches!(
+                    error,
+                    DashFormatError::InvalidAttribute { name: "SegmentTimeline", byte_offset, .. }
+                        if byte_offset == xml.find("SegmentTimeline")
+                ));
+            }
+            let diagnostic = &report.tree.diagnostics[0];
+            assert_eq!(&xml[diagnostic.span.byte_range()], "SegmentTimeline");
+            assert_eq!(
+                report.tree.get(diagnostic.node_id).unwrap().status,
+                NodeStatus::Invalid
+            );
+        }
+    }
 }
 
 #[test]
@@ -1106,7 +1198,7 @@ fn period_segment_template_hierarchy_inheritance_and_inspect_roundtrip() {
     assert_eq!(inherited.availability_time_offset, Some(1.5));
     assert_eq!(inherited.availability_time_complete, Some(false));
     assert_eq!(inherited.timeline.len(), 1);
-    assert_eq!(inherited.timeline[0].d, 180_000);
+    assert_eq!(inherited.timeline[0].d, Some(180_000));
 
     let overridden = SegmentTemplate::resolve_hierarchy(
         period.segment_template.as_ref(),
@@ -1125,7 +1217,7 @@ fn period_segment_template_hierarchy_inheritance_and_inspect_roundtrip() {
         overridden.media.as_deref(),
         Some("$RepresentationID$/seg_$Number$.m4s")
     );
-    assert_eq!(overridden.timeline[0].d, 2);
+    assert_eq!(overridden.timeline[0].d, Some(2));
 }
 
 #[test]
@@ -1326,6 +1418,156 @@ fn service_description_id_is_numeric_and_required_in_the_sixth_edition() {
 }
 
 #[test]
+fn service_names_are_resolved_in_their_xml_namespace() {
+    let input = r#"<d:MPD xmlns:d="urn:mpeg:dash:schema:mpd:2011" xmlns:x="urn:test:other" profiles="p" minBufferTime="PT1S">
+  <d:ServiceDescription id="7">
+    <d:Latency target="800"/>
+    <x:Latency referenceId="special"/>
+    <Latency xmlns="urn:test:other" target="invalid"/>
+    <d:Latency xmlns:d="urn:test:other" target="invalid"/>
+  </d:ServiceDescription>
+  <d:Period><d:ServiceDescription id="8"><d:Latency target="1800"/></d:ServiceDescription></d:Period>
+  <x:ServiceDescription value="x"/>
+</d:MPD>"#;
+    let report = Mpd::inspect_text(input);
+    let parsed = parse_mpd(input).unwrap();
+    assert_eq!(report.parsed.unwrap(), parsed);
+    assert_eq!(parsed.service_descriptions.len(), 1);
+    assert_eq!(parsed.service_descriptions[0].latencies.len(), 1);
+    for (path, expected) in [
+        ("service_description[0].latency[0].target_ms", "800"),
+        (
+            "service_description[0].unknown_element[0]",
+            r#"<x:Latency referenceId="special"/>"#,
+        ),
+        (
+            "service_description[0].unknown_element[1]",
+            r#"<Latency xmlns="urn:test:other" target="invalid"/>"#,
+        ),
+        (
+            "service_description[0].unknown_element[2]",
+            r#"<d:Latency xmlns:d="urn:test:other" target="invalid"/>"#,
+        ),
+        (
+            "period[0].service_description[0].latency[0].target_ms",
+            "1800",
+        ),
+        ("unknown_element[0]", r#"<x:ServiceDescription value="x"/>"#),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing {path}"));
+        assert_eq!(&input[node.span.byte_range()], expected);
+        assert_eq!(node.status, NodeStatus::Ok);
+    }
+    let foreign = r#"<MPD xmlns="urn:foreign" profiles="p" minBufferTime="PT1S"/>"#;
+    assert!(matches!(
+        parse_mpd(foreign),
+        Err(DashFormatError::UnexpectedTag { .. })
+    ));
+}
+
+#[test]
+fn period_service_descriptions_keep_scope_and_share_the_document_id_space() {
+    let input = r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="p" minBufferTime="PT1S">
+  <ServiceDescription id="7"><Scope schemeIdUri="urn:test:player" value="a&amp;b"/><Latency target="800"/></ServiceDescription>
+  <Period id="p0"><SegmentTemplate duration="2"/><ServiceDescription id="8"><Scope schemeIdUri="urn:test:player" value="a&amp;b"/><Latency target="1800"/></ServiceDescription><AdaptationSet/></Period>
+  <Period id="p1"><ServiceDescription id="9"/></Period>
+</MPD>"#;
+    let parsed = parse_mpd(input).unwrap();
+    let output = parsed.try_to_xml().unwrap();
+    assert_eq!(output.matches("<ServiceDescription ").count(), 3);
+    assert_eq!(
+        output
+            .matches(r#"<Scope schemeIdUri="urn:test:player" value="a&amp;b"/>"#)
+            .count(),
+        2
+    );
+    assert!(output.find("<SegmentTemplate").unwrap() < output.find(r#"id="8""#).unwrap());
+    assert!(output.find(r#"target="1800""#).unwrap() < output.find("<AdaptationSet").unwrap());
+    assert_eq!(Mpd::inspect_text(&output).parsed.unwrap(), parsed);
+
+    for (old_id, new_id, period) in [("8", "007", 0), ("9", "008", 1)] {
+        let bad = input.replace(&format!("id=\"{old_id}\""), &format!("id=\"{new_id}\""));
+        let report = Mpd::inspect_text(&bad);
+        for error in [parse_mpd(&bad).unwrap_err(), report.parsed.unwrap_err()] {
+            assert!(
+                matches!(error, DashFormatError::InvalidAttribute { name:"ServiceDescription@id", byte_offset, .. } if byte_offset==bad.find(new_id))
+            );
+        }
+        let node = report
+            .tree
+            .find_by_path(&format!("period[{period}].service_description[0].id"))
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(&bad[node.span.byte_range()], new_id);
+    }
+    let missing = input.replace(r#"<ServiceDescription id="9"/>"#, "<ServiceDescription/>");
+    assert!(matches!(
+        parse_mpd(&missing),
+        Err(DashFormatError::MissingAttribute {
+            element: "ServiceDescription",
+            name: "id"
+        })
+    ));
+    let mut duplicate = parsed.clone();
+    duplicate.periods[1].service_descriptions[0].id = 8;
+    assert!(matches!(
+        duplicate.try_to_xml(),
+        Err(DashFormatError::InvalidAttribute {
+            name: "ServiceDescription@id",
+            byte_offset: None,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn period_service_scope_preserves_raw_and_decoded_descriptor_attributes() {
+    let input = r#"<MPD profiles="p" minBufferTime="PT1S"><Period><ServiceDescription id="5"><Scope schemeIdUri="urn:player" value="a&amp;b" id="scope1"/><Scope schemeIdUri="urn:other"/></ServiceDescription></Period></MPD>"#;
+    let report = Mpd::inspect_text(input);
+    let mut parsed = parse_mpd(input).unwrap();
+    assert_eq!(report.parsed.unwrap(), parsed);
+    let scopes = &parsed.periods[0].service_descriptions[0].scopes;
+    assert_eq!(scopes.len(), 2);
+    assert_eq!(scopes[0].value.as_deref(), Some("a&b"));
+    assert_eq!(scopes[0].id.as_deref(), Some("scope1"));
+    assert_eq!(scopes[1].scheme_id_uri, "urn:other");
+    assert_eq!(scopes[1].value, None);
+    assert_eq!(parse_mpd(&parsed.try_to_xml().unwrap()).unwrap(), parsed);
+    let node = report
+        .tree
+        .find_by_path("period[0].service_description[0].scope[0].value")
+        .unwrap();
+    assert_eq!(&input[node.span.byte_range()], "a&amp;b");
+    assert_eq!(
+        report.tree.node_at_bit(node.span.start),
+        wire_codec::BitHit::Node(node.id)
+    );
+    assert_eq!(node.status, NodeStatus::Ok);
+    let missing = input.replace(r#" schemeIdUri="urn:player""#, "");
+    assert!(matches!(
+        parse_mpd(&missing),
+        Err(DashFormatError::MissingAttribute {
+            element: "Scope",
+            name: "schemeIdUri"
+        })
+    ));
+    parsed.periods[0].service_descriptions[0].scopes[0]
+        .scheme_id_uri
+        .clear();
+    assert!(matches!(
+        parsed.try_to_xml(),
+        Err(DashFormatError::InvalidAttribute {
+            name: "Scope@schemeIdUri",
+            byte_offset: None,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn service_ids_are_unique_and_all_latency_targets_survive_roundtrip() {
     let xml = r#"<MPD profiles="p" minBufferTime="PT1S"><ServiceDescription id="7"><Latency referenceId="5" min="150" target="200"/><Latency referenceId="6" target="800" max="900"/></ServiceDescription><ServiceDescription id="8"/><Period/></MPD>"#;
     let report = Mpd::inspect_text(xml);
@@ -1390,7 +1632,7 @@ fn advanced_timing_is_not_scheduled_as_sequential_constant_duration_segments() {
     use wire_codec::RefRole;
     for (attributes, name, path, value) in [
         (r#"p="7""#, "S@p", "p", "7"),
-        (r#"d="50" pE="0""#, "S@pE", "pE", "0"),
+        (r#"p="7" pE="0""#, "S@p", "pE", "0"),
         (r#"ssp="7""#, "S@ssp", "ssp", "7"),
         (r#"d="50" k="2""#, "S@k", "k", "2"),
         (r#"d="50" n="4294967296""#, "S@n", "n", "4294967296"),
@@ -1399,13 +1641,17 @@ fn advanced_timing_is_not_scheduled_as_sequential_constant_duration_segments() {
             r#"<MPD profiles="p" minBufferTime="PT1S"><Period><SegmentTemplate><SegmentTimeline><Pattern id="7"><P d="50"/><P d="51"/></Pattern><S t="0" {attributes}/></SegmentTimeline></SegmentTemplate></Period></MPD>"#
         );
         let report = Mpd::inspect_text(&xml);
-        for err in [report.parsed.unwrap_err(), Mpd::parse(&xml).unwrap_err()] {
-            assert!(
-                matches!(err, DashFormatError::UnsupportedTimelineAttribute {
-                name: actual, byte_offset,
-            } if actual == name && byte_offset == xml.rfind(value))
-            );
-        }
+        let mpd = report.parsed.unwrap();
+        assert_eq!(mpd, Mpd::parse(&xml).unwrap());
+        assert_eq!(Mpd::parse(&mpd.try_to_xml().unwrap()).unwrap(), mpd);
+        let template = mpd.periods[0].segment_template.as_ref().unwrap();
+        let attr = format!("{}=\"", name.strip_prefix("S@").unwrap());
+        let position = xml.rfind(&attr).unwrap() + attr.len();
+        assert!(matches!(
+            template.validate_sequential_timing(),
+            Err(DashFormatError::UnsupportedTimelineAttribute { name: actual, byte_offset })
+                if actual == name && byte_offset == Some(position)
+        ));
         let node = report
             .tree
             .find_by_path(&format!(
@@ -1413,7 +1659,22 @@ fn advanced_timing_is_not_scheduled_as_sequential_constant_duration_segments() {
             ))
             .unwrap();
         assert_eq!(&xml[node.span.byte_range()], value);
-        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.status, NodeStatus::Ok);
+        assert_eq!(
+            node.value,
+            wire_codec::SyntaxValue::UInt(value.parse().unwrap())
+        );
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            wire_codec::BitHit::Node(node.id)
+        );
+        assert!(report.tree.diagnostics.is_empty());
+        let run = report
+            .tree
+            .find_by_path("period[0].segment_template.patterns[0].runs[1].d")
+            .unwrap();
+        assert_eq!(run.value, wire_codec::SyntaxValue::UInt(51));
+        assert_eq!(&xml[run.span.byte_range()], "51");
         assert!(
             node.semantics()
                 .refs()
@@ -1430,24 +1691,158 @@ fn advanced_timing_is_not_scheduled_as_sequential_constant_duration_segments() {
 }
 
 #[test]
+fn fixed_sequence_attributes_keep_source_tokens_and_inherit_independently() {
+    use wire_codec::{BitHit, SyntaxValue};
+
+    let xml = r#"<MPD profiles="p" minBufferTime="PT1S"><Period id="分段">
+      <SegmentTemplate duration="2" k="4294967298" endNumber="18446744073709551615"/>
+      <AdaptationSet><SegmentTemplate endSubNumber="429496729&#55;"/>
+        <Representation id="r" bandwidth="2"><SegmentTemplate media="$Number$-$SubNumber$.m4s"/></Representation>
+      </AdaptationSet></Period></MPD>"#;
+    let report = Mpd::inspect_text(xml);
+    let mpd = report.parsed.unwrap();
+    assert_eq!(Mpd::parse(xml).unwrap(), mpd);
+    assert_eq!(Mpd::parse(&mpd.try_to_xml().unwrap()).unwrap(), mpd);
+    let period = &mpd.periods[0];
+    let set = &period.adaptation_sets[0];
+    let template = SegmentTemplate::resolve_hierarchy(
+        period.segment_template.as_ref(),
+        set.segment_template.as_ref(),
+        set.representations[0].segment_template.as_ref(),
+    )
+    .unwrap();
+    assert_eq!(template.k, Some(4_294_967_298));
+    assert_eq!(template.end_number, Some(u64::MAX));
+    assert_eq!(template.end_sub_number, Some(4_294_967_297));
+    assert!(matches!(
+        template.validate_sequential_timing(),
+        Err(DashFormatError::UnsupportedTimelineAttribute {
+            name: "SegmentTemplate@k", byte_offset,
+        }) if byte_offset == xml.find("4294967298")
+    ));
+    for (path, raw, value) in [
+        ("segment_template.k", "4294967298", 4_294_967_298),
+        (
+            "segment_template.endNumber",
+            "18446744073709551615",
+            u64::MAX,
+        ),
+        (
+            "adaptation_sets[0].segment_template.endSubNumber",
+            "429496729&#55;",
+            4_294_967_297,
+        ),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(&format!("period[0].{path}"))
+            .unwrap();
+        assert_eq!(&xml[node.span.byte_range()], raw);
+        assert_eq!(node.value, SyntaxValue::UInt(value));
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+    }
+}
+
+#[test]
+fn timeline_extensions_do_not_shadow_standard_entries_or_patterns() {
+    let xml = r#"<MPD xmlns:d="urn:mpeg:dash:schema:mpd:2011" xmlns:x="urn:other" profiles="p" minBufferTime="PT1S">
+      <Period><SegmentTemplate x:k="2"><x:SegmentTimeline/><d:SegmentTimeline>
+        <x:Pattern/><d:Pattern id="7"><x:P/><d:P d="1" r="1" k="2"/></d:Pattern>
+        <x:S d="2" k="2"/><d:S p="7" pE="0"/>
+      </d:SegmentTimeline></SegmentTemplate></Period></MPD>"#;
+    let report = Mpd::inspect_text(xml);
+    let mpd = report.parsed.unwrap();
+    assert_eq!(Mpd::parse(xml).unwrap(), mpd);
+    let template = mpd.periods[0].segment_template.as_ref().unwrap();
+    assert_eq!(template.k, None);
+    assert_eq!(template.patterns.len(), 1);
+    assert_eq!(template.patterns[0].runs.len(), 1);
+    assert_eq!(template.patterns[0].runs[0].k, Some(2));
+    assert_eq!(template.timeline.len(), 1);
+    assert_eq!(template.timeline[0].p, Some(7));
+    assert_eq!(template.timeline[0].d, None);
+    for (path, raw) in [
+        ("unknown_element[0]", "<x:SegmentTimeline/>"),
+        ("unknown_element[1]", "<x:Pattern/>"),
+        ("patterns[0].unknown_element[0]", "<x:P/>"),
+        ("patterns[0].runs[0].k", "2"),
+        ("timeline_entry[0].p", "7"),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(&format!("period[0].segment_template.{path}"))
+            .unwrap();
+        assert_eq!(&xml[node.span.byte_range()], raw);
+    }
+}
+
+#[test]
+fn malformed_sequence_fields_fail_on_their_own_values() {
+    for (element, name, path) in [
+        (r#"<S d="2" pE="0"/>"#, "S@pE", "timeline_entry[0].pE"),
+        (r#"<S d="2" p="7"/>"#, "S@p", "timeline_entry[0].p"),
+        (r#"<S d="2" k="0"/>"#, "S@k", "timeline_entry[0].k"),
+        (r#"<S d="2" k="4294967296"/>"#, "S@k", "timeline_entry[0].k"),
+        (
+            r#"<Pattern id="7"><P d="2" k="0"/></Pattern><S p="7"/>"#,
+            "P@k",
+            "patterns[0].runs[0].k",
+        ),
+    ] {
+        let xml = format!(
+            r#"<MPD profiles="p" minBufferTime="PT1S"><Period><SegmentTemplate><SegmentTimeline>{element}</SegmentTimeline></SegmentTemplate></Period></MPD>"#
+        );
+        let report = Mpd::inspect_text(&xml);
+        let node = report
+            .tree
+            .find_by_path(&format!("period[0].segment_template.{path}"))
+            .unwrap();
+        for err in [Mpd::parse(&xml).unwrap_err(), report.parsed.unwrap_err()] {
+            assert!(matches!(
+                err,
+                DashFormatError::InvalidAttribute { name: field, byte_offset, .. }
+                | DashFormatError::InvalidNumber { context: field, byte_offset, .. }
+                    if field == name && byte_offset == Some(node.span.byte_range().start)
+            ));
+        }
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(report.tree.diagnostics.len(), 1);
+        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        assert_eq!(report.tree.diagnostics[0].span, node.span);
+    }
+}
+
+#[test]
 fn final_segment_number_is_not_ignored_and_unit_sequences_keep_plain_timing() {
     let xml = r#"<MPD profiles="p" minBufferTime="PT1S"><Period><SegmentTemplate endNumber="4294967296"><SegmentTimeline><S t="0" d="2" k="1"/></SegmentTimeline></SegmentTemplate></Period></MPD>"#;
     let report = Mpd::inspect_text(xml);
-    for err in [report.parsed.unwrap_err(), Mpd::parse(xml).unwrap_err()] {
-        assert!(
-            matches!(err, DashFormatError::UnsupportedTimelineAttribute {
+    let mpd = report.parsed.unwrap();
+    assert_eq!(mpd, Mpd::parse(xml).unwrap());
+    assert_eq!(Mpd::parse(&mpd.try_to_xml().unwrap()).unwrap(), mpd);
+    let template = mpd.periods[0].segment_template.as_ref().unwrap();
+    assert!(matches!(
+        template.validate_sequential_timing(),
+        Err(DashFormatError::UnsupportedTimelineAttribute {
             name: "SegmentTemplate@endNumber", byte_offset,
-        } if byte_offset == xml.find("4294967296"))
-        );
-    }
+        }) if byte_offset == xml.find("4294967296")
+    ));
     let node = report
         .tree
         .find_by_path("period[0].segment_template.endNumber")
         .unwrap();
-    assert_eq!(node.status, NodeStatus::Invalid);
+    assert_eq!(node.status, NodeStatus::Ok);
     assert_eq!(&xml[node.span.byte_range()], "4294967296");
     let xml = xml.replace(r#" endNumber="4294967296""#, "");
     let report = Mpd::inspect_text(&xml);
+    report.parsed.as_ref().unwrap().periods[0]
+        .segment_template
+        .as_ref()
+        .unwrap()
+        .validate_sequential_timing()
+        .unwrap();
     assert_eq!(report.parsed.unwrap(), Mpd::parse(&xml).unwrap());
     let node = report
         .tree

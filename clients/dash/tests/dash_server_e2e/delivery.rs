@@ -1,5 +1,77 @@
 use super::*;
 
+#[tokio::test]
+async fn ordered_sequence_is_rejected_before_fetch_or_delivers_all_four_regular_segments() {
+    use dash_client::errors::DashClientError;
+    use dash_formats::errors::DashFormatError;
+
+    let (init, segments) = build_video_only_dash_segments(&[(10, 10); 4]);
+    assert_eq!(segments.len(), 4);
+    let manifest = br#"<MPD type="static" minBufferTime="PT1S" profiles="live" mediaPresentationDuration="PT4S">
+      <Period><AdaptationSet contentType="video">
+        <SegmentTemplate initialization="init.mp4" media="$RepresentationID$-$Number$.m4s"/>
+        <Representation id="regular" bandwidth="100"><SegmentTemplate duration="1"/></Representation>
+        <Representation id="sequence" bandwidth="200"><SegmentTemplate duration="2" k="2"/></Representation>
+      </AdaptationSet></Period></MPD>"#;
+    for preferred in [Some("sequence".to_owned()), None] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/manifest.mpd",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let mut responses: Vec<(&str, &[u8])> = vec![("/manifest.mpd", manifest)];
+        if preferred.is_none() {
+            responses.extend([
+                ("/init.mp4", init.as_ref()),
+                ("/regular-1.m4s", segments[0].as_ref()),
+                ("/regular-2.m4s", segments[1].as_ref()),
+                ("/regular-3.m4s", segments[2].as_ref()),
+                ("/regular-4.m4s", segments[3].as_ref()),
+            ]);
+        }
+        let (mut sink, mut rx) = frame_channel(64);
+        let client = DashClient::<NativeHttp1Backend>::new(DashClientConfig {
+            preferred_layer: preferred.clone(),
+            session: SessionOptions::ordered(),
+            ..Default::default()
+        });
+        let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                client_utils::http::serve_get_responses(listener, &responses),
+                client.pull_into_sink(&url, &mut sink)
+            )
+        })
+        .await
+        .unwrap();
+        drop(sink);
+        let mut times = Vec::new();
+        while let Some(item) = rx.next().await {
+            if matches!(item.frame, MediaFrame::Video { .. }) {
+                times.push(item.frame.get_decode_timestamp_ns());
+            }
+        }
+        if preferred.is_some() {
+            let error = result.unwrap_err();
+            assert!(matches!(error, DashClientError::DashFormat(_)));
+            assert!(matches!(
+                yams_diagnostics::find_source::<DashFormatError>(&error),
+                Some(DashFormatError::UnsupportedTimelineAttribute {
+                    name: "SegmentTemplate@k",
+                    ..
+                })
+            ));
+            assert!(times.is_empty());
+        } else {
+            result.unwrap();
+            assert_eq!(
+                times,
+                (0..40).map(|i| i * 100_000_000u64).collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
 async fn pull_segment(
     sink: &mut impl client_utils::sink::FrameSink,
     malformed_tail: bool,

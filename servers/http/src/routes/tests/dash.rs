@@ -838,7 +838,7 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
         .timeline;
     for pair in tl.windows(2) {
         assert_eq!(
-            pair[0].t.unwrap() + pair[0].d,
+            pair[0].t.unwrap() + pair[0].d.unwrap(),
             pair[1].t.unwrap(),
             "SegmentTimeline must be contiguous without rounding gaps or overlaps"
         );
@@ -909,7 +909,7 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
     let first_t = static_tpl.timeline[0].t.unwrap();
     assert!(first_t > 0, "expected evicted window with first_t > 0");
     assert_eq!(static_tpl.presentation_time_offset, Some(first_t));
-    let retained_sum_ms: u64 = static_tpl.timeline.iter().map(|e| e.d).sum();
+    let retained_sum_ms: u64 = static_tpl.timeline.iter().map(|e| e.d.unwrap()).sum();
     let mpd_dur_ms = (static_mpd
         .media_presentation_duration
         .unwrap()

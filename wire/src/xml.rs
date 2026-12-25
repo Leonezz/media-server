@@ -5,9 +5,10 @@
 use std::{borrow::Cow, collections::HashSet, fmt};
 
 use quick_xml::{
-    Reader,
+    NsReader,
     errors::IllFormedError,
     events::{BytesStart, Event},
+    name::{QName, ResolveResult},
 };
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame, reason, with_context};
@@ -76,8 +77,8 @@ pub struct StartTag<'a> {
     pub self_closing: bool,
 }
 
-impl StartTag<'_> {
-    pub fn local_name(&self) -> &str {
+impl<'a> StartTag<'a> {
+    pub fn local_name(&self) -> &'a str {
         self.name.rsplit(':').next().unwrap_or(self.name)
     }
 }
@@ -204,7 +205,7 @@ fn xml_space(ch: char) -> bool {
 }
 
 pub struct XmlReader<'a> {
-    reader: Reader<&'a [u8]>,
+    reader: NsReader<&'a [u8]>,
     input: &'a str,
     position: usize,
     depth: usize,
@@ -222,7 +223,7 @@ impl<'a> XmlReader<'a> {
         comment: FieldSpec,
     ) -> Self {
         let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-        let mut reader = Reader::from_str(input);
+        let mut reader = NsReader::from_str(input);
         reader.config_mut().enable_all_checks(true);
         Self {
             reader,
@@ -399,6 +400,26 @@ impl<'a> XmlReader<'a> {
             ))
     }
 
+    /// Resolve the current element while its own namespace declarations are in
+    /// scope. An element without a prefix or a default binding has no namespace.
+    pub fn element_namespace(&self, tag: &StartTag<'_>) -> Result<Option<Cow<'_, str>>> {
+        self.current_start(tag)?;
+        match self
+            .reader
+            .resolver()
+            .resolve_element(QName(tag.name.as_bytes()))
+            .0
+        {
+            ResolveResult::Unbound => Ok(None),
+            ResolveResult::Bound(ns) => {
+                let raw = std::str::from_utf8(ns.into_inner())
+                    .map_err(|_| invalid("invalid namespace encoding"))?;
+                unescape(raw).map(Some)
+            }
+            ResolveResult::Unknown(_) => Err(invalid("unbound element prefix")),
+        }
+    }
+
     /// Unknown extensions use the same token, depth, and attribute checks as known elements.
     pub fn skip(
         &mut self,
@@ -485,6 +506,40 @@ mod tests {
         );
         assert!(xml.skip(&mut cursor, &child, field).is_err());
         assert_eq!(xml.remaining(), "<end/></root>");
+    }
+
+    #[test]
+    fn element_namespace_follows_the_current_tag_and_nested_rebindings() {
+        let input = r#"<root xmlns="urn:a&amp;b" xmlns:p="urn:outer"><p:x xmlns:p="urn:inner"><x xmlns=""/></p:x><p:x/><x/><unbound:x/></root>"#;
+        let field = XmlTest::F.token;
+        let mut xml = XmlReader::new(input, 3, field, field);
+        let mut cursor = PlainTextReader::new(input);
+        let root = xml.next_child(&mut cursor, field).unwrap().unwrap();
+        assert_eq!(
+            xml.element_namespace(&root).unwrap().as_deref(),
+            Some("urn:a&b")
+        );
+        let nested = xml.next_child(&mut cursor, field).unwrap().unwrap();
+        assert_eq!(
+            xml.element_namespace(&nested).unwrap().as_deref(),
+            Some("urn:inner")
+        );
+        assert!(xml.element_namespace(&root).is_err());
+        let unqualified = xml.next_child(&mut cursor, field).unwrap().unwrap();
+        assert_eq!(xml.element_namespace(&unqualified).unwrap(), None);
+        assert!(xml.next_child(&mut cursor, field).unwrap().is_none());
+        for expected in ["urn:outer", "urn:a&b"] {
+            let child = xml.next_child(&mut cursor, field).unwrap().unwrap();
+            assert_eq!(
+                xml.element_namespace(&child).unwrap().as_deref(),
+                Some(expected)
+            );
+        }
+        let bad = xml.next_child(&mut cursor, field).unwrap().unwrap();
+        assert!(matches!(
+            xml.element_namespace(&bad),
+            Err(XmlError::Invalid("unbound element prefix"))
+        ));
     }
 
     #[test]

@@ -641,18 +641,19 @@ async fn assert_low_fps_timeline(missing: Option<u64>) {
     assert_eq!(tpl.timescale, 1000);
     assert_eq!(tpl.timeline.len(), media_eos.segments.len());
     for (entry, segment) in tpl.timeline.iter().zip(&media_eos.segments) {
-        assert_eq!(entry.d, (segment.duration * 1000.0).round() as u64);
+        let duration = entry.d.unwrap();
+        assert_eq!(duration, (segment.duration * 1000.0).round() as u64);
         assert!(
-            entry.d <= 10_000,
+            duration <= 10_000,
             "MPD segment duration {} ms exceeded 10000 ms ceiling in:\n{mpd_raw}",
-            entry.d
+            duration
         );
     }
 
     let boundary = tpl
         .timeline
         .iter()
-        .map(|s| (s.t.unwrap(), s.d))
+        .map(|s| (s.t.unwrap(), s.d.unwrap()))
         .collect::<Vec<_>>();
     if missing.is_some() {
         assert_eq!(boundary, [(0, 9900), (10_560, 1320)]);

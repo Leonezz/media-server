@@ -395,19 +395,22 @@ struct TimelineEvalContext {
     live_end: Option<u64>,
 }
 
-fn resolve_timeline_entry_count(
+fn resolve_timeline_run(
     tpl: &SegmentTemplate,
     idx: usize,
     t0: u64,
     ctx: TimelineEvalContext,
-) -> DashClientResult<u64> {
+) -> DashClientResult<(u64, u64)> {
     let entry = &tpl.timeline[idx];
-    if entry.d == 0 {
-        return Err(DashClientError::InvalidManifest(
+    // Selection rejects pattern references before expansion. Only explicit,
+    // positive durations can participate in the two arithmetic passes below.
+    let d = entry
+        .d
+        .filter(|&d| d != 0)
+        .ok_or(DashClientError::InvalidManifest(
             ManifestError::ZeroEntryDuration,
-        ));
-    }
-    match entry.r {
+        ))?;
+    let count = match entry.r {
         None | Some(0) => Ok(1),
         Some(r) if r > 0 => (r as u64)
             .checked_add(1)
@@ -430,9 +433,9 @@ fn resolve_timeline_entry_count(
                 closed_tail = ctx.period_end.is_some();
                 match ctx.period_end {
                     Some(pe) => Some(pe),
-                    None => Some(t0.checked_add(entry.d).ok_or(
-                        DashClientError::InvalidManifest(ManifestError::EntryEndOverflow),
-                    )?),
+                    None => Some(t0.checked_add(d).ok_or(DashClientError::InvalidManifest(
+                        ManifestError::EntryEndOverflow,
+                    ))?),
                 }
             } else if let Some(le) = ctx.live_end {
                 closed_tail = ctx.period_end.is_some_and(|pe| le >= pe);
@@ -443,20 +446,18 @@ fn resolve_timeline_entry_count(
                 closed_tail = true;
                 Some(pe)
             } else {
-                Some(
-                    t0.checked_add(entry.d)
-                        .ok_or(DashClientError::InvalidManifest(
-                            ManifestError::EntryEndOverflow,
-                        ))?,
-                )
+                Some(t0.checked_add(d).ok_or(DashClientError::InvalidManifest(
+                    ManifestError::EntryEndOverflow,
+                ))?)
             };
             Ok(match end_ticks {
-                Some(end_t) if closed_tail && end_t > t0 => (end_t - t0).div_ceil(entry.d),
-                Some(end_t) if end_t > t0 => (end_t - t0) / entry.d,
+                Some(end_t) if closed_tail && end_t > t0 => (end_t - t0).div_ceil(d),
+                Some(end_t) if end_t > t0 => (end_t - t0) / d,
                 _ => 0,
             })
         }
-    }
+    }?;
+    Ok((count, d))
 }
 
 /// Availability is a moving window. A published or inferable tail survives
@@ -547,14 +548,14 @@ pub(super) fn expand_available_segments(
         let mut timeline_end_ticks = first_t0;
         for (idx, entry) in tpl.timeline.iter().enumerate() {
             let t0 = entry.t.or(scan_cur_t).unwrap_or(pto);
-            let count = resolve_timeline_entry_count(tpl, idx, t0, eval_ctx)?;
+            let (count, d) = resolve_timeline_run(tpl, idx, t0, eval_ctx)?;
             if count == 0 {
                 scan_cur_t = Some(t0);
                 timeline_end_ticks = timeline_end_ticks.max(t0);
                 continue;
             }
             let span = count
-                .checked_mul(entry.d)
+                .checked_mul(d)
                 .ok_or(DashClientError::InvalidManifest(
                     ManifestError::TimelineDurationOverflow,
                 ))?;
@@ -640,12 +641,12 @@ pub(super) fn expand_available_segments(
         let mut cur_t: Option<u64> = None;
         for (idx, entry) in tpl.timeline.iter().enumerate() {
             let t0 = entry.t.or(cur_t).unwrap_or(pto);
-            let count = resolve_timeline_entry_count(tpl, idx, t0, eval_ctx)?;
+            let (count, d) = resolve_timeline_run(tpl, idx, t0, eval_ctx)?;
             if count == 0 {
                 cur_t = Some(t0);
                 continue;
             }
-            let next_cur_t = t0 + count * entry.d;
+            let next_cur_t = t0 + count * d;
             let next_num = num + count;
 
             let first_i = match window_start_ticks {
@@ -653,7 +654,7 @@ pub(super) fn expand_available_segments(
                     if next_cur_t <= ws {
                         count
                     } else {
-                        ((ws - t0) / entry.d).min(count)
+                        ((ws - t0) / d).min(count)
                     }
                 }
                 _ => 0,
@@ -665,8 +666,8 @@ pub(super) fn expand_available_segments(
                 out.reserve(reserve_n);
                 let is_open_tail = entry.r.is_some_and(|r| r < 0) && idx + 1 == tpl.timeline.len();
                 for i in first_i..count {
-                    let raw_time = t0 + i * entry.d;
-                    let mut raw_end = raw_time + entry.d;
+                    let raw_time = t0 + i * d;
+                    let mut raw_end = raw_time + d;
                     if is_open_tail
                         && let Some(pe) = period_end
                         && pe > raw_time

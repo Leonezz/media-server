@@ -224,6 +224,7 @@ fn build_mpd(
                     availability_time_offset: ato,
                     availability_time_complete: live.then_some(false),
                     timeline: snap.timeline,
+                    ..Default::default()
                 }),
             })
         })
@@ -280,6 +281,7 @@ fn build_mpd(
         } else {
             vec![ServiceDescription {
                 id: 0,
+                scopes: Vec::new(),
                 latencies: vec![Latency {
                     reference_id: None,
                     target_ms: Some(part_target_ms.saturating_mul(3).max(500)),
@@ -302,6 +304,7 @@ fn build_mpd(
             duration: None,
             base_url: None,
             segment_template: None,
+            service_descriptions: Vec::new(),
             adaptation_sets: vec![adaptation_set],
         }],
     })
@@ -319,7 +322,7 @@ fn timeline_end_ms(timeline: &[dash_formats::types::SegmentTimelineEntry]) -> Op
             .r
             .filter(|&r| r > 0)
             .map_or(1u64, |r| (r as u64).saturating_add(1));
-        cur_t = t0.saturating_add(count.saturating_mul(entry.d));
+        cur_t = t0.saturating_add(count.saturating_mul(entry.d?));
         max_end = max_end.max(cur_t);
     }
     Some(max_end)
@@ -355,8 +358,8 @@ mod tests {
         for &d in durations {
             timeline.push(SegmentTimelineEntry {
                 t: Some(cur),
-                d,
-                r: None,
+                d: Some(d),
+                ..Default::default()
             });
             cur += d;
         }

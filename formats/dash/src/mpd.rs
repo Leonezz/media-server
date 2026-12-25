@@ -15,6 +15,8 @@ use crate::{
     writer,
 };
 
+pub(crate) const MPD_NAMESPACE: &str = "urn:mpeg:dash:schema:mpd:2011";
+
 /// Root MPEG-DASH Media Presentation Description (<MPD>) document.
 #[derive(Debug, Clone, PartialEq, WireSchema)]
 #[wire(

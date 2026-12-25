@@ -6,7 +6,7 @@ use wire_codec::xml::{is_valid_xml_char, write_escaped};
 
 use crate::{
     errors::{DashFormatError, DashFormatResult, NumberError},
-    mpd::Mpd,
+    mpd::{MPD_NAMESPACE, Mpd},
     types::{
         AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, Period, Representation,
         SegmentTemplate, ServiceDescription, UtcTiming, format_decimal, register_service_id,
@@ -44,6 +44,34 @@ fn check_unsigned_int(context: &'static str, value: u64) -> DashFormatResult<()>
 
 fn validate_segment_template(tpl: &SegmentTemplate) -> DashFormatResult<()> {
     check_unsigned_int("SegmentTemplate@timescale", tpl.timescale)?;
+    if tpl.k == Some(0) {
+        return Err(DashFormatError::number(
+            "SegmentTemplate@k",
+            NumberError::Positive,
+        ));
+    }
+    if tpl.timeline.is_empty() && !tpl.patterns.is_empty() {
+        return Err(DashFormatError::InvalidAttribute {
+            name: "SegmentTimeline",
+            detail: "at least one S entry is required",
+            byte_offset: None,
+        });
+    }
+    for pattern in &tpl.patterns {
+        if pattern.runs.is_empty() {
+            return Err(DashFormatError::InvalidAttribute {
+                name: "Pattern",
+                detail: "at least one P entry is required",
+                byte_offset: None,
+            });
+        }
+        for run in &pattern.runs {
+            run.validate()?;
+        }
+    }
+    for entry in &tpl.timeline {
+        entry.validate()?;
+    }
     if let Some(duration) = tpl.duration {
         check_unsigned_int("SegmentTemplate@duration", duration)?;
     }
@@ -111,8 +139,21 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
         check_xml_str("MPD/BaseURL", base)?;
     }
     let mut service_ids = BTreeSet::new();
-    for sd in &mpd.service_descriptions {
+    for sd in mpd.service_descriptions.iter().chain(
+        mpd.periods
+            .iter()
+            .flat_map(|period| &period.service_descriptions),
+    ) {
         register_service_id(&mut service_ids, sd.id)?;
+        for scope in &sd.scopes {
+            check_non_empty_xml_str("Scope@schemeIdUri", &scope.scheme_id_uri)?;
+            if let Some(value) = &scope.value {
+                check_xml_str("Scope@value", value)?;
+            }
+            if let Some(id) = &scope.id {
+                check_xml_str("Scope@id", id)?;
+            }
+        }
         for latency in &sd.latencies {
             for (name, value) in [
                 ("Latency@target", latency.target_ms),
@@ -201,7 +242,7 @@ pub(crate) fn write_mpd<W: Write>(out: &mut W, mpd: &Mpd) -> std::fmt::Result {
     out.write_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")?;
     write!(
         out,
-        "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"{}\" profiles=\"",
+        "<MPD xmlns=\"{MPD_NAMESPACE}\" type=\"{}\" profiles=\"",
         mpd.mpd_type.as_str()
     )?;
     write_escaped(out, &mpd.profiles)?;
@@ -235,7 +276,7 @@ pub(crate) fn write_mpd<W: Write>(out: &mut W, mpd: &Mpd) -> std::fmt::Result {
         write_text_elem(out, "  ", "BaseURL", base)?;
     }
     for sd in &mpd.service_descriptions {
-        write_service_description(out, sd)?;
+        write_service_description(out, "  ", sd)?;
     }
     for utc in &mpd.utc_timings {
         write_utc_timing(out, utc)?;
@@ -247,14 +288,27 @@ pub(crate) fn write_mpd<W: Write>(out: &mut W, mpd: &Mpd) -> std::fmt::Result {
     out.write_str("</MPD>\n")
 }
 
-fn write_service_description<W: Write>(out: &mut W, sd: &ServiceDescription) -> std::fmt::Result {
-    write!(out, "  <ServiceDescription id=\"{}\"", sd.id)?;
-    if sd.latencies.is_empty() {
+fn write_service_description<W: Write>(
+    out: &mut W,
+    indent: &str,
+    sd: &ServiceDescription,
+) -> std::fmt::Result {
+    write!(out, "{indent}<ServiceDescription id=\"{}\"", sd.id)?;
+    if sd.scopes.is_empty() && sd.latencies.is_empty() {
         return out.write_str("/>\n");
     }
     out.write_str(">\n")?;
+    for scope in &sd.scopes {
+        write!(out, "{indent}  <Scope")?;
+        write_descriptor(
+            out,
+            &scope.scheme_id_uri,
+            scope.value.as_deref(),
+            scope.id.as_deref(),
+        )?;
+    }
     for lat in &sd.latencies {
-        out.write_str("    <Latency")?;
+        write!(out, "{indent}  <Latency")?;
         if let Some(id) = lat.reference_id {
             write!(out, " referenceId=\"{id}\"")?;
         }
@@ -269,7 +323,7 @@ fn write_service_description<W: Write>(out: &mut W, sd: &ServiceDescription) -> 
         }
         out.write_str("/>\n")?;
     }
-    out.write_str("  </ServiceDescription>\n")
+    writeln!(out, "{indent}</ServiceDescription>")
 }
 
 fn write_utc_timing<W: Write>(out: &mut W, utc: &UtcTiming) -> std::fmt::Result {
@@ -304,6 +358,9 @@ fn write_period<W: Write>(out: &mut W, period: &Period) -> std::fmt::Result {
     if let Some(ref tpl) = period.segment_template {
         write_segment_template(out, "    ", tpl)?;
     }
+    for sd in &period.service_descriptions {
+        write_service_description(out, "    ", sd)?;
+    }
     for aset in &period.adaptation_sets {
         write_adaptation_set(out, aset)?;
     }
@@ -326,26 +383,41 @@ fn write_rates<W: Write>(
     Ok(())
 }
 
+fn write_descriptor<W: Write>(
+    out: &mut W,
+    scheme_id_uri: &str,
+    value: Option<&str>,
+    id: Option<&str>,
+) -> std::fmt::Result {
+    out.write_str(" schemeIdUri=\"")?;
+    write_escaped(out, scheme_id_uri)?;
+    out.write_char('"')?;
+    if let Some(value) = value {
+        out.write_str(" value=\"")?;
+        write_escaped(out, value)?;
+        out.write_char('"')?;
+    }
+    if let Some(id) = id {
+        out.write_str(" id=\"")?;
+        write_escaped(out, id)?;
+        out.write_char('"')?;
+    }
+    out.write_str("/>\n")
+}
+
 fn write_audio_channels<W: Write>(
     out: &mut W,
     indent: &str,
     descriptors: &[AudioChannelConfiguration],
 ) -> std::fmt::Result {
     for descriptor in descriptors {
-        write!(out, "{indent}<AudioChannelConfiguration schemeIdUri=\"")?;
-        write_escaped(out, &descriptor.scheme_id_uri)?;
-        out.write_char('"')?;
-        if let Some(value) = &descriptor.value {
-            out.write_str(" value=\"")?;
-            write_escaped(out, value)?;
-            out.write_char('"')?;
-        }
-        if let Some(id) = &descriptor.id {
-            out.write_str(" id=\"")?;
-            write_escaped(out, id)?;
-            out.write_char('"')?;
-        }
-        out.write_str("/>\n")?;
+        write!(out, "{indent}<AudioChannelConfiguration")?;
+        write_descriptor(
+            out,
+            &descriptor.scheme_id_uri,
+            descriptor.value.as_deref(),
+            descriptor.id.as_deref(),
+        )?;
     }
     Ok(())
 }
@@ -450,6 +522,15 @@ fn write_segment_template<W: Write>(
     if let Some(dur) = tpl.duration {
         write!(out, " duration=\"{dur}\"")?;
     }
+    if let Some(k) = tpl.k {
+        write!(out, " k=\"{k}\"")?;
+    }
+    if let Some(n) = tpl.end_number {
+        write!(out, " endNumber=\"{n}\"")?;
+    }
+    if let Some(n) = tpl.end_sub_number {
+        write!(out, " endSubNumber=\"{n}\"")?;
+    }
     if let Some(ref init) = tpl.initialization {
         out.write_str(" initialization=\"")?;
         write_escaped(out, init)?;
@@ -474,14 +555,51 @@ fn write_segment_template<W: Write>(
     }
     writeln!(out, ">")?;
     writeln!(out, "{indent}  <SegmentTimeline>")?;
+    for pattern in &tpl.patterns {
+        writeln!(out, "{indent}    <Pattern id=\"{}\">", pattern.id)?;
+        for run in &pattern.runs {
+            write!(out, "{indent}      <P")?;
+            if let Some(d) = run.d {
+                write!(out, " d=\"{d}\"")?;
+            }
+            if let Some(r) = run.r {
+                write!(out, " r=\"{r}\"")?;
+            }
+            if let Some(k) = run.k {
+                write!(out, " k=\"{k}\"")?;
+            }
+            if let Some(ssp) = run.ssp {
+                write!(out, " ssp=\"{ssp}\"")?;
+            }
+            out.write_str("/>\n")?;
+        }
+        writeln!(out, "{indent}    </Pattern>")?;
+    }
     for entry in &tpl.timeline {
         write!(out, "{indent}    <S")?;
         if let Some(t) = entry.t {
             write!(out, " t=\"{t}\"")?;
         }
-        write!(out, " d=\"{}\"", entry.d)?;
+        if let Some(n) = entry.n {
+            write!(out, " n=\"{n}\"")?;
+        }
+        if let Some(d) = entry.d {
+            write!(out, " d=\"{d}\"")?;
+        }
         if let Some(r) = entry.r {
             write!(out, " r=\"{r}\"")?;
+        }
+        if let Some(k) = entry.k {
+            write!(out, " k=\"{k}\"")?;
+        }
+        if let Some(p) = entry.p {
+            write!(out, " p=\"{p}\"")?;
+        }
+        if let Some(p_e) = entry.p_e {
+            write!(out, " pE=\"{p_e}\"")?;
+        }
+        if let Some(ssp) = entry.ssp {
+            write!(out, " ssp=\"{ssp}\"")?;
         }
         out.write_str("/>\n")?;
     }
