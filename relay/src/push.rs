@@ -74,7 +74,7 @@ impl Push {
                 return Ok(SessionEnd::Stopped);
             };
             attempt.connecting();
-            attempt.bound(subscription.publication().id);
+            attempt.bound(subscription.publication().id, None);
             // Probe-driven clients must not interpret an empty generation as
             // incompatible media. RTMP needs only the stream name to start.
             let initial = if matches!(

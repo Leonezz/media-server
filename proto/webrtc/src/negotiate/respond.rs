@@ -20,7 +20,7 @@ use super::{
         match_first_video_in_media, match_opus, match_rtx_for_pt, match_video_codec, rtp_payloads,
         unsupported_whip_audio,
     },
-    media::{LocalDescription, build_rejected_media, has_rtcp_rsize, is_inactive},
+    media::{LocalDescription, build_rejected_media, direction, has_rtcp_rsize},
     remote::{RemoteKind, RemoteTransport},
     tracks::{
         collect_tracks_msid_semantic, extract_media_msids, extract_media_ssrcs,
@@ -51,11 +51,20 @@ impl<'a> RemoteOffer<'a> {
         let transport = RemoteTransport::read(sdp, kind)?;
         let mut payloads = Vec::with_capacity(sdp.media_description.len());
         for (index, media) in sdp.media_description.iter().enumerate() {
+            // Keep preflight and answer generation on the same set of sections.
+            // A WHEP client must be able to receive the selected media.
+            let eligible = match direction(sdp, media) {
+                MediaDirection::Inactive => false,
+                MediaDirection::SendOnly => {
+                    !matches!(kind, RemoteKind::ClientOffer(SessionRole::WhepPlay))
+                }
+                MediaDirection::RecvOnly | MediaDirection::SendRecv => true,
+            };
             // A bundled-only offer may use port zero before BUNDLE is accepted.
             let active = matches!(
                 media.media_line.media_type,
                 SDPMediaType::Audio | SDPMediaType::Video
-            ) && !is_inactive(sdp, media)
+            ) && eligible
                 && (media.media_line.port.port != 0
                     || media.attributes.iter().any(|a| a.name() == "bundle-only"));
             payloads.push(active.then(|| rtp_payloads(media, index)).transpose()?);
@@ -344,6 +353,13 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcProtoResult<Negotiate
     })
 }
 
+/// Receivable media with at least one supported payload in the offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WhepCapabilities {
+    pub video: bool,
+    pub audio: bool,
+}
+
 /// A client offer checked before allocating a source or transport resources.
 pub struct PreparedClientOffer<'a> {
     offer: RemoteOffer<'a>,
@@ -353,7 +369,7 @@ pub struct PreparedClientOffer<'a> {
 impl<'a> PreparedClientOffer<'a> {
     pub fn prepare(sdp: &'a Sdp, role: SessionRole) -> WebRtcProtoResult<Self> {
         Ok(Self {
-            offer: RemoteOffer::read(sdp, RemoteKind::ClientOffer)?,
+            offer: RemoteOffer::read(sdp, RemoteKind::ClientOffer(role))?,
             role,
         })
     }
@@ -363,7 +379,7 @@ impl<'a> PreparedClientOffer<'a> {
     }
 
     /// Check only capabilities independent of the eventual source snapshot.
-    pub fn check_playback(&self, video: bool, audio: bool) -> WebRtcProtoResult<()> {
+    pub fn playback_capabilities(&self) -> WebRtcProtoResult<WhepCapabilities> {
         let (mut offered_video, mut offered_audio) = (false, false);
         for (media, payloads) in self
             .offer
@@ -380,17 +396,14 @@ impl<'a> PreparedClientOffer<'a> {
                 SDPMediaType::Audio => offered_audio |= match_opus(payloads).is_some(),
                 _ => {}
             }
-            if (video && offered_video) || (audio && offered_audio) {
-                return Ok(());
-            }
         }
-        if offered_video || offered_audio {
-            return Err(WebRtcProtoError::NoCompatibleWhepTracks {
-                video: offered_video,
-                audio: offered_audio,
-            });
+        if !offered_video && !offered_audio {
+            return Err(incompatible_offer());
         }
-        Err(incompatible_offer())
+        Ok(WhepCapabilities {
+            video: offered_video,
+            audio: offered_audio,
+        })
     }
 
     pub fn answer(

@@ -83,7 +83,7 @@ const UNPINNED_MANIFESTS: [&str; 3] = [
 ];
 
 #[tokio::test]
-async fn full_packager_rejects_a_cold_manifest_before_source_access() {
+async fn full_packager_rejects_cold_and_already_published_misses_before_source_access() {
     use server_utils::playback::{Playback, SourceLease, SourceProvider, SourceReply};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use stream_center::errors::{StreamCenterError, StreamCenterResult};
@@ -91,13 +91,17 @@ async fn full_packager_rejects_a_cold_manifest_before_source_access() {
     struct Source(Arc<AtomicUsize>);
     impl SourceProvider for Source {
         fn is_mapped(&self, stream: &StreamIdentifier) -> bool {
-            stream.stream_name() == "cold"
+            matches!(stream.stream_name(), "cold" | "active")
         }
 
         fn retain(
             &self,
-            _: &stream_center::events::PublicationKey,
+            key: &stream_center::events::PublicationKey,
         ) -> StreamCenterResult<Option<SourceLease>> {
+            if self.is_mapped(&key.stream_id) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                return Ok(Some(SourceLease::new(key.clone(), ())));
+            }
             Ok(None)
         }
         fn acquire<'a>(&'a self, _: &'a StreamIdentifier, _: TrackSelection) -> SourceReply<'a> {
@@ -130,7 +134,12 @@ async fn full_packager_rejects_a_cold_manifest_before_source_access() {
     send_first_part(&mut publisher).await;
     let active = "/hls/v1/live/active/index.m3u8?tracks=video";
     read_window_response(&app, active).await;
-    for path in UNPINNED_MANIFESTS {
+    assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+    // Another track selection on the same generation cannot supersede it.
+    for path in UNPINNED_MANIFESTS
+        .into_iter()
+        .chain(["/hls/v1/live/active/index.m3u8?tracks=audio"])
+    {
         let response = app
             .clone()
             .oneshot(request(Method::GET, path, Body::empty()))
@@ -152,6 +161,23 @@ async fn full_packager_rejects_a_cold_manifest_before_source_access() {
         .unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Repeated 503s must not retain a live relay and restart its idle timer.
+    let sid = StreamIdentifier::new("live".into(), "cold".into()).unwrap();
+    let relay = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+        .await
+        .unwrap();
+    for path in UNPINNED_MANIFESTS {
+        let response = app
+            .clone()
+            .oneshot(request(Method::GET, path, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+    relay.close().await.unwrap();
     publisher.close().await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while !std::str::from_utf8(&read_window_response(&app, active).await)
@@ -216,6 +242,45 @@ async fn unpinned_manifests_reselect_a_retiring_publication_before_starting_a_wo
         let (center, task) = spawn_center();
         let manager = CmafPackagerManager::default();
         let sid = StreamIdentifier::new("live".into(), "cold".into()).unwrap();
+        // A is still addressable by instance. B was opened by another
+        // protocol and retires without ever creating a CMAF window.
+        let mut a = center
+            .publish(PublishRequest::new(PublishProtocol::RTMP, sid.clone()))
+            .await
+            .unwrap();
+        a.ignore_control();
+        send_first_part(&mut a).await;
+        let local = cmaf_router(
+            &center,
+            manager.clone(),
+            AdmissionService::local_development(),
+            ObservabilityHub::noop(),
+        );
+        let playlist = UNPINNED_MANIFESTS[1];
+        let body = read_window_response(&local, playlist).await;
+        let id = std::str::from_utf8(&body)
+            .unwrap()
+            .split_once("instances/")
+            .unwrap()
+            .1
+            .split('/')
+            .next()
+            .unwrap();
+        let init_path = format!("/hls/v1/live/cold/instances/{id}/init.mp4?tracks=video");
+        let a_init = read_window_response(&local, &init_path).await;
+        let part_path = format!("/hls/v1/live/cold/instances/{id}/part_0_0.m4s?tracks=video");
+        let a_part = read_window_response(&local, &part_path).await;
+        a.close().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !std::str::from_utf8(&read_window_response(&local, playlist).await)
+                .unwrap()
+                .contains("#EXT-X-ENDLIST")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let old = center
             .publish(PublishRequest::new(PublishProtocol::RTMP, sid.clone()))
             .await
@@ -231,11 +296,17 @@ async fn unpinned_manifests_reselect_a_retiring_publication_before_starting_a_wo
                 old: std::sync::Mutex::new(Some(old)),
             }),
         );
-        read_window_response(&app, path).await;
+        let current = read_window_response(&app, path).await;
+        assert!(
+            !std::str::from_utf8(&current).unwrap().contains(id),
+            "{path} selected A"
+        );
         let desc = center.describe(&sid).await.unwrap();
         assert_ne!(desc.key(), key);
         assert_eq!(desc.subscriber_count, 1);
-        assert_eq!(manager.active_packager_count(), 1);
+        assert_eq!(manager.active_packager_count(), 2);
+        assert_eq!(read_window_response(&app, &init_path).await, a_init);
+        assert_eq!(read_window_response(&app, &part_path).await, a_part);
         manager.shutdown_and_wait().await;
         task.abort();
     }

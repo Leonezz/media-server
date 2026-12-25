@@ -7,7 +7,7 @@ use moq_formats::transport::params::SubscriptionFilter;
 use server_utils::playback::{Playback, SourceLease, SourceProvider, SourceReply};
 use stream_center::{
     errors::StreamCenterResult,
-    events::{Publication, PublicationKey},
+    events::{Publication, PublicationKey, PublicationTracks},
 };
 use stream_types::TrackSelection;
 use tokio::sync::Semaphore;
@@ -22,6 +22,7 @@ struct Source {
     key: Arc<OnceLock<PublicationKey>>,
     owner: Arc<Semaphore>,
     acquired: Arc<OnceLock<TrackSelection>>,
+    tracks: Arc<OnceLock<PublicationTracks>>,
     retentions: Arc<AtomicUsize>,
 }
 
@@ -31,6 +32,7 @@ impl Source {
             key: Arc::default(),
             owner: Arc::new(Semaphore::new(1)),
             acquired: Arc::default(),
+            tracks: Arc::default(),
             retentions: Arc::default(),
         };
         let session = Session::with_playback(auth, vec![], Playback::new(source.clone())).await;
@@ -55,10 +57,14 @@ impl Source {
     }
 
     fn lease(&self) -> SourceLease {
-        SourceLease::new(
+        let lease = SourceLease::new(
             self.key.get().unwrap().clone(),
             self.owner.clone().try_acquire_owned().unwrap(),
-        )
+        );
+        match self.tracks.get() {
+            Some(tracks) => lease.with_tracks(tracks.clone()),
+            None => lease,
+        }
     }
 }
 
@@ -77,6 +83,12 @@ impl SourceProvider for Source {
         Box::pin(async move {
             self.acquired.set(tracks).expect("a session acquires once");
             assert_eq!(stream, &self.key.get().unwrap().stream_id);
+            if let Some(observer) = self.tracks.get() {
+                observer
+                    .wait_for(|state| state.ready_for(tracks))
+                    .await
+                    .unwrap();
+            }
             Ok(Some(self.lease()))
         })
     }
@@ -137,23 +149,49 @@ async fn denied_unknown_and_historical_requests_do_not_start_a_source() {
     session.bindings.close().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn first_live_alias_waits_for_its_own_track_without_narrowing_the_shared_subscription() {
-    for (kind, expected) in [
-        (MoqStandardTrackKind::Audio, TrackSelection::AudioOnly),
-        (MoqStandardTrackKind::Video, TrackSelection::VideoOnly),
-        (MoqStandardTrackKind::Catalog, TrackSelection::Auto),
+    use codec_common::audio::AudioCodecCommon;
+    use tokio::time::{Duration, timeout};
+
+    for kind in [
+        MoqStandardTrackKind::Audio,
+        MoqStandardTrackKind::Video,
+        MoqStandardTrackKind::Catalog,
     ] {
         let (source, mut session) = Source::session(AdmissionService::local_development()).await;
         let publisher = source.publish(&session).await;
-        assert!(matches!(
-            session
-                .request(subscribe(0, "a", kind.track_name()))
+        source.tracks.set(publisher.observe_tracks()).unwrap();
+        let audio = super::audio::audio(AudioCodecCommon::OPUS);
+        let video = vp8(0, b"key");
+        let (first, second) = if kind == MoqStandardTrackKind::Video {
+            (audio, video)
+        } else {
+            (video, audio)
+        };
+        publisher.send(first).await.unwrap();
+        let mut pending = super::super::binding::Admissions::default();
+        dispatch_alias(&mut session, &mut pending, 0, Some(kind.track_name()));
+        if kind != MoqStandardTrackKind::Catalog {
+            assert!(
+                timeout(
+                    Duration::from_secs(1),
+                    next_reply(&mut session, &mut pending)
+                )
                 .await
-                .0,
-            Message::SubscribeOk(_)
-        ));
-        assert_eq!(source.acquired.get(), Some(&expected));
+                .is_err()
+            );
+            assert!(session.bindings.egress().is_none());
+            publisher.send(second).await.unwrap();
+        }
+        let reply = timeout(
+            Duration::from_secs(2),
+            next_reply(&mut session, &mut pending),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(reply, Message::SubscribeOk(_)));
+        assert_eq!(source.acquired.get(), Some(&TrackSelection::Auto));
         let desc = session
             .center
             .describe(&publisher.key().stream_id)
@@ -168,6 +206,253 @@ async fn first_live_alias_waits_for_its_own_track_without_narrowing_the_shared_s
         source.check(1, 0, false);
         publisher.close().await.unwrap();
     }
+}
+
+fn dispatch_alias(
+    session: &mut Session,
+    pending: &mut super::super::binding::Admissions,
+    id: u64,
+    name: Option<&str>,
+) {
+    let sid = StreamId::new(Side::Client, Dir::Bi, id / 2 + 1);
+    if let Some(kind) = name {
+        let bytes = subscribe(id, "a", kind).encode_to_bytes().unwrap();
+        session.engine.handle_bi_stream_data(sid, &bytes, false);
+    } else {
+        session.engine.handle_bi_stream_data(sid, &[], true);
+    }
+    for event in session.engine.poll().events {
+        pending.dispatch(
+            &mut session.bindings,
+            &mut session.engine,
+            Instant::now(),
+            event,
+        );
+    }
+}
+
+async fn next_reply(
+    session: &mut Session,
+    pending: &mut super::super::binding::Admissions,
+) -> Message {
+    loop {
+        let result = pending.next().await;
+        pending.complete(
+            &mut session.bindings,
+            &mut session.engine,
+            Instant::now(),
+            result,
+        );
+        for action in session.engine.poll().actions {
+            if let Action::WriteStream {
+                bytes, stream_id, ..
+            } = action
+                && stream_id.index() != 0
+            {
+                return Message::decode_exact(bytes).unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_track_never_blocks_a_ready_alias_or_claims_a_second_source() {
+    use codec_common::audio::AudioCodecCommon;
+    use tokio::time::{Duration, timeout};
+
+    for (missing, ready) in [("audio", "video"), ("video", "audio")] {
+        let (source, mut session) = Source::session(AdmissionService::local_development()).await;
+        let publisher = source.publish(&session).await;
+        source.tracks.set(publisher.observe_tracks()).unwrap();
+        let frame = |kind| {
+            if kind == "video" {
+                vp8(0, b"ready")
+            } else {
+                super::audio::audio(AudioCodecCommon::OPUS)
+            }
+        };
+        publisher.send(frame(ready)).await.unwrap();
+        let mut pending = super::super::binding::Admissions::default();
+        dispatch_alias(&mut session, &mut pending, 0, Some(missing));
+        let authorized = pending.next().await;
+        pending.complete(
+            &mut session.bindings,
+            &mut session.engine,
+            Instant::now(),
+            authorized,
+        );
+        tokio::task::yield_now().await;
+        dispatch_alias(&mut session, &mut pending, 2, Some(ready));
+        let reply = timeout(
+            Duration::from_secs(2),
+            next_reply(&mut session, &mut pending),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(reply, Message::SubscribeOk(_)));
+        assert_eq!(reply.request_id(), RequestId(2));
+        assert!(
+            !session
+                .bindings
+                .egress()
+                .unwrap()
+                .is_subscribed(RequestId(0))
+        );
+        assert_eq!(
+            session
+                .center
+                .describe(&publisher.key().stream_id)
+                .await
+                .unwrap()
+                .subscriber_count,
+            1
+        );
+        source.check(1, 0, true);
+        if missing == "audio" {
+            dispatch_alias(&mut session, &mut pending, 0, None);
+            while !pending.is_idle() {
+                let result = pending.next().await;
+                pending.complete(
+                    &mut session.bindings,
+                    &mut session.engine,
+                    Instant::now(),
+                    result,
+                );
+            }
+            assert!(session.engine.poll().actions.is_empty());
+        } else {
+            publisher.send(frame(missing)).await.unwrap();
+            let reply = timeout(
+                Duration::from_secs(2),
+                next_reply(&mut session, &mut pending),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(reply, Message::SubscribeOk(_)));
+            assert_eq!(reply.request_id(), RequestId(0));
+            assert_eq!(
+                session
+                    .center
+                    .describe(&publisher.key().stream_id)
+                    .await
+                    .unwrap()
+                    .subscriber_count,
+                1
+            );
+            cancel(&mut session, 0).await;
+        }
+        source.check(1, 0, true);
+        cancel(&mut session, 2).await;
+        source.check(1, 0, false);
+        session.bindings.close().await;
+        publisher.close().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_waiter_keeps_the_same_lease_after_the_last_active_alias_exits() {
+    use tokio::time::{Duration, Instant as Clock, timeout};
+
+    let (source, mut session) = Source::session(AdmissionService::local_development()).await;
+    let publisher = source.publish(&session).await;
+    source.tracks.set(publisher.observe_tracks()).unwrap();
+    publisher.send(vp8(0, b"key")).await.unwrap();
+    let mut pending = super::super::binding::Admissions::default();
+    dispatch_alias(&mut session, &mut pending, 0, Some("video"));
+    assert!(matches!(
+        next_reply(&mut session, &mut pending).await,
+        Message::SubscribeOk(_)
+    ));
+    let start = Clock::now();
+    dispatch_alias(&mut session, &mut pending, 2, Some("audio"));
+    assert!(
+        timeout(
+            Duration::from_secs(1),
+            next_reply(&mut session, &mut pending)
+        )
+        .await
+        .is_err()
+    );
+    dispatch_alias(&mut session, &mut pending, 0, None);
+    source.check(1, 0, true);
+
+    dispatch_alias(&mut session, &mut pending, 4, Some("video"));
+    let ready = next_reply(&mut session, &mut pending).await;
+    assert!(matches!(ready, Message::SubscribeOk(_)));
+    assert_eq!(ready.request_id(), RequestId(4));
+    source.check(1, 0, true);
+    let Message::RequestError(error) = next_reply(&mut session, &mut pending).await else {
+        panic!("silent audio must time out");
+    };
+    assert_eq!(error.request_id, RequestId(2));
+    assert_eq!(error.error_code, RequestErrorCode::InternalError);
+    assert_eq!(Clock::now() - start, Duration::from_secs(5));
+    assert!(
+        session
+            .bindings
+            .egress()
+            .unwrap()
+            .is_subscribed(RequestId(4))
+    );
+    source.check(1, 0, true);
+    dispatch_alias(&mut session, &mut pending, 4, None);
+    source.check(1, 0, false);
+    session.bindings.close().await;
+    publisher.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_alias_cannot_claim_a_republished_track() {
+    use tokio::time::{Duration, timeout};
+    let (source, mut session) = Source::session(AdmissionService::local_development()).await;
+    let first = source.publish(&session).await;
+    let stream = first.key().stream_id.clone();
+    source.tracks.set(first.observe_tracks()).unwrap();
+    first.send(vp8(0, b"old")).await.unwrap();
+    let mut pending = super::super::binding::Admissions::default();
+    dispatch_alias(&mut session, &mut pending, 0, Some("audio"));
+    assert!(
+        timeout(
+            Duration::from_secs(1),
+            next_reply(&mut session, &mut pending)
+        )
+        .await
+        .is_err()
+    );
+    source.check(1, 0, true);
+    first.close().await.unwrap();
+    let fresh = session
+        .center
+        .publish(CenterPublish::new(PublishProtocol::RTMP, stream.clone()))
+        .await
+        .unwrap();
+    fresh
+        .send(super::audio::audio(
+            codec_common::audio::AudioCodecCommon::OPUS,
+        ))
+        .await
+        .unwrap();
+    let Message::RequestError(error) = timeout(
+        Duration::from_secs(1),
+        next_reply(&mut session, &mut pending),
+    )
+    .await
+    .unwrap() else {
+        panic!("the original publication ended");
+    };
+    assert_eq!(error.error_code, RequestErrorCode::TrackDoesNotExist);
+    assert_eq!(
+        session
+            .center
+            .describe(&stream)
+            .await
+            .unwrap()
+            .subscriber_count,
+        0
+    );
+    source.check(1, 0, false);
+    session.bindings.close().await;
+    fresh.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -297,7 +582,23 @@ async fn fin_before_claim_releases_both_the_subscription_and_its_source() {
         Instant::now(),
         authorized,
     );
+    let selected = pending.next().await;
+    pending.complete(
+        &mut session.bindings,
+        &mut session.engine,
+        Instant::now(),
+        selected,
+    );
     let prepared = pending.next().await;
+    assert_eq!(
+        session
+            .center
+            .describe(&publisher.key().stream_id)
+            .await
+            .unwrap()
+            .subscriber_count,
+        1
+    );
     source.check(1, 0, true);
     session.engine.handle_bi_stream_data(sid, &[], true);
     for event in session.engine.poll().events {

@@ -15,9 +15,15 @@ use server_utils::auth::{
     PlayIntent, PublishIntent, RequestMeta, authorize,
 };
 use server_utils::playback::{Playback, SourceLease};
-use std::time::Instant;
+use std::{
+    sync::{Arc, Weak},
+    time::Instant,
+};
 use stream_center::{
-    events::{Publication, PublicationKey, PublishRequest, SubscribeRequest, Subscription},
+    events::{
+        Publication, PublicationKey, PublicationTracks, PublishRequest, SubscribeRequest,
+        Subscription,
+    },
     stream_center::StreamCenterHandle,
     stream_source::{PlayProtocol, PublishProtocol},
 };
@@ -83,20 +89,36 @@ pub(super) fn request(event: &MoqtSessionEvent) -> Option<(RequestId, &[MessageP
     }
 }
 
-// Only one unresolved center binding may choose the publication generation.
-// Other authorizations continue concurrently, without blocking QUIC or FINs.
+// Only source selection and center registration are exclusive. After the
+// generation is known each alias waits independently under its own grant.
 pub(in crate::session) enum Prepared {
-    Existing,
+    Existing(Option<Arc<SourceLease>>),
     Published(Box<Publication>),
-    Subscribed(Box<Subscription>, Option<SourceLease>),
+    Subscribed(Box<Subscription>, Option<Arc<SourceLease>>),
 }
 
-pub(in crate::session) type Completed = (
-    RequestId,
-    Admission,
-    RequestResult<Grant>,
-    Option<RequestResult<Prepared>>,
-);
+pub(in crate::session) enum Phase {
+    Authorized,
+    Selected(Option<Arc<SourceLease>>),
+    Bound(RequestResult<Prepared>),
+}
+
+enum Next {
+    Commit(Prepared),
+    Run(Binding),
+}
+
+enum Binding {
+    Select,
+    Wait {
+        source: Arc<SourceLease>,
+        observer: PublicationTracks,
+        required: TrackSelection,
+    },
+    Register(Option<Arc<SourceLease>>),
+}
+
+pub(in crate::session) type Completed = (RequestId, Admission, RequestResult<Grant>, Phase);
 
 // Preserve arrival order only across dependent requests. Independent tracks
 // can authorize concurrently while a parent or token registration is pending.
@@ -146,11 +168,20 @@ impl AdmissionSlot {
     }
 }
 
+// A pending alias can outlive the last acknowledged alias. Neither the
+// coordinator nor a completed request should keep its generation alive.
+#[derive(Default)]
+struct SharedSource {
+    lease: Weak<SourceLease>,
+    provisional: bool,
+}
+
 #[derive(Default)]
 pub(in crate::session) struct Admissions {
     pub(in crate::session) tasks: tokio::task::JoinSet<Completed>,
     live: std::collections::HashMap<RequestId, tokio::task::AbortHandle>,
     preparing: Option<RequestId>,
+    selected: SharedSource,
     order: std::collections::VecDeque<AdmissionSlot>,
     waiting: std::collections::VecDeque<Completed>,
 }
@@ -166,8 +197,14 @@ impl Admissions {
     // All aliases draw on the same byte budget. Authentication may run
     // concurrently, but DELETE and REGISTER commit in receipt order even
     // when an earlier mutation is still waiting for its center binding.
-    fn can_finish(&self, id: RequestId) -> bool {
+    fn can_finish(&self, id: RequestId, work: &Admission) -> bool {
         if self.preparing.is_some() {
+            return false;
+        }
+        if self.selected.provisional
+            && let Some(source) = self.selected.lease.upgrade()
+            && (work.stream != source.key().stream_id || !work.is_live())
+        {
             return false;
         }
         let mut earlier_write = false;
@@ -184,7 +221,7 @@ impl Admissions {
         if let Some(i) = self
             .waiting
             .iter()
-            .position(|(id, ..)| self.can_finish(*id))
+            .position(|(id, work, ..)| self.can_finish(*id, work))
         {
             return Ok(self.waiting.remove(i).unwrap());
         }
@@ -277,7 +314,7 @@ impl Admissions {
                                     .with_reason(reason!("moq.admission_timeout")),
                             ))
                         });
-                (id, work, result, None)
+                (id, work, result, Phase::Authorized)
             });
             self.live.insert(id, task);
 
@@ -320,70 +357,214 @@ impl Admissions {
             self.live.remove(&id);
             return;
         }
-        if !self.can_finish(id) {
+        if !self.can_finish(id, &work) {
             self.waiting.push_back((id, work, result, prepared));
             return;
         }
         self.live.remove(&id);
-        let grant = match bindings.validate(moqt, &work, result, prepared.is_none()) {
-            Ok(grant) => grant,
-            Err(error) => {
-                bindings.reject(moqt, id, error);
+        let grant =
+            match bindings.validate(moqt, &work, result, matches!(prepared, Phase::Authorized)) {
+                Ok(grant) => grant,
+                Err(error) => {
+                    bindings.reject(moqt, id, error);
+                    return;
+                }
+            };
+        let resource = match self.advance(bindings, &work, prepared) {
+            Ok(Next::Run(binding)) => {
+                if let Binding::Wait { source, .. } = &binding {
+                    self.selected = SharedSource {
+                        lease: Arc::downgrade(source),
+                        provisional: bindings.bound.is_none(),
+                    };
+                } else {
+                    self.preparing = Some(id);
+                }
+                let center = bindings.center.clone();
+                let playback = bindings.playback.clone();
+                let current = bindings.bound.as_ref().map(|b| b.publication.clone());
+                let handle = self.tasks.spawn(async move {
+                    let step = work
+                        .run_binding(binding, center, current, &grant, playback)
+                        .await;
+                    (id, work, Ok(grant), step)
+                });
+                self.live.insert(id, handle);
                 return;
             }
+            Ok(Next::Commit(resource)) => Ok(resource),
+            Err(error) => Err(error),
         };
-        if prepared.is_none() && bindings.needs_binding(&work) {
-            let center = bindings.center.clone();
-            let playback = bindings.playback.clone();
-            let current = bindings.bound.as_ref().map(|b| b.publication.clone());
-            self.preparing = Some(id);
-            let handle = self.tasks.spawn(async move {
-                let deadline = work.meta.received_at + std::time::Duration::from_secs(5);
-                let deadline = grant.expires_at.map_or(deadline, |t| t.min(deadline));
-                let bind = async {
-                    // timeout_at polls the inner future once even when the
-                    // deadline elapsed while this task was queued.
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(Rejection::new(
-                            RequestErrorCode::InternalError,
-                            "binding timeout",
-                        ));
-                    }
-                    work.bind(center, current, &grant, playback).await
-                };
-                let result = tokio::time::timeout_at(deadline, bind)
-                    .await
-                    .unwrap_or_else(|error| {
-                        Err(
-                            Rejection::new(RequestErrorCode::InternalError, "binding timeout")
-                                .caused_by(
-                                    error,
-                                    frame!("moq.binding")
-                                        .with_reason(reason!("moq.binding_timeout")),
-                                ),
-                        )
-                    });
-                (id, work, Ok(grant), Some(result))
-            });
-            self.live.insert(id, handle);
-            return;
+
+        // A completed authorization may outlive a missing publication.
+        // Install REGISTER exactly once, never while a track is waiting.
+        let result = work
+            .install_token(moqt)
+            .and(resource)
+            .and_then(|resource| bindings.commit(moqt, now, work, grant, resource));
+        if bindings.bound.is_some() {
+            self.selected.provisional = false;
         }
-        if let Err(error) = prepared
-            .unwrap_or(Ok(Prepared::Existing))
-            .and_then(|resource| bindings.commit(moqt, now, work, grant, resource))
-        {
+        if let Err(error) = result {
             bindings.reject(moqt, id, error);
+        }
+    }
+
+    fn advance(
+        &self,
+        bindings: &SessionBindings,
+        work: &Admission,
+        phase: Phase,
+    ) -> RequestResult<Next> {
+        let source = match phase {
+            Phase::Bound(result) => {
+                let resource = result?;
+                // The configuration may have changed during center registration.
+                if let Prepared::Subscribed(_, Some(lease)) = &resource
+                    && let Some(observer) = lease.tracks()
+                {
+                    let required = work.required_tracks()?;
+                    if !observer
+                        .current()
+                        .is_some_and(|state| state.ready_for(required))
+                    {
+                        return Err(source_changed());
+                    }
+                }
+                return Ok(Next::Commit(resource));
+            }
+            Phase::Selected(source) => source,
+            Phase::Authorized if work.is_live() => {
+                if bindings.is_egress_draining() {
+                    None
+                } else if let Some(source) = self.selected.lease.upgrade() {
+                    Some(source)
+                } else if let Some(egress) = bindings.egress() {
+                    egress
+                        .live_source(&bindings.playback)
+                        .map_err(|err| Rejection::subscription(err, "moq.retain_source"))?
+                } else if bindings.bound.is_none() && bindings.playback.is_mapped(&work.stream) {
+                    return Ok(Next::Run(Binding::Select));
+                } else {
+                    None
+                }
+            }
+            Phase::Authorized => None,
+        };
+        if let Some(lease) = &source {
+            if bindings
+                .bound
+                .as_ref()
+                .is_some_and(|b| b.publication != *lease.key())
+            {
+                return Err(source_changed());
+            }
+            if let Some(observer) = lease.tracks() {
+                let required = work.required_tracks()?;
+                let current = observer.current().ok_or_else(source_changed)?;
+                if !current.ready_for(required) {
+                    return Ok(Next::Run(Binding::Wait {
+                        source: lease.clone(),
+                        observer: observer.clone(),
+                        required,
+                    }));
+                }
+            }
+        }
+        if bindings.needs_binding(work) {
+            Ok(Next::Run(Binding::Register(source)))
+        } else {
+            Ok(Next::Commit(Prepared::Existing(source)))
         }
     }
 }
 
+fn source_changed() -> Rejection {
+    Rejection::subscription(
+        stream_center::errors::StreamCenterError::PublicationChanged,
+        "moq.wait_track",
+    )
+}
+
 impl Admission {
+    fn is_live(&self) -> bool {
+        matches!(&self.event, MoqtSessionEvent::SubscribeRequested { request, .. }
+            if SourceNeed::for_subscribe(request) == SourceNeed::Live)
+    }
+
+    fn required_tracks(&self) -> RequestResult<TrackSelection> {
+        let MoqtSessionEvent::SubscribeRequested { request, .. } = &self.event else {
+            unreachable!("only open-ended subscriptions wait for source tracks");
+        };
+        Ok(match standard_track(&request.track.name)? {
+            MoqStandardTrackKind::Audio => TrackSelection::AudioOnly,
+            MoqStandardTrackKind::Video => TrackSelection::VideoOnly,
+            MoqStandardTrackKind::Catalog => TrackSelection::Auto,
+        })
+    }
+
+    async fn run_binding(
+        &self,
+        binding: Binding,
+        center: StreamCenterHandle,
+        current: Option<PublicationKey>,
+        grant: &Grant,
+        playback: Playback,
+    ) -> Phase {
+        let deadline = self.meta.received_at + std::time::Duration::from_secs(5);
+        let deadline = grant.expires_at.map_or(deadline, |t| t.min(deadline));
+        let bind = async {
+            // timeout_at polls the inner future once even if queued past its deadline.
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Rejection::new(
+                    RequestErrorCode::InternalError,
+                    "binding timeout",
+                ));
+            }
+            match binding {
+                Binding::Select => {
+                    let source = playback
+                        .acquire(&self.stream, TrackSelection::Auto)
+                        .await
+                        .map_err(|err| Rejection::subscription(err, "moq.acquire_source"))?;
+                    Ok(Phase::Selected(source.map(Arc::new)))
+                }
+                Binding::Wait {
+                    source,
+                    observer,
+                    required,
+                } => {
+                    observer
+                        .wait_for(|state| state.ready_for(required))
+                        .await
+                        .ok_or_else(source_changed)?;
+                    Ok(Phase::Selected(Some(source)))
+                }
+                Binding::Register(source) => Ok(Phase::Bound(
+                    self.bind(center, current, grant, source).await,
+                )),
+            }
+        };
+        match tokio::time::timeout_at(deadline, bind).await {
+            Ok(Ok(phase)) => phase,
+            Ok(Err(error)) => Phase::Bound(Err(error)),
+            Err(error) => Phase::Bound(Err(Rejection::new(
+                RequestErrorCode::InternalError,
+                "binding timeout",
+            )
+            .caused_by(
+                error,
+                frame!("moq.binding").with_reason(reason!("moq.binding_timeout")),
+            ))),
+        }
+    }
+
     async fn bind(
         &self,
         center: StreamCenterHandle,
         current: Option<PublicationKey>,
         grant: &Grant,
-        playback: Playback,
+        source: Option<Arc<SourceLease>>,
     ) -> RequestResult<Prepared> {
         let endpoint = EndpointInfo::new(self.meta.session_id.clone(), self.meta.peer_addr);
         if matches!(self.scope, TokenScope::Publish(_)) {
@@ -401,26 +582,6 @@ impl Admission {
             return Ok(Prepared::Published(Box::new(publication)));
         }
         let intent = play_intent(self.stream.clone());
-        // Initial FETCH and bounded ranges must never dial. A connection
-        // already bound by PUBLISH can only consume its own generation.
-        let source = match &self.event {
-            MoqtSessionEvent::SubscribeRequested { request, .. }
-                if current.is_none() && SourceNeed::for_subscribe(request) == SourceNeed::Live =>
-            {
-                // Only the first alias determines source readiness. Keep the
-                // center subscription broad for later aliases on this session.
-                let tracks = match standard_track(&request.track.name)? {
-                    MoqStandardTrackKind::Audio => TrackSelection::AudioOnly,
-                    MoqStandardTrackKind::Video => TrackSelection::VideoOnly,
-                    MoqStandardTrackKind::Catalog => TrackSelection::Auto,
-                };
-                playback
-                    .acquire(&intent.stream, tracks)
-                    .await
-                    .map_err(|err| Rejection::subscription(err, "moq.acquire_source"))?
-            }
-            _ => None,
-        };
         let pinned = current.or_else(|| source.as_ref().map(|lease| lease.key().clone()));
         let mut request = match pinned {
             Some(key) => SubscribeRequest::same_publication(PlayProtocol::MoQ, key, intent.options),
@@ -615,15 +776,7 @@ impl SessionBindings {
             return Err(denied());
         }
         // DELETE retires the alias even when the resulting anonymous request is denied.
-        let delete = params.iter().any(|p| {
-            matches!(
-                p,
-                MessageParameter::AuthorizationToken(
-                    moq_formats::transport::params::AuthToken::Delete { .. }
-                )
-            )
-        });
-        if delete && first {
+        if first && deletes_token(params) {
             moqt.resolve_authorization(scope.clone(), params)
                 .map_err(invalid_token)?;
         }
@@ -657,15 +810,30 @@ impl SessionBindings {
         if let MoqtSessionEvent::SubscribeRequested { request, .. } = event {
             standard_track(&request.track.name)?;
         }
-        // A completed authorization may outlive a missing publication. Defer
-        // installation across the async bind so a cancellation leaves no alias.
-        if !delete && (!first || !self.needs_binding(work)) {
-            moqt.resolve_authorization(scope.clone(), params)
-                .map_err(invalid_token)?;
-        }
         Ok(grant)
     }
 }
+
+impl Admission {
+    fn install_token(&self, moqt: &mut MoqtSessionEngine) -> RequestResult<()> {
+        let (_, params) = request(&self.event).unwrap();
+        if !deletes_token(params) {
+            moqt.resolve_authorization(self.scope.clone(), params)
+                .map_err(invalid_token)?;
+        }
+        Ok(())
+    }
+}
+
+fn deletes_token(params: &[MessageParameter]) -> bool {
+    params.iter().any(|p| {
+        matches!(
+            p,
+            MessageParameter::AuthorizationToken(AuthToken::Delete { .. })
+        )
+    })
+}
+
 fn invalid_token(code: RequestErrorCode) -> Rejection {
     Rejection::new(code, "invalid authorization token")
 }

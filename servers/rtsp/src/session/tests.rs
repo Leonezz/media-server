@@ -1018,6 +1018,123 @@ fn request_rejections_preserve_the_source_and_hide_credential_data() {
 }
 
 #[tokio::test]
+async fn half_closed_describe_drains_complete_requests_in_order() {
+    let center = spawn_stream_center();
+    let publisher = video_source(&center).await;
+    for (name, status) in [
+        ("missing", RtspStatus::NotFound),
+        ("source", RtspStatus::OK),
+    ] {
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let mut session = RtspSession::new(
+            center.clone(),
+            io,
+            "127.0.0.1:50000".parse().unwrap(),
+            AdmissionService::local_development(),
+        );
+        let pipeline = format!(
+            "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n\
+             DESCRIBE rtsp://127.0.0.1/live/{name} RTSP/1.0\r\nCSeq: 2\r\n\r\n\
+             OPTIONS * RTSP/1.0\r\nCSeq: 3\r\n\r\n"
+        );
+        peer.write_all(pipeline.as_bytes()).await.unwrap();
+        peer.shutdown().await.unwrap();
+        session.run().await.unwrap();
+        drop(session);
+        let mut client = Framed::new(peer, RtspMessageFramed::default());
+        for (cseq, status) in [(1, RtspStatus::OK), (2, status), (3, RtspStatus::OK)] {
+            let Some(Ok(RtspMessage::Response(reply))) = client.next().await else {
+                panic!("missing response for {name} CSeq {cseq}");
+            };
+            assert_eq!(reply.headers().cseq(), Some(cseq));
+            assert_eq!(reply.status(), status);
+        }
+        assert!(client.next().await.is_none());
+    }
+    publisher.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_bounds_cold_lookahead_and_shares_one_fin_deadline() {
+    use server_utils::playback::{SourceProvider, SourceReply};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Stalled(Arc<AtomicUsize>);
+    impl SourceProvider for Stalled {
+        fn retain(
+            &self,
+            _: &stream_center::events::PublicationKey,
+        ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
+        {
+            panic!("initial playback must acquire by authorized stream")
+        }
+
+        fn acquire<'a>(
+            &'a self,
+            _: &'a StreamIdentifier,
+            _: stream_types::TrackSelection,
+        ) -> SourceReply<'a> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let center = spawn_stream_center();
+    for overflow in [false, true] {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let mut session = RtspSession::new(
+            center.clone(),
+            io,
+            "127.0.0.1:50000".parse().unwrap(),
+            AdmissionService::local_development(),
+        )
+        .with_playback(Playback::new(Stalled(starts.clone())));
+        peer.write_all(b"DESCRIBE rtsp://localhost/live/out RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+            .await
+            .unwrap();
+        if overflow {
+            peer.write_all(&vec![b'x'; TCP_READ_SCRATCH_LEN + 1])
+                .await
+                .unwrap();
+        } else {
+            peer.write_all(b"DESCRIBE rtsp://localhost/live/out RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        peer.shutdown().await.unwrap();
+        let start = engine_now();
+        let result = session.run().await;
+        drop(session);
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+        if overflow {
+            let err = result.unwrap_err();
+            assert!(matches!(
+                err,
+                RtspServerError::PipelineLimit {
+                    limit_bytes: TCP_READ_SCRATCH_LEN
+                }
+            ));
+            assert_eq!(err.reason().code(), "rtsp.pipeline_limit");
+        } else {
+            result.unwrap();
+            assert_eq!(engine_now() - start, HALF_CLOSE_GRACE);
+            let mut client = Framed::new(peer, RtspMessageFramed::default());
+            for cseq in [1, 2] {
+                let Some(Ok(RtspMessage::Response(reply))) = client.next().await else {
+                    panic!("missing response for CSeq {cseq}");
+                };
+                assert_eq!(reply.headers().cseq(), Some(cseq));
+                assert_eq!(reply.status(), RtspStatus::ServiceUnavailable);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn describe_preserves_pipelined_control_in_request_order() {
     let center = spawn_stream_center();
     let publisher = video_source(&center).await;

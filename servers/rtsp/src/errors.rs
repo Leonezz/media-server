@@ -48,8 +48,8 @@ pub enum RtspServerError {
     InvalidTransport(String),
     #[error("rtp packetize failed: {0}")]
     RtpPacketizeFailed(#[from] RtpError),
-    #[error("gracefully exit")]
-    GracefulExit,
+    #[error("RTSP control lookahead exceeded {limit_bytes} bytes")]
+    PipelineLimit { limit_bytes: usize },
 }
 
 #[derive(Debug, Error)]
@@ -97,7 +97,9 @@ impl RtspServerError {
             Self::InvalidRequest(_) => reason!("rtsp.invalid_request"),
             Self::InvalidTransport(_) => reason!("rtsp.invalid_transport"),
             Self::RtpPacketizeFailed(e) => e.diagnostic_or("rtsp.packetize"),
-            Self::GracefulExit => reason!("rtsp.graceful_exit"),
+            Self::PipelineLimit { limit_bytes } => {
+                reason!("rtsp.pipeline_limit", limit_bytes = *limit_bytes)
+            }
         }
     }
 }
