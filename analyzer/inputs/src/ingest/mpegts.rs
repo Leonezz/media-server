@@ -29,7 +29,7 @@ use crate::{
     SourceUnit, SubUnit, SubUnitId, TrackId, TrackKind,
     audio::DemuxedAudio,
     errors::{AnalyzerError, AnalyzerResult},
-    ingest::{ContainerConfigs, IngestDraft, RecordMetadata, index_nalu},
+    ingest::{ContainerConfigs, IngestDraft, NaluSample, RecordMetadata},
     source::ByteSource,
 };
 
@@ -359,6 +359,7 @@ where
         return Ok(());
     }
     let full_payload = read_ranges(&all_ranges, read)?;
+    let mut sample = NaluSample::default();
     for (_, nal_range) in find_annexb_nalu_ranges(&full_payload) {
         if nal_range.is_empty() {
             continue;
@@ -371,7 +372,7 @@ where
         let nal_bytes = read_ranges(&nal_ranges, read)?;
         let span = span_of(&nal_ranges);
         let sub_id = SubUnitId(draft.sub_units.len() as u32);
-        let (mut sub, _) = index_nalu(sub_id, frame_id, span.start, &nal_bytes, is_hevc);
+        let (mut sub, _) = sample.index(sub_id, frame_id, span.start, &nal_bytes, is_hevc);
         sub.byte_range = span.clone();
         let target = sub.inspect_target;
         draft.sub_units.push(sub);
@@ -535,6 +536,11 @@ pub(crate) fn ingest_observed(
                             codec.clone(),
                             format!("Video ({}, PID 0x{:04x})", codec.short_name(), df.pid.get()),
                         );
+                        if let Some((width, height)) = config.dimensions() {
+                            let track = &mut draft.tracks[tid.0 as usize];
+                            track.width = Some(width);
+                            track.height = Some(height);
+                        }
                         latest_video_cfg.insert(tid, frame_id);
                         draft
                             .frame_times
@@ -964,6 +970,12 @@ where
         StreamMediaFrame::VideoConfig { config, .. } => {
             let codec_common = VideoCodecCommon::from(config.as_ref());
             let codec = codec_kind_for_video(codec_common);
+            if let Some((width, height)) = config.dimensions()
+                && let Some(track) = draft.tracks.get_mut(track_id.0 as usize)
+            {
+                track.width = Some(width);
+                track.height = Some(height);
+            }
             draft.frames.push(MediaFrame {
                 id: frame_id,
                 track_id,

@@ -47,7 +47,7 @@ fn make_large_idr() -> Vec<u8> {
     idr
 }
 
-fn mux_h264_aac_ts() -> Vec<u8> {
+fn mux_h264_aac_ts() -> (Vec<u8>, (u32, u32)) {
     let sps_nal = NalUnit::decode_exact(Bytes::from_static(SPS)).unwrap();
     let pps_nal = NalUnit::decode_exact(Bytes::from_static(PPS)).unwrap();
     let avcc = AvcDecoderConfigurationRecord::try_from((
@@ -55,6 +55,8 @@ fn mux_h264_aac_ts() -> Vec<u8> {
         &Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nal)).unwrap(),
     ))
     .unwrap();
+    let video_config = VideoConfig::from(avcc);
+    let dims = video_config.dimensions().expect("AVC SPS dimensions");
     let asc = AudioSpecificConfig::parse(&[0x12, 0x10]).unwrap();
     let audio_fmt = AudioFormat::try_from(&asc).unwrap();
     let idr = make_large_idr();
@@ -66,7 +68,7 @@ fn mux_h264_aac_ts() -> Vec<u8> {
     mux.push_frame(
         &MediaFrame::VideoConfig {
             timestamp_nano: 0,
-            config: Box::new(VideoConfig::from(avcc)),
+            config: Box::new(video_config),
             layer_id: None,
         },
         &mut out,
@@ -110,7 +112,7 @@ fn mux_h264_aac_ts() -> Vec<u8> {
         &mut out,
     )
     .unwrap();
-    out.to_vec()
+    (out.to_vec(), dims)
 }
 
 fn mux_hevc_opus_ts() -> Vec<u8> {
@@ -212,9 +214,16 @@ fn mux_hevc_opus_ts() -> Vec<u8> {
 
 #[test]
 fn ingest_h264_aac_ts_indexes_psi_pes_multi_packet_nalu_and_audio_reassembly() {
-    let bytes = mux_h264_aac_ts();
+    let (bytes, (expected_w, expected_h)) = mux_h264_aac_ts();
     let session = Inputs::from_bytes("sample.ts", Bytes::from(bytes.clone()), None).unwrap();
     assert_eq!(session.format, formats::MPEG_TS);
+    let video_track = session
+        .tracks
+        .iter()
+        .find(|t| t.kind == analyzer_inputs::TrackKind::Video)
+        .expect("video track");
+    assert_eq!(video_track.width, Some(expected_w));
+    assert_eq!(video_track.height, Some(expected_h));
     assert_eq!(session.packets.len(), bytes.len() / TS_PACKET_LEN);
     assert!(
         session
@@ -283,6 +292,13 @@ fn ingest_hevc_opus_ts_and_m2ts_and_rtp_mp2t_inspect() {
     let ts_bytes = mux_hevc_opus_ts();
     let session = Inputs::from_bytes("hevc_opus.ts", Bytes::from(ts_bytes.clone()), None).unwrap();
     assert_eq!(session.format, formats::MPEG_TS);
+    let video_track = session
+        .tracks
+        .iter()
+        .find(|t| t.kind == analyzer_inputs::TrackKind::Video)
+        .expect("HEVC video track");
+    assert_eq!(video_track.width, Some(64));
+    assert_eq!(video_track.height, Some(64));
     let audio = session
         .frames
         .iter()
@@ -348,7 +364,7 @@ fn p1_6_p2_3_p2_5_p3_1_ts204_multipacket_psi_config_link_and_opus_scope() {
     };
 
     // 1. P3-1: MPEGTS_OPUS_HEADER is classified as SyntaxScope::Container.
-    let ts_bytes = mux_h264_aac_ts();
+    let (ts_bytes, _) = mux_h264_aac_ts();
     let session = Inputs::from_bytes("h264_aac.ts", Bytes::from(ts_bytes.clone()), None).unwrap();
     let opus_prof = session.syntax_profile(targets::MPEGTS_OPUS_HEADER);
     assert_eq!(

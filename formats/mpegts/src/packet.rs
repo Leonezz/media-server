@@ -124,10 +124,20 @@ impl AdaptationFieldControl {
 
 /// 27 MHz Program Clock Reference (33-bit 90 kHz base + 9-bit 0..300 extension).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "pcr")]
-#[wire_transient(reserved)]
+#[wire(
+    name = "pcr",
+    spec = media_standards::ISO_13818_1_2022,
+    syntax = "2.4.3.4",
+    semantics = "2.4.3.5"
+)]
+#[wire_transient(
+    reserved,
+    doc = "Six reserved bits set to 1 between base and extension."
+)]
 pub struct Pcr {
+    /// 33-bit base value of the program clock reference sampled at 90 kHz.
     pub base: u64,
+    /// 9-bit extension value of the program clock reference in 27 MHz ticks modulo 300.
     pub extension: u16,
 }
 
@@ -206,25 +216,59 @@ impl Pcr {
 
 /// Optional adaptation field payload (excluding the leading length byte).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "adaptation_field")]
-#[wire_scope(flags)]
-#[wire_transient(length, unit = "bytes")]
-#[wire_transient(private_data_length, unit = "bytes")]
-#[wire_transient(extension_length, unit = "bytes")]
-#[wire_transient(stuffing, unit = "bytes")]
+#[wire(
+    name = "adaptation_field",
+    spec = media_standards::ISO_13818_1_2022,
+    syntax = "2.4.3.4",
+    semantics = "2.4.3.5"
+)]
+#[wire_scope(flags, doc = "Eight single-bit adaptation field indicator flags.")]
+#[wire_transient(
+    length,
+    unit = "bytes",
+    doc = "Number of bytes following this field in the adaptation field."
+)]
+#[wire_transient(
+    private_data_length,
+    unit = "bytes",
+    doc = "Number of bytes of transport_private_data following this length byte."
+)]
+#[wire_transient(
+    extension_length,
+    unit = "bytes",
+    doc = "Number of bytes following this length byte in the adaptation field extension."
+)]
+#[wire_transient(
+    stuffing,
+    unit = "bytes",
+    doc = "Trailing 0xFF stuffing bytes filling the remainder of the adaptation field."
+)]
 pub struct AdaptationField {
+    /// Indicates a discontinuity state for the transport stream packet.
     pub discontinuity_indicator: bool,
+    /// Indicates that the packet contains information aiding random access.
     pub random_access_indicator: bool,
+    /// Prioritizes the elementary stream data carried in this packet.
     pub elementary_stream_priority_indicator: bool,
+    /// Signals presence of the 48-bit PCR field.
     pub pcr_flag: bool,
+    /// Signals presence of the 48-bit OPCR field.
     pub opcr_flag: bool,
+    /// Signals presence of the 8-bit splice_countdown field.
     pub splicing_point_flag: bool,
+    /// Signals presence of length-prefixed transport private data bytes.
     pub transport_private_data_flag: bool,
+    /// Signals presence of a length-prefixed adaptation field extension.
     pub adaptation_field_extension_flag: bool,
+    /// Program clock reference value derived from the 27 MHz system clock.
     pub pcr: Option<Pcr>,
+    /// Original program clock reference value copied during re-multiplexing.
     pub opcr: Option<Pcr>,
+    /// Signed count of packets with the same PID until a splice point occurs.
     pub splice_countdown: Option<i8>,
+    /// Application-specific private data carried in the adaptation field.
     pub transport_private_data: Option<Bytes>,
+    /// Optional adaptation field extension payload bytes.
     pub extension_data: Option<Bytes>,
     #[wire(skip)]
     pub stuffing_len: usize,
@@ -469,20 +513,34 @@ impl AdaptationField {
 
 /// Complete 188-byte MPEG-2 Transport Stream packet.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mpegts_packet")]
-#[wire_scope(header)]
-#[wire_scope(header_bits)]
-#[wire_transient(sync_byte, hex)]
+#[wire(
+    name = "mpegts_packet",
+    spec = media_standards::ISO_13818_1_2022,
+    syntax = "2.4.3.2",
+    semantics = "2.4.3.3"
+)]
+#[wire_scope(header, doc = "Fixed 4-byte transport stream packet header.")]
+#[wire_scope(header_bits, doc = "Bit-packed header fields following sync_byte.")]
+#[wire_transient(sync_byte, hex, doc = "Fixed 0x47 packet synchronization byte.")]
 pub struct TsPacket {
+    /// Indicates at least one uncorrectable bit error exists in the packet.
     pub transport_error_indicator: bool,
+    /// Signals start of a new PES packet or PSI section within the payload.
     pub payload_unit_start_indicator: bool,
+    /// Marks the packet as higher priority than other packets with the same PID.
     pub transport_priority: bool,
+    /// 13-bit packet identifier selecting the elementary stream or PSI table.
     #[wire(hex)]
     pub pid: Pid,
+    /// 2-bit scrambling mode applied to the packet payload.
     pub transport_scrambling_control: ScramblingControl,
+    /// 2-bit indicator specifying whether an adaptation field and/or payload follows.
     pub adaptation_field_control: AdaptationFieldControl,
+    /// 4-bit counter incrementing modulo 16 with each packet carrying payload on the same PID.
     pub continuity_counter: u8,
+    /// Optional adaptation field carrying flags, PCR/OPCR, splice data, or stuffing.
     pub adaptation_field: Option<AdaptationField>,
+    /// Elementary stream or PSI payload bytes following the header and adaptation field.
     pub payload: Bytes,
 }
 
@@ -713,11 +771,23 @@ impl WireEncode for TsPacket {
 
 /// 192-byte BDAV M2TS packet (`4-byte TP_extra_header + 188-byte TS packet`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "m2ts_packet")]
-#[wire_scope(tp_extra_header)]
+#[wire(name = "m2ts_packet", spec = media_standards::BDMV_PART_3)]
+#[wire_scope(
+    tp_extra_header,
+    doc = "4-byte TP_extra_header prepended to each 188-byte transport packet."
+)]
 pub struct M2tsPacket {
+    /// 2-bit copy permission indicator controlling content protection state.
     pub copy_permission_indicator: u8,
+    /// 30-bit arrival time stamp clocked at 27 MHz for variable-bitrate delivery.
     pub arrival_time_stamp: u32,
+    /// Encapsulated 188-byte MPEG-2 Transport Stream packet.
+    #[wire(
+        direct_only,
+        spec = media_standards::ISO_13818_1_2022,
+        syntax = "2.4.3.2",
+        semantics = "2.4.3.3"
+    )]
     pub packet: TsPacket,
 }
 
@@ -773,9 +843,20 @@ impl WireEncode for M2tsPacket {
 
 /// 204-byte DVB Transport Stream packet (`188-byte TS packet + 16-byte Reed-Solomon parity`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ts204_packet")]
-#[wire_transient(rs_parity, unit = "bytes")]
+#[wire(name = "ts204_packet", spec = media_standards::ETSI_EN_300_421_V112)]
+#[wire_transient(
+    rs_parity,
+    unit = "bytes",
+    doc = "16-byte shortened Reed-Solomon RS(204,188) error-protection parity trailer."
+)]
 pub struct Ts204Packet {
+    /// Encapsulated 188-byte MPEG-2 Transport Stream packet.
+    #[wire(
+        direct_only,
+        spec = media_standards::ISO_13818_1_2022,
+        syntax = "2.4.3.2",
+        semantics = "2.4.3.3"
+    )]
     pub packet: TsPacket,
 }
 

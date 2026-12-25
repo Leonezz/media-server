@@ -22,9 +22,18 @@ pub const DEFAULT_TS_PACKETS_PER_RTP: usize = 7;
 
 /// Integral sequence of 188-byte MPEG-2 TS packets carried in an RFC 2250 `MP2T` RTP payload.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtp_mp2t_payload")]
-#[wire_scope(packet)]
+#[wire(
+    name = "rtp_mp2t_payload",
+    spec = media_standards::RFC2250,
+    syntax = "2",
+    semantics = "2"
+)]
+#[wire_scope(
+    packet,
+    doc = "One 188-byte MPEG-2 Transport Stream packet carried in the RTP payload."
+)]
 pub struct Mp2tPayload {
+    /// Integral sequence of 188-byte MPEG-2 Transport Stream packets.
     pub packets: Vec<TsPacket>,
 }
 

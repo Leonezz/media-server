@@ -72,14 +72,28 @@ impl PtsDtsFlags {
 
 /// 33-bit 90 kHz presentation or decode timestamp.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, WireSchema)]
-#[wire(name = "timestamp_33")]
-#[wire_transient(guard)]
-#[wire_transient(marker_1)]
-#[wire_transient(marker_2)]
-#[wire_transient(marker_3)]
-#[wire_transient(ts_32_30)]
-#[wire_transient(ts_29_15)]
-#[wire_transient(ts_14_0)]
+#[wire(
+    name = "timestamp_33",
+    spec = media_standards::ISO_13818_1_2022,
+    syntax = "2.4.3.6",
+    semantics = "2.4.3.7"
+)]
+#[wire_transient(
+    guard,
+    doc = "4-bit prefix distinguishing PTS-only (0010), PTS-with-DTS (0011), and DTS (0001)."
+)]
+#[wire_transient(marker_1, doc = "Single marker bit fixed to 1 after bits 32..30.")]
+#[wire_transient(marker_2, doc = "Single marker bit fixed to 1 after bits 29..15.")]
+#[wire_transient(marker_3, doc = "Single marker bit fixed to 1 after bits 14..0.")]
+#[wire_transient(
+    ts_32_30,
+    doc = "Most significant 3 bits (32..30) of the 33-bit timestamp."
+)]
+#[wire_transient(ts_29_15, doc = "Middle 15 bits (29..15) of the 33-bit timestamp.")]
+#[wire_transient(
+    ts_14_0,
+    doc = "Least significant 15 bits (14..0) of the 33-bit timestamp."
+)]
 pub struct Timestamp33(u64);
 
 impl Timestamp33 {
@@ -147,37 +161,81 @@ impl Timestamp33 {
 
 /// Decoded PES packet header (prefix + optional PES flags + PTS/DTS/extensions).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mpegts_pes_header")]
-#[wire_scope(flags_byte_1)]
-#[wire_scope(flags_byte_2)]
-#[wire_scope(optional_fields)]
-#[wire_transient(marker_bits)]
-#[wire_transient(pes_header_data_length, unit = "bytes")]
-#[wire_transient(extra_optional_bytes, unit = "bytes")]
-#[wire_transient(stuffing_bytes, unit = "bytes")]
+#[wire(
+    name = "mpegts_pes_header",
+    spec = media_standards::ISO_13818_1_2022,
+    syntax = "2.4.3.6",
+    semantics = "2.4.3.7"
+)]
+#[wire_scope(flags_byte_1, doc = "First byte of optional PES header control flags.")]
+#[wire_scope(
+    flags_byte_2,
+    doc = "Second byte of optional PES header presence flags."
+)]
+#[wire_scope(
+    optional_fields,
+    doc = "Variable-length optional PES header fields and stuffing bytes."
+)]
+#[wire_transient(
+    marker_bits,
+    doc = "Two fixed marker bits set to 10 at the start of optional PES flags."
+)]
+#[wire_transient(
+    pes_header_data_length,
+    unit = "bytes",
+    doc = "Length in bytes of optional fields and stuffing following this field."
+)]
+#[wire_transient(
+    extra_optional_bytes,
+    unit = "bytes",
+    doc = "Optional ESCR, ES rate, trick mode, copy info, CRC, and extension fields."
+)]
+#[wire_transient(
+    stuffing_bytes,
+    unit = "bytes",
+    doc = "Trailing 0xFF stuffing bytes inside the optional PES header."
+)]
 pub struct PesHeader {
+    /// Fixed 24-bit start code prefix 0x000001 beginning every PES packet.
     #[wire(hex)]
     pub packet_start_code_prefix: [u8; 3],
+    /// 8-bit identifier specifying the type and number of the elementary stream.
     #[wire(hex)]
     pub stream_id: u8,
+    /// Number of bytes following this field in the PES packet, or 0 for unbounded video PES.
     #[wire(unit = "bytes")]
     pub pes_packet_length: u16,
+    /// 2-bit scrambling control mode for the PES packet payload.
     pub pes_scrambling_control: u8,
+    /// Priority indicator for the payload data in this PES packet.
     pub pes_priority: bool,
+    /// Indicates that the PES header is immediately followed by a defined sync/access-unit start.
     pub data_alignment_indicator: bool,
+    /// Indicates whether the associated payload material is copyrighted.
     pub copyright: bool,
+    /// Indicates whether the payload represents original content (1) or a copy (0).
     pub original_or_copy: bool,
+    /// 2-bit flag indicating whether PTS only, PTS and DTS, or neither are present.
     pub pts_dts_flags: PtsDtsFlags,
+    /// Signals presence of the 48-bit elementary stream clock reference field.
     pub escr_flag: bool,
+    /// Signals presence of the 22-bit elementary stream rate field.
     pub es_rate_flag: bool,
+    /// Signals presence of the 8-bit DSM trick mode field.
     pub dsm_trick_mode_flag: bool,
+    /// Signals presence of the 8-bit additional copy info field.
     pub additional_copy_info_flag: bool,
+    /// Signals presence of the 16-bit previous PES packet CRC field.
     pub pes_crc_flag: bool,
+    /// Signals presence of the variable-length PES extension field.
     pub pes_extension_flag: bool,
+    /// Optional 33-bit presentation timestamp sampled at 90 kHz.
     pub pts: Option<Timestamp33>,
+    /// Optional 33-bit decoding timestamp sampled at 90 kHz.
     pub dts: Option<Timestamp33>,
     #[wire(skip)]
     pub optional_header_len: Option<u8>,
+    /// Raw bytes for optional PES header fields following PTS/DTS.
     pub extra_optional_fields: Bytes,
 }
 
@@ -629,9 +687,16 @@ impl WireEncode for PesHeader {
 
 /// Complete PES packet (header + elementary stream payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mpegts_pes_packet")]
+#[wire(
+    name = "mpegts_pes_packet",
+    spec = media_standards::ISO_13818_1_2022,
+    syntax = "2.4.3.6",
+    semantics = "2.4.3.7"
+)]
 pub struct PesPacket {
+    /// Leading PES packet header with stream identification and optional timing fields.
     pub header: PesHeader,
+    /// Elementary stream data bytes carried by the PES packet.
     pub payload: Bytes,
 }
 
@@ -684,25 +749,55 @@ impl WireEncode for PesPacket {
 
 /// SMPTE RDD 47 / ETSI TS 103 491 `opus_audio_header()` carried inside `private_stream_1` PES.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mpegts_opus_control_header")]
-#[wire_scope(prefix_and_flags)]
-#[wire_scope(start_trim_word)]
-#[wire_scope(end_trim_word)]
-#[wire_scope(au_size_bytes)]
-#[wire_transient(control_header_prefix, hex)]
-#[wire_transient(reserved)]
-#[wire_transient(start_trim_reserved)]
-#[wire_transient(end_trim_reserved)]
-#[wire_transient(au_size_byte)]
-#[wire_transient(control_extension_length, unit = "bytes")]
+#[wire(name = "mpegts_opus_control_header", spec = media_standards::OPUS_MPEG2_TS)]
+#[wire_scope(
+    prefix_and_flags,
+    doc = "Leading 16-bit word containing the 11-bit syncword, flags, and reserved bits."
+)]
+#[wire_scope(
+    start_trim_word,
+    doc = "Optional 16-bit word carrying leading-sample trim metadata."
+)]
+#[wire_scope(
+    end_trim_word,
+    doc = "Optional 16-bit word carrying trailing-sample trim metadata."
+)]
+#[wire_scope(
+    au_size_bytes,
+    doc = "Base-255 continuation bytes encoding the Opus access unit payload size."
+)]
+#[wire_transient(
+    control_header_prefix,
+    hex,
+    doc = "11-bit control header prefix fixed to 0x3FF."
+)]
+#[wire_transient(reserved, doc = "Two reserved bits following control_extension_flag.")]
+#[wire_transient(start_trim_reserved, doc = "Three reserved bits preceding start_trim.")]
+#[wire_transient(end_trim_reserved, doc = "Three reserved bits preceding end_trim.")]
+#[wire_transient(
+    au_size_byte,
+    doc = "One byte of the variable-length au_size sum (0xFF continues)."
+)]
+#[wire_transient(
+    control_extension_length,
+    unit = "bytes",
+    doc = "Length in bytes of optional control_extension_data."
+)]
 pub struct OpusAudioHeader {
+    /// Signals presence of the 16-bit start trim word.
     pub start_trim_flag: bool,
+    /// Signals presence of the 16-bit end trim word.
     pub end_trim_flag: bool,
+    /// Signals presence of length-prefixed control extension bytes.
     pub control_extension_flag: bool,
+    /// Total byte length of the Opus access unit payload following this control header.
     #[wire(unit = "bytes")]
     pub au_size: usize,
+    /// Number of decoded 48 kHz samples to discard from the start of the access unit.
     pub start_trim: Option<u16>,
+    /// Number of decoded 48 kHz samples to discard from the end of the access unit.
     pub end_trim: Option<u16>,
+    /// Optional extension bytes attached to the Opus control header.
     pub control_extension_data: Option<Bytes>,
 }
 

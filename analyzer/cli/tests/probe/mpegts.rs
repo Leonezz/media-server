@@ -71,6 +71,12 @@ fn ffmpeg_mpegts_and_ts_hls_roundtrip_through_yams_probe() {
     assert_eq!(info["source"]["format"], "MpegTs");
     let tracks = info["data"]["tracks"].as_array().unwrap();
     assert!(tracks.len() >= 2, "expected video + audio tracks: {info}");
+    let video = tracks
+        .iter()
+        .find(|t| t["kind"] == "Video")
+        .expect("video track in probe info");
+    assert_eq!(video["width"].as_u64(), Some(160), "{info}");
+    assert_eq!(video["height"].as_u64(), Some(120), "{info}");
 
     #[cfg(feature = "deep-analysis")]
     {

@@ -56,11 +56,22 @@ const CRC_LEN: usize = 4;
 
 /// A single ISO/IEC 13818-1 descriptor (`tag`, `length`, `data`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ts_descriptor")]
-#[wire_transient(descriptor_length, unit = "bytes")]
+#[wire(
+    name = "ts_descriptor",
+    spec = media_standards::ISO_13818_1_2022,
+    syntax = "2.6.1",
+    semantics = "2.6.1"
+)]
+#[wire_transient(
+    descriptor_length,
+    unit = "bytes",
+    doc = "Number of descriptor payload bytes immediately following this length byte."
+)]
 pub struct TsDescriptor {
+    /// 8-bit tag identifying the syntax and meaning of the descriptor payload.
     #[wire(hex)]
     pub descriptor_tag: u8,
+    /// Descriptor body bytes as defined for descriptor_tag.
     pub data: Bytes,
 }
 
@@ -145,36 +156,79 @@ impl TsDescriptor {
 
 /// One entry inside a PAT section. `program_number == 0` identifies the NIT PID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "pat_program")]
-#[wire_transient(reserved)]
+#[wire(
+    name = "pat_program",
+    spec = media_standards::ISO_13818_1_2022,
+    syntax = "2.4.4.3"
+)]
+#[wire_transient(
+    reserved,
+    doc = "Three reserved bits set to 1 preceding the 13-bit PID."
+)]
 pub struct PatProgram {
+    /// Program number mapped to the PID, with 0 reserved for the network PID.
     pub program_number: u16,
+    /// 13-bit PID of the Program Map Table or Network Information Table packets.
     #[wire(hex)]
     pub pid: Pid,
 }
 
 /// Program Association Table section (`table_id = 0x00`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mpegts_pat")]
-#[wire_scope(section_flags)]
-#[wire_scope(body)]
-#[wire_scope(version_flags)]
-#[wire_scope(program)]
-#[wire_scope(program_bits)]
-#[wire_transient(section_syntax_indicator)]
-#[wire_transient(zero_bit)]
-#[wire_transient(reserved_1)]
-#[wire_transient(reserved_2)]
-#[wire_transient(section_length, unit = "bytes")]
+#[wire(
+    name = "mpegts_pat",
+    spec = media_standards::ISO_13818_1_2022,
+    syntax = "2.4.4.3"
+)]
+#[wire_scope(
+    section_flags,
+    doc = "16-bit field packing syntax indicator, zero bit, reserved bits, and section_length."
+)]
+#[wire_scope(
+    body,
+    doc = "Section bytes covered by section_length excluding the trailing 4-byte CRC."
+)]
+#[wire_scope(
+    version_flags,
+    doc = "Byte packing reserved bits, version_number, and current_next_indicator."
+)]
+#[wire_scope(
+    program,
+    doc = "One program_number to PID mapping entry in the PAT loop."
+)]
+#[wire_scope(
+    program_bits,
+    doc = "16-bit field packing reserved bits and the 13-bit program PID."
+)]
+#[wire_transient(
+    section_syntax_indicator,
+    doc = "1-bit flag fixed to 1 for PAT sections."
+)]
+#[wire_transient(zero_bit, doc = "1-bit field fixed to 0 in PAT sections.")]
+#[wire_transient(reserved_1, doc = "Two reserved bits in the section length word.")]
+#[wire_transient(reserved_2, doc = "Two reserved bits in the version byte.")]
+#[wire_transient(
+    section_length,
+    unit = "bytes",
+    doc = "Byte count following section_length through the end of crc32."
+)]
 pub struct PatSection {
+    /// 8-bit table identifier equal to 0x00 for a Program Association Table.
     #[wire(hex)]
     pub table_id: u8,
+    /// Identifier distinguishing this transport stream from others within a network.
     pub transport_stream_id: u16,
+    /// 5-bit version number incremented modulo 32 whenever the table contents change.
     pub version_number: u8,
+    /// Indicates whether this PAT is currently applicable (1) or next applicable (0).
     pub current_next_indicator: bool,
+    /// Index of this section within a multi-section PAT.
     pub section_number: u8,
+    /// Index of the final section in the PAT.
     pub last_section_number: u8,
+    /// Program-to-PID mapping entries contained in this section.
     pub programs: Vec<PatProgram>,
+    /// MPEG-2 32-bit CRC protecting the entire section.
     #[wire(hex)]
     pub crc32: u32,
 }
@@ -436,18 +490,38 @@ impl WireEncode for PatSection {
 
 /// Elementary stream descriptor entry in a PMT section.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "pmt_stream")]
-#[wire_scope(pid_bits)]
-#[wire_scope(es_info_bits)]
-#[wire_scope(descriptor)]
-#[wire_transient(reserved_1)]
-#[wire_transient(reserved_2)]
-#[wire_transient(es_info_length, unit = "bytes")]
+#[wire(
+    name = "pmt_stream",
+    spec = media_standards::ISO_13818_1_2022,
+    syntax = "2.4.4.8"
+)]
+#[wire_scope(
+    pid_bits,
+    doc = "16-bit field packing reserved bits and the 13-bit elementary_PID."
+)]
+#[wire_scope(
+    es_info_bits,
+    doc = "16-bit field packing reserved bits and ES_info_length."
+)]
+#[wire_scope(
+    descriptor,
+    doc = "One elementary stream descriptor inside the ES descriptor loop."
+)]
+#[wire_transient(reserved_1, doc = "Three reserved bits preceding elementary_PID.")]
+#[wire_transient(reserved_2, doc = "Four reserved bits preceding ES_info_length.")]
+#[wire_transient(
+    es_info_length,
+    unit = "bytes",
+    doc = "Total length in bytes of the descriptors attached to this elementary stream."
+)]
 pub struct PmtStream {
+    /// 8-bit code identifying the type of elementary stream carried on elementary_pid.
     #[wire(hex)]
     pub stream_type: u8,
+    /// 13-bit PID of transport stream packets carrying this elementary stream.
     #[wire(hex)]
     pub elementary_pid: Pid,
+    /// Descriptors specifying coding or carriage metadata for this elementary stream.
     pub descriptors: Vec<TsDescriptor>,
 }
 
@@ -498,34 +572,77 @@ impl PmtStream {
 
 /// Program Map Table section (`table_id = 0x02`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mpegts_pmt")]
-#[wire_scope(section_flags)]
-#[wire_scope(version_flags)]
-#[wire_scope(pcr_bits)]
-#[wire_scope(program_info_bits)]
-#[wire_scope(descriptor)]
-#[wire_scope(stream)]
-#[wire_scope(body)]
-#[wire_transient(section_syntax_indicator)]
-#[wire_transient(zero_bit)]
-#[wire_transient(reserved_1)]
-#[wire_transient(reserved_2)]
-#[wire_transient(reserved_3)]
-#[wire_transient(reserved_4)]
-#[wire_transient(section_length, unit = "bytes")]
-#[wire_transient(program_info_length, unit = "bytes")]
+#[wire(
+    name = "mpegts_pmt",
+    spec = media_standards::ISO_13818_1_2022,
+    syntax = "2.4.4.8"
+)]
+#[wire_scope(
+    section_flags,
+    doc = "16-bit field packing syntax indicator, zero bit, reserved bits, and section_length."
+)]
+#[wire_scope(
+    version_flags,
+    doc = "Byte packing reserved bits, version_number, and current_next_indicator."
+)]
+#[wire_scope(
+    pcr_bits,
+    doc = "16-bit field packing reserved bits and the 13-bit PCR_PID."
+)]
+#[wire_scope(
+    program_info_bits,
+    doc = "16-bit field packing reserved bits and program_info_length."
+)]
+#[wire_scope(
+    descriptor,
+    doc = "One program-level descriptor inside the program descriptor loop."
+)]
+#[wire_scope(stream, doc = "One elementary stream entry in the PMT stream loop.")]
+#[wire_scope(
+    body,
+    doc = "Section bytes covered by section_length excluding the trailing 4-byte CRC."
+)]
+#[wire_transient(
+    section_syntax_indicator,
+    doc = "1-bit flag fixed to 1 for PMT sections."
+)]
+#[wire_transient(zero_bit, doc = "1-bit field fixed to 0 in PMT sections.")]
+#[wire_transient(reserved_1, doc = "Two reserved bits in the section length word.")]
+#[wire_transient(reserved_2, doc = "Two reserved bits in the version byte.")]
+#[wire_transient(reserved_3, doc = "Three reserved bits preceding PCR_PID.")]
+#[wire_transient(reserved_4, doc = "Four reserved bits preceding program_info_length.")]
+#[wire_transient(
+    section_length,
+    unit = "bytes",
+    doc = "Byte count following section_length through the end of crc32."
+)]
+#[wire_transient(
+    program_info_length,
+    unit = "bytes",
+    doc = "Total length in bytes of the program-level descriptor loop."
+)]
 pub struct PmtSection {
+    /// 8-bit table identifier equal to 0x02 for a Program Map Table.
     #[wire(hex)]
     pub table_id: u8,
+    /// Program number to which this program map table applies.
     pub program_number: u16,
+    /// 5-bit version number incremented modulo 32 whenever the table contents change.
     pub version_number: u8,
+    /// Indicates whether this PMT is currently applicable (1) or next applicable (0).
     pub current_next_indicator: bool,
+    /// Section index, fixed to 0 for PMT sections.
     pub section_number: u8,
+    /// Last section index, fixed to 0 for PMT sections.
     pub last_section_number: u8,
+    /// 13-bit PID carrying PCR fields valid for this program, or 0x1FFF if none.
     #[wire(hex)]
     pub pcr_pid: Pid,
+    /// Program-level descriptors preceding the elementary stream loop.
     pub program_descriptors: Vec<TsDescriptor>,
+    /// Elementary streams belonging to this program.
     pub streams: Vec<PmtStream>,
+    /// MPEG-2 32-bit CRC protecting the entire section.
     #[wire(hex)]
     pub crc32: u32,
 }

@@ -243,7 +243,7 @@ define_media_types!(
         "MP2T",
         Some(90_000),
         None,
-        rfc_url!(rfc2250, rfc3555)
+        refs!(RFC2250, RFC3555)
     ),
     // Audio RTP Payload Format Media Types
     (
