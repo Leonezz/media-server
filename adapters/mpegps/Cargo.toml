@@ -1,0 +1,31 @@
+[package]
+name = "mpegps-adapter"
+description = "MPEG-2 Program Stream demuxer, muxer, GB/T 28181 PS-RTP packetizer/depacketizer, and RFC 4571 framer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
+
+codec-aac = { workspace = true }
+codec-common = { workspace = true }
+codec-g711 = { workspace = true }
+codec-g722 = { workspace = true }
+codec-h264 = { workspace = true }
+codec-h26x = { workspace = true }
+codec-hevc = { workspace = true }
+media-core = { workspace = true }
+mpegps-formats = { workspace = true }
+rtp-formats = { workspace = true }
+wire-codec = { workspace = true }
+
+[dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }

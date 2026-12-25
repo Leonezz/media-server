@@ -267,21 +267,22 @@ impl WebRtcPeerEngine {
             {
                 self.egress.activate(rid, &self.obs);
             }
-        } else if self.negotiated.audio.is_none() {
-            return Ok(());
-        } else {
+        } else if let Some(track) = &self.negotiated.audio {
+            let expected = codec_common::audio::AudioCodecCommon::from(track.codec);
             match &frame {
                 MediaFrame::AudioConfig { config, .. } => {
                     return check_whep_audio(config.as_ref().into());
                 }
                 MediaFrame::Audio { frame_info, .. } => {
                     check_whep_audio(frame_info.codec_id)?;
-                    if frame_info.codec_id != codec_common::audio::AudioCodecCommon::OPUS {
+                    if frame_info.codec_id != expected {
                         return Ok(());
                     }
                 }
                 _ => return Ok(()),
             }
+        } else {
+            return Ok(());
         }
         if !self.transport.can_send_media() {
             return Ok(());

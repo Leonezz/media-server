@@ -101,6 +101,7 @@ pub fn publish_protocol_label(p: &PublishProtocol) -> &str {
         PublishProtocol::CmafIngest => "cmaf",
         PublishProtocol::SRT => "srt",
         PublishProtocol::RIST => "rist",
+        PublishProtocol::Gb28181 => "gb28181",
         PublishProtocol::Custom(s) => s.as_str(),
     }
 }
@@ -433,6 +434,16 @@ impl AudioConfigSnapshot {
                     Some(layout),
                 )
             }
+            AudioConfig::G711(g711) => (
+                format!(
+                    "G.711 {} ({} Hz, {} ch)",
+                    g711.law().sdp_name(),
+                    g711.sample_rate(),
+                    g711.channels()
+                ),
+                None,
+            ),
+            AudioConfig::G722(g722) => (format!("G.722 ({} bps)", g722.mode().bitrate_bps()), None),
         };
         Self {
             codec: AudioCodecCommon::from(cfg).get_codec_name().to_owned(),

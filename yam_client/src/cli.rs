@@ -234,6 +234,8 @@ pub enum ProtocolChoice {
     Whep,
     MoqQuic,
     MoqWt,
+    Gb28181,
+    Onvif,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -275,6 +277,7 @@ pub enum RtspTransportMode {
     Tcp,
     Udp,
     UdpFallbackTcp,
+    UdpMulticast,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

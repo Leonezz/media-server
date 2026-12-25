@@ -117,6 +117,7 @@ struct Session<S = TransportStream> {
     setup_deadline: Instant,
     tcp_unclean: bool,
     keepalive_failures: yams_diagnostics::FailureCount,
+    multicast_interface: std::net::Ipv4Addr,
 }
 
 impl<T: WireTap> RtspClient<T> {
@@ -234,6 +235,7 @@ impl Session<TransportStream> {
             setup_deadline,
             tcp_unclean: false,
             keepalive_failures: Default::default(),
+            multicast_interface: config.multicast_interface,
         })
     }
 }
@@ -504,7 +506,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     transport,
                     ..
                 } => {
-                    self.udp.connect(track_index, &transport).await?;
+                    match &transport {
+                        RtspNegotiatedTransport::UdpMulticast {
+                            group_ip: std::net::IpAddr::V4(group),
+                            rtp_port,
+                            rtcp_port,
+                            ..
+                        } => {
+                            self.udp.join_multicast(
+                                track_index,
+                                *group,
+                                *rtp_port,
+                                *rtcp_port,
+                                self.multicast_interface,
+                            )?;
+                        }
+                        RtspNegotiatedTransport::UdpMulticast { .. } => {
+                            return Err(RtspClientError::UnsupportedTransport {
+                                method: "SETUP",
+                                detail: "IPv6 RTSP multicast is not supported".to_owned(),
+                            });
+                        }
+                        _ => self.udp.connect(track_index, &transport).await?,
+                    }
                     self.video_setup |=
                         matches!(media_type, sdp_formats::session::SDPMediaType::Video);
                     self.negotiated.push(transport);

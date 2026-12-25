@@ -33,7 +33,7 @@ mod setup;
 use media::RtspTrackState;
 use setup::InterleavedChannels;
 pub use setup::{
-    RtspSetupCommit, RtspSetupPlan, StagedSetup, build_describe_sdp,
+    MulticastSetupParams, RtspSetupCommit, RtspSetupPlan, StagedSetup, build_describe_sdp,
     build_describe_sdp_with_options,
 };
 

@@ -1,0 +1,21 @@
+[package]
+name = "sip-proto"
+description = "Sans-I/O RFC 3261 Digest authentication (MD5/SHA-256), GB 35114 verifier hook, and GB/T 28181 engines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+md-5 = { workspace = true }
+sha2 = { workspace = true }
+sip-formats = { workspace = true }
+thiserror = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }

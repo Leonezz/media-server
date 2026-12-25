@@ -11,9 +11,10 @@ use utils::net::BrowserOrigins;
 
 use super::{
     AccessPolicy, Action, Approval, AuthCredential, AuthError, AuthFuture, AuthProtocol,
-    AuthRequest, AuthUnavailable, Authenticator, AuthorizedRequest, Decision, Grant, Identity,
-    Intent, ManagementAction, MoqOperation, MoqTarget, PlayIntent, PolicyInput, PublicPlayback,
-    RequestMeta, ResourceAction, ResourceIntent, RtspRequestLine, Subject, policy::earliest,
+    AuthRequest, AuthUnavailable, Authenticator, AuthorizedRequest, Decision, DescribeIntent,
+    Grant, Identity, Intent, ManagementAction, MoqOperation, MoqTarget, PlayIntent,
+    PlayMulticastIntent, PolicyInput, PublicPlayback, RequestMeta, ResourceAction, ResourceIntent,
+    RtspRequestLine, Subject, policy::earliest,
 };
 
 #[derive(Debug)]
@@ -71,7 +72,7 @@ impl AccessPolicy for LocalDevelopment {
     fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
         use ManagementAction::*;
         Ok(match input.action {
-            Action::Management(CpuProfile) => Decision::Deny,
+            Action::Management(CpuProfile) | Action::PlayMulticast(_) => Decision::Deny,
             Action::Management(
                 CreateRelay
                 | InstantiateRelay { .. }
@@ -154,6 +155,10 @@ impl AdmissionService {
                 Arc::new(LocalDevelopment { relay_control }),
             )
         })
+    }
+
+    pub fn is_local_development(&self) -> bool {
+        self.mode == Mode::LocalDevelopment
     }
 
     pub fn browser_origins(&self) -> &BrowserOrigins {
@@ -286,6 +291,36 @@ impl AuthorizedRequest<ManagementAction> {
             return Err(AuthError::forbidden("invalid relay parent action"));
         }
         let payload = ManagementAction::InstantiateRelay { id, template };
+        let grant = AdmissionService::evaluate(
+            self.policy.as_ref(),
+            &self.meta,
+            payload.action(),
+            Identity {
+                subject: self.grant.subject.clone(),
+                expires_at: self.grant.expires_at,
+            },
+        )?;
+        Ok(AuthorizedRequest {
+            meta: self.meta.clone(),
+            payload,
+            grant,
+            policy: self.policy.clone(),
+        })
+    }
+}
+
+impl AuthorizedRequest<DescribeIntent> {
+    /// Re-evaluate admission policy before starting or joining RTSP IP multicast delivery.
+    /// Anonymous public viewers and `local-development` cannot trigger LAN multicast output.
+    pub fn authorize_multicast_play(
+        &self,
+        stream: stream_types::StreamIdentifier,
+        options: PlaybackOptions,
+    ) -> Result<AuthorizedRequest<PlayMulticastIntent>, AuthError> {
+        if self.meta.protocol != AuthProtocol::Rtsp {
+            return Err(AuthError::forbidden("multicast requires RTSP"));
+        }
+        let payload = PlayMulticastIntent { stream, options };
         let grant = AdmissionService::evaluate(
             self.policy.as_ref(),
             &self.meta,
@@ -559,6 +594,7 @@ async fn authorize_request<T: Intent>(
                 | AuthProtocol::CmafIngest
                 | AuthProtocol::Srt
                 | AuthProtocol::Rist
+                | AuthProtocol::Gb28181
         ),
         Action::Play(_) => matches!(
             meta.protocol,
@@ -573,7 +609,7 @@ async fn authorize_request<T: Intent>(
                 | AuthProtocol::Srt
                 | AuthProtocol::Rist
         ),
-        Action::Describe(_) => meta.protocol == AuthProtocol::Rtsp,
+        Action::PlayMulticast(_) | Action::Describe(_) => meta.protocol == AuthProtocol::Rtsp,
         Action::Management(_) => meta.protocol == AuthProtocol::Management,
         Action::DiscoverIce(_) => matches!(meta.protocol, AuthProtocol::Whip | AuthProtocol::Whep),
         Action::Resource(_) => meta.protocol == AuthProtocol::WebRtcResource,

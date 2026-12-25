@@ -118,6 +118,7 @@ pub fn on_meta_data_to_stream_metadata(meta: &OnMetaData) -> StreamMetadata {
         duration: meta.duration,
         timed_event: None,
         subtitle: None,
+        dtmf: None,
     }
 }
 

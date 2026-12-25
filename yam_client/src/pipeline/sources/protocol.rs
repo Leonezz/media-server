@@ -627,9 +627,57 @@ pub fn spawn_protocol_pull_source(
                     detail: None,
                 })
             }
-            Endpoint::Whip(_) | Endpoint::Cmaf(_) => Err(ClientError::InvalidArgument(
-                "an ingest protocol cannot be used as a pull source".into(),
-            )),
+            Endpoint::Onvif(url) => {
+                let mut onvif_cfg = onvif_client::OnvifClientConfig::new(url);
+                onvif_cfg.connect_timeout = cfg.global.connect_timeout;
+                if let Some(basic) = &cfg.global.basic
+                    && let Some((u, p)) = basic.split_once(':')
+                {
+                    onvif_cfg.username = Some(u.to_owned());
+                    onvif_cfg.password = Some(p.to_owned());
+                }
+                let mut onvif = onvif_client::OnvifClient::try_new(onvif_cfg)
+                    .map_err(|e| ClientError::InvalidArgument(format!("ONVIF init failed: {e}")))?;
+                let rtsp_url = onvif.resolve_rtsp_uri(None).await.map_err(|e| {
+                    ClientError::InvalidArgument(format!("ONVIF resolve failed: {e}"))
+                })?;
+                let target = rtsp_client::url::RtspTargetUrl::parse(rtsp_url.as_str())?;
+                let mut client_cfg = RtspClientConfig {
+                    session,
+                    connect_timeout: cfg.global.connect_timeout,
+                    tls: build_tls_config(&cfg.global)?,
+                    ..Default::default()
+                };
+                client_cfg.engine.transport = map_rtsp_transport(cfg.rtsp_transport);
+                client_cfg.engine.auth = crate::target::build_client_auth(&cfg.global)?;
+                client_cfg.engine.read_timeout = cfg.global.idle_timeout;
+                let mut sink = TokioMpscMediaSink::new(frame_tx);
+                let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+                let _stopper = spawn_cancel_bridge(
+                    cancel.clone(),
+                    hard_cancel.clone(),
+                    ctrl_tx.clone(),
+                    ClientControl::Stop,
+                );
+                let report = onvif
+                    .build_rtsp_client(client_cfg)
+                    .with_tap(tap)
+                    .pull_target(target, &mut sink, Some(&mut ctrl_rx))
+                    .await?;
+                Ok(SourceReport {
+                    kind: "onvif".into(),
+                    target: Some(cfg.target.display),
+                    frames_emitted: report.frames_received,
+                    bytes_received: Some(report.total_rx_bytes),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    detail: None,
+                })
+            }
+            Endpoint::Whip(_) | Endpoint::Cmaf(_) | Endpoint::Gb28181(_) => {
+                Err(ClientError::InvalidArgument(
+                    "an ingest protocol cannot be used as a pull source".into(),
+                ))
+            }
         }
     });
 

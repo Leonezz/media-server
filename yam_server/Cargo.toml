@@ -28,6 +28,7 @@ serde_json = { workspace = true }
 
 client-utils = { workspace = true, default-features = false }
 observability = { workspace = true }
+gb28181-server = { workspace = true }
 rtmp-server = { workspace = true }
 http-server = { workspace = true }
 mp4-adapter = { workspace = true }
@@ -64,10 +65,13 @@ client-utils = { workspace = true, features = ["test-support"] }
 cmaf-client = { workspace = true }
 codec-aac = { workspace = true }
 codec-common = { workspace = true }
+codec-g711 = { workspace = true }
+codec-g722 = { workspace = true }
 codec-h264 = { workspace = true }
 dash-client = { workspace = true }
 dash-formats = { workspace = true }
 futures = { workspace = true }
+gb28181-client = { workspace = true }
 hls-client = { workspace = true }
 hls-formats = { workspace = true }
 httpflv-client = { workspace = true }
@@ -77,7 +81,11 @@ media-core = { workspace = true }
 moq-client = { workspace = true }
 moq-formats = { workspace = true }
 mp4-formats = { workspace = true }
+mpegps-adapter = { workspace = true }
+mpegps-formats = { workspace = true }
 mpegts-adapter = { workspace = true }
+onvif-client = { workspace = true }
+onvif-formats = { workspace = true }
 p256 = { workspace = true }
 quinn-proto = { workspace = true }
 rand = { workspace = true }
@@ -91,6 +99,8 @@ rtsp-client = { workspace = true }
 rtsp-formats = { workspace = true }
 scte35-formats = { workspace = true }
 sframe-formats = { workspace = true, features = ["crypto"] }
+sip-formats = { workspace = true }
+sip-proto = { workspace = true }
 srt-client = { workspace = true }
 srt-formats = { workspace = true }
 stun_client_core = { workspace = true }
@@ -102,6 +112,7 @@ tracing-subscriber = { workspace = true, features = ["registry"] }
 turn-client = { workspace = true }
 turn-formats = { workspace = true }
 turn-server = { workspace = true }
+url = { workspace = true }
 webrtc-client = { workspace = true }
 webrtc-formats = { workspace = true }
 webrtc-proto = { workspace = true }

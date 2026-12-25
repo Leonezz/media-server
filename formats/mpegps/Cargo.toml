@@ -1,0 +1,13 @@
+[package]
+name = "mpegps-formats"
+description = "ISO/IEC 13818-1 MPEG-2 Program Stream (PS) syntax, PSM CRC-32, and WireInspect grammar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }

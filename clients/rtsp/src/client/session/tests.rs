@@ -105,6 +105,7 @@ fn build_duplex_session<S: AsyncRead + AsyncWrite + Unpin>(
         setup_deadline: now + config.connect_timeout,
         tcp_unclean: false,
         keepalive_failures: Default::default(),
+        multicast_interface: std::net::Ipv4Addr::UNSPECIFIED,
     }
 }
 

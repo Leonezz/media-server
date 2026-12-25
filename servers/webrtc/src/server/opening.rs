@@ -280,7 +280,7 @@ impl SessionFactory<'_> {
             announced_audio_codec: negotiated
                 .audio
                 .as_ref()
-                .map(|_| codec_common::audio::AudioCodecCommon::OPUS),
+                .map(|a| codec_common::audio::AudioCodecCommon::from(a.codec)),
             video_msids: negotiated
                 .video
                 .as_ref()
@@ -403,7 +403,9 @@ impl SessionFactory<'_> {
             check_whep_audio(codec)?;
         }
         let has_audio = options.tracks().audio()
-            && audio.codec() == Some(codec_common::audio::AudioCodecCommon::OPUS);
+            && audio
+                .codec()
+                .is_some_and(webrtc_proto::negotiate::is_webrtc_audio_codec);
         let unknown_video = options.tracks().video() && video == TrackState::Unknown;
         let unknown_audio = options.tracks().audio() && audio == TrackState::Unknown;
         let needs_video = options.preferred_layer().is_some();
@@ -435,6 +437,7 @@ impl SessionFactory<'_> {
                 .map(|(id, appdata)| Msid::new(id, appdata))
                 .collect(),
             preferred_video_codec: video.codec(),
+            preferred_audio_codec: audio.codec(),
         };
 
         let params = ServerDescriptionParams {
@@ -500,7 +503,10 @@ impl SessionFactory<'_> {
         };
         let change = follow.then(|| {
             subscription.wait_for_codecs(move |codecs| {
-                (unknown_audio && codecs.audio == Some(codec_common::audio::AudioCodecCommon::OPUS))
+                (unknown_audio
+                    && codecs
+                        .audio
+                        .is_some_and(webrtc_proto::negotiate::is_webrtc_audio_codec))
                     || (unknown_video
                         && codecs.video.is_some_and(|codec| {
                             rtp_formats::payload_types::RtpVideoCodec::try_from(codec).is_ok()

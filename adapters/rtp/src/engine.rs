@@ -19,6 +19,8 @@ use rtp_formats::{
             packetizer::RtpMpeg4GenericPacketPacketizer, sequencer::RtpMpeg4GenericSequencer,
         },
         opus::{RtpOpusPacketizer, RtpOpusSequencer},
+        sample_audio::{RtpSampleAudioPacketizer, RtpSampleAudioSequencer, SampleAudioKind},
+        telephone_event::{DtmfToneEvent, RtpDtmfSequencer},
         vp8::{RtpVp8Packetizer, RtpVp8Sequencer},
         vp9::{RtpVp9Packetizer, RtpVp9Sequencer},
     },
@@ -69,6 +71,8 @@ pub struct RtpIngestOutput {
     pub rejected_packets: Vec<(u16, rtp_formats::errors::RtpError)>,
     /// Completed units rejected before configuration or clock updates, by RTP timestamp.
     pub rejected_units: Vec<(u32, CodecCommonError)>,
+    /// Deduplicated RFC 4733 DTMF tone events received on an attached `telephone-event` PT.
+    pub dtmf_events: Vec<DtmfToneEvent>,
     pub inband_config_updated: bool,
 }
 
@@ -111,6 +115,7 @@ pub struct RtpIngestTrackEngine {
     last_inband_config_sig: Option<Vec<u8>>,
     last_audio_config: Option<AudioConfig>,
     last_dimensions: Option<(u32, u32)>,
+    dtmf: Option<(u8, RtpDtmfSequencer)>,
 }
 
 impl RtpIngestTrackEngine {
@@ -167,7 +172,14 @@ impl RtpIngestTrackEngine {
             last_inband_config_sig: None,
             last_audio_config: None,
             last_dimensions,
+            dtmf: None,
         })
+    }
+
+    /// Attach a secondary RFC 4733 `telephone-event` payload type on this audio track.
+    pub fn with_telephone_event_pt(mut self, payload_type: u8, clock_rate: u32) -> Self {
+        self.dtmf = Some((payload_type, RtpDtmfSequencer::new(clock_rate)));
+        self
     }
 
     pub fn with_layer_id(mut self, layer_id: Option<String>) -> Self {
@@ -225,6 +237,20 @@ impl RtpIngestTrackEngine {
     ) -> RtpAdapterResult<RtpIngestOutput> {
         let expected = self.source_config.rtpmap.payload_type;
         let received = packet.header.payload_type();
+        if let Some((dtmf_pt, dtmf_seq)) = self.dtmf.as_mut()
+            && received == *dtmf_pt
+        {
+            return match dtmf_seq.push(&packet) {
+                Ok(event) => Ok(RtpIngestOutput {
+                    dtmf_events: event.into_iter().collect(),
+                    ..Default::default()
+                }),
+                Err(error) => Ok(RtpIngestOutput {
+                    rejected_packets: vec![(packet.header.sequence_number, error)],
+                    ..Default::default()
+                }),
+            };
+        }
         if received != expected {
             let error = rtp_formats::errors::RtpError::UnexpectedPayloadType { expected, received };
             if let Some(count) = self.rejected.record() {
@@ -545,6 +571,46 @@ impl RtpIngestTrackEngine {
                     audio(format, AudioConfig::Opus(cfg)),
                 ))
             }
+            PreparedPayload::SampleAudio {
+                kind,
+                clock_rate,
+                channels,
+            } => {
+                let cfg = match kind {
+                    SampleAudioKind::Pcmu => AudioConfig::G711(
+                        codec_common::audio::G711Config::try_new(
+                            codec_common::audio::G711Law::MuLaw,
+                            clock_rate as u32,
+                            channels,
+                        )
+                        .map_err(|_| RtpAdapterError::InvalidMapping {
+                            field: "g711.pcmu",
+                            payload_type: rtpmap.payload_type,
+                            clock_rate,
+                        })?,
+                    ),
+                    SampleAudioKind::Pcma => AudioConfig::G711(
+                        codec_common::audio::G711Config::try_new(
+                            codec_common::audio::G711Law::ALaw,
+                            clock_rate as u32,
+                            channels,
+                        )
+                        .map_err(|_| RtpAdapterError::InvalidMapping {
+                            field: "g711.pcma",
+                            payload_type: rtpmap.payload_type,
+                            clock_rate,
+                        })?,
+                    ),
+                    SampleAudioKind::G722 => {
+                        AudioConfig::G722(codec_common::audio::G722Config::default())
+                    }
+                };
+                let format = cfg.audio_format()?;
+                Ok((
+                    Box::new(RtpSampleAudioSequencer::new(kind, channels)),
+                    audio(format, cfg),
+                ))
+            }
         }
     }
 }
@@ -621,6 +687,18 @@ impl RtpEgressTrackEngine {
                 ssrc,
                 payload_type,
             )),
+            PreparedPayload::SampleAudio {
+                kind,
+                clock_rate,
+                channels,
+            } => Box::new(RtpSampleAudioPacketizer::try_new(
+                kind,
+                channels,
+                mtu,
+                ssrc,
+                payload_type,
+                clock_rate,
+            )?),
         };
 
         Ok(Self {
@@ -733,6 +811,9 @@ impl RtpEgressTrackEngine {
                 frame_info.codec_id,
                 codec_common::audio::AudioCodecCommon::OPUS
                     | codec_common::audio::AudioCodecCommon::AAC
+                    | codec_common::audio::AudioCodecCommon::G711MULawLogarithmicPCM
+                    | codec_common::audio::AudioCodecCommon::G711ALawLogarithmicPCM
+                    | codec_common::audio::AudioCodecCommon::G722
             )
         {
             return Err(

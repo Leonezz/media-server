@@ -21,11 +21,15 @@ use rtp_formats::{
             packet::sequencer::RtpMpeg4GenericSequencer, parameters::rfc3640::RtpMpeg4Fmtp,
         },
         opus::RtpOpusFmtp,
+        sample_audio::SampleAudioKind,
         vp8::RtpVp8Fmtp,
         vp9::RtpVp9Fmtp,
     },
     errors::RtpError,
-    payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec, rtp_payload_type::MPA_AUDIO},
+    payload_types::{
+        RtpAudioCodec, RtpCodec, RtpVideoCodec,
+        rtp_payload_type::{G722_AUDIO, MPA_AUDIO, PCMA_AUDIO, PCMU_AUDIO},
+    },
 };
 use sdp_formats::{
     attributes::{SDPAttribute, fmtp::FormatParameters, rtpmap::RtpMap},
@@ -94,6 +98,20 @@ impl RtpMediaParameters {
                 RtpAudioCodec::Ac3,
                 ac3.sample_rate(),
                 Some(ac3.channels()),
+                None,
+            ),
+            AudioConfig::G711(g711) => {
+                let codec = match g711.law() {
+                    codec_common::audio::G711Law::MuLaw => RtpAudioCodec::Pcmu,
+                    codec_common::audio::G711Law::ALaw => RtpAudioCodec::Pcma,
+                };
+                (codec, g711.sample_rate(), Some(g711.channels()), None)
+            }
+            AudioConfig::G722(g722) => (
+                RtpAudioCodec::G722,
+                // RFC 3551 §4.5.2 keeps G.722's RTP clock at 8 kHz even though PCM is 16 kHz.
+                g722.rtp_clock_rate(),
+                Some(g722.channels()),
                 None,
             ),
         };
@@ -177,28 +195,39 @@ impl RtpTrackSpec {
     /// Skip unknown encodings and prefer the first usable offer. When all
     /// recognized offers fail, keep the first failure in m= preference order.
     pub fn select(media: &SDPMediaDescription) -> RtpAdapterResult<Option<Self>> {
-        // Insert the implicit AVP mapping before the common PT join so m=
-        // preference, duplicate checks and any fmtp:14 remain media-local.
-        let mut with_static;
+        // Insert implicit static RTP/AVP mappings before the common PT join so m=
+        // preference, duplicate checks and any fmtp remain media-local.
+        let with_static;
         let media = if media.media_line.media_type == SDPMediaType::Audio
             && matches!(media.media_line.protocol, SDPMediaProtocol::RtpAvp)
-            && media
-                .media_line
-                .format
-                .iter()
-                .any(|pt| pt.parse() == Ok(MPA_AUDIO))
-            && !media.attributes.iter().any(
-                |attr| matches!(attr, SDPAttribute::RtpMap(map) if map.payload_type == MPA_AUDIO),
-            ) {
-            let mpa = from_static_payload_type(MPA_AUDIO).expect("RFC 3551 PT 14");
-            with_static = media.clone();
-            with_static.attributes.push(SDPAttribute::RtpMap(RtpMap {
-                payload_type: mpa.pt,
-                encoding_name: mpa.encoding_name.to_owned(),
-                clock_rate: u64::from(mpa.clock_rate),
-                encoding_params: None,
-            }));
-            &with_static
+        {
+            let mut cloned = None;
+            for pt in [PCMU_AUDIO, PCMA_AUDIO, G722_AUDIO, MPA_AUDIO] {
+                if media
+                    .media_line
+                    .format
+                    .iter()
+                    .any(|fmt| fmt.parse() == Ok(pt))
+                    && !media.attributes.iter().any(
+                        |attr| matches!(attr, SDPAttribute::RtpMap(map) if map.payload_type == pt),
+                    )
+                    && let Some(info) = from_static_payload_type(pt)
+                {
+                    let target = cloned.get_or_insert_with(|| media.clone());
+                    target.attributes.push(SDPAttribute::RtpMap(RtpMap {
+                        payload_type: info.pt,
+                        encoding_name: info.encoding_name.to_owned(),
+                        clock_rate: u64::from(info.clock_rate),
+                        encoding_params: info.channels.map(u64::from),
+                    }));
+                }
+            }
+            if let Some(updated) = cloned {
+                with_static = updated;
+                &with_static
+            } else {
+                media
+            }
         } else {
             media
         };
@@ -436,6 +465,11 @@ pub(crate) enum PreparedPayload {
     },
     Opus(OpusConfig),
     FramedAudio(AudioSpec),
+    SampleAudio {
+        kind: SampleAudioKind,
+        clock_rate: u64,
+        channels: u8,
+    },
 }
 
 impl PreparedPayload {
@@ -527,6 +561,36 @@ impl PreparedPayload {
                             None => OpusConfig::default(),
                         };
                         Ok(Self::Opus(config))
+                    }
+                    RtpAudioCodec::Pcmu | RtpAudioCodec::Pcma | RtpAudioCodec::G722 => {
+                        let (kind, static_pt, max_channels) = match audio {
+                            RtpAudioCodec::Pcmu => (SampleAudioKind::Pcmu, PCMU_AUDIO, 2u8),
+                            RtpAudioCodec::Pcma => (SampleAudioKind::Pcma, PCMA_AUDIO, 2u8),
+                            RtpAudioCodec::G722 => (SampleAudioKind::G722, G722_AUDIO, 1u8),
+                            _ => unreachable!(),
+                        };
+                        if map.payload_type != static_pt
+                            && !is_dynamic_payload_type(map.payload_type)
+                        {
+                            return Err(invalid("payload_type"));
+                        }
+                        if kind == SampleAudioKind::G722 {
+                            if map.clock_rate != 8_000 {
+                                return Err(invalid("clock_rate"));
+                            }
+                        } else if !(8_000..=48_000).contains(&map.clock_rate) {
+                            return Err(invalid("clock_rate"));
+                        }
+                        let channels = match map.encoding_params {
+                            None => 1u8,
+                            Some(n) if (1..=u64::from(max_channels)).contains(&n) => n as u8,
+                            Some(_) => return Err(invalid("channels")),
+                        };
+                        Ok(Self::SampleAudio {
+                            kind,
+                            clock_rate: map.clock_rate,
+                            channels,
+                        })
                     }
                     RtpAudioCodec::Mpeg4Generic => {
                         let f = fmtp.ok_or_else(|| invalid("fmtp"))?;

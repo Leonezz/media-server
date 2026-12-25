@@ -3,10 +3,11 @@ use std::{fmt, str::FromStr};
 #[cfg(feature = "media-types")]
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use iana_formats::media_types::{
-    AUDIO_AC3, AUDIO_MPA, AUDIO_MPEG4_GENERIC, AUDIO_OPUS, MediaTypeInfo, MediaTypeStatic,
-    SUBTYPE_AC3, SUBTYPE_AV1, SUBTYPE_FLEXFEC, SUBTYPE_H264, SUBTYPE_H265, SUBTYPE_MPA,
-    SUBTYPE_MPEG4_GENERIC, SUBTYPE_OPUS, SUBTYPE_RED, SUBTYPE_RTX, SUBTYPE_ULPFEC, SUBTYPE_VP8,
-    SUBTYPE_VP9, VIDEO_AV1, VIDEO_H264, VIDEO_H265, VIDEO_VP8, VIDEO_VP9,
+    AUDIO_AC3, AUDIO_G722, AUDIO_MPA, AUDIO_MPEG4_GENERIC, AUDIO_OPUS, AUDIO_PCMA, AUDIO_PCMU,
+    MediaTypeInfo, MediaTypeStatic, SUBTYPE_AC3, SUBTYPE_AV1, SUBTYPE_FLEXFEC, SUBTYPE_G722,
+    SUBTYPE_H264, SUBTYPE_H265, SUBTYPE_MPA, SUBTYPE_MPEG4_GENERIC, SUBTYPE_OPUS, SUBTYPE_PCMA,
+    SUBTYPE_PCMU, SUBTYPE_RED, SUBTYPE_RTX, SUBTYPE_ULPFEC, SUBTYPE_VP8, SUBTYPE_VP9, VIDEO_AV1,
+    VIDEO_H264, VIDEO_H265, VIDEO_VP8, VIDEO_VP9,
 };
 
 use crate::{errors::RtpError, rtcp::payload_types::RtcpPayloadType};
@@ -31,6 +32,12 @@ pub const RTP_ENCODING_AC3: &str = SUBTYPE_AC3;
 pub const RTP_ENCODING_MPEG4_GENERIC: &str = SUBTYPE_MPEG4_GENERIC;
 /// Non-IANA short AAC encoding alias (`"aac"`).
 pub const RTP_ENCODING_AAC_ALIAS: &str = "aac";
+/// RFC 3551 G.711 mu-law (`"PCMU"`).
+pub const RTP_ENCODING_PCMU: &str = SUBTYPE_PCMU;
+/// RFC 3551 G.711 A-law (`"PCMA"`).
+pub const RTP_ENCODING_PCMA: &str = SUBTYPE_PCMA;
+/// RFC 3551 G.722 (`"G722"`).
+pub const RTP_ENCODING_G722: &str = SUBTYPE_G722;
 /// RFC 4588 RTP Retransmission Payload Format IANA media subtype (`"rtx"`).
 pub const RTP_ENCODING_RTX: &str = SUBTYPE_RTX;
 /// RFC 2198 redundant encoding media subtype (`"red"`).
@@ -169,6 +176,9 @@ pub enum RtpAudioCodec {
     /// RFC 2250. This workspace supports Layer III only.
     Mpa,
     Ac3,
+    Pcmu,
+    Pcma,
+    G722,
 }
 
 impl RtpAudioCodec {
@@ -178,6 +188,9 @@ impl RtpAudioCodec {
             Self::Opus => &AUDIO_OPUS::INFO,
             Self::Mpa => &AUDIO_MPA::INFO,
             Self::Ac3 => &AUDIO_AC3::INFO,
+            Self::Pcmu => &AUDIO_PCMU::INFO,
+            Self::Pcma => &AUDIO_PCMA::INFO,
+            Self::G722 => &AUDIO_G722::INFO,
         }
     }
 
@@ -191,6 +204,9 @@ impl RtpAudioCodec {
             Self::Opus => rtp_payload_type::OPUS_AUDIO,
             Self::Mpa => rtp_payload_type::MPA_AUDIO,
             Self::Ac3 => rtp_payload_type::AC3_AUDIO,
+            Self::Pcmu => rtp_payload_type::PCMU_AUDIO,
+            Self::Pcma => rtp_payload_type::PCMA_AUDIO,
+            Self::G722 => rtp_payload_type::G722_AUDIO,
         }
     }
 
@@ -223,6 +239,12 @@ impl RtpAudioCodec {
             Some(Self::Mpa)
         } else if s.eq_ignore_ascii_case(SUBTYPE_AC3) {
             Some(Self::Ac3)
+        } else if s.eq_ignore_ascii_case(SUBTYPE_PCMU) {
+            Some(Self::Pcmu)
+        } else if s.eq_ignore_ascii_case(SUBTYPE_PCMA) {
+            Some(Self::Pcma)
+        } else if s.eq_ignore_ascii_case(SUBTYPE_G722) {
+            Some(Self::G722)
         } else {
             None
         }
@@ -251,6 +273,9 @@ impl From<RtpAudioCodec> for AudioCodecCommon {
             RtpAudioCodec::Opus => Self::OPUS,
             RtpAudioCodec::Mpa => Self::MP3,
             RtpAudioCodec::Ac3 => Self::AC3,
+            RtpAudioCodec::Pcmu => Self::G711MULawLogarithmicPCM,
+            RtpAudioCodec::Pcma => Self::G711ALawLogarithmicPCM,
+            RtpAudioCodec::G722 => Self::G722,
         }
     }
 }
@@ -265,6 +290,9 @@ impl TryFrom<AudioCodecCommon> for RtpAudioCodec {
             AudioCodecCommon::OPUS => Ok(Self::Opus),
             AudioCodecCommon::MP3 => Ok(Self::Mpa),
             AudioCodecCommon::AC3 => Ok(Self::Ac3),
+            AudioCodecCommon::G711MULawLogarithmicPCM => Ok(Self::Pcmu),
+            AudioCodecCommon::G711ALawLogarithmicPCM => Ok(Self::Pcma),
+            AudioCodecCommon::G722 => Ok(Self::G722),
             other => Err(RtpError::UnsupportedAudioCodec(other)),
         }
     }
@@ -345,6 +373,9 @@ pub mod rtp_payload_type {
     #[cfg(feature = "media-types")]
     use super::{RtpAudioCodec, RtpVideoCodec};
 
+    pub const PCMU_AUDIO: u8 = 0;
+    pub const PCMA_AUDIO: u8 = 8;
+    pub const G722_AUDIO: u8 = 9;
     pub const MGEP4_AUDIO: u8 = 97;
     pub const H264_VIDEO: u8 = 96;
     pub const VP8_VIDEO: u8 = 98;
@@ -354,6 +385,7 @@ pub mod rtp_payload_type {
     pub const OPUS_AUDIO: u8 = 111;
     pub const MPA_AUDIO: u8 = 14;
     pub const AC3_AUDIO: u8 = 112;
+    pub const TELEPHONE_EVENT_AUDIO: u8 = 126;
 
     pub fn get_rtp_payload_type(encoding_name: &str) -> Option<u8> {
         encoding_name
@@ -482,6 +514,9 @@ mod tests {
             RtpAudioCodec::Opus,
             RtpAudioCodec::Mpa,
             RtpAudioCodec::Ac3,
+            RtpAudioCodec::Pcmu,
+            RtpAudioCodec::Pcma,
+            RtpAudioCodec::G722,
         ] {
             #[cfg(feature = "media-types")]
             {

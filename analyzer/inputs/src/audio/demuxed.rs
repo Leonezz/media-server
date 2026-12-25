@@ -218,3 +218,37 @@ pub(super) fn fixed(
         }
     }
 }
+
+pub(super) fn sample_audio(
+    _provider: &Binding,
+    _config: Option<&AudioConfig>,
+    data: Option<&Bytes>,
+    record: &mut DemuxedRecord,
+) {
+    let Some(bytes) = data else { return };
+    if bytes.is_empty() {
+        record.damaged = true;
+        return;
+    }
+    let samples_per_byte = if record.codec.id() == Some(crate::codecs::G722_ID) {
+        2u64
+    } else {
+        1u64
+    };
+    let rate = if record.codec.id() == Some(crate::codecs::G722_ID) {
+        16_000u32
+    } else {
+        8_000u32
+    };
+    record.rate = rate;
+    record.channels = 1;
+    record.duration_ms = record
+        .duration_ms
+        .or_else(|| Some((bytes.len() as u64 * samples_per_byte * 1000 / u64::from(rate)) as i64));
+    record.summary = format!(
+        "Live {} · {} Hz · 1 ch ({}B)",
+        record.codec.short_name(),
+        rate,
+        bytes.len()
+    );
+}

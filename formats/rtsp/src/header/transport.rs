@@ -489,7 +489,7 @@ impl wire_codec::TextInspect for TransportHeader {
                     result.layers =
                         Some(cursor.parse_uint_str::<u8, _, _>(f.layers, v, |err| {
                             RtspMessageError::InvalidInteger {
-                                field: "transport.port",
+                                field: "transport.layers",
                                 source: err,
                             }
                         })?);
@@ -589,11 +589,14 @@ impl wire_codec::TextInspect for TransportHeader {
                         })?);
                 }
                 "destination" => {
-                    if !v.is_empty() {
-                        result.destination = Some(cursor.try_map_str(f.destination, v, |raw| {
-                            Ok::<_, RtspMessageError>(raw.to_owned())
-                        })?);
+                    if v.is_empty() {
+                        return Err(RtspMessageError::InvalidRtspMessageFormat(
+                            "empty transport destination",
+                        ));
                     }
+                    result.destination = Some(cursor.try_map_str(f.destination, v, |raw| {
+                        Ok::<_, RtspMessageError>(raw.to_owned())
+                    })?);
                 }
                 "append" => {
                     result.append =
@@ -648,6 +651,39 @@ impl FromStr for TransportHeader {
     type Err = RtspMessageError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         <Self as wire_codec::TextInspect>::parse_text(s)
+    }
+}
+
+impl TransportHeader {
+    /// Parse and verify that `destination=` is an IP multicast address when present.
+    pub fn multicast_destination_ip(&self) -> Result<Option<std::net::IpAddr>, RtspMessageError> {
+        let Some(raw) = self.destination.as_deref() else {
+            return Ok(None);
+        };
+        let ip = raw.parse::<std::net::IpAddr>().map_err(|_| {
+            RtspMessageError::InvalidRtspMessageFormat("invalid multicast destination IP")
+        })?;
+        if !ip.is_multicast() {
+            return Err(RtspMessageError::InvalidRtspMessageFormat(
+                "transport destination is not a multicast address",
+            ));
+        }
+        Ok(Some(ip))
+    }
+
+    /// Validate an even/odd multicast RTP/RTCP `port=<rtp>-<rtcp>` pair.
+    pub fn validate_multicast_ports(&self) -> Result<(u16, u16), RtspMessageError> {
+        let Some((rtp, rtcp)) = self.port else {
+            return Err(RtspMessageError::InvalidRtspMessageFormat(
+                "missing multicast port pair",
+            ));
+        };
+        if rtp == 0 || !rtp.is_multiple_of(2) || rtcp != rtp.saturating_add(1) {
+            return Err(RtspMessageError::InvalidRtspMessageFormat(
+                "multicast port pair must be non-zero even/odd",
+            ));
+        }
+        Ok((rtp, rtcp))
     }
 }
 

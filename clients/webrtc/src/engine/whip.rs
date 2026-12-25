@@ -104,7 +104,11 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 layer.egress.begin_frame(frame)?;
                 (layer.rid.clone(), layer.egress.has_pending())
             }
-            MediaFrame::Audio { .. } if audio_codec == Some(RtpAudioCodec::Opus) => {
+            MediaFrame::Audio { frame_info, .. }
+                if audio_codec.is_some_and(|c| {
+                    frame_info.codec_id == codec_common::audio::AudioCodecCommon::from(c)
+                }) =>
+            {
                 let Some(audio) = &mut tx.audio else {
                     return Ok(());
                 };

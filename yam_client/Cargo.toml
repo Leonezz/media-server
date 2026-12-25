@@ -41,6 +41,7 @@ dash-client = { workspace = true }
 hls-client = { workspace = true }
 httpfmp4-client = { workspace = true }
 cmaf-client = { workspace = true }
+gb28181-client = { workspace = true }
 iana-formats = { workspace = true }
 ice-formats = { workspace = true }
 media-core = { workspace = true }
@@ -51,6 +52,7 @@ mp4-adapter = { workspace = true }
 mpegts-adapter = { workspace = true }
 mpegts-client = { workspace = true }
 mpegts-formats = { workspace = true }
+onvif-client = { workspace = true }
 rtmp-client = { workspace = true }
 rist-client = { workspace = true }
 rist-proto = { workspace = true }

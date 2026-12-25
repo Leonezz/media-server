@@ -10,6 +10,8 @@ mod dependencies;
 mod diagnostic;
 pub mod errors;
 mod filters;
+mod g711;
+mod g722;
 mod mp3;
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
@@ -41,6 +43,8 @@ pub use frame::{
     AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample,
     YuvHistogram, yuv_bt709_to_rgb,
 };
+pub use g711::{G711PcmaDecoder, G711PcmuDecoder};
+pub use g722::G722Decoder;
 pub use hevc::{HevcBlock, HevcBlockMap};
 pub use mp3::Mp3Decoder;
 pub use opus::OpusDecoder;
@@ -50,8 +54,8 @@ pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 /// This installation is explicit and local to the binary that links it.
 pub fn playback() -> analyzer_playback::Playback {
     use analyzer_inputs::codecs::{
-        AAC_ID, AC3_ID, AV1_ID, AVC_ID, EAC3_ID, HEVC_ID, MP3_ID, OPUS_ID, PRORES_ID, VP8_ID,
-        VP9_ID,
+        AAC_ID, AC3_ID, AV1_ID, AVC_ID, EAC3_ID, G711_PCMA_ID, G711_PCMU_ID, G722_ID, HEVC_ID,
+        MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
     };
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
@@ -128,6 +132,21 @@ pub fn playback() -> analyzer_playback::Playback {
             inspect_unit: Some(opus::inspect_unit),
             codec: OPUS_ID,
             create: || Box::<OpusDecoder>::default(),
+        },
+        AudioProvider {
+            inspect_unit: Some(g711::inspect_pcmu),
+            codec: G711_PCMU_ID,
+            create: || Box::<G711PcmuDecoder>::default(),
+        },
+        AudioProvider {
+            inspect_unit: Some(g711::inspect_pcma),
+            codec: G711_PCMA_ID,
+            create: || Box::<G711PcmaDecoder>::default(),
+        },
+        AudioProvider {
+            inspect_unit: Some(g722::inspect_unit),
+            codec: G722_ID,
+            create: || Box::<G722Decoder>::default(),
         },
     ];
     Playback::try_new(VIDEOS, AUDIOS).expect("built-in decoder identities must be unique")

@@ -1,0 +1,17 @@
+[package]
+name = "codec-g722"
+description = "ITU-T G.722 wideband SB-ADPCM audio coding and wire inspection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+decode = []
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true }

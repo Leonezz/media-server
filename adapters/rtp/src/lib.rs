@@ -85,6 +85,15 @@ pub fn media_frame_to_rtp_packetizer_item(
                     payload,
                 ])))
             }
+            AudioCodecCommon::G711MULawLogarithmicPCM => Some(RtpPacketizerItem::Audio(
+                RtpPacketizerAudioItem::Pcmu(vec![payload]),
+            )),
+            AudioCodecCommon::G711ALawLogarithmicPCM => Some(RtpPacketizerItem::Audio(
+                RtpPacketizerAudioItem::Pcma(vec![payload]),
+            )),
+            AudioCodecCommon::G722 => Some(RtpPacketizerItem::Audio(RtpPacketizerAudioItem::G722(
+                vec![payload],
+            ))),
             _ => None,
         },
         MediaFrame::VideoConfig {
@@ -280,6 +289,37 @@ fn frame_from_rtp(
                 ),
                 payload: opus.payload,
             },
+            RtpBufferAudioItem::SampleAudio { kind, payload, .. } => {
+                use rtp_formats::codec::sample_audio::SampleAudioKind;
+                let (codec, sample_rate, channels) = match kind {
+                    SampleAudioKind::Pcmu => (
+                        AudioCodecCommon::G711MULawLogarithmicPCM,
+                        SampleRate::from_hz(clock_rate as u32),
+                        aac_channels,
+                    ),
+                    SampleAudioKind::Pcma => (
+                        AudioCodecCommon::G711ALawLogarithmicPCM,
+                        SampleRate::from_hz(clock_rate as u32),
+                        aac_channels,
+                    ),
+                    SampleAudioKind::G722 => (
+                        AudioCodecCommon::G722,
+                        SampleRate::Hz16000,
+                        ChannelLayout::Mono,
+                    ),
+                };
+                MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        codec,
+                        FrameType::CodedFrames,
+                        sample_rate,
+                        SampleFormat::S16,
+                        channels,
+                        pts_nano,
+                    ),
+                    payload,
+                }
+            }
         },
         RtpBufferItem::Video(video) => match video {
             RtpBufferVideoItem::H264(h264) => {

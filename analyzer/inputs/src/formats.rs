@@ -168,3 +168,31 @@ pub const WEBVTT: InputFormat = InputFormat::new(
         ..FormatProfile::new("WebVTT", "VTT")
     },
 );
+pub const MPEG_PS: InputFormat = InputFormat::new(
+    "MpegPs",
+    &FormatProfile {
+        layout: RecordLayout::StartCodes,
+        boundary: RecordBoundary::AccessUnit,
+        extension: Some("ps"),
+        ..FormatProfile::new("MPEG-2 PS", "MPEG-PS")
+    },
+);
+pub const SIP: InputFormat = InputFormat::new(
+    "Sip",
+    &FormatProfile {
+        boundary: RecordBoundary::AccessUnit,
+        ..FormatProfile::new("SIP", "SIP")
+    },
+);
+pub const GB28181_SDP: InputFormat = InputFormat::new(
+    "Gb28181Sdp",
+    &FormatProfile::new("GB/T 28181 SDP", "GB-SDP"),
+);
+pub const MANSCDP_XML: InputFormat =
+    InputFormat::new("ManscdpXml", &FormatProfile::new("MANSCDP+XML", "MANSCDP"));
+pub const RTP_TELEPHONE_EVENT: InputFormat = InputFormat::new(
+    "RtpTelephoneEvent",
+    &FormatProfile::new("RFC 4733 telephone-event", "DTMF"),
+);
+pub const ONVIF_SOAP: InputFormat =
+    InputFormat::new("OnvifSoap", &FormatProfile::new("ONVIF SOAP 1.2", "ONVIF"));

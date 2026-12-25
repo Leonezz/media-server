@@ -92,6 +92,7 @@ rfcs! {
     (RFC4587, 4587, "2006-08", "RTP Payload Format for H.261 Video Streams"),
     (RFC4588, 4588, "2006-07", "RTP Retransmission Payload Format"),
     (RFC4728, 4728, "2007-02", "The Dynamic Source Routing Protocol (DSR) for Mobile Ad Hoc Networks for IPv4"),
+    (RFC4733, 4733, "2006-12", "RTP Payload for DTMF Digits, Telephony Tones, and Telephony Signals"),
     (RFC4761, 4761, "2007-01", "Virtual Private LAN Service (VPLS) Using BGP for Auto-Discovery and Signaling"),
     (RFC4762, 4762, "2007-01", "Virtual Private LAN Service (VPLS) Using Label Distribution Protocol (LDP) Signaling"),
     (RFC4855, 4855, "2007-02", "Media Type Registration of RTP Payload Formats"),

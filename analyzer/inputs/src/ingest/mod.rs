@@ -25,6 +25,7 @@ pub mod flv;
 pub mod ivf;
 pub mod matroska;
 pub mod mp4;
+pub mod mpegps;
 pub mod mpegts;
 pub mod ogg;
 pub mod pcap;

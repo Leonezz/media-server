@@ -109,7 +109,7 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p media-standards --no-default-features
           check_deps wire-codec 'tokio|tokio-util|stream-center' --no-default-features --features xml
           cargo test --target-dir "$MIN_TARGET" -p wire-codec --no-default-features --features xml
-          for package in ivf-formats id3-formats matroska-formats ogg-formats mpegts-formats srt-formats rist-formats scte35-formats webvtt-formats sframe-formats ws-formats; do
+          for package in ivf-formats id3-formats matroska-formats ogg-formats mpegts-formats mpegps-formats srt-formats rist-formats scte35-formats webvtt-formats sframe-formats ws-formats sip-formats onvif-formats; do
             check_deps "$package" 'codec-[a-z0-9-]+|media-core|stream-center|tokio|tokio-util|analyzer-[a-z-]+' --no-default-features
             cargo test --target-dir "$MIN_TARGET" -p "$package" --no-default-features
           done
@@ -117,10 +117,11 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p codec-video-metadata --no-default-features
           check_deps sframe-formats 'codec-[a-z0-9-]+|media-core|stream-center|tokio|tokio-util|analyzer-[a-z-]+' --features crypto
           cargo test --target-dir "$MIN_TARGET" -p sframe-formats --features crypto
-          for package in codec-mp3 codec-ac3 codec-prores; do
+          for package in codec-mp3 codec-ac3 codec-prores codec-g711 codec-g722; do
             check_deps "$package" 'codec-common|media-core|stream-center|tokio|tokio-util' --no-default-features
             cargo test --target-dir "$MIN_TARGET" -p "$package" --no-default-features
           done
+          check_deps sip-proto 'stream-center|tokio|tokio-util'
           check_deps webrtc-signaling 'stream-center|webrtc-server|http-server|axum|hyper'
           check_deps rtp-formats 'codec-[a-z0-9-]+|utils|sdp-formats|media-core' --no-default-features
           cargo test --target-dir "$MIN_TARGET" -p rtp-formats --no-default-features
@@ -134,12 +135,12 @@ jobs:
           check_deps server-utils 'stream-relay|[a-z0-9-]+-client' --no-default-features --features playback
           cargo check -p server-utils --no-default-features --features playback
           check_deps stream-relay 'yam_client|yam_server|[a-z0-9-]+-server|server-utils|analyzer-[a-z0-9-]+'
-          for package in client-utils rtmp-client rtsp-client httpflv-client httpfmp4-client mpegts-client hls-client dash-client cmaf-client webrtc-client moq-client srt-client rist-client; do
+          for package in client-utils rtmp-client rtsp-client httpflv-client httpfmp4-client mpegts-client hls-client dash-client cmaf-client webrtc-client moq-client srt-client rist-client gb28181-client onvif-client; do
             check_deps "$package" 'stream-center|stream-relay'
           done
           check_deps stream-center 'stream-relay|client-utils|[a-z0-9-]+-client'
-          for package in http-server rtmp-server rtsp-server webrtc-server moq-server srt-server rist-server; do
-            check_deps "$package" 'stream-relay|rtmp-client|rtsp-client|httpflv-client|httpfmp4-client|mpegts-client|hls-client|dash-client|cmaf-client|webrtc-client|moq-client|srt-client|rist-client'
+          for package in http-server rtmp-server rtsp-server webrtc-server moq-server srt-server rist-server gb28181-server; do
+            check_deps "$package" 'stream-relay|rtmp-client|rtsp-client|httpflv-client|httpfmp4-client|mpegts-client|hls-client|dash-client|cmaf-client|webrtc-client|moq-client|srt-client|rist-client|gb28181-client|onvif-client'
           done
           cargo check --target-dir "$MIN_TARGET" -p stream-relay --no-default-features
           cargo check -p stream-relay
@@ -192,16 +193,16 @@ jobs:
           check_deps codec-h264 'openh264(-sys2)?|h264r-(decoder|common)|analyzer-[a-z-]+' --features decode
           cargo test -p codec-h264 --no-default-features
           cargo test -p codec-h264 --features decode
-          for crate in codec-prores codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac; do
+          for crate in codec-prores codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac codec-g711 codec-g722; do
             check_deps "$crate" "$NATIVE_BACKENDS|analyzer-[a-z-]+" --features decode
             cargo test -p "$crate" --no-default-features
             cargo test -p "$crate" --features decode
           done
-          for crate in yam_server ivf-formats id3-formats matroska-formats ogg-formats mp4-formats mpegts-formats analyzer-cli analyzer-inputs analyzer-live codec-h264 codec-hevc codec-prores codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac; do
+          for crate in yam_server ivf-formats id3-formats matroska-formats ogg-formats mp4-formats mpegts-formats mpegps-formats sip-formats onvif-formats analyzer-cli analyzer-inputs analyzer-live codec-h264 codec-hevc codec-prores codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac codec-g711 codec-g722; do
             check_deps "$crate" "$NATIVE_BACKENDS"
             graph=$(cargo tree -p "$crate" -e normal --prefix none --format '{p} {f}')
             while IFS= read -r line; do
-              if [[ "$line" =~ ^codec-(h264|hevc|prores|vp[89]|av1|mp3|ac3|opus|aac)[[:space:]]v.*[[:space:],]decode([[:space:],]|$) ]]; then
+              if [[ "$line" =~ ^codec-(h264|hevc|prores|vp[89]|av1|mp3|ac3|opus|aac|g711|g722)[[:space:]]v.*[[:space:],]decode([[:space:],]|$) ]]; then
                 echo "Unexpected full decoder in $crate ($line)"
                 exit 1
               fi
@@ -223,7 +224,7 @@ jobs:
           for package in hls-formats dash-formats; do
             check_deps "$package" 'codec-[a-z0-9-]+|media-core|stream-center|tokio'
           done
-          for package in flv-adapter rtp-adapter moq-adapter mp4-adapter mpegts-adapter webrtc-proto; do
+          for package in flv-adapter rtp-adapter moq-adapter mp4-adapter mpegts-adapter mpegps-adapter webrtc-proto; do
             check_deps "$package" 'stream-center'
           done
           for package in httpflv-client httpfmp4-client mpegts-client cmaf-client hls-client dash-client webrtc-client srt-client rist-client; do

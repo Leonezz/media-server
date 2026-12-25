@@ -61,14 +61,19 @@ impl Offer {
         }
         if let Some(audio) = &self.audio {
             mids.push(audio.mid.clone());
-            sections.push(local.media_with_fec(
-                audio,
-                direction,
-                &self.extensions,
-                sections.is_empty(),
-                None,
-                self.audio_fec,
-            ));
+            let section = if matches!(direction, MediaDirection::RecvOnly) {
+                local.audio_offer(&audio.mid, &self.extensions, audio.codec, self.audio_fec)
+            } else {
+                local.media_with_fec(
+                    audio,
+                    direction,
+                    &self.extensions,
+                    sections.is_empty(),
+                    None,
+                    self.audio_fec,
+                )
+            };
+            sections.push(section);
         }
         if let Some(dc) = &self.datachannel {
             mids.push(dc.mid.clone());
@@ -173,7 +178,7 @@ fn audio_track(
         ssrc: super::alloc_distinct_ssrc(used_ssrcs, rand::rng().random_range(100_000..u32::MAX)),
         remote_ssrc: None,
         codec,
-        fmtp: Some(OPUS_FMTP.to_owned()),
+        fmtp: (codec == RtpAudioCodec::Opus).then(|| OPUS_FMTP.to_owned()),
         rtx: None,
         msids,
         rids: Vec::new(),
@@ -516,18 +521,35 @@ pub fn generate_whep_offer_with_extensions(
                 "audio-0"
             },
         );
-        audio_track(params.has_video, RtpAudioCodec::Opus, msids, &used_ssrcs)
+        let codec = params
+            .whep_msid
+            .preferred_audio_codec
+            .and_then(|c| RtpAudioCodec::try_from(c).ok())
+            .filter(|c| {
+                matches!(
+                    c,
+                    RtpAudioCodec::Opus
+                        | RtpAudioCodec::Pcmu
+                        | RtpAudioCodec::Pcma
+                        | RtpAudioCodec::G722
+                )
+            })
+            .unwrap_or(RtpAudioCodec::Opus);
+        audio_track(params.has_video, codec, msids, &used_ssrcs)
     });
     if let Some(a) = &audio {
         used_ssrcs.push(a.ssrc);
     }
-    let (video_fec, audio_fec, datachannel) = make_extensions(
+    let (video_fec, mut audio_fec, datachannel) = make_extensions(
         video.is_some(),
         audio.is_some(),
         &used_ssrcs,
         video.as_ref().map(|v| v.ssrc),
         ext,
     );
+    if audio.as_ref().is_some_and(|a| a.codec != RtpAudioCodec::Opus) {
+        audio_fec = None;
+    }
     let local = LocalDescription {
         ufrag: params.local_ufrag,
         pwd: params.local_pwd,

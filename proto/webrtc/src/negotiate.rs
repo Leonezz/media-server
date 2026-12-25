@@ -27,7 +27,7 @@ mod respond;
 mod tracks;
 
 pub use answer::{apply_client_offer_answer, apply_whep_answer};
-pub use codec::whip_audio_codec;
+pub use codec::{is_webrtc_audio_codec, whip_audio_codec};
 pub use offer::{
     build_whep_client_offer, build_whep_client_offer_with_extensions, build_whip_client_offer,
     build_whip_client_offer_with_extensions, generate_whep_offer,
@@ -193,6 +193,8 @@ pub struct WhepMsidConfig {
     pub audio_msids: Vec<Msid>,
     /// Upstream publisher's active video codec (so WHEP negotiates the actual stream codec).
     pub preferred_video_codec: Option<VideoCodecCommon>,
+    /// Upstream publisher's active audio codec (so WHEP negotiates Opus/PCMU/PCMA/G722 directly).
+    pub preferred_audio_codec: Option<codec_common::audio::AudioCodecCommon>,
 }
 
 impl fmt::Debug for WhepMsidConfig {
@@ -201,6 +203,7 @@ impl fmt::Debug for WhepMsidConfig {
             .field("video_msids", &self.video_msids.len())
             .field("audio_msids", &self.audio_msids.len())
             .field("preferred_video_codec", &self.preferred_video_codec)
+            .field("preferred_audio_codec", &self.preferred_audio_codec)
             .finish_non_exhaustive()
     }
 }

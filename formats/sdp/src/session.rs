@@ -5,8 +5,8 @@ use std::{
     str::FromStr,
 };
 
+use bytes::Buf;
 use iana_formats::media_types::MediaTopLevelType;
-use tokio_util::bytes::Buf;
 use url::Url;
 use wire_codec::{
     ByteReader, ByteWriter, InspectLabel, StructSchema, TextCursor, TextInspect, TextInspectWith,

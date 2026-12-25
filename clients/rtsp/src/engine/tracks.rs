@@ -181,6 +181,19 @@ impl ClientTrackState {
                     }
                 }
             }
+            RtspNegotiatedTransport::UdpMulticast {
+                group_ip,
+                rtp_port,
+                rtcp_port,
+                ..
+            } => {
+                let port = if is_rtcp { rtcp_port } else { rtp_port };
+                let addr = SocketAddr::new(group_ip, port);
+                RtpWireTransport::Udp {
+                    local: addr,
+                    remote: addr,
+                }
+            }
         }
     }
 }
@@ -484,6 +497,22 @@ impl RtspClientEngine {
             RtspNegotiatedTransport::TcpInterleaved {
                 rtp_channel: rtp_ch,
                 rtcp_channel: rtcp_ch,
+            }
+        } else if matches!(
+            server_th.cast,
+            Some(rtsp_formats::header::transport::TransportCast::Multicast)
+        ) {
+            let group_ip = server_th.multicast_destination_ip()?.ok_or_else(|| {
+                RtspClientError::Protocol(
+                    "multicast SETUP 200 OK missing destination address".to_owned(),
+                )
+            })?;
+            let (rtp_port, rtcp_port) = server_th.validate_multicast_ports()?;
+            RtspNegotiatedTransport::UdpMulticast {
+                group_ip,
+                rtp_port,
+                rtcp_port,
+                ttl: server_th.ttl,
             }
         } else {
             let (local_rtp, local_rtcp) = self
@@ -934,6 +963,20 @@ impl RtspClientEngine {
                     track_index,
                     is_rtcp,
                     remote_addr: if is_rtcp { remote_rtcp } else { remote_rtp },
+                    payload,
+                });
+            }
+            RtspNegotiatedTransport::UdpMulticast {
+                group_ip,
+                rtp_port,
+                rtcp_port,
+                ..
+            } => {
+                let port = if is_rtcp { rtcp_port } else { rtp_port };
+                self.udp_out.push_back(RtspUdpOutbound {
+                    track_index,
+                    is_rtcp,
+                    remote_addr: SocketAddr::new(group_ip, port),
                     payload,
                 });
             }

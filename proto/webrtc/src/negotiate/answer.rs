@@ -11,8 +11,8 @@ use super::{
     ClientNegotiatedSession, NegotiatedAudioFec, NegotiatedDataChannel, NegotiatedExtMap,
     NegotiatedSession, NegotiatedTrack, NegotiatedVideoFec, SessionRole,
     codec::{
-        match_audio_red, match_first_video_in_media, match_flexfec, match_opus, match_red_ulpfec,
-        match_rtx_for_pt, rtp_payloads,
+        match_audio_codec, match_audio_red, match_first_video_in_media, match_flexfec,
+        match_red_ulpfec, match_rtx_for_pt, rtp_payloads,
     },
     media::{direction, has_rtcp_rsize},
     remote::{RemoteKind, RemoteTransport},
@@ -226,9 +226,9 @@ impl Answer {
             None
         };
         let audio = if let Some(audio) = audio
-            && let Some((pt, fmtp)) = match_opus(&audio.payloads)
-            && audio.offered.codec == RtpAudioCodec::Opus
-            && audio.offered.payload_type == pt
+            && let Some((pt, codec, clock_rate, fmtp)) =
+                match_audio_codec(audio.media, &audio.payloads, None)
+            && (receiving || (audio.offered.codec == codec && audio.offered.payload_type == pt))
         {
             audio.validate_direction(expected)?;
             let AcceptedMedia {
@@ -243,19 +243,26 @@ impl Answer {
             if receiving {
                 track.msids = extract_media_msids(media, ssrc);
             }
+            track.codec = codec;
+            track.payload_type = pt;
+            track.clock_rate = clock_rate;
             track.fmtp = fmtp;
-            audio_fec = match offered_audio_fec {
-                Some(_) => {
-                    match_audio_red(&payloads, pt)?.map(|red_pt| NegotiatedAudioFec { red_pt })
-                }
-                None => {
-                    if match_audio_red(&payloads, pt)?.is_some() {
-                        return Err(WebRtcProtoError::Negotiation(
-                            "answer negotiated audio RED that was not offered".into(),
-                        ));
+            audio_fec = if codec == RtpAudioCodec::Opus {
+                match offered_audio_fec {
+                    Some(_) => {
+                        match_audio_red(&payloads, pt)?.map(|red_pt| NegotiatedAudioFec { red_pt })
                     }
-                    None
+                    None => {
+                        if match_audio_red(&payloads, pt)?.is_some() {
+                            return Err(WebRtcProtoError::Negotiation(
+                                "answer negotiated audio RED that was not offered".into(),
+                            ));
+                        }
+                        None
+                    }
                 }
+            } else {
+                None
             };
             extensions.merge(&NegotiatedExtMap::for_media(sdp, media, pt));
             accepted_count += 1;

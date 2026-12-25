@@ -363,3 +363,47 @@ impl AudioAnalyzer for Fixed {
         samples(u64::from(info.samples), info.rate)
     }
 }
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SampleAudio {
+    pub(crate) rate: u32,
+    pub(crate) samples_per_byte: u64,
+    pub(crate) bitrate: u32,
+    pub(crate) configs: Producers,
+}
+
+impl AudioAnalyzer for SampleAudio {
+    fn properties(
+        &self,
+        _session: &AnalysisSession,
+        _frame: &crate::MediaFrame,
+    ) -> Option<crate::AudioProperties> {
+        Some(crate::AudioProperties {
+            sample_rate: Some(self.rate),
+            channels: Some(1),
+            bit_rate: Some(self.bitrate),
+        })
+    }
+    fn configuration_in_sample(&self, _format: InputFormat) -> bool {
+        false
+    }
+    fn views(&self) -> &'static [ViewDescriptor] {
+        &[]
+    }
+    fn observe(
+        &mut self,
+        record: RecordContext<'_>,
+        graph: &mut PresentationIndex,
+    ) -> AnalyzerResult<bool> {
+        self.configs.record(graph, record)?;
+        Ok(record.frame.kind == FrameKind::Config)
+    }
+    fn duration_us(&self, timing: AudioTiming<'_>) -> Option<u64> {
+        if timing.frame.is_corrupted || timing.frame.payload_range.is_empty() {
+            return timing.fallback_us;
+        }
+        let sample_count =
+            (timing.frame.payload_range.len() as u64).checked_mul(self.samples_per_byte)?;
+        samples(sample_count, self.rate)
+    }
+}

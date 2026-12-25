@@ -362,6 +362,21 @@ impl Application {
         } else {
             None
         };
+        let gb28181 = if config.gb28181_server.enable {
+            Some(
+                gb28181_server::Gb28181Server::new(
+                    config.gb28181_server.config.clone(),
+                    tx.clone(),
+                    auth.clone(),
+                )
+                .with_observability(obs_hub.clone())
+                .prepare()
+                .await
+                .map_err(|error| AppError::service("GB28181", "prepare", error))?,
+            )
+        } else {
+            None
+        };
 
         let srt = if let Some(cfg) = config.srt() {
             let server = srt_server::PreparedSrtServer::bind(
@@ -584,9 +599,12 @@ impl Application {
             );
         }
         if let Some(listener) = rtsp_listener {
-            let server = RtspServer::new(listener, tx.clone(), auth.clone())
+            let mut server = RtspServer::new(listener, tx.clone(), auth.clone())
                 .with_playback(playback.clone())
                 .with_observability(obs_hub.clone());
+            if let Some(multicast) = config.rtsp_multicast {
+                server = server.with_multicast(multicast);
+            }
             startup.spawn(
                 &mut app.protocols,
                 "RTSP",
@@ -634,6 +652,13 @@ impl Application {
                 server
                     .with_playback(playback.clone())
                     .run_until(app.stop_protocols.clone()),
+            );
+        }
+        if let Some(server) = gb28181 {
+            startup.spawn(
+                &mut app.protocols,
+                "GB28181",
+                server.run_until(app.stop_protocols.clone()),
             );
         }
         if let Some(server) = http_server {

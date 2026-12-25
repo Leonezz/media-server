@@ -19,6 +19,8 @@ pub mod mpeg4_generic;
 pub mod opus;
 pub mod red;
 pub mod rtx;
+pub mod sample_audio;
+pub mod telephone_event;
 pub mod ulpfec;
 #[cfg(feature = "codecs")]
 pub mod vp8;

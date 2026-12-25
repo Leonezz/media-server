@@ -58,6 +58,7 @@ pub enum PublishProtocol {
     CmafIngest,
     SRT,
     RIST,
+    Gb28181,
     Custom(String),
 }
 

@@ -1,0 +1,29 @@
+[package]
+name = "onvif-client"
+description = "ONVIF WS-Discovery, Profile S/T SOAP 1.2 client with SSRF origin checks, PTZ control, and RTSP media pull"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+bytes = { workspace = true }
+client-utils = { workspace = true }
+media-core = { workspace = true }
+onvif-formats = { workspace = true }
+rand = { workspace = true }
+rtsp-client = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }

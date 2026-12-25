@@ -8,7 +8,6 @@ use rtp_formats::{
             packet::sequencer::RtpH264Sequencer, paramters::packetization_mode::PacketizationMode,
         },
         hevc::RtpHevcSequencer,
-        opus::OPUS_RTP_CLOCK_RATE,
         vp8::RtpVp8Sequencer,
         vp9::RtpVp9Sequencer,
     },
@@ -64,7 +63,7 @@ pub(super) fn register_local_tracks(
     if let Some(a) = &negotiated.audio {
         mux.add_track(
             a.ssrc,
-            OPUS_RTP_CLOCK_RATE,
+            u64::from(a.clock_rate),
             128_000,
             Some("yams-audio".into()),
             256,

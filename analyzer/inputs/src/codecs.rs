@@ -39,6 +39,12 @@ pub const AC3_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Ac3"
 pub const AC3: CodecKind = CodecKind::known(AC3_ID, "AC-3");
 pub const EAC3_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Eac3");
 pub const EAC3: CodecKind = CodecKind::known(EAC3_ID, "E-AC-3");
+pub const G711_PCMU_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Pcmu");
+pub const G711_PCMU: CodecKind = CodecKind::known(G711_PCMU_ID, "G.711 PCMU");
+pub const G711_PCMA_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Pcma");
+pub const G711_PCMA: CodecKind = CodecKind::known(G711_PCMA_ID, "G.711 PCMA");
+pub const G722_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("G722");
+pub const G722: CodecKind = CodecKind::known(G722_ID, "G.722");
 
 pub(crate) fn aac_profile() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(

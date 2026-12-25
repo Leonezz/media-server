@@ -225,6 +225,15 @@ define_media_types!(
         None,
         refs!(AV1_RTP => "7.1")
     ),
+    (
+        VIDEO_MP2P,
+        Video,
+        "video",
+        "MP2P",
+        Some(90_000),
+        None,
+        refs!(RFC3555)
+    ),
     (VIDEO_RTX, Video, "video", "rtx", None, None, refs!(RFC4588)),
     (VIDEO_RED, Video, "video", "red", None, None, refs!(RFC2198)),
     (
@@ -310,6 +319,15 @@ define_media_types!(
         Some(1),
         refs!(RFC4856)
     ),
+    (
+        AUDIO_TELEPHONE_EVENT,
+        Audio,
+        "audio",
+        "telephone-event",
+        None,
+        None,
+        refs!(RFC4733)
+    ),
     (AUDIO_RTX, Audio, "audio", "rtx", None, None, refs!(RFC4588)),
     (AUDIO_RED, Audio, "audio", "red", None, None, refs!(RFC2198)),
     (
@@ -375,6 +393,10 @@ pub const SUBTYPE_PCMU: &str = AUDIO_PCMU::SUBTYPE;
 pub const SUBTYPE_PCMA: &str = AUDIO_PCMA::SUBTYPE;
 /// RFC 4856 §2.1.4: `audio/G722` IANA media subtype (`"G722"`).
 pub const SUBTYPE_G722: &str = AUDIO_G722::SUBTYPE;
+/// RFC 3555 §4.2.11: `video/MP2P` IANA media subtype (`"MP2P"`).
+pub const SUBTYPE_MP2P: &str = VIDEO_MP2P::SUBTYPE;
+/// RFC 4733 §7: `audio/telephone-event` IANA media subtype (`"telephone-event"`).
+pub const SUBTYPE_TELEPHONE_EVENT: &str = AUDIO_TELEPHONE_EVENT::SUBTYPE;
 /// RFC 4588 §8: `video/rtx` & `audio/rtx` IANA media subtype (`"rtx"`).
 pub const SUBTYPE_RTX: &str = VIDEO_RTX::SUBTYPE;
 /// RFC 2198 §7: `video/red` & `audio/red` IANA media subtype (`"red"`).

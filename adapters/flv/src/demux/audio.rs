@@ -102,6 +102,46 @@ impl FlvDemuxState {
             self.enhanced_audio_seen |= info.is_enhanced_rtmp;
             return Ok(frames);
         }
+        if matches!(
+            info.codec_id,
+            AudioCodecCommon::G711ALawLogarithmicPCM | AudioCodecCommon::G711MULawLogarithmicPCM
+        ) {
+            if payload.is_empty() {
+                return Ok(SmallVec::new());
+            }
+            let law = if info.codec_id == AudioCodecCommon::G711ALawLogarithmicPCM {
+                codec_common::audio::G711Law::ALaw
+            } else {
+                codec_common::audio::G711Law::MuLaw
+            };
+            let cfg =
+                codec_common::audio::G711Config::try_new(law, 8_000, 1).expect("8 kHz mono G.711");
+            let mut out = SmallVec::new();
+            let config = AudioConfig::G711(cfg);
+            let format = config.audio_format()?;
+            if self
+                .inband_audio
+                .as_ref()
+                .is_none_or(|prev| !prev.same_stream_config(&config))
+            {
+                out.push(MediaFrame::audio_config(timestamp_nano, config.clone())?);
+                self.inband_audio = Some(config);
+                self.audio_format = Some((info.codec_id, format));
+            }
+            out.push(MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    info.codec_id,
+                    codec_common::FrameType::CodedFrames,
+                    format.sample_rate,
+                    format.sample_format,
+                    format.channels,
+                    timestamp_nano,
+                ),
+                payload,
+            });
+            self.audio_track = Some(track_id);
+            return Ok(out);
+        }
         if !matches!(
             info.codec_id,
             AudioCodecCommon::AAC | AudioCodecCommon::OPUS

@@ -243,7 +243,9 @@ pub fn build_audio_msf_track(
     bitrate: Option<u64>,
 ) -> MoqAdapterResult<(MsfTrack, Option<Bytes>)> {
     match cfg {
-        AudioConfig::Mp3(_) | AudioConfig::Ac3(_) => Err(MoqAdapterError::UnsupportedAudioCodec),
+        AudioConfig::Mp3(_) | AudioConfig::Ac3(_) | AudioConfig::G711(_) | AudioConfig::G722(_) => {
+            Err(MoqAdapterError::UnsupportedAudioCodec)
+        }
         AudioConfig::AAC(asc) => {
             let fmt = cfg.audio_format()?;
             let aot: u8 = u8::from(asc.audio_object_type);

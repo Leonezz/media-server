@@ -35,6 +35,10 @@ pub struct NegotiationSnapshot {
 }
 
 impl NegotiationSnapshot {
+    pub fn publication_key(&self) -> &PublicationKey {
+        &self.key
+    }
+
     pub fn from_description(desc: &StreamDescription, policy: RevisionPolicy) -> Self {
         Self {
             key: desc.key(),

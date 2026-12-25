@@ -1,11 +1,13 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroU16,
     path::PathBuf,
     sync::Arc,
     time::Duration,
 };
 
 use client_utils::tls::ClientTlsConfig;
+use gb28181_server::Gb28181ServerConfig;
 use http_server::sessions::{
     cmaf_packager::{CmafPackagerConfig, CmafPackagerConfigError},
     httpfmp4::session::HttpFmp4SessionConfig,
@@ -21,6 +23,7 @@ use observability::{OtlpConfig, OtlpEndpoint};
 use rist_proto::RistProfile;
 use rist_server::{RistServerConfig, RistServerMode};
 use rtmp_server::config::{ChunkSize, RtmpSessionConfig};
+use rtsp_server::multicast::RtspMulticastConfig;
 use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use server_utils::{
@@ -100,6 +103,8 @@ pub struct AppConfig {
     pub(crate) vod_archive: Option<VodArchiveConfig>,
     pub(crate) rtsp_server: Service<SocketAddr>,
     pub(crate) rtsps_server: Service<TlsEndpointConfig>,
+    pub(crate) rtsp_multicast: Option<RtspMulticastConfig>,
+    pub(crate) gb28181_server: Service<Gb28181ServerConfig>,
     pub(crate) webrtc_server: Service<WebRtcServerConfig>,
     pub(crate) webrtc_ice_ca_cert: Option<PathBuf>,
     pub(crate) moq_server: Service<MoqServerConfig>,
@@ -184,6 +189,11 @@ impl AppConfig {
         self
     }
 
+    pub fn with_rtsp_multicast(mut self, config: RtspMulticastConfig) -> Self {
+        self.rtsp_multicast = Some(config);
+        self
+    }
+
     /// Check the composition before starting telemetry or opening listeners.
     pub fn validate(&self) -> AppResult<()> {
         self.admission().map(|_| ())
@@ -203,6 +213,7 @@ impl AppConfig {
             self.rtmps_server.enable,
             self.rtsp_server.enable,
             self.rtsps_server.enable,
+            self.gb28181_server.enable,
             self.webrtc_server.enable,
             self.moq_server.enable,
             self.srt_server.enable,
@@ -227,6 +238,15 @@ impl AppConfig {
             ));
         };
         let service = access.clone();
+        if self.rtsp_server.enable
+            && self.rtsp_multicast.is_some()
+            && service.is_local_development()
+        {
+            return Err(invalid(
+                "rtsp_server.multicast.enable",
+                "local-development mode forbids RTSP multicast output",
+            ));
+        }
         let tcp = [
             ("rtmp", self.rtmp_server.enable, self.rtmp_server.config),
             (
@@ -278,6 +298,11 @@ impl AppConfig {
             .filter(|(_, enabled, _)| *enabled)
             .map(|(name, _, addr)| (name, addr.ip()))
             .chain(self.webrtc().map(|s| ("webrtc", s.address)))
+            .chain(
+                self.gb28181_server
+                    .enable
+                    .then_some(("gb28181", self.gb28181_server.config.address)),
+            )
             .chain(self.moq().map(|s| ("moq", s.address)))
             .chain(self.srt().map(|s| ("srt", s.address)))
             .chain(self.rist().map(|s| ("rist", s.address)))
@@ -550,6 +575,11 @@ impl TryFrom<RawAppConfig> for AppConfig {
                     certificate: raw
                         .certificate_source("rtsps_server.cert_path", "rtsps_server.key_path")?,
                 },
+            },
+            rtsp_multicast: raw.rtsp_multicast()?,
+            gb28181_server: Service {
+                enable: raw.get("gb28181_server.enable", false)?,
+                config: raw.gb28181(any)?,
             },
             webrtc_server: Service {
                 enable: raw.get("webrtc_server.enable", false)?,
@@ -860,6 +890,92 @@ impl RawAppConfig {
                 reason!("tls.certificate_pair"),
             )
         })
+    }
+
+    fn rtsp_multicast(&self) -> AppResult<Option<RtspMulticastConfig>> {
+        if !self.get("rtsp_server.multicast.enable", false)? {
+            return Ok(None);
+        }
+        let base_group: Ipv4Addr = self.get(
+            "rtsp_server.multicast.base_group",
+            Ipv4Addr::new(239, 1, 0, 1),
+        )?;
+        let group_count_raw: u16 = self.get("rtsp_server.multicast.group_count", 16)?;
+        let group_count = NonZeroU16::new(group_count_raw).ok_or_else(|| {
+            self.error(
+                "rtsp_server.multicast.group_count",
+                "must be between 1 and 65535",
+            )
+        })?;
+        let base_port: u16 = self.get("rtsp_server.multicast.base_port", 20_000)?;
+        let ttl: u8 = self.get("rtsp_server.multicast.ttl", 1)?;
+        let interface: Ipv4Addr =
+            self.get("rtsp_server.multicast.interface", Ipv4Addr::UNSPECIFIED)?;
+        let loopback: bool = self.get("rtsp_server.multicast.loopback", false)?;
+        let cfg = RtspMulticastConfig::try_new(
+            base_group,
+            group_count,
+            base_port,
+            ttl,
+            interface,
+            loopback,
+        )
+        .map_err(|error| {
+            self.invalid_value(
+                "rtsp_server.multicast",
+                "invalid RTSP multicast configuration",
+                error,
+                reason!("rtsp.multicast_config", base_port, ttl),
+            )
+        })?;
+        Ok(Some(cfg))
+    }
+
+    fn gb28181(&self, address: IpAddr) -> AppResult<Gb28181ServerConfig> {
+        let mut cfg = Gb28181ServerConfig::default();
+        cfg.address = self.get("gb28181_server.address", address)?;
+        cfg.sip_port = self.get("gb28181_server.port", cfg.sip_port)?;
+        if let Some(id_str) = self.value("gb28181_server.server_id") {
+            cfg.server_id = id_str.parse().map_err(|error| {
+                self.invalid_value(
+                    "gb28181_server.server_id",
+                    "expected 20-digit GB/T 28181 server ID",
+                    error,
+                    reason!("gb28181.server_id"),
+                )
+            })?;
+        }
+        cfg.domain = self.get("gb28181_server.domain", cfg.domain)?;
+        cfg.realm = self.get("gb28181_server.realm", cfg.domain.clone())?;
+        cfg.shared_password = self
+            .value("gb28181_server.password")
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+        cfg.auto_invite_channels = self.get(
+            "gb28181_server.auto_invite_channels",
+            cfg.auto_invite_channels,
+        )?;
+        if let Some(mode) = self.value("gb28181_server.media_transport") {
+            cfg.preferred_media_transport = match mode.to_ascii_lowercase().as_str() {
+                "udp" => gb28181_server::GbMediaTransport::Udp,
+                "tcp" | "tcp-passive" => gb28181_server::GbMediaTransport::TcpPassive,
+                _ => {
+                    return Err(self.error(
+                        "gb28181_server.media_transport",
+                        "expected udp or tcp-passive",
+                    ));
+                }
+            };
+        }
+        cfg.validate().map_err(|error| {
+            self.invalid_value(
+                "gb28181_server",
+                "invalid GB/T 28181 server configuration",
+                error,
+                reason!("gb28181.config"),
+            )
+        })?;
+        Ok(cfg)
     }
 
     fn webrtc(&self, address: IpAddr) -> AppResult<WebRtcServerConfig> {

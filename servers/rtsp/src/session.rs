@@ -22,6 +22,7 @@ use yams_diagnostics::{FailureCount, frame};
 use crate::{
     engine::{RtspEngineEvent, RtspServerEngine},
     errors::{Deadline, RtspServerError, RtspServerResult},
+    multicast::{MulticastMemberLease, MulticastRegistry},
     obs::RtspSessionObs,
 };
 
@@ -59,8 +60,12 @@ enum ActiveRtspRole {
         selected_layer: Option<String>,
         description: AuthorizedRequest<DescribeIntent>,
         source: Option<SourceLease>,
+        multicast: Option<MulticastMemberLease>,
     },
     Playing(LiveSubscription),
+    /// Holds the group lease alive for RAII member release on TEARDOWN or drop.
+    #[allow(dead_code)]
+    PlayingMulticast(MulticastMemberLease),
 }
 
 // A control deadline or server shutdown can interrupt TEARDOWN or rollback
@@ -103,6 +108,7 @@ pub struct RtspSession<IO = TcpStream> {
     role: ActiveRtspRole,
     release: RoleRelease,
     udp_tracks: UdpTracks,
+    multicast_registry: Option<MulticastRegistry>,
     obs: RtspSessionObs,
     auth: AdmissionService,
     expires_at: Option<tokio::time::Instant>,
@@ -135,6 +141,7 @@ where
             role: ActiveRtspRole::Idle,
             release: RoleRelease::default(),
             udp_tracks: UdpTracks::default(),
+            multicast_registry: None,
             obs,
             auth,
             expires_at: None,
@@ -158,6 +165,11 @@ where
         self.engine.obs_session_id = Some(obs.session_id().to_owned());
         self.engine.response_observer = obs.response_observer();
         self.obs = obs;
+        self
+    }
+
+    pub(crate) fn with_multicast(mut self, registry: MulticastRegistry) -> Self {
+        self.multicast_registry = Some(registry);
         self
     }
 
@@ -425,7 +437,8 @@ where
             }
             ActiveRtspRole::Idle
             | ActiveRtspRole::Announced(_)
-            | ActiveRtspRole::Described { .. } => self.release.resume().await?,
+            | ActiveRtspRole::Described { .. }
+            | ActiveRtspRole::PlayingMulticast(_) => self.release.resume().await?,
         }
         Ok(())
     }

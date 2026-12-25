@@ -15,8 +15,9 @@ use super::{
     ServerDescriptionParams, SessionRole, WhepClientAnswerParams, WhepMsidConfig,
     build_local_candidates,
     codec::{
-        match_audio_red, match_first_video_in_media, match_flexfec, match_opus, match_red_ulpfec,
-        match_rtx_for_pt, match_video_codec, rtp_payloads, unsupported_whip_audio,
+        match_audio_codec, match_audio_red, match_first_video_in_media, match_flexfec,
+        match_red_ulpfec, match_rtx_for_pt, match_video_codec, rtp_payloads,
+        unsupported_whip_audio,
     },
     media::{LocalDescription, build_rejected_media, direction, has_rtcp_rsize},
     remote::{RemoteKind, RemoteTransport},
@@ -78,7 +79,7 @@ impl<'a> RemoteOffer<'a> {
 
 fn incompatible_offer() -> WebRtcProtoError {
     WebRtcProtoError::Negotiation(
-        "no compatible video (H.264/H.265/AV1/VP9/VP8) or audio (Opus) codec found in offer".into(),
+        "no compatible video (H.264/H.265/AV1/VP9/VP8) or audio (Opus/PCMU/PCMA/G722) codec found in offer".into(),
     )
 }
 
@@ -208,22 +209,31 @@ impl Answerer<'_> {
         used_ssrcs: &mut Vec<u32>,
     ) -> WebRtcProtoResult<Option<(NegotiatedTrack<RtpAudioCodec>, Option<NegotiatedAudioFec>)>>
     {
-        let Some((pt, fmtp)) = match_opus(payloads) else {
+        let preferred = match self {
+            Self::WhepServer(config) => config.preferred_audio_codec,
+            Self::WhipServer | Self::WhepClient => None,
+        };
+        let Some((pt, codec, clock_rate, fmtp)) = match_audio_codec(media, payloads, preferred)
+        else {
             return Ok(None);
         };
         let (remote_ssrc, _) = extract_media_ssrcs(media);
         let ssrc =
             super::alloc_distinct_ssrc(used_ssrcs, rand::rng().random_range(100_000..u32::MAX));
         used_ssrcs.push(ssrc);
-        let audio_fec = match_audio_red(payloads, pt)?.map(|red_pt| NegotiatedAudioFec { red_pt });
+        let audio_fec = if codec == RtpAudioCodec::Opus {
+            match_audio_red(payloads, pt)?.map(|red_pt| NegotiatedAudioFec { red_pt })
+        } else {
+            None
+        };
         Ok(Some((
             NegotiatedTrack {
                 mid: mid.to_owned(),
                 payload_type: pt,
-                clock_rate: RtpAudioCodec::Opus.default_clock_rate(),
+                clock_rate,
                 ssrc,
                 remote_ssrc,
-                codec: RtpAudioCodec::Opus,
+                codec,
                 fmtp,
                 rtx: None,
                 msids: self.msids(media, mid, remote_ssrc, cname),
@@ -330,7 +340,7 @@ impl Answerer<'_> {
                 (SDPMediaType::Audio, Some(payloads))
                     if !has_audio && matches!(self, Self::WhepServer(_)) =>
                 {
-                    missing_audio |= match_opus(payloads).is_some();
+                    missing_audio |= match_audio_codec(media, payloads, None).is_some();
                     None
                 }
                 (SDPMediaType::Video, Some(payloads)) if has_video && video.is_none() => self

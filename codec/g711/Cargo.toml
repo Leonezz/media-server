@@ -1,0 +1,17 @@
+[package]
+name = "codec-g711"
+description = "ITU-T G.711 A-law / mu-law logarithmic PCM coding and wire inspection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+decode = []
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true }
