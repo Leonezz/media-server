@@ -1,11 +1,43 @@
 use wire_codec::WireSchema;
 
-use crate::chunk::errors::ChunkMessageError;
+use crate::chunk::{consts::MAX_MESSAGE_LENGTH, errors::ChunkMessageError};
 
 pub mod consts;
 pub mod errors;
 pub mod reader;
 pub mod writer;
+
+/// A valid RTMP chunk-size declaration (RTMP §5.4.1). The wire value
+/// can exceed the 24-bit message length, even though a payload cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkSize(u32);
+
+impl wire_codec::InspectLabel for ChunkSize {}
+
+impl ChunkSize {
+    /// Size used in either direction before the first Set Chunk Size.
+    pub const INITIAL: Self = Self(128);
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Maximum number of message bytes in one chunk.
+    pub fn effective(self) -> usize {
+        (self.0 as usize).min(MAX_MESSAGE_LENGTH)
+    }
+}
+
+impl TryFrom<u32> for ChunkSize {
+    type Error = ChunkMessageError;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        if !(1..=consts::MAX_CHUNK_SIZE).contains(&value) {
+            return Err(ChunkMessageError::InvalidChunkSize(value));
+        }
+        Ok(Self(value))
+    }
+}
 
 // @see: 5.4.1. Set Chunk Size (1)
 ///  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
@@ -21,20 +53,7 @@ pub struct SetChunkSize {
         unit = "bytes",
         note = "Values above 0xFFFFFF are equivalent because a chunk cannot exceed the message length."
     )]
-    pub chunk_size: u32,
-}
-
-impl SetChunkSize {
-    pub(crate) fn validate(value: u32) -> Result<u32, ChunkMessageError> {
-        if !(1..=0x7fff_ffff).contains(&value) {
-            return Err(ChunkMessageError::InvalidChunkSize(value));
-        }
-        Ok(value)
-    }
-
-    pub(crate) fn effective(&self) -> Result<u32, ChunkMessageError> {
-        Ok(Self::validate(self.chunk_size)?.min(consts::MAX_CHUNK_SIZE))
-    }
+    pub chunk_size: ChunkSize,
 }
 
 // @see: 5.4.2. Abort Message (2)
@@ -160,4 +179,16 @@ pub enum ProtocolControlMessage {
     Ack(Acknowledgement),
     WindowAckSize(WindowAckSize),
     SetPeerBandwidth(SetPeerBandwidth),
+}
+
+impl ProtocolControlMessage {
+    pub(crate) fn message_type(&self) -> ProtocolControlMessageType {
+        match self {
+            Self::SetChunkSize(_) => ProtocolControlMessageType::SetChunkSize,
+            Self::Abort(_) => ProtocolControlMessageType::Abort,
+            Self::Ack(_) => ProtocolControlMessageType::Acknowledgement,
+            Self::WindowAckSize(_) => ProtocolControlMessageType::WindowAckSize,
+            Self::SetPeerBandwidth(_) => ProtocolControlMessageType::SetPeerBandwidth,
+        }
+    }
 }

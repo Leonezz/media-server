@@ -6,15 +6,15 @@ use std::cmp::min;
 use crate::{
     chunk::{self, errors::ChunkMessageResult},
     protocol_control::{
-        AbortMessage, Acknowledgement, ProtocolControlMessage, SetPeerBandWidthLimitType,
-        SetPeerBandwidth, WindowAckSize,
+        AbortMessage, Acknowledgement, ChunkSize, ProtocolControlMessage,
+        SetPeerBandWidthLimitType, SetPeerBandwidth, WindowAckSize,
     },
 };
 
 #[derive(Debug, Clone)]
 pub struct RtmpFlowControl {
-    pub in_chunk_size: u32,
-    pub out_chunk_size: u32,
+    pub in_chunk_size: ChunkSize,
+    pub out_chunk_size: ChunkSize,
     pub peer_window_ack_size: Option<u32>,
     pub last_acked_total_rx: u64,
     pub peer_bandwidth: Option<SetPeerBandwidth>,
@@ -22,10 +22,10 @@ pub struct RtmpFlowControl {
 }
 
 impl RtmpFlowControl {
-    pub fn new(out_chunk_size: u32) -> Self {
+    pub fn new(out_chunk_size: ChunkSize) -> Self {
         Self {
-            in_chunk_size: 128,
-            out_chunk_size: out_chunk_size.max(1),
+            in_chunk_size: ChunkSize::INITIAL,
+            out_chunk_size,
             peer_window_ack_size: None,
             last_acked_total_rx: 0,
             peer_bandwidth: None,
@@ -41,9 +41,8 @@ impl RtmpFlowControl {
     ) -> ChunkMessageResult<()> {
         match msg {
             ProtocolControlMessage::SetChunkSize(size) => {
-                let effective = size.effective()?;
-                self.in_chunk_size = effective;
-                reader.set_chunk_size(effective as usize);
+                reader.set_chunk_size(size.chunk_size);
+                self.in_chunk_size = size.chunk_size;
             }
             ProtocolControlMessage::Abort(AbortMessage { chunk_stream_id }) => {
                 reader.abort_chunk_message(chunk_stream_id);

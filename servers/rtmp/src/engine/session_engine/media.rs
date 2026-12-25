@@ -41,7 +41,7 @@ impl RtmpSessionEngine {
         const MAX_OUTPUT: usize = 16 * 1024 * 1024;
         // Bound a single item including FLV header and worst-case RTMP continuation headers.
         let bytes = frame.payload_bytes_len().saturating_add(1024);
-        let chunks = bytes.div_ceil((self.flow_control.out_chunk_size as usize).max(1));
+        let chunks = bytes.div_ceil(self.flow_control.out_chunk_size.effective());
         let required = bytes.saturating_add(chunks.saturating_mul(18));
         if required > MAX_OUTPUT.saturating_sub(self.pending_outbound_len()) {
             return Err(RtmpServerError::OutputLimit {

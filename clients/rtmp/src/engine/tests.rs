@@ -7,6 +7,51 @@ use super::*;
 use crate::errors::RtmpCommandStage;
 
 #[test]
+fn play_and_publish_send_the_checked_chunk_size_before_connect() {
+    use rtmp_formats::handshake::consts::RTMP_HANDSHAKE_SIZE;
+
+    for raw in [1u32, 0xff_ffff, 0x100_0000, 0x7fff_ffff] {
+        for mode in [RtmpClientMode::play(), RtmpClientMode::publish_live()] {
+            let config = RtmpClientEngineConfig {
+                out_chunk_size: ChunkSize::try_from(raw).unwrap(),
+                handshake_policy: RtmpClientHandshakePolicy::SimpleOnly,
+                ..Default::default()
+            };
+            let now = Instant::now();
+            let mut engine = RtmpClientEngine::new(
+                RtmpTargetUrl::parse("rtmp://localhost/live/stream").unwrap(),
+                mode,
+                config,
+                now,
+            );
+            let mut tap = NoopTap;
+            engine
+                .step(now, 0, &[0; 1528], &[0; 1528], &mut tap)
+                .unwrap();
+            assert_eq!(
+                engine.take_outbound().len(),
+                crate::handshake::RTMP_C0C1_LEN
+            );
+            let mut handshake = vec![0; crate::handshake::RTMP_S0S1S2_LEN];
+            handshake[0] = 3;
+            engine.feed_inbound(now, &handshake);
+            assert!(matches!(
+                engine
+                    .step(now, 0, &[0; 1528], &[0; 1528], &mut tap)
+                    .unwrap(),
+                Some(RtmpClientEvent::HandshakeCompleted { .. })
+            ));
+            let mut output = engine.take_outbound();
+            output.advance(RTMP_HANDSHAKE_SIZE); // C2
+            assert_eq!(&output[..12], &[2, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0]);
+            assert_eq!(&output[12..16], &raw.to_be_bytes());
+            assert_eq!(engine.flow_control.in_chunk_size, ChunkSize::INITIAL);
+            assert_eq!(engine.flow_control.out_chunk_size.get(), raw);
+        }
+    }
+}
+
+#[test]
 fn malformed_server_command_keeps_the_chunk_and_amf_causes_after_handshake() {
     use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source};
 

@@ -1,4 +1,6 @@
 pub const MAX_TIMESTAMP: u32 = 0xFFFFFF;
+/// RTMP chunk message length occupies 24 bits.
+pub const MAX_MESSAGE_LENGTH: usize = 0xFF_FFFF;
 
 pub mod csid {
     use crate::{

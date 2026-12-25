@@ -12,6 +12,7 @@ use client_utils::{
     tap::{TapSequencer, TapUnitId, WireTap},
 };
 use flv_adapter::FlvDemuxState;
+pub use rtmp_formats::protocol_control::ChunkSize;
 use rtmp_formats::{
     chunk::{self, errors::ChunkMessageError},
     commands::{RtmpS2CCommandsType, RtmpStatusCode},
@@ -66,7 +67,7 @@ impl RtmpClientMode {
 #[derive(Debug, Clone)]
 pub struct RtmpClientEngineConfig {
     pub handshake_policy: RtmpClientHandshakePolicy,
-    pub out_chunk_size: u32,
+    pub out_chunk_size: ChunkSize,
     pub window_ack_size: u32,
     pub flash_ver: String,
     pub enable_enhanced_rtmp: bool,
@@ -79,7 +80,7 @@ impl Default for RtmpClientEngineConfig {
     fn default() -> Self {
         Self {
             handshake_policy: RtmpClientHandshakePolicy::ComplexPreferred,
-            out_chunk_size: 4_096,
+            out_chunk_size: ChunkSize::try_from(4_096).expect("valid default RTMP chunk size"),
             window_ack_size: 2_500_000,
             flash_ver: format!(
                 "FMLE/3.0 (compatible; yams-client/{})",
@@ -180,14 +181,13 @@ impl RtmpClientEngine {
         config: RtmpClientEngineConfig,
         now: Instant,
     ) -> Self {
-        let out_chunk_size = config.out_chunk_size.max(1);
         Self {
             target,
             mode,
             handshake: RtmpClientHandshakeEngine::new(config.handshake_policy),
             chunk_reader: chunk::reader::Reader::new(),
             chunk_writer: chunk::writer::Writer::new(),
-            flow_control: RtmpFlowControl::new(out_chunk_size),
+            flow_control: RtmpFlowControl::new(config.out_chunk_size),
             config,
             in_buf: BytesMut::with_capacity(8 * 1024),
             out_buf: BytesMut::with_capacity(8 * 1024),

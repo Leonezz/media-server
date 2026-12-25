@@ -6,7 +6,7 @@ use wire_codec::{
 use crate::chunk::errors::ChunkMessageError;
 
 use super::{
-    AbortMessage, Acknowledgement, ProtocolControlMessage, ProtocolControlMessageType,
+    AbortMessage, Acknowledgement, ChunkSize, ProtocolControlMessage, ProtocolControlMessageType,
     SetChunkSize, SetPeerBandwidth, WindowAckSize,
 };
 
@@ -57,7 +57,7 @@ impl WireInspect for SetChunkSize {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let chunk_size = cursor.try_map_u32_be(Self::F.chunk_size, Self::validate)?;
+        let chunk_size = cursor.try_map_u32_be(Self::F.chunk_size, ChunkSize::try_from)?;
         Ok(Self { chunk_size })
     }
 }

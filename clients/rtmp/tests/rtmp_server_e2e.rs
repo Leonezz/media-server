@@ -56,7 +56,10 @@ use rtmp_client::{
     errors::{RtmpClientError, RtmpCommandStage, RtmpStatusCode},
     handshake::RtmpNegotiatedHandshakeMode,
 };
-use rtmp_server::{config::RtmpSessionConfig, server::RtmpServer};
+use rtmp_server::{
+    config::{ChunkSize, RtmpSessionConfig},
+    server::RtmpServer,
+};
 use stream_center::{gop::MediaFrame, metadata::StreamMetadata, stream_center::StreamCenter};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -83,7 +86,7 @@ impl TestRtmpEnv {
         let srv = RtmpServer::new(
             listener,
             RtmpSessionConfig {
-                chunk_size: 4096,
+                chunk_size: ChunkSize::try_from(4_096).unwrap(),
                 write_timeout_ms: 10_000,
                 read_timeout_ms: 10_000,
             },
