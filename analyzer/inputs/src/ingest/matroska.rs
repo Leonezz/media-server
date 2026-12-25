@@ -103,6 +103,22 @@ pub(crate) struct Records {
 }
 
 impl Records {
+    pub(crate) fn timestamp_resolution_ns(&self, frame: &crate::MediaFrame) -> Option<u64> {
+        self.sample(frame.id)?;
+        let multiplier = self
+            .tracks
+            .get(frame.track_id.0 as usize)?
+            .track
+            .timestamp_scale;
+        // Relative block timestamps are quantized in track ticks, even
+        // though the presentation index stores their nanosecond values.
+        Some(if multiplier == 1. {
+            self.timestamp_scale
+        } else {
+            (self.timestamp_scale as f64 * multiplier).ceil() as u64
+        })
+    }
+
     pub(crate) fn capabilities(&self, id: TrackId) -> Option<&crate::TrackCapabilities> {
         self.capabilities.get(id.0 as usize)
     }

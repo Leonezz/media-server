@@ -13,7 +13,10 @@ pub mod regions;
 use model::{PictureGeometry, PredictionCell, VideoBlock};
 
 mod audio;
-pub use audio::{AudioOrigin, AudioProbe, AudioRegion, AudioSeries, ChannelLayout, Speaker};
+pub use audio::{
+    AudioOrigin, AudioProbe, AudioRegion, AudioSeries, ChannelLayout, Speaker,
+    audio_clock_tolerance_us,
+};
 mod context;
 pub use context::{AudioChannelPlot, AudioContext, AudioSpan, SpanLevels};
 mod providers;

@@ -512,14 +512,7 @@ impl AnalysisSession {
     ) -> impl Iterator<Item = SourceSpan> + 'a {
         units
             .filter_map(|unit| self.sub_unit(*unit))
-            .flat_map(|unit| {
-                // An access unit can span unrelated packets. Only the logical
-                // sample uses all fragments, never a contained syntax element.
-                self.frame(unit.frame_id)
-                    .filter(|frame| frame.payload_range == unit.byte_range)
-                    .map(|frame| self.sample_ranges(frame))
-                    .unwrap_or_else(|| std::slice::from_ref(&unit.byte_range))
-            })
+            .flat_map(|unit| self.unit_ranges(unit))
             .map(|range| SourceSpan {
                 source: self.source_id,
                 range: range.clone(),

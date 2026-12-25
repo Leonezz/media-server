@@ -250,9 +250,10 @@ impl crate::ContainerProjection for SessionIndex {
                     .at(output_rate)
             })
     }
-    fn timestamp_resolution_ns(&self, id: FrameId) -> Option<u64> {
-        let records = &self.container_configs.matroska;
-        records.sample(id).map(|_| records.timestamp_scale)
+    fn timestamp_resolution_ns(&self, frame: &crate::MediaFrame) -> Option<u64> {
+        self.container_configs
+            .matroska
+            .timestamp_resolution_ns(frame)
     }
     fn duration_us(&self, id: FrameId) -> Option<u64> {
         if let Some(sample) = self.container_configs.matroska.sample(id) {

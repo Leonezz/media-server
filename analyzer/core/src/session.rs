@@ -161,7 +161,7 @@ impl AnalysisSession {
         if let Some(ns) = self
             .queries()
             .container()
-            .and_then(|c| c.timestamp_resolution_ns(id))
+            .and_then(|c| c.timestamp_resolution_ns(self.frame(id)?))
         {
             return Some(ns.div_ceil(1_000));
         }
@@ -264,7 +264,7 @@ pub trait ContainerProjection {
     }
     /// Precision of the original timestamp if the reader rescaled it
     /// into a finer clock to retain fractional offsets.
-    fn timestamp_resolution_ns(&self, _id: FrameId) -> Option<u64> {
+    fn timestamp_resolution_ns(&self, _frame: &MediaFrame) -> Option<u64> {
         None
     }
     fn duration_us(&self, _id: FrameId) -> Option<u64> {
@@ -290,6 +290,15 @@ impl AnalysisSession {
         self.queries()
             .sample_fragments(frame.id)
             .unwrap_or_else(|| std::slice::from_ref(&frame.payload_range))
+    }
+
+    /// Only a whole-sample unit inherits every packet fragment. A nested
+    /// syntax element keeps its own original extent.
+    pub fn unit_ranges<'a>(&'a self, unit: &'a SubUnit) -> &'a [Range<usize>] {
+        self.frame(unit.frame_id)
+            .filter(|frame| frame.payload_range == unit.byte_range)
+            .map(|frame| self.sample_ranges(frame))
+            .unwrap_or_else(|| std::slice::from_ref(&unit.byte_range))
     }
 
     pub fn sample_byte_len(&self, frame: &MediaFrame) -> usize {

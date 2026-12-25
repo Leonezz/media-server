@@ -1037,6 +1037,60 @@ fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn coarse_matroska_ticks_preserve_pcm_without_concealing_a_missing_packet() {
+    use analyzer_runtime::context::decode_audio_interval;
+    let source = open(MOVIE);
+    let ids = track(&source, 3);
+    let recording = |segment_ns: u32, multiplier: f32, times: [u8; 3]| {
+        let mut bytes = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff".to_vec();
+        bytes.extend(element(
+            b"\x15\x49\xa9\x66",
+            &element(b"\x2a\xd7\xb1", &segment_ns.to_be_bytes()),
+        ));
+        let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x02\x86\x86A_EAC3".to_vec();
+        entry.extend(element(b"\x23\x31\x4f", &multiplier.to_be_bytes()));
+        bytes.extend(element(b"\x16\x54\xae\x6b", &element(&[0xae], &entry)));
+        bytes.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
+        for (&id, tick) in ids.iter().zip(times) {
+            let mut packet = vec![0x81, 0, tick, 0x80];
+            packet.extend_from_slice(&MOVIE[source.frame(id).unwrap().payload_range.clone()]);
+            bytes.extend(element(&[0xa3], &packet));
+        }
+        Inputs::from_bytes("ticks.mka", bytes.into(), None).unwrap()
+    };
+    let pcm = |s: &AnalysisSession| {
+        decode_audio_interval(
+            playback(),
+            s,
+            FrameId(1),
+            0..96_000,
+            &AtomicBool::new(false),
+        )
+    };
+    let exact = recording(1_000_000, 1., [0, 32, 64]);
+    let expected = pcm(&exact).unwrap();
+    assert_eq!(expected.samples.len(), 3 * 1536);
+    for (segment, multiplier) in [(3_000_000, 1.), (1_000_000, 3.), (6_000_000, 0.5)] {
+        let s = recording(segment, multiplier, [0, 11, 21]);
+        assert_eq!(s.frame_time(FrameId(2)).unwrap().micros(), 63_000);
+        assert_eq!(s.timestamp_resolution_us(FrameId(1)), Some(3000));
+        assert!(pcm(&s).unwrap().samples == expected.samples);
+        let cold = playback().audio().decode_audio(&s, FrameId(2)).unwrap();
+        assert!(cold.samples == expected.samples[3072..]);
+        let gap = recording(segment, multiplier, [0, 11, 32]);
+        let error = playback()
+            .audio()
+            .decode_audio(&gap, FrameId(2))
+            .unwrap_err();
+        assert_eq!(
+            yams_diagnostics::DiagnosticReport::capture(&error).code(),
+            "audio.missing_history"
+        );
+        assert!(pcm(&gap).is_err());
+    }
+}
+
+#[test]
 fn matroska_eac3_lace_recovers_packet_clocks_and_overlap_on_seek() {
     use analyzer_inputs::MatroskaSession;
 

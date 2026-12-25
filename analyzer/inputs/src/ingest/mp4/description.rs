@@ -5,6 +5,7 @@ use std::{ops::Range, sync::Arc};
 
 use codec_ac3::Eac3Config;
 use wire_codec::WireDecode;
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 use codec_common::audio::AudioCodecCommon;
 use codec_common::video::VideoCodecCommon;
@@ -76,6 +77,105 @@ pub(super) fn map_inventory_codec(codec: &Mp4TrackCodec, video: Bindings) -> Cod
     }
 }
 
+/// A transport adapter cannot explain why a file-only decoder rejected
+/// its own configuration. Keep that error until the inventory reports it.
+pub(super) enum Admission {
+    Standard(Mp4DescriptionStatus),
+    File(Result<Local, LocalDescriptionError>),
+}
+
+#[with_context]
+#[derive(Debug, thiserror::Error)]
+pub(super) enum LocalDescriptionError {
+    #[error("Sample entry and handler disagree")]
+    Handler {
+        expected: HandlerType,
+        actual: Option<HandlerType>,
+    },
+    #[error("Invalid E-AC-3 configuration")]
+    #[context(from = codec_ac3::Ac3Error, diagnostic)]
+    Dec3,
+    #[error("E-AC-3 sample rates disagree")]
+    Rate { entry_hz: u32, dec3_hz: u32 },
+    #[error("Invalid ProRes visual sample entry")]
+    ProRes {
+        width: u16,
+        height: u16,
+        frame_count: u16,
+    },
+}
+
+impl Diagnostic for LocalDescriptionError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Dec3(source) => source.diagnostic_or("mp4.dec3"),
+            Self::Rate { entry_hz, dec3_hz } => {
+                reason!("mp4.eac3_rate", entry_hz = *entry_hz, dec3_hz = *dec3_hz)
+            }
+            Self::Handler { expected, actual } => {
+                let code =
+                    |handler| u32::from_be_bytes(mp4_formats::fourcc::FourCC::from(handler).0);
+                let reason = reason!("mp4.sample_handler", expected = code(*expected));
+                match actual {
+                    Some(handler) => reason.field("actual", code(*handler)),
+                    None => reason.field("missing", true),
+                }
+            }
+            Self::ProRes {
+                width,
+                height,
+                frame_count,
+            } => reason!(
+                "mp4.prores_entry",
+                width = *width,
+                height = *height,
+                frame_count = *frame_count
+            ),
+        })
+    }
+}
+
+fn check_handler(
+    actual: Option<HandlerType>,
+    expected: HandlerType,
+) -> Result<(), LocalDescriptionError> {
+    if actual == Some(expected) {
+        Ok(())
+    } else {
+        Err(LocalDescriptionError::Handler { actual, expected })
+    }
+}
+
+fn eac3(
+    handler: Option<HandlerType>,
+    entry_hz: u32,
+    dec3: tokio_util::bytes::Bytes,
+) -> Result<Local, LocalDescriptionError> {
+    check_handler(handler, HandlerType::Audio)?;
+    let config = Eac3Config::decode_exact(dec3)?;
+    let dec3_hz = config.streams()[0].sample_rate();
+    if entry_hz != dec3_hz {
+        return Err(LocalDescriptionError::Rate { entry_hz, dec3_hz });
+    }
+    Ok(Local::Eac3(Arc::new(config)))
+}
+
+fn prores(
+    handler: Option<HandlerType>,
+    visual: &mp4_formats::boxes::VisualSampleEntryHeader,
+) -> Result<Local, LocalDescriptionError> {
+    check_handler(handler, HandlerType::Video)?;
+    let (width, height, frame_count) = (visual.width, visual.height, visual.frame_count);
+    if width == 0 || height == 0 || frame_count != 1 {
+        return Err(LocalDescriptionError::ProRes {
+            width,
+            height,
+            frame_count,
+        });
+    }
+    Ok(Local::ProRes)
+}
+
 pub(super) fn classify(
     extent: &DescriptionExtent,
     entry: Option<&SampleEntry>,
@@ -83,7 +183,7 @@ pub(super) fn classify(
     decoded: Option<&DecodedTrackConfig>,
     failure: Option<&Mp4AdapterError>,
     video: Bindings,
-) -> (CodecKind, Mp4DescriptionStatus, Option<Local>) {
+) -> (CodecKind, Admission) {
     use Mp4DescriptionStatus as Status;
     let codec = match (entry, decoded) {
         (Some(SampleEntry::Eac3 { .. }), _) => codecs::EAC3,
@@ -95,36 +195,23 @@ pub(super) fn classify(
         }
         _ => CodecKind::Unknown(extent.format.to_string()),
     };
-    let mut local = None;
     let status = match entry {
         _ if matches!(failure, Some(Mp4AdapterError::NonLocalData { .. })) => Status::NonLocal,
         _ if extent.error.is_some() => Status::Invalid,
         Some(SampleEntry::Encrypted { .. }) => Status::Encrypted,
         Some(SampleEntry::Unknown { .. }) => Status::Unsupported,
         Some(SampleEntry::Eac3 { audio, dec3, .. }) => {
-            match Eac3Config::decode_exact(dec3.clone()) {
-                Ok(cfg)
-                    if handler == Some(HandlerType::Audio)
-                        && cfg.streams()[0].sample_rate() == audio.sample_rate_hz =>
-                {
-                    local = Some(Local::Eac3(Arc::new(cfg)));
-                    Status::Supported
-                }
-                _ => Status::Invalid,
-            }
+            return (
+                codec,
+                Admission::File(eac3(handler, audio.sample_rate_hz, dec3.clone())),
+            );
         }
         Some(SampleEntry::ProRes { visual, .. }) => {
-            if handler != Some(HandlerType::Video)
-                || visual.width == 0
-                || visual.height == 0
-                || visual.frame_count != 1
-            {
-                Status::Invalid
-            } else if video.get(&codec).is_none() {
+            let result = prores(handler, visual);
+            if result.is_ok() && video.get(&codec).is_none() {
                 Status::Unsupported
             } else {
-                local = Some(Local::ProRes);
-                Status::Supported
+                return (codec, Admission::File(result));
             }
         }
         _ if decoded.is_some() => Status::Supported,
@@ -141,7 +228,7 @@ pub(super) fn classify(
         }
         _ => Status::Invalid,
     };
-    (codec, status, local)
+    (codec, Admission::Standard(status))
 }
 
 pub(super) fn color(entry: &SampleEntry) -> Option<VideoColor> {

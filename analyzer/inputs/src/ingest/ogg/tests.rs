@@ -186,6 +186,7 @@ fn split_comment_and_packet_skip_other_streams_and_all_page_headers() {
             panic!()
         };
         assert_eq!(source_ranges, s.sample_ranges(f));
+        assert_eq!(source_ranges, s.unit_ranges(unit));
         if id == frames[2] {
             assert_eq!(source_ranges, [start..start + 255, end..end + 3]);
         } else {

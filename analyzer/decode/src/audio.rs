@@ -200,12 +200,12 @@ fn continuous(
     };
     let (a, d1) = stamp(previous);
     let (b, d2) = stamp(next);
-    let tolerance = d1.max(d2).clamp(1, 1000) + 1;
     b > a
         && (requirement == Continuity::CodedOrder
-            || session
-                .audio_duration_us(previous.id)
-                .is_none_or(|us| b.abs_diff(a).abs_diff(us) <= tolerance))
+            || session.audio_duration_us(previous.id).is_none_or(|us| {
+                b.abs_diff(a).abs_diff(us)
+                    <= analyzer_playback::audio_clock_tolerance_us(d1.max(d2), us)
+            }))
 }
 
 /// A reader can expose contextual syntax independently of PCM selection.

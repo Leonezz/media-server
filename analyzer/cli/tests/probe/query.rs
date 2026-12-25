@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn units_report_only_the_source_bytes_of_a_split_ogg_packet() {
+    // OpusHead, OpusTags, then one 258-byte packet split 255 + 3.
+    // Fixed page checksums include the zero padding below.
+    let mut bytes = b"OggS\0\x02\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x02b\x85\x5c\x01\x13OpusHead\x01\x028\x01\x80\xbb\0\0\0\0\0".to_vec();
+    bytes.extend(b"OggS\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\xd1\xb67D\x01\x11OpusTags\x01\0\0\0v\0\0\0\0");
+    bytes.extend(b"OggS\0\0\xff\xff\xff\xff\xff\xff\xff\xff\x01\0\0\0\x02\0\0\0\xff\xfd\xbe\x9f\x01\xff\xf8\xff\xfe");
+    bytes.resize(375, 0);
+    bytes.extend(b"OggS\0\x05\xc0\x03\0\0\0\0\0\0\x01\0\0\0\x03\0\0\0DA\xa9\x9c\x01\x03\0\0\0");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("split.ogg");
+    std::fs::write(&path, bytes).unwrap();
+    let units = report(&["query", "units", path.to_str().unwrap()]);
+    let rows = &units["data"]["rows"];
+    assert_eq!(rows[0]["range"], json!(28..47));
+    assert!(rows[2]["range"].is_null());
+    assert_eq!(rows[2]["source_ranges"], json!([120..375, 403..406]));
+}
+
+#[test]
 fn info_exposes_opaque_ogg_packets_and_their_logical_stream() {
     // One logical stream, one page (BOS and EOS), one Vorbis signature.
     let raw = [

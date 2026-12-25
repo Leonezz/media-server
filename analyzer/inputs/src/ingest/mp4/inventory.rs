@@ -312,7 +312,7 @@ impl Mp4Stream {
             for (slot, extent) in item.entries.into_iter().enumerate() {
                 let index = slot as u32 + 1;
                 let entry = trak.and_then(|t| t.mdia.minf.stbl.stsd.entries.get(slot));
-                let (codec, status, local) = description::classify(
+                let (codec, admission) = description::classify(
                     &extent,
                     entry,
                     trak.map(|t| t.mdia.hdlr.handler_type),
@@ -320,6 +320,15 @@ impl Mp4Stream {
                     failures.get(slot).and_then(Option::as_ref),
                     draft.container_configs.video,
                 );
+                let (status, local, local_error) = match admission {
+                    description::Admission::Standard(status) => (status, None, None),
+                    description::Admission::File(Ok(local)) => {
+                        (Mp4DescriptionStatus::Supported, Some(local), None)
+                    }
+                    description::Admission::File(Err(error)) => {
+                        (Mp4DescriptionStatus::Invalid, None, Some(error))
+                    }
+                };
                 if status == Mp4DescriptionStatus::NonLocal
                     && let Some(id) = track_id
                 {
@@ -337,6 +346,7 @@ impl Mp4Stream {
                         .error
                         .as_ref()
                         .map(reason)
+                        .or_else(|| local_error.as_ref().map(reason))
                         .or_else(|| failures.get(slot).and_then(Option::as_ref).map(reason))
                         .unwrap_or_default();
                     issue(
@@ -616,7 +626,19 @@ impl Mp4Stream {
         if let Some(init) = self.init
             && let Some(state) = self.indexer.tracks.get_mut(&(init, track_id))
         {
-            state.video.invalidate();
+            state.invalidate();
+        }
+    }
+
+    fn invalidate_fragment(&mut self, init: PacketId) {
+        for (id, reader) in &mut self.readers {
+            reader.invalidate();
+            if let Some(state) = self.indexer.tracks.get_mut(&(init, *id)) {
+                state.invalidate();
+            }
+        }
+        for defaults in self.defaults.values_mut() {
+            defaults.next_dts_ticks = None;
         }
     }
 
@@ -738,12 +760,7 @@ impl Mp4Stream {
                 // resource. Binding it to the init is not a discontinuity.
                 if self.epoch.is_some() && self.epoch != epoch {
                     self.shift = None;
-                    for reader in self.readers.values_mut() {
-                        reader.invalidate();
-                    }
-                    for defaults in self.defaults.values_mut() {
-                        defaults.next_dts_ticks = None;
-                    }
+                    self.invalidate_fragment(init);
                 }
                 self.epoch = epoch;
                 self.fragment = Some(packet);
@@ -785,15 +802,7 @@ impl Mp4Stream {
                         return Err(e).diagnose(crate::AnalyzerError::Container);
                     }
                     Err(e) => {
-                        for defaults in self.defaults.values_mut() {
-                            defaults.next_dts_ticks = None;
-                        }
-                        for reader in self.readers.values_mut() {
-                            reader.invalidate();
-                        }
-                        for track in self.indexer.tracks.values_mut() {
-                            track.video.invalidate();
-                        }
+                        self.invalidate_fragment(init);
                         issue(draft, packet, None, "MP4_INVALID_FRAGMENT", reason(&e));
                     }
                 }
@@ -943,9 +952,6 @@ impl Mp4Stream {
             .tracks
             .get_mut(&(init, track_id))
             .expect("resolved track");
-        if local.is_none() {
-            state.video.invalidate();
-        }
         let index = draft.frames.len();
         let frame_id = FrameId(index as u32);
         let config = state.config.filter(|(_, c)| {
@@ -956,6 +962,12 @@ impl Mp4Stream {
                 .get(c)
                 .is_some_and(|r| r.source.description_index == sample.sample_description_index)
         });
+        if state.config.is_some() && config.is_none() {
+            // Do not revive a file-local binding after an opaque stsd slot.
+            state.invalidate();
+        } else if local.is_none() {
+            state.video.invalidate();
+        }
         let record = Mp4Record {
             init,
             sync: Some(sync),

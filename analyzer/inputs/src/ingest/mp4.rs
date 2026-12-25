@@ -415,6 +415,15 @@ struct Track {
 }
 
 impl Track {
+    // A gap breaks the active decoder generation, including file-only
+    // configurations that the transport sample interpreter never owns.
+    // Keep seen_audio: an interruption cannot reapply track priming.
+    fn invalidate(&mut self) {
+        self.config = None;
+        self.presentation = None;
+        self.video.invalidate();
+    }
+
     fn new(id: TrackId) -> Self {
         Self {
             id,

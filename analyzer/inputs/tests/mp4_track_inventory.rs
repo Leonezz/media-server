@@ -1690,6 +1690,66 @@ fn prores_uses_frame_headers_without_synthesizing_a_configuration_or_hiding_a_da
 }
 
 #[test]
+fn returning_from_an_external_eac3_sample_starts_a_fresh_generation() {
+    use mp4_formats::{
+        boxes::{DataEntryUrlBox, DataInformationBox, DataReferenceEntry},
+        header::parse_child_boxes,
+    };
+    // The moov follows mdat. Keep the original local chunk offsets and
+    // move just the second chunk to an external data reference.
+    let mut out = Vec::new();
+    let bytes = Bytes::from_static(include_bytes!("../../decode/tests/audio.mp4"));
+    for mut child in parse_child_boxes(bytes).unwrap() {
+        if child.header.box_type == FourCC::MOOV {
+            let mut movie = MovieBox::decode_exact(child.payload).unwrap();
+            let minf = &mut movie.tracks[2].mdia.minf;
+            let mut refs = DataInformationBox::self_contained();
+            refs.dref
+                .entries
+                .push(DataReferenceEntry::Url(DataEntryUrlBox {
+                    full_header: FullBoxHeader::new(0, 0),
+                    location: "external.m4a".into(),
+                }));
+            minf.dinf = Some(refs);
+            let stbl = &mut minf.stbl;
+            let mut entry = stbl.stsd.entries[0].clone();
+            let SampleEntry::Eac3 { audio, .. } = &mut entry else {
+                panic!("expected ec-3")
+            };
+            audio.data_reference_index = 2;
+            stbl.stsd.entries.push(entry);
+            stbl.stsc.entries = [(1, 1), (2, 2), (3, 1)]
+                .map(|(chunk, slot)| StscEntry {
+                    first_chunk: NonZeroU32::new(chunk).unwrap(),
+                    samples_per_chunk: 1,
+                    sample_description_index: NonZeroU32::new(slot).unwrap(),
+                })
+                .into();
+            child.payload = movie.encode_to_bytes().unwrap();
+        }
+        out.extend(child.encode_to_bytes().unwrap());
+    }
+    let s = analyzer_inputs::Inputs::from_bytes("gap.mp4", out.into(), None).unwrap();
+    let track = TrackId(2);
+    assert_eq!(
+        s.mp4_descriptions(track)[1].status,
+        Mp4DescriptionStatus::NonLocal
+    );
+    let samples: Vec<_> = s
+        .track_frames(track)
+        .iter()
+        .filter(|&&id| s.frame(id).unwrap().kind == FrameKind::Audio)
+        .map(|&id| s.mp4_record(id).unwrap())
+        .collect();
+    assert_eq!(samples.len(), 12);
+    assert_ne!(samples[0].source.generation, samples[1].source.generation);
+    assert_ne!(samples[0].config, samples[1].config);
+    let restarted = samples[1].config.unwrap();
+    assert_eq!(s.frame(restarted).unwrap().kind, FrameKind::Config);
+    assert!(samples[1..].iter().all(|r| r.config == Some(restarted)));
+}
+
+#[test]
 fn enhanced_ac3_configures_from_dec3_and_checks_each_real_sample_in_place() {
     use analyzer_inputs::Inputs;
     const FILE: &[u8] = include_bytes!("../../decode/tests/audio.mp4");
@@ -1712,6 +1772,33 @@ fn enhanced_ac3_configures_from_dec3_and_checks_each_real_sample_in_place() {
     let record = desc.record.clone().unwrap();
     assert_eq!(config.byte_range, record);
     assert_eq!(&FILE[record.start - 4..record.start], b"dec3");
+    let mut invalid = FILE.to_vec();
+    invalid[record.start + 2] |= 0xc0; // reserved fscod = 3
+    let invalid = open(invalid.into());
+    assert_eq!(
+        invalid.mp4_descriptions(id)[0].status,
+        Mp4DescriptionStatus::Invalid
+    );
+    let diag = invalid
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "MP4_INVALID_DESCRIPTION")
+        .unwrap();
+    assert!(diag.detail.contains("fscod"), "{}", diag.detail);
+    assert!(!diag.detail.contains("mp4.unsupported_codec"));
+    let mut rate = FILE.to_vec();
+    rate[record.start + 2] |= 0x40; // 44.1 kHz dec3 vs 48 kHz sample entry
+    let rate = open(rate.into());
+    let diag = rate
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "MP4_INVALID_DESCRIPTION")
+        .unwrap();
+    assert!(
+        diag.detail.contains("44100") && diag.detail.contains("48000"),
+        "{}",
+        diag.detail
+    );
     for f in &items[1..] {
         assert_eq!(f.kind, FrameKind::Audio);
         assert!(!f.is_corrupted);
