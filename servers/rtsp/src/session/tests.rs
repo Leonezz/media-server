@@ -1145,10 +1145,7 @@ async fn describe_preserves_pipelined_control_in_request_order() {
         "127.0.0.1:50000".parse().unwrap(),
         AdmissionService::local_development(),
     );
-    let next = b"OPTIONS * RTSP/1.0
-CSeq: 2
-
-";
+    let next = b"OPTIONS * RTSP/1.0\r\nCSeq: 2\r\n\r\n";
     peer.write_all(next).await.unwrap();
     session
         .respond(control(RtspMethod::Describe, "source").build().unwrap())
