@@ -193,6 +193,12 @@ documents! {
         Some("https://www.ietf.org/archive/id/draft-holmer-rmcat-transport-wide-cc-extensions-01.html")),
     (REMB_03, Ietf, Draft, "draft-alvestrand-rmcat-remb", "03", "RTCP message for Receiver Estimated Maximum Bitrate",
         Some("https://www.ietf.org/archive/id/draft-alvestrand-rmcat-remb-03.html")),
+    (SRT_DRAFT_01, Ietf, Draft, "draft-sharabayko-srt", "01", "The SRT Protocol",
+        None),
+    (VSF_TR_06_1, Other("VSF"), Specification, "VSF TR-06-1", "2020-06", "Reliable Internet Stream Transport (RIST) Protocol Specification — Simple Profile",
+        None),
+    (VSF_TR_06_2, Other("VSF"), Specification, "VSF TR-06-2", "2023-08", "Reliable Internet Stream Transport (RIST) Protocol Specification — Main Profile",
+        None),
 
     // These dates identify the consulted registry revisions. IANA URLs are live.
     // A table using a registry can cover a subset of the registered code points.

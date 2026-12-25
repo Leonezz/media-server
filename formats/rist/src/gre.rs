@@ -14,32 +14,62 @@ pub const GRE_PROTO_VSF: u16 = 0xCCE0;
 pub const GRE_PROTO_IPV4: u16 = 0x0800;
 pub const DEFAULT_KEEPALIVE_BODY: &[u8; 8] = &[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x25, 0x20];
 
+/// GRE-over-UDP encapsulation packet for RIST Main Profile.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "rist_gre_packet")]
-#[wire_scope(flags_and_version)]
-#[wire_scope(vsf_header)]
-#[wire_scope(reduced_overhead)]
-#[wire_transient(resv0)]
-#[wire_transient(resv1)]
-#[wire_transient(version)]
-#[wire_transient(checksum_resv)]
+#[wire(
+    name = "rist_gre_packet",
+    spec = media_standards::VSF_TR_06_2,
+    reference(spec = media_standards::RFC2784, role = informative),
+    reference(spec = media_standards::RFC2890, role = informative)
+)]
+#[wire_scope(
+    flags_and_version,
+    doc = "GRE header flag bits, reserved bits, and 3-bit version."
+)]
+#[wire_scope(
+    vsf_header,
+    doc = "VSF extension type and subtype words for protocol type 0xCCE0."
+)]
+#[wire_scope(
+    reduced_overhead,
+    doc = "Reduced-overhead inner UDP source and destination ports."
+)]
+#[wire_transient(resv0, doc = "Reserved bit following the checksum-present flag.")]
+#[wire_transient(resv1, doc = "Nine reserved header bits preceding the version field.")]
+#[wire_transient(version, doc = "Three-bit GRE version number (0 for standard GRE).")]
+#[wire_transient(
+    checksum_resv,
+    doc = "Reserved 16-bit word following the GRE checksum."
+)]
 pub struct GrePacket {
+    /// Indicates whether the optional checksum word is present.
     pub has_checksum: bool,
+    /// Indicates whether the optional 32-bit key field is present.
     pub has_key: bool,
+    /// Indicates whether the optional 32-bit sequence number field is present.
     pub has_seq: bool,
+    /// EtherType identifying the encapsulated payload or RIST extension.
     #[wire(hex)]
     pub protocol_type: u16,
+    /// Optional ones-complement checksum over the GRE header and payload.
     #[wire(hex)]
     pub checksum: Option<u16>,
+    /// Optional 32-bit GRE tunnel key.
     #[wire(hex)]
     pub key: Option<u32>,
+    /// Optional 32-bit GRE packet sequence number.
     pub sequence_number: Option<u32>,
+    /// VSF protocol type word present when `protocol_type` is `0xCCE0`.
     #[wire(hex)]
     pub vsf_type: Option<u16>,
+    /// VSF protocol subtype word present when `protocol_type` is `0xCCE0`.
     #[wire(hex)]
     pub vsf_subtype: Option<u16>,
+    /// Reduced-overhead inner UDP source port.
     pub src_port: Option<u16>,
+    /// Reduced-overhead inner UDP destination port.
     pub dst_port: Option<u16>,
+    /// Encapsulated packet payload bytes following the GRE and subheaders.
     pub payload: Bytes,
 }
 

@@ -224,15 +224,20 @@ pub fn decode_hs_string_words(raw: &[u8]) -> SrtFormatResult<String> {
     String::from_utf8(out).map_err(|_| SrtFormatError::InvalidUtf8)
 }
 
+/// HSv5 handshake capability extension (`HSREQ` or `HSRSP`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_hsv5_capabilities")]
+#[wire(name = "srt_hsv5_capabilities", spec = media_standards::SRT_DRAFT_01)]
 pub struct HsV5Capabilities {
+    /// SRT protocol version encoded as `0x00XXYYZZ`.
     #[wire(hex)]
     pub srt_version: u32,
+    /// Bitmask of negotiated SRT capability flags.
     #[wire(hex)]
     pub srt_flags: u32,
+    /// Requested or negotiated receiver TSBPD latency in milliseconds.
     #[wire(unit = "ms")]
     pub recv_tsbpd_delay_ms: u16,
+    /// Requested or negotiated sender TSBPD latency in milliseconds.
     #[wire(unit = "ms")]
     pub send_tsbpd_delay_ms: u16,
 }
@@ -275,21 +280,38 @@ impl InspectLabel for RedactedStreamId {
     }
 }
 
+/// HSv5 handshake extension TLV block.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_hs_extension", variant_scopes)]
-#[wire_transient(ext_type, hex)]
-#[wire_transient(ext_len_words, unit = "words")]
-#[wire_transient(value)]
-#[wire_scope(ext_body)]
+#[wire(name = "srt_hs_extension", variant_scopes, spec = media_standards::SRT_DRAFT_01)]
+#[wire_transient(ext_type, hex, doc = "16-bit handshake extension type identifier.")]
+#[wire_transient(
+    ext_len_words,
+    unit = "words",
+    doc = "Extension payload length in 32-bit words."
+)]
+#[wire_transient(
+    value,
+    doc = "Raw or word-reversed payload bytes of a handshake extension block."
+)]
+#[wire_scope(ext_body, doc = "Extension payload bounded by `ext_len_words`.")]
 pub enum HsExtension {
+    /// Initiator handshake capabilities extension (`HSREQ`, type 1).
     HsReq(HsV5Capabilities),
+    /// Responder handshake capabilities extension (`HSRSP`, type 2).
     HsRsp(HsV5Capabilities),
+    /// Initiator keying material request extension (`KMREQ`, type 3).
     KmReq(KmPayload),
+    /// Responder keying material response extension (`KMRSP`, type 4).
     KmRsp(KmPayload),
+    /// Word-reversed UTF-8 stream identifier extension (`SID`, type 5).
     StreamId(RedactedStreamId),
+    /// Word-reversed UTF-8 congestion control type extension (type 6).
     Congestion(String),
+    /// Word-reversed UTF-8 packet filter configuration extension (type 7).
     Filter(String),
+    /// Connection bonding group extension payload (type 8).
     Group(Bytes),
+    /// Unrecognized handshake extension preserving its type identifier and raw bytes.
     Unknown { ext_type: u16, payload: Bytes },
 }
 
@@ -427,25 +449,37 @@ impl HsExtension {
     }
 }
 
+/// Base SRT HSv4/HSv5 handshake Control Information Field and trailing HSv5 extensions.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_handshake_cif")]
+#[wire(name = "srt_handshake_cif", spec = media_standards::SRT_DRAFT_01)]
 pub struct HandshakeCif {
+    /// Handshake format version (4 or 5).
     pub version: u32,
+    /// Advertised or negotiated encryption key-length indicator.
     #[wire(hex)]
     pub encryption_field: u16,
+    /// Bitmask of present HSv5 extensions or magic code `0x4A17` in induction responses.
     #[wire(hex)]
     pub extension_field: u16,
+    /// Initial data packet sequence number chosen by the sender.
     pub initial_packet_seq: u32,
+    /// Maximum transmission unit size in bytes.
     #[wire(unit = "bytes")]
     pub max_transmission_unit: u32,
+    /// Maximum flow-control window size in packets.
     #[wire(unit = "packets")]
     pub max_flow_window_size: u32,
+    /// Handshake phase or rejection code.
     pub handshake_type: HandshakeType,
+    /// Sender's SRT socket identifier.
     #[wire(hex)]
     pub srt_socket_id: u32,
+    /// Stateless cookie value used during induction and conclusion.
     #[wire(hex)]
     pub syn_cookie: u32,
+    /// 16-byte peer IP address field encoded in 32-bit reversed word order.
     pub peer_ip_raw: [u8; 16],
+    /// Trailing HSv5 extension TLV blocks present in conclusion/agreement messages.
     pub extensions: Vec<HsExtension>,
 }
 

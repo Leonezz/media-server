@@ -14,9 +14,11 @@ pub const MAX_RIST_NACK_RANGES: usize = 256;
 
 /// Missing RTP sequence range: `start` plus `additional` consecutive packets (`0` = 1 packet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "rist_seq_range")]
+#[wire(name = "rist_seq_range", spec = media_standards::VSF_TR_06_1)]
 pub struct RistSeqRange {
+    /// First missing RTP sequence number in the range.
     pub start: u16,
+    /// Number of additional consecutive missing packets following `start`.
     pub additional: u16,
 }
 
@@ -33,23 +35,45 @@ impl RistSeqRange {
     }
 }
 
+/// RTCP APP packet carrying RIST Range NACK sequence-number loss reports.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "rist_range_nack")]
-#[wire_scope(common_header)]
-#[wire_scope(body)]
-#[wire_transient(version)]
-#[wire_transient(padding)]
-#[wire_transient(subtype)]
-#[wire_transient(payload_type)]
-#[wire_transient(length_words, unit = "words")]
-#[wire_transient(name, fourcc)]
-#[wire_transient(padding_bytes)]
-#[wire_transient(padding_len, unit = "bytes")]
+#[wire(
+    name = "rist_range_nack",
+    spec = media_standards::VSF_TR_06_1,
+    reference(spec = media_standards::RFC3550, role = informative)
+)]
+#[wire_scope(
+    common_header,
+    doc = "First two bytes containing RTCP version, padding flag, subtype, and payload type."
+)]
+#[wire_scope(body, doc = "RTCP APP packet body bounded by the header length field.")]
+#[wire_transient(version, doc = "RTCP protocol version (2).")]
+#[wire_transient(padding, doc = "Indicates trailing RTCP padding octets.")]
+#[wire_transient(subtype, doc = "RTCP APP subtype (0 for RIST Range NACK).")]
+#[wire_transient(payload_type, doc = "RTCP payload type (204 for APP).")]
+#[wire_transient(
+    length_words,
+    unit = "words",
+    doc = "RTCP packet length in 32-bit words minus one."
+)]
+#[wire_transient(name, fourcc, doc = "Four-character ASCII APP identifier (`RIST`).")]
+#[wire_transient(
+    padding_bytes,
+    doc = "RTCP padding octets preceding the final padding length byte."
+)]
+#[wire_transient(
+    padding_len,
+    unit = "bytes",
+    doc = "Total number of trailing RTCP padding octets including this byte."
+)]
 pub struct RistRangeNack {
+    /// SSRC of the receiver transmitting the NACK packet.
     #[wire(hex)]
     pub sender_ssrc: u32,
+    /// SSRC of the RTP media stream whose packets are reported missing.
     #[wire(hex)]
     pub media_ssrc: u32,
+    /// List of missing RTP sequence number ranges.
     pub ranges: Vec<RistSeqRange>,
 }
 

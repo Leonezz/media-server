@@ -12,10 +12,13 @@ use crate::{
     header::{ControlPacketHeader, DataPacketHeader},
 };
 
+/// SRT data packet consisting of a 16-byte header and payload bytes.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_data_packet")]
+#[wire(name = "srt_data_packet", spec = media_standards::SRT_DRAFT_01)]
 pub struct SrtDataPacket {
+    /// Fixed 16-byte SRT data packet header.
     pub header: DataPacketHeader,
+    /// Data payload bytes carried by the packet.
     pub payload: Bytes,
 }
 
@@ -44,10 +47,13 @@ impl WireEncode for SrtDataPacket {
     }
 }
 
+/// SRT control packet consisting of a 16-byte header and Control Information Field.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_control_packet")]
+#[wire(name = "srt_control_packet", spec = media_standards::SRT_DRAFT_01)]
 pub struct SrtControlPacket {
+    /// Fixed 16-byte SRT control packet header.
     pub header: ControlPacketHeader,
+    /// Control Information Field determined by the header type and subtype.
     pub cif: SrtControlCif,
 }
 
@@ -73,10 +79,13 @@ impl WireEncode for SrtControlPacket {
     }
 }
 
+/// Top-level SRT wire packet discriminated by the leading control flag bit.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_packet", variant_scopes)]
+#[wire(name = "srt_packet", variant_scopes, spec = media_standards::SRT_DRAFT_01)]
 pub enum SrtPacket {
+    /// Data packet carrying media or application payload bytes.
     Data(SrtDataPacket),
+    /// Control packet carrying signaling, reliability, or key-management fields.
     Control(SrtControlPacket),
 }
 

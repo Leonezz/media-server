@@ -17,25 +17,40 @@ use crate::{
 pub const MAX_NAK_ENTRIES: usize = 350;
 pub const MAX_ACK_EXTRA_WORDS: usize = 16;
 
+/// Control Information Field for SRT ACK packets (light, small, full, or extended).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_ack_cif")]
-#[wire_scope(last_ack_bits)]
-#[wire_transient(reserved_msb)]
-#[wire_transient(extra_word, hex)]
+#[wire(name = "srt_ack_cif", spec = media_standards::SRT_DRAFT_01)]
+#[wire_scope(
+    last_ack_bits,
+    doc = "Leading reserved bit and 31-bit last acknowledged sequence number."
+)]
+#[wire_transient(
+    reserved_msb,
+    doc = "Reserved most significant bit of the ACK sequence word (must be 0)."
+)]
+#[wire_transient(extra_word, hex, doc = "Optional trailing 32-bit ACK extension word.")]
 pub struct AckCif {
+    /// Sequence number of the next expected packet following all acknowledged packets.
     pub last_ack_seq: SeqNumber,
+    /// Estimated round-trip time in microseconds.
     #[wire(unit = "us")]
     pub rtt_us: Option<u32>,
+    /// Round-trip time variance in microseconds.
     #[wire(unit = "us")]
     pub rtt_var_us: Option<u32>,
+    /// Available receiver buffer capacity in packets.
     #[wire(unit = "packets")]
     pub avail_buf_pkts: Option<u32>,
+    /// Estimated packet reception rate in packets per second.
     #[wire(unit = "pps")]
     pub pkt_recv_rate_pps: Option<u32>,
+    /// Estimated link capacity in packets per second.
     #[wire(unit = "pps")]
     pub est_link_cap_pps: Option<u32>,
+    /// Estimated payload reception rate in bytes per second.
     #[wire(unit = "Bps")]
     pub recv_rate_bps: Option<u32>,
+    /// Additional 32-bit extension words following the standard full ACK fields.
     pub extra_words: Vec<u32>,
 }
 
@@ -211,16 +226,36 @@ pub enum NakEntry {
     Range { start: SeqNumber, end: SeqNumber },
 }
 
+/// Control Information Field for SRT NAK loss-report packets.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_nak_cif")]
-#[wire_scope(entry)]
-#[wire_scope(first_bits)]
-#[wire_scope(second_bits)]
-#[wire_transient(is_range)]
-#[wire_transient(seq_number)]
-#[wire_transient(reserved_msb)]
-#[wire_transient(end_seq)]
+#[wire(name = "srt_nak_cif", spec = media_standards::SRT_DRAFT_01)]
+#[wire_scope(
+    entry,
+    doc = "Single lost sequence number or two-word lost sequence range."
+)]
+#[wire_scope(
+    first_bits,
+    doc = "First word containing the range flag and starting sequence number."
+)]
+#[wire_scope(
+    second_bits,
+    doc = "Second word of a range entry containing the inclusive ending sequence number."
+)]
+#[wire_transient(
+    is_range,
+    doc = "Indicates a two-word sequence range (1) or a single sequence number (0)."
+)]
+#[wire_transient(seq_number, doc = "31-bit lost packet sequence number or range start.")]
+#[wire_transient(
+    reserved_msb,
+    doc = "Reserved most significant bit of a NAK range end word (must be 0)."
+)]
+#[wire_transient(
+    end_seq,
+    doc = "31-bit inclusive ending sequence number of a lost range."
+)]
 pub struct NakCif {
+    /// List of missing single sequence numbers and inclusive sequence ranges.
     pub entries: Vec<NakEntry>,
 }
 
@@ -323,13 +358,25 @@ impl WireEncode for NakCif {
     }
 }
 
+/// Control Information Field for SRT DROPREQ (message drop request) packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_dropreq_cif")]
-#[wire_scope(first_bits)]
-#[wire_scope(last_bits)]
-#[wire_transient(reserved_msb)]
+#[wire(name = "srt_dropreq_cif", spec = media_standards::SRT_DRAFT_01)]
+#[wire_scope(
+    first_bits,
+    doc = "First word containing the reserved MSB and starting sequence number."
+)]
+#[wire_scope(
+    last_bits,
+    doc = "Second word containing the reserved MSB and ending sequence number."
+)]
+#[wire_transient(
+    reserved_msb,
+    doc = "Reserved most significant bit of a DROPREQ sequence word (must be 0)."
+)]
 pub struct DropReqCif {
+    /// 31-bit first packet sequence number in the dropped message range.
     pub first_seq: SeqNumber,
+    /// 31-bit inclusive last packet sequence number in the dropped message range.
     pub last_seq: SeqNumber,
 }
 
@@ -405,23 +452,43 @@ impl WireEncode for DropReqCif {
     }
 }
 
+/// Control Information Field variants carried by SRT control packets.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_control_cif", variant_scopes)]
-#[wire_transient(error_code, hex)]
-#[wire_transient(reserved_cif, hex)]
-#[wire_transient(data)]
+#[wire(name = "srt_control_cif", variant_scopes, spec = media_standards::SRT_DRAFT_01)]
+#[wire_transient(error_code, hex, doc = "32-bit peer error status code.")]
+#[wire_transient(
+    reserved_cif,
+    hex,
+    doc = "Reserved 32-bit zero padding word in control packets without data fields."
+)]
+#[wire_transient(
+    data,
+    doc = "Uninterpreted bytes for user-defined or unknown control packet types."
+)]
 pub enum SrtControlCif {
+    /// Handshake CIF negotiating connection parameters and extensions.
     Handshake(Box<HandshakeCif>),
+    /// Keep-alive control packet payload.
     KeepAlive,
+    /// Acknowledgement CIF reporting delivery progress and link estimates.
     Ack(AckCif),
+    /// Negative acknowledgement CIF listing lost sequence numbers and ranges.
     Nak(NakCif),
+    /// Congestion warning signal payload.
     CongestionWarning,
+    /// Graceful connection shutdown signal payload.
     Shutdown,
+    /// Acknowledgement-of-acknowledgement payload for RTT estimation.
     AckAck,
+    /// Message drop request specifying a sequence number range to skip.
     DropReq(DropReqCif),
+    /// Peer-reported error condition carrying a 32-bit code.
     PeerError(u32),
+    /// Keying material request payload (`KMREQ`).
     KmReq(KmPayload),
+    /// Keying material response payload (`KMRSP`).
     KmRsp(KmPayload),
+    /// Raw bytes for unrecognized or user-defined control packet types.
     Raw(Bytes),
 }
 

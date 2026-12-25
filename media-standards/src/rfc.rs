@@ -63,6 +63,7 @@ rfcs! {
     (RFC2473, 2473, "1998-12", "Generic Packet Tunneling in IPv6 Specification"),
     (RFC2630, 2630, "1999-06", "Cryptographic Message Syntax"),
     (RFC2784, 2784, "2000-03", "Generic Routing Encapsulation (GRE)"),
+    (RFC2890, 2890, "2000-09", "Key and Sequence Number Extensions to GRE"),
     (RFC3175, 3175, "2001-09", "Aggregation of RSVP for IPv4 and IPv6 Reservations"),
     (RFC3209, 3209, "2001-12", "RSVP-TE: Extensions to RSVP for LSP Tunnels"),
     (RFC3378, 3378, "2002-09", "EtherIP: Tunneling Ethernet Frames in IP Datagrams"),

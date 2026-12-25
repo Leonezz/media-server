@@ -108,18 +108,30 @@ impl ControlType {
     }
 }
 
+/// 16-byte SRT data packet header.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_data_header")]
-#[wire_scope(flags_and_seq)]
-#[wire_transient(is_control)]
+#[wire(name = "srt_data_header", spec = media_standards::SRT_DRAFT_01)]
+#[wire_scope(
+    flags_and_seq,
+    doc = "First eight bytes containing packet type flag, sequence number, message flags, and message number."
+)]
+#[wire_transient(is_control, doc = "Packet type flag (0 for data packets).")]
 pub struct DataPacketHeader {
+    /// 31-bit packet sequence number.
     pub seq_number: SeqNumber,
+    /// Two-bit packet position flag indicating solo, first, middle, or last packet of a message.
     pub position: PacketPosition,
+    /// Indicates whether the message must be delivered in order.
     pub in_order: bool,
+    /// Two-bit encryption key specification (`00` unencrypted, `01` even, `10` odd).
     pub encryption: KeySpec,
+    /// Indicates whether this packet is a retransmission.
     pub retransmitted: bool,
+    /// 26-bit message sequence number grouping related packets.
     pub msg_number: MsgNumber,
+    /// Packet timestamp in microseconds relative to connection start.
     pub timestamp_us: u32,
+    /// Destination SRT socket identifier.
     pub dst_socket_id: u32,
 }
 
@@ -216,15 +228,24 @@ impl WireEncode for DataPacketHeader {
     }
 }
 
+/// 16-byte SRT control packet header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_control_header")]
-#[wire_scope(flags_and_type)]
-#[wire_transient(is_control)]
+#[wire(name = "srt_control_header", spec = media_standards::SRT_DRAFT_01)]
+#[wire_scope(
+    flags_and_type,
+    doc = "First four bytes containing packet type flag, control type, and subtype."
+)]
+#[wire_transient(is_control, doc = "Packet type flag (1 for control packets).")]
 pub struct ControlPacketHeader {
+    /// 15-bit control packet type identifier.
     pub control_type: ControlType,
+    /// 16-bit control subtype or extended message type identifier.
     pub subtype: u16,
+    /// Control-type-specific 32-bit header field.
     pub type_specific_info: u32,
+    /// Packet timestamp in microseconds relative to connection start.
     pub timestamp_us: u32,
+    /// Destination SRT socket identifier.
     pub dst_socket_id: u32,
 }
 

@@ -167,28 +167,46 @@ impl KmErrorCode {
     }
 }
 
+/// HaiCrypt Keying Material (`KMREQ` / `KMRSP`) message body.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_km_message")]
-#[wire_scope(header_bits)]
-#[wire_scope(key_spec_bits)]
-#[wire_transient(s_flag)]
-#[wire_transient(version)]
-#[wire_transient(packet_type)]
-#[wire_transient(resv1)]
-#[wire_transient(se)]
-#[wire_transient(resv2)]
-#[wire_transient(resv3)]
-#[wire_transient(slen_div4)]
-#[wire_transient(klen_div4)]
+#[wire(name = "srt_km_message", spec = media_standards::SRT_DRAFT_01)]
+#[wire_scope(
+    header_bits,
+    doc = "First byte containing the S flag, KM version, and packet type."
+)]
+#[wire_scope(
+    key_spec_bits,
+    doc = "Reserved bits and 2-bit key-slot indicator (`KK`)."
+)]
+#[wire_transient(s_flag, doc = "Signature flag bit (0 for standard KM messages).")]
+#[wire_transient(version, doc = "3-bit key management protocol version (1).")]
+#[wire_transient(
+    packet_type,
+    doc = "4-bit key management packet type (2 for Keying Material)."
+)]
+#[wire_transient(resv1, doc = "Six reserved bits preceding the KK key-spec field.")]
+#[wire_transient(se, doc = "Stream encapsulation type (2 for LiveTS).")]
+#[wire_transient(resv2, doc = "Reserved 8-bit field following stream encapsulation.")]
+#[wire_transient(resv3, doc = "Reserved 16-bit field preceding salt length.")]
+#[wire_transient(slen_div4, doc = "Salt length divided by 4 bytes.")]
+#[wire_transient(klen_div4, doc = "Stream encryption key length divided by 4 bytes.")]
 pub struct KmMessage {
+    /// Fixed HaiCrypt message signature (`0x2029`).
     #[wire(hex)]
     pub sign: u16,
+    /// Two-bit indicator specifying even, odd, or both wrapped keys.
     pub key_spec: KeySpec,
+    /// Key-encrypting key index (0 for default passphrase-derived KEK).
     pub keki: u32,
+    /// Symmetric cipher algorithm identifier.
     pub cipher: KmCipher,
+    /// Authentication mode identifier.
     pub auth: KmAuth,
+    /// Stream encryption key length (16, 24, or 32 bytes).
     pub key_len: KmKeyLen,
+    /// Random salt bytes used to derive the KEK (redacted in inspect labels).
     pub salt: RedactedSalt,
+    /// Key-wrapped stream encryption keys (redacted in inspect labels).
     pub wrapped_keys: RedactedWrappedKeys,
 }
 
@@ -341,11 +359,14 @@ impl WireEncode for KmMessage {
     }
 }
 
+/// Keying material extension or control packet payload (message or 32-bit error code).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_km_payload", variant_scopes)]
-#[wire_transient(error_code, hex)]
+#[wire(name = "srt_km_payload", variant_scopes, spec = media_standards::SRT_DRAFT_01)]
+#[wire_transient(error_code, hex, doc = "32-bit key management error code.")]
 pub enum KmPayload {
+    /// Complete keying material message carrying wrapped stream encryption keys.
     Message(KmMessage),
+    /// Four-byte key management error response code.
     Error(KmErrorCode),
 }
 
