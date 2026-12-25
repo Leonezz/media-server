@@ -8,7 +8,7 @@ use futures::{SinkExt, StreamExt};
 use observability::ObservabilityHub;
 use server_utils::{
     auth::{AuthProtocol, RequestMeta, SharedStunProvider, StunAction, StunAuthRequest},
-    dtls::ServerDtlsSession,
+    dtls::{ServerDtlsSession, validate_dtls_certificate},
     tls::{DynamicServerCertResolver, ServerTlsAcceptor},
 };
 use stun_formats::message::{Message, MessageFramed};
@@ -78,6 +78,14 @@ impl STUNServer {
     }
 
     pub async fn bind(self) -> STUNSessionResult<BoundStunServer> {
+        if self.protocol == Protocol::Udp {
+            if let Some(ref resolver) = self.dtls_resolver {
+                let cert = resolver.current_dtls_certificate()?;
+                validate_dtls_certificate(&cert)?;
+            } else if let Some(ref cert) = self.dtls_cert {
+                validate_dtls_certificate(cert)?;
+            }
+        }
         let listener = match self.protocol {
             Protocol::Udp => Listener::Udp(UdpSocket::bind(self.address).await?),
             Protocol::Tcp => Listener::Tcp(TcpListener::bind(self.address).await?),
@@ -1089,5 +1097,89 @@ mod tests {
             resp_200.get_attr::<XorMappedAddress>().unwrap().unwrap().0,
             peer
         );
+    }
+
+    #[tokio::test]
+    async fn bind_rejects_rsa_dtls_key_upfront_while_accepting_rsa_tcp_and_ecdsa_dtls() {
+        use server_utils::tls::{CertificateSource, ServerTlsConfig, ServerTlsError};
+        let dir = std::env::temp_dir().join(format!("yams-stun-rsa-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
+                "-subj",
+                "/CN=localhost",
+                "-days",
+                "1",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("openssl required for RSA-2048 STUN DTLS test");
+        assert!(status.success());
+
+        let rsa_acceptor = ServerTlsConfig::new(
+            CertificateSource::try_from((Some(cert_path), Some(key_path))).unwrap(),
+        )
+        .prepare()
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        // TCP TLS accepts RSA-2048.
+        let tcp_res = STUNServer::new(Protocol::Tcp, addr, Arc::new(TestStunAuth))
+            .with_tls(rsa_acceptor.clone())
+            .bind()
+            .await;
+        assert!(tcp_res.is_ok());
+
+        // UDP DTLS rejects RSA-2048 upfront via resolver and direct cert without panicking.
+        let err_resolver = STUNServer::new(Protocol::Udp, addr, Arc::new(TestStunAuth))
+            .with_dtls_resolver(rsa_acceptor.resolver().clone())
+            .bind()
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err_resolver,
+            STUNSessionError::Dtls(src)
+                if yams_diagnostics::find_source::<ServerTlsError>(&src)
+                    .is_some_and(|e| matches!(e, ServerTlsError::UnsupportedDtlsKey))
+        ));
+        let rsa_cert = rsa_acceptor.resolver().current_dtls_certificate().unwrap();
+        let err_direct = STUNServer::new(Protocol::Udp, addr, Arc::new(TestStunAuth))
+            .with_dtls(rsa_cert)
+            .bind()
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err_direct,
+            STUNSessionError::Dtls(src)
+                if yams_diagnostics::find_source::<ServerTlsError>(&src)
+                    .is_some_and(|e| matches!(e, ServerTlsError::UnsupportedDtlsKey))
+        ));
+
+        // Ephemeral ECDSA P-256 succeeds for UDP DTLS bind.
+        let ec_acceptor = ServerTlsConfig::new(CertificateSource::Ephemeral)
+            .prepare()
+            .await
+            .unwrap();
+        let udp_ok = STUNServer::new(Protocol::Udp, addr, Arc::new(TestStunAuth))
+            .with_dtls_resolver(ec_acceptor.resolver().clone())
+            .bind()
+            .await;
+        assert!(udp_ok.is_ok());
     }
 }

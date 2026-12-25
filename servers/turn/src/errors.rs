@@ -42,6 +42,9 @@ pub enum TurnSessionError {
     Authentication(#[from] stun_server::errors::StunAuthFailure),
     #[error("stun session error: {0}")]
     StunSessionError(#[from] stun_server::errors::STUNSessionError),
+    #[context(from = server_utils::tls::ServerTlsError, diagnostic)]
+    #[error("invalid TURN DTLS configuration")]
+    Dtls,
     #[error("stun format error: {0}")]
     StunFormatError(#[from] stun_formats::errors::StunMessageError),
     #[error("turn format error: {0}")]
@@ -88,6 +91,7 @@ impl Diagnostic for TurnSessionError {
             Self::Worker(_) => reason!("turn.worker"),
             Self::Authentication(error) => return error.diagnostic(),
             Self::StunSessionError(error) => return error.diagnostic(),
+            Self::Dtls(error) => return error.diagnostic(),
             Self::StunFormatError(error) => return error.diagnostic(),
             Self::TurnFormatError(error) => return error.diagnostic(),
             Self::UnsupportedProtocol(_) => reason!("turn.unsupported_protocol"),
@@ -132,7 +136,8 @@ impl TurnSessionError {
             | Self::ExpectRequest
             | Self::ExpectIndication
             | Self::Authentication(_)
-            | Self::StunSessionError(_) => return Err(self),
+            | Self::StunSessionError(_)
+            | Self::Dtls(_) => return Err(self),
             Self::StunFormatError(_) | Self::TurnFormatError(_) | Self::InvalidAllocate => {
                 ErrorCode::new(stun_formats::error_codes::ERROR_CODE_BAD_REQUEST)
             }

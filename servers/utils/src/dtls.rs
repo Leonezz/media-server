@@ -17,6 +17,20 @@ pub struct DtlsStepOutput {
     pub next_timeout: Option<Instant>,
 }
 
+/// Validate that a DTLS 1.2 certificate and private key are accepted by `dimpl` without panicking.
+///
+/// `dimpl`'s `rust_crypto` backend currently supports ECDSA P-256 and P-384 keys only (not RSA).
+pub fn validate_dtls_certificate(cert: &DtlsCertificate) -> ServerTlsResult<()> {
+    if cert.certificate.is_empty() {
+        return Err(ServerTlsError::EmptyChain);
+    }
+    rust_crypto::default_provider()
+        .key_provider
+        .load_private_key(&cert.private_key)
+        .map_err(|_| ServerTlsError::UnsupportedDtlsKey)?;
+    Ok(())
+}
+
 /// Per-peer DTLS 1.2 server endpoint carrying application datagrams (no async runtime or sockets).
 pub struct ServerDtlsSession {
     dtls: Dtls,
@@ -28,6 +42,7 @@ pub struct ServerDtlsSession {
 
 impl ServerDtlsSession {
     pub fn new(cert: DtlsCertificate, now: Instant) -> ServerTlsResult<Self> {
+        validate_dtls_certificate(&cert)?;
         let config = Arc::new(
             Config::builder()
                 .with_crypto_provider(rust_crypto::default_provider())
@@ -134,5 +149,97 @@ impl ServerDtlsSession {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls::{CertificateSource, ServerTlsConfig};
+    use yams_diagnostics::Diagnostic;
+
+    fn generate_rsa_pem_pair() -> (Vec<u8>, Vec<u8>) {
+        let dir = std::env::temp_dir().join(format!("yams-dtls-rsa-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
+                "-subj",
+                "/CN=localhost",
+                "-days",
+                "1",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("openssl required for RSA-2048 DTLS validation test");
+        assert!(status.success(), "openssl RSA generation failed");
+        let cert = std::fs::read(&cert_path).unwrap();
+        let key = std::fs::read(&key_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        (cert, key)
+    }
+
+    #[tokio::test]
+    async fn rsa_key_succeeds_for_tcp_tls_but_fails_fast_for_dtls_without_leaking_key() {
+        let (cert_pem, key_pem) = generate_rsa_pem_pair();
+
+        // TCP TLS accepts RSA-2048.
+        let dir = std::env::temp_dir().join(format!("yams-tls-rsa-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, &cert_pem).unwrap();
+        std::fs::write(&key_path, &key_pem).unwrap();
+        let tcp_res = ServerTlsConfig::new(
+            CertificateSource::try_from((Some(cert_path), Some(key_path))).unwrap(),
+        )
+        .prepare()
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let rsa_acceptor = tcp_res.expect("TCP TLS must keep accepting RSA-2048 keys");
+
+        // DTLS rejects RSA-2048 cleanly without panicking or leaking key bytes.
+        let rsa_dtls = rsa_acceptor.resolver().current_dtls_certificate().unwrap();
+        let err = validate_dtls_certificate(&rsa_dtls).unwrap_err();
+        assert!(matches!(err, ServerTlsError::UnsupportedDtlsKey));
+        assert_eq!(err.diagnostic().unwrap().code(), "dtls.unsupported_key");
+        let err_session = ServerDtlsSession::new(rsa_dtls, Instant::now())
+            .err()
+            .unwrap();
+        assert!(matches!(err_session, ServerTlsError::UnsupportedDtlsKey));
+        assert!(!format!("{err_session:?}").contains("PRIVATE KEY"));
+        assert!(!format!("{err_session}").contains("PRIVATE KEY"));
+
+        // Empty cert chain is rejected before calling dimpl.
+        let empty = DtlsCertificate {
+            certificate: Vec::new(),
+            private_key: Vec::new(),
+        };
+        assert!(matches!(
+            validate_dtls_certificate(&empty),
+            Err(ServerTlsError::EmptyChain)
+        ));
+
+        // Ephemeral ECDSA P-256 certificate succeeds on DTLS.
+        let ec = ServerTlsConfig::new(CertificateSource::Ephemeral)
+            .prepare()
+            .await
+            .unwrap()
+            .resolver()
+            .current_dtls_certificate()
+            .unwrap();
+        assert!(validate_dtls_certificate(&ec).is_ok());
+        assert!(ServerDtlsSession::new(ec, Instant::now()).is_ok());
     }
 }

@@ -160,6 +160,8 @@ pub enum ServerTlsError {
     #[context]
     #[error("DTLS configuration error")]
     DtlsConfig,
+    #[error("DTLS certificate private key is unsupported (ECDSA P-256 or P-384 required)")]
+    UnsupportedDtlsKey,
     #[context]
     #[error("DTLS packet processing failed")]
     DtlsPacket,
@@ -204,6 +206,7 @@ impl Diagnostic for ServerTlsError {
             Self::StreamIo(src) => src.diagnostic_or("tls.stream_io"),
             Self::Cancelled => reason!("tls.cancelled"),
             Self::DtlsConfig(_) => reason!("dtls.config"),
+            Self::UnsupportedDtlsKey => reason!("dtls.unsupported_key"),
             Self::DtlsPacket(_) => reason!("dtls.packet"),
             Self::DtlsTimer(_) => reason!("dtls.timer"),
             Self::DtlsWrite(_) => reason!("dtls.write"),

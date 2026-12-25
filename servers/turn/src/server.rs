@@ -12,7 +12,7 @@ use iana_formats::protocol_numbers::ProtocolNumberStatic;
 use observability::ObservabilityHub;
 use server_utils::{
     auth::SharedStunProvider,
-    dtls::ServerDtlsSession,
+    dtls::{ServerDtlsSession, validate_dtls_certificate},
     tls::{DynamicServerCertResolver, ServerTlsAcceptor},
 };
 use stun_server::auth::StunAuthenticator;
@@ -93,6 +93,12 @@ impl TurnServer {
     }
 
     pub async fn bind_udp(self, address: SocketAddr) -> TurnSessionResult<BoundTurnServer> {
+        if let Some(ref resolver) = self.dtls_resolver {
+            let cert = resolver.current_dtls_certificate()?;
+            validate_dtls_certificate(&cert)?;
+        } else if let Some(ref cert) = self.dtls_cert {
+            validate_dtls_certificate(cert)?;
+        }
         Ok(self.from_udp(UdpSocket::bind(address).await?))
     }
     pub async fn bind_tcp(self, address: SocketAddr) -> TurnSessionResult<BoundTurnServer> {
@@ -1224,5 +1230,85 @@ mod tests {
             now + DTLS_HANDSHAKE_TIMEOUT,
         ));
         assert!(!retain_dtls_slot(true, true, true, now, now, now));
+    }
+
+    #[tokio::test]
+    async fn bind_udp_rejects_rsa_dtls_key_upfront_and_accepts_ecdsa() {
+        use server_utils::tls::{CertificateSource, ServerTlsConfig, ServerTlsError};
+        let dir = std::env::temp_dir().join(format!("yams-turn-rsa-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
+                "-subj",
+                "/CN=localhost",
+                "-days",
+                "1",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("openssl required for RSA-2048 TURN DTLS test");
+        assert!(status.success());
+
+        let rsa_acceptor = ServerTlsConfig::new(
+            CertificateSource::try_from((Some(cert_path), Some(key_path))).unwrap(),
+        )
+        .prepare()
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let auth: SharedStunProvider = Arc::new(server_utils::auth::OpenBinding);
+        let mk = || {
+            TurnServer::new(
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, 0, 0, 0),
+                auth.clone(),
+            )
+        };
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+        let err_resolver = mk()
+            .with_dtls_resolver(rsa_acceptor.resolver().clone())
+            .bind_udp(addr)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err_resolver,
+            TurnSessionError::Dtls(src)
+                if yams_diagnostics::find_source::<ServerTlsError>(&src)
+                    .is_some_and(|e| matches!(e, ServerTlsError::UnsupportedDtlsKey))
+        ));
+        let rsa_cert = rsa_acceptor.resolver().current_dtls_certificate().unwrap();
+        let err_direct = mk().with_dtls(rsa_cert).bind_udp(addr).await.err().unwrap();
+        assert!(matches!(
+            err_direct,
+            TurnSessionError::Dtls(src)
+                if yams_diagnostics::find_source::<ServerTlsError>(&src)
+                    .is_some_and(|e| matches!(e, ServerTlsError::UnsupportedDtlsKey))
+        ));
+
+        let ec_acceptor = ServerTlsConfig::new(CertificateSource::Ephemeral)
+            .prepare()
+            .await
+            .unwrap();
+        assert!(
+            mk().with_dtls_resolver(ec_acceptor.resolver().clone())
+                .bind_udp(addr)
+                .await
+                .is_ok()
+        );
     }
 }
