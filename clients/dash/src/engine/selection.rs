@@ -1,12 +1,94 @@
 //! Choose the effective Representation and validate its template before building any requests.
 use dash_formats::types::{
-    AdaptationSet, ContentType, Period, Representation, SegmentTemplate, TimingRequirements,
+    AdaptationSet, ContentType, Period, Representation, SegmentBase, SegmentTemplate,
+    TimingRequirements,
 };
 use url::Url;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::DashPullMode;
 use crate::errors::{DashClientError, DashClientResult, ManifestError};
+
+pub(super) fn has_content_protection(aset: &AdaptationSet, rep: &Representation) -> bool {
+    !aset.content_protections.is_empty() || !rep.content_protections.is_empty()
+}
+
+pub(super) struct SegmentBaseSelection<'a> {
+    pub(super) aset: &'a AdaptationSet,
+    pub(super) rep: &'a Representation,
+    pub(super) base: SegmentBase,
+}
+
+impl<'a> SegmentBaseSelection<'a> {
+    pub(super) fn try_from_aset(
+        period: &'a Period,
+        aset: &'a AdaptationSet,
+        preferred: Option<&str>,
+    ) -> Option<Self> {
+        let rep = pick_representation(aset, preferred);
+        if SegmentTemplate::resolve_hierarchy(
+            period.segment_template.as_ref(),
+            aset.segment_template.as_ref(),
+            rep.segment_template.as_ref(),
+        )
+        .is_some()
+        {
+            return None;
+        }
+        let base = SegmentBase::resolve_hierarchy(
+            period.segment_base.as_ref(),
+            aset.segment_base.as_ref(),
+            rep.segment_base.as_ref(),
+        )?;
+        base.index_range?;
+        Some(Self { aset, rep, base })
+    }
+}
+
+pub(super) fn select_segment_base_for<'a>(
+    period: &'a Period,
+    preferred_layer: Option<&str>,
+) -> Option<(SegmentBaseSelection<'a>, Option<SegmentBaseSelection<'a>>)> {
+    let primary_aset = period
+        .adaptation_sets
+        .iter()
+        .find(|a| !a.representations.is_empty() && (is_muxed_aset(a) || is_video_aset(a)))
+        .or_else(|| {
+            period
+                .adaptation_sets
+                .iter()
+                .find(|a| !a.representations.is_empty() && is_audio_aset(a))
+        })
+        .or_else(|| {
+            period
+                .adaptation_sets
+                .iter()
+                .find(|a| !a.representations.is_empty() && !is_text_aset(a))
+        })?;
+    let primary = SegmentBaseSelection::try_from_aset(period, primary_aset, preferred_layer)?;
+    let audio = if !is_muxed_aset(primary_aset) && !is_pure_audio_aset(primary_aset) {
+        period
+            .adaptation_sets
+            .iter()
+            .find(|a| {
+                !std::ptr::eq(*a, primary_aset) && !a.representations.is_empty() && is_audio_aset(a)
+            })
+            .and_then(|aset| SegmentBaseSelection::try_from_aset(period, aset, None))
+    } else {
+        None
+    };
+    Some((primary, audio))
+}
+
+pub(super) fn select_subtitle_for<'a>(period: &'a Period) -> Option<Selection<'a>> {
+    let aset = period
+        .adaptation_sets
+        .iter()
+        .find(|a| !a.representations.is_empty() && is_text_aset(a))?;
+    select_track(period, std::iter::once(aset), None)
+        .ok()
+        .flatten()
+}
 
 #[derive(Clone)]
 pub(super) struct Selection<'a> {
@@ -140,9 +222,11 @@ pub(super) fn select_representations_with_audio_for<'a>(
 
 fn primary_priority(aset: &AdaptationSet) -> u8 {
     if is_muxed_aset(aset) || is_video_aset(aset) {
+        3
+    } else if is_audio_aset(aset) {
         2
     } else {
-        u8::from(is_audio_aset(aset))
+        u8::from(!is_text_aset(aset))
     }
 }
 
@@ -207,6 +291,48 @@ impl TemplateSupport {
             self.has_timeline |= !tpl.timeline.is_empty();
         }
         self
+    }
+}
+
+fn is_text_aset(a: &AdaptationSet) -> bool {
+    matches!(a.content_type, Some(ContentType::Text))
+        || a.mime_type
+            .as_deref()
+            .is_some_and(|m| m.starts_with("text/") || m.starts_with("application/ttml+xml"))
+        || a.codecs
+            .as_deref()
+            .is_some_and(|c| c.contains("wvtt") || c.contains("stpp"))
+        || a.representations.iter().any(|r| {
+            r.mime_type
+                .as_deref()
+                .is_some_and(|m| m.starts_with("text/") || m.starts_with("application/ttml+xml"))
+                || r.codecs
+                    .as_deref()
+                    .is_some_and(|c| c.contains("wvtt") || c.contains("stpp"))
+        })
+}
+
+fn pick_representation<'a>(aset: &'a AdaptationSet, preferred: Option<&str>) -> &'a Representation {
+    if let Some(wanted) = preferred {
+        let root = Url::parse("https://dash.invalid/").ok();
+        aset.representations
+            .iter()
+            .find(|r| {
+                r.id == wanted
+                    || r.base_url.as_deref().is_some_and(|base| {
+                        base == wanted
+                            || root
+                                .as_ref()
+                                .is_some_and(|r| matches_layer_path(r, base, wanted))
+                    })
+            })
+            .or_else(|| aset.representations.iter().max_by_key(|r| r.bandwidth))
+            .unwrap_or(&aset.representations[0])
+    } else {
+        aset.representations
+            .iter()
+            .max_by_key(|r| r.bandwidth)
+            .unwrap_or(&aset.representations[0])
     }
 }
 

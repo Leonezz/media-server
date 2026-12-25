@@ -90,6 +90,7 @@ async fn drain_workers(tasks: &mut JoinSet<()>) {
 
 struct CmafPackagerInner {
     config: CmafPackagerConfig,
+    vod_archive: RwLock<Option<Arc<crate::sessions::vod::VodArchiveManager>>>,
     registry: Arc<RwLock<PackagerRegistry>>,
     tasks: Mutex<JoinSet<()>>,
     shutdown: CancellationToken,
@@ -130,6 +131,7 @@ impl CmafPackagerManager {
         Self {
             inner: Arc::new(CmafPackagerInner {
                 config,
+                vod_archive: RwLock::new(None),
                 registry: Arc::new(RwLock::new(PackagerRegistry::default())),
                 tasks: Mutex::new(JoinSet::new()),
                 shutdown: CancellationToken::new(),
@@ -137,6 +139,14 @@ impl CmafPackagerManager {
                 after_describe_hook: Mutex::new(None),
             }),
         }
+    }
+
+    pub(crate) fn set_vod_archive(&self, vod: Arc<crate::sessions::vod::VodArchiveManager>) {
+        *self
+            .inner
+            .vod_archive
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(vod);
     }
 
     #[inline]
@@ -429,6 +439,12 @@ impl CmafPackagerManager {
                     Commit::Existing(handle) => return Ok(handle),
                     Commit::Inserted { entry, evicted } => (entry, evicted),
                 };
+                let vod = self
+                    .inner
+                    .vod_archive
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 tasks.spawn(run_packager_loop(
                     entry.clone(),
                     intent.options.clone(),
@@ -437,6 +453,7 @@ impl CmafPackagerManager {
                     self.inner.registry.clone(),
                     playback.clone(),
                     source,
+                    vod,
                 ));
                 (entry, evicted)
             };
@@ -683,6 +700,7 @@ mod tests {
             ObservabilityHub::noop(),
             registry,
             Playback::default(),
+            None,
             None,
         )
         .await;

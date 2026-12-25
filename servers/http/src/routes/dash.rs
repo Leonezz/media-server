@@ -12,14 +12,17 @@ use axum::{
 use chrono::{DateTime, SecondsFormat};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
+use base64::Engine as _;
 use codec_common::audio::{Ac3Config, AudioConfig};
 use dash_formats::{
     mpd::Mpd,
     types::{
-        AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, ContentType, IsoDuration,
-        Latency, MpdType, Period, Representation, SegmentTemplate, ServiceDescription, UtcTiming,
+        AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, ContentProtection,
+        ContentType, EventStream, InbandEventStream, IsoDuration, Latency, MpdType, Period,
+        Representation, Role, SegmentTemplate, ServiceDescription, UtcTiming,
     },
 };
+use mp4_adapter::cenc::format_kid_uuid;
 
 use crate::{
     errors::{HttpServerError, HttpServerResult},
@@ -75,6 +78,11 @@ pub(crate) async fn serve(
             let grant = request.grant();
             let bytes = match asset {
                 DashAsset::InitSegment => handle.get_init(grant).await?.bytes,
+                DashAsset::SubtitleInitSegment => handle.get_subtitle_init(grant)?,
+                DashAsset::SubtitleMediaSegment(msn) => {
+                    handle.wait_ready(grant).await?;
+                    handle.get_subtitle_cmaf(msn, grant)?
+                }
                 DashAsset::MediaSegment(msn) => match handle.open_dash_segment(msn, grant).await? {
                     DashSegmentStream::Complete(bytes) => bytes,
                     DashSegmentStream::Chunked(chunks) => {
@@ -170,6 +178,47 @@ fn build_mpd(
         window_duration_ms
     };
 
+    let cenc_protections: Vec<ContentProtection> = entries
+        .iter()
+        .find_map(|(_, _, s)| s.init.cenc.as_ref())
+        .map(|meta| {
+            let mut cps = vec![ContentProtection {
+                scheme_id_uri: "urn:mpeg:dash:mp4protection:2011".to_owned(),
+                value: Some(meta.scheme.dash_value_str().to_owned()),
+                default_kid: Some(format_kid_uuid(&meta.kid)),
+                pssh: None,
+            }];
+            for pssh in &meta.pssh_boxes {
+                cps.push(ContentProtection {
+                    scheme_id_uri: "urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b".to_owned(),
+                    value: None,
+                    default_kid: None,
+                    pssh: Some(base64::engine::general_purpose::STANDARD.encode(pssh)),
+                });
+            }
+            cps
+        })
+        .unwrap_or_default();
+    let has_inband_scte35 = entries.iter().any(|(_, _, s)| s.has_inband_scte35);
+    let mut period_events = Vec::new();
+    for (_, _, snap) in &entries {
+        for ev in &snap.events {
+            if !period_events.contains(ev) {
+                period_events.push(ev.clone());
+            }
+        }
+    }
+    let subtitle_entry = entries.iter().find_map(|(_, base, s)| {
+        s.subtitle.as_ref().map(|sub| {
+            (
+                base.clone(),
+                sub.clone(),
+                s.start_number,
+                s.timeline.clone(),
+            )
+        })
+    });
+
     let representations: Vec<Representation> = entries
         .into_iter()
         .map(|(id, base_url, snap)| {
@@ -211,7 +260,10 @@ fn build_mpd(
                     .map(ac3_channel_configuration)
                     .into_iter()
                     .collect(),
+                content_protections: Vec::new(),
+                inband_event_streams: Vec::new(),
                 base_url: Some(base_url),
+                segment_base: None,
                 segment_template: Some(SegmentTemplate {
                     timescale: 1000,
                     has_timescale: true,
@@ -241,7 +293,7 @@ fn build_mpd(
     // even for single-track presentations. The media can still be CMAF.
     let profiles = "urn:mpeg:dash:profile:isoff-live:2011".to_owned();
 
-    let adaptation_set = AdaptationSet {
+    let mut adaptation_sets = vec![AdaptationSet {
         id: Some(0),
         content_type: Some(content_type),
         mime_type: Some(if any_video { "video/mp4" } else { "audio/mp4" }.to_owned()),
@@ -249,12 +301,84 @@ fn build_mpd(
         frame_rate: None,
         audio_sampling_rate: None,
         audio_channel_configurations: Vec::new(),
+        content_protections: cenc_protections,
+        roles: Vec::new(),
+        inband_event_streams: if has_inband_scte35 {
+            vec![InbandEventStream {
+                scheme_id_uri: scte35_formats::SCTE35_SCHEME_ID_URI.to_owned(),
+                value: Some("1".to_owned()),
+            }]
+        } else {
+            Vec::new()
+        },
         segment_alignment,
         start_with_sap: all_independent.then_some(1),
         lang: None,
         base_url: None,
+        segment_base: None,
         segment_template: None,
         representations,
+    }];
+    if let Some((base_url, sub, start_number, timeline)) = subtitle_entry {
+        adaptation_sets.push(AdaptationSet {
+            id: Some(1),
+            content_type: Some(ContentType::Text),
+            mime_type: Some("application/mp4".to_owned()),
+            codecs: Some(sub.codec.to_owned()),
+            frame_rate: None,
+            audio_sampling_rate: None,
+            audio_channel_configurations: Vec::new(),
+            content_protections: Vec::new(),
+            roles: vec![Role {
+                scheme_id_uri: "urn:mpeg:dash:role:2011".to_owned(),
+                value: Some("subtitle".to_owned()),
+            }],
+            inband_event_streams: Vec::new(),
+            segment_alignment: Some(true),
+            start_with_sap: Some(1),
+            lang: sub.language,
+            base_url: None,
+            segment_base: None,
+            segment_template: None,
+            representations: vec![Representation {
+                id: "sub".to_owned(),
+                bandwidth: sub.bandwidth_bps,
+                codecs: Some(sub.codec.to_owned()),
+                mime_type: Some("application/mp4".to_owned()),
+                width: None,
+                height: None,
+                frame_rate: None,
+                audio_sampling_rate: None,
+                audio_channel_configurations: Vec::new(),
+                content_protections: Vec::new(),
+                inband_event_streams: Vec::new(),
+                base_url: Some(base_url),
+                segment_base: None,
+                segment_template: Some(SegmentTemplate {
+                    timescale: 1000,
+                    has_timescale: true,
+                    duration: None,
+                    start_number,
+                    has_start_number: true,
+                    initialization: Some(format!("sub_init.mp4{query_suffix}")),
+                    media: Some(format!("sub_seg_$Number$.m4s{query_suffix}")),
+                    presentation_time_offset: shared_pto,
+                    availability_time_offset: None,
+                    availability_time_complete: None,
+                    timeline,
+                }),
+            }],
+        });
+    }
+    let event_streams = if period_events.is_empty() {
+        Vec::new()
+    } else {
+        vec![EventStream {
+            scheme_id_uri: scte35_formats::SCTE35_SCHEME_ID_URI.to_owned(),
+            value: Some("1".to_owned()),
+            timescale: Some(1000),
+            events: period_events,
+        }]
     };
 
     Ok(Mpd {
@@ -303,9 +427,11 @@ fn build_mpd(
             start: Some(IsoDuration::from_millis(0)),
             duration: None,
             base_url: None,
+            segment_base: None,
             segment_template: None,
             service_descriptions: Vec::new(),
-            adaptation_sets: vec![adaptation_set],
+            event_streams,
+            adaptation_sets,
         }],
     })
 }
@@ -372,6 +498,7 @@ mod tests {
                 audio_codec_rfc6381: None,
                 audio_config: None,
                 video_dimensions: Some((1280, 720)),
+                cenc: None,
             },
             bandwidth_bps,
             availability_start_unix_ms: 1_700_000_000_000,
@@ -382,6 +509,9 @@ mod tests {
             target_seg_ms: 2000,
             part_target_ms: 250,
             window_duration_ms: cur.saturating_sub(first_t).max(1),
+            events: Vec::new(),
+            has_inband_scte35: false,
+            subtitle: None,
         }
     }
 

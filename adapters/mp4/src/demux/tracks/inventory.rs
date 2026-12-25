@@ -35,27 +35,50 @@ impl SampleInterpreter {
         header_size: u64,
     ) -> (Self, Vec<Option<Mp4AdapterError>>) {
         let (frag, index) = track_defaults(movie, track, true);
-        let (entries, errors) = (0..track.mdia.minf.stbl.stsd.entries.len())
-            .map(|slot| {
-                if let Some(grouping_type) = frag.unsupported_essential_group {
-                    return (
-                        None,
-                        Some(Mp4AdapterError::UnsupportedEssentialGroup {
-                            track_id: frag.track_id,
-                            grouping_type,
-                        }),
-                    );
+        let empty_keys = crate::cenc::CencKeyRing::default();
+        let entry_count = track.mdia.minf.stbl.stsd.entries.len();
+        let mut entries = Vec::with_capacity(entry_count);
+        let mut cenc = Vec::with_capacity(entry_count);
+        let mut keys = Vec::with_capacity(entry_count);
+        let mut errors = Vec::with_capacity(entry_count);
+        for slot in 0..entry_count {
+            if let Some(grouping_type) = frag.unsupported_essential_group {
+                entries.push(None);
+                cenc.push(None);
+                keys.push(None);
+                errors.push(Some(Mp4AdapterError::UnsupportedEssentialGroup {
+                    track_id: frag.track_id,
+                    grouping_type,
+                }));
+                continue;
+            }
+            match decode_description(track, track.mdia.hdlr.handler_type, slot, &empty_keys) {
+                Ok((description, c, k)) => {
+                    entries.push(Some(description));
+                    cenc.push(c);
+                    keys.push(k);
+                    errors.push(None);
                 }
-                match decode_description(track, track.mdia.hdlr.handler_type, slot) {
-                    Ok(description) => (Some(description), None),
-                    Err(error) => (None, Some(error)),
+                Err(error) => {
+                    entries.push(None);
+                    cenc.push(None);
+                    keys.push(None);
+                    errors.push(Some(error));
                 }
-            })
-            .unzip();
+            }
+        }
         // An invalid default cannot make a later explicit tfhd unusable.
         let initial = frag.description_slot(index).ok();
-        let mut state =
-            SelectedTrack::from_entries(movie, track, frag, initial.unwrap_or_default(), entries);
+        let mut state = SelectedTrack::from_entries(
+            movie,
+            track,
+            frag,
+            initial.unwrap_or_default(),
+            entries,
+            cenc,
+            keys,
+            None,
+        );
         state.needs_configuration |= initial.is_none();
         state.records = record_spans(track, payload, header_size);
         (Self { track: state }, errors)
@@ -121,7 +144,7 @@ impl SampleInterpreter {
         let mut candidate = self.track.clone();
         // Container declarations are kept separately, never promoted to
         // codec evidence. Use exactly the player's validated sample mapping.
-        let (config, frame) = candidate.build_frame(raw, sample, false, timeline_shift_ns)?;
+        let (config, frame) = candidate.build_frame(raw, sample, false, timeline_shift_ns, None)?;
         let configuration = config.and_then(|frame| Some((candidate.config_source()?, frame)));
         let source = candidate.source(SamplePayload::Data {
             span,

@@ -74,6 +74,9 @@ pub mod targets {
     pub const RIST_GRE: InspectTarget = InspectTarget::named("RistGre");
     pub const HLS_PLAYLIST: InspectTarget = InspectTarget::named("HlsPlaylist");
     pub const DASH_MPD: InspectTarget = InspectTarget::named("DashMpd");
+    pub const SCTE35_SPLICE_INFO: InspectTarget = InspectTarget::named("Scte35SpliceInfo");
+    pub const WEBVTT_DOCUMENT: InspectTarget = InspectTarget::named("WebVttDocument");
+    pub const MP4_WEBVTT_SAMPLE: InspectTarget = InspectTarget::named("Mp4WebVttSample");
 }
 pub mod units {
     use analyzer_core::{Key, SubUnitKind};
@@ -111,6 +114,8 @@ pub mod units {
     pub const SDP_SESSION: SubUnitKind = SubUnitKind::named("SdpSession");
     pub const MPEGTS_PES_HEADER: SubUnitKind = SubUnitKind::named("MpegTsPesHeader");
     pub const MPEGTS_OPUS_HEADER: SubUnitKind = SubUnitKind::named("MpegTsOpusHeader");
+    pub const SCTE35_SPLICE_INFO: SubUnitKind = SubUnitKind::named("Scte35SpliceInfo");
+    pub const WEBVTT_DOCUMENT: SubUnitKind = SubUnitKind::named("WebVttDocument");
 }
 
 pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> SyntaxProfile {
@@ -158,6 +163,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::RTSP_RESPONSE
         | crate::targets::SDP_SESSION
         | crate::targets::TRICKLE_ICE_SDPFRAG
+        | crate::targets::SCTE35_SPLICE_INFO
+        | crate::targets::WEBVTT_DOCUMENT
+        | crate::targets::MP4_WEBVTT_SAMPLE
         | InspectTarget::RawBytes => SyntaxScope::Container,
         _ => SyntaxScope::Codec,
     };
@@ -175,7 +183,8 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::TURN_CHANNEL_DATA
         | crate::targets::RTCP_COMPOUND
         | crate::targets::MPEGTS_PAT
-        | crate::targets::MPEGTS_PMT => RecordRole::Signaling,
+        | crate::targets::MPEGTS_PMT
+        | crate::targets::SCTE35_SPLICE_INFO => RecordRole::Signaling,
         crate::targets::ANNEX_B
         | crate::targets::IVF_FRAME
         | crate::targets::MP4_SAMPLE
@@ -208,7 +217,8 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::SDP_SESSION
         | crate::targets::TRICKLE_ICE_SDPFRAG
         | crate::targets::HLS_PLAYLIST
-        | crate::targets::DASH_MPD => PayloadKind::TextUtf8,
+        | crate::targets::DASH_MPD
+        | crate::targets::WEBVTT_DOCUMENT => PayloadKind::TextUtf8,
         targets::HTTP_REQUEST | targets::HTTP_RESPONSE => PayloadKind::TextUtf8,
         _ => PayloadKind::Binary,
     };
@@ -251,6 +261,8 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::RIST_GRE => "RIST",
         crate::targets::HLS_PLAYLIST => "HLS",
         crate::targets::DASH_MPD => "DASH",
+        crate::targets::SCTE35_SPLICE_INFO => "SCTE35",
+        crate::targets::WEBVTT_DOCUMENT | crate::targets::MP4_WEBVTT_SAMPLE => "VTT",
         targets::HTTP_REQUEST
         | targets::HTTP_RESPONSE
         | targets::HTTP_CHUNK
@@ -308,6 +320,8 @@ pub(crate) fn unit(video: crate::video::Bindings, kind: SubUnitKind) -> UnitProf
         crate::units::SDP_SESSION => ("SDP", UnitRole::Packet),
         crate::units::MPEGTS_PES_HEADER => ("PES", UnitRole::Packet),
         crate::units::MPEGTS_OPUS_HEADER => ("OpusTS", UnitRole::Configuration),
+        crate::units::SCTE35_SPLICE_INFO => ("SCTE35", UnitRole::Control),
+        crate::units::WEBVTT_DOCUMENT => ("VTT", UnitRole::Packet),
         SubUnitKind::RawPayload => ("RAW", UnitRole::Data),
         _ => return UnitProfile::default(),
     };

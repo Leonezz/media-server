@@ -403,7 +403,35 @@ impl Fmp4StreamDemuxEngine {
             return Ok(());
         }
 
-        // Auxiliary boxes (`free`, `skip`, `sidx`, `prft`, `emsg`, `mfra`, `uuid`, etc.) are skipped safely.
+        if box_type == FourCC::EMSG {
+            let emsg = mp4_formats::boxes::EventMessageBox::decode_exact(payload)?;
+            let timescale = u128::from(emsg.timescale.max(1));
+            let ts_ns =
+                u128::from(emsg.presentation_time).saturating_mul(1_000_000_000) / timescale;
+            let duration_ns = (emsg.event_duration != u32::MAX).then(|| {
+                (u128::from(emsg.event_duration).saturating_mul(1_000_000_000) / timescale)
+                    .min(u128::from(u64::MAX)) as u64
+            });
+            out.push(MediaFrame::Metadata {
+                timestamp_nano: ts_ns.min(u128::from(u64::MAX)) as u64,
+                metadata: Box::new(media_core::StreamMetadata {
+                    timed_event: Some(media_core::TimedStreamEvent {
+                        scheme_id_uri: emsg.scheme_id_uri,
+                        value: emsg.value,
+                        id: emsg.id,
+                        duration_ns,
+                        message_data: emsg.message_data,
+                    }),
+                    ..Default::default()
+                }),
+            });
+            if let Some(sources) = sources {
+                sources.push(None);
+            }
+            return Ok(());
+        }
+
+        // Auxiliary boxes (`free`, `skip`, `sidx`, `prft`, `mfra`, `uuid`, etc.) are skipped safely.
         Ok(())
     }
 }

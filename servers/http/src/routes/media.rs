@@ -75,9 +75,11 @@ pub(crate) struct CmafIngest(pub AuthorizedRequest<PublishIntent>);
 pub(crate) enum HlsAsset {
     MasterPlaylist,
     MediaPlaylist,
+    SubtitlePlaylist,
     InitSegment,
     MediaSegment(u64),
     PartialSegment(u64, u32),
+    SubtitleSegment(u64),
 }
 
 pub(crate) struct Hls {
@@ -93,6 +95,8 @@ pub(crate) enum DashAsset {
     Manifest,
     InitSegment,
     MediaSegment(u64),
+    SubtitleInitSegment,
+    SubtitleMediaSegment(u64),
 }
 
 pub(crate) struct Dash {
@@ -328,10 +332,20 @@ fn parse_hls_asset(
     match file {
         "master.m3u8" if !has_layer_prefix && !has_instance => Ok(HlsAsset::MasterPlaylist),
         "index.m3u8" => Ok(HlsAsset::MediaPlaylist),
+        "subs.m3u8" => Ok(HlsAsset::SubtitlePlaylist),
         "init.mp4" => Ok(HlsAsset::InitSegment),
         other => {
             if let Some(msn) = parse_seg_m4s(other) {
                 return Ok(HlsAsset::MediaSegment(msn));
+            }
+            if let Some(num) = other
+                .strip_prefix("sub_")
+                .and_then(|s| s.strip_suffix(".vtt"))
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+            {
+                let msn = num.parse::<u64>().map_err(|_| ParamError::Target)?;
+                return Ok(HlsAsset::SubtitleSegment(msn));
             }
             if let Some(rest) = other
                 .strip_prefix("part_")
@@ -359,9 +373,21 @@ fn parse_dash_asset(
     match file {
         "manifest.mpd" if !has_layer_prefix && !has_instance => Ok(DashAsset::Manifest),
         "init.mp4" => Ok(DashAsset::InitSegment),
-        other => parse_seg_m4s(other)
-            .map(DashAsset::MediaSegment)
-            .ok_or(ParamError::Target),
+        "sub_init.mp4" => Ok(DashAsset::SubtitleInitSegment),
+        other => {
+            if let Some(num) = other
+                .strip_prefix("sub_seg_")
+                .and_then(|s| s.strip_suffix(".m4s"))
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+            {
+                let msn = num.parse::<u64>().map_err(|_| ParamError::Target)?;
+                return Ok(DashAsset::SubtitleMediaSegment(msn));
+            }
+            parse_seg_m4s(other)
+                .map(DashAsset::MediaSegment)
+                .ok_or(ParamError::Target)
+        }
     }
 }
 
@@ -389,8 +415,8 @@ pub(crate) fn classify_dash_asset(path: &str) -> &'static str {
     };
     match parse_dash_asset(&file, has_layer, has_instance) {
         Ok(DashAsset::Manifest) => "manifest",
-        Ok(DashAsset::InitSegment) => "init",
-        Ok(DashAsset::MediaSegment(_)) => "segment",
+        Ok(DashAsset::InitSegment | DashAsset::SubtitleInitSegment) => "init",
+        Ok(DashAsset::MediaSegment(_) | DashAsset::SubtitleMediaSegment(_)) => "segment",
         Err(_) => "other",
     }
 }
@@ -422,7 +448,10 @@ impl FromRequestParts<HttpServerContext> for Hls {
         if instance_id.is_none()
             && matches!(
                 asset,
-                HlsAsset::InitSegment | HlsAsset::MediaSegment(_) | HlsAsset::PartialSegment(_, _)
+                HlsAsset::InitSegment
+                    | HlsAsset::MediaSegment(_)
+                    | HlsAsset::PartialSegment(_, _)
+                    | HlsAsset::SubtitleSegment(_)
             )
         {
             return Err(StatusCode::NOT_FOUND.into());
@@ -456,7 +485,13 @@ impl FromRequestParts<HttpServerContext> for Dash {
         )
         .await?;
         if instance_id.is_none()
-            && matches!(asset, DashAsset::InitSegment | DashAsset::MediaSegment(_))
+            && matches!(
+                asset,
+                DashAsset::InitSegment
+                    | DashAsset::MediaSegment(_)
+                    | DashAsset::SubtitleInitSegment
+                    | DashAsset::SubtitleMediaSegment(_)
+            )
         {
             return Err(StatusCode::NOT_FOUND.into());
         }

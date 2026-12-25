@@ -12,8 +12,10 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use codec_common::audio::AudioConfig;
 use media_core::MediaFrame;
+use mp4_formats::{boxes::EventMessageBox, fourcc::FourCC, header::encode_box};
 
 use crate::{
+    cenc::{CencInitMetadata, CencProtectionConfig},
     errors::{Mp4AdapterError, Mp4AdapterResult},
     mux::{
         Boundary, DEFAULT_MAX_FRAGMENT_BYTES, DEFAULT_MAX_FRAGMENT_DURATION_NS, FragmentMux,
@@ -71,6 +73,7 @@ pub struct CmafInitSegment {
     pub video_dimensions: Option<(u32, u32)>,
     pub has_video: bool,
     pub has_audio: bool,
+    pub cenc: Option<CencInitMetadata>,
 }
 
 impl CmafInitSegment {
@@ -121,8 +124,11 @@ pub struct CmafSegment {
     pub duration_ns: u64,
     pub independent: bool,
     pub parts: Vec<CmafPartMeta>,
-    /// Shared complete segment bytes (`[styp]` followed by concatenated `raw_moof_mdat` chunks).
+    pub events: Vec<EventMessageBox>,
+    /// Shared complete segment bytes (`[styp]` followed by optional `emsg` and concatenated `raw_moof_mdat` chunks).
     pub bytes: Bytes,
+    /// Concatenated `[moof][mdat]` chunks without leading `styp`/`emsg` (for single-file VOD archives).
+    pub raw_moof_mdat: Bytes,
 }
 
 /// Output items emitted incrementally by [`CmafSegmenter`].
@@ -141,6 +147,7 @@ pub struct CmafSegmenter {
     styp: Bytes,
     msn: u64,
     segment: OpenSegment,
+    pending_emsgs: Vec<EventMessageBox>,
     previous_end_ns: Option<u64>,
 }
 
@@ -174,8 +181,18 @@ impl CmafSegmenter {
             ),
             msn: 0,
             segment: OpenSegment::default(),
+            pending_emsgs: Vec::new(),
             previous_end_ns: None,
         })
+    }
+
+    pub fn with_cenc(mut self, cenc: CencProtectionConfig) -> Mp4AdapterResult<Self> {
+        self.mux.set_cenc(cenc)?;
+        Ok(self)
+    }
+
+    pub fn queue_emsg(&mut self, emsg: EventMessageBox) {
+        self.pending_emsgs.push(emsg);
     }
 
     pub fn init_emitted(&self) -> bool {
@@ -198,6 +215,12 @@ impl CmafSegmenter {
         let bytes = prepared.bytes.clone();
         let video = self.mux.video_cfg.as_ref();
         let audio = self.mux.audio_cfg.as_ref();
+        let cenc = self
+            .mux
+            .cenc
+            .as_ref()
+            .map(CencProtectionConfig::init_metadata)
+            .transpose()?;
         events.push(CmafEvent::Init(CmafInitSegment {
             bytes,
             video_codec_rfc6381: video.and_then(|cfg| rfc6381_codec_string(&cfg.entry)),
@@ -206,6 +229,7 @@ impl CmafSegmenter {
             video_dimensions: video.map(|cfg| (cfg.width, cfg.height)),
             has_video: video.is_some(),
             has_audio: audio.is_some(),
+            cenc,
         }));
         *pending_init = Some(prepared);
         // While waiting for the second config a single track can span
@@ -304,9 +328,23 @@ impl CmafSegmenter {
             return;
         }
         let segment = std::mem::take(&mut self.segment);
-        let mut bytes = BytesMut::with_capacity(self.styp.len() + segment.bytes);
+        let seg_events = std::mem::take(&mut self.pending_emsgs);
+        let mut encoded_emsgs = Vec::with_capacity(seg_events.len());
+        let mut emsg_bytes_len = 0usize;
+        for ev in &seg_events {
+            if let Ok(b) = encode_box(FourCC::EMSG, ev) {
+                emsg_bytes_len += b.len();
+                encoded_emsgs.push(b);
+            }
+        }
+        let mut raw_buf = BytesMut::with_capacity(segment.bytes);
+        let mut bytes = BytesMut::with_capacity(self.styp.len() + emsg_bytes_len + segment.bytes);
         bytes.extend_from_slice(&self.styp);
+        for b in encoded_emsgs {
+            bytes.extend_from_slice(&b);
+        }
         for chunk in segment.chunks {
+            raw_buf.extend_from_slice(&chunk);
             bytes.extend_from_slice(&chunk);
         }
         self.previous_end_ns = Some(segment.end_ns);
@@ -318,7 +356,9 @@ impl CmafSegmenter {
             duration_ns: segment.end_ns - segment.start_ns,
             independent: segment.parts[0].independent,
             parts: segment.parts,
+            events: seg_events,
             bytes: bytes.freeze(),
+            raw_moof_mdat: raw_buf.freeze(),
         }));
         self.msn += 1;
     }

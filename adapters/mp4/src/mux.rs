@@ -1,4 +1,4 @@
-mod boxes;
+pub(crate) mod boxes;
 mod file;
 mod fragment;
 mod timing;

@@ -84,6 +84,8 @@ pub enum HlsClientError {
     MissingSegment { msn: u64 },
     #[error("missing HLS partial segment (MSN {msn}, part {part})")]
     MissingPart { msn: u64, part: u32 },
+    #[error("HLS stream is encrypted ({method}) and no CENC decryption keys were supplied")]
+    EncryptedStream { method: String },
 }
 
 pub type HlsClientResult<T> = Result<T, HlsClientError>;
@@ -120,6 +122,7 @@ impl Diagnostic for HlsClientError {
             Self::MissingPart { msn, part } => {
                 reason!("hls.missing_part", msn = *msn, part = *part)
             }
+            Self::EncryptedStream { .. } => reason!("hls.encrypted_stream"),
         })
     }
 }

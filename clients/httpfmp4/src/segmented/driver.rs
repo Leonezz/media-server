@@ -48,6 +48,7 @@ pub enum ManifestFetchOutcome {
 pub enum SegmentKind {
     Initialization,
     Media,
+    Subtitle,
 }
 
 #[derive(Debug)]
@@ -247,6 +248,164 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         }
     }
 
+    /// Fetch a non-manifest text sidecar (for example a WebVTT subtitle playlist or segment)
+    /// without firing [`WireTap::on_manifest`].
+    pub async fn fetch_text(
+        &mut self,
+        url: &Url,
+        accept: &'static str,
+    ) -> HttpFmp4ClientResult<ManifestFetchOutcome> {
+        let idle = self.config.idle_timeout;
+        let request = self.source.fetch(
+            ResourceRequest {
+                url,
+                kind: ResourceKind::Manifest,
+                accept,
+                extra_headers: self.config.extra_headers,
+            },
+            self.tap.clone(),
+        );
+        let operation = async {
+            let response = timeout(idle, request)
+                .await
+                .map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(idle))??;
+            let (final_url, mut conn) = response.into_manifest()?;
+            let body = read_manifest(&mut conn, self.config.max_manifest_bytes, idle).await?;
+            Ok(ManifestFetchOutcome::Ok { final_url, body })
+        };
+        match wait_with_delivery(
+            operation,
+            false,
+            &mut self.delivery,
+            self.config.session,
+            &mut self.controls,
+            &mut self.state,
+        )
+        .await?
+        {
+            Wait::Done(result) => result,
+            Wait::Stopped => Ok(ManifestFetchOutcome::Stopped),
+            Wait::LayerSwitch => Ok(ManifestFetchOutcome::LayerSwitchInterrupted),
+        }
+    }
+
+    /// Fetch an exact byte range requiring HTTP `206 Partial Content`. Rejects `200 OK`
+    /// full-object responses so `<SegmentBase>` requests never silently pull an entire archive.
+    pub async fn fetch_range_206(
+        &mut self,
+        url: &Url,
+        range: ByteSliceRange,
+    ) -> HttpFmp4ClientResult<Option<Bytes>> {
+        let len = usize::try_from(range.length).map_err(|_| {
+            ClientUtilsError::HttpProtocol("BYTERANGE length exceeds addressable memory".into())
+        })?;
+        let start = usize::try_from(range.offset).map_err(|_| {
+            ClientUtilsError::HttpProtocol("BYTERANGE offset exceeds addressable memory".into())
+        })?;
+        let end = start.checked_add(len).ok_or_else(|| {
+            ClientUtilsError::HttpProtocol("BYTERANGE start+length overflow".into())
+        })?;
+        let max_bytes = self.config.max_segment_bytes;
+        if len > max_bytes {
+            return Err(
+                ClientUtilsError::HttpProtocol(HttpProtocolError::BodyLimit { limit: max_bytes })
+                    .into(),
+            );
+        }
+        let idle = self.config.idle_timeout;
+        let request = self.source.fetch(
+            ResourceRequest {
+                url,
+                kind: ResourceKind::Segment { range: Some(range) },
+                accept: self.config.segment_accept,
+                extra_headers: self.config.extra_headers,
+            },
+            self.tap.clone(),
+        );
+        let operation = async {
+            let response = timeout(idle, request)
+                .await
+                .map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(idle))??;
+            let mut conn = match response {
+                ResourceResponse::Range(body) => body,
+                ResourceResponse::Complete { .. } => {
+                    return Err(HttpFmp4ClientError::UnexpectedHttpStatus { status: 200 });
+                }
+                ResourceResponse::Rejected(404) => return Ok(None),
+                ResourceResponse::Rejected(status) => {
+                    return Err(HttpFmp4ClientError::UnexpectedHttpStatus { status });
+                }
+            };
+            let mut acc = BytesMut::with_capacity(len.min(64 * 1024));
+            loop {
+                let next = timeout(idle, conn.next_chunk())
+                    .await
+                    .map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(idle))??;
+                let Some(chunk) = next else {
+                    break;
+                };
+                if acc.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(
+                        ClientUtilsError::HttpProtocol(HttpProtocolError::BodyLimit {
+                            limit: max_bytes,
+                        })
+                        .into(),
+                    );
+                }
+                acc.extend_from_slice(&chunk);
+            }
+            if acc.len() != len {
+                return Err(
+                    ClientUtilsError::HttpProtocol(HttpProtocolError::RangeLength {
+                        status: 206,
+                        actual: acc.len(),
+                        start,
+                        end,
+                    })
+                    .into(),
+                );
+            }
+            Ok(Some(acc.freeze()))
+        };
+        match wait_with_delivery(
+            operation,
+            false,
+            &mut self.delivery,
+            self.config.session,
+            &mut self.controls,
+            &mut self.state,
+        )
+        .await?
+        {
+            Wait::Done(result) => result,
+            Wait::Stopped => Ok(None),
+            Wait::LayerSwitch => Err(ClientUtilsError::Cancelled.into()),
+        }
+    }
+
+    /// Offer an out-of-band timed metadata or subtitle frame through the shared [`DeliveryDriver`].
+    pub async fn offer_metadata(
+        &mut self,
+        frame: media_core::MediaFrame,
+        now: std::time::Instant,
+        sequencer: &mut client_utils::tap::TapSequencer,
+    ) -> ClientUtilsResult<bool> {
+        self.batch.clear();
+        self.batch.push(SequencedMediaFrame {
+            frame_seq: sequencer.next_frame_seq(),
+            received_at: now,
+            frame,
+        });
+        super::offer_frames_bounded(
+            &mut self.delivery,
+            &mut self.batch,
+            self.config.session,
+            &mut self.controls,
+            &mut self.state,
+        )
+        .await
+    }
+
     /// A successful HTTP response commits progress only after the expected
     /// initialization or media evidence and a complete box boundary.
     pub async fn segment(
@@ -254,13 +413,43 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         url: &Url,
         byte_range: Option<ByteSliceRange>,
         kind: SegmentKind,
+        input: TrackInput<'_>,
+    ) -> HttpFmp4ClientResult<SegmentStreamOutcome> {
+        self.segment_with_range_policy(url, byte_range, false, kind, input)
+            .await
+    }
+
+    /// Like [`Self::segment`], but strictly requires HTTP `206 Partial Content` for the
+    /// requested byte range (rejecting `200 OK` full-file responses).
+    pub async fn segment_strict_range(
+        &mut self,
+        url: &Url,
+        byte_range: ByteSliceRange,
+        kind: SegmentKind,
+        input: TrackInput<'_>,
+    ) -> HttpFmp4ClientResult<SegmentStreamOutcome> {
+        self.segment_with_range_policy(url, Some(byte_range), true, kind, input)
+            .await
+    }
+
+    /// Fetch an initialization, media, or subtitle segment with an explicit `206 Partial Content`
+    /// requirement policy so callers can keep a single async await point.
+    pub async fn segment_with_range_policy(
+        &mut self,
+        url: &Url,
+        byte_range: Option<ByteSliceRange>,
+        require_partial_206: bool,
+        kind: SegmentKind,
         mut input: TrackInput<'_>,
     ) -> HttpFmp4ClientResult<SegmentStreamOutcome> {
         input.continuation.start_probe(
             tokio::time::Instant::now().into_std(),
             self.config.session.delivery.limits(),
         );
-        match self.read_segment(url, byte_range, kind, &mut input).await {
+        match self
+            .read_segment(url, byte_range, require_partial_206, kind, &mut input)
+            .await
+        {
             // The active decoder is still usable until the candidate has
             // emitted its first access point. Never absorb a Sink failure.
             Err(SegmentFailure::Response(err)) if !input.continuation.active() => {
@@ -278,6 +467,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         &mut self,
         url: &Url,
         byte_range: Option<ByteSliceRange>,
+        require_partial_206: bool,
         kind: SegmentKind,
         input: &mut TrackInput<'_>,
     ) -> Result<SegmentStreamOutcome, SegmentFailure> {
@@ -326,13 +516,18 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         // A source may return an entire object or exactly the requested
         // range. Capture and demux must select the same bytes in either case.
         let (mut conn, partial, window) = match (response, expected_range) {
+            (ResourceResponse::Complete { .. }, Some(_)) if require_partial_206 => {
+                return Err(HttpFmp4ClientError::UnexpectedHttpStatus { status: 200 }.into());
+            }
             (ResourceResponse::Complete { body, .. }, range) => (
                 body,
                 false,
                 range.map_or(0..usize::MAX, |(lo, hi, _)| lo..hi),
             ),
             (ResourceResponse::Range(body), Some((_, _, len))) => (body, true, 0..len),
-            (ResourceResponse::Rejected(404), _) if kind == SegmentKind::Media => {
+            (ResourceResponse::Rejected(404), _)
+                if matches!(kind, SegmentKind::Media | SegmentKind::Subtitle) =>
+            {
                 return Ok(SegmentStreamOutcome::Missing);
             }
             (ResourceResponse::Range(_), None) => {
@@ -542,6 +737,9 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
                 if input.demux.fragments_received() <= fragments_before
                     || input.demux.media_samples_received() <= samples_before =>
             {
+                Ok(SegmentStreamOutcome::Missing)
+            }
+            SegmentKind::Subtitle if input.demux.fragments_received() <= fragments_before => {
                 Ok(SegmentStreamOutcome::Missing)
             }
             _ => Ok(SegmentStreamOutcome::Completed),

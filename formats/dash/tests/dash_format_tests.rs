@@ -175,8 +175,10 @@ fn static_vod_mpd_roundtrip() {
             start: Some(IsoDuration::try_from_secs_f64(0.0).unwrap()),
             duration: Some(IsoDuration::try_from_secs_f64(12.5).unwrap()),
             base_url: None,
+            segment_base: None,
             segment_template: None,
             service_descriptions: Vec::new(),
+            event_streams: Vec::new(),
             adaptation_sets: vec![AdaptationSet {
                 id: Some(0),
                 content_type: Some(ContentType::Video),
@@ -185,10 +187,14 @@ fn static_vod_mpd_roundtrip() {
                 frame_rate: None,
                 audio_sampling_rate: None,
                 audio_channel_configurations: Vec::new(),
+                content_protections: Vec::new(),
+                roles: Vec::new(),
+                inband_event_streams: Vec::new(),
                 segment_alignment: Some(true),
                 start_with_sap: Some(1),
                 lang: Some("und".to_owned()),
                 base_url: None,
+                segment_base: None,
                 segment_template: Some(SegmentTemplate {
                     timescale: 1000,
                     has_timescale: true,
@@ -214,7 +220,10 @@ fn static_vod_mpd_roundtrip() {
                         frame_rate: Some("30/1".to_owned()),
                         audio_sampling_rate: None,
                         audio_channel_configurations: Vec::new(),
+                        content_protections: Vec::new(),
+                        inband_event_streams: Vec::new(),
                         base_url: None,
+                        segment_base: None,
                         segment_template: None,
                     },
                     Representation {
@@ -227,7 +236,10 @@ fn static_vod_mpd_roundtrip() {
                         frame_rate: None,
                         audio_sampling_rate: Some(AudioSamplingRate::Single(48_000)),
                         audio_channel_configurations: Vec::new(),
+                        content_protections: Vec::new(),
+                        inband_event_streams: Vec::new(),
                         base_url: None,
+                        segment_base: None,
                         segment_template: None,
                     },
                 ],
@@ -273,8 +285,10 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
             start: Some(IsoDuration::try_from_secs_f64(0.0).unwrap()),
             duration: None,
             base_url: None,
+            segment_base: None,
             segment_template: None,
             service_descriptions: Vec::new(),
+            event_streams: Vec::new(),
             adaptation_sets: vec![AdaptationSet {
                 id: Some(0),
                 content_type: Some(ContentType::Video),
@@ -283,10 +297,14 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
                 frame_rate: None,
                 audio_sampling_rate: None,
                 audio_channel_configurations: Vec::new(),
+                content_protections: Vec::new(),
+                roles: Vec::new(),
+                inband_event_streams: Vec::new(),
                 segment_alignment: Some(true),
                 start_with_sap: Some(1),
                 lang: None,
                 base_url: None,
+                segment_base: None,
                 segment_template: None,
                 representations: vec![
                     Representation {
@@ -299,7 +317,10 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
                         frame_rate: None,
                         audio_sampling_rate: None,
                         audio_channel_configurations: Vec::new(),
+                        content_protections: Vec::new(),
+                        inband_event_streams: Vec::new(),
                         base_url: Some("layers/high/".to_owned()),
+                        segment_base: None,
                         segment_template: Some(SegmentTemplate {
                             timescale: 1000,
                             has_timescale: true,
@@ -337,7 +358,10 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
                         frame_rate: None,
                         audio_sampling_rate: None,
                         audio_channel_configurations: Vec::new(),
+                        content_protections: Vec::new(),
+                        inband_event_streams: Vec::new(),
                         base_url: Some("layers/low/".to_owned()),
+                        segment_base: None,
                         segment_template: Some(SegmentTemplate {
                             timescale: 1000,
                             has_timescale: true,
@@ -2586,5 +2610,154 @@ fn inspect_report_separates_verified_iso_semantics_from_schema_syntax_and_terms(
             .semantics()
             .refs()
             .any(|r| r.spec == &media_standards::RFC6381)
+    );
+}
+
+#[test]
+fn cenc_roles_events_and_segment_base_roundtrip_and_inspect() {
+    use dash_formats::types::{
+        ContentProtection, DashByteRange, DashEvent, EventStream, InbandEventStream, Role,
+        SegmentBase, SegmentInitialization,
+    };
+
+    let mpd = Mpd {
+        mpd_type: MpdType::Static,
+        profiles: "urn:mpeg:dash:profile:isoff-on-demand:2011".to_owned(),
+        min_buffer_time: IsoDuration::try_from_secs_f64(2.0).unwrap(),
+        media_presentation_duration: Some(IsoDuration::try_from_secs_f64(10.0).unwrap()),
+        availability_start_time: None,
+        publish_time: None,
+        minimum_update_period: None,
+        time_shift_buffer_depth: None,
+        suggested_presentation_delay: None,
+        base_url: None,
+        service_descriptions: Vec::new(),
+        utc_timings: Vec::new(),
+        periods: vec![Period {
+            id: Some("p0".to_owned()),
+            start: Some(IsoDuration::try_from_secs_f64(0.0).unwrap()),
+            duration: None,
+            base_url: None,
+            service_descriptions: Vec::new(),
+            segment_base: Some(SegmentBase {
+                timescale: Some(90_000),
+                presentation_time_offset: None,
+                index_range: None,
+                index_range_exact: None,
+                initialization: None,
+            }),
+            segment_template: None,
+            event_streams: vec![EventStream {
+                scheme_id_uri: "urn:scte:scte35:2013:bin".to_owned(),
+                value: Some("1".to_owned()),
+                timescale: Some(90_000),
+                events: vec![DashEvent {
+                    id: Some("ev1".to_owned()),
+                    presentation_time: Some(90_000),
+                    duration: Some(270_000),
+                    content: Some("/DAx".to_owned()),
+                }],
+            }],
+            adaptation_sets: vec![AdaptationSet {
+                id: Some(1),
+                content_type: Some(ContentType::Video),
+                mime_type: Some("video/mp4".to_owned()),
+                codecs: Some("avc1.64001f".to_owned()),
+                frame_rate: None,
+                audio_sampling_rate: None,
+                audio_channel_configurations: Vec::new(),
+                content_protections: vec![ContentProtection {
+                    scheme_id_uri: "urn:mpeg:dash:mp4protection:2011".to_owned(),
+                    value: Some("cenc".to_owned()),
+                    default_kid: Some("00112233-4455-6677-8899-aabbccddeeff".to_owned()),
+                    pssh: Some("AAAA".to_owned()),
+                }],
+                roles: vec![Role {
+                    scheme_id_uri: "urn:mpeg:dash:role:2011".to_owned(),
+                    value: Some("main".to_owned()),
+                }],
+                inband_event_streams: vec![InbandEventStream {
+                    scheme_id_uri: "urn:scte:scte35:2013:bin".to_owned(),
+                    value: Some("1".to_owned()),
+                }],
+                segment_alignment: Some(true),
+                start_with_sap: Some(1),
+                lang: None,
+                base_url: Some("video.mp4".to_owned()),
+                segment_base: None,
+                segment_template: None,
+                representations: vec![Representation {
+                    id: "v0".to_owned(),
+                    bandwidth: 1_500_000,
+                    codecs: None,
+                    mime_type: None,
+                    width: Some(1280),
+                    height: Some(720),
+                    frame_rate: None,
+                    audio_sampling_rate: None,
+                    audio_channel_configurations: Vec::new(),
+                    content_protections: Vec::new(),
+                    inband_event_streams: Vec::new(),
+                    base_url: None,
+                    segment_base: Some(SegmentBase {
+                        timescale: None,
+                        presentation_time_offset: Some(0),
+                        index_range: Some(DashByteRange::try_new(800, 919).unwrap()),
+                        index_range_exact: Some(true),
+                        initialization: Some(SegmentInitialization {
+                            source_url: None,
+                            range: Some(DashByteRange::try_new(0, 799).unwrap()),
+                        }),
+                    }),
+                    segment_template: None,
+                }],
+            }],
+        }],
+    };
+    let xml = mpd.try_to_xml().unwrap();
+    assert!(xml.contains(r#"xmlns:cenc="urn:mpeg:cenc:2013""#));
+    assert!(xml.contains(r#"cenc:default_KID="00112233-4455-6677-8899-aabbccddeeff""#));
+    assert!(xml.contains("<cenc:pssh>AAAA</cenc:pssh>"));
+    let report = Mpd::inspect_text(&xml);
+    assert!(report.is_ok(), "tree:\n{}", report.tree);
+    assert_eq!(report.parsed.unwrap(), mpd);
+
+    let kid_node = report
+        .tree
+        .find_by_path("period[0].adaptation_sets[0].content_protections[0].default_kid")
+        .unwrap();
+    assert_eq!(
+        &xml[kid_node.span.byte_range()],
+        "00112233-4455-6677-8899-aabbccddeeff"
+    );
+    let idx_end = report
+        .tree
+        .find_by_path(
+            "period[0].adaptation_sets[0].representations[0].segment_base.index_range.end",
+        )
+        .unwrap();
+    assert_eq!(&xml[idx_end.span.byte_range()], "919");
+
+    let resolved = SegmentBase::resolve_hierarchy(
+        mpd.periods[0].segment_base.as_ref(),
+        mpd.periods[0].adaptation_sets[0].segment_base.as_ref(),
+        mpd.periods[0].adaptation_sets[0].representations[0]
+            .segment_base
+            .as_ref(),
+    )
+    .unwrap();
+    assert_eq!(resolved.timescale, Some(90_000));
+    assert_eq!(
+        resolved.index_range,
+        Some(DashByteRange::try_new(800, 919).unwrap())
+    );
+
+    // Validation rejections
+    assert!(DashByteRange::parse("100-50").is_err());
+    assert!(
+        parse_mpd(r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><Representation id="v" bandwidth="1"><SegmentBase indexRange="99-10"/></Representation></AdaptationSet></Period></MPD>"#).is_err()
+    );
+    assert!(
+        parse_mpd(r#"<MPD profiles="p" minBufferTime="PT1S"><Period><EventStream schemeIdUri="urn:x" timescale="0"/></Period></MPD>"#).is_err()
     );
 }

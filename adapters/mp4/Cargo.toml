@@ -11,7 +11,9 @@ crate-type = ["lib"]
 
 [dependencies]
 yams-diagnostics = { workspace = true, features = ["macros"] }
+aes = { workspace = true }
 bytes = { workspace = true }
+ctr = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
@@ -26,6 +28,7 @@ codec-opus = { workspace = true }
 codec-vp8 = { workspace = true }
 media-core = { workspace = true }
 mp4-formats = { workspace = true }
+webvtt-formats = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]

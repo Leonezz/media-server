@@ -20,6 +20,7 @@ use crate::{
 pub enum FragmentTrackKind {
     Video,
     Audio,
+    Subtitle,
 }
 
 #[derive(Debug, Clone)]
@@ -72,7 +73,18 @@ pub fn resolve_moof_samples(
     audio: Option<&mut TrackFragmentDefaults>,
     all_trex: &[TrackExtendsBox],
 ) -> Mp4AdapterResult<Vec<FragmentSample>> {
-    let mut selected = [video, audio];
+    resolve_moof_samples_with_subtitle(moof, moof_offset, video, audio, None, all_trex)
+}
+
+pub(crate) fn resolve_moof_samples_with_subtitle(
+    moof: &MovieFragmentBox,
+    moof_offset: u64,
+    video: Option<&mut TrackFragmentDefaults>,
+    audio: Option<&mut TrackFragmentDefaults>,
+    subtitle: Option<&mut TrackFragmentDefaults>,
+    all_trex: &[TrackExtendsBox],
+) -> Mp4AdapterResult<Vec<FragmentSample>> {
+    let mut selected = [video, audio, subtitle];
     for (id, kind) in essential_groups(moof) {
         if let Some(track) = selected.iter_mut().flatten().find(|t| t.track_id == id) {
             track.unsupported_essential_group.get_or_insert(kind);
@@ -95,13 +107,16 @@ pub fn resolve_moof_samples(
 pub(crate) fn resolve_selected_samples<'a>(
     moof: &MovieFragmentBox,
     moof_offset: u64,
-    selected: [Option<&'a mut TrackFragmentDefaults>; 2],
+    selected: [Option<&'a mut TrackFragmentDefaults>; 3],
     alternates: impl Iterator<Item = &'a mut TrackFragmentDefaults>,
     all_trex: &[TrackExtendsBox],
 ) -> Mp4AdapterResult<Vec<FragmentSample>> {
     let alternates: HashMap<_, _> = alternates.map(|track| (track.track_id, track)).collect();
     let tracks = || selected.iter().filter_map(Option::as_deref);
     let mut out = Vec::new();
+    let video_id = selected[0].as_ref().map(|v| v.track_id);
+    let audio_id = selected[1].as_ref().map(|a| a.track_id);
+    let sub_id = selected[2].as_ref().map(|s| s.track_id);
     let next = resolve_layout(
         moof,
         moof_offset,
@@ -110,15 +125,16 @@ pub(crate) fn resolve_selected_samples<'a>(
         |id| alternates.get(&id).map(|t| &**t),
         true,
         |record| {
+            let kind = if video_id == Some(record.track_id) {
+                FragmentTrackKind::Video
+            } else if audio_id == Some(record.track_id) {
+                FragmentTrackKind::Audio
+            } else {
+                debug_assert_eq!(sub_id, Some(record.track_id));
+                FragmentTrackKind::Subtitle
+            };
             out.push(FragmentSample {
-                kind: if selected[0]
-                    .as_ref()
-                    .is_some_and(|v| v.track_id == record.track_id)
-                {
-                    FragmentTrackKind::Video
-                } else {
-                    FragmentTrackKind::Audio
-                },
+                kind,
                 sample: record.sample,
                 flags_explicit: record.flags_explicit,
             })

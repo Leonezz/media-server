@@ -59,6 +59,7 @@ pub struct HttpFmp4DemuxEngine {
     init_boxes_received: u64,
     fragments_received: u64,
     media_samples_received: u64,
+    subtitle_samples_received: u64,
     frames_emitted: u64,
     bytes_received: u64,
     raw_frames: Vec<MediaFrame>,
@@ -104,6 +105,7 @@ impl HttpFmp4DemuxEngine {
             init_boxes_received: 0,
             fragments_received: 0,
             media_samples_received: 0,
+            subtitle_samples_received: 0,
             frames_emitted: 0,
             bytes_received: 0,
             raw_frames: Vec::with_capacity(16),
@@ -280,6 +282,11 @@ impl HttpFmp4DemuxEngine {
     }
 
     #[inline]
+    pub fn subtitle_samples_received(&self) -> u64 {
+        self.subtitle_samples_received
+    }
+
+    #[inline]
     pub fn frames_emitted(&self) -> u64 {
         self.frames_emitted
     }
@@ -301,6 +308,7 @@ impl HttpFmp4DemuxEngine {
         self.init_boxes_received += candidate.init_boxes_received;
         self.fragments_received += candidate.fragments_received;
         self.media_samples_received += candidate.media_samples_received;
+        self.subtitle_samples_received += candidate.subtitle_samples_received;
         self.frames_emitted += candidate.frames_emitted;
         self.bytes_received += candidate.bytes_received;
     }
@@ -513,8 +521,14 @@ impl HttpFmp4DemuxEngine {
         );
 
         for frame in &self.raw_frames {
-            if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
-                self.media_samples_received += 1;
+            match frame {
+                MediaFrame::Video { .. } | MediaFrame::Audio { .. } => {
+                    self.media_samples_received += 1;
+                }
+                MediaFrame::Metadata { metadata, .. } if metadata.subtitle.is_some() => {
+                    self.subtitle_samples_received += 1;
+                }
+                _ => {}
             }
         }
         let mut drained = self.raw_frames.drain(..);

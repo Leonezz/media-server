@@ -108,6 +108,7 @@ async fn cmaf_ingest_post_and_httpfmp4_pull_roundtrip_with_observability() {
         auth: AdmissionService::local_development(),
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
+        vod_archive: None,
         httpfmp4_config: Default::default(),
         httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     });
@@ -209,6 +210,7 @@ async fn grant_expiry_during_lookahead_aborts_fmp4_and_flv_and_ended_non_part_hl
         video_dimensions: Some((320, 180)),
         has_video: true,
         has_audio: false,
+        cenc: None,
     });
     let live_pre_part =
         win.render_hls_media_playlist(250_000_000, 2_000_000_000, 10_000_000_000, "", "");
@@ -226,7 +228,9 @@ async fn grant_expiry_during_lookahead_aborts_fmp4_and_flv_and_ended_non_part_hl
         duration_ns: 2_000_000_000,
         independent: true,
         parts: Vec::new(),
+        events: Vec::new(),
         bytes: Bytes::from_static(b"seg0"),
+        raw_moof_mdat: Bytes::from_static(b"seg0"),
     });
     win.mark_ended();
     let ended_no_parts =

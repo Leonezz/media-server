@@ -18,7 +18,9 @@ yams-diagnostics = { workspace = true, features = ["macros"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
 tokio-util = { workspace = true }
+tracing = { workspace = true }
 url = { workspace = true }
+wire-codec = { workspace = true }
 
 client-utils = { workspace = true, default-features = false, features = ["media-sink"] }
 hls-formats = { workspace = true }
@@ -27,11 +29,12 @@ media-core = { workspace = true }
 mp4-adapter = { workspace = true }
 mpegts-adapter = { workspace = true }
 mpegts-formats = { workspace = true }
+scte35-formats = { workspace = true }
+webvtt-formats = { workspace = true }
 
 [dev-dependencies]
 yams-diagnostics = { workspace = true, features = ["test-support"] }
 tracing-subscriber = { workspace = true }
-tracing = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 client-utils = { workspace = true, features = ["test-support"] }
 codec-common = { workspace = true }
@@ -43,4 +46,3 @@ mp4-formats = { workspace = true }
 server-utils = { workspace = true }
 stream-center = { workspace = true, features = ["test-support"] }
 stream-types = { workspace = true }
-wire-codec = { workspace = true }

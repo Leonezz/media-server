@@ -122,6 +122,7 @@ fn classify_line<'a>(raw: &'a str) -> Line<'a> {
         _ if !raw.starts_with('#') => Record::Uri,
         _ => match raw.split_once(':') {
             Some(("#EXT-X-VERSION", value)) => Record::Version(value.trim()),
+            Some(("#EXT-X-SESSION-KEY", _)) => Record::Master(Master::SessionKey),
             Some(("#EXT-X-MEDIA", _)) => Record::Master(Master::Rendition),
             Some(("#EXT-X-STREAM-INF", attrs)) => Record::Master(Master::Variant(attrs)),
             Some(("#EXT-X-TARGETDURATION", value)) => {
@@ -137,6 +138,8 @@ fn classify_line<'a>(raw: &'a str) -> Line<'a> {
             Some(("#EXT-X-SERVER-CONTROL", _)) => Record::Media(Media::ServerControl),
             Some(("#EXT-X-PART-INF", _)) => Record::Media(Media::PartInf),
             Some(("#EXT-X-SKIP", _)) => Record::Media(Media::Skip),
+            Some(("#EXT-X-KEY", _)) => Record::Media(Media::Key),
+            Some(("#EXT-X-DATERANGE", _)) => Record::Media(Media::DateRange),
             Some(("#EXT-X-MAP", _)) => Record::Media(Media::Map),
             Some(("#EXT-X-GAP", value)) => Record::Media(Media::Gap(Some(value))),
             Some(("#EXT-X-PROGRAM-DATE-TIME", value)) => {

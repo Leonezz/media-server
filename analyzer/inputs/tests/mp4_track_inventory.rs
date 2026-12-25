@@ -168,6 +168,9 @@ fn single_stbl(
             sdtp: None,
             sbgp: Vec::new(),
             sgpd: Vec::new(),
+            saiz: Vec::new(),
+            saio: Vec::new(),
+            senc: None,
         };
     }
     SampleTableBox {
@@ -203,6 +206,9 @@ fn single_stbl(
         sdtp: None,
         sbgp: Vec::new(),
         sgpd: Vec::new(),
+        saiz: Vec::new(),
+        saio: Vec::new(),
+        senc: None,
     }
 }
 
@@ -711,6 +717,9 @@ fn two_supported_audio_tracks_preserve_both_without_duplicates_or_phantom_frames
                     sdtp: None,
                     sbgp: Vec::new(),
                     sgpd: Vec::new(),
+                    saiz: Vec::new(),
+                    saio: Vec::new(),
+                    senc: None,
                 },
             ),
             make_track(
@@ -1396,6 +1405,9 @@ fn movie_with_large_first_track(second: SampleTableBox) -> MovieBox {
         sdtp: None,
         sbgp: Vec::new(),
         sgpd: Vec::new(),
+        saiz: Vec::new(),
+        saio: Vec::new(),
+        senc: None,
     };
     MovieBox {
         mvhd: MovieHeaderBox {

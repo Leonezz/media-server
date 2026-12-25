@@ -20,6 +20,7 @@ fn master_playlist_roundtrip_with_quoted_codecs_and_audio_rendition() {
     let master = MasterPlaylist {
         version: Some(7),
         independent_segments: true,
+        session_keys: Vec::new(),
         media: vec![MediaRendition {
             media_type: MediaType::Audio,
             group_id: "audio-grp".to_owned(),
@@ -27,6 +28,8 @@ fn master_playlist_roundtrip_with_quoted_codecs_and_audio_rendition() {
             language: Some("und".to_owned()),
             default: true,
             autoselect: true,
+            forced: false,
+            characteristics: None,
             channels: Some("2".to_owned()),
             uri: Some("audio/index.m3u8".to_owned()),
         }],
@@ -41,6 +44,7 @@ fn master_playlist_roundtrip_with_quoted_codecs_and_audio_rendition() {
                 }),
                 frame_rate: Some(30.0),
                 audio: Some("audio-grp".to_owned()),
+                subtitles: None,
                 uri: "layers/high/index.m3u8".to_owned(),
             },
             VariantStream {
@@ -53,6 +57,7 @@ fn master_playlist_roundtrip_with_quoted_codecs_and_audio_rendition() {
                 }),
                 frame_rate: None,
                 audio: None,
+                subtitles: None,
                 uri: "layers/low/index.m3u8".to_owned(),
             },
         ],
@@ -85,6 +90,7 @@ fn ll_hls_media_playlist_roundtrip_with_parts_trailing_hints_and_reports() {
         part_inf: Some(PartInf { part_target: 0.25 }),
         skip: None,
         init_map: None,
+        date_ranges: Vec::new(),
         segments: vec![
             MediaSegment {
                 sequence: 10,
@@ -99,6 +105,7 @@ fn ll_hls_media_playlist_roundtrip_with_parts_trailing_hints_and_reports() {
                 gap: false,
                 program_date_time: Some("2026-12-14T16:00:00Z".to_owned()),
                 init_map: Some(init.clone()),
+                keys: Vec::new(),
                 parts: vec![
                     PartialSegment {
                         uri: "part_10_0.m4s".to_owned(),
@@ -126,6 +133,7 @@ fn ll_hls_media_playlist_roundtrip_with_parts_trailing_hints_and_reports() {
                 gap: true,
                 program_date_time: None,
                 init_map: None,
+                keys: Vec::new(),
                 parts: vec![PartialSegment {
                     uri: "part_11_0.m4s".to_owned(),
                     duration: 0.25,
@@ -135,6 +143,7 @@ fn ll_hls_media_playlist_roundtrip_with_parts_trailing_hints_and_reports() {
                 }],
             },
         ],
+        trailing_keys: Vec::new(),
         trailing_init_map: None,
         trailing_discontinuity: false,
         trailing_parts: vec![PartialSegment {
@@ -215,7 +224,9 @@ fn startup_ll_hls_playlist_preserves_init_map_before_first_completed_segment() {
             uri: "init.mp4".to_owned(),
             byte_range: None,
         }),
+        date_ranges: Vec::new(),
         segments: Vec::new(),
+        trailing_keys: Vec::new(),
         trailing_init_map: None,
         trailing_discontinuity: false,
         trailing_parts: vec![PartialSegment {
@@ -270,6 +281,7 @@ fn standalone_substructures_and_wire_codec_roundtrip() {
     let playlist = HlsPlaylist::Master(MasterPlaylist {
         version: Some(7),
         independent_segments: true,
+        session_keys: Vec::new(),
         media: Vec::new(),
         variants: vec![VariantStream {
             bandwidth: 1_200_000,
@@ -281,6 +293,7 @@ fn standalone_substructures_and_wire_codec_roundtrip() {
             }),
             frame_rate: None,
             audio: None,
+            subtitles: None,
             uri: "stream.m3u8".to_owned(),
         }],
     });
@@ -297,6 +310,7 @@ fn serializer_rejects_and_sanitizes_quotes_and_control_chars() {
     let malicious_master = MasterPlaylist {
         version: Some(7),
         independent_segments: true,
+        session_keys: Vec::new(),
         media: vec![MediaRendition {
             media_type: MediaType::Audio,
             group_id: "g\"\n#EXT-X-FAKE:1".to_owned(),
@@ -304,6 +318,8 @@ fn serializer_rejects_and_sanitizes_quotes_and_control_chars() {
             language: Some("en\"".to_owned()),
             default: false,
             autoselect: false,
+            forced: false,
+            characteristics: None,
             channels: None,
             uri: Some("audio\".m3u8\n#EXT".to_owned()),
         }],
@@ -314,6 +330,7 @@ fn serializer_rejects_and_sanitizes_quotes_and_control_chars() {
             resolution: None,
             frame_rate: None,
             audio: Some("g\"".to_owned()),
+            subtitles: None,
             uri: "sub.m3u8\n#EXT-X-FAKE:2".to_owned(),
         }],
     };
@@ -348,6 +365,7 @@ fn serializer_rejects_and_sanitizes_quotes_and_control_chars() {
             uri: "init\".mp4\n#EXT-X-ENDLIST".to_owned(),
             byte_range: None,
         }),
+        date_ranges: Vec::new(),
         segments: vec![MediaSegment {
             sequence: 1,
             duration: 2.0,
@@ -358,8 +376,10 @@ fn serializer_rejects_and_sanitizes_quotes_and_control_chars() {
             byte_range: None,
             program_date_time: None,
             init_map: None,
+            keys: Vec::new(),
             parts: Vec::new(),
         }],
+        trailing_keys: Vec::new(),
         trailing_init_map: None,
         trailing_discontinuity: false,
         trailing_parts: Vec::new(),

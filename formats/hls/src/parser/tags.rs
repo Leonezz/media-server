@@ -5,10 +5,196 @@ use super::attributes::{Attributes, float, positive_float, uint};
 use crate::{
     errors::HlsFormatError,
     types::{
-        InitMap, MediaRendition, MediaType, PartInf, PartialSegment, PreloadHint, PreloadHintType,
-        RenditionReport, ServerControl, SkipInfo,
+        DateRange, EncryptionKey, InitMap, KeyMethod, MediaRendition, MediaType, PartInf,
+        PartialSegment, PreloadHint, PreloadHintType, RenditionReport, ServerControl, SkipInfo,
+        parse_hex_iv_128, validate_hex_sequence,
     },
 };
+
+impl TextInspect for EncryptionKey {
+    type Error = HlsFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> Result<Self, Self::Error> {
+        let raw = c.remaining_str().trim();
+        let raw = raw
+            .strip_prefix("#EXT-X-SESSION-KEY:")
+            .or_else(|| raw.strip_prefix("#EXT-X-KEY:"))
+            .unwrap_or(raw);
+        let f = &Self::F;
+        let mut method = None;
+        let mut uri = None;
+        let mut iv = None;
+        let mut keyformat = None;
+        let mut keyformat_versions = None;
+        let mut attrs = Attributes::new(raw, f.unknown_attribute);
+
+        while let Some(attr) = attrs.next(c)? {
+            match attr.name {
+                "METHOD" => {
+                    method = Some(
+                        c.try_map_str(f.method, attr.value, KeyMethod::parse)
+                            .map_err(|e| e.at_byte(c.byte_offset_of(attr.value)))?,
+                    );
+                }
+                "URI" => uri = Some(attr.nonempty(c, f.uri)?),
+                "IV" => {
+                    iv = Some(
+                        c.try_map_str(f.iv, attr.value, |s| {
+                            let bytes = parse_hex_iv_128(s)?;
+                            Ok::<_, HlsFormatError>(bytes)
+                        })
+                        .map_err(|e| e.at_byte(c.byte_offset_of(attr.value)))?,
+                    );
+                }
+                "KEYFORMAT" => keyformat = Some(attr.nonempty(c, f.keyformat)?),
+                "KEYFORMATVERSIONS" => {
+                    keyformat_versions = Some(attr.nonempty(c, f.keyformat_versions)?);
+                }
+                _ => {
+                    attrs.unknown(c, attr);
+                }
+            }
+        }
+
+        let method = method.ok_or(HlsFormatError::MissingAttribute {
+            tag: "#EXT-X-KEY",
+            name: "METHOD",
+        })?;
+        if method == KeyMethod::None {
+            if uri.is_some() || iv.is_some() || keyformat.is_some() || keyformat_versions.is_some()
+            {
+                return Err(HlsFormatError::InvalidAttribute {
+                    name: "METHOD",
+                    detail: "METHOD=NONE must not carry URI, IV, KEYFORMAT, or KEYFORMATVERSIONS",
+                    byte_offset: c.byte_offset_of(raw),
+                });
+            }
+        } else if uri.is_none() {
+            return Err(HlsFormatError::MissingAttribute {
+                tag: "#EXT-X-KEY",
+                name: "URI",
+            });
+        }
+
+        Ok(EncryptionKey {
+            method,
+            uri,
+            iv,
+            keyformat,
+            keyformat_versions,
+        })
+    }
+}
+
+impl TextInspect for DateRange {
+    type Error = HlsFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> Result<Self, Self::Error> {
+        let raw = c.remaining_str().trim();
+        let raw = raw.strip_prefix("#EXT-X-DATERANGE:").unwrap_or(raw);
+        let f = &Self::F;
+        let mut id = None;
+        let mut class = None;
+        let mut start_date = None;
+        let mut end_date = None;
+        let mut duration = None;
+        let mut planned_duration = None;
+        let mut scte35_cmd = None;
+        let mut scte35_out = None;
+        let mut scte35_in = None;
+        let mut end_on_next = false;
+        let mut client_attributes = Vec::new();
+        let mut client_attr_idx = 0u32;
+        let mut attrs = Attributes::new(raw, f.unknown_attribute);
+
+        while let Some(attr) = attrs.next(c)? {
+            match attr.name {
+                "ID" => id = Some(attr.nonempty(c, f.id)?),
+                "CLASS" => class = Some(attr.nonempty(c, f.class)?),
+                "START-DATE" => start_date = Some(attr.nonempty(c, f.start_date)?),
+                "END-DATE" => end_date = Some(attr.nonempty(c, f.end_date)?),
+                "DURATION" => {
+                    duration = Some(float(c, f.duration, attr.value, "DURATION")?);
+                }
+                "PLANNED-DURATION" => {
+                    planned_duration = Some(float(
+                        c,
+                        f.planned_duration,
+                        attr.value,
+                        "PLANNED-DURATION",
+                    )?);
+                }
+                "SCTE35-CMD" => {
+                    scte35_cmd = Some(
+                        c.try_map_str(f.scte35_cmd, attr.value, |s| {
+                            validate_hex_sequence("SCTE35-CMD", s)?;
+                            Ok::<_, HlsFormatError>(s.to_owned())
+                        })
+                        .map_err(|e| e.at_byte(c.byte_offset_of(attr.value)))?,
+                    );
+                }
+                "SCTE35-OUT" => {
+                    scte35_out = Some(
+                        c.try_map_str(f.scte35_out, attr.value, |s| {
+                            validate_hex_sequence("SCTE35-OUT", s)?;
+                            Ok::<_, HlsFormatError>(s.to_owned())
+                        })
+                        .map_err(|e| e.at_byte(c.byte_offset_of(attr.value)))?,
+                    );
+                }
+                "SCTE35-IN" => {
+                    scte35_in = Some(
+                        c.try_map_str(f.scte35_in, attr.value, |s| {
+                            validate_hex_sequence("SCTE35-IN", s)?;
+                            Ok::<_, HlsFormatError>(s.to_owned())
+                        })
+                        .map_err(|e| e.at_byte(c.byte_offset_of(attr.value)))?,
+                    );
+                }
+                "END-ON-NEXT" => end_on_next = attr.yes_no(c, f.end_on_next)?,
+                name if name.starts_with("X-") => {
+                    c.record_str_indexed(f.client_attribute, client_attr_idx, attr.value);
+                    client_attr_idx += 1;
+                    client_attributes.push((name.to_owned(), attr.value.to_owned()));
+                }
+                _ => {
+                    attrs.unknown(c, attr);
+                }
+            }
+        }
+
+        let id = id.ok_or(HlsFormatError::MissingAttribute {
+            tag: "#EXT-X-DATERANGE",
+            name: "ID",
+        })?;
+        let start_date = start_date.ok_or(HlsFormatError::MissingAttribute {
+            tag: "#EXT-X-DATERANGE",
+            name: "START-DATE",
+        })?;
+        if end_on_next && class.is_none() {
+            return Err(HlsFormatError::MissingAttribute {
+                tag: "#EXT-X-DATERANGE",
+                name: "CLASS",
+            });
+        }
+
+        Ok(DateRange {
+            id,
+            class,
+            start_date,
+            end_date,
+            duration,
+            planned_duration,
+            scte35_cmd,
+            scte35_out,
+            scte35_in,
+            end_on_next,
+            client_attributes,
+        })
+    }
+}
 
 impl TextInspect for MediaRendition {
     type Error = HlsFormatError;
@@ -24,6 +210,8 @@ impl TextInspect for MediaRendition {
         let mut language = None;
         let mut default = false;
         let mut autoselect = false;
+        let mut forced = false;
+        let mut characteristics = None;
         let mut channels = None;
         let mut uri = None;
         let mut attrs = Attributes::new(raw, f.unknown_attribute);
@@ -41,6 +229,10 @@ impl TextInspect for MediaRendition {
                 "LANGUAGE" => language = Some(attr.quoted(c, f.language)?),
                 "DEFAULT" => default = attr.yes_no(c, f.default)?,
                 "AUTOSELECT" => autoselect = attr.yes_no(c, f.autoselect)?,
+                "FORCED" => forced = attr.yes_no(c, f.forced)?,
+                "CHARACTERISTICS" => {
+                    characteristics = Some(attr.quoted(c, f.characteristics)?);
+                }
                 "CHANNELS" => channels = Some(attr.channels(c, f.channels)?),
                 "URI" => uri = Some(attr.nonempty(c, f.uri)?),
                 _ => {
@@ -65,6 +257,8 @@ impl TextInspect for MediaRendition {
             language,
             default,
             autoselect,
+            forced,
+            characteristics,
             channels,
             uri,
         })

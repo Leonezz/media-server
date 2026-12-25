@@ -54,6 +54,161 @@ pub fn redacted_rtsp_message(raw: &[u8]) -> Option<(String, String)> {
     Some((summary, transcript))
 }
 
+/// Ingest a standalone WebVTT document with cue-level presentation timing and `TextInspect`.
+pub fn ingest_webvtt(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
+    use webvtt_formats::WebVttDocument;
+    use wire_codec::TextInspect;
+
+    let bytes = source.as_slice();
+    let text = std::str::from_utf8(bytes).ctx(AnalyzerError::TextEncoding, |error| {
+        frame!("analyzer.webvtt", bytes = bytes.len()).with_reason(reason!(
+            "webvtt.invalid_utf8",
+            byte_offset = error.valid_up_to()
+        ))
+    })?;
+
+    let report = WebVttDocument::inspect_text(text);
+    let track_id = TrackId(0);
+    let sig_id = SignalingId(0);
+    let doc_range = 0..bytes.len();
+    let track = MediaTrack {
+        id: track_id,
+        kind: TrackKind::Script,
+        codec: CodecKind::Unknown("WebVTT".to_owned()),
+        label: "WebVTT Subtitles".to_owned(),
+        timescale: 1000,
+        decoder_config: None,
+        width: None,
+        height: None,
+        sample_rate: None,
+        channels: None,
+        source_track_id: None,
+        init_packet: None,
+        container_info: None,
+    };
+
+    let mut draft = IngestDraft {
+        container_header_range: None,
+        tracks: vec![track],
+        ..Default::default()
+    };
+
+    match report.parsed {
+        Ok(doc) if !doc.cues.is_empty() => {
+            let summary = format!("WebVTT ({} cues)", doc.cues.len());
+            for (idx, cue) in doc.cues.iter().enumerate() {
+                let frame_id = FrameId(draft.frames.len() as u32);
+                let sub_id = SubUnitId(draft.sub_units.len() as u32);
+                let byte_range = report
+                    .tree
+                    .find_by_path(&format!("cue[{idx}]"))
+                    .map(|n| n.span.byte_range())
+                    .unwrap_or_else(|| doc_range.clone());
+                let cue_label = cue
+                    .id
+                    .as_deref()
+                    .map(|id| format!("WebVTT cue #{id}"))
+                    .unwrap_or_else(|| format!("WebVTT cue #{idx}"));
+                let dur_ms = cue.end_ms.saturating_sub(cue.start_ms);
+                draft.sub_units.push(SubUnit {
+                    id: sub_id,
+                    frame_id,
+                    kind: crate::units::WEBVTT_DOCUMENT,
+                    label: cue_label.clone(),
+                    byte_range: byte_range.clone(),
+                    inspect_target: crate::targets::WEBVTT_DOCUMENT,
+                });
+                draft.frames.push(MediaFrame {
+                    id: frame_id,
+                    track_id,
+                    index: idx,
+                    kind: FrameKind::Script,
+                    codec: CodecKind::Unknown("WebVTT".to_owned()),
+                    dts_ms: cue.start_ms.min(i64::MAX as u64) as i64,
+                    pts_ms: cue.start_ms.min(i64::MAX as u64) as i64,
+                    cts_ms: 0,
+                    duration_ms: Some(dur_ms.min(i64::MAX as u64) as i64),
+                    byte_range: byte_range.clone(),
+                    payload_range: byte_range,
+                    gop_index: 0,
+                    sub_units: vec![sub_id],
+                    packet_ids: Vec::new(),
+                    is_corrupted: false,
+                    is_error_propagated: false,
+                    summary: cue_label,
+                });
+            }
+            draft.signaling.push(SignalingEvent {
+                id: sig_id,
+                index: 0,
+                timestamp_us: 0,
+                direction: "SUB".to_owned(),
+                protocol: "WebVTT".to_owned(),
+                summary,
+                byte_range: doc_range,
+                frame_id: Some(FrameId(0)),
+                inspect_target: crate::targets::WEBVTT_DOCUMENT,
+                evidence: analyzer_core::SignalingEvidence::Metadata,
+            });
+        }
+        other => {
+            let (summary, corrupted) = match other {
+                Ok(_) => ("WebVTT (0 cues)".to_owned(), false),
+                Err(err) => (
+                    format!(
+                        "Invalid WebVTT ({})",
+                        err.diagnostic_or("webvtt.invalid").code()
+                    ),
+                    true,
+                ),
+            };
+            let frame_id = FrameId(0);
+            let sub_id = SubUnitId(0);
+            draft.sub_units.push(SubUnit {
+                id: sub_id,
+                frame_id,
+                kind: crate::units::WEBVTT_DOCUMENT,
+                label: summary.clone(),
+                byte_range: doc_range.clone(),
+                inspect_target: crate::targets::WEBVTT_DOCUMENT,
+            });
+            draft.frames.push(MediaFrame {
+                id: frame_id,
+                track_id,
+                index: 0,
+                kind: FrameKind::Script,
+                codec: CodecKind::Unknown("WebVTT".to_owned()),
+                dts_ms: 0,
+                pts_ms: 0,
+                cts_ms: 0,
+                duration_ms: None,
+                byte_range: doc_range.clone(),
+                payload_range: doc_range.clone(),
+                gop_index: 0,
+                sub_units: vec![sub_id],
+                packet_ids: Vec::new(),
+                is_corrupted: corrupted,
+                is_error_propagated: false,
+                summary: summary.clone(),
+            });
+            draft.signaling.push(SignalingEvent {
+                id: sig_id,
+                index: 0,
+                timestamp_us: 0,
+                direction: "SUB".to_owned(),
+                protocol: "WebVTT".to_owned(),
+                summary,
+                byte_range: doc_range,
+                frame_id: Some(frame_id),
+                inspect_target: crate::targets::WEBVTT_DOCUMENT,
+                evidence: analyzer_core::SignalingEvidence::Metadata,
+            });
+        }
+    }
+
+    Ok(draft)
+}
+
 /// Ingest a standalone SDP session description for TextInspect syntax inspection.
 pub fn ingest_sdp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();

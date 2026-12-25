@@ -15,7 +15,10 @@ use mp4_formats::{
 use wire_codec::{ByteWriter, WireEncode};
 
 use super::{MOVIE_TIMESCALE, MuxAudioConfig, MuxVideoConfig, VIDEO_TIMESCALE};
-use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
+use crate::{
+    cenc::CencProtectionConfig,
+    errors::{Mp4AdapterError, Mp4AdapterResult},
+};
 
 fn empty_sample_table(entry: SampleEntry) -> SampleTableBox {
     SampleTableBox {
@@ -44,12 +47,15 @@ fn empty_sample_table(entry: SampleEntry) -> SampleTableBox {
         sdtp: None,
         sbgp: Vec::new(),
         sgpd: Vec::new(),
+        saiz: Vec::new(),
+        saio: Vec::new(),
+        senc: None,
     }
 }
 
-pub(super) struct PreparedTraf {
-    pub(super) traf: TrackFragmentBox,
-    pub(super) payload_len: usize,
+pub(crate) struct PreparedTraf {
+    pub(crate) traf: TrackFragmentBox,
+    pub(crate) payload_len: usize,
 }
 
 pub fn encode_styp_box() -> Mp4AdapterResult<Bytes> {
@@ -82,6 +88,7 @@ pub(super) fn build_fragmented_init_segment(
     audio_cfg: Option<&MuxAudioConfig>,
     compatible_brands: &[FourCC],
     edits: InitEdits,
+    cenc: Option<&CencProtectionConfig>,
 ) -> Mp4AdapterResult<(Bytes, Option<u32>, Option<u32>)> {
     let mut tracks = Vec::new();
     let mut trexs = Vec::new();
@@ -93,6 +100,13 @@ pub(super) fn build_fragmented_init_segment(
         let tid = next_track_id;
         next_track_id += 1;
         video_track_id = Some(tid);
+        let entry = match cenc {
+            Some(cfg) => {
+                vcfg.entry
+                    .into_encrypted(cfg.scheme.fourcc(), 0x0001_0000, cfg.to_tenc(true))?
+            }
+            None => vcfg.entry.clone(),
+        };
         tracks.push(TrackBox {
             tkhd: TrackHeaderBox::default_video(
                 tid,
@@ -113,7 +127,7 @@ pub(super) fn build_fragmented_init_segment(
                 minf: MediaInformationBox {
                     media_header: None,
                     dinf: None,
-                    stbl: empty_sample_table(vcfg.entry.clone()),
+                    stbl: empty_sample_table(entry),
                 },
             },
             udta: None,
@@ -133,6 +147,13 @@ pub(super) fn build_fragmented_init_segment(
         let tid = next_track_id;
         next_track_id += 1;
         audio_track_id = Some(tid);
+        let entry = match cenc {
+            Some(cfg) => {
+                acfg.entry
+                    .into_encrypted(cfg.scheme.fourcc(), 0x0001_0000, cfg.to_tenc(false))?
+            }
+            None => acfg.entry.clone(),
+        };
         tracks.push(TrackBox {
             tkhd: TrackHeaderBox::default_audio(tid, 0),
             tref: None,
@@ -148,7 +169,7 @@ pub(super) fn build_fragmented_init_segment(
                 minf: MediaInformationBox {
                     media_header: None,
                     dinf: None,
-                    stbl: empty_sample_table(acfg.entry.clone()),
+                    stbl: empty_sample_table(entry),
                 },
             },
             udta: None,
@@ -194,7 +215,7 @@ pub(super) fn build_fragmented_init_segment(
         }),
         udta: None,
         meta: None,
-        pssh: Vec::new(),
+        pssh: cenc.map_or_else(Vec::new, |cfg| cfg.pssh.clone()),
     };
     let moov_bytes = encode_box(FourCC::MOOV, &moov)?;
 
@@ -204,16 +225,34 @@ pub(super) fn build_fragmented_init_segment(
     Ok((init_buf.freeze(), video_track_id, audio_track_id))
 }
 
-pub(super) fn encode_fmp4_fragment(
+fn find_child_box_offset(mut bytes: &[u8], target: FourCC) -> Option<usize> {
+    let mut offset = 0usize;
+    while bytes.len() >= 8 {
+        let sz = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let cc = FourCC::new([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if cc == target {
+            return Some(offset);
+        }
+        if sz < 8 || sz > bytes.len() {
+            return None;
+        }
+        offset += sz;
+        bytes = &bytes[sz..];
+    }
+    None
+}
+
+pub(crate) fn encode_fmp4_fragment(
     sequence_number: u32,
     mut prepared: Vec<PreparedTraf>,
     mdat_payload: &[u8],
 ) -> Mp4AdapterResult<Bytes> {
+    let mfhd = MovieFragmentHeaderBox {
+        full_header: FullBoxHeader::new(0, 0),
+        sequence_number,
+    };
     let dummy_moof = MovieFragmentBox {
-        mfhd: MovieFragmentHeaderBox {
-            full_header: FullBoxHeader::new(0, 0),
-            sequence_number,
-        },
+        mfhd,
         pssh: Vec::new(),
         trafs: prepared.iter().map(|p| p.traf.clone()).collect(),
     };
@@ -225,8 +264,20 @@ pub(super) fn encode_fmp4_fragment(
         8usize
     };
 
+    let mut traf_cursor = 8 + encode_box(FourCC::MFHD, &mfhd)?.len();
     let mut running_offset = moof_len + mdat_header_size;
     for entry in &mut prepared {
+        let traf_bytes = encode_box(FourCC::TRAF, &entry.traf)?;
+        if entry.traf.senc.is_some()
+            && let Some(saio) = entry.traf.saio.first_mut()
+            && let Some(off_slot) = saio.offsets.first_mut()
+            && let Some(senc_rel) = find_child_box_offset(&traf_bytes[8..], FourCC::SENC)
+        {
+            // Point from start of `moof` directly to the first IV/subsample byte after
+            // `senc` box header (8B) + FullBoxHeader (4B) + sample_count (4B).
+            *off_slot = (traf_cursor + 8 + senc_rel + 16) as u64;
+        }
+        traf_cursor += traf_bytes.len();
         let off = i32::try_from(running_offset).map_err(|_| {
             Mp4AdapterError::InvalidFragment("fMP4 fragment moof+offset exceeds i32".to_owned())
         })?;
@@ -235,10 +286,7 @@ pub(super) fn encode_fmp4_fragment(
     }
 
     let final_moof = MovieFragmentBox {
-        mfhd: MovieFragmentHeaderBox {
-            full_header: FullBoxHeader::new(0, 0),
-            sequence_number,
-        },
+        mfhd,
         pssh: Vec::new(),
         trafs: prepared.into_iter().map(|p| p.traf).collect(),
     };

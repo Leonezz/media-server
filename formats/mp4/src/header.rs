@@ -358,6 +358,19 @@ pub struct RawBox {
 }
 
 impl RawBox {
+    /// Construct a standard 8-byte-header raw box from its `FourCC` and payload.
+    pub fn new(box_type: FourCC, payload: Bytes) -> Self {
+        Self {
+            header: BoxHeader {
+                box_type,
+                user_type: None,
+                header_size: 8,
+                payload_size: Some(payload.len() as u64),
+            },
+            payload,
+        }
+    }
+
     /// Re-encode this raw box preserving its `box_type` and optional `uuid` `user_type`.
     pub fn encode_to_bytes(&self) -> Mp4FormatResult<Bytes> {
         let header = BoxHeader {

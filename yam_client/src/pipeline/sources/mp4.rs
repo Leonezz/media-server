@@ -88,6 +88,8 @@ pub fn spawn_mp4_source(
         audio_track_id: cfg.audio_track_id,
         include_video: true,
         include_audio: true,
+        cenc_keys: Default::default(),
+        include_subtitles: false,
     };
 
     let initial_demux = if is_stdin {

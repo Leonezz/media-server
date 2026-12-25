@@ -46,6 +46,8 @@ pub enum ManifestError {
     DynamicRecording,
     #[error("media segment template has no URL")]
     MissingMediaUrl,
+    #[error("<SegmentBase> sidx box is missing or invalid")]
+    InvalidSegmentIndex,
     #[error("reload delay exceeds the timer range")]
     ReloadOverflow,
 }
@@ -72,6 +74,7 @@ impl ManifestError {
             Self::TimeShiftOverflow => "dash.time_shift_overflow",
             Self::DynamicRecording => "dash.dynamic_recording",
             Self::MissingMediaUrl => "dash.missing_media_url",
+            Self::InvalidSegmentIndex => "dash.invalid_segment_index",
             Self::ReloadOverflow => "dash.reload_overflow",
         }
     }
@@ -117,6 +120,10 @@ pub enum DashClientError {
     MissingSegment { number: u64 },
     #[error("unexpected MPEG-TS segment in DASH stream")]
     UnexpectedMpegTs(#[source] HttpFmp4ClientError),
+    #[error("DASH stream is encrypted and no CENC decryption keys were supplied")]
+    EncryptedStream,
+    #[error("DASH SegmentBase requires HTTP 206 Partial Content")]
+    SegmentBaseRangeRequired,
 }
 
 pub type DashClientResult<T> = Result<T, DashClientError>;
@@ -144,6 +151,8 @@ impl Diagnostic for DashClientError {
             Self::ManifestBudgetExceeded { limit } => reason!("dash.segment_limit", limit = *limit),
             Self::MissingSegment { number } => reason!("dash.missing_segment", number = *number),
             Self::UnexpectedMpegTs(error) => return error.diagnostic(),
+            Self::EncryptedStream => reason!("dash.encrypted_stream"),
+            Self::SegmentBaseRangeRequired => reason!("dash.segment_base_range_required"),
         })
     }
 }

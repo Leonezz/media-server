@@ -522,3 +522,80 @@ fn discontinuity_reopens_same_init_for_full_and_partial_segments() {
         ));
     }
 }
+
+#[test]
+fn encrypted_hls_playlists_fail_fast_without_keys_and_deduplicate_scte35_dateranges() {
+    use scte35_formats::{SpliceCommand, SpliceInfoSection, SpliceInsert, encode_hex_0x};
+
+    let master_url = Url::parse("http://example.test/master.m3u8").unwrap();
+    let media_url = Url::parse("http://example.test/index.m3u8").unwrap();
+
+    let encrypted_master = "#EXTM3U\n#EXT-X-VERSION:7\n\
+#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES-CTR,URI=\"skd://key1\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=1000000\nindex.m3u8\n";
+    let mut e = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    assert!(matches!(
+        e.schedule_playlist_for(HlsTrackRole::Primary, &master_url, encrypted_master),
+        Err(HlsClientError::EncryptedStream { ref method }) if method == "SAMPLE-AES-CTR"
+    ));
+
+    let encrypted_media = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key2\"\n#EXTINF:2.0,\nseg0.m4s\n#EXT-X-ENDLIST\n";
+    let mut e = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    assert!(matches!(
+        e.schedule_playlist_for(HlsTrackRole::Primary, &media_url, encrypted_media),
+        Err(HlsClientError::EncryptedStream { ref method }) if method == "SAMPLE-AES"
+    ));
+
+    let section = SpliceInfoSection::new(
+        0,
+        SpliceCommand::SpliceInsert(SpliceInsert {
+            splice_event_id: 42,
+            splice_event_cancel_indicator: false,
+            out_of_network_indicator: true,
+            program_splice_flag: true,
+            duration_flag: false,
+            splice_immediate_flag: true,
+            splice_time: None,
+            break_duration: None,
+            unique_program_id: 1,
+            avail_num: 1,
+            avails_expected: 1,
+        }),
+    );
+    let hex = encode_hex_0x(&section.encode_to_bytes().unwrap());
+    let media_with_scte35 = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-DATERANGE:ID=\"ad-42\",CLASS=\"scte35\",START-DATE=\"2026-01-01T00:00:00Z\",PLANNED-DURATION=15.0,SCTE35-OUT={hex}\n\
+#EXTINF:2.0,\nseg0.m4s\n"
+    );
+    let mut e = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    e.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &media_with_scte35)
+        .unwrap();
+    let frame = e.take_pending_metadata().expect("expected SCTE-35 event");
+    let media_core::MediaFrame::Metadata { metadata, .. } = frame else {
+        panic!("expected Metadata frame");
+    };
+    let ev = metadata.timed_event.expect("expected timed_event");
+    assert_eq!(ev.scheme_id_uri, scte35_formats::SCTE35_SCHEME_ID_URI);
+    assert_eq!(ev.id, 42);
+    assert_eq!(ev.duration_ns, Some(15_000_000_000));
+    assert!(e.take_pending_metadata().is_none());
+
+    // Reloading the same playlist must not re-emit `ad-42`.
+    e.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &media_with_scte35)
+        .unwrap();
+    assert!(e.take_pending_metadata().is_none());
+}

@@ -8,17 +8,33 @@ use std::{
 
 use tokio_util::bytes::Bytes;
 
-use dash_formats::types::SegmentTimelineEntry;
+use base64::Engine as _;
+use chrono::{DateTime, SecondsFormat};
+use dash_formats::types::{DashEvent, SegmentTimelineEntry};
 use hls_formats::{
     playlist::MediaPlaylist,
     types::{
-        InitMap, MediaSegment, PartInf, PartialSegment, PreloadHint, PreloadHintType, ServerControl,
+        DateRange, EncryptionKey, InitMap, KeyMethod, MediaSegment, PartInf, PartialSegment,
+        PreloadHint, PreloadHintType, ServerControl,
     },
 };
+use media_core::{SubtitleFormat, TimedStreamEvent, TimedSubtitleSample};
 use mp4_adapter::{
+    cenc::{CencScheme, format_kid_uuid},
     cmaf::{CmafEvent, CmafInitSegment, CmafPart, CmafSegment},
     mux::encode_styp_box,
+    subtitle::CmafSubtitleSegmenter,
 };
+use scte35_formats::{SCTE35_SCHEME_ID_URI, SpliceInfoSection, encode_hex_0x};
+use wire_codec::WireDecode;
+
+#[derive(Debug, Clone)]
+pub struct DashSubtitleSnapshot {
+    pub format: SubtitleFormat,
+    pub codec: &'static str,
+    pub language: Option<String>,
+    pub bandwidth_bps: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct DashWindowSnapshot {
@@ -32,6 +48,22 @@ pub struct DashWindowSnapshot {
     pub target_seg_ms: u64,
     pub part_target_ms: u64,
     pub window_duration_ms: u64,
+    pub events: Vec<DashEvent>,
+    pub has_inband_scte35: bool,
+    pub subtitle: Option<DashSubtitleSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedScte35Event {
+    date_range: DateRange,
+    dash_event: DashEvent,
+}
+
+#[derive(Debug)]
+struct SubtitleWindow {
+    segmenter: CmafSubtitleSegmenter,
+    init_bytes: Bytes,
+    segments: BTreeMap<u64, (Bytes, Bytes, u64)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -76,6 +108,10 @@ pub struct CmafWindow {
     segments: VecDeque<CmafSegment>,
     part_cache: BTreeMap<(u64, u32), CmafPart>,
     segment_part_counts: BTreeMap<u64, u32>,
+    key_uri: Option<String>,
+    constant_iv: Option<[u8; 16]>,
+    scte35_events: VecDeque<RecordedScte35Event>,
+    subtitles: Option<SubtitleWindow>,
     pub cursor: CmafCursor,
 }
 
@@ -109,8 +145,132 @@ impl CmafWindow {
             segments: VecDeque::new(),
             part_cache: BTreeMap::new(),
             segment_part_counts: BTreeMap::new(),
+            key_uri: None,
+            constant_iv: None,
+            scte35_events: VecDeque::new(),
+            subtitles: None,
             cursor: CmafCursor::default(),
         }
+    }
+
+    pub fn configure_cenc(&mut self, key_uri: Option<String>, constant_iv: Option<[u8; 16]>) {
+        self.key_uri = key_uri;
+        self.constant_iv = constant_iv;
+    }
+
+    pub fn record_scte35_event(&mut self, ts_ns: u64, ev: &TimedStreamEvent) {
+        if ev.scheme_id_uri != SCTE35_SCHEME_ID_URI {
+            return;
+        }
+        let ts_ms = ts_ns / 1_000_000;
+        let parsed = SpliceInfoSection::decode_exact(ev.message_data.clone()).ok();
+        let hex = encode_hex_0x(&ev.message_data);
+        let (scte35_cmd, scte35_out, scte35_in, planned_duration) = match parsed.as_ref() {
+            Some(sec) => {
+                let dur = sec.break_duration_secs();
+                match sec.splice_out_of_network() {
+                    Some(true) => (None, Some(hex), None, dur),
+                    Some(false) => (None, None, Some(hex), dur),
+                    None => (Some(hex), None, None, dur),
+                }
+            }
+            None => (Some(hex), None, None, None),
+        };
+        let duration = ev.duration_ns.map(|ns| (ns as f64) / 1_000_000_000.0);
+        let start_unix_ms = self
+            .estimated_start_unix_ms
+            .saturating_add(i64::try_from(ts_ms).unwrap_or(0));
+        let start_date = DateTime::from_timestamp_millis(start_unix_ms)
+            .unwrap_or(DateTime::UNIX_EPOCH)
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let date_range = DateRange {
+            id: format!("scte35-{}", ev.id),
+            class: Some("com.yams.scte35".to_owned()),
+            start_date,
+            end_date: None,
+            duration,
+            planned_duration,
+            scte35_cmd,
+            scte35_out,
+            scte35_in,
+            end_on_next: false,
+            client_attributes: Vec::new(),
+        };
+        let dash_event = DashEvent {
+            id: Some(ev.id.to_string()),
+            presentation_time: Some(ts_ms),
+            duration: ev.duration_ns.map(|ns| ns / 1_000_000),
+            content: Some(base64::engine::general_purpose::STANDARD.encode(&ev.message_data)),
+        };
+        let max_events = self.window_segments.saturating_mul(4).max(8);
+        if self.scte35_events.len() >= max_events {
+            self.scte35_events.pop_front();
+        }
+        self.scte35_events.push_back(RecordedScte35Event {
+            date_range,
+            dash_event,
+        });
+    }
+
+    pub fn record_subtitle(&mut self, ts_ns: u64, sub: &TimedSubtitleSample) {
+        if self.subtitles.is_none()
+            && let Ok(seg) = CmafSubtitleSegmenter::new(sub.format, sub.language.clone())
+            && let Ok(init_bytes) = seg.init_segment()
+        {
+            self.subtitles = Some(SubtitleWindow {
+                segmenter: seg,
+                init_bytes,
+                segments: BTreeMap::new(),
+            });
+        }
+        if let Some(window) = self.subtitles.as_mut() {
+            window.segmenter.push_sample(ts_ns, sub);
+        }
+    }
+
+    pub fn has_subtitles(&self) -> bool {
+        self.subtitles.is_some()
+    }
+
+    pub fn subtitle_language(&self) -> Option<String> {
+        self.subtitles
+            .as_ref()
+            .and_then(|s| s.segmenter.language().map(str::to_owned))
+    }
+
+    pub fn subtitle_init_bytes(&self) -> Option<Bytes> {
+        self.subtitles.as_ref().map(|s| s.init_bytes.clone())
+    }
+
+    pub fn subtitle_vtt_segment(&self, msn: u64) -> Option<Bytes> {
+        self.subtitles
+            .as_ref()
+            .and_then(|s| s.segments.get(&msn).map(|(vtt, _, _)| vtt.clone()))
+    }
+
+    pub fn subtitle_cmaf_segment(&self, msn: u64) -> Option<Bytes> {
+        self.subtitles
+            .as_ref()
+            .and_then(|s| s.segments.get(&msn).map(|(_, cmaf, _)| cmaf.clone()))
+    }
+
+    pub fn hls_encryption_key(&self) -> Option<EncryptionKey> {
+        let meta = self.init.as_ref()?.cenc.as_ref()?;
+        let method = match meta.scheme {
+            CencScheme::Cenc => KeyMethod::SampleAesCtr,
+            CencScheme::Cbcs => KeyMethod::SampleAes,
+        };
+        let uri = self
+            .key_uri
+            .clone()
+            .unwrap_or_else(|| format!("urn:mpeg:cenc:kid:{}", format_kid_uuid(&meta.kid)));
+        Some(EncryptionKey {
+            method,
+            uri: Some(uri),
+            iv: self.constant_iv,
+            keyformat: Some("urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b".to_owned()),
+            keyformat_versions: Some("1".to_owned()),
+        })
     }
 
     pub(super) fn apply(&mut self, events: Vec<CmafEvent>) -> WindowUpdate {
@@ -197,6 +357,8 @@ impl CmafWindow {
             self.max_observed_part_ns = self.max_observed_part_ns.max(p.duration_ns);
         }
         self.observe_end(seg.start_ns.saturating_add(seg.duration_ns));
+        let seg_start = seg.start_ns;
+        let seg_dur = seg.duration_ns;
         self.segments.push_back(seg);
         while self.segments.len() > self.window_segments {
             let old = self.segments.pop_front().expect("window is over capacity");
@@ -211,6 +373,20 @@ impl CmafWindow {
         }
         self.cursor.latest_msn = Some(msn);
         self.cursor.current_msn = msn + 1;
+
+        if let Some(sub_win) = self.subtitles.as_mut() {
+            let seg_end = seg_start.saturating_add(seg_dur);
+            let vtt = sub_win.segmenter.render_webvtt_segment(seg_start, seg_end);
+            if let Ok(cmaf) = sub_win.segmenter.render_cmaf_segment(
+                (msn as u32).saturating_add(1),
+                seg_start,
+                seg_end,
+            ) {
+                sub_win.segments.insert(msn, (vtt, cmaf, seg_dur));
+            }
+            let min_msn = self.segments.front().map_or(msn, |s| s.msn);
+            sub_win.segments.retain(|&k, _| k >= min_msn);
+        }
 
         self.segment_part_counts.insert(msn, part_count);
         let max_retained_counts = (self.window_segments as u64)
@@ -332,6 +508,19 @@ impl CmafWindow {
         // The period spans any time gaps, even though each S@d covers only emitted media.
         let window_duration_ms = last.t?.saturating_add(last.d?).saturating_sub(first);
 
+        let subtitle = self.subtitles.as_ref().map(|sub| DashSubtitleSnapshot {
+            format: sub.segmenter.format(),
+            codec: sub.segmenter.rfc6381_codec(),
+            language: sub.segmenter.language().map(str::to_owned),
+            bandwidth_bps: 4_000,
+        });
+        let events: Vec<DashEvent> = self
+            .scte35_events
+            .iter()
+            .map(|e| e.dash_event.clone())
+            .collect();
+        let has_inband_scte35 = !events.is_empty();
+
         Some(DashWindowSnapshot {
             init,
             bandwidth_bps: self.estimated_bandwidth_bps(),
@@ -345,6 +534,9 @@ impl CmafWindow {
             target_seg_ms,
             part_target_ms,
             window_duration_ms: window_duration_ms.max(1),
+            events,
+            has_inband_scte35,
+            subtitle,
         })
     }
 
@@ -397,6 +589,7 @@ impl CmafWindow {
 
         let mut segments = Vec::with_capacity(self.segments.len());
         let mut has_any_parts = self.active_part_count() > 0;
+        let enc_key = self.hls_encryption_key();
 
         for (idx, seg) in self.segments.iter().enumerate() {
             let parts = if seg.msn >= min_part_msn {
@@ -431,6 +624,11 @@ impl CmafWindow {
                     Some(init_map.clone())
                 } else {
                     None
+                },
+                keys: if idx == 0 {
+                    enc_key.clone().into_iter().collect()
+                } else {
+                    Vec::new()
                 },
                 parts,
             });
@@ -497,6 +695,16 @@ impl CmafWindow {
             } else {
                 None
             },
+            date_ranges: self
+                .scte35_events
+                .iter()
+                .map(|e| e.date_range.clone())
+                .collect(),
+            trailing_keys: if segments.is_empty() {
+                enc_key.into_iter().collect()
+            } else {
+                Vec::new()
+            },
             segments,
             trailing_init_map: None,
             trailing_discontinuity: self
@@ -508,6 +716,58 @@ impl CmafWindow {
             rendition_reports: Vec::new(),
             end_list: self.cursor.ended,
         }
+    }
+
+    pub fn render_hls_subtitle_playlist(
+        &self,
+        asset_prefix: &str,
+        query_suffix: &str,
+    ) -> Option<MediaPlaylist> {
+        let sub_win = self.subtitles.as_ref()?;
+        let media_sequence = sub_win.segments.keys().next().copied().unwrap_or(0);
+        let mut target_duration = 1u64;
+        let segments: Vec<MediaSegment> = sub_win
+            .segments
+            .iter()
+            .map(|(&msn, (_, _, dur_ns))| {
+                let dur_s = (*dur_ns as f64) / 1_000_000_000.0;
+                target_duration = target_duration.max(dur_s.ceil() as u64);
+                MediaSegment {
+                    sequence: msn,
+                    duration: dur_s.max(0.001),
+                    title: None,
+                    uri: format!("{asset_prefix}sub_{msn}.vtt{query_suffix}"),
+                    byte_range: None,
+                    discontinuity: false,
+                    gap: false,
+                    program_date_time: None,
+                    init_map: None,
+                    keys: Vec::new(),
+                    parts: Vec::new(),
+                }
+            })
+            .collect();
+        Some(MediaPlaylist {
+            version: Some(7),
+            target_duration,
+            media_sequence,
+            discontinuity_sequence: None,
+            playlist_type: None,
+            independent_segments: true,
+            server_control: None,
+            part_inf: None,
+            skip: None,
+            init_map: None,
+            date_ranges: Vec::new(),
+            segments,
+            trailing_keys: Vec::new(),
+            trailing_init_map: None,
+            trailing_discontinuity: false,
+            trailing_parts: Vec::new(),
+            preload_hints: Vec::new(),
+            rendition_reports: Vec::new(),
+            end_list: self.cursor.ended,
+        })
     }
 }
 
@@ -531,6 +791,7 @@ mod tests {
             video_dimensions: None,
             has_video: false,
             has_audio: true,
+            cenc: None,
         });
         window
     }
@@ -543,7 +804,9 @@ mod tests {
             discontinuity: false,
             independent: true,
             parts: Vec::new(),
+            events: Vec::new(),
             bytes: Bytes::new(),
+            raw_moof_mdat: Bytes::new(),
         }
     }
 
@@ -599,6 +862,7 @@ mod tests {
             video_dimensions: Some((320, 180)),
             has_video: true,
             has_audio: false,
+            cenc: None,
         });
         let segment = |msn, start_ns, duration_ns| CmafSegment {
             discontinuity: msn == 1,

@@ -260,6 +260,10 @@ pub struct Mp4Stream {
     pending: Vec<(usize, TrackSample)>,
     shift: Option<i128>,
     trailing_gaps: HashSet<u32>,
+    flat_senc:
+        HashMap<u32, std::collections::VecDeque<mp4_formats::boxes::cenc::SampleEncryptionEntry>>,
+    frag_senc:
+        HashMap<u32, std::collections::VecDeque<mp4_formats::boxes::cenc::SampleEncryptionEntry>>,
 }
 
 impl Mp4Stream {
@@ -509,6 +513,22 @@ impl Mp4Stream {
                 .iter()
                 .any(|d| d.status == Mp4DescriptionStatus::Supported);
             self.indexer.tracks.insert((init, track_id), Track::new(id));
+            for entry in &trak.mdia.minf.stbl.stsd.entries {
+                if let Ok(Some(info)) = mp4_adapter::cenc::CencTrackInfo::from_sample_entry(entry) {
+                    let iv_size = info.per_sample_iv_size;
+                    draft
+                        .container_configs
+                        .mp4
+                        .cenc_tracks
+                        .insert((init, track_id), info);
+                    if let Some(senc) = &trak.mdia.minf.stbl.senc
+                        && let Ok(entries) = senc.parse_entries(iv_size)
+                    {
+                        self.flat_senc.insert(track_id, entries.into());
+                    }
+                    break;
+                }
+            }
             if let Some(edit) = reader.presentation_edit() {
                 draft
                     .container_configs
@@ -775,8 +795,26 @@ impl Mp4Stream {
                 }
                 self.epoch = epoch;
                 self.fragment = Some(packet);
+                self.frag_senc.clear();
                 match index_fragment(payload()?, offset, &mut self.defaults, &self.trex) {
                     Ok(index) => {
+                        if let Ok(moof) =
+                            mp4_formats::boxes::MovieFragmentBox::decode_exact(payload()?)
+                        {
+                            for traf in moof.trafs {
+                                if let Some(senc) = traf.senc {
+                                    let iv_size = draft
+                                        .container_configs
+                                        .mp4
+                                        .cenc_tracks
+                                        .get(&(init, traf.tfhd.track_id))
+                                        .map_or(8, |c| c.per_sample_iv_size);
+                                    if let Ok(entries) = senc.parse_entries(iv_size) {
+                                        self.frag_senc.insert(traf.tfhd.track_id, entries.into());
+                                    }
+                                }
+                            }
+                        }
                         for (source, count) in index.declared_counts {
                             if let Some(track) = self.indexer.tracks.get(&(init, source))
                                 && let Some(info) =
@@ -919,6 +957,15 @@ impl Mp4Stream {
         span: SourceSpan,
     ) -> AnalyzerResult<()> {
         let track_id = item.track_id;
+        let senc_entry = if self.fragment.is_some() {
+            self.frag_senc
+                .get_mut(&track_id)
+                .and_then(|q| q.pop_front())
+        } else {
+            self.flat_senc
+                .get_mut(&track_id)
+                .and_then(|q| q.pop_front())
+        };
         let mut sample = item.sample;
         let edit = (sample.dts_ns, sample.pts_ns);
         let shift = self.shift.unwrap_or_default();
@@ -1131,6 +1178,15 @@ impl Mp4Stream {
             }
         }
         draft.container_configs.project = Some(super::metadata);
+        if status == Mp4DescriptionStatus::Encrypted
+            && let Some(entry) = senc_entry
+        {
+            draft
+                .container_configs
+                .mp4
+                .cenc_samples
+                .insert(frame_id, entry);
+        }
         draft.container_configs.mp4.insert(frame_id, record, None);
         draft.frames.push(frame);
         if let Some(error) = failure {

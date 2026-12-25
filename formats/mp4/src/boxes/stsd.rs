@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 mod prores;
 mod wave;
 
@@ -11,7 +13,10 @@ use wire_codec::{
 
 use crate::{
     boxes::{
-        cenc::ProtectionSchemeInfoBox,
+        cenc::{
+            OriginalFormatBox, ProtectionSchemeInfoBox, SchemeInformationBox, SchemeTypeBox,
+            TrackEncryptionBox,
+        },
         media_ext::{
             ChannelLayoutBox, CleanApertureBox, ColourInformationBox, ContentLightLevelBox,
             FieldHandlingBox, MasteringDisplayColourVolumeBox, VisualSampleExtensions,
@@ -954,6 +959,29 @@ impl HevcSampleEntryKind {
     semantics = "8.5.2.1",
     doc = "Remaining unparsed bytes of an unrecognized sample entry after its base header, or full payload if shorter than 8 bytes."
 )]
+#[wire_transient(
+    vttc_config,
+    local,
+    doc = "UTF-8 WebVTT file header configuration payload inside the `vttC` child box of a `wvtt` sample entry."
+)]
+#[wire_transient(
+    stpp_namespace,
+    direct_only,
+    syntax = "12.6.3.2",
+    doc = "Null-terminated XML namespace URI inside an `stpp` subtitle sample entry."
+)]
+#[wire_transient(
+    stpp_schema_location,
+    direct_only,
+    syntax = "12.6.3.2",
+    doc = "Optional null-terminated XML schema location string inside an `stpp` subtitle sample entry."
+)]
+#[wire_transient(
+    stpp_auxiliary_mime_types,
+    direct_only,
+    syntax = "12.6.3.2",
+    doc = "Optional null-terminated list of auxiliary MIME types inside an `stpp` subtitle sample entry."
+)]
 pub enum SampleEntry {
     ProRes {
         kind: ProResSampleEntryKind,
@@ -1033,6 +1061,18 @@ pub enum SampleEntry {
         audio: Option<AudioSampleEntryHeader>,
         sinf: ProtectionSchemeInfoBox,
         children: Vec<RawBox>,
+    },
+    Wvtt {
+        data_reference_index: u16,
+        config: String,
+        btrt: Option<BitRateBox>,
+    },
+    Stpp {
+        data_reference_index: u16,
+        namespace: String,
+        schema_location: String,
+        auxiliary_mime_types: String,
+        btrt: Option<BitRateBox>,
     },
     Unknown {
         format: FourCC,
@@ -1316,6 +1356,86 @@ impl SampleEntry {
                 children,
             });
         }
+        if format == FourCC::WVTT {
+            c.advance(f.reserved_6, 6)?;
+            let data_reference_index = c.u16_be(f.data_reference_index)?;
+            let mut config = None;
+            let mut btrt = None;
+            decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
+                if hdr.box_type == FourCC::VTT_C && config.is_none() {
+                    let raw = sub.remaining_bytes(f.vttc_config);
+                    let text = std::str::from_utf8(&raw)
+                        .map_err(|source| Mp4FormatError::InvalidUtf8 {
+                            box_type: FourCC::VTT_C,
+                            field: "config",
+                            source,
+                        })?
+                        .to_owned();
+                    config = Some(text);
+                } else if hdr.box_type == FourCC::BTRT && btrt.is_none() {
+                    let parsed = sub.scope(f.btrt, BitRateBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    btrt = Some(parsed);
+                } else {
+                    sub.advance(f.unknown_box, sub.remaining())?;
+                }
+                Ok(())
+            })?;
+            let config = config.ok_or(Mp4FormatError::MissingRequiredBox {
+                parent: FourCC::WVTT,
+                child: FourCC::VTT_C,
+            })?;
+            return Ok(Self::Wvtt {
+                data_reference_index,
+                config,
+                btrt,
+            });
+        }
+        if format == FourCC::STPP {
+            c.advance(f.reserved_6, 6)?;
+            let data_reference_index = c.u16_be(f.data_reference_index)?;
+            let namespace = read_cstr(c, f.stpp_namespace, FourCC::STPP, "namespace")?;
+            let schema_location = if c.has_remaining() {
+                read_cstr(c, f.stpp_schema_location, FourCC::STPP, "schema_location")?
+            } else {
+                String::new()
+            };
+            let auxiliary_mime_types = if c.has_remaining() {
+                let mut peek = [0u8; 8];
+                let n = c.peek_up_to(&mut peek);
+                // If remaining bytes begin with a `btrt` box header, skip auxiliary_mime_types.
+                if n >= 8 && &peek[4..8] == FourCC::BTRT.as_bytes() {
+                    String::new()
+                } else {
+                    read_cstr(
+                        c,
+                        f.stpp_auxiliary_mime_types,
+                        FourCC::STPP,
+                        "auxiliary_mime_types",
+                    )?
+                }
+            } else {
+                String::new()
+            };
+            let mut btrt = None;
+            decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
+                if hdr.box_type == FourCC::BTRT && btrt.is_none() {
+                    let parsed = sub.scope(f.btrt, BitRateBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    btrt = Some(parsed);
+                } else {
+                    sub.advance(f.unknown_box, sub.remaining())?;
+                }
+                Ok(())
+            })?;
+            return Ok(Self::Stpp {
+                data_reference_index,
+                namespace,
+                schema_location,
+                auxiliary_mime_types,
+                btrt,
+            });
+        }
 
         Self::opaque(c, format)
     }
@@ -1369,7 +1489,15 @@ impl SampleEntry {
             | Self::Encrypted {
                 audio: Some(audio), ..
             } => audio.data_reference_index,
-            Self::Unknown {
+            Self::Wvtt {
+                data_reference_index,
+                ..
+            }
+            | Self::Stpp {
+                data_reference_index,
+                ..
+            }
+            | Self::Unknown {
                 data_reference_index,
                 ..
             } => *data_reference_index,
@@ -1410,6 +1538,8 @@ impl SampleEntry {
             Self::Opus { .. } => FourCC::OPUS,
             Self::Ac3 { .. } => FourCC::AC_3,
             Self::Encrypted { format, .. } | Self::Unknown { format, .. } => *format,
+            Self::Wvtt { .. } => FourCC::WVTT,
+            Self::Stpp { .. } => FourCC::STPP,
         }
     }
 
@@ -1628,12 +1758,301 @@ impl SampleEntry {
                     a.encode_srat(&mut w)?;
                 }
             }
+            Self::Wvtt {
+                data_reference_index,
+                config,
+                btrt,
+            } => {
+                let mut w = ByteWriter::new(&mut body);
+                w.write_slice(&[0u8; 6]);
+                w.write_u16_be(*data_reference_index);
+                w.write_slice(&encode_raw_box(FourCC::VTT_C, config.as_bytes())?);
+                if let Some(b) = btrt {
+                    w.write_slice(&encode_box(FourCC::BTRT, b)?);
+                }
+            }
+            Self::Stpp {
+                data_reference_index,
+                namespace,
+                schema_location,
+                auxiliary_mime_types,
+                btrt,
+            } => {
+                let mut w = ByteWriter::new(&mut body);
+                w.write_slice(&[0u8; 6]);
+                w.write_u16_be(*data_reference_index);
+                w.write_slice(namespace.as_bytes());
+                w.write_u8(0);
+                w.write_slice(schema_location.as_bytes());
+                w.write_u8(0);
+                if !auxiliary_mime_types.is_empty() || btrt.is_some() {
+                    w.write_slice(auxiliary_mime_types.as_bytes());
+                    w.write_u8(0);
+                }
+                if let Some(b) = btrt {
+                    w.write_slice(&encode_box(FourCC::BTRT, b)?);
+                }
+            }
             Self::Unknown { payload, .. } => {
                 body.extend_from_slice(payload);
             }
         }
         encode_raw_box(self.format(), &body)
     }
+
+    /// Wrap a clear visual or audio `SampleEntry` inside `encv` / `enca` with `sinf` (`frma` + `schm` + `schi/tenc`).
+    pub fn into_encrypted(
+        &self,
+        scheme_type: FourCC,
+        scheme_version: u32,
+        tenc: TrackEncryptionBox,
+    ) -> Mp4FormatResult<Self> {
+        let orig_format = self.format();
+        let (enc_format, visual, audio, children) = match self {
+            Self::Avc {
+                visual,
+                avcc,
+                pasp,
+                btrt,
+                visual_ext,
+                ..
+            } => {
+                let mut kids = vec![RawBox::new(FourCC::AVCC, avcc.clone())];
+                push_visual_kids(&mut kids, pasp, btrt, visual_ext)?;
+                (FourCC::ENCV, Some(visual.clone()), None, kids)
+            }
+            Self::Hevc {
+                visual,
+                hvcc,
+                pasp,
+                btrt,
+                visual_ext,
+                ..
+            } => {
+                let mut kids = vec![RawBox::new(FourCC::HVCC, hvcc.clone())];
+                push_visual_kids(&mut kids, pasp, btrt, visual_ext)?;
+                (FourCC::ENCV, Some(visual.clone()), None, kids)
+            }
+            Self::Av1 {
+                visual,
+                av1c,
+                pasp,
+                btrt,
+                visual_ext,
+            } => {
+                let mut kids = vec![RawBox::new(FourCC::AV1C, av1c.clone())];
+                push_visual_kids(&mut kids, pasp, btrt, visual_ext)?;
+                (FourCC::ENCV, Some(visual.clone()), None, kids)
+            }
+            Self::Vp8 {
+                visual,
+                vpcc,
+                pasp,
+                btrt,
+                visual_ext,
+            }
+            | Self::Vp9 {
+                visual,
+                vpcc,
+                pasp,
+                btrt,
+                visual_ext,
+            } => {
+                let mut kids = vec![RawBox::new(FourCC::VPCC, vpcc.clone())];
+                push_visual_kids(&mut kids, pasp, btrt, visual_ext)?;
+                (FourCC::ENCV, Some(visual.clone()), None, kids)
+            }
+            Self::Mp4a {
+                audio,
+                esds,
+                btrt,
+                chnl,
+            } => {
+                let mut esds_buf = BytesMut::new();
+                esds.encode(&mut ByteWriter::new(&mut esds_buf))?;
+                let mut kids = vec![RawBox::new(FourCC::ESDS, esds_buf.freeze())];
+                push_audio_kids(&mut kids, btrt, chnl)?;
+                (FourCC::ENCA, None, Some(audio.clone()), kids)
+            }
+            Self::Opus {
+                audio,
+                dops,
+                btrt,
+                chnl,
+            } => {
+                let mut kids = vec![RawBox::new(FourCC::DOPS, dops.clone())];
+                push_audio_kids(&mut kids, btrt, chnl)?;
+                (FourCC::ENCA, None, Some(audio.clone()), kids)
+            }
+            Self::Ac3 {
+                audio,
+                dac3,
+                btrt,
+                chnl,
+            } => {
+                let mut kids = vec![RawBox::new(FourCC::DAC3, dac3.clone())];
+                push_audio_kids(&mut kids, btrt, chnl)?;
+                (FourCC::ENCA, None, Some(audio.clone()), kids)
+            }
+            other => {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: other.format(),
+                    field: "sample_entry",
+                    reason: format!("cannot encrypt sample entry '{}'", other.format()),
+                });
+            }
+        };
+        let sinf = ProtectionSchemeInfoBox {
+            frma: OriginalFormatBox {
+                data_format: orig_format,
+            },
+            schm: Some(SchemeTypeBox {
+                full_header: FullBoxHeader::new(0, 0),
+                scheme_type,
+                scheme_version,
+                scheme_uri: None,
+            }),
+            schi: Some(SchemeInformationBox {
+                tenc: Some(tenc),
+                children: Vec::new(),
+            }),
+            children: Vec::new(),
+        };
+        Ok(Self::Encrypted {
+            format: enc_format,
+            visual,
+            audio,
+            sinf,
+            children,
+        })
+    }
+
+    /// Reconstruct the underlying clear `SampleEntry` from an `encv`/`enca` box using `sinf.frma`.
+    pub fn decrypted_inner(&self) -> Mp4FormatResult<Option<Self>> {
+        let Self::Encrypted {
+            visual,
+            audio,
+            sinf,
+            children,
+            ..
+        } = self
+        else {
+            return Ok(None);
+        };
+        let orig = sinf.frma.data_format;
+        let mut body = BytesMut::new();
+        {
+            let mut w = ByteWriter::new(&mut body);
+            if let Some(v) = visual {
+                v.encode(&mut w)?;
+            } else if let Some(a) = audio {
+                a.encode(&mut w)?;
+            }
+            for child in children {
+                w.write_slice(&child.encode_to_bytes()?);
+            }
+        }
+        let mut reader = ByteReader::from_bytes(body.freeze());
+        let inner = Self::decode_wire_with(&mut reader, orig)?;
+        Ok(Some(inner))
+    }
+}
+
+fn read_cstr<C: ByteCursor>(
+    c: &mut C,
+    field: wire_codec::FieldSpec,
+    box_type: FourCC,
+    field_name: &'static str,
+) -> Mp4FormatResult<String> {
+    let rem = c.remaining();
+    if rem == 0 {
+        return Err(Mp4FormatError::InvalidField {
+            box_type,
+            field: field_name,
+            reason: "unterminated NUL string".to_owned(),
+        });
+    }
+    let mut stack = [0u8; 256];
+    let n = c.peek_up_to(&mut stack);
+    let nul_pos = if let Some(p) = stack[..n].iter().position(|&b| b == 0) {
+        Some(p)
+    } else if rem > n {
+        let mut heap = vec![0u8; rem];
+        let p = c.peek_up_to(&mut heap);
+        heap[..p].iter().position(|&b| b == 0)
+    } else {
+        None
+    };
+    let Some(nul_pos) = nul_pos else {
+        return Err(Mp4FormatError::InvalidField {
+            box_type,
+            field: field_name,
+            reason: "unterminated NUL string".to_owned(),
+        });
+    };
+    let raw = c.bytes(field, nul_pos + 1)?;
+    let s = std::str::from_utf8(&raw[..nul_pos])
+        .map_err(|source| Mp4FormatError::InvalidUtf8 {
+            box_type,
+            field: field_name,
+            source,
+        })?
+        .to_owned();
+    c.annotate_field(field, || (SyntaxValue::Text(Cow::Owned(s.clone())), None));
+    Ok(s)
+}
+
+fn push_visual_kids(
+    kids: &mut Vec<RawBox>,
+    pasp: &Option<PixelAspectRatioBox>,
+    btrt: &Option<BitRateBox>,
+    ext: &VisualSampleExtensions,
+) -> Mp4FormatResult<()> {
+    if let Some(p) = pasp {
+        let mut b = BytesMut::new();
+        p.encode(&mut ByteWriter::new(&mut b))?;
+        kids.push(RawBox::new(FourCC::PASP, b.freeze()));
+    }
+    if let Some(br) = btrt {
+        let mut b = BytesMut::new();
+        br.encode(&mut ByteWriter::new(&mut b))?;
+        kids.push(RawBox::new(FourCC::BTRT, b.freeze()));
+    }
+    let mut eb = BytesMut::new();
+    ext.encode_all(&mut ByteWriter::new(&mut eb))?;
+    let mut er = ByteReader::from_bytes(eb.freeze());
+    while er.has_remaining() {
+        let hdr = crate::header::BoxHeader::decode(&mut er)?;
+        let len = match hdr.payload_size {
+            Some(sz) => usize::try_from(sz)
+                .map_err(|_| Mp4FormatError::SizeOverflow("visual ext box payload"))?,
+            None => er.remaining(),
+        };
+        let payload = er.read_bytes(len)?;
+        kids.push(RawBox {
+            header: hdr,
+            payload,
+        });
+    }
+    Ok(())
+}
+
+fn push_audio_kids(
+    kids: &mut Vec<RawBox>,
+    btrt: &Option<BitRateBox>,
+    chnl: &Option<ChannelLayoutBox>,
+) -> Mp4FormatResult<()> {
+    if let Some(br) = btrt {
+        let mut b = BytesMut::new();
+        br.encode(&mut ByteWriter::new(&mut b))?;
+        kids.push(RawBox::new(FourCC::BTRT, b.freeze()));
+    }
+    if let Some(ch) = chnl {
+        let mut b = BytesMut::new();
+        ch.encode(&mut ByteWriter::new(&mut b))?;
+        kids.push(RawBox::new(FourCC::CHNL, b.freeze()));
+    }
+    Ok(())
 }
 
 fn audio_record_type(format: FourCC) -> Option<FourCC> {

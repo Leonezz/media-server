@@ -48,6 +48,10 @@ chrono = { workspace = true }
 dash-formats = { workspace = true }
 hls-formats = { workspace = true }
 mp4-adapter = { workspace = true }
+mp4-formats = { workspace = true }
+media-core = { workspace = true }
+scte35-formats = { workspace = true }
+webvtt-formats = { workspace = true }
 iana-formats = { workspace = true }
 codec-common = { workspace = true }
 webrtc-signaling = { workspace = true }

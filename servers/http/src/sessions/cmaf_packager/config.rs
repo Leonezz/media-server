@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use mp4_adapter::cmaf::CmafSegmenterConfig;
+use mp4_adapter::{cenc::CencProtectionConfig, cmaf::CmafSegmenterConfig, errors::Mp4AdapterError};
 
 const DEFAULT_WINDOW_SEGMENTS: usize = 6;
 const DEFAULT_MAX_PACKAGERS: usize = 256;
@@ -78,6 +78,8 @@ pub struct CmafPackagerConfig {
     init_timeout: Duration,
     block_timeout: Duration,
     segmenter: CmafSegmenterConfig,
+    cenc: Option<CencProtectionConfig>,
+    key_uri: Option<String>,
 }
 
 impl Default for CmafPackagerConfig {
@@ -90,6 +92,8 @@ impl Default for CmafPackagerConfig {
             init_timeout: DEFAULT_INIT_TIMEOUT,
             block_timeout: DEFAULT_BLOCK_TIMEOUT,
             segmenter: CmafSegmenterConfig::default(),
+            cenc: None,
+            key_uri: None,
         }
     }
 }
@@ -147,7 +151,30 @@ impl CmafPackagerConfig {
             init_timeout,
             block_timeout,
             segmenter,
+            cenc: None,
+            key_uri: None,
         })
+    }
+
+    pub fn with_cenc(
+        mut self,
+        cenc: CencProtectionConfig,
+        key_uri: Option<String>,
+    ) -> Result<Self, Mp4AdapterError> {
+        cenc.validate()?;
+        self.cenc = Some(cenc);
+        self.key_uri = key_uri;
+        Ok(self)
+    }
+
+    #[inline]
+    pub fn cenc(&self) -> Option<&CencProtectionConfig> {
+        self.cenc.as_ref()
+    }
+
+    #[inline]
+    pub fn key_uri(&self) -> Option<&str> {
+        self.key_uri.as_deref()
     }
 
     pub fn builder() -> CmafPackagerConfigBuilder {

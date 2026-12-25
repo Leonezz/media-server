@@ -6,15 +6,23 @@ use std::{
     time::Duration,
 };
 
+use base64::Engine as _;
 use client_utils::{http::CredentialScope, tap::TapSequencer};
 use dash_formats::{mpd::Mpd, parser::parse_mpd, types::MpdType};
 use httpfmp4_client::{
     engine::HttpFmp4DemuxEngine,
-    segmented::{LayerFailures, MediaProgress, SegmentContinuation, SegmentPurpose, TrackInput},
+    segmented::{
+        ByteSliceRange, LayerFailures, MediaProgress, SegmentContinuation, SegmentPurpose,
+        TrackInput,
+    },
 };
+use media_core::{MediaFrame, StreamMetadata, TimedStreamEvent};
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
+use mp4_formats::{boxes::SegmentIndexBox, fourcc::FourCC, header::BoxHeader};
+use tokio_util::bytes::Bytes;
 use url::Url;
-use yams_diagnostics::{Diagnostic, ResultExt, frame};
+use wire_codec::WireDecode;
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 
 use crate::errors::{DashClientError, DashClientResult, ManifestError};
 
@@ -27,6 +35,7 @@ mod timeline;
 const MIN_RELOAD_FLOOR_SECS: f64 = 0.15;
 const MISSING_RETRY_DELAY: Duration = Duration::from_millis(200);
 const MAX_DYNAMIC_WINDOW_SEGMENTS: u64 = 256;
+const MAX_SEEN_EVENT_KEYS: usize = 1024;
 
 /// Cumulative per-manifest segment expansion ceiling across all Periods, AdaptationSets, and `<S>` entries.
 pub const MAX_MANIFEST_EXPANDED_SEGMENTS: usize = 4_096;
@@ -50,11 +59,27 @@ pub enum DashAction {
         role: DashTrackRole,
         url: Url,
     },
+    FetchRangedInit {
+        role: DashTrackRole,
+        url: Url,
+        byte_range: ByteSliceRange,
+    },
+    FetchSegmentIndex {
+        role: DashTrackRole,
+        url: Url,
+        byte_range: ByteSliceRange,
+    },
     FetchSegment {
         role: DashTrackRole,
         url: Url,
         number: u64,
         chunked: bool,
+    },
+    FetchRangedSegment {
+        role: DashTrackRole,
+        url: Url,
+        number: u64,
+        byte_range: ByteSliceRange,
     },
     WaitThenReload {
         delay: Duration,
@@ -71,6 +96,20 @@ impl fmt::Debug for DashAction {
                 .debug_struct("FetchInit")
                 .field("role", role)
                 .finish_non_exhaustive(),
+            Self::FetchRangedInit {
+                role, byte_range, ..
+            } => f
+                .debug_struct("FetchRangedInit")
+                .field("role", role)
+                .field("byte_range", byte_range)
+                .finish_non_exhaustive(),
+            Self::FetchSegmentIndex {
+                role, byte_range, ..
+            } => f
+                .debug_struct("FetchSegmentIndex")
+                .field("role", role)
+                .field("byte_range", byte_range)
+                .finish_non_exhaustive(),
             Self::FetchSegment {
                 role,
                 number,
@@ -81,6 +120,17 @@ impl fmt::Debug for DashAction {
                 .field("role", role)
                 .field("number", number)
                 .field("chunked", chunked)
+                .finish_non_exhaustive(),
+            Self::FetchRangedSegment {
+                role,
+                number,
+                byte_range,
+                ..
+            } => f
+                .debug_struct("FetchRangedSegment")
+                .field("role", role)
+                .field("number", number)
+                .field("byte_range", byte_range)
                 .finish_non_exhaustive(),
             Self::WaitThenReload { delay, .. } => f
                 .debug_struct("WaitThenReload")
@@ -185,6 +235,23 @@ impl TrackSchedule {
     }
 }
 
+struct DashSubtitleState {
+    demux: HttpFmp4DemuxEngine,
+    committed_init_url: Option<Url>,
+    consumed: HashSet<u64>,
+    awaiting_video_keyframe: bool,
+    progress: MediaProgress,
+    pending: VecDeque<(bool, u64, Url)>,
+}
+
+#[derive(Default)]
+struct DashEventState {
+    failures: FailureCount,
+    seen: HashSet<(String, String, u64)>,
+    seen_order: VecDeque<(String, String, u64)>,
+    pending_metadata: VecDeque<MediaFrame>,
+}
+
 pub struct DashPullEngine {
     mode: DashPullMode,
     preferred_layer: Option<String>,
@@ -192,12 +259,15 @@ pub struct DashPullEngine {
     layer_failures: LayerFailures,
     http_scope: Option<CredentialScope>,
     require_complete: bool,
+    pull_subtitles: bool,
     purpose: SegmentPurpose,
     demux_config: Fmp4StreamDemuxConfig,
     sequencer: TapSequencer,
 
     primary: DashTrackState,
     audio: Option<DashTrackState>,
+    subtitle: Option<Box<DashSubtitleState>>,
+    events: Option<Box<DashEventState>>,
 
     manifest_url: Option<Url>,
     last_mpd: Option<(Url, Mpd, i64)>,
@@ -212,6 +282,7 @@ pub struct DashPullEngine {
     queue: VecDeque<DashAction>,
     static_seen: bool,
     reload_delay: Duration,
+    pending_sidx_count: usize,
 
     manifests_fetched: u64,
     segments_fetched: u64,
@@ -248,11 +319,14 @@ impl DashPullEngine {
             layer_failures: LayerFailures::default(),
             http_scope: None,
             require_complete: false,
+            pull_subtitles: false,
             purpose,
             demux_config,
             sequencer: TapSequencer::new(),
             primary,
             audio: None,
+            subtitle: None,
+            events: None,
             manifest_url: None,
             last_mpd: None,
             active_period_idx: 0,
@@ -265,11 +339,150 @@ impl DashPullEngine {
             queue: VecDeque::new(),
             static_seen: false,
             reload_delay: Duration::from_millis(250),
+            pending_sidx_count: 0,
             manifests_fetched: 0,
             segments_fetched: 0,
             segments_skipped: 0,
             chunks_received: 0,
         }
+    }
+
+    /// Enable pulling companion `contentType="text"` CMAF subtitle adaptation sets.
+    pub fn with_pull_subtitles(mut self, pull_subtitles: bool) -> Self {
+        self.pull_subtitles = pull_subtitles;
+        self
+    }
+
+    #[inline]
+    pub fn has_cenc_keys(&self) -> bool {
+        !self.demux_config.demux.cenc_keys.is_empty()
+    }
+
+    pub(crate) fn sequencer_mut(&mut self) -> &mut TapSequencer {
+        &mut self.sequencer
+    }
+
+    #[inline]
+    pub fn has_pending_sidecars(&self) -> bool {
+        self.events
+            .as_deref()
+            .is_some_and(|e| !e.pending_metadata.is_empty())
+            || self
+                .subtitle
+                .as_deref()
+                .is_some_and(|s| !s.pending.is_empty())
+    }
+
+    pub fn take_pending_metadata(&mut self) -> Option<MediaFrame> {
+        self.events.as_deref_mut()?.pending_metadata.pop_front()
+    }
+
+    pub fn take_pending_subtitle_fetch(&mut self) -> Option<(bool, u64, Url)> {
+        self.subtitle.as_mut()?.pending.pop_front()
+    }
+
+    pub fn note_subtitle_init_fetched(&mut self, url: &Url) {
+        if let Some(sub) = &mut self.subtitle {
+            sub.committed_init_url = Some(url.clone());
+        }
+    }
+
+    pub fn note_subtitle_segment_fetched(&mut self, number: u64) {
+        if let Some(sub) = &mut self.subtitle {
+            sub.consumed.insert(number);
+        }
+    }
+
+    pub(crate) fn subtitle_track_input(&mut self) -> TrackInput<'_> {
+        let sub = self
+            .subtitle
+            .as_mut()
+            .expect("subtitle fetch only scheduled when subtitle state exists");
+        TrackInput {
+            primary: false,
+            require_complete: false,
+            continuation: SegmentContinuation::resume(&mut sub.progress),
+            demux: &mut sub.demux,
+            sequencer: &mut self.sequencer,
+            awaiting_video_keyframe: &mut sub.awaiting_video_keyframe,
+            chunk_counter: None,
+        }
+    }
+
+    /// Decode an HTTP `206` `<SegmentBase>` `sidx` box and enqueue ranged subsegment fetches.
+    #[inline(never)]
+    pub fn schedule_segment_base_index(
+        &mut self,
+        role: DashTrackRole,
+        url: &Url,
+        index_range: ByteSliceRange,
+        sidx_bytes: &[u8],
+    ) -> DashClientResult<()> {
+        let bytes = Bytes::copy_from_slice(sidx_bytes);
+        let (header, rest) =
+            BoxHeader::decode_prefix(bytes).ctx(DashClientError::DashFormat, |e| {
+                frame!("dash.decode_sidx_header", bytes = sidx_bytes.len())
+                    .with_reason(e.diagnostic())
+            })?;
+        if header.box_type != FourCC::SIDX {
+            return Err(DashClientError::InvalidManifest(
+                ManifestError::InvalidSegmentIndex,
+            ));
+        }
+        let payload_len = header
+            .payload_size
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&len| len <= rest.len())
+            .ok_or(DashClientError::InvalidManifest(
+                ManifestError::InvalidSegmentIndex,
+            ))?;
+        let sidx = SegmentIndexBox::decode_exact(rest.slice(..payload_len))
+            .ctx(DashClientError::DashFormat, |e| {
+                frame!("dash.decode_sidx", bytes = payload_len).with_reason(e.diagnostic())
+            })?;
+        let mut cursor = index_range
+            .offset
+            .checked_add(index_range.length)
+            .and_then(|end| end.checked_add(sidx.first_offset))
+            .ok_or(DashClientError::InvalidManifest(
+                ManifestError::TemplateTimestampOverflow,
+            ))?;
+        let mut added = Vec::with_capacity(sidx.references.len());
+        for (idx, r) in sidx.references.iter().enumerate() {
+            if r.reference_type {
+                return Err(DashClientError::InvalidManifest(
+                    ManifestError::InvalidSegmentIndex,
+                ));
+            }
+            let length = u64::from(r.referenced_size);
+            if length == 0 {
+                continue;
+            }
+            added.push(DashAction::FetchRangedSegment {
+                role,
+                url: url.clone(),
+                number: (idx as u64) + 1,
+                byte_range: ByteSliceRange {
+                    offset: cursor,
+                    length,
+                },
+            });
+            cursor = cursor
+                .checked_add(length)
+                .ok_or(DashClientError::InvalidManifest(
+                    ManifestError::TemplateTimestampOverflow,
+                ))?;
+        }
+        self.pending_sidx_count = self.pending_sidx_count.saturating_sub(1);
+        for action in added {
+            self.queue.push_back(action);
+        }
+        if self.pending_sidx_count == 0
+            && !self.queue.iter().any(|a| matches!(a, DashAction::Finished))
+        {
+            self.queue.push_back(DashAction::Finished);
+        }
+        Ok(())
     }
 
     /// Require complete ordered delivery without segment gaps (`DeliveryPolicy::Ordered`).
@@ -300,7 +513,11 @@ impl DashPullEngine {
         self.queue.iter().any(|action| {
             matches!(
                 action,
-                DashAction::FetchInit { .. } | DashAction::FetchSegment { .. }
+                DashAction::FetchInit { .. }
+                    | DashAction::FetchRangedInit { .. }
+                    | DashAction::FetchSegmentIndex { .. }
+                    | DashAction::FetchSegment { .. }
+                    | DashAction::FetchRangedSegment { .. }
             )
         })
     }
@@ -451,6 +668,17 @@ impl DashPullEngine {
                 return Err(DashClientError::CalendarDuration { attribute });
             }
         }
+        if self.last_mpd.is_none()
+            && mpd
+                .periods
+                .first()
+                .and_then(|p| {
+                    selection::select_segment_base_for(p, self.preferred_layer.as_deref())
+                })
+                .is_some()
+        {
+            return self.schedule_segment_base_mpd(fetched_url, mpd, now_unix_ms);
+        }
         let prev_gen = self.period_generation;
         let prev_skipped = self.segments_skipped;
         if let switch::LayerUpdate::Retain(rejection) =
@@ -479,7 +707,260 @@ impl DashPullEngine {
             period_changed,
             skipped_more,
         )?;
+        if let Some(period) = mpd.periods.get(self.active_period_idx) {
+            self.record_period_events(period);
+            if self.pull_subtitles {
+                self.schedule_subtitle_period(fetched_url, &mpd, period, now_unix_ms)?;
+            }
+        }
         self.last_mpd = Some((fetched_url.clone(), mpd, now_unix_ms));
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn schedule_segment_base_mpd(
+        &mut self,
+        fetched_url: &Url,
+        mpd: Mpd,
+        now_unix_ms: i64,
+    ) -> DashClientResult<()> {
+        let first_period = &mpd.periods[0];
+        let (primary_sb, audio_sb) =
+            selection::select_segment_base_for(first_period, self.preferred_layer.as_deref())
+                .expect("checked SegmentBase presence");
+        if !self.has_cenc_keys()
+            && (selection::has_content_protection(primary_sb.aset, primary_sb.rep)
+                || audio_sb
+                    .as_ref()
+                    .is_some_and(|a| selection::has_content_protection(a.aset, a.rep)))
+        {
+            return Err(DashClientError::EncryptedStream);
+        }
+        self.manifest_url = Some(fetched_url.clone());
+        self.static_seen = true;
+        self.queue.clear();
+        self.pending_sidx_count = 0;
+        self.record_period_events(first_period);
+        let roles = [
+            Some((DashTrackRole::Primary, primary_sb)),
+            audio_sb.map(|a| (DashTrackRole::Audio, a)),
+        ];
+        for (role, sel) in roles.into_iter().flatten() {
+            let base_url = plan::resolve_representation_base_url(
+                fetched_url,
+                &mpd,
+                first_period,
+                sel.aset,
+                sel.rep,
+            )?;
+            if let Some(scope) = &self.http_scope {
+                scope.resolve(fetched_url, base_url.as_str())?;
+            }
+            if role == DashTrackRole::Audio && self.audio.is_none() {
+                self.audio = Some(DashTrackState::new(
+                    self.purpose.demux(self.demux_config.clone()),
+                ));
+            }
+            if let Some(init) = sel.base.initialization.as_ref() {
+                let init_url = match init.source_url.as_deref() {
+                    Some(rel) => {
+                        let u = plan::join_preserving_query(&base_url, rel)?;
+                        if let Some(scope) = &self.http_scope {
+                            scope.resolve(fetched_url, u.as_str())?;
+                        }
+                        u
+                    }
+                    None => base_url.clone(),
+                };
+                if let Some(r) = init.range {
+                    let length = r
+                        .end
+                        .checked_sub(r.start)
+                        .and_then(|v| v.checked_add(1))
+                        .ok_or(DashClientError::InvalidManifest(
+                            ManifestError::TemplateTimestampOverflow,
+                        ))?;
+                    self.queue.push_back(DashAction::FetchRangedInit {
+                        role,
+                        url: init_url,
+                        byte_range: ByteSliceRange {
+                            offset: r.start,
+                            length,
+                        },
+                    });
+                } else {
+                    self.queue.push_back(DashAction::FetchInit {
+                        role,
+                        url: init_url,
+                    });
+                }
+            }
+            if let Some(idx_range) = sel.base.index_range {
+                let length = idx_range
+                    .end
+                    .checked_sub(idx_range.start)
+                    .and_then(|v| v.checked_add(1))
+                    .ok_or(DashClientError::InvalidManifest(
+                        ManifestError::TemplateTimestampOverflow,
+                    ))?;
+                self.pending_sidx_count += 1;
+                self.queue.push_back(DashAction::FetchSegmentIndex {
+                    role,
+                    url: base_url,
+                    byte_range: ByteSliceRange {
+                        offset: idx_range.start,
+                        length,
+                    },
+                });
+            }
+        }
+        self.last_mpd = Some((fetched_url.clone(), mpd, now_unix_ms));
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn record_period_events(&mut self, period: &dash_formats::types::Period) {
+        if period.event_streams.is_empty() {
+            return;
+        }
+        for es in &period.event_streams {
+            let timescale = u128::from(es.timescale.unwrap_or(1).max(1));
+            for ev in &es.events {
+                let Some(content) = ev.content.as_deref() else {
+                    continue;
+                };
+                let events = self.events.get_or_insert_with(Box::default);
+                let pts = ev.presentation_time.unwrap_or(0);
+                let dedup_key = (
+                    es.scheme_id_uri.clone(),
+                    ev.id.clone().unwrap_or_default(),
+                    pts,
+                );
+                if !events.seen.insert(dedup_key.clone()) {
+                    continue;
+                }
+                events.seen_order.push_back(dedup_key);
+                while events.seen_order.len() > MAX_SEEN_EVENT_KEYS {
+                    if let Some(old) = events.seen_order.pop_front() {
+                        events.seen.remove(&old);
+                    }
+                }
+                let raw = match base64::engine::general_purpose::STANDARD.decode(content.trim()) {
+                    Ok(raw) => Bytes::from(raw),
+                    Err(err) => {
+                        if let Some(count) = events.failures.record() {
+                            log_failure!(
+                                WARN,
+                                "dash.decode_event_stream",
+                                &err,
+                                yams_diagnostics::reason!("dash.invalid_event_base64"),
+                                "skipping malformed base64 DASH EventStream payload",
+                                count = count
+                            );
+                        }
+                        continue;
+                    }
+                };
+                let ts_ns = (u128::from(pts).saturating_mul(1_000_000_000) / timescale)
+                    .min(u128::from(u64::MAX)) as u64;
+                let duration_ns = ev.duration.map(|d| {
+                    (u128::from(d).saturating_mul(1_000_000_000) / timescale)
+                        .min(u128::from(u64::MAX)) as u64
+                });
+                let id = ev
+                    .id
+                    .as_deref()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                events.pending_metadata.push_back(MediaFrame::Metadata {
+                    timestamp_nano: ts_ns,
+                    metadata: Box::new(StreamMetadata {
+                        timed_event: Some(TimedStreamEvent {
+                            scheme_id_uri: es.scheme_id_uri.clone(),
+                            value: es.value.clone().unwrap_or_default(),
+                            id,
+                            duration_ns,
+                            message_data: raw,
+                        }),
+                        ..Default::default()
+                    }),
+                });
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn schedule_subtitle_period(
+        &mut self,
+        fetched_url: &Url,
+        mpd: &Mpd,
+        period: &dash_formats::types::Period,
+        now_unix_ms: i64,
+    ) -> DashClientResult<()> {
+        let Some(sub_sel) = selection::select_subtitle_for(period) else {
+            return Ok(());
+        };
+        let base = plan::resolve_representation_base_url(
+            fetched_url,
+            mpd,
+            period,
+            sub_sel.aset,
+            sub_sel.rep,
+        )?;
+        let mut sub_demux_cfg = self.demux_config.clone();
+        sub_demux_cfg.demux.include_subtitles = true;
+        let sub = self.subtitle.get_or_insert_with(|| {
+            Box::new(DashSubtitleState {
+                demux: HttpFmp4DemuxEngine::new(sub_demux_cfg),
+                committed_init_url: None,
+                consumed: HashSet::new(),
+                awaiting_video_keyframe: false,
+                progress: MediaProgress::default(),
+                pending: VecDeque::new(),
+            })
+        });
+        if let Some(init_rel) = sub_sel.initialization()? {
+            let init_url = plan::join_preserving_query(&base, &init_rel)?;
+            if sub.committed_init_url.as_ref() != Some(&init_url)
+                && !sub
+                    .pending
+                    .iter()
+                    .any(|(is_init, _, u)| *is_init && u == &init_url)
+            {
+                sub.pending.push_back((true, 0, init_url));
+            }
+        }
+        let clock = timeline::PeriodClock::new(
+            mpd,
+            self.active_period_idx,
+            now_unix_ms,
+            self.evicted_period_offset_secs,
+            None,
+        );
+        let origin = timeline::resolve_period_origin(clock, &sub_sel, None, None);
+        let mut budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
+        let window = timeline::expand_available_segments(
+            clock,
+            &sub_sel,
+            origin,
+            false,
+            None,
+            None,
+            &mut budget,
+        )?;
+        for seg in window.available {
+            if sub.consumed.contains(&seg.number)
+                || sub
+                    .pending
+                    .iter()
+                    .any(|(is_init, n, _)| !*is_init && *n == seg.number)
+            {
+                continue;
+            }
+            let rel = sub_sel.media(seg.number, seg.raw_time)?;
+            let seg_url = plan::join_preserving_query(&base, &rel)?;
+            sub.pending.push_back((false, seg.number, seg_url));
+        }
         Ok(())
     }
 

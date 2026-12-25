@@ -5,17 +5,24 @@ use std::{
     time::Duration,
 };
 
-use mp4_adapter::cmaf::{CmafEvent, CmafSegmenter};
+use mp4_adapter::{
+    cmaf::{CmafEvent, CmafSegmenter},
+    vod::VodSegmentInput,
+};
+use mp4_formats::{boxes::EventMessageBox, header::FullBoxHeader};
 use observability::ObservabilityHub;
 use server_utils::playback::{Playback, SourceLease};
 use stream_center::{
     errors::StreamCenterError, events::SubscribeRequest, stream_center::StreamCenterHandle,
     stream_source::PlayProtocol,
 };
-use stream_types::{EndpointInfo, PlaybackOptions};
+use stream_types::{EndpointInfo, PlaybackOptions, TrackSelection};
 
-use crate::sessions::lookahead::{
-    Fmp4Profile, InitialCodecError, InitialTracks, LookaheadError, resolve_fmp4_tracks,
+use crate::sessions::{
+    lookahead::{
+        Fmp4Profile, InitialCodecError, InitialTracks, LookaheadError, resolve_fmp4_tracks,
+    },
+    vod::VodArchiveManager,
 };
 
 use super::{
@@ -52,6 +59,7 @@ pub(super) async fn run_packager_loop(
     registry: Arc<RwLock<PackagerRegistry>>,
     playback: Playback,
     source: Option<Arc<SourceLease>>,
+    vod_archive: Option<Arc<VodArchiveManager>>,
 ) {
     let obs = CmafPackagerObs::register(&hub, &entry.handle, &entry.publication, &options);
     drop(hub);
@@ -162,14 +170,36 @@ pub(super) async fn run_packager_loop(
     seg_cfg.expect_video = has_video;
     seg_cfg.expect_audio = has_audio;
 
-    let mut segmenter = match CmafSegmenter::new(seg_cfg) {
-        Ok(s) => s,
-        Err(err) => {
-            handle.set_failed(TerminalReason::from_mp4_adapter(err, "initialize"));
-            guard.exit = PackagerExit::Failed("segmenter_init_failed");
-            return;
-        }
-    };
+    let mut segmenter =
+        match CmafSegmenter::new(seg_cfg).and_then(|s| match handle.config().cenc() {
+            Some(cenc) => s.with_cenc(cenc.clone()),
+            None => Ok(s),
+        }) {
+            Ok(s) => s,
+            Err(err) => {
+                handle.set_failed(TerminalReason::from_mp4_adapter(err, "initialize"));
+                guard.exit = PackagerExit::Failed("segmenter_init_failed");
+                return;
+            }
+        };
+
+    let mut vod_recorder = vod_archive
+        .filter(|v| {
+            v.config().record_live_cmaf()
+                && options.preferred_layer().is_none()
+                && options.tracks() == TrackSelection::Auto
+        })
+        .map(|manager| LiveVodRecorder {
+            stream: guard.entry.publication.stream_id.clone(),
+            max_bytes: manager.config().max_recording_bytes().get(),
+            manager,
+            init_bytes: None,
+            codecs: None,
+            mime_type: "video/mp4",
+            segments: Vec::new(),
+            accumulated_bytes: 0,
+            overflowed: false,
+        });
 
     guard.obs.on_connected(has_video, has_audio);
 
@@ -179,8 +209,14 @@ pub(super) async fn run_packager_loop(
     let mut last_keyframe_req = tokio::time::Instant::now();
 
     for frame in pending {
+        if handle_timed_metadata(handle, &mut segmenter, &frame) {
+            continue;
+        }
         match segmenter.push_frame(&frame) {
             Ok(events) => {
+                if let Some(rec) = vod_recorder.as_mut() {
+                    rec.observe(&events);
+                }
                 let _ = apply_events(handle, &guard.obs, events);
             }
             Err(err) => {
@@ -220,8 +256,14 @@ pub(super) async fn run_packager_loop(
                         break;
                     }
                     Ok(Some(frame)) => {
+                        if handle_timed_metadata(handle, &mut segmenter, &frame) {
+                            continue;
+                        }
                         match segmenter.push_frame(&frame) {
                             Ok(events) => {
+                                if let Some(rec) = vod_recorder.as_mut() {
+                                    rec.observe(&events);
+                                }
                                 let active_parts = apply_events(handle, &guard.obs, events);
                                 if has_video
                                     && active_parts >= KEYFRAME_RECOVERY_PART_THRESHOLD
@@ -245,6 +287,9 @@ pub(super) async fn run_packager_loop(
                     Ok(None) => {
                         match segmenter.finish() {
                             Ok(events) => {
+                                if let Some(rec) = vod_recorder.as_mut() {
+                                    rec.observe(&events);
+                                }
                                 let (update, next, has_media_output) = {
                                     let mut win = handle
                                         .window()
@@ -256,6 +301,9 @@ pub(super) async fn run_packager_loop(
                                 };
                                 if let Some(update) = &update {
                                     guard.obs.on_output(update);
+                                }
+                                if let Some(rec) = vod_recorder.take() {
+                                    rec.finalize().await;
                                 }
                                 guard.exit = PackagerExit::Closed("eos");
                                 guard.obs.on_ended(next);
@@ -289,6 +337,136 @@ pub(super) async fn run_packager_loop(
         tokio::select! {
             _ = stop.cancelled() => { guard.exit = PackagerExit::Closed("shutdown"); }
             _ = tokio::time::sleep(eos_grace) => {}
+        }
+    }
+}
+
+fn handle_timed_metadata(
+    handle: &CmafPackagerHandle,
+    segmenter: &mut CmafSegmenter,
+    frame: &stream_center::gop::MediaFrame,
+) -> bool {
+    let stream_center::gop::MediaFrame::Metadata {
+        timestamp_nano,
+        metadata,
+    } = frame
+    else {
+        return false;
+    };
+    if metadata.timed_event.is_none() && metadata.subtitle.is_none() {
+        return false;
+    }
+    if let Some(ref ev) = metadata.timed_event {
+        let emsg = EventMessageBox {
+            full_header: FullBoxHeader::new(1, 0),
+            scheme_id_uri: ev.scheme_id_uri.clone(),
+            value: ev.value.clone(),
+            timescale: 1_000,
+            presentation_time: *timestamp_nano / 1_000_000,
+            event_duration: ev.duration_ns.map_or(u32::MAX, |ns| {
+                (ns / 1_000_000).min(u64::from(u32::MAX)) as u32
+            }),
+            id: ev.id,
+            message_data: ev.message_data.clone(),
+        };
+        segmenter.queue_emsg(emsg);
+        handle
+            .window()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_scte35_event(*timestamp_nano, ev);
+    }
+    if let Some(ref sub) = metadata.subtitle {
+        handle
+            .window()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_subtitle(*timestamp_nano, sub);
+    }
+    true
+}
+
+struct LiveVodRecorder {
+    stream: stream_types::StreamIdentifier,
+    manager: Arc<VodArchiveManager>,
+    max_bytes: u64,
+    init_bytes: Option<tokio_util::bytes::Bytes>,
+    codecs: Option<String>,
+    mime_type: &'static str,
+    segments: Vec<VodSegmentInput>,
+    accumulated_bytes: u64,
+    overflowed: bool,
+}
+
+impl LiveVodRecorder {
+    fn observe(&mut self, events: &[CmafEvent]) {
+        if self.overflowed {
+            return;
+        }
+        for event in events {
+            match event {
+                CmafEvent::Init(init) => {
+                    let len = init.bytes.len() as u64;
+                    if len > self.max_bytes {
+                        self.overflowed = true;
+                        return;
+                    }
+                    self.init_bytes = Some(init.bytes.clone());
+                    self.codecs = init.codecs_attr();
+                    self.mime_type = if init.has_video {
+                        "video/mp4"
+                    } else {
+                        "audio/mp4"
+                    };
+                    self.accumulated_bytes = len;
+                }
+                CmafEvent::Segment(seg) => {
+                    let next = self
+                        .accumulated_bytes
+                        .saturating_add(seg.raw_moof_mdat.len() as u64);
+                    if next > self.max_bytes {
+                        self.overflowed = true;
+                        self.segments.clear();
+                        return;
+                    }
+                    self.accumulated_bytes = next;
+                    self.segments.push(VodSegmentInput {
+                        start_ns: seg.start_ns,
+                        duration_ns: seg.duration_ns,
+                        independent: seg.independent,
+                        raw_moof_mdat: seg.raw_moof_mdat.clone(),
+                    });
+                }
+                CmafEvent::Part(_) => {}
+            }
+        }
+    }
+
+    async fn finalize(self) {
+        if self.overflowed || self.segments.is_empty() {
+            return;
+        }
+        let Some(init) = self.init_bytes else {
+            return;
+        };
+        if let Err(err) = self
+            .manager
+            .finalize_cmaf_recording(
+                &self.stream,
+                init,
+                &self.segments,
+                self.codecs.as_deref(),
+                self.mime_type,
+            )
+            .await
+        {
+            tracing::warn!(
+                operation = "vod.finalize",
+                app = self.stream.app(),
+                stream = self.stream.stream_name(),
+                error_kind = ?err.kind(),
+                "failed to finalize live-to-VOD archive"
+            );
         }
     }
 }

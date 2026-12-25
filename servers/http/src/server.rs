@@ -44,6 +44,7 @@ pub struct HttpServerContext {
     pub auth: AdmissionService,
     pub client_ice_servers: Vec<IceServerConfig>,
     pub cmaf_packager: CmafPackagerManager,
+    pub vod_archive: Option<Arc<crate::sessions::vod::VodArchiveManager>>,
     pub httpfmp4_config: HttpFmp4SessionConfig,
     pub httpflv_chunk_size: std::num::NonZeroU32,
 }
@@ -92,7 +93,9 @@ async fn limit_request(
         .map_or("", |p| p.as_str());
     let media = Protocol::from_route(route);
     let sse = route == "/rest/v1/events/stream";
-    let streaming = sse || matches!(media, Some(Protocol::Flv | Protocol::Fmp4 | Protocol::Dash));
+    let streaming = sse
+        || (route == "/vod/v1/{app}/{stream}/{file}" && req.method() == Method::GET)
+        || matches!(media, Some(Protocol::Flv | Protocol::Fmp4 | Protocol::Dash));
     // Axum GET handlers otherwise run the full subscription/profile for HEAD.
     if req.method() == Method::HEAD && (media.is_some() || sse || route == "/debug/pprof/profile") {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
@@ -108,6 +111,7 @@ async fn limit_request(
         }
         (&Method::POST | &Method::PUT, _) if media == Some(Protocol::CmafIngest) => capacity.ingest,
         (&Method::PATCH, _) => capacity.control,
+        (&Method::GET, "/vod/v1/{app}/{stream}/{file}") => capacity.streams,
         (&Method::GET, _) if sse || media.is_some_and(|p| p != Protocol::CmafIngest) => {
             capacity.streams
         }
@@ -268,6 +272,7 @@ impl HttpServer {
                 auth,
                 client_ice_servers: Vec::new(),
                 cmaf_packager: CmafPackagerManager::default(),
+                vod_archive: None,
                 httpfmp4_config: HttpFmp4SessionConfig::default(),
                 httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
             },
@@ -310,6 +315,16 @@ impl HttpServer {
 
     pub fn with_cmaf_packager_config(mut self, config: CmafPackagerConfig) -> Self {
         self.context.cmaf_packager = CmafPackagerManager::new(config);
+        if let Some(ref vod) = self.context.vod_archive {
+            self.context.cmaf_packager.set_vod_archive(vod.clone());
+        }
+        self
+    }
+
+    pub fn with_vod_archive(mut self, config: crate::sessions::vod::VodArchiveConfig) -> Self {
+        let manager = Arc::new(crate::sessions::vod::VodArchiveManager::new(config));
+        self.context.cmaf_packager.set_vod_archive(manager.clone());
+        self.context.vod_archive = Some(manager);
         self
     }
 
@@ -457,6 +472,10 @@ impl HttpServer {
             .route(
                 "/dash/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}",
                 get(routes::dash::serve),
+            )
+            .route(
+                "/vod/v1/{app}/{stream}/{file}",
+                get(routes::vod::serve).head(routes::vod::serve),
             );
         let router = if context.signaling.is_some() {
             router
@@ -1263,6 +1282,7 @@ mod tests {
             auth: AdmissionService::local_development(),
             client_ice_servers: Vec::new(),
             cmaf_packager: packager.clone(),
+            vod_archive: None,
             httpfmp4_config: HttpFmp4SessionConfig::default(),
             httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
         };

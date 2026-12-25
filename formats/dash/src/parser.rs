@@ -11,9 +11,11 @@ use crate::{
     errors::{DashFormatError, DashFormatResult, NumberError},
     mpd::{MPD_NAMESPACE, Mpd},
     types::{
-        AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, ContentType, IsoDuration,
-        Latency, MpdType, PatternScope, Period, Representation, SegmentTemplate,
-        SegmentTimelineEntry, ServiceDescription, ServiceScope, UtcTiming, register_service_id,
+        AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, ContentProtection,
+        ContentType, DashByteRange, DashEvent, EventStream, InbandEventStream, IsoDuration,
+        Latency, MpdType, PatternScope, Period, Representation, Role, SegmentBase,
+        SegmentInitialization, SegmentTemplate, SegmentTimelineEntry, ServiceDescription,
+        ServiceScope, UtcTiming, register_service_id,
     },
 };
 
@@ -380,10 +382,13 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
     let mut duration = None;
     let mut base_url = None;
     let mut level = TemplateLevel::default();
+    let mut segment_base = None;
     let mut service_descriptions = Vec::new();
+    let mut event_streams = Vec::new();
     let mut adaptation_sets = Vec::new();
     let mut unknown_attr_idx = 0u32;
     let mut unknown_elem_idx = 0u32;
+    let mut es_idx = 0u32;
     let mut aset_idx = 0u32;
 
     for attr in &tag.attrs {
@@ -408,6 +413,15 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
                 Some("BaseURL") => {
                     base_url = Some(read_base_url_cursor(c, xml, child, f.base_url)?);
                 }
+                Some("SegmentBase") => {
+                    segment_base = Some(xml.element(
+                        c,
+                        f.segment_base,
+                        None,
+                        child,
+                        decode_segment_base_cursor,
+                    )?);
+                }
                 Some("SegmentTemplate") => level.read(c, xml, child, f.segment_template)?,
                 Some("ServiceDescription") => service_descriptions.push(xml.element(
                     c,
@@ -416,6 +430,17 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
                     child,
                     |c, xml, tag| decode_service_description_cursor(c, xml, tag, service_ids),
                 )?),
+                Some("EventStream") => {
+                    let es = xml.element(
+                        c,
+                        f.event_streams,
+                        Some(es_idx),
+                        child,
+                        decode_event_stream_cursor,
+                    )?;
+                    es_idx += 1;
+                    event_streams.push(es);
+                }
                 Some("AdaptationSet") => {
                     let aset = xml.element(
                         c,
@@ -441,8 +466,10 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
         start,
         duration,
         base_url,
+        segment_base,
         segment_template: level.template,
         service_descriptions,
+        event_streams,
         adaptation_sets,
     };
     period.validate_template_timing().inspect_err(|error| {
@@ -589,10 +616,14 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
     let mut frame_rate = None;
     let mut audio_sampling_rate = None;
     let mut audio_channel_configurations = Vec::new();
+    let mut content_protections = Vec::new();
+    let mut roles = Vec::new();
+    let mut inband_event_streams = Vec::new();
     let mut segment_alignment = None;
     let mut start_with_sap = None;
     let mut lang = None;
     let mut base_url = None;
+    let mut segment_base = None;
     let mut representations = Vec::new();
     let mut unknown_attr_idx = 0u32;
     let mut unknown_elem_idx = 0u32;
@@ -648,7 +679,43 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
                 Some("BaseURL") => {
                     base_url = Some(read_base_url_cursor(c, xml, child, f.base_url)?);
                 }
+                Some("SegmentBase") => {
+                    segment_base = Some(xml.element(
+                        c,
+                        f.segment_base,
+                        None,
+                        child,
+                        decode_segment_base_cursor,
+                    )?);
+                }
                 Some("SegmentTemplate") => level.read(c, xml, child, f.segment_template)?,
+                Some("ContentProtection") => {
+                    content_protections.push(xml.element(
+                        c,
+                        f.content_protections,
+                        Some(content_protections.len() as u32),
+                        child,
+                        decode_content_protection_cursor,
+                    )?);
+                }
+                Some("Role") => {
+                    roles.push(xml.element(
+                        c,
+                        f.roles,
+                        Some(roles.len() as u32),
+                        child,
+                        decode_role_cursor,
+                    )?);
+                }
+                Some("InbandEventStream") => {
+                    inband_event_streams.push(xml.element(
+                        c,
+                        f.inband_event_streams,
+                        Some(inband_event_streams.len() as u32),
+                        child,
+                        decode_inband_event_stream_cursor,
+                    )?);
+                }
                 Some("AudioChannelConfiguration") => {
                     audio_channel_configurations.push(xml.element(
                         c,
@@ -683,10 +750,14 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
         frame_rate,
         audio_sampling_rate,
         audio_channel_configurations,
+        content_protections,
+        roles,
+        inband_event_streams,
         segment_alignment,
         start_with_sap,
         lang,
         base_url,
+        segment_base,
         segment_template: level.template,
         representations,
     })
@@ -708,7 +779,10 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
     let mut frame_rate = None;
     let mut audio_sampling_rate = None;
     let mut audio_channel_configurations = Vec::new();
+    let mut content_protections = Vec::new();
+    let mut inband_event_streams = Vec::new();
     let mut base_url = None;
+    let mut segment_base = None;
     let mut unknown_attr_idx = 0u32;
     let mut unknown_elem_idx = 0u32;
 
@@ -762,8 +836,35 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
                         decode_audio_channel_configuration,
                     )?);
                 }
+                Some("ContentProtection") => {
+                    content_protections.push(xml.element(
+                        c,
+                        f.content_protections,
+                        Some(content_protections.len() as u32),
+                        child,
+                        decode_content_protection_cursor,
+                    )?);
+                }
+                Some("InbandEventStream") => {
+                    inband_event_streams.push(xml.element(
+                        c,
+                        f.inband_event_streams,
+                        Some(inband_event_streams.len() as u32),
+                        child,
+                        decode_inband_event_stream_cursor,
+                    )?);
+                }
                 Some("BaseURL") => {
                     base_url = Some(read_base_url_cursor(c, xml, child, f.base_url)?);
+                }
+                Some("SegmentBase") => {
+                    segment_base = Some(xml.element(
+                        c,
+                        f.segment_base,
+                        None,
+                        child,
+                        decode_segment_base_cursor,
+                    )?);
                 }
                 Some("SegmentTemplate") => level.read(c, xml, child, f.segment_template)?,
                 _ => {
@@ -791,7 +892,10 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
         frame_rate,
         audio_sampling_rate,
         audio_channel_configurations,
+        content_protections,
+        inband_event_streams,
         base_url,
+        segment_base,
         segment_template: level.template,
     })
 }
@@ -838,6 +942,391 @@ impl TemplateLevel<'_> {
         self.template = Some(template);
         Ok(())
     }
+}
+
+fn decode_content_protection_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    xml: &mut XmlReader<'a>,
+    tag: StartTag<'a>,
+) -> DashFormatResult<ContentProtection> {
+    let f = &ContentProtection::F;
+    let mut scheme_id_uri = None;
+    let mut value = None;
+    let mut default_kid = None;
+    let mut pssh = None;
+    let mut unknown_attr_idx = 0u32;
+    let mut unknown_elem_idx = 0u32;
+
+    for attr in &tag.attrs {
+        match attr.name {
+            "schemeIdUri" => {
+                scheme_id_uri = Some(record_non_empty_attribute(
+                    c,
+                    f.scheme_id_uri,
+                    attr,
+                    "ContentProtection@schemeIdUri",
+                )?);
+            }
+            "value" => value = Some(record_attribute(c, f.value, attr)?),
+            "cenc:default_KID" => {
+                default_kid = Some(record_non_empty_attribute(
+                    c,
+                    f.default_kid,
+                    attr,
+                    "ContentProtection@cenc:default_KID",
+                )?);
+            }
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
+                unknown_attr_idx += 1;
+            }
+        }
+    }
+
+    if !tag.self_closing {
+        while let Some(child) = xml.next_child(c, f.unknown_element)? {
+            if child.local_name() == "pssh" {
+                let text = read_base_url_cursor(c, xml, child, f.pssh)?;
+                pssh = Some(text);
+            } else {
+                let span = xml.skip(c, &child, f.unknown_element)?;
+                c.record_str_indexed(f.unknown_element, unknown_elem_idx, span);
+                unknown_elem_idx += 1;
+            }
+        }
+    }
+
+    Ok(ContentProtection {
+        scheme_id_uri: scheme_id_uri.ok_or(DashFormatError::MissingAttribute {
+            element: "ContentProtection",
+            name: "schemeIdUri",
+        })?,
+        value,
+        default_kid,
+        pssh,
+    })
+}
+
+fn decode_role_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    xml: &mut XmlReader<'a>,
+    tag: StartTag<'a>,
+) -> DashFormatResult<Role> {
+    let f = &Role::F;
+    let mut scheme_id_uri = None;
+    let mut value = None;
+    let mut unknown_attr_idx = 0u32;
+
+    for attr in &tag.attrs {
+        match attr.name {
+            "schemeIdUri" => {
+                scheme_id_uri = Some(record_non_empty_attribute(
+                    c,
+                    f.scheme_id_uri,
+                    attr,
+                    "Role@schemeIdUri",
+                )?);
+            }
+            "value" => value = Some(record_attribute(c, f.value, attr)?),
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
+                unknown_attr_idx += 1;
+            }
+        }
+    }
+    xml.skip(c, &tag, f.unknown_element)?;
+    Ok(Role {
+        scheme_id_uri: scheme_id_uri.ok_or(DashFormatError::MissingAttribute {
+            element: "Role",
+            name: "schemeIdUri",
+        })?,
+        value,
+    })
+}
+
+fn decode_inband_event_stream_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    xml: &mut XmlReader<'a>,
+    tag: StartTag<'a>,
+) -> DashFormatResult<InbandEventStream> {
+    let f = &InbandEventStream::F;
+    let mut scheme_id_uri = None;
+    let mut value = None;
+    let mut unknown_attr_idx = 0u32;
+
+    for attr in &tag.attrs {
+        match attr.name {
+            "schemeIdUri" => {
+                scheme_id_uri = Some(record_non_empty_attribute(
+                    c,
+                    f.scheme_id_uri,
+                    attr,
+                    "InbandEventStream@schemeIdUri",
+                )?);
+            }
+            "value" => value = Some(record_attribute(c, f.value, attr)?),
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
+                unknown_attr_idx += 1;
+            }
+        }
+    }
+    xml.skip(c, &tag, f.unknown_element)?;
+    Ok(InbandEventStream {
+        scheme_id_uri: scheme_id_uri.ok_or(DashFormatError::MissingAttribute {
+            element: "InbandEventStream",
+            name: "schemeIdUri",
+        })?,
+        value,
+    })
+}
+
+fn decode_event_stream_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    xml: &mut XmlReader<'a>,
+    tag: StartTag<'a>,
+) -> DashFormatResult<EventStream> {
+    let f = &EventStream::F;
+    let mut scheme_id_uri = None;
+    let mut value = None;
+    let mut timescale = None;
+    let mut events = Vec::new();
+    let mut unknown_attr_idx = 0u32;
+    let mut unknown_elem_idx = 0u32;
+
+    for attr in &tag.attrs {
+        match attr.name {
+            "schemeIdUri" => {
+                scheme_id_uri = Some(record_non_empty_attribute(
+                    c,
+                    f.scheme_id_uri,
+                    attr,
+                    "EventStream@schemeIdUri",
+                )?);
+            }
+            "value" => value = Some(record_attribute(c, f.value, attr)?),
+            "timescale" => {
+                timescale = Some(
+                    c.try_map_uint_str(f.timescale, attr.raw, |_| {
+                        let v = u64::from(parse_number::<u32>(attr, "EventStream@timescale")?);
+                        if v == 0 {
+                            return Err(DashFormatError::number(
+                                "EventStream@timescale",
+                                NumberError::Positive,
+                            ));
+                        }
+                        Ok((v, v))
+                    })
+                    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
+                );
+            }
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
+                unknown_attr_idx += 1;
+            }
+        }
+    }
+
+    if !tag.self_closing {
+        while let Some(child) = xml.next_child(c, f.unknown_element)? {
+            if dash_name(xml, &child)? == Some("Event") {
+                events.push(xml.element(
+                    c,
+                    f.events,
+                    Some(events.len() as u32),
+                    child,
+                    decode_event_cursor,
+                )?);
+            } else {
+                let span = xml.skip(c, &child, f.unknown_element)?;
+                c.record_str_indexed(f.unknown_element, unknown_elem_idx, span);
+                unknown_elem_idx += 1;
+            }
+        }
+    }
+
+    Ok(EventStream {
+        scheme_id_uri: scheme_id_uri.ok_or(DashFormatError::MissingAttribute {
+            element: "EventStream",
+            name: "schemeIdUri",
+        })?,
+        value,
+        timescale,
+        events,
+    })
+}
+
+fn decode_event_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    xml: &mut XmlReader<'a>,
+    tag: StartTag<'a>,
+) -> DashFormatResult<DashEvent> {
+    let f = &DashEvent::F;
+    let mut id = None;
+    let mut presentation_time = None;
+    let mut duration = None;
+    let mut unknown_attr_idx = 0u32;
+
+    for attr in &tag.attrs {
+        match attr.name {
+            "id" => id = Some(record_attribute(c, f.id, attr)?),
+            "presentationTime" => {
+                presentation_time = Some(parse_uint_cursor(
+                    c,
+                    f.presentation_time,
+                    attr,
+                    "Event@presentationTime",
+                )?);
+            }
+            "duration" => {
+                duration = Some(parse_uint_cursor(c, f.duration, attr, "Event@duration")?);
+            }
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
+                unknown_attr_idx += 1;
+            }
+        }
+    }
+
+    let content = if tag.self_closing {
+        None
+    } else {
+        let (raw_span, decoded) = xml.text(c, f.content)?;
+        let span = if raw_span.is_empty() {
+            tag.full_tag_slice
+        } else {
+            raw_span
+        };
+        if decoded.is_empty() {
+            None
+        } else {
+            let TextLabel(s) = c.try_map_str(f.content, span, |_| {
+                Ok::<_, DashFormatError>(TextLabel(decoded))
+            })?;
+            Some(s)
+        }
+    };
+
+    Ok(DashEvent {
+        id,
+        presentation_time,
+        duration,
+        content,
+    })
+}
+
+fn decode_segment_base_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    xml: &mut XmlReader<'a>,
+    tag: StartTag<'a>,
+) -> DashFormatResult<SegmentBase> {
+    let f = &SegmentBase::F;
+    let mut timescale = None;
+    let mut presentation_time_offset = None;
+    let mut index_range = None;
+    let mut index_range_exact = None;
+    let mut initialization = None;
+    let mut unknown_attr_idx = 0u32;
+    let mut unknown_elem_idx = 0u32;
+
+    for attr in &tag.attrs {
+        match attr.name {
+            "timescale" => {
+                timescale = Some(
+                    c.try_map_uint_str(f.timescale, attr.raw, |_| {
+                        let v = u64::from(parse_number::<u32>(attr, "SegmentBase@timescale")?);
+                        if v == 0 {
+                            return Err(DashFormatError::number(
+                                "SegmentBase@timescale",
+                                NumberError::Positive,
+                            ));
+                        }
+                        Ok((v, v))
+                    })
+                    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
+                );
+            }
+            "presentationTimeOffset" => {
+                presentation_time_offset = Some(parse_uint_cursor(
+                    c,
+                    f.presentation_time_offset,
+                    attr,
+                    "SegmentBase@presentationTimeOffset",
+                )?);
+            }
+            "indexRange" => {
+                index_range = Some(c.scope_str(f.index_range, attr.raw, |sc| {
+                    DashByteRange::decode_from_cursor(sc, attr.raw)
+                })?);
+            }
+            "indexRangeExact" => {
+                index_range_exact = Some(parse_bool_cursor(
+                    c,
+                    f.index_range_exact,
+                    attr,
+                    "SegmentBase@indexRangeExact",
+                )?);
+            }
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
+                unknown_attr_idx += 1;
+            }
+        }
+    }
+
+    if !tag.self_closing {
+        while let Some(child) = xml.next_child(c, f.unknown_element)? {
+            if dash_name(xml, &child)? == Some("Initialization") {
+                initialization = Some(xml.element(
+                    c,
+                    f.initialization,
+                    None,
+                    child,
+                    decode_segment_initialization_cursor,
+                )?);
+            } else {
+                let span = xml.skip(c, &child, f.unknown_element)?;
+                c.record_str_indexed(f.unknown_element, unknown_elem_idx, span);
+                unknown_elem_idx += 1;
+            }
+        }
+    }
+
+    Ok(SegmentBase {
+        timescale,
+        presentation_time_offset,
+        index_range,
+        index_range_exact,
+        initialization,
+    })
+}
+
+fn decode_segment_initialization_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    xml: &mut XmlReader<'a>,
+    tag: StartTag<'a>,
+) -> DashFormatResult<SegmentInitialization> {
+    let f = &SegmentInitialization::F;
+    let mut source_url = None;
+    let mut range = None;
+    let mut unknown_attr_idx = 0u32;
+
+    for attr in &tag.attrs {
+        match attr.name {
+            "sourceURL" => source_url = Some(record_attribute(c, f.source_url, attr)?),
+            "range" => {
+                range = Some(c.scope_str(f.range, attr.raw, |sc| {
+                    DashByteRange::decode_from_cursor(sc, attr.raw)
+                })?);
+            }
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
+                unknown_attr_idx += 1;
+            }
+        }
+    }
+    xml.skip(c, &tag, f.unknown_element)?;
+    Ok(SegmentInitialization { source_url, range })
 }
 
 fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(

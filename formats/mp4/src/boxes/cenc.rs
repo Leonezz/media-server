@@ -1,7 +1,9 @@
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireCodecError, WireDecode,
-    WireEncode, WireInspect, WireSchema,
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue, WireCodecError,
+    WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema,
+};
 };
 
 use super::streaming::read_nul_utf8;
@@ -899,6 +901,7 @@ pub struct SampleEncryptionEntry {
 /// `SampleEncryptionBox` (`senc` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "senc", spec = media_standards::ISO_23001_7_2023, syntax = "7.2")]
+#[wire_scope(entries, doc = "Per-sample encryption entries decoded with the track IV size.")]
 pub struct SampleEncryptionBox {
     /// FullBox version (must be 0) and flags. Bit 1 (0x000002) indicates per-sample subsample encryption tables follow each IV in payload.
     pub full_header: FullBoxHeader,
@@ -1074,6 +1077,82 @@ impl WireDecode for SampleEncryptionBox {
     #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         Self::decode_wire(reader)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "senc_subsample")]
+pub struct SencSubsampleInspect {
+    pub bytes_of_clear_data: u16,
+    pub bytes_of_protected_data: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "senc_entry")]
+#[wire_transient(subsample_count)]
+pub struct SencEntryInspect {
+    #[wire(hex)]
+    pub iv: Bytes,
+    pub subsamples: Vec<SencSubsampleInspect>,
+}
+
+/// Inspect `senc` box payload using the track's `per_sample_iv_size` (`0`, `8`, or `16`).
+impl WireInspectWith<u8> for SampleEncryptionBox {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, iv_size: u8) -> Result<Self, Self::Error> {
+        if !matches!(iv_size, 0 | 8 | 16) {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SENC,
+                field: "iv_size",
+                reason: format!("invalid per_sample_iv_size {iv_size}, expected 0, 8, or 16"),
+            });
+        }
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        if full_header.version != 0 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::SENC,
+                version: full_header.version,
+            });
+        }
+        let sample_count = c.u32_be(f.sample_count)?;
+        let use_subsamples = (full_header.flags & Self::USE_SUBSAMPLE_ENCRYPTION_FLAG) != 0;
+        let payload = c.sub_bytes(f.payload, c.remaining(), |sub| {
+            let mut raw_buf = vec![0u8; sub.remaining()];
+            let peeked = sub.peek_up_to(&mut raw_buf);
+            let raw = Bytes::copy_from_slice(&raw_buf[..peeked]);
+            let ef = &SencEntryInspect::F;
+            let sf = &SencSubsampleInspect::F;
+            for i in 0..sample_count {
+                sub.scope_indexed(f.entries, i, |ec| {
+                    if iv_size > 0 {
+                        let _ = ec.bytes(ef.iv, usize::from(iv_size))?;
+                    }
+                    if use_subsamples {
+                        let sub_count = usize::from(ec.u16_be(ef.subsample_count)?);
+                        for j in 0..sub_count {
+                            ec.scope_indexed(ef.subsamples, j as u32, |sc| {
+                                let _ = sc.u16_be(sf.bytes_of_clear_data)?;
+                                let _ = sc.u32_be(sf.bytes_of_protected_data)?;
+                                Ok::<_, Mp4FormatError>(())
+                            })?;
+                        }
+                    }
+                    Ok::<_, Mp4FormatError>(())
+                })?;
+            }
+            if sub.has_remaining() {
+                return Err(WireCodecError::TrailingBytes(sub.remaining()).into());
+            }
+            Ok::<_, Mp4FormatError>(raw)
+        })?;
+        Ok(Self {
+            full_header,
+            sample_count,
+            payload,
+        })
     }
 }
 

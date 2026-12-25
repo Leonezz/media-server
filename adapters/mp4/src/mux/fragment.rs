@@ -3,10 +3,15 @@
 use std::num::NonZeroU32;
 
 use bytes::{Bytes, BytesMut};
+use codec_common::video::VideoCodecCommon;
 use mp4_formats::{
     boxes::{
         EditBox, SampleFlags, TfhdFlags, TrackFragmentBox, TrackFragmentDecodeTimeBox,
         TrackFragmentHeaderBox, TrackRunBox, TrunSample,
+        cenc::{
+            SampleAuxiliaryInformationOffsetsBox, SampleAuxiliaryInformationSizesBox,
+            SampleEncryptionBox, SampleEncryptionEntry, SampleEncryptionSubsample,
+        },
     },
     fourcc::FourCC,
     header::FullBoxHeader,
@@ -21,7 +26,10 @@ use super::{
         rescale_ns_to_ticks, rescale_signed_ns_to_ticks, rescale_ticks_to_ns,
     },
 };
-use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
+use crate::{
+    cenc::{CencProtectionConfig, build_video_subsamples, encrypt_sample},
+    errors::{Mp4AdapterError, Mp4AdapterResult},
+};
 
 pub(crate) enum InitKind {
     Fmp4,
@@ -66,6 +74,9 @@ pub(crate) struct FragmentMux {
     offsets: DecodeOffsets,
     pub(crate) pending_bytes: usize,
     pub(crate) base_ns: Option<u64>,
+    pub(crate) cenc: Option<CencProtectionConfig>,
+    video_sample_seq: u64,
+    audio_sample_seq: u64,
     pub(crate) stats: Mp4MuxStats,
 }
 
@@ -147,8 +158,22 @@ impl FragmentMux {
             offsets: DecodeOffsets::default(),
             pending_bytes: 0,
             base_ns: None,
+            cenc: None,
+            video_sample_seq: 0,
+            audio_sample_seq: 0,
             stats: Mp4MuxStats::default(),
         }
+    }
+
+    pub(crate) fn set_cenc(&mut self, cenc: CencProtectionConfig) -> Mp4AdapterResult<()> {
+        if self.initialized() {
+            return Err(Mp4AdapterError::CencError(
+                "cannot change CENC configuration after init segment is emitted".to_owned(),
+            ));
+        }
+        cenc.validate()?;
+        self.cenc = Some(cenc);
+        Ok(())
     }
 
     pub(crate) fn initialized(&self) -> bool {
@@ -350,6 +375,7 @@ impl FragmentMux {
             self.audio_cfg.as_ref(),
             brands,
             edits,
+            self.cenc.as_ref(),
         )?;
         Ok(PreparedInit {
             bytes,
@@ -401,6 +427,8 @@ impl FragmentMux {
             .peekable();
         let mut video_cursor = self.video.next_dts_ticks;
         let mut audio_cursor = self.audio.next_dts_ticks;
+        let mut video_seq = self.video_sample_seq;
+        let mut audio_seq = self.audio_sample_seq;
         let mut fragments = Vec::new();
         let mut payload_bytes = 0;
         let mut stats = self.stats;
@@ -417,17 +445,21 @@ impl FragmentMux {
             let mut video_start_ns = None;
             let mut audio_start_ns = None;
             if !video.is_empty() {
+                let video_codec = self.video_cfg.as_ref().map(|v| v.codec);
                 let track = prepare_track_fragment(
                     TrackSpec {
                         track_id: eff_video_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
                         timescale: VIDEO_TIMESCALE,
                         decode_offset: offsets.video,
                         default_step_ticks: self.video_cadence.step_ticks(VIDEO_TIMESCALE),
+                        video_codec,
                     },
                     base,
                     boundary.next_video.filter(|_| videos.peek().is_none()),
                     video,
                     video_cursor,
+                    self.cenc.as_ref(),
+                    &mut video_seq,
                     &mut payload,
                 )?;
                 video_cursor = track.next_dts_ticks;
@@ -447,11 +479,14 @@ impl FragmentMux {
                         timescale: cfg.timescale.get(),
                         decode_offset: offsets.audio,
                         default_step_ticks: cfg.default_sample_ticks,
+                        video_codec: None,
                     },
                     base,
                     next_audio.filter(|_| audios.peek().is_none()),
                     audio,
                     audio_cursor,
+                    self.cenc.as_ref(),
+                    &mut audio_seq,
                     &mut payload,
                 )?;
                 audio_cursor = track.next_dts_ticks;
@@ -487,6 +522,8 @@ impl FragmentMux {
             self.base_ns = Some(base);
             self.video.next_dts_ticks = video_cursor;
             self.audio.next_dts_ticks = audio_cursor;
+            self.video_sample_seq = video_seq;
+            self.audio_sample_seq = audio_seq;
             self.video.samples.drain(..video_samples);
             self.audio.samples.drain(..audio_samples);
             self.pending_bytes -= payload_bytes;
@@ -506,14 +543,18 @@ struct TrackSpec {
     timescale: u32,
     decode_offset: i64,
     default_step_ticks: u32,
+    video_codec: Option<VideoCodecCommon>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_track_fragment(
     spec: TrackSpec,
     base_ns: u64,
     next_dts_ns: Option<u64>,
     samples: &[BufferedSample],
     mut cursor: u64,
+    cenc: Option<&CencProtectionConfig>,
+    sample_seq: &mut u64,
     mdat_payload: &mut BytesMut,
 ) -> Mp4AdapterResult<TrackFragment> {
     let TrackSpec {
@@ -521,6 +562,7 @@ fn prepare_track_fragment(
         timescale,
         decode_offset,
         default_step_ticks,
+        video_codec,
     } = spec;
     let mut sample_points = Vec::with_capacity(samples.len());
     for sample in samples {
@@ -558,12 +600,44 @@ fn prepare_track_fragment(
     let mut trun_samples = Vec::with_capacity(samples.len());
     let has_cts = ctts_info.is_some();
     let negative_cts = ctts_info.as_ref().is_some_and(|(neg, _)| *neg);
+    let mut senc_entries = Vec::new();
+    let mut raw_subsamples: Vec<Vec<SampleEncryptionSubsample>> = Vec::new();
+    let mut use_subsamples = false;
 
     for (idx, sample) in samples.iter().enumerate() {
         let len = u32::try_from(sample.payload.len()).map_err(|_| {
             Mp4AdapterError::InvalidFragment("fMP4 sample size exceeds u32::MAX".to_owned())
         })?;
-        mdat_payload.extend_from_slice(&sample.payload);
+        if let Some(cfg) = cenc {
+            *sample_seq = sample_seq.saturating_add(1);
+            let stored_iv = cfg.next_iv(track_id, *sample_seq);
+            let cipher_iv = if cfg.per_sample_iv_size == 0 {
+                cfg.constant_iv.unwrap_or([0u8; 16]).to_vec()
+            } else {
+                stored_iv.to_vec()
+            };
+            let is_video = video_codec.is_some();
+            let (crypt, skip) = cfg.pattern_for(is_video);
+            let subs = match video_codec {
+                Some(codec) => build_video_subsamples(&sample.payload, codec, 4),
+                None => Vec::new(),
+            };
+            if !subs.is_empty() {
+                use_subsamples = true;
+            }
+            let mut buf = sample.payload.to_vec();
+            encrypt_sample(
+                cfg.scheme, &cfg.key, &cipher_iv, crypt, skip, &mut buf, &subs,
+            )?;
+            mdat_payload.extend_from_slice(&buf);
+            senc_entries.push(SampleEncryptionEntry {
+                iv: stored_iv,
+                subsamples: Vec::new(),
+            });
+            raw_subsamples.push(subs);
+        } else {
+            mdat_payload.extend_from_slice(&sample.payload);
+        }
         payload_len += sample.payload.len();
 
         let dur = durations[idx];
@@ -580,6 +654,53 @@ fn prepare_track_fragment(
             composition_time_offset: has_cts.then(|| cts.unwrap_or(0)),
         });
     }
+
+    let (saiz, saio, senc) = if cenc.is_some_and(|cfg| cfg.per_sample_iv_size > 0 || use_subsamples)
+    {
+        let mut sizes = Vec::with_capacity(senc_entries.len());
+        for (i, entry) in senc_entries.iter_mut().enumerate() {
+            let mut subs = std::mem::take(&mut raw_subsamples[i]);
+            if use_subsamples && subs.is_empty() {
+                subs.push(SampleEncryptionSubsample {
+                    bytes_of_clear_data: 0,
+                    bytes_of_protected_data: samples[i].payload.len() as u32,
+                });
+            }
+            let sz = entry.iv.len()
+                + if use_subsamples {
+                    2 + subs.len() * 6
+                } else {
+                    0
+                };
+            entry.subsamples = subs;
+            sizes.push(u8::try_from(sz).map_err(|_| {
+                Mp4AdapterError::CencError("sample auxiliary info exceeds u8::MAX".to_owned())
+            })?);
+        }
+        let default_sz = sizes
+            .first()
+            .copied()
+            .filter(|&first| sizes.iter().all(|&s| s == first))
+            .unwrap_or(0);
+        let saiz_box = SampleAuxiliaryInformationSizesBox {
+            full_header: FullBoxHeader::new(0, 0),
+            aux_info_type: None,
+            aux_info_type_parameter: None,
+            default_sample_info_size: default_sz,
+            sample_count: sizes.len() as u32,
+            sample_info_sizes: if default_sz == 0 { sizes } else { Vec::new() },
+        };
+        let saio_box = SampleAuxiliaryInformationOffsetsBox {
+            full_header: FullBoxHeader::new(0, 0),
+            aux_info_type: None,
+            aux_info_type_parameter: None,
+            offsets: vec![0u64],
+        };
+        let senc_box = SampleEncryptionBox::from_entries(use_subsamples, &senc_entries)?;
+        (vec![saiz_box], vec![saio_box], Some(senc_box))
+    } else {
+        (Vec::new(), Vec::new(), None)
+    };
 
     let traf = TrackFragmentBox {
         tfhd: TrackFragmentHeaderBox {
@@ -611,9 +732,9 @@ fn prepare_track_fragment(
         sdtp: None,
         sbgp: Vec::new(),
         sgpd: Vec::new(),
-        saiz: Vec::new(),
-        saio: Vec::new(),
-        senc: None,
+        saiz,
+        saio,
+        senc,
     };
     Ok(TrackFragment {
         prepared: PreparedTraf { traf, payload_len },

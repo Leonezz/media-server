@@ -11,8 +11,8 @@ use crate::{
     errors::{HlsFormatError, HlsFormatResult, NumberError},
     playlist::{HlsPlaylist, MediaPlaylist},
     types::{
-        ByteRange, InitMap, MediaSegment, PartInf, PartialSegment, PlaylistType, PreloadHint,
-        RenditionReport, ServerControl, SkipInfo,
+        ByteRange, DateRange, EncryptionKey, InitMap, MediaSegment, PartInf, PartialSegment,
+        PlaylistType, PreloadHint, RenditionReport, ServerControl, SkipInfo,
     },
 };
 
@@ -24,6 +24,8 @@ pub(super) enum Tag<'a> {
     ServerControl,
     PartInf,
     Skip,
+    Key,
+    DateRange,
     Map,
     Discontinuity,
     Gap(Option<&'a str>),
@@ -40,7 +42,8 @@ impl Tag<'_> {
     fn modifies_segment(&self) -> bool {
         matches!(
             self,
-            Self::Map
+            Self::Key
+                | Self::Map
                 | Self::Discontinuity
                 | Self::Gap(_)
                 | Self::ProgramDateTime(_)
@@ -60,6 +63,7 @@ enum Owner {
 struct PendingSegment {
     discontinuity: bool,
     gap: bool,
+    keys: Vec<EncryptionKey>,
     init_map: Option<InitMap>,
     post_discontinuity_init_map: Option<InitMap>,
     program_date_time: Option<String>,
@@ -78,6 +82,7 @@ struct MediaBuilder {
     part_inf: Option<PartInf>,
     skip: Option<SkipInfo>,
     header_init_map: Option<InitMap>,
+    date_ranges: Vec<DateRange>,
     segments: Vec<MediaSegment>,
     pending: PendingSegment,
     preload_hints: Vec<PreloadHint>,
@@ -101,7 +106,9 @@ pub(super) fn parse<'a>(
                 builder.segment(c, &mut preamble, &mut prefix, line.raw, value)?;
             }
             Record::Media(ref tag) if tag.modifies_segment() => prefix.push(line),
-            Record::Media(Tag::Skip | Tag::Sequence(_) | Tag::DiscontinuitySequence(_))
+            Record::Media(
+                Tag::Skip | Tag::Sequence(_) | Tag::DiscontinuitySequence(_) | Tag::DateRange,
+            )
             | Record::Master(_)
             | Record::Uri => {
                 for previous in prefix.drain(..) {
@@ -115,9 +122,12 @@ pub(super) fn parse<'a>(
             | Record::Media(
                 Tag::TargetDuration(_) | Tag::PlaylistType(_) | Tag::ServerControl | Tag::PartInf,
             ) if builder.header_map_allowed()
-                && prefix
-                    .iter()
-                    .all(|l| matches!(l.record, Record::Media(Tag::Map) | Record::Comment)) =>
+                && prefix.iter().all(|l| {
+                    matches!(
+                        l.record,
+                        Record::Media(Tag::Map | Tag::Key) | Record::Comment
+                    )
+                }) =>
             {
                 for previous in prefix.drain(..) {
                     builder.line(c, &mut preamble, previous, Owner::Playlist)?;
@@ -309,6 +319,29 @@ impl MediaBuilder {
                     })?;
                 self.skip = Some(skip);
             }
+            Tag::Key => {
+                let field = if owner == Owner::Segment {
+                    MediaSegment::F.keys
+                } else {
+                    f.trailing_keys
+                };
+                let key = c.scope_str_indexed(
+                    field,
+                    self.pending.keys.len() as u32,
+                    raw,
+                    EncryptionKey::decode_text,
+                )?;
+                self.pending.keys.push(key);
+            }
+            Tag::DateRange => {
+                let dr = c.scope_str_indexed(
+                    f.date_ranges,
+                    self.date_ranges.len() as u32,
+                    raw,
+                    DateRange::decode_text,
+                )?;
+                self.date_ranges.push(dr);
+            }
             Tag::ExtInf(_) => unreachable!("EXTINF opens the segment scope"),
             Tag::Map => {
                 let is_header_map = owner == Owner::Playlist
@@ -491,6 +524,7 @@ impl MediaBuilder {
                 gap: pending.gap,
                 program_date_time: pending.program_date_time,
                 init_map: pending.post_discontinuity_init_map.or(pending.init_map),
+                keys: pending.keys,
                 parts: pending.parts,
             })
         })?;
@@ -536,7 +570,9 @@ impl MediaBuilder {
             part_inf: self.part_inf,
             skip: self.skip,
             init_map,
+            date_ranges: self.date_ranges,
             segments: self.segments,
+            trailing_keys: self.pending.keys,
             trailing_init_map,
             trailing_discontinuity: self.pending.discontinuity,
             trailing_parts: self.pending.parts,

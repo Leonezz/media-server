@@ -263,6 +263,7 @@ mod tests {
             auth: AdmissionService::local_development(),
             client_ice_servers: Vec::new(),
             cmaf_packager: CmafPackagerManager::default(),
+            vod_archive: None,
             httpfmp4_config: Default::default(),
             httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
         };

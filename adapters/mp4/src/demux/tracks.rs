@@ -20,14 +20,18 @@ use media_core::{
     sample::{SamplePayload, SampleSource, SourceSpan},
 };
 use mp4_formats::{
-    boxes::{HandlerType, MovieBox, MovieFragmentBox, TrackBox, TrackExtendsBox},
+    boxes::{
+        HandlerType, MovieBox, MovieFragmentBox, SampleEntry, TrackBox, TrackExtendsBox,
+        cenc::SampleEncryptionEntry, subtitle::WebVttSample,
+    },
     fourcc::FourCC,
 };
-use wire_codec::NaluPackaging;
+use wire_codec::{NaluPackaging, WireDecode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
 
 use super::{Mp4DemuxConfig, Mp4FileInfo};
 use crate::{
+    cenc::{CencKey, CencKeyRing, CencTrackInfo, decrypt_sample},
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::{
         FragmentSample, FragmentTrackKind, TrackFragmentDefaults, essential_groups,
@@ -39,15 +43,26 @@ use crate::{
         normalize_timelines_with_floor, ticks_to_ns,
     },
     track::{
-        DecodedTrackConfig, build_stream_metadata, decode_sample_entry, supports_cmaf_audio_codec,
+        DecodedTrackConfig, build_stream_metadata, decode_sample_entry, decode_subtitle_entry,
+        supports_cmaf_audio_codec,
     },
 };
+
+#[derive(Default)]
+pub(crate) struct FragmentSenc {
+    pub(crate) video: Vec<SampleEncryptionEntry>,
+    pub(crate) audio: Vec<SampleEncryptionEntry>,
+}
 
 // Description tables are shared with a pending fragment. Confirming the first
 // self-describing audio sample uses copy-on-write so rejection can roll back.
 #[derive(Clone)]
 struct SelectedTrack {
     descriptions: Arc<[Option<DecodedTrackConfig>]>,
+    cenc: Arc<[Option<CencTrackInfo>]>,
+    cenc_keys: Arc<[Option<CencKey>]>,
+    stbl_senc: Option<Arc<[SampleEncryptionEntry]>>,
+    stbl_senc_cursor: usize,
     active_slot: usize,
     // The next validated sample must re-establish a description after loss.
     needs_configuration: bool,
@@ -108,26 +123,49 @@ impl SelectedTrack {
     fn new(
         moov: &MovieBox,
         trak: &TrackBox,
-        descriptions: Vec<DecodedTrackConfig>,
+        descriptions: Vec<(DecodedTrackConfig, Option<CencTrackInfo>, Option<CencKey>)>,
         read_sample_tables: bool,
     ) -> Mp4AdapterResult<Self> {
         let (frag, index) = track_defaults(moov, trak, read_sample_tables);
         let initial_slot = frag.description_slot(index)?;
+        let mut descs = Vec::with_capacity(descriptions.len());
+        let mut cenc = Vec::with_capacity(descriptions.len());
+        let mut keys = Vec::with_capacity(descriptions.len());
+        for (d, c, k) in descriptions {
+            descs.push(Some(d));
+            cenc.push(c);
+            keys.push(k);
+        }
+        let stbl_senc = if read_sample_tables
+            && let Some(senc_box) = &trak.mdia.minf.stbl.senc
+            && let Some(info) = cenc.get(initial_slot).and_then(Option::as_ref)
+        {
+            Some(Arc::from(senc_box.parse_entries(info.per_sample_iv_size)?))
+        } else {
+            None
+        };
         Ok(Self::from_entries(
             moov,
             trak,
             frag,
             initial_slot,
-            descriptions.into_iter().map(Some).collect(),
+            descs,
+            cenc,
+            keys,
+            stbl_senc,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_entries(
         moov: &MovieBox,
         trak: &TrackBox,
         frag: TrackFragmentDefaults,
         initial_slot: usize,
         descriptions: Vec<Option<DecodedTrackConfig>>,
+        cenc: Vec<Option<CencTrackInfo>>,
+        cenc_keys: Vec<Option<CencKey>>,
+        stbl_senc: Option<Arc<[SampleEncryptionEntry]>>,
     ) -> Self {
         let edit = frag
             .next_dts_ticks
@@ -146,6 +184,10 @@ impl SelectedTrack {
         );
         Self {
             descriptions: descriptions.into(),
+            cenc: cenc.into(),
+            cenc_keys: cenc_keys.into(),
+            stbl_senc,
+            stbl_senc_cursor: 0,
             active_slot: initial_slot,
             needs_configuration,
             generation: 0,
@@ -155,6 +197,10 @@ impl SelectedTrack {
             edit,
             frag,
         }
+    }
+
+    fn is_subtitle(&self) -> bool {
+        matches!(self.description(), DecodedTrackConfig::Subtitle { .. })
     }
 
     fn description(&self) -> &DecodedTrackConfig {
@@ -205,6 +251,7 @@ impl SelectedTrack {
                 config: Box::new(config.clone()),
             },
             DecodedTrackConfig::MpegAudio { .. } => unreachable!("unconfirmed MPEG audio"),
+            DecodedTrackConfig::Subtitle { .. } => unreachable!("subtitle has no codec config"),
         }
     }
 
@@ -311,20 +358,63 @@ impl SelectedTrack {
 
     fn build_frame(
         &mut self,
-        raw: Bytes,
+        mut raw: Bytes,
         sample: IndexedSample,
         flags_explicit: bool,
         timeline_shift_ns: i128,
+        senc_entry: Option<&SampleEncryptionEntry>,
     ) -> Mp4AdapterResult<(Option<MediaFrame>, MediaFrame)> {
         let slot = self
             .frag
             .description_slot(sample.sample_description_index)?;
+        if let Some(info) = self.cenc.get(slot).and_then(Option::as_ref)
+            && info.is_protected
+        {
+            let key = self.cenc_keys.get(slot).and_then(Option::as_ref).ok_or(
+                Mp4AdapterError::EncryptedTrack {
+                    track_id: self.frag.track_id,
+                    scheme: info.scheme.fourcc(),
+                    kid: info.kid,
+                },
+            )?;
+            let owned_entry = if senc_entry.is_none()
+                && let Some(ref table) = self.stbl_senc
+            {
+                let e = table.get(self.stbl_senc_cursor);
+                self.stbl_senc_cursor += 1;
+                e
+            } else {
+                senc_entry
+            };
+            let iv = owned_entry
+                .map(|e| e.iv.as_ref())
+                .filter(|b| !b.is_empty())
+                .or(info.constant_iv.as_deref())
+                .ok_or_else(|| {
+                    Mp4AdapterError::CencError(format!(
+                        "missing IV for encrypted track {} sample",
+                        self.frag.track_id
+                    ))
+                })?;
+            let subs = owned_entry.map(|e| e.subsamples.as_slice()).unwrap_or(&[]);
+            let mut buf = raw.to_vec();
+            decrypt_sample(
+                info.scheme,
+                key,
+                iv,
+                info.crypt_byte_block,
+                info.skip_byte_block,
+                &mut buf,
+                subs,
+            )?;
+            raw = Bytes::from(buf);
+        }
         let changed = self.needs_configuration || slot != self.active_slot;
         let dts_ns = u64::try_from(sample.dts_ns.max(0)).map_err(|_| {
             Mp4AdapterError::InvalidSampleTable("sample DTS exceeds u64 nanoseconds".into())
         })?;
         self.confirm_audio(slot, sample, &raw)?;
-        let mut emit_config = changed;
+        let mut emit_config = changed && !self.is_subtitle();
         let frame = match self.descriptions[slot]
             .as_ref()
             .expect("admitted description")
@@ -428,6 +518,33 @@ impl SelectedTrack {
                 }
             }
             DecodedTrackConfig::MpegAudio { .. } => unreachable!("MPEG audio confirmed above"),
+            DecodedTrackConfig::Subtitle { format, language } => {
+                let (cue_id, settings, payload) = match format {
+                    media_core::SubtitleFormat::WebVtt => {
+                        let parsed = WebVttSample::decode_exact(raw)?;
+                        if let Some(cue) = parsed.cues.into_iter().next() {
+                            (cue.id, cue.settings, Bytes::from(cue.payload))
+                        } else {
+                            (None, None, Bytes::new())
+                        }
+                    }
+                    media_core::SubtitleFormat::TtmlImsc1 => (None, None, raw),
+                };
+                MediaFrame::Metadata {
+                    timestamp_nano: dts_ns,
+                    metadata: Box::new(media_core::StreamMetadata {
+                        subtitle: Some(media_core::TimedSubtitleSample {
+                            format: *format,
+                            duration_ns: sample.duration_ns,
+                            cue_id,
+                            settings,
+                            language: language.clone(),
+                            payload,
+                        }),
+                        ..Default::default()
+                    }),
+                }
+            }
         };
         if emit_config {
             self.generation = self.generation.checked_add(1).ok_or_else(|| {
@@ -468,6 +585,7 @@ impl TrackSelection {
 pub(crate) struct DemuxTracks {
     video: TrackSelection,
     audio: TrackSelection,
+    subtitle: Option<SelectedTrack>,
     all_trex: Arc<[TrackExtendsBox]>,
     timeline_shift_ns: Option<i128>,
     timeline_committed: bool,
@@ -493,6 +611,7 @@ impl DemuxTracks {
             match sample.kind {
                 FragmentTrackKind::Video => video = None,
                 FragmentTrackKind::Audio => audio = None,
+                FragmentTrackKind::Subtitle => {}
             }
             first = first.min(sample.sample.dts_ns).min(sample.sample.pts_ns);
         }
@@ -545,7 +664,15 @@ impl DemuxTracks {
             if !include {
                 return Ok(TrackSelection::default());
             }
-            select_track(moov, handler, id, label, read_sample_tables, &mut failures)
+            select_track(
+                moov,
+                handler,
+                id,
+                label,
+                read_sample_tables,
+                &config.cenc_keys,
+                &mut failures,
+            )
         };
         let video = select(
             config.include_video,
@@ -559,7 +686,36 @@ impl DemuxTracks {
             config.audio_track_id,
             "audio",
         )?;
-        if video.active.is_none() && audio.active.is_none() {
+        let subtitle = if config.include_subtitles {
+            moov.tracks
+                .iter()
+                .find(|t| t.mdia.hdlr.handler_type == HandlerType::Other(FourCC::SBTL))
+                .and_then(|trak| {
+                    let lang = {
+                        let l = trak.mdia.mdhd.language;
+                        (l.iter().all(u8::is_ascii_lowercase) && l != *b"und")
+                            .then(|| String::from_utf8(l.to_vec()).ok())
+                            .flatten()
+                    };
+                    let entries: Vec<_> = trak
+                        .mdia
+                        .minf
+                        .stbl
+                        .stsd
+                        .entries
+                        .iter()
+                        .filter_map(|e| {
+                            decode_subtitle_entry(e, lang.clone()).map(|d| (d, None, None))
+                        })
+                        .collect();
+                    (!entries.is_empty()).then_some((trak, entries))
+                })
+                .map(|(trak, entries)| SelectedTrack::new(moov, trak, entries, read_sample_tables))
+                .transpose()?
+        } else {
+            None
+        };
+        if video.active.is_none() && audio.active.is_none() && subtitle.is_none() {
             return Err(failures.first.unwrap_or(Mp4AdapterError::NoSupportedTracks));
         }
         if let Some(error) = failures.first {
@@ -577,6 +733,7 @@ impl DemuxTracks {
         Ok(Self {
             video,
             audio,
+            subtitle,
             all_trex: moov
                 .mvex
                 .as_ref()
@@ -811,6 +968,7 @@ impl DemuxTracks {
                 }
                 info.total_audio_samples = info.total_audio_samples.saturating_add(1)
             }
+            FragmentTrackKind::Subtitle => {}
         }
         if !info.declared_duration {
             let mut end = fs.sample.pts_ns - self.timeline_shift_ns.unwrap_or_default()
@@ -828,6 +986,7 @@ impl DemuxTracks {
         match kind {
             FragmentTrackKind::Video => self.video.active.as_ref(),
             FragmentTrackKind::Audio => self.audio.active.as_ref(),
+            FragmentTrackKind::Subtitle => self.subtitle.as_ref(),
         }
         .expect("only selected tracks produce samples")
     }
@@ -840,23 +999,31 @@ impl DemuxTracks {
         &mut self,
         fs: FragmentSample,
         raw: Bytes,
+        senc_entry: Option<&SampleEncryptionEntry>,
     ) -> Mp4AdapterResult<(Option<MediaFrame>, MediaFrame)> {
-        let selection = match fs.kind {
-            FragmentTrackKind::Video => &mut self.video,
-            FragmentTrackKind::Audio => &mut self.audio,
+        let (track, alternates) = match fs.kind {
+            FragmentTrackKind::Video => (
+                self.video.active.as_mut(),
+                Some(&mut self.video.alternates),
+            ),
+            FragmentTrackKind::Audio => (
+                self.audio.active.as_mut(),
+                Some(&mut self.audio.alternates),
+            ),
+            FragmentTrackKind::Subtitle => (self.subtitle.as_mut(), None),
         };
-        let track = selection
-            .active
-            .as_mut()
-            .expect("only selected tracks produce samples");
+        let track = track.expect("only selected tracks produce samples");
         let frames = track.build_frame(
             raw,
             fs.sample,
             fs.flags_explicit,
             self.timeline_shift_ns.unwrap_or_default(),
+            senc_entry,
         )?;
-        if !selection.alternates.is_empty() {
-            selection.alternates = VecDeque::new();
+        if let Some(alternates) = alternates
+            && !alternates.is_empty()
+        {
+            *alternates = VecDeque::new();
         }
         Ok(frames)
     }
@@ -934,6 +1101,7 @@ impl DemuxTracks {
             [
                 tracks.video.active.as_mut().map(|t| &mut t.frag),
                 tracks.audio.active.as_mut().map(|t| &mut t.frag),
+                tracks.subtitle.as_mut().map(|t| &mut t.frag),
             ],
             tracks
                 .video
@@ -943,7 +1111,30 @@ impl DemuxTracks {
                 .map(|t| &mut t.frag),
             &tracks.all_trex,
         )?;
-        let mut pending = PendingFragment { tracks, samples };
+        let mut senc = FragmentSenc::default();
+        for traf in &moof.trafs {
+            let Some(ref senc_box) = traf.senc else {
+                continue;
+            };
+            if let Some(ref v) = tracks.video.active
+                && traf.tfhd.track_id == v.frag.track_id
+                && let Some(info) = v.cenc.get(v.active_slot).and_then(Option::as_ref)
+            {
+                senc.video
+                    .extend(senc_box.parse_entries(info.per_sample_iv_size)?);
+            } else if let Some(ref a) = tracks.audio.active
+                && traf.tfhd.track_id == a.frag.track_id
+                && let Some(info) = a.cenc.get(a.active_slot).and_then(Option::as_ref)
+            {
+                senc.audio
+                    .extend(senc_box.parse_entries(info.per_sample_iv_size)?);
+            }
+        }
+        let mut pending = PendingFragment {
+            tracks,
+            samples,
+            senc,
+        };
         if pending.has_payload() {
             let shift = *pending
                 .tracks
@@ -966,6 +1157,7 @@ impl DemuxTracks {
 pub(crate) struct PendingFragment {
     pub(crate) tracks: DemuxTracks,
     pub(super) samples: Vec<FragmentSample>,
+    pub(crate) senc: FragmentSenc,
 }
 
 pub(crate) struct SampleTrace<'a> {
@@ -995,6 +1187,8 @@ impl PendingFragment {
         let payload_end = payload_start
             .checked_add(payload.len() as u64)
             .ok_or_else(|| Mp4AdapterError::InvalidFragment("mdat end offset overflow".into()))?;
+        let mut video_senc_idx = 0usize;
+        let mut audio_senc_idx = 0usize;
         for &fs in &self.samples {
             let end = fs
                 .sample
@@ -1009,7 +1203,20 @@ impl PendingFragment {
             }
             let rel = (fs.sample.file_offset - payload_start) as usize;
             let raw = payload.slice(rel..rel + fs.sample.size as usize);
-            let (config, frame) = self.tracks.decode_sample(fs, raw)?;
+            let senc_entry = match fs.kind {
+                FragmentTrackKind::Video => {
+                    let i = video_senc_idx;
+                    video_senc_idx += 1;
+                    self.senc.video.get(i)
+                }
+                FragmentTrackKind::Audio => {
+                    let i = audio_senc_idx;
+                    audio_senc_idx += 1;
+                    self.senc.audio.get(i)
+                }
+                FragmentTrackKind::Subtitle => None,
+            };
+            let (config, frame) = self.tracks.decode_sample(fs, raw, senc_entry)?;
             if let Some(trace) = &mut trace {
                 let (cfg, source) = self.tracks.sources(fs, trace.box_start);
                 if config.is_some() {
@@ -1041,10 +1248,13 @@ fn sum_stts_ticks(track: &TrackBox) -> Option<u64> {
         })
 }
 
+type DecodedEntry = (DecodedTrackConfig, Option<CencTrackInfo>, Option<CencKey>);
+
 fn decode_track_stsd_entries(
     trak: &TrackBox,
     desired_handler: HandlerType,
-) -> Mp4AdapterResult<Vec<DecodedTrackConfig>> {
+    cenc_keys: &CencKeyRing,
+) -> Mp4AdapterResult<Vec<DecodedEntry>> {
     let id = trak.tkhd.track_id;
     if trak.mdia.minf.stbl.stsd.entries.is_empty() {
         return Err(Mp4AdapterError::InvalidSampleTable(format!(
@@ -1052,7 +1262,7 @@ fn decode_track_stsd_entries(
         )));
     }
     (0..trak.mdia.minf.stbl.stsd.entries.len())
-        .map(|slot| decode_description(trak, desired_handler, slot))
+        .map(|slot| decode_description(trak, desired_handler, slot, cenc_keys))
         .collect()
 }
 
@@ -1060,7 +1270,8 @@ fn decode_description(
     trak: &TrackBox,
     desired_handler: HandlerType,
     slot: usize,
-) -> Mp4AdapterResult<DecodedTrackConfig> {
+    cenc_keys: &CencKeyRing,
+) -> Mp4AdapterResult<(DecodedTrackConfig, Option<CencTrackInfo>, Option<CencKey>)> {
     let id = trak.tkhd.track_id;
     let entry = &trak.mdia.minf.stbl.stsd.entries[slot];
     if !crate::inventory::local_data(trak, entry) {
@@ -1069,7 +1280,26 @@ fn decode_description(
             index: entry.data_reference_index(),
         });
     }
-    let decoded = match decode_sample_entry(entry) {
+    let (cenc_info, cenc_key, effective_entry) = if matches!(entry, SampleEntry::Encrypted { .. }) {
+        let info = CencTrackInfo::from_sample_entry(entry)?
+            .ok_or_else(|| Mp4AdapterError::CencError("missing CENC info".to_owned()))?;
+        let key = cenc_keys
+            .get(&info.kid)
+            .cloned()
+            .ok_or(Mp4AdapterError::EncryptedTrack {
+                track_id: id,
+                scheme: info.scheme.fourcc(),
+                kid: info.kid,
+            })?;
+        let inner = entry.decrypted_inner()?.ok_or_else(|| {
+            Mp4AdapterError::CencError("encrypted sample entry missing original format".to_owned())
+        })?;
+        (Some(info), Some(key), Some(inner))
+    } else {
+        (None, None, None)
+    };
+    let target = effective_entry.as_ref().unwrap_or(entry);
+    let decoded = match decode_sample_entry(target) {
         Err(
             error @ (Mp4AdapterError::UnsupportedAudioObjectType { .. }
             | Mp4AdapterError::UnsupportedEsdsObjectType { .. }),
@@ -1096,21 +1326,50 @@ fn decode_description(
             actual: ac3.sample_rate(),
         });
     }
-    Ok(decoded)
+    Ok((decoded, cenc_info, cenc_key))
 }
 
 /// CMAF must reject unsupported profiles even on a non-selected sibling.
+/// Encrypted descriptions are unwrapped only to inspect their underlying codec
+/// profile; missing decryption keys are surfaced by `DemuxTracks::open_stream`.
 pub(crate) fn validate_cmaf_audio(moov: &MovieBox) -> Mp4AdapterResult<()> {
     for track in &moov.tracks {
         if track.mdia.hdlr.handler_type != HandlerType::Audio {
             continue;
         }
-        for entry in decode_track_stsd_entries(track, HandlerType::Audio)? {
-            if !matches!(entry, DecodedTrackConfig::Audio { codec, .. } if supports_cmaf_audio_codec(codec))
+        let id = track.tkhd.track_id;
+        if track.mdia.minf.stbl.stsd.entries.is_empty() {
+            return Err(Mp4AdapterError::InvalidSampleTable(format!(
+                "track {id} has empty stsd"
+            )));
+        }
+        for (slot, entry) in track.mdia.minf.stbl.stsd.entries.iter().enumerate() {
+            if !crate::inventory::local_data(track, entry) {
+                return Err(Mp4AdapterError::NonLocalData {
+                    track_id: id,
+                    index: entry.data_reference_index(),
+                });
+            }
+            let inner = if matches!(entry, SampleEntry::Encrypted { .. }) {
+                entry.decrypted_inner()?
+            } else {
+                None
+            };
+            let target = inner.as_ref().unwrap_or(entry);
+            let decoded = match decode_sample_entry(target) {
+                Err(
+                    error @ (Mp4AdapterError::UnsupportedAudioObjectType { .. }
+                    | Mp4AdapterError::UnsupportedEsdsObjectType { .. }),
+                ) => return Err(error),
+                result => result.ctx(Mp4AdapterError::DecodeDescription, |e| {
+                    frame!("mp4.decode_description", description_index = slot + 1)
+                        .with_reason(e.diagnostic())
+                })?,
+            };
+            if !matches!(decoded, DecodedTrackConfig::Audio { codec, .. } if supports_cmaf_audio_codec(codec))
             {
                 return Err(Mp4AdapterError::UnsupportedCodec(format!(
-                    "unsupported CMAF audio description in track {}",
-                    track.tkhd.track_id
+                    "unsupported CMAF audio description in track {id}"
                 )));
             }
         }
@@ -1137,6 +1396,7 @@ fn select_track(
     explicit_id: Option<u32>,
     label: &'static str,
     read_sample_tables: bool,
+    cenc_keys: &CencKeyRing,
     failures: &mut TrackFailures,
 ) -> Mp4AdapterResult<TrackSelection> {
     let tracks = &moov.tracks;
@@ -1146,9 +1406,11 @@ fn select_track(
                 track_id: trak.tkhd.track_id,
                 grouping_type,
             }),
-            None => decode_track_stsd_entries(trak, desired_handler),
+            None => decode_track_stsd_entries(trak, desired_handler, cenc_keys),
         };
-        entries.ctx(Mp4AdapterError::DecodeTrack, |e| {
+        match entries {
+            Err(err @ Mp4AdapterError::EncryptedTrack { .. }) => Err(err),
+            other => other.ctx(Mp4AdapterError::DecodeTrack, |e| {
             frame!(
                 "mp4.decode_track",
                 track_id = trak.tkhd.track_id,
@@ -1156,7 +1418,8 @@ fn select_track(
                 explicit = explicit_id.is_some()
             )
             .with_reason(e.diagnostic())
-        })
+        }),
+        }
     };
     if let Some(id) = explicit_id {
         let trak = tracks

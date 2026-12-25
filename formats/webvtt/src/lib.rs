@@ -1,0 +1,453 @@
+//! Pure Sans-I/O W3C WebVTT parser, serializer, and single-cursor `TextInspect`.
+
+pub mod errors;
+
+use std::fmt;
+
+use bytes::Buf;
+use wire_codec::{
+    ByteReader, ByteWriter, PlainTextReader, StructSchema, TextCursor, TextInspect, WireDecode,
+    WireEncode, WireSchema,
+};
+
+pub use errors::{WebVttError, WebVttResult};
+
+/// Non-cue metadata block (`NOTE`, `STYLE`, or `REGION`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebVttBlock {
+    Note(String),
+    Style(String),
+    Region(String),
+}
+
+/// Single WebVTT timed subtitle cue.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "webvtt_cue")]
+#[wire_transient(arrow)]
+pub struct WebVttCue {
+    pub id: Option<String>,
+    #[wire(unit = "ms")]
+    pub start_ms: u64,
+    #[wire(unit = "ms")]
+    pub end_ms: u64,
+    pub settings: Option<String>,
+    pub payload: String,
+}
+
+/// Complete W3C WebVTT subtitle document.
+#[derive(Debug, Clone, Default, PartialEq, Eq, WireSchema)]
+#[wire(name = "webvtt_document")]
+#[wire_transient(magic)]
+#[wire_transient(block)]
+pub struct WebVttDocument {
+    pub header: Option<String>,
+    pub blocks: Vec<WebVttBlock>,
+    #[wire(rename = "cue")]
+    pub cues: Vec<WebVttCue>,
+}
+
+/// Format milliseconds as `HH:MM:SS.mmm`.
+pub fn format_timestamp_ms(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let millis = ms % 1000;
+    let secs = total_secs % 60;
+    let mins = (total_secs / 60) % 60;
+    let hours = total_secs / 3600;
+    format!("{hours:02}:{mins:02}:{secs:02}.{millis:03}")
+}
+
+/// Parse `MM:SS.mmm` or `HH:MM:SS.mmm` into milliseconds.
+pub fn parse_timestamp_ms(raw: &str) -> WebVttResult<u64> {
+    let s = raw.trim();
+    let (time_part, ms_str) = s.split_once('.').ok_or(WebVttError::InvalidTimestamp {
+        detail: "missing millisecond separator '.'",
+        byte_offset: None,
+    })?;
+    if ms_str.len() != 3 || !ms_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(WebVttError::InvalidTimestamp {
+            detail: "milliseconds must be exactly 3 digits",
+            byte_offset: None,
+        });
+    }
+    let millis: u64 = ms_str.parse().map_err(|_| WebVttError::InvalidTimestamp {
+        detail: "invalid milliseconds",
+        byte_offset: None,
+    })?;
+    let parts: Vec<&str> = time_part.split(':').collect();
+    let (hours, mins, secs) = match parts.as_slice() {
+        [m, sec] => {
+            if m.len() != 2 || sec.len() != 2 {
+                return Err(WebVttError::InvalidTimestamp {
+                    detail: "minutes and seconds must be 2 digits",
+                    byte_offset: None,
+                });
+            }
+            (0u64, parse_2digit(m)?, parse_2digit(sec)?)
+        }
+        [h, m, sec] => {
+            if h.len() < 2 || !h.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(WebVttError::InvalidTimestamp {
+                    detail: "hours must be at least 2 digits",
+                    byte_offset: None,
+                });
+            }
+            if m.len() != 2 || sec.len() != 2 {
+                return Err(WebVttError::InvalidTimestamp {
+                    detail: "minutes and seconds must be 2 digits",
+                    byte_offset: None,
+                });
+            }
+            let h_val: u64 = h.parse().map_err(|_| WebVttError::InvalidTimestamp {
+                detail: "invalid hours",
+                byte_offset: None,
+            })?;
+            (h_val, parse_2digit(m)?, parse_2digit(sec)?)
+        }
+        _ => {
+            return Err(WebVttError::InvalidTimestamp {
+                detail: "expected MM:SS.mmm or HH:MM:SS.mmm",
+                byte_offset: None,
+            });
+        }
+    };
+    if mins >= 60 || secs >= 60 {
+        return Err(WebVttError::InvalidTimestamp {
+            detail: "minutes and seconds must be < 60",
+            byte_offset: None,
+        });
+    }
+    hours
+        .checked_mul(3_600_000)
+        .and_then(|v| v.checked_add(mins * 60_000))
+        .and_then(|v| v.checked_add(secs * 1_000))
+        .and_then(|v| v.checked_add(millis))
+        .ok_or(WebVttError::InvalidTimestamp {
+            detail: "timestamp overflow",
+            byte_offset: None,
+        })
+}
+
+fn parse_2digit(s: &str) -> WebVttResult<u64> {
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(WebVttError::InvalidTimestamp {
+            detail: "expected ASCII digits",
+            byte_offset: None,
+        });
+    }
+    s.parse().map_err(|_| WebVttError::InvalidTimestamp {
+        detail: "invalid digits",
+        byte_offset: None,
+    })
+}
+
+impl WebVttDocument {
+    pub fn parse(input: &str) -> WebVttResult<Self> {
+        <Self as TextInspect>::parse_text(input)
+    }
+
+    pub fn to_vtt(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl fmt::Display for WebVttDocument {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WEBVTT")?;
+        if let Some(hdr) = &self.header
+            && !hdr.is_empty()
+        {
+            write!(f, " {hdr}")?;
+        }
+        f.write_str("\n\n")?;
+        for block in &self.blocks {
+            match block {
+                WebVttBlock::Note(t) => write!(f, "NOTE {t}\n\n")?,
+                WebVttBlock::Style(t) => write!(f, "STYLE\n{t}\n\n")?,
+                WebVttBlock::Region(t) => write!(f, "REGION\n{t}\n\n")?,
+            }
+        }
+        for cue in &self.cues {
+            if let Some(id) = &cue.id {
+                writeln!(f, "{id}")?;
+            }
+            write!(
+                f,
+                "{} --> {}",
+                format_timestamp_ms(cue.start_ms),
+                format_timestamp_ms(cue.end_ms)
+            )?;
+            if let Some(settings) = &cue.settings
+                && !settings.is_empty()
+            {
+                write!(f, " {settings}")?;
+            }
+            write!(f, "\n{}\n\n", cue.payload)?;
+        }
+        Ok(())
+    }
+}
+
+fn next_line(s: &str) -> (&str, &str) {
+    if let Some(pos) = s.find('\n') {
+        let line = s[..pos].strip_suffix('\r').unwrap_or(&s[..pos]);
+        (line, &s[pos + 1..])
+    } else {
+        let line = s.strip_suffix('\r').unwrap_or(s);
+        (line, "")
+    }
+}
+
+fn decode_webvtt_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> WebVttResult<WebVttDocument> {
+    let f = &WebVttDocument::F;
+    let cf = &WebVttCue::F;
+    let full = c.remaining_str();
+    let mut rest = full.strip_prefix('\u{FEFF}').unwrap_or(full);
+    let (first_line, after_first) = next_line(rest);
+    if !first_line.starts_with("WEBVTT") {
+        c.try_map_str::<(), _, _>(f.magic, first_line, |_| Err(WebVttError::MissingHeader))?;
+        unreachable!()
+    }
+    let after_sig = &first_line[6..];
+    if !after_sig.is_empty() && !matches!(after_sig.as_bytes()[0], b' ' | b'\t') {
+        c.try_map_str::<(), _, _>(f.magic, first_line, |_| Err(WebVttError::MissingHeader))?;
+        unreachable!()
+    }
+    c.record_str(f.magic, &first_line[..6]);
+    let header = if !after_sig.trim().is_empty() {
+        let trimmed = after_sig.trim();
+        c.record_str(f.header, trimmed);
+        Some(trimmed.to_owned())
+    } else {
+        None
+    };
+
+    rest = after_first;
+    let mut blocks = Vec::new();
+    let mut cues = Vec::new();
+    let mut cue_idx = 0u32;
+    let mut block_idx = 0u32;
+
+    while !rest.is_empty() {
+        // Skip blank separator lines.
+        let line = loop {
+            if rest.is_empty() {
+                let consumed = full.len().saturating_sub(rest.len());
+                c.take_bytes(consumed)?;
+                return Ok(WebVttDocument {
+                    header,
+                    blocks,
+                    cues,
+                });
+            }
+            let (l, next) = next_line(rest);
+            rest = next;
+            if !l.is_empty() {
+                break l;
+            }
+        };
+        let block_start_ptr = line;
+        let mut lines = vec![line];
+        while !rest.is_empty() {
+            let (l, next) = next_line(rest);
+            rest = next;
+            if l.is_empty() {
+                break;
+            }
+            lines.push(l);
+        }
+
+        let first = lines[0];
+        if first == "NOTE" || first.starts_with("NOTE ") || first.starts_with("NOTE\t") {
+            let body = if lines.len() == 1 {
+                first.strip_prefix("NOTE").unwrap_or("").trim().to_owned()
+            } else {
+                lines[1..].join("\n")
+            };
+            c.record_str_indexed(f.block, block_idx, block_start_ptr);
+            block_idx += 1;
+            blocks.push(WebVttBlock::Note(body));
+            continue;
+        }
+        if first == "STYLE" {
+            c.record_str_indexed(f.block, block_idx, block_start_ptr);
+            block_idx += 1;
+            blocks.push(WebVttBlock::Style(lines[1..].join("\n")));
+            continue;
+        }
+        if first == "REGION" {
+            c.record_str_indexed(f.block, block_idx, block_start_ptr);
+            block_idx += 1;
+            blocks.push(WebVttBlock::Region(lines[1..].join("\n")));
+            continue;
+        }
+
+        let (id_line, timing_line, payload_lines) = if first.contains("-->") {
+            (None, first, &lines[1..])
+        } else if lines.len() >= 2 && lines[1].contains("-->") {
+            (Some(first), lines[1], &lines[2..])
+        } else {
+            let offset = c.byte_offset_of(first);
+            c.try_map_str::<(), _, _>(cf.arrow, first, |_| {
+                Err(WebVttError::InvalidTimingLine {
+                    detail: "missing '-->' cue timing separator",
+                    byte_offset: offset,
+                })
+            })?;
+            unreachable!()
+        };
+
+        let arrow_pos = timing_line.find("-->").expect("checked above");
+        let start_raw = timing_line[..arrow_pos].trim();
+        let arrow_raw = &timing_line[arrow_pos..arrow_pos + 3];
+        let rhs = timing_line[arrow_pos + 3..].trim_start();
+        let (end_raw, settings_raw) = match rhs.find([' ', '\t']) {
+            Some(sp) => (&rhs[..sp], rhs[sp..].trim()),
+            None => (rhs, ""),
+        };
+
+        let cue = c.scope_str_indexed(f.cues, cue_idx, id_line.unwrap_or(timing_line), |sc| {
+            let id = id_line.map(|s| {
+                sc.record_str(cf.id, s);
+                s.to_owned()
+            });
+            let start_off = sc.byte_offset_of(start_raw);
+            let start_ms = sc.try_map_str(cf.start_ms, start_raw, |s| {
+                parse_timestamp_ms(s).map_err(|e| match e {
+                    WebVttError::InvalidTimestamp { detail, .. } => WebVttError::InvalidTimestamp {
+                        detail,
+                        byte_offset: start_off,
+                    },
+                    other => other,
+                })
+            })?;
+            sc.record_str(cf.arrow, arrow_raw);
+            let end_off = sc.byte_offset_of(end_raw);
+            let end_ms = sc.try_map_str(cf.end_ms, end_raw, |s| {
+                parse_timestamp_ms(s).map_err(|e| match e {
+                    WebVttError::InvalidTimestamp { detail, .. } => WebVttError::InvalidTimestamp {
+                        detail,
+                        byte_offset: end_off,
+                    },
+                    other => other,
+                })
+            })?;
+            if end_ms < start_ms {
+                return Err(WebVttError::ReversedCueTimes { start_ms, end_ms });
+            }
+            let settings = if !settings_raw.is_empty() {
+                sc.record_str(cf.settings, settings_raw);
+                Some(settings_raw.to_owned())
+            } else {
+                None
+            };
+            let payload = if payload_lines.is_empty() {
+                String::new()
+            } else {
+                for pl in payload_lines {
+                    sc.record_str(cf.payload, pl);
+                }
+                payload_lines.join("\n")
+            };
+            Ok::<_, WebVttError>(WebVttCue {
+                id,
+                start_ms,
+                end_ms,
+                settings,
+                payload,
+            })
+        })?;
+        cue_idx += 1;
+        cues.push(cue);
+    }
+
+    let consumed = full.len().saturating_sub(rest.len());
+    c.take_bytes(consumed)?;
+    Ok(WebVttDocument {
+        header,
+        blocks,
+        cues,
+    })
+}
+
+impl TextInspect for WebVttDocument {
+    type Error = WebVttError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> WebVttResult<Self> {
+        decode_webvtt_cursor(cursor)
+    }
+}
+
+impl WireDecode for WebVttDocument {
+    type Error = WebVttError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> WebVttResult<Self> {
+        let text = reader.fork().read_utf8(reader.remaining())?;
+        let mut cursor = PlainTextReader::new(&text);
+        let result = Self::decode_text(&mut cursor);
+        reader.advance(cursor.current_offset())?;
+        result
+    }
+}
+
+impl WireEncode for WebVttDocument {
+    type Error = WebVttError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> WebVttResult<()> {
+        let text = self.to_vtt();
+        writer.write_slice(text.as_bytes());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webvtt_roundtrip_and_text_inspect_spans() {
+        let src = "\u{FEFF}WEBVTT - Demo\n\nNOTE comment block\n\ncue-1\n00:01.250 --> 00:03.500 align:middle\nHello\nWorld\n\n00:00:04.000 --> 00:00:06.000\nSecond\n";
+        let rep = WebVttDocument::inspect_text(src);
+        let doc = rep.parsed.unwrap();
+        assert_eq!(doc.header.as_deref(), Some("- Demo"));
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.cues.len(), 2);
+        assert_eq!(doc.cues[0].id.as_deref(), Some("cue-1"));
+        assert_eq!(doc.cues[0].start_ms, 1250);
+        assert_eq!(doc.cues[0].end_ms, 3500);
+        assert_eq!(doc.cues[0].settings.as_deref(), Some("align:middle"));
+        assert_eq!(doc.cues[0].payload, "Hello\nWorld");
+        assert_eq!(doc.cues[1].start_ms, 4000);
+        assert_eq!(doc.cues[1].end_ms, 6000);
+        assert!(rep.tree.find_by_path("magic").is_some());
+        assert!(
+            rep.tree
+                .nodes
+                .iter()
+                .any(|n| n.name() == "start_ms" && n.span.byte_range().start > 0)
+        );
+        let rendered = doc.to_vtt();
+        let reparsed = WebVttDocument::parse(&rendered).unwrap();
+        assert_eq!(reparsed.cues, doc.cues);
+    }
+
+    #[test]
+    fn webvtt_rejects_bad_header_timing_and_reversed_times() {
+        assert!(matches!(
+            WebVttDocument::parse("NOPE\n"),
+            Err(WebVttError::MissingHeader)
+        ));
+        let bad_ts = WebVttDocument::parse("WEBVTT\n\n00:65.000 --> 01:06.000\nhi\n").unwrap_err();
+        assert!(matches!(
+            bad_ts,
+            WebVttError::InvalidTimestamp {
+                byte_offset: Some(8),
+                ..
+            }
+        ));
+        assert!(matches!(
+            WebVttDocument::parse("WEBVTT\n\n00:05.000 --> 00:02.000\nhi\n"),
+            Err(WebVttError::ReversedCueTimes { .. })
+        ));
+    }
+}

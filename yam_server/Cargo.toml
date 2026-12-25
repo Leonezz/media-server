@@ -65,13 +65,17 @@ cmaf-client = { workspace = true }
 codec-aac = { workspace = true }
 codec-common = { workspace = true }
 codec-h264 = { workspace = true }
+dash-client = { workspace = true }
+dash-formats = { workspace = true }
 futures = { workspace = true }
 hls-client = { workspace = true }
+hls-formats = { workspace = true }
 httpflv-client = { workspace = true }
 iana-formats = { workspace = true }
 media-core = { workspace = true }
 moq-client = { workspace = true }
 moq-formats = { workspace = true }
+mp4-formats = { workspace = true }
 mpegts-adapter = { workspace = true }
 p256 = { workspace = true }
 quinn-proto = { workspace = true }
@@ -83,11 +87,13 @@ rtmp-client = { workspace = true }
 rtp-formats = { workspace = true }
 rtsp-client = { workspace = true }
 rtsp-formats = { workspace = true }
+scte35-formats = { workspace = true }
 srt-client = { workspace = true }
 srt-formats = { workspace = true }
 stun_client_core = { workspace = true }
 stun-formats = { workspace = true }
 stun-server = { workspace = true }
+tempfile = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }
 turn-client = { workspace = true }
@@ -96,4 +102,5 @@ turn-server = { workspace = true }
 webrtc-client = { workspace = true }
 webrtc-formats = { workspace = true }
 webrtc-signaling = { workspace = true, features = ["test-support"] }
+webvtt-formats = { workspace = true }
 wire-codec = { workspace = true }

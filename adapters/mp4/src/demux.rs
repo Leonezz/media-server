@@ -23,7 +23,9 @@ use crate::{
 
 mod tracks;
 use tracks::IndexedTracks;
-pub(crate) use tracks::{DemuxTracks, PendingFragment, SampleTrace, validate_cmaf_audio};
+pub(crate) use tracks::{
+    DemuxTracks, FragmentSenc, PendingFragment, SampleTrace, validate_cmaf_audio,
+};
 pub use tracks::{InterpretedSample, SampleInterpreter, declared_duration};
 
 const MAX_IN_MEMORY_BOX_BYTES: u64 = 512 * 1024 * 1024;
@@ -47,6 +49,8 @@ pub struct Mp4DemuxConfig {
     pub audio_track_id: Option<u32>,
     pub include_video: bool,
     pub include_audio: bool,
+    pub cenc_keys: crate::cenc::CencKeyRing,
+    pub include_subtitles: bool,
 }
 
 impl Default for Mp4DemuxConfig {
@@ -56,6 +60,8 @@ impl Default for Mp4DemuxConfig {
             audio_track_id: None,
             include_video: true,
             include_audio: true,
+            cenc_keys: crate::cenc::CencKeyRing::default(),
+            include_subtitles: false,
         }
     }
 }
@@ -120,6 +126,9 @@ pub struct Mp4Demuxer<R> {
     fragment_cursor: usize,
     current_fragment: Option<usize>,
     pending_frag_samples: VecDeque<FragmentSample>,
+    pending_senc: Option<crate::demux::FragmentSenc>,
+    pending_senc_video_idx: usize,
+    pending_senc_audio_idx: usize,
 }
 
 /// A bounded top-level index is useful even when a media segment has no
@@ -368,6 +377,9 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             fragment_cursor: init_box + 1,
             current_fragment: None,
             pending_frag_samples: VecDeque::new(),
+            pending_senc: None,
+            pending_senc_video_idx: 0,
+            pending_senc_audio_idx: 0,
         })
     }
 
@@ -395,6 +407,9 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         self.current_fragment = None;
         self.file_info = self.initial_info.clone();
         self.pending_frag_samples.clear();
+        self.pending_senc = None;
+        self.pending_senc_video_idx = 0;
+        self.pending_senc_audio_idx = 0;
         self.queued = VecDeque::from(self.startup_frames.clone());
         Ok(())
     }
@@ -496,6 +511,9 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             if !pending.samples.is_empty() {
                 self.current_fragment = Some(index);
                 self.pending_frag_samples.extend(pending.samples);
+                self.pending_senc = Some(pending.senc);
+                self.pending_senc_video_idx = 0;
+                self.pending_senc_audio_idx = 0;
                 return Ok(true);
             }
         }
@@ -511,7 +529,24 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             fs.sample,
         )?;
         let loc = self.boxes[media_box];
-        let (config, frame) = self.tracks.decode_sample(fs, raw)?;
+        let senc_entry = if self.current_fragment.is_some() {
+            match fs.kind {
+                FragmentTrackKind::Video => {
+                    let i = self.pending_senc_video_idx;
+                    self.pending_senc_video_idx += 1;
+                    self.pending_senc.as_ref().and_then(|s| s.video.get(i))
+                }
+                FragmentTrackKind::Audio => {
+                    let i = self.pending_senc_audio_idx;
+                    self.pending_senc_audio_idx += 1;
+                    self.pending_senc.as_ref().and_then(|s| s.audio.get(i))
+                }
+                FragmentTrackKind::Subtitle => None,
+            }
+        } else {
+            None
+        };
+        let (config, frame) = self.tracks.decode_sample(fs, raw, senc_entry)?;
         if self.current_fragment.is_some() {
             self.tracks.record_sample(&mut self.file_info, fs);
         }

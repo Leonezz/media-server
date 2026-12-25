@@ -5,7 +5,10 @@ use std::fmt::Write;
 use crate::{
     errors::{HlsFormatError, HlsFormatResult, NumberError},
     playlist::{HlsPlaylist, MasterPlaylist, MediaPlaylist},
-    types::{InitMap, PartialSegment, PreloadHint, RenditionReport, ServerControl, SkipInfo},
+    types::{
+        DateRange, EncryptionKey, InitMap, KeyMethod, MediaType, PartialSegment, PreloadHint,
+        RenditionReport, ServerControl, SkipInfo, format_hex_iv_128, validate_hex_sequence,
+    },
 };
 
 fn check_quoted_attr(name: &'static str, value: &str) -> HlsFormatResult<()> {
@@ -76,13 +79,101 @@ fn check_positive_f64(context: &'static str, value: f64) -> HlsFormatResult<()> 
     Ok(())
 }
 
+fn validate_encryption_key(tag: &'static str, key: &EncryptionKey) -> HlsFormatResult<()> {
+    if key.method == KeyMethod::None {
+        if tag == "#EXT-X-SESSION-KEY" {
+            return Err(HlsFormatError::InvalidAttribute {
+                name: "METHOD",
+                detail: "#EXT-X-SESSION-KEY METHOD must not be NONE",
+                byte_offset: None,
+            });
+        }
+        if key.uri.is_some()
+            || key.iv.is_some()
+            || key.keyformat.is_some()
+            || key.keyformat_versions.is_some()
+        {
+            return Err(HlsFormatError::InvalidAttribute {
+                name: "METHOD",
+                detail: "METHOD=NONE must not carry URI, IV, KEYFORMAT, or KEYFORMATVERSIONS",
+                byte_offset: None,
+            });
+        }
+        return Ok(());
+    }
+    let Some(ref uri) = key.uri else {
+        return Err(HlsFormatError::MissingAttribute { tag, name: "URI" });
+    };
+    check_non_empty_quoted_attr("URI", uri)?;
+    if let Some(ref kf) = key.keyformat {
+        check_non_empty_quoted_attr("KEYFORMAT", kf)?;
+    }
+    if let Some(ref kfv) = key.keyformat_versions {
+        check_non_empty_quoted_attr("KEYFORMATVERSIONS", kfv)?;
+    }
+    Ok(())
+}
+
+fn validate_date_range(dr: &DateRange) -> HlsFormatResult<()> {
+    check_non_empty_quoted_attr("ID", &dr.id)?;
+    if let Some(ref class) = dr.class {
+        check_non_empty_quoted_attr("CLASS", class)?;
+    }
+    check_non_empty_quoted_attr("START-DATE", &dr.start_date)?;
+    if let Some(ref end_date) = dr.end_date {
+        check_non_empty_quoted_attr("END-DATE", end_date)?;
+    }
+    if let Some(dur) = dr.duration {
+        check_non_negative_f64("DURATION", dur)?;
+    }
+    if let Some(pd) = dr.planned_duration {
+        check_non_negative_f64("PLANNED-DURATION", pd)?;
+    }
+    if let Some(ref cmd) = dr.scte35_cmd {
+        validate_hex_sequence("SCTE35-CMD", cmd)?;
+    }
+    if let Some(ref out) = dr.scte35_out {
+        validate_hex_sequence("SCTE35-OUT", out)?;
+    }
+    if let Some(ref inn) = dr.scte35_in {
+        validate_hex_sequence("SCTE35-IN", inn)?;
+    }
+    if dr.end_on_next && dr.class.is_none() {
+        return Err(HlsFormatError::MissingAttribute {
+            tag: "#EXT-X-DATERANGE",
+            name: "CLASS",
+        });
+    }
+    for (name, value) in &dr.client_attributes {
+        if !name.starts_with("X-")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(HlsFormatError::InvalidAttribute {
+                name: "X-*",
+                detail: "client attribute name must start with X-",
+                byte_offset: None,
+            });
+        }
+        check_line_value("#EXT-X-DATERANGE", value)?;
+    }
+    Ok(())
+}
+
 /// Reject control characters (`\r`, `\n`, `\0`), unescaped quotes (`"`), empty URIs/names, or invalid floats.
 pub(crate) fn validate_master_playlist(master: &MasterPlaylist) -> HlsFormatResult<()> {
+    for key in &master.session_keys {
+        validate_encryption_key("#EXT-X-SESSION-KEY", key)?;
+    }
     for media in &master.media {
         check_non_empty_quoted_attr("GROUP-ID", &media.group_id)?;
         check_non_empty_quoted_attr("NAME", &media.name)?;
         if let Some(ref lang) = media.language {
             check_quoted_attr("LANGUAGE", lang)?;
+        }
+        if let Some(ref chars) = media.characteristics {
+            check_quoted_attr("CHARACTERISTICS", chars)?;
         }
         if let Some(ref channels) = media.channels {
             check_quoted_attr("CHANNELS", channels)?;
@@ -101,6 +192,20 @@ pub(crate) fn validate_master_playlist(master: &MasterPlaylist) -> HlsFormatResu
         }
         if let Some(ref audio) = variant.audio {
             check_quoted_attr("AUDIO", audio)?;
+        }
+        if let Some(ref subtitles) = variant.subtitles {
+            check_quoted_attr("SUBTITLES", subtitles)?;
+            if !master
+                .media
+                .iter()
+                .any(|m| m.media_type == MediaType::Subtitles && m.group_id == *subtitles)
+            {
+                return Err(HlsFormatError::InvalidAttribute {
+                    name: "SUBTITLES",
+                    detail: "SUBTITLES group does not match any EXT-X-MEDIA TYPE=SUBTITLES GROUP-ID",
+                    byte_offset: None,
+                });
+            }
         }
         check_uri_line("#EXT-X-STREAM-INF", &variant.uri)?;
     }
@@ -131,8 +236,14 @@ pub(crate) fn validate_media_playlist(media: &MediaPlaylist) -> HlsFormatResult<
     if let Some(ref map) = media.init_map {
         check_non_empty_quoted_attr("URI", &map.uri)?;
     }
+    for dr in &media.date_ranges {
+        validate_date_range(dr)?;
+    }
     for seg in &media.segments {
         check_non_negative_f64("#EXTINF", seg.duration)?;
+        for key in &seg.keys {
+            validate_encryption_key("#EXT-X-KEY", key)?;
+        }
         if let Some(ref map) = seg.init_map {
             check_non_empty_quoted_attr("URI", &map.uri)?;
         }
@@ -147,6 +258,9 @@ pub(crate) fn validate_media_playlist(media: &MediaPlaylist) -> HlsFormatResult<
             check_line_value("#EXTINF", title)?;
         }
         check_uri_line("#EXTINF", &seg.uri)?;
+    }
+    for key in &media.trailing_keys {
+        validate_encryption_key("#EXT-X-KEY", key)?;
     }
     if let Some(ref map) = media.trailing_init_map {
         check_non_empty_quoted_attr("URI", &map.uri)?;
@@ -249,6 +363,9 @@ pub fn write_master_playlist<W: Write>(out: &mut W, master: &MasterPlaylist) -> 
     if master.independent_segments {
         out.write_str("#EXT-X-INDEPENDENT-SEGMENTS\n")?;
     }
+    for key in &master.session_keys {
+        write_encryption_key(out, "#EXT-X-SESSION-KEY", key)?;
+    }
 
     for media in &master.media {
         write!(
@@ -268,6 +385,13 @@ pub fn write_master_playlist<W: Write>(out: &mut W, master: &MasterPlaylist) -> 
         }
         if media.autoselect {
             out.write_str(",AUTOSELECT=YES")?;
+        }
+        if media.forced {
+            out.write_str(",FORCED=YES")?;
+        }
+        if let Some(ref chars) = media.characteristics {
+            out.write_str(",CHARACTERISTICS=")?;
+            write_sanitized_quoted(out, chars, false, false)?;
         }
         if let Some(ref channels) = media.channels {
             out.write_str(",CHANNELS=")?;
@@ -298,6 +422,10 @@ pub fn write_master_playlist<W: Write>(out: &mut W, master: &MasterPlaylist) -> 
         if let Some(ref audio) = variant.audio {
             out.write_str(",AUDIO=")?;
             write_sanitized_quoted(out, audio, false, false)?;
+        }
+        if let Some(ref subtitles) = variant.subtitles {
+            out.write_str(",SUBTITLES=")?;
+            write_sanitized_quoted(out, subtitles, false, false)?;
         }
         out.write_char('\n')?;
         write_sanitized_uri_line(out, &variant.uri)?;
@@ -345,6 +473,9 @@ pub fn write_media_playlist<W: Write>(out: &mut W, media: &MediaPlaylist) -> std
     if let Some(ref skip_info) = media.skip {
         write_skip_info(out, skip_info)?;
     }
+    for dr in &media.date_ranges {
+        write_date_range(out, dr)?;
+    }
 
     let mut active_map: Option<&InitMap> = if media.skip.is_some() {
         None
@@ -361,6 +492,9 @@ pub fn write_media_playlist<W: Write>(out: &mut W, media: &MediaPlaylist) -> std
         {
             write_init_map(out, map)?;
             active_map = Some(map);
+        }
+        for key in &seg.keys {
+            write_encryption_key(out, "#EXT-X-KEY", key)?;
         }
         if let Some(ref pdt) = seg.program_date_time {
             out.write_str("#EXT-X-PROGRAM-DATE-TIME:")?;
@@ -390,6 +524,9 @@ pub fn write_media_playlist<W: Write>(out: &mut W, media: &MediaPlaylist) -> std
     }
     if let Some(ref map) = media.trailing_init_map {
         write_init_map(out, map)?;
+    }
+    for key in &media.trailing_keys {
+        write_encryption_key(out, "#EXT-X-KEY", key)?;
     }
     for part in &media.trailing_parts {
         write_part(out, part)?;
@@ -449,6 +586,71 @@ fn write_skip_info<W: Write>(out: &mut W, skip: &SkipInfo) -> std::fmt::Result {
     if let Some(ref dr) = skip.recently_removed_dateranges {
         out.write_str(",RECENTLY-REMOVED-DATERANGES=")?;
         write_sanitized_quoted(out, dr, false, false)?;
+    }
+    out.write_char('\n')
+}
+
+fn write_encryption_key<W: Write>(
+    out: &mut W,
+    tag: &'static str,
+    key: &EncryptionKey,
+) -> std::fmt::Result {
+    write!(out, "{tag}:METHOD={}", key.method.as_str())?;
+    if let Some(ref uri) = key.uri {
+        out.write_str(",URI=")?;
+        write_sanitized_quoted(out, uri, true, true)?;
+    }
+    if let Some(ref iv) = key.iv {
+        write!(out, ",IV={}", format_hex_iv_128(iv))?;
+    }
+    if let Some(ref kf) = key.keyformat {
+        out.write_str(",KEYFORMAT=")?;
+        write_sanitized_quoted(out, kf, false, true)?;
+    }
+    if let Some(ref kfv) = key.keyformat_versions {
+        out.write_str(",KEYFORMATVERSIONS=")?;
+        write_sanitized_quoted(out, kfv, false, true)?;
+    }
+    out.write_char('\n')
+}
+
+fn write_date_range<W: Write>(out: &mut W, dr: &DateRange) -> std::fmt::Result {
+    out.write_str("#EXT-X-DATERANGE:ID=")?;
+    write_sanitized_quoted(out, &dr.id, false, true)?;
+    if let Some(ref class) = dr.class {
+        out.write_str(",CLASS=")?;
+        write_sanitized_quoted(out, class, false, true)?;
+    }
+    out.write_str(",START-DATE=")?;
+    write_sanitized_quoted(out, &dr.start_date, false, true)?;
+    if let Some(ref end_date) = dr.end_date {
+        out.write_str(",END-DATE=")?;
+        write_sanitized_quoted(out, end_date, false, true)?;
+    }
+    if let Some(dur) = dr.duration {
+        write!(out, ",DURATION={}", format_duration(dur))?;
+    }
+    if let Some(pd) = dr.planned_duration {
+        write!(out, ",PLANNED-DURATION={}", format_duration(pd))?;
+    }
+    if let Some(ref cmd) = dr.scte35_cmd {
+        out.write_str(",SCTE35-CMD=")?;
+        write_sanitized_line_str(out, cmd)?;
+    }
+    if let Some(ref scte_out) = dr.scte35_out {
+        out.write_str(",SCTE35-OUT=")?;
+        write_sanitized_line_str(out, scte_out)?;
+    }
+    if let Some(ref scte_in) = dr.scte35_in {
+        out.write_str(",SCTE35-IN=")?;
+        write_sanitized_line_str(out, scte_in)?;
+    }
+    if dr.end_on_next {
+        out.write_str(",END-ON-NEXT=YES")?;
+    }
+    for (name, val) in &dr.client_attributes {
+        write!(out, ",{name}=")?;
+        write_sanitized_line_str(out, val)?;
     }
     out.write_char('\n')
 }

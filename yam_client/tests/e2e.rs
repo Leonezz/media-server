@@ -952,6 +952,9 @@ async fn e2e_mp4_input_push_and_pipe() {
                                 sdtp: None,
                                 sbgp: Vec::new(),
                                 sgpd: Vec::new(),
+                                saiz: Vec::new(),
+                                saio: Vec::new(),
+                                senc: None,
                             },
                         },
                     },
@@ -1010,6 +1013,9 @@ async fn e2e_mp4_input_push_and_pipe() {
                                 sdtp: None,
                                 sbgp: Vec::new(),
                                 sgpd: Vec::new(),
+                                saiz: Vec::new(),
+                                saio: Vec::new(),
+                                senc: None,
                             },
                         },
                     },
@@ -1230,6 +1236,9 @@ async fn e2e_fmp4_input_push_and_pipe() {
         sdtp: None,
         sbgp: Vec::new(),
         sgpd: Vec::new(),
+        saiz: Vec::new(),
+        saio: Vec::new(),
+        senc: None,
     };
 
     let ftyp = encode_box(
