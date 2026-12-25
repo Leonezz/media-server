@@ -107,7 +107,7 @@ impl Map {
                     Some(slot) => {
                         self.before[usize::from(slot)].ok_or(EvidenceError::MissingReference)?
                     }
-                    None => self.picture,
+                    None => self.source.display.picture,
                 });
                 let sampling = self
                     .layout

@@ -518,6 +518,11 @@ fn two_displays_in_a_record_can_be_selected_independently() {
         let f = ready(c.decode_selection(&s, id, selected, || false));
         check(&f, idx, PLANES, 128, 98, 8);
         assert_eq!(f.pts_ms, s.frames[4].pts_ms);
+        let map = f.blocks.as_ref().unwrap().regions().unwrap();
+        let point = (80, 64);
+        let sample =
+            map.sample_replay().unwrap()(&s, id, &f, point, Component::Y, &mut || false).unwrap();
+        assert_eq!(sample, map.sample(point, Component::Y).unwrap());
     }
     check(
         &ready(c.decode_frame(&s, FrameId(5))),
@@ -1010,6 +1015,15 @@ fn native_capture_budget_is_distinct_from_a_scan_and_from_a_decode_limit() {
         map.sample((3071, 1536), Component::Cb),
         Err(EvidenceError::Budget)
     ));
+
+    let at = (3071, 1536);
+    let replay = map
+        .sample_replay()
+        .expect("point replay after exceeding the full-frame budget");
+    let sample = replay(&large, id, &f, at, Component::Cb, &mut || false).unwrap();
+    assert_eq!(sample.block.pre_filter[sample.selected], 128);
+    assert!(sample.input_error.is_none());
+    assert_eq!(map.sample(at, Component::Cb), Err(EvidenceError::Budget));
 
     let mut huge = include_bytes!("vp9-budget.ivf").to_vec();
     // Profile 1 starts frame_width_minus_1 at bit 39. Both dimensions

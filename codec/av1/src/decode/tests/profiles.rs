@@ -135,7 +135,8 @@ fn monochrome_has_one_native_plane_in_every_stage() {
             assert!(!inspection.samples_limited());
             let samples = inspection.samples.as_ref().unwrap();
             assert_eq!(samples.before.planes.len(), 1);
-            assert_eq!(samples.reconstruction.cells.len(), 1);
+            assert!(samples.cell(0, 0, 0).is_some());
+            assert!(samples.cell(1, 0, 0).is_none());
             for tile in &inspection.tiles {
                 assert!(tile.blocks.iter().all(|b| !b.chroma));
                 assert!(tile.transforms.iter().all(|t| t.plane == 0));

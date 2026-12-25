@@ -503,6 +503,12 @@ fn independent_displays_in_one_record_stop_at_the_requested_trigger() {
     ] {
         let f = ready(c.decode_selection(&merged, id, action, || false));
         check(&f, i, REF_PLANES, 128, 96, 8);
+        let map = f.blocks.as_ref().unwrap().regions().unwrap();
+        let point = (81, 66);
+        let sample =
+            map.sample_replay().unwrap()(&merged, id, &f, point, Component::Y, &mut || false)
+                .unwrap();
+        assert_eq!(sample, map.sample(point, Component::Y).unwrap());
         check(
             &ready(c.decode_frame(&merged, FrameId(2))),
             3,

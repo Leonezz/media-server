@@ -10,6 +10,7 @@ use crate::header::{Vp9ColorConfig, Vp9Profile};
 use super::{
     Render,
     control::{Dequant, Header},
+    prediction::Transform,
 };
 
 #[derive(Clone)]
@@ -250,6 +251,12 @@ pub enum Capture {
     Off,
     Map,
     Samples,
+    /// Observe the transform containing this native component coordinate.
+    Point {
+        plane: usize,
+        x: usize,
+        y: usize,
+    },
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -263,8 +270,54 @@ pub struct Cell {
 
 pub struct Samples {
     pub before: Frame,
-    pub planes: [Vec<Cell>; 3],
+    cells: Cells,
     pub(super) references: [Option<Arc<Frame>>; 3],
+}
+
+// The full observer and point observer receive identical writes from the
+// entropy, predictor and transform paths. Only the storage layout differs.
+enum Cells {
+    Full([Vec<Cell>; 3]),
+    Point {
+        plane: usize,
+        x: usize,
+        y: usize,
+        selected: Option<Transform>,
+        data: Vec<Cell>,
+    },
+}
+
+pub(super) struct TransformCells<'a> {
+    data: &'a mut [Cell],
+    stride: usize,
+    side: usize,
+}
+
+impl TransformCells<'_> {
+    pub fn at(&mut self, index: usize) -> &mut Cell {
+        &mut self.data[index / self.side * self.stride + index % self.side]
+    }
+}
+
+impl Samples {
+    /// Padded coordinates are allowed within the observed transform.
+    pub fn cell(&self, plane: usize, x: usize, y: usize) -> Option<&Cell> {
+        match &self.cells {
+            Cells::Full(planes) => {
+                let stride = self.before.planes.get(plane)?.stride;
+                if x >= stride {
+                    return None;
+                }
+                planes[plane].get(y.checked_mul(stride)?.checked_add(x)?)
+            }
+            Cells::Point {
+                selected: Some(tx),
+                data,
+                ..
+            } if tx.contains(plane, x, y) => data.get((y - tx.y) * tx.side() + x - tx.x),
+            Cells::Point { .. } => None,
+        }
+    }
 }
 
 pub struct Inspection {
@@ -302,16 +355,31 @@ pub(super) struct Recording {
     map: Option<Inspection>,
     unit_bytes: usize,
     tile_start: usize,
-    pub cells: Option<[Vec<Cell>; 3]>,
+    cells: Option<Cells>,
 }
 
 impl Recording {
     pub fn new(h: &Header, frame: &Frame, capture: Capture, unit_bytes: usize) -> Self {
         let count = h.width.div_ceil(8) * h.height.div_ceil(8);
-        let cells = if capture == Capture::Samples {
-            Self::capture_cells(frame)
-        } else {
-            None
+        let cells = match capture {
+            Capture::Samples => Self::capture_cells(frame).map(Cells::Full),
+            Capture::Point { plane, x, y } => {
+                // Reserve for one maximum transform, before reconstruction.
+                let mut data = Vec::new();
+                (frame
+                    .planes
+                    .get(plane)
+                    .is_some_and(|p| x < p.width && y < p.height)
+                    && data.try_reserve_exact(32 * 32).is_ok())
+                .then_some(Cells::Point {
+                    plane,
+                    x,
+                    y,
+                    selected: None,
+                    data,
+                })
+            }
+            _ => None,
         };
         let map = (capture != Capture::Off).then(|| Inspection {
             blocks: Vec::new(),
@@ -322,7 +390,8 @@ impl Recording {
             filter_level: h.filter.level,
             lossless: h.lossless,
             samples: None,
-            samples_limited: capture == Capture::Samples && cells.is_none(),
+            samples_limited: matches!(capture, Capture::Samples | Capture::Point { .. })
+                && cells.is_none(),
             width: h.width,
             height: h.height,
             owners: vec![0; count],
@@ -345,6 +414,37 @@ impl Recording {
         let width = NonZeroU32::new(u32::try_from(bits.len()).ok()?)?;
         let byte = u32::try_from(tile_start.checked_add(bits.start / 8)?).ok()?;
         Some((BitPos::new(byte, (bits.start % 8) as u8), width))
+    }
+
+    pub fn transform(&mut self, tx: Transform, stride: usize) -> Option<TransformCells<'_>> {
+        let side = tx.side();
+        match self.cells.as_mut()? {
+            Cells::Full(planes) => Some(TransformCells {
+                data: &mut planes[tx.plane][tx.y * stride + tx.x..],
+                stride,
+                side,
+            }),
+            Cells::Point {
+                plane,
+                x,
+                y,
+                selected,
+                data,
+            } => {
+                if !tx.contains(*plane, *x, *y) {
+                    return None;
+                }
+                if selected.is_none() {
+                    *selected = Some(tx);
+                    data.resize(side * side, Cell::default());
+                }
+                Some(TransformCells {
+                    data,
+                    stride: side,
+                    side,
+                })
+            }
+        }
     }
 
     fn capture_cells(frame: &Frame) -> Option<[Vec<Cell>; 3]> {
@@ -378,9 +478,9 @@ impl Recording {
 
     pub fn finish(self, frame: &Frame, references: [Option<Arc<Frame>>; 3]) -> Option<Inspection> {
         let mut map = self.map?;
-        map.samples = self.cells.map(|planes| Samples {
+        map.samples = self.cells.map(|cells| Samples {
             before: frame.clone(),
-            planes,
+            cells,
             references,
         });
         Some(map)

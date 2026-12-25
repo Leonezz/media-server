@@ -104,7 +104,7 @@ fn mode(b: &Leaf, plane: usize) -> &'static str {
 impl fmt::Debug for Map {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AV1")
-            .field("picture", &self.picture)
+            .field("picture", &self.source.display.picture)
             .field("blocks", &self.inspection.block_count())
             .finish_non_exhaustive()
     }
@@ -187,11 +187,15 @@ impl BlockProbe for Map {
 }
 
 impl RegionProbe for Map {
+    fn sample_replay(&self) -> Option<analyzer_playback::regions::RegionReplay> {
+        Some(<Self as super::PointReplay>::replay_point)
+    }
+
     fn origin(&self, point: Point) -> Option<UnitOrigin> {
         let (index, block, _) = self.at(point)?;
         Some(UnitOrigin {
-            source_id: self.source_id,
-            revision: self.revision,
+            source_id: self.source.source_id,
+            revision: self.source.revision,
             unit: *self.units.get(usize::from(block.group))?,
             bits: self.inspection.block_bits(index)?,
         })
@@ -233,7 +237,7 @@ impl RegionProbe for Map {
         if let Some(slot) = self.redisplay {
             fields.push((
                 "show_existing_frame",
-                format!("slot {slot} → P{}", self.picture.0),
+                format!("slot {slot} → P{}", self.source.display.picture.0),
             ));
         }
         fields.push(("order_hint", h.order_hint.to_string()));
@@ -331,7 +335,7 @@ impl RegionProbe for Map {
             .collect();
         self.vectors(b, |slot, mv| slots[slot].motion = Some(mv));
         Some(RegionDetails {
-            picture: self.picture,
+            picture: self.source.display.picture,
             mode: mode(b, 0),
             fields,
             slots,

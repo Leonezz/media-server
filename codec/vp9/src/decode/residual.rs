@@ -89,15 +89,15 @@ impl Picture<'_> {
         let Some(surface) = &mut self.surface else {
             return;
         };
-        let Some(record) = &mut surface.recording.cells else {
+        let plane = &surface.frame.planes[area.plane];
+        let Some(mut record) = surface.recording.transform(area, plane.stride) else {
             return;
         };
-        let plane = &surface.frame.planes[area.plane];
         let n = area.side();
-        for y in area.y..area.y + n {
-            let first = y * plane.stride + area.x;
-            for i in first..first + n {
-                record[area.plane][i].prediction = plane.data[i];
+        for row in 0..n {
+            let first = (area.y + row) * plane.stride + area.x;
+            for col in 0..n {
+                record.at(row * n + col).prediction = plane.data[first + col];
             }
         }
     }
@@ -150,11 +150,7 @@ impl Picture<'_> {
         let at = |i: usize, stride| (area.y + i / n) * stride + area.x + i % n;
         let mut cells = self.surface.as_mut().and_then(|surface| {
             let stride = surface.frame.planes[area.plane].stride;
-            surface
-                .recording
-                .cells
-                .as_mut()
-                .map(|cells| (&mut cells[area.plane], stride))
+            surface.recording.transform(area, stride)
         });
         if nonzero {
             let limit = 1i64 << (depth + 7);
@@ -166,8 +162,8 @@ impl Picture<'_> {
                     return Err(DecodeError::Coefficient);
                 }
                 *value = product as i32;
-                if let Some((cells, stride)) = &mut cells {
-                    let cell = &mut cells[at(i, *stride)];
+                if let Some(cells) = &mut cells {
+                    let cell = cells.at(i);
                     cell.level = level;
                     cell.dequantized = *value;
                 }
@@ -177,15 +173,15 @@ impl Picture<'_> {
             return Ok(nonzero);
         };
         let plane = &mut surface.frame.planes[area.plane];
-        let cells = &mut surface.recording.cells;
+        let mut cells = surface.recording.transform(area, plane.stride);
         if nonzero {
             transform::inverse(values, area.tx, kind, lossless, depth);
         }
         for (i, &residual) in values.iter().enumerate() {
             let dst = at(i, plane.stride);
             let prediction = plane.data[dst];
-            if let Some(cells) = cells {
-                let cell = &mut cells[area.plane][dst];
+            if let Some(cells) = &mut cells {
+                let cell = cells.at(i);
                 cell.prediction = prediction;
                 cell.residual = residual;
             }

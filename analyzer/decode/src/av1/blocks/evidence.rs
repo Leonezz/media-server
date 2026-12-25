@@ -154,10 +154,13 @@ impl Map {
             .ok_or(EvidenceError::Unverified)?;
         let rect = transform(tx);
         let selected = index(rect, (x, y));
-        let p = &s.before.planes[plane];
         let cells: Vec<_> = positions(rect)
-            .map(|(x, y)| s.reconstruction.cells[plane][y * p.stride + x])
-            .collect();
+            .map(|(x, y)| {
+                s.cell(plane, x, y)
+                    .copied()
+                    .ok_or(EvidenceError::NotCaptured)
+            })
+            .collect::<Result<_, _>>()?;
         let pre_filter = patch(&s.before, plane, rect);
         let max = (1i32 << s.before.bit_depth) - 1;
         if !cells

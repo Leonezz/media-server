@@ -107,6 +107,8 @@ impl Eq for BlockError {}
 #[derive(Debug, Error)]
 pub enum PredictionError {
     #[error("{0}")]
+    Evidence(#[from] crate::regions::EvidenceError),
+    #[error("{0}")]
     Blocks(#[from] BlockError),
     #[error("{0}")]
     Unavailable(&'static str),

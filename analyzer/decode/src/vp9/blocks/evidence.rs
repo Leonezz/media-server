@@ -38,7 +38,15 @@ impl Map {
         let p = &samples.before.planes[plane];
         let offset = rect.y as usize * p.stride + rect.x as usize;
         let indices = (0..side * side).map(|i| offset + i / side * p.stride + i % side);
-        let cells: Vec<Cell> = indices.clone().map(|i| samples.planes[plane][i]).collect();
+        let cells: Vec<Cell> = indices
+            .clone()
+            .map(|i| {
+                samples
+                    .cell(plane, i % p.stride, i / p.stride)
+                    .copied()
+                    .ok_or(EvidenceError::NotCaptured)
+            })
+            .collect::<Result<_, _>>()?;
         let pre_filter: Vec<_> = indices.clone().map(|i| p.data[i]).collect();
         let output: Vec<_> = indices.map(|i| self.frame.planes[plane].data[i]).collect();
         let max = (1i64 << self.frame.color.bit_depth.as_u8()) - 1;

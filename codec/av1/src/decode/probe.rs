@@ -157,9 +157,7 @@ impl Inspection {
             return Err(OutsidePicture);
         }
         let (index, block, tx) = self.at(plane, x, y).ok_or(Mismatch)?;
-        let cell = samples.reconstruction.cells[plane]
-            .get(y * src.stride + x)
-            .ok_or(Mismatch)?;
+        let cell = samples.cell(plane, x, y).ok_or(Unavailable)?;
         let probe = Probe {
             samples,
             cell,

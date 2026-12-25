@@ -4,11 +4,15 @@
 
 use std::{ops::Range, sync::Arc};
 
-use crate::seq::{Av1ColorConfig, Av1SequenceHeader};
+use crate::{
+    headers::FrameHeader,
+    seq::{Av1ColorConfig, Av1SequenceHeader},
+};
 
 use super::{
     Frame,
-    filters::Stages,
+    filters::{Stages, Upscale},
+    frame::Area,
     inter::Prediction,
     tiles::{Cdef, Leaf, Restoration, Tile, Transform},
 };
@@ -19,6 +23,13 @@ pub enum Capture {
     Off,
     Blocks,
     Samples,
+    /// One transform at the selected component's output coordinates,
+    /// before any display conversion but after horizontal super-resolution.
+    Point {
+        plane: usize,
+        x: u32,
+        y: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -39,12 +50,26 @@ pub struct Samples {
     pub before: Frame,
     pub stages: Stages,
     pub(super) references: [Option<Arc<Frame>>; 8],
-    pub reconstruction: Recording,
+    pub(super) reconstruction: Recording,
+}
+
+impl Samples {
+    /// Padded coordinates in the coded plane. A point observation owns
+    /// only its transform, even if the rest of the picture was decoded.
+    pub fn cell(&self, plane: usize, x: usize, y: usize) -> Option<&Cell> {
+        let p = self.before.planes.get(plane)?;
+        if x >= p.stride || y >= p.data.len() / p.stride {
+            return None;
+        }
+        let i = self.reconstruction.index(plane, p.stride, x, y)?;
+        self.reconstruction.cells[plane].get(i)
+    }
 }
 
 #[derive(Debug)]
-pub struct Recording {
-    pub cells: Box<[Vec<Cell>]>,
+pub(super) struct Recording {
+    cells: Box<[Vec<Cell>]>,
+    focus: Option<Area>,
     predictions: Vec<Prediction>,
     prediction_limit: usize,
     blocks: Vec<Range<usize>>,
@@ -59,35 +84,98 @@ impl Recording {
         frame: &Frame,
         output_width: usize,
         count: usize,
+        focus: Option<Area>,
         limit: usize,
     ) -> Option<usize> {
         // Charge cells and the pre-filter, deblocked and CDEF surfaces at
         // coded size. The final resampling stage uses the wider output grid.
         let coded = frame.planes.iter().map(|p| p.data.len()).sum::<usize>();
         let output = frame.padded_samples(output_width)?;
-        let base = coded
-            .checked_mul(size_of::<Cell>() + 3 * size_of::<u16>())?
+        let cells = focus.map_or(coded, |a| a.w * a.h);
+        let base = cells
+            .checked_mul(size_of::<Cell>())?
+            .checked_add(coded.checked_mul(3 * size_of::<u16>())?)?
             .checked_add(output.checked_mul(size_of::<u16>())?)?
             .checked_add(count.checked_mul(size_of::<Range<usize>>())?)?;
         Some(limit.checked_sub(base)? / size_of::<Prediction>())
     }
 
-    pub(super) fn new(frame: &Frame, output_width: usize, tiles: &[Tile]) -> Option<Self> {
+    pub(super) fn new(
+        frame: &Frame,
+        header: &FrameHeader,
+        tiles: &[Tile],
+        capture: Capture,
+    ) -> Option<Self> {
+        let focus = match capture {
+            Capture::Off | Capture::Blocks => return None,
+            Capture::Samples => None,
+            Capture::Point { plane, x, y } => {
+                let src = frame.planes.get(plane)?;
+                let (sx, _) = frame.color.subsampling(plane);
+                if x as usize >= header.upscaled_width.div_ceil(1 << sx) || y as usize >= src.height
+                {
+                    return None;
+                }
+                let x = Upscale::new(header, sx as u32).coded(x) as usize;
+                let y = y as usize;
+                let area = tiles
+                    .iter()
+                    .flat_map(|t| &t.transforms)
+                    .filter(|tx| usize::from(tx.plane) == plane)
+                    .map(|tx| Area::transform(tx, frame.color))
+                    .find(|a| a.contains(plane, x, y))?;
+                Some(area)
+            }
+        };
         let count = tiles.iter().map(|tile| tile.blocks.len()).sum::<usize>();
-        let prediction_limit = Self::prediction_budget(frame, output_width, count, Self::LIMIT)?;
+        let prediction_limit =
+            Self::prediction_budget(frame, header.upscaled_width, count, focus, Self::LIMIT)?;
         let mut cells = vec![Vec::new(); frame.planes.len()].into_boxed_slice();
-        for (buffer, plane) in cells.iter_mut().zip(&frame.planes) {
-            buffer.try_reserve_exact(plane.data.len()).ok()?;
-            buffer.resize(plane.data.len(), Cell::default());
+        for (i, (buffer, plane)) in cells.iter_mut().zip(&frame.planes).enumerate() {
+            let len = match focus {
+                Some(a) if a.plane == i => a.w * a.h,
+                Some(_) => continue,
+                None => plane.data.len(),
+            };
+            buffer.try_reserve_exact(len).ok()?;
+            buffer.resize(len, Cell::default());
         }
         let mut blocks = Vec::new();
         blocks.try_reserve_exact(count).ok()?;
         Some(Self {
             cells,
+            focus,
             predictions: Vec::new(),
             prediction_limit,
             blocks,
         })
+    }
+
+    #[inline]
+    fn index(&self, plane: usize, stride: usize, x: usize, y: usize) -> Option<usize> {
+        if let Some(a) = self.focus {
+            if !a.contains(plane, x, y) {
+                return None;
+            }
+            return Some((y - a.y) * a.w + x - a.x);
+        }
+        Some(y * stride + x)
+    }
+
+    #[inline]
+    pub(super) fn cell_mut(
+        &mut self,
+        plane: usize,
+        stride: usize,
+        x: usize,
+        y: usize,
+    ) -> Option<&mut Cell> {
+        let index = self.index(plane, stride, x, y)?;
+        Some(&mut self.cells[plane][index])
+    }
+
+    pub(super) fn observes(&self, area: Area) -> bool {
+        self.focus.is_none_or(|focus| focus.intersects(area))
     }
 
     pub(super) fn begin(&mut self) {
@@ -96,6 +184,9 @@ impl Recording {
     }
 
     pub(super) fn observe(&mut self, prediction: Prediction) -> bool {
+        if !self.observes(prediction.area) {
+            return true;
+        }
         // The observer must never make an otherwise valid picture fail.
         let Some(block) = self.blocks.last_mut() else {
             return false;
@@ -211,7 +302,8 @@ impl Inspection {
                 64
             },
             tiles,
-            samples_limited: capture == Capture::Samples && samples.is_none(),
+            samples_limited: matches!(capture, Capture::Samples | Capture::Point { .. })
+                && samples.is_none(),
             samples,
             color,
             sizes,
@@ -339,19 +431,19 @@ mod tests {
         assert_eq!(frame.padded_samples(97), Some(coded));
         assert_eq!(frame.padded_samples(194), Some(scaled));
         assert_eq!(
-            Recording::prediction_budget(&frame, 194, 3, samples - 1),
+            Recording::prediction_budget(&frame, 194, 3, None, samples - 1),
             None
         );
         assert_eq!(
-            Recording::prediction_budget(&frame, 194, 3, samples),
+            Recording::prediction_budget(&frame, 194, 3, None, samples),
             Some(0)
         );
         assert_eq!(
-            Recording::prediction_budget(&frame, 194, 3, samples + size_of::<Prediction>()),
+            Recording::prediction_budget(&frame, 194, 3, None, samples + size_of::<Prediction>()),
             Some(1)
         );
         assert_eq!(
-            Recording::prediction_budget(&frame, usize::MAX, 3, usize::MAX),
+            Recording::prediction_budget(&frame, usize::MAX, 3, None, usize::MAX),
             None
         );
     }

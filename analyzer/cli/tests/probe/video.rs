@@ -507,3 +507,24 @@ fn split_fields_verify_each_picture_once_and_preserve_slice_usage() {
     }
     probe(&["video", "frame", path, "--record", "2"], 4);
 }
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn a_sample_above_the_full_recording_limit_is_still_verifiable() {
+    let result = report(&[
+        "video",
+        "pixel",
+        "../decode/tests/vp9-budget.ivf",
+        "--record",
+        "0",
+        "--xy",
+        "3071,1536",
+        "--component",
+        "cb",
+        "--require-complete",
+    ]);
+    assert_eq!(result["data"]["samples"]["value"], 128);
+    let native = &result["data"]["native"];
+    assert_eq!(native["pre_filter"], 128);
+    assert!(native["stages"].as_array().is_some_and(|s| !s.is_empty()));
+}

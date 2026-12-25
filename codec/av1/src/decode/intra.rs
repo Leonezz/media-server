@@ -186,31 +186,32 @@ impl<'a> Neighbors<'a> {
 
     // The seven filter inputs are shared within a 4×2 patch. Interior
     // samples come from earlier predictions, before adding any residual.
-    fn filter_inputs(
+    fn filter_inputs<E>(
         &self,
         x: usize,
         y: usize,
-        prior: impl Fn(usize, usize) -> i32,
+        prior: impl Fn(usize, usize) -> Result<i32, E>,
         weights: &[i32; 7],
         emit: &mut impl FnMut(Read),
-    ) -> [i32; 7] {
+    ) -> Result<[i32; 7], E> {
         let (col, row) = ((x & !3) as i32, (y & !1) as i32);
-        std::array::from_fn(|k| {
+        let mut values = [0; 7];
+        for (k, value) in values.iter_mut().enumerate() {
             if weights[k] == 0 {
-                return 0;
+                continue;
             }
             let (a, b) = if k < 5 {
                 (col + k as i32 - 1, row - 1)
             } else {
                 (col - 1, row + k as i32 - 5)
             };
-            if b < 0 {
+            *value = if b < 0 {
                 self.edge(true, a, emit)
             } else if a < 0 {
                 self.edge(false, b, emit)
             } else {
                 let (u, v) = (a as usize, b as usize);
-                let value = prior(u, v);
+                let value = prior(u, v)?;
                 let at = (self.r.x + u, self.r.y + v);
                 emit(Read::sample(
                     at,
@@ -219,8 +220,9 @@ impl<'a> Neighbors<'a> {
                     value as u16,
                 ));
                 value
-            }
-        })
+            };
+        }
+        Ok(values)
     }
 
     fn filtered(&self, weights: &[i32; 7], values: [i32; 7]) -> i32 {
@@ -231,8 +233,13 @@ impl<'a> Neighbors<'a> {
     fn recursive(&self, mode: u8, out: &mut [i32]) {
         for y in (0..self.r.h).step_by(2) {
             for x in (0..self.r.w).step_by(4) {
-                let values =
-                    self.filter_inputs(x, y, |u, v| out[v * self.r.w + u], &[1; 7], &mut |_| {});
+                let Ok(values) = self.filter_inputs(
+                    x,
+                    y,
+                    |u, v| Ok::<_, std::convert::Infallible>(out[v * self.r.w + u]),
+                    &[1; 7],
+                    &mut |_| {},
+                );
                 for (k, weights) in INTRA_FILTER_TAPS[mode as usize].iter().enumerate() {
                     out[(y + k / 4) * self.r.w + x + k % 4] = self.filtered(weights, values);
                 }
@@ -308,8 +315,9 @@ pub(super) fn predict(
                 .ok_or(TileError::Invalid("palette color index"))?;
             let value = palette.colors[plane][index as usize];
             *sample = i32::from(value);
-            if let Some(rec) = recording.as_deref_mut() {
-                let cell = &mut rec.cells[plane][y * frame.planes[plane].stride + x];
+            if let Some(rec) = recording.as_deref_mut()
+                && let Some(cell) = rec.cell_mut(plane, frame.planes[plane].stride, x, y)
+            {
                 cell.palette_index = index;
                 cell.palette_value = value;
             }
@@ -391,10 +399,14 @@ pub(super) fn inspect(p: &Probe<'_>, expected: i32) -> Result<Vec<Contributor>, 
         let weights = &INTRA_FILTER_TAPS[idx as usize][y % 2 * 4 + x % 4];
         input.detail = PredictionDetail::FilterIntra(*weights);
         let prior = |u, v| {
-            let index: usize = (r.y + v) * n.plane.stride + r.x + u;
-            i32::from(p.samples.reconstruction.cells[plane][index].prediction)
+            // The recursive filter only reads previous groups of this transform.
+            let cell = p
+                .samples
+                .cell(plane, r.x + u, r.y + v)
+                .ok_or(PredictionError::Unavailable)?;
+            Ok(i32::from(cell.prediction))
         };
-        let values = n.filter_inputs(x, y, prior, weights, &mut emit);
+        let values = n.filter_inputs(x, y, prior, weights, &mut emit)?;
         n.filtered(weights, values)
     } else if plane > 0 && mode == UV_CFL_PRED {
         let dc = n.dc(&mut emit);

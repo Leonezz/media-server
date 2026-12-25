@@ -4,16 +4,22 @@ use std::sync::Arc;
 
 use crate::{
     errors::VideoIssue,
-    replay::{Display, Replay, ReplayGoal, Seek, start},
+    replay::{
+        Display, Replay, ReplayGoal, Seek,
+        region::{PointReplay, Selection, Source},
+        start,
+    },
     video::{DecodePurpose, PictureDecoder},
 };
 use analyzer_core::{
-    AnalysisSession, FrameId, MediaFrame, SourceId, SubUnitId, SubUnitKind,
+    AnalysisSession, FrameId, MediaFrame, SubUnitId, SubUnitKind,
     presentation::{ActionKind, ConfigurationId, DecodeAction, MissingDependency, PictureId},
 };
 use analyzer_inputs::units;
 use analyzer_playback::{
     ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError, PlaneLayout, VideoPlanes,
+    dependencies::Point,
+    reconstruction::Component,
     regions::{PictureUse, PictureUses},
 };
 use codec_av1::{
@@ -43,11 +49,9 @@ struct State {
 mod blocks;
 
 struct Map {
-    source_id: SourceId,
-    revision: u64,
+    source: Source,
     layout: PlaneLayout,
     grain: Option<Arc<Frame>>,
-    picture: PictureId,
     units: Vec<SubUnitId>,
     before: Slots,
     after: Slots,
@@ -233,9 +237,24 @@ impl PictureDecoder for Av1Decoder {
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, FrameError> {
+        let capture = match purpose {
+            DecodePurpose::Thumbnail => Capture::Off,
+            DecodePurpose::Preview(_) => Capture::Samples,
+            DecodePurpose::Analysis => Capture::Blocks,
+        };
         let display =
             Display::resolve(s, target.id, purpose).map_err(|e| e.at(target.id, "av1.display"))?;
-        let output = self.advance(s, target, Some((display, purpose)), &mut cancelled, blocked)?;
+        let output = self.advance(
+            s,
+            target,
+            Some(Selection {
+                display,
+                purpose,
+                capture,
+            }),
+            &mut cancelled,
+            blocked,
+        )?;
         output
             .frame
             .ok_or_else(|| VideoIssue::Invalid("Missing AV1 display").at(target.id, "av1.output"))
@@ -266,25 +285,19 @@ impl Av1Decoder {
         &mut self,
         s: &AnalysisSession,
         target: &MediaFrame,
-        selection: Option<(Display, DecodePurpose)>,
+        selection: Option<Selection<Capture>>,
         cancelled: &mut dyn FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<Output, FrameError> {
-        let capture = match selection {
-            Some((_, DecodePurpose::Preview(_))) => Capture::Samples,
-            Some((_, DecodePurpose::Analysis)) => Capture::Blocks,
-            _ => Capture::Off,
-        };
-        let display = selection.map(|(d, _)| d);
+        let capture = selection.map_or(Capture::Off, |s| s.capture);
+        let display = selection.map(|s| s.display);
         let seek = Seek {
             session: s,
             target,
             observe_from: display
                 .filter(|_| capture != Capture::Off)
                 .map_or(target.id, |d| d.record),
-            goal: ReplayGoal::Picture(
-                selection.map_or(DecodePurpose::Analysis, |(_, purpose)| purpose),
-            ),
+            goal: ReplayGoal::Picture(selection.map_or(DecodePurpose::Analysis, |s| s.purpose)),
         };
         let mut output = Output::default();
         let mut observation = None;
@@ -337,12 +350,19 @@ impl Av1Decoder {
                                 references,
                             });
                         }
-                        if let Some(inspection) = read.inspection {
+                        if let (Some(inspection), Some(display)) = (read.inspection, display) {
+                            if picture != display.picture {
+                                return Err(
+                                    "Sample producer disagrees with the action index".into()
+                                );
+                            }
                             observation = Some(Map {
-                                source_id: s.source_id,
-                                revision: s.revision,
+                                source: Source {
+                                    source_id: s.source_id,
+                                    revision: s.revision,
+                                    display,
+                                },
                                 layout: plane_layout(read.color),
-                                picture,
                                 grain: None,
                                 units: tile_units(s, a),
                                 before,
@@ -358,7 +378,7 @@ impl Av1Decoder {
                         if picture != d.picture
                             || (capture != Capture::Off
                                 && !observation.as_ref().is_some_and(|m| {
-                                    m.picture == picture
+                                    m.source.display.picture == picture
                                         && Arc::ptr_eq(&m.reference, &read.reference)
                                 }))
                         {
@@ -387,6 +407,44 @@ impl Av1Decoder {
 
 fn plane_layout(color: Av1ColorConfig) -> PlaneLayout {
     PlaneLayout::from_subsampling(color.mono_chrome, color.subsampling_x, color.subsampling_y)
+}
+
+impl PointReplay for Map {
+    fn source(&self) -> Source {
+        self.source
+    }
+
+    fn same_reconstruction(&self, other: &Self) -> bool {
+        self.units == other.units
+            && self.before == other.before
+            && self.after == other.after
+            && self.redisplay == other.redisplay
+    }
+
+    fn render_point(
+        session: &AnalysisSession,
+        target: &MediaFrame,
+        display: Display,
+        component: Component,
+        (x, y): Point,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<DecodedVideoFrame, FrameError> {
+        let selection = Selection {
+            display,
+            purpose: DecodePurpose::Analysis,
+            capture: Capture::Point {
+                plane: component as usize,
+                x,
+                y,
+            },
+        };
+        Av1Decoder::default()
+            .advance(session, target, Some(selection), cancelled, &mut None)?
+            .frame
+            .ok_or_else(|| {
+                VideoIssue::Invalid("Missing AV1 point reconstruction").at(target.id, "av1.point")
+            })
+    }
 }
 
 fn preview(

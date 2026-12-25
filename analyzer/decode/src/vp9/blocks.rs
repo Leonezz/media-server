@@ -19,7 +19,7 @@ mod predict;
 impl fmt::Debug for Map {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VP9")
-            .field("picture", &self.picture)
+            .field("picture", &self.source.display.picture)
             .field("blocks", &self.inspection.blocks.len())
             .finish_non_exhaustive()
     }
@@ -129,10 +129,14 @@ impl Map {
 }
 
 impl RegionProbe for Map {
+    fn sample_replay(&self) -> Option<analyzer_playback::regions::RegionReplay> {
+        Some(<Self as super::PointReplay>::replay_point)
+    }
+
     fn origin(&self, point: Point) -> Option<UnitOrigin> {
         Some(UnitOrigin {
-            source_id: self.source_id,
-            revision: self.revision,
+            source_id: self.source.source_id,
+            revision: self.source.revision,
             unit: self.unit,
             bits: self.leaf(point)?.syntax_bits()?,
         })
@@ -229,7 +233,7 @@ impl RegionProbe for Map {
                 0,
                 (
                     "show_existing_frame",
-                    format!("slot {slot} → P{}", self.picture.0),
+                    format!("slot {slot} → P{}", self.source.display.picture.0),
                 ),
             );
         }
@@ -278,7 +282,7 @@ impl RegionProbe for Map {
             .collect();
         self.vectors(leaf, point, |i, m| slots[i].motion = Some(m));
         Some(RegionDetails {
-            picture: self.picture,
+            picture: self.source.display.picture,
             mode: MODES[leaf.mode_at(point.0 as usize, point.1 as usize) as usize],
             fields,
             slots,

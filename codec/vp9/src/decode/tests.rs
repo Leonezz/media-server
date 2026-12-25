@@ -689,3 +689,30 @@ fn failed_or_cancelled_frames_never_replace_the_redisplay_source() {
     assert_eq!(next.after[0], Some(5));
     assert_eq!(next.after[1..], [Some(1); 7]);
 }
+
+#[test]
+fn point_capture_keeps_only_the_requested_transform_and_preserves_all_tiles() {
+    let mut decoder = Decoder::new();
+    let frame = Decoded::decode_with_exact(
+        TILES,
+        FrameRequest {
+            capture: Capture::Point {
+                plane: 1,
+                x: 255,
+                y: 63,
+            },
+            ..request(&mut decoder, 0, &mut || false)
+        },
+    )
+    .unwrap();
+    let inspection = frame.inspection.unwrap();
+    assert!(!inspection.samples_limited());
+    let samples = inspection.samples.unwrap();
+    assert_eq!(samples.cell(1, 255, 63).unwrap().prediction, 128);
+    assert!(samples.cell(1, 0, 0).is_none());
+    assert!(samples.cell(0, 255, 63).is_none());
+    assert!(samples.cell(2, 255, 63).is_none());
+    assert!(samples.cell(1, usize::MAX, usize::MAX).is_none());
+    assert!(frame.frame.planes[0].visible().flatten().all(|&v| v == 126));
+    assert_eq!(decoder.origin(0), Some(&0));
+}

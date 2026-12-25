@@ -64,7 +64,13 @@ pub(super) fn probe(
                 let replay = region
                     .sample_replay()
                     .ok_or(ProbeError::Unavailable("no single-sample replay"))?;
-                replay(s, target.record, frame, point, component, &mut || false)?
+                match replay(s, target.record, frame, point, component, &mut || false) {
+                    Err(analyzer_playback::PredictionError::Evidence(error)) => {
+                        report.partial(json!({"code":reason(error)}));
+                        return Ok(());
+                    }
+                    result => result?,
+                }
             }
             Err(error) => {
                 report.partial(json!({"code":reason(error)}));

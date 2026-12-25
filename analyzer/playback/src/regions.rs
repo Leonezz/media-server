@@ -96,13 +96,18 @@ pub struct SampleEvidence {
     pub stages: Vec<SampleStage>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum EvidenceError {
+    #[error("Point outside the picture")]
     OutsidePicture,
     /// The observation was produced without sample history.
+    #[error("Sample evidence was not captured")]
     NotCaptured,
+    #[error("Sample observation budget exceeded")]
     Budget,
+    #[error("Missing sample reference")]
     MissingReference,
+    #[error("Sample could not be verified")]
     Unverified,
 }
 

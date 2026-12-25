@@ -68,10 +68,13 @@ fn compare(ivf: &[u8], depth: u8, chroma: (usize, usize), rgb: bool, expected: [
         for (i, plane) in decoded.frame.planes.iter().enumerate() {
             let (w, h) = if i == 0 { (35, 29) } else { chroma };
             assert_eq!((plane.width, plane.height), (w, h));
-            assert_eq!(
-                map.samples.as_ref().unwrap().planes[i].len(),
-                plane.data.len()
+            let samples = map.samples.as_ref().unwrap();
+            assert!(
+                samples
+                    .cell(i, plane.stride - 1, plane.data.len() / plane.stride - 1)
+                    .is_some()
             );
+            assert!(samples.cell(i, plane.stride, 0).is_none());
             for (y, row) in plane.visible().enumerate() {
                 for (x, &value) in row.iter().enumerate() {
                     sums[i] = sums[i].wrapping_mul(31).wrapping_add(u64::from(value));
