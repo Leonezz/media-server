@@ -1,0 +1,281 @@
+//! An EC3SpecificBox describes up to eight independent substreams.
+//! Preserve additional reserved bytes as required by Annex F.6.2.
+use bytes::{Buf, Bytes};
+use wire_codec::{
+    BitCursor, BitWrite, ByteCursor, ByteReader, ByteWriter, MsbBitWriter, StructSchema,
+    WireDecode, WireEncode, WireInspect, WireSchema,
+};
+
+use super::bitstream_id;
+use crate::{
+    Ac3Error,
+    config::{FULL_BAND_CHANNELS, SAMPLE_RATES, checked},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex F.6.1", semantics = "Annex F.6.2")]
+#[wire_transient(
+    reserved,
+    semantics = "Annex F.6.2.6",
+    doc = "Reserved zero bit following the bitstream identification."
+)]
+#[wire_transient(
+    reserved_2,
+    semantics = "Annex F.6.2.11",
+    doc = "Three reserved zero bits following the LFE indication."
+)]
+#[wire_transient(
+    reserved_3,
+    semantics = "Annex F.6.2.14",
+    doc = "Reserved zero bit in place of the channel location mask when there are no dependent substreams."
+)]
+#[wire_transient(
+    asvc,
+    semantics = "Annex F.6.2.7",
+    doc = "Distinguishes an associated service intended for mixing from a standalone main service."
+)]
+#[wire_transient(
+    num_dep_sub,
+    semantics = "Annex F.6.2.12",
+    doc = "Number of dependent substreams associated with the independent substream."
+)]
+#[wire_transient(
+    chan_loc,
+    semantics = "Annex F.6.2.13",
+    table = "Table F.6.1",
+    doc = "Mask of additional speaker positions beyond the standard 5.1 arrangement carried by dependent substreams."
+)]
+pub struct IndependentSubstream {
+    /// Sampling frequency code of the independent substream.
+    #[wire(semantics = "Annex F.6.2.4")]
+    fscod: u8,
+    /// Bitstream identification value of the independent substream.
+    #[wire(semantics = "Annex F.6.2.5")]
+    pub bsid: u8,
+    #[wire(skip)]
+    pub associated_service: bool,
+    /// Audio service mode of the independent substream.
+    #[wire(semantics = "Annex F.6.2.8")]
+    pub bsmod: u8,
+    /// Full-bandwidth channel arrangement of the independent substream.
+    #[wire(semantics = "Annex F.6.2.9")]
+    acmod: u8,
+    /// Indicates a low-frequency effects channel in the independent substream.
+    #[wire(semantics = "Annex F.6.2.10")]
+    pub lfeon: bool,
+    #[wire(skip)]
+    pub dependent_substreams: u8,
+    #[wire(skip)]
+    pub channel_locations: Option<u16>,
+}
+
+impl IndependentSubstream {
+    pub const fn sample_rate(&self) -> u32 {
+        SAMPLE_RATES[self.fscod as usize]
+    }
+
+    /// Channels in this independent stream, before any dependent streams.
+    pub const fn channels(&self) -> u8 {
+        FULL_BAND_CHANNELS[self.acmod as usize] + self.lfeon as u8
+    }
+
+    pub const fn acmod(&self) -> u8 {
+        self.acmod
+    }
+
+    fn read(b: &mut impl BitCursor, first: Option<&Self>) -> Result<Self, Ac3Error> {
+        let f = Self::F;
+        let fscod = b.try_map_bits(f.fscod, 2, |v| {
+            let code = checked("fscod", v as u8, 2)?;
+            if let Some(master) = first
+                && code != master.fscod
+            {
+                return Err(Ac3Error::SubstreamRate {
+                    expected: master.sample_rate(),
+                    actual: SAMPLE_RATES[code as usize],
+                });
+            }
+            Ok(code)
+        })?;
+        let bsid = b.try_map_bits(f.bsid, 5, bitstream_id)?;
+        let zero = |v: u64| checked("reserved", v as u8, 0);
+        b.try_map_bits(f.reserved, 1, zero)?;
+        let associated_service = b.bit(f.asvc)?;
+        let bsmod = b.u8_bits(f.bsmod, 3)?;
+        let acmod = b.u8_bits(f.acmod, 3)?;
+        let lfeon = b.bit(f.lfeon)?;
+        b.try_map_bits(f.reserved_2, 3, zero)?;
+        let dependent_substreams =
+            b.try_map_bits(f.num_dep_sub, 4, |v| checked("num_dep_sub", v as u8, 8))?;
+        let channel_locations = if dependent_substreams > 0 {
+            Some(b.u16_bits(f.chan_loc, 9)?)
+        } else {
+            b.try_map_bits(f.reserved_3, 1, zero)?;
+            None
+        };
+        Ok(Self {
+            fscod,
+            bsid,
+            associated_service,
+            bsmod,
+            acmod,
+            lfeon,
+            dependent_substreams,
+            channel_locations,
+        })
+    }
+
+    fn write(&self, b: &mut MsbBitWriter) -> Result<(), Ac3Error> {
+        b.write_bits(2, self.fscod.into())?;
+        b.write_bits(5, self.bsid.into())?;
+        b.write_bit(false);
+        b.write_bit(self.associated_service);
+        b.write_bits(3, self.bsmod.into())?;
+        b.write_bits(3, self.acmod.into())?;
+        b.write_bit(self.lfeon);
+        b.write_bits(3, 0)?;
+        b.write_bits(4, self.dependent_substreams.into())?;
+        if let Some(loc) = self.channel_locations {
+            b.write_bits(9, loc.into())?;
+        } else {
+            b.write_bit(false);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex F.6.1", semantics = "Annex F.6.2")]
+#[wire(name = "ec3_specific_box")]
+#[wire_scope(
+    fields,
+    doc = "Bit-packed data rate, substream count and independent substream descriptions."
+)]
+#[wire_scope(
+    stream,
+    doc = "One independent substream description including its dependent channel locations."
+)]
+#[wire_scope(extension, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", doc = "Extension indicator octet following all independent substream records.")]
+#[wire_transient(
+    num_ind_sub,
+    semantics = "Annex F.6.2.3",
+    doc = "Number of independent substreams minus one."
+)]
+#[wire_transient(reserved, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", doc = "Seven reserved bits preceding the Type A extension flag in the box.")]
+#[wire_transient(flag_ec3_extension_type_a, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", semantics = "Annex C.3.2.2", doc = "Indicates that the audio track carries the Enhanced AC-3 Type A object audio extension.")]
+pub struct Eac3Config {
+    /// Combined bit rate of all substreams in kilobits per second, using the maximum rate for variable-rate coding.
+    #[wire(semantics = "Annex F.6.2.2")]
+    data_rate: u16,
+    #[wire(skip)]
+    streams: Vec<IndependentSubstream>,
+    #[wire(skip)]
+    extension_flags: Option<u8>,
+    /// Type A decoding complexity expressed as the total object count in the audio metadata.
+    #[wire(direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", semantics = "Annex C.3.2.3")]
+    complexity_index_type_a: Option<u8>,
+    /// Additional reserved bytes extending to the end of the EC3SpecificBox.
+    #[wire(semantics = "Annex F.6.2.14")]
+    reserved_bytes: Bytes,
+}
+
+impl Eac3Config {
+    pub const fn data_rate_kbps(&self) -> u16 {
+        self.data_rate
+    }
+    pub fn streams(&self) -> &[IndependentSubstream] {
+        &self.streams
+    }
+    /// ETSI TS 103 420 C.3. An object-audio declaration alone does not
+    /// indicate that a decoder can render the object metadata.
+    pub const fn complexity_index(&self) -> Option<u8> {
+        self.complexity_index_type_a
+    }
+}
+
+impl WireDecode for Eac3Config {
+    type Error = Ac3Error;
+    fn decode<B: Buf + Clone>(c: &mut ByteReader<B>) -> Result<Self, Ac3Error> {
+        Self::decode_wire(c)
+    }
+}
+
+impl WireInspect for Eac3Config {
+    type Error = Ac3Error;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Ac3Error> {
+        let f = Self::F;
+        // Two common bytes and at most eight four-byte stream records.
+        let (data_rate, streams) = c.msb_prefix::<34, _, _, Ac3Error, _>(f.fields, |b| {
+            let data_rate = b.u16_bits(f.data_rate, 13)?;
+            let count = b.u8_bits(f.num_ind_sub, 3)? + 1;
+            let mut streams = Vec::with_capacity(count.into());
+            for i in 0..count {
+                let stream = b.scope_indexed(f.stream, i.into(), |b| {
+                    IndependentSubstream::read(b, streams.first())
+                })?;
+                streams.push(stream);
+            }
+            Ok((data_rate, streams))
+        })?;
+        let mut extension_flags = None;
+        let mut complexity_index_type_a = None;
+        if c.remaining() > 0 {
+            let (reserved, present) = c.msb_fields::<1, _, _, Ac3Error, _>(f.extension, |b| {
+                Ok((
+                    b.u8_bits(f.reserved, 7)?,
+                    b.bit(f.flag_ec3_extension_type_a)?,
+                ))
+            })?;
+            extension_flags = Some((reserved << 1) | u8::from(present));
+            if present {
+                complexity_index_type_a = Some(c.try_map_u8(f.complexity_index_type_a, |v| {
+                    checked("complexity_index_type_a", v, 16)
+                })?);
+            }
+        }
+        let reserved_bytes = if c.remaining() == 0 {
+            Bytes::new()
+        } else {
+            c.bytes(f.reserved_bytes, c.remaining())?
+        };
+        Ok(Self {
+            data_rate,
+            streams,
+            extension_flags,
+            complexity_index_type_a,
+            reserved_bytes,
+        })
+    }
+}
+
+impl WireEncode for Eac3Config {
+    type Error = Ac3Error;
+    fn encoded_size_hint(&self) -> usize {
+        2 + self
+            .streams
+            .iter()
+            .map(|x| 3 + usize::from(x.channel_locations.is_some()))
+            .sum::<usize>()
+            + usize::from(self.extension_flags.is_some())
+            + usize::from(self.complexity_index_type_a.is_some())
+            + self.reserved_bytes.len()
+    }
+    fn encode(&self, w: &mut ByteWriter<'_>) -> Result<(), Ac3Error> {
+        let mut bits = MsbBitWriter::new();
+        bits.write_bits(13, self.data_rate.into())?;
+        bits.write_bits(3, (self.streams.len() - 1) as u64)?;
+        for stream in &self.streams {
+            stream.write(&mut bits)?;
+        }
+        w.write_slice(&bits.into_vec());
+        if let Some(flags) = self.extension_flags {
+            w.write_u8(flags);
+        }
+        if let Some(index) = self.complexity_index_type_a {
+            w.write_u8(index);
+        }
+        w.write_slice(&self.reserved_bytes);
+        Ok(())
+    }
+}

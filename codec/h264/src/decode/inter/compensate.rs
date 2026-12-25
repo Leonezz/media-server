@@ -3,14 +3,14 @@
 
 use super::{Inter, Invalid, Motion, Pixels, Result, Unit, motion::distance};
 use crate::decode::{
-    EffectiveWeight, Input, Plane, Read, Role, Source, Weighting, probe::Probe,
+    EffectiveWeight, Input, Plane, Read, Role, Rows, Source, Weighting, probe::Probe,
     reference::Reference,
 };
 
 type Resolved<'a> = [Option<(&'a Reference, Motion)>; 2];
 
 impl Inter<'_> {
-    fn weights(&self, resolved: Resolved<'_>) -> Result<Weighting> {
+    fn weights(&self, resolved: Resolved<'_>, extra_bits: u8) -> Result<Weighting> {
         if let Some(weights) = &self.header.prediction_weights {
             let mut effective = [None; 2];
             for (list, entry) in resolved.into_iter().enumerate() {
@@ -18,7 +18,7 @@ impl Inter<'_> {
                     continue;
                 };
                 let flags = weights.lists[list]
-                    .get(usize::from(m.index))
+                    .get(usize::from(self.refs.slot(self.at.rows, m.index)))
                     .ok_or(Invalid("prediction weight slot"))?;
                 effective[list] = Some(std::array::from_fn(|component| {
                     let denominator = if component == 0 {
@@ -27,7 +27,7 @@ impl Inter<'_> {
                         weights.chroma_denom.unwrap_or(0)
                     };
                     let (weight, offset) = flags[component].map_or((1 << denominator, 0), |w| {
-                        (i32::from(w.scale), i32::from(w.offset))
+                        (i32::from(w.scale), i32::from(w.offset) << extra_bits)
                     });
                     EffectiveWeight {
                         weight,
@@ -46,16 +46,20 @@ impl Inter<'_> {
             }
             return Ok(Weighting::Explicit(effective));
         }
-        if let [Some((a, _)), Some((b, _))] = resolved
+        if let [Some((a, x)), Some((b, y))] = resolved
             && self.weighted_bipred_idc == 2
         {
             let w1 = if a.long_term || b.long_term {
                 32
             } else {
-                distance(self.poc, a, b)
-                    .map(|s| s.factor >> 2)
-                    .filter(|w| (-64..=128).contains(w))
-                    .unwrap_or(32)
+                distance(
+                    self.poc,
+                    a.order(self.refs.target_rows(self.at.rows, 0, x.index)),
+                    b.order(self.refs.target_rows(self.at.rows, 1, y.index)),
+                )
+                .map(|s| s.factor >> 2)
+                .filter(|w| (-64..=128).contains(w))
+                .unwrap_or(32)
             };
             return Ok(Weighting::Implicit([64 - w1, w1]));
         }
@@ -71,12 +75,21 @@ impl Inter<'_> {
         let mut resolved = [None; 2];
         for (list, m) in unit.motion.into_iter().enumerate() {
             if let Some(m) = m {
-                let reference = self.store.resolve(self.refs, list, m.index)?;
-                if reference.pixels.geometry.width != pixels.geometry.width
-                    || reference.pixels.geometry.height != pixels.geometry.height
-                    || reference.pixels.geometry.chroma != pixels.geometry.chroma
+                let reference =
+                    self.store
+                        .resolve(self.refs, list, self.refs.slot(self.at.rows, m.index))?;
+                if reference.geometry.width != pixels.geometry.width
+                    || reference.geometry.height != pixels.geometry.height
+                    || reference.geometry.bit_depth != pixels.geometry.bit_depth
+                    || reference.geometry.chroma != pixels.geometry.chroma
                 {
                     return Err(Invalid("reference geometry"));
+                }
+                if !reference.available(
+                    self.at.rows,
+                    self.refs.target_rows(self.at.rows, list, m.index),
+                ) {
+                    return Err(Invalid("incomplete field reference"));
                 }
                 resolved[list] = Some((reference, m));
             }
@@ -84,24 +97,35 @@ impl Inter<'_> {
         if resolved.iter().all(Option::is_none) {
             return Err(Invalid("empty prediction lists"));
         }
-        unit.weighting = self.weights(resolved)?;
+        unit.weighting = self.weights(resolved, pixels.geometry.precision().extra_bits)?;
         for (component, out) in pixels.planes.iter_mut().enumerate() {
-            let chroma = component != 0;
-            let shift = usize::from(chroma);
-            let rect = unit.rect;
-            let x0 = rect.x as usize >> shift;
-            let y0 = rect.y as usize >> shift;
-            let width = rect.width as usize >> shift;
-            let height = rect.height as usize >> shift;
+            let grid = pixels.geometry.grid(component);
+            let chroma = grid.subsampled();
+            let rect = grid.component(unit.rect);
+            let x0 = rect.x as usize;
+            let y0 = rect.y as usize;
+            let width = rect.width as usize;
+            let height = rect.height as usize;
             let mut capture = probe.as_deref_mut().map(|p| &mut p.planes[component]);
             let weights = Blend::new(unit.weighting, component, resolved);
             let precision = if chroma { 3 } else { 2 };
             let denominator = 1u8 << precision;
-            let inputs = resolved.map(|item| {
-                item.map(|(reference, motion)| {
-                    let base = motion.vector.map(|q| i32::from(q) >> precision);
-                    let phase = motion.vector.map(|q| (q as u8) & (denominator - 1));
-                    (reference, motion, base, phase)
+            let inputs: [_; 2] = std::array::from_fn(|list| {
+                resolved[list].map(|(reference, motion)| {
+                    let target = self.refs.target_rows(self.at.rows, list, motion.index);
+                    // Represent both axes in eighths for bilinear chroma.
+                    // With 4:2:2, one vertical quarter-pel spans two eighths.
+                    let [x, mut y] = motion.vector.map(i32::from);
+                    // Table 8-10. Top and bottom 4:2:0 fields have
+                    // different chroma siting, even with zero luma motion.
+                    if grid.y == 1 {
+                        y += self.at.rows.chroma_adjustment(target);
+                    }
+                    let displacement =
+                        [x << (precision - 2 - grid.x), y << (precision - 2 - grid.y)];
+                    let base = displacement.map(|q| q >> precision);
+                    let phase = displacement.map(|q| (q as u8) & (denominator - 1));
+                    (reference, motion, base, phase, target)
                 })
             });
             for y in y0..y0 + height {
@@ -111,12 +135,13 @@ impl Inter<'_> {
                         .as_ref()
                         .is_some_and(|p| p.point == (x as u32, y as u32));
                     for (list, input) in inputs.iter().enumerate() {
-                        let Some(&(reference, motion, base, phase)) = input.as_ref() else {
+                        let Some(&(reference, motion, base, phase, target)) = input.as_ref() else {
                             continue;
                         };
                         let mut reads = Vec::new();
                         let mut grid = Grid {
-                            plane: &reference.pixels.planes[component],
+                            plane: reference.plane(component, out),
+                            rows: target,
                             x: x as i32 + base[0],
                             y: y as i32 + base[1],
                             reads: selected.then_some(&mut reads),
@@ -132,17 +157,18 @@ impl Inter<'_> {
                                 source: Source::Inter {
                                     list,
                                     picture: reference.id,
-                                    geometry: reference.pixels.geometry,
+                                    geometry: reference.geometry,
                                     motion,
                                     phase,
                                     denominator,
-                                    interpolated: interpolated as u8,
+                                    interpolated: interpolated as u16,
                                 },
                                 reads,
                             });
                         }
                     }
-                    out.samples[y * out.width + x] = weights.combine(predictors);
+                    out.samples[self.at.rows.physical(y) * out.width + x] =
+                        weights.combine(predictors, out.precision.max());
                 }
             }
         }
@@ -179,14 +205,15 @@ impl Blend {
         }
     }
 
-    fn combine(&self, [a, b]: [i32; 2]) -> u8 {
+    fn combine(&self, [a, b]: [i32; 2], max: i32) -> u16 {
         let total = self.weights[0] * a + self.weights[1] * b + self.bias;
-        ((total >> self.shift) + self.offset).clamp(0, 255) as u8
+        ((total >> self.shift) + self.offset).clamp(0, max) as u16
     }
 }
 
 struct Grid<'a> {
     plane: &'a Plane,
+    rows: Rows,
     x: i32,
     y: i32,
     reads: Option<&'a mut Vec<Read>>,
@@ -198,14 +225,21 @@ impl Grid<'_> {
     fn get(&mut self, dx: i32, dy: i32, role: Role) -> i32 {
         let requested = (self.x + dx, self.y + dy);
         let px = requested.0.clamp(0, self.plane.width as i32 - 1);
-        let py = requested.1.clamp(0, self.plane.height as i32 - 1);
-        let value = self.plane.at(px as usize, py as usize);
+        let height = self.plane.height >> u8::from(self.rows.field());
+        let py = requested.1.clamp(0, height as i32 - 1);
+        let line = self.rows.physical(py as usize);
+        let value = self.plane.at(px as usize, line);
         if let Some(reads) = &mut self.reads {
             reads.push(Read {
-                at: (px as u32, py as u32),
+                at: (px as u32, line as u32),
                 value,
                 role,
-                extended_from: ((px, py) != requested).then_some(requested),
+                extended_from: ((px, py) != requested).then(|| {
+                    (
+                        requested.0,
+                        (requested.1 << u8::from(self.rows.field())) + self.rows.physical(0) as i32,
+                    )
+                }),
             });
         }
         i32::from(value)
@@ -238,7 +272,7 @@ impl Grid<'_> {
             };
             total += weight * value;
         }
-        (total >> 5).clamp(0, 255)
+        (total >> 5).clamp(0, self.plane.precision.max())
     }
 
     /// For a quarter offset on one axis, derive the companion half-pel
@@ -268,11 +302,11 @@ impl Grid<'_> {
                 }
             }
         }
-        let d = (total >> 10).clamp(0, 255);
+        let d = (total >> 10).clamp(0, self.plane.precision.max());
         if (u, v) == (2, 2) {
             d
         } else {
-            (d + (companion >> 5).clamp(0, 255) + 1) >> 1
+            (d + (companion >> 5).clamp(0, self.plane.precision.max()) + 1) >> 1
         }
     }
 

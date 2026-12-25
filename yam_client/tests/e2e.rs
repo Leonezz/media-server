@@ -44,6 +44,7 @@ struct TestServer {
     rtmp_port: u16,
     rtsp_port: u16,
     moq_port: u16,
+    observability: ObservabilityHub,
     tasks: ServiceTasks,
 }
 
@@ -117,7 +118,7 @@ impl TestServer {
         let http_port = http_listener.local_addr().unwrap().port();
         let http = HttpServer::try_new(http_listener, tx, Some(signaling), auth)
             .unwrap()
-            .with_observability(obs_hub)
+            .with_observability(obs_hub.clone())
             .with_protocols_info(ServerProtocolsInfo {
                 version: "0.1.0".into(),
                 http: ProtocolEndpointInfo {
@@ -152,6 +153,7 @@ impl TestServer {
             rtmp_port,
             rtsp_port,
             moq_port,
+            observability: obs_hub,
             tasks,
         }
     }
@@ -177,6 +179,71 @@ impl TestServer {
     async fn shutdown(self) {
         self.tasks.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn synthetic_rtsp_push_answers_a_player_pli_before_the_next_gop() {
+    use clap::Parser;
+    use client_utils::sink::{ClientControl, TokioMpscMediaSink};
+    use rtsp_client::client::RtspClient;
+    use tokio::sync::mpsc;
+    use yam_client::cli::{ClientCli, Command};
+
+    let srv = TestServer::start().await;
+    let url = format!("rtsp://127.0.0.1:{}/live/pli", srv.rtsp_port);
+    // The natural keyframe interval (30 seconds) exceeds the entire publication.
+    let cli = ClientCli::try_parse_from([
+        "yam_client",
+        "push",
+        &url,
+        "--gop",
+        "900",
+        "--size",
+        "160x96",
+        "--duration",
+        "4s",
+    ])
+    .unwrap();
+    let Command::Push(args) = cli.command else {
+        unreachable!()
+    };
+    let watch = async {
+        srv.wait_stream_active("pli").await;
+        let (tx, mut frames) = mpsc::channel(64);
+        let mut sink = TokioMpscMediaSink::new(tx);
+        let (control, mut rx) = mpsc::channel(2);
+        let request = async {
+            // Wait beyond any startup PLI and the server's RTCP rate limit.
+            let mut inter_frames = 0;
+            while inter_frames < 24 {
+                let frame = frames.recv().await.unwrap();
+                if frame.is_video_key_frame() {
+                    inter_frames = 0;
+                } else if matches!(frame, media_core::MediaFrame::Video { .. }) {
+                    inter_frames += 1;
+                }
+            }
+            control.send(ClientControl::RequestKeyFrame).await.unwrap();
+            timeout(Duration::from_secs(2), async {
+                while !frames.recv().await.unwrap().is_video_key_frame() {}
+            })
+            .await
+            .expect("the synthetic encoder did not answer the player's PLI");
+            control.send(ClientControl::Stop).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            RtspClient::default().pull(&url, &mut sink, Some(&mut rx)),
+            request,
+        );
+        result.unwrap();
+    };
+    let (push, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(commands::push::execute(cli.global, args), watch)
+    })
+    .await
+    .unwrap();
+    push.unwrap();
+    srv.shutdown().await;
 }
 
 #[tokio::test]
@@ -2096,7 +2163,7 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
             },
         },
         tap::ClientTap,
-        target::ProtocolKind,
+        target::{Direction, PreparedTarget, ProtocolKind},
     };
 
     let srv = TestServer::start().await;
@@ -2285,8 +2352,12 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
         let keyframe_tx = src.keyframe_tx.clone();
         let sink = spawn_protocol_push_sink(
             ProtocolPushConfig {
-                url: case.push_url.clone(),
-                protocol: case.push_proto,
+                target: PreparedTarget::parse(
+                    &case.push_url,
+                    Some(case.push_proto),
+                    Direction::Push,
+                )
+                .unwrap(),
                 global: global.clone(),
                 rtsp_transport: RtspTransportMode::Tcp,
                 ice_policy: IcePolicyChoice::UdpAndTcp,
@@ -2369,8 +2440,12 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
         let pull_cancel = CancellationToken::new();
         let pull_src = spawn_protocol_pull_source(
             ProtocolPullConfig {
-                url: case.pull_url.clone(),
-                protocol: case.pull_proto,
+                target: PreparedTarget::parse(
+                    &case.pull_url,
+                    Some(case.pull_proto),
+                    Direction::Pull,
+                )
+                .unwrap(),
                 global: global.clone(),
                 rtsp_transport: RtspTransportMode::Tcp,
                 whep_mode: WhepModeChoice::ClientOffer,
@@ -2432,3 +2507,6 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
 
     srv.shutdown().await;
 }
+
+#[path = "e2e/whip.rs"]
+mod whip;

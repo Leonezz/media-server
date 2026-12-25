@@ -1,5 +1,5 @@
-// The three synthetic tracks carry distinct tones. Keep unsupported E-AC-3
-// alongside both decodable tracks. Force complete sample durations so that
+// The three synthetic tracks carry distinct tones. Force complete sample
+// durations for MP3, AC-3 and the primary E-AC-3 programme so that
 // encoder delay edits cannot alter this access-unit fixture.
 // ffmpeg -v error -nostdin \
 //  -f lavfi -i 'aevalsrc=0.16*sin(2*PI*750*t)|0.22*sin(2*PI*1500*t):s=48000:d=0.384:c=stereo' \
@@ -21,7 +21,7 @@ use analyzer_core::{AnalysisSession, EntityAnchor, FrameId, FrameKind, inspect_l
 use analyzer_decode::playback;
 use analyzer_inputs::{
     Inputs, Movie,
-    codecs::{AC3, MP3},
+    codecs::{AC3, EAC3, MP3},
 };
 use analyzer_playback::{AudioDecoder, AudioPurpose, ChannelLayout, DecodeError, Playback};
 use analyzer_runtime::context::analyze_audio_context;
@@ -358,7 +358,7 @@ fn waveform_and_bytes_are_independent_of_elementary_or_mp4_framing() {
     use analyzer_inputs::formats;
 
     let s = open(MOVIE);
-    for (source_id, format) in [(1, formats::MP3), (2, formats::AC3)] {
+    for (source_id, format) in [(1, formats::MP3), (2, formats::AC3), (3, formats::EAC3)] {
         let ids = track(&s, source_id);
         let raw = compressed(&s, &ids);
         let bare = Inputs::from_bytes("unknown", raw.clone().into(), None).unwrap();
@@ -367,7 +367,9 @@ fn waveform_and_bytes_are_independent_of_elementary_or_mp4_framing() {
         assert_eq!(bare.tracks[0].sample_rate, Some(48_000));
         assert_eq!(
             bare.tracks[0].channels,
-            Some(if source_id == 1 { 2 } else { 6 })
+            s.frame(ids[0])
+                .and_then(|f| s.track(f.track_id))
+                .and_then(|t| t.channels)
         );
         let full = |s: &AnalysisSession| ExportRange {
             start_frame: 0,
@@ -382,6 +384,28 @@ fn waveform_and_bytes_are_independent_of_elementary_or_mp4_framing() {
             video: None,
             audio: Some(s.frame(ids[0]).unwrap().track_id),
         };
+        let mut original = playback().audio();
+        let mut elementary = playback().audio();
+        for (index, &id) in ids.iter().enumerate() {
+            let raw_id = FrameId(index as u32);
+            assert_eq!(bare.audio_configuration(raw_id), Some(raw_id));
+            assert_eq!(
+                bare.frame_time(raw_id).unwrap().micros(),
+                s.frame_time(id).unwrap().micros()
+            );
+            let expected = original.decode_audio(&s, id).unwrap();
+            let got = elementary.decode_audio(&bare, raw_id).unwrap();
+            assert_eq!(got.layout, expected.layout);
+            assert!(got.samples == expected.samples);
+        }
+        // The file-local decoder has no transport sample-entry writer.
+        if format == formats::EAC3 {
+            assert!(matches!(
+                s.export_plan(full(&s).with_tracks(tracks)),
+                Err(analyzer_core::AnalyzerError::InvalidRange(_))
+            ));
+            continue;
+        }
         let exported = export_sample_bytes(&s, full(&s).with_tracks(tracks)).unwrap();
         let remux = open(exported);
         assert_eq!(remux.tracks.len(), 1);
@@ -393,28 +417,17 @@ fn waveform_and_bytes_are_independent_of_elementary_or_mp4_framing() {
             .collect();
         assert_eq!(compressed(&remux, &remux_ids), raw);
         assert_eq!(remux_ids.len(), ids.len());
-        let mut a = playback().audio();
-        let mut b = playback().audio();
-        let mut c = playback().audio();
+        let mut remuxed = playback().audio();
         for (index, &id) in ids.iter().enumerate() {
-            let raw_id = FrameId(index as u32);
-            assert_eq!(bare.audio_configuration(raw_id), Some(raw_id));
+            let output = remux_ids[index];
             assert_eq!(
-                bare.frame_time(raw_id).unwrap().micros(),
+                remux.frame_time(output).unwrap().micros(),
                 s.frame_time(id).unwrap().micros()
             );
-            assert_eq!(
-                remux.frame_time(remux_ids[index]).unwrap().micros(),
-                s.frame_time(id).unwrap().micros()
-            );
-            let expected = a.decode_audio(&s, id).unwrap();
-            for got in [
-                b.decode_audio(&bare, raw_id).unwrap(),
-                c.decode_audio(&remux, remux_ids[index]).unwrap(),
-            ] {
-                assert_eq!(got.layout, expected.layout);
-                assert!(got.samples == expected.samples);
-            }
+            let expected = original.decode_audio(&s, id).unwrap();
+            let got = remuxed.decode_audio(&remux, output).unwrap();
+            assert_eq!(got.layout, expected.layout);
+            assert!(got.samples == expected.samples);
         }
         if source_id == 1 {
             let start = ids
@@ -526,9 +539,9 @@ fn native_pcm_seeks_spectra_and_windows_survive_track_changes() {
     assert_eq!(s.tracks.len(), 3);
     assert_eq!(s.tracks[0].codec, MP3);
     assert_eq!(s.tracks[1].codec, AC3);
-    assert_eq!(s.tracks[2].codec.short_name(), "E-AC-3");
+    assert_eq!(s.tracks[2].codec, EAC3);
     assert!(
-        !s.tracks[2]
+        s.tracks[2]
             .container_info
             .as_ref()
             .unwrap()
@@ -537,7 +550,8 @@ fn native_pcm_seeks_spectra_and_windows_survive_track_changes() {
     );
     let mp3 = track(&s, 1);
     let ac3 = track(&s, 2);
-    assert_eq!((mp3.len(), ac3.len()), (17, 13));
+    let eac3 = track(&s, 3);
+    assert_eq!((mp3.len(), ac3.len(), eac3.len()), (17, 13, 13));
     let mut worker = playback().audio();
     // RMS per channel of physical packet 7 from FFmpeg's pcm_f32le output.
     // Small AC-3 differences depend on the independent decoder's dither.
@@ -557,6 +571,13 @@ fn native_pcm_seeks_spectra_and_windows_survive_track_changes() {
                 0.0707113, 0.0848516, 0.0989937, 0.1131372, 0.1272773, 0.141421,
             ][..],
             &[375., 750., 1125., 62.5, 1500., 1875.][..],
+        ),
+        (
+            &eac3,
+            1536,
+            ChannelLayout::mono(),
+            &[0.08836859][..],
+            &[250.][..],
         ),
     ] {
         assert!(matches!(
@@ -628,12 +649,22 @@ fn native_pcm_seeks_spectra_and_windows_survive_track_changes() {
                     );
                     assert_eq!(probe.regions[0].samples, 0..256);
                     assert_eq!(probe.regions.last().unwrap().samples, 1280..1536);
-                    assert!(
-                        probe
-                            .regions
-                            .iter()
-                            .any(|r| r.label.ends_with("LFE") && r.series[0].values.len() == 7)
-                    );
+                    if ids == &ac3 {
+                        assert!(
+                            probe
+                                .regions
+                                .iter()
+                                .any(|r| r.label.ends_with("LFE") && r.series[0].values.len() == 7)
+                        );
+                    } else {
+                        assert_eq!(probe.title, "E-AC-3");
+                        assert!(
+                            probe
+                                .fields
+                                .iter()
+                                .any(|(k, v)| *k == "Output" && v.contains("primary"))
+                        );
+                    }
                 }
             }
         }
@@ -655,7 +686,7 @@ fn native_pcm_seeks_spectra_and_windows_survive_track_changes() {
 #[test]
 fn contextual_audio_syntax_expands_in_place_and_keeps_coordinates_separate() {
     let s = open(MOVIE);
-    for source_id in [1, 2] {
+    for source_id in [1, 2, 3] {
         let id = track(&s, source_id)[7];
         let unit_id = s.frame(id).unwrap().sub_units[0];
         let unit = s.sub_unit(unit_id).unwrap();
@@ -686,9 +717,14 @@ fn contextual_audio_syntax_expands_in_place_and_keeps_coordinates_separate() {
                 assert!(!data.tree.output_budget_exhausted);
             } else {
                 for i in 0..6 {
+                    let prefix = if source_id == 3 {
+                        "substreams.frame[0].syncframe."
+                    } else {
+                        ""
+                    };
                     let block = expanded
                         .tree
-                        .find_by_path(&format!("body.bits.audblk[{i}]"))
+                        .find_by_path(&format!("{prefix}body.bits.audblk[{i}]"))
                         .unwrap();
                     assert!(block.span.wire_bits() > 0);
                 }
@@ -831,6 +867,21 @@ fn packet_boundaries_preserve_pcm_reservoir_provenance_and_deep_syntax() {
         }
     }
     assert!(found_borrowed_tag);
+}
+
+#[test]
+fn mp3_seek_reports_the_unreadable_reservoir_frame() {
+    let mut session = open(MOVIE);
+    let ids = track(&session, 1);
+    let prior = ids[5];
+    session.frames[prior.0 as usize].payload_range.end = session.source.len() + 1;
+    let Err(DecodeError::DecoderFailed(error)) = playback().audio().decode_audio(&session, ids[6])
+    else {
+        panic!("the reservoir requires the unreadable packet")
+    };
+    assert_eq!(error.frame_id(), prior);
+    assert_eq!(error.stage(), "mp3.preroll");
+    assert!(yams_diagnostics::find_source::<analyzer_core::AnalyzerError>(&error).is_some());
 }
 
 #[test]
@@ -991,5 +1042,178 @@ fn original_movie_matches_a_separate_decoder_on_both_complete_tracks() {
             assert_eq!(window.samples(), 48_000);
             assert!(window.span(id).is_some());
         }
+    }
+}
+
+fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
+    assert!(body.len() < 16383);
+    let size = (0x4000 | body.len() as u16).to_be_bytes();
+    [id, &size, body].concat()
+}
+
+#[test]
+fn coarse_matroska_ticks_preserve_pcm_without_concealing_a_missing_packet() {
+    use analyzer_runtime::context::decode_audio_interval;
+    let source = open(MOVIE);
+    let ids = track(&source, 3);
+    let recording = |segment_ns: u32, multiplier: f32, times: [u8; 3]| {
+        let mut bytes = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff".to_vec();
+        bytes.extend(element(
+            b"\x15\x49\xa9\x66",
+            &element(b"\x2a\xd7\xb1", &segment_ns.to_be_bytes()),
+        ));
+        let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x02\x86\x86A_EAC3".to_vec();
+        entry.extend(element(b"\x23\x31\x4f", &multiplier.to_be_bytes()));
+        bytes.extend(element(b"\x16\x54\xae\x6b", &element(&[0xae], &entry)));
+        bytes.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
+        for (&id, tick) in ids.iter().zip(times) {
+            let mut packet = vec![0x81, 0, tick, 0x80];
+            packet.extend_from_slice(&MOVIE[source.frame(id).unwrap().payload_range.clone()]);
+            bytes.extend(element(&[0xa3], &packet));
+        }
+        Inputs::from_bytes("ticks.mka", bytes.into(), None).unwrap()
+    };
+    let pcm = |s: &AnalysisSession| {
+        decode_audio_interval(
+            playback(),
+            s,
+            FrameId(1),
+            0..96_000,
+            &AtomicBool::new(false),
+        )
+    };
+    let exact = recording(1_000_000, 1., [0, 32, 64]);
+    let expected = pcm(&exact).unwrap();
+    assert_eq!(expected.samples.len(), 3 * 1536);
+    for (segment, multiplier) in [(3_000_000, 1.), (1_000_000, 3.), (6_000_000, 0.5)] {
+        let s = recording(segment, multiplier, [0, 11, 21]);
+        assert_eq!(s.frame_time(FrameId(2)).unwrap().micros(), 63_000);
+        assert_eq!(s.timestamp_resolution_us(FrameId(1)), Some(3000));
+        assert!(pcm(&s).unwrap().samples == expected.samples);
+        let cold = playback().audio().decode_audio(&s, FrameId(2)).unwrap();
+        assert!(cold.samples == expected.samples[3072..]);
+        let gap = recording(segment, multiplier, [0, 11, 32]);
+        let error = playback()
+            .audio()
+            .decode_audio(&gap, FrameId(2))
+            .unwrap_err();
+        assert_eq!(
+            yams_diagnostics::DiagnosticReport::capture(&error).code(),
+            "audio.missing_history"
+        );
+        assert!(pcm(&gap).is_err());
+    }
+}
+
+#[test]
+fn matroska_eac3_lace_recovers_packet_clocks_and_overlap_on_seek() {
+    use analyzer_inputs::MatroskaSession;
+
+    // 48 kHz mono, one and two blocks. The same 64-byte zero-allocation
+    // syncframes as codec-ac3's silent_frame(0, code, 0), including CRC.
+    let mut one = [0_u8; 64];
+    one[..19].copy_from_slice(&[
+        0x0b, 0x77, 0, 0x1f, 2, 0x87, 0xc4, 0x3f, 0x60, 0, 0, 0xc7, 0xcf, 0x9f, 0x3e, 0x7c, 0xf8,
+        0xcb, 0x7b,
+    ]);
+    one[62..].copy_from_slice(&[0x1a, 0xd3]);
+    let mut two = [0_u8; 64];
+    two[..21].copy_from_slice(&[
+        0x0b, 0x77, 0, 0x1f, 0x12, 0x87, 0xc4, 0x3f, 0x60, 0, 0, 0x18, 0xf9, 0xf3, 0xe7, 0xcf,
+        0x9f, 0x19, 0x6f, 0x60, 0x16,
+    ]);
+    two[62..].copy_from_slice(&[9, 0xa5]);
+
+    // Start with real, nonzero overlap. Equal byte sizes in the following
+    // fixed laces do not imply equal sample counts.
+    let movie = open(Bytes::from_static(MOVIE));
+    let start = compressed(&movie, &track(&movie, 3)[..1]);
+    let track = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x02\x86\x86A_EAC3";
+    let mut bytes = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff".to_vec();
+    bytes.extend(element(&[0x16, 0x54, 0xae, 0x6b], &element(&[0xae], track)));
+    bytes.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
+    bytes.extend(element(&[0xa3], &[&b"\x81\0\0\x80"[..], &start].concat()));
+    for (ms, packets) in [(32, &[one, two][..]), (48, &[one, one, one][..])] {
+        let mut body = vec![0x81, 0, ms, 4, packets.len() as u8 - 1];
+        for packet in packets {
+            body.extend(packet);
+        }
+        let mut group = element(&[0xa1], &body);
+        group.extend(element(&[0x9b], &[16]));
+        bytes.extend(element(&[0xa0], &group));
+    }
+    let s = Inputs::from_bytes("lace.mka", bytes.into(), None).unwrap();
+    let raw = [&start[..], &one, &two, &one, &one, &one].concat();
+    let bare = Inputs::from_bytes("same.ec3", raw.into(), None).unwrap();
+    let ids = [0, 1, 2, 3, 4, 5].map(FrameId);
+    let ns = [
+        0, 32_000_000, 37_333_333, 48_000_000, 53_333_333, 58_666_667, 64_000_000,
+    ];
+    let mut forward = playback().audio();
+    let mut reference = playback().audio();
+    let mut expected = Vec::new();
+    for (i, id) in ids.into_iter().enumerate() {
+        assert_eq!(s.frame_time(id).unwrap().elapsed_ticks, i128::from(ns[i]));
+        assert_eq!(
+            s.matroska_sample(id).unwrap().duration_ns,
+            Some(ns[i + 1] - ns[i])
+        );
+        let want = reference.decode_audio(&bare, id).unwrap();
+        assert!(
+            forward
+                .decode_request(&s, id, AudioPurpose::Pcm, &mut || false)
+                .unwrap()
+                .samples
+                == want.samples
+        );
+        expected.push(want.samples);
+    }
+    assert!(expected[1].iter().any(|v| v.abs() > 0.001));
+    for (id, pcm) in ids.into_iter().zip(expected).rev() {
+        assert!(playback().audio().decode_audio(&s, id).unwrap().samples == pcm);
+    }
+}
+
+#[test]
+fn enhanced_ac3_config_changes_and_edits_follow_the_primary_pcm_clock() {
+    let src = open(MOVIE);
+    let ids = track(&src, 3);
+    let config = src.mp4_record(ids[0]).unwrap().config.unwrap();
+    let dec3 = &MOVIE[src.frame(config).unwrap().byte_range.clone()];
+    let packets: Vec<_> = ids[..4]
+        .iter()
+        .map(|&id| &MOVIE[src.frame(id).unwrap().byte_range.clone()])
+        .collect();
+    let chunk = |range: std::ops::Range<usize>| AudioChunk {
+        channels: 1,
+        config: dec3,
+        packets: &packets[range],
+    };
+    let s = audio_movie(
+        b"ec-3",
+        b"dec3",
+        1536,
+        &[chunk(0..2), chunk(2..4)],
+        Some((7, 6144 - 18)),
+    );
+    let frames = track(&s, 1);
+    assert_eq!(frames.len(), 4);
+    let record = |i: usize| s.mp4_record(frames[i]).unwrap();
+    assert_eq!(record(0).config, record(1).config);
+    assert_ne!(record(1).config, record(2).config);
+    assert_eq!(record(2).config, record(3).config);
+    assert_eq!(record(0).audible_samples, Some(7..1536));
+    assert_eq!(record(3).audible_samples, Some(0..1525));
+    let mut worker = playback().audio();
+    for &id in frames.iter().rev() {
+        let pcm = worker.decode_audio(&s, id).unwrap();
+        assert_eq!(pcm.sample_rate, 48_000);
+    }
+    let almost = single_audio_chunk(b"ec-3", 1, (b"dec3", dec3), 1535, &packets, None);
+    for id in track(&almost, 1) {
+        assert_eq!(
+            almost.mp4_record(id).unwrap().audible_samples,
+            Some(0..1536)
+        );
     }
 }

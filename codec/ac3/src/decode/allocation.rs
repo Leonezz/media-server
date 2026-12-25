@@ -7,9 +7,10 @@ use wire_codec::{BitCursor, FieldSpec, WireSchema};
 use super::{
     block::{invalid, update},
     coupling::Coupling,
+    plan::{AllocationPlan, Snr},
     spectrum::Spectrum,
 };
-use crate::Ac3Error;
+use crate::{Ac3Error, config::DecoderConfig};
 
 /// AC-3 audio block parametric bit allocation parameters, SNR offsets, coupling leak values, and delta bit allocation segments.
 #[derive(WireSchema)]
@@ -56,6 +57,40 @@ use crate::Ac3Error;
     doc = "SNR offset exists flag; required in block 0.",
     constraint = "4.4.3",
     note = "Must be 1 in audblk[0]."
+)]
+#[wire_transient(
+    blkfsnroffst,
+    direct_only,
+    syntax = "Annex E.1.2.4",
+    semantics = "Annex E.1.3.3.23",
+    doc = "Fine component of the signal-to-noise ratio offset shared by the channels in this block."
+)]
+#[wire_transient(
+    fgaincode,
+    direct_only,
+    syntax = "Annex E.1.2.4",
+    semantics = "Annex E.1.3.3.24",
+    doc = "Signals the presence of fast gain codes for this audio block."
+)]
+#[wire_scope(
+    fast_gain,
+    syntax = "Annex E.1.2.4",
+    semantics = "4.4.3.41",
+    doc = "Fast gain selection for one full-bandwidth channel in the block."
+)]
+#[wire_transient(
+    convsnroffste,
+    direct_only,
+    syntax = "Annex E.1.2.4",
+    semantics = "Annex E.1.3.3.25",
+    doc = "Signals the presence of an SNR offset for conversion to AC-3."
+)]
+#[wire_transient(
+    convsnroffst,
+    direct_only,
+    syntax = "Annex E.1.2.4",
+    semantics = "Annex E.1.3.3.26",
+    doc = "Signal-to-noise ratio offset supplied for the AC-3 converter."
 )]
 #[wire_transient(
     csnroffst,
@@ -204,22 +239,27 @@ impl Allocation {
         &mut self,
         b: &mut impl BitCursor,
         block: u8,
-        fscod: u8,
+        config: DecoderConfig,
         channels: &mut [Spectrum],
-        full_band: usize,
         cpl: &mut Coupling,
+        plan: Option<&AllocationPlan>,
     ) -> Result<(), Ac3Error> {
         let f = Syntax::F;
-        if update(b, block, f.baie, block == 0)? {
-            // Tables 6.6–6.10. The last floor code is signed.
-            self.slow_decay = [15, 17, 19, 21][usize::from(b.u8_bits(f.sdcycod, 2)?)];
-            self.fast_decay = [63, 83, 103, 123][usize::from(b.u8_bits(f.fdcycod, 2)?)];
-            self.slow_gain = [0x540, 0x4d8, 0x478, 0x410][usize::from(b.u8_bits(f.sgaincod, 2)?)];
-            self.knee = [0, 0x700, 0x900, 0xb00][usize::from(b.u8_bits(f.dbpbcod, 2)?)];
-            self.floor = [0x2f0, 0x2b0, 0x270, 0x230, 0x1f0, 0x170, 0xf0, -0x800]
-                [usize::from(b.u8_bits(f.floorcod, 3)?)];
+        let full_band = channels.len() - usize::from(config.lfeon);
+        if plan.is_some_and(|p| !p.parameters) {
+            self.set_parameters([2, 1, 1, 2, 7]);
+        } else if update(b, block, f.baie, block == 0)? {
+            self.set_parameters([
+                b.u8_bits(f.sdcycod, 2)?,
+                b.u8_bits(f.fdcycod, 2)?,
+                b.u8_bits(f.sgaincod, 2)?,
+                b.u8_bits(f.dbpbcod, 2)?,
+                b.u8_bits(f.floorcod, 3)?,
+            ]);
         }
-        if update(b, block, f.snroffste, block == 0)? {
+        if let Some(plan) = plan {
+            self.read_enhanced(b, block, full_band, channels, cpl, plan)?;
+        } else if update(b, block, f.snroffste, block == 0)? {
             self.coarse = b.u8_bits(f.csnroffst, 6)?;
             if cpl.active {
                 cpl.spectrum.fine = b.u8_bits(f.cplfsnroffst, 4)?;
@@ -237,21 +277,24 @@ impl Allocation {
                 lfe.fast_gain_code = b.u8_bits(f.lfefgaincod, 3)?;
             }
         }
-        if cpl.active && update(b, block, f.cplleake, cpl.newly_active)? {
+        if cpl.active
+            && ((plan.is_some() && cpl.newly_active)
+                || update(b, block, f.cplleake, cpl.newly_active)?)
+        {
             self.fast_leak = 768 + 256 * i16::from(b.u8_bits(f.cplfleak, 3)?);
             self.slow_leak = 768 + 256 * i16::from(b.u8_bits(f.cplsleak, 3)?);
         }
         if cpl.newly_active {
             cpl.spectrum.delta.fill(0);
         }
-        if b.bit(f.deltbaie)? {
+        if plan.is_none_or(|p| p.delta) && b.bit(f.deltbaie)? {
             read_deltas(b, block, &mut channels[..full_band], cpl)?;
         }
 
         let silent = self.coarse == 0
             && channels.iter().all(|ch| ch.fine == 0)
             && (!cpl.active || cpl.spectrum.fine == 0);
-        let hearing = &HEARING[usize::from(fscod)];
+        let hearing = &HEARING[usize::from(config.fscod)];
         for spectrum in channels
             .iter_mut()
             .chain(cpl.active.then_some(&mut cpl.spectrum))
@@ -262,6 +305,79 @@ impl Allocation {
             } else {
                 self.allocate(spectrum, hearing);
             }
+        }
+        Ok(())
+    }
+
+    fn set_parameters(&mut self, codes: [u8; 5]) {
+        // Tables 6.6–6.10. The last floor code is signed.
+        self.slow_decay = [15, 17, 19, 21][usize::from(codes[0])];
+        self.fast_decay = [63, 83, 103, 123][usize::from(codes[1])];
+        self.slow_gain = [0x540, 0x4d8, 0x478, 0x410][usize::from(codes[2])];
+        self.knee = [0, 0x700, 0x900, 0xb00][usize::from(codes[3])];
+        self.floor =
+            [0x2f0, 0x2b0, 0x270, 0x230, 0x1f0, 0x170, 0xf0, -0x800][usize::from(codes[4])];
+    }
+
+    fn read_enhanced(
+        &mut self,
+        b: &mut impl BitCursor,
+        block: u8,
+        full_band: usize,
+        channels: &mut [Spectrum],
+        cpl: &mut Coupling,
+        plan: &AllocationPlan,
+    ) -> Result<(), Ac3Error> {
+        let f = Syntax::F;
+        let mut common = None;
+        match plan.snr {
+            Snr::Frame { coarse, fine } => {
+                self.coarse = coarse;
+                common = Some(fine);
+            }
+            snr if block == 0 || b.bit(f.snroffste)? => {
+                self.coarse = b.u8_bits(f.csnroffst, 6)?;
+                if matches!(snr, Snr::Block) {
+                    common = Some(b.u8_bits(f.blkfsnroffst, 4)?);
+                } else {
+                    if cpl.active {
+                        cpl.spectrum.fine = b.u8_bits(f.cplfsnroffst, 4)?;
+                    }
+                    for (i, s) in channels[..full_band].iter_mut().enumerate() {
+                        s.fine = b.scope_indexed(f.snr, i as u32, |b| b.u8_bits(f.fsnroffst, 4))?;
+                    }
+                    if let Some(lfe) = channels.get_mut(full_band) {
+                        lfe.fine = b.u8_bits(f.lfefsnroffst, 4)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(fine) = common {
+            cpl.spectrum.fine = fine;
+            for s in &mut *channels {
+                s.fine = fine;
+            }
+        }
+        if plan.fast_gain && b.bit(f.fgaincode)? {
+            if cpl.active {
+                cpl.spectrum.fast_gain_code = b.u8_bits(f.cplfgaincod, 3)?;
+            }
+            for (i, s) in channels[..full_band].iter_mut().enumerate() {
+                s.fast_gain_code =
+                    b.scope_indexed(f.fast_gain, i as u32, |b| b.u8_bits(f.fgaincod, 3))?;
+            }
+            if let Some(lfe) = channels.get_mut(full_band) {
+                lfe.fast_gain_code = b.u8_bits(f.lfefgaincod, 3)?;
+            }
+        } else {
+            cpl.spectrum.fast_gain_code = 4;
+            for s in channels {
+                s.fast_gain_code = 4;
+            }
+        }
+        if plan.converter && b.bit(f.convsnroffste)? {
+            b.u16_bits(f.convsnroffst, 10)?;
         }
         Ok(())
     }

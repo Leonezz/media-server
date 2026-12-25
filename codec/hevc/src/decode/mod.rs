@@ -10,6 +10,7 @@ mod frame;
 mod inter;
 mod interpolation;
 mod intra;
+mod palette;
 mod residual;
 mod stream;
 pub mod trace;
@@ -150,7 +151,53 @@ pub struct Decoder {
     references: Vec<Arc<Stored>>,
 }
 
+/// Prediction references distinguish the current pre-filter picture
+/// from complete, immutable DPB surfaces. The current picture is marked
+/// long term only while this picture is being decoded (§8.1.2).
+#[derive(Clone, Copy)]
+enum PredictionRef<'a> {
+    Current {
+        id: u32,
+        poc: i64,
+    },
+    Stored {
+        picture: &'a Stored,
+        long_term: bool,
+    },
+}
+
+impl PredictionRef<'_> {
+    fn id(self) -> u32 {
+        match self {
+            Self::Current { id, .. } => id,
+            Self::Stored { picture, .. } => picture.id,
+        }
+    }
+
+    fn poc(self) -> i64 {
+        match self {
+            Self::Current { poc, .. } => poc,
+            Self::Stored { picture, .. } => picture.poc,
+        }
+    }
+
+    fn long_term(self) -> bool {
+        match self {
+            Self::Current { .. } => true,
+            Self::Stored { long_term, .. } => long_term,
+        }
+    }
+
+    fn image<'a>(&'a self, current: &'a Image) -> &'a Image {
+        match self {
+            Self::Current { .. } => current,
+            Self::Stored { picture, .. } => &picture.image,
+        }
+    }
+}
+
 struct Frame<'a, 'b> {
+    id: u32,
     sps: &'a SliceSps,
     pps: &'a SlicePps,
     picture: &'a Picture,
@@ -191,7 +238,11 @@ impl<'a> Frame<'a, '_> {
             .then_some(cell)
     }
 
-    fn reference(&self, segment: usize, list: usize, index: usize) -> Result<(&'a Stored, bool)> {
+    fn current(&self, list: usize, index: usize) -> bool {
+        self.pps.screen.current && self.slice().lists[list].get(index) == Some(&Some(self.id))
+    }
+
+    fn reference(&self, segment: usize, list: usize, index: usize) -> Result<PredictionRef<'a>> {
         let missing = || DecodeError::MissingReference {
             segment,
             list,
@@ -202,6 +253,12 @@ impl<'a> Frame<'a, '_> {
             .copied()
             .flatten()
             .ok_or_else(missing)?;
+        if self.pps.screen.current && id == self.id {
+            return Ok(PredictionRef::Current {
+                id,
+                poc: self.picture.poc,
+            });
+        }
         let r = self
             .references
             .iter()
@@ -212,7 +269,10 @@ impl<'a> Frame<'a, '_> {
             .rps
             .iter()
             .any(|v| v.id == Some(id) && !matches!(v.target, ReferenceTarget::ShortTerm(_)));
-        Ok((r, long))
+        Ok(PredictionRef::Stored {
+            picture: r,
+            long_term: long,
+        })
     }
 
     fn collocated_motion(&mut self) -> Result<Vec<[Option<Collocated>; 2]>> {
@@ -226,12 +286,11 @@ impl<'a> Frame<'a, '_> {
                 let segment = self.map.ctus[self.map.address(x, y)].segment;
                 for (list, item) in pair.iter_mut().enumerate() {
                     if let Some(motion) = cell.motion[list] {
-                        let (r, long_term) =
-                            self.reference(segment, list, usize::from(motion.index))?;
+                        let r = self.reference(segment, list, usize::from(motion.index))?;
                         *item = Some(Collocated {
                             motion,
-                            poc: r.poc,
-                            long_term,
+                            poc: r.poc(),
+                            long_term: r.long_term(),
                         });
                     }
                 }
@@ -278,9 +337,8 @@ impl Decoder {
             parsed.push(header);
         }
         let first = &parsed[0].0;
-        if parsed.iter().skip(1).any(|(s, _)| s.pps != first.pps) {
-            return Err(DecodeError::Invalid("PPS changed within a picture"));
-        }
+        let sps = &*first.sps;
+        let pps = &*first.pps;
         let mut history = self.history.clone();
         let picture = history.push(unit.id, parsed.iter().map(|(s, _)| Ok(s.clone())))?;
         if picture.skipped_rasl {
@@ -293,6 +351,9 @@ impl Decoder {
         for (segment, slice) in picture.slices.iter().enumerate() {
             for (list, refs) in slice.lists.iter().enumerate() {
                 for (index, id) in refs.iter().enumerate() {
+                    if pps.screen.current && *id == Some(unit.id) {
+                        continue;
+                    }
                     if id.is_none_or(|id| !self.references.iter().any(|r| r.id == id)) {
                         return Err(DecodeError::MissingReference {
                             segment,
@@ -303,8 +364,9 @@ impl Decoder {
                 }
             }
         }
-        let sps = &*first.sps;
-        let pps = &*first.pps;
+        if let Some(tool) = crate::slice::reconstruction_limit(first.base_layer, sps, pps) {
+            return Err(DecodeError::Unsupported(tool));
+        }
         let coding = first
             .coding
             .as_ref()
@@ -337,6 +399,7 @@ impl Decoder {
         }
         let (map, order) = BlockMap::new(&image, sps, pps)?;
         let mut frame = Frame {
+            id: unit.id,
             sps,
             pps,
             coding,

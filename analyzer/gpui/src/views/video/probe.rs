@@ -6,11 +6,24 @@ pub(super) fn sample_values(
     frame: &DecodedVideoFrame,
     pixel: &analyzer_playback::PixelSample,
 ) -> (&'static str, String) {
-    if frame.layout == PlaneLayout::Monochrome {
+    if let Some(a) = pixel.alpha {
+        let values = format!(
+            "{}   {}   {}   {} ({}b)",
+            pixel.luma_y, pixel.chroma_u, pixel.chroma_v, a.value, a.bit_depth
+        );
+        match (frame.layout(), frame.matrix()) {
+            (PlaneLayout::Monochrome, _) => (
+                "Y, A",
+                format!("{}   {} ({}b)", pixel.luma_y, a.value, a.bit_depth),
+            ),
+            (_, YuvMatrix::Identity) => ("G, B, R, A", values),
+            _ => ("Y, Cb, Cr, A", values),
+        }
+    } else if frame.layout() == PlaneLayout::Monochrome {
         ("Y", pixel.luma_y.to_string())
     } else {
         (
-            if frame.matrix == YuvMatrix::Identity {
+            if frame.matrix() == YuvMatrix::Identity {
                 "G, B, R"
             } else {
                 "Y, Cb, Cr"
@@ -68,13 +81,9 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
                 .when_some(sample, |el, (frame, pixel)| {
                     let swatch = u32::from_be_bytes([0, pixel.r, pixel.g, pixel.b]);
                     let (planes, samples) = sample_values(frame, &pixel);
-                    let depth = if frame.source_bit_depth > 8 {
-                        " (8 bit)"
-                    } else {
-                        ""
-                    };
+                    let depth = frame.source_bit_depth();
                     let values = format!(
-                        "#{swatch:06X} · {planes}{depth} {samples} · RGB ≈ {} {} {}",
+                        "#{swatch:06X} · {planes} ({depth} bit) {samples} · RGB8 ≈ {} {} {}",
                         pixel.r, pixel.g, pixel.b
                     );
                     el.child(

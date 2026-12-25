@@ -22,7 +22,7 @@ use wire_codec::WireInspect;
 
 pub(super) const VP8: Binding = Binding {
     codec: codecs::VP8,
-    common: VideoCodecCommon::VP8,
+    common: Some(VideoCodecCommon::VP8),
     install: install::<Producers<Vp8>>,
     create: || Box::new(Reader::new(VpCodec::Vp8)),
     limit: |_| None,
@@ -43,7 +43,7 @@ pub(super) const VP8: Binding = Binding {
     },
     roots: &["sample_data", "vpcc_record", "vpcc_full_box", "vp8_frame"],
     sample: |raw, _, _| trace(Vp8Frame::inspect_bytes(raw)),
-    contextual: |node, _| {
+    contextual: |_, node, _| {
         (node.desc == Vp8Frame::F.compressed_data.descriptor()).then_some(u::VP8_FRAME)
     },
     mount: None,
@@ -51,7 +51,7 @@ pub(super) const VP8: Binding = Binding {
 
 pub(super) const VP9: Binding = Binding {
     codec: codecs::VP9,
-    common: VideoCodecCommon::VP9,
+    common: Some(VideoCodecCommon::VP9),
     install: install::<Producers<Vp9>>,
     create: || Box::new(Reader::new(VpCodec::Vp9)),
     limit: |config| {
@@ -97,7 +97,7 @@ pub(super) const VP9: Binding = Binding {
         "vp9_frame",
     ],
     sample: |raw, _, _| trace(Vp9Superframe::inspect_sample(raw)),
-    contextual: |node, _| {
+    contextual: |_, node, _| {
         (node.desc == Vp9Frame::F.coded_frame.descriptor()).then_some(u::VP9_FRAME)
     },
     mount: None,
@@ -166,5 +166,33 @@ impl AccessUnits for Reader {
             FrameKind::VideoDelta
         };
         Outcome::new(kind, parsed.is_err())
+    }
+}
+
+/// A VP9 keyframe can initialize a decoder without an out-of-band codec
+/// record. This synthesized record is only for decoder startup. It is not
+/// a configuration frame and has no source coordinates in the recording.
+pub struct Vp9Restart {
+    pub width: u32,
+    pub height: u32,
+    pub vpcc: Vec<u8>,
+}
+
+impl Vp9Restart {
+    pub fn from_keyframe(raw: &Bytes) -> Option<Self> {
+        use codec_vp9::config::{VpcCFullBox, inspect_vp9_sample, vpcc_from_vp9_intra_info};
+        use wire_codec::WireEncode;
+
+        let header = inspect_vp9_sample(raw).ok()?;
+        if !header.is_keyframe() {
+            return None;
+        }
+        let intra = header.intra_info()?;
+        let config = vpcc_from_vp9_intra_info(header.profile, intra, None).ok()?;
+        Some(Self {
+            width: intra.width.get(),
+            height: intra.height.get(),
+            vpcc: VpcCFullBox::from(config).encode_to_vec().ok()?,
+        })
     }
 }

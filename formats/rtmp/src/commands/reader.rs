@@ -16,7 +16,7 @@ use super::{
     ConnectCommandResponse, CreateStreamCommandRequest, CreateStreamCommandResponse,
     DeleteStreamCommand, OnStatusCommand, PauseCommand, Play2Command, PlayCommand, PublishCommand,
     ReceiveAudioCommand, ReceiveVideoCommand, RtmpC2SCommands, RtmpS2CCommands,
-    RtmpS2CCommandsType, SeekCommand, consts::c2s_command_names,
+    RtmpS2CCommandsType, RtmpStatusLevel, SeekCommand, consts::c2s_command_names,
 };
 
 mod requests;
@@ -104,6 +104,105 @@ mod tests {
     use std::collections::HashMap;
     use tokio_util::bytes::BytesMut;
     use wire_codec::ByteWriter;
+
+    #[test]
+    fn vendor_status_survives_inspection_and_reencoding_without_becoming_a_public_code() {
+        use tokio_util::bytes::Bytes;
+        use wire_codec::{BitHit, BitPos, SyntaxValue, WireEncodeWith};
+
+        // AMF0 onStatus, transaction 0, null, then {level, code}.
+        let input = Bytes::from_static(
+            b"\x02\0\x08onStatus\0\0\0\0\0\0\0\0\0\x05\x03\
+              \0\x05level\x02\0\x07warning\0\x04code\x02\0\x0eVendor.PRIVATE\0\0\x09",
+        );
+        let version = Version::Amf0;
+        let decoded = OnStatusCommand::decode_with_exact(input.clone(), version).unwrap();
+        let report = OnStatusCommand::inspect_bytes_with(input.clone(), version);
+        assert!(report.tree.diagnostics.is_empty());
+        for (path, range, value) in [
+            ("property[0].string", 32..39, "warning"),
+            ("property[1].string", 48..62, "Vendor.PRIVATE"),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.value, SyntaxValue::Text(value.into()));
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(&input[range.clone()], value.as_bytes());
+            assert_eq!(
+                report.tree.node_at_bit(BitPos::from_byte(range.start)),
+                BitHit::Node(node.id)
+            );
+        }
+        let encoded = decoded.encode_with_to_bytes(version).unwrap();
+        for status in [
+            decoded,
+            report.parsed.unwrap(),
+            OnStatusCommand::decode_with_exact(encoded, version).unwrap(),
+        ] {
+            assert_eq!(status.level(), Some(RtmpStatusLevel::Warning));
+            assert_eq!(status.code(), None);
+            assert_eq!(
+                status.info_object["code"].try_as_str(),
+                Some("Vendor.PRIVATE")
+            );
+            assert!(!format!("{status:?}").contains("PRIVATE"));
+        }
+    }
+
+    #[test]
+    fn unrecognized_level_is_invalid_in_both_decoders() {
+        use tokio_util::bytes::Bytes;
+
+        let input = Bytes::from_static(
+            b"\x02\0\x08onStatus\0\0\0\0\0\0\0\0\0\x05\x03\
+              \0\x05level\x02\0\x07PRIVATE\0\x04code\x02\0\x01x\0\0\x09",
+        );
+        let version = Version::Amf0;
+        let report = OnStatusCommand::inspect_bytes_with(input.clone(), version);
+        for error in [
+            OnStatusCommand::decode_with_exact(input, version).unwrap_err(),
+            report.parsed.unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                ChunkMessageError::UnexpectedAmfType {
+                    expected: "expect level to be warning, status or error",
+                    ..
+                }
+            ));
+            assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+        }
+        let diagnostic = report
+            .tree
+            .diagnostics
+            .last()
+            .expect("invalid status level");
+        assert!(!diagnostic.message.contains("PRIVATE"));
+    }
+
+    #[test]
+    fn transaction_just_below_one_is_not_a_connect_reply() {
+        use tokio_util::bytes::Bytes;
+        use wire_codec::{BitHit, BitPos, SyntaxValue};
+
+        // AMF0 _error, the f64 immediately below 1, and an empty command object.
+        let input =
+            Bytes::from_static(b"\x02\0\x06_error\0\x3f\xef\xff\xff\xff\xff\xff\xff\x03\0\0\x09");
+        let id = 1.0_f64.next_down();
+        let command = RtmpS2CCommands::decode_with_exact(input.clone(), Version::Amf0).unwrap();
+        let report = RtmpS2CCommands::inspect_bytes_with(input.clone(), Version::Amf0);
+        assert!(report.tree.diagnostics.is_empty());
+        for parsed in [command, report.parsed.unwrap()] {
+            assert!(matches!(parsed, RtmpS2CCommands::Call(reply) if reply.transaction_id == id));
+        }
+        let node = report.tree.find_by_path("number").unwrap();
+        assert_eq!(node.value, SyntaxValue::Float(id));
+        assert_eq!(node.span.byte_range(), 10..18);
+        assert_eq!(&input[node.span.byte_range()], &id.to_be_bytes());
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::from_byte(10)),
+            BitHit::Node(node.id)
+        );
+    }
 
     #[test]
     fn large_connect_response_over_2048_bytes_and_optional_fields_inspect_cleanly() {

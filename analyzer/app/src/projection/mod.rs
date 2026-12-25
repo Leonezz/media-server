@@ -44,8 +44,8 @@ pub use reconstruction::{
     SamplePatch, project_reconstruction, sample_patch,
 };
 pub use reference_usage::{
-    PredictionStats, ReferenceCoverage, ReferencePoint, ReferenceRegion, ReferenceSlot,
-    ReferenceUsage, project_reference_point,
+    PredictionStats, ReferenceCoverage, ReferencePoint, ReferenceRegion, ReferenceSamples,
+    ReferenceSlot, ReferenceUsage, project_reference_point,
 };
 pub use stage::*;
 pub use timeline::*;

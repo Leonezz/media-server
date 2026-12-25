@@ -5,6 +5,7 @@ use rtmp_formats::{
     chunk::ChunkMessageCommonHeader,
     commands::{
         CallCommandRequest, ConnectCommandRequest, CreateStreamCommandRequest, RtmpC2SCommands,
+        RtmpStatusCode, RtmpStatusLevel,
         consts::{RESPONSE_STREAM_ID, four_cc},
     },
     protocol_control::SetPeerBandWidthLimitType,
@@ -17,7 +18,7 @@ use stream_types::{PlaybackOptions, StreamIdentifier};
 use tokio_util::either::Either;
 
 use crate::{
-    consts::{DEFAULT_WINDOW_ACK_SIZE, FMS_CAPABILITIES, FMSVER, response_code, response_level},
+    consts::{DEFAULT_WINDOW_ACK_SIZE, FMS_CAPABILITIES, FMSVER},
     errors::RtmpServerResult,
 };
 
@@ -103,8 +104,8 @@ impl RtmpSessionEngine {
             request.transaction_id.into(),
             FMSVER,
             FMS_CAPABILITIES,
-            response_code::NET_CONNECTION_CONNECT_SUCCESS,
-            response_level::STATUS,
+            RtmpStatusLevel::Status,
+            RtmpStatusCode::ConnectSuccess,
             "Connection Succeeded.",
             self.connect_info.object_encoding,
         )?;
@@ -214,8 +215,8 @@ impl RtmpSessionEngine {
             amf_formats::string(new_tc_url, self.connect_info.object_encoding),
         );
         self.chunk_writer.write_on_status_response(
-            response_level::STATUS,
-            response_code::NET_CONNECTION_CONNECT_RECONNECT_REQUEST,
+            RtmpStatusLevel::Status,
+            RtmpStatusCode::ConnectReconnectRequest,
             description.unwrap_or("The streaming server is undergoing updates."),
             self.connect_info.object_encoding,
             Some(tc_url_arg),

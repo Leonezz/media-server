@@ -47,6 +47,7 @@ fn build_test_app(
     HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
+        relay_status_getter: None,
         stream_center: handle.clone(),
         signaling: None,
         observability: ObservabilityHub::noop(),

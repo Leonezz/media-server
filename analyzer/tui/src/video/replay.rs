@@ -133,9 +133,9 @@ impl Replay {
         let DecodeState::Ready(image) = &*picture.state else {
             return;
         };
-        if image.layout.sampling(component).is_none()
-            || point.0 >= image.width
-            || point.1 >= image.height
+        if image.layout().sampling(component).is_none()
+            || point.0 >= image.width()
+            || point.1 >= image.height()
         {
             return;
         }

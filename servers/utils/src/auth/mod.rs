@@ -136,6 +136,7 @@ pub enum ManagementAction {
     MoqEndpoint,
     Overview,
     SystemCpu,
+    ListRelays,
     ListStreams,
     ReadStream(StreamIdentifier),
     ListSessions,

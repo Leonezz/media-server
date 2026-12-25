@@ -1137,7 +1137,7 @@ async fn tap_cannot_truncate_a_recording_through_another_name() {
 #[tokio::test]
 async fn pipe_whip_201_answer_without_ice_establishment_fails_and_preserves_sibling_recording() {
     use std::time::Duration;
-    use webrtc_client::errors::WebRtcClientError;
+    use webrtc_client::errors::{WebRtcClientError, WebRtcTimeout};
 
     let dir = tempfile::tempdir().unwrap();
     let in_mp4 = dir.path().join("in_whip.mp4");
@@ -1218,7 +1218,7 @@ async fn pipe_whip_201_answer_without_ice_establishment_fails_and_preserves_sibl
     assert!(
         matches!(
             err,
-            ClientError::WebRtc(WebRtcClientError::Timeout("ICE establishment"))
+            ClientError::WebRtc(WebRtcClientError::Timeout(WebRtcTimeout::IceEstablish))
         ),
         "expected WebRtc Timeout(\"ICE establishment\"), got {err:?}"
     );

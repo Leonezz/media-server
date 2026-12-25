@@ -298,7 +298,7 @@ aseg1.cmfa\n\
         assert!(win[0] < win[1], "non-monotonic frame_seq: {seqs:?}");
     }
 
-    // Also verify truncated segment detection at box boundary!
+    // The HTTP body is complete, but the last initialization box is not.
     let trunc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let trunc_addr = trunc_listener.local_addr().unwrap();
     let trunc_init = v_init[..v_init.len() - 3].to_vec();
@@ -332,10 +332,15 @@ aseg1.cmfa\n\
         .pull_into_sink(&trunc_url, &mut tsink)
         .await
         .unwrap_err();
-    assert!(matches!(
-        err,
-        hls_client::errors::HlsClientError::Mp4Adapter(_)
-    ));
+    assert!(
+        matches!(
+            err,
+            hls_client::errors::HlsClientError::Mp4Adapter(
+                mp4_adapter::errors::Mp4AdapterError::TruncatedBox { offset, buffered }
+            ) if offset + buffered as u64 == (v_init.len() - 3) as u64 && buffered > 0
+        ),
+        "{err:?}"
+    );
     trunc_server.await.unwrap();
 }
 

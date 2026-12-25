@@ -85,6 +85,7 @@ impl ExportIndex {
                 | crate::formats::ADTS
                 | crate::formats::MP3
                 | crate::formats::AC3
+                | crate::formats::EAC3
                 | crate::formats::AVC_ANNEX_B
                 | crate::formats::HEVC_ANNEX_B
                 | crate::formats::AV1_OBU
@@ -337,7 +338,7 @@ pub(super) fn prepare(
             total_bytes += a.config_bytes;
             Layout::Raw
         }
-        crate::formats::ADTS | crate::formats::MP3 | crate::formats::AC3 => {
+        crate::formats::ADTS | crate::formats::MP3 | crate::formats::AC3 | crate::formats::EAC3 => {
             if snapped_start != 0 {
                 check_audio_start(session, &session.frames[snapped_start])?;
             }

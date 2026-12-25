@@ -36,11 +36,17 @@ impl GuideStrip {
         }
     }
 
-    fn guide(&self, store: &EngineStore) -> Option<ContextGuide> {
+    pub(crate) fn guide(store: &EngineStore, overlay: BlockOverlay) -> Option<ContextGuide> {
         let tab = store.engine.try_active_tab()?;
         if matches!(tab.analysis_view, AnalysisView::Audio | AnalysisView::Video)
             && !tab.media_gap()
         {
+            if tab.analysis_view == AnalysisView::Video && store.active_display_only() {
+                return Some(note(
+                    t!("preview_display_only"),
+                    t!("guide_display_only_help"),
+                ));
+            }
             if store.engine.secondary_tab().is_some() {
                 let link = store.engine.sync_link;
                 let mode = if link.locked {
@@ -62,7 +68,7 @@ impl GuideStrip {
                         .is_some_and(|f| {
                             f.blocks.as_ref().is_some_and(|m| m.motion_grid().is_some())
                         })
-                    && let Some(note) = overlay_note(self.overlay)
+                    && let Some(note) = overlay_note(overlay)
                 {
                     return Some(note);
                 }
@@ -74,7 +80,7 @@ impl GuideStrip {
 
 impl Render for GuideStrip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(note) = self.guide(self.services.engine.read(cx)) else {
+        let Some(note) = Self::guide(self.services.engine.read(cx), self.overlay) else {
             return div().into_any_element();
         };
         guide_note(note.title, note.body).into_any_element()

@@ -3,11 +3,12 @@
 
 use crate::index::BuiltinSession;
 use yams_diagnostics::ResultExt;
+mod description;
+mod enhanced;
 mod inventory;
 
-pub use inventory::{
-    MovieInventory, Mp4BoxPosition, Mp4Description, Mp4DescriptionStatus, Mp4Stream, SampleSync,
-};
+pub use description::{Mp4Description, Mp4DescriptionStatus};
+pub use inventory::{MovieInventory, Mp4BoxPosition, Mp4Stream, SampleSync};
 
 use std::{collections::HashMap, num::NonZeroU32, ops::Range, sync::Arc};
 
@@ -76,6 +77,7 @@ fn metadata(source: &super::ContainerConfigs, id: FrameId) -> Option<super::Reco
             in_band: matches!(m.source.payload, SamplePayload::InBand),
         }),
         sample: m.clock().is_some(),
+        suppress_output: false,
         decode_us: Some((m.dts_ns / 1000) as i64),
     })
 }
@@ -122,6 +124,21 @@ impl Mp4Record {
     }
 }
 
+#[derive(Debug, Clone)]
+enum Configuration {
+    Transport(Arc<Encoded>),
+    Eac3(Arc<codec_ac3::Eac3Config>),
+}
+
+impl Configuration {
+    fn transport(&self) -> Option<&Encoded> {
+        match self {
+            Self::Transport(c) => Some(c),
+            Self::Eac3(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Mp4Records {
     pub(crate) frames: imbl::HashMap<FrameId, Mp4Record>,
@@ -129,7 +146,7 @@ pub(crate) struct Mp4Records {
     positions: imbl::HashMap<PacketId, Mp4BoxPosition>,
     pub(crate) issues: crate::SnapshotVec<crate::DiagnosticIssue>,
     // Only configurations are retained. The compressed samples already belong to ByteSource.
-    configs: imbl::HashMap<FrameId, Arc<Encoded>>,
+    configs: imbl::HashMap<FrameId, Configuration>,
     // Track IDs are local to an initialization segment. Edits remain in
     // source ticks across changes of sample description and PCM clock.
     edits: imbl::HashMap<(PacketId, u32), mp4_adapter::timeline::PresentationEdit>,
@@ -146,7 +163,7 @@ impl Mp4Records {
             audio_format,
             config,
             ..
-        } = self.configs.get(&sample.config?)?.as_ref()
+        } = self.configs.get(&sample.config?)?.transport()?
         else {
             return None;
         };
@@ -156,6 +173,13 @@ impl Mp4Records {
     pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
         let sample = self.frames.get(&id)?;
         let indexed = sample.audible_samples.as_ref()?;
+        if let Some(Configuration::Eac3(config)) =
+            sample.config.and_then(|id| self.configs.get(&id))
+        {
+            let rate = NonZeroU32::new(config.streams()[0].sample_rate())?;
+            let scale = |n: usize| usize::try_from(scale_ticks(n as u128, rate, output_rate)).ok();
+            return Some(scale(indexed.start)?..scale(indexed.end)?);
+        }
         let Some((codec, rate)) = self.audio_clock(sample) else {
             return Some(indexed.clone());
         };
@@ -266,7 +290,7 @@ impl Movie for AnalysisSession {
             .mp4
             .configs
             .get(&cfg)
-            .map(AsRef::as_ref)
+            .and_then(Configuration::transport)
     }
 
     fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget {
@@ -391,6 +415,15 @@ struct Track {
 }
 
 impl Track {
+    // A gap breaks the active decoder generation, including file-only
+    // configurations that the transport sample interpreter never owns.
+    // Keep seen_audio: an interruption cannot reapply track priming.
+    fn invalidate(&mut self) {
+        self.config = None;
+        self.presentation = None;
+        self.video.invalidate();
+    }
+
     fn new(id: TrackId) -> Self {
         Self {
             id,
@@ -588,7 +621,11 @@ impl Mp4Delivery {
         mp4.presentation_spans.clear();
         let records = mp4.frames.clone();
         for (id, record) in &records {
-            let rate = mp4.audio_clock(record).map(|(_, rate)| rate).or_else(|| {
+            let rate = match record.config.and_then(|c| mp4.configs.get(&c)) {
+                Some(Configuration::Eac3(config)) => Some(config.streams()[0].sample_rate()),
+                _ => mp4.audio_clock(record).map(|(_, rate)| rate),
+            }
+            .or_else(|| {
                 let track = draft.frames[id.0 as usize].track_id;
                 draft.tracks[track.0 as usize].sample_rate
             });
@@ -714,15 +751,64 @@ impl Mp4Indexer {
                 .container_configs
                 .mp4
                 .configs
-                .insert(id, Arc::new(frame));
+                .insert(id, Configuration::Transport(Arc::new(frame)));
         }
+        Ok(state.index_record(
+            draft,
+            record,
+            Captured {
+                raw,
+                range,
+                packets,
+                codec,
+                kind: frame_kind,
+                damaged: false,
+            },
+        ))
+    }
+}
+
+/// A local record can be inspectable without a matching protocol media
+/// frame. Both paths commit units, ownership and timestamps in one place.
+struct Captured {
+    raw: Bytes,
+    range: Range<usize>,
+    packets: Vec<PacketId>,
+    codec: CodecKind,
+    kind: FrameKind,
+    damaged: bool,
+}
+
+impl Track {
+    fn index_record(
+        &mut self,
+        draft: &mut IngestDraft,
+        record: Mp4Record,
+        sample: Captured,
+    ) -> FrameId {
+        let Captured {
+            raw,
+            range,
+            packets,
+            codec,
+            kind: frame_kind,
+            damaged,
+        } = sample;
+        let index = draft.frames.len();
+        let id = FrameId(index as u32);
+        let track = &mut draft.tracks[self.id.0 as usize];
+        let Mp4Record {
+            source,
+            dts_ns,
+            pts_ns,
+            ..
+        } = record;
         let config = record
             .config
-            .and_then(|id| draft.container_configs.mp4.configs.get(&id))
-            .map(AsRef::as_ref);
+            .and_then(|id| draft.container_configs.mp4.configs.get(&id));
         let mut indexed = MediaFrame {
             id,
-            track_id: state.id,
+            track_id: self.id,
             index,
             kind: frame_kind,
             codec,
@@ -732,18 +818,18 @@ impl Mp4Indexer {
             duration_ms: record.duration_us().map(|us| (us / 1000) as i64),
             byte_range: range.clone(),
             payload_range: range,
-            gop_index: state.gop,
+            gop_index: self.gop,
             sub_units: Vec::new(),
             packet_ids: packets,
-            is_corrupted: false,
+            is_corrupted: damaged,
             is_error_propagated: false,
             summary: String::new(),
         };
         index_units(
             &mut indexed,
             &mut draft.sub_units,
-            config,
-            &mut state.video,
+            config.and_then(Configuration::transport),
+            &mut self.video,
             draft.container_configs.video,
             raw,
         );
@@ -758,20 +844,28 @@ impl Mp4Indexer {
             let capabilities = &mut info.capabilities;
             if !capabilities.indexed || capabilities.reason.is_none() {
                 // Only configurations actually used by media constrain preview.
-                capabilities.reason = crate::codecs::preview_limit(
-                    draft.container_configs.video,
-                    &indexed.codec,
-                    config,
-                );
+                capabilities.reason = match config {
+                    Some(Configuration::Eac3(_)) if indexed.codec == crate::codecs::EAC3 => None,
+                    _ => crate::codecs::preview_limit(
+                        draft.container_configs.video,
+                        &indexed.codec,
+                        config.and_then(Configuration::transport),
+                    ),
+                };
             }
             capabilities.indexed = true;
             capabilities.preview_compatible =
                 capabilities.demux_supported && capabilities.reason.is_none();
+        } else if indexed.kind == FrameKind::Unit
+            && indexed.codec == crate::codecs::HEVC
+            && let Some(info) = &mut track.container_info
+        {
+            super::note_hevc_auxiliary(&mut info.capabilities);
         }
         if indexed.kind == FrameKind::VideoKey {
-            state.gop = state.gop.saturating_add(1);
+            self.gop = self.gop.saturating_add(1);
         }
-        indexed.gop_index = state.gop;
+        indexed.gop_index = self.gop;
         let label = if matches!(source.payload, SamplePayload::InBand) {
             "In-band configuration"
         } else {
@@ -797,7 +891,7 @@ impl Mp4Indexer {
             .mp4
             .insert(id, record, track.sample_rate);
         draft.frames.push(indexed);
-        Ok(id)
+        id
     }
 }
 
@@ -841,6 +935,10 @@ fn clip_samples(clock: SampleClock, rate: u32, window: Range<u128>) -> Option<Ra
     } else {
         u128::MAX
     };
+    intersect_samples(start, end, window)
+}
+
+fn intersect_samples(start: u128, end: u128, window: Range<u128>) -> Option<Range<usize>> {
     let first = window.start.max(start);
     let last = window.end.min(end);
     if first >= last {
@@ -858,6 +956,9 @@ fn index_units(
     raw: Bytes,
 ) {
     if raw.is_empty() {
+        if frame.kind != FrameKind::Config {
+            frame.is_corrupted = true;
+        }
         return;
     }
     let range = frame.payload_range.clone();
@@ -1061,7 +1162,7 @@ mod tests {
                 0x67, 0xf4, 0, 0x0a, 0x91, 0x9b, 0x28, 0x84, 0xd8, 8, 0x80, 0, 0, 3, 0, 0x80, 0, 0,
                 5, 7, 0x89, 0x12, 0xcb,
             ]),
-            Some(crate::codecs::avc_format())
+            None
         );
         // libx264 -crf 0 -pix_fmt yuv420p, 64x64 at 5 fps.
         assert_eq!(
@@ -1071,6 +1172,24 @@ mod tests {
             ]),
             None
         );
+
+        for (available, internal) in [(false, true), (true, false), (false, false)] {
+            let vps = codec_hevc::params::HevcVps {
+                base_layer_available_flag: available,
+                base_layer_internal_flag: internal,
+                ..Default::default()
+            };
+            assert_eq!(
+                limit(
+                    HevcVideoConfig {
+                        vps: Some(vps),
+                        ..Default::default()
+                    }
+                    .into()
+                ),
+                Some(crate::codecs::hevc_base_layer())
+            );
+        }
 
         let hevc = |sps| {
             limit(
@@ -1086,12 +1205,20 @@ mod tests {
         for depth in [HevcBitDepth::BIT8, HevcBitDepth::BIT10, HevcBitDepth::BIT12] {
             sps.bit_depth_luma = depth;
             sps.bit_depth_chroma = depth;
-            assert_eq!(hevc(sps), None);
+            for format in [
+                HevcChromaFormatIdc::Monochrome,
+                HevcChromaFormatIdc::Chroma420,
+                HevcChromaFormatIdc::Chroma422,
+                HevcChromaFormatIdc::Chroma444,
+            ] {
+                sps.chroma_format_idc = format;
+                assert_eq!(hevc(sps), None);
+            }
         }
         sps.bit_depth_luma = HevcBitDepth::BIT8;
         assert_eq!(hevc(sps), Some(crate::codecs::hevc_format()));
         sps.bit_depth_chroma = HevcBitDepth::BIT8;
-        sps.chroma_format_idc = HevcChromaFormatIdc::Chroma444;
+        sps.separate_colour_plane_flag = true;
         assert_eq!(hevc(sps), Some(crate::codecs::hevc_format()));
     }
 

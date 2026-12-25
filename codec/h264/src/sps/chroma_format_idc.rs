@@ -14,6 +14,18 @@ pub enum ChromaFormatIdc {
     Chroma444 = 3,
 }
 
+impl ChromaFormatIdc {
+    /// Horizontal and vertical log2 spacing relative to luma samples.
+    pub const fn subsampling(self) -> Option<(u8, u8)> {
+        match self {
+            Self::Monochrome => None,
+            Self::Chroma420 => Some((1, 1)),
+            Self::Chroma422 => Some((1, 0)),
+            Self::Chroma444 => Some((0, 0)),
+        }
+    }
+}
+
 impl TryFrom<u8> for ChromaFormatIdc {
     type Error = H264CodecError;
 

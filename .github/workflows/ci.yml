@@ -10,6 +10,43 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  hardware-display:
+    name: VideoToolbox and Metal display backend
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: analyzer-videotoolbox
+      # The hosted VM need not expose a hardware decoder. Tests requiring
+      # the media engine run separately on physical Macs.
+      - run: cargo test -p analyzer-playback -p analyzer-display-source -p analyzer-videotoolbox
+      - run: cargo clippy -p analyzer-display-source -p analyzer-videotoolbox --all-targets -- -D warnings
+
+  gstreamer-display:
+    name: Optional Linux hardware display
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: analyzer-gstreamer
+      - name: Install optional GStreamer and desktop development packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config cmake \
+            libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libasound2-dev libxcb1-dev libx11-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base
+      # Device tests require an actual VA driver and remain opt-in.
+      - run: cargo check -p analyzer-gstreamer --no-default-features
+      - run: cargo test -p analyzer-gstreamer -p analyzer-display-source --features analyzer-gstreamer/hardware
+      - run: cargo clippy -p analyzer-gstreamer --features hardware --all-targets -- -D warnings
+      - run: cargo check -p analyzer-gpui --features linux-desktop,gstreamer-video
+
   studio:
     name: Studio media playback
     runs-on: ubuntu-latest
@@ -72,11 +109,11 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p media-standards --no-default-features
           check_deps wire-codec 'tokio|tokio-util|stream-center' --no-default-features --features xml
           cargo test --target-dir "$MIN_TARGET" -p wire-codec --no-default-features --features xml
-          for package in ivf-formats id3-formats; do
+          for package in ivf-formats id3-formats matroska-formats ogg-formats; do
             check_deps "$package" 'codec-[a-z0-9-]+|media-core|stream-center|tokio|tokio-util|analyzer-[a-z-]+' --no-default-features
             cargo test --target-dir "$MIN_TARGET" -p "$package" --no-default-features
           done
-          for package in codec-mp3 codec-ac3; do
+          for package in codec-mp3 codec-ac3 codec-prores; do
             check_deps "$package" 'codec-common|media-core|stream-center|tokio|tokio-util' --no-default-features
             cargo test --target-dir "$MIN_TARGET" -p "$package" --no-default-features
           done
@@ -89,10 +126,44 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p observability --no-default-features --features host-logging
           cargo test --target-dir "$MIN_TARGET" -p observability --no-default-features --features otlp-config
           check_deps stream-types 'media-core|stream-center|server-utils|codec-[a-z0-9-]+|http|hyper|tower|tokio'
+          check_deps stream-relay 'yam_client|yam_server|[a-z0-9-]+-server|server-utils|analyzer-[a-z0-9-]+'
+          for package in client-utils rtmp-client rtsp-client httpflv-client httpfmp4-client hls-client dash-client cmaf-client webrtc-client moq-client; do
+            check_deps "$package" 'stream-center|stream-relay'
+          done
+          check_deps stream-center 'stream-relay|client-utils|[a-z0-9-]+-client'
+          check_deps http-server 'stream-relay|rtmp-client|rtsp-client|httpflv-client|httpfmp4-client|hls-client|dash-client|cmaf-client|webrtc-client|moq-client'
+          cargo check --target-dir "$MIN_TARGET" -p stream-relay --no-default-features
+          cargo check -p stream-relay
           check_deps stun-server 'webrtc-proto|turn-client|stream-center|codec-common'
           check_deps moq-proto 'rustls-native-certs|stream-center'
           # A reader or decoder belongs to the binary that installs it. Test
           # normal dependencies only so fixtures may exercise real integrations.
+          MAC_TARGET=aarch64-apple-darwin
+          HARDWARE_DISPLAY='analyzer-display-source|analyzer-videotoolbox|analyzer-gstreamer|gstreamer(-[a-z0-9]+)*|objc2-video-toolbox'
+          for crate in analyzer-core analyzer-app analyzer-playback analyzer-runtime analyzer-decode analyzer-inputs yam_server; do
+            check_deps "$crate" "$HARDWARE_DISPLAY" --target "$MAC_TARGET"
+          done
+          check_deps analyzer-cli "$HARDWARE_DISPLAY" --target "$MAC_TARGET" --features tui,deep-analysis
+          check_deps analyzer-gpui "$HARDWARE_DISPLAY" --target "$MAC_TARGET" --no-default-features
+          GST_DEPS='analyzer-gstreamer|gstreamer(-[a-z0-9]+)*'
+          check_deps analyzer-gstreamer 'gstreamer(-[a-z0-9]+)*|analyzer-(core|inputs|playback|display-source)' --no-default-features
+          check_deps analyzer-gstreamer 'analyzer-(app|decode|runtime|gpui|live|tui|videotoolbox)|gpui|objc2-video-toolbox' --target x86_64-unknown-linux-gnu --features hardware
+          check_deps analyzer-gpui "$GST_DEPS" --target "$MAC_TARGET" --features gstreamer-video
+          check_deps analyzer-display-source "$GST_DEPS" --target "$MAC_TARGET"
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            check_deps analyzer-gpui "$HARDWARE_DISPLAY" --target "$target"
+            check_deps analyzer-gpui 'analyzer-videotoolbox|objc2-video-toolbox' --target "$target" --features gstreamer-video
+            graph=$(cargo tree -p analyzer-gpui --target "$target" --features gstreamer-video --edges normal --prefix none --format '{p}')
+            for crate in analyzer-gstreamer gstreamer gstreamer-app gstreamer-video; do
+              if [[ ! "$graph" =~ (^|[[:space:]])$crate[[:space:]]v ]]; then
+                echo "Missing $crate in optional hardware display on $target"
+                exit 1
+              fi
+            done
+          done
+          check_deps analyzer-display-source 'analyzer-(app|decode|runtime|gpui|live|tui|videotoolbox)|gpui|objc2-video-toolbox' --target "$MAC_TARGET"
+          check_deps analyzer-videotoolbox 'analyzer-(app|decode|runtime|gpui|live|tui)|gpui' --target "$MAC_TARGET"
+          check_deps analyzer-videotoolbox 'objc2(-[^ ]+)?|analyzer-(core|inputs|playback|display-source)|codec-prores' --target x86_64-unknown-linux-gnu --depth 1
           ANALYZER_BACKENDS='analyzer-(inputs|decode|live|gpui)|codec-[a-z0-9-]+|[a-z0-9-]+-(formats|adapter|client)|media-core|stream-center|openh264(-sys2)?|h264r-decoder|rusty_h265|vp8-decoder|fabric_av1|fabric_vp9|opus|symphonia-codec-[a-z0-9-]+'
           for crate in analyzer-core analyzer-app analyzer-playback analyzer-runtime; do
             check_deps "$crate" "$ANALYZER_BACKENDS"
@@ -112,16 +183,16 @@ jobs:
           check_deps codec-h264 'openh264(-sys2)?|h264r-(decoder|common)|analyzer-[a-z-]+' --features decode
           cargo test -p codec-h264 --no-default-features
           cargo test -p codec-h264 --features decode
-          for crate in codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac; do
+          for crate in codec-prores codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac; do
             check_deps "$crate" "$NATIVE_BACKENDS|analyzer-[a-z-]+" --features decode
             cargo test -p "$crate" --no-default-features
             cargo test -p "$crate" --features decode
           done
-          for crate in yam_server ivf-formats id3-formats mp4-formats analyzer-cli analyzer-inputs analyzer-live codec-h264 codec-hevc codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac; do
+          for crate in yam_server ivf-formats id3-formats matroska-formats ogg-formats mp4-formats analyzer-cli analyzer-inputs analyzer-live codec-h264 codec-hevc codec-prores codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac; do
             check_deps "$crate" "$NATIVE_BACKENDS"
             graph=$(cargo tree -p "$crate" -e normal --prefix none --format '{p} {f}')
             while IFS= read -r line; do
-              if [[ "$line" =~ ^codec-(h264|hevc|vp[89]|av1|mp3|ac3|opus|aac)[[:space:]]v.*[[:space:],]decode([[:space:],]|$) ]]; then
+              if [[ "$line" =~ ^codec-(h264|hevc|prores|vp[89]|av1|mp3|ac3|opus|aac)[[:space:]]v.*[[:space:],]decode([[:space:],]|$) ]]; then
                 echo "Unexpected full decoder in $crate ($line)"
                 exit 1
               fi

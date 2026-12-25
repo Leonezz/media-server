@@ -149,6 +149,12 @@ impl WireInspectWith<Request<'_, '_>> for DecodedPicture {
             cursor: &mut page,
         };
         let decoded = decoder.transaction(id, slices, capture, cancel, Some(selected));
+        // The final 0x03 following cabac_zero_word has no subsequent
+        // logical bit to trigger the RBSP reader's next-byte transition.
+        // Only the validated CABAC suffix may end this way.
+        if decoded.is_ok() && body.ends_with(&[0, 0, 3]) {
+            page.trace.rbsp_escape((body.len() - 1) as u32);
+        }
         cursor.finish_partition(page.trace);
         decoded
     }

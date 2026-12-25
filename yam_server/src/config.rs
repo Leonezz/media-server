@@ -13,6 +13,7 @@ use mp4_adapter::{cmaf::CmafSegmenterConfig, live::FragmentMode};
 use observability::{OtlpConfig, OtlpEndpoint};
 use rtmp_server::config::RtmpSessionConfig;
 use server_utils::auth::{AdmissionService, PlayIntent};
+use stream_relay::{RelayListener, RelayPlan};
 use webrtc_server::config::{ExplicitIps, WebRtcServerConfig};
 use yams_diagnostics::{Diagnostic, reason};
 
@@ -22,6 +23,7 @@ use crate::{
 };
 
 mod input;
+mod relay;
 #[cfg(test)]
 mod tests;
 use input::RawAppConfig;
@@ -54,6 +56,8 @@ pub enum TcpEndpoint {
 pub struct AppConfig {
     pub(crate) listeners: std::collections::BTreeMap<TcpEndpoint, tokio::net::TcpListener>,
     access: Option<AdmissionService>,
+    pub(crate) relays: RelayPlan,
+    relay_origin: &'static str,
     logger: LoggerSection,
     pub(crate) rtmp_server: Service<SocketAddr>,
     pub(crate) rtmp_session: RtmpSessionConfig,
@@ -104,6 +108,26 @@ impl AppConfig {
         self
     }
 
+    /// Trusted embedded deployments may install a checked static plan.
+    pub fn with_relays(mut self, plan: RelayPlan) -> Self {
+        self.relays = plan;
+        self.relay_origin = "embedded";
+        self
+    }
+
+    pub(crate) fn check_relay_listener(&self, listener: RelayListener) -> AppResult<()> {
+        self.relays.check_listener(listener).map_err(|error| {
+            let cause = error.diagnostic_or("relay.local_listener");
+            input::invalid_source(
+                "relay.jobs",
+                self.relay_origin,
+                "relay points at a local listener",
+                error,
+                cause,
+            )
+        })
+    }
+
     pub fn with_cmaf_packager_config(mut self, config: CmafPackagerConfig) -> Self {
         self.cmaf_packager = config;
         self
@@ -132,6 +156,7 @@ impl AppConfig {
             self.rtsp_server.enable,
             self.webrtc_server.enable,
             self.moq_server.enable,
+            !self.relays.is_empty(),
         ]
         .into_iter()
         .any(|e| e)
@@ -156,6 +181,12 @@ impl AppConfig {
             ("rtsp", &self.rtsp_server),
             ("http", &self.http_server),
         ];
+        for (_, listener) in tcp.iter().filter(|(_, entry)| entry.enable) {
+            self.check_relay_listener(RelayListener::Tcp(listener.config))?;
+        }
+        if let Some(moq) = self.moq() {
+            self.check_relay_listener(RelayListener::Moq(SocketAddr::new(moq.address, moq.port)))?;
+        }
         for (protocol, ip) in tcp
             .into_iter()
             .filter(|(_, listener)| listener.enable)
@@ -292,6 +323,8 @@ impl TryFrom<RawAppConfig> for AppConfig {
         }
         Ok(Self {
             access,
+            relays: raw.relay_plan()?,
+            relay_origin: raw.origin("relay.jobs"),
             listeners: Default::default(),
             logger: LoggerSection {
                 level: raw.get("logger.level", tracing::Level::INFO)?,

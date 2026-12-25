@@ -14,7 +14,7 @@ use crate::{
     },
     errors::{ClientError, ClientResult},
     pipeline::{
-        MediaSinkHandle, run_fanout_pump,
+        MediaSinkHandle, MediaSourceHandle, run_fanout_pump,
         sinks::{
             protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
             stats::{StatsSnapshot, evaluate_assertions, spawn_stats_sink},
@@ -26,7 +26,10 @@ use crate::{
         validate_timeout,
     },
     tap::ClientTap,
-    target::{ProtocolKind, build_http_config, fetch_server_info, http_get_json},
+    target::{
+        Direction, PreparedTarget, ProtocolKind, build_http_config, fetch_server_info,
+        http_get_json,
+    },
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,7 +219,12 @@ async fn run_ingest_group(
     );
 
     let push_cancel = CancellationToken::new();
-    let push_src = match spawn_synthetic_source(matrix_synthetic_args(), push_cancel.clone()) {
+    let publisher =
+        PreparedTarget::parse(&in_url, Some(in_proto), Direction::Push).and_then(|target| {
+            let source = spawn_synthetic_source(matrix_synthetic_args(), push_cancel.clone())?;
+            Ok((target, source))
+        });
+    let (target, push_src) = match publisher {
         Ok(s) => s,
         Err(e) => {
             return egresses
@@ -234,8 +242,7 @@ async fn run_ingest_group(
         }
     };
     let push_cfg = ProtocolPushConfig {
-        url: in_url,
-        protocol: in_proto,
+        target,
         global: global.clone(),
         rtsp_transport: RtspTransportMode::Tcp,
         ice_policy: IcePolicyChoice::UdpAndTcp,
@@ -303,10 +310,22 @@ async fn run_ingest_group(
             stream,
             egress,
         );
+        let target = match PreparedTarget::parse(&out_url, Some(out_proto), Direction::Pull) {
+            Ok(target) => target,
+            Err(error) => {
+                results.push(failed_case(
+                    name,
+                    ingest,
+                    egress,
+                    started,
+                    error.public_message(),
+                ));
+                continue;
+            }
+        };
         let pull_cancel = CancellationToken::new();
         let pull_cfg = ProtocolPullConfig {
-            url: out_url,
-            protocol: out_proto,
+            target,
             global: global.clone(),
             rtsp_transport: RtspTransportMode::Tcp,
             whep_mode,
@@ -394,6 +413,38 @@ async fn run_ingest_group(
     results
 }
 
+fn spawn_advanced_source(
+    (push_kind, push_url): (ProtocolKind, String),
+    (pull_kind, pull_url): (ProtocolKind, String),
+    synthetic: SyntheticArgs,
+    cancel: CancellationToken,
+) -> ClientResult<(MediaSourceHandle, PreparedTarget, PreparedTarget)> {
+    let push = PreparedTarget::parse(&push_url, Some(push_kind), Direction::Push)?;
+    let pull = PreparedTarget::parse(&pull_url, Some(pull_kind), Direction::Pull)?;
+    let source = spawn_synthetic_source(synthetic, cancel)?;
+    Ok((source, push, pull))
+}
+
+fn spawn_webrtc_source(
+    http_base: &str,
+    stream: &str,
+    synthetic: SyntheticArgs,
+    cancel: CancellationToken,
+) -> ClientResult<(MediaSourceHandle, PreparedTarget, PreparedTarget)> {
+    spawn_advanced_source(
+        (
+            ProtocolKind::Whip,
+            format!("{http_base}/webrtc/v1/whip/live/{stream}"),
+        ),
+        (
+            ProtocolKind::Whep,
+            format!("{http_base}/webrtc/v1/whep/live/{stream}"),
+        ),
+        synthetic,
+        cancel,
+    )
+}
+
 async fn run_simulcast_case(
     global: &GlobalOpts,
     http_base: &str,
@@ -421,25 +472,25 @@ async fn run_simulcast_case(
         simulcast: layers.clone(),
         ..Default::default()
     };
-    let push_src = match spawn_synthetic_source(syn_args, push_cancel.clone()) {
-        Ok(s) => s,
-        Err(e) => {
-            return MatrixCaseResult {
-                name: "Advanced:SimulcastSwitch".into(),
-                ingest: "Whip(Simulcast)".into(),
-                egress: "Whep(Switch l->h)".into(),
-                passed: false,
-                introspected: false,
-                cleaned_up: false,
-                stats: None,
-                error: Some(e.public_message()),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            };
-        }
-    };
+    let (push_src, push_target, pull_target) =
+        match spawn_webrtc_source(http_base, stream, syn_args, push_cancel.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                return MatrixCaseResult {
+                    name: "Advanced:SimulcastSwitch".into(),
+                    ingest: "Whip(Simulcast)".into(),
+                    egress: "Whep(Switch l->h)".into(),
+                    passed: false,
+                    introspected: false,
+                    cleaned_up: false,
+                    stats: None,
+                    error: Some(e.public_message()),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                };
+            }
+        };
     let push_cfg = ProtocolPushConfig {
-        url: format!("{http_base}/webrtc/v1/whip/live/{stream}"),
-        protocol: ProtocolKind::Whip,
+        target: push_target,
         global: global.clone(),
         rtsp_transport: RtspTransportMode::Tcp,
         ice_policy: IcePolicyChoice::UdpAndTcp,
@@ -483,8 +534,7 @@ async fn run_simulcast_case(
 
     let pull_cancel = CancellationToken::new();
     let pull_cfg = ProtocolPullConfig {
-        url: format!("{http_base}/webrtc/v1/whep/live/{stream}"),
-        protocol: ProtocolKind::Whep,
+        target: pull_target,
         global: global.clone(),
         rtsp_transport: RtspTransportMode::Tcp,
         whep_mode: WhepModeChoice::ClientOffer,
@@ -616,7 +666,12 @@ async fn run_whep_control_advanced_case(
 ) -> MatrixCaseResult {
     let started = Instant::now();
     let push_cancel = CancellationToken::new();
-    let push_src = match spawn_synthetic_source(matrix_synthetic_args(), push_cancel.clone()) {
+    let (push_src, push_target, pull_target) = match spawn_webrtc_source(
+        http_base,
+        stream,
+        matrix_synthetic_args(),
+        push_cancel.clone(),
+    ) {
         Ok(s) => s,
         Err(e) => {
             return MatrixCaseResult {
@@ -633,8 +688,7 @@ async fn run_whep_control_advanced_case(
         }
     };
     let push_cfg = ProtocolPushConfig {
-        url: format!("{http_base}/webrtc/v1/whip/live/{stream}"),
-        protocol: ProtocolKind::Whip,
+        target: push_target,
         global: global.clone(),
         rtsp_transport: RtspTransportMode::Tcp,
         ice_policy,
@@ -677,8 +731,7 @@ async fn run_whep_control_advanced_case(
 
     let pull_cancel = CancellationToken::new();
     let pull_cfg = ProtocolPullConfig {
-        url: format!("{http_base}/webrtc/v1/whep/live/{stream}"),
-        protocol: ProtocolKind::Whep,
+        target: pull_target,
         global: global.clone(),
         rtsp_transport: RtspTransportMode::Tcp,
         whep_mode: WhepModeChoice::ClientOffer,
@@ -761,7 +814,18 @@ async fn run_moq_fetch_case(
         moq_wt_path
     };
     let push_cancel = CancellationToken::new();
-    let push_src = match spawn_synthetic_source(matrix_synthetic_args(), push_cancel.clone()) {
+    let (push_src, push_target, pull_target) = match spawn_advanced_source(
+        (
+            ProtocolKind::MoqRawQuic,
+            format!("moqt://{host}:{moq_port}{wt_path}/live/{stream}"),
+        ),
+        (
+            ProtocolKind::MoqWebTransport,
+            format!("https://{host}:{moq_port}{wt_path}/live/{stream}"),
+        ),
+        matrix_synthetic_args(),
+        push_cancel.clone(),
+    ) {
         Ok(s) => s,
         Err(e) => {
             return MatrixCaseResult {
@@ -778,8 +842,7 @@ async fn run_moq_fetch_case(
         }
     };
     let push_cfg = ProtocolPushConfig {
-        url: format!("moqt://{host}:{moq_port}{wt_path}/live/{stream}"),
-        protocol: ProtocolKind::MoqRawQuic,
+        target: push_target,
         global: global.clone(),
         rtsp_transport: RtspTransportMode::Tcp,
         ice_policy: IcePolicyChoice::UdpAndTcp,
@@ -823,8 +886,7 @@ async fn run_moq_fetch_case(
 
     let pull_cancel = CancellationToken::new();
     let pull_cfg = ProtocolPullConfig {
-        url: format!("https://{host}:{moq_port}{wt_path}/live/{stream}"),
-        protocol: ProtocolKind::MoqWebTransport,
+        target: pull_target,
         global: global.clone(),
         rtsp_transport: RtspTransportMode::Tcp,
         whep_mode: WhepModeChoice::ClientOffer,

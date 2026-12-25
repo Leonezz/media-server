@@ -20,6 +20,27 @@ use grid::Grid;
 pub use ps::{PsEnvelope, PsEvidence};
 pub(super) use syntax::read;
 
+/// A seek needs an independent starting point. A continuous decoder can
+/// already render the LC core when the ASC specifies the output rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SbrStartup {
+    UseCore,
+    RequireHeader,
+}
+
+/// Source element whose SBR tables have not arrived. No high-band or PS
+/// parameters can be inferred from these bits without the header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSbr {
+    pub channels: Range<u8>,
+    pub bits: Range<usize>,
+}
+
+pub(super) enum Payload {
+    Decoded(Vec<Packet>),
+    Pending(PendingSbr),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Envelope {
     /// Time in QMF slots (32 samples at the core rate), not PCM samples.
@@ -147,27 +168,38 @@ pub(super) struct Channel {
     adjustment: hf::Adjustment,
     synthesis: qmf::Synthesis,
     stereo: Option<ps::State>,
+    ps_active: bool,
 }
 
 /// A later block in the same ADTS frame can already refer to an earlier
 /// packet, even though no synthesis state has been committed yet.
 #[derive(Clone, Copy)]
 pub(super) enum History<'a> {
-    Rendered(&'a [Channel]),
-    Parsed(&'a [Packet]),
+    Rendered(&'a [Channel], SbrStartup),
+    Parsed(&'a [Packet], SbrStartup),
 }
 
 impl<'a> History<'a> {
+    fn startup(self) -> SbrStartup {
+        match self {
+            Self::Rendered(_, startup) | Self::Parsed(_, startup) => startup,
+        }
+    }
+
     fn previous(self, channel: usize) -> Option<&'a Packet> {
         match self {
-            Self::Rendered(channels) => channels.get(channel)?.last.as_ref(),
-            Self::Parsed(packets) => packets.iter().find(|p| usize::from(p.channel) == channel),
+            Self::Rendered(channels, _) => channels.get(channel)?.last.as_ref(),
+            Self::Parsed(packets, _) => packets.iter().find(|p| usize::from(p.channel) == channel),
         }
     }
 }
 
 impl Channel {
     pub(super) fn has_ps(&self) -> bool {
+        self.ps_active
+    }
+
+    pub(super) fn stereo_output(&self) -> bool {
         self.stereo.is_some()
     }
 }
@@ -183,13 +215,17 @@ pub(super) fn render(
     mut packets: Vec<Packet>,
     core: &[f32],
     config: super::LcConfig,
+    pending_header: bool,
     evidence: bool,
 ) -> Result<Output, DecodeError> {
     let channels = config.channels();
     let double = !config.has_sbr() || config.output_sample_rate() > config.sample_rate();
-    let stereo = config.has_ps()
+    let ps_active = config.has_ps()
         || previous.first().is_some_and(Channel::has_ps)
         || packets.iter().any(|p| p.ps.is_some());
+    // PS may first be signalled in-band. Keep both synthesis filters warm
+    // with identical samples until the first header resolves a mono core.
+    let stereo = ps_active || (pending_header && config.allows_ps());
     let width = if stereo { 2 } else { channels };
     let slots = core.len() / channels / 32;
     let mut output = Output {
@@ -211,10 +247,12 @@ pub(super) fn render(
                 synthesis: old.synthesis.clone(),
                 adjustment: old.adjustment.clone(),
                 stereo: old.stereo.clone(),
+                ps_active,
             }
         } else {
             Channel {
                 last: packet,
+                ps_active,
                 ..Default::default()
             }
         };
@@ -227,8 +265,8 @@ pub(super) fn render(
             next.adjustment
                 .process(&low, p, previous.get(i).and_then(|c| c.last.as_ref()))
         } else {
-            // LFE has no extension data. Pure QMF upsampling keeps it
-            // aligned with the full-band channels of the same block.
+            // LFE and channels awaiting a header use the low bands only.
+            // Advance the filterbanks at the same cadence as normal SBR.
             low[2..].to_vec()
         };
         let mut write = |index: usize, samples: Vec<f32>| {
@@ -262,6 +300,7 @@ pub(super) fn render(
                 state.right = right;
             }
         } else {
+            next.stereo = None;
             write(i, next.synthesis.join(&rows[..slots], double))?;
         }
         output.channels.push(next);

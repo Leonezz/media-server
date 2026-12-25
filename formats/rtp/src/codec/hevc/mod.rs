@@ -13,7 +13,8 @@ use codec_common::{
 };
 
 use codec_hevc::nalu::{
-    HevcLayerId, HevcNalUnit, HevcNaluHeader, HevcNaluType, HevcTemporalIdPlus1,
+    HevcAccessUnitHeaders, HevcLayerId, HevcNalUnit, HevcNaluHeader, HevcNaluType,
+    HevcTemporalIdPlus1,
 };
 use codec_hevc::{
     errors::HevcCodecResult,
@@ -208,6 +209,9 @@ fn check_media_type(kind: u8) -> Result<(), RtpError> {
 }
 
 fn validate_parameter_set(nalu: &HevcNalUnit) -> HevcCodecResult<()> {
+    if nalu.header.layer_id != HevcLayerId::BASE {
+        return Ok(());
+    }
     match nalu.header.nal_unit_type {
         HevcNaluType::VpsNut => HevcVps::try_from(nalu).map(|_| ()),
         HevcNaluType::SpsNut => HevcSps::try_from(nalu).map(|_| ()),
@@ -216,8 +220,8 @@ fn validate_parameter_set(nalu: &HevcNalUnit) -> HevcCodecResult<()> {
     }
 }
 
-/// Preserve every entry of the last complete batch of each kind. Inbound
-/// and outbound updates check references before changing the IRAP prefix.
+/// Keep the latest complete layer-zero parameter batch for each kind.
+/// Other layers stay in the access unit. They cannot replace the base prefix.
 #[derive(Debug, Default, Clone)]
 struct ParameterSets {
     prefix: Vec<HevcNalUnit>,
@@ -227,24 +231,26 @@ struct ParameterSets {
 
 impl ParameterSets {
     fn update(&mut self, units: &mut Vec<HevcNalUnit>) -> CodecCommonResult<()> {
-        let Some(first) = units
-            .iter()
-            .find(|n| n.header.nal_unit_type.is_parameter_set())
-        else {
+        let Some(first) = units.iter().find(|n| {
+            n.header.layer_id == HevcLayerId::BASE && n.header.nal_unit_type.is_parameter_set()
+        }) else {
             return Ok(());
         };
         let first_kind = first.header.nal_unit_type;
         let previous = self.pending.as_ref().unwrap_or(&self.prefix);
         let mut prefix = Vec::new();
         let mut collect = |kind| -> HevcCodecResult<Vec<Bytes>> {
-            let source = if units.iter().any(|n| n.header.nal_unit_type == kind) {
+            let matches = |n: &HevcNalUnit| {
+                n.header.layer_id == HevcLayerId::BASE && n.header.nal_unit_type == kind
+            };
+            let source = if units.iter().any(matches) {
                 &*units
             } else {
                 previous
             };
             source
                 .iter()
-                .filter(|n| n.header.nal_unit_type == kind)
+                .filter(|n| matches(n))
                 .map(|n| {
                     prefix.push(n.clone());
                     n.encode_to_bytes()
@@ -259,7 +265,9 @@ impl ParameterSets {
             // A parameter-only update of a single kind may precede its
             // dependency. Keep it out of the active prefix until it resolves.
             Err(CodecCommonError::MissingHevcReference { .. })
-                if units.iter().all(|n| n.header.nal_unit_type == first_kind) =>
+                if units.iter().all(|n| {
+                    n.header.layer_id == HevcLayerId::BASE && n.header.nal_unit_type == first_kind
+                }) =>
             {
                 self.pending = Some(prefix);
                 units.clear();
@@ -272,7 +280,9 @@ impl ParameterSets {
             pending: None,
             config: config.map(Arc::new),
         };
-        units.retain(|n| !n.header.nal_unit_type.is_parameter_set());
+        units.retain(|n| {
+            n.header.layer_id != HevcLayerId::BASE || !n.header.nal_unit_type.is_parameter_set()
+        });
         Ok(())
     }
 }
@@ -572,10 +582,7 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
             return Err(RtpError::MTUTooSmall(self.mtu));
         }
 
-        let has_irap = self
-            .nal_units
-            .iter()
-            .any(|n| n.header.nal_unit_type.is_random_access());
+        let has_irap = HevcAccessUnitHeaders::from_nalus(&self.nal_units).is_random_access(false);
         let mut frame_nalus = if has_irap {
             self.parameters.prefix.clone()
         } else {
@@ -739,10 +746,7 @@ impl RtpHevcSequencer {
         if au.nal_units.is_empty() {
             return Ok(());
         }
-        let is_irap = au
-            .nal_units
-            .iter()
-            .any(|n| n.header.nal_unit_type.is_random_access());
+        let is_irap = HevcAccessUnitHeaders::from_nalus(&au.nal_units).is_random_access(false);
         if is_irap {
             au.nal_units
                 .splice(..0, self.parameters.prefix.iter().cloned());
@@ -943,6 +947,40 @@ mod tests {
             seq.enqueue(packet(4, 11, true, good)).unwrap();
             assert_eq!(seq.try_dump()[0].get_sequence_number(), 4);
         }
+    }
+
+    #[test]
+    fn layered_parameters_and_irap_stay_in_their_own_access_unit() {
+        let (vps, sps, pps, _) = sample_hevc_config();
+        let mut seq = RtpHevcSequencer::new_passthru();
+        for (i, n) in [vps.to_nalu(), sps.to_nalu(), pps.to_nalu()]
+            .into_iter()
+            .enumerate()
+        {
+            seq.enqueue(packet(i as u16, 10, i == 2, n.encode_to_bytes().unwrap()))
+                .unwrap();
+        }
+        assert!(seq.try_dump().is_empty());
+        let other = Bytes::from_static(&[0x42, 9, 0x80]);
+        seq.enqueue(packet(3, 20, false, other.clone())).unwrap();
+        seq.enqueue(packet(4, 20, true, Bytes::from_static(&[0x26, 9, 0xab])))
+            .unwrap();
+        let ready = seq.try_dump();
+        let RtpBufferItem::Video(RtpBufferVideoItem::Hevc(item)) = &ready[0] else {
+            panic!("missing enhancement layer")
+        };
+        assert!(!item.is_irap);
+        assert_eq!(item.nal_units.len(), 2);
+        assert_eq!(item.nal_units[0].encode_to_bytes().unwrap(), other);
+        seq.enqueue(packet(5, 30, true, Bytes::from_static(&[0x26, 1, 0xab])))
+            .unwrap();
+        let ready = seq.try_dump();
+        let RtpBufferItem::Video(RtpBufferVideoItem::Hevc(item)) = &ready[0] else {
+            panic!("missing base layer")
+        };
+        assert!(item.is_irap);
+        assert_eq!(item.nal_units.len(), 4);
+        assert_eq!(item.nal_units[1], sps.to_nalu());
     }
 
     #[test]

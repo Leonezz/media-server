@@ -2,19 +2,29 @@
 //! type of the byte stream. The supervisor owns stop, cancellation and EOF.
 use super::*;
 use analyzer_inputs::protocols;
-use moq_client::client::MoqCertVerification;
+use moq_client::{client::MoqCertVerification, url::MoqTargetUrl};
+use rtsp_client::url::RtspTargetUrl;
 use std::pin::Pin;
 
 type CaptureTask = Pin<Box<dyn Future<Output = Result<(), CaptureFailure>> + Send>>;
 
+// Bind the validated endpoint to its driver before a feed or task exists.
+// The supervisor supplies only the resources owned by this capture.
+type PreparedPull = Box<dyn FnOnce(Pull) -> CaptureTask>;
+
+fn bind<T: 'static, F>(target: T, run: fn(T, Pull) -> F) -> PreparedPull
+where
+    F: Future<Output = Result<(), CaptureFailure>> + Send + 'static,
+{
+    Box::new(move |pull| Box::pin(run(target, pull)))
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Driver {
     pub protocol: LiveProtocol,
-    pub run: fn(Pull) -> CaptureTask,
+    pub prepare: fn(String, Url) -> LiveCaptureResult<PreparedPull>,
 }
 pub(super) struct Pull {
-    pub url: String,
-    pub parsed_url: Url,
     pub strip: bool,
     pub moq_verification: MoqCertVerification,
     pub feed: Arc<Feed>,
@@ -41,37 +51,42 @@ pub(super) fn installed() -> &'static [Driver] {
 const DRIVERS: &[Driver] = &[
     Driver {
         protocol: protocols::HTTP_FLV,
-        run: |pull| Box::pin(http_flv(pull)),
+        prepare: |_, url| Ok(bind(url, http_flv)),
     },
     Driver {
         protocol: protocols::HTTP_FMP4,
-        run: |pull| Box::pin(http_fmp4(pull)),
+        prepare: |_, url| Ok(bind(url, http_fmp4)),
     },
     Driver {
         protocol: protocols::HLS,
-        run: |pull| Box::pin(hls(pull)),
+        prepare: |_, url| Ok(bind(url, hls)),
     },
     Driver {
         protocol: protocols::DASH,
-        run: |pull| Box::pin(dash(pull)),
+        prepare: |_, url| Ok(bind(url, dash)),
     },
     Driver {
         protocol: protocols::RTMP,
-        run: |pull| Box::pin(rtmp(pull)),
+        prepare: |raw, _| Ok(bind(raw, rtmp)),
     },
     Driver {
         protocol: protocols::RTSP,
-        run: |pull| Box::pin(rtsp(pull)),
+        prepare: |raw, _| {
+            let target = RtspTargetUrl::parse(&raw).at(LiveCaptureError::InvalidUrl)?;
+            Ok(bind(target, rtsp))
+        },
     },
     Driver {
         protocol: protocols::MOQ,
-        run: |pull| Box::pin(moq(pull)),
+        prepare: |raw, _| {
+            let target = MoqTargetUrl::parse(&raw).at(LiveCaptureError::InvalidUrl)?;
+            Ok(bind(target, moq))
+        },
     },
 ];
 
-async fn http_flv(pull: Pull) -> Result<(), CaptureFailure> {
+async fn http_flv(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
-        parsed_url,
         strip,
         feed,
         mut control_rx,
@@ -100,9 +115,8 @@ async fn http_flv(pull: Pull) -> Result<(), CaptureFailure> {
     capture_result(result, CaptureFailure::HttpFlv, strip)
 }
 
-async fn http_fmp4(pull: Pull) -> Result<(), CaptureFailure> {
+async fn http_fmp4(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
-        parsed_url,
         strip,
         feed,
         mut control_rx,
@@ -125,9 +139,8 @@ async fn http_fmp4(pull: Pull) -> Result<(), CaptureFailure> {
     )
 }
 
-async fn hls(pull: Pull) -> Result<(), CaptureFailure> {
+async fn hls(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
-        parsed_url,
         strip,
         feed,
         mut control_rx,
@@ -150,9 +163,8 @@ async fn hls(pull: Pull) -> Result<(), CaptureFailure> {
     )
 }
 
-async fn dash(pull: Pull) -> Result<(), CaptureFailure> {
+async fn dash(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
-        parsed_url,
         strip,
         feed,
         mut control_rx,
@@ -175,9 +187,8 @@ async fn dash(pull: Pull) -> Result<(), CaptureFailure> {
     )
 }
 
-async fn rtmp(pull: Pull) -> Result<(), CaptureFailure> {
+async fn rtmp(url: String, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
-        url,
         strip,
         feed,
         mut control_rx,
@@ -200,9 +211,8 @@ async fn rtmp(pull: Pull) -> Result<(), CaptureFailure> {
     )
 }
 
-async fn rtsp(pull: Pull) -> Result<(), CaptureFailure> {
+async fn rtsp(target: RtspTargetUrl, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
-        url,
         strip,
         feed,
         mut control_rx,
@@ -218,7 +228,7 @@ async fn rtsp(pull: Pull) -> Result<(), CaptureFailure> {
             ..Default::default()
         })
         .with_tap(tap)
-        .pull(&url, &mut sink, control)
+        .pull_target(target, &mut sink, control)
         .await,
         CaptureFailure::Rtsp,
         strip,
@@ -245,14 +255,12 @@ pub(super) fn moq_verification(
     Ok(MoqCertVerification::PinnedSha256Hex(hashes))
 }
 
-async fn moq(pull: Pull) -> Result<(), CaptureFailure> {
+async fn moq(target: MoqTargetUrl, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
-        url,
         strip,
         feed,
         control_rx,
         moq_verification,
-        ..
     } = pull;
     let sink = CaptureWriter(feed.clone());
     let tap = CaptureWriter(feed);
@@ -264,7 +272,7 @@ async fn moq(pull: Pull) -> Result<(), CaptureFailure> {
             ..Default::default()
         })
         .with_tap(tap)
-        .pull_into_sink(&url, sink, Some(control_rx))
+        .pull_target(target, sink, Some(control_rx))
         .await,
         CaptureFailure::Moq,
         strip,

@@ -6,16 +6,17 @@ use rtmp_formats::{
     chunk::ChunkMessageCommonHeader,
     commands::{
         DeleteStreamCommand, PauseCommand, Play2Command, PlayCommand, ReceiveAudioCommand,
-        ReceiveVideoCommand, SeekCommand, consts::RESPONSE_STREAM_ID,
+        ReceiveVideoCommand, RtmpStatusCode, RtmpStatusLevel, SeekCommand,
+        consts::RESPONSE_STREAM_ID,
     },
 };
 
-use crate::{
-    consts::{response_code, response_level},
-    errors::RtmpServerResult,
-};
+use crate::errors::RtmpServerResult;
 
-use super::{RtmpEngineEvent, RtmpEnginePhase, RtmpPlayState, RtmpPublishReply, RtmpSessionEngine};
+use super::{
+    PlayRejection, PublishRejection, RtmpEngineEvent, RtmpEnginePhase, RtmpPlayState,
+    RtmpPublishReply, RtmpSessionEngine,
+};
 
 impl RtmpSessionEngine {
     // FMLE clients may send releaseStream, FCPublish and publish for one
@@ -65,8 +66,8 @@ impl RtmpSessionEngine {
             }
             RtmpPublishReply::PublishCommand => {
                 self.chunk_writer.write_on_status_response(
-                    response_level::STATUS,
-                    response_code::NET_STREAM_PUBLISH_START_SUCCESS,
+                    RtmpStatusLevel::Status,
+                    RtmpStatusCode::PublishStart,
                     "publish start",
                     self.connect_info.object_encoding,
                     None,
@@ -80,19 +81,25 @@ impl RtmpSessionEngine {
         &mut self,
         now: Instant,
         reply: &RtmpPublishReply,
-        reason: &str,
+        rejection: PublishRejection,
     ) -> RtmpServerResult<()> {
+        let (code, reason) = match rejection {
+            PublishRejection::NameInUse => {
+                (RtmpStatusCode::PublishBadName, "stream already published")
+            }
+            PublishRejection::Busy => (RtmpStatusCode::PublishBusy, "stream service is busy"),
+            PublishRejection::Rejected => (RtmpStatusCode::PublishRejected, "publish rejected"),
+        };
         self.phase = RtmpEnginePhase::Connected;
         self.publish_scope = None;
         match reply {
             RtmpPublishReply::Call { transaction_id } => {
-                self.chunk_writer
-                    .write_call_response(false, *transaction_id, None, None)?;
+                self.chunk_writer.write_call_error(*transaction_id, code)?;
             }
             RtmpPublishReply::PublishCommand => {
                 self.chunk_writer.write_on_status_response(
-                    response_level::ERROR,
-                    response_code::NET_STREAM_PUBLISH_REJECTED,
+                    RtmpStatusLevel::Error,
+                    code,
                     reason,
                     self.connect_info.object_encoding,
                     None,
@@ -126,16 +133,16 @@ impl RtmpSessionEngine {
         self.chunk_writer.write_stream_begin(message_stream_id)?;
         if reset {
             self.chunk_writer.write_on_status_response(
-                response_level::STATUS,
-                response_code::NET_STREAM_PLAY_RESET,
+                RtmpStatusLevel::Status,
+                RtmpStatusCode::PlayReset,
                 "reset stream",
                 self.connect_info.object_encoding,
                 None,
             )?;
         }
         self.chunk_writer.write_on_status_response(
-            response_level::STATUS,
-            response_code::NET_STREAM_PLAY_START,
+            RtmpStatusLevel::Status,
+            RtmpStatusCode::PlayStart,
             "play start",
             self.connect_info.object_encoding,
             None,
@@ -144,11 +151,18 @@ impl RtmpSessionEngine {
         Ok(())
     }
 
-    pub fn reject_play(&mut self, now: Instant, reason: &str) -> RtmpServerResult<()> {
+    pub fn reject_play(&mut self, now: Instant, rejection: PlayRejection) -> RtmpServerResult<()> {
+        let (code, reason) = match rejection {
+            PlayRejection::Busy => (RtmpStatusCode::PlayBusy, "stream service is busy"),
+            PlayRejection::Rejected => (RtmpStatusCode::PlayFailed, "play rejected"),
+            PlayRejection::UnsupportedAudio => {
+                (RtmpStatusCode::PlayFailed, "audio codec not negotiated")
+            }
+        };
         self.phase = RtmpEnginePhase::Connected;
         self.chunk_writer.write_on_status_response(
-            response_level::ERROR,
-            response_code::NET_STREAM_PLAY_FAILED,
+            RtmpStatusLevel::Error,
+            code,
             reason,
             self.connect_info.object_encoding,
             None,
@@ -169,8 +183,8 @@ impl RtmpSessionEngine {
             .write_set_chunk_size(self.flow_control.out_chunk_size)?;
         self.chunk_writer.write_stream_begin(message_stream_id)?;
         self.chunk_writer.write_on_status_response(
-            response_level::ERROR,
-            response_code::NET_STREAM_PLAY_NOT_FOUND,
+            RtmpStatusLevel::Error,
+            RtmpStatusCode::PlayStreamNotFound,
             "stream not found",
             self.connect_info.object_encoding,
             None,
@@ -215,8 +229,8 @@ impl RtmpSessionEngine {
 
         self.ignored_command("rtmp.missing_play_name");
         self.chunk_writer.write_on_status_response(
-            response_level::ERROR,
-            response_code::NET_STREAM_PLAY_FAILED,
+            RtmpStatusLevel::Error,
+            RtmpStatusCode::PlayFailed,
             "play2 dynamic transition not supported",
             self.connect_info.object_encoding,
             None,
@@ -235,8 +249,8 @@ impl RtmpSessionEngine {
         }
 
         self.chunk_writer.write_on_status_response(
-            response_level::STATUS,
-            response_code::NET_STREAM_DELETE_SUCCESS,
+            RtmpStatusLevel::Status,
+            RtmpStatusCode::DeleteStreamSuccess,
             "delete stream success",
             self.connect_info.object_encoding,
             None,
@@ -265,18 +279,12 @@ impl RtmpSessionEngine {
         if let RtmpEnginePhase::Playing(play) = &mut self.phase {
             play.paused = request.pause_flag;
             let (code, desc) = if request.pause_flag {
-                (
-                    response_code::NET_STREAM_PAUSE_NOTIFY,
-                    "Paused live stream.",
-                )
+                (RtmpStatusCode::PauseNotify, "Paused live stream.")
             } else {
-                (
-                    response_code::NET_STREAM_UNPAUSE_NOTIFY,
-                    "Unpaused live stream.",
-                )
+                (RtmpStatusCode::UnpauseNotify, "Unpaused live stream.")
             };
             self.chunk_writer.write_on_status_response(
-                response_level::STATUS,
+                RtmpStatusLevel::Status,
                 code,
                 desc,
                 self.connect_info.object_encoding,
@@ -291,8 +299,8 @@ impl RtmpSessionEngine {
     pub(super) fn handle_seek(&mut self, _request: SeekCommand) -> RtmpServerResult<()> {
         self.ignored_command("rtmp.live_seek");
         self.chunk_writer.write_on_status_response(
-            response_level::ERROR,
-            response_code::NET_STREAM_SEEK_FAILED,
+            RtmpStatusLevel::Error,
+            RtmpStatusCode::SeekFailed,
             "seek is not supported on live streams",
             self.connect_info.object_encoding,
             None,

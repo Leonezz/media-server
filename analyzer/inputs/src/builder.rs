@@ -442,12 +442,17 @@ impl SessionBuilder {
                 &draft.packets,
             ));
 
+        index.resolve_video_preview(&mut draft);
         let summary = index.navigation.summary(
             self.format,
             source.len(),
             &draft,
-            draft.container_configs.mp4.duration_ms(),
-            self.format == crate::formats::IVF,
+            draft
+                .container_configs
+                .mp4
+                .duration_ms()
+                .or(draft.container_configs.matroska.duration_ms),
+            self.format.profile.clocks == crate::Clocks::Presentation,
         );
         let stable_prefix = base.filter(|s| {
             stable

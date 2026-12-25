@@ -72,10 +72,11 @@ pub trait Inspector {
     }
     /// A field with a state-dependent interpretation inside a coded unit.
     /// The reader owns the schema. Consumers need no codec-specific names.
-    /// The enclosing bytes are in this tree's physical coordinates. A
-    /// shared payload field may require the actual header to identify it.
+    /// A scope descriptor can be identical in unrelated schemas. Pass
+    /// the owning root and the bytes in this tree's physical coordinates.
     fn contextual_unit(
         &self,
+        _root: &wire_codec::SyntaxNode,
         _node: &wire_codec::SyntaxNode,
         _enclosing: &[u8],
     ) -> Option<crate::SubUnitKind> {

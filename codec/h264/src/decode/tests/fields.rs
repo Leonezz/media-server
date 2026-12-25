@@ -1,0 +1,317 @@
+//! Frame pictures and complementary field pictures in interlaced sequences.
+use super::*;
+
+const CABAC: &[u8] = include_bytes!("../../../tests/fixtures/paff-frame-cabac.264");
+const CAVLC: &[u8] = include_bytes!("../../../tests/fixtures/paff-frame-cavlc.264");
+
+// libx264 fake-interlaced=1, two slices per picture, testsrc2 at 50×36.
+// Six pictures with B reordering. FFmpeg visible plane hashes include
+// the bottom four lines in the second map unit row.
+#[test]
+fn frame_slices_keep_full_height_crop_and_reordering_in_both_entropy_modes() {
+    for (bytes, cabac, expected) in [
+        (
+            CABAC,
+            true,
+            [0xea2dd4c6571b8851, 0xbdf3e4e0aae3bc89, 0xb8305dc5738bfde1],
+        ),
+        (
+            CAVLC,
+            false,
+            [0xa0de4deb16c4591c, 0xa0729401b5522095, 0x11c6792605117b73],
+        ),
+    ] {
+        let mut decoder = Decoder::default();
+        let mut traced = Decoder::default();
+        let mut order = Vec::new();
+        let mut pictures = BTreeMap::new();
+        for (i, unit) in stream(Bytes::from_static(bytes)).iter().enumerate() {
+            let slices = unit.slices();
+            assert_eq!(slices.len(), 2);
+            for &slice in &slices {
+                let (h, s) = slice.parameters.parse_slice(slice.nal).unwrap();
+                assert!(!s.frame_mbs_only());
+                assert_eq!(s.mb_adaptive_frame_field_flag, Some(false));
+                assert_eq!(h.field_pic_flag, Some(false));
+                assert!(s.supports_reconstruction());
+                slice.check_configuration().unwrap();
+            }
+            let capture = Capture {
+                blocks: true,
+                point: Some((49, 35)),
+            };
+            let frame = decoder
+                .decode(i as u32, &slices, capture, || false)
+                .unwrap();
+            let report = traced.inspect(i as u32, &slices, 1, capture, || false);
+            let other = report.parsed.unwrap();
+            assert_eq!(other.pixels, frame.pixels);
+            assert_eq!(other.observations[0].sample, frame.observations[0].sample);
+            assert_eq!(other.ready, frame.ready);
+            let bit = report
+                .tree
+                .find_by_path("slice_header.field_pic_flag")
+                .unwrap();
+            assert_eq!(bit.value, wire_codec::SyntaxValue::Bool(false));
+            assert_eq!(bit.span.effective_bits, 1);
+            let g = frame.pixels.geometry;
+            assert_eq!(
+                (g.width, g.height, g.crop.width, g.crop.height),
+                (64, 64, 50, 36)
+            );
+            assert_eq!(frame.slices[1].first_mb, 8);
+            assert_eq!(frame.slices[1].cabac, cabac);
+            let blocks = frame.observations[0].blocks.as_ref().unwrap();
+            assert_eq!(blocks.len(), 16);
+            assert!(
+                blocks
+                    .iter()
+                    .enumerate()
+                    .all(|(j, m)| m.slice_index == (j / 8) as u32)
+            );
+            order.extend(frame.ready);
+            pictures.insert(frame.id, frame.pixels);
+        }
+        order.extend(decoder.drain());
+        assert_eq!(order.len(), 6);
+        assert_eq!(visible_hashes(order, pictures), expected);
+    }
+}
+
+#[test]
+fn individual_field_headers_are_valid_but_incomplete_for_display() {
+    // JM 19.0, PicInterlace=1. Prefixes extend through the full slice
+    // headers of the leading top IDR and its complementary bottom field.
+    let mut params = AvcParameterSets::default();
+    for nal in [
+        &[0x67, 0xf4, 0x00, 0x28, 0xac, 0xec, 0x44, 0x48][..],
+        &[0x68, 0xd9, 0x08, 0x32, 0x08, 0xb0],
+    ] {
+        assert!(params.observe_bytes(Bytes::copy_from_slice(nal)));
+    }
+    let units = stream(Bytes::from_static(CABAC));
+    let mut decoder = Decoder::default();
+    for (bottom, nal) in [
+        (false, &[0x65, 0x88, 0x85, 0x00, 0xbf, 0x6e, 0x0e, 0x02][..]),
+        (true, &[0x41, 0x9a, 0x18, 0xec, 0xb2, 0xe9, 0x44, 0x71][..]),
+    ] {
+        let slice = Slice {
+            nal,
+            parameters: &params,
+        };
+        let (header, sps) = params.parse_slice(nal).unwrap();
+        assert!(sps.supports_reconstruction());
+        assert_eq!(header.field_pic_flag, Some(true));
+        assert_eq!(header.bottom_field_flag, Some(bottom));
+        slice.check_configuration().unwrap();
+        let report = decoder.inspect(1, &[slice], 0, Capture::default(), || false);
+        assert!(matches!(
+            report.parsed,
+            Err(DecodeError::Invalid("missing complementary field"))
+        ));
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("slice_header.bottom_field_flag")
+                .unwrap()
+                .value,
+            wire_codec::SyntaxValue::Bool(bottom)
+        );
+        let key = units[0].slices();
+        decoder
+            .decode(0, &key, Capture::default(), || false)
+            .unwrap();
+        assert!(matches!(
+            decoder.decode(1, &[key[0], slice], Capture::default(), || false),
+            Err(DecodeError::MultiplePictures)
+        ));
+        assert!(
+            decoder
+                .decode(2, &units[1].slices(), Capture::default(), || false)
+                .is_err()
+        );
+        decoder
+            .decode(3, &key, Capture::default(), || false)
+            .unwrap();
+    }
+}
+
+#[test]
+fn full_frame_height_counts_towards_picture_and_reference_budgets() {
+    let units = stream(Bytes::from_static(CABAC));
+    let slice = units[0].slices()[0];
+    let (_, sps) = slice.parameters.parse_slice(slice.nal).unwrap();
+    let mut sps = sps.clone();
+    sps.frame_cropping = None;
+    sps.pic_width_in_mbs_minus1 = 511;
+    sps.pic_height_in_map_units_minus1 = 135;
+    sps.max_num_ref_frames = 5;
+    assert_eq!(Geometry::from_sps(&sps).unwrap().count(), 139264);
+    sps.max_num_ref_frames = 6;
+    assert!(matches!(
+        Geometry::from_sps(&sps),
+        Err(DecodeError::Limit("reference sample storage"))
+    ));
+    sps.pic_height_in_map_units_minus1 += 1;
+    assert!(matches!(
+        Geometry::from_sps(&sps),
+        Err(DecodeError::Limit("picture dimensions"))
+    ));
+    sps.pic_height_in_map_units_minus1 = u64::MAX;
+    assert!(matches!(
+        Geometry::from_sps(&sps),
+        Err(DecodeError::Limit("picture dimensions"))
+    ));
+}
+
+#[test]
+fn changing_pair_mode_invalidates_references_until_an_idr() {
+    let units = stream(Bytes::from_static(CABAC));
+    let mut tracker = crate::picture::PictureTracker::default();
+    let key = units[0].slices()[0];
+    let delta = units[1].slices()[0];
+    let (idr, sps) = key.parameters.parse_slice(key.nal).unwrap();
+    tracker.push(1, [Ok((idr.clone(), sps))]).unwrap();
+    let mut changed = sps.clone();
+    changed.mb_adaptive_frame_field_flag = Some(true);
+    let (p, _) = delta.parameters.parse_slice(delta.nal).unwrap();
+    assert!(tracker.push(2, [Ok((p, &changed))]).is_err());
+    assert_eq!(tracker.retained_references().count(), 0);
+    tracker.push(3, [Ok((idr, &changed))]).unwrap();
+}
+
+// JM 19.0 PicInterlace=1 and 2. Reference luma/chroma hashes from the
+// decoded, interleaved 64×64 frames, including both fields of B pictures.
+#[test]
+fn complementary_fields_are_a_single_atomic_display_output() {
+    for (data, counts, expected) in [
+        (
+            include_bytes!("../../../tests/fixtures/paff-fields-cabac.264").as_slice(),
+            &[2; 7][..],
+            [0x1977ee819495fc7e, 0x0c4e6501cc6edcf3, 0x44b148cd12a84280],
+        ),
+        (
+            include_bytes!("../../../tests/fixtures/paff-mixed-cavlc.264").as_slice(),
+            &[1, 1, 1, 2][..],
+            [0x723311de2788b665, 0xb27166b0298e9b5a, 0xa90a7345e032b0f9],
+        ),
+    ] {
+        let units = stream(Bytes::from_static(data));
+        let mut decoder = Decoder::default();
+        let mut traced = Decoder::default();
+        let mut order = Vec::new();
+        let mut pictures = BTreeMap::new();
+        let mut frames = display_slices(&units);
+        for (id, &count) in counts.iter().enumerate() {
+            let id = id as u32;
+            let slices = frames.next().unwrap();
+            assert_eq!(slices.len(), count);
+            let capture = Capture {
+                blocks: true,
+                point: Some((5, 63)),
+            };
+            let image = decoder.decode(id, &slices, capture, || false).unwrap();
+            let report = traced.inspect(id, &slices, count - 1, capture, || false);
+            let other = report.parsed.unwrap();
+            assert_eq!(image.pixels, other.pixels);
+            assert_eq!(image.observations[0].sample, other.observations[0].sample);
+            let blocks = image.observations[0].blocks.as_ref().unwrap();
+            assert_eq!(blocks.len(), 16);
+            if count == 2 {
+                let flag = report
+                    .tree
+                    .find_by_path("slice_header.bottom_field_flag")
+                    .unwrap();
+                assert_eq!(flag.value, wire_codec::SyntaxValue::Bool(true));
+                assert_eq!(image.slices[0].macroblocks, 8);
+                assert_eq!(image.slices[1].macroblocks, 8);
+                for (position, mb) in blocks.iter().enumerate() {
+                    assert!(mb.field_coded);
+                    assert_eq!(mb.slice_index as usize, position / 4 % 2);
+                }
+            }
+            order.extend(image.ready);
+            pictures.insert(id, image.pixels);
+        }
+        assert!(frames.next().is_none());
+        order.extend(decoder.drain());
+        assert_eq!(order.len(), counts.len());
+        assert_eq!(visible_hashes(order, pictures), expected);
+    }
+}
+
+#[test]
+fn a_failed_second_field_discards_the_first_and_cancellation_is_retryable() {
+    let units = stream(Bytes::from_static(include_bytes!(
+        "../../../tests/fixtures/paff-fields-cabac.264"
+    )));
+    let mut frames = display_slices(&units);
+    let key = frames.next().unwrap();
+    let next = frames.next().unwrap();
+    let mut decoder = Decoder::default();
+    let decode = |decoder: &mut Decoder, id, slices: &[Slice<'_>]| {
+        decoder.decode(id, slices, Capture::default(), || false)
+    };
+    let original = decode(&mut decoder, 0, &key).unwrap();
+    let mut steps = 0;
+    let target = decoder
+        .clone()
+        .decode(1, &next, Capture::default(), || {
+            steps += 1;
+            false
+        })
+        .unwrap();
+    let mut count = 0;
+    let cancelled = decoder.decode(1, &next, Capture::default(), || {
+        count += 1;
+        count == steps
+    });
+    assert!(matches!(cancelled, Err(DecodeError::Cancelled)));
+    let retry = decode(&mut decoder, 1, &next).unwrap();
+    assert_eq!(retry.pixels, target.pixels);
+    assert_eq!(retry.ready, target.ready);
+    for malformed in [
+        vec![key[0]],
+        vec![key[0], key[0]],
+        vec![key[0], key[1], key[0]],
+        vec![
+            key[0],
+            Slice {
+                nal: &key[1].nal[..key[1].nal.len() / 2],
+                ..key[1]
+            },
+        ],
+    ] {
+        assert!(decode(&mut decoder, 0, &malformed).is_err());
+        assert!(decoder.drain().is_empty());
+        assert!(decode(&mut decoder, 1, &next).is_err());
+        assert_eq!(
+            decode(&mut decoder, 0, &key).unwrap().pixels,
+            original.pixels
+        );
+    }
+}
+
+#[test]
+fn field_marking_only_combines_complete_pairs_of_short_term_evictions() {
+    use crate::slice::{Mmco::*, RefMarking::*};
+    assert_eq!(
+        Adaptive(vec![
+            ForgetShort(5),
+            ForgetShort(2),
+            ForgetShort(3),
+            ForgetShort(4)
+        ])
+        .paired(),
+        Some(Adaptive(vec![ForgetShort(1), ForgetShort(2)]))
+    );
+    for unsupported in [
+        Idr { long_term: true },
+        Adaptive(vec![ForgetShort(3), ForgetShort(4)]),
+        Adaptive(vec![ForgetShort(2)]),
+        Adaptive(vec![Reset]),
+        Adaptive(vec![MarkLong(0)]),
+    ] {
+        assert!(unsupported.paired().is_none());
+    }
+}

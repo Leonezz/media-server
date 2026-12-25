@@ -40,6 +40,40 @@ fn offsets(values: impl Iterator<Item = f64>) -> Result<Value, ProbeError> {
     )
 }
 
+fn alpha_row(
+    a: &analyzer_playback::DecodedVideoFrame,
+    b: &analyzer_playback::DecodedVideoFrame,
+) -> Result<Option<Value>, ProbeError> {
+    let left = a.planes.alpha();
+    let right = b.planes.alpha();
+    let mut row = json!({
+        "plane":"A", "width":a.width(), "height":a.height(),
+        "left_bit_depth":left.map(|p| p.0), "right_bit_depth":right.map(|p| p.0),
+        "difference":null, "native_difference":null,
+    });
+    let status = match (left, right) {
+        (None, None) => return Ok(None),
+        (Some(_), None) => "left_only",
+        (None, Some(_)) => "right_only",
+        (Some((da, x)), Some((db, y))) => {
+            let preview = |value, bit_depth| {
+                f64::from(analyzer_playback::AlphaSample { value, bit_depth }.to_u8())
+            };
+            let pairs = || x.iter().copied().zip(y.iter().copied());
+            row["difference"] = offsets(pairs().map(|(x, y)| preview(y, db) - preview(x, da)))?;
+            if da == db {
+                row["native_difference"] =
+                    offsets(pairs().map(|(x, y)| f64::from(y) - f64::from(x)))?;
+                "paired"
+            } else {
+                "bit_depth_mismatch"
+            }
+        }
+    };
+    row["status"] = status.into();
+    Ok(Some(row))
+}
+
 pub(super) fn frames(s: &Sources<'_>, ids: Records) -> Result<Report, ProbeError> {
     let frame = |source: &AnalysisSession, id: FrameId| {
         let target = Target::resolve(
@@ -59,39 +93,48 @@ pub(super) fn frames(s: &Sources<'_>, ids: Records) -> Result<Report, ProbeError
     };
     let a = frame(s.left, ids.left)?;
     let b = frame(s.right, ids.right)?;
-    if (a.width, a.height, a.layout, a.matrix) != (b.width, b.height, b.layout, b.matrix) {
+    if (a.width(), a.height(), a.layout(), a.matrix())
+        != (b.width(), b.height(), b.layout(), b.matrix())
+    {
         return Err(ProbeError::Unavailable(
             "video geometry, plane layout or color matrix differs",
         ));
     }
     let mut rows = Vec::new();
-    for (component, left, right) in [
-        (Component::Y, &a.y_plane, &b.y_plane),
-        (Component::Cb, &a.u_plane, &b.u_plane),
-        (Component::Cr, &a.v_plane, &b.v_plane),
-    ] {
-        let Some((w, h)) = a.layout.dimensions(component, (a.width, a.height)) else {
+    let da = a.source_bit_depth();
+    let db = b.source_bit_depth();
+    for component in Component::ALL {
+        let Some((w, h)) = a.layout().dimensions(component, (a.width(), a.height())) else {
             continue;
         };
-        if left.len() != right.len() || left.len() as u64 != u64::from(w) * u64::from(h) {
-            return Err(ProbeError::Unavailable("incomplete preview planes"));
-        }
-        let stats = offsets(
-            left.iter()
-                .zip(right)
-                .map(|(&x, &y)| f64::from(y) - f64::from(x)),
-        )?;
+        // Preserve the v1 preview statistics. Only like-depth codes have a
+        // common unit. Comparing unlike depths would invent a scale factor.
+        let pairs = || a.planes.samples(component).zip(b.planes.samples(component));
+        let preview =
+            offsets(pairs().map(|(x, y)| f64::from(y >> (db - 8)) - f64::from(x >> (da - 8))))?;
+        let native = if da != db {
+            Value::Null
+        } else if da == 8 {
+            preview.clone()
+        } else {
+            offsets(pairs().map(|(x, y)| f64::from(y) - f64::from(x)))?
+        };
         rows.push(
-            json!({"plane":a.component_name(component),"width":w,"height":h,"difference":stats}),
+            json!({"plane":a.component_name(component),"width":w,"height":h,"difference":preview,"native_difference":native}),
         );
+    }
+    if let Some(row) = alpha_row(&a, &b)? {
+        rows.push(row);
     }
     Ok(Report::new(
         "compare.frames",
         Some(s.left),
         ids.selection(),
         json!({
-        "measurement":"preview_u8","layout":a.layout,"matrix":format!("{:?}",a.matrix),
-        "left_bit_depth":a.source_bit_depth,"right_bit_depth":b.source_bit_depth,"rows":rows}),
+        "measurement":"preview_u8","layout":a.layout(),"matrix":format!("{:?}",a.matrix()),
+        "left_bit_depth":da,"right_bit_depth":db,"rows":rows,
+        "left_color":a.color.effective(),"right_color":b.color.effective(),
+        "native_comparison":if da == db { "sample_codes" } else { "bit_depth_mismatch" }}),
     ))
 }
 
@@ -122,11 +165,14 @@ pub(super) fn audio(
         )?;
         rows.push(json!({"channel":channel,"speaker":a.layout.label(channel),"difference":stats}));
     }
-    Ok(Report::new(
+    let mut report = Report::new(
         "compare.audio",
         Some(s.left),
         json!({"from_us":range.start,"to_us":range.end,
         "left_track":left.track_id,"right_track":right.track_id, "left_record":left.id,"right_record":right.id}),
         json!({"measurement":"native_f32","sample_rate":a.sample_rate,"rows":rows}),
-    ))
+    );
+    audio::decode::describe_pcm(&mut report.data, "left_pcm_scope", left);
+    audio::decode::describe_pcm(&mut report.data, "right_pcm_scope", right);
+    Ok(report)
 }

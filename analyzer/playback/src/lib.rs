@@ -2,7 +2,10 @@
 //! An optional block probe is retained by the picture that was verified.
 
 use std::{any::Any, fmt::Debug, sync::Arc};
+mod color;
+pub use color::{ColorConversion, DefaultMatrix, DisplayMapping};
 pub mod dependencies;
+pub mod display;
 pub mod model;
 pub mod prediction;
 pub mod reconstruction;
@@ -10,7 +13,10 @@ pub mod regions;
 use model::{PictureGeometry, PredictionCell, VideoBlock};
 
 mod audio;
-pub use audio::{AudioOrigin, AudioProbe, AudioRegion, AudioSeries, ChannelLayout, Speaker};
+pub use audio::{
+    AudioOrigin, AudioProbe, AudioRegion, AudioSeries, ChannelLayout, Speaker,
+    audio_clock_tolerance_us,
+};
 mod context;
 pub use context::{AudioChannelPlot, AudioContext, AudioSpan, SpanLevels};
 mod providers;
@@ -26,8 +32,8 @@ pub mod spectrum;
 pub mod traits;
 pub use errors::{BlockError, DecodeError, DecodeResult, FrameError, PredictionError};
 pub use frame::{
-    AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample,
-    PlaneLayout, YuvHistogram, YuvMatrix, yuv_bt709_to_rgb,
+    AlphaSample, AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame,
+    PixelSample, PlaneError, PlaneLayout, VideoPlanes, YuvHistogram, YuvMatrix, yuv_bt709_to_rgb,
 };
 pub use spectrum::Spectrum;
 pub use traits::{AudioDecoder, AudioPurpose, DecodeState, VideoDecoder};
@@ -54,6 +60,10 @@ pub struct GridSampling {
 /// lists and quarter-sample motion cells used by the prediction workspace.
 pub trait MotionGrid: Send + Sync {
     fn sampling(&self) -> GridSampling;
+    /// The coding grid can include both fields in the same visible bounds.
+    fn interleaved_fields(&self) -> bool {
+        false
+    }
     fn prediction_at(&self, x: u32, y: u32) -> Option<PredictionCell>;
     fn at(&self, x: u32, y: u32) -> Option<VideoBlock>;
 }
@@ -67,6 +77,11 @@ pub trait BlockProbe: Any + Debug + Send + Sync {
     fn regions(&self) -> Option<&dyn regions::RegionProbe> {
         None
     }
+    /// Independent component maps in Y, Cb, Cr order. A joint grid
+    /// uses its ordinary motion and region lookups for all components.
+    fn independent_planes(&self) -> Option<&[BlockMap; 3]> {
+        None
+    }
     fn same_map(&self, other: &dyn BlockProbe) -> bool;
 }
 
@@ -76,6 +91,10 @@ pub struct BlockMap(Arc<dyn BlockProbe>);
 impl BlockMap {
     pub fn new(probe: impl BlockProbe) -> Self {
         Self(Arc::new(probe))
+    }
+    pub fn for_component(&self, component: reconstruction::Component) -> &Self {
+        self.independent_planes()
+            .map_or(self, |maps| &maps[component as usize])
     }
     /// A provider may report an edge unit padded outside the visible picture.
     /// Clip to the visible window and never attribute another unit to the point.

@@ -27,8 +27,9 @@ impl SliceGroupMapType0 {
             return Err(H264CodecError::SyntaxError("too many slice groups".into()));
         }
         let mut run_length_minus1 = Vec::with_capacity(num_slice_groups_minus1 + 1);
-        for _ in 0..=num_slice_groups_minus1 {
-            run_length_minus1.push(cursor.ue(f.run_length_minus1)?);
+        for i in 0..=num_slice_groups_minus1 {
+            run_length_minus1
+                .push(cursor.scope_indexed(f.run, i as u32, |c| c.ue(f.run_length_minus1))?);
         }
         Ok(Self { run_length_minus1 })
     }
@@ -41,11 +42,21 @@ impl SliceGroupMapType2 {
     ) -> Result<Self, H264CodecError> {
         let f = &SliceGroupMaptype2Item::F;
         let mut items = Vec::with_capacity(num_slice_groups_minus1);
-        for _ in 0..num_slice_groups_minus1 {
-            items.push(SliceGroupMaptype2Item {
-                top_left: cursor.ue(f.top_left)?,
-                bottom_right: cursor.ue(f.bottom_right)?,
-            });
+        for i in 0..num_slice_groups_minus1 {
+            items.push(cursor.scope_indexed(Self::F.rectangle, i as u32, |c| {
+                let top_left = c.ue(f.top_left)?;
+                let bottom_right = c.try_map_ue(f.bottom_right, |b| {
+                    (b >= top_left)
+                        .then_some(b)
+                        .ok_or(H264CodecError::ParameterField {
+                            field: "bottom_right",
+                        })
+                })?;
+                Ok::<_, H264CodecError>(SliceGroupMaptype2Item {
+                    top_left,
+                    bottom_right,
+                })
+            })?);
         }
         Ok(Self { items })
     }
@@ -78,8 +89,16 @@ impl SliceGroupMapType6 {
         let groups = (num_slice_groups_minus1 as u64).saturating_add(1);
         let bits_cnt = u64::BITS - groups.saturating_sub(1).leading_zeros();
         let mut slice_group_id = Vec::with_capacity(count);
-        for _ in 0..count {
-            slice_group_id.push(cursor.bits(f.slice_group_id, bits_cnt)?);
+        for i in 0..count {
+            slice_group_id.push(cursor.scope_indexed(f.map_unit, i as u32, |c| {
+                c.try_map_bits(f.slice_group_id, bits_cnt, |id| {
+                    (id < groups)
+                        .then_some(id)
+                        .ok_or(H264CodecError::ParameterField {
+                            field: "slice_group_id",
+                        })
+                })
+            })?);
         }
         Ok(Self {
             pic_size_in_map_units_minus1,
@@ -99,9 +118,7 @@ impl SliceGroupMapTypeRelated {
                 cursor,
                 num_slice_groups_minus1,
             )?)),
-            1 => Ok(Self::Type0(SliceGroupMapType0 {
-                run_length_minus1: Vec::new(),
-            })),
+            1 => Ok(Self::Type1),
             2 => Ok(Self::Type2(SliceGroupMapType2::decode_bits_with_cursor(
                 cursor,
                 num_slice_groups_minus1,
@@ -126,7 +143,15 @@ impl NumSliceGroupsMinus1Positive {
         num_slice_groups_minus1: usize,
     ) -> Result<Self, H264CodecError> {
         let f = &Self::F;
-        let slice_group_map_type = ue_u8(cursor, f.slice_group_map_type)?;
+        let slice_group_map_type =
+            crate::reader::map_ue_u8(cursor, f.slice_group_map_type, |ty| {
+                if ty > 6 || (matches!(ty, 3..=5) && num_slice_groups_minus1 != 1) {
+                    return Err(H264CodecError::ParameterField {
+                        field: "slice_group_map_type",
+                    });
+                }
+                Ok(ty)
+            })?;
         let slice_group_map_type_related = SliceGroupMapTypeRelated::decode_bits_with_cursor(
             cursor,
             (num_slice_groups_minus1, slice_group_map_type),
@@ -401,6 +426,27 @@ impl Pps {
 mod tests {
     use super::*;
     use crate::nalu::NalUnit;
+
+    #[test]
+    fn fmo_foreground_rectangles_use_the_active_picture_width() {
+        use crate::slice::AvcParameterSets;
+        use tokio_util::bytes::Bytes;
+        use wire_codec::WireDecode;
+
+        // At six columns the second rectangle starts at 7 (column 1)
+        // and ends at 12 (column 0). The endpoints alone fit the picture.
+        let mut sets = AvcParameterSets::default();
+        assert!(sets.observe_bytes(Bytes::from_static(&[0x67, 0x42, 0, 0x1e, 0xf6, 0x33, 0xc8])));
+        let pps = NalUnit::decode_exact(Bytes::from_static(&[
+            0x68, 0xc6, 0xe2, 0x44, 0x0d, 0x48, 0x79,
+        ]))
+        .unwrap();
+        assert!(matches!(
+            sets.try_observe(&pps),
+            Err(H264CodecError::ParameterField { field: "pps" })
+        ));
+        assert!(sets.decoder_ebsp(0).is_none());
+    }
 
     #[test]
     fn interleaved_fmo_reads_the_last_run_before_reference_counts() {

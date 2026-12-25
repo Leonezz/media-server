@@ -3,7 +3,7 @@
 use super::*;
 use crate::{SubUnit, presentation::PictureId};
 use codec_vp8::frame::Vp8FrameHeader;
-use codec_vp9::header::{Vp9Frame, Vp9FrameHeaderKind, Vp9Restart};
+use codec_vp9::header::{Vp9ColorConfig, Vp9Frame, Vp9FrameHeaderKind, Vp9Restart};
 use wire_codec::WireDecode;
 
 #[derive(Debug, Clone, Default)]
@@ -46,6 +46,21 @@ pub(crate) struct Vp9 {
     requires_vpcc: bool,
     started: bool,
     slots: [Option<PictureId>; 8],
+    active_color: Option<Vp9ColorConfig>,
+    // Inter frames inherit the last coded colour. Show-existing displays
+    // inherit the colour of the selected picture, not the trigger record.
+    colors: imbl::OrdMap<PictureId, Option<Vp9ColorConfig>>,
+}
+
+impl Producers<Vp9> {
+    pub(crate) fn color(&self, track: TrackId, picture: PictureId) -> Option<Vp9ColorConfig> {
+        self.tracks
+            .get(&track)?
+            .algorithm
+            .colors
+            .get_prev(&picture)
+            .and_then(|(_, color)| *color)
+    }
 }
 
 impl Algorithm for Vp9 {
@@ -59,6 +74,7 @@ impl Algorithm for Vp9 {
     }
     fn reset(&mut self, _: &mut PresentationIndex) {
         self.started = false;
+        self.active_color = None;
         self.slots.fill(None);
     }
     fn process(p: &mut RecordProducer<'_, Self>, record: RecordContext<'_>) -> AnalyzerResult<()> {
@@ -121,6 +137,15 @@ impl RecordProducer<'_, Vp9> {
             header.shown(),
         );
 
+        if let Some(intra) = header.intra_info() {
+            self.state.active_color = Some(intra.color_config);
+        }
+        let previous = self.state.colors.get_max().and_then(|(_, color)| *color);
+        if previous != self.state.active_color {
+            self.state
+                .colors
+                .insert(picture.id, self.state.active_color);
+        }
         for (i, slot) in self.state.slots.iter_mut().enumerate() {
             if header.refresh_frame_flags() & (1 << i) != 0 {
                 *slot = Some(picture.id);

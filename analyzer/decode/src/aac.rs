@@ -8,7 +8,7 @@ use analyzer_inputs::{codecs::AAC_ID, units};
 use analyzer_playback::{AudioPurpose, FrameError, MAX_ANALYSIS_RECORDS};
 use codec_aac::{
     adts::AdtsFrame,
-    decode::{Decoder, WindowShape},
+    decode::{Decoder, SbrStartup, WindowShape},
     mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
     raw_data_block::LcConfig,
 };
@@ -229,7 +229,7 @@ fn feed(
             )?;
             (samples, layout, Some(probe))
         }
-        (AudioPurpose::Pcm, sample) => {
+        (AudioPurpose::Pcm | AudioPurpose::Verify, sample) => {
             let pcm = sample.pcm(decoder).ctx(AudioIssue::AacBackend, context)?;
             (
                 pcm,
@@ -262,8 +262,11 @@ fn prime(
     asc: &Bytes,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<Decoder, AudioIssue> {
-    let mut decoder = open_decoder(asc)?;
+    // A core-only rendition is useful for listening but cannot establish
+    // predictor history for a later SBR or PS element.
+    let mut decoder = open_decoder(asc)?.with_sbr_startup(SbrStartup::RequireHeader);
     let mut depth = 0;
+    let mut found_start = false;
     // A new SBR header resets the transmitted tables, but neither the
     // QMF synthesis delay nor the PS decorrelator. Warm those filters
     // before the selected interval even when a fresh header is nearby.
@@ -283,7 +286,7 @@ fn prime(
         if depth < 2 || (extension && depth < EXTENSION_HISTORY) {
             continue;
         }
-        let sample = Sample::read(&prior)?;
+        let sample = Sample::read(&prior).map_err(|e| e.preroll(prior.frame, "aac.preroll"))?;
         decoder.set_frame_index(ordinal(access.session, prior.frame));
         match sample.pcm(&mut decoder) {
             Ok(_)
@@ -296,6 +299,7 @@ fn prime(
             }
             Ok(_) => {
                 depth -= 1;
+                found_start = true;
                 break;
             }
             Err(codec_aac::decode::DecodeError::MissingHeader { .. }) => {
@@ -309,10 +313,16 @@ fn prime(
             }
         }
     }
+    decoder = decoder.with_sbr_startup(SbrStartup::UseCore);
+    if !found_start && decoder.config().has_sbr() {
+        // No earlier independent header within the scan budget. Restoring
+        // the core window and QMF delay only needs the normal warm-up.
+        depth = depth.min(EXTENSION_HISTORY);
+    }
     for distance in (1..=depth).rev() {
         check(stop)?;
         let prior = access.prior(distance)?.ok_or(AudioIssue::InvalidUnit)?;
-        let sample = Sample::read(&prior)?;
+        let sample = Sample::read(&prior).map_err(|e| e.preroll(prior.frame, "aac.preroll"))?;
         decoder.set_frame_index(ordinal(access.session, prior.frame));
         if sample.pcm(&mut decoder).is_err() {
             decoder.reset();
@@ -354,6 +364,12 @@ impl AudioDecoder for AacDecoder {
         if cancelled() {
             return Err(DecodeError::Cancelled);
         }
+        // A cold join may render the core for listening. Verification must
+        // see the missing extension header even on a reused playback cursor.
+        stream.decoder = stream.decoder.with_sbr_startup(match purpose {
+            AudioPurpose::Verify => SbrStartup::RequireHeader,
+            AudioPurpose::Pcm | AudioPurpose::Analysis => SbrStartup::UseCore,
+        });
         // A failed decode must never publish the previous output or reuse a
         // partially updated decoder on the next selection.
         let output = feed(&mut stream.decoder, &access, purpose)
@@ -377,6 +393,7 @@ pub(super) fn inspect_unit(
         session,
         unit,
         AAC_ID,
+        audio::MAX_PACKET_BYTES,
         focus,
         cancelled,
         |access, bytes, stop| {
@@ -385,7 +402,7 @@ pub(super) fn inspect_unit(
                 return Err(AudioIssue::InvalidUnit);
             }
             let asc = config(session, access.frame)?;
-            let decoder = open_decoder(&asc)?;
+            let decoder = open_decoder(&asc)?.with_sbr_startup(SbrStartup::RequireHeader);
             // The codec returns transport-relative spans for a complete ADTS
             // record and raw-block-relative spans for an unframed sample.
             let inspect = |decoder: &Decoder| {
@@ -524,6 +541,87 @@ mod tests {
                 assert!(view.tree.find_by_path("enable_ps_header").is_some());
             }
         }
+    }
+
+    #[test]
+    fn declared_sbr_distinguishes_a_cold_start_from_an_inherited_header_on_seek() {
+        let bytes = include_bytes!("test_he_aac.aac");
+        let adts =
+            analyzer_inputs::Inputs::from_bytes("he.aac", Bytes::from_static(bytes), None).unwrap();
+        // Carry the existing six raw blocks in FLV with an explicit 24 -> 48 kHz
+        // ASC. Prepend a dependent block to simulate joining mid-stream.
+        let mut flv = b"FLV\x01\x04\0\0\0\x09\0\0\0\0".to_vec();
+        let mut tag = |time: u32, kind: u8, payload: &[u8]| {
+            let len = payload.len() as u32 + 2;
+            flv.push(8);
+            flv.extend_from_slice(&len.to_be_bytes()[1..]);
+            flv.extend_from_slice(&time.to_be_bytes()[1..]);
+            flv.extend_from_slice(&[0, 0, 0, 0, 0xaf, kind]);
+            flv.extend_from_slice(payload);
+            flv.extend_from_slice(&(len + 11).to_be_bytes());
+        };
+        tag(0, 0, &[0x13, 0x10, 0x56, 0xe5, 0x98]);
+        for (i, frame) in std::iter::once(&adts.frames[1])
+            .chain(adts.frames.iter())
+            .enumerate()
+        {
+            tag(i as u32 * 43, 1, &bytes[frame.payload_range.clone()]);
+        }
+        let session = analyzer_inputs::Inputs::from_bytes("he.flv", flv.into(), None).unwrap();
+        let mut cursor = AacDecoder::default();
+        let verify = |cursor: &mut AacDecoder, id| {
+            cursor.decode_request(&session, FrameId(id), AudioPurpose::Verify, &mut || false)
+        };
+        let Err(DecodeError::DecoderFailed(error)) = verify(&mut cursor, 1) else {
+            panic!("a core-only rendition does not verify SBR")
+        };
+        assert_eq!(error.frame_id(), FrameId(1));
+        assert_eq!(error.diagnostic().unwrap().code(), "aac.missing_header");
+        assert!(matches!(
+            yams_diagnostics::find_source(&error),
+            Some(codec_aac::decode::DecodeError::MissingHeader { .. })
+        ));
+        let fallback = cursor
+            .decode_request(&session, FrameId(1), AudioPurpose::Pcm, &mut || false)
+            .unwrap();
+        assert!(fallback.probe.is_none());
+        assert_eq!(
+            verify(&mut cursor, 2).unwrap().samples,
+            decode(&session, FrameId(2)).samples
+        );
+        assert!(verify(&mut cursor, 3).unwrap().probe.is_none());
+        let first = decode(&session, FrameId(1));
+        assert_eq!(fallback.samples, first.samples);
+        assert_eq!((first.sample_rate, first.samples.len()), (48_000, 4096));
+        let probe = first.probe.unwrap();
+        let pending = probe
+            .regions
+            .iter()
+            .find(|r| r.label.starts_with("SBR ·"))
+            .unwrap();
+        assert!(
+            pending
+                .fields
+                .contains(&("Header", "Awaiting first header".into()))
+        );
+        assert!(!pending.sources.is_empty());
+        assert!(pending.series.is_empty());
+        let view = audio::expanded_unit(&session, FrameId(1));
+        assert!(view.tree.find_by_path("unresolved_sbr_data").is_some());
+
+        let mut continuous = AacDecoder::default();
+        for id in 1..=7 {
+            let expected = continuous.decode_audio(&session, FrameId(id)).unwrap();
+            let seek = decode(&session, FrameId(id));
+            assert_eq!(expected, seek);
+        }
+        let view = audio::expanded_unit(&session, FrameId(3));
+        assert!(
+            view.tree
+                .find_by_path("sbr_grid[0].bs_frame_class")
+                .is_some()
+        );
+        assert!(view.tree.find_by_path("unresolved_sbr_data").is_none());
     }
 
     #[test]

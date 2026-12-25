@@ -15,6 +15,8 @@ use crate::{
 
 #[derive(Default)]
 struct Sync {
+    slice_row: Option<usize>,
+    segment_row: Option<usize>,
     dependent: Option<Models>,
     wavefront: Option<(usize, Models)>,
 }
@@ -197,10 +199,31 @@ impl<'a> Frame<'a, '_> {
         let ctu = self.map.ctus[self.addr];
         let reset = ctu.first_in_tile || (self.substream == 0 && self.segment == self.independent);
         let row = self.starts_row(self.addr);
+        // §7.4.3.3. Under WPP a slice or segment starting inside a
+        // row must end in that row, including across dependent segments.
+        if self.pps.entropy_coding_sync_enabled_flag {
+            let start = self.substream == 0;
+            let y = self.addr / self.map.cols;
+            if start && self.segment == self.independent {
+                sync.slice_row = (!row).then_some(y);
+            }
+            if start {
+                sync.segment_row = (!row).then_some(y);
+            }
+            if sync
+                .slice_row
+                .or(sync.segment_row)
+                .is_some_and(|limit| y != limit)
+            {
+                return Err(DecodeError::Invalid(
+                    "mid-row WPP slice or segment crosses rows",
+                ));
+            }
+        }
         let synced = if reset {
             None
         } else if row {
-            sync.wavefront.and_then(|(above, models)| {
+            sync.wavefront.take().and_then(|(above, models)| {
                 let top = self.map.ctus[above];
                 (above + self.map.cols == self.addr + 1
                     && top.tile == ctu.tile
@@ -208,17 +231,28 @@ impl<'a> Frame<'a, '_> {
                     .then_some(models)
             })
         } else {
-            sync.dependent
+            sync.dependent.take()
         };
         if reset || row {
             self.qp.reset(self.coding.qp);
         }
         let mut models = synced.unwrap_or_else(|| {
-            Models::new(
+            let mut state = Models::new(
                 self.slice().slice_type,
                 self.coding.cabac_init,
                 self.coding.qp,
-            )
+            );
+            // §9.3.2.3. A present but empty PPS predictor suppresses the SPS.
+            if let Some(palette) = &self.sps.screen.palette {
+                let entries = self
+                    .pps
+                    .screen
+                    .predictors
+                    .as_ref()
+                    .map_or(&palette.initial, |init| &init.entries);
+                state.palette.clone_from(entries);
+            }
+            state
         });
         let mut registers = Registers::default();
         let mut c = Cabac::start(r, &mut models, &mut registers)?;
@@ -237,7 +271,7 @@ impl<'a> Frame<'a, '_> {
                 && self.addr % self.map.cols == ctu.tile_left + 1;
             c.group(f.coding_tree_unit, self.addr, |c| self.tree_unit(c))?;
             if save {
-                sync.wavefront = Some((self.addr, *c.models));
+                sync.wavefront = Some((self.addr, c.models.clone()));
             }
             self.next += 1;
             if c.terminate(f.end_of_slice_segment_flag)? {
@@ -252,7 +286,7 @@ impl<'a> Frame<'a, '_> {
                         self.check()?;
                     }
                 }
-                sync.dependent = Some(*c.models);
+                sync.dependent = Some(models);
                 return Ok(());
             }
             let Some(&next) = self.order.get(self.next) else {

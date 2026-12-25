@@ -1,4 +1,4 @@
-use crate::{Movie, index::BuiltinSession};
+use crate::{MatroskaSession, Movie, OggSession, index::BuiltinSession};
 use std::ops::Range;
 
 use tokio_util::bytes::Bytes;
@@ -299,6 +299,29 @@ impl Resolver<'_> {
             .unwrap_or_default();
         stack.select_preferred_role(LayerRole::CodecConfig);
 
+        if let Some(packet) = self
+            .matroska_track_packet(tid)
+            .or_else(|| self.ogg_stream(tid).map(|t| t.beginning))
+            .and_then(|id| self.packet(id))
+        {
+            if !stack
+                .slots
+                .iter()
+                .any(|s| s.siblings.iter().any(|n| n.packet_id == Some(packet.id)))
+            {
+                stack.slots.insert(
+                    0,
+                    LineageSlot::single(make_packet_node(
+                        self,
+                        packet,
+                        packet.byte_range.clone(),
+                        None,
+                    )),
+                );
+                stack.active_slot = 0;
+            }
+            return stack;
+        }
         let Some((track, pkt)) = self
             .track(tid)
             .and_then(|track| Some((track, self.packet(track.init_packet?)?)))
@@ -373,6 +396,11 @@ impl Resolver<'_> {
             return LineageStack::default();
         };
         let (target, badge, label) = match self.format {
+            crate::formats::MATROSKA => (
+                crate::targets::MATROSKA_RECORD,
+                "EBML".to_owned(),
+                "EBML Header".to_owned(),
+            ),
             crate::formats::IVF => (
                 crate::targets::IVF_HEADER,
                 "IVF".to_owned(),
@@ -505,7 +533,7 @@ impl Resolver<'_> {
                         })
                         .collect();
                     slots.push(LineageSlot {
-                        role: LayerRole::Transport,
+                        role: siblings[0].role,
                         active_idx: 0,
                         siblings,
                     });
@@ -522,7 +550,7 @@ impl Resolver<'_> {
         // A duplicate transport slot would break the packet/codec pairing.
         if !grouped_annex_b
             && (self.origin == crate::SessionOrigin::LiveTransport
-                || self.format == crate::formats::MP4)
+                || matches!(self.format, crate::formats::MP4 | crate::formats::MATROSKA))
             && !frame.packet_ids.is_empty()
         {
             let siblings = self
@@ -677,7 +705,7 @@ impl Resolver<'_> {
 
         // Framed elementary streams already contain the nested codec tree.
         // Start at the complete frame unless the caller selected a sub-unit.
-        let active_slot = if self.format == crate::formats::MP4 {
+        let active_slot = if matches!(self.format, crate::formats::MP4 | crate::formats::MATROSKA) {
             slots
                 .iter()
                 .position(|slot| slot.role == LayerRole::Frame)
@@ -740,13 +768,23 @@ fn make_packet_node(
         outer
     };
     LineageNode {
-        label: if pkt.inspect_target == crate::targets::ISOBMFF_BOX {
+        label: if matches!(
+            pkt.inspect_target,
+            crate::targets::ISOBMFF_BOX
+                | crate::targets::MATROSKA_RECORD
+                | crate::targets::OGG_PAGE
+        ) {
             pkt.summary.clone()
         } else {
             format!("{} #{}", pkt.protocol, pkt.index)
         },
         badge: pkt.protocol.clone(),
-        role: if pkt.inspect_target == crate::targets::ISOBMFF_BOX {
+        role: if matches!(
+            pkt.inspect_target,
+            crate::targets::ISOBMFF_BOX
+                | crate::targets::MATROSKA_RECORD
+                | crate::targets::OGG_PAGE
+        ) {
             LayerRole::Container
         } else {
             LayerRole::Transport
@@ -790,6 +828,17 @@ fn default_frame_slot(session: &AnalysisSession, frame: &crate::model::MediaFram
             },
             target: if session.format == crate::formats::MP4 {
                 session.mp4_inspect_target(frame)
+            } else if session.format == crate::formats::MATROSKA {
+                if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
+                    crate::targets::MATROSKA_SAMPLE
+                } else {
+                    frame
+                        .sub_units
+                        .first()
+                        .and_then(|id| session.sub_unit(*id))
+                        .filter(|u| u.byte_range == frame.byte_range)
+                        .map_or(InspectTarget::RawBytes, |u| u.inspect_target)
+                }
             } else {
                 packet.map_or(InspectTarget::RawBytes, |p| p.inspect_target)
             },

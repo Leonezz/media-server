@@ -575,6 +575,7 @@ pub(crate) async fn management(
         "/rest/v1/system/cpu" => SystemCpu,
         "/debug/pprof/profile" => CpuProfile,
         "/metrics" => Metrics,
+        "/rest/v1/relays" => ListRelays,
         "/rest/v1/streams" => ListStreams,
         "/rest/v1/streams/{app}/{stream}" => ReadStream(stream_target(&parts, "")?),
         "/rest/v1/sessions" => ListSessions,

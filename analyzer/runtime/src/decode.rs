@@ -10,7 +10,7 @@ use analyzer_app::{DecodeGen, DecodeSummary, ReferenceUsage, SessionId};
 use analyzer_core::{AnalysisSession, FrameId, SourceId};
 use analyzer_playback::{
     AudioAnalysis, AudioCursor, AudioDecoder, ChannelView, DecodeResult, DecodeState, Playback,
-    PredictionError, VideoCursor, YuvHistogram,
+    PredictionError, VideoCursor, YuvHistogram, display::DisplayCursor,
 };
 use analyzer_playback::{
     prediction::PredictionTrace, reconstruction::Component, regions::SampleEvidence,
@@ -87,9 +87,9 @@ impl DecodedPicture {
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<SampleEvidence, PredictionError> {
         let frame = self.verified_picture(session)?;
-        if point.0 >= frame.width
-            || point.1 >= frame.height
-            || frame.layout.sampling(component).is_none()
+        if point.0 >= frame.width()
+            || point.1 >= frame.height()
+            || frame.layout().sampling(component).is_none()
         {
             return Err("Sample is outside the requested plane".into());
         }
@@ -121,7 +121,7 @@ impl DecodedPicture {
     pub fn trace_prediction(
         &self,
         session: &AnalysisSession,
-        point: (u32, u32),
+        point: impl Into<analyzer_playback::prediction::TracePoint>,
         cancelled: impl Fn() -> bool,
     ) -> Result<PredictionTrace, PredictionError> {
         self.trace_prediction_with(&mut self.playback.video(), session, point, cancelled)
@@ -133,7 +133,7 @@ impl DecodedPicture {
         &self,
         decoder: &mut VideoCursor,
         session: &AnalysisSession,
-        point: (u32, u32),
+        point: impl Into<analyzer_playback::prediction::TracePoint>,
         cancelled: impl Fn() -> bool,
     ) -> Result<PredictionTrace, PredictionError> {
         if !self.playback.same_set(decoder.playback()) {
@@ -154,14 +154,19 @@ pub struct RenderedPicture {
 }
 
 impl RenderedPicture {
+    /// Display-only output never changes the native result or its dimensions.
+    pub fn display_only(&self) -> bool {
+        self.bgra.is_some() && self.picture.state.frame().is_none()
+    }
+
     pub fn summary(&self) -> DecodeSummary {
         let frame = self.picture.state.frame();
         DecodeSummary {
             session_id: self.key.session_id,
             frame_id: self.key.frame_id,
             decode_gen: self.key.decode_gen,
-            width: frame.map_or(0, |f| f.width),
-            height: frame.map_or(0, |f| f.height),
+            width: frame.map_or(0, |f| f.width()),
+            height: frame.map_or(0, |f| f.height()),
             corrupted: !matches!(&*self.picture.state, DecodeState::Ready(_)),
             error: match &*self.picture.state {
                 DecodeState::Undecodable { missing_prereq, .. } => Some(missing_prereq.to_string()),
@@ -191,6 +196,7 @@ struct Request {
 
 struct SessionDecoders {
     video: VideoCursor,
+    display: DisplayCursor,
     audio: AudioCursor,
 }
 
@@ -303,16 +309,16 @@ impl DecodeJob {
                 // A best-effort preview can still have pixels. Only a verified map
                 // can distinguish an unused candidate from missing observations.
                 if matches!(&*picture.state, DecodeState::Ready(_))
-                    && let Some(map) = frame.blocks.as_ref().and_then(|m| m.motion_grid())
+                    && let Some(map) = frame.blocks.as_ref().filter(|m| m.motion_grid().is_some())
                 {
                     #[cfg(feature = "diagnostics")]
                     let _references =
                         tracing::trace_span!(target: "analyzer::perf", "Reference usage").entered();
                     if let Some((stats, references)) = ReferenceUsage::measure(
                         session.picture_references(key.frame_id),
-                        frame.width,
-                        frame.height,
-                        |x, y| map.prediction_at(x, y),
+                        frame.width(),
+                        frame.height(),
+                        |component, x, y| map.for_component(component).prediction_at(x, y),
                         cancelled,
                     ) {
                         picture.prediction_stats = Some(stats);
@@ -330,13 +336,28 @@ impl DecodeJob {
             if cancelled() {
                 return None;
             }
-            let bgra = picture.state.frame().filter(|_| render).and_then(|frame| {
+            let bgra = if !render {
+                None
+            } else if let Some(frame) = picture.state.frame() {
                 #[cfg(feature = "diagnostics")]
                 let _convert = tracing::trace_span!(target: "analyzer::perf", "BGRA conversion",
-                    width = frame.width, height = frame.height)
+                    width = frame.width(), height = frame.height())
                 .entered();
-                RgbaImage::from_raw(frame.width, frame.height, frame.to_bgra(channel))
-            });
+                RgbaImage::from_raw(frame.width(), frame.height(), frame.to_bgra(channel))
+            } else if !self.reference_only && key.action.is_none() && channel == ChannelView::Rgb {
+                crate::display::render(
+                    &mut self.decoders.display,
+                    &session,
+                    key.frame_id,
+                    crate::display::PREVIEW,
+                    cancelled,
+                )
+            } else {
+                None
+            };
+            if cancelled() {
+                return None;
+            }
             Some(DecodeOutput::Video(RenderedPicture { key, picture, bgra }))
         })();
         #[cfg(feature = "diagnostics")]
@@ -443,6 +464,7 @@ impl DecodeQueue {
             request,
             decoders: self.idle.remove(&id).unwrap_or_else(|| SessionDecoders {
                 video: self.playback.video(),
+                display: self.playback.display(),
                 audio: self.playback.audio(),
             }),
             cancelled,
@@ -571,6 +593,52 @@ mod tests {
             panic!("expected video output");
         };
         rendered
+    }
+
+    #[test]
+    fn display_only_pixels_never_authorize_native_analysis() {
+        use crate::display::tests::display;
+        let (session, mut key) = fixture();
+        let mut native = DecodeQueue::new(display(analyzer_decode::playback()));
+        native.enqueue(key, session.clone(), None);
+        let job = native.next_job(key.session_id).unwrap();
+        let verified = finish_video(&mut native, job.run());
+        assert!(!verified.display_only());
+        let frame = verified.picture.state.frame().unwrap();
+        assert_eq!(
+            verified.bgra.unwrap().into_raw(),
+            frame.to_bgra(ChannelView::Rgb)
+        );
+        assert!(verified.picture.histogram.is_some());
+        let mut queue = DecodeQueue::new(display(Playback::default()));
+        queue.enqueue(key, session.clone(), None);
+        let done = queue.next_job(key.session_id).unwrap().run();
+        let shown = finish_video(&mut queue, done);
+        assert!(shown.display_only());
+        assert!(shown.bgra.is_some());
+        assert!(matches!(
+            &*shown.picture.state,
+            DecodeState::Undecodable { .. }
+        ));
+        assert!(shown.picture.histogram.is_none());
+        assert!(shown.picture.reference_usage.is_none());
+        assert_eq!(shown.summary().width, 0);
+        assert!(shown.summary().error.is_some());
+        queue.enqueue(key, session.clone(), None);
+        let job = queue.next_job(key.session_id).unwrap();
+        assert!(finish_video(&mut queue, job.run_analysis()).bgra.is_none());
+        queue.enqueue(key, session.clone(), None);
+        let job = queue.next_reference_job().unwrap();
+        assert!(finish_video(&mut queue, job.run()).bgra.is_none());
+        key.mode = DecodeMode::Video(ChannelView::LumaY);
+        queue.enqueue(key, session.clone(), None);
+        let job = queue.next_job(key.session_id).unwrap();
+        assert!(finish_video(&mut queue, job.run()).bgra.is_none());
+        key.mode = DecodeMode::Video(ChannelView::Rgb);
+        key.action = Some(analyzer_core::presentation::DecodeActionId(0));
+        queue.enqueue(key, session, None);
+        let job = queue.next_job(key.session_id).unwrap();
+        assert!(finish_video(&mut queue, job.run()).bgra.is_none());
     }
 
     #[test]
@@ -1002,7 +1070,10 @@ mod tests {
                 let point = point.unwrap();
                 assert_eq!((point.x_quarters, point.y_quarters), (28 * 4, 30 * 4));
                 assert_eq!(point.region, ReferenceRegion::Visible);
-                assert_eq!(a.y_plane[32 * 64 + 32], b.y_plane[30 * 64 + 28]);
+                assert_eq!(
+                    a.planes.as_u8().unwrap()[0][32 * 64 + 32],
+                    b.planes.as_u8().unwrap()[0][30 * 64 + 28]
+                );
             } else {
                 // #5 lists #4, but this cell uses L0[1] (#3).
                 assert_eq!(ReferenceSlot::preferred(refs, cell).unwrap().index, 1);
