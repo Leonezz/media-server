@@ -33,3 +33,5 @@ yams-diagnostics = { workspace = true, optional = true }
 
 [dev-dependencies]
 analyzer-inputs.workspace = true
+tracing-subscriber.workspace = true
+yams-diagnostics = { workspace = true, features = ["test-support"] }

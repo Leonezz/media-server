@@ -39,6 +39,33 @@ struct Pipeline {
     bus: gst::Bus,
 }
 
+/// AppSink can become empty before a streaming thread posts its error.
+/// Conversely, wait_on_eos(false) lets bus EOS precede the last pull.
+#[derive(Debug, Default)]
+struct Drain {
+    bus_eos: bool,
+}
+
+impl Drain {
+    fn complete(&mut self, bus: &gst::Bus, sink_ended: bool) -> Result<bool, Failure> {
+        let terminal = &[gst::MessageType::Error, gst::MessageType::Eos];
+        let mut next = if sink_ended && !self.bus_eos {
+            bus.timed_pop_filtered(POLL, terminal)
+        } else {
+            bus.pop_filtered(terminal)
+        };
+        while let Some(message) = next {
+            match message.view() {
+                gst::MessageView::Error(error) => return Err(Failure::Decode(error.error())),
+                gst::MessageView::Eos(_) => self.bus_eos = true,
+                _ => unreachable!("only terminal messages are selected"),
+            }
+            next = bus.pop_filtered(terminal);
+        }
+        Ok(self.bus_eos && sink_ended)
+    }
+}
+
 impl Pipeline {
     fn new(batch: &Batch, name: &str) -> Result<Self, Failure> {
         gst::init().map_err(Failure::Init)?;
@@ -46,6 +73,10 @@ impl Pipeline {
             .build()
             .map_err(Failure::Factory)?;
         let caps = super::caps::input(batch);
+        let input = decoder.static_pad("sink").ok_or(Failure::Missing)?;
+        if !input.query_accept_caps(&caps) {
+            return Err(Failure::InputCaps);
+        }
         let pixel = match batch.output {
             PlaneFormat::Nv12 => "NV12",
             PlaneFormat::P010Le => "P010_10LE",
@@ -114,18 +145,21 @@ impl Pipeline {
         let mut pending = batch.timeline;
         for unit in batch.units {
             limit.check()?;
-            self.push(unit)?;
+            let id = unit.sample.id;
+            self.push(unit)
+                .map_err(|e| e.on_sample(id, "gstreamer.push"))?;
         }
         self.src.end_of_stream().map_err(Failure::Push)?;
         let mut images = Images::new();
+        let mut drain = Drain::default();
         loop {
             limit.check()?;
-            if let Some(msg) = self.bus.pop_filtered(&[gst::MessageType::Error])
-                && let gst::MessageView::Error(error) = msg.view()
-            {
-                return Err(Failure::Decode(error.error()));
+            let sample = self.sink.try_pull_sample(POLL);
+            if drain.complete(&self.bus, sample.is_none() && self.sink.is_eos())? {
+                pending.complete()?;
+                return Ok(images);
             }
-            if let Some(sample) = self.sink.try_pull_sample(POLL) {
+            if let Some(sample) = sample {
                 let buffer = sample.buffer().ok_or(Failure::Missing)?;
                 let picture = pending.take(output::original_time(buffer, &self.tag)?)?;
                 if let Some(color) = picture.color {
@@ -137,12 +171,10 @@ impl Pipeline {
                         color,
                         bounds,
                         limit,
-                    )?;
+                    )
+                    .map_err(|e| e.on_sample(picture.id, "gstreamer.convert"))?;
                     images.insert(picture.id, frame);
                 }
-            } else if self.sink.is_eos() {
-                pending.complete()?;
-                return Ok(images);
             }
         }
     }
@@ -255,6 +287,55 @@ mod tests {
         };
         assert!(std::error::Error::source(&failure).is_some());
         assert!(failure.diagnostic().is_some());
+    }
+
+    #[test]
+    fn drain_requires_both_ends_and_reports_late_errors_without_plugin_text() {
+        use yams_diagnostics::DiagnosticReport;
+        gst::init().unwrap();
+        let bus = gst::Bus::new();
+        let mut drain = Drain::default();
+        assert!(!drain.complete(&bus, true).unwrap());
+        bus.post(gst::message::Error::new(
+            gst::StreamError::Decode,
+            "PRIVATE media path",
+        ))
+        .unwrap();
+        let failure = drain.complete(&bus, true).unwrap_err();
+        assert!(matches!(failure, Failure::Decode(_)));
+        let report =
+            DiagnosticReport::capture(&failure).with_fallback(failure.diagnostic().unwrap());
+        assert_eq!(report.code(), "video.gstreamer.decode");
+        assert!(report.to_string().contains("domain=stream"));
+        assert!(!report.to_string().contains("PRIVATE"));
+        assert!(
+            yams_diagnostics::find_source::<gst::glib::Error>(&failure)
+                .unwrap()
+                .matches(gst::StreamError::Decode)
+        );
+
+        let mut drain = Drain::default();
+        bus.post(gst::message::Eos::new()).unwrap();
+        assert!(!drain.complete(&bus, false).unwrap());
+        assert!(drain.complete(&bus, true).unwrap());
+    }
+
+    #[test]
+    fn sample_failure_keeps_the_physical_record_and_cancellation_stays_silent() {
+        let id = FrameId(12);
+        let failure = Failure::Push(gst::FlowError::NotNegotiated).on_sample(id, "gstreamer.push");
+        let report = yams_diagnostics::DiagnosticReport::capture(&failure);
+        assert_eq!(report.code(), "video.gstreamer.push");
+        assert_eq!(report.frames()[0].operation(), "gstreamer.push");
+        assert!(report.to_string().contains("failed_record=12"));
+        assert!(matches!(
+            yams_diagnostics::find_source::<gst::FlowError>(&failure),
+            Some(gst::FlowError::NotNegotiated)
+        ));
+        assert!(matches!(
+            Failure::Cancelled.on_sample(id, "gstreamer.convert"),
+            Failure::Cancelled
+        ));
     }
 
     #[test]

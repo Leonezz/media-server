@@ -22,12 +22,20 @@ fn compile_the_preview_pipeline_when_a_device_is_available() {
 #[test]
 fn system_diagnostics_retain_the_failed_operation_and_numeric_status() {
     use yams_diagnostics::{Diagnostic, DiagnosticReport};
-    let error = super::media::check("decode", -12909).unwrap_err();
+    let error = super::media::check("decode", -12909)
+        .unwrap_err()
+        .submit(FrameId(7));
     let report = DiagnosticReport::capture(&error)
         .with_fallback(error.diagnostic_or("video.hardware.unavailable"));
     assert_eq!(report.code(), "video.hardware.system");
     assert!(report.to_string().contains("-12909"));
     assert!(report.to_string().contains("decode"));
+    assert!(report.to_string().contains("failed_record=7"));
+    assert_eq!(report.frames()[0].operation(), "videotoolbox.submit");
+    assert!(
+        yams_diagnostics::typed_causes::<super::Failure>(&error)
+            .any(|cause| matches!(cause, super::Failure::System { status: -12909, .. }))
+    );
 }
 
 #[test]

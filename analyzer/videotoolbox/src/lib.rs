@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use analyzer_core::{AnalysisSession, FrameId};
 use analyzer_playback::display::{DisplayBackend, DisplayBounds, DisplaySurface};
-use yams_diagnostics::{Diagnostic, Reason, log_failure, reason};
+use yams_diagnostics::{ContextError, Diagnostic, Reason, frame, log_failure, reason};
 
 use analyzer_display_source::{
     Position, REPLAY_TIMEOUT, Replay, ReplayCooldown, Request, prefer_native_cold_still,
@@ -26,6 +26,8 @@ pub fn create() -> Box<dyn DisplayBackend> {
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {
+    #[error("VideoToolbox could not submit the coded sample")]
+    Submit(#[source] ContextError),
     #[error("VideoToolbox {operation} returned {status}")]
     System {
         operation: &'static str,
@@ -59,9 +61,19 @@ enum Failure {
     Cancelled,
 }
 
+impl Failure {
+    #[track_caller]
+    fn submit(self, record: FrameId) -> Self {
+        let context =
+            frame!("videotoolbox.submit", failed_record = record.0).with_reason(self.diagnostic());
+        Self::Submit(ContextError::with_frame(self, context))
+    }
+}
+
 impl Diagnostic for Failure {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
+            Self::Submit(source) => return source.diagnostic(),
             Self::System { operation, status } => {
                 reason!("video.hardware.system", api = *operation, status = *status)
             }
@@ -127,6 +139,9 @@ impl DisplayBackend for Renderer {
                     &error,
                     error.diagnostic_or("video.hardware.unavailable"),
                     "Hardware display unavailable",
+                    source = tracing::field::debug(session.source_id),
+                    revision = session.revision,
+                    track = request.track().0,
                     record = record.0
                 );
                 None
@@ -166,10 +181,15 @@ impl Renderer {
         };
         for sample in preroll {
             check()?;
-            decoder.submit(sample, false)?;
+            decoder
+                .submit(sample, false)
+                .map_err(|e| e.submit(sample.id))?;
         }
         check()?;
-        let image = decoder.submit(target, true)?.ok_or(Failure::Dropped)?;
+        let image = decoder
+            .submit(target, true)
+            .and_then(|image| image.ok_or(Failure::Dropped))
+            .map_err(|e| e.submit(target.id))?;
         check()?;
         let surface = surface::Surface::new(
             &image,

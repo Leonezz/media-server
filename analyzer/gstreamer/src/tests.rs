@@ -234,6 +234,66 @@ fn device_avc_reordered_playback_and_seeks_agree() {
 }
 
 #[test]
+#[ignore = "requires a physical HEVC decoder"]
+fn device_rext_rejection_reports_the_backend_once_and_allows_native_fallback() {
+    // This 64x64 range-extension stream is outside the advertised input
+    // profiles or size limits on some devices. Others can decode it.
+    let session = Inputs::from_bytes(
+        "PRIVATE_clip.mp4",
+        include_bytes!("../../display-source/tests/support/contradict.mp4")
+            .as_slice()
+            .into(),
+        None,
+    )
+    .unwrap();
+    let id = FrameId(1);
+    let bounds = DisplayBounds::new(64, 64);
+    let key = Request::new(&session, id).unwrap().key();
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut renderer = Renderer::default();
+    assert!(
+        renderer
+            .render(&session, id, bounds, &mut || true)
+            .is_none()
+    );
+    assert!(logs.contents().is_empty());
+    if let Some(image) = renderer.render(&session, id, bounds, &mut || false) {
+        let (w, h, _) = image.into_bgra();
+        assert_eq!((w, h), (64, 64));
+        assert!(logs.contents().is_empty());
+        return;
+    }
+    assert!(renderer.cache.is_none());
+    assert!(renderer.cooldown.blocked(key, Instant::now()));
+    assert!(
+        renderer
+            .render(&session, id, bounds, &mut || false)
+            .is_none()
+    );
+    let log = logs.contents();
+    assert_eq!(
+        log.matches("Hardware display unavailable").count(),
+        1,
+        "{log}"
+    );
+    assert!(
+        log.contains("video.gstreamer.input_caps") || log.contains("video.gstreamer.decode"),
+        "{log}"
+    );
+    for field in ["source=SourceId(", "revision=1", "track=0", "record=1"] {
+        assert!(log.contains(field), "{log}");
+    }
+    assert!(!log.contains("PRIVATE"));
+}
+
+#[test]
 #[ignore = "requires an HEVC Main 10 hardware plugin and a physical decoder"]
 fn device_main10_uses_the_coded_hlg_signal() {
     // Two Main 10 pictures. The SPS says HLG, the container says PQ.

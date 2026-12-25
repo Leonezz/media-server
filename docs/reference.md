@@ -345,7 +345,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 | `query` 对象 | 可查内容 |
 | --- | --- |
-| `tracks`、`records`、`configs`、`units` | 轨道、记录、配置代次和编码单元。`records` 的 `--where` 与 `--select` 共用桌面端字段注册表。动态语法路径有歧义时用 `syntax.unit[N].字段` 限定 |
+| `tracks`、`records`、`configs`、`units` | 轨道、记录、配置代次和编码单元。`records` 的 `--where` 与 `--select` 共用桌面端字段注册表。动态语法路径有歧义时用 `syntax.unit[N].字段` 限定。跨页重组的编码单元用 `source_ranges` 列出各段字节，`range` 为 `null` |
 | `packets`、`transport`、`signaling` | 包与记录的关联、传输及信令元数据。传输事件使用独立编号。查询不输出报文正文 |
 | `pictures`、`displays` | 分别按重建和显示顺序列出，保留隐藏图像和重显示来源。需要轨道提供显示索引，例如 VP9 超帧。H.264 的参考关系可通过 `inspect` 查看 |
 | `gops`、`timing`、`issues` | 视频 GOP、时间轴与诊断事件。时间窗口命中任一成员就返回整组 GOP。到达时钟只使用真实采集时间，记录取最早关联包 |
@@ -421,7 +421,9 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 不带筛选参数时保留原有报告。可用 `--check timing|references|integrity|transport` 选择时间戳、参考关系、数据完整性、传输检查，多个组用逗号分隔。筛选后的报告仅统计所选事件，文件信息和轨道清单仍描述整份输入。`--fail-on` 基于报告内的实际严重程度判断。第一条示例会输出时间戳回退，随后以 3 退出。
 
-`--decode` 额外验证音视频数据，默认按记录顺序检查 32 条，最多 512 条。记录有多幅重建图像时校验解码器给出的图像与索引一致。查看 `coverage.decode` 中的检查数、失败数、不可用数和预算外记录数。可从 `next_record` 开始下一段。解码失败计入已检查和错误数。未覆盖所有请求时，`--require-complete` 使进程以 5 退出，已触发的严重程度门槛优先。新增诊断的 ID 仅在当前报告内有效，用 `--record` 复查。异常同时保留请求记录和实际失败的前置记录。
+`--decode` 额外验证音视频数据，默认按记录顺序检查 32 条，最多 512 条。记录有多幅重建图像时校验解码器给出的图像与索引一致。查看 `coverage.decode` 中的检查数、失败数、不可用数和预算外记录数。可从 `next_record` 开始下一段。解码失败计入已检查和错误数。未覆盖所有请求时，`--require-complete` 使进程以 5 退出，已触发的严重程度门槛优先。新增诊断的 ID 仅在当前报告内有效，用 `--record` 复查。异常中的 `record` 标识请求记录。解码器能定位到具体输入时，`failed_record` 和 `stage` 标识实际失败的记录及阶段，包括预解码依赖和互补场。不可用项的 `reason` 保留能力分类，`cause` 在已知时给出底层原因码。
+
+HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor --decode` 会以 `aac.missing_header` 报告扩展缺失。
 
 #### 先检查切片计划，再导出
 

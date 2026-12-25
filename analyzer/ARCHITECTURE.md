@@ -822,6 +822,12 @@ submission. A backend returns a bounded BGRA image for the requested record
 or declines. The runtime can then use native reconstruction. Only native
 reconstruction supplies planes, sample probes and block evidence.
 
+Charge each coded sample against the 16 MiB sample limit and the 64 MiB
+replay budget before gathering fragments. Prefetch spends the remaining
+budget. Share a contiguous source range directly. Never materialize an
+entire capture to read one sample. A device failure delays retries for that
+configuration for five seconds. Cancellation leaves other attempts eligible.
+
 For thumbnails, both paths sample at up to twice the final width and
 height, within the display budget. The runtime applies the same triangle
 filter to both images. A change from a single keyframe to a batch must
@@ -847,7 +853,10 @@ On Linux and Windows, `gstreamer-video` selects an explicit VA or D3D11
 P010 output with the original timestamp in its [reference metadata](gstreamer/src/output.rs).
 The decoder can rewrite presentation timestamps during reordering. Drain and
 verify the entire batch before publishing any image. A missing, duplicate or
-unknown timestamp invalidates the batch.
+unknown timestamp invalidates the batch. Wait for both an empty, ended
+AppSink and bus EOS. A bus error takes precedence over missing output.
+Report the requested record and, when known, the sample that actually
+failed. Plugin messages and source paths stay out of diagnostics.
 
 **Provenance.** Distinguish parsed fields with byte or bit spans, codec-derived
 state, decoder observations and computed measurements. A derived value can link
@@ -1134,6 +1143,12 @@ Decode in source order within the same track, source generation, configuration
 and continuous run. Reset history on a boundary, cancellation or failure.
 Warm-up output is private to the decoder. An unsatisfied dependency is reported
 at the affected record. Never insert synthetic samples into measured data.
+
+The [audio request](playback/src/traits.rs) distinguishes listening, verification
+and analysis. Verification requires all signalled extensions even when the
+decoder can render the core for listening. Only analysis requests keep
+AC-3 and E-AC-3 block and spectrum snapshots. Sample-clock continuity uses
+the source tick and caps rounding tolerance below half a packet.
 
 [E-AC-3](inputs/src/audio/eac3.rs) keeps an access unit's physical syncframes
 together. Count blocks in the primary independent service once. Additional

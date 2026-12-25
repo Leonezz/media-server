@@ -90,6 +90,10 @@ pub fn valid_size(width: i32, height: i32) -> bool {
 }
 
 impl<'a> Request<'a> {
+    pub fn track(&self) -> TrackId {
+        self.key.track
+    }
+
     pub fn key(&self) -> Configuration {
         self.key
     }

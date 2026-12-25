@@ -95,6 +95,9 @@ impl DisplayBackend for Renderer {
                     &error,
                     error.diagnostic_or("video.gstreamer.unavailable"),
                     "Hardware display unavailable",
+                    source = tracing::field::debug(session.source_id),
+                    revision = session.revision,
+                    track = request.track().0,
                     record = record.0
                 );
                 None
