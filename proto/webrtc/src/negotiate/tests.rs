@@ -1547,3 +1547,186 @@ fn datachannel_bundle_and_fec_offer_answer_roundtrip() {
     assert!(red_ans.answer_sdp.contains("a=rtpmap:116 red/90000"));
     assert!(red_ans.answer_sdp.contains("a=rtpmap:117 ulpfec/90000"));
 }
+
+#[test]
+fn sdp_fail_closed_duplicates_bundle_audio_red_mid_dc_only_and_simulcast_fec_fr() {
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    let (client, _) = pending_offers();
+    let dc_offer = format!(
+        "{}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+         c=IN IP4 0.0.0.0\r\n\
+         a=mid:2\r\n\
+         a=sctp-port:5000\r\n\
+         a=max-message-size:65536\r\n",
+        client
+            .local_sdp
+            .replace("a=group:BUNDLE 0 1", "a=group:BUNDLE 0 1 2")
+    );
+    let call = |sdp: &str, role: SessionRole| {
+        negotiate_sdp(NegotiateParams {
+            role,
+            offer_sdp: sdp,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword12345678901234",
+            cert_fingerprint: fp,
+            candidate_ips: &[],
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        })
+    };
+
+    // Duplicate sctp-port / max-message-size must fail closed.
+    let dup_port = dc_offer.replace(
+        "a=sctp-port:5000\r\n",
+        "a=sctp-port:5000\r\na=sctp-port:5001\r\n",
+    );
+    assert!(call(&dup_port, SessionRole::WhipPublish).is_err());
+    let dup_max = dc_offer.replace(
+        "a=max-message-size:65536\r\n",
+        "a=max-message-size:65536\r\na=max-message-size:1024\r\n",
+    );
+    assert!(call(&dup_max, SessionRole::WhipPublish).is_err());
+
+    // Malformed a=group:BUNDLE must fail closed instead of treating offer as unbundled.
+    let bad_bundle = dc_offer.replace("a=group:BUNDLE 0 1 2", "a=group:");
+    assert!(call(&bad_bundle, SessionRole::WhipPublish).is_err());
+
+    // Malformed audio RED fmtp must fail closed both in offers and answers.
+    let bad_audio_red_offer = SAMPLE_OFFER.replace("SAVPF 111", "SAVPF 111 63").replace(
+        "a=rtpmap:111 opus/48000/2\r\n",
+        "a=rtpmap:111 opus/48000/2\r\na=rtpmap:63 red/48000/2\r\na=fmtp:63 not-a-pt\r\n",
+    );
+    assert!(call(&bad_audio_red_offer, SessionRole::WhipPublish).is_err());
+
+    let mut cli_no_red = build_whep_client_offer_with_extensions(
+        WhepClientOfferParams {
+            local_ufrag: "cliU",
+            local_pwd: "cliPassword12345678901234",
+            cert_fingerprint: fp,
+            local_candidates: &[],
+            want_video: false,
+            want_audio: true,
+            preferred_video_codec: None,
+            enable_trickle: true,
+        },
+        OfferExtensions {
+            datachannel: true,
+            video_fec: false,
+            audio_red: false,
+        },
+    )
+    .unwrap();
+    let bad_audio_red_answer = format!(
+        "v=0\r\n\
+         o=- 1 2 IN IP4 127.0.0.1\r\n\
+         s=-\r\n\
+         t=0 0\r\n\
+         a=group:BUNDLE 0 1\r\n\
+         m=audio 9 UDP/TLS/RTP/SAVPF 111 63\r\n\
+         c=IN IP4 0.0.0.0\r\n\
+         a=mid:0\r\n\
+         a=ice-ufrag:srvU\r\n\
+         a=ice-pwd:srvPassword12345678901234\r\n\
+         a=fingerprint:sha-256 {fp}\r\n\
+         a=setup:passive\r\n\
+         a=rtcp-mux\r\n\
+         a=sendonly\r\n\
+         a=rtpmap:111 opus/48000/2\r\n\
+         a=rtpmap:63 red/48000/2\r\n\
+         a=fmtp:63 111/bad\r\n\
+         m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+         c=IN IP4 0.0.0.0\r\n\
+         a=mid:1\r\n\
+         a=sctp-port:5000\r\n"
+    );
+    assert!(apply_client_offer_answer(&mut cli_no_red, &bad_audio_red_answer).is_err());
+
+    // Missing or duplicate a=mid on accepted DataChannel answer fails closed.
+    let valid_dc_answer = bad_audio_red_answer
+        .replace("SAVPF 111 63", "SAVPF 111")
+        .replace("a=rtpmap:63 red/48000/2\r\na=fmtp:63 111/bad\r\n", "");
+    let missing_mid = valid_dc_answer.replace("a=mid:1\r\n", "");
+    let dup_mid = valid_dc_answer.replace("a=mid:1\r\n", "a=mid:1\r\na=mid:1\r\n");
+    assert!(apply_client_offer_answer(&mut cli_no_red.clone(), &missing_mid).is_err());
+    assert!(apply_client_offer_answer(&mut cli_no_red.clone(), &dup_mid).is_err());
+
+    // DataChannel-only WHEP offer is rejected consistently by playback_capabilities() and respond().
+    let dc_only_offer = format!(
+        "v=0\r\n\
+         o=- 1 2 IN IP4 127.0.0.1\r\n\
+         s=-\r\n\
+         t=0 0\r\n\
+         a=group:BUNDLE 0\r\n\
+         m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+         c=IN IP4 0.0.0.0\r\n\
+         a=mid:0\r\n\
+         a=ice-ufrag:cliU\r\n\
+         a=ice-pwd:cliPassword12345678901234\r\n\
+         a=fingerprint:sha-256 {fp}\r\n\
+         a=setup:actpass\r\n\
+         a=sctp-port:5000\r\n"
+    );
+    let parsed_dc_only = sdp_formats::session::Sdp::parse(&dc_only_offer).unwrap();
+    let prepared = PreparedClientOffer::prepare(&parsed_dc_only, SessionRole::WhepPlay).unwrap();
+    assert!(prepared.playback_capabilities().is_err());
+    assert!(call(&dc_only_offer, SessionRole::WhepPlay).is_err());
+
+    // Simulcast WHIP offer with FlexFEC emits distinct per-layer a=ssrc-group:FEC-FR entries.
+    let sim_layers = [
+        WhipSimulcastLayerSpec::new("l", 1001, Some(1002)),
+        WhipSimulcastLayerSpec::new("h", 2001, Some(2002)),
+    ];
+    let sim_offer = build_whip_client_offer_with_extensions(
+        WhipClientOfferParams {
+            local_ufrag: "cliU",
+            local_pwd: "cliPassword12345678901234",
+            cert_fingerprint: fp,
+            local_candidates: &[],
+            stream_id: "sim",
+            video_codec: Some(RtpVideoCodec::H264),
+            video_fmtp: None,
+            enable_video_rtx: true,
+            simulcast_layers: &sim_layers,
+            audio_codec: Some(RtpAudioCodec::Opus),
+            enable_trickle: true,
+        },
+        OfferExtensions {
+            datachannel: false,
+            video_fec: true,
+            audio_red: false,
+        },
+    )
+    .unwrap();
+    let sim_v = sim_offer.video.as_ref().unwrap();
+    let fec0 = sim_v.simulcast_layers[0].fec_ssrc.unwrap();
+    let fec1 = sim_v.simulcast_layers[1].fec_ssrc.unwrap();
+    assert_ne!(fec0, fec1);
+    assert!(
+        sim_offer
+            .local_sdp
+            .contains(&format!("a=ssrc-group:FEC-FR 1001 {fec0}"))
+    );
+    assert!(
+        sim_offer
+            .local_sdp
+            .contains(&format!("a=ssrc-group:FEC-FR 2001 {fec1}"))
+    );
+    let sim_srv = call(&sim_offer.local_sdp, SessionRole::WhipPublish).unwrap();
+    let srv_v = sim_srv.video.as_ref().unwrap();
+    assert_eq!(srv_v.simulcast_layers[0].fec_ssrc, Some(fec0));
+    assert_eq!(srv_v.simulcast_layers[1].fec_ssrc, Some(fec1));
+    // Verify audio SSRC is distinct from video, RTX, and FlexFEC SSRCs.
+    let srv_a = sim_srv.audio.as_ref().unwrap();
+    let mut used = vec![srv_v.ssrc];
+    if let Some(rtx) = srv_v.rtx {
+        used.push(rtx.ssrc);
+    }
+    if let Some(NegotiatedVideoFec::FlexFec { ssrc, .. }) = sim_srv.video_fec {
+        used.push(ssrc);
+    }
+    assert!(!used.contains(&srv_a.ssrc));
+}

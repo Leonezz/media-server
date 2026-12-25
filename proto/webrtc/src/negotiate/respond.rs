@@ -127,6 +127,7 @@ impl Answerer<'_> {
         payloads: &[RtpPayload<'_>],
         mid: &str,
         cname: &str,
+        used_ssrcs: &mut Vec<u32>,
     ) -> WebRtcProtoResult<Option<(NegotiatedTrack<RtpVideoCodec>, Option<NegotiatedVideoFec>)>>
     {
         let Some((pt, codec, fmtp)) = (match self {
@@ -136,14 +137,20 @@ impl Answerer<'_> {
         }) else {
             return Ok(None);
         };
-        let ssrc: u32 = rand::rng().random_range(100_000..u32::MAX - 3);
+        let ssrc =
+            super::alloc_distinct_ssrc(used_ssrcs, rand::rng().random_range(100_000..u32::MAX - 3));
+        used_ssrcs.push(ssrc);
         let (remote_ssrc, remote_rtx_ssrc) = extract_media_ssrcs(media);
         let rtx = match_rtx_for_pt(payloads, pt, u64::from(codec.clock_rate())).map(
-            |(payload_type, rtx_time_ms)| NegotiatedRtx {
-                payload_type,
-                ssrc: ssrc.wrapping_add(1),
-                remote_ssrc: remote_rtx_ssrc,
-                rtx_time_ms,
+            |(payload_type, rtx_time_ms)| {
+                let rtx_ssrc = super::alloc_distinct_ssrc(used_ssrcs, ssrc.wrapping_add(1));
+                used_ssrcs.push(rtx_ssrc);
+                NegotiatedRtx {
+                    payload_type,
+                    ssrc: rtx_ssrc,
+                    remote_ssrc: remote_rtx_ssrc,
+                    rtx_time_ms,
+                }
             },
         );
         let (rids, simulcast, simulcast_layers) = if matches!(self, Self::WhipServer) {
@@ -151,10 +158,6 @@ impl Answerer<'_> {
         } else {
             Default::default()
         };
-        let mut used_ssrcs = vec![ssrc];
-        if let Some(rtx) = rtx {
-            used_ssrcs.push(rtx.ssrc);
-        }
         for l in &simulcast_layers {
             if let Some(s) = l.ssrc {
                 used_ssrcs.push(s);
@@ -162,12 +165,17 @@ impl Answerer<'_> {
             if let Some(rs) = l.rtx_ssrc {
                 used_ssrcs.push(rs);
             }
+            if let Some(fs) = l.fec_ssrc {
+                used_ssrcs.push(fs);
+            }
         }
         let video_fec = if let Some((payload_type, repair_window_us)) = match_flexfec(payloads)? {
             let remote_fec_ssrc = extract_fec_fr_ssrc(media, remote_ssrc);
+            let fec_ssrc = super::alloc_distinct_ssrc(used_ssrcs, ssrc.wrapping_add(2));
+            used_ssrcs.push(fec_ssrc);
             Some(NegotiatedVideoFec::FlexFec {
                 payload_type,
-                ssrc: super::alloc_distinct_ssrc(&used_ssrcs, ssrc.wrapping_add(2)),
+                ssrc: fec_ssrc,
                 remote_ssrc: remote_fec_ssrc,
                 repair_window_us,
             })
@@ -200,16 +208,23 @@ impl Answerer<'_> {
         payloads: &[RtpPayload<'_>],
         mid: &str,
         cname: &str,
-    ) -> Option<(NegotiatedTrack<RtpAudioCodec>, Option<NegotiatedAudioFec>)> {
-        let (pt, fmtp) = match_opus(payloads)?;
+        used_ssrcs: &mut Vec<u32>,
+    ) -> WebRtcProtoResult<Option<(NegotiatedTrack<RtpAudioCodec>, Option<NegotiatedAudioFec>)>>
+    {
+        let Some((pt, fmtp)) = match_opus(payloads) else {
+            return Ok(None);
+        };
         let (remote_ssrc, _) = extract_media_ssrcs(media);
-        let audio_fec = match_audio_red(payloads, pt).map(|red_pt| NegotiatedAudioFec { red_pt });
-        Some((
+        let ssrc =
+            super::alloc_distinct_ssrc(used_ssrcs, rand::rng().random_range(100_000..u32::MAX));
+        used_ssrcs.push(ssrc);
+        let audio_fec = match_audio_red(payloads, pt)?.map(|red_pt| NegotiatedAudioFec { red_pt });
+        Ok(Some((
             NegotiatedTrack {
                 mid: mid.to_owned(),
                 payload_type: pt,
                 clock_rate: RtpAudioCodec::Opus.default_clock_rate(),
-                ssrc: rand::rng().random_range(100_000..u32::MAX),
+                ssrc,
                 remote_ssrc,
                 codec: RtpAudioCodec::Opus,
                 fmtp,
@@ -220,7 +235,7 @@ impl Answerer<'_> {
                 simulcast_layers: Vec::new(),
             },
             audio_fec,
-        ))
+        )))
     }
 
     fn respond(
@@ -257,6 +272,7 @@ impl Answerer<'_> {
         let mut accepted_count = 0usize;
         let (mut missing_video, mut missing_audio) = (false, false);
         let mut all_rtcp_rsize = true;
+        let mut used_ssrcs = Vec::new();
         let direction = match self {
             Self::WhepServer(_) => MediaDirection::SendOnly,
             Self::WhipServer | Self::WhepClient => MediaDirection::RecvOnly,
@@ -282,7 +298,7 @@ impl Answerer<'_> {
             if media.media_line.media_type == SDPMediaType::Application {
                 if active
                     && datachannel.is_none()
-                    && super::bundle_contains_mid(offer, &mid)
+                    && super::bundle_contains_mid(offer, &mid)?
                     && matches!(media.media_line.protocol, SDPMediaProtocol::UdpDtlsSctp)
                     && media
                         .media_line
@@ -325,14 +341,15 @@ impl Answerer<'_> {
                     None
                 }
                 (SDPMediaType::Video, Some(payloads)) if has_video && video.is_none() => self
-                    .video(media, payloads, &mid, &local.cname)?
+                    .video(media, payloads, &mid, &local.cname, &mut used_ssrcs)?
                     .map(|(track, vf)| {
                         video = Some(track.clone());
                         video_fec = vf;
                         (track.map_codec(RtpCodec::Video), vf, None)
                     }),
                 (SDPMediaType::Audio, Some(payloads)) if has_audio && audio.is_none() => {
-                    let selected = self.audio(media, payloads, &mid, &local.cname);
+                    let selected =
+                        self.audio(media, payloads, &mid, &local.cname, &mut used_ssrcs)?;
                     // RFC 9725 §4.4.3. Do not create a video-only WHIP
                     // publication when the requested audio is unsupported.
                     if selected.is_none()
@@ -410,7 +427,7 @@ impl Answerer<'_> {
             }
         }
         super::validate_bundle(video.as_ref(), audio.as_ref(), video_fec, audio_fec)?;
-        if video.is_none() && audio.is_none() && datachannel.is_none() {
+        if video.is_none() && audio.is_none() {
             if missing_video || missing_audio {
                 return Err(WebRtcProtoError::NoCompatibleWhepTracks {
                     video: missing_video,

@@ -120,6 +120,11 @@ impl FecReceiver {
 
     /// Record an incoming primary media packet and retry pending parity packets for recovery.
     pub fn on_media_packet(&mut self, pkt: &RtpTrivialPacket) -> Vec<RtpTrivialPacket> {
+        if let Some(expected_ssrc) = self.media_ssrc
+            && pkt.header.ssrc != expected_ssrc
+        {
+            return Vec::new();
+        }
         self.cache_media(pkt);
         self.retry_pending()
     }
@@ -132,6 +137,13 @@ impl FecReceiver {
         red_pkt: &RtpTrivialPacket,
         ulpfec_pt: Option<u8>,
     ) -> Result<(Option<RtpTrivialPacket>, Vec<RtpTrivialPacket>), RtpError> {
+        if let Some(expected_ssrc) = self.media_ssrc
+            && red_pkt.header.ssrc != expected_ssrc
+        {
+            return Err(RtpError::FecPacket(
+                "RED SSRC does not match expected media SSRC",
+            ));
+        }
         let (primary, redundant) = unwrap_red_packet(red_pkt)?;
         let mut recovered = Vec::new();
         let primary_pt = primary.header.payload_type();
@@ -156,6 +168,14 @@ impl FecReceiver {
             } else {
                 media_blocks.push((block_pt, ts_offset, payload));
             }
+        }
+        if !media_blocks.is_empty() {
+            let red_bytes: u64 = media_blocks
+                .iter()
+                .map(|(_, _, p)| 4u64.saturating_add(p.len() as u64))
+                .sum();
+            self.stats.fec_packets_rx = self.stats.fec_packets_rx.saturating_add(1);
+            self.stats.fec_bytes_rx = self.stats.fec_bytes_rx.saturating_add(red_bytes);
         }
         // Reconstruct any missing redundant media blocks in reverse distance order.
         let red_len = media_blocks.len();
@@ -202,11 +222,6 @@ impl FecReceiver {
                 .build();
             let rec_pkt = RtpTrivialPacket::new(hdr, payload);
             self.cache_media(&rec_pkt);
-            self.stats.fec_packets_rx = self.stats.fec_packets_rx.saturating_add(1);
-            self.stats.fec_bytes_rx = self
-                .stats
-                .fec_bytes_rx
-                .saturating_add(rec_pkt.payload.len() as u64);
             self.stats.fec_repaired_pkts = self.stats.fec_repaired_pkts.saturating_add(1);
             recovered.push(rec_pkt);
         }
@@ -272,6 +287,22 @@ impl FecReceiver {
         if !allowed_ssrcs.is_empty() && !allowed_ssrcs.contains(&fec.protected_ssrc) {
             return Err(RtpError::FecPacket(
                 "FlexFEC protected_ssrc does not match any known media layer",
+            ));
+        }
+        self.on_flexfec_decoded(fec, raw_len)
+    }
+
+    /// Process an already-decoded RFC 8627 `FlexFEC-03` packet bound to this receiver's media SSRC.
+    pub fn on_flexfec_decoded(
+        &mut self,
+        fec: FlexFecPacket,
+        raw_len: u64,
+    ) -> Result<Vec<RtpTrivialPacket>, RtpError> {
+        if let Some(expected_ssrc) = self.media_ssrc
+            && fec.protected_ssrc != expected_ssrc
+        {
+            return Err(RtpError::FecPacket(
+                "FlexFEC protected_ssrc does not match receiver media SSRC",
             ));
         }
         self.stats.fec_packets_rx = self.stats.fec_packets_rx.saturating_add(1);
@@ -724,5 +755,43 @@ mod tests {
                 .unwrap();
         let bad_pkt = mk(0x1111, 116, 11, 93_000, false, &bad_payload);
         assert!(rx.on_red_packet(&bad_pkt, Some(117)).is_err());
+    }
+
+    #[test]
+    fn fec_receiver_isolates_ssrc_and_distinguishes_parity_vs_repaired_stats() {
+        let mut rx = FecReceiver::new(Some(0x1111)).with_media_pt(96);
+        let a0 = mk(0x1111, 96, 10, 90_000, false, b"a0");
+        let a1 = mk(0x1111, 96, 11, 90_000, true, b"a1");
+        let b0 = mk(0x2222, 96, 10, 12_000, false, b"b0");
+        let b_red_payload =
+            rtp_formats::codec::red::RedPacket::encode_blocks(&[(96, 3_000, b"b0")], 96, b"b1")
+                .unwrap();
+        let b_red = mk(0x2222, 116, 11, 15_000, false, &b_red_payload);
+
+        assert!(rx.on_media_packet(&b0).is_empty());
+        assert!(rx.on_red_packet(&b_red, None).is_err());
+        assert!(rx.on_media_packet(&a0).is_empty());
+        let fec_a = generate_flexfec(0x1111, &[&a0, &a1]).unwrap();
+        let rec = rx.on_flexfec_decoded(fec_a, 42).unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].header.ssrc, 0x1111);
+        assert_eq!(rec[0].payload.as_ref(), b"a1");
+        assert_eq!(rx.stats().fec_packets_rx, 1);
+        assert_eq!(rx.stats().fec_bytes_rx, 42);
+        assert_eq!(rx.stats().fec_repaired_pkts, 1);
+
+        // Audio RED carrying 2 redundant blocks counts 1 parity packet when repairing 2 packets.
+        let mut arx = FecReceiver::new(Some(0x3333)).with_media_pt(111);
+        let red_payload = rtp_formats::codec::red::RedPacket::encode_blocks(
+            &[(111, 1920, b"f0"), (111, 960, b"f1")],
+            111,
+            b"f2",
+        )
+        .unwrap();
+        let red_pkt = mk(0x3333, 63, 12, 49_920, false, &red_payload);
+        let (_, rec_audio) = arx.on_red_packet(&red_pkt, None).unwrap();
+        assert_eq!(rec_audio.len(), 2);
+        assert_eq!(arx.stats().fec_packets_rx, 1);
+        assert_eq!(arx.stats().fec_repaired_pkts, 2);
     }
 }

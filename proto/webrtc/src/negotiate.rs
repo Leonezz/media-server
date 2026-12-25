@@ -108,6 +108,7 @@ pub struct NegotiatedSimulcastLayer {
     pub max_br: Option<u64>,
     pub ssrc: Option<u32>,
     pub rtx_ssrc: Option<u32>,
+    pub fec_ssrc: Option<u32>,
 }
 
 impl fmt::Debug for NegotiatedSimulcastLayer {
@@ -469,9 +470,19 @@ pub(super) fn parse_datachannel_attrs(
     for attr in &media.attributes {
         match attr.name() {
             "sctp-port" => {
+                if port.is_some() {
+                    return Err(crate::errors::WebRtcProtoError::Negotiation(
+                        "duplicate a=sctp-port attribute".into(),
+                    ));
+                }
                 port = Some(SctpPort::try_from_attr(attr)?.0);
             }
             "max-message-size" => {
+                if max_size.is_some() {
+                    return Err(crate::errors::WebRtcProtoError::Negotiation(
+                        "duplicate a=max-message-size attribute".into(),
+                    ));
+                }
                 max_size = Some(MaxMessageSize::try_from_attr(attr)?.0);
             }
             _ => {}
@@ -483,21 +494,25 @@ pub(super) fn parse_datachannel_attrs(
     ))
 }
 
-pub(super) fn bundle_contains_mid(sdp: &sdp_formats::session::Sdp, mid: &str) -> bool {
+pub(super) fn bundle_contains_mid(
+    sdp: &sdp_formats::session::Sdp,
+    mid: &str,
+) -> crate::errors::WebRtcProtoResult<bool> {
     use sdp_formats::attributes::extension::SdpAttributeExtension;
     use webrtc_formats::sdp_extension::rfc8843::Group;
     let mut has_bundle = false;
     for attr in &sdp.attributes {
-        if let Ok(group) = Group::try_from_attr(attr)
-            && group.is_bundle()
-        {
-            has_bundle = true;
-            if group.mids.iter().any(|m| m == mid) {
-                return true;
+        if attr.name().eq_ignore_ascii_case("group") {
+            let group = Group::try_from_attr(attr)?;
+            if group.is_bundle() {
+                has_bundle = true;
+                if group.mids.iter().any(|m| m == mid) {
+                    return Ok(true);
+                }
             }
         }
     }
-    !has_bundle
+    Ok(!has_bundle)
 }
 
 fn validate_bundle(

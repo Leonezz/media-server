@@ -3,7 +3,11 @@ use std::{collections::VecDeque, time::Instant};
 
 use codec_common::audio::{AudioConfig, AudioFormat, OpusConfig, SampleFormat};
 use rtp_formats::{
-    codec::opus::{OPUS_RTP_CLOCK_RATE, RtpOpusFmtp, RtpOpusSequencer},
+    codec::{
+        flexfec::FlexFecPacket,
+        opus::{OPUS_RTP_CLOCK_RATE, RtpOpusFmtp, RtpOpusSequencer},
+        red::unwrap_red_packet,
+    },
     header::decode_transport_wide_cc,
     packet::{
         RtpTrivialPacket,
@@ -17,7 +21,7 @@ use rtp_session::{
     twcc::TwccReceiver,
 };
 use stream_center::gop::MediaFrame;
-use wire_codec::WireEncode;
+use wire_codec::{WireDecode, WireEncode};
 use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
 use super::{WebRtcPeerEngine, WebRtcPeerEvent, tracks::InboundVideoLayer};
@@ -32,8 +36,9 @@ pub(super) struct WhipIngress {
     pub(super) video_layers: Vec<InboundVideoLayer>,
     pub(super) remote_video_ssrc: Option<u32>,
     pub(super) remote_audio_ssrc: Option<u32>,
-    pub(super) video_fec_rx: Option<FecReceiver>,
+    pub(super) has_video_fec: bool,
     pub(super) audio_fec_rx: Option<FecReceiver>,
+    pub(super) fec_failures: FailureCount,
     pub(super) twcc_receiver: TwccReceiver,
     audio: Option<(RtpOpusSequencer, rtp_adapter::RtpMediaClock)>,
     rejected_audio: FailureCount,
@@ -90,6 +95,8 @@ impl WhipIngress {
         events: &mut VecDeque<WebRtcPeerEvent>,
     ) -> Self {
         let mut video_layers = Vec::new();
+        let has_video_fec =
+            negotiated.role == SessionRole::WhipPublish && negotiated.video_fec.is_some();
         if negotiated.role == SessionRole::WhipPublish {
             if let Some(v) = &negotiated.video {
                 if v.simulcast_layers.is_empty() {
@@ -100,6 +107,7 @@ impl WhipIngress {
                         None,
                         v.remote_ssrc,
                         v.rtx.and_then(|rtx| rtx.remote_ssrc),
+                        has_video_fec,
                     ));
                 } else {
                     for (idx, layer) in v.simulcast_layers.iter().enumerate() {
@@ -110,13 +118,14 @@ impl WhipIngress {
                             Some(layer.rid.clone()),
                             layer.ssrc,
                             layer.rtx_ssrc,
+                            has_video_fec,
                         ));
                     }
                 }
                 for ssrc in video_layers.iter().filter_map(|layer| layer.primary_ssrc) {
                     mux.add_track(ssrc, 90_000, 2_000_000, None, 256);
                     mux.set_track_codec(ssrc, v.payload_type, v.codec.as_sdp_name());
-                    if negotiated.video_fec.is_some() {
+                    if has_video_fec {
                         mux.set_nack_holdoff(ssrc, FEC_NACK_HOLDOFF);
                     }
                 }
@@ -144,16 +153,7 @@ impl WhipIngress {
             video_layers,
             remote_video_ssrc: negotiated.video.as_ref().and_then(|v| v.remote_ssrc),
             remote_audio_ssrc: negotiated.audio.as_ref().and_then(|a| a.remote_ssrc),
-            video_fec_rx: (negotiated.role == SessionRole::WhipPublish
-                && negotiated.video_fec.is_some())
-            .then(|| {
-                let mut rx =
-                    FecReceiver::new(negotiated.video.as_ref().and_then(|v| v.remote_ssrc));
-                if let Some(v) = &negotiated.video {
-                    rx.set_media_pt(v.payload_type);
-                }
-                rx
-            }),
+            has_video_fec,
             audio_fec_rx: (negotiated.role == SessionRole::WhipPublish
                 && negotiated.audio_fec.is_some())
             .then(|| {
@@ -164,6 +164,7 @@ impl WhipIngress {
                 }
                 rx
             }),
+            fec_failures: FailureCount::default(),
             twcc_receiver: TwccReceiver::with_epoch(now),
             audio: None,
             rejected_audio: FailureCount::default(),
@@ -296,6 +297,7 @@ impl WebRtcPeerEngine {
                 layer.layer_id.clone(),
                 Some(ssrc),
                 None,
+                self.ingress.has_video_fec,
             );
         }
         layer.primary_ssrc = Some(ssrc);
@@ -326,6 +328,7 @@ impl WebRtcPeerEngine {
                     Some(rid.to_owned()),
                     Some(ssrc),
                     None,
+                    self.ingress.has_video_fec,
                 ));
                 return Some(new_idx);
             }
@@ -388,85 +391,177 @@ impl WebRtcPeerEngine {
 
         let pt = pkt.header.payload_type();
 
-        // Route inbound FlexFEC-03 repair packets before primary media matching.
+        // Route inbound FlexFEC-03 repair packets to the matching per-layer FecReceiver.
         if let Some(NegotiatedVideoFec::FlexFec { payload_type, .. }) = self.negotiated.video_fec
             && pt == payload_type
-            && let Some(fec_rx) = self.ingress.video_fec_rx.as_mut()
+            && self.ingress.has_video_fec
         {
-            let allowed_ssrcs: Vec<u32> = self
+            let fec = match FlexFecPacket::decode_exact(pkt.payload.clone()) {
+                Ok(fec) => fec,
+                Err(error) => {
+                    if let Some(count) = self.ingress.fec_failures.record() {
+                        log_failure!(
+                            WARN,
+                            "whip.fec",
+                            &error,
+                            error.diagnostic_or("rtp.fec_packet"),
+                            "WHIP dropped malformed FlexFEC packet",
+                            ssrc = pkt.header.ssrc,
+                            pt = pt,
+                            sequence = pkt.header.sequence_number,
+                            count = count
+                        );
+                    }
+                    return;
+                }
+            };
+            let protected_ssrc = fec.protected_ssrc;
+            let Some(layer_idx) = self
                 .ingress
                 .video_layers
                 .iter()
-                .filter_map(|l| l.primary_ssrc)
-                .collect();
-            if allowed_ssrcs.is_empty() {
-                return;
-            }
-            if let Ok(recovered) = fec_rx.on_flexfec_packet_for(&pkt, &allowed_ssrcs) {
-                if let Some(local_v_ssrc) = self.negotiated.video.as_ref().map(|v| v.ssrc) {
-                    self.mux_engine
-                        .record_fec_rx(local_v_ssrc, pkt.encoded_len() as u64, 0);
+                .position(|l| l.primary_ssrc == Some(protected_ssrc))
+            else {
+                let any_bound = self
+                    .ingress
+                    .video_layers
+                    .iter()
+                    .any(|l| l.primary_ssrc.is_some());
+                if any_bound && let Some(count) = self.ingress.fec_failures.record() {
+                    tracing::warn!(
+                        operation = "whip.fec",
+                        code = "rtp.fec_unknown_ssrc",
+                        protected_ssrc,
+                        pt,
+                        sequence = pkt.header.sequence_number,
+                        count,
+                        "WHIP dropped FlexFEC packet for unknown media SSRC"
+                    );
                 }
-                for rec in recovered {
-                    let rec_ssrc = rec.header.ssrc;
-                    let rec_seq = rec.header.sequence_number;
-                    if let Some(layer_idx) = self
-                        .ingress
-                        .video_layers
-                        .iter()
-                        .position(|l| l.primary_ssrc == Some(rec_ssrc))
-                    {
-                        let local_rx_ssrc = self.ingress.video_layers[layer_idx].local_rx_ssrc;
+                return;
+            };
+            let local_rx_ssrc = self.ingress.video_layers[layer_idx].local_rx_ssrc;
+            let raw_len = pkt.encoded_len() as u64;
+            let Some(fec_rx) = self.ingress.video_layers[layer_idx].fec_rx.as_mut() else {
+                return;
+            };
+            match fec_rx.on_flexfec_decoded(fec, raw_len) {
+                Ok(recovered) => {
+                    self.mux_engine
+                        .record_fec_packet_rx(local_rx_ssrc, 1, raw_len);
+                    for rec in recovered {
+                        let rec_ssrc = rec.header.ssrc;
+                        let rec_seq = rec.header.sequence_number;
                         self.mux_engine
                             .mark_fec_repaired(local_rx_ssrc, rec_ssrc, rec_seq);
                         self.obs.on_fec_recovered(1);
                         self.push_layer_rtp_packet(now, layer_idx, rec);
                     }
                 }
+                Err(error) => {
+                    if let Some(count) = self.ingress.fec_failures.record() {
+                        log_failure!(
+                            WARN,
+                            "whip.fec",
+                            &error,
+                            error.diagnostic_or("rtp.fec_packet"),
+                            "WHIP rejected FlexFEC packet",
+                            ssrc = pkt.header.ssrc,
+                            protected_ssrc = protected_ssrc,
+                            pt = pt,
+                            sequence = pkt.header.sequence_number,
+                            count = count
+                        );
+                    }
+                }
             }
             return;
         }
 
-        // Unwrap inbound video RED/ULPFEC when negotiated.
+        // Unwrap inbound video RED/ULPFEC per media layer when negotiated.
         let mut red_video_recovered = Vec::new();
         let pkt = if let Some(NegotiatedVideoFec::RedUlpFec { red_pt, ulpfec_pt }) =
             self.negotiated.video_fec
             && pt == red_pt
-            && let Some(fec_rx) = self.ingress.video_fec_rx.as_mut()
+            && self.ingress.has_video_fec
         {
-            match fec_rx.on_red_packet(&pkt, Some(ulpfec_pt)) {
-                Ok((primary, recovered)) => {
-                    red_video_recovered = recovered;
-                    let Some(primary) = primary else {
-                        if let Some(local_v_ssrc) = self.negotiated.video.as_ref().map(|v| v.ssrc) {
-                            self.mux_engine.record_fec_rx(
-                                local_v_ssrc,
-                                pkt.encoded_len() as u64,
-                                0,
+            let layer_idx = match self
+                .ingress
+                .video_layers
+                .iter()
+                .position(|l| l.primary_ssrc == Some(pkt.header.ssrc))
+            {
+                Some(idx) => idx,
+                None => {
+                    // Validate RED syntax before binding an unknown SSRC to a layer.
+                    if let Err(error) = unwrap_red_packet(&pkt) {
+                        if let Some(count) = self.ingress.fec_failures.record() {
+                            log_failure!(
+                                WARN,
+                                "whip.fec",
+                                &error,
+                                error.diagnostic_or("rtp.fec_packet"),
+                                "WHIP dropped malformed video RED packet",
+                                ssrc = pkt.header.ssrc,
+                                pt = pt,
+                                sequence = pkt.header.sequence_number,
+                                count = count
                             );
                         }
+                        return;
+                    }
+                    let Some(idx) =
+                        self.resolve_primary_layer_index(pkt.header.ssrc, header_rid.as_deref())
+                    else {
+                        return;
+                    };
+                    idx
+                }
+            };
+            let local_rx_ssrc = self.ingress.video_layers[layer_idx].local_rx_ssrc;
+            let Some(fec_rx) = self.ingress.video_layers[layer_idx].fec_rx.as_mut() else {
+                return;
+            };
+            let before = fec_rx.stats();
+            match fec_rx.on_red_packet(&pkt, Some(ulpfec_pt)) {
+                Ok((primary, recovered)) => {
+                    let after = fec_rx.stats();
+                    let pkt_delta = after.fec_packets_rx.saturating_sub(before.fec_packets_rx);
+                    let byte_delta = after.fec_bytes_rx.saturating_sub(before.fec_bytes_rx);
+                    if pkt_delta > 0 {
+                        self.mux_engine
+                            .record_fec_packet_rx(local_rx_ssrc, pkt_delta, byte_delta);
+                    }
+                    red_video_recovered = recovered;
+                    let Some(primary) = primary else {
                         for rec in red_video_recovered {
                             let rec_ssrc = rec.header.ssrc;
                             let rec_seq = rec.header.sequence_number;
-                            if let Some(layer_idx) = self
-                                .ingress
-                                .video_layers
-                                .iter()
-                                .position(|l| l.primary_ssrc == Some(rec_ssrc))
-                            {
-                                let local_rx_ssrc =
-                                    self.ingress.video_layers[layer_idx].local_rx_ssrc;
-                                self.mux_engine
-                                    .mark_fec_repaired(local_rx_ssrc, rec_ssrc, rec_seq);
-                                self.obs.on_fec_recovered(1);
-                                self.push_layer_rtp_packet(now, layer_idx, rec);
-                            }
+                            self.mux_engine
+                                .mark_fec_repaired(local_rx_ssrc, rec_ssrc, rec_seq);
+                            self.obs.on_fec_recovered(1);
+                            self.push_layer_rtp_packet(now, layer_idx, rec);
                         }
                         return;
                     };
                     primary
                 }
-                Err(_) => return,
+                Err(error) => {
+                    if let Some(count) = self.ingress.fec_failures.record() {
+                        log_failure!(
+                            WARN,
+                            "whip.fec",
+                            &error,
+                            error.diagnostic_or("rtp.fec_packet"),
+                            "WHIP dropped malformed video RED/ULPFEC packet",
+                            ssrc = pkt.header.ssrc,
+                            pt = pt,
+                            sequence = pkt.header.sequence_number,
+                            count = count
+                        );
+                    }
+                    return;
+                }
             }
         } else {
             pkt
@@ -477,14 +572,40 @@ impl WebRtcPeerEngine {
             && pkt.header.payload_type() == af.red_pt
             && let Some(fec_rx) = self.ingress.audio_fec_rx.as_mut()
         {
-            let Ok((primary, recovered)) = fec_rx.on_red_packet(&pkt, None) else {
-                return;
+            let before = fec_rx.stats();
+            let (primary, recovered) = match fec_rx.on_red_packet(&pkt, None) {
+                Ok(out) => out,
+                Err(error) => {
+                    if let Some(count) = self.ingress.fec_failures.record() {
+                        log_failure!(
+                            WARN,
+                            "whip.fec",
+                            &error,
+                            error.diagnostic_or("rtp.fec_packet"),
+                            "WHIP dropped malformed audio RED packet",
+                            ssrc = pkt.header.ssrc,
+                            pt = pkt.header.payload_type(),
+                            sequence = pkt.header.sequence_number,
+                            count = count
+                        );
+                    }
+                    return;
+                }
             };
+            let after = fec_rx.stats();
+            let pkt_delta = after.fec_packets_rx.saturating_sub(before.fec_packets_rx);
+            let byte_delta = after.fec_bytes_rx.saturating_sub(before.fec_bytes_rx);
             if let Some(local_a_ssrc) = self.negotiated.audio.as_ref().map(|a| a.ssrc) {
-                for rec in recovered {
+                if pkt_delta > 0 {
                     self.mux_engine
-                        .record_fec_rx(local_a_ssrc, rec.payload.len() as u64, 1);
-                    self.obs.on_fec_recovered(1);
+                        .record_fec_packet_rx(local_a_ssrc, pkt_delta, byte_delta);
+                }
+                if !recovered.is_empty() {
+                    let count = recovered.len() as u64;
+                    self.mux_engine.record_fec_repaired(local_a_ssrc, count);
+                    self.obs.on_fec_recovered(count);
+                }
+                for rec in recovered {
                     self.ingress.receive_audio(now, rec, &mut self.events);
                 }
                 if let Some(prim) = primary {
@@ -576,7 +697,7 @@ impl WebRtcPeerEngine {
                     let _ = self.mux_engine.on_incoming_rtp(&b, now);
                 }
             }
-            if let Some(fec_rx) = self.ingress.video_fec_rx.as_mut() {
+            if let Some(fec_rx) = self.ingress.video_layers[layer_idx].fec_rx.as_mut() {
                 red_video_recovered.extend(fec_rx.on_media_packet(&pkt));
             }
             for rec in red_video_recovered {
@@ -716,8 +837,9 @@ mod tests {
             video_layers: vec![],
             remote_video_ssrc: None,
             remote_audio_ssrc: Some(42),
-            video_fec_rx: None,
+            has_video_fec: false,
             audio_fec_rx: None,
+            fec_failures: FailureCount::default(),
             twcc_receiver: TwccReceiver::with_epoch(now),
             audio: None,
             rejected_audio: FailureCount::default(),
@@ -805,5 +927,266 @@ mod tests {
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].get_sequence_number(), 6);
         assert!(sequencer.try_dump().is_empty());
+    }
+
+    #[test]
+    fn simulcast_fec_isolates_layers_sharing_seq_numbers_avoids_double_count_and_logs_malformed() {
+        use rtp_formats::{
+            codec::{flexfec::generate_flexfec, red::wrap_red_packet, ulpfec::generate_ulpfec},
+            header::{PayloadType, RtpHeaderBuilder},
+            payload_types::RtpVideoCodec,
+        };
+        use webrtc_formats::sdp_extension::rfc8830::MsidSemantic;
+
+        use crate::{
+            cert::ServerCertificate,
+            engine::WebRtcPeerEngine,
+            ice::{IceAgent, IceAgentConfig, IceRole},
+            negotiate::{
+                NegotiatedAudioFec, NegotiatedExtMap, NegotiatedSimulcastLayer, NegotiatedTrack,
+                NegotiatedVideoFec,
+            },
+            obs::WebRtcSessionObs,
+            types::IceMode,
+        };
+        use rtp_formats::payload_types::RtpAudioCodec;
+        use rtp_session::clock::ClockAnchor;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let vp8_key = |tag: u8| {
+            Bytes::from(vec![
+                0x10, 0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00, tag,
+            ])
+        };
+        let mk_pkt = |ssrc, pt: u8, seq, ts, marker, payload: Bytes| {
+            RtpTrivialPacket::new(
+                RtpHeaderBuilder::new(PayloadType::try_from(pt).unwrap())
+                    .ssrc(ssrc)
+                    .sequence_number(seq)
+                    .timestamp(ts)
+                    .marker(marker)
+                    .build(),
+                payload,
+            )
+        };
+
+        for use_flex in [true, false] {
+            let t0 = Instant::now();
+            let anchor = ClockAnchor::new(t0, UNIX_EPOCH + Duration::from_secs(1_750_000_000));
+            let cert = ServerCertificate::generate().unwrap();
+            let ice = IceAgent::new(t0, IceAgentConfig::default());
+            let video_fec = if use_flex {
+                NegotiatedVideoFec::FlexFec {
+                    payload_type: 118,
+                    ssrc: 0x9000,
+                    remote_ssrc: Some(0x9001),
+                    repair_window_us: 200_000,
+                }
+            } else {
+                NegotiatedVideoFec::RedUlpFec {
+                    red_pt: 116,
+                    ulpfec_pt: 117,
+                }
+            };
+            let negotiated = crate::negotiate::NegotiatedSession {
+                role: SessionRole::WhipPublish,
+                remote_ufrag: "u".into(),
+                remote_pwd: "p".into(),
+                remote_fingerprint: None,
+                remote_candidates: vec![],
+                dtls_setup: webrtc_formats::sdp_extension::rfc8122::SetupRole::Passive,
+                transport_cc: false,
+                rtcp_rsize: true,
+                extmap: NegotiatedExtMap::default(),
+                msid_semantic: MsidSemantic::wms_empty(),
+                video: Some(NegotiatedTrack {
+                    mid: "0".into(),
+                    payload_type: 96,
+                    clock_rate: 90_000,
+                    ssrc: 0x5000,
+                    remote_ssrc: Some(0x1111),
+                    codec: RtpVideoCodec::Vp8,
+                    fmtp: None,
+                    rtx: None,
+                    msids: vec![],
+                    rids: vec![],
+                    simulcast: None,
+                    simulcast_layers: vec![
+                        NegotiatedSimulcastLayer {
+                            rid: "l".into(),
+                            paused: false,
+                            max_width: None,
+                            max_height: None,
+                            max_br: None,
+                            ssrc: Some(0x1111),
+                            rtx_ssrc: None,
+                            fec_ssrc: use_flex.then_some(0x9001),
+                        },
+                        NegotiatedSimulcastLayer {
+                            rid: "h".into(),
+                            paused: false,
+                            max_width: None,
+                            max_height: None,
+                            max_br: None,
+                            ssrc: Some(0x2222),
+                            rtx_ssrc: None,
+                            fec_ssrc: use_flex.then_some(0x9002),
+                        },
+                    ],
+                }),
+                audio: Some(NegotiatedTrack {
+                    mid: "1".into(),
+                    payload_type: 111,
+                    clock_rate: 48_000,
+                    ssrc: 0x6000,
+                    remote_ssrc: Some(0x3333),
+                    codec: RtpAudioCodec::Opus,
+                    fmtp: None,
+                    rtx: None,
+                    msids: vec![],
+                    rids: vec![],
+                    simulcast: None,
+                    simulcast_layers: vec![],
+                }),
+                video_fec: Some(video_fec),
+                audio_fec: Some(NegotiatedAudioFec { red_pt: 63 }),
+                datachannel: None,
+                answer_sdp: String::new(),
+            };
+            let hub = observability::ObservabilityHub::noop();
+            let obs = WebRtcSessionObs::register(
+                &hub,
+                "sim-fec".into(),
+                "live/sim".into(),
+                IceMode::Lite,
+                IceRole::Controlled,
+                &negotiated,
+                &[],
+                8080,
+            );
+            let mut engine = WebRtcPeerEngine::new(
+                "sim-fec".into(),
+                anchor,
+                ice,
+                cert.dtls_cert,
+                negotiated,
+                (vec![], None),
+                obs,
+            )
+            .unwrap();
+            while engine.pop_event().is_some() {}
+
+            // Both layers share identical seq numbers (10, 11, 12) and timestamps; seq 11 is lost on both!
+            let l0 = mk_pkt(0x1111, 96, 10, 90_000, true, vp8_key(0x10));
+            let l1 = mk_pkt(0x1111, 96, 11, 93_000, true, vp8_key(0x12));
+            let l2 = mk_pkt(0x1111, 96, 12, 96_000, true, vp8_key(0x14));
+            let h0 = mk_pkt(0x2222, 96, 10, 90_000, true, vp8_key(0x20));
+            let h1 = mk_pkt(0x2222, 96, 11, 93_000, true, vp8_key(0x22));
+            let h2 = mk_pkt(0x2222, 96, 12, 96_000, true, vp8_key(0x24));
+
+            for p in [l0.clone(), h0.clone(), l2.clone(), h2.clone()] {
+                let raw = p.encode_to_bytes().unwrap();
+                let _ = engine.mux_engine.on_incoming_rtp(&raw, t0).unwrap();
+                engine.handle_incoming_whip_rtp(t0, p);
+            }
+
+            if use_flex {
+                let fec_l = generate_flexfec(0x1111, &[&l0, &l1, &l2])
+                    .unwrap()
+                    .encode_to_bytes()
+                    .unwrap();
+                let fec_h = generate_flexfec(0x2222, &[&h0, &h1, &h2])
+                    .unwrap()
+                    .encode_to_bytes()
+                    .unwrap();
+                engine.handle_incoming_whip_rtp(t0, mk_pkt(0x9001, 118, 1, 96_000, false, fec_l));
+                engine.handle_incoming_whip_rtp(t0, mk_pkt(0x9002, 118, 1, 96_000, false, fec_h));
+                // Send malformed FlexFEC packet.
+                engine.handle_incoming_whip_rtp(
+                    t0,
+                    mk_pkt(0x9001, 118, 2, 96_000, false, Bytes::from_static(&[0xFF])),
+                );
+            } else {
+                let ulp_l = generate_ulpfec(&[&l0, &l1, &l2])
+                    .unwrap()
+                    .encode_to_bytes()
+                    .unwrap();
+                let ulp_h = generate_ulpfec(&[&h0, &h1, &h2])
+                    .unwrap()
+                    .encode_to_bytes()
+                    .unwrap();
+                let red_l = wrap_red_packet(
+                    &mk_pkt(0x1111, 117, 13, 96_000, false, ulp_l),
+                    PayloadType::try_from(116).unwrap(),
+                    &[],
+                )
+                .unwrap();
+                let red_h = wrap_red_packet(
+                    &mk_pkt(0x2222, 117, 13, 96_000, false, ulp_h),
+                    PayloadType::try_from(116).unwrap(),
+                    &[],
+                )
+                .unwrap();
+                engine.handle_incoming_whip_rtp(t0, red_l);
+                engine.handle_incoming_whip_rtp(t0, red_h);
+                // Send malformed video RED packet.
+                engine.handle_incoming_whip_rtp(
+                    t0,
+                    mk_pkt(0x1111, 116, 14, 96_000, false, Bytes::from_static(&[0x80])),
+                );
+            }
+            // Send malformed audio RED packet.
+            engine.handle_incoming_whip_rtp(
+                t0,
+                mk_pkt(0x3333, 63, 1, 48_000, false, Bytes::from_static(&[0x80])),
+            );
+
+            let mut recovered_by_layer: Vec<(Option<String>, u8)> = Vec::new();
+            while let Some(ev) = engine.pop_event() {
+                if let WebRtcPeerEvent::IngressMediaFrame(MediaFrame::Video {
+                    frame_info,
+                    payload: codec_common::video::VideoFrameUnit::Vp8 { frame },
+                }) = ev
+                {
+                    recovered_by_layer.push((frame_info.layer_id, *frame.last().unwrap()));
+                }
+            }
+            assert!(
+                recovered_by_layer.contains(&(Some("l".into()), 0x12)),
+                "layer l failed to recover exact payload (flex={use_flex}): {recovered_by_layer:?}"
+            );
+            assert!(
+                recovered_by_layer.contains(&(Some("h".into()), 0x22)),
+                "layer h failed to recover exact payload (flex={use_flex}): {recovered_by_layer:?}"
+            );
+
+            // Verify zero double-counting: 1 parity packet rx and 1 repaired packet per layer!
+            for layer in &engine.ingress.video_layers {
+                let snap = engine
+                    .mux_engine
+                    .inspect_inbound_track(layer.local_rx_ssrc, layer.primary_ssrc, t0)
+                    .unwrap();
+                assert_eq!(snap.fec_packets_rx, 1, "flex={use_flex} rid={}", layer.rid);
+                assert_eq!(
+                    snap.fec_repaired_pkts, 1,
+                    "flex={use_flex} rid={}",
+                    layer.rid
+                );
+            }
+        }
+        let output = logs.contents();
+        assert!(output.contains("whip.fec"), "{output}");
+        assert!(output.contains("malformed FlexFEC"), "{output}");
+        assert!(output.contains("malformed video RED"), "{output}");
+        assert!(output.contains("malformed audio RED"), "{output}");
     }
 }

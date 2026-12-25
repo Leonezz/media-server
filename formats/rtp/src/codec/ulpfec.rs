@@ -280,7 +280,7 @@ pub fn recover_ulpfec(
         if let Some(pkt) = received
             .iter()
             .copied()
-            .find(|p| p.header.sequence_number == seq)
+            .find(|p| p.header.ssrc == media_ssrc && p.header.sequence_number == seq)
         {
             present.push(pkt);
         } else if missing_seq.is_none() {
@@ -446,5 +446,42 @@ mod tests {
             Some(b"0".as_slice())
         );
         assert_eq!(rec.payload.as_ref(), b"alpha");
+    }
+
+    #[test]
+    fn recover_ulpfec_ignores_packets_from_other_ssrcs() {
+        let pt = PayloadType::try_from(96u8).unwrap();
+        let make = |ssrc, seq, ts, data: &'static [u8]| {
+            RtpTrivialPacket::new(
+                RtpHeaderBuilder::new(pt)
+                    .ssrc(ssrc)
+                    .sequence_number(seq)
+                    .timestamp(ts)
+                    .build(),
+                Bytes::from_static(data),
+            )
+        };
+        let a0 = make(0x1111, 10, 1000, b"layer-a-0");
+        let a1 = make(0x1111, 11, 4000, b"layer-a-1");
+        let b0 = make(0x2222, 10, 9999, b"WRONG-SRC");
+        let fec_a = generate_ulpfec(&[&a0, &a1]).unwrap();
+
+        // b0 (wrong SSRC, seq 10) must be ignored, leaving only a1 present so a0 is cleanly recovered.
+        let rec_a0 = recover_ulpfec(&fec_a, 0x1111, &[&b0, &a1])
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_a0.header.ssrc, 0x1111);
+        assert_eq!(rec_a0.header.sequence_number, 10);
+        assert_eq!(rec_a0.header.timestamp, 1000);
+        assert_eq!(rec_a0.payload.as_ref(), b"layer-a-0");
+
+        // With both b0 and a0 present, recovery MUST select a0 and reproduce a1 exactly.
+        let rec = recover_ulpfec(&fec_a, 0x1111, &[&b0, &a0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.header.ssrc, 0x1111);
+        assert_eq!(rec.header.sequence_number, 11);
+        assert_eq!(rec.header.timestamp, 4000);
+        assert_eq!(rec.payload.as_ref(), b"layer-a-1");
     }
 }

@@ -63,8 +63,9 @@ mod ownership;
 
 pub(crate) use data::DataChannelHub;
 pub use data::{
-    DATA_SUBSCRIBER_QUEUE_CAP, MAX_DATA_MESSAGE_BYTES, PublishDataError, SlowDataSubscriberPolicy,
-    TimedDataMessage, TimedDataPayload,
+    DATA_SUBSCRIBER_QUEUE_CAP, MAX_DATA_LABEL_BYTES, MAX_DATA_MESSAGE_BYTES,
+    MAX_DATA_PROTOCOL_BYTES, PublishDataError, SlowDataSubscriberPolicy, TimedDataMessage,
+    TimedDataPayload,
 };
 pub(crate) use negotiation::SubscribeCondition;
 pub use negotiation::{NegotiationSnapshot, RevisionPolicy};

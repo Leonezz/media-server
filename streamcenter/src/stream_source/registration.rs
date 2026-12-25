@@ -165,6 +165,8 @@ impl StreamSource {
             registration,
             frames,
             data_rx,
+            prefer_data_next: false,
+            data_closed: false,
             control: self.subscriber_control_sender.clone(),
             tracks: self.observe_tracks(),
             snapshot,

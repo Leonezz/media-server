@@ -551,6 +551,12 @@ impl WebRtcSession {
                                 report_engine_error(&self.session_id, &mut self.failures.egress, "datachannel_tx", self.engine.is_closed(), err);
                             }
                         }
+                        StreamLoopEvent::SubscribeDataClosed => {
+                            tracing::debug!(
+                                session_id = %self.session_id,
+                                "sidecar data channel closed"
+                            );
+                        }
                     }
                 }
             }
@@ -897,6 +903,7 @@ enum StreamLoopEvent {
     PublishControl(Option<StreamControl>),
     SubscribeFrame(StreamCenterResult<Option<MediaFrame>>),
     SubscribeData(TimedDataMessage),
+    SubscribeDataClosed,
 }
 
 async fn recv_stream_event(handle: &mut StreamHandle) -> StreamLoopEvent {
@@ -910,6 +917,9 @@ async fn recv_stream_event(handle: &mut StreamHandle) -> StreamLoopEvent {
             }
             stream_center::events::SubscriptionEvent::Data(msg) => {
                 StreamLoopEvent::SubscribeData(msg)
+            }
+            stream_center::events::SubscriptionEvent::DataClosed => {
+                StreamLoopEvent::SubscribeDataClosed
             }
         },
     }

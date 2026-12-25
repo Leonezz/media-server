@@ -111,15 +111,26 @@ fn accepted_datachannel(
         {
             continue;
         }
-        let mid = media
+        let mut mids = media
             .attributes
             .iter()
-            .find_map(|a| Mid::try_from_attr(a).ok())
-            .map(|m| m.0);
-        if mid.as_deref().is_some_and(|m| m != offered.mid) {
+            .filter(|a| a.name().eq_ignore_ascii_case("mid"))
+            .map(Mid::try_from_attr);
+        let Some(first_mid) = mids.next() else {
+            return Err(WebRtcProtoError::Negotiation(
+                "accepted datachannel section missing a=mid".into(),
+            ));
+        };
+        let mid = first_mid?.0;
+        if mids.next().is_some() {
+            return Err(WebRtcProtoError::Negotiation(
+                "accepted datachannel section contains duplicate a=mid".into(),
+            ));
+        }
+        if mid != offered.mid {
             continue;
         }
-        if !super::bundle_contains_mid(answer, mid.as_deref().unwrap_or(&offered.mid)) {
+        if !super::bundle_contains_mid(answer, &mid)? {
             continue;
         }
         let (remote_sctp_port, remote_max) = super::parse_datachannel_attrs(
@@ -248,10 +259,10 @@ impl Answer {
             track.fmtp = fmtp;
             audio_fec = match offered_audio_fec {
                 Some(_) => {
-                    match_audio_red(&payloads, pt).map(|red_pt| NegotiatedAudioFec { red_pt })
+                    match_audio_red(&payloads, pt)?.map(|red_pt| NegotiatedAudioFec { red_pt })
                 }
                 None => {
-                    if match_audio_red(&payloads, pt).is_some() {
+                    if match_audio_red(&payloads, pt)?.is_some() {
                         return Err(WebRtcProtoError::Negotiation(
                             "answer negotiated audio RED that was not offered".into(),
                         ));
@@ -275,7 +286,7 @@ impl Answer {
                 "bundled answer sections must agree on a=rtcp-rsize".into(),
             ));
         }
-        if video.is_none() && audio.is_none() && datachannel.is_none() {
+        if video.is_none() && audio.is_none() {
             return Err(WebRtcProtoError::Negotiation(
                 "peer rejected all offered video and audio media tracks".into(),
             ));

@@ -153,9 +153,12 @@ impl RtpTrackEngine {
         self.loss_detector.on_fec_repaired(seq)
     }
 
-    pub(crate) fn record_fec_rx(&mut self, bytes: u64, repaired: u64) {
-        self.fec_packets_rx = self.fec_packets_rx.saturating_add(1);
+    pub(crate) fn record_fec_packet_rx(&mut self, packets: u64, bytes: u64) {
+        self.fec_packets_rx = self.fec_packets_rx.saturating_add(packets);
         self.fec_bytes_rx = self.fec_bytes_rx.saturating_add(bytes);
+    }
+
+    pub(crate) fn record_fec_repaired(&mut self, repaired: u64) {
         self.fec_repaired_pkts = self.fec_repaired_pkts.saturating_add(repaired);
     }
 

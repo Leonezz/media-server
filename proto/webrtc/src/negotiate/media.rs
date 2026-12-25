@@ -33,8 +33,8 @@ use webrtc_formats::sdp_extension::{
 };
 
 use super::{
-    NegotiatedAudioFec, NegotiatedDataChannel, NegotiatedExtMap, NegotiatedTrack,
-    NegotiatedVideoFec,
+    NegotiatedAudioFec, NegotiatedDataChannel, NegotiatedExtMap, NegotiatedSimulcastLayer,
+    NegotiatedTrack, NegotiatedVideoFec,
     codec::{OPUS_FMTP, VIDEO_CODECS, default_video_fmtp},
 };
 
@@ -169,7 +169,7 @@ impl LocalDescription<'_> {
         self.add_candidates(&mut attrs);
         let section = attrs.into_iter().fold(section, SdpMediaBuilder::attribute);
         if let Some(vf) = video_fec {
-            append_video_fec(section, 0, &self.cname, false, vf)
+            append_video_fec(section, 0, &[], &self.cname, false, vf)
         } else {
             section
         }
@@ -252,7 +252,14 @@ impl LocalDescription<'_> {
         let mut section = self.media(track, direction, extensions, bundle_tag);
         let sending = matches!(direction, MediaDirection::SendOnly);
         if let Some(vf) = video_fec {
-            section = append_video_fec(section, track.ssrc, &self.cname, sending, vf);
+            section = append_video_fec(
+                section,
+                track.ssrc,
+                &track.simulcast_layers,
+                &self.cname,
+                sending,
+                vf,
+            );
         }
         if let Some(af) = audio_fec {
             let red_fmtp = RedFmtp {
@@ -408,6 +415,7 @@ fn add_video_codec(
 fn append_video_fec(
     section: SdpMediaBuilder,
     track_ssrc: u32,
+    simulcast_layers: &[NegotiatedSimulcastLayer],
     cname: &str,
     sending: bool,
     vf: NegotiatedVideoFec,
@@ -447,15 +455,33 @@ fn append_video_fec(
                     params: FlexFecFmtp { repair_window_us }.to_string(),
                 }));
             if sending {
-                section
-                    .attribute(
-                        SsrcGroup {
-                            semantics: SsrcGroupSemantics::FecFr,
-                            ssrcs: vec![track_ssrc, ssrc],
+                if simulcast_layers.len() >= 2 {
+                    let mut section = section;
+                    for layer in simulcast_layers {
+                        if let (Some(primary_ssrc), Some(fec_ssrc)) = (layer.ssrc, layer.fec_ssrc) {
+                            section = section
+                                .attribute(
+                                    SsrcGroup {
+                                        semantics: SsrcGroupSemantics::FecFr,
+                                        ssrcs: vec![primary_ssrc, fec_ssrc],
+                                    }
+                                    .into_attr(),
+                                )
+                                .attribute(Ssrc::cname(fec_ssrc, cname).into_attr());
                         }
-                        .into_attr(),
-                    )
-                    .attribute(Ssrc::cname(ssrc, cname).into_attr())
+                    }
+                    section
+                } else {
+                    section
+                        .attribute(
+                            SsrcGroup {
+                                semantics: SsrcGroupSemantics::FecFr,
+                                ssrcs: vec![track_ssrc, ssrc],
+                            }
+                            .into_attr(),
+                        )
+                        .attribute(Ssrc::cname(ssrc, cname).into_attr())
+                }
             } else {
                 section
             }

@@ -9,6 +9,7 @@ use rtp_adapter::engine::RtpIngestOutput;
 use rtp_formats::{header::decode_transport_wide_cc, packet::RtpTrivialPacket};
 use rtp_session::mux::InboundRtxResult;
 use webrtc_proto::negotiate::NegotiatedVideoFec;
+use yams_diagnostics::{Diagnostic, log_failure};
 
 use super::{
     WebRtcClientEngine, WebRtcClientEvent,
@@ -166,18 +167,36 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             && pt == payload_type
             && let (Some(v), Some(video)) = (&self.negotiated.video, &mut rx.video)
             && let Some(fec_rx) = video.fec_rx.as_mut()
-            && let Ok(recovered) = fec_rx.on_flexfec_packet(&rtp_pkt)
         {
-            self.mux_engine
-                .record_fec_rx(v.ssrc, rtp_pkt.encoded_len() as u64, 0);
-            for rec in recovered {
-                self.mux_engine.mark_fec_repaired(
-                    v.ssrc,
-                    rec.header.ssrc,
-                    rec.header.sequence_number,
-                );
-                let out = video.ingest.push_rtp(now, rec)?;
-                video.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
+            match fec_rx.on_flexfec_packet(&rtp_pkt) {
+                Ok(recovered) => {
+                    self.mux_engine
+                        .record_fec_packet_rx(v.ssrc, 1, rtp_pkt.encoded_len() as u64);
+                    for rec in recovered {
+                        self.mux_engine.mark_fec_repaired(
+                            v.ssrc,
+                            rec.header.ssrc,
+                            rec.header.sequence_number,
+                        );
+                        let out = video.ingest.push_rtp(now, rec)?;
+                        video.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
+                    }
+                }
+                Err(error) => {
+                    if let Some(count) = rx.fec_failures.record() {
+                        log_failure!(
+                            WARN,
+                            "whep.fec",
+                            &error,
+                            error.diagnostic_or("rtp.fec_packet"),
+                            "WHEP dropped malformed FlexFEC packet",
+                            ssrc = rtp_pkt.header.ssrc,
+                            pt = pt,
+                            sequence = rtp_pkt.header.sequence_number,
+                            count = count
+                        );
+                    }
+                }
             }
             return Ok(());
         }
@@ -190,13 +209,35 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             && let (Some(v), Some(video)) = (&self.negotiated.video, &mut rx.video)
             && let Some(fec_rx) = video.fec_rx.as_mut()
         {
-            let Ok((primary, recovered)) = fec_rx.on_red_packet(&rtp_pkt, Some(ulpfec_pt)) else {
-                return Ok(());
+            let before = fec_rx.stats();
+            let (primary, recovered) = match fec_rx.on_red_packet(&rtp_pkt, Some(ulpfec_pt)) {
+                Ok(out) => out,
+                Err(error) => {
+                    if let Some(count) = rx.fec_failures.record() {
+                        log_failure!(
+                            WARN,
+                            "whep.fec",
+                            &error,
+                            error.diagnostic_or("rtp.fec_packet"),
+                            "WHEP dropped malformed video RED/ULPFEC packet",
+                            ssrc = rtp_pkt.header.ssrc,
+                            pt = pt,
+                            sequence = rtp_pkt.header.sequence_number,
+                            count = count
+                        );
+                    }
+                    return Ok(());
+                }
             };
+            let after = fec_rx.stats();
+            let pkt_delta = after.fec_packets_rx.saturating_sub(before.fec_packets_rx);
+            let byte_delta = after.fec_bytes_rx.saturating_sub(before.fec_bytes_rx);
+            if pkt_delta > 0 {
+                self.mux_engine
+                    .record_fec_packet_rx(v.ssrc, pkt_delta, byte_delta);
+            }
             video_recovered = recovered;
             let Some(primary) = primary else {
-                self.mux_engine
-                    .record_fec_rx(v.ssrc, rtp_pkt.encoded_len() as u64, 0);
                 for rec in video_recovered {
                     self.mux_engine.mark_fec_repaired(
                         v.ssrc,
@@ -219,12 +260,38 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             && let (Some(a), Some(audio)) = (&self.negotiated.audio, &mut rx.audio)
             && let Some(fec_rx) = audio.fec_rx.as_mut()
         {
-            let Ok((primary, recovered)) = fec_rx.on_red_packet(&rtp_pkt, None) else {
-                return Ok(());
+            let before = fec_rx.stats();
+            let (primary, recovered) = match fec_rx.on_red_packet(&rtp_pkt, None) {
+                Ok(out) => out,
+                Err(error) => {
+                    if let Some(count) = rx.fec_failures.record() {
+                        log_failure!(
+                            WARN,
+                            "whep.fec",
+                            &error,
+                            error.diagnostic_or("rtp.fec_packet"),
+                            "WHEP dropped malformed audio RED packet",
+                            ssrc = rtp_pkt.header.ssrc,
+                            pt = rtp_pkt.header.payload_type(),
+                            sequence = rtp_pkt.header.sequence_number,
+                            count = count
+                        );
+                    }
+                    return Ok(());
+                }
             };
-            for rec in recovered {
+            let after = fec_rx.stats();
+            let pkt_delta = after.fec_packets_rx.saturating_sub(before.fec_packets_rx);
+            let byte_delta = after.fec_bytes_rx.saturating_sub(before.fec_bytes_rx);
+            if pkt_delta > 0 {
                 self.mux_engine
-                    .record_fec_rx(a.ssrc, rec.payload.len() as u64, 1);
+                    .record_fec_packet_rx(a.ssrc, pkt_delta, byte_delta);
+            }
+            if !recovered.is_empty() {
+                self.mux_engine
+                    .record_fec_repaired(a.ssrc, recovered.len() as u64);
+            }
+            for rec in recovered {
                 let out = audio.ingest.push_rtp(now, rec)?;
                 audio.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
             }

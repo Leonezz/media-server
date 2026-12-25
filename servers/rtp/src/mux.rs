@@ -420,14 +420,20 @@ impl RtpMuxedEngine {
             .get_mut(&media_ssrc)
             .is_some_and(|track| track.repair_loss_fec(seq));
         if repaired && let Some(local) = self.tracks.get_mut(&local_ssrc) {
-            local.record_fec_rx(0, 1);
+            local.record_fec_repaired(1);
         }
         repaired
     }
 
-    pub fn record_fec_rx(&mut self, local_ssrc: u32, bytes: u64, repaired: u64) {
+    pub fn record_fec_packet_rx(&mut self, local_ssrc: u32, packets: u64, bytes: u64) {
         if let Some(local) = self.tracks.get_mut(&local_ssrc) {
-            local.record_fec_rx(bytes, repaired);
+            local.record_fec_packet_rx(packets, bytes);
+        }
+    }
+
+    pub fn record_fec_repaired(&mut self, local_ssrc: u32, repaired: u64) {
+        if let Some(local) = self.tracks.get_mut(&local_ssrc) {
+            local.record_fec_repaired(repaired);
         }
     }
 

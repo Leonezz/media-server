@@ -210,19 +210,25 @@ pub(super) fn match_flexfec(
     Ok(None)
 }
 
-pub(super) fn match_audio_red(payloads: &[RtpPayload<'_>], opus_pt: u8) -> Option<u8> {
-    payloads.iter().find_map(|candidate| {
+pub(super) fn match_audio_red(
+    payloads: &[RtpPayload<'_>],
+    opus_pt: u8,
+) -> crate::errors::WebRtcProtoResult<Option<u8>> {
+    for candidate in payloads {
         let map = candidate.map;
         if !map.encoding_name.eq_ignore_ascii_case(SUBTYPE_RED)
             || map.clock_rate != 48_000
             || map.encoding_params != Some(2)
         {
-            return None;
+            continue;
         }
-        let Ok(params) = candidate.fmtp?.params.parse::<RedFmtp>() else {
-            return None;
+        let Some(fmtp) = candidate.fmtp else {
+            continue;
         };
-        (!params.encodings.is_empty() && params.encodings.iter().all(|&pt| pt == opus_pt))
-            .then_some(map.payload_type)
-    })
+        let params = fmtp.params.parse::<RedFmtp>()?;
+        if !params.encodings.is_empty() && params.encodings.iter().all(|&pt| pt == opus_pt) {
+            return Ok(Some(map.payload_type));
+        }
+    }
+    Ok(None)
 }

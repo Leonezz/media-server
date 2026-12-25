@@ -13,6 +13,8 @@ use tokio_util::bytes::Bytes;
 use super::SubscriptionId;
 
 pub const MAX_DATA_MESSAGE_BYTES: usize = 16 * 1024;
+pub const MAX_DATA_LABEL_BYTES: usize = 256;
+pub const MAX_DATA_PROTOCOL_BYTES: usize = 256;
 pub const DATA_SUBSCRIBER_QUEUE_CAP: usize = 64;
 const DATA_RATE_MSGS_PER_SEC: f64 = 64.0;
 const DATA_RATE_BYTES_PER_SEC: f64 = 256.0 * 1024.0;
@@ -53,6 +55,16 @@ pub struct TimedDataMessage {
     pub protocol: String,
     pub payload: TimedDataPayload,
     pub timestamp_ms: u64,
+}
+
+impl TimedDataMessage {
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.label
+            .len()
+            .saturating_add(self.protocol.len())
+            .saturating_add(self.payload.len())
+    }
 }
 
 // Never leak user DataChannel contents in logs or panic messages.
@@ -174,10 +186,22 @@ impl DataChannelHub {
         now: Instant,
         msg: TimedDataMessage,
     ) -> Result<usize, PublishDataError> {
-        let payload_len = msg.payload.len();
-        if payload_len > MAX_DATA_MESSAGE_BYTES {
+        if msg.label.len() > MAX_DATA_LABEL_BYTES {
             return Err(PublishDataError::TooLarge {
-                len: payload_len,
+                len: msg.label.len(),
+                max: MAX_DATA_LABEL_BYTES,
+            });
+        }
+        if msg.protocol.len() > MAX_DATA_PROTOCOL_BYTES {
+            return Err(PublishDataError::TooLarge {
+                len: msg.protocol.len(),
+                max: MAX_DATA_PROTOCOL_BYTES,
+            });
+        }
+        let total_len = msg.total_bytes();
+        if total_len > MAX_DATA_MESSAGE_BYTES {
+            return Err(PublishDataError::TooLarge {
+                len: total_len,
                 max: MAX_DATA_MESSAGE_BYTES,
             });
         }
@@ -186,7 +210,7 @@ impl DataChannelHub {
             return Err(PublishDataError::Closed);
         }
         inner.refill(now);
-        let cost_bytes = payload_len as f64;
+        let cost_bytes = total_len as f64;
         if inner.msg_tokens < 1.0 || inner.byte_tokens < cost_bytes {
             return Err(PublishDataError::RateLimited);
         }
@@ -269,6 +293,81 @@ mod tests {
         );
         assert!(rx_drop.try_recv().is_ok());
         assert!(rx_close.is_closed());
+        hub.close();
+    }
+
+    #[test]
+    fn sidecar_caps_label_protocol_and_charges_them_to_byte_budgets() {
+        let hub = DataChannelHub::new();
+        let id = SubscriptionId::new();
+        let _rx = hub.subscribe(id, SlowDataSubscriberPolicy::DropNewest);
+        let now = Instant::now();
+
+        let bad_label = TimedDataMessage {
+            label: "l".repeat(MAX_DATA_LABEL_BYTES + 1),
+            protocol: String::new(),
+            payload: TimedDataPayload::Binary(Bytes::new()),
+            timestamp_ms: 0,
+        };
+        assert_eq!(
+            hub.publish(now, bad_label),
+            Err(PublishDataError::TooLarge {
+                len: MAX_DATA_LABEL_BYTES + 1,
+                max: MAX_DATA_LABEL_BYTES,
+            })
+        );
+
+        let bad_proto = TimedDataMessage {
+            label: "ok".into(),
+            protocol: "p".repeat(MAX_DATA_PROTOCOL_BYTES + 1),
+            payload: TimedDataPayload::Binary(Bytes::new()),
+            timestamp_ms: 0,
+        };
+        assert_eq!(
+            hub.publish(now, bad_proto),
+            Err(PublishDataError::TooLarge {
+                len: MAX_DATA_PROTOCOL_BYTES + 1,
+                max: MAX_DATA_PROTOCOL_BYTES,
+            })
+        );
+
+        // payload fits alone (16 KiB), but label + protocol push total_bytes over MAX_DATA_MESSAGE_BYTES.
+        let combined_overflow = TimedDataMessage {
+            label: "m".into(),
+            protocol: String::new(),
+            payload: TimedDataPayload::Binary(Bytes::from(vec![0u8; MAX_DATA_MESSAGE_BYTES])),
+            timestamp_ms: 0,
+        };
+        assert_eq!(
+            hub.publish(now, combined_overflow),
+            Err(PublishDataError::TooLarge {
+                len: MAX_DATA_MESSAGE_BYTES + 1,
+                max: MAX_DATA_MESSAGE_BYTES,
+            })
+        );
+
+        // Charge label + protocol bytes against byte_tokens (256 KiB bucket).
+        // 15 messages of (MAX_DATA_MESSAGE_BYTES - 256) payload + 128 label + 128 protocol = 240 KiB.
+        for i in 0..16 {
+            let msg = TimedDataMessage {
+                label: "l".repeat(128),
+                protocol: "p".repeat(128),
+                payload: TimedDataPayload::Binary(Bytes::from(vec![
+                    0u8;
+                    MAX_DATA_MESSAGE_BYTES - 256
+                ])),
+                timestamp_ms: i,
+            };
+            assert_eq!(hub.publish(now, msg).unwrap(), 1);
+        }
+        // Exactly 256 KiB consumed now; even a tiny message with label bytes must be rate-limited.
+        let tiny = TimedDataMessage {
+            label: "x".into(),
+            protocol: String::new(),
+            payload: TimedDataPayload::Binary(Bytes::new()),
+            timestamp_ms: 17,
+        };
+        assert_eq!(hub.publish(now, tiny), Err(PublishDataError::RateLimited));
         hub.close();
     }
 }

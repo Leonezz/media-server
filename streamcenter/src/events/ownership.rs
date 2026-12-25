@@ -280,6 +280,8 @@ pub struct Subscription {
     pub(crate) registration: Registration,
     pub(crate) frames: MediaReceiver,
     pub(crate) data_rx: mpsc::Receiver<TimedDataMessage>,
+    pub(crate) prefer_data_next: bool,
+    pub(crate) data_closed: bool,
     pub(crate) control: mpsc::Sender<StreamControl>,
     pub(crate) tracks: PublicationTracks,
     pub(crate) snapshot: TrackSnapshot,
@@ -389,14 +391,49 @@ impl Subscription {
         self.data_rx.try_recv()
     }
 
-    /// Receive either a media frame (preferred) or a sidecar DataChannel message.
+    /// Receive either a media frame or a sidecar DataChannel message fairly.
     pub async fn recv_media_or_data(&mut self) -> SubscriptionEvent {
         std::future::poll_fn(|cx| {
-            if let Poll::Ready(res) = self.frames.poll_recv(cx) {
-                return Poll::Ready(SubscriptionEvent::Media(res));
-            }
-            if let Poll::Ready(Some(msg)) = self.data_rx.poll_recv(cx) {
-                return Poll::Ready(SubscriptionEvent::Data(msg));
+            let prefer_data = self.prefer_data_next;
+            let poll_data = |this: &mut Self, cx: &mut Context<'_>| {
+                if this.data_closed {
+                    return None;
+                }
+                match this.data_rx.poll_recv(cx) {
+                    Poll::Ready(Some(msg)) => {
+                        this.prefer_data_next = false;
+                        Some(SubscriptionEvent::Data(msg))
+                    }
+                    Poll::Ready(None) => {
+                        this.data_closed = true;
+                        this.prefer_data_next = false;
+                        Some(SubscriptionEvent::DataClosed)
+                    }
+                    Poll::Pending => None,
+                }
+            };
+            let poll_media = |this: &mut Self, cx: &mut Context<'_>| match this.frames.poll_recv(cx)
+            {
+                Poll::Ready(res) => {
+                    this.prefer_data_next = !this.data_closed;
+                    Some(SubscriptionEvent::Media(res))
+                }
+                Poll::Pending => None,
+            };
+            if prefer_data {
+                if let Some(ev) = poll_data(self, cx) {
+                    return Poll::Ready(ev);
+                }
+                if let Some(ev) = poll_media(self, cx) {
+                    return Poll::Ready(ev);
+                }
+            } else {
+                if let Some(ev) = poll_media(self, cx) {
+                    return Poll::Ready(ev);
+                }
+                if let Some(ev) = poll_data(self, cx) {
+                    return Poll::Ready(ev);
+                }
             }
             Poll::Pending
         })
@@ -493,6 +530,7 @@ impl Subscription {
 pub enum SubscriptionEvent {
     Media(StreamCenterResult<Option<MediaFrame>>),
     Data(TimedDataMessage),
+    DataClosed,
 }
 
 impl futures::Stream for Subscription {
@@ -503,5 +541,112 @@ impl futures::Stream for Subscription {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         self.poll_recv(cx).map(Result::transpose)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::SlowDataSubscriberPolicy;
+    use crate::stream_center::StreamCenter;
+    use crate::stream_source::PublishProtocol;
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+    };
+    use stream_types::PlaybackOptions;
+    use tokio_util::bytes::Bytes;
+
+    fn vp8_frame(ts_ms: u64) -> MediaFrame {
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(&[0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A]),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn recv_media_or_data_is_fair_and_reports_data_closure_once() {
+        let mut center = StreamCenter::new();
+        let handle = center.handle();
+        let task = tokio::spawn(async move { center.run().await.unwrap() });
+        let stream = StreamIdentifier::new("live".into(), "fair_dc".into()).unwrap();
+        let mut pub_handle = handle
+            .publish(PublishRequest::new(PublishProtocol::RTMP, stream.clone()))
+            .await
+            .unwrap();
+        pub_handle.ignore_control();
+        let mut sub = handle
+            .subscribe(SubscribeRequest::current(
+                crate::stream_source::PlayProtocol::WebRTC,
+                stream,
+                PlaybackOptions::default(),
+            ))
+            .await
+            .unwrap();
+
+        for i in 0..4u32 {
+            pub_handle.send(vp8_frame(u64::from(i) * 33)).await.unwrap();
+            pub_handle
+                .send_data_message(TimedDataMessage {
+                    label: "meta".into(),
+                    protocol: String::new(),
+                    payload: super::super::TimedDataPayload::Text(format!("d{i}")),
+                    timestamp_ms: u64::from(i * 33),
+                })
+                .unwrap();
+        }
+        // Wait until StreamCenter forwards all 4 media frames so both queues are simultaneously ready.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while sub.len() < 4 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for media frames in subscription queue"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            match sub.recv_media_or_data().await {
+                SubscriptionEvent::Media(Ok(Some(_))) => seen.push("M"),
+                SubscriptionEvent::Data(_) => seen.push("D"),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        // With both queues continuously ready, polling must alternate rather than starving data.
+        assert_eq!(seen, vec!["M", "D", "M", "D", "M", "D", "M", "D"]);
+
+        // Simulate data_rx closure (as happens under SlowDataSubscriberPolicy::CloseSubscription).
+        let hub = DataChannelHub::new();
+        let closed_rx = hub.subscribe(
+            SubscriptionId::new(),
+            SlowDataSubscriberPolicy::CloseSubscription,
+        );
+        hub.close();
+        sub.data_rx = closed_rx;
+        sub.data_closed = false;
+
+        assert!(matches!(
+            sub.recv_media_or_data().await,
+            SubscriptionEvent::DataClosed
+        ));
+        assert!(sub.data_closed);
+
+        // Subsequent polls continue delivering media without busy-spinning on DataClosed.
+        pub_handle.send(vp8_frame(200)).await.unwrap();
+        assert!(matches!(
+            sub.recv_media_or_data().await,
+            SubscriptionEvent::Media(Ok(Some(_)))
+        ));
+
+        drop(sub);
+        pub_handle.close().await.unwrap();
+        task.abort();
     }
 }
