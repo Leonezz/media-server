@@ -23,9 +23,11 @@ use crate::{
 };
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stun_message")]
+#[wire(name = "stun_message", spec = media_standards::RFC8489, syntax = "5")]
 pub struct Message {
+    /// Fixed 20-byte STUN header carrying message type, body length, magic cookie, and transaction ID.
     header: MessageHeader,
+    /// Sequence of 4-byte-aligned STUN attribute TLVs indexed by appearance within the header-declared body length.
     attributes: Vec<RawAttribute>,
 }
 
@@ -289,6 +291,36 @@ impl Decoder for MessageFramed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_constraints_have_sources_even_when_validation_fails() {
+        let mut bytes = [0u8; 20];
+        bytes[1] = 1;
+        bytes[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+        let valid = MessageHeader::inspect_slice(&bytes);
+        assert_eq!(
+            valid.parsed.unwrap(),
+            MessageHeader::decode_exact(&bytes[..]).unwrap()
+        );
+        let kind = valid.tree.find_by_path("stun_message_type").unwrap();
+        assert_eq!(kind.value, wire_codec::SyntaxValue::UInt(1));
+        assert!(kind.value_info().is_none());
+        assert_eq!(
+            kind.semantics().refs().next().unwrap().citation(),
+            "RFC 8489 §5"
+        );
+        bytes[7] ^= 1;
+        let invalid = MessageHeader::inspect_slice(&bytes);
+        assert!(invalid.parsed.is_err());
+        assert!(MessageHeader::decode_exact(&bytes[..]).is_err());
+        let cookie = invalid.tree.find_by_path("magic_cookie").unwrap();
+        assert_eq!(cookie.span.byte_range(), 4..8);
+        assert_eq!(cookie.status, wire_codec::NodeStatus::Invalid);
+        assert_eq!(
+            cookie.semantics().refs().next().unwrap().role,
+            wire_codec::RefRole::Constraint
+        );
+    }
 
     #[test]
     fn signed_attributes_survive_stream_framing_with_nonzero_padding() {

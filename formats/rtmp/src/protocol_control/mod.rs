@@ -1,11 +1,43 @@
 use wire_codec::WireSchema;
 
-use crate::chunk::errors::ChunkMessageError;
+use crate::chunk::{consts::MAX_MESSAGE_LENGTH, errors::ChunkMessageError};
 
 pub mod consts;
 pub mod errors;
 pub mod reader;
 pub mod writer;
+
+/// A valid RTMP chunk-size declaration (RTMP §5.4.1). The wire value
+/// can exceed the 24-bit message length, even though a payload cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkSize(u32);
+
+impl wire_codec::InspectLabel for ChunkSize {}
+
+impl ChunkSize {
+    /// Size used in either direction before the first Set Chunk Size.
+    pub const INITIAL: Self = Self(128);
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Maximum number of message bytes in one chunk.
+    pub fn effective(self) -> usize {
+        (self.0 as usize).min(MAX_MESSAGE_LENGTH)
+    }
+}
+
+impl TryFrom<u32> for ChunkSize {
+    type Error = ChunkMessageError;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        if !(1..=consts::MAX_CHUNK_SIZE).contains(&value) {
+            return Err(ChunkMessageError::InvalidChunkSize(value));
+        }
+        Ok(Self(value))
+    }
+}
 
 // @see: 5.4.1. Set Chunk Size (1)
 ///  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
@@ -14,9 +46,14 @@ pub mod writer;
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///         Payload for the "Set Chunk Size" protocol message
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtmp_set_chunk_size")]
+#[wire(name = "rtmp_set_chunk_size", spec = media_standards::ADOBE_RTMP, syntax = "5.4.1")]
 pub struct SetChunkSize {
-    pub chunk_size: u32, // 31 bits, in [1, 0xFFFFFF]
+    /// Maximum chunk payload in bytes, from 1 to 0x7FFFFFFF. The high bit is reserved as zero.
+    #[wire(
+        unit = "bytes",
+        note = "Values above 0xFFFFFF are equivalent because a chunk cannot exceed the message length."
+    )]
+    pub chunk_size: ChunkSize,
 }
 
 // @see: 5.4.2. Abort Message (2)
@@ -26,8 +63,9 @@ pub struct SetChunkSize {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///         Payload for the "Abort Message" protocol message
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtmp_abort_message")]
+#[wire(name = "rtmp_abort_message", spec = media_standards::ADOBE_RTMP, syntax = "5.4.2")]
 pub struct AbortMessage {
+    /// Big-endian 32-bit chunk stream ID whose partially received message the peer must discard.
     pub chunk_stream_id: u32,
 }
 
@@ -38,8 +76,9 @@ pub struct AbortMessage {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///        Payload for the "Acknowledgement" protocol message
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtmp_acknowledgement")]
+#[wire(name = "rtmp_acknowledgement", spec = media_standards::ADOBE_RTMP, syntax = "5.4.3")]
 pub struct Acknowledgement {
+    /// Cumulative bytes received by the peer sending the acknowledgement, modulo 2^32.
     pub sequence_number: u32,
 }
 
@@ -50,8 +89,9 @@ pub struct Acknowledgement {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///  Payload for the "Window Acknowledgement Size" protocol message
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtmp_window_ack_size")]
+#[wire(name = "rtmp_window_ack_size", spec = media_standards::ADOBE_RTMP, syntax = "5.4.4")]
 pub struct WindowAckSize {
+    /// Big-endian 32-bit byte interval after which the peer must send an Acknowledgement message.
     pub size: u32,
 }
 
@@ -119,19 +159,36 @@ impl TryFrom<u8> for SetPeerBandWidthLimitType {
 /// +-+-+-+-+-+-+-+-+
 ///       Payload for the "Set Peer Bandwidth" protocol message
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtmp_set_peer_bandwidth")]
+#[wire(name = "rtmp_set_peer_bandwidth", spec = media_standards::ADOBE_RTMP, syntax = "5.4.5")]
 pub struct SetPeerBandwidth {
+    /// Big-endian 32-bit output bandwidth window size in bytes requested for the peer.
     pub size: u32,
+    /// 1-byte rule governing how the peer applies size (0 = Hard, 1 = Soft, 2 = Dynamic).
     pub limit_type: SetPeerBandWidthLimitType,
 }
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtmp_protocol_control_message")]
-#[wire_scope(body)]
+#[wire(name = "rtmp_protocol_control_message", spec = media_standards::ADOBE_RTMP, syntax = "5.4")]
+#[wire_scope(
+    body,
+    doc = "Typed protocol control payload scope selected by the chunk header message type ID (1, 2, 3, 5, or 6)."
+)]
 pub enum ProtocolControlMessage {
     SetChunkSize(SetChunkSize),
     Abort(AbortMessage),
     Ack(Acknowledgement),
     WindowAckSize(WindowAckSize),
     SetPeerBandwidth(SetPeerBandwidth),
+}
+
+impl ProtocolControlMessage {
+    pub(crate) fn message_type(&self) -> ProtocolControlMessageType {
+        match self {
+            Self::SetChunkSize(_) => ProtocolControlMessageType::SetChunkSize,
+            Self::Abort(_) => ProtocolControlMessageType::Abort,
+            Self::Ack(_) => ProtocolControlMessageType::Acknowledgement,
+            Self::WindowAckSize(_) => ProtocolControlMessageType::WindowAckSize,
+            Self::SetPeerBandwidth(_) => ProtocolControlMessageType::SetPeerBandwidth,
+        }
+    }
 }

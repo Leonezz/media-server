@@ -26,6 +26,11 @@ pub enum SessionErrorCode {
     ExpiredAuthToken,
     InvalidAuthority,
     MalformedAuthority,
+    InvalidStreamHeader,
+    InvalidObjectStatus,
+    InvalidTrackNamespace,
+    DeltaEncodingOverflow,
+    FieldLengthExceeded,
     Extension(u64),
 }
 
@@ -53,6 +58,11 @@ impl SessionErrorCode {
             Self::ExpiredAuthToken => 0x18,
             Self::InvalidAuthority => 0x19,
             Self::MalformedAuthority => 0x1A,
+            Self::InvalidStreamHeader => 0x200,
+            Self::InvalidObjectStatus => 0x202,
+            Self::InvalidTrackNamespace => 0x302,
+            Self::DeltaEncodingOverflow => 0x400,
+            Self::FieldLengthExceeded => 0x401,
             Self::Extension(c) => c,
         }
     }
@@ -80,6 +90,11 @@ impl SessionErrorCode {
             0x18 => Self::ExpiredAuthToken,
             0x19 => Self::InvalidAuthority,
             0x1A => Self::MalformedAuthority,
+            0x200 => Self::InvalidStreamHeader,
+            0x202 => Self::InvalidObjectStatus,
+            0x302 => Self::InvalidTrackNamespace,
+            0x400 => Self::DeltaEncodingOverflow,
+            0x401 => Self::FieldLengthExceeded,
             c => Self::Extension(c),
         }
     }

@@ -20,12 +20,41 @@ use crate::{
 pub const VP9_SUPERFRAME_MARKER_MASK: u8 = 0xE0;
 pub const VP9_SUPERFRAME_MARKER_BITS: u8 = 0xC0;
 
-/// The trailing index is independently inspectable at its original offset.
+/// Trailing VP9 Annex B superframe index mapping 1..=8 packed subframes at its original offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "superframe_index")]
-#[wire_transient(superframe_header, hex)]
-#[wire_transient(frame_size, unit = "bytes")]
-#[wire_transient(superframe_footer, hex)]
+#[wire(
+    name = "superframe_index",
+    spec = media_standards::VP9,
+    syntax = "Annex B.2.1",
+    semantics = "Annex B.3"
+)]
+#[wire_transient(
+    superframe_header,
+    hex,
+    syntax = "Annex B.2.2",
+    semantics = "Annex B.3",
+    constraint = "Annex B.3",
+    doc = "Leading superframe marker byte packing 3-bit superframe_marker (0b110), 2-bit bytes_per_framesize_minus_1, and 3-bit frames_in_superframe_minus_1.",
+    note = "Top 3 bits must equal 0b110 (0xC0) and match superframe_footer."
+)]
+#[wire_transient(
+    frame_size,
+    unit = "bytes",
+    syntax = "Annex B.2.1",
+    semantics = "Annex B.3",
+    constraint = "Annex B.3",
+    doc = "Little-endian byte length (1..=4 bytes wide) of one constituent compressed frame in decoding order.",
+    note = "Each subframe length must be non-zero and sum to the payload preceding superframe_index."
+)]
+#[wire_transient(
+    superframe_footer,
+    hex,
+    syntax = "Annex B.2.2",
+    semantics = "Annex B.3",
+    constraint = "Annex B.3",
+    doc = "Trailing duplicate of superframe_header enabling backward superframe detection from the end of a sample.",
+    note = "Must equal superframe_header."
+)]
 pub struct Vp9SuperframeIndex {
     #[wire(skip)]
     sizes: [u32; 8],
@@ -76,11 +105,23 @@ impl WireInspect for Vp9SuperframeIndex {
     }
 }
 
-/// Parsed VP9 Annex B superframe (1..=8 compressed frames + optional trailing superframe index).
+/// Parsed VP9 Annex B superframe (1..=8 compressed frames and optional trailing superframe index).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "vp9_superframe")]
-#[wire_scope(superframe_index)]
+#[wire(
+    name = "vp9_superframe",
+    spec = media_standards::VP9,
+    syntax = "Annex B",
+    semantics = "Annex B.3"
+)]
+#[wire_scope(
+    superframe_index,
+    syntax = "Annex B.2.1",
+    semantics = "Annex B.3",
+    doc = "Trailing superframe index present when multiple frames are packed or when a single frame ends in 0b110xxxxx."
+)]
 pub struct Vp9Superframe {
+    /// Constituent VP9 compressed frames in decoding order (1..=8 frames).
+    #[wire(syntax = "Annex B", semantics = "Annex B.3")]
     pub frames: Vec<Bytes>,
 }
 

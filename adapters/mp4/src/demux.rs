@@ -17,7 +17,7 @@ use wire_codec::WireDecode;
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::{FragmentSample, FragmentTrackKind, MAX_FILE_FRAGMENT_SAMPLES, decode_moof},
-    inventory::{Mp4MoovTrackInventory, counts_from_moof_payload},
+    inventory::Mp4MoovTrackInventory,
     timeline::IndexedSample,
 };
 
@@ -207,9 +207,10 @@ impl<R: Read + Seek> Mp4File<R> {
                 }
                 for fragment in fragments {
                     let payload = fragment.read_payload(&mut self.reader)?;
-                    for (id, count) in counts_from_moof_payload(payload)? {
-                        if let Some(track) = tracks.get_mut(&id) {
-                            track.add_fragment_samples(count)?;
+                    let moof = decode_moof(payload, MAX_FILE_FRAGMENT_SAMPLES)?;
+                    for traf in &moof.trafs {
+                        if let Some(track) = tracks.get_mut(&traf.tfhd.track_id) {
+                            track.add_fragment(traf)?;
                         }
                     }
                 }
@@ -488,7 +489,9 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             }
             let bytes = loc.read_payload(&mut self.reader)?;
             let moof = decode_moof(bytes, MAX_FILE_FRAGMENT_SAMPLES)?;
-            let pending = self.tracks.prepare_fragment(&moof, loc.start)?;
+            let pending = self
+                .tracks
+                .prepare_fragment(&moof, loc.start, &mut self.file_info)?;
             self.tracks = pending.tracks;
             if !pending.samples.is_empty() {
                 self.current_fragment = Some(index);

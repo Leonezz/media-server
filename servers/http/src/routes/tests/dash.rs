@@ -16,7 +16,7 @@ use codec_common::{
     },
     video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
 };
-use dash_formats::types::{ContentType, MpdType};
+use dash_formats::types::{AudioSamplingRate, ContentType, MpdType};
 use mp4_adapter::{
     cmaf::CmafSegmenterConfig,
     live::{Fmp4StreamDemuxConfig, Fmp4StreamDemuxEngine},
@@ -161,7 +161,9 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
         height: Some(180),
         ..Vp8VideoConfig::default()
     });
-    let acfg = AudioConfig::from(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap());
+    // Explicit 96 kHz AAC-LC. The legacy 16.16 field alone would report 48 kHz.
+    let acfg =
+        AudioConfig::from(AudioSpecificConfig::parse(&[0x17, 0x80, 0xbb, 0x80, 0x10]).unwrap());
     let afmt = acfg.audio_format().unwrap();
     pub_handle
         .send(MediaFrame::VideoConfig {
@@ -199,7 +201,7 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
             frame_info: AudioFrameInfo::new(
                 AudioCodecCommon::AAC,
                 FrameType::KeyFrame,
-                SampleRate::Hz48000,
+                SampleRate::Hz96000,
                 SampleFormat::S16,
                 ChannelLayout::Stereo,
                 ts_ns,
@@ -233,11 +235,16 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
     .unwrap();
     let mpd = dash_formats::parser::parse_mpd(&mpd_xml).unwrap();
     assert_eq!(mpd.mpd_type, MpdType::Dynamic);
-    assert!(!mpd.service_descriptions.is_empty());
-    assert!(mpd.service_descriptions[0].latency.is_some());
+    assert!(mpd_xml.contains(r#"<ServiceDescription id="0">"#));
+    assert_eq!(mpd.service_descriptions[0].id, 0);
+    assert_eq!(mpd.service_descriptions[0].latencies.len(), 1);
     assert!(!mpd.utc_timings.is_empty());
     assert_eq!(mpd.periods[0].adaptation_sets[0].start_with_sap, Some(1));
     let rep = &mpd.periods[0].adaptation_sets[0].representations[0];
+    assert_eq!(
+        rep.audio_sampling_rate,
+        Some(AudioSamplingRate::Single(96_000))
+    );
     let base_url = rep
         .base_url
         .clone()
@@ -327,6 +334,10 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
     demux.push_bytes(&init_bytes, &mut out_frames).unwrap();
     demux.push_bytes(&cte_seg0, &mut out_frames).unwrap();
     demux.finish_eof().unwrap();
+    assert!(out_frames.iter().any(|f| {
+        matches!(f, MediaFrame::AudioConfig { audio_format, .. }
+            if audio_format.sample_rate == SampleRate::Hz96000)
+    }));
     assert!(
         out_frames
             .iter()
@@ -801,6 +812,10 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
     assert_eq!(dyn_mpd.profiles, "urn:mpeg:dash:profile:isoff-live:2011");
     let aset = &dyn_mpd.periods[0].adaptation_sets[0];
     assert_eq!(aset.content_type, Some(ContentType::Muxed));
+    assert_eq!(
+        aset.representations[0].audio_sampling_rate,
+        Some(AudioSamplingRate::Single(48_000))
+    );
     assert_eq!(aset.segment_alignment, Some(true));
     let ast_text = dyn_mpd.availability_start_time.as_deref().unwrap();
     let ast = DateTime::parse_from_rfc3339(ast_text).unwrap();
@@ -823,13 +838,13 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
         .timeline;
     for pair in tl.windows(2) {
         assert_eq!(
-            pair[0].t.unwrap() + pair[0].d,
+            pair[0].t.unwrap() + pair[0].d.unwrap(),
             pair[1].t.unwrap(),
             "SegmentTimeline must be contiguous without rounding gaps or overlaps"
         );
     }
 
-    // Video-only MPD (`?tracks=video`) uses ContentType::Video and includes `cmaf:2019` profile.
+    // A single track still uses millisecond timing, not the CMAF track clock.
     let vid_mpd_resp = app
         .clone()
         .oneshot(request(
@@ -842,7 +857,10 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
     let vid_mpd_bytes = to_bytes(vid_mpd_resp.into_body(), 64 * 1024).await.unwrap();
     let vid_mpd =
         dash_formats::parser::parse_mpd(std::str::from_utf8(&vid_mpd_bytes).unwrap()).unwrap();
-    assert!(vid_mpd.profiles.contains("urn:mpeg:dash:profile:cmaf:2019"));
+    assert_eq!(vid_mpd.profiles, "urn:mpeg:dash:profile:isoff-live:2011");
+    let video = &vid_mpd.periods[0].adaptation_sets[0].representations[0];
+    assert_eq!(video.segment_template.as_ref().unwrap().timescale, 1_000);
+    assert!(video.audio_sampling_rate.is_none());
     assert_eq!(
         vid_mpd.periods[0].adaptation_sets[0].content_type,
         Some(ContentType::Video)
@@ -891,11 +909,12 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
     let first_t = static_tpl.timeline[0].t.unwrap();
     assert!(first_t > 0, "expected evicted window with first_t > 0");
     assert_eq!(static_tpl.presentation_time_offset, Some(first_t));
-    let retained_sum_ms: u64 = static_tpl.timeline.iter().map(|e| e.d).sum();
+    let retained_sum_ms: u64 = static_tpl.timeline.iter().map(|e| e.d.unwrap()).sum();
     let mpd_dur_ms = (static_mpd
         .media_presentation_duration
         .unwrap()
         .as_secs_f64()
+        .unwrap()
         * 1000.0)
         .round() as u64;
     assert_eq!(mpd_dur_ms, retained_sum_ms);

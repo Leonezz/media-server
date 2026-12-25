@@ -66,9 +66,11 @@ impl AuHeader {
 /// |                 |   (1)   |   (2)   |      |   (n)   |  bits |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+- .. -+-+-+-+-+-+-+-+-+-+
 #[derive(Debug, WireSchema)]
-#[wire(name = "au_header_section")]
+#[wire(name = "au_header_section", spec = media_standards::RFC3640, syntax = "3.2.1")]
 pub struct AuHeaderSection {
+    /// Total length of the packed AU-header bit sequence in bits, excluding trailing byte-alignment padding.
     au_headers_length: u16,
+    /// Byte-padded bit array of per-AU headers (ceil(au_headers_length / 8) bytes) sized by negotiated fmtp bit widths.
     au_headers: Vec<AuHeader>,
 }
 

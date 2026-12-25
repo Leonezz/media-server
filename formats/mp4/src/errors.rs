@@ -14,6 +14,9 @@ pub enum Mp4FormatError {
     #[error("wire codec error: {0}")]
     Wire(#[from] WireCodecError),
 
+    #[error("a zero box size is only permitted at the top level of a file")]
+    OpenEndedChild,
+
     #[error("invalid box size {size} for {box_type} (header size {header_size})")]
     InvalidBoxSize {
         box_type: FourCC,
@@ -67,6 +70,7 @@ impl Diagnostic for Mp4FormatError {
         Some(match *self {
             Self::Io(ref error) => return error.diagnostic(),
             Self::Wire(ref error) => return error.diagnostic(),
+            Self::OpenEndedChild => reason!("mp4.open_ended_child"),
             Self::InvalidBoxSize {
                 box_type,
                 size,

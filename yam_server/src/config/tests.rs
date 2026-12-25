@@ -71,6 +71,21 @@ fn rejected(result: AppResult<AppConfig>) -> AppError {
 }
 
 #[test]
+fn chunk_size_errors_keep_the_rtmp_cause_and_configuration_source() {
+    for value in [1, 0xff_ffff, 0x100_0000, 0x7fff_ffff] {
+        let cfg = load(&[], &[("YAM_RTMP_CHUNK_SIZE", &value.to_string())]).unwrap();
+        assert_eq!(cfg.rtmp_session.chunk_size.get(), value);
+    }
+    for value in ["0", "2147483648", "4294967295"] {
+        let err = rejected(load(&[], &[("YAM_RTMP_CHUNK_SIZE", value)]));
+        assert!(
+            matches!(&err, AppError::InvalidConfig {field, origin: "environment", ..} if field == "rtmp_server.chunk_size")
+        );
+        assert_eq!(err.reason().code(), "rtmp.invalid_chunk_size");
+    }
+}
+
+#[test]
 fn no_file_uses_defaults_but_an_explicit_missing_path_fails() {
     let cfg = load(&[], &[]).unwrap();
     assert!(cfg.moq().is_none());

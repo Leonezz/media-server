@@ -9,9 +9,14 @@ pub(crate) const CLUSTER: u32 = 0x1f43b675;
 /// A prefix only. The payload starts at the first remaining byte. The
 /// element ID includes its marker, and its data size does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::RFC8794, syntax = "5", syntax = "6")]
 #[wire(name = "matroska_element_header")]
-#[wire_scope(element_id)]
-#[wire_scope(data_size)]
+#[wire_scope(element_id, reference(spec = media_standards::RFC9559, role = constraint, clause = "4.2"), doc = "Element type identifier, including its variable-size integer marker bit.")]
+#[wire_scope(
+    data_size,
+    semantics = "6.2",
+    doc = "Byte length of the element data, with all data bits set denoting an unknown length where permitted."
+)]
 pub struct ElementHeader {
     #[wire(skip)]
     pub id: u32,

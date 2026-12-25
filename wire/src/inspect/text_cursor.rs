@@ -629,6 +629,21 @@ impl<'a> InspectTextReader<'a> {
         }
     }
 
+    /// Pin a deferred validation failure to an already recorded descendant
+    /// at its root-relative byte offset. The caller still returns the error
+    /// on both cursor paths, including when the field was omitted by budget.
+    pub fn invalidate_field_at(
+        &mut self,
+        field: FieldSpec,
+        byte_offset: usize,
+        error: &impl fmt::Display,
+    ) {
+        if let Ok(byte) = u32::try_from(byte_offset) {
+            self.builder
+                .invalidate_text_at(field, BitPos::new(byte, 0), error);
+        }
+    }
+
     pub fn finish<T, E: fmt::Display>(self, parsed: Result<T, E>) -> InspectReport<T, E> {
         let cur = self.current_offset();
         let max_child = self.builder.max_child_end_byte();
@@ -965,5 +980,70 @@ impl<'a> TextCursor<'a> for InspectTextReader<'a> {
         F: FnOnce(&mut InspectTextReader<'a>),
     {
         f(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WireSchema;
+
+    #[derive(WireSchema)]
+    #[wire_scope(entry)]
+    #[wire_transient(duration)]
+    #[wire_transient(other)]
+    struct Timing {}
+
+    #[test]
+    fn deferred_error_reaches_only_the_matching_descendant_and_survives_clipping() {
+        let input = "2·2";
+        let f = Timing::F;
+        for clipped in [false, true] {
+            let mut cursor = InspectTextReader::new_root(Timing::SCHEMA.root, input);
+            for (i, token) in input.split('·').enumerate() {
+                if clipped && i == 1 {
+                    cursor.builder.omit_output();
+                }
+                cursor
+                    .scope_str_indexed(f.entry, i as u32, token, |c| {
+                        c.record_str(f.duration, token);
+                        Ok::<_, &'static str>(())
+                    })
+                    .unwrap();
+            }
+            let offset = "2·".len();
+            cursor.invalidate_field_at(f.other, offset, &"wrong field");
+            cursor.invalidate_field_at(f.duration, offset, &"timing conflict");
+            cursor.invalidate_field_at(f.duration, offset, &"duplicate");
+            let report = cursor.finish(Err::<(), _>("timing conflict"));
+            assert_eq!(report.parsed, Err("timing conflict"));
+            assert_eq!(report.tree.output_budget_exhausted, clipped);
+            assert_eq!(
+                report
+                    .tree
+                    .find_by_path("entry[0].duration")
+                    .unwrap()
+                    .status,
+                NodeStatus::Ok
+            );
+            assert_eq!(report.tree.diagnostics.len(), 1);
+            if clipped {
+                assert!(report.tree.find_by_path("entry[1]").is_none());
+                assert!(report.tree.diagnostics[0].message.contains("budget"));
+            } else {
+                let field = report.tree.find_by_path("entry[1].duration").unwrap();
+                assert_eq!(field.status, NodeStatus::Invalid);
+                assert_eq!(
+                    report.tree.find_by_path("entry[1]").unwrap().status,
+                    NodeStatus::Invalid
+                );
+                assert_eq!(report.tree.diagnostics[0].node_id, field.id);
+                assert_eq!(
+                    report.tree.diagnostics[0].span.byte_range(),
+                    offset..input.len()
+                );
+                assert_eq!(report.tree.diagnostics[0].message, "timing conflict");
+            }
+        }
     }
 }

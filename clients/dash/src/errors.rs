@@ -99,10 +99,18 @@ pub enum DashClientError {
     ReadIdleTimeout(Duration),
     #[error("invalid DASH MPD: {0}")]
     InvalidManifest(#[from] ManifestError),
+    #[error(
+        "cannot schedule calendar-dependent MPD duration {attribute} without a calendar anchor"
+    )]
+    CalendarDuration { attribute: &'static str },
     #[error("MPD contains no selectable periods or representations")]
     EmptyManifest,
     #[error("selected representation is missing <SegmentTemplate>")]
     MissingSegmentTemplate,
+    #[error(
+        "DASH playback does not support single-segment templates without duration or SegmentTimeline"
+    )]
+    UnsupportedSingleSegment,
     #[error("DASH manifest segment expansion exceeded budget of {limit} segments")]
     ManifestBudgetExceeded { limit: usize },
     #[error("missing DASH media segment (number {number})")]
@@ -125,8 +133,12 @@ impl Diagnostic for DashClientError {
                 timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
             ),
             Self::InvalidManifest(error) => reason!(error.code()),
+            Self::CalendarDuration { attribute } => {
+                reason!("dash.calendar_duration", attribute = *attribute)
+            }
             Self::EmptyManifest => reason!("dash.empty_manifest"),
             Self::MissingSegmentTemplate => reason!("dash.missing_template"),
+            Self::UnsupportedSingleSegment => reason!("dash.unsupported_single_segment"),
             Self::ManifestBudgetExceeded { limit } => reason!("dash.segment_limit", limit = *limit),
             Self::MissingSegment { number } => reason!("dash.missing_segment", number = *number),
         })

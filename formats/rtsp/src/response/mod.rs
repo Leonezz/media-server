@@ -15,17 +15,68 @@ use crate::{
     header::RtspHeaders,
 };
 
+/// RTSP response message supporting both RTSP 1.0 and RTSP 2.0 framing.
 #[derive(Clone, WireSchema)]
-#[wire(name = "rtsp_response")]
-#[wire_scope(status_line)]
-#[wire_scope(header)]
-#[wire_transient(reason_phrase)]
-#[wire_transient(header_name)]
-#[wire_transient(header_value)]
+#[wire(
+    name = "rtsp_response",
+    spec = media_standards::RFC7826,
+    syntax = "8",
+    reference(spec = media_standards::RFC2326, clause = "7", role = syntax)
+)]
+#[wire_scope(
+    status_line,
+    syntax = "8.1",
+    reference(spec = media_standards::RFC2326, clause = "7.1", role = syntax),
+    doc = "Response start-line: RTSP-Version SP Status-Code SP Reason-Phrase."
+)]
+#[wire_scope(
+    header,
+    syntax = "5.2",
+    reference(spec = media_standards::RFC2326, clause = "4.2", role = syntax),
+    doc = "Single RTSP header line (name: value)."
+)]
+#[wire_transient(
+    reason_phrase,
+    syntax = "8.1",
+    reference(spec = media_standards::RFC2326, clause = "7.1.1", role = syntax),
+    doc = "Human-readable textual description associated with the status code."
+)]
+#[wire_transient(
+    header_name,
+    syntax = "5.2",
+    reference(spec = media_standards::RFC2326, clause = "4.2", role = syntax),
+    doc = "Case-insensitive RTSP header field name."
+)]
+#[wire_transient(
+    header_value,
+    syntax = "5.2",
+    reference(spec = media_standards::RFC2326, clause = "4.2", role = syntax),
+    doc = "Trimmed RTSP header field value."
+)]
 pub struct RtspResponse {
+    /// Three-digit numeric RTSP status code.
+    #[wire(
+        syntax = "8.1",
+        reference(spec = media_standards::RFC2326, clause = "7.1.1", role = syntax)
+    )]
     status: RtspStatus,
+    /// RTSP protocol version token (such as RTSP/1.0 or RTSP/2.0).
+    #[wire(
+        syntax = "8.1",
+        reference(spec = media_standards::RFC2326, clause = "7.1", role = syntax)
+    )]
     version: RtspVersion,
+    /// Parsed RTSP response header collection.
+    #[wire(
+        syntax = "5.2",
+        reference(spec = media_standards::RFC2326, clause = "4.2", role = syntax)
+    )]
     headers: RtspHeaders,
+    /// Optional message body whose byte length is declared by Content-Length.
+    #[wire(
+        syntax = "9",
+        reference(spec = media_standards::RFC2326, clause = "4.3", role = syntax)
+    )]
     body: Option<Bytes>,
 }
 

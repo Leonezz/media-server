@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+media-standards = { workspace = true }
 yams-diagnostics = { workspace = true }
 bytes = { workspace = true }
 thiserror = { workspace = true }

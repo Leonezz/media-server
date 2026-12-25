@@ -12,12 +12,16 @@ pub const fn make_four_cc(cc: &str) -> u32 {
     (bytes[0] as u32) << 24 | (bytes[1] as u32) << 16 | (bytes[2] as u32) << 8 | (bytes[3] as u32)
 }
 
-/// Used by audio and video pipeline
+/// Enhanced RTMP v2 multitrack container mode shared by audio and video streams.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[inspect(table = "flv.av_multitrack_type", spec = media_standards::ENHANCED_RTMP_V2)]
 pub enum AvMultiTrackType {
+    /// Single identified track carrying its payload in the tag body.
     OneTrack = 0,
+    /// Multiple tracks sharing a single FourCC codec with length-delimited payloads.
     ManyTracks = 1,
+    /// Multiple tracks each declaring its own FourCC codec and length-delimited payload.
     ManyTracksManyCodecs = 2,
 }
 

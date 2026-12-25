@@ -13,7 +13,7 @@ use rtmp_formats::{
     },
     handshake::{C0S0Packet, C1S1Packet, Version, consts::RTMP_HANDSHAKE_SIZE},
     message::RtmpUserMessageBody,
-    protocol_control::{ProtocolControlMessage, SetChunkSize},
+    protocol_control::{ChunkSize, ProtocolControlMessage, SetChunkSize},
     user_control::UserControlEvent,
 };
 use server_utils::auth::{
@@ -41,7 +41,7 @@ fn read_status(reader: &mut Reader, bytes: &mut BytesMut) -> Option<OnStatusComm
                 RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::SetChunkSize(
                     SetChunkSize { chunk_size },
                 )) => {
-                    reader.set_chunk_size(chunk_size as usize);
+                    reader.set_chunk_size(chunk_size);
                 }
                 RtmpChunkMessageBody::RtmpUserMessage(body) => {
                     if let RtmpUserMessageBody::S2Command(RtmpS2CCommands::OnStatus(status)) = *body
@@ -114,7 +114,7 @@ fn only_a_missing_stream_returns_play_stream_not_found() {
         let now = Instant::now();
         let mut engine = RtmpSessionEngine::new(
             RtmpSessionConfig {
-                chunk_size: 4096,
+                chunk_size: ChunkSize::try_from(4096).unwrap(),
                 write_timeout_ms: 5000,
                 read_timeout_ms: 5000,
             },
@@ -170,7 +170,7 @@ async fn idle_session() -> (RtmpSession, TcpStream) {
         accepted.unwrap().0,
         StreamCenter::default().handle(),
         RtmpSessionConfig {
-            chunk_size: 4096,
+            chunk_size: ChunkSize::try_from(4096).unwrap(),
             write_timeout_ms: 1000,
             read_timeout_ms: 60_000,
         },
@@ -506,7 +506,7 @@ async fn tcp_loopback_inner() {
                     sock,
                     tx,
                     RtmpSessionConfig {
-                        chunk_size: 4096,
+                        chunk_size: ChunkSize::try_from(4096).unwrap(),
                         write_timeout_ms: 5_000,
                         read_timeout_ms: 5_000,
                     },
@@ -527,7 +527,9 @@ async fn tcp_loopback_inner() {
     let mut pub_reader = Reader::new();
 
     let mut pub_writer = Writer::new();
-    pub_writer.write_set_chunk_size(4096).unwrap();
+    pub_writer
+        .write_set_chunk_size(ChunkSize::try_from(4096).unwrap())
+        .unwrap();
     pub_writer
         .write_connect_request(ConnectCommandRequest::new(ConnectCommandRequestObject {
             app: "live?token=PRIVATE-publisher".to_owned(),

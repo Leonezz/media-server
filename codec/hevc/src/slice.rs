@@ -127,83 +127,329 @@ pub struct IndependentSlice {
 }
 
 #[derive(WireSchema)]
-#[wire_scope(slice_segment_header)]
-#[wire_transient(first_slice_segment_in_pic_flag)]
-#[wire_transient(no_output_of_prior_pics_flag)]
-#[wire_transient(slice_pic_parameter_set_id)]
-#[wire_transient(dependent_slice_segment_flag)]
-#[wire_transient(slice_segment_address)]
-#[wire_scope(extra_slice_header_bit)]
-#[wire_transient(slice_reserved_flag)]
-#[wire_transient(discardable_flag)]
-#[wire_transient(cross_layer_bla_flag)]
-#[wire_transient(slice_type)]
-#[wire_transient(pic_output_flag)]
-#[wire_transient(colour_plane_id)]
-#[wire_transient(slice_pic_order_cnt_lsb)]
-#[wire_transient(slice_temporal_mvp_enabled_flag)]
-#[wire_transient(slice_sao_luma_flag)]
-#[wire_transient(slice_sao_chroma_flag)]
-#[wire_transient(num_ref_idx_active_override_flag)]
-#[wire_transient(num_ref_idx_l0_active_minus1)]
-#[wire_transient(num_ref_idx_l1_active_minus1)]
-#[wire_scope(ref_pic_lists_modification)]
-#[wire_transient(ref_pic_list_modification_flag_l0)]
-#[wire_transient(ref_pic_list_modification_flag_l1)]
-#[wire_scope(list0)]
-#[wire_scope(list1)]
-#[wire_transient(list_entry_l0)]
-#[wire_transient(list_entry_l1)]
-#[wire_transient(mvd_l1_zero_flag)]
-#[wire_transient(cabac_init_flag)]
-#[wire_transient(collocated_from_l0_flag)]
-#[wire_transient(collocated_ref_idx)]
-#[wire_scope(pred_weight_table)]
-#[wire_transient(luma_log2_weight_denom)]
-#[wire_transient(delta_chroma_log2_weight_denom)]
-#[wire_scope(luma_l0)]
-#[wire_scope(luma_l1)]
-#[wire_scope(chroma_l0)]
-#[wire_scope(chroma_l1)]
-#[wire_scope(chroma)]
-#[wire_transient(luma_weight_l0_flag)]
-#[wire_transient(luma_weight_l1_flag)]
-#[wire_transient(chroma_weight_l0_flag)]
-#[wire_transient(chroma_weight_l1_flag)]
-#[wire_transient(delta_luma_weight_l0)]
-#[wire_transient(delta_luma_weight_l1)]
-#[wire_transient(luma_offset_l0)]
-#[wire_transient(luma_offset_l1)]
-#[wire_transient(delta_chroma_weight_l0)]
-#[wire_transient(delta_chroma_weight_l1)]
-#[wire_transient(delta_chroma_offset_l0)]
-#[wire_transient(delta_chroma_offset_l1)]
-#[wire_transient(five_minus_max_num_merge_cand)]
-#[wire_transient(use_integer_mv_flag)]
-#[wire_transient(slice_act_y_qp_offset)]
-#[wire_transient(slice_act_cb_qp_offset)]
-#[wire_transient(slice_act_cr_qp_offset)]
-#[wire_transient(slice_qp_delta)]
-#[wire_computed(slice_qp_y)]
-#[wire_transient(slice_cb_qp_offset)]
-#[wire_transient(slice_cr_qp_offset)]
-#[wire_transient(cu_chroma_qp_offset_enabled_flag)]
-#[wire_transient(deblocking_filter_override_flag)]
-#[wire_transient(slice_deblocking_filter_disabled_flag)]
-#[wire_transient(slice_beta_offset_div2)]
-#[wire_transient(slice_tc_offset_div2)]
-#[wire_transient(slice_loop_filter_across_slices_enabled_flag)]
-#[wire_transient(num_entry_point_offsets)]
-#[wire_transient(offset_len_minus1)]
-#[wire_scope(entry_point)]
-#[wire_transient(entry_point_offset_minus1)]
-#[wire_transient(slice_segment_header_extension_length)]
-#[wire_scope(extension)]
-#[wire_transient(slice_segment_header_extension_data_byte, hex)]
-#[wire_scope(byte_alignment)]
-#[wire_transient(alignment_bit_equal_to_one)]
-#[wire_transient(alignment_bit_equal_to_zero)]
-#[wire_computed(missing_parameter_set)]
+#[wire(spec = media_standards::H265_V10, syntax = "7.3.6.1", semantics = "7.4.7")]
+#[wire_scope(
+    slice_segment_header,
+    doc = "Base-layer HEVC slice segment header preceding the entropy-coded slice data."
+)]
+#[wire_transient(
+    first_slice_segment_in_pic_flag,
+    doc = "True if this slice segment starts the picture in decoding order. False signals a non-zero address and allows a dependent segment."
+)]
+#[wire_transient(
+    no_output_of_prior_pics_flag,
+    doc = "Controls whether pictures decoded before this IRAP picture are withheld from output."
+)]
+#[wire_transient(
+    slice_pic_parameter_set_id,
+    doc = "ID (0..=63) of the active PPS governing this slice segment and its referenced SPS."
+)]
+#[wire_transient(
+    dependent_slice_segment_flag,
+    doc = "True when a non-first segment inherits coding parameters from the preceding independent slice segment, omitting independent header fields."
+)]
+#[wire_transient(
+    slice_segment_address,
+    doc = "Non-zero raster-scan CTB address of the first coding tree block in a non-first slice segment, using uncropped picture CTB dimensions."
+)]
+#[wire_scope(
+    extra_slice_header_bit,
+    doc = "Indexed wrapper for each reserved extra slice header bit, repeated num_extra_slice_header_bits times."
+)]
+#[wire_transient(
+    slice_reserved_flag,
+    doc = "Reserved single-bit flag carried in the PPS-configured extra slice header bits."
+)]
+#[wire_transient(
+    discardable_flag,
+    syntax = "Annex F.7.3.6.1",
+    semantics = "Annex F.7.4.7.1",
+    doc = "Indicates that the picture can be discarded without affecting decoding of other pictures."
+)]
+#[wire_transient(
+    cross_layer_bla_flag,
+    syntax = "Annex F.7.3.6.1",
+    semantics = "Annex F.7.4.7.1",
+    doc = "Indicates cross-layer broken-link access associated with an IDR picture."
+)]
+#[wire_transient(
+    slice_type,
+    doc = "Slice type selecting B (0), P (1) or I (2) coding. IRAP pictures use I slices."
+)]
+#[wire_transient(
+    pic_output_flag,
+    doc = "Marks the decoded picture as eligible for output when the PPS allows an explicit output flag."
+)]
+#[wire_transient(
+    colour_plane_id,
+    doc = "Colour plane identifier (0 = Y, 1 = Cb, 2 = Cr) present when separate_colour_plane_flag is set in the SPS."
+)]
+#[wire_transient(
+    slice_pic_order_cnt_lsb,
+    doc = "Picture order count modulo MaxPicOrderCntLsb for non-IDR slices, coded as a fixed-width unsigned integer of log2_max_pic_order_cnt_lsb_minus4 + 4 bits."
+)]
+#[wire_transient(
+    slice_temporal_mvp_enabled_flag,
+    doc = "Enables temporal motion vector prediction for this non-IDR slice and gates collocated reference signalling on inter slices."
+)]
+#[wire_transient(
+    slice_sao_luma_flag,
+    doc = "Enables sample adaptive offset (SAO) filtering for luma samples in this slice when SAO is enabled in the SPS."
+)]
+#[wire_transient(
+    slice_sao_chroma_flag,
+    doc = "Enables sample adaptive offset (SAO) filtering for chroma samples when SAO is enabled in the SPS and chroma is jointly coded."
+)]
+#[wire_transient(
+    num_ref_idx_active_override_flag,
+    doc = "True if this inter slice overrides the PPS default active reference picture counts for L0 and, on B slices, L1."
+)]
+#[wire_transient(
+    num_ref_idx_l0_active_minus1,
+    doc = "Active reference count minus 1 (0..=14, yielding 1..=15 entries) for list 0 when overriding PPS defaults."
+)]
+#[wire_transient(
+    num_ref_idx_l1_active_minus1,
+    doc = "Active reference count minus 1 (0..=14, yielding 1..=15 entries) for list 1 on B slices when overriding PPS defaults."
+)]
+#[wire_scope(
+    ref_pic_lists_modification,
+    doc = "Reference picture list reordering syntax, present when enabled in the PPS and more than one current reference picture exists."
+)]
+#[wire_transient(
+    ref_pic_list_modification_flag_l0,
+    doc = "Signals explicit list 0 reference selection through list_entry_l0 indices."
+)]
+#[wire_transient(
+    ref_pic_list_modification_flag_l1,
+    doc = "Signals explicit list 1 reference selection through list_entry_l1 indices in a B slice."
+)]
+#[wire_scope(
+    list0,
+    doc = "List 0 entry indexed by active reference slot, holding either a list reordering index or explicit prediction weights and offsets."
+)]
+#[wire_scope(
+    list1,
+    doc = "List 1 entry indexed by active reference slot on B slices, holding either a list reordering index or explicit prediction weights and offsets."
+)]
+#[wire_transient(
+    list_entry_l0,
+    doc = "Zero-based index into RefPicListTemp0 (0..NumPicTotalCurr) assigned to the current list 0 reference slot."
+)]
+#[wire_transient(
+    list_entry_l1,
+    doc = "Zero-based index into RefPicListTemp1 (0..NumPicTotalCurr) assigned to the current list 1 reference slot."
+)]
+#[wire_transient(
+    mvd_l1_zero_flag,
+    doc = "On B slices, omit list 1 motion vector differences for bidirectionally predicted units and infer them as zero when this flag is set."
+)]
+#[wire_transient(
+    cabac_init_flag,
+    doc = "Selects the CABAC initialization table for an inter slice when the PPS allows the choice."
+)]
+#[wire_transient(
+    collocated_from_l0_flag,
+    doc = "Present on B slices with temporal MVP enabled. True selects list 0 and false selects list 1 for the collocated picture."
+)]
+#[wire_transient(
+    collocated_ref_idx,
+    doc = "Reference index (0..active_count) within the selected collocated list identifying the collocated picture for temporal MVP."
+)]
+#[wire_scope(
+    pred_weight_table,
+    doc = "Explicit weighted prediction parameters for active reference lists, containing denominators, presence flags, weights, and offsets."
+)]
+#[wire_transient(
+    luma_log2_weight_denom,
+    doc = "Base-2 logarithm (0..=7) of the luma weighting denominator. Identity luma weight equals 1 << luma_log2_weight_denom."
+)]
+#[wire_transient(
+    delta_chroma_log2_weight_denom,
+    doc = "Signed delta added to luma_log2_weight_denom to obtain the chroma log2 weighting denominator (0..=7) when chroma is jointly coded."
+)]
+#[wire_scope(
+    luma_l0,
+    doc = "Per-reference wrapper indexed by list 0 reference slot holding luma_weight_l0_flag."
+)]
+#[wire_scope(
+    luma_l1,
+    doc = "Per-reference wrapper indexed by list 1 reference slot holding luma_weight_l1_flag."
+)]
+#[wire_scope(
+    chroma_l0,
+    doc = "Per-reference wrapper indexed by list 0 reference slot holding chroma_weight_l0_flag."
+)]
+#[wire_scope(
+    chroma_l1,
+    doc = "Per-reference wrapper indexed by list 1 reference slot holding chroma_weight_l1_flag."
+)]
+#[wire_scope(
+    chroma,
+    doc = "Chroma component pair indexed by plane (0 = Cb, 1 = Cr) holding a delta weight and delta offset."
+)]
+#[wire_transient(
+    luma_weight_l0_flag,
+    doc = "Signals a luma weight delta and offset for this list 0 slot. A clear bit selects identity weighting."
+)]
+#[wire_transient(
+    luma_weight_l1_flag,
+    doc = "Signals a luma weight delta and offset for this list 1 slot. A clear bit selects identity weighting."
+)]
+#[wire_transient(
+    chroma_weight_l0_flag,
+    doc = "Signals explicit Cb and Cr weight and offset deltas for this list 0 slot. A clear bit selects identity weighting."
+)]
+#[wire_transient(
+    chroma_weight_l1_flag,
+    doc = "Signals explicit Cb and Cr weight and offset deltas for this list 1 slot. A clear bit selects identity weighting."
+)]
+#[wire_transient(
+    delta_luma_weight_l0,
+    doc = "Signed delta (-128..=127) added to 1 << luma_log2_weight_denom to form the list 0 luma prediction weight."
+)]
+#[wire_transient(
+    delta_luma_weight_l1,
+    doc = "Signed delta (-128..=127) added to 1 << luma_log2_weight_denom to form the list 1 luma prediction weight."
+)]
+#[wire_transient(
+    luma_offset_l0,
+    doc = "Signed list 0 luma prediction offset, scaled to native luma bit depth unless high_precision_offsets_enabled_flag is set."
+)]
+#[wire_transient(
+    luma_offset_l1,
+    doc = "Signed list 1 luma prediction offset, scaled to native luma bit depth unless high_precision_offsets_enabled_flag is set."
+)]
+#[wire_transient(
+    delta_chroma_weight_l0,
+    doc = "Signed delta (-128..=127) added to 1 << chroma_log2_weight_denom to form the list 0 weight for the indexed chroma plane."
+)]
+#[wire_transient(
+    delta_chroma_weight_l1,
+    doc = "Signed delta (-128..=127) added to 1 << chroma_log2_weight_denom to form the list 1 weight for the indexed chroma plane."
+)]
+#[wire_transient(
+    delta_chroma_offset_l0,
+    doc = "Signed predictive delta for the list 0 chroma offset, reconstructed around midpoint scaling and scaled to native chroma bit depth."
+)]
+#[wire_transient(
+    delta_chroma_offset_l1,
+    doc = "Signed predictive delta for the list 1 chroma offset, reconstructed around midpoint scaling and scaled to native chroma bit depth."
+)]
+#[wire_transient(
+    five_minus_max_num_merge_cand,
+    doc = "Five minus the maximum number of merging MVP candidates for this inter slice (0..=4, yielding 5..=1 candidates)."
+)]
+#[wire_transient(
+    use_integer_mv_flag,
+    syntax = "7.3.6.1",
+    semantics = "7.4.7.1",
+    doc = "Selects integer-sample motion vector resolution for the slice instead of quarter-sample resolution."
+)]
+#[wire_transient(
+    slice_act_y_qp_offset,
+    syntax = "7.3.6.1",
+    semantics = "7.4.7.1",
+    doc = "Slice adjustment to the luma quantization parameter offset for adaptive colour transform."
+)]
+#[wire_transient(
+    slice_act_cb_qp_offset,
+    syntax = "7.3.6.1",
+    semantics = "7.4.7.1",
+    doc = "Slice adjustment to the Cb quantization parameter offset for adaptive colour transform."
+)]
+#[wire_transient(
+    slice_act_cr_qp_offset,
+    syntax = "7.3.6.1",
+    semantics = "7.4.7.1",
+    doc = "Slice adjustment to the Cr quantization parameter offset for adaptive colour transform."
+)]
+#[wire_transient(
+    slice_qp_delta,
+    doc = "Signed delta added to 26 + init_qp_minus26 to derive the initial luma QP (slice_qp_y) for this slice."
+)]
+#[wire_computed(
+    slice_qp_y,
+    doc = "Initial luma quantizer for this slice, equal to 26 + init_qp_minus26 + slice_qp_delta."
+)]
+#[wire_transient(
+    slice_cb_qp_offset,
+    doc = "Slice-level signed delta (-12..=12) added to pps_cb_qp_offset (combined offset in -12..=12) when slice chroma QP offsets are enabled."
+)]
+#[wire_transient(
+    slice_cr_qp_offset,
+    doc = "Slice-level signed delta (-12..=12) added to pps_cr_qp_offset (combined offset in -12..=12) when slice chroma QP offsets are enabled."
+)]
+#[wire_transient(
+    cu_chroma_qp_offset_enabled_flag,
+    doc = "Enables coding-unit selection from the chroma QP offset list configured in the PPS."
+)]
+#[wire_transient(
+    deblocking_filter_override_flag,
+    doc = "Present when deblocking override is enabled in the PPS. True signals slice-specific deblocking enable and offset fields."
+)]
+#[wire_transient(
+    slice_deblocking_filter_disabled_flag,
+    doc = "Disables the deblocking filter for this slice when overriding the PPS. False signals explicit beta and tC offsets."
+)]
+#[wire_transient(
+    slice_beta_offset_div2,
+    doc = "Half of the slice deblocking filter beta offset (-6..=6, representing -12..=12 in steps of 2) when deblocking is active and overridden."
+)]
+#[wire_transient(
+    slice_tc_offset_div2,
+    doc = "Half of the slice deblocking filter tC offset (-6..=6, representing -12..=12 in steps of 2) when deblocking is active and overridden."
+)]
+#[wire_transient(
+    slice_loop_filter_across_slices_enabled_flag,
+    doc = "Enables SAO and deblocking across slice boundaries when permitted by the PPS and at least one loop filter is active."
+)]
+#[wire_transient(
+    num_entry_point_offsets,
+    doc = "Number of tile or wavefront substream entry point offsets signalled in this slice segment when tiles or WPP are enabled."
+)]
+#[wire_transient(
+    offset_len_minus1,
+    doc = "Bit width minus 1 (0..=31, yielding 1..=32 bits) of each entry_point_offset_minus1 field when entry points are present."
+)]
+#[wire_scope(
+    entry_point,
+    doc = "Indexed wrapper for each substream entry point offset, repeated num_entry_point_offsets times."
+)]
+#[wire_transient(
+    entry_point_offset_minus1,
+    doc = "Substream byte length minus 1 in EBSP bytes, coded as an unsigned integer of offset_len_minus1 + 1 bits."
+)]
+#[wire_transient(
+    slice_segment_header_extension_length,
+    doc = "Byte length (0..=256) of the slice segment header extension payload when extensions are enabled in the PPS."
+)]
+#[wire_scope(
+    extension,
+    doc = "Indexed wrapper for each byte of the slice segment header extension payload."
+)]
+#[wire_transient(
+    slice_segment_header_extension_data_byte,
+    hex,
+    doc = "Raw 8-bit data byte within the slice segment header extension payload."
+)]
+#[wire_scope(
+    byte_alignment,
+    doc = "Trailing byte-alignment sequence terminating the slice segment header before CABAC slice data."
+)]
+#[wire_transient(
+    alignment_bit_equal_to_one,
+    doc = "Mandatory terminating bit with fixed value 1 marking the start of slice header byte alignment."
+)]
+#[wire_transient(
+    alignment_bit_equal_to_zero,
+    doc = "Padding bit with fixed value 0 repeated after alignment_bit_equal_to_one until the next byte boundary."
+)]
+#[wire_computed(
+    missing_parameter_set,
+    local,
+    doc = "Type and ID of the missing PPS or SPS referenced by this slice."
+)]
 struct SliceHeader;
 
 pub(crate) fn is_base_slice(header: HevcNaluHeader) -> bool {
@@ -771,13 +1017,13 @@ mod tests {
                 .start,
             BitPos::new(2, 2)
         );
+        let missing = tree.find_by_path("missing_parameter_set").unwrap();
+        assert_eq!(missing.span.effective_bits, 0);
         assert_eq!(
-            tree.find_by_path("missing_parameter_set")
-                .unwrap()
-                .span
-                .effective_bits,
-            0
+            missing.desc.semantics.citation_policy,
+            wire_codec::CitationPolicy::Local
         );
+        assert!(missing.semantics().refs().next().is_none());
         assert!(tree.find_by_path("slice_type").is_none());
         let mut sets = HevcParameterSets::default();
         assert!(sets.parse_slice(&raw).is_err());

@@ -56,8 +56,19 @@ impl Decoder {
 }
 
 #[derive(WireSchema)]
-#[wire_scope(audfrm)]
-#[wire_scope(fill)]
+#[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex E.1.2.0", id = "enhanced_frame")]
+#[wire_scope(
+    audfrm,
+    syntax = "Annex E.1.2.3",
+    semantics = "Annex E.1.3.2",
+    doc = "Frame-wide coding controls and block strategies preceding the first Enhanced AC-3 audio block."
+)]
+#[wire_scope(
+    fill,
+    syntax = "Annex E.1.2.5",
+    semantics = "4.4.4",
+    doc = "Fill bits between the last coded audio block and the auxiliary data or its absence flag."
+)]
 struct Syntax;
 
 impl WireDecodeWith<Pending<'_>> for DecodedPcm<Eac3Frame> {

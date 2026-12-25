@@ -24,10 +24,13 @@ pub const EXTMAP_URI_RTP_STREAM_ID: &str = RTP_HDREXT_SDES_RTP_STREAM_ID;
 pub const EXTMAP_URI_REPAIRED_RTP_STREAM_ID: &str = RTP_HDREXT_SDES_REPAIRED_RTP_STREAM_ID;
 
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
-#[wire(name = "sdp_extmap")]
+#[wire(name = "sdp_extmap", spec = media_standards::RFC8285, syntax = "5")]
 pub struct ExtMap {
+    /// Local numeric RTP header extension identifier bound to the extension URI in RTP packets.
     pub id: u16,
+    /// Optional slash-delimited direction qualifier (sendonly, recvonly, sendrecv, or inactive) for this extension mapping.
     pub direction: Option<String>,
+    /// Extension URI identifying the RTP header extension format bound to the numeric identifier.
     pub uri: String,
 }
 

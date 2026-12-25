@@ -9,19 +9,31 @@ pub mod reader;
 pub mod writer;
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire_scope(run)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
+#[wire_scope(
+    run,
+    doc = "Run length for one slice group in the repeating interleaved map."
+)]
 pub struct SliceGroupMapType0 {
+    /// Consecutive map units assigned to each interleaved slice group minus 1 (actual run length is value + 1), one entry per group.
     pub run_length_minus1: Vec<u64>, // ue(v), in [0, PicSizeInMapUnits - 1]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
 pub struct SliceGroupMaptype2Item {
-    pub top_left: u64,     // ue(v)
+    /// Raster-scan map-unit address of the top-left corner of a foreground rectangular slice group.
+    pub top_left: u64, // ue(v)
+    /// Raster-scan map-unit address of the bottom-right corner of a foreground rectangular slice group.
     pub bottom_right: u64, // ue(v)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire_scope(rectangle)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
+#[wire_scope(
+    rectangle,
+    doc = "Top-left and bottom-right map unit addresses delimiting one foreground slice group."
+)]
 pub struct SliceGroupMapType2 {
     /// top_left[i] shall be less than or equal to bottom_right[i] and bottom_right[i] shall be less than PicSizeInMapUnits.
     /// (top_left[i] % PicWidthInMbs) shall be less than or equal to the value of (bottom_right[i] % PicWidthInMbs)
@@ -30,18 +42,27 @@ pub struct SliceGroupMapType2 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
 pub struct SliceGroupMapType345 {
+    /// Direction selector for changing slice group maps (box-out direction for type 3, scan direction for types 4 and 5).
     pub slice_group_change_direction_flag: bool, // u(1)
-    pub slice_group_change_rate_minus1: u64,     // ue(v), in [0, PicSizeInMapUnits - 1]
+    /// Map-unit granularity minus 1 for slice group boundary changes between pictures (actual rate is value + 1 map units).
+    pub slice_group_change_rate_minus1: u64, // ue(v), in [0, PicSizeInMapUnits - 1]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire_scope(map_unit)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
+#[wire_scope(
+    map_unit,
+    doc = "Explicit slice group assignment for one map unit in raster scan order."
+)]
 pub struct SliceGroupMapType6 {
+    /// Number of slice group map units in the picture minus 1 (determines the count of following slice_group_id entries as value + 1).
     #[allow(unused)]
     pic_size_in_map_units_minus1: u64, // ue(v), equal to PicSizeInMapUnits − 1
     #[wire(skip)]
     bits_cnt: u32, // for slice_group_id
+    /// Explicit slice group index for each map unit in raster scan order (pic_size_in_map_units_minus1 + 1 entries, each ceil(log2(num_slice_groups_minus1 + 1)) bits).
     pub slice_group_id: Vec<u64>, // u(v), v = Ceil(Log2(num_slice_groups_minus1 + 1)) bits., in [0, num_slice_groups_minus1]
 }
 
@@ -55,50 +76,79 @@ pub enum SliceGroupMapTypeRelated {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
 pub struct NumSliceGroupsMinus1Positive {
+    /// Slice group mapping pattern (0 interleaved, 1 dispersed, 2 foreground rectangles, 3-5 changing, 6 explicit), selecting the following map syntax.
     pub slice_group_map_type: u8, // ue(v), in [0, 6]
     #[wire(skip)]
     pub slice_group_map_type_related: SliceGroupMapTypeRelated,
 }
 
 #[derive(Debug, Clone, WireSchema)]
-#[wire_transient(pic_scaling_list_present_flag)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
+#[wire_transient(
+    pic_scaling_list_present_flag,
+    doc = "Per-slot flag indicating whether an explicit PPS scaling list follows (6 slots without 8x8 transform, or 8 for non-4:4:4 and 12 for 4:4:4 with it)."
+)]
 pub struct MoreData {
+    /// Enables the 8x8 transform decoding process and adds 8x8 scaling list slots when a PPS scaling matrix is present.
     pub transform_8x8_flag: bool, // u(1)
+    /// Indicates whether PPS-level scaling list presence flags and optional custom scaling lists follow.
     #[allow(unused)]
     pic_scaling_matrix_present_flag: bool, // u(1)
     #[wire(skip)]
     pub pic_scaling_matrix: Option<SeqScalingMatrix>,
+    /// Signed offset added to luma QP to derive the Cr chroma quantization parameter (defaults to chroma_qp_index_offset when absent).
     pub second_chroma_qp_index_offset: i64, // se(v)
 }
 
-/// @see: Recommendation  ITU-T H.264 (V15) (08/2024)   – Coding of moving video
-/// Section 7.3.2.2 Picture parameter set RBSP syntax
+/// Picture parameter set RBSP.
 #[derive(Debug, Clone, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
 #[wire(name = "h264_pps")]
-#[wire_scope(rbsp)]
+#[wire_scope(
+    rbsp,
+    doc = "RBSP bitstream of the picture parameter set after emulation-prevention removal."
+)]
 pub struct Pps {
-    pub pic_parameter_set_id: u8,       // ue(v), in [0, 255]
-    pub seq_parameter_set_id: u8,       // ue(v), in [0, 31]
+    /// Identifier of this picture parameter set (0 to 255), referenced by slice headers.
+    pub pic_parameter_set_id: u8, // ue(v), in [0, 255]
+    /// Identifier of the referenced sequence parameter set (0 to 31).
+    pub seq_parameter_set_id: u8, // ue(v), in [0, 31]
+    /// Selects the entropy coding method for syntax elements (false for CAVLC, true for CABAC).
     pub entropy_coding_mode_flag: bool, // u(1)
+    /// Indicates whether bottom-field picture order count delta fields appear in slice headers of coded frames.
     pub bottom_field_pic_order_in_frame_present_flag: bool, // u(1)
-    pub num_slice_groups_minus1: u64,   // ue(v)
+    /// Number of slice groups in the picture minus one. A nonzero value introduces the slice group map.
+    pub num_slice_groups_minus1: u64, // ue(v)
     // if num_slice_groups_minus1 > 0 {
+    /// Slice group mapping parameters present only when num_slice_groups_minus1 is greater than 0.
     #[wire(rename = "slice_group")]
     pub num_slice_groups_minus1_positive: Option<NumSliceGroupsMinus1Positive>,
     // }
+    /// Default number of active reference picture list 0 entries minus 1 (actual count is value + 1) when not overridden in a slice header.
     #[wire(rename = "num_ref_idx_l0_default_active_minus1")]
     pub num_ref_idx_10_default_active_minus1: u8, // ue(v), in [0, 31]
+    /// Default number of active reference picture list 1 entries minus 1 (actual count is value + 1) when not overridden in a slice header.
     #[wire(rename = "num_ref_idx_l1_default_active_minus1")]
     pub num_ref_idx_11_default_active_minus1: u8, // ue(v), in [0, 31]
-    pub weighted_pred_flag: bool,                     // u(1)
-    pub weighted_bipred_idc: u8,                      // u(2), in [0, 2]
-    pub pic_init_qp_minus26: i8,                      // se(v), in [−(26 + QpBdOffsetY), 25]
-    pub pic_init_qs_minus26: i8,                      // se(v), in [-26, 25]
-    pub chroma_qp_index_offset: i8,                   // se(v), in [-12, 12]
+    /// Enables explicit weighted prediction for P and SP slices and includes weight tables in their slice headers.
+    pub weighted_pred_flag: bool, // u(1)
+    /// Weighted biprediction mode for B slices (0 default, 1 explicit weight table in slice header, 2 implicit).
+    pub weighted_bipred_idc: u8, // u(2), in [0, 2]
+    /// Initial slice luma quantization parameter minus 26 (base value is value + 26 before applying slice_qp_delta).
+    pub pic_init_qp_minus26: i8, // se(v), in [−(26 + QpBdOffsetY), 25]
+    /// Initial quantization parameter minus 26 for SP and SI slices (base value is value + 26 before applying slice_qs_delta).
+    pub pic_init_qs_minus26: i8, // se(v), in [-26, 25]
+    /// Signed offset added to luma QP to derive the Cb chroma quantization parameter (and Cr when second_chroma_qp_index_offset is absent).
+    pub chroma_qp_index_offset: i8, // se(v), in [-12, 12]
+    /// Indicates whether deblocking filter mode and threshold offset fields are present in slice headers.
     pub deblocking_filter_control_present_flag: bool, // u(1)
-    pub constrained_intra_pred_flag: bool,            // u(1)
-    pub redundant_pic_cnt_present_flag: bool,         // u(1)
+    /// Restricts intra prediction in inter slices to use only neighboring intra-coded macroblocks.
+    pub constrained_intra_pred_flag: bool, // u(1)
+    /// Indicates whether redundant_pic_cnt appears in slice headers referencing this PPS.
+    pub redundant_pic_cnt_present_flag: bool, // u(1)
+    /// Optional High-profile extension (8x8 transform, PPS scaling matrix, and Cr QP offset) present when additional RBSP data follows.
     pub more_data: Option<MoreData>,
 }
 

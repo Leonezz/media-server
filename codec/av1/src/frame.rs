@@ -38,35 +38,112 @@ pub enum Av1FrameAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "av1_frame_header_prefix")]
-#[wire_scope(uncompressed_header)]
-#[wire_scope(operating_point)]
-#[wire_scope(reference)]
-#[wire_transient(show_existing_frame)]
-#[wire_transient(frame_to_show_map_idx)]
-#[wire_transient(display_frame_id)]
-#[wire_transient(frame_type)]
-#[wire_transient(show_frame)]
-#[wire_transient(showable_frame)]
-#[wire_transient(error_resilient_mode)]
-#[wire_transient(disable_cdf_update)]
-#[wire_transient(allow_screen_content_tools)]
-#[wire_transient(force_integer_mv)]
-#[wire_transient(current_frame_id)]
-#[wire_transient(frame_size_override_flag)]
-#[wire_transient(order_hint)]
-#[wire_transient(primary_ref_frame)]
-#[wire_transient(buffer_removal_time_present_flag)]
-#[wire_transient(buffer_removal_time)]
-#[wire_transient(refresh_frame_flags, hex)]
-#[wire_transient(ref_order_hint)]
-#[wire_transient(unparsed_header_bits)]
-#[wire_transient(trailing_one_bit)]
-#[wire_transient(trailing_zero_bit)]
-#[wire_transient(trailing_zero_bytes)]
+#[wire(name = "av1_frame_header_prefix", spec = media_standards::AV1, syntax = "5.9.2")]
+#[wire_scope(
+    uncompressed_header,
+    doc = "Bit-level prefix of the AV1 uncompressed frame header covering presentation, timing, and reference-update fields."
+)]
+#[wire_scope(
+    operating_point,
+    doc = "Indexed operating-point entry carrying the frame's decoder buffer removal time when applicable to this OBU's temporal and spatial layer."
+)]
+#[wire_scope(
+    reference,
+    doc = "Indexed reference-slot entry (slots 0 to 7) carrying the expected order hint of a stored reference frame in error-resilient mode."
+)]
+#[wire_transient(
+    show_existing_frame,
+    doc = "Outputs an existing reference frame without decoding a new one. This flag must be zero in a frame OBU."
+)]
+#[wire_transient(
+    frame_to_show_map_idx,
+    doc = "Three-bit reference slot index (0 to 7) selecting the previously decoded frame to output when show_existing_frame is set."
+)]
+#[wire_transient(
+    display_frame_id,
+    doc = "Expected frame identifier of the reference slot selected by frame_to_show_map_idx when frame IDs are enabled."
+)]
+#[wire_transient(
+    frame_type,
+    doc = "Two-bit coded frame type (0 KEY_FRAME, 1 INTER_FRAME, 2 INTRA_ONLY_FRAME, 3 SWITCH_FRAME)."
+)]
+#[wire_transient(
+    show_frame,
+    doc = "Marks the decoded frame for immediate display. A hidden frame may still serve as a reference."
+)]
+#[wire_transient(
+    showable_frame,
+    doc = "Flag present for hidden frames indicating whether the frame may later be output by a show_existing_frame header."
+)]
+#[wire_transient(
+    error_resilient_mode,
+    doc = "Flag enabling error-resilient decoding without depending on prior frame probability updates, inferred true for switch frames and shown keyframes."
+)]
+#[wire_transient(
+    disable_cdf_update,
+    doc = "Flag disabling adaptive CDF probability updates while decoding this frame's symbol stream."
+)]
+#[wire_transient(
+    allow_screen_content_tools,
+    doc = "Per-frame flag enabling screen content coding tools such as palette mode and IntraBC when not fixed by the sequence header."
+)]
+#[wire_transient(
+    force_integer_mv,
+    doc = "Per-frame flag restricting motion vectors to integer precision when screen content tools are allowed and not fixed by the sequence header."
+)]
+#[wire_transient(
+    current_frame_id,
+    doc = "Identifier assigned to this coded frame when frame IDs are enabled, advancing within half the modular ID range after non-resetting frames."
+)]
+#[wire_transient(
+    frame_size_override_flag,
+    doc = "Flag indicating that the frame may override the sequence maximum dimensions, inferred true for switch frames and false for reduced still headers."
+)]
+#[wire_transient(
+    order_hint,
+    doc = "Modular picture order hint of width order_hint_bits used for temporal distance calculations when order hints are enabled."
+)]
+#[wire_transient(
+    primary_ref_frame,
+    doc = "Three-bit index selecting which of the 7 inter reference frames supplies initial CDF and state, or 7 for none."
+)]
+#[wire_transient(
+    buffer_removal_time_present_flag,
+    doc = "Flag indicating that decoder buffer removal times follow for applicable operating points with a decoder model."
+)]
+#[wire_transient(
+    buffer_removal_time,
+    doc = "Decoder buffer removal timestamp in decoding ticks for the enclosing operating point."
+)]
+#[wire_transient(
+    refresh_frame_flags,
+    hex,
+    doc = "Eight-bit mask specifying which of the 8 reference frame slots are refreshed with this decoded frame, inferred 0xff for switch frames and shown keyframes."
+)]
+#[wire_transient(
+    ref_order_hint,
+    doc = "Expected order hint of the enclosing reference slot, signaled in error-resilient mode to detect missing or mismatched references."
+)]
+#[wire_transient(
+    unparsed_header_bits,
+    doc = "Bits of the following uncompressed header syntax in the final byte of the prefix."
+)]
+#[wire_transient(
+    trailing_one_bit,
+    doc = "Required one bit after a standalone frame header, including a header that displays an existing frame."
+)]
+#[wire_transient(
+    trailing_zero_bit,
+    doc = "Zero padding following the frame header stop bit."
+)]
+#[wire_transient(
+    trailing_zero_bytes,
+    doc = "Whole bytes of zero padding after a standalone frame header."
+)]
 pub struct Av1FrameHeaderPrefix {
     #[wire(skip)]
     pub action: Av1FrameAction,
+    /// Frame presentation timestamp in display ticks, present on shown frames when the decoder model is active without equal picture intervals.
     pub frame_presentation_time: Option<u32>,
 }
 

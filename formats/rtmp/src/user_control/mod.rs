@@ -9,11 +9,23 @@ pub mod reader;
 pub mod writer;
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtmp_user_control_event")]
-#[wire_transient(event_type)]
-#[wire_transient(stream_id)]
-#[wire_transient(buffer_length)]
-#[wire_transient(timestamp)]
+#[wire(name = "rtmp_user_control_event", spec = media_standards::ADOBE_RTMP, syntax = "7.1.7")]
+#[wire_transient(
+    event_type,
+    doc = "Big-endian 16-bit User Control event type discriminator (0 StreamBegin, 1 StreamEOF, 2 StreamDry, 3 SetBufferLength, 4 StreamIsRecorded, 6 PingRequest, 7 PingResponse)."
+)]
+#[wire_transient(
+    stream_id,
+    doc = "Big-endian 32-bit message stream ID carried by StreamBegin (0), StreamEOF (1), StreamDry (2), SetBufferLength (3), and StreamIsRecorded (4)."
+)]
+#[wire_transient(
+    buffer_length,
+    doc = "Big-endian 32-bit client buffer duration in milliseconds carried by SetBufferLength (event_type 3)."
+)]
+#[wire_transient(
+    timestamp,
+    doc = "Big-endian 32-bit local timestamp in milliseconds sent in PingRequest (6) and echoed in PingResponse (7)."
+)]
 pub enum UserControlEvent {
     StreamBegin {
         stream_id: u32,

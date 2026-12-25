@@ -101,6 +101,101 @@ fn mux_and_demux_fmp4_non_seekable_roundtrip() {
 }
 
 #[test]
+fn tref_free_space_keeps_samples_readable_from_file_pipe_and_incremental_input() {
+    use mp4_formats::{
+        boxes::moov::MovieInventory,
+        header::{BoxHeader, RawBox, parse_child_boxes},
+    };
+
+    fn join(boxes: Vec<RawBox>) -> Bytes {
+        boxes
+            .into_iter()
+            .flat_map(|b| b.encode_to_bytes().unwrap())
+            .collect()
+    }
+
+    fn counts(frames: impl Iterator<Item = MediaFrame>) -> (usize, usize) {
+        let (mut video, mut audio) = (0, 0);
+        for frame in frames {
+            match frame {
+                MediaFrame::Video { .. } => video += 1,
+                MediaFrame::Audio { .. } => audio += 1,
+                _ => {}
+            }
+        }
+        (video, audio)
+    }
+
+    let mut bytes = Vec::new();
+    let mut mux = Fmp4Muxer::new(&mut bytes, Fmp4MuxConfig::default());
+    for frame in build_h264_and_opus_test_frames() {
+        mux.write_frame(&frame).unwrap();
+    }
+    mux.finish().unwrap();
+    let bytes = Bytes::from(bytes);
+    // Insert the wire fixture without going through the typed reference writer.
+    // The fragments use moof-relative offsets, so extending moov keeps them valid.
+    let tref = b"\0\0\0\x20tref\0\0\0\x0cthmb\0\0\0\x02\0\0\0\x0cfree\0\0\0\0";
+    let padded = [
+        b"\0\0\0\x44tref".as_slice(),
+        &tref[8..],
+        b"\0\0\0\x08free\0\0\0\x01skip\0\0\0\0\0\0\0\x13abc\0\0\0\x09skip\xff",
+    ]
+    .concat();
+    for tref in [tref.as_slice(), &padded] {
+        let mut boxes = parse_child_boxes(bytes.clone()).unwrap();
+        let moov = boxes
+            .iter_mut()
+            .find(|b| b.header.box_type == FourCC::MOOV)
+            .unwrap();
+        let mut children = parse_child_boxes(moov.payload.clone()).unwrap();
+        let track = children
+            .iter_mut()
+            .find(|b| b.header.box_type == FourCC::TRAK)
+            .unwrap();
+        let (header, _) = BoxHeader::decode_prefix(&track.payload[..]).unwrap();
+        assert_eq!(header.box_type, FourCC::TKHD);
+        let (tkhd, rest) = track
+            .payload
+            .split_at(header.total_size().unwrap() as usize);
+        track.payload = [tkhd, tref, rest].concat().into();
+        moov.payload = join(children);
+
+        let report = MovieInventory::inspect(moov.payload.clone());
+        assert!(report.tree.diagnostics.is_empty());
+        let inventory = report.parsed.unwrap();
+        assert_eq!(inventory.tracks[0].movie_index, Some(0));
+        let entry = &inventory.tracks[0].entries[0];
+        assert_eq!(
+            &moov.payload[entry.range.start + 4..entry.range.start + 8],
+            b"avc1"
+        );
+        let references = &inventory.movie.tracks[0].tref.as_ref().unwrap().references;
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].track_ids, [2]);
+        let wire = join(boxes);
+
+        let mut file = Mp4Demuxer::open(Cursor::new(&wire), Default::default()).unwrap();
+        assert_eq!(
+            counts(std::iter::from_fn(|| file.next_frame().unwrap())),
+            (4, 4)
+        );
+        let mut pipe = Fmp4StreamDemuxer::open(NoSeek(&wire[..]), Default::default()).unwrap();
+        assert_eq!(
+            counts(std::iter::from_fn(|| pipe.next_frame().unwrap())),
+            (4, 4)
+        );
+        let mut live = Fmp4StreamDemuxEngine::new(Default::default());
+        let mut frames = Vec::new();
+        for byte in wire.chunks(1) {
+            live.push_bytes(byte, &mut frames).unwrap();
+        }
+        live.finish_eof().unwrap();
+        assert_eq!(counts(frames.into_iter()), (4, 4));
+    }
+}
+
+#[test]
 fn reinitialized_recording_rewinds_the_description_and_box_identity_together() {
     let mut bytes = Vec::new();
     let mut mux = Fmp4Muxer::new(&mut bytes, Fmp4MuxConfig::default());
@@ -266,7 +361,7 @@ fn rfc6381_codec_strings_cover_supported_sample_entries() {
 
     let vp9 = SampleEntry::Vp9 {
         visual: VisualSampleEntryHeader::new(1280, 720),
-        vpcc: Bytes::from_static(&[1, 0, 0, 0, 0, 31, 0x80, 1, 1, 1, 0, 0]),
+        vpcc: Bytes::from_static(&[1, 0, 0, 0, 0, 31, 0x82, 1, 1, 1, 0, 0]),
         pasp: None,
         btrt: None,
         visual_ext: VisualSampleExtensions::default(),

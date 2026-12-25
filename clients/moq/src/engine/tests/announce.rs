@@ -136,7 +136,7 @@ async fn publish_short_gop(audio_first: bool, delayed_audio: bool) {
                         .unwrap();
                     }
                     MoqtSessionEvent::InboundObject { track, .. } => {
-                        received.push(track.name);
+                        received.push(track.name_str().unwrap().to_owned());
                     }
                     _ => {}
                 }

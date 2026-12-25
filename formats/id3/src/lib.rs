@@ -81,15 +81,47 @@ fn mirrored(field: FieldSpec, actual: u8, expected: Option<u8>) -> Result<u8, Id
     Ok(actual)
 }
 
+/// Version-dependent 8-bit ID3v2 header or footer flags bitfield.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "id3v2_flags")]
-#[wire_transient(reserved)]
+#[wire(
+    name = "id3v2_flags",
+    spec = media_standards::ID3V2_4,
+    syntax = "3.1",
+    reference(spec = media_standards::ID3V2_3, clause = "3.1", role = syntax),
+    reference(spec = media_standards::ID3V2_2, clause = "3.1", role = syntax)
+)]
+#[wire_transient(
+    reserved,
+    doc = "Trailing reserved flag bits (6 bits in v2.2, 5 in v2.3, 4 in v2.4).",
+    note = "All undefined flag bits must be zero."
+)]
 pub struct Id3v2Flags {
+    /// Indicates whether tag-level unsynchronisation was applied (bit 7).
     pub unsynchronisation: bool,
-    /// Defined only in v2.2. The body remains opaque when this flag is set.
+    /// Defined only in v2.2 (bit 6). The body remains opaque when this flag is set.
+    #[wire(direct_only, spec = media_standards::ID3V2_2, syntax = "3.1")]
     pub compression: bool,
+    /// Indicates whether an extended header precedes the frames (bit 6 in v2.3 and v2.4).
+    #[wire(
+        direct_only,
+        reference(spec = media_standards::ID3V2_4, clause = "3.1", role = syntax),
+        reference(spec = media_standards::ID3V2_3, clause = "3.1", role = syntax)
+    )]
     pub extended_header: bool,
+    /// Marks the tag as experimental (bit 5 in v2.3 and v2.4).
+    #[wire(
+        direct_only,
+        reference(spec = media_standards::ID3V2_4, clause = "3.1", role = syntax),
+        reference(spec = media_standards::ID3V2_3, clause = "3.1", role = syntax)
+    )]
     pub experimental: bool,
+    /// Indicates whether a 10-byte mirrored footer follows the tag body (bit 4 in v2.4 only).
+    #[wire(
+        direct_only,
+        spec = media_standards::ID3V2_4,
+        syntax = "3.1",
+        semantics = "3.4"
+    )]
     pub footer: bool,
 }
 
@@ -128,19 +160,58 @@ impl Id3v2Flags {
     }
 }
 
+/// 10-byte ID3v2 header (or mirrored ID3v2.4 footer) framing an ID3v2 tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "id3v2_header")]
-#[wire_transient(signature)]
-#[wire_scope(synchsafe_size)]
-#[wire_scope(octet)]
-#[wire_transient(high_bit)]
-#[wire_transient(part)]
-#[wire_computed(body_size, unit = "bytes")]
+#[wire(
+    name = "id3v2_header",
+    spec = media_standards::ID3V2_4,
+    syntax = "3.1",
+    reference(spec = media_standards::ID3V2_3, clause = "3.1", role = syntax),
+    reference(spec = media_standards::ID3V2_2, clause = "3.1", role = syntax)
+)]
+#[wire_transient(
+    signature,
+    doc = "3-byte ASCII identifier: ID3 for a tag header or 3DI for a mirrored v2.4 footer.",
+    note = "Must be ID3 at the tag start or 3DI in an ID3v2.4 footer.",
+    reference(spec = media_standards::ID3V2_4, clause = "3.4", role = syntax)
+)]
+#[wire_scope(
+    synchsafe_size,
+    doc = "Four 7-bit synchsafe octets encoding the 28-bit physical tag body size.",
+    reference(spec = media_standards::ID3V2_4, clause = "6.2", role = semantics)
+)]
+#[wire_scope(
+    octet,
+    doc = "Indexed byte inside the 4-byte synchsafe tag size field (0..=3, big-endian)."
+)]
+#[wire_transient(
+    high_bit,
+    doc = "Most significant bit (bit 7) of a synchsafe size octet.",
+    constraint = "6.2",
+    note = "Must be zero to prevent false MPEG frame synchronization patterns."
+)]
+#[wire_transient(
+    part,
+    doc = "7-bit big-endian payload digit contributing to the 28-bit synchsafe tag body size.",
+    reference(spec = media_standards::ID3V2_4, clause = "6.2", role = semantics)
+)]
+#[wire_computed(
+    body_size,
+    unit = "bytes",
+    doc = "Derived 28-bit physical tag body byte length assembled from the four 7-bit synchsafe size parts, excluding the 10-byte header and optional 10-byte v2.4 footer.",
+    semantics = "3.1",
+    reference(spec = media_standards::ID3V2_4, clause = "6.2", role = semantics)
+)]
 pub struct Id3v2Header {
+    /// ID3v2 major version number identifying the tag structure.
+    #[wire(note = "The major version byte must not be 255.")]
     pub major: u8,
+    /// Minor revision of the ID3v2 tag format.
+    #[wire(note = "Must never be 255.")]
     pub revision: u8,
+    /// Version-dependent 8-bit header or footer flags bitfield.
     pub flags: Id3v2Flags,
-    /// Physical size excluding the header and optional footer (ID3v2 §3.1).
+    /// Physical size excluding the header and optional footer.
     #[wire(skip)]
     pub body_size: u32,
 }
@@ -218,11 +289,32 @@ impl WireDecode for Id3v2Header {
     }
 }
 
+/// Complete ID3v2 tag envelope consisting of a 10-byte header, raw body bytes, and optional v2.4 footer.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "id3v2_tag")]
-#[wire_scope(footer)]
+#[wire(
+    name = "id3v2_tag",
+    spec = media_standards::ID3V2_4,
+    syntax = "3",
+    reference(spec = media_standards::ID3V2_3, clause = "3", role = syntax),
+    reference(spec = media_standards::ID3V2_2, clause = "3", role = syntax)
+)]
+#[wire_scope(
+    footer,
+    direct_only,
+    doc = "Optional 10-byte ID3v2.4 footer mirroring the header with signature 3DI when flags.footer is set.",
+    spec = media_standards::ID3V2_4,
+    syntax = "3.4"
+)]
 pub struct Id3v2Tag {
+    /// Leading 10-byte ID3v2 header declaring version, flags, and synchsafe body size.
+    #[wire(
+        direct_only,
+        reference(spec = media_standards::ID3V2_4, clause = "3.1", role = syntax),
+        reference(spec = media_standards::ID3V2_3, clause = "3.1", role = syntax),
+        reference(spec = media_standards::ID3V2_2, clause = "3.1", role = syntax)
+    )]
     pub header: Id3v2Header,
+    /// Raw tag body bytes of length header.body_size (including any extended header, frames, unsynchronisation bytes, and padding).
     pub body: Bytes,
 }
 
@@ -259,19 +351,37 @@ impl WireFrame for Id3v2Tag {
     }
 }
 
-/// Fixed fields retain the original code page and padding. ID3v1.1 uses the
-/// last two comment bytes only when the separator is zero and the track is not.
+/// Fixed 128-byte ID3v1 / ID3v1.1 metadata trailer retaining original code page and padding.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "id3v1_tag")]
-#[wire_transient(signature)]
-#[wire_transient(separator)]
+#[wire(
+    name = "id3v1_tag",
+    reference(spec = media_standards::ID3V1, role = syntax)
+)]
+#[wire_transient(
+    signature,
+    doc = "3-byte ASCII magic signature identifying the 128-byte ID3v1 trailer.",
+    note = "Must be the three ASCII bytes TAG."
+)]
+#[wire_transient(
+    separator,
+    doc = "Zero separator byte at offset 125 delimiting the 28-byte ID3v1.1 comment from the track number.",
+    note = "Present only in ID3v1.1 when byte 125 is 0x00 and byte 126 is nonzero."
+)]
 pub struct Id3v1Tag {
+    /// 30-byte fixed-width song title field retaining raw code-page bytes and trailing padding.
     pub title: Bytes,
+    /// 30-byte fixed-width artist name field retaining raw code-page bytes and trailing padding.
     pub artist: Bytes,
+    /// 30-byte fixed-width album title field retaining raw code-page bytes and trailing padding.
     pub album: Bytes,
+    /// 4-byte fixed-width ASCII release year field.
     pub year: Bytes,
+    /// Fixed-width comment field: 30 bytes in ID3v1, or 28 bytes in ID3v1.1 when a nonzero track follows a zero separator.
     pub comment: Bytes,
+    /// 1-based album track number at offset 126, present only in ID3v1.1 when preceded by a zero separator and nonzero.
+    #[wire(note = "Present only in ID3v1.1 (1..=255).")]
     pub track: Option<u8>,
+    /// Single-byte numeric genre index (0..=255; 255 conventionally indicates none or unknown).
     pub genre: u8,
 }
 

@@ -10,4 +10,5 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+media-standards = { workspace = true }
 wire-codec = { workspace = true }

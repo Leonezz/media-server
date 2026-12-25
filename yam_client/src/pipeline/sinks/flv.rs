@@ -1,7 +1,7 @@
 use std::{io::Write, path::PathBuf};
 
 use codec_common::video::VideoCodecCommon;
-use flv_adapter::{FlvMuxOptions, FlvMuxState, errors::FlvAdapterError};
+use flv_adapter::{FlvMuxOptions, FlvOutput, errors::FlvAdapterError};
 use flv_formats::header::FLVHeader;
 use media_core::MediaFrame;
 use tokio_util::sync::CancellationToken;
@@ -41,7 +41,7 @@ fn write_flv(
 ) -> ClientResult<SinkReport> {
     let mut header_flushed = false;
     let mut pre_media_buf = Vec::new();
-    let mut mux_state = FlvMuxState::default();
+    let mut mux_state = FlvOutput::default();
     let mut frames_consumed = 0u64;
     let mut bytes_written = 0u64;
     let mut skipped = 0u64;
@@ -58,7 +58,8 @@ fn write_flv(
             filtered += 1;
             continue;
         }
-        let tag = match mux_state.mux(&frame, options) {
+        let dts_ns = frame.get_decode_timestamp_ns();
+        let tags = match mux_state.push(frame, options) {
             Err(err @ FlvAdapterError::NaluTooLarge(_)) => {
                 skipped += 1;
                 first_skip.get_or_insert(err);
@@ -67,7 +68,7 @@ fn write_flv(
             result => result.ctx(ClientError::FlvAdapter, |err| {
                 frame!(
                     "recording.flv_mux",
-                    dts_ns = frame.get_decode_timestamp_ns(),
+                    dts_ns,
                     frames_consumed,
                     bytes_written,
                     skipped,
@@ -76,56 +77,57 @@ fn write_flv(
                 .with_reason(err.diagnostic())
             })?,
         };
-        let Some(tag) = tag else { continue };
-        let tag_bytes = tag.encode_to_bytes().ctx(ClientError::FlvFormat, |err| {
-            frame!(
-                "recording.flv_tag",
-                tag_type = u8::from(tag.tag_header.tag_type),
-                timestamp_ms = tag.tag_header.timestamp,
-                frames_consumed,
-                bytes_written
-            )
-            .with_reason(err.diagnostic())
-        })?;
-        let prev_tag_size = (tag_bytes.len() as u32).to_be_bytes();
-        let is_media = matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. });
+        for (frame, tag) in tags {
+            let tag_bytes = tag.encode_to_bytes().ctx(ClientError::FlvFormat, |err| {
+                frame!(
+                    "recording.flv_tag",
+                    tag_type = u8::from(tag.tag_header.tag_type),
+                    timestamp_ms = tag.tag_header.timestamp,
+                    frames_consumed,
+                    bytes_written
+                )
+                .with_reason(err.diagnostic())
+            })?;
+            let prev_tag_size = (tag_bytes.len() as u32).to_be_bytes();
+            let is_media = matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. });
 
-        if !is_media && !header_flushed {
-            let required_bytes = pre_media_buf
-                .len()
-                .saturating_add(tag_bytes.len())
-                .saturating_add(4);
-            if required_bytes > MAX_PRE_MEDIA_FLV_BYTES {
-                return Err(ClientError::FlvPreMediaLimit {
-                    required_bytes,
-                    limit_bytes: MAX_PRE_MEDIA_FLV_BYTES,
-                });
+            if !is_media && !header_flushed {
+                let required_bytes = pre_media_buf
+                    .len()
+                    .saturating_add(tag_bytes.len())
+                    .saturating_add(4);
+                if required_bytes > MAX_PRE_MEDIA_FLV_BYTES {
+                    return Err(ClientError::FlvPreMediaLimit {
+                        required_bytes,
+                        limit_bytes: MAX_PRE_MEDIA_FLV_BYTES,
+                    });
+                }
+                pre_media_buf.extend_from_slice(&tag_bytes);
+                pre_media_buf.extend_from_slice(&prev_tag_size);
+                continue;
             }
-            pre_media_buf.extend_from_slice(&tag_bytes);
-            pre_media_buf.extend_from_slice(&prev_tag_size);
-            continue;
-        }
 
-        if !header_flushed {
-            let header = FLVHeader::new(true, true);
-            let hdr_bytes = header.encode_to_bytes()?;
-            writer.write_all(&hdr_bytes)?;
-            writer.write_all(&0u32.to_be_bytes())?;
-            bytes_written += (FLVHeader::LEN + 4) as u64;
-            if !pre_media_buf.is_empty() {
-                writer.write_all(&pre_media_buf)?;
-                bytes_written += pre_media_buf.len() as u64;
-                pre_media_buf.clear();
-                pre_media_buf.shrink_to_fit();
+            if !header_flushed {
+                let header = FLVHeader::new(true, true);
+                let hdr_bytes = header.encode_to_bytes()?;
+                writer.write_all(&hdr_bytes)?;
+                writer.write_all(&0u32.to_be_bytes())?;
+                bytes_written += (FLVHeader::LEN + 4) as u64;
+                if !pre_media_buf.is_empty() {
+                    writer.write_all(&pre_media_buf)?;
+                    bytes_written += pre_media_buf.len() as u64;
+                    pre_media_buf.clear();
+                    pre_media_buf.shrink_to_fit();
+                }
+                header_flushed = true;
             }
-            header_flushed = true;
-        }
 
-        writer.write_all(&tag_bytes)?;
-        writer.write_all(&prev_tag_size)?;
-        bytes_written += (tag_bytes.len() + 4) as u64;
-        if is_media {
-            frames_consumed += 1;
+            writer.write_all(&tag_bytes)?;
+            writer.write_all(&prev_tag_size)?;
+            bytes_written += (tag_bytes.len() + 4) as u64;
+            if is_media {
+                frames_consumed += 1;
+            }
         }
     }
 
@@ -200,6 +202,90 @@ mod tests {
     };
 
     use super::*;
+
+    fn decode(wire: &[u8]) -> Vec<MediaFrame> {
+        use client_utils::tap::NoopTap;
+        use httpflv_client::engine::FlvStreamDemuxEngine;
+        let mut demux = FlvStreamDemuxEngine::default();
+        let mut out = Vec::new();
+        demux
+            .push_bytes(wire, std::time::Instant::now(), &mut NoopTap, &mut out)
+            .unwrap();
+        demux.finish_eof().unwrap();
+        out.into_iter().map(|item| item.frame).collect()
+    }
+
+    #[test]
+    fn recording_a_wrapping_rtmp_epoch_keeps_bootstrap_headers_and_modex() {
+        use flv_adapter::FlvDemuxState;
+        use flv_formats::tag::flv_tag_header::FLVTagType;
+        use tokio_util::bytes::Bytes;
+        let mut source = FlvDemuxState::default();
+        let mut frames = vec![MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Box::default(),
+        }];
+        for (ms, data) in [
+            (0, b"\xaf\0\x11\x90".as_slice()),
+            (0xffff_fffe, b"\x97\x02\x07\xa1\x20\x01mp4a\x01"),
+            (1, b"\xaf\x01\x02"),
+        ] {
+            frames.extend(
+                source
+                    .demux_body(FLVTagType::Audio, ms, Bytes::from_static(data))
+                    .unwrap(),
+            );
+        }
+        let mut bytes = Vec::new();
+        let report = write_flv(
+            &mut bytes,
+            frames,
+            FlvOutputMode::EnhancedModex,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(report.frames_consumed, 2);
+        let replay = decode(&bytes);
+        let [
+            MediaFrame::Metadata { .. },
+            MediaFrame::AudioConfig { .. },
+            first,
+            second,
+        ] = replay.as_slice()
+        else {
+            panic!("missing bootstrap or media")
+        };
+        assert_eq!(first.get_decode_timestamp_ns(), 500_000);
+        assert_eq!(second.get_decode_timestamp_ns(), 3_000_000);
+    }
+
+    #[test]
+    fn recording_and_replay_preserve_each_au_from_a_negative_start() {
+        let mut file = b"FLV\x01\x04\0\0\0\x09\0\0\0\0".to_vec();
+        // Two 1152-sample, 48 kHz MP3 frames in a single tag at -2 ms.
+        file.extend_from_slice(b"\x08\0\x03\xc1\xff\xff\xfe\xff\0\0\0\x2f");
+        for _ in 0..2 {
+            file.extend_from_slice(b"\xff\xfb\xa4\x44");
+            file.resize(file.len() + 476, 0);
+        }
+        file.extend_from_slice(&972u32.to_be_bytes());
+        let frames = decode(&file);
+        let mut recording = Vec::new();
+        let report = write_flv(
+            &mut recording,
+            frames,
+            FlvOutputMode::Standard,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(report.frames_consumed, 2);
+        let replay = decode(&recording);
+        let [MediaFrame::AudioConfig { .. }, a, b] = replay.as_slice() else {
+            panic!("expected the config and both samples");
+        };
+        assert_eq!(a.get_decode_timestamp_ns(), 0);
+        assert_eq!(b.get_decode_timestamp_ns(), 24_000_000);
+    }
 
     #[tokio::test]
     async fn flv_file_sink_and_source_round_trip() {
@@ -281,6 +367,68 @@ mod tests {
     }
 
     #[test]
+    fn recording_buffers_early_scripts_through_a_skipped_sample() {
+        let [config, oversize, first] = avc_recording_frames();
+        let script = |time: u64| MediaFrame::Metadata {
+            timestamp_nano: time * 1_000_000,
+            metadata: Box::default(),
+        };
+        let mut bytes = Vec::new();
+        let report = write_flv(
+            &mut bytes,
+            [script(90), config, script(120), oversize, first],
+            FlvOutputMode::Standard,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(report.frames_consumed, 1);
+        let replay = decode(&bytes);
+        assert!(matches!(
+            replay.as_slice(),
+            [
+                MediaFrame::Metadata { .. },
+                MediaFrame::VideoConfig { .. },
+                MediaFrame::Video { .. },
+                MediaFrame::Metadata { .. },
+            ]
+        ));
+        assert_eq!(
+            replay
+                .iter()
+                .map(MediaFrame::get_decode_timestamp_ms)
+                .collect::<Vec<_>>(),
+            [0, 10, 10, 30]
+        );
+    }
+
+    #[test]
+    fn recording_keeps_first_negative_cts_with_a_nonzero_configuration() {
+        let [config, _, mut first] = avc_recording_frames();
+        first.set_presentation_timestamp_ms(80);
+        let mut bytes = Vec::new();
+        let report = write_flv(
+            &mut bytes,
+            [config, first],
+            FlvOutputMode::Standard,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(report.frames_consumed, 1);
+        let replay = decode(&bytes);
+        let [
+            MediaFrame::VideoConfig {
+                timestamp_nano: 0, ..
+            },
+            first,
+        ] = replay.as_slice()
+        else {
+            panic!("expected bootstrap followed by IDR");
+        };
+        assert_eq!(first.get_decode_timestamp_ms(), 20);
+        assert_eq!(first.get_presentation_timestamp_ms(), 0);
+    }
+
+    #[test]
     fn only_recovered_nal_overflows_produce_a_single_warning() {
         let logs = yams_diagnostics::testing::LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
@@ -321,7 +469,9 @@ mod tests {
             assert!(report.contains(fact), "{report}");
         }
         let mut invalid = valid.clone();
-        invalid.set_decode_timestamp_ns((u64::from(u32::MAX) + 1) * 1_000_000);
+        invalid.set_decode_timestamp_ns(
+            valid.get_decode_timestamp_ns() + (i32::MAX as u64 + 1) * 1_000_000,
+        );
         let error = write(vec![
             narrow.clone(),
             oversize.clone(),
@@ -363,7 +513,9 @@ mod tests {
         std::fs::write(&path, b"original").unwrap();
         let [narrow, oversize, valid] = avc_recording_frames();
         let mut invalid = valid.clone();
-        invalid.set_decode_timestamp_ns((u64::from(u32::MAX) + 1) * 1_000_000);
+        invalid.set_decode_timestamp_ns(
+            valid.get_decode_timestamp_ns() + (i32::MAX as u64 + 1) * 1_000_000,
+        );
         for frames in [vec![narrow.clone(), oversize], vec![narrow, valid, invalid]] {
             let sink = spawn_flv_file_sink(
                 path.clone(),

@@ -6,13 +6,16 @@ use wire_codec::{
 
 use crate::{errors::Mp4FormatError, fourcc::FourCC};
 
-/// ISO/IEC 14496-12 §4.3 `FileTypeBox` (`ftyp` payload).
+/// `FileTypeBox` (`ftyp` payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ftyp")]
+#[wire(name = "ftyp", spec = media_standards::ISO_14496_12_2026, syntax = "5.2.2")]
 pub struct FileTypeBox {
+    /// Primary 4-character brand identifier describing the best-use file specification.
     #[wire(fourcc)]
     pub major_brand: FourCC,
+    /// Informative integer version associated with major_brand.
     pub minor_version: u32,
+    /// Sequential 4-character brand identifiers (indexed from 0) to the end of the box listing compatible specifications.
     #[wire(fourcc)]
     pub compatible_brands: Vec<FourCC>,
 }

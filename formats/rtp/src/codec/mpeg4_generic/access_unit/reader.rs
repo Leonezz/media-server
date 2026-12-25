@@ -105,6 +105,7 @@ impl WireInspectWith<(&[AuHeader], u32, bool, &RtpMpeg4Fmtp)> for AccessUnitSect
 
         let mut aus = Vec::with_capacity(au_headers.len());
         let mut previous = timestamp;
+        let mut duration = None;
         for (idx, au_header) in au_headers.iter().enumerate() {
             // RFC 3640 §3.2.3.2. An explicit CTS delta is relative to the
             // packet. Otherwise zero index delta means the next AU, not the
@@ -112,15 +113,20 @@ impl WireInspectWith<(&[AuHeader], u32, bool, &RtpMpeg4Fmtp)> for AccessUnitSect
             let base = if idx == 0 || au_header.cts_delta.is_some() {
                 timestamp
             } else {
+                let ticks = match duration {
+                    Some(ticks) => ticks,
+                    None => *duration.insert(params.au_duration()?),
+                };
                 let step = au_header
                     .au_index_delta
                     .unwrap_or(0)
                     .checked_add(1)
-                    .and_then(|n| n.checked_mul(params.au_duration()?))
+                    .and_then(|n| n.checked_mul(u64::from(ticks)))
                     .and_then(|ticks| u32::try_from(ticks).ok())
                     .filter(|&ticks| ticks != 0)
-                    .ok_or_else(|| {
-                        RtpMpeg4Error::SyntaxError("missing or invalid AU duration".into())
+                    .ok_or_else(|| RtpMpeg4Error::IncompatibleFmtp {
+                        mode: params.mode,
+                        reason: "access unit clock displacement overflow",
                     })?;
                 previous.wrapping_add(step)
             };
@@ -155,8 +161,14 @@ mod tests {
 
     #[test]
     fn aggregated_aac_advances_by_duration_and_honors_packet_relative_cts() {
-        for duration in [None, Some(960)] {
+        for (config, duration, step) in [
+            (&[0x11, 0x94][..], None, 960u32),
+            (&[0x11, 0x90][..], None, 1024),
+            (&[0x2b, 0x11, 0x88, 0][..], None, 2048),
+            (&[0x11, 0x90][..], Some(1440), 1440),
+        ] {
             let params = RtpMpeg4Fmtp {
+                config: tokio_util::bytes::Bytes::copy_from_slice(config),
                 constant_duration: duration,
                 size_length: Some(13),
                 index_length: Some(3),
@@ -165,10 +177,14 @@ mod tests {
                 ..Default::default()
             };
             let layout = AuHeaderLayout::try_from(&params).unwrap();
+            let skip = u64::from(duration.is_some());
             let headers = [
                 layout.builder(AuPosition::First, 1, 5).unwrap().build(),
                 layout.builder(AuPosition::Following, 1, 0).unwrap().build(),
-                layout.builder(AuPosition::Following, 1, 1).unwrap().build(),
+                layout
+                    .builder(AuPosition::Following, 1, skip)
+                    .unwrap()
+                    .build(),
                 layout
                     .builder(AuPosition::Following, 1, 0)
                     .unwrap()
@@ -184,13 +200,12 @@ mod tests {
             let Either::Left(units) = section.access_units_or_fragment else {
                 panic!("expected whole AUs")
             };
-            let step = duration.unwrap_or(1024) as u32;
             assert_eq!(
                 units
                     .iter()
                     .map(|u| u.rtp_timestamp.wrapping_sub(start))
                     .collect::<Vec<_>>(),
-                [0, step, 3 * step, (-96i32) as u32]
+                [0, step, (2 + skip as u32) * step, (-96i32) as u32]
             );
         }
     }

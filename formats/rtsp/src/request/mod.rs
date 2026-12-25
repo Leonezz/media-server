@@ -80,20 +80,72 @@ impl RtspTarget {
     }
 }
 
+/// RTSP request message supporting both RTSP 1.0 and RTSP 2.0 framing.
 #[derive(Clone, WireSchema)]
-#[wire(name = "rtsp_request")]
-#[wire_scope(request_line)]
-#[wire_scope(header)]
-#[wire_transient(header_name)]
-#[wire_transient(header_value)]
+#[wire(
+    name = "rtsp_request",
+    spec = media_standards::RFC7826,
+    syntax = "7",
+    reference(spec = media_standards::RFC2326, clause = "6", role = syntax)
+)]
+#[wire_scope(
+    request_line,
+    syntax = "7.1",
+    reference(spec = media_standards::RFC2326, clause = "6.1", role = syntax),
+    doc = "Request start-line: Method SP Request-URI SP RTSP-Version."
+)]
+#[wire_scope(
+    header,
+    syntax = "5.2",
+    reference(spec = media_standards::RFC2326, clause = "4.2", role = syntax),
+    doc = "Single RTSP header line (name: value)."
+)]
+#[wire_transient(
+    header_name,
+    syntax = "5.2",
+    reference(spec = media_standards::RFC2326, clause = "4.2", role = syntax),
+    doc = "Case-insensitive RTSP header field name."
+)]
+#[wire_transient(
+    header_value,
+    syntax = "5.2",
+    reference(spec = media_standards::RFC2326, clause = "4.2", role = syntax),
+    doc = "Trimmed RTSP header field value."
+)]
 pub struct RtspRequest {
+    /// RTSP request method token (includes RTSP 1.0 ANNOUNCE/RECORD and RTSP 2.0 PLAY_NOTIFY).
+    #[wire(
+        syntax = "7.1",
+        reference(spec = media_standards::RFC2326, clause = "6.1", role = syntax)
+    )]
     method: RtspMethod,
+    /// Absolute rtsp/rtsps Request-URI, or '*' for server-wide OPTIONS requests.
+    #[wire(
+        syntax = "7.1",
+        reference(spec = media_standards::RFC2326, clause = "6.1", role = syntax),
+        note = "Accepts rtsp:// or rtsps:// URIs without fragments, or '*' only for OPTIONS."
+    )]
     uri: RtspTarget,
     // The URI parser may normalize the request target used by Digest.
     #[wire(skip)]
     original_target: Option<Box<str>>,
+    /// RTSP protocol version token (such as RTSP/1.0 or RTSP/2.0).
+    #[wire(
+        syntax = "7.1",
+        reference(spec = media_standards::RFC2326, clause = "6.1", role = syntax)
+    )]
     version: RtspVersion,
+    /// Parsed RTSP request header collection.
+    #[wire(
+        syntax = "5.2",
+        reference(spec = media_standards::RFC2326, clause = "4.2", role = syntax)
+    )]
     headers: RtspHeaders,
+    /// Optional message body whose byte length is declared by Content-Length.
+    #[wire(
+        syntax = "9",
+        reference(spec = media_standards::RFC2326, clause = "4.3", role = syntax)
+    )]
     body: Option<Bytes>,
 }
 

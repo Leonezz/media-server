@@ -3,28 +3,120 @@ use wire_codec::{BitCursor, FieldSpec, WireSchema};
 use super::{SpectrumInfo, block::invalid, coupling::Coupling, remaining};
 use crate::Ac3Error;
 
+/// AC-3 audio block spectral exponent strategies, channel bandwidth codes, differential exponent groups, gain ranges, and quantized mantissas.
 #[derive(WireSchema)]
-#[wire_transient(cplexpstr)]
-#[wire_scope(strategy)]
-#[wire_transient(chexpstr)]
-#[wire_transient(lfeexpstr)]
-#[wire_scope(bandwidth)]
-#[wire_transient(chbwcod)]
-#[wire_scope(coupling)]
-#[wire_scope(channel)]
-#[wire_scope(lfe)]
-#[wire_transient(cplabsexp)]
-#[wire_transient(absexp)]
-#[wire_transient(lfeabsexp)]
-#[wire_scope(group)]
-#[wire_transient(cplexps)]
-#[wire_transient(exps)]
-#[wire_transient(lfeexps)]
-#[wire_transient(gainrng)]
-#[wire_scope(bin)]
-#[wire_transient(group_code)]
-#[wire_transient(mantissa_code)]
-#[wire_transient(mantissa)]
+#[wire(
+    id = "spectrum",
+    spec = media_standards::ETSI_TS_102_366_V141,
+    syntax = "4.3.3",
+    semantics = "4.4.3",
+    reference(spec = media_standards::ETSI_TS_102_366_V141, clause = "6.3", role = semantics)
+)]
+#[wire_transient(
+    cplexpstr,
+    doc = "Two-bit coupling exponent strategy (0 = reuse, 1 = D15, 2 = D25, 3 = D45).",
+    table = "Table 6.4",
+    constraint = "4.4.3",
+    note = "Cannot be 0 (reuse) when coupling newly activates or its bin range changes."
+)]
+#[wire_scope(strategy, doc = "Per-full-bandwidth-channel exponent strategy entry.")]
+#[wire_transient(
+    chexpstr,
+    doc = "Two-bit full-bandwidth channel exponent strategy (0 = reuse, 1 = D15, 2 = D25, 3 = D45).",
+    table = "Table 6.4",
+    constraint = "4.4.3",
+    note = "Cannot be 0 (reuse) in block 0 or when a coupled channel's end bin changes to the coupling start bin."
+)]
+#[wire_transient(
+    lfeexpstr,
+    doc = "One-bit LFE exponent strategy (0 = reuse, 1 = D15); always covers bins 0..7.",
+    table = "Table 6.4",
+    constraint = "4.4.3",
+    note = "Cannot be 0 (reuse) in block 0."
+)]
+#[wire_scope(
+    bandwidth,
+    doc = "Per-uncoupled-channel bandwidth code entry, present when chexpstr is nonzero."
+)]
+#[wire_transient(
+    chbwcod,
+    doc = "Six-bit channel bandwidth code setting the exclusive end transform bin to 73 + 3 * chbwcod.",
+    constraint = "4.4.3",
+    note = "Valid values are 0..=60 (end bin 73..=253)."
+)]
+#[wire_scope(
+    coupling,
+    doc = "Coupling channel absolute reference exponent and differential exponent groups."
+)]
+#[wire_scope(
+    channel,
+    doc = "Full-bandwidth channel absolute exponent, differential exponent groups, and gain range code."
+)]
+#[wire_scope(
+    lfe,
+    doc = "LFE channel absolute exponent and differential exponent groups."
+)]
+#[wire_transient(
+    cplabsexp,
+    doc = "Four-bit coupling absolute reference exponent (multiplied by 2 with an implicit zero LSB; does not itself encode a bin)."
+)]
+#[wire_transient(
+    absexp,
+    doc = "Four-bit absolute exponent for transform bin 0 of a full-bandwidth channel and starting point for differential groups."
+)]
+#[wire_transient(
+    lfeabsexp,
+    doc = "Four-bit absolute exponent for transform bin 0 of the LFE channel and starting point for differential groups."
+)]
+#[wire_scope(
+    group,
+    doc = "Indexed 7-bit packed differential exponent triplet (three base-5 steps in -2..=+2)."
+)]
+#[wire_transient(
+    cplexps,
+    doc = "Seven-bit packed base-5 differential exponent triplet for the coupling channel.",
+    constraint = "6.3",
+    note = "Must be < 125 and keep every decoded exponent in 0..=24."
+)]
+#[wire_transient(
+    exps,
+    doc = "Seven-bit packed base-5 differential exponent triplet for a full-bandwidth channel.",
+    constraint = "6.3",
+    note = "Must be < 125 and keep every decoded exponent in 0..=24."
+)]
+#[wire_transient(
+    lfeexps,
+    doc = "Seven-bit packed base-5 differential exponent triplet for the LFE channel.",
+    constraint = "6.3",
+    note = "Must be < 125 and keep every decoded exponent in 0..=24."
+)]
+#[wire_transient(
+    gainrng,
+    doc = "Two-bit channel gain range code transmitted after each full-bandwidth channel's exponents."
+)]
+#[wire_scope(
+    bin,
+    doc = "Transform bin index at which a mantissa or packed mantissa group word is read from the bit stream."
+)]
+#[wire_transient(
+    group_code,
+    doc = "Packed multi-mantissa symmetric quantizer group word (5 bits for 3-level triplet < 27, 7 bits for 5-level triplet < 125 or 11-level pair < 121), recorded on the first bin that consumes it.",
+    table = "Table 6.17",
+    constraint = "6.3",
+    note = "Code must be strictly less than 27 (BAP 1), 125 (BAP 2), or 121 (BAP 4)."
+)]
+#[wire_transient(
+    mantissa_code,
+    doc = "Ungrouped symmetric quantizer code (3 bits < 7 for BAP 3; 4 bits < 15 for BAP 5).",
+    table = "Table 6.17",
+    constraint = "6.3",
+    note = "All-ones code (7 for BAP 3, 15 for BAP 5) is invalid."
+)]
+#[wire_transient(
+    mantissa,
+    doc = "Two's-complement asymmetric quantized mantissa (5..=16 bits for BAP 6..=15).",
+    table = "Table 6.17"
+)]
 struct Syntax;
 
 /// All persistent fields here are scoped to the six blocks of one sync frame.

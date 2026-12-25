@@ -3,10 +3,11 @@
 
 use std::{fmt, ops::RangeInclusive};
 
+use wire_codec::{SpecRef, ValueInfo, ValueKey, ValueStatus};
+
 use crate::{
     errors::{IanaFormatError, IanaFormatResult},
     media_types::MediaTopLevelType,
-    rfc_url,
 };
 
 /// Lowest dynamic RTP payload type defined by RFC 3551 §6 (`96`).
@@ -41,7 +42,7 @@ pub struct StaticRtpPayloadTypeInfo {
     pub media_type: Option<MediaTopLevelType>,
     pub clock_rate: u32,
     pub channels: Option<u8>,
-    pub reference: &'static str,
+    pub refs: &'static [SpecRef],
 }
 
 pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
@@ -51,7 +52,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 8_000,
         channels: Some(1),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 3,
@@ -59,7 +60,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 8_000,
         channels: Some(1),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 4,
@@ -67,7 +68,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 8_000,
         channels: Some(1),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 5,
@@ -75,7 +76,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 8_000,
         channels: Some(1),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 6,
@@ -83,7 +84,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 16_000,
         channels: Some(1),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 7,
@@ -91,7 +92,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 8_000,
         channels: Some(1),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 8,
@@ -99,7 +100,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 8_000,
         channels: Some(1),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 9,
@@ -107,7 +108,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 8_000,
         channels: Some(1),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 10,
@@ -115,7 +116,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 44_100,
         channels: Some(2),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 11,
@@ -123,7 +124,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 44_100,
         channels: Some(1),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 12,
@@ -131,7 +132,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 8_000,
         channels: Some(1),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 13,
@@ -139,7 +140,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 8_000,
         channels: Some(1),
-        reference: rfc_url!(rfc3389),
+        refs: refs!(RFC3551 => "Table 4", RFC3389),
     },
     StaticRtpPayloadTypeInfo {
         pt: 14,
@@ -147,7 +148,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 90_000,
         channels: None,
-        reference: rfc_url!(rfc3551, rfc2250),
+        refs: refs!(RFC3551 => "Table 4", RFC2250),
     },
     StaticRtpPayloadTypeInfo {
         pt: 15,
@@ -155,7 +156,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 8_000,
         channels: Some(1),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 16,
@@ -163,7 +164,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 11_025,
         channels: Some(1),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 17,
@@ -171,7 +172,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 22_050,
         channels: Some(1),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 18,
@@ -179,7 +180,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Audio),
         clock_rate: 8_000,
         channels: Some(1),
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 4"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 25,
@@ -187,7 +188,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Video),
         clock_rate: 90_000,
         channels: None,
-        reference: rfc_url!(rfc2029),
+        refs: refs!(RFC3551 => "Table 5", RFC2029),
     },
     StaticRtpPayloadTypeInfo {
         pt: 26,
@@ -195,7 +196,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Video),
         clock_rate: 90_000,
         channels: None,
-        reference: rfc_url!(rfc2435),
+        refs: refs!(RFC3551 => "Table 5", RFC2435),
     },
     StaticRtpPayloadTypeInfo {
         pt: 28,
@@ -203,7 +204,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Video),
         clock_rate: 90_000,
         channels: None,
-        reference: rfc_url!(rfc3551),
+        refs: refs!(RFC3551 => "Table 5"),
     },
     StaticRtpPayloadTypeInfo {
         pt: 31,
@@ -211,7 +212,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Video),
         clock_rate: 90_000,
         channels: None,
-        reference: rfc_url!(rfc4587),
+        refs: refs!(RFC3551 => "Table 5", RFC4587),
     },
     StaticRtpPayloadTypeInfo {
         pt: 32,
@@ -219,7 +220,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Video),
         clock_rate: 90_000,
         channels: None,
-        reference: rfc_url!(rfc2250),
+        refs: refs!(RFC3551 => "Table 5", RFC2250),
     },
     StaticRtpPayloadTypeInfo {
         pt: 33,
@@ -227,7 +228,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: None,
         clock_rate: 90_000,
         channels: None,
-        reference: rfc_url!(rfc2250),
+        refs: refs!(RFC3551 => "Table 5", RFC2250),
     },
     StaticRtpPayloadTypeInfo {
         pt: 34,
@@ -235,7 +236,7 @@ pub const REGISTERED_STATIC_RTP_PAYLOAD_TYPES: &[StaticRtpPayloadTypeInfo] = &[
         media_type: Some(MediaTopLevelType::Video),
         clock_rate: 90_000,
         channels: None,
-        reference: rfc_url!(rfc2190),
+        refs: refs!(RFC3551 => "Table 5", RFC2190),
     },
 ];
 
@@ -290,7 +291,7 @@ impl fmt::Debug for RtcpPacketType {
                 .field("value", &info.value)
                 .field("abbrev", &info.abbrev)
                 .field("name", &info.name)
-                .field("reference", &info.reference)
+                .field("refs", &info.refs)
                 .finish()
         } else {
             write!(f, "unknown({})", self.0)
@@ -303,7 +304,7 @@ pub struct RtcpPacketTypeInfo {
     pub value: u8,
     pub abbrev: &'static str,
     pub name: &'static str,
-    pub reference: &'static str,
+    pub refs: &'static [SpecRef],
 }
 
 /// RFC 3550 §6.4.1: Sender Report (`200`).
@@ -328,109 +329,109 @@ pub const REGISTERED_RTCP_PACKET_TYPES: &[RtcpPacketTypeInfo] = &[
         value: 192,
         abbrev: "FIR",
         name: "Full INTRA-frame Request (Historic)",
-        reference: rfc_url!(rfc2032),
+        refs: refs!(RFC2032),
     },
     RtcpPacketTypeInfo {
         value: 193,
         abbrev: "NACK",
         name: "Negative Acknowledgement (Historic)",
-        reference: rfc_url!(rfc2032),
+        refs: refs!(RFC2032),
     },
     RtcpPacketTypeInfo {
         value: 194,
         abbrev: "SMPTETC",
         name: "SMPTE time-code mapping",
-        reference: rfc_url!(rfc5484),
+        refs: refs!(RFC5484),
     },
     RtcpPacketTypeInfo {
         value: 195,
         abbrev: "IJ",
         name: "Extended inter-arrival jitter report",
-        reference: rfc_url!(rfc5450),
+        refs: refs!(RFC5450),
     },
     RtcpPacketTypeInfo {
         value: RTCP_PT_SR,
         abbrev: "SR",
         name: "Sender Report",
-        reference: rfc_url!(rfc3550),
+        refs: refs!(RFC3550 => "6.4.1"),
     },
     RtcpPacketTypeInfo {
         value: RTCP_PT_RR,
         abbrev: "RR",
         name: "Receiver Report",
-        reference: rfc_url!(rfc3550),
+        refs: refs!(RFC3550 => "6.4.2"),
     },
     RtcpPacketTypeInfo {
         value: RTCP_PT_SDES,
         abbrev: "SDES",
         name: "Source Description",
-        reference: rfc_url!(rfc3550),
+        refs: refs!(RFC3550 => "6.5"),
     },
     RtcpPacketTypeInfo {
         value: RTCP_PT_BYE,
         abbrev: "BYE",
         name: "Goodbye",
-        reference: rfc_url!(rfc3550),
+        refs: refs!(RFC3550 => "6.6"),
     },
     RtcpPacketTypeInfo {
         value: RTCP_PT_APP,
         abbrev: "APP",
         name: "Application-Defined",
-        reference: rfc_url!(rfc3550),
+        refs: refs!(RFC3550 => "6.7"),
     },
     RtcpPacketTypeInfo {
         value: RTCP_PT_RTPFB,
         abbrev: "RTPFB",
         name: "Generic RTP Feedback",
-        reference: rfc_url!(rfc4585),
+        refs: refs!(RFC4585 => "6.1"),
     },
     RtcpPacketTypeInfo {
         value: RTCP_PT_PSFB,
         abbrev: "PSFB",
         name: "Payload-specific Feedback",
-        reference: rfc_url!(rfc4585),
+        refs: refs!(RFC4585 => "6.1"),
     },
     RtcpPacketTypeInfo {
         value: RTCP_PT_XR,
         abbrev: "XR",
         name: "Extended Report",
-        reference: rfc_url!(rfc3611),
+        refs: refs!(RFC3611),
     },
     RtcpPacketTypeInfo {
         value: 208,
         abbrev: "AVB",
         name: "AVB RTCP Packet",
-        reference: "IEEE 1733-2011",
+        refs: refs!(IEEE_1733_2011),
     },
     RtcpPacketTypeInfo {
         value: 209,
         abbrev: "RSI",
         name: "Receiver Summary Information",
-        reference: rfc_url!(rfc5760),
+        refs: refs!(RFC5760),
     },
     RtcpPacketTypeInfo {
         value: 210,
         abbrev: "TOKEN",
         name: "Port Mapping",
-        reference: rfc_url!(rfc6284),
+        refs: refs!(RFC6284),
     },
     RtcpPacketTypeInfo {
         value: 211,
         abbrev: "IDMS",
         name: "IDMS Settings",
-        reference: rfc_url!(rfc7272),
+        refs: refs!(RFC7272),
     },
     RtcpPacketTypeInfo {
         value: 212,
         abbrev: "RGRS",
         name: "Reporting Group Reporting Sources",
-        reference: rfc_url!(rfc8861),
+        refs: refs!(RFC8861),
     },
     RtcpPacketTypeInfo {
         value: 213,
         abbrev: "SNM",
         name: "Splicing Notification Message",
-        reference: rfc_url!(rfc8286),
+        refs: refs!(RFC8286),
     },
 ];
 
@@ -446,7 +447,7 @@ pub fn from_rtcp_packet_type_number(value: u8) -> Option<&'static RtcpPacketType
 pub struct RtpHeaderExtensionInfo {
     pub uri: &'static str,
     pub description: &'static str,
-    pub reference: &'static str,
+    pub refs: &'static [SpecRef],
 }
 
 /// RFC 6464: Client-to-Mixer Audio Level Indication (`urn:ietf:params:rtp-hdrext:ssrc-audio-level`).
@@ -469,39 +470,166 @@ pub const REGISTERED_RTP_HEADER_EXTENSIONS: &[RtpHeaderExtensionInfo] = &[
     RtpHeaderExtensionInfo {
         uri: RTP_HDREXT_TOFFSET,
         description: "Transmission Time offsets",
-        reference: rfc_url!(rfc5450),
+        refs: refs!(RFC5450),
     },
     RtpHeaderExtensionInfo {
         uri: RTP_HDREXT_SSRC_AUDIO_LEVEL,
         description: "Client-to-Mixer Audio Level Indication",
-        reference: rfc_url!(rfc6464),
+        refs: refs!(RFC6464),
     },
     RtpHeaderExtensionInfo {
         uri: RTP_HDREXT_CSRC_AUDIO_LEVEL,
         description: "Mixer-to-Client Audio Level Indication",
-        reference: rfc_url!(rfc6465),
+        refs: refs!(RFC6465),
     },
     RtpHeaderExtensionInfo {
         uri: RTP_HDREXT_VIDEO_FRAME_MARKING,
         description: "Video Frame Marking",
-        reference: rfc_url!(rfc9626),
+        refs: refs!(RFC9626),
     },
     RtpHeaderExtensionInfo {
         uri: RTP_HDREXT_SDES_MID,
         description: "Media Identification (mid)",
-        reference: rfc_url!(rfc8843),
+        refs: refs!(RFC8843),
     },
     RtpHeaderExtensionInfo {
         uri: RTP_HDREXT_SDES_RTP_STREAM_ID,
         description: "RTP Stream Identifier (rid)",
-        reference: rfc_url!(rfc8852),
+        refs: refs!(RFC8852),
     },
     RtpHeaderExtensionInfo {
         uri: RTP_HDREXT_SDES_REPAIRED_RTP_STREAM_ID,
         description: "Repaired RTP Stream Identifier",
-        reference: rfc_url!(rfc8852),
+        refs: refs!(RFC8852),
     },
 ];
+
+const fn payload_range(
+    key: ValueKey,
+    status: ValueStatus,
+    label: &'static str,
+    summary: &'static str,
+) -> ValueInfo {
+    const PROFILE: &[SpecRef] = refs!(RFC3551 => "6");
+    ValueInfo {
+        key,
+        label,
+        summary: Some(summary),
+        status,
+        refs: PROFILE,
+    }
+}
+
+// Only static assignments appear in from_static_payload_type(). These other
+// RTP/AVP code points have no fixed encoding, clock rate or channel count.
+const OTHER_PAYLOAD_TYPES: &[ValueInfo] = &[
+    payload_range(
+        ValueKey::Range(1, 2),
+        ValueStatus::Reserved,
+        "Reserved",
+        "Reserved audio payload types.",
+    ),
+    payload_range(
+        ValueKey::Exact(19),
+        ValueStatus::Reserved,
+        "Reserved",
+        "Reserved audio payload type.",
+    ),
+    payload_range(
+        ValueKey::Range(20, 23),
+        ValueStatus::Unassigned,
+        "Unassigned",
+        "No static audio assignment.",
+    ),
+    payload_range(
+        ValueKey::Exact(24),
+        ValueStatus::Unassigned,
+        "Unassigned",
+        "No static video assignment.",
+    ),
+    payload_range(
+        ValueKey::Exact(27),
+        ValueStatus::Unassigned,
+        "Unassigned",
+        "No static video assignment.",
+    ),
+    payload_range(
+        ValueKey::Range(29, 30),
+        ValueStatus::Unassigned,
+        "Unassigned",
+        "No static video assignment.",
+    ),
+    payload_range(
+        ValueKey::Range(35, 71),
+        ValueStatus::Unassigned,
+        "Unassigned",
+        "No static assignment.",
+    ),
+    payload_range(
+        ValueKey::Range(72, 76),
+        ValueStatus::Reserved,
+        "Reserved",
+        "Avoids conflicts with RTCP packet types.",
+    ),
+    payload_range(
+        ValueKey::Range(77, 95),
+        ValueStatus::Unassigned,
+        "Unassigned",
+        "No static assignment.",
+    ),
+    payload_range(
+        ValueKey::Range(
+            DYNAMIC_PAYLOAD_TYPE_MIN as u64,
+            DYNAMIC_PAYLOAD_TYPE_MAX as u64,
+        ),
+        ValueStatus::Dynamic,
+        "Dynamic",
+        "Interpret using the payload type binding for this session.",
+    ),
+];
+
+inspect_registry!(
+    StaticRtpPayloadTypeInfo,
+    "rtp.avp.payload_type",
+    IANA_RTP_PARAMETERS,
+    REGISTERED_STATIC_RTP_PAYLOAD_TYPES,
+    |row| ValueInfo {
+        key: ValueKey::Exact(row.pt as u64),
+        label: row.encoding_name,
+        summary: None,
+        status: ValueStatus::Assigned,
+        refs: row.refs,
+    },
+    OTHER_PAYLOAD_TYPES
+);
+
+inspect_registry!(
+    RtcpPacketType,
+    "rtcp.packet_type",
+    IANA_RTP_PARAMETERS,
+    REGISTERED_RTCP_PACKET_TYPES,
+    |row| ValueInfo {
+        key: ValueKey::Exact(row.value as u64),
+        label: row.abbrev,
+        summary: Some(row.name),
+        status: ValueStatus::Assigned,
+        refs: row.refs,
+    }
+);
+
+inspect_registry!(
+    RtpHeaderExtensionInfo,
+    "rtp.header_extension_uri",
+    IANA_RTP_PARAMETERS,
+    REGISTERED_RTP_HEADER_EXTENSIONS,
+    |row| ValueInfo {
+        key: ValueKey::Text(row.uri),
+        label: row.description,
+        summary: None,
+        status: ValueStatus::Assigned,
+        refs: row.refs,
+    }
+);
 
 #[cfg(test)]
 mod tests {

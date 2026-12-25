@@ -18,46 +18,100 @@ use crate::{
 
 /// Closed 6-bit ITU-T H.265 Table 7-1 NAL unit type (`0..=63`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
-#[inspect(rename_all = "SCREAMING_SNAKE_CASE")]
+#[inspect(rename_all = "SCREAMING_SNAKE_CASE", table = "hevc.nal_unit_type", spec = media_standards::H265_V10, clause = "Table 7-1")]
 pub enum HevcNaluType {
+    /// Trailing picture (sub-layer non-reference).
+    #[inspect(value = 0)]
     TrailN,
+    /// Trailing picture (sub-layer reference).
+    #[inspect(value = 1)]
     TrailR,
+    /// Temporal sub-layer access picture (sub-layer non-reference).
+    #[inspect(value = 2)]
     TsaN,
+    /// Temporal sub-layer access picture (sub-layer reference).
+    #[inspect(value = 3)]
     TsaR,
+    /// Stepwise temporal sub-layer access picture (sub-layer non-reference).
+    #[inspect(value = 4)]
     StsaN,
+    /// Stepwise temporal sub-layer access picture (sub-layer reference).
+    #[inspect(value = 5)]
     StsaR,
+    /// Random access decodable leading picture (sub-layer non-reference).
+    #[inspect(value = 6)]
     RadlN,
+    /// Random access decodable leading picture (sub-layer reference).
+    #[inspect(value = 7)]
     RadlR,
+    /// Random access skipped leading picture (sub-layer non-reference).
+    #[inspect(value = 8)]
     RaslN,
+    /// Random access skipped leading picture (sub-layer reference).
+    #[inspect(value = 9)]
     RaslR,
     /// `10..=15`: Reserved non-IRAP VCL NAL unit types.
-    #[inspect(label = "RSV_VCL_N")]
+    #[inspect(label = "RSV_VCL_N", range = 10..=15, status = reserved)]
     ReservedNonIrapVcl(u8),
+    /// Broken link access picture with leading pictures allowed.
+    #[inspect(value = 16)]
     BlaWLp,
+    /// Broken link access picture allowing only decodable leading pictures.
+    #[inspect(value = 17)]
     BlaWRadl,
+    /// Broken link access picture without leading pictures.
+    #[inspect(value = 18)]
     BlaNLp,
+    /// Instantaneous decoding refresh picture with decodable leading pictures allowed.
+    #[inspect(value = 19)]
     IdrWRadl,
+    /// Instantaneous decoding refresh picture without leading pictures.
+    #[inspect(value = 20)]
     IdrNLp,
+    /// Clean random access picture.
+    #[inspect(value = 21)]
     CraNut,
+    /// Reserved IRAP VCL type.
+    #[inspect(value = 22, status = reserved)]
     RsvIrapVcl22,
+    /// Reserved IRAP VCL type.
+    #[inspect(value = 23, status = reserved)]
     RsvIrapVcl23,
     /// `24..=31`: Reserved non-IRAP VCL NAL unit types.
-    #[inspect(label = "RSV_VCL")]
+    #[inspect(label = "RSV_VCL", range = 24..=31, status = reserved)]
     ReservedVcl(u8),
+    /// Video parameter set.
+    #[inspect(value = 32)]
     VpsNut,
+    /// Sequence parameter set.
+    #[inspect(value = 33)]
     SpsNut,
+    /// Picture parameter set.
+    #[inspect(value = 34)]
     PpsNut,
+    /// Access unit delimiter.
+    #[inspect(value = 35)]
     AudNut,
+    /// End of sequence.
+    #[inspect(value = 36)]
     EosNut,
+    /// End of bitstream.
+    #[inspect(value = 37)]
     EobNut,
+    /// Filler data.
+    #[inspect(value = 38)]
     FdNut,
+    /// Prefix supplemental enhancement information.
+    #[inspect(value = 39)]
     PrefixSeiNut,
+    /// Suffix supplemental enhancement information.
+    #[inspect(value = 40)]
     SuffixSeiNut,
     /// `41..=47`: Reserved non-VCL NAL unit types.
-    #[inspect(label = "RSV_NVCL")]
+    #[inspect(label = "RSV_NVCL", range = 41..=47, status = reserved)]
     ReservedNonVcl(u8),
-    /// `48..=63`: Unspecified non-VCL NAL unit types (`48` = RTP AP, `49` = RTP FU, `50` = RTP PACI in RFC 7798).
-    #[inspect(label = "UNSPEC")]
+    /// Unspecified non-VCL NAL unit types. RTP packetization uses a separate code space.
+    #[inspect(label = "UNSPEC", range = 48..=63, status = unspecified)]
     Unspecified(u8),
 }
 
@@ -314,16 +368,33 @@ impl InspectLabel for HevcTemporalIdPlus1 {
     }
 }
 
-/// Normative 2-byte ITU-T H.265 §7.3.1.2 `nal_unit_header()`.
+/// 2-byte HEVC `nal_unit_header()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "7.3.1.2", semantics = "7.4.2.2")]
 #[wire(name = "hevc_nalu_header")]
-#[wire_scope(nalu_header)]
-#[wire_transient(forbidden_zero_bit, doc = "ITU-T H.265 §7.4.2.2: must be 0")]
+#[wire_scope(
+    nalu_header,
+    doc = "Packed 2-byte NAL unit header containing forbidden_zero_bit, 6-bit nal_unit_type, 6-bit nuh_layer_id, and 3-bit nuh_temporal_id_plus1."
+)]
+#[wire_transient(
+    forbidden_zero_bit,
+    doc = "Forbidden bit at the start of the NAL unit.",
+    constraint = "7.4.2.2",
+    note = "Must be zero."
+)]
 pub struct HevcNaluHeader {
+    /// Selects the syntax of the raw byte sequence payload.
+    #[wire(values = HevcNaluType)]
     pub nal_unit_type: HevcNaluType,
+    /// Layer to which this NAL unit belongs.
     #[wire(rename = "nuh_layer_id")]
     pub layer_id: HevcLayerId,
-    #[wire(rename = "nuh_temporal_id_plus1")]
+    /// Temporal sub-layer identifier plus one.
+    #[wire(
+        rename = "nuh_temporal_id_plus1",
+        constraint = "7.4.2.2",
+        note = "Zero is forbidden."
+    )]
     pub temporal_id_plus1: HevcTemporalIdPlus1,
 }
 
@@ -489,9 +560,11 @@ impl HevcAccessUnitHeaders {
 
 /// Zero-copy ITU-T H.265 NAL unit (`2`-byte header + EBSP body [`Bytes`]).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "hevc_nalu")]
+#[wire(name = "hevc_nalu", spec = media_standards::H265_V10, syntax = "7.3.1.1", semantics = "7.4.2.1")]
 pub struct HevcNalUnit {
+    /// 2-byte HEVC NAL unit header identifying payload syntax type, layer ID, and temporal sub-layer.
     pub header: HevcNaluHeader,
+    /// Remaining EBSP payload bytes after the 2-byte header, retaining any emulation-prevention 0x03 bytes.
     #[wire(rename = "ebsp_payload")]
     pub payload: Bytes,
 }

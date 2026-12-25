@@ -7,9 +7,9 @@ use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 
 use crate::{codec::fmtp, errors::RtpError};
 
-/// Normative RFC 7741 §6.1 SDP `a=fmtp` parameters for `VP8/90000`.
+/// SDP `a=fmtp` parameters for `VP8/90000`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtp_vp8_fmtp")]
+#[wire(name = "rtp_vp8_fmtp", spec = media_standards::RFC7741, syntax = "6.2.1", semantics = "6.1")]
 pub struct RtpVp8Fmtp {
     /// Maximum frame rate in frames/second (`max-fr`, strictly `> 0`).
     pub max_fr: Option<NonZeroU32>,

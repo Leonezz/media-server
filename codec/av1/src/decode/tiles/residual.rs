@@ -8,9 +8,19 @@ use super::{
 };
 
 #[derive(WireSchema)]
-#[wire_scope(transform)]
-#[wire_transient(tx_depth)]
-#[wire_transient(txfm_split)]
+#[wire(spec = media_standards::AV1, syntax = "5.11")]
+#[wire_scope(
+    transform,
+    doc = "Transform block coefficient group within a non-skip coding block, indexed sequentially within the block across 64x64 regions and planes, containing Coeff syntax."
+)]
+#[wire_transient(
+    tx_depth,
+    doc = "Adaptive symbol for non-lossless intra blocks (> 4x4) in TX_MODE_SELECT specifying how many times to halve the maximum luma transform size (0-1 for max dim 8, 0-2 otherwise)."
+)]
+#[wire_transient(
+    txfm_split,
+    doc = "Adaptive flag for non-skip, non-lossless inter blocks in TX_MODE_SELECT at transform depths 0-1. True recursively splits the luma transform region and false keeps the current size."
+)]
 struct Residual;
 
 const SPLIT: [u8; 19] = [0, 0, 1, 2, 3, 0, 0, 1, 1, 2, 2, 3, 3, 5, 6, 7, 8, 9, 10];

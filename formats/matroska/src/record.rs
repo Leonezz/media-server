@@ -59,13 +59,23 @@ impl Frames {
 }
 
 #[derive(Debug, Clone, PartialEq, WireSchema)]
+#[wire(spec = media_standards::RFC9559, syntax = "5.1")]
 #[wire(name = "matroska_record")]
-#[wire_scope(header)]
-#[wire_scope(body)]
-#[wire_scope(block)]
-#[wire_transient(timestamp)]
-#[wire_transient(void)]
-#[wire_transient(crc32)]
+#[wire_scope(header, direct_only, spec = media_standards::RFC8794, syntax = "5", syntax = "6", doc = "EBML identifier and size of the Matroska element.")]
+#[wire_scope(body, doc = "Element data following the identifier and size.")]
+#[wire_scope(
+    block,
+    syntax = "5.1.3.4",
+    syntax = "10.2",
+    doc = "A SimpleBlock with its track, relative timestamp, flags and frame data."
+)]
+#[wire_transient(
+    timestamp,
+    semantics = "5.1.3.1",
+    doc = "Cluster presentation timestamp in Segment Ticks."
+)]
+#[wire_transient(void, direct_only, spec = media_standards::RFC8794, syntax = "11.3.2", doc = "Padding bytes occupying space that readers can ignore.")]
+#[wire_transient(crc32, direct_only, spec = media_standards::RFC8794, syntax = "11.3.1", doc = "CRC-32 over the parent element data excluding the CRC-32 element itself.")]
 pub struct Record {
     #[wire(skip)]
     pub header: ElementHeader,
@@ -134,13 +144,38 @@ impl WireDecodeWith<SizeLimit> for Record {
 }
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::RFC9559, syntax = "5.1.3.5")]
 #[wire(name = "matroska_block_group")]
-#[wire_scope(block)]
-#[wire_transient(block_duration)]
-#[wire_transient(reference_block)]
-#[wire_transient(discard_padding)]
-#[wire_transient(codec_state)]
-#[wire_scope(block_additions)]
+#[wire_scope(
+    block,
+    semantics = "5.1.3.5.1",
+    doc = "Frame data and block header associated with the metadata in this group."
+)]
+#[wire_transient(
+    block_duration,
+    semantics = "5.1.3.5.3",
+    doc = "Duration of the block in Track Ticks."
+)]
+#[wire_transient(
+    reference_block,
+    semantics = "5.1.3.5.5",
+    doc = "Relative timestamp of a required block in Track Ticks. Zero denotes an unspecified dependency."
+)]
+#[wire_transient(
+    discard_padding,
+    semantics = "5.1.3.5.7",
+    doc = "Nanoseconds of padding to remove after decoding, positive at the end and negative at the beginning."
+)]
+#[wire_transient(
+    codec_state,
+    semantics = "5.1.3.5.6",
+    doc = "New codec initialization state effective from this block."
+)]
+#[wire_scope(
+    block_additions,
+    semantics = "5.1.3.5.2",
+    doc = "Collection of supplementary data items associated with the block."
+)]
 struct Group;
 
 fn group(c: &mut impl ByteCursor, max: u8) -> Result<Frames> {

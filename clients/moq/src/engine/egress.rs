@@ -77,8 +77,8 @@ pub(super) struct Publisher {
     next_alias: u64,
     namespace: Namespace,
     // The transport owns each stream after submission, independently of the
-    // SUBSCRIBE lifetime. TrackAlias is canonical for a track in this session.
-    submitted: HashMap<MoqStandardTrackKind, (TrackAlias, Location)>,
+    // SUBSCRIBE lifetime. A late STOP still belongs to the submitted alias.
+    submitted: HashMap<TrackAlias, (MoqStandardTrackKind, Location)>,
     published_video: BTreeSet<Location>,
     published_audio: BTreeSet<Location>,
     frames_published: u64,
@@ -153,14 +153,14 @@ impl Publisher {
 
     pub(super) fn is_submitted_media_alias(&self, alias: TrackAlias) -> bool {
         self.submitted
-            .iter()
-            .any(|(&kind, &(sent, _))| kind != MoqStandardTrackKind::Catalog && sent == alias)
+            .get(&alias)
+            .is_some_and(|&(kind, _)| kind != MoqStandardTrackKind::Catalog)
     }
 
     fn submitted_tail(&self, kind: MoqStandardTrackKind) -> bool {
-        self.submitted
-            .get(&kind)
-            .is_some_and(|&(_, last)| Some(last) == self.packager.largest_location(kind))
+        self.submitted.values().any(|&(track, last)| {
+            track == kind && Some(last) == self.packager.largest_location(kind)
+        })
     }
 
     pub(super) fn accept_namespace(&mut self) {
@@ -333,7 +333,10 @@ impl<T: WireTap> MoqClientEngine<T> {
         forward: bool,
         group_order: GroupOrder,
     ) {
-        if let Some(kind) = MoqStandardTrackKind::from_track_name(&track.name) {
+        if let Some(kind) = track
+            .name_str()
+            .and_then(MoqStandardTrackKind::from_track_name)
+        {
             let accepted = PublishTrackState::Accepted {
                 alias: track_alias,
                 forward,
@@ -756,14 +759,16 @@ impl<T: WireTap> MoqClientEngine<T> {
                     }
                 }
                 MoqEgressEvent::Object(obj) => {
-                    // Overlapping requests share a single canonical alias.
-                    if let Some(&sub) = self
-                        .publisher
-                        .subscribers
-                        .iter()
-                        .find(|sub| obj.track == sub.track_kind && sub.range.includes(&obj))
-                    {
-                        self.transmit_packaged_object(now, sub.track_alias, sub.group_order, &obj);
+                    for i in 0..self.publisher.subscribers.len() {
+                        let sub = self.publisher.subscribers[i];
+                        if obj.track == sub.track_kind && sub.range.includes(&obj) {
+                            self.transmit_packaged_object(
+                                now,
+                                sub.track_alias,
+                                sub.group_order,
+                                &obj,
+                            );
+                        }
                     }
                 }
             },
@@ -829,14 +834,9 @@ impl<T: WireTap> MoqClientEngine<T> {
         };
         self.publisher
             .submitted
-            .entry(obj.track)
-            .and_modify(|(prev_alias, prev_loc)| {
-                *prev_alias = alias;
-                if location > *prev_loc {
-                    *prev_loc = location;
-                }
-            })
-            .or_insert((alias, location));
+            .entry(alias)
+            .and_modify(|(_, previous)| *previous = (*previous).max(location))
+            .or_insert((obj.track, location));
         self.publisher.record_published_media(obj.track, location);
         if T::ENABLED {
             if obj.track == MoqStandardTrackKind::Catalog {

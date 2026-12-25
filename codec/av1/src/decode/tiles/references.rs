@@ -4,22 +4,71 @@ use wire_codec::WireSchema;
 use super::{Leaf, Result, cdf::Model, state::Reader};
 
 #[derive(WireSchema)]
-#[wire_transient(comp_mode)]
-#[wire_transient(comp_ref_type)]
-#[wire_transient(uni_comp_ref)]
-#[wire_transient(uni_comp_ref_p1)]
-#[wire_transient(uni_comp_ref_p2)]
-#[wire_transient(comp_ref)]
-#[wire_transient(comp_ref_p1)]
-#[wire_transient(comp_ref_p2)]
-#[wire_transient(comp_bwdref)]
-#[wire_transient(comp_bwdref_p1)]
-#[wire_transient(single_ref_p1)]
-#[wire_transient(single_ref_p2)]
-#[wire_transient(single_ref_p3)]
-#[wire_transient(single_ref_p4)]
-#[wire_transient(single_ref_p5)]
-#[wire_transient(single_ref_p6)]
+#[wire(spec = media_standards::AV1, syntax = "5.11")]
+#[wire_transient(
+    comp_mode,
+    doc = "Adaptive flag for inter blocks (>= 8x8) when reference_select is enabled. False selects single-reference coding and true selects compound reference coding."
+)]
+#[wire_transient(
+    comp_ref_type,
+    doc = "Adaptive flag for compound inter blocks. False selects unidirectional compound references (uni_comp_ref*) and true selects bidirectional compound references (comp_ref* and comp_bwdref*)."
+)]
+#[wire_transient(
+    uni_comp_ref,
+    doc = "Adaptive flag for unidirectional compound blocks. True selects [BWDREF, ALTREF] and false pairs LAST with a forward reference chosen by uni_comp_ref_p1."
+)]
+#[wire_transient(
+    uni_comp_ref_p1,
+    doc = "Adaptive flag when uni_comp_ref is false. False selects LAST2 as the second reference ([LAST, LAST2]) and true proceeds to uni_comp_ref_p2."
+)]
+#[wire_transient(
+    uni_comp_ref_p2,
+    doc = "Adaptive flag when uni_comp_ref_p1 is true. False selects LAST3 ([LAST, LAST3]) and true selects GOLDEN ([LAST, GOLDEN])."
+)]
+#[wire_transient(
+    comp_ref,
+    doc = "Adaptive flag for the forward reference of a bidirectional compound block. False chooses {LAST, LAST2} via comp_ref_p1 and true chooses {LAST3, GOLDEN} via comp_ref_p2."
+)]
+#[wire_transient(
+    comp_ref_p1,
+    doc = "Adaptive flag when comp_ref is false selecting LAST (false) or LAST2 (true) as the bidirectional forward reference."
+)]
+#[wire_transient(
+    comp_ref_p2,
+    doc = "Adaptive flag when comp_ref is true selecting LAST3 (false) or GOLDEN (true) as the bidirectional forward reference."
+)]
+#[wire_transient(
+    comp_bwdref,
+    doc = "Adaptive flag for the backward reference of a bidirectional compound block. True selects ALTREF and false chooses {BWDREF, ALTREF2} via comp_bwdref_p1."
+)]
+#[wire_transient(
+    comp_bwdref_p1,
+    doc = "Adaptive flag when comp_bwdref is false selecting BWDREF (false) or ALTREF2 (true) as the bidirectional backward reference."
+)]
+#[wire_transient(
+    single_ref_p1,
+    doc = "Adaptive root flag for single-reference selection. False selects the forward group via single_ref_p3 and true selects the backward group via single_ref_p2."
+)]
+#[wire_transient(
+    single_ref_p2,
+    doc = "Adaptive flag when single_ref_p1 is true. True selects ALTREF and false chooses {BWDREF, ALTREF2} via single_ref_p6."
+)]
+#[wire_transient(
+    single_ref_p3,
+    doc = "Adaptive flag when single_ref_p1 is false. False chooses {LAST, LAST2} via single_ref_p4 and true chooses {LAST3, GOLDEN} via single_ref_p5."
+)]
+#[wire_transient(
+    single_ref_p4,
+    doc = "Adaptive flag when single_ref_p3 is false selecting LAST (false) or LAST2 (true) as the single reference."
+)]
+#[wire_transient(
+    single_ref_p5,
+    doc = "Adaptive flag when single_ref_p3 is true selecting LAST3 (false) or GOLDEN (true) as the single reference."
+)]
+#[wire_transient(
+    single_ref_p6,
+    doc = "Adaptive flag when single_ref_p2 is false selecting BWDREF (false) or ALTREF2 (true) as the single reference."
+)]
 struct Refs;
 
 type Pair = [i8; 2];

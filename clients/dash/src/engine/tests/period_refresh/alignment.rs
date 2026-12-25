@@ -7,10 +7,11 @@ fn audiovisual(video_start: u64, video_repeat: u64, audio_entries: &str) -> Stri
         video_start + 1,
         &format!(r#"<S t="{video_start}" d="1" r="{video_repeat}"/>"#),
     );
+    let timeline = timeline_xml(audio_entries);
     let audio = format!(
         r#"<AdaptationSet contentType="audio">
         <SegmentTemplate timescale="1000" media="a-$Number$.m4s">
-          <SegmentTimeline>{audio_entries}</SegmentTimeline>
+          {timeline}
         </SegmentTemplate>
         <Representation id="a" bandwidth="128"/>
     </AdaptationSet></Period>"#
@@ -98,7 +99,7 @@ fn the_first_video_timestamp_anchors_tracks_announced_on_different_refreshes() {
             take_segment(&mut e, "/v-19.m4s");
             take_segment(&mut e, "/v-20.m4s");
         } else {
-            let empty_video = both.replace(r#"<S t="18" d="1" r="1"/>"#, "");
+            let empty_video = both.replace(&timeline_xml(r#"<S t="18" d="1" r="1"/>"#), "");
             refresh(&mut e, 20_500, AST, &empty_video).unwrap();
         }
         expect_reload(&mut e);

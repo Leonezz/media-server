@@ -405,3 +405,135 @@ fn surround_and_stereo_have_distinct_conditional_bsi_fields() {
     assert!(report.tree.find_by_path("surmixlev").is_none());
     coverage(&report.tree, stereo.len());
 }
+
+#[test]
+fn semantics_cover_dac3_syncframe_bsi_annex_d_and_computed_crcs() {
+    use codec_ac3::{BitStreamInfo, ProgramInfo};
+    use wire_codec::{FieldRole, RefRole};
+
+    for schema in [
+        &Ac3Config::SCHEMA,
+        &Ac3Frame::SCHEMA,
+        &BitStreamInfo::SCHEMA,
+        &ProgramInfo::SCHEMA,
+    ] {
+        let root_summary = schema.root.descriptor().semantics.summary.unwrap();
+        assert!(!root_summary.is_empty() && !root_summary.contains('§'));
+        for item in schema.items {
+            let summary = item.semantics.summary.unwrap_or_else(|| {
+                panic!("missing summary for {}", item.key);
+            });
+            assert!(
+                !summary.is_empty() && !summary.contains('§'),
+                "{}",
+                item.key
+            );
+            let refs: Vec<_> = item.resolve(None).refs().collect();
+            assert_eq!(
+                refs.is_empty(),
+                item.semantics.citation_policy == wire_codec::CitationPolicy::Local,
+                "{}",
+                item.key
+            );
+            assert!(
+                refs.iter()
+                    .all(|r| r.spec == &media_standards::ETSI_TS_102_366_V141),
+                "{}",
+                item.key
+            );
+        }
+    }
+
+    let dac3 = Ac3Config::inspect_slice(&[0x10, 0x3d, 0xa0]);
+    assert_eq!(
+        dac3.parsed.unwrap(),
+        Ac3Config::decode_exact(&[0x10u8, 0x3d, 0xa0][..]).unwrap()
+    );
+    for (path, expected_clause, expected_role) in [
+        ("fscod", "Table 4.1", RefRole::ValueTable),
+        ("acmod", "Table 4.3", RefRole::ValueTable),
+        ("bit_rate_code", "Table 4.13", RefRole::ValueTable),
+        ("reserved", "Annex F.4.2", RefRole::Constraint),
+    ] {
+        let node = dac3.tree.find_by_path(path).unwrap();
+        assert!(
+            node.semantics()
+                .refs()
+                .any(|r| r.clause == Some(expected_clause) && r.role == expected_role),
+            "{path}"
+        );
+    }
+
+    let report = Ac3Frame::inspect_slice(MONO);
+    let frame = report.parsed.unwrap();
+    assert_eq!(frame, Ac3Frame::decode_exact(&MONO[..]).unwrap());
+    frame.validate_crc().unwrap();
+    for path in ["crc1_valid", "crc2_valid"] {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.role(), FieldRole::Computed);
+        assert_eq!(node.span.effective_bits, 0);
+        assert_eq!(node.value, SyntaxValue::Bool(true));
+        assert!(
+            node.semantics()
+                .refs()
+                .any(|r| r.clause == Some("6.10.1") && r.role == RefRole::Semantics),
+            "{path}"
+        );
+    }
+    assert!(
+        report
+            .tree
+            .find_by_path("frmsizecod")
+            .unwrap()
+            .semantics()
+            .refs()
+            .any(|r| r.clause == Some("Table 4.13"))
+    );
+
+    // Independent Annex D (bsid == 6) check: xbsi fields cite Annex D.1 while bsid 8 timecodes cite 4.3.2/4.4.2.
+    let mut b = MsbBitWriter::new();
+    b.write_bits(4, 0b0010).unwrap(); // 1/0 mono, no LFE
+    b.write_bits(5, 31).unwrap(); // dialnorm
+    b.write_bits(3, 0).unwrap(); // compre, langcode, audprodie
+    b.write_bits(2, 0).unwrap(); // copyrightb, origbs
+    b.write_bit(true); // xbsi1e / timecod1e
+    b.write_bits(14, 0).unwrap();
+    b.write_bit(true); // xbsi2e / timecod2e
+    b.write_bits(14, 0).unwrap();
+    b.write_bit(false); // addbsie
+    let bsi_bytes = b.into_bytes();
+
+    let mut annex_d = *MONO;
+    annex_d[5] = 6 << 3;
+    annex_d[6..6 + bsi_bytes.len()].copy_from_slice(&bsi_bytes);
+    let annex_report = Ac3Frame::inspect_slice(&annex_d);
+    assert_eq!(
+        annex_report.parsed.unwrap(),
+        Ac3Frame::decode_exact(&annex_d[..]).unwrap()
+    );
+    for path in ["xbsi1e", "dmixmod", "xbsi2e", "encinfo"] {
+        let node = annex_report.tree.find_by_path(path).unwrap();
+        assert!(
+            node.semantics()
+                .refs()
+                .any(|r| r.clause == Some("Annex D.1")),
+            "{path}"
+        );
+    }
+
+    let mut standard = *MONO;
+    standard[5] = 8 << 3;
+    standard[6..6 + bsi_bytes.len()].copy_from_slice(&bsi_bytes);
+    let std_report = Ac3Frame::inspect_slice(&standard);
+    assert_eq!(
+        std_report.parsed.unwrap(),
+        Ac3Frame::decode_exact(&standard[..]).unwrap()
+    );
+    let tc1 = std_report.tree.find_by_path("timecod1").unwrap();
+    assert!(tc1.semantics().refs().any(|r| r.clause == Some("4.4.2")));
+    assert!(
+        tc1.semantics()
+            .refs()
+            .all(|r| r.clause != Some("Annex D.1"))
+    );
+}

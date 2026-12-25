@@ -28,12 +28,21 @@ fn refresh(
     )
 }
 
+fn timeline_xml(entries: &str) -> String {
+    if entries.is_empty() {
+        String::new()
+    } else {
+        format!("<SegmentTimeline>{entries}</SegmentTimeline>")
+    }
+}
+
 fn timeline_period(attrs: &str, prefix: &str, start_number: u64, entries: &str) -> String {
+    let timeline = timeline_xml(entries);
     format!(
         r#"<Period {attrs}>
           <AdaptationSet contentType="video">
             <SegmentTemplate timescale="1" startNumber="{start_number}" media="{prefix}-$Number$.m4s">
-              <SegmentTimeline>{entries}</SegmentTimeline>
+              {timeline}
             </SegmentTemplate>
             <Representation id="v" bandwidth="500"/>
           </AdaptationSet>
@@ -124,7 +133,7 @@ fn an_unselected_representation_does_not_close_the_current_period_without_ast() 
       <Period id="p1" start="PT2S">
         <AdaptationSet contentType="video">
           <Representation id="low" bandwidth="100">
-            <SegmentTemplate media="low-$Number$.m4s"><SegmentTimeline/></SegmentTemplate>
+            <SegmentTemplate media="low-$Number$.m4s"/>
           </Representation>
           <Representation id="high" bandwidth="500">
             <SegmentTemplate media="high-$Number$.m4s">
@@ -143,8 +152,8 @@ fn an_unselected_representation_does_not_close_the_current_period_without_ast() 
     take_segment(&mut e, "/p0-1.m4s");
     expect_reload(&mut e);
     let published = mpd.replace(
-        "<SegmentTimeline/>",
-        r#"<SegmentTimeline><S t="0" d="1"/></SegmentTimeline>"#,
+        r#"media="low-$Number$.m4s"/>"#,
+        r#"media="low-$Number$.m4s"><SegmentTimeline><S t="0" d="1"/></SegmentTimeline></SegmentTemplate>"#,
     );
     refresh(&mut e, 3500, "", &published).unwrap();
     take_segment(&mut e, "/p0-2.m4s");
@@ -445,7 +454,7 @@ fn finite_timeline_splice_rounding_and_pruned_empty_timeline_advance_cleanly_acr
     assert_eq!(short_eng.active_period_id.as_deref(), Some("p0"));
 
     // 3. Multi-frame splice tail `<S t="0" d="1984" r="4"/>` (9920ms vs PT10S = 80ms < min_d / 2)
-    //    advances cleanly once `p1` has published segments, AND pruned empty `<SegmentTimeline/>` advances!
+    //    advances cleanly once p1 has published segments and p0's timeline is pruned.
     let p0_9920 = r#"<Period id="p0" start="PT0S" duration="PT10S">
           <AdaptationSet contentType="audio" mimeType="audio/mp4">
             <SegmentTemplate timescale="1000" startNumber="1" media="a0-$Number$.m4s">
@@ -468,7 +477,7 @@ fn finite_timeline_splice_rounding_and_pruned_empty_timeline_advance_cleanly_acr
     take_segment(&mut e3, "/a0-5.m4s");
     let pruned_p0 = p0_9920.replace(
         r#"<SegmentTimeline><S t="0" d="1984" r="4"/></SegmentTimeline>"#,
-        "<SegmentTimeline/>",
+        "",
     );
     refresh(&mut e3, 12_500, AST, &pruned_p0).unwrap();
     take_segment(&mut e3, "/a1-1.m4s");

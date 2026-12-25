@@ -151,7 +151,7 @@ impl CatalogSelection {
         subgroup: Option<(FullTrackName, TrackAlias, GroupId, RequestId)>,
     ) -> Option<bool> {
         if let Some((name, alias, group, id)) = subgroup {
-            let track = self.subscriptions.get_mut(&name.name)?;
+            let track = self.subscriptions.get_mut(name.name_str()?)?;
             return (track.id == id && track.alias == Some(alias))
                 .then(|| track.interrupt(Some(group)));
         }

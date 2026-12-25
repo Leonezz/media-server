@@ -2,31 +2,49 @@ use crate::codec::mpeg4_generic::{
     errors::{RtpMpeg4Error, RtpMpeg4Result},
     parameters::mode::Mode,
 };
+use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use sdp_formats::attributes::extension::SdpAttributeExtension;
 use tokio_util::bytes::Bytes;
 use wire_codec::WireSchema;
 
 #[derive(Clone, WireSchema)]
+#[wire(spec = media_standards::RFC3640, syntax = "4.4.1", semantics = "4.1")]
 #[wire(name = "rtp_mpeg4_fmtp")]
 pub struct RtpMpeg4Fmtp {
     #[wire(skip)]
     pub fmt: u8,
+    /// Decimal MPEG-4 profile and level identifier for the elementary stream.
     pub profile_level_id: u16,
+    /// Hex-encoded MPEG-4 decoder configuration (such as AudioSpecificConfig) initializing the codec.
     #[wire(hex)]
     pub config: Bytes,
+    /// Negotiated MPEG-4 packetization mode (generic, CELP-cbr, CELP-vbr, AAC-lbr, or AAC-hbr) governing framing and AU headers.
     pub mode: Mode,
+    /// Optional MPEG-4 objectTypeIndication identifying the elementary stream codec type.
     pub object_type: Option<u8>,
+    /// Fixed size in bytes of every access unit, mutually exclusive with sizeLength and required in CELP-cbr mode.
     pub constant_size: Option<u64>, // The sizeLength and the constantSize parameters MUST NOT be simultaneously present.
+    /// Constant duration of each access unit in RTP clock ticks. Required for interleaved AAC-lbr and AAC-hbr streams.
     pub constant_duration: Option<u64>,
+    /// Maximum allowed RTP timestamp displacement in clock ticks when interleaving access units.
     pub max_displacement: Option<u64>,
+    /// Required receiver de-interleaving buffer size in bytes for interleaved access units.
     pub de_interleave_buffer_size: Option<u64>,
+    /// Bit width of the AU-size field in each AU header (encoding AU byte length), mutually exclusive with constantSize.
     pub size_length: Option<u64>, // The sizeLength and the constantSize parameters MUST NOT be simultaneously present.
+    /// Bit width of the AU-Index field in the first AU header of a packet.
     pub index_length: Option<u64>,
+    /// Bit width of the AU-Index-delta field in each subsequent AU header, where value N skips N access units.
     pub index_delta_length: Option<u64>,
+    /// Bit width of the signed CTS-delta field in AU headers, offset in RTP clock ticks from the packet timestamp.
     pub cts_delta_length: Option<u64>,
+    /// Bit width of the signed DTS-delta field in AU headers, offset in RTP clock ticks relative to CTS.
     pub dts_delta_length: Option<u64>,
+    /// Flag (0 or 1, default 0) enabling the 1-bit RAP-flag random access point indicator in each AU header.
     pub random_access_indication: Option<bool>, // default to false
+    /// Bit width of the Stream-state field in each AU header (not used for MPEG-4 audio or video streams).
     pub stream_state_indication: Option<u64>, // SHALL NOT be present for MPEG-4 audio and MPEG-4 video streams
+    /// Bit width (0..=64) of the auxiliary-data-size prefix. Non-zero enables the auxiliary data section in generic mode.
     pub auxiliary_data_size_length: Option<u64>,
 }
 
@@ -67,12 +85,22 @@ impl Default for RtpMpeg4Fmtp {
 }
 
 impl RtpMpeg4Fmtp {
-    pub(crate) fn au_duration(&self) -> Option<u64> {
-        self.constant_duration.or(match self.mode {
-            Mode::AAClbr | Mode::AAChbr => Some(1024),
-            _ => None,
-        })
+    pub(crate) fn au_duration(&self) -> RtpMpeg4Result<u32> {
+        let ticks = match self.constant_duration {
+            Some(explicit) => u32::try_from(explicit).ok(),
+            None if matches!(self.mode, Mode::AAClbr | Mode::AAChbr) && !self.config.is_empty() => {
+                AudioSpecificConfig::try_from(self)?.output_samples_per_frame()
+            }
+            None => None,
+        };
+        ticks
+            .filter(|&n| n != 0)
+            .ok_or(RtpMpeg4Error::IncompatibleFmtp {
+                mode: self.mode,
+                reason: "missing or invalid access unit duration",
+            })
     }
+
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode
     }
@@ -175,6 +203,16 @@ impl RtpMpeg4Fmtp {
 
     pub fn validate(&self) -> RtpMpeg4Result<()> {
         self.auxiliary_width()?;
+        if self.constant_duration.is_some() {
+            self.au_duration()?;
+        } else if matches!(self.mode, Mode::AAClbr | Mode::AAChbr)
+            && self.max_displacement.is_some_and(|n| n > 0)
+        {
+            return Err(RtpMpeg4Error::IncompatibleFmtp {
+                mode: self.mode,
+                reason: "interleaved AAC requires constantDuration",
+            });
+        }
         // The constantSize and the sizeLength parameters MUST NOT be simultaneously present.
         if self.constant_size.is_some() && self.size_length.is_some() {
             return Err(RtpMpeg4Error::SyntaxError(
@@ -226,26 +264,16 @@ impl RtpMpeg4Fmtp {
     }
 }
 
-impl TryFrom<&RtpMpeg4Fmtp>
-    for codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig
-{
+impl TryFrom<&RtpMpeg4Fmtp> for AudioSpecificConfig {
     type Error = RtpMpeg4Error;
     fn try_from(value: &RtpMpeg4Fmtp) -> Result<Self, Self::Error> {
-        Ok(
-            codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig::parse(
-                &value.config,
-            )?,
-        )
+        Ok(AudioSpecificConfig::parse(&value.config)?)
     }
 }
 
-impl TryFrom<&codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig>
-    for RtpMpeg4Fmtp
-{
+impl TryFrom<&AudioSpecificConfig> for RtpMpeg4Fmtp {
     type Error = RtpMpeg4Error;
-    fn try_from(
-        value: &codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
-    ) -> Result<Self, Self::Error> {
+    fn try_from(value: &AudioSpecificConfig) -> Result<Self, Self::Error> {
         let mut result = Self::default();
         let config = value.to_bytes()?;
         result.config = config;

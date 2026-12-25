@@ -75,10 +75,15 @@ impl AvcParameters {
 }
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_h264_packet")]
-#[wire_transient(padding_bytes)]
+#[wire(name = "rtp_h264_packet", spec = media_standards::RFC6184, syntax = "5")]
+#[wire_transient(
+    padding_bytes,
+    doc = "Trailing RTP padding octets present when the header P bit is set. The final octet holds the total padding length."
+)]
 pub struct RtpH264Packet {
+    /// Fixed RTP header with optional CSRC list and header extension.
     pub header: RtpHeader,
+    /// H.264 RTP payload (single, aggregated, or fragmented NAL unit) excluding any RTP padding trailer.
     pub payload: RtpH264NalUnit,
 }
 

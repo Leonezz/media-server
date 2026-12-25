@@ -40,8 +40,32 @@ pub enum MoqFormatError {
         #[source]
         source: std::str::Utf8Error,
     },
-    #[error("invalid track namespace tuple count: {0} (must be 1..=32)")]
-    InvalidNamespaceLength(usize),
+    #[error("track namespace contains {0} fields (maximum 32)")]
+    InvalidNamespaceLength(u64),
+    #[error("empty track namespace field at index {0}")]
+    EmptyNamespaceField(usize),
+    #[error("{field} length {length} exceeds {max} bytes")]
+    FieldLengthExceeded {
+        field: &'static str,
+        length: u64,
+        max: u64,
+    },
+    #[error("invalid MOQT stream or datagram flags {0:#x}")]
+    InvalidStreamHeader(u64),
+    #[error("invalid object status {code:#x} (properties: {properties}, payload: {payload})")]
+    InvalidObjectStatus {
+        code: u64,
+        properties: bool,
+        payload: bool,
+    },
+    #[error("invalid FETCH object status {code:#x} (extensions: {properties}, payload: {payload})")]
+    InvalidFetchStatus {
+        code: u64,
+        properties: bool,
+        payload: bool,
+    },
+    #[error("MOQT delta {delta} overflows base {base}")]
+    DeltaEncodingOverflow { base: u64, delta: u64 },
     #[error("key-value pair formatting error: {0}")]
     KeyValueFormatting(String),
     #[error("protocol violation: {0}")]
@@ -104,6 +128,34 @@ impl Diagnostic for MoqFormatError {
                 offset = source.valid_up_to()
             ),
             Self::InvalidNamespaceLength(count) => reason!("moq.namespace_length", count = *count),
+            Self::EmptyNamespaceField(index) => {
+                reason!("moq.empty_namespace_field", index = *index)
+            }
+            Self::FieldLengthExceeded { field, length, max } => reason!(
+                "moq.field_length",
+                field = *field,
+                length = *length,
+                max = *max
+            ),
+            Self::InvalidStreamHeader(flags) => reason!("moq.stream_header", flags = *flags),
+            Self::InvalidObjectStatus {
+                code,
+                properties,
+                payload,
+            }
+            | Self::InvalidFetchStatus {
+                code,
+                properties,
+                payload,
+            } => reason!(
+                "moq.object_status",
+                status = *code,
+                properties = *properties,
+                payload = *payload
+            ),
+            Self::DeltaEncodingOverflow { base, delta } => {
+                reason!("moq.delta_overflow", base = *base, delta = *delta)
+            }
             Self::KeyValueFormatting(_) => reason!("moq.key_value"),
             Self::ProtocolViolation(_) => reason!("moq.protocol_violation"),
             Self::MalformedPath(_) => reason!("moq.path"),
@@ -153,8 +205,15 @@ impl MoqFormatError {
                 SessionErrorCode::MalformedAuthority
             }
             Self::MalformedAuthToken(_) => SessionErrorCode::MalformedAuthToken,
+            Self::InvalidNamespaceLength(_) | Self::EmptyNamespaceField(_) => {
+                SessionErrorCode::InvalidTrackNamespace
+            }
+            Self::DeltaEncodingOverflow { .. } => SessionErrorCode::DeltaEncodingOverflow,
+            Self::FieldLengthExceeded { .. } => SessionErrorCode::FieldLengthExceeded,
+            Self::InvalidObjectStatus { .. } => SessionErrorCode::InvalidObjectStatus,
+            Self::InvalidStreamHeader(_) => SessionErrorCode::InvalidStreamHeader,
             Self::ProtocolViolation(_)
-            | Self::InvalidNamespaceLength(_)
+            | Self::InvalidFetchStatus { .. }
             | Self::MessageTooLarge(_)
             | Self::VarIntOverflow(_)
             | Self::Wire(_)

@@ -71,6 +71,8 @@ pub enum CodecCommonError {
     Av1Codec,
     #[error("invalid sampling frequency index: {0}")]
     InvalidSamplingFrequencyIndex(u8),
+    #[error("AAC configuration with core frequency index {core_index} has no valid output clock")]
+    InvalidAacClock { core_index: u8 },
     #[error("AAC channel configuration {configuration} does not establish a channel count")]
     UnknownAacChannels { configuration: u8 },
 }
@@ -109,6 +111,9 @@ impl Diagnostic for CodecCommonError {
             Self::InvalidCodecId(id) => reason!("codec.invalid_id", id = *id),
             Self::InvalidNaluSizeLengthMinueOne(n) => {
                 reason!("codec.invalid_nalu_width", length_minus_one = *n)
+            }
+            Self::InvalidAacClock { core_index } => {
+                reason!("aac.invalid_clock", core_index = *core_index)
             }
             Self::UnknownAacChannels { configuration } => {
                 reason!("aac.channel_configuration", configuration = *configuration)

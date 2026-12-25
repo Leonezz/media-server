@@ -299,6 +299,26 @@ impl RtspServerEngine {
         Ok(())
     }
 
+    /// Drain one batch at a time so publication can make progress between
+    /// batches. The second result is true once all tracks have finished.
+    pub(crate) fn finish_recording(&mut self) -> (Vec<MediaFrame>, bool) {
+        let mut frames = Vec::new();
+        let mut finished = true;
+        if self.mode == RtspEngineMode::Recording {
+            for track in &mut self.tracks {
+                if let TrackCodecPipeline::Record(ingest) = &mut track.pipeline {
+                    let out = ingest.finish();
+                    finished &= !out.more;
+                    if out.inband_config_updated {
+                        track.track_obs.on_inband_config_updated();
+                    }
+                    frames.extend(out.into_media_frames());
+                }
+            }
+        }
+        (frames, finished)
+    }
+
     /// Process an inbound UDP RTP or RTCP datagram on `track_index`.
     pub fn handle_udp_datagram(
         &mut self,

@@ -14,25 +14,83 @@ use super::{
 };
 
 #[derive(WireSchema)]
-#[wire_transient(all_zero)]
-#[wire_transient(intra_tx_type)]
-#[wire_transient(inter_tx_type)]
-#[wire_transient(eob_pt_16)]
-#[wire_transient(eob_pt_32)]
-#[wire_transient(eob_pt_64)]
-#[wire_transient(eob_pt_128)]
-#[wire_transient(eob_pt_256)]
-#[wire_transient(eob_pt_512)]
-#[wire_transient(eob_pt_1024)]
-#[wire_transient(eob_extra)]
-#[wire_transient(eob_extra_bit)]
-#[wire_transient(coeff_base_eob)]
-#[wire_transient(coeff_base)]
-#[wire_transient(coeff_br)]
-#[wire_transient(dc_sign)]
-#[wire_transient(sign_bit)]
-#[wire_transient(golomb_length_bit)]
-#[wire_transient(golomb_data_bit)]
+#[wire(spec = media_standards::AV1, syntax = "5.11")]
+#[wire_transient(
+    all_zero,
+    doc = "Adaptive flag indicating that all coefficients in the transform block are zero, skipping transform type, EOB, and coefficient coding."
+)]
+#[wire_transient(
+    intra_tx_type,
+    doc = "Index in the intra transform set for nonzero lossy luma blocks with positive segment quantizer index and both sides shorter than 32 samples."
+)]
+#[wire_transient(
+    inter_tx_type,
+    doc = "Index in the inter transform set for nonzero lossy luma blocks with positive segment quantizer index and longest side at most 32 samples."
+)]
+#[wire_transient(
+    eob_pt_16,
+    doc = "Adaptive EOB position bucket symbol for a 16-coefficient transform block. Values 0-1 give EOB 1-2 directly and higher values trigger eob_extra refinement."
+)]
+#[wire_transient(
+    eob_pt_32,
+    doc = "Adaptive EOB position bucket symbol for a 32-coefficient transform block. Values 0-1 give EOB 1-2 directly and higher values trigger eob_extra refinement."
+)]
+#[wire_transient(
+    eob_pt_64,
+    doc = "Adaptive EOB position bucket symbol for a 64-coefficient transform block. Values 0-1 give EOB 1-2 directly and higher values trigger eob_extra refinement."
+)]
+#[wire_transient(
+    eob_pt_128,
+    doc = "Adaptive EOB position bucket symbol for a 128-coefficient transform block. Values 0-1 give EOB 1-2 directly and higher values trigger eob_extra refinement."
+)]
+#[wire_transient(
+    eob_pt_256,
+    doc = "Adaptive EOB position bucket symbol for a 256-coefficient transform block. Values 0-1 give EOB 1-2 directly and higher values trigger eob_extra refinement."
+)]
+#[wire_transient(
+    eob_pt_512,
+    doc = "Adaptive EOB position bucket symbol for a 512-coefficient transform block. Values 0-1 give EOB 1-2 directly and higher values trigger eob_extra refinement."
+)]
+#[wire_transient(
+    eob_pt_1024,
+    doc = "Adaptive EOB position bucket symbol for a 1024-coefficient coded region (including larger transforms capped at 32x32). Values 0-1 give EOB 1-2 directly and higher values trigger eob_extra refinement."
+)]
+#[wire_transient(
+    eob_extra,
+    doc = "Adaptive flag supplying the most significant offset bit within an EOB bucket when the EOB position bucket symbol is at least 2."
+)]
+#[wire_transient(
+    eob_extra_bit,
+    doc = "Equiprobable bypass bit, repeated from most to least significant, refining the exact EOB offset after eob_extra."
+)]
+#[wire_transient(
+    coeff_base_eob,
+    doc = "Adaptive base-magnitude symbol (0-2, representing level 1-3) for the last nonzero coefficient at EOB. Value 2 triggers coeff_br refinement."
+)]
+#[wire_transient(
+    coeff_base,
+    doc = "Adaptive base-magnitude symbol (0-3) for a coefficient before EOB in reverse scan order. Value 3 triggers coeff_br refinement."
+)]
+#[wire_transient(
+    coeff_br,
+    doc = "Adaptive magnitude-range increment (0-3), repeated up to four times per level-3 coefficient until below 3. Reaching level 15 triggers Golomb coding."
+)]
+#[wire_transient(
+    dc_sign,
+    doc = "Adaptive sign flag for a nonzero DC coefficient (false = positive, true = negative)."
+)]
+#[wire_transient(
+    sign_bit,
+    doc = "Equiprobable bypass sign bit for a nonzero AC coefficient in forward scan order (false = positive, true = negative)."
+)]
+#[wire_transient(
+    golomb_length_bit,
+    doc = "Unary Golomb prefix bit for a coefficient at level 15. Up to 19 zeros before the first one set the suffix width."
+)]
+#[wire_transient(
+    golomb_data_bit,
+    doc = "Golomb suffix bit following the implicit leading one, read most significant bit first. Add 14 to the resulting value and keep the low 20 bits for the magnitude."
+)]
 struct Coeff;
 
 struct Map {

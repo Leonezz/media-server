@@ -230,6 +230,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 Ok(response.build()?)
             }
             RtspMethod::TearDown => {
+                if let Err(error) = self.finish_recording().await {
+                    // The codec has already relinquished the tail. Do not
+                    // leave a half-closed publication on a reusable session.
+                    self.cleanup_after_exit().await;
+                    return Err(error);
+                }
                 self.cleanup_stream_role().await?;
                 Ok(rtsp_server_simple_response(RtspStatus::OK))
             }

@@ -11,9 +11,9 @@ use crate::{errors::RtpError, header::PayloadType, packet::RtpTrivialPacket};
 
 use super::fmtp_syntax::pairs;
 
-/// Parsed RFC 4588 §8.1 `a=fmtp:<rtx-pt> apt=<associated-pt>[;rtx-time=<ms>]` parameters.
+/// `a=fmtp:<rtx-pt> apt=<associated-pt>[;rtx-time=<ms>]` parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtx_fmtp")]
+#[wire(name = "rtx_fmtp", spec = media_standards::RFC4588, syntax = "8.6")]
 pub struct RtxFmtp {
     /// Associated primary media payload type (`apt`).
     pub apt: u8,

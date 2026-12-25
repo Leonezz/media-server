@@ -538,10 +538,21 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
             .iter()
             .find(|f| f.video_codec_id() == Some(codec))
             .unwrap();
+        // Zero bootstrap headers do not anchor the delivery. The first
+        // video sample at 40.6 ms sets one whole-ms origin for both tracks.
         assert_eq!(
             video_kf.get_decode_timestamp_ns(),
-            40_600_000,
+            600_000,
             "ModEx sub-ms DTS preserved for {codec:?}"
+        );
+        assert_eq!(
+            video_kf.get_presentation_timestamp_ns(),
+            if codec == VideoCodecCommon::HEVC {
+                20_600_000
+            } else {
+                600_000
+            },
+            "composition offset preserved for {codec:?}"
         );
         let opus_frame = received
             .iter()
@@ -549,8 +560,8 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
             .unwrap();
         assert_eq!(
             opus_frame.get_presentation_timestamp_ns(),
-            45_300_000,
-            "ModEx sub-ms Opus timestamp preserved for {codec:?}"
+            5_300_000,
+            "ModEx and A/V distance preserved for {codec:?}"
         );
     }
 

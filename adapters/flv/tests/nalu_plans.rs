@@ -322,13 +322,12 @@ fn signed_composition_limits_and_oversized_second_nal_preserve_the_active_plan()
                 continue;
             }
             let decoded = wire(result.unwrap().unwrap(), &mut demux);
+            // The first representable CTS is -8_388_608 ms. The file
+            // origin leaves room for that first presentation timestamp.
+            assert_eq!(decoded.get_decode_timestamp_ms(), 8_388_608);
             assert_eq!(
-                decoded.get_presentation_timestamp_ns(),
-                frame.get_presentation_timestamp_ns()
-            );
-            assert_eq!(
-                decoded.get_decode_timestamp_ns(),
-                frame.get_decode_timestamp_ns()
+                decoded.get_presentation_timestamp_ms(),
+                (8_388_608 + offset) as u64
             );
         }
         let mut large = frame.clone();

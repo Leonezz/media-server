@@ -127,23 +127,37 @@ impl Input<'_> {
     }
 }
 
+/// 3-bit syntactic element identifier (id_syn_ele) in raw_data_block().
 #[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
+#[inspect(
+    table = "aac.id_syn_ele",
+    spec = media_standards::ISO_14496_3_2019,
+    clause = "4.4.2.1"
+)]
 enum Kind {
-    #[inspect(label = "SCE")]
+    /// Single channel element (ID_SCE).
+    #[inspect(value = 0, label = "SCE")]
     Single,
-    #[inspect(label = "CPE")]
+    /// Channel pair element (ID_CPE).
+    #[inspect(value = 1, label = "CPE")]
     Pair,
-    #[inspect(label = "CCE")]
+    /// Coupling channel element (ID_CCE).
+    #[inspect(value = 2, label = "CCE")]
     Coupling,
-    #[inspect(label = "LFE")]
+    /// Low-frequency enhancement channel element (ID_LFE).
+    #[inspect(value = 3, label = "LFE")]
     LowFrequency,
-    #[inspect(label = "DSE")]
+    /// Data stream element (ID_DSE).
+    #[inspect(value = 4, label = "DSE")]
     Data,
-    #[inspect(label = "PCE")]
+    /// Program config element (ID_PCE).
+    #[inspect(value = 5, label = "PCE")]
     ProgramConfig,
-    #[inspect(label = "FIL")]
+    /// Fill element (ID_FIL).
+    #[inspect(value = 6, label = "FIL")]
     Fill,
-    #[inspect(label = "END")]
+    /// Raw data block terminator (ID_END).
+    #[inspect(value = 7, label = "END")]
     End,
 }
 
@@ -182,23 +196,77 @@ struct Element {
     shared: Option<WindowInfo>,
 }
 
-/// One externally delimited raw_data_block. The core is self-contained.
-/// SBR and PS can refer back to a header or parameters in a prior packet.
+/// Decoded AAC raw_data_block() syntactic element sequence.
 #[derive(Debug, WireSchema)]
-#[wire_scope(element)]
-#[wire_scope(single_channel_element)]
-#[wire_scope(channel_pair_element)]
-#[wire_scope(coupling_channel_element)]
-#[wire_scope(lfe_channel_element)]
-#[wire_scope(data_stream_element)]
-#[wire_scope(program_config_element)]
-#[wire_scope(fill_element)]
-#[wire_scope(individual_channel_stream)]
-#[wire_transient(id_syn_ele)]
-#[wire_transient(element_instance_tag)]
-#[wire_transient(common_window)]
-#[wire_transient(byte_alignment, binary)]
-#[wire_transient(trailing_data, hex)]
+#[wire(
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "4.4.2.1",
+    semantics = "4.5.2.1",
+    reference(spec = media_standards::ISO_13818_7_2004, clause = "8.2.1", role = syntax)
+)]
+#[wire_scope(
+    element,
+    doc = "One syntactic element (id_syn_ele and its body) in raw_data_block()."
+)]
+#[wire_scope(
+    single_channel_element,
+    doc = "Single channel element (single_channel_element()) carrying one individual channel stream."
+)]
+#[wire_scope(
+    channel_pair_element,
+    doc = "Channel pair element (channel_pair_element()) carrying two paired channel streams and optional joint-stereo control."
+)]
+#[wire_scope(
+    coupling_channel_element,
+    clause = "4.6.8.3",
+    doc = "Coupling channel element (coupling_channel_element()) carrying an auxiliary stream and per-target coupling gain lists."
+)]
+#[wire_scope(
+    lfe_channel_element,
+    doc = "Low-frequency enhancement channel element (lfe_channel_element())."
+)]
+#[wire_scope(
+    data_stream_element,
+    doc = "Data stream element (data_stream_element()) carrying ancillary user payload bytes."
+)]
+#[wire_scope(
+    program_config_element,
+    clause = "4.4.1.1",
+    doc = "In-band program_config_element() declaring channel layout (valid only as the first element)."
+)]
+#[wire_scope(
+    fill_element,
+    doc = "Fill element (fill_element()) carrying padding or extension payloads such as DRC and SBR."
+)]
+#[wire_scope(
+    individual_channel_stream,
+    doc = "Individual channel stream (individual_channel_stream()) carrying gain, windowing, sections, scalefactors, tools, and spectral data."
+)]
+#[wire_transient(
+    id_syn_ele,
+    values = Kind,
+    doc = "3-bit syntactic element identifier selecting the element grammar (ID_SCE through ID_END)."
+)]
+#[wire_transient(
+    element_instance_tag,
+    doc = "4-bit tag uniquely identifying this element instance among elements of the same type in the block."
+)]
+#[wire_transient(
+    common_window,
+    doc = "1-bit CPE flag indicating both channels share one ics_info() and optional M/S stereo mask."
+)]
+#[wire_transient(
+    byte_alignment,
+    binary,
+    doc = "Zero-to-seven alignment bits padding raw_data_block() to an octet boundary after ID_END."
+)]
+#[wire_transient(
+    trailing_data,
+    hex,
+    constraint = "4.4.2.1",
+    note = "An exact raw_data_block() must end after ID_END and byte_alignment.",
+    doc = "Unexpected trailing byte detected past ID_END byte alignment in an exact raw_data_block()."
+)]
 pub struct RawDataBlock {
     #[wire(skip)]
     pub first_element: &'static str,

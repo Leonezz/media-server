@@ -8,7 +8,10 @@ use codec_common::{
 };
 use http_server::server::HttpServer;
 use moq_server::{config::MoqServerConfig, server::MoqServer};
-use rtmp_server::{config::RtmpSessionConfig, server::RtmpServer};
+use rtmp_server::{
+    config::{ChunkSize, RtmpSessionConfig},
+    server::RtmpServer,
+};
 use rtsp_server::server::RtspServer;
 use server_utils::{auth::AdmissionService, playback::Playback};
 use stream_center::{
@@ -132,7 +135,7 @@ impl Node {
                 let server = RtmpServer::new(
                     listener,
                     RtmpSessionConfig {
-                        chunk_size: 4096,
+                        chunk_size: ChunkSize::try_from(4096).unwrap(),
                         write_timeout_ms: 5000,
                         read_timeout_ms: 5000,
                     },

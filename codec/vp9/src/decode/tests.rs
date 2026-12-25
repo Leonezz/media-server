@@ -497,6 +497,12 @@ fn arithmetic_tail_is_separate_from_the_zero_padding() {
     let tail = tree.find_by_path("tile[0].symbols.coder_tail").unwrap();
     let pad = tree.find_by_path("tile[0].symbols.padding").unwrap();
     assert_eq!(tail.span.wire_bits(), 8);
+    assert_eq!(
+        tail.desc.semantics.citation_policy,
+        wire_codec::CitationPolicy::Local
+    );
+    assert!(tail.semantics().refs().next().is_none());
+    assert!(pad.semantics().refs().any(|r| r.clause == Some("9.2.3")));
     assert_eq!(tail.span.end, pad.span.start);
     assert_eq!(pad.span.start, BitPos::new(41, 5));
     assert_eq!(pad.span.end, BitPos::from_byte(payload.len()));
@@ -715,4 +721,63 @@ fn point_capture_keeps_only_the_requested_transform_and_preserves_all_tiles() {
     assert!(samples.cell(1, usize::MAX, usize::MAX).is_none());
     assert!(frame.frame.planes[0].visible().flatten().all(|&v| v == 126));
     assert_eq!(decoder.origin(0), Some(&0));
+}
+
+#[test]
+fn decoded_vp9_syntax_report_exposes_fine_grained_clauses_and_locations() {
+    let mut decoder = Decoder::new();
+    let key_report = Decoded::inspect_slice_with(KEY, request(&mut decoder, 0, &mut || false));
+    assert!(key_report.parsed.is_ok());
+    let kt = key_report.tree;
+
+    let hdr_sz = kt
+        .find_by_path("uncompressed_header.header_size_in_bytes")
+        .unwrap();
+    assert_eq!(hdr_sz.value, SyntaxValue::UInt(2));
+    assert_eq!(hdr_sz.unit(), Some("bytes"));
+    assert_eq!(kt.node_at_bit(hdr_sz.span.start), BitHit::Node(hdr_sz.id));
+    let hdr_refs: Vec<_> = hdr_sz.semantics().refs().map(|r| r.citation()).collect();
+    assert!(hdr_refs.iter().any(|c| c == "VP9 §6.2"));
+    assert!(hdr_refs.iter().any(|c| c == "VP9 §7.2"));
+
+    let token = kt
+        .find_by_path("block[0].transform[0].coefficient[0].token")
+        .unwrap();
+    assert_eq!(token.value, SyntaxValue::UInt(10));
+    assert_eq!(kt.node_at_bit(BitPos::new(21, 2)), BitHit::Node(token.id));
+    let token_refs: Vec<_> = token.semantics().refs().map(|r| r.citation()).collect();
+    assert!(token_refs.iter().any(|c| c == "VP9 §6.4.24"));
+    assert!(token_refs.iter().any(|c| c == "VP9 §7.4"));
+
+    let inter_report = Decoded::inspect_slice_with(INTER, request(&mut decoder, 1, &mut || false));
+    assert!(inter_report.parsed.is_ok());
+    let it = inter_report.tree;
+    let inter_mode = it.find_by_path("block[0].inter_mode").unwrap();
+    assert_eq!(inter_mode.value, SyntaxValue::UInt(0));
+    assert_eq!(
+        it.node_at_bit(inter_mode.span.start),
+        BitHit::Node(inter_mode.id)
+    );
+    let mode_refs: Vec<_> = inter_mode
+        .semantics()
+        .refs()
+        .map(|r| r.citation())
+        .collect();
+    assert!(mode_refs.iter().any(|c| c == "VP9 §6.4.16"));
+    assert!(mode_refs.iter().any(|c| c == "VP9 §7.4"));
+
+    let mut tile_decoder = Decoder::new();
+    let tiles_report =
+        Decoded::inspect_slice_with(TILES, request(&mut tile_decoder, 0, &mut || false));
+    assert!(tiles_report.parsed.is_ok());
+    let tt = tiles_report.tree;
+    let tile_sz = tt.find_by_path("tile_size[0]").unwrap();
+    assert_eq!(tile_sz.unit(), Some("bytes"));
+    assert_eq!(tt.node_at_bit(tile_sz.span.start), BitHit::Node(tile_sz.id));
+    assert!(
+        tile_sz
+            .semantics()
+            .refs()
+            .any(|r| r.citation() == "VP9 §6.4")
+    );
 }

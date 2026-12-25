@@ -7,17 +7,48 @@ use super::{FrameHeader, GlobalMotion, invalid, inverse_recenter};
 use crate::errors::Av1CodecResult;
 
 #[derive(WireSchema)]
-#[wire(name = "global_motion_params")]
-#[wire_scope(reference)]
-#[wire_transient(is_global)]
-#[wire_transient(is_rot_zoom)]
-#[wire_transient(is_translation)]
-#[wire_scope(parameter)]
-#[wire_scope(step)]
-#[wire_transient(subexp_more_bits)]
-#[wire_transient(subexp_bits)]
-#[wire_transient(subexp_final_bits)]
-#[wire_computed(gm_param)]
+#[wire(name = "global_motion_params", spec = media_standards::AV1, syntax = "5.9.24")]
+#[wire_scope(
+    reference,
+    doc = "Global motion model for one logical reference frame, indexed 1..=7 (LAST through ALTREF)."
+)]
+#[wire_transient(
+    is_global,
+    doc = "Signals a non-identity global motion model for this reference. When zero, identity motion is used and model fields are omitted."
+)]
+#[wire_transient(
+    is_rot_zoom,
+    doc = "Selects a 4-parameter rotation-zoom model when is_global is set. When zero, is_translation distinguishes translation from affine."
+)]
+#[wire_transient(
+    is_translation,
+    doc = "Selects a 2-parameter translation model when set or a 6-parameter affine model when zero."
+)]
+#[wire_scope(
+    parameter,
+    doc = "Single coded global motion matrix coefficient indexed by parameter slot (0..=1 translation, 2..=5 linear terms)."
+)]
+#[wire_scope(
+    step,
+    doc = "Sub-exponential unary continuation step indexed from 0 until termination or the final non-symmetric range."
+)]
+#[wire_transient(
+    subexp_more_bits,
+    doc = "Continuation bit in subexponential coding. One advances to the next bucket and zero introduces the fixed-width offset within this bucket."
+)]
+#[wire_transient(
+    subexp_bits,
+    doc = "Fixed-width unsigned offset within the selected sub-exponential bucket after subexp_more_bits is zero."
+)]
+#[wire_transient(
+    subexp_final_bits,
+    doc = "Non-symmetric unsigned offset coding the remaining alphabet range at the final sub-exponential bucket."
+)]
+#[wire_computed(
+    gm_param,
+    syntax = "5.9.25",
+    doc = "Global motion parameter after recentering on the previous model and restoring precision and identity offset."
+)]
 struct Motion;
 
 fn subexp<C: BitCursor>(b: &mut C, symbols: u32) -> Av1CodecResult<u32> {

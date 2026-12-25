@@ -59,7 +59,7 @@ impl RtmpServer {
                 peer_addr
             );
             let session_obs =
-                RtmpSessionObs::register(&self.obs_hub, peer_addr, self.config.chunk_size);
+                RtmpSessionObs::register(&self.obs_hub, peer_addr, self.config.chunk_size.get());
 
             let mut session = RtmpSession::new(
                 tcp_stream,

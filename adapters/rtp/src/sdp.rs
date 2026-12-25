@@ -16,7 +16,9 @@ use rtp_formats::{
             rfc6184::RtpH264Fmtp,
         },
         hevc::RtpHevcFmtp,
-        mpeg4_generic::parameters::rfc3640::RtpMpeg4Fmtp,
+        mpeg4_generic::{
+            packet::sequencer::RtpMpeg4GenericSequencer, parameters::rfc3640::RtpMpeg4Fmtp,
+        },
         opus::RtpOpusFmtp,
         vp8::RtpVp8Fmtp,
         vp9::RtpVp9Fmtp,
@@ -372,6 +374,7 @@ impl PreparedPayload {
                     RtpAudioCodec::Mpeg4Generic => {
                         let f = fmtp.ok_or_else(|| invalid("fmtp"))?;
                         let params = f.params.parse::<RtpMpeg4Fmtp>()?;
+                        RtpMpeg4GenericSequencer::validate_parameters(&params)?;
                         let asc = AudioSpecificConfig::try_from(&params)?;
                         let format = AudioFormat::try_from(&asc)?;
                         if u64::from(format.sample_rate.as_hz()) != map.clock_rate {

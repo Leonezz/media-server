@@ -113,7 +113,10 @@ async fn ac3_ingest_and_shared_manifests_keep_the_six_channel_layout_and_sample_
     let mpd = Mpd::parse(std::str::from_utf8(&xml).unwrap()).unwrap();
     let rep = &mpd.periods[0].adaptation_sets[0].representations[0];
     assert_eq!(rep.codecs.as_deref(), Some("ac-3"));
-    assert_eq!(rep.audio_sampling_rate, Some(48_000));
+    assert_eq!(
+        rep.audio_sampling_rate,
+        Some(dash_formats::types::AudioSamplingRate::Single(48_000))
+    );
     let channels = &rep.audio_channel_configurations[0];
     assert_eq!(
         channels.scheme_id_uri,

@@ -5,11 +5,40 @@
 use wire_codec::{ArithmeticTrace, FieldSpec, ScopeSpec, SyntaxValue, WireSchema};
 
 #[derive(WireSchema)]
-#[wire_scope(range_coded)]
-#[wire_scope(raw_bits)]
-#[wire_transient(symbol)]
-#[wire_transient(termination_and_padding)]
-#[wire_transient(unparsed)]
+#[wire(
+    doc = "Opus range-coded bitstream layout partitioning forward arithmetic symbols and backward raw side bits.",
+    spec = media_standards::RFC6716,
+    syntax = "4.1",
+    semantics = "4.1"
+)]
+#[wire_scope(
+    range_coded,
+    doc = "Forward-coded arithmetic range decoder symbol stream starting at byte 0 of the frame.",
+    syntax = "4.1.2",
+    semantics = "4.1.2"
+)]
+#[wire_scope(
+    raw_bits,
+    doc = "Backward-packed raw side bits read LSB-first from the end of the main frame.",
+    syntax = "4.1.4",
+    semantics = "4.1.4"
+)]
+#[wire_transient(
+    symbol,
+    local,
+    doc = "Arithmetic symbol without a more specific syntax category."
+)]
+#[wire_transient(
+    termination_and_padding,
+    doc = "Remaining unused bits between the final normalized range-coded symbol and the raw-bit tail.",
+    note = "May contain range-coder termination bits or trailing zero padding.",
+    semantics = "4.1.2"
+)]
+#[wire_transient(
+    unparsed,
+    local,
+    doc = "Unconsumed bits remaining in the range-coded region when decoding aborts on an error."
+)]
 struct Entropy;
 
 #[derive(Debug)]

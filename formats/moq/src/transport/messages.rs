@@ -38,14 +38,55 @@ pub const MSG_SETUP: u64 = 0x2F00;
 
 /// Messages permitted on the primary session Control Stream.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "control_stream_message")]
-#[wire_transient(message_type, hex)]
-#[wire_transient(message_length)]
-#[wire_transient(message_payload)]
-#[wire_transient(new_session_uri_len)]
-#[wire_transient(new_session_uri)]
-#[wire_transient(timeout)]
-#[wire_transient(request_id)]
+#[wire(
+    name = "control_stream_message",
+    spec = media_standards::MOQT_23,
+    syntax = "9",
+)]
+#[wire_transient(
+    message_type,
+    hex,
+    reference(spec = media_standards::MOQT_16, clause = "9", role = table),
+    doc = "MOQT control message type varint (SETUP 0x2F00, GOAWAY 0x10, MAX_REQUEST_ID 0x15, REQUESTS_BLOCKED 0x1A)."
+)]
+#[wire_transient(
+    message_length,
+    direct_only,
+    spec = media_standards::MOQT_16,
+    syntax = "9",
+    unit = "bytes",
+    doc = "16-bit big-endian byte length of message_payload.",
+)]
+#[wire_transient(
+    message_payload,
+    doc = "Message-type-specific body bounded by message_length."
+)]
+#[wire_transient(
+    new_session_uri_len,
+    unit = "bytes",
+    syntax = "9.2",
+    doc = "Byte length of the GOAWAY New Session URI."
+)]
+#[wire_transient(
+    new_session_uri,
+    syntax = "9.2",
+    doc = "GOAWAY target URI for session migration (empty to reuse the current URI)."
+)]
+#[wire_transient(
+    timeout,
+    unit = "ms",
+    syntax = "9.2",
+    doc = "GOAWAY drain timeout in milliseconds before forced session close.",
+    note = "Zero indicates no specific timeout."
+)]
+#[wire_transient(
+    request_id,
+    direct_only,
+    spec = media_standards::MOQT_16,
+    syntax = "9.5",
+    syntax = "9.6",
+    doc = "Exclusive request ID limit sent in MAX_REQUEST_ID or REQUESTS_BLOCKED.",
+)]
 pub enum ControlStreamMessage {
     Setup(SetupMessage),
     Goaway(GoawayMessage),
@@ -55,31 +96,172 @@ pub enum ControlStreamMessage {
 
 /// Strongly-typed message union carried over per-transaction Bidirectional Request Streams.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "request_stream_message")]
-#[wire_transient(message_type, hex)]
-#[wire_transient(message_length)]
-#[wire_transient(message_payload)]
-#[wire_transient(request_id)]
-#[wire_scope(track)]
-#[wire_scope(namespace)]
-#[wire_transient(track_alias)]
-#[wire_transient(group_order)]
-#[wire_transient(content_exists)]
-#[wire_scope(location)]
-#[wire_transient(forward)]
-#[wire_transient(priority)]
-#[wire_scope(filter)]
-#[wire_transient(status_code)]
-#[wire_transient(stream_count)]
-#[wire_transient(reason_len)]
-#[wire_transient(reason)]
-#[wire_transient(fetch_type)]
-#[wire_transient(joining_id)]
-#[wire_transient(joining_offset)]
-#[wire_transient(joining_group)]
-#[wire_transient(end_of_track)]
-#[wire_transient(retry_interval)]
-#[wire_transient(parameters)]
+#[wire(
+    name = "request_stream_message",
+    spec = media_standards::MOQT_23,
+    syntax = "9",
+)]
+#[wire_transient(
+    message_type,
+    hex,
+    direct_only,
+    spec = media_standards::MOQT_16,
+    table = "9",
+    doc = "MOQT request stream message type varint.",
+)]
+#[wire_transient(
+    message_length,
+    direct_only,
+    spec = media_standards::MOQT_16,
+    syntax = "9",
+    unit = "bytes",
+    doc = "16-bit big-endian byte length of message_payload.",
+)]
+#[wire_transient(
+    message_payload,
+    doc = "Message-type-specific body bounded by message_length."
+)]
+#[wire_transient(
+    request_id,
+    semantics = "6.4.2.1",
+    reference(spec = media_standards::MOQT_16, clause = "9.1", role = semantics),
+    doc = "Session-scoped request identifier (even for client, odd for server)."
+)]
+#[wire_scope(
+    track,
+    semantics = "2.4",
+    doc = "Target Full Track Name (namespace and track name) for SUBSCRIBE, PUBLISH, FETCH, or TRACK_STATUS."
+)]
+#[wire_scope(
+    namespace,
+    syntax = "8.7",
+    doc = "Track Namespace or prefix for PUBLISH_NAMESPACE or SUBSCRIBE_NAMESPACE."
+)]
+#[wire_transient(
+    track_alias,
+    syntax = "9.7",
+    syntax = "9.8",
+    doc = "Short numeric track alias assigned in SUBSCRIBE_OK or PUBLISH."
+)]
+#[wire_transient(
+    group_order,
+    direct_only,
+    spec = media_standards::MOQT_14,
+    syntax = "9.13",
+    syntax = "9.14",
+    syntax = "9.16",
+    syntax = "9.17",
+    doc = "One-byte group order. 1 selects ascending and 2 descending. A FETCH request may use 0 for the publisher's preference."
+)]
+#[wire_transient(
+    content_exists,
+    direct_only,
+    spec = media_standards::MOQT_14,
+    syntax = "9.13",
+    doc = "Boolean byte indicating whether a largest_location follows in PUBLISH.",
+    note = "Must be 0 or 1."
+)]
+#[wire_scope(
+    location,
+    direct_only,
+    spec = media_standards::MOQT_14,
+    syntax = "1.4.1",
+    doc = "Object coordinate (Group, Object) for largest_location, FETCH bounds, or FETCH_OK end_location."
+)]
+#[wire_transient(
+    forward,
+    direct_only,
+    spec = media_standards::MOQT_14,
+    syntax = "9.13",
+    syntax = "9.14",
+    doc = "Boolean byte controlling immediate object forwarding in PUBLISH or PUBLISH_OK.",
+    note = "Must be 0 or 1."
+)]
+#[wire_transient(
+    priority,
+    direct_only,
+    spec = media_standards::MOQT_14,
+    syntax = "9.14",
+    syntax = "9.16.3",
+    doc = "Subscriber delivery priority byte (0 highest urgency .. 255 lowest urgency)."
+)]
+#[wire_scope(
+    filter,
+    direct_only,
+    spec = media_standards::MOQT_14,
+    syntax = "9.14",
+    doc = "Inline subscription filter in PUBLISH_OK."
+)]
+#[wire_transient(
+    status_code,
+    syntax = "9.4.1",
+    reference(spec = media_standards::MOQT_23, clause = "9.9", role = syntax),
+    doc = "Error code in REQUEST_ERROR or completion status code in PUBLISH_DONE."
+)]
+#[wire_transient(
+    stream_count,
+    syntax = "9.9",
+    doc = "Total number of subgroup data streams opened for the publication in PUBLISH_DONE."
+)]
+#[wire_transient(
+    reason_len,
+    unit = "bytes",
+    syntax = "8.5",
+    doc = "Byte length of the UTF-8 reason phrase in REQUEST_ERROR or PUBLISH_DONE."
+)]
+#[wire_transient(
+    reason,
+    syntax = "8.5",
+    doc = "Human-readable UTF-8 diagnostic reason phrase in REQUEST_ERROR or PUBLISH_DONE."
+)]
+#[wire_transient(
+    fetch_type,
+    direct_only,
+    spec = media_standards::MOQT_14,
+    table = "9.16",
+    syntax = "9.16.3",
+    doc = "FETCH mode discriminator (0x1 Standalone, 0x2 RelativeJoining, 0x3 AbsoluteJoining).",
+)]
+#[wire_transient(
+    joining_id,
+    direct_only,
+    spec = media_standards::MOQT_14,
+    syntax = "9.16.2",
+    doc = "Request ID of the active subscription targeted by a Joining FETCH."
+)]
+#[wire_transient(
+    joining_offset,
+    direct_only,
+    spec = media_standards::MOQT_14,
+    syntax = "9.16.2",
+    doc = "Relative group offset from the joined subscription in a Relative Joining FETCH."
+)]
+#[wire_transient(
+    joining_group,
+    direct_only,
+    spec = media_standards::MOQT_14,
+    syntax = "9.16.2",
+    doc = "Absolute starting Group ID in an Absolute Joining FETCH."
+)]
+#[wire_transient(
+    end_of_track,
+    direct_only,
+    spec = media_standards::MOQT_14,
+    syntax = "9.17",
+    doc = "Boolean byte indicating end-of-track in FETCH_OK.",
+)]
+#[wire_transient(
+    retry_interval,
+    unit = "ms",
+    syntax = "9.4.1",
+    doc = "REQUEST_ERROR retry interval. Zero discourages retry and a positive N encodes N - 1 milliseconds."
+)]
+#[wire_transient(
+    parameters,
+    syntax = "8.3",
+    syntax = "9.19",
+    doc = "Counted delta-encoded Key-Value-Pair message parameter block."
+)]
 pub enum RequestStreamMessage {
     Subscribe(SubscribeRequest),
     SubscribeOk(SubscribeOkMessage),

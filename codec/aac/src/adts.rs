@@ -15,31 +15,92 @@ use crate::{
     raw_data_block::RawDataBlockPrefix,
 };
 
+/// ADTS fixed and variable frame header.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire_scope(adts_fixed_header)]
-#[wire_scope(adts_variable_header)]
-#[wire_transient(syncword, hex)]
-#[wire_transient(layer)]
+#[wire(spec = media_standards::ISO_13818_7_2004, syntax = "6.2", semantics = "6.2")]
+#[wire_scope(
+    adts_fixed_header,
+    clause = "6.2.1",
+    doc = "Fixed 28-bit ADTS header fields constant across frames of a stream."
+)]
+#[wire_scope(
+    adts_variable_header,
+    clause = "6.2.2",
+    doc = "Variable 28-bit ADTS header fields that may change per frame."
+)]
+#[wire_transient(
+    syncword,
+    hex,
+    clause = "6.2.1",
+    constraint = "6.2.1",
+    note = "Must be 0xFFF (12 one bits).",
+    doc = "12-bit frame synchronization word."
+)]
+#[wire_transient(
+    layer,
+    clause = "6.2.1",
+    constraint = "6.2.1",
+    note = "Must be 0 for AAC.",
+    doc = "2-bit MPEG layer indicator."
+)]
 pub struct AdtsHeader {
-    /// MPEG-2 when set, MPEG-4 otherwise.
+    /// MPEG identifier: 1 for MPEG-2 AAC, 0 for MPEG-4 AAC.
+    #[wire(
+        clause = "6.2.1",
+        reference(spec = media_standards::ISO_14496_3_2019, role = semantics)
+    )]
     pub id: bool,
+    /// 1 when no 16-bit CRC error-check words follow the header or blocks, 0 when CRC protection is present.
+    #[wire(clause = "6.2.1")]
     pub protection_absent: bool,
-    /// Audio object type minus one.
+    /// MPEG-2 AAC profile (0=Main, 1=LC, 2=SSR) or MPEG-4 audioObjectType minus 1.
+    #[wire(
+        clause = "6.2.1",
+        reference(spec = media_standards::ISO_14496_3_2019, role = semantics)
+    )]
     pub profile: u8,
+    /// 4-bit index into the AAC sampling frequency table; escape (15) and reserved (13..=14) are invalid in ADTS.
+    #[wire(clause = "6.2.1", values = SamplingFrequencyIndex)]
     pub sampling_frequency_index: u8,
     #[wire(skip)]
     pub sample_rate: u32,
+    /// 1-bit private flag reserved for application use and ignored by decoders.
+    #[wire(clause = "6.2.1")]
     pub private_bit: bool,
+    /// 3-bit channel layout index (1..=7), or 0 when channels are defined by an in-band PCE.
+    #[wire(
+        clause = "6.2.1",
+        reference(spec = media_standards::ISO_14496_3_2019, clause = "1.6.3.5", role = semantics)
+    )]
     pub channel_configuration: u8,
+    /// 1-bit flag indicating original (0) or copy (1), carrying no decoding semantics.
+    #[wire(clause = "6.2.1")]
     pub original_copy: bool,
+    /// 1-bit home-use flag carrying no decoding semantics.
+    #[wire(clause = "6.2.1")]
     pub home: bool,
+    /// Next serial bit of the 72-bit copyright identification message.
+    #[wire(clause = "6.2.2")]
     pub copyright_identification_bit: bool,
+    /// 1 when copyright_identification_bit is the first bit of a new copyright identification message.
+    #[wire(clause = "6.2.2")]
     pub copyright_identification_start: bool,
-    /// Total size, including all headers and CRCs.
-    #[wire(unit = "bytes")]
+    /// 13-bit total ADTS frame length in bytes.
+    #[wire(
+        unit = "bytes",
+        clause = "6.2.2",
+        constraint = "6.2.2",
+        note = "Includes fixed/variable headers, optional CRCs and position table, and all raw data blocks."
+    )]
     pub aac_frame_length: usize,
+    /// 11-bit decoder bit-reservoir fullness in units of 32 bits per channel.
+    #[wire(clause = "6.2.2", note = "0x7FF indicates a variable-bitrate stream.")]
     pub adts_buffer_fullness: u16,
-    /// Number of raw data blocks minus one.
+    /// 2-bit count of raw_data_block() payloads in this frame minus 1.
+    #[wire(
+        clause = "6.2.2",
+        note = "Actual block count is value + 1 (1 to 4 blocks)."
+    )]
     pub number_of_raw_data_blocks_in_frame: u8,
 }
 
@@ -194,24 +255,63 @@ impl AdtsHeader {
     }
 }
 
-/// A frame's transport fields. CRC words are exposed as transmitted, not
-/// verified: the protected bit ranges also depend on the AAC payload syntax.
+/// ADTS transport frame carrying fixed/variable headers, optional CRCs, and 1 to 4 raw data blocks.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "adts_frame")]
-#[wire_scope(adts_header_error_check)]
-#[wire_scope(position)]
-#[wire_scope(block)]
-#[wire_scope(raw_data_block)]
-#[wire_scope(raw_data_blocks)]
-#[wire_transient(coded_blocks)]
+#[wire(
+    name = "adts_frame",
+    spec = media_standards::ISO_13818_7_2004,
+    syntax = "6.2",
+    semantics = "6.2"
+)]
+#[wire_scope(
+    adts_header_error_check,
+    doc = "Multi-block ADTS error-check header carrying block offsets and the header CRC."
+)]
+#[wire_scope(
+    position,
+    doc = "One 16-bit raw_data_block_position entry in adts_header_error_check."
+)]
+#[wire_scope(
+    block,
+    doc = "One raw_data_block and its trailing 16-bit CRC in a protected multi-block ADTS frame."
+)]
+#[wire_scope(
+    raw_data_block,
+    clause = "8.2.1",
+    reference(spec = media_standards::ISO_14496_3_2019, clause = "4.4.2.1", role = syntax),
+    doc = "One coded AAC raw_data_block() payload."
+)]
+#[wire_scope(
+    raw_data_blocks,
+    local,
+    doc = "Groups unprotected blocks whose individual boundaries require entropy decoding."
+)]
+#[wire_transient(
+    coded_blocks,
+    local,
+    doc = "Combined block payload retained until individual block boundaries are known."
+)]
 pub struct AdtsFrame {
+    /// Fixed and variable 7-byte ADTS header.
     pub header: AdtsHeader,
-    /// Byte offsets of blocks 1..3 relative to block 0.
-    #[wire(unit = "bytes")]
+    /// 16-bit byte offset of each subsequent raw_data_block() relative to block 0.
+    #[wire(
+        unit = "bytes",
+        constraint = "6.2",
+        note = "Cumulative byte offset from the start of block 0, including preceding block CRCs."
+    )]
     pub raw_data_block_position: [Option<u16>; 3],
-    #[wire(hex)]
+    /// 16-bit ADTS error-check CRC word.
+    #[wire(
+        hex,
+        note = "16-bit CRC (generator 0x18005) protecting the ADTS header and, for single-block frames, the raw_data_block."
+    )]
     pub crc_check: Option<u16>,
-    #[wire(hex)]
+    /// 16-bit per-block CRC word from adts_raw_data_block_error_check().
+    #[wire(
+        hex,
+        note = "16-bit CRC (generator 0x18005) protecting the preceding raw_data_block() in a multi-block frame."
+    )]
     pub raw_data_block_crc: [Option<u16>; 4],
 }
 
@@ -403,6 +503,28 @@ mod tests {
         assert_eq!(
             report.tree.node_at_bit(BitPos::new(2, 5)),
             BitHit::Node(rate.id)
+        );
+        assert_eq!(rate.value_info().unwrap().label, "48000 Hz");
+        let rate_refs: Vec<_> = rate.semantics().refs().map(|r| r.citation()).collect();
+        assert!(rate_refs.contains(&"ISO/IEC 13818-7 §6.2.1".to_owned()));
+        assert!(rate_refs.contains(&"ISO/IEC 14496-3 Table 1.22".to_owned()));
+        let sync = report.tree.find_by_path("syncword").unwrap();
+        assert_eq!(
+            sync.desc.semantics.note,
+            Some("Must be 0xFFF (12 one bits).")
+        );
+        assert!(
+            sync.semantics()
+                .refs()
+                .any(|r| r.citation() == "ISO/IEC 13818-7 §6.2.1")
+        );
+        let len_node = report.tree.find_by_path("aac_frame_length").unwrap();
+        assert_eq!(len_node.desc.unit, Some("bytes"));
+        assert!(
+            len_node
+                .semantics()
+                .refs()
+                .any(|r| r.citation() == "ISO/IEC 13818-7 §6.2.2")
         );
     }
 

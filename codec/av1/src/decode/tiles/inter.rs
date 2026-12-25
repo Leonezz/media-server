@@ -7,20 +7,63 @@ use super::{
 };
 
 #[derive(WireSchema)]
-#[wire_transient(compound_mode)]
-#[wire_transient(new_mv)]
-#[wire_transient(zero_mv)]
-#[wire_transient(ref_mv)]
-#[wire_transient(interintra)]
-#[wire_transient(interintra_mode)]
-#[wire_transient(wedge_interintra)]
-#[wire_transient(wedge_index)]
-#[wire_transient(wedge_sign)]
-#[wire_transient(comp_group_idx)]
-#[wire_transient(compound_idx)]
-#[wire_transient(compound_type)]
-#[wire_transient(mask_type)]
-#[wire_transient(interp_filter)]
+#[wire(spec = media_standards::AV1, syntax = "5.11")]
+#[wire_transient(
+    compound_mode,
+    doc = "Add 18 to this symbol to select a pair of inter motion modes for compound prediction. Skip mode infers the pair."
+)]
+#[wire_transient(
+    new_mv,
+    doc = "Adaptive flag for a single-reference inter block. False selects NEWMV directly, and true proceeds to zero_mv."
+)]
+#[wire_transient(
+    zero_mv,
+    doc = "Adaptive flag coded when new_mv is true. False selects GLOBALMV, and true proceeds to ref_mv."
+)]
+#[wire_transient(
+    ref_mv,
+    doc = "Adaptive flag coded when new_mv and zero_mv are true. False selects NEARESTMV and true selects NEARMV."
+)]
+#[wire_transient(
+    interintra,
+    doc = "Enables inter-intra blending for eligible single-reference blocks with sides from 8 to 32 samples and aspect ratio 1:1, 1:2 or 2:1."
+)]
+#[wire_transient(
+    interintra_mode,
+    doc = "Adaptive symbol (0-3) selecting the intra prediction mode (DC, V, H, or smooth) blended in inter-intra prediction."
+)]
+#[wire_transient(
+    wedge_interintra,
+    doc = "Selects a wedge mask for inter-intra blending. If set, wedge_index identifies the mask."
+)]
+#[wire_transient(
+    wedge_index,
+    doc = "Adaptive symbol (0-15) indexing the wedge partition mask pattern for wedge-masked compound or inter-intra blending."
+)]
+#[wire_transient(
+    wedge_sign,
+    doc = "Equiprobable bypass bit in compound wedge blending selecting which reference receives the primary mask weights (true inverts the sides)."
+)]
+#[wire_transient(
+    comp_group_idx,
+    doc = "Selects masked blending for compound prediction when enabled. A clear bit selects averaging or distance weighting. Skip mode omits this flag."
+)]
+#[wire_transient(
+    compound_idx,
+    doc = "Adaptive flag for unmasked compound blocks when distance-weighted compound is enabled. False selects distance-weighted blending and true selects equal averaging."
+)]
+#[wire_transient(
+    compound_type,
+    doc = "Adaptive flag for wedge-eligible masked compound blocks. False selects wedge blending (wedge_index, wedge_sign) and true selects difference-weighted blending (mask_type)."
+)]
+#[wire_transient(
+    mask_type,
+    doc = "Equiprobable bypass bit for difference-weighted compound blending selecting standard (false) or inverted (true) difference mask weights."
+)]
+#[wire_transient(
+    interp_filter,
+    doc = "Filter index for regular (0), smooth (1) or sharp (2) interpolation. Dual filtering signals vertical and horizontal choices separately."
+)]
 struct Inter;
 
 impl Reader<'_> {

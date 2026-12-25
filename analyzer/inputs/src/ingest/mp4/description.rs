@@ -200,6 +200,14 @@ pub(super) fn classify(
         _ if extent.error.is_some() => Status::Invalid,
         Some(SampleEntry::Encrypted { .. }) => Status::Encrypted,
         Some(SampleEntry::Unknown { .. }) => Status::Unsupported,
+        // File-only decoders also need every essential transformation.
+        _ if matches!(
+            failure,
+            Some(Mp4AdapterError::UnsupportedEssentialGroup { .. })
+        ) =>
+        {
+            Status::Unsupported
+        }
         Some(SampleEntry::Eac3 { audio, dec3, .. }) => {
             return (
                 codec,

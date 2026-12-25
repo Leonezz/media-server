@@ -215,13 +215,19 @@ impl<T: WireTap> MoqClientEngine<T> {
         properties: Vec<LocProperty>,
         payload: Bytes,
     ) {
-        let track_name = track
-            .map(|t| t.name)
-            .or_else(|| match &self.mode {
-                MoqSessionMode::PullFetch { track_name, .. } => Some(track_name.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| FullTrackName::VIDEO_TRACK_NAME.to_owned());
+        let track_name = match track {
+            Some(track) => {
+                let Some(name) = track.name_str() else {
+                    self.fail_protocol("non-text track on MSF FETCH");
+                    return;
+                };
+                name.to_owned()
+            }
+            None => match &self.mode {
+                MoqSessionMode::PullFetch { track_name, .. } => track_name.clone(),
+                _ => FullTrackName::VIDEO_TRACK_NAME.to_owned(),
+            },
+        };
 
         let fetched = FetchedMoqObject {
             track_name,
@@ -365,6 +371,12 @@ impl<T: WireTap> MoqClientEngine<T> {
         } else {
             None
         };
+        if fetched.status != ObjectStatus::Normal {
+            if let Some(batch) = &mut self.fetches.batch {
+                batch.objects.push(fetched);
+            }
+            return;
+        }
         if let Some(batch) = &mut self.fetches.batch
             && batch.decode_result.is_err()
         {

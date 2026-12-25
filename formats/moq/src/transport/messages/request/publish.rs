@@ -47,7 +47,7 @@ impl PublishRequest {
     pub(super) fn encode_after_id(&self, body: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
         self.track.encode(body)?;
         write_varint_u64(body, self.track_alias.0)?;
-        write_varint_u64(body, self.group_order.to_wire())?;
+        body.write_u8(self.group_order.explicit()?.to_wire() as u8);
         match self.largest_location {
             Some(loc) => {
                 body.write_u8(1);
@@ -68,11 +68,9 @@ impl PublishRequest {
             f.track_alias,
             "publish.track_alias",
         )?);
-        let group_order = GroupOrder::from_wire(read_varint_u64_cursor(
-            p,
-            f.group_order,
-            "publish.group_order",
-        )?)?;
+        let group_order = p.try_map_u8(f.group_order, |raw| {
+            GroupOrder::from_wire(raw.into())?.explicit()
+        })?;
         let content_exists = read_bool_u8_cursor(p, f.content_exists, "publish.content_exists")?;
         let largest_location = if content_exists {
             Some(p.scope(f.location, Location::decode_wire)?)
@@ -97,7 +95,7 @@ impl PublishOkMessage {
     pub(super) fn encode_after_id(&self, body: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
         body.write_u8(u8::from(self.forward));
         body.write_u8(self.subscriber_priority.0);
-        write_varint_u64(body, self.group_order.to_wire())?;
+        body.write_u8(self.group_order.explicit()?.to_wire() as u8);
         self.filter.encode(body)?;
         MessageParameter::encode_list(&self.parameters, body)
     }
@@ -110,11 +108,9 @@ impl PublishOkMessage {
             p.u8(f.priority)
                 .map_err(|e| MoqFormatError::wire_field("publish_ok.priority", e))?,
         );
-        let group_order = GroupOrder::from_wire(read_varint_u64_cursor(
-            p,
-            f.group_order,
-            "publish_ok.group_order",
-        )?)?;
+        let group_order = p.try_map_u8(f.group_order, |raw| {
+            GroupOrder::from_wire(raw.into())?.explicit()
+        })?;
         let filter = p.scope(f.filter, SubscriptionFilter::decode_wire)?;
         let parameters = decode_parameters(p)?;
         Ok(Self {

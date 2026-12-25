@@ -287,3 +287,83 @@ fn a_redundancy_length_cannot_relabel_consumed_silk_as_a_transition() {
             .is_none()
     );
 }
+
+#[test]
+fn decode_trace_nodes_expose_silk_celt_range_and_switch_semantics() {
+    let hybrid_report = mono().inspect(Bytes::from_static(HYBRID), InspectOptions::default());
+    assert!(hybrid_report.parsed.is_ok());
+
+    for (path, expected_citation) in [
+        ("silk_channel_header[0].vad_flag", "RFC 6716 §4.2.3"),
+        ("silk_frame[0].frame_type", "RFC 6716 §4.2.7.3"),
+        ("silk_frame[0].gain_msb", "RFC 6716 §4.2.7.4"),
+        ("silk_frame[0].nlsf_stage1_index", "RFC 6716 §4.2.7.5.1"),
+        ("silk_frame[0].rate_level", "RFC 6716 §4.2.7.8.1"),
+        ("celt_header[0].transient", "RFC 6716 §4.3.1"),
+        ("celt_header[0].intra", "RFC 6716 §4.3.2.1"),
+        ("coarse_energy[17].energy_residual", "RFC 6716 §4.3.2.1"),
+        ("celt_allocation[0].spread", "RFC 6716 §4.3.4.3"),
+        (
+            "symbols.spectral_shape[18].pvq_codeword[0]",
+            "RFC 6716 §4.3.4.2",
+        ),
+        (
+            "raw_bits.spectral_shape[18].pvq_codeword",
+            "RFC 6716 §4.3.4.2",
+        ),
+        ("raw_bits", "RFC 6716 §4.1.4"),
+    ] {
+        let node = hybrid_report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing {path} in hybrid tree"));
+        let sem = node.semantics();
+        assert!(sem.field.semantics.summary.is_some(), "{path}");
+        assert_eq!(
+            sem.refs().next().unwrap().citation(),
+            expected_citation,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        hybrid_report
+            .tree
+            .find_by_path("coarse_energy[17].energy_residual")
+            .unwrap()
+            .desc
+            .unit,
+        Some("6 dB")
+    );
+
+    let silence_report = mono().inspect(
+        Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+        InspectOptions::default(),
+    );
+    assert!(silence_report.parsed.is_ok());
+    let silence_node = silence_report
+        .tree
+        .find_by_path("celt_header[0].silence")
+        .unwrap();
+    assert_eq!(
+        silence_node.semantics().refs().next().unwrap().citation(),
+        "RFC 6716 §4.3"
+    );
+
+    let mut low = vec![0x08];
+    low.extend([0; 20]);
+    let switch_report = mono().inspect(Bytes::from(low), InspectOptions::default());
+    assert!(switch_report.parsed.is_ok());
+    for path in ["transition[0].redundancy_position", "redundant_celt"] {
+        let node = switch_report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing {path} in transition tree"));
+        let sem = node.semantics();
+        assert!(sem.field.semantics.summary.is_some(), "{path}");
+        assert_eq!(
+            sem.refs().next().unwrap().citation(),
+            "RFC 6716 §4.5",
+            "{path}"
+        );
+    }
+}

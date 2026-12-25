@@ -41,20 +41,52 @@ impl ParameterSetInAvcDecoderConfigurationRecord<Pps> {
 }
 
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "sps_ext_related")]
-#[wire_scope(chroma_format_byte)]
-#[wire_scope(bit_depth_luma_byte)]
-#[wire_scope(bit_depth_chroma_byte)]
-#[wire_transient(reserved_6_bits_1)]
-#[wire_transient(reserved_5_bits_1)]
-#[wire_transient(reserved_5_bits_1_chroma)]
-#[wire_transient(num_of_sequence_parameter_ext)]
-#[wire_transient(nalu_length, unit = "bytes")]
-#[wire_transient(nalu_bytes)]
+#[wire(name = "sps_ext_related", spec = media_standards::ISO_14496_15_2022, syntax = "5.3.3.1")]
+#[wire_scope(
+    chroma_format_byte,
+    doc = "Packed byte containing six reserved one-bits and the 2-bit chroma format indicator."
+)]
+#[wire_scope(
+    bit_depth_luma_byte,
+    doc = "Packed byte containing five reserved one-bits and the 3-bit luma bit-depth offset."
+)]
+#[wire_scope(
+    bit_depth_chroma_byte,
+    doc = "Packed byte containing five reserved one-bits and the 3-bit chroma bit-depth offset."
+)]
+#[wire_transient(
+    reserved_6_bits_1,
+    doc = "Six reserved bits preceding chroma_format_idc, written as all ones (0b111111)."
+)]
+#[wire_transient(
+    reserved_5_bits_1,
+    doc = "Five reserved bits preceding bit_depth_luma_minus8, written as all ones (0b11111)."
+)]
+#[wire_transient(
+    reserved_5_bits_1_chroma,
+    doc = "Five reserved bits preceding bit_depth_chroma_minus8, written as all ones (0b11111)."
+)]
+#[wire_transient(
+    num_of_sequence_parameter_ext,
+    doc = "Number of sequence parameter set extension NAL units that follow."
+)]
+#[wire_transient(
+    nalu_length,
+    unit = "bytes",
+    doc = "Length of a parameter-set NAL unit, encoded as a fixed 16-bit integer."
+)]
+#[wire_transient(
+    nalu_bytes,
+    doc = "Raw NAL unit bytes of one sequence parameter set extension, sized by the preceding 16-bit length."
+)]
 pub struct SpsExtRelated {
+    /// Chroma subsampling format indicator (0 = monochrome, 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4).
     pub chroma_format_idc: ChromaFormatIdc,
+    /// Luma sample bit depth minus 8, encoded in 3 bits (actual luma bit depth is value + 8).
     bit_depth_luma_minus8: u8,
+    /// Chroma sample bit depth minus 8, encoded in 3 bits (actual chroma bit depth is value + 8).
     bit_depth_chroma_minus8: u8,
+    /// Length-prefixed sequence parameter set extension NAL units, indexed from 0 up to num_of_sequence_parameter_ext - 1.
     sequence_parameter_set_ext: Vec<SpsExt>,
 }
 
@@ -114,36 +146,68 @@ impl SpsExtRelated {
     }
 }
 
-/// @see Information technology - Coding of audio-visual objects Part 15:  Advanced Video Coding (AVC) file format
-/// Section 5.2.4.1.1 Syntax
+/// AVC decoder configuration record (`avcC`).
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "avc_decoder_configuration_record")]
-#[wire_scope(nalu_length_size_byte)]
-#[wire_scope(sps_count_byte)]
-#[wire_transient(nalu_length, unit = "bytes")]
-#[wire_transient(nalu_bytes)]
+#[wire(name = "avc_decoder_configuration_record", spec = media_standards::ISO_14496_15_2022, syntax = "5.3.3.1")]
+#[wire_scope(
+    nalu_length_size_byte,
+    doc = "Packed byte containing six reserved one-bits and the 2-bit sample NAL length-prefix width minus one."
+)]
+#[wire_scope(
+    sps_count_byte,
+    doc = "Packed byte containing three reserved one-bits and the 5-bit sequence parameter set count."
+)]
+#[wire_transient(
+    nalu_length,
+    unit = "bytes",
+    doc = "Length of a parameter-set NAL unit, encoded as a fixed 16-bit integer."
+)]
+#[wire_transient(
+    nalu_bytes,
+    doc = "Raw parameter-set NAL unit bytes (SPS or PPS), bounded by the preceding 16-bit nalu_length."
+)]
 pub struct AvcDecoderConfigurationRecord {
-    pub configuration_version: u8, // u(8), equal to 1
+    /// Version of the AVC decoder configuration record syntax (fixed to 1).
+    #[wire(
+        constraint = "5.3.3.1",
+        note = "Must be one for this configuration record."
+    )]
+    pub configuration_version: u8,
+    /// AVC profile code corresponding to the profile_idc of the sequence parameter sets.
     #[wire(rename = "AVCProfileIndication")]
     pub avc_profile_indication: u8, // u(8)
+    /// Profile constraint bitmask corresponding to the byte between profile_idc and level_idc in the SPS.
     #[wire(hex)]
     pub profile_compatibility: u8, // u(8)
+    /// Level code matching SPS level_idc (encoded as ten times the level number, such as 31 for Level 3.1).
     #[wire(rename = "AVCLevelIndication")]
     pub avc_level_indication: u8, // u(8)
+    /// Six reserved bits preceding lengthSizeMinusOne, written as all ones (0b111111).
     #[allow(unused)]
     pub reserved_6_bits_1: u8, // u(6), equal to 1
-    #[wire(rename = "lengthSizeMinusOne")]
+    /// Sample NAL length prefix width in bytes minus one.
+    #[wire(
+        rename = "lengthSizeMinusOne",
+        constraint = "5.3.3.1",
+        note = "Permitted widths are 1, 2 and 4 bytes."
+    )]
     pub length_size_minus_one: u8, // u(2), in {0, 1, 3}
+    /// Three reserved bits preceding numOfSequenceParameterSets, written as all ones (0b111).
     #[allow(unused)]
     pub reserved_3_bits_1: u8, // u(3), equal to 1
+    /// Number of sequence parameter set NAL units in the following array (5-bit count, 0 to 31).
     #[allow(unused)]
     #[wire(rename = "numOfSequenceParameterSets")]
     pub num_of_sequence_parameter_sets: u8, // u(5)
+    /// Array of 16-bit length-prefixed SPS NAL units, indexed from 0 up to numOfSequenceParameterSets - 1.
     pub sequence_parameter_sets: Vec<ParameterSetInAvcDecoderConfigurationRecord<Sps>>,
+    /// Number of picture parameter set NAL units in the following array (8-bit count).
     #[allow(unused)]
     #[wire(rename = "numOfPictureParameterSets")]
     pub num_of_picture_parameter_sets: u8, // u(8)
+    /// Array of 16-bit length-prefixed PPS NAL units, indexed from 0 up to numOfPictureParameterSets - 1.
     pub picture_parameter_sets: Vec<ParameterSetInAvcDecoderConfigurationRecord<Pps>>,
+    /// Profile-dependent chroma format, luma and chroma bit depths, and sequence parameter set extensions.
     pub sps_ext_related: Option<SpsExtRelated>,
 }
 
@@ -361,6 +425,25 @@ mod tests {
         assert_eq!(&wire[entries[0].2.clone()], sps_ebsp.as_ref());
         assert_eq!(&wire[entries[1].2.clone()], pps_ebsp.as_ref());
         let decoded = AvcDecoderConfigurationRecord::decode_exact(wire.clone()).unwrap();
+        let report = AvcDecoderConfigurationRecord::inspect_bytes(wire.clone());
+        assert!(report.parsed.is_ok());
+        let lengths = report
+            .tree
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.desc.key
+                    == AvcDecoderConfigurationRecord::F
+                        .nalu_length
+                        .descriptor()
+                        .key
+            })
+            .map(|node| node.span.byte_range())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lengths,
+            [6..8, (entries[1].2.start - 2)..entries[1].2.start]
+        );
         assert_eq!(decoded.avc_profile_indication, 100);
         assert_eq!(decoded.sequence_parameter_sets.len(), 1);
         assert_eq!(decoded.picture_parameter_sets.len(), 1);

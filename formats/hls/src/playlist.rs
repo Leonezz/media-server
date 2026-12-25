@@ -21,14 +21,33 @@ use crate::{
     writer,
 };
 
+/// HLS Master (Multivariant) Playlist listing Variant Streams and alternative Renditions.
 #[derive(Debug, Clone, PartialEq, WireSchema)]
-#[wire(name = "hls_master_playlist")]
+#[wire(
+    name = "hls_master_playlist",
+    spec = media_standards::RFC8216,
+    syntax = "4.3.4",
+    semantics = "4.3.4",
+    reference(spec = media_standards::HLS_2ND_22, role = informative, clause = "4.4.6")
+)]
 pub struct MasterPlaylist {
+    /// Playlist protocol compatibility version (EXT-X-VERSION).
+    #[wire(
+        syntax = "4.3.1.2",
+        note = "Optional; defaults to version 1 when omitted and must appear at most once."
+    )]
     pub version: Option<u8>,
+    /// Indicates all media samples in every segment can be decoded independently (EXT-X-INDEPENDENT-SEGMENTS).
+    #[wire(
+        syntax = "4.3.5.1",
+        note = "Defaults to false when omitted; must appear at most once."
+    )]
     pub independent_segments: bool,
-    #[wire(rename = "media_rendition")]
+    /// Alternative Media Renditions declared via EXT-X-MEDIA.
+    #[wire(rename = "media_rendition", syntax = "4.3.4.1")]
     pub media: Vec<MediaRendition>,
-    #[wire(rename = "variant")]
+    /// Variant Streams declared via EXT-X-STREAM-INF and their following URIs.
+    #[wire(rename = "variant", syntax = "4.3.4.2")]
     pub variants: Vec<VariantStream>,
 }
 
@@ -87,34 +106,125 @@ impl WireEncode for MasterPlaylist {
     }
 }
 
+/// HLS and Low-Latency HLS Media Playlist containing Media Segments and live delivery controls.
 #[derive(Debug, Clone, PartialEq, WireSchema)]
-#[wire(name = "hls_media_playlist")]
+#[wire(
+    name = "hls_media_playlist",
+    spec = media_standards::HLS_2ND_22,
+    semantics = "4.4.3",
+    reference(spec = media_standards::RFC8216, role = informative, clause = "4.3.3")
+)]
 pub struct MediaPlaylist {
+    /// Playlist protocol compatibility version (EXT-X-VERSION).
+    #[wire(
+        spec = media_standards::RFC8216,
+        syntax = "4.3.1.2",
+        note = "Optional; defaults to version 1 when omitted and must appear at most once."
+    )]
     pub version: Option<u8>,
-    #[wire(unit = "s")]
+    /// Maximum Media Segment duration in the playlist (EXT-X-TARGETDURATION).
+    #[wire(
+        unit = "s",
+        spec = media_standards::RFC8216,
+        syntax = "4.3.3.1",
+        constraint = "4.3.3.1",
+        note = "Required decimal-integer; must appear exactly once."
+    )]
     pub target_duration: u64,
+    /// Media Sequence Number of the first Media Segment in the playlist (EXT-X-MEDIA-SEQUENCE).
+    #[wire(
+        spec = media_standards::RFC8216,
+        syntax = "4.3.3.2",
+        note = "Defaults to 0 when omitted; must appear before any media segment."
+    )]
     pub media_sequence: u64,
+    /// Discontinuity Sequence Number of the first Media Segment in the playlist (EXT-X-DISCONTINUITY-SEQUENCE).
+    #[wire(
+        spec = media_standards::RFC8216,
+        syntax = "4.3.3.3",
+        note = "Defaults to 0 when omitted; must appear before any media segment or EXT-X-DISCONTINUITY."
+    )]
     pub discontinuity_sequence: Option<u64>,
+    /// Mutability classification of the Media Playlist (EXT-X-PLAYLIST-TYPE).
+    #[wire(
+        spec = media_standards::RFC8216,
+        syntax = "4.3.3.5",
+        values = PlaylistType,
+        note = "Optional; omitted indicates a sliding live window."
+    )]
     pub playlist_type: Option<PlaylistType>,
+    /// Indicates all media samples in every segment can be decoded independently (EXT-X-INDEPENDENT-SEGMENTS).
+    #[wire(
+        spec = media_standards::RFC8216,
+        syntax = "4.3.5.1",
+        note = "Defaults to false when omitted; must appear at most once."
+    )]
     pub independent_segments: bool,
+    /// Low-Latency HLS server capabilities and hold-back controls (EXT-X-SERVER-CONTROL).
+    #[wire(spec = media_standards::HLS_2ND_22, syntax = "4.4.3.8")]
     pub server_control: Option<ServerControl>,
+    /// Partial Segment target duration declaration (EXT-X-PART-INF).
+    #[wire(
+        spec = media_standards::HLS_2ND_22,
+        syntax = "4.4.3.7",
+        note = "Required when EXT-X-PART tags are present."
+    )]
     pub part_inf: Option<PartInf>,
+    /// Playlist Delta Update omission header (EXT-X-SKIP).
+    #[wire(
+        spec = media_standards::HLS_2ND_22,
+        syntax = "4.4.5.2",
+        note = "Must appear before any media segment or segment tag."
+    )]
     pub skip: Option<SkipInfo>,
+    /// Header-level Media Initialization Section applying before the first segment (EXT-X-MAP).
+    #[wire(spec = media_standards::RFC8216, syntax = "4.3.2.5")]
     pub init_map: Option<InitMap>,
-    #[wire(rename = "segment")]
+    /// Completed Media Segments in playlist order.
+    #[wire(
+        rename = "segment",
+        spec = media_standards::RFC8216,
+        syntax = "4.3.2",
+        reference(spec = media_standards::HLS_2ND_22, role = semantics, clause = "4.4.4")
+    )]
     pub segments: Vec<MediaSegment>,
-    /// Initialization map declared after the last completed [`MediaSegment`]
-    /// (typically preceding [`Self::trailing_parts`] across a codec/init change).
+    /// Initialization section declared after the last completed segment for an open LL-HLS tail (EXT-X-MAP).
+    #[wire(
+        spec = media_standards::HLS_2ND_22,
+        syntax = "4.4.4.5",
+        note = "Applies to trailing partial segments of the next incomplete segment."
+    )]
     pub trailing_init_map: Option<InitMap>,
-    /// An EXT-X-DISCONTINUITY preceding the incomplete segment.
+    /// Discontinuity declared after the last completed segment preceding an open LL-HLS tail (EXT-X-DISCONTINUITY).
+    #[wire(
+        spec = media_standards::HLS_2ND_22,
+        syntax = "4.4.4.3",
+        note = "Defaults to false; precedes trailing partial segments of the next incomplete segment."
+    )]
     pub trailing_discontinuity: bool,
-    /// Partial segments belonging to the currently active (incomplete) segment
-    /// following the last completed [`MediaSegment`].
+    /// Partial Segments belonging to the currently incomplete segment at the live edge (EXT-X-PART).
+    #[wire(spec = media_standards::HLS_2ND_22, syntax = "4.4.4.9")]
     pub trailing_parts: Vec<PartialSegment>,
-    #[wire(rename = "preload_hint")]
+    /// Preload hints for upcoming partial segments or initialization maps (EXT-X-PRELOAD-HINT).
+    #[wire(
+        rename = "preload_hint",
+        spec = media_standards::HLS_2ND_22,
+        syntax = "4.4.5.3"
+    )]
     pub preload_hints: Vec<PreloadHint>,
-    #[wire(rename = "rendition_report")]
+    /// Status reports for sibling Media Playlists (EXT-X-RENDITION-REPORT).
+    #[wire(
+        rename = "rendition_report",
+        spec = media_standards::HLS_2ND_22,
+        syntax = "4.4.5.4"
+    )]
     pub rendition_reports: Vec<RenditionReport>,
+    /// Indicates no more Media Segments will be added to the playlist (EXT-X-ENDLIST).
+    #[wire(
+        spec = media_standards::RFC8216,
+        syntax = "4.3.3.4",
+        note = "Defaults to false; must appear at most once."
+    )]
     pub end_list: bool,
 }
 
@@ -173,11 +283,31 @@ impl WireEncode for MediaPlaylist {
     }
 }
 
+/// Top-level HLS Extended M3U playlist envelope (Master/Multivariant or Media Playlist).
 #[derive(Debug, Clone, PartialEq, WireSchema)]
-#[wire(name = "hls_playlist")]
-#[wire_transient(header)]
-#[wire_transient(comment)]
-#[wire_transient(tag)]
+#[wire(
+    name = "hls_playlist",
+    spec = media_standards::RFC8216,
+    syntax = "4.1",
+    reference(spec = media_standards::HLS_2ND_22, role = informative, clause = "4.1")
+)]
+#[wire_transient(
+    header,
+    syntax = "4.3.1.1",
+    doc = "Mandatory #EXTM3U file header tag.",
+    note = "Must be the first non-empty line (after an optional UTF-8 BOM)."
+)]
+#[wire_transient(
+    comment,
+    syntax = "4.1",
+    doc = "Comment line or unrecognized tag line starting with '#'.",
+    note = "Ignored by parsers per RFC 8216 sections 4.1 and 6.3.1."
+)]
+#[wire_transient(
+    tag,
+    local,
+    doc = "Diagnostic location for a rejected playlist tag, duplicate singleton or misplaced URI line."
+)]
 #[allow(clippy::large_enum_variant)]
 pub enum HlsPlaylist {
     Master(MasterPlaylist),
