@@ -13,6 +13,8 @@ pub const TS_HEADER_LEN: usize = 4;
 pub const TS_MAX_PAYLOAD_LEN: usize = TS_PACKET_LEN - TS_HEADER_LEN;
 pub const M2TS_EXTRA_HEADER_LEN: usize = 4;
 pub const M2TS_PACKET_LEN: usize = TS_PACKET_LEN + M2TS_EXTRA_HEADER_LEN;
+pub const DVB_RS_PARITY_LEN: usize = 16;
+pub const TS_204_PACKET_LEN: usize = TS_PACKET_LEN + DVB_RS_PARITY_LEN;
 pub const TS_SYNC_BYTE: u8 = 0x47;
 pub const PCR_BASE_MASK_33: u64 = (1u64 << 33) - 1;
 pub const PCR_EXTENSION_MOD: u64 = 300;
@@ -134,13 +136,13 @@ impl Pcr {
 
     #[inline]
     pub const fn new(base: u64, extension: u16) -> MpegTsFormatResult<Self> {
+        if base > PCR_BASE_MASK_33 {
+            return Err(MpegTsFormatError::InvalidPcrBase { value: base });
+        }
         if extension >= PCR_EXTENSION_MOD as u16 {
             return Err(MpegTsFormatError::InvalidPcrExtension { value: extension });
         }
-        Ok(Self {
-            base: base & PCR_BASE_MASK_33,
-            extension,
-        })
+        Ok(Self { base, extension })
     }
 
     #[inline]
@@ -182,12 +184,15 @@ impl Pcr {
     }
 
     pub(crate) fn write_bytes(self, w: &mut ByteWriter<'_>) -> MpegTsFormatResult<()> {
+        if self.base > PCR_BASE_MASK_33 {
+            return Err(MpegTsFormatError::InvalidPcrBase { value: self.base });
+        }
         if self.extension >= PCR_EXTENSION_MOD as u16 {
             return Err(MpegTsFormatError::InvalidPcrExtension {
                 value: self.extension,
             });
         }
-        let base = self.base & PCR_BASE_MASK_33;
+        let base = self.base;
         let ext = self.extension & 0x01FF;
         w.write_u8((base >> 25) as u8);
         w.write_u8((base >> 17) as u8);
@@ -331,20 +336,65 @@ impl AdaptationField {
                     Ok::<_, MpegTsFormatError>(())
                 })?;
                 if af.pcr_flag {
+                    if sub.remaining() < Pcr::LEN {
+                        return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
+                            flag: "pcr",
+                            needed: Pcr::LEN,
+                            remaining: sub.remaining(),
+                        });
+                    }
                     af.pcr = Some(Pcr::decode_field(sub, f.pcr)?);
                 }
                 if af.opcr_flag {
+                    if sub.remaining() < Pcr::LEN {
+                        return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
+                            flag: "opcr",
+                            needed: Pcr::LEN,
+                            remaining: sub.remaining(),
+                        });
+                    }
                     af.opcr = Some(Pcr::decode_field(sub, f.opcr)?);
                 }
                 if af.splicing_point_flag {
+                    if sub.remaining() < 1 {
+                        return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
+                            flag: "splice_countdown",
+                            needed: 1,
+                            remaining: sub.remaining(),
+                        });
+                    }
                     af.splice_countdown = Some(sub.i8(f.splice_countdown)?);
                 }
                 if af.transport_private_data_flag {
-                    let priv_len = usize::from(sub.u8(f.private_data_length)?);
+                    if sub.remaining() < 1 {
+                        return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
+                            flag: "transport_private_data_length",
+                            needed: 1,
+                            remaining: sub.remaining(),
+                        });
+                    }
+                    let remaining_after_len = sub.remaining().saturating_sub(1);
+                    let priv_len = sub.try_map_u8(f.private_data_length, |declared| {
+                        if usize::from(declared) > remaining_after_len {
+                            Err(MpegTsFormatError::AdaptationPrivateDataLength {
+                                declared,
+                                remaining: remaining_after_len,
+                            })
+                        } else {
+                            Ok(declared)
+                        }
+                    })?;
                     af.transport_private_data =
-                        Some(sub.bytes(f.transport_private_data, priv_len)?);
+                        Some(sub.bytes(f.transport_private_data, usize::from(priv_len))?);
                 }
                 if af.adaptation_field_extension_flag {
+                    if sub.remaining() < 1 {
+                        return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
+                            flag: "adaptation_field_extension_length",
+                            needed: 1,
+                            remaining: sub.remaining(),
+                        });
+                    }
                     let remaining_after_len = sub.remaining().saturating_sub(1);
                     let ext_len = sub.try_map_u8(f.extension_length, |declared| {
                         if usize::from(declared) > remaining_after_len {
@@ -397,11 +447,17 @@ impl AdaptationField {
             w.write_i8(countdown);
         }
         if let Some(priv_data) = &self.transport_private_data {
-            w.write_u8(priv_data.len() as u8);
+            let len = u8::try_from(priv_data.len()).map_err(|_| {
+                MpegTsFormatError::FieldOutOfRange("transport_private_data exceeds 255 bytes")
+            })?;
+            w.write_u8(len);
             w.write_slice(priv_data);
         }
         if let Some(ext) = &self.extension_data {
-            w.write_u8(ext.len() as u8);
+            let len = u8::try_from(ext.len()).map_err(|_| {
+                MpegTsFormatError::FieldOutOfRange("adaptation_field_extension exceeds 255 bytes")
+            })?;
+            w.write_u8(len);
             w.write_slice(ext);
         }
         for _ in 0..self.stuffing_len {
@@ -619,6 +675,11 @@ impl WireEncode for TsPacket {
                 max: TS_PACKET_LEN,
             });
         }
+        if self.adaptation_field_control.has_payload() && self.payload.is_empty() {
+            return Err(MpegTsFormatError::FieldOutOfRange(
+                "payload missing when adaptation_field_control requires payload",
+            ));
+        }
         if !self.adaptation_field_control.has_payload() && !self.payload.is_empty() {
             return Err(MpegTsFormatError::FieldOutOfRange(
                 "payload present when adaptation_field_control omits payload",
@@ -710,12 +771,57 @@ impl WireEncode for M2tsPacket {
     }
 }
 
+/// 204-byte DVB Transport Stream packet (`188-byte TS packet + 16-byte Reed-Solomon parity`).
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "ts204_packet")]
+#[wire_transient(rs_parity, unit = "bytes")]
+pub struct Ts204Packet {
+    pub packet: TsPacket,
+}
+
+impl WireInspect for Ts204Packet {
+    type Error = MpegTsFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = Self::F;
+        let packet = c.scope(f.packet, TsPacket::decode_wire)?;
+        let _parity = c.bytes(f.rs_parity, DVB_RS_PARITY_LEN)?;
+        Ok(Self { packet })
+    }
+}
+
+impl WireDecode for Ts204Packet {
+    type Error = MpegTsFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
+    }
+}
+
+impl WireEncode for Ts204Packet {
+    type Error = MpegTsFormatError;
+
+    fn encode(&self, w: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        w.transaction(|w| -> MpegTsFormatResult<()> {
+            self.packet.encode(w)?;
+            w.write_slice(&[0u8; DVB_RS_PARITY_LEN]);
+            Ok(())
+        })
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        TS_204_PACKET_LEN
+    }
+}
+
 /// Transport packet stride on the wire/container.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TsPacketStride {
     #[default]
     Ts188,
     M2ts192,
+    Ts204,
 }
 
 impl TsPacketStride {
@@ -724,41 +830,55 @@ impl TsPacketStride {
         match self {
             Self::Ts188 => TS_PACKET_LEN,
             Self::M2ts192 => M2TS_PACKET_LEN,
+            Self::Ts204 => TS_204_PACKET_LEN,
         }
     }
 
     #[inline]
     pub const fn ts_offset(self) -> usize {
         match self {
-            Self::Ts188 => 0,
+            Self::Ts188 | Self::Ts204 => 0,
             Self::M2ts192 => M2TS_EXTRA_HEADER_LEN,
         }
     }
 }
 
-/// Detect whether `bytes` contains 188-byte TS or 192-byte BDAV M2TS framing.
-/// Prefers `>= 3` consecutive `0x47` sync bytes; accepts 1–2 packets only when
-/// `bytes.len()` is an exact multiple aligned at offset 0.
-pub fn detect_ts_stride(bytes: &[u8]) -> Option<(TsPacketStride, usize)> {
-    for stride in [TsPacketStride::Ts188, TsPacketStride::M2ts192] {
+/// Detect framing on a streaming prefix using only `>= 3` consecutive `0x47` sync bytes.
+/// Avoids locking falsely onto 1–2 packet modulo multiples before EOF.
+pub fn detect_ts_stride_streaming(bytes: &[u8]) -> Option<(TsPacketStride, usize)> {
+    for stride in [
+        TsPacketStride::Ts188,
+        TsPacketStride::M2ts192,
+        TsPacketStride::Ts204,
+    ] {
         if let Some(off) = find_sync_offset(bytes, stride, 3) {
             return Some((stride, off));
         }
     }
-    if bytes.len() >= TS_PACKET_LEN
-        && bytes.len().is_multiple_of(TS_PACKET_LEN)
-        && bytes[0] == TS_SYNC_BYTE
-        && (bytes.len() < TS_PACKET_LEN * 2 || bytes[TS_PACKET_LEN] == TS_SYNC_BYTE)
-    {
-        return Some((TsPacketStride::Ts188, 0));
+    None
+}
+
+/// Detect whether `bytes` contains 188-byte TS, 192-byte BDAV M2TS, or 204-byte DVB TS framing.
+/// Prefers `>= 3` consecutive `0x47` sync bytes; accepts 1–2 packets only when
+/// `bytes.len()` is an exact multiple aligned at offset 0 (for complete buffers / EOF).
+pub fn detect_ts_stride(bytes: &[u8]) -> Option<(TsPacketStride, usize)> {
+    if let Some(found) = detect_ts_stride_streaming(bytes) {
+        return Some(found);
     }
-    if bytes.len() >= M2TS_PACKET_LEN
-        && bytes.len().is_multiple_of(M2TS_PACKET_LEN)
-        && bytes[M2TS_EXTRA_HEADER_LEN] == TS_SYNC_BYTE
-        && (bytes.len() < M2TS_PACKET_LEN * 2
-            || bytes[M2TS_PACKET_LEN + M2TS_EXTRA_HEADER_LEN] == TS_SYNC_BYTE)
-    {
-        return Some((TsPacketStride::M2ts192, 0));
+    for stride in [
+        TsPacketStride::Ts188,
+        TsPacketStride::M2ts192,
+        TsPacketStride::Ts204,
+    ] {
+        let step = stride.packet_len();
+        let sync_off = stride.ts_offset();
+        if bytes.len() >= step
+            && bytes.len().is_multiple_of(step)
+            && bytes[sync_off] == TS_SYNC_BYTE
+            && (bytes.len() < step * 2 || bytes[step + sync_off] == TS_SYNC_BYTE)
+        {
+            return Some((stride, 0));
+        }
     }
     None
 }

@@ -333,3 +333,88 @@ fn live_ts_hls_capture_and_local_m3u8_ts_recording() {
         .expect("audio frame");
     assert_eq!(rec.sample_bytes(audio, 4096).unwrap().as_ref(), AAC_RDB);
 }
+
+#[test]
+fn p1_6_live_ts_trims_psi_stuffing_and_tracks_duplicate_aac_ranges() {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    use codec_common::{
+        FrameType,
+        audio::{AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo},
+    };
+    use media_core::MediaFrame;
+    use wire_codec::WireDecode;
+
+    // Emit 3 identical silent AAC frames packed into the same PES/packets.
+    let mut mux = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
+    let mut out = tokio_util::bytes::BytesMut::new();
+    let asc = AudioSpecificConfig::parse(&[0x12, 0x10]).unwrap();
+    let fmt = AudioFormat::try_from(&asc).unwrap();
+    mux.push_frame(
+        &MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: fmt,
+            config: Box::new(AudioConfig::AAC(Box::new(asc))),
+        },
+        &mut out,
+    )
+    .unwrap();
+    let silence = tokio_util::bytes::Bytes::from_static(&[0x21, 0x1A, 0x00, 0x00, 0x00, 0x00]);
+    for i in 0..3u64 {
+        mux.push_frame(
+            &MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::AAC,
+                    FrameType::KeyFrame,
+                    fmt.sample_rate,
+                    fmt.sample_format,
+                    fmt.channels,
+                    i * 21_333_333,
+                ),
+                payload: silence.clone(),
+            },
+            &mut out,
+        )
+        .unwrap();
+    }
+    let ts_bytes = out.to_vec();
+    let base = spawn_http_server(vec![("/dup.ts".to_owned(), "video/mp2t", ts_bytes, false)]);
+    let handle = LiveCaptureHandle::start_with_options(
+        format!("{base}/dup.ts"),
+        CaptureOptions {
+            protocol: Some(protocols::HTTP_TS),
+            strip_transport: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    wait_until_terminal(&handle);
+    let session = handle.snapshot().unwrap();
+
+    // Live PAT byte_range must NOT include trailing 0xFF stuffing.
+    let pat_sig = session
+        .signaling
+        .iter()
+        .find(|s| s.inspect_target == targets::MPEGTS_PAT)
+        .expect("PAT signaling");
+    assert!(
+        pat_sig.byte_range.len() < 32,
+        "PAT range leaked stuffing: {:?}",
+        pat_sig.byte_range
+    );
+    let pat_bytes = session
+        .source
+        .slice_bytes(pat_sig.byte_range.clone())
+        .unwrap();
+    assert!(mpegts_formats::PatSection::decode_exact(pat_bytes).is_ok());
+
+    // Duplicate AAC frames must advance progressively (distinct byte ranges).
+    let audio_ranges: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::Audio)
+        .map(|f| f.payload_range.clone())
+        .collect();
+    assert_eq!(audio_ranges.len(), 3);
+    assert_ne!(audio_ranges[0], audio_ranges[1]);
+    assert_ne!(audio_ranges[1], audio_ranges[2]);
+}

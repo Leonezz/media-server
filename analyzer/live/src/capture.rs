@@ -199,7 +199,7 @@ enum Input {
     HttpBody(Instant, HttpBodyKind, Bytes),
     HttpMedia(Range<usize>),
     HttpBox(Instant, TapUnitId, [u8; 4], usize, Option<TapBoxPosition>),
-    HttpTsPacket(Instant, TapUnitId, usize, u16, u8, bool, bool),
+    HttpTsPacket(Instant, TapUnitId, usize, u16, u8, bool, bool, u64),
     Manifest(Instant, ManifestKind, Bytes),
     Frame(SequencedMediaFrame),
 }
@@ -218,8 +218,17 @@ impl Input {
             Self::HttpBox(now, id, kind, len, position) => {
                 accumulator.push_http_box(now, id, kind, len, position)
             }
-            Self::HttpTsPacket(now, id, len, pid, cc, pusi, discontinuity) => {
-                accumulator.push_http_ts_packet(now, id, len, pid, cc, pusi, discontinuity)
+            Self::HttpTsPacket(now, id, len, pid, cc, pusi, discontinuity, stream_offset) => {
+                accumulator.push_http_ts_packet(
+                    now,
+                    id,
+                    len,
+                    pid,
+                    cc,
+                    pusi,
+                    discontinuity,
+                    stream_offset,
+                )
             }
             Self::Manifest(now, kind, raw) => {
                 accumulator.push_manifest(recorded_at.unwrap_or(now), kind, raw)
@@ -538,6 +547,7 @@ impl WireTap for IsobmffHttpTap {
                         continuity_counter,
                         payload_unit_start,
                         discontinuity,
+                        stream_offset,
                         ..
                     },
                 payload,
@@ -555,6 +565,7 @@ impl WireTap for IsobmffHttpTap {
                         *continuity_counter,
                         *payload_unit_start,
                         *discontinuity,
+                        *stream_offset,
                     )
                 };
                 self.inner.0.try_push(input);

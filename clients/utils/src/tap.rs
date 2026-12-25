@@ -202,6 +202,7 @@ pub enum TapTransportKind {
         has_adaptation: bool,
         has_payload: bool,
         discontinuity: bool,
+        stream_offset: u64,
     },
     RtmpChunk {
         csid: u32,

@@ -627,11 +627,10 @@ impl TrackInput<'_> {
         if self.demux.init_boxes_received() > init_before && audio_only {
             *self.awaiting_video_keyframe = false;
         }
-        if self.demux.take_discontinuity() && !audio_only {
-            *self.awaiting_video_keyframe = true;
-        }
+        let trailing_discontinuity = self.demux.take_discontinuity() && !audio_only;
 
         let in_mdat = self.demux.last_batch_in_mdat();
+        let after_disc = self.demux.last_batch_after_discontinuity();
         let active = self.continuation.active();
         let saved_pending = (
             self.continuation.pending,
@@ -644,6 +643,9 @@ impl TrackInput<'_> {
         let raw_batch = out.split_off(initial);
 
         for (rel_idx, mut item) in raw_batch.into_iter().enumerate() {
+            if after_disc.get(rel_idx).copied().unwrap_or(false) && !audio_only {
+                *self.awaiting_video_keyframe = true;
+            }
             let from_mdat = in_mdat.get(rel_idx).copied().unwrap_or(false);
             if from_mdat
                 && matches!(
@@ -733,6 +735,9 @@ impl TrackInput<'_> {
             if probe.is_accepted() {
                 *self.awaiting_video_keyframe = false;
             }
+        }
+        if trailing_discontinuity && !after_disc.iter().any(|&flag| flag) {
+            *self.awaiting_video_keyframe = true;
         }
         if self.continuation.active() {
             self.continuation.commit();
@@ -1614,5 +1619,44 @@ mod tests {
             other => panic!("expected VideoConfig, got {other:?}"),
         }
         assert_eq!(out[1].frame.get_decode_timestamp_ns(), 2_000_000_000);
+    }
+
+    #[test]
+    fn per_frame_after_discontinuity_prevents_earlier_idr_from_clearing_later_p_frame() {
+        let mut demux = HttpFmp4DemuxEngine::new_hls_auto(
+            mp4_adapter::live::Fmp4StreamDemuxConfig::default(),
+            false,
+        );
+        let mut progress = MediaProgress::default();
+        let mut seq = TapSequencer::new();
+        let mut awaiting_kf = true;
+        let now = Instant::now();
+        let mut out = Vec::new();
+        let mut batch = build_240_frame_4s_60fps_batch();
+        let idr = batch.remove(1);
+        let mut p_frame = batch.remove(1);
+        assert!(idr.frame.is_video_key_frame());
+        assert!(!p_frame.frame.is_video_key_frame());
+        p_frame.frame.set_decode_timestamp_ns(40_000_000);
+        p_frame.frame.set_presentation_timestamp_ns(40_000_000);
+        out.push(idr);
+        out.push(p_frame);
+        demux.set_batch_flags_for_test(vec![false, false], vec![false, true]);
+        let mut input = TrackInput {
+            primary: true,
+            require_complete: false,
+            continuation: SegmentContinuation::resume(&mut progress),
+            demux: &mut demux,
+            sequencer: &mut seq,
+            awaiting_video_keyframe: &mut awaiting_kf,
+            chunk_counter: None,
+        };
+        input
+            .process_decoded_batch(0, 0, Ok(()), now, &mut out)
+            .unwrap();
+        // IDR passes, post-loss P-frame is gated and re-arms awaiting_video_keyframe.
+        assert_eq!(out.len(), 1);
+        assert!(out[0].frame.is_video_key_frame());
+        assert!(awaiting_kf);
     }
 }

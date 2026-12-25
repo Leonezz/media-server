@@ -17,7 +17,7 @@ codecs = [
     "media-types", "yams-diagnostics/macros",
     "dep:codec-h264", "dep:codec-hevc", "dep:codec-aac", "dep:codec-opus",
     "dep:codec-vp8", "dep:codec-vp9", "dep:codec-av1",
-    "dep:tracing", "dep:utils", "dep:itertools", "dep:base64", "dep:sdp-formats",
+    "dep:tracing", "dep:utils", "dep:itertools", "dep:base64", "dep:mpegts-formats", "dep:sdp-formats",
 ]
 
 [dependencies]
@@ -40,7 +40,7 @@ codec-common = { workspace = true, optional = true }
 itertools = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 iana-formats = { workspace = true }
-mpegts-formats = { workspace = true }
+mpegts-formats = { workspace = true, optional = true }
 sdp-formats = { workspace = true, optional = true }
 
 [dev-dependencies]

@@ -1,9 +1,10 @@
 use bytes::{Buf, Bytes, BytesMut};
 use mpegts_formats::{
-    AdaptationField, AdaptationFieldControl, M2tsPacket, OpusAudioHeader, PatProgram, PatSection,
-    Pcr, PesHeader, PesPacket, Pid, PmtSection, PmtStream, TS_PACKET_LEN, TS_SYNC_BYTE,
-    Timestamp33, TsDescriptor, TsPacket, TsPacketStride, crc32_mpeg2, detect_ts_stride,
-    find_sync_offset, stream_id, stream_type,
+    AdaptationField, AdaptationFieldControl, M2tsPacket, MpegTsFormatError, OpusAudioHeader,
+    PCR_BASE_MASK_33, PatProgram, PatSection, Pcr, PesHeader, PesPacket, Pid, PmtSection,
+    PmtStream, TS_204_PACKET_LEN, TS_PACKET_LEN, TS_SYNC_BYTE, Timestamp33, Ts204Packet,
+    TsDescriptor, TsPacket, TsPacketStride, crc32_mpeg2, detect_ts_stride,
+    detect_ts_stride_streaming, find_sync_offset, stream_id, stream_type,
 };
 use wire_codec::{
     BitHit, ByteWriter, NodeStatus, SyntaxNode, SyntaxTree, WireDecode, WireEncode, WireInspect,
@@ -213,12 +214,22 @@ fn pat_and_pmt_crc32_verification_and_pinning() {
                 pid: Pid::new(0x1000).unwrap(),
             },
         ],
-    );
+    )
+    .unwrap();
     let pat_raw = encode_bytes(&pat);
     assert_eq!(crc32_mpeg2(&pat_raw), 0);
     let pat_report = PatSection::inspect_bytes(pat_raw.clone());
     assert_eq!(pat_report.parsed.unwrap(), pat);
     assert_contiguous_coverage(&pat_report.tree);
+    let pat_prog_pid = pat_report
+        .tree
+        .find_by_path("body.program[1].program_bits.pid")
+        .unwrap();
+    assert_eq!(
+        pat_report.tree.node_at_bit(pat_prog_pid.span.start),
+        BitHit::Node(pat_prog_pid.id)
+    );
+    assert_eq!(pat_prog_pid.span.effective_bits, 13);
 
     let mut bad_pat = pat_raw.to_vec();
     *bad_pat.last_mut().unwrap() ^= 0x01;
@@ -256,6 +267,15 @@ fn pat_and_pmt_crc32_verification_and_pinning() {
     let pmt_report = PmtSection::inspect_bytes(pmt_raw);
     assert_eq!(pmt_report.parsed.unwrap(), pmt);
     assert_contiguous_coverage(&pmt_report.tree);
+    let pmt_es_pid = pmt_report
+        .tree
+        .find_by_path("body.stream[1].pid_bits.elementary_pid")
+        .unwrap();
+    assert_eq!(
+        pmt_report.tree.node_at_bit(pmt_es_pid.span.start),
+        BitHit::Node(pmt_es_pid.id)
+    );
+    assert_eq!(pmt_es_pid.span.effective_bits, 13);
 }
 
 #[test]
@@ -266,7 +286,8 @@ fn pes_header_and_opus_control_header_inspect_and_prefix_equivalence() {
         Some(Timestamp33::new_masked((1u64 << 33) - 10)),
         Some(Timestamp33::new_masked(42)),
         true,
-    );
+    )
+    .unwrap();
     let pes = PesPacket {
         header,
         payload: Bytes::from(vec![0x11; 128]),
@@ -281,6 +302,25 @@ fn pes_header_and_opus_control_header_inspect_and_prefix_equivalence() {
     assert_eq!(rem_plain.remaining(), 2);
     assert_eq!(rem_trace.len(), 2);
     assert_contiguous_coverage(&report.tree);
+    let pts_node = report
+        .tree
+        .find_by_path("header.optional_fields.pts")
+        .unwrap();
+    assert_eq!(pts_node.span.byte_range().len(), 5);
+    let dts_node = report
+        .tree
+        .find_by_path("header.optional_fields.dts")
+        .unwrap();
+    assert_eq!(
+        report.tree.node_at_bit(dts_node.span.start),
+        BitHit::Node(
+            report
+                .tree
+                .find_by_path("header.optional_fields.dts.guard")
+                .unwrap()
+                .id
+        )
+    );
 
     let opus_hdr = OpusAudioHeader {
         start_trim_flag: true,
@@ -336,4 +376,163 @@ fn forbidden_values_and_writer_rollback_preserve_existing_prefix() {
     let mut out = BytesMut::from(&[0xCA, 0xFE][..]);
     assert!(bad_pkt.encode(&mut ByteWriter::new(&mut out)).is_err());
     assert_eq!(&out[..], &[0xCA, 0xFE]);
+
+    // has_payload() && payload.is_empty() must be rejected even if adaptation fills 184 bytes.
+    let empty_payload_pkt = TsPacket {
+        transport_error_indicator: false,
+        payload_unit_start_indicator: false,
+        transport_priority: false,
+        pid: Pid::new(0x0100).unwrap(),
+        transport_scrambling_control: mpegts_formats::ScramblingControl::NotScrambled,
+        adaptation_field_control: AdaptationFieldControl::AdaptationAndPayload,
+        continuity_counter: 0,
+        adaptation_field: Some(AdaptationField {
+            stuffing_len: 182,
+            ..AdaptationField::default()
+        }),
+        payload: Bytes::new(),
+    };
+    assert!(
+        empty_payload_pkt
+            .encode(&mut ByteWriter::new(&mut BytesMut::new()))
+            .is_err()
+    );
+}
+
+#[test]
+fn p2_2_bounded_lengths_stuffing_pcr_pat_and_non_video_unbounded_pes() {
+    // 1. Pcr::new rejects base > 33 bits.
+    assert!(matches!(
+        Pcr::new(PCR_BASE_MASK_33 + 1, 0),
+        Err(MpegTsFormatError::InvalidPcrBase { .. })
+    ));
+
+    // 2. PatSection::new rejects oversized program lists.
+    let too_many = (0..260)
+        .map(|i| PatProgram {
+            program_number: i + 1,
+            pid: Pid::new(0x100 + i).unwrap(),
+        })
+        .collect();
+    assert!(matches!(
+        PatSection::new(1, 0, too_many),
+        Err(MpegTsFormatError::SectionLengthOutOfBounds { .. })
+    ));
+
+    // 3. AdaptationField with pcr_flag=1 but af_len=3 must be Invalid (not Truncated).
+    let mut bad_af = [0xFFu8; TS_PACKET_LEN];
+    bad_af[0] = TS_SYNC_BYTE;
+    bad_af[1] = 0x01;
+    bad_af[2] = 0x00;
+    bad_af[3] = 0x30; // AdaptationAndPayload
+    bad_af[4] = 3; // too small for flags (1B) + PCR (6B)
+    bad_af[5] = 0x10; // pcr_flag
+    let af_rep = TsPacket::inspect_slice(&bad_af);
+    assert!(matches!(
+        af_rep.parsed,
+        Err(MpegTsFormatError::AdaptationFieldBodyTooShort { flag: "pcr", .. })
+    ));
+    assert_ne!(af_rep.tree.root().unwrap().status, NodeStatus::Truncated);
+
+    // 4. AdaptationField transport_private_data_length overflow must be Invalid (not Truncated).
+    let mut bad_priv = [0xFFu8; TS_PACKET_LEN];
+    bad_priv[0] = TS_SYNC_BYTE;
+    bad_priv[1] = 0x01;
+    bad_priv[2] = 0x00;
+    bad_priv[3] = 0x30;
+    bad_priv[4] = 4; // flags (1B) + priv_len (1B) + 2 bytes avail
+    bad_priv[5] = 0x02; // transport_private_data_flag
+    bad_priv[6] = 10; // declares 10 > 2
+    let priv_rep = TsPacket::inspect_slice(&bad_priv);
+    assert!(matches!(
+        priv_rep.parsed,
+        Err(MpegTsFormatError::AdaptationPrivateDataLength { .. })
+    ));
+
+    // 5. PMT with truncated trailing ES entry inside bounded section body must be Invalid.
+    let mut bad_pmt = vec![
+        0x02, 0xB0, 16, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x00, 0xF0, 0x00, 0x1B, 0xE1, 0x00,
+    ];
+    let crc = crc32_mpeg2(&bad_pmt);
+    bad_pmt.extend_from_slice(&crc.to_be_bytes());
+    let pmt_rep = PmtSection::inspect_slice(&bad_pmt);
+    assert!(matches!(
+        pmt_rep.parsed,
+        Err(MpegTsFormatError::SectionTrailingBytes { remaining: 3 })
+    ));
+
+    // 6. PES rejects pes_packet_length == 0 on non-video stream_id (e.g. audio 0xC0).
+    let audio_unbounded =
+        PesHeader::with_timestamps(stream_id::AUDIO_MIN, 70_000, None, None, true);
+    assert!(matches!(
+        audio_unbounded,
+        Err(MpegTsFormatError::PayloadOverflow { .. })
+    ));
+    const WIRE_AUDIO_ZERO: [u8; 9] = [0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x00, 0x00];
+    assert!(matches!(
+        PesHeader::decode_exact(Bytes::from_static(&WIRE_AUDIO_ZERO)),
+        Err(MpegTsFormatError::UnboundedNonVideoPes { stream_id: 0xC0 })
+    ));
+
+    // 7. PES validates optional flag lengths (escr_flag needs 6 bytes) and records stuffing_bytes.
+    const SHORT_ESCR: [u8; 11] = [
+        0x00, 0x00, 0x01, 0xE0, 0x00, 0x05, 0x80, 0x20, 0x02, 0x00, 0x00,
+    ];
+    assert!(matches!(
+        PesHeader::decode_exact(Bytes::from_static(&SHORT_ESCR)),
+        Err(MpegTsFormatError::PesOptionalFieldsTruncated {
+            needed: 6,
+            declared: 2
+        })
+    ));
+    let with_stuffing = [
+        0x00, 0x00, 0x01, 0xE0, 0x00, 0x05, 0x80, 0x00, 0x02, 0xFF, 0xFF,
+    ];
+    let stuff_rep = PesHeader::inspect_slice(&with_stuffing);
+    assert!(stuff_rep.parsed.is_ok());
+    assert_contiguous_coverage(&stuff_rep.tree);
+    let stuff_node = stuff_rep
+        .tree
+        .find_by_path("optional_fields.stuffing_bytes")
+        .unwrap();
+    assert_eq!(stuff_node.span.byte_range(), 9..11);
+}
+
+#[test]
+fn streaming_stride_rejects_short_modulo_and_supports_ts204() {
+    // 2 packets of 192-byte M2TS must NOT lock in streaming mode (requires >= 3).
+    let (ts, _) = TsPacket::pack_payload(Pid::PAT, true, 0, None, &[0x00, 0x01]).unwrap();
+    let m2ts = M2tsPacket {
+        copy_permission_indicator: 0,
+        arrival_time_stamp: 100,
+        packet: ts.clone(),
+    };
+    let m2ts_raw = encode_bytes(&m2ts);
+    let mut two_m2ts = Vec::with_capacity(m2ts_raw.len() * 2);
+    two_m2ts.extend_from_slice(&m2ts_raw);
+    two_m2ts.extend_from_slice(&m2ts_raw);
+    assert_eq!(detect_ts_stride_streaming(&two_m2ts), None);
+    assert_eq!(
+        detect_ts_stride(&two_m2ts),
+        Some((TsPacketStride::M2ts192, 0))
+    );
+
+    // 204-byte DVB TS with 16-byte RS parity consumed via transient rs_parity.
+    let ts204 = Ts204Packet { packet: ts };
+    let ts204_raw = encode_bytes(&ts204);
+    assert_eq!(ts204_raw.len(), TS_204_PACKET_LEN);
+    let rep = Ts204Packet::inspect_bytes(ts204_raw.clone());
+    assert_eq!(rep.parsed.unwrap(), ts204);
+    assert_contiguous_coverage(&rep.tree);
+    let rs = rep.tree.find_by_path("rs_parity").unwrap();
+    assert_eq!(rs.span.byte_range(), 188..204);
+
+    let mut stream204 = vec![0xAA; 9];
+    for _ in 0..3 {
+        stream204.extend_from_slice(&ts204_raw);
+    }
+    assert_eq!(
+        detect_ts_stride_streaming(&stream204),
+        Some((TsPacketStride::Ts204, 9))
+    );
 }

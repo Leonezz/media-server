@@ -63,6 +63,7 @@ pub mod targets {
     pub const MP4_SAMPLE: InspectTarget = InspectTarget::named("Mp4Sample");
     pub const MPEGTS_PACKET: InspectTarget = InspectTarget::named("MpegTsPacket");
     pub const M2TS_PACKET: InspectTarget = InspectTarget::named("M2tsPacket");
+    pub const TS204_PACKET: InspectTarget = InspectTarget::named("Ts204Packet");
     pub const MPEGTS_PAT: InspectTarget = InspectTarget::named("MpegTsPat");
     pub const MPEGTS_PMT: InspectTarget = InspectTarget::named("MpegTsPmt");
     pub const MPEGTS_PES_HEADER: InspectTarget = InspectTarget::named("MpegTsPesHeader");
@@ -137,9 +138,11 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::MP4_SAMPLE
         | crate::targets::MPEGTS_PACKET
         | crate::targets::M2TS_PACKET
+        | crate::targets::TS204_PACKET
         | crate::targets::MPEGTS_PAT
         | crate::targets::MPEGTS_PMT
         | crate::targets::MPEGTS_PES_HEADER
+        | crate::targets::MPEGTS_OPUS_HEADER
         | crate::targets::FLV_HEADER
         | crate::targets::FLV_PREVIOUS_TAG_SIZE
         | crate::targets::FLV_TAG
@@ -183,7 +186,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::RTP_PACKET | crate::targets::RTP_H264_PACKET => {
             &["sequence_number", "payload_type"]
         }
-        crate::targets::MPEGTS_PACKET | crate::targets::M2TS_PACKET => {
+        crate::targets::MPEGTS_PACKET
+        | crate::targets::M2TS_PACKET
+        | crate::targets::TS204_PACKET => {
             &["pid", "continuity_counter", "payload_unit_start_indicator"]
         }
         _ => &[],
@@ -225,6 +230,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::MATROSKA_SAMPLE | crate::targets::MP4_SAMPLE => "Sample",
         crate::targets::MPEGTS_PACKET => "TS",
         crate::targets::M2TS_PACKET => "M2TS",
+        crate::targets::TS204_PACKET => "TS204",
         crate::targets::MPEGTS_PAT => "PAT",
         crate::targets::MPEGTS_PMT => "PMT",
         crate::targets::MPEGTS_PES_HEADER => "PES",

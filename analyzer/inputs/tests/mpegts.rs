@@ -339,3 +339,120 @@ fn ingest_hevc_opus_ts_and_m2ts_and_rtp_mp2t_inspect() {
         "expected grafted Mp2tPayload nodes inside RTP PT=33 packet"
     );
 }
+
+#[test]
+fn p1_6_p2_3_p2_5_p3_1_ts204_multipacket_psi_config_link_and_opus_scope() {
+    use mpegts_formats::{
+        PatProgram, PatSection, Pid, PmtSection, PmtStream, TS_204_PACKET_LEN, Ts204Packet,
+        stream_type,
+    };
+
+    // 1. P3-1: MPEGTS_OPUS_HEADER is classified as SyntaxScope::Container.
+    let ts_bytes = mux_h264_aac_ts();
+    let session = Inputs::from_bytes("h264_aac.ts", Bytes::from(ts_bytes.clone()), None).unwrap();
+    let opus_prof = session.syntax_profile(targets::MPEGTS_OPUS_HEADER);
+    assert_eq!(
+        opus_prof.scope,
+        analyzer_inputs::inspect::SyntaxScope::Container
+    );
+
+    // 2. P1-6: 0-byte synthesized VideoConfig does not steal primary packet.frame_id from IDR.
+    let key = session
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .expect("IDR frame");
+    let first_idr_pkt = &session.packets[key.packet_ids[0].0 as usize];
+    assert_eq!(
+        first_idr_pkt.frame_id,
+        Some(key.id),
+        "primary packet frame_id must point to the IDR frame, not synthesized VideoConfig"
+    );
+
+    // 3. P2-5: 204-byte DVB TS ingest & inspect.
+    let mut ts204 = BytesMut::new();
+    for chunk in ts_bytes.as_chunks::<TS_PACKET_LEN>().0 {
+        let pkt = TsPacket::decode_exact(Bytes::copy_from_slice(chunk)).unwrap();
+        Ts204Packet { packet: pkt }
+            .encode(&mut ByteWriter::new(&mut ts204))
+            .unwrap();
+    }
+    let s204 = Inputs::from_bytes("dvb.ts", ts204.freeze(), None).unwrap();
+    assert_eq!(s204.packets[0].byte_range.len(), TS_204_PACKET_LEN);
+    assert_eq!(s204.packets[0].inspect_target, targets::TS204_PACKET);
+    let view204 = s204
+        .queries()
+        .inspector()
+        .unwrap()
+        .inspect(
+            &s204,
+            targets::TS204_PACKET,
+            "TS204",
+            ByteBacking::StreamSlice {
+                outer_range: s204.packets[0].byte_range.clone(),
+                layer_range: s204.packets[0].byte_range.clone(),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(view204.error_message.is_none());
+
+    // 4. P1-6: Multi-packet PMT resolves via ByteBacking::Reassembled trimmed of trailing 0xFF.
+    let mut es_list = Vec::new();
+    for i in 0..50u16 {
+        es_list.push(PmtStream {
+            stream_type: stream_type::AVC,
+            elementary_pid: Pid::new(0x0100 + i).unwrap(),
+            descriptors: vec![],
+        });
+    }
+    let pat = PatSection::new(
+        1,
+        0,
+        vec![PatProgram {
+            program_number: 1,
+            pid: Pid::new(0x1000).unwrap(),
+        }],
+    )
+    .unwrap();
+    let pmt = PmtSection::new(1, 0, Pid::new(0x0100).unwrap(), vec![], es_list).unwrap();
+    let mut pat_raw = BytesMut::new();
+    pat.encode(&mut ByteWriter::new(&mut pat_raw)).unwrap();
+    let mut pmt_raw = BytesMut::new();
+    pmt.encode(&mut ByteWriter::new(&mut pmt_raw)).unwrap();
+    let mut psi_stream = BytesMut::new();
+    let mut cc = 0u8;
+    let mut pat_sec = vec![0x00];
+    pat_sec.extend_from_slice(&pat_raw);
+    for pkt in mpegts_formats::packetize_bytes(Pid::PAT, &mut cc, true, None, &pat_sec).unwrap() {
+        psi_stream.extend_from_slice(&pkt);
+    }
+    cc = 0;
+    let mut pmt_sec = vec![0x00];
+    pmt_sec.extend_from_slice(&pmt_raw);
+    for pkt in
+        mpegts_formats::packetize_bytes(Pid::new(0x1000).unwrap(), &mut cc, true, None, &pmt_sec)
+            .unwrap()
+    {
+        psi_stream.extend_from_slice(&pkt);
+    }
+    let psi_session = Inputs::from_bytes("big_pmt.ts", psi_stream.freeze(), None).unwrap();
+    let pmt_sig = psi_session
+        .signaling
+        .iter()
+        .find(|s| s.inspect_target == targets::MPEGTS_PMT)
+        .expect("PMT signaling");
+    let pmt_stack = psi_session.resolve_lineage(EntityAnchor::Signaling(pmt_sig.id));
+    let pmt_node = pmt_stack.active_node().unwrap();
+    assert!(matches!(pmt_node.backing, ByteBacking::Reassembled { .. }));
+    let pmt_view = inspect_lineage_node(&psi_session, pmt_node).unwrap();
+    assert!(pmt_view.error_message.is_none());
+
+    // 5. P2-3: Error from ingest_mpegts preserves Error::source() via AnalyzerError::Container.
+    let mut bad = ts_bytes;
+    // Flip scrambling bits on PAT packet to trigger ScrambledStreamUnsupported.
+    bad[3] |= 0x80;
+    let err = Inputs::from_bytes("scrambled.ts", Bytes::from(bad), None).unwrap_err();
+    assert!(matches!(err, analyzer_inputs::AnalyzerError::Container(_)));
+    assert!(std::error::Error::source(&err).is_some());
+}

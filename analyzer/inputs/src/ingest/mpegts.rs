@@ -16,11 +16,12 @@ use mpegts_adapter::{
     sub_slices_in_payload,
 };
 use mpegts_formats::{
-    M2TS_PACKET_LEN, M2tsPacket, OPUS_CONTROL_SYNCWORD, PesHeader, TS_PACKET_LEN, TsPacket,
-    TsPacketStride,
+    M2TS_PACKET_LEN, M2tsPacket, OPUS_CONTROL_SYNCWORD, PesHeader, TS_204_PACKET_LEN,
+    TS_PACKET_LEN, Ts204Packet, TsPacket, TsPacketStride,
 };
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::WireDecode;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     ByteBacking, ClockDomain, CodecKind, FrameId, FrameKind, FrameTime, IndexObserver, IndexPhase,
@@ -57,6 +58,7 @@ pub struct MpegTsFrameRecord {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MpegTsRecords {
     pub(crate) frames: imbl::HashMap<FrameId, MpegTsFrameRecord>,
+    pub(crate) signaling_psi: imbl::HashMap<SignalingId, (Bytes, Vec<Range<usize>>)>,
 }
 
 impl MpegTsRecords {
@@ -239,12 +241,12 @@ fn index_psi_event(
     event: &PsiEvent,
     ts_us: i64,
 ) {
-    let (protocol, target, summary, slices, packet_seq) = match event {
+    let (protocol, target, summary, raw, slices, packet_seq) = match event {
         PsiEvent::Pat {
             section,
+            raw,
             packet_seq,
             slices,
-            ..
         } => (
             "PAT",
             crate::targets::MPEGTS_PAT,
@@ -254,15 +256,16 @@ fn index_psi_event(
                 section.version_number,
                 section.programs.len()
             ),
+            raw,
             slices.as_slice(),
             *packet_seq,
         ),
         PsiEvent::Pmt {
             pid,
             section,
+            raw,
             packet_seq,
             slices,
-            ..
         } => (
             "PMT",
             crate::targets::MPEGTS_PMT,
@@ -273,19 +276,28 @@ fn index_psi_event(
                 section.pcr_pid.get(),
                 section.streams.len()
             ),
+            raw,
             slices.as_slice(),
             *packet_seq,
         ),
     };
     let ranges = abs_ranges(pkt_origins, slices);
+    let sig_id = SignalingId(draft.signaling.len() as u32);
     let byte_range = match ranges.as_slice() {
         [single] => single.clone(),
-        _ => pkt_map
+        [] => pkt_map
             .get(&packet_seq)
             .and_then(|id| draft.packets.get(id.0 as usize))
             .map_or(0..0, |p| p.byte_range.clone()),
+        _ => {
+            draft
+                .container_configs
+                .mpegts
+                .signaling_psi
+                .insert(sig_id, (raw.clone(), ranges.clone()));
+            span_of(&ranges)
+        }
     };
-    let sig_id = SignalingId(draft.signaling.len() as u32);
     draft.signaling.push(SignalingEvent {
         id: sig_id,
         index: draft.signaling.len(),
@@ -380,11 +392,22 @@ where
 }
 
 /// Link `MediaFrame.packet_ids` and `PacketRecord.frame_id` / `extra_frame_ids` bidirectionally.
+/// Zero-byte synthesized `Config` frames never steal primary `pkt.frame_id` from real media packets.
 fn link_packets(draft: &mut IngestDraft, frame_id: FrameId, packet_ids: Vec<PacketId>) {
+    let is_synthesized_config = draft
+        .frames
+        .get(frame_id.0 as usize)
+        .is_some_and(|f| f.kind == FrameKind::Config && f.payload_range.is_empty());
     for &pid in &packet_ids {
         let idx = pid.0 as usize;
         if idx < draft.packets.len() {
             let pkt = &mut draft.packets[idx];
+            if is_synthesized_config {
+                if pkt.frame_id != Some(frame_id) && !pkt.extra_frame_ids.contains(&frame_id) {
+                    pkt.extra_frame_ids.push(frame_id);
+                }
+                continue;
+            }
             match pkt.frame_id {
                 None => pkt.frame_id = Some(frame_id),
                 Some(first) if first != frame_id && !pkt.extra_frame_ids.contains(&frame_id) => {
@@ -447,6 +470,7 @@ pub(crate) fn ingest_observed(
                 let (protocol, target) = match dp.stride {
                     TsPacketStride::Ts188 => ("MPEG-TS", crate::targets::MPEGTS_PACKET),
                     TsPacketStride::M2ts192 => ("M2TS", crate::targets::M2TS_PACKET),
+                    TsPacketStride::Ts204 => ("TS204", crate::targets::TS204_PACKET),
                 };
                 draft.packets.push(PacketRecord {
                     id: pkt_id,
@@ -809,17 +833,22 @@ pub(crate) fn ingest_observed(
 
     const STEP: usize = 64 * 1024;
     for (i, chunk) in bytes.chunks(STEP).enumerate() {
+        let offset = (i * STEP).min(bytes.len());
         observer.checkpoint(IndexPhase::Reading {
-            offset: (i * STEP).min(bytes.len()),
+            offset,
             bytes: bytes.len(),
         })?;
         demux
             .push_bytes_traced(chunk, &mut handle)
-            .map_err(|e| AnalyzerError::InvalidRange(e.to_string()))?;
+            .ctx(AnalyzerError::Container, |e| {
+                frame!("mpegts.ingest.push", offset).with_reason(e.diagnostic())
+            })?;
     }
     demux
         .finish_eof_traced(&mut handle)
-        .map_err(|e| AnalyzerError::InvalidRange(e.to_string()))?;
+        .ctx(AnalyzerError::Container, |e| {
+            frame!("mpegts.ingest.eof", bytes = bytes.len()).with_reason(e.diagnostic())
+        })?;
     drop(handle);
     if let Some(err) = fatal.take() {
         return Err(err);
@@ -852,6 +881,7 @@ pub fn index_delivered_ts_frame<F>(
     missing_fragments: u16,
     video_config: Option<FrameId>,
     audio_config: Option<FrameId>,
+    audio_cursor: &mut Option<(PacketId, usize)>,
 ) -> AnalyzerResult<FrameKind>
 where
     F: Fn(Range<usize>) -> AnalyzerResult<Bytes>,
@@ -868,7 +898,7 @@ where
     let mut payload_slices: Vec<PacketSliceRef> = Vec::new();
     let mut pes_header_ref: Option<PacketSliceRef> = None;
 
-    for (i, &pkt_id) in packet_ids.iter().enumerate() {
+    for &pkt_id in &packet_ids {
         let Some(pkt) = draft.packets.get(pkt_id.0 as usize) else {
             continue;
         };
@@ -879,6 +909,11 @@ where
         let (ts, shift) = if raw.len() == M2TS_PACKET_LEN {
             match M2tsPacket::decode_exact(raw) {
                 Ok(m) => (m.packet, 4usize),
+                Err(_) => continue,
+            }
+        } else if raw.len() == TS_204_PACKET_LEN {
+            match Ts204Packet::decode_exact(raw) {
+                Ok(t) => (t.packet, 0usize),
                 Err(_) => continue,
             }
         } else if raw.len() == TS_PACKET_LEN {
@@ -897,16 +932,17 @@ where
         pkt_map.insert(seq, pkt_id);
 
         let mut base = ts.payload_offset();
-        if i == 0
-            && ts.payload_unit_start_indicator
+        if ts.payload_unit_start_indicator
             && base < TS_PACKET_LEN
             && let Ok((_pes, rem)) = PesHeader::decode_prefix(ts.payload.clone())
         {
             let hdr_len = (ts.payload.len() - rem.len()).min(TS_PACKET_LEN - base);
-            pes_header_ref = Some(PacketSliceRef {
-                packet_seq: seq,
-                byte_range: base..base + hdr_len,
-            });
+            if pes_header_ref.is_none() {
+                pes_header_ref = Some(PacketSliceRef {
+                    packet_seq: seq,
+                    byte_range: base..base + hdr_len,
+                });
+            }
             base += hdr_len;
         }
         if base < TS_PACKET_LEN {
@@ -1094,12 +1130,45 @@ where
                 pes_header_ref.as_ref(),
                 &mut sub_ids,
             );
+            let search_offset = if let Some((cursor_pkt, cursor_end)) = *audio_cursor {
+                let mut skip = 0usize;
+                let mut matched = false;
+                for slice in &payload_slices {
+                    if slice.packet_seq == u64::from(cursor_pkt.0) {
+                        if cursor_end > slice.byte_range.start {
+                            skip += cursor_end
+                                .min(slice.byte_range.end)
+                                .saturating_sub(slice.byte_range.start);
+                        }
+                        matched = true;
+                        break;
+                    }
+                    skip += slice.byte_range.len();
+                }
+                if matched { skip } else { 0 }
+            } else {
+                0
+            };
             let all_ranges = abs_ranges(&pkt_origins, &payload_slices);
             let pes_payload = read_ranges(&all_ranges, &read).unwrap_or_default();
             let elem_slices = if !payload.is_empty()
+                && search_offset < pes_payload.len()
+                && let Some(rel) = find_subslice(&pes_payload[search_offset..], &payload)
+            {
+                let start = search_offset + rel;
+                let matched = sub_slices_in_payload(&payload_slices, start..start + payload.len());
+                if let Some(last) = matched.last() {
+                    *audio_cursor = Some((PacketId(last.packet_seq as u32), last.byte_range.end));
+                }
+                matched
+            } else if !payload.is_empty()
                 && let Some(pos) = find_subslice(&pes_payload, &payload)
             {
-                sub_slices_in_payload(&payload_slices, pos..pos + payload.len())
+                let matched = sub_slices_in_payload(&payload_slices, pos..pos + payload.len());
+                if let Some(last) = matched.last() {
+                    *audio_cursor = Some((PacketId(last.packet_seq as u32), last.byte_range.end));
+                }
+                matched
             } else {
                 payload_slices
             };
@@ -1179,6 +1248,20 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Ensure `MpegTsRecords` hooks are installed on a draft upgraded from another format (e.g. HLS).
 pub fn install_live_mpegts(draft: &mut IngestDraft) {
     MpegTsRecords::install(draft);
+}
+
+/// Retain a reassembled multi-packet PAT/PMT PSI section for inspector backing.
+pub fn record_live_psi(
+    draft: &mut IngestDraft,
+    sig_id: SignalingId,
+    bytes: Bytes,
+    ranges: Vec<Range<usize>>,
+) {
+    draft
+        .container_configs
+        .mpegts
+        .signaling_psi
+        .insert(sig_id, (bytes, ranges));
 }
 
 /// Convenience helper for `AudioConfig` codec lookup when callers only have `media_core`.

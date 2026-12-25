@@ -1,10 +1,10 @@
 //! RFC 2250 `MP2T` (static payload type 33, 90 kHz clock) RTP payload syntax and packetizer.
 
-use mpegts_formats::{MpegTsFormatError, TS_PACKET_LEN, TsPacket};
+use mpegts_formats::{TS_PACKET_LEN, TsPacket};
 use tokio_util::bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, StructSchema, WireCodecError, WireDecode, WireEncode,
-    WireInspect, WireSchema,
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireSchema,
 };
 
 use crate::{
@@ -46,19 +46,6 @@ impl Mp2tPayload {
     }
 }
 
-fn map_ts_err(err: MpegTsFormatError) -> RtpError {
-    match err {
-        MpegTsFormatError::Wire(wire) => RtpError::Wire(wire),
-        other => RtpError::PayloadField {
-            field: "mp2t_packet",
-            value: if other.is_sync_loss() { 0 } else { 1 },
-            min: 0x47,
-            max: 0x47,
-            origin: yams_diagnostics::SourceLocation::caller(),
-        },
-    }
-}
-
 impl WireInspect for Mp2tPayload {
     type Error = RtpError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
@@ -69,20 +56,19 @@ impl WireInspect for Mp2tPayload {
             return Err(RtpError::EmptyPayload);
         }
         if !remaining.is_multiple_of(TS_PACKET_LEN) {
-            return Err(RtpError::PayloadField {
-                field: "mp2t_payload_len",
-                value: remaining,
-                min: TS_PACKET_LEN,
-                max: (remaining / TS_PACKET_LEN) * TS_PACKET_LEN,
-                origin: yams_diagnostics::SourceLocation::caller(),
-            });
+            return Err(RtpError::payload_field(
+                "mp2t_payload_len",
+                remaining,
+                TS_PACKET_LEN,
+                (remaining / TS_PACKET_LEN) * TS_PACKET_LEN,
+            ));
         }
         let count = remaining / TS_PACKET_LEN;
         let mut packets = Vec::with_capacity(count);
         for idx in 0..count {
             let pkt = c
                 .scope_indexed(Self::F.packet, idx as u32, TsPacket::decode_wire)
-                .map_err(map_ts_err)?;
+                .map_err(RtpError::from)?;
             packets.push(pkt);
         }
         Ok(Self { packets })
@@ -106,10 +92,7 @@ impl WireEncode for Mp2tPayload {
         }
         w.transaction(|w| -> RtpResult<()> {
             for pkt in &self.packets {
-                pkt.encode(w).map_err(|err| match err {
-                    MpegTsFormatError::Wire(wire) => RtpError::Wire(wire),
-                    _ => RtpError::Wire(WireCodecError::InvalidData("invalid TS packet")),
-                })?;
+                pkt.encode(w).map_err(RtpError::from)?;
             }
             Ok(())
         })
@@ -128,6 +111,7 @@ pub struct RtpMp2tPacketizer {
     sequence_number: u16,
     max_ts_packets_per_rtp: usize,
     pending: BytesMut,
+    pending_timestamp: Option<u32>,
 }
 
 impl RtpMp2tPacketizer {
@@ -149,6 +133,7 @@ impl RtpMp2tPacketizer {
             sequence_number: initial_sequence_number,
             max_ts_packets_per_rtp,
             pending: BytesMut::with_capacity(max_ts_packets_per_rtp * TS_PACKET_LEN),
+            pending_timestamp: None,
         })
     }
 
@@ -159,17 +144,19 @@ impl RtpMp2tPacketizer {
         out: &mut Vec<RtpTrivialPacket>,
     ) -> RtpResult<()> {
         if !ts_bytes.len().is_multiple_of(TS_PACKET_LEN) {
-            return Err(RtpError::PayloadField {
-                field: "mp2t_bytes",
-                value: ts_bytes.len(),
-                min: TS_PACKET_LEN,
-                max: (ts_bytes.len() / TS_PACKET_LEN) * TS_PACKET_LEN,
-                origin: yams_diagnostics::SourceLocation::caller(),
-            });
+            return Err(RtpError::payload_field(
+                "mp2t_bytes",
+                ts_bytes.len(),
+                TS_PACKET_LEN,
+                (ts_bytes.len() / TS_PACKET_LEN) * TS_PACKET_LEN,
+            ));
         }
         let max_bytes = self.max_ts_packets_per_rtp * TS_PACKET_LEN;
         let mut offset = 0usize;
         while offset < ts_bytes.len() {
+            if self.pending.is_empty() {
+                self.pending_timestamp = Some(rtp_timestamp_90khz);
+            }
             let room = max_bytes - self.pending.len();
             let take = (ts_bytes.len() - offset).min(room);
             self.pending
@@ -195,14 +182,18 @@ impl RtpMp2tPacketizer {
 
     fn flush_inner(
         &mut self,
-        rtp_timestamp_90khz: u32,
+        fallback_rtp_timestamp_90khz: u32,
         out: &mut Vec<RtpTrivialPacket>,
     ) -> RtpResult<()> {
         let payload = self.pending.split().freeze();
+        let timestamp = self
+            .pending_timestamp
+            .take()
+            .unwrap_or(fallback_rtp_timestamp_90khz);
         let mut header = RtpHeader::default();
         header.set_payload_type(crate::header::PayloadType::try_from(self.payload_type)?);
         header.sequence_number = self.sequence_number;
-        header.timestamp = rtp_timestamp_90khz;
+        header.timestamp = timestamp;
         header.ssrc = self.ssrc;
         self.sequence_number = self.sequence_number.wrapping_add(1);
         out.push(RtpTrivialPacket::new(header, payload).with_padding(0));
@@ -267,5 +258,28 @@ mod tests {
         assert_eq!(packets[0].payload.len(), 7 * TS_PACKET_LEN);
         assert_eq!(packets[1].header.sequence_number, 101);
         assert_eq!(packets[1].payload.len(), 3 * TS_PACKET_LEN);
+    }
+
+    #[test]
+    fn packetizer_keeps_first_chunk_timestamp_and_parse_preserves_source() {
+        let mut ts_one = BytesMut::new();
+        TsPacket::null_packet(0)
+            .encode(&mut ByteWriter::new(&mut ts_one))
+            .unwrap();
+        let mut pktz = RtpMp2tPacketizer::try_new(MP2T_STATIC_PT, 0x55, 1, 2).unwrap();
+        let mut out = Vec::new();
+        // Chunk 1 at ts=1000 leaves 1 packet pending; chunk 2 at ts=4600 completes the 2-packet RTP.
+        pktz.push_ts_bytes(&ts_one, 1_000, &mut out).unwrap();
+        assert!(out.is_empty());
+        pktz.push_ts_bytes(&ts_one, 4_600, &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].header.timestamp, 1_000);
+
+        let bad_sync = Bytes::from(vec![0x99; TS_PACKET_LEN]);
+        let err = Mp2tPayload::parse(bad_sync).unwrap_err();
+        assert!(matches!(
+            err,
+            RtpError::MpegTs(mpegts_formats::MpegTsFormatError::SyncByte { actual: 0x99 })
+        ));
     }
 }

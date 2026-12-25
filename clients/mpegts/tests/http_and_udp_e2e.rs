@@ -300,3 +300,126 @@ async fn udp_ts_client_pulls_raw_ts_and_rtp_mp2t_and_handles_loss_policy() {
         )
     }));
 }
+
+#[tokio::test]
+async fn p1_2_p1_4_p2_4_rtp_lineage_timeout_strict_http_eof_and_config_validation() {
+    // 1. Invalid UDP config rejected before binding.
+    let (mut sink, _rx) = frame_channel(8);
+    let cfg_err = UdpTsClient::new(UdpTsClientConfig {
+        payload_type: 128,
+        ..Default::default()
+    })
+    .pull(&Url::parse("rtp://127.0.0.1:0").unwrap(), &mut sink, None)
+    .await;
+    assert!(cfg_err.is_err());
+
+    // 2. HttpTsClient in Ordered mode rejects truncated trailing bytes.
+    let mut trunc = mux_stream();
+    trunc.truncate(trunc.len() - 13);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req = [0u8; 512];
+        let _ = sock.read(&mut req).await.unwrap();
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\n\r\n",
+            trunc.len()
+        );
+        sock.write_all(hdr.as_bytes()).await.unwrap();
+        sock.write_all(&trunc).await.unwrap();
+    });
+    let (mut sink, _rx) = frame_channel(16);
+    let eof_err = HttpTsClient::<NativeHttp1Backend>::new(HttpTsClientConfig {
+        session: SessionOptions::ordered(),
+        read_idle_timeout: Duration::from_secs(2),
+        ..Default::default()
+    })
+    .pull(
+        &Url::parse(&format!("http://{addr}/trunc.ts")).unwrap(),
+        &mut sink,
+        None,
+    )
+    .await;
+    assert!(eof_err.is_err());
+
+    // 3. UdpTsClient RTP mode emits MpegTsPacket + FrameLineage, reports true TS packet count,
+    //    and fires rtp_bridge.next_timeout() when a packet is lost while ignoring RTCP & foreign SSRC.
+    let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let rtp_addr = probe.local_addr().unwrap();
+    drop(probe);
+    let mut bridge =
+        RtpMp2tMuxBridge::try_new(MpegTsMuxConfig::default(), MP2T_STATIC_PT, 0xAAAA, 1, 1)
+            .unwrap();
+    let mut pkts = Vec::new();
+    for frame in sample_frames() {
+        bridge.push_frame(&frame, &mut pkts).unwrap();
+    }
+    bridge.flush(0, &mut pkts).unwrap();
+    assert!(pkts.len() >= 4);
+    let total_ts_packets: usize = pkts.iter().map(|p| p.payload.len() / TS_PACKET_LEN).sum();
+    // Drop packet 2 so the reorder buffer waits on gap_wait timeout and still delivers the rest.
+    let wire_pkts: Vec<Vec<u8>> = pkts
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, p)| (i != 2).then(|| p.encode_to_bytes().unwrap().to_vec()))
+        .collect();
+    let mut foreign = wire_pkts[0].clone();
+    foreign[8..12].copy_from_slice(&0xBBBB_CCCCu32.to_be_bytes());
+    let sender = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Send RTCP packet (PT=200) and foreign SSRC — both must be ignored.
+        let rtcp = [0x80u8, 200, 0x00, 0x01, 0, 0, 0, 0];
+        sock.send_to(&rtcp, rtp_addr).await.unwrap();
+        for (i, pkt) in wire_pkts.iter().enumerate() {
+            sock.send_to(pkt, rtp_addr).await.unwrap();
+            if i == 0 {
+                sock.send_to(&foreign, rtp_addr).await.unwrap();
+            }
+        }
+    });
+    let tap = MemoryTap::default();
+    let (mut sink, _rx) = frame_channel(64);
+    let report = UdpTsClient::new(UdpTsClientConfig {
+        session: SessionOptions::default(),
+        mode: UdpTsMode::RtpMp2t,
+        read_idle_timeout: Duration::from_millis(250),
+        rtp_gap_wait: Duration::from_millis(30),
+        ..Default::default()
+    })
+    .with_tap(tap.clone())
+    .pull(
+        &Url::parse(&format!("rtp://{rtp_addr}")).unwrap(),
+        &mut sink,
+        None,
+    )
+    .await;
+    sender.await.unwrap();
+    // Idle timeout returns Err after all packets arrived; verify tap saw MpegTsPacket & FrameLineage.
+    assert!(report.is_err());
+    let events = tap.snapshot();
+    let ts_units = events
+        .iter()
+        .filter(|(_, e)| {
+            matches!(
+                e,
+                TapEvent::TransportUnit {
+                    kind: TapTransportKind::MpegTsPacket { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    let lineages = events
+        .iter()
+        .filter(|(_, e)| {
+            matches!(
+                e,
+                TapEvent::Qos(TapQosEvent::FrameLineage { units, .. }) if !units.is_empty()
+            )
+        })
+        .count();
+    assert_eq!(ts_units, total_ts_packets - 1);
+    assert!(lineages >= 1);
+}

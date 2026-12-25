@@ -16,10 +16,8 @@ use mp4_adapter::{
 };
 use mp4_formats::fourcc::FourCC;
 use mpegts_adapter::{CcDiscontinuityPolicy, MpegTsDemuxConfig, MpegTsStreamDemuxEngine};
-use mpegts_formats::{TS_PACKET_LEN, detect_ts_stride};
+use mpegts_formats::{TS_204_PACKET_LEN, detect_ts_stride, detect_ts_stride_streaming};
 use smallvec::SmallVec;
-use tokio_util::bytes::{Bytes, BytesMut};
-use wire_codec::{ByteWriter, WireEncode};
 
 use crate::errors::HttpFmp4ClientResult;
 
@@ -36,6 +34,7 @@ enum DemuxBackend {
         cmaf: bool,
         pending: Vec<u8>,
         strict_cc: bool,
+        peer_ts_origin: Option<i128>,
     },
     MpegTs {
         demux: Box<MpegTsStreamDemuxEngine>,
@@ -63,6 +62,7 @@ pub struct HttpFmp4DemuxEngine {
     bytes_received: u64,
     raw_frames: Vec<MediaFrame>,
     raw_in_mdat: Vec<bool>,
+    raw_after_discontinuity: Vec<bool>,
 }
 
 impl HttpFmp4DemuxEngine {
@@ -86,6 +86,7 @@ impl HttpFmp4DemuxEngine {
             cmaf,
             pending: Vec::new(),
             strict_cc: false,
+            peer_ts_origin: None,
         })
     }
 
@@ -106,6 +107,7 @@ impl HttpFmp4DemuxEngine {
             bytes_received: 0,
             raw_frames: Vec::with_capacity(16),
             raw_in_mdat: Vec::with_capacity(16),
+            raw_after_discontinuity: Vec::with_capacity(16),
         }
     }
 
@@ -145,6 +147,29 @@ impl HttpFmp4DemuxEngine {
         }
     }
 
+    pub fn reset_transport(&mut self) {
+        if let DemuxBackend::MpegTs {
+            demux, pkt_units, ..
+        } = &mut self.backend
+        {
+            demux.reset_transport();
+            pkt_units.clear();
+        }
+    }
+
+    pub fn ts_origin_ticks(&self) -> Option<i128> {
+        match &self.backend {
+            DemuxBackend::MpegTs { demux, .. } => demux.origin_ticks(),
+            _ => None,
+        }
+    }
+
+    pub fn set_peer_ts_origin(&mut self, origin: Option<i128>) {
+        if let DemuxBackend::AutoPending { peer_ts_origin, .. } = &mut self.backend {
+            *peer_ts_origin = origin;
+        }
+    }
+
     pub fn take_discontinuity(&mut self) -> bool {
         match &mut self.backend {
             DemuxBackend::MpegTs {
@@ -165,13 +190,25 @@ impl HttpFmp4DemuxEngine {
     }
 
     #[inline]
+    pub(crate) fn last_batch_after_discontinuity(&self) -> &[bool] {
+        &self.raw_after_discontinuity
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_batch_flags_for_test(&mut self, in_mdat: Vec<bool>, after_disc: Vec<bool>) {
+        self.raw_in_mdat = in_mdat;
+        self.raw_after_discontinuity = after_disc;
+    }
+
+    #[inline]
     pub fn has_committed_timeline(&self) -> bool {
         match &self.backend {
             DemuxBackend::Fmp4(d) => d.has_committed_timeline(),
             DemuxBackend::MpegTs {
+                demux,
                 stream_info_committed,
                 ..
-            } => *stream_info_committed,
+            } => *stream_info_committed || demux.origin_ticks().is_some(),
             DemuxBackend::AutoPending { .. } => false,
         }
     }
@@ -295,6 +332,7 @@ impl HttpFmp4DemuxEngine {
     ) -> HttpFmp4ClientResult<()> {
         self.raw_frames.clear();
         self.raw_in_mdat.clear();
+        self.raw_after_discontinuity.clear();
         if chunk.is_empty() {
             return Ok(());
         }
@@ -308,14 +346,9 @@ impl HttpFmp4DemuxEngine {
                 pending.extend_from_slice(chunk);
                 if mp4_adapter::demux::looks_like_mp4(pending.as_slice()) {
                     Some((false, std::mem::take(pending)))
-                } else if detect_ts_stride(pending).is_some_and(|(_, off)| off == 0)
-                    || (pending.len() >= TS_PACKET_LEN
-                        && pending[0] == mpegts_formats::TS_SYNC_BYTE
-                        && (pending.len() < TS_PACKET_LEN * 2
-                            || pending[TS_PACKET_LEN] == mpegts_formats::TS_SYNC_BYTE))
-                {
+                } else if detect_ts_stride_streaming(pending).is_some_and(|(_, off)| off == 0) {
                     Some((true, std::mem::take(pending)))
-                } else if pending.len() >= 192 * 3 {
+                } else if pending.len() >= TS_204_PACKET_LEN * 3 {
                     Some((false, std::mem::take(pending)))
                 } else {
                     None
@@ -331,12 +364,14 @@ impl HttpFmp4DemuxEngine {
                     cmaf: false,
                     pending: Vec::new(),
                     strict_cc: false,
+                    peer_ts_origin: None,
                 },
             );
             let DemuxBackend::AutoPending {
                 fmp4_cfg,
                 cmaf,
                 strict_cc,
+                peer_ts_origin,
                 ..
             } = old
             else {
@@ -349,10 +384,15 @@ impl HttpFmp4DemuxEngine {
                     } else {
                         CcDiscontinuityPolicy::DropPesAndRecover
                     },
+                    strict_eof: strict_cc,
                     ..MpegTsDemuxConfig::default()
                 };
+                let mut engine = MpegTsStreamDemuxEngine::new(cfg);
+                if let Some(origin) = peer_ts_origin {
+                    engine.set_origin_ticks(origin);
+                }
                 DemuxBackend::MpegTs {
-                    demux: Box::new(MpegTsStreamDemuxEngine::new(cfg)),
+                    demux: Box::new(engine),
                     pkt_units: HashMap::new(),
                     stream_info_committed: false,
                     pending_discontinuity: false,
@@ -541,6 +581,7 @@ impl HttpFmp4DemuxEngine {
         let media_samples_received = &mut self.media_samples_received;
         let frames_emitted = &mut self.frames_emitted;
         let raw_in_mdat = &mut self.raw_in_mdat;
+        let raw_after_discontinuity = &mut self.raw_after_discontinuity;
 
         let res = demux.push_bytes_traced(chunk, |ev| match ev {
             mpegts_adapter::DemuxTraceEvent::Packet(dp) => {
@@ -551,25 +592,23 @@ impl HttpFmp4DemuxEngine {
                 if T::ENABLED {
                     let unit_id = sequencer.next_unit_id();
                     pkt_units.insert(dp.packet_seq, unit_id);
-                    let mut encoded = BytesMut::with_capacity(TS_PACKET_LEN);
-                    if dp.packet.encode(&mut ByteWriter::new(&mut encoded)).is_ok() {
-                        tap.on_event(
-                            now,
-                            TapEvent::TransportUnit {
-                                id: unit_id,
-                                direction: TapDir::Rx,
-                                kind: TapTransportKind::MpegTsPacket {
-                                    pid: dp.packet.pid.get(),
-                                    continuity_counter: dp.packet.continuity_counter,
-                                    payload_unit_start: dp.packet.payload_unit_start_indicator,
-                                    has_adaptation: dp.packet.adaptation_field.is_some(),
-                                    has_payload: dp.packet.adaptation_field_control.has_payload(),
-                                    discontinuity: dp.discontinuity,
-                                },
-                                payload: Bytes::copy_from_slice(&encoded),
+                    tap.on_event(
+                        now,
+                        TapEvent::TransportUnit {
+                            id: unit_id,
+                            direction: TapDir::Rx,
+                            kind: TapTransportKind::MpegTsPacket {
+                                pid: dp.packet.pid.get(),
+                                continuity_counter: dp.packet.continuity_counter,
+                                payload_unit_start: dp.packet.payload_unit_start_indicator,
+                                has_adaptation: dp.packet.adaptation_field.is_some(),
+                                has_payload: dp.packet.adaptation_field_control.has_payload(),
+                                discontinuity: dp.discontinuity,
+                                stream_offset: dp.stream_offset,
                             },
-                        );
-                    }
+                            payload: dp.raw.clone(),
+                        },
+                    );
                 }
             }
             mpegts_adapter::DemuxTraceEvent::Psi(_) => {}
@@ -584,6 +623,7 @@ impl HttpFmp4DemuxEngine {
                     *media_samples_received += 1;
                 }
                 raw_in_mdat.push(df.is_inband_config);
+                raw_after_discontinuity.push(df.after_discontinuity);
                 let frame_seq = sequencer.next_frame_seq();
                 *frames_emitted += 1;
                 if T::ENABLED {
@@ -631,6 +671,40 @@ impl HttpFmp4DemuxEngine {
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HttpFmp4ClientResult<()> {
         self.raw_in_mdat.clear();
+        self.raw_after_discontinuity.clear();
+        if let DemuxBackend::AutoPending {
+            pending,
+            strict_cc,
+            peer_ts_origin,
+            ..
+        } = &mut self.backend
+            && !pending.is_empty()
+            && detect_ts_stride(pending).is_some_and(|(_, off)| off == 0)
+        {
+            let first_bytes = std::mem::take(pending);
+            let strict = *strict_cc;
+            let origin = *peer_ts_origin;
+            let cfg = MpegTsDemuxConfig {
+                cc_policy: if strict {
+                    CcDiscontinuityPolicy::Fail
+                } else {
+                    CcDiscontinuityPolicy::DropPesAndRecover
+                },
+                strict_eof: strict,
+                ..MpegTsDemuxConfig::default()
+            };
+            let mut engine = MpegTsStreamDemuxEngine::new(cfg);
+            if let Some(origin) = origin {
+                engine.set_origin_ticks(origin);
+            }
+            self.backend = DemuxBackend::MpegTs {
+                demux: Box::new(engine),
+                pkt_units: HashMap::new(),
+                stream_info_committed: false,
+                pending_discontinuity: false,
+            };
+            self.push_mpegts_bytes(&first_bytes, now, sequencer, tap, out)?;
+        }
         let DemuxBackend::MpegTs {
             demux,
             pkt_units,
@@ -645,6 +719,7 @@ impl HttpFmp4DemuxEngine {
         let frames_emitted = &mut self.frames_emitted;
         let init_boxes_received = &mut self.init_boxes_received;
         let raw_in_mdat = &mut self.raw_in_mdat;
+        let raw_after_discontinuity = &mut self.raw_after_discontinuity;
         demux.finish_segment_traced(|ev| {
             let mpegts_adapter::DemuxTraceEvent::Frame(df) = ev else {
                 return;
@@ -658,6 +733,7 @@ impl HttpFmp4DemuxEngine {
                 *media_samples_received += 1;
             }
             raw_in_mdat.push(df.is_inband_config);
+            raw_after_discontinuity.push(df.after_discontinuity);
             let frame_seq = sequencer.next_frame_seq();
             *frames_emitted += 1;
             if T::ENABLED {
@@ -700,6 +776,7 @@ impl HttpFmp4DemuxEngine {
                     }
                     .into());
                 }
+                demux.check_eof_complete()?;
                 Ok(())
             }
             DemuxBackend::AutoPending {

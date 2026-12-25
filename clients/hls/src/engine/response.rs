@@ -9,6 +9,21 @@ use super::{
 use crate::errors::{HlsClientError, HlsClientResult};
 
 impl HlsPullEngine {
+    fn sync_ts_timelines(&mut self) {
+        if let Some(audio) = &mut self.audio
+            && self.primary.active_discontinuity_sequence.unwrap_or(0)
+                == audio.active_discontinuity_sequence.unwrap_or(0)
+        {
+            if self.primary.demux.is_mpegts() && audio.demux.is_mpegts() {
+                self.primary.demux.pair_timelines(&mut audio.demux);
+            } else if let Some(origin) = self.primary.demux.ts_origin_ticks() {
+                audio.demux.set_peer_ts_origin(Some(origin));
+            } else if let Some(origin) = audio.demux.ts_origin_ticks() {
+                self.primary.demux.set_peer_ts_origin(Some(origin));
+            }
+        }
+    }
+
     pub fn note_init_fetched(&mut self, role: HlsTrackRole, init: HlsInit) {
         if let Some(track) = self.track_mut(role) {
             track.note_discontinuity_sequence(init.discontinuity_sequence);
@@ -41,6 +56,7 @@ impl HlsPullEngine {
             track.mark_segment_consumed(msn);
             track.awaiting_independent_part = false;
         }
+        self.sync_ts_timelines();
         self.promote_audio_reload_if_starved();
     }
 
@@ -59,6 +75,7 @@ impl HlsPullEngine {
             track.awaiting_independent_part = false;
             segment_completed = track.last_consumed_msn != prev_msn;
         }
+        self.sync_ts_timelines();
         if role == HlsTrackRole::Audio || segment_completed {
             self.promote_audio_reload_if_starved();
         }
@@ -112,6 +129,7 @@ impl HlsPullEngine {
                     track.missing_segment_attempts.remove(&msn);
                     track.mark_segment_consumed(msn);
                 }
+                track.demux.reset_transport();
                 track.require_random_access();
             }
             (
@@ -178,6 +196,7 @@ impl HlsPullEngine {
         role: HlsTrackRole,
         request: MediaRequest,
     ) -> TrackInput<'_> {
+        self.sync_ts_timelines();
         let track = match role {
             HlsTrackRole::Primary => &mut self.primary,
             HlsTrackRole::Audio => self

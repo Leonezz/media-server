@@ -29,6 +29,11 @@ pub mod stream_id {
     pub const PROGRAM_STREAM_DIRECTORY: u8 = 0xFF;
 }
 
+#[inline]
+pub const fn stream_id_is_video(stream_id: u8) -> bool {
+    stream_id >= stream_id::VIDEO_MIN && stream_id <= stream_id::VIDEO_MAX
+}
+
 /// ISO/IEC 13818-1 Table 2-21: whether `stream_id` carries the optional PES header fields.
 #[inline]
 pub const fn stream_id_has_optional_pes_header(stream_id: u8) -> bool {
@@ -183,19 +188,37 @@ impl PesHeader {
         pts: Option<Timestamp33>,
         dts: Option<Timestamp33>,
         data_alignment_indicator: bool,
-    ) -> Self {
+    ) -> MpegTsFormatResult<Self> {
         let (pts_dts_flags, ts_len) = match (pts, dts) {
             (Some(_), Some(_)) => (PtsDtsFlags::PtsAndDts, 10u8),
             (Some(_), None) => (PtsDtsFlags::PtsOnly, 5u8),
             (None, _) => (PtsDtsFlags::None, 0u8),
         };
         let pes_packet_length = if !stream_id_has_optional_pes_header(stream_id) {
-            u16::try_from(pes_payload_len).unwrap_or(0)
+            match u16::try_from(pes_payload_len) {
+                Ok(len) if len > 0 || stream_id_is_video(stream_id) => len,
+                Ok(_) => return Err(MpegTsFormatError::UnboundedNonVideoPes { stream_id }),
+                Err(_) => {
+                    return Err(MpegTsFormatError::PayloadOverflow {
+                        actual: pes_payload_len,
+                        max: usize::from(u16::MAX),
+                    });
+                }
+            }
         } else {
             let total = 3usize + usize::from(ts_len) + pes_payload_len;
-            u16::try_from(total).unwrap_or(0)
+            match u16::try_from(total) {
+                Ok(len) => len,
+                Err(_) if stream_id_is_video(stream_id) => 0,
+                Err(_) => {
+                    return Err(MpegTsFormatError::PayloadOverflow {
+                        actual: total,
+                        max: usize::from(u16::MAX),
+                    });
+                }
+            }
         };
-        Self {
+        Ok(Self {
             packet_start_code_prefix: PES_START_CODE_PREFIX,
             stream_id,
             pes_packet_length,
@@ -215,18 +238,18 @@ impl PesHeader {
             dts: if pts.is_some() { dts } else { None },
             optional_header_len: stream_id_has_optional_pes_header(stream_id).then_some(ts_len),
             extra_optional_fields: Bytes::new(),
-        }
+        })
     }
 
     pub fn encoded_len(&self) -> usize {
         if !stream_id_has_optional_pes_header(self.stream_id) {
             6
         } else {
-            9 + self.header_data_len() as usize
+            9 + self.header_data_len_usize()
         }
     }
 
-    fn header_data_len(&self) -> u8 {
+    fn header_data_len_usize(&self) -> usize {
         let ts_len = match self.pts_dts_flags {
             PtsDtsFlags::None => 0usize,
             PtsDtsFlags::PtsOnly => 5,
@@ -234,7 +257,7 @@ impl PesHeader {
         };
         self.optional_header_len
             .map(usize::from)
-            .unwrap_or(ts_len + self.extra_optional_fields.len()) as u8
+            .unwrap_or(ts_len + self.extra_optional_fields.len())
     }
 
     /// Declared payload length after the PES header (`None` for unbounded video PES `len == 0`).
@@ -245,7 +268,7 @@ impl PesHeader {
         if !stream_id_has_optional_pes_header(self.stream_id) {
             return Some(usize::from(self.pes_packet_length));
         }
-        let header_extra = 3 + usize::from(self.header_data_len());
+        let header_extra = 3 + self.header_data_len_usize();
         usize::from(self.pes_packet_length).checked_sub(header_extra)
     }
 }
@@ -264,7 +287,13 @@ impl WireInspect for PesHeader {
             }
         })?;
         let stream_id = c.u8(f.stream_id)?;
-        let pes_packet_length = c.u16_be(f.pes_packet_length)?;
+        let pes_packet_length = c.try_map_u16_be(f.pes_packet_length, |declared| {
+            if declared == 0 && !stream_id_is_video(stream_id) {
+                Err(MpegTsFormatError::UnboundedNonVideoPes { stream_id })
+            } else {
+                Ok(declared)
+            }
+        })?;
 
         if !stream_id_has_optional_pes_header(stream_id) {
             return Ok(Self {
@@ -348,51 +377,111 @@ impl WireInspect for PesHeader {
             }
         })?;
 
+        let required_extra = usize::from(escr_flag) * 6
+            + usize::from(es_rate_flag) * 3
+            + usize::from(dsm_trick_mode_flag)
+            + usize::from(additional_copy_info_flag)
+            + usize::from(pes_crc_flag) * 2
+            + usize::from(pes_extension_flag);
+        let required_ts = match pts_dts_flags {
+            PtsDtsFlags::None => 0usize,
+            PtsDtsFlags::PtsOnly => Timestamp33::LEN,
+            PtsDtsFlags::PtsAndDts => Timestamp33::LEN * 2,
+        };
+        let min_required_header = required_ts + required_extra;
+
         let (pts, dts, extra_optional_fields) = if header_data_len > 0 {
             c.sub_bytes(
                 f.optional_fields,
                 usize::from(header_data_len),
                 |sub| -> MpegTsFormatResult<_> {
+                    if sub.remaining() < min_required_header {
+                        return Err(MpegTsFormatError::PesOptionalFieldsTruncated {
+                            needed: min_required_header,
+                            declared: header_data_len,
+                        });
+                    }
                     let (pts, dts) = match pts_dts_flags {
                         PtsDtsFlags::None => (None, None),
                         PtsDtsFlags::PtsOnly => {
-                            if sub.remaining() < Timestamp33::LEN {
-                                return Err(MpegTsFormatError::PesOptionalFieldsTruncated {
-                                    needed: Timestamp33::LEN,
-                                    declared: header_data_len,
-                                });
-                            }
                             let pts = Timestamp33::decode_field(sub, f.pts, 0b0010)?;
                             (Some(pts), None)
                         }
                         PtsDtsFlags::PtsAndDts => {
-                            if sub.remaining() < Timestamp33::LEN * 2 {
-                                return Err(MpegTsFormatError::PesOptionalFieldsTruncated {
-                                    needed: Timestamp33::LEN * 2,
-                                    declared: header_data_len,
-                                });
-                            }
                             let pts = Timestamp33::decode_field(sub, f.pts, 0b0011)?;
                             let dts = Timestamp33::decode_field(sub, f.dts, 0b0001)?;
                             (Some(pts), Some(dts))
                         }
                     };
-                    let extra = if sub.has_remaining() {
-                        sub.bytes(f.extra_optional_bytes, sub.remaining())?
+                    let mut optional_len = usize::from(escr_flag) * 6
+                        + usize::from(es_rate_flag) * 3
+                        + usize::from(dsm_trick_mode_flag)
+                        + usize::from(additional_copy_info_flag)
+                        + usize::from(pes_crc_flag) * 2;
+                    if pes_extension_flag {
+                        let rem = sub.remaining();
+                        let mut peek = vec![0u8; rem];
+                        let copied = sub.peek_up_to(&mut peek);
+                        let ext_pos = optional_len;
+                        if ext_pos >= copied {
+                            return Err(MpegTsFormatError::PesOptionalFieldsTruncated {
+                                needed: min_required_header,
+                                declared: header_data_len,
+                            });
+                        }
+                        let ext_flags = peek[ext_pos];
+                        let mut ext_bytes = 1usize;
+                        if (ext_flags & 0x80) != 0 {
+                            ext_bytes += 16; // PES_private_data
+                        }
+                        if (ext_flags & 0x40) != 0 {
+                            if ext_pos + ext_bytes >= copied {
+                                return Err(MpegTsFormatError::PesOptionalFieldsTruncated {
+                                    needed: required_ts + ext_pos + ext_bytes + 1,
+                                    declared: header_data_len,
+                                });
+                            }
+                            let pack_len = usize::from(peek[ext_pos + ext_bytes]);
+                            ext_bytes += 1 + pack_len;
+                        }
+                        if (ext_flags & 0x20) != 0 {
+                            ext_bytes += 2; // program_packet_sequence_counter
+                        }
+                        if (ext_flags & 0x10) != 0 {
+                            ext_bytes += 2; // P-STD_buffer
+                        }
+                        if (ext_flags & 0x01) != 0 {
+                            if ext_pos + ext_bytes >= copied {
+                                return Err(MpegTsFormatError::PesOptionalFieldsTruncated {
+                                    needed: required_ts + ext_pos + ext_bytes + 1,
+                                    declared: header_data_len,
+                                });
+                            }
+                            let ext2_len = usize::from(peek[ext_pos + ext_bytes] & 0x7F);
+                            ext_bytes += 1 + ext2_len;
+                        }
+                        optional_len += ext_bytes;
+                        if optional_len > sub.remaining() {
+                            return Err(MpegTsFormatError::PesOptionalFieldsTruncated {
+                                needed: required_ts + optional_len,
+                                declared: header_data_len,
+                            });
+                        }
+                    }
+                    let extra = if optional_len > 0 {
+                        sub.bytes(f.extra_optional_bytes, optional_len)?
                     } else {
                         Bytes::new()
                     };
+                    if sub.has_remaining() {
+                        let _stuffing = sub.bytes(f.stuffing_bytes, sub.remaining())?;
+                    }
                     Ok((pts, dts, extra))
                 },
             )?
-        } else if pts_dts_flags != PtsDtsFlags::None {
-            let needed = if pts_dts_flags == PtsDtsFlags::PtsAndDts {
-                Timestamp33::LEN * 2
-            } else {
-                Timestamp33::LEN
-            };
+        } else if min_required_header > 0 {
             return Err(MpegTsFormatError::PesOptionalFieldsTruncated {
-                needed,
+                needed: min_required_header,
                 declared: 0,
             });
         } else {
@@ -440,6 +529,11 @@ impl WireEncode for PesHeader {
                 actual: self.packet_start_code_prefix,
             });
         }
+        if self.pes_packet_length == 0 && !stream_id_is_video(self.stream_id) {
+            return Err(MpegTsFormatError::UnboundedNonVideoPes {
+                stream_id: self.stream_id,
+            });
+        }
         if !stream_id_has_optional_pes_header(self.stream_id) {
             w.transaction(|w| -> MpegTsFormatResult<()> {
                 w.write_slice(&PES_START_CODE_PREFIX);
@@ -448,6 +542,11 @@ impl WireEncode for PesHeader {
                 Ok(())
             })?;
             return Ok(());
+        }
+        if self.pes_scrambling_control > 0x03 {
+            return Err(MpegTsFormatError::FieldOutOfRange(
+                "pes_scrambling_control exceeds 2 bits",
+            ));
         }
         let ts_len = match self.pts_dts_flags {
             PtsDtsFlags::None => 0usize,
@@ -465,17 +564,23 @@ impl WireEncode for PesHeader {
             }
         };
         let min_header_len = ts_len + self.extra_optional_fields.len();
-        let header_data_len = usize::from(self.header_data_len());
-        if header_data_len < min_header_len || header_data_len > usize::from(u8::MAX) {
+        let header_data_len = self.header_data_len_usize();
+        let header_data_len_u8 = u8::try_from(header_data_len).map_err(|_| {
+            MpegTsFormatError::PesOptionalFieldsTruncated {
+                needed: min_header_len,
+                declared: u8::MAX,
+            }
+        })?;
+        if header_data_len < min_header_len {
             return Err(MpegTsFormatError::PesOptionalFieldsTruncated {
                 needed: min_header_len,
-                declared: header_data_len.min(usize::from(u8::MAX)) as u8,
+                declared: header_data_len_u8,
             });
         }
         if self.pes_packet_length != 0 && usize::from(self.pes_packet_length) < 3 + header_data_len
         {
             return Err(MpegTsFormatError::PesHeaderLengthOutOfBounds {
-                header_data_len: header_data_len as u8,
+                header_data_len: header_data_len_u8,
                 packet_len: self.pes_packet_length,
             });
         }
@@ -498,7 +603,7 @@ impl WireEncode for PesHeader {
                 | u8::from(self.pes_extension_flag);
             w.write_u8(b1);
             w.write_u8(b2);
-            w.write_u8(header_data_len as u8);
+            w.write_u8(header_data_len_u8);
             match self.pts_dts_flags {
                 PtsDtsFlags::None => {}
                 PtsDtsFlags::PtsOnly => {

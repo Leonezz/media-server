@@ -4,11 +4,13 @@ use std::time::{Duration, Instant};
 
 use media_core::MediaFrame;
 use mpegts_adapter::{
-    MpegTsAdapterError, MpegTsDemuxConfig, MpegTsMuxConfig, MpegTsMuxer, MpegTsStreamDemuxEngine,
-    ns_to_ts_ticks_mod33,
+    DemuxTraceEvent, MpegTsAdapterError, MpegTsDemuxConfig, MpegTsMuxConfig, MpegTsMuxer,
+    MpegTsStreamDemuxEngine, ns_to_ts_ticks_mod33,
 };
+use mpegts_formats::TS_PACKET_LEN;
 use rtp_formats::{
-    codec::mp2t::{MP2T_CLOCK_RATE, MP2T_STATIC_PT, Mp2tPayload, RtpMp2tPacketizer},
+    codec::mp2t::{MP2T_CLOCK_RATE, MP2T_STATIC_PT, RtpMp2tPacketizer},
+    errors::RtpError,
     packet::{
         RtpTrivialPacket,
         sequencer::{RtpTrivialSequencer, SequencerGapWatchdog},
@@ -20,7 +22,7 @@ use sdp_formats::{
 };
 use tokio_util::bytes::BytesMut;
 
-use crate::errors::{RtpAdapterError, RtpAdapterResult};
+use crate::{errors::RtpAdapterError, sdp::RtpTrackSpec};
 
 /// Validated SDP specification for an RFC 2250 `MP2T` RTP stream (static PT 33 or dynamic PT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,41 +42,11 @@ impl Default for Mp2tRtpSpec {
 
 impl Mp2tRtpSpec {
     pub fn from_sdp_media(media: &SDPMediaDescription) -> Option<Self> {
-        let rtpmap = media.attributes.iter().find_map(|attr| match attr {
-            sdp_formats::attributes::SDPAttribute::RtpMap(map)
-                if map.encoding_name.eq_ignore_ascii_case("MP2T") =>
-            {
-                Some(map)
-            }
-            _ => None,
-        });
-        if let Some(map) = rtpmap {
-            if map.clock_rate != u64::from(MP2T_CLOCK_RATE) || map.encoding_params.is_some() {
-                return None;
-            }
-            if !media
-                .media_line
-                .format
-                .iter()
-                .any(|f| f.parse::<u8>().ok() == Some(map.payload_type))
-            {
-                return None;
-            }
-            return Some(Self {
-                payload_type: map.payload_type,
-                clock_rate: MP2T_CLOCK_RATE,
-            });
-        }
-        // RFC 3551 Table 5: static PT 33 implies MP2T/90000 even without a=rtpmap.
-        if media
-            .media_line
-            .format
-            .iter()
-            .any(|f| f.parse::<u8>().ok() == Some(MP2T_STATIC_PT))
-        {
-            return Some(Self::default());
-        }
-        None
+        let selected = RtpTrackSpec::select_mp2t(media).ok()??;
+        Some(Self {
+            payload_type: selected.map.payload_type,
+            clock_rate: MP2T_CLOCK_RATE,
+        })
     }
 
     pub fn to_sdp_media(self, port: u16) -> SDPMediaDescription {
@@ -160,7 +132,9 @@ pub struct RtpMp2tDemuxBridge {
     payload_type: u8,
     sequencer: RtpTrivialSequencer,
     watchdog: SequencerGapWatchdog,
+    locked_ssrc: Option<u32>,
     expected_seq: Option<u16>,
+    ts_packets_received: u64,
     demux: MpegTsStreamDemuxEngine,
 }
 
@@ -175,7 +149,9 @@ impl RtpMp2tDemuxBridge {
             payload_type,
             sequencer: RtpTrivialSequencer::new_realtime(reorder_capacity),
             watchdog: SequencerGapWatchdog::new(gap_wait),
+            locked_ssrc: None,
             expected_seq: None,
+            ts_packets_received: 0,
             demux: MpegTsStreamDemuxEngine::new(demux_config),
         }
     }
@@ -188,30 +164,63 @@ impl RtpMp2tDemuxBridge {
         &mut self.demux
     }
 
+    pub fn locked_ssrc(&self) -> Option<u32> {
+        self.locked_ssrc
+    }
+
+    pub fn ts_packets_received(&self) -> u64 {
+        self.ts_packets_received
+    }
+
     pub fn next_timeout(&self) -> Option<Instant> {
         self.watchdog.next_timeout()
     }
 
+    /// Push a single RTP/MP2T packet. Packets from a foreign SSRC after locking onto the
+    /// active source are ignored so stray traffic cannot corrupt sequence tracking.
     pub fn push_packet(
         &mut self,
         packet: RtpTrivialPacket,
         now: Instant,
         out: &mut Vec<MediaFrame>,
     ) -> Result<(), BridgeError> {
+        self.push_packet_traced(packet, now, |ev| {
+            if let DemuxTraceEvent::Frame(df) = ev {
+                out.push(df.frame);
+            }
+        })
+    }
+
+    pub fn push_packet_traced<F>(
+        &mut self,
+        packet: RtpTrivialPacket,
+        now: Instant,
+        mut on_event: F,
+    ) -> Result<(), BridgeError>
+    where
+        F: FnMut(DemuxTraceEvent<'_>),
+    {
         if packet.header.payload_type() != self.payload_type {
             return Err(BridgeError::Rtp(
-                rtp_formats::errors::RtpError::UnexpectedPayloadType {
+                RtpError::UnexpectedPayloadType {
                     expected: self.payload_type,
                     received: packet.header.payload_type(),
                 }
                 .into(),
             ));
         }
+        if let Some(locked) = self.locked_ssrc {
+            if packet.header.ssrc != locked {
+                return Ok(());
+            }
+        } else {
+            self.locked_ssrc = Some(packet.header.ssrc);
+        }
         self.sequencer.enqueue(packet)?;
         let ready = self.sequencer.try_dump();
-        self.drain_ready(ready, out)?;
+        self.drain_ready_traced(ready, &mut on_event)?;
         let skipped = self.watchdog.observe_and_poll(now, &mut self.sequencer);
-        self.drain_ready(skipped, out)
+        self.drain_ready_traced(skipped, &mut on_event)
     }
 
     pub fn poll_timeout(
@@ -219,8 +228,23 @@ impl RtpMp2tDemuxBridge {
         now: Instant,
         out: &mut Vec<MediaFrame>,
     ) -> Result<(), BridgeError> {
+        self.poll_timeout_traced(now, |ev| {
+            if let DemuxTraceEvent::Frame(df) = ev {
+                out.push(df.frame);
+            }
+        })
+    }
+
+    pub fn poll_timeout_traced<F>(
+        &mut self,
+        now: Instant,
+        mut on_event: F,
+    ) -> Result<(), BridgeError>
+    where
+        F: FnMut(DemuxTraceEvent<'_>),
+    {
         let skipped = self.watchdog.observe_and_poll(now, &mut self.sequencer);
-        self.drain_ready(skipped, out)
+        self.drain_ready_traced(skipped, &mut on_event)
     }
 
     pub fn finish_eof(&mut self, out: &mut Vec<MediaFrame>) -> Result<(), BridgeError> {
@@ -228,11 +252,22 @@ impl RtpMp2tDemuxBridge {
         Ok(())
     }
 
-    fn drain_ready(
+    pub fn finish_eof_traced<F>(&mut self, on_event: F) -> Result<(), BridgeError>
+    where
+        F: FnMut(DemuxTraceEvent<'_>),
+    {
+        self.demux.finish_eof_traced(on_event)?;
+        Ok(())
+    }
+
+    fn drain_ready_traced<F>(
         &mut self,
         packets: Vec<RtpTrivialPacket>,
-        out: &mut Vec<MediaFrame>,
-    ) -> Result<(), BridgeError> {
+        on_event: &mut F,
+    ) -> Result<(), BridgeError>
+    where
+        F: FnMut(DemuxTraceEvent<'_>),
+    {
         for pkt in packets {
             let seq = pkt.header.sequence_number;
             if let Some(expected) = self.expected_seq
@@ -241,9 +276,27 @@ impl RtpMp2tDemuxBridge {
                 self.demux.notify_discontinuity();
             }
             self.expected_seq = Some(seq.wrapping_add(1));
-            // Validate exact N * 188 byte RFC 2250 payload before feeding the demuxer.
-            let _ = Mp2tPayload::parse(pkt.payload.clone())?;
-            self.demux.push_bytes(&pkt.payload, out)?;
+            if pkt.payload.is_empty() {
+                return Err(BridgeError::Rtp(RtpError::EmptyPayload.into()));
+            }
+            if !pkt.payload.len().is_multiple_of(TS_PACKET_LEN) {
+                return Err(BridgeError::Rtp(
+                    RtpError::payload_field(
+                        "mp2t_payload_len",
+                        pkt.payload.len(),
+                        TS_PACKET_LEN,
+                        (pkt.payload.len() / TS_PACKET_LEN) * TS_PACKET_LEN,
+                    )
+                    .into(),
+                ));
+            }
+            let ts_packets_received = &mut self.ts_packets_received;
+            self.demux.push_bytes_traced(&pkt.payload, |ev| {
+                if matches!(ev, DemuxTraceEvent::Packet(_)) {
+                    *ts_packets_received += 1;
+                }
+                on_event(ev);
+            })?;
         }
         Ok(())
     }
@@ -257,8 +310,8 @@ pub enum BridgeError {
     MpegTs(#[from] MpegTsAdapterError),
 }
 
-impl From<rtp_formats::errors::RtpError> for BridgeError {
-    fn from(value: rtp_formats::errors::RtpError) -> Self {
+impl From<RtpError> for BridgeError {
+    fn from(value: RtpError) -> Self {
         Self::Rtp(RtpAdapterError::Rtp(value))
     }
 }
@@ -271,9 +324,6 @@ impl yams_diagnostics::Diagnostic for BridgeError {
         }
     }
 }
-
-#[allow(dead_code)]
-fn _unused(_: RtpAdapterResult<()>) {}
 
 #[cfg(test)]
 mod tests {
@@ -381,5 +431,61 @@ mod tests {
         }
         demux.finish_eof(&mut out).unwrap();
         assert!(out.iter().any(|f| matches!(f, MediaFrame::Video { .. })));
+    }
+
+    #[test]
+    fn sdp_rejects_conflicting_pt33_and_bridge_isolates_ssrc_and_counts_ts_packets() {
+        let conflicting = SDPMediaDescription {
+            media_line: SDPMediaLine {
+                media_type: SDPMediaType::Video,
+                port: SDPRangedPort {
+                    port: 5004,
+                    range: None,
+                },
+                protocol: SDPMediaProtocol::RtpAvp,
+                format: vec!["33".to_owned()],
+            },
+            attributes: vec![sdp_formats::attributes::SDPAttribute::RtpMap(RtpMap {
+                payload_type: 33,
+                encoding_name: "H264".to_owned(),
+                clock_rate: 90_000,
+                encoding_params: None,
+            })],
+            ..SDPMediaDescription::default()
+        };
+        assert_eq!(Mp2tRtpSpec::from_sdp_media(&conflicting), None);
+
+        // SSRC lock ignores foreign SSRC and counts true TS packets (3 per datagram here so streaming stride locks).
+        let mut null_three = BytesMut::new();
+        for cc in 0..3u8 {
+            let pkt = mpegts_formats::TsPacket::null_packet(cc);
+            wire_codec::WireEncode::encode(&pkt, &mut wire_codec::ByteWriter::new(&mut null_three))
+                .unwrap();
+        }
+        let payload = null_three.freeze();
+        let make_rtp = |ssrc: u32, seq: u16| {
+            let mut hdr = rtp_formats::header::RtpHeader::default();
+            hdr.set_payload_type(
+                rtp_formats::header::PayloadType::try_from(MP2T_STATIC_PT).unwrap(),
+            );
+            hdr.ssrc = ssrc;
+            hdr.sequence_number = seq;
+            RtpTrivialPacket::new(hdr, payload.clone()).with_padding(0)
+        };
+        let mut bridge = RtpMp2tDemuxBridge::new(
+            MP2T_STATIC_PT,
+            16,
+            Duration::from_millis(20),
+            MpegTsDemuxConfig::default(),
+        );
+        let now = Instant::now();
+        bridge
+            .push_packet(make_rtp(0x1111, 1), now, &mut Vec::new())
+            .unwrap();
+        bridge
+            .push_packet(make_rtp(0x2222, 99), now, &mut Vec::new())
+            .unwrap();
+        assert_eq!(bridge.locked_ssrc(), Some(0x1111));
+        assert_eq!(bridge.ts_packets_received(), 3);
     }
 }

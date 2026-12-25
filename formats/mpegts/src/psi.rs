@@ -103,6 +103,12 @@ impl TsDescriptor {
 
     fn decode_from<C: ByteCursor>(c: &mut C) -> MpegTsFormatResult<Self> {
         let f = Self::F;
+        if c.remaining() < 2 {
+            return Err(MpegTsFormatError::DescriptorLengthOutOfBounds {
+                declared: 0,
+                remaining: c.remaining(),
+            });
+        }
         let descriptor_tag = c.u8(f.descriptor_tag)?;
         let remaining_after_len = c.remaining().saturating_sub(1);
         let len = c.try_map_u8(f.descriptor_length, |declared| {
@@ -124,8 +130,14 @@ impl TsDescriptor {
 
     fn write_bytes(&self, w: &mut ByteWriter<'_>) -> MpegTsFormatResult<()> {
         let _ = self.encoded_len()?;
+        let len = u8::try_from(self.data.len()).map_err(|_| {
+            MpegTsFormatError::DescriptorLengthOutOfBounds {
+                declared: u8::MAX,
+                remaining: self.data.len(),
+            }
+        })?;
         w.write_u8(self.descriptor_tag);
-        w.write_u8(self.data.len() as u8);
+        w.write_u8(len);
         w.write_slice(&self.data);
         Ok(())
     }
@@ -145,6 +157,7 @@ pub struct PatProgram {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "mpegts_pat")]
 #[wire_scope(section_flags)]
+#[wire_scope(body)]
 #[wire_scope(version_flags)]
 #[wire_scope(program)]
 #[wire_scope(program_bits)]
@@ -167,7 +180,11 @@ pub struct PatSection {
 }
 
 impl PatSection {
-    pub fn new(transport_stream_id: u16, version_number: u8, programs: Vec<PatProgram>) -> Self {
+    pub fn new(
+        transport_stream_id: u16,
+        version_number: u8,
+        programs: Vec<PatProgram>,
+    ) -> MpegTsFormatResult<Self> {
         let mut section = Self {
             table_id: table_id::PAT,
             transport_stream_id,
@@ -178,16 +195,22 @@ impl PatSection {
             programs,
             crc32: 0,
         };
-        section.crc32 = section.compute_crc32();
-        section
+        section.crc32 = section.compute_crc32()?;
+        Ok(section)
     }
 
-    pub fn compute_crc32(&self) -> u32 {
+    pub fn compute_crc32(&self) -> MpegTsFormatResult<u32> {
+        let section_length = PSI_HEADER_AFTER_LEN + self.programs.len() * 4 + CRC_LEN;
+        if section_length > usize::from(MAX_PAT_PMT_SECTION_LEN) {
+            return Err(MpegTsFormatError::SectionLengthOutOfBounds {
+                declared: section_length.min(usize::from(u16::MAX)) as u16,
+                max: MAX_PAT_PMT_SECTION_LEN,
+            });
+        }
         let mut buf = BytesMut::with_capacity(8 + self.programs.len() * 4);
-        let section_length = (PSI_HEADER_AFTER_LEN + self.programs.len() * 4 + CRC_LEN) as u16;
         let mut w = ByteWriter::new(&mut buf);
         w.write_u8(self.table_id);
-        w.write_u16_be(0xB000 | (section_length & 0x0FFF));
+        w.write_u16_be(0xB000 | (section_length as u16));
         w.write_u16_be(self.transport_stream_id);
         w.write_u8(
             0xC0 | ((self.version_number & 0x1F) << 1) | u8::from(self.current_next_indicator),
@@ -198,10 +221,8 @@ impl PatSection {
             w.write_u16_be(prog.program_number);
             w.write_u16_be(0xE000 | prog.pid.get());
         }
-        crc32_mpeg2(&buf)
+        Ok(crc32_mpeg2(&buf))
     }
-
-    // Unused helper kept out; inline verification uses raw_without_crc directly.
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -296,7 +317,7 @@ impl WireInspect for PatSection {
             section_number,
             last_section_number,
             programs,
-        ) = c.sub_bytes(f.programs, body_len, |sub| -> MpegTsFormatResult<_> {
+        ) = c.sub_bytes(f.body, body_len, |sub| -> MpegTsFormatResult<_> {
             let ts_id = sub.u16_be(f.transport_stream_id)?;
             let (version, current_next) =
                 sub.msb_fields::<1, _, _, _, _>(f.version_flags, |b| {
@@ -342,12 +363,6 @@ impl WireInspect for PatSection {
                 programs,
             ))
         })?;
-        // Compute expected CRC from exact wire bytes by checking against the reconstructed header+body.
-        // Wait: preserve exact reserved bits if a stream clears reserved bits to 0 by reading the raw section?
-        // ISO/IEC 13818-1 sets reserved bits to 1. We can compute CRC directly over the raw prefix in `decode_pat_section_checked`
-        // when inspecting raw bytes, AND compute CRC in `decode_wire` using canonical `compute_crc32()` — wait!
-        // What if a valid FFmpeg stream has non-canonical reserved bits? Check via `peek_up_to` before reading?
-        // Even better: use `PatSection::verify_crc_raw` when we have the slice, OR peek raw bytes inside `decode_wire_raw`!
         let mut pat = Self {
             table_id,
             transport_stream_id,
@@ -360,7 +375,7 @@ impl WireInspect for PatSection {
         };
         let calculated = match raw_without_crc {
             Some(ref raw) => crc32_mpeg2(raw),
-            None => pat.compute_crc32(),
+            None => pat.compute_crc32()?,
         };
         pat.crc32 = c.try_map_u32_be(f.crc32, |expected| {
             if expected == calculated {
@@ -395,7 +410,7 @@ impl WireEncode for PatSection {
                 max: MAX_PAT_PMT_SECTION_LEN,
             });
         }
-        let crc = self.compute_crc32();
+        let crc = self.compute_crc32()?;
         w.transaction(|w| -> MpegTsFormatResult<()> {
             w.write_u8(self.table_id);
             w.write_u16_be(0xB000 | (body_len as u16));
@@ -702,6 +717,11 @@ impl WireInspect for PmtSection {
             let mut streams = Vec::new();
             let mut stream_idx = 0u32;
             while sub.has_remaining() {
+                if sub.remaining() < 5 {
+                    return Err(MpegTsFormatError::SectionTrailingBytes {
+                        remaining: sub.remaining(),
+                    });
+                }
                 let stream = sub.scope_indexed(
                     f.stream,
                     stream_idx,

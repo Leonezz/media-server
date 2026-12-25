@@ -414,12 +414,14 @@ impl HlsPullEngine {
             .retain(|step| !change_audio && step.role() == Some(HlsTrackRole::Audio));
         std::mem::swap(&mut primary.track.demux, &mut self.primary.demux);
         self.primary = primary.track;
+        self.primary.demux.reset_transport();
         self.commit_plan(primary.plan);
         if change_audio {
             self.audio = audio.map(|mut audio| {
                 if let Some(old) = &mut self.audio {
                     std::mem::swap(&mut audio.track.demux, &mut old.demux);
                 }
+                audio.track.demux.reset_transport();
                 self.commit_plan(audio.plan);
                 audio.track
             });

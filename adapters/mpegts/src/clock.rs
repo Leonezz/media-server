@@ -9,6 +9,9 @@ pub const TS_TIMESCALE: u64 = 90_000;
 pub const PCR_TIMESCALE: u64 = 27_000_000;
 pub const MODULO_33: i128 = 1i128 << 33;
 pub const HALF_MODULO_33: i128 = 1i128 << 32;
+const SUB_SAMPLE_TOLERANCE_TICKS: i128 = 90; // 1 ms at 90 kHz
+const SUB_SAMPLE_TOLERANCE_NS: i128 = 1_000_000; // 1 ms
+const MAX_NEGATIVE_PREROLL_NS: i128 = 2_000_000_000; // 2 s
 
 /// Signed difference `(a - b)` modulo `2^33`, mapped into `[-2^32, 2^32)`.
 #[inline]
@@ -41,8 +44,13 @@ pub fn ns_to_pcr(ns: u64, base_pcr_27m: u64) -> Pcr {
 }
 
 /// Convert relative 90 kHz ticks to nanoseconds using checked `i128` arithmetic.
+/// Rejects negative values beyond 1 ms sub-sample rounding tolerance instead of
+/// flattening distinct preroll frames to `0`.
 #[inline]
 pub fn ticks_to_ns_u64(rel_ticks: i128) -> MpegTsAdapterResult<u64> {
+    if rel_ticks < -SUB_SAMPLE_TOLERANCE_TICKS {
+        return Err(MpegTsAdapterError::TimestampOutOfRange);
+    }
     if rel_ticks < 0 {
         return Ok(0);
     }
@@ -87,6 +95,14 @@ impl TsClockUnwrapper {
         self.origin_ticks
     }
 
+    pub fn set_origin_ticks(&mut self, origin: i128) {
+        if self.origin_ticks.is_none() {
+            self.origin_ticks = Some(origin);
+            self.last_ticks = Some(origin);
+            self.anchored = true;
+        }
+    }
+
     pub fn latest_pcr(&self) -> Option<Pcr> {
         self.latest_pcr
     }
@@ -125,6 +141,28 @@ impl TsClockUnwrapper {
             self.origin_ticks = Some(origin);
             self.last_ticks = other.last_ticks.or(Some(origin));
             self.anchored = true;
+        }
+    }
+
+    /// Unwrap a single 33-bit timestamp into absolute ticks without rejecting negative
+    /// preroll offsets relative to `origin_ticks`.
+    pub fn unwrap_abs_ticks(&mut self, ts: Timestamp33) -> i128 {
+        let raw = ts.get();
+        match (self.origin_ticks, self.last_ticks) {
+            (None, _) | (_, None) => {
+                let abs = i128::from(raw);
+                self.origin_ticks = Some(abs);
+                self.last_ticks = Some(abs);
+                self.anchored = true;
+                abs
+            }
+            (Some(_), Some(prev)) => {
+                let prev_mod = prev.rem_euclid(MODULO_33) as u64;
+                let delta = signed_mod33_diff(raw, prev_mod);
+                let abs = prev + delta;
+                self.last_ticks = Some(abs);
+                abs
+            }
         }
     }
 
@@ -172,12 +210,14 @@ impl TsClockUnwrapper {
 
     /// Unwrap an audio sample anchored at an unwrapped PES PTS tick value plus `sample_offset`
     /// samples at `sample_rate` Hz (eliminating cumulative rounding drift across multi-frame PES).
-    pub fn audio_sample_ns(
+    /// Returns `Ok(None)` for bounded pre-origin preroll samples (`[-2 s, -1 ms)`) so callers
+    /// skip them cleanly instead of flattening multiple frames onto timestamp `0`.
+    pub fn audio_sample_ns_opt(
         &self,
         pes_pts_abs_ticks: i128,
         sample_offset: u64,
         sample_rate: u32,
-    ) -> MpegTsAdapterResult<(u64, u64)> {
+    ) -> MpegTsAdapterResult<Option<(u64, u64)>> {
         let origin = self.origin_ticks.unwrap_or(pes_pts_abs_ticks);
         let rate = i128::from(sample_rate.max(1));
         let base_ns = (pes_pts_abs_ticks - origin)
@@ -191,11 +231,29 @@ impl TsClockUnwrapper {
         let ns_i128 = base_ns
             .checked_add(offset_ns)
             .ok_or(MpegTsAdapterError::TimestampOutOfRange)?;
+        if ns_i128 < -MAX_NEGATIVE_PREROLL_NS {
+            return Err(MpegTsAdapterError::TimestampOutOfRange);
+        }
+        if ns_i128 < -SUB_SAMPLE_TOLERANCE_NS {
+            return Ok(None);
+        }
         let ns =
             u64::try_from(ns_i128.max(0)).map_err(|_| MpegTsAdapterError::TimestampOutOfRange)?;
         let ticks_rel = (pes_pts_abs_ticks - origin)
             .saturating_add(i128::from(sample_offset) * i128::from(TS_TIMESCALE) / rate);
         let ticks_u64 = u64::try_from(ticks_rel.max(0)).unwrap_or(0);
-        Ok((ns, ticks_u64))
+        Ok(Some((ns, ticks_u64)))
+    }
+
+    /// Unwrap an audio sample anchored at an unwrapped PES PTS tick value plus `sample_offset`
+    /// samples at `sample_rate` Hz. Rejects preroll more than 1 ms before `origin_ticks`.
+    pub fn audio_sample_ns(
+        &self,
+        pes_pts_abs_ticks: i128,
+        sample_offset: u64,
+        sample_rate: u32,
+    ) -> MpegTsAdapterResult<(u64, u64)> {
+        self.audio_sample_ns_opt(pes_pts_abs_ticks, sample_offset, sample_rate)?
+            .ok_or(MpegTsAdapterError::TimestampOutOfRange)
     }
 }

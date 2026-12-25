@@ -10,7 +10,9 @@ use crate::video::{Bindings, Framing};
 use dash_formats::mpd::Mpd;
 use flv_formats::tag::{FLVTag, flv_tag_body::FLVTagBody};
 use hls_formats::playlist::HlsPlaylist;
-use mpegts_formats::{M2tsPacket, OpusAudioHeader, PatSection, PesHeader, PmtSection, TsPacket};
+use mpegts_formats::{
+    M2tsPacket, OpusAudioHeader, PatSection, PesHeader, PmtSection, Ts204Packet, TsPacket,
+};
 use rtp_formats::{
     codec::{
         framed_audio::MpaPayload,
@@ -265,6 +267,9 @@ fn inspect_builtin(
         }
         crate::targets::M2TS_PACKET => {
             from_report(&slice, M2tsPacket::inspect_bytes(slice.clone()))
+        }
+        crate::targets::TS204_PACKET => {
+            from_report(&slice, Ts204Packet::inspect_bytes(slice.clone()))
         }
         crate::targets::MPEGTS_PAT => from_report(&slice, PatSection::inspect_bytes(slice.clone())),
         crate::targets::MPEGTS_PMT => from_report(&slice, PmtSection::inspect_bytes(slice.clone())),

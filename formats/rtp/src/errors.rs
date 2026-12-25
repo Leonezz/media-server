@@ -225,6 +225,9 @@ pub enum RtpError {
     #[cfg(feature = "media-types")]
     #[error("unsupported audio codec for rtp: {0:?}")]
     UnsupportedAudioCodec(AudioCodecCommon),
+    #[cfg(feature = "codecs")]
+    #[error("MPEG-TS format error: {0}")]
+    MpegTs(#[from] mpegts_formats::MpegTsFormatError),
 }
 
 impl RtpError {
@@ -392,6 +395,8 @@ impl Diagnostic for RtpError {
             Self::UnsupportedVideoCodec(_) => reason!("rtp.unsupported_video"),
             #[cfg(feature = "media-types")]
             Self::UnsupportedAudioCodec(_) => reason!("rtp.unsupported_audio"),
+            #[cfg(feature = "codecs")]
+            Self::MpegTs(ref e) => return e.diagnostic(),
         })
     }
 }

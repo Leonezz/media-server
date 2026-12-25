@@ -32,6 +32,9 @@ pub enum MpegTsClientError {
     #[error("invalid MPEG-TS target URL: {0}")]
     InvalidUrl(&'static str),
 
+    #[error("invalid MPEG-TS client configuration: {0}")]
+    InvalidConfig(&'static str),
+
     #[error("read idle timeout after {0:?}")]
     ReadIdleTimeout(Duration),
 
@@ -54,6 +57,7 @@ impl Diagnostic for MpegTsClientError {
             Self::Rtp(ref e) => return e.diagnostic(),
             Self::Bridge(ref e) => return e.diagnostic(),
             Self::InvalidUrl(_) => reason!("mpegts_client.invalid_url"),
+            Self::InvalidConfig(_) => reason!("mpegts_client.invalid_config"),
             Self::ReadIdleTimeout(d) => {
                 reason!(
                     "mpegts_client.read_idle_timeout",

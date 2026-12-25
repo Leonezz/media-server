@@ -441,3 +441,104 @@ async fn live_ts_hls_handles_ext_x_skip_delta_and_missing_segment_policy() {
     assert_eq!(report.segments_skipped, 1);
     assert!(recovered.iter().any(|f| f.frame.is_video_key_frame()));
 }
+
+#[tokio::test]
+async fn p1_4_and_p1_7_ordered_truncation_and_split_av_ts_origin_sync() {
+    // 1. Ordered mode rejects truncated trailing bytes on .ts segment.
+    let mut truncated_seg = mux_av_segment(0, true, true);
+    truncated_seg.truncate(truncated_seg.len() - 17);
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/trunc.m3u8".to_owned(),
+        (
+            "application/vnd.apple.mpegurl".to_owned(),
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nseg.ts\n#EXT-X-ENDLIST\n"
+                .as_bytes()
+                .to_vec(),
+        ),
+    );
+    routes.insert(
+        "/seg.ts".to_owned(),
+        ("video/mp2t".to_owned(), truncated_seg),
+    );
+
+    // 2. Split A+V .ts HLS without EXT-X-MAP aligns audio offset 200ms after video start.
+    let video_seg = mux_av_segment(1_000_000_000, true, false);
+    let audio_seg = mux_av_segment(1_200_000_000, false, true);
+    routes.insert("/v0.ts".to_owned(), ("video/mp2t".to_owned(), video_seg));
+    routes.insert("/a0.ts".to_owned(), ("video/mp2t".to_owned(), audio_seg));
+    routes.insert(
+        "/video.m3u8".to_owned(),
+        (
+            "application/vnd.apple.mpegurl".to_owned(),
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nv0.ts\n#EXT-X-ENDLIST\n"
+                .as_bytes()
+                .to_vec(),
+        ),
+    );
+    routes.insert(
+        "/audio.m3u8".to_owned(),
+        (
+            "application/vnd.apple.mpegurl".to_owned(),
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\na0.ts\n#EXT-X-ENDLIST\n"
+                .as_bytes()
+                .to_vec(),
+        ),
+    );
+    routes.insert(
+        "/master.m3u8".to_owned(),
+        (
+            "application/vnd.apple.mpegurl".to_owned(),
+            "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"main\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=500000,AUDIO=\"aud\"\nvideo.m3u8\n"
+                .as_bytes()
+                .to_vec(),
+        ),
+    );
+    let base = serve_routes(routes).await;
+
+    let (mut sink, _rx) = frame_channel(32);
+    let err = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+        session: SessionOptions::ordered(),
+        low_latency: false,
+        read_idle_timeout: Duration::from_secs(2),
+        ..Default::default()
+    })
+    .pull(&base.join("/trunc.m3u8").unwrap(), &mut sink, None)
+    .await;
+    assert!(
+        err.is_err(),
+        "ordered mode must reject truncated .ts segment"
+    );
+
+    let (mut sink, rx) = frame_channel(32);
+    HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+        session: SessionOptions::ordered(),
+        low_latency: false,
+        read_idle_timeout: Duration::from_secs(2),
+        ..Default::default()
+    })
+    .pull(&base.join("/master.m3u8").unwrap(), &mut sink, None)
+    .await
+    .unwrap();
+    drop(sink);
+    let frames: Vec<_> = rx.collect().await;
+    let first_video_dts = frames
+        .iter()
+        .find_map(|f| match &f.frame {
+            MediaFrame::Video { frame_info, .. } => Some(frame_info.timestamp.dts()),
+            _ => None,
+        })
+        .expect("video frame");
+    let first_audio_ts = frames
+        .iter()
+        .find_map(|f| match &f.frame {
+            MediaFrame::Audio { frame_info, .. } => Some(frame_info.timestamp_nano),
+            _ => None,
+        })
+        .expect("audio frame");
+    assert_eq!(first_video_dts, 0);
+    assert_eq!(
+        first_audio_ts, 200_000_000,
+        "companion audio .ts must preserve 200 ms offset relative to video without EXT-X-MAP"
+    );
+}

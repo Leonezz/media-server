@@ -89,6 +89,15 @@ pub enum MpegTsAdapterError {
         max_bytes: usize,
     },
 
+    #[error("TS packet payload ({bytes} bytes) exceeds total demux buffer budget ({max_bytes})")]
+    TotalBufferBudgetExceeded { bytes: usize, max_bytes: usize },
+
+    #[error("TS transport error indicator set on PID {pid:#06x}")]
+    TransportError { pid: u16 },
+
+    #[error("scrambled MPEG-TS stream is not supported on PID {pid:#06x}")]
+    ScrambledStreamUnsupported { pid: u16 },
+
     #[error("MPEG-TS timestamp arithmetic overflow or out of range")]
     TimestampOutOfRange,
 
@@ -152,6 +161,13 @@ impl Diagnostic for MpegTsAdapterError {
                 bytes,
                 max_bytes,
             } => reason!("mpegts.psi_byte_budget", pid, bytes, max_bytes),
+            Self::TotalBufferBudgetExceeded { bytes, max_bytes } => {
+                reason!("mpegts.total_buffer_budget", bytes, max_bytes)
+            }
+            Self::TransportError { pid } => reason!("mpegts.transport_error", pid),
+            Self::ScrambledStreamUnsupported { pid } => {
+                reason!("mpegts.scrambled_unsupported", pid)
+            }
             Self::TimestampOutOfRange => reason!("mpegts.timestamp_out_of_range"),
             Self::TruncatedAtEof {
                 pid,

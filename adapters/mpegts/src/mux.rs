@@ -162,18 +162,21 @@ pub struct MpegTsMuxer {
 
 impl MpegTsMuxer {
     pub fn new(config: MpegTsMuxConfig) -> MpegTsAdapterResult<Self> {
-        if config.pmt_pid == Pid::PAT
+        if config.program_number == 0 {
+            return Err(MpegTsAdapterError::InvalidConfig(
+                "program_number must be non-zero (0 is reserved for NIT)",
+            ));
+        }
+        let is_reserved = |pid: Pid| pid.get() <= 0x000F || pid == Pid::NULL;
+        if is_reserved(config.pmt_pid)
+            || is_reserved(config.video_pid)
+            || is_reserved(config.audio_pid)
             || config.pmt_pid == config.video_pid
             || config.pmt_pid == config.audio_pid
             || config.video_pid == config.audio_pid
-            || config.video_pid == Pid::PAT
-            || config.audio_pid == Pid::PAT
-            || config.pmt_pid == Pid::NULL
-            || config.video_pid == Pid::NULL
-            || config.audio_pid == Pid::NULL
         {
             return Err(MpegTsAdapterError::InvalidConfig(
-                "PAT, PMT, video, and audio PIDs must be distinct non-null PIDs",
+                "PMT, video, and audio PIDs must be distinct non-reserved PIDs (0x0010..=0x1FFE)",
             ));
         }
         Ok(Self {
@@ -203,12 +206,26 @@ impl MpegTsMuxer {
     }
 
     /// Mux one [`MediaFrame`] into zero or more 188-byte TS packets appended to `out`.
+    /// Transactional: on error, `out` and all muxer state remain unchanged.
     pub fn push_frame(
         &mut self,
         frame: &MediaFrame,
         out: &mut BytesMut,
     ) -> MpegTsAdapterResult<()> {
-        match frame {
+        let out_checkpoint = out.len();
+        let saved_pat_cc = self.pat_cc;
+        let saved_pmt_cc = self.pmt_cc;
+        let saved_video_cc = self.video_cc;
+        let saved_audio_cc = self.audio_cc;
+        let saved_pmt_version = self.pmt_version;
+        let saved_psi_dirty = self.psi_dirty;
+        let saved_last_psi_ns = self.last_psi_ns;
+        let saved_last_pcr_ns = self.last_pcr_ns;
+        let saved_video = self.video.clone();
+        let saved_audio = self.audio.clone();
+        let saved_emitted_opus_trim = self.emitted_opus_trim;
+
+        let res = match frame {
             MediaFrame::VideoConfig { config, .. } => self.update_video_config(config),
             MediaFrame::AudioConfig { config, .. } => self.update_audio_config(config),
             MediaFrame::Video {
@@ -227,7 +244,22 @@ impl MpegTsMuxer {
                 payload,
             } => self.mux_audio(frame_info.codec_id, frame_info.timestamp_nano, payload, out),
             MediaFrame::Metadata { .. } => Ok(()),
+        };
+        if res.is_err() {
+            out.truncate(out_checkpoint);
+            self.pat_cc = saved_pat_cc;
+            self.pmt_cc = saved_pmt_cc;
+            self.video_cc = saved_video_cc;
+            self.audio_cc = saved_audio_cc;
+            self.pmt_version = saved_pmt_version;
+            self.psi_dirty = saved_psi_dirty;
+            self.last_psi_ns = saved_last_psi_ns;
+            self.last_pcr_ns = saved_last_pcr_ns;
+            self.video = saved_video;
+            self.audio = saved_audio;
+            self.emitted_opus_trim = saved_emitted_opus_trim;
         }
+        res
     }
 
     fn update_video_config(&mut self, config: &VideoConfig) -> MpegTsAdapterResult<()> {
@@ -389,7 +421,7 @@ impl MpegTsMuxer {
                 program_number: self.config.program_number,
                 pid: self.config.pmt_pid,
             }],
-        );
+        )?;
         let pcr_pid = if self.video.is_some() {
             self.config.video_pid
         } else {
@@ -764,7 +796,10 @@ impl MpegTsMuxer {
             other => return Err(MpegTsAdapterError::UnsupportedAudioCodec(other)),
         };
 
-        let _ = self.audio.as_ref().map(|a| a.pes_stream_id());
+        let pes_id = self
+            .audio
+            .as_ref()
+            .map_or(pes_id, AudioTrackState::pes_stream_id);
         self.maybe_emit_psi(ts_ns, false, out)?;
         let pts = ns_to_ts_ticks_mod33(ts_ns, self.config.base_timestamp_ticks);
         let pcr = self
@@ -843,7 +878,7 @@ fn emit_pes(
     out: &mut BytesMut,
 ) -> MpegTsAdapterResult<()> {
     let header =
-        PesHeader::with_timestamps(pes_stream_id, payload.len(), Some(pts), dts, data_alignment);
+        PesHeader::with_timestamps(pes_stream_id, payload.len(), Some(pts), dts, data_alignment)?;
     let mut pes = BytesMut::with_capacity(header.encoded_len() + payload.len());
     header.encode(&mut ByteWriter::new(&mut pes))?;
     pes.extend_from_slice(payload);

@@ -180,7 +180,7 @@ fn resolve_kind(
                     "HTTP URLs require an explicit protocol (--protocol / --out-protocol: whip or cmaf)".into(),
                 )),
                 Direction::Pull => Err(ClientError::InvalidArgument(
-                    "HTTP URLs require an explicit protocol (--protocol / --in-protocol: httpflv, httpfmp4, hls, dash, or whep)".into(),
+                    "HTTP URLs require an explicit protocol (--protocol / --in-protocol: httpflv, httpfmp4, httpts, hls, dash, or whep)".into(),
                 )),
             };
         }
@@ -190,7 +190,7 @@ fn resolve_kind(
                     "HTTPS URLs require an explicit protocol (--protocol / --out-protocol: whip, cmaf, or moq-wt)".into(),
                 )),
                 Direction::Pull => Err(ClientError::InvalidArgument(
-                    "HTTPS URLs require an explicit protocol (--protocol / --in-protocol: httpflv, httpfmp4, hls, dash, whep, or moq-wt)".into(),
+                    "HTTPS URLs require an explicit protocol (--protocol / --in-protocol: httpflv, httpfmp4, httpts, hls, dash, whep, or moq-wt)".into(),
                 )),
             };
         }

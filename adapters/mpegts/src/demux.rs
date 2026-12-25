@@ -29,6 +29,7 @@ use codec_h264::{
 use codec_hevc::{
     hvcc::HevcDecoderConfigurationRecord,
     nalu::{HevcNalUnit, HevcNaluType},
+    params::{HevcPps, HevcSps, HevcVps},
 };
 use codec_mp3::{Mp3Frame, Mp3Header};
 use codec_opus::{
@@ -38,11 +39,12 @@ use codec_opus::{
 use media_core::MediaFrame;
 use mpegts_formats::{
     M2tsPacket, OpusAudioHeader, PatSection, Pcr, PesHeader, Pid, PmtSection, PmtStream,
-    TS_PACKET_LEN, TsPacket, TsPacketStride, detect_ts_stride, find_sync_offset,
-    psi_section_total_len, stream_type, strip_psi_pointer, verify_psi_crc_raw,
+    ScramblingControl, TS_204_PACKET_LEN, Ts204Packet, TsPacket, TsPacketStride, detect_ts_stride,
+    detect_ts_stride_streaming, find_sync_offset, psi_section_total_len, stream_type,
+    strip_psi_pointer, verify_psi_crc_raw,
 };
 use smallvec::SmallVec;
-use wire_codec::{ByteReader, WireDecode, WireFrame};
+use wire_codec::{BitRead, RbspBitReader, WireDecode, WireFrame};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
@@ -67,6 +69,8 @@ pub struct MpegTsDemuxConfig {
     pub max_pes_packets: usize,
     /// Maximum bytes buffered per in-progress PSI section.
     pub max_psi_section_bytes: usize,
+    /// Global byte budget across input staging, PSI assemblers, PES buffers, and audio states.
+    pub max_total_buffered_bytes: usize,
     /// Select a specific MPEG-TS program number (`None` picks the first non-NIT program).
     pub program_number: Option<u16>,
     /// Policy on unexpected per-PID continuity counter jumps.
@@ -83,6 +87,7 @@ impl Default for MpegTsDemuxConfig {
             max_pes_bytes: 16 * 1024 * 1024,
             max_pes_packets: 95_000,
             max_psi_section_bytes: 4096,
+            max_total_buffered_bytes: 32 * 1024 * 1024,
             program_number: None,
             cc_policy: CcDiscontinuityPolicy::DropPesAndRecover,
             resync_on_sync_loss: true,
@@ -90,6 +95,9 @@ impl Default for MpegTsDemuxConfig {
         }
     }
 }
+
+/// Maximum size of a PES header (6B prefix + 3B flags/len + 255B header_data_length).
+const MAX_PES_HEADER_BYTES: usize = 9 + u8::MAX as usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamCodec {
@@ -180,13 +188,15 @@ pub fn sub_slices_in_payload(
     out
 }
 
-/// Metadata emitted for each decoded 188-byte TS packet.
+/// Metadata emitted for each decoded TS/M2TS/TS204 packet, carrying zero-copy original wire bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DemuxedTsPacket {
     pub packet_seq: u64,
-    /// Byte offset of this packet's 188-byte TS frame (or 192-byte M2TS frame) in the input stream.
+    /// Byte offset of this packet's frame (188B TS, 192B M2TS, or 204B TS204) in the input stream.
     pub stream_offset: u64,
     pub stride: TsPacketStride,
+    /// Exact original packet bytes as received on the wire (188, 192, or 204 bytes).
+    pub raw: Bytes,
     pub packet: TsPacket,
     pub discontinuity: bool,
     pub arrival_time_stamp: Option<u32>,
@@ -303,9 +313,20 @@ impl PsiAssembler {
 }
 
 #[derive(Debug)]
+enum PesState {
+    Header {
+        buf: BytesMut,
+        slices: Vec<PacketSliceRef>,
+    },
+    Body {
+        header: PesHeader,
+        declared_payload_len: Option<usize>,
+    },
+}
+
+#[derive(Debug)]
 struct PesBuffer {
-    header: PesHeader,
-    declared_payload_len: Option<usize>,
+    state: PesState,
     bytes: BytesMut,
     packet_seqs: SmallVec<[u64; 8]>,
     pes_header_ref: Option<PacketSliceRef>,
@@ -319,6 +340,36 @@ impl PesBuffer {
     fn push_packet_ref(&mut self, seq: u64) {
         if self.packet_seqs.last() != Some(&seq) {
             self.packet_seqs.push(seq);
+        }
+    }
+
+    fn buffered_len(&self) -> usize {
+        match &self.state {
+            PesState::Header { buf, .. } => buf.len() + self.bytes.len(),
+            PesState::Body { .. } => self.bytes.len(),
+        }
+    }
+
+    fn is_incomplete(&self) -> bool {
+        match &self.state {
+            PesState::Header { .. } => true,
+            PesState::Body {
+                declared_payload_len,
+                ..
+            } => declared_payload_len.is_some_and(|declared| self.bytes.len() < declared),
+        }
+    }
+
+    fn is_complete_for_flush(&self) -> bool {
+        match &self.state {
+            PesState::Header { .. } => false,
+            PesState::Body {
+                declared_payload_len,
+                ..
+            } => {
+                declared_payload_len.is_none_or(|declared| self.bytes.len() == declared)
+                    && !self.bytes.is_empty()
+            }
         }
     }
 }
@@ -442,6 +493,9 @@ impl AudioStreamState {
         for (off, abs) in self.pts_markers.drain(..) {
             if off >= count {
                 next.push((off - count, abs));
+            } else if off > 0 {
+                // Clamp mid-frame PES PTS markers to offset 0 so the next frame keeps its anchor.
+                next.push((0, abs));
             }
         }
         self.pts_markers = next;
@@ -469,6 +523,7 @@ pub struct MpegTsStreamDemuxEngine {
     cc_trackers: HashMap<u16, CcTracker>,
     cc_discontinuities: u64,
     sync_losses: u64,
+    in_sync: bool,
     discontinuity_pending: bool,
     pat_asm: PsiAssembler,
     pmt_asm: PsiAssembler,
@@ -502,6 +557,7 @@ impl MpegTsStreamDemuxEngine {
             cc_trackers: HashMap::new(),
             cc_discontinuities: 0,
             sync_losses: 0,
+            in_sync: true,
             discontinuity_pending: false,
             pat_asm: PsiAssembler::default(),
             pmt_asm: PsiAssembler::default(),
@@ -542,6 +598,53 @@ impl MpegTsStreamDemuxEngine {
         self.input.len()
     }
 
+    pub fn total_buffered_bytes(&self) -> usize {
+        let pes_bytes: usize = self.pes_buffers.values().map(PesBuffer::buffered_len).sum();
+        let audio_bytes: usize = self.audio_states.values().map(|a| a.buf.len()).sum();
+        self.input
+            .len()
+            .saturating_add(self.pat_asm.buf.len())
+            .saturating_add(self.pmt_asm.buf.len())
+            .saturating_add(pes_bytes)
+            .saturating_add(audio_bytes)
+    }
+
+    fn check_total_budget(&self, extra: usize) -> MpegTsAdapterResult<()> {
+        let total = self.total_buffered_bytes().saturating_add(extra);
+        if total > self.config.max_total_buffered_bytes {
+            return Err(MpegTsAdapterError::TotalBufferBudgetExceeded {
+                bytes: total,
+                max_bytes: self.config.max_total_buffered_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn is_tracked_pid(&self, pid: Pid) -> bool {
+        pid == Pid::PAT || self.pmt_pid == Some(pid) || self.streams.contains_key(&pid.get())
+    }
+
+    fn retain_active_pid_state(&mut self) {
+        let streams = &self.streams;
+        let pmt_pid = self.pmt_pid;
+        self.pes_buffers.retain(|pid, _| streams.contains_key(pid));
+        self.audio_states.retain(|pid, _| streams.contains_key(pid));
+        self.video_params.retain(|pid, _| streams.contains_key(pid));
+        self.cc_trackers.retain(|pid, _| {
+            *pid == Pid::PAT.get()
+                || pmt_pid.is_some_and(|p| p.get() == *pid)
+                || streams.contains_key(pid)
+        });
+    }
+
+    pub fn origin_ticks(&self) -> Option<i128> {
+        self.clock.origin_ticks()
+    }
+
+    pub fn set_origin_ticks(&mut self, origin: i128) {
+        self.clock.set_origin_ticks(origin);
+    }
+
     pub fn has_pending_discontinuity(&mut self) -> bool {
         std::mem::take(&mut self.discontinuity_pending)
     }
@@ -554,21 +657,43 @@ impl MpegTsStreamDemuxEngine {
         self.clock.align_with(&other.clock);
     }
 
+    /// Clear transport-layer reassembly and continuity state at a segment or variant switch
+    /// boundary while preserving the unwrapped media clock epoch (`origin_ticks`).
+    pub fn reset_transport(&mut self) {
+        self.stride = None;
+        self.in_sync = true;
+        self.input.clear();
+        self.cc_trackers.clear();
+        self.pat_asm.clear();
+        self.pmt_asm.clear();
+        self.pes_buffers.clear();
+        for audio in self.audio_states.values_mut() {
+            audio.clear();
+        }
+    }
+
     pub fn reset_timeline(&mut self) {
         self.clock.reset();
-        self.cc_trackers.clear();
-        self.pes_buffers.clear();
-        self.audio_states.clear();
+        self.reset_transport();
     }
 
     /// Notify the demuxer of an external transport discontinuity (e.g. RTP sequence gap).
     pub fn notify_discontinuity(&mut self) {
         self.discontinuity_pending = true;
         self.cc_trackers.clear();
+        self.pat_asm.clear();
+        self.pmt_asm.clear();
         self.pes_buffers.clear();
         for audio in self.audio_states.values_mut() {
             audio.clear();
             audio.pending_after_disc = true;
+        }
+    }
+
+    fn note_sync_loss(&mut self) {
+        if self.in_sync {
+            self.sync_losses += 1;
+            self.in_sync = false;
         }
     }
 
@@ -591,44 +716,65 @@ impl MpegTsStreamDemuxEngine {
         F: FnMut(DemuxTraceEvent<'_>),
     {
         if !chunk.is_empty() {
+            self.check_total_budget(chunk.len())?;
             self.input.extend_from_slice(chunk);
         }
+        self.drain_input_packets(false, &mut on_event)
+    }
+
+    fn drain_input_packets<F>(
+        &mut self,
+        allow_short_stride: bool,
+        on_event: &mut F,
+    ) -> MpegTsAdapterResult<()>
+    where
+        F: FnMut(DemuxTraceEvent<'_>),
+    {
+        const STRIDE_DETECT_WINDOW: usize = TS_204_PACKET_LEN * 3;
         loop {
             let stride = match self.stride {
                 Some(s) => s,
-                None => match detect_ts_stride(&self.input) {
-                    Some((s, off)) => {
-                        if off > 0 {
-                            if !self.config.resync_on_sync_loss {
-                                return Err(mpegts_formats::MpegTsFormatError::SyncByte {
-                                    actual: self.input[0],
+                None => {
+                    let detected = if allow_short_stride {
+                        detect_ts_stride(&self.input)
+                    } else {
+                        detect_ts_stride_streaming(&self.input)
+                    };
+                    match detected {
+                        Some((s, off)) => {
+                            if off > 0 {
+                                if !self.config.resync_on_sync_loss {
+                                    return Err(mpegts_formats::MpegTsFormatError::SyncByte {
+                                        actual: self.input[0],
+                                    }
+                                    .into());
                                 }
-                                .into());
+                                self.note_sync_loss();
+                                let _ = self.input.split_to(off);
+                                self.input_offset += off as u64;
                             }
-                            self.sync_losses += 1;
-                            let _ = self.input.split_to(off);
-                            self.input_offset += off as u64;
+                            self.stride = Some(s);
+                            self.in_sync = true;
+                            s
                         }
-                        self.stride = Some(s);
-                        s
-                    }
-                    None => {
-                        // Wait until enough bytes arrive to detect 188 vs 192 stride cleanly.
-                        if self.input.len() > 192 * 3 {
-                            if !self.config.resync_on_sync_loss {
-                                return Err(mpegts_formats::MpegTsFormatError::SyncByte {
-                                    actual: self.input[0],
+                        None => {
+                            // Wait until enough bytes arrive to detect 188 / 192 / 204 stride cleanly.
+                            if self.input.len() > STRIDE_DETECT_WINDOW {
+                                if !self.config.resync_on_sync_loss {
+                                    return Err(mpegts_formats::MpegTsFormatError::SyncByte {
+                                        actual: self.input[0],
+                                    }
+                                    .into());
                                 }
-                                .into());
+                                self.note_sync_loss();
+                                let drop_len = self.input.len() - STRIDE_DETECT_WINDOW;
+                                let _ = self.input.split_to(drop_len);
+                                self.input_offset += drop_len as u64;
                             }
-                            self.sync_losses += 1;
-                            let drop_len = self.input.len() - 192 * 3;
-                            let _ = self.input.split_to(drop_len);
-                            self.input_offset += drop_len as u64;
+                            return Ok(());
                         }
-                        return Ok(());
                     }
-                },
+                }
             };
 
             let pkt_len = stride.packet_len();
@@ -644,51 +790,74 @@ impl MpegTsStreamDemuxEngine {
                     }
                     .into());
                 }
-                self.sync_losses += 1;
+                self.note_sync_loss();
                 if let Some(off) = find_sync_offset(&self.input, stride, 2) {
                     let _ = self.input.split_to(off);
                     self.input_offset += off as u64;
                     continue;
                 }
-                if self.input.len() > pkt_len {
-                    let drop_len = self.input.len() - pkt_len;
+                let retain = pkt_len + stride.ts_offset();
+                if self.input.len() > retain {
+                    let drop_len = self.input.len() - retain;
                     let _ = self.input.split_to(drop_len);
                     self.input_offset += drop_len as u64;
                 }
                 return Ok(());
             }
 
+            self.in_sync = true;
             let raw = self.input.split_to(pkt_len).freeze();
             let stream_offset = self.input_offset;
             self.input_offset += pkt_len as u64;
 
             let (packet, arrival_time_stamp) = match stride {
-                TsPacketStride::Ts188 => (TsPacket::decode_exact(raw)?, None),
+                TsPacketStride::Ts188 => (TsPacket::decode_exact(raw.clone())?, None),
                 TsPacketStride::M2ts192 => {
-                    let m2ts = M2tsPacket::decode_exact(raw)?;
+                    let m2ts = M2tsPacket::decode_exact(raw.clone())?;
                     (m2ts.packet, Some(m2ts.arrival_time_stamp))
+                }
+                TsPacketStride::Ts204 => {
+                    let ts204 = Ts204Packet::decode_exact(raw.clone())?;
+                    (ts204.packet, None)
                 }
             };
 
             let packet_seq = self.next_packet_seq;
             self.next_packet_seq += 1;
 
-            let (is_dup, expected_cc) = self
-                .cc_trackers
-                .entry(packet.pid.get())
-                .or_default()
-                .observe(&packet);
+            let tei = packet.transport_error_indicator;
+            let tracked = self.is_tracked_pid(packet.pid);
+            let (is_dup, expected_cc) = if tracked && !tei {
+                self.cc_trackers
+                    .entry(packet.pid.get())
+                    .or_default()
+                    .observe(&packet)
+            } else {
+                (false, None)
+            };
 
             let demuxed_pkt = DemuxedTsPacket {
                 packet_seq,
                 stream_offset,
                 stride,
+                raw,
                 packet,
-                discontinuity: expected_cc.is_some(),
+                discontinuity: expected_cc.is_some() || tei,
                 arrival_time_stamp,
             };
             on_event(DemuxTraceEvent::Packet(&demuxed_pkt));
 
+            if tei {
+                self.handle_transport_error(demuxed_pkt.packet.pid)?;
+                continue;
+            }
+            if demuxed_pkt.packet.transport_scrambling_control != ScramblingControl::NotScrambled
+                && !demuxed_pkt.packet.pid.is_null()
+            {
+                return Err(MpegTsAdapterError::ScrambledStreamUnsupported {
+                    pid: demuxed_pkt.packet.pid.get(),
+                });
+            }
             if is_dup {
                 continue;
             }
@@ -701,8 +870,53 @@ impl MpegTsStreamDemuxEngine {
             if let Some(expected) = expected_cc {
                 self.handle_discontinuity(demuxed_pkt.packet.pid, &demuxed_pkt.packet, expected)?;
             }
-            self.process_packet(&demuxed_pkt, &mut on_event)?;
+            self.process_packet(&demuxed_pkt, on_event)?;
         }
+    }
+
+    pub fn check_eof_complete(&self) -> MpegTsAdapterResult<()> {
+        self.check_strict_incomplete_state()
+    }
+
+    fn check_strict_incomplete_state(&self) -> MpegTsAdapterResult<()> {
+        if !self.config.strict_eof {
+            return Ok(());
+        }
+        if !self.input.is_empty() {
+            return Err(MpegTsAdapterError::TruncatedAtEof {
+                pid: Pid::NULL.get(),
+                buffered_bytes: self.input.len(),
+            });
+        }
+        if self.pat_asm.active && !self.pat_asm.buf.is_empty() {
+            return Err(MpegTsAdapterError::TruncatedAtEof {
+                pid: Pid::PAT.get(),
+                buffered_bytes: self.pat_asm.buf.len(),
+            });
+        }
+        if self.pmt_asm.active && !self.pmt_asm.buf.is_empty() {
+            return Err(MpegTsAdapterError::TruncatedAtEof {
+                pid: self.pmt_pid.unwrap_or(Pid::NULL).get(),
+                buffered_bytes: self.pmt_asm.buf.len(),
+            });
+        }
+        for (&pid, pes) in &self.pes_buffers {
+            if pes.is_incomplete() {
+                return Err(MpegTsAdapterError::TruncatedAtEof {
+                    pid,
+                    buffered_bytes: pes.buffered_len(),
+                });
+            }
+        }
+        for (&pid, audio) in &self.audio_states {
+            if !audio.buf.is_empty() {
+                return Err(MpegTsAdapterError::TruncatedAtEof {
+                    pid,
+                    buffered_bytes: audio.buf.len(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Flush completed or unbounded video PES packets at an HLS segment boundary.
@@ -710,21 +924,22 @@ impl MpegTsStreamDemuxEngine {
     where
         F: FnMut(DemuxTraceEvent<'_>),
     {
+        if self.stride.is_none() && !self.input.is_empty() {
+            self.drain_input_packets(true, &mut on_event)?;
+        }
         let pids: SmallVec<[u16; 4]> = self.pes_buffers.keys().copied().collect();
         for pid in pids {
-            let should_flush = self.pes_buffers.get(&pid).is_some_and(|pes| {
-                let complete = pes
-                    .declared_payload_len
-                    .is_none_or(|declared| pes.bytes.len() == declared);
-                complete && !pes.bytes.is_empty()
-            });
+            let should_flush = self
+                .pes_buffers
+                .get(&pid)
+                .is_some_and(PesBuffer::is_complete_for_flush);
             if should_flush && let Some(pes) = self.pes_buffers.remove(&pid) {
                 self.emit_pes(Pid::from_masked(pid), pes, &mut |df| {
                     on_event(DemuxTraceEvent::Frame(Box::new(df)));
                 })?;
             }
         }
-        Ok(())
+        self.check_strict_incomplete_state()
     }
 
     /// Flush all pending bounded/unbounded PES buffers at stream EOF.
@@ -740,24 +955,14 @@ impl MpegTsStreamDemuxEngine {
     where
         F: FnMut(DemuxTraceEvent<'_>),
     {
-        if self.config.strict_eof && !self.input.is_empty() {
-            return Err(MpegTsAdapterError::TruncatedAtEof {
-                pid: Pid::NULL.get(),
-                buffered_bytes: self.input.len(),
-            });
+        if self.stride.is_none() && !self.input.is_empty() {
+            self.drain_input_packets(true, &mut on_event)?;
         }
+        self.check_strict_incomplete_state()?;
         let pids: SmallVec<[u16; 4]> = self.pes_buffers.keys().copied().collect();
         for pid in pids {
             if let Some(pes) = self.pes_buffers.remove(&pid) {
-                if let Some(declared) = pes.declared_payload_len
-                    && pes.bytes.len() < declared
-                {
-                    if self.config.strict_eof {
-                        return Err(MpegTsAdapterError::TruncatedAtEof {
-                            pid,
-                            buffered_bytes: pes.bytes.len(),
-                        });
-                    }
+                if pes.is_incomplete() {
                     continue;
                 }
                 if !pes.bytes.is_empty() {
@@ -769,6 +974,26 @@ impl MpegTsStreamDemuxEngine {
         }
         if self.unsupported_pmt_seen && self.streams.is_empty() {
             return Err(MpegTsAdapterError::NoSupportedElementaryStreams);
+        }
+        Ok(())
+    }
+
+    fn handle_transport_error(&mut self, pid: Pid) -> MpegTsAdapterResult<()> {
+        if self.config.strict_eof || self.config.cc_policy == CcDiscontinuityPolicy::Fail {
+            return Err(MpegTsAdapterError::TransportError { pid: pid.get() });
+        }
+        self.cc_discontinuities += 1;
+        self.discontinuity_pending = true;
+        self.pes_buffers.remove(&pid.get());
+        if let Some(audio) = self.audio_states.get_mut(&pid.get()) {
+            audio.clear();
+            audio.pending_after_disc = true;
+        }
+        if self.pmt_pid == Some(pid) {
+            self.pmt_asm.clear();
+        }
+        if pid == Pid::PAT {
+            self.pat_asm.clear();
         }
         Ok(())
     }
@@ -824,12 +1049,20 @@ impl MpegTsStreamDemuxEngine {
             return Ok(());
         }
         let payload_base = pkt.payload_offset();
+        let current_total = self.total_buffered_bytes();
+        let remaining_total = self
+            .config
+            .max_total_buffered_bytes
+            .saturating_sub(current_total);
         if pkt.pid == Pid::PAT {
             let sections = feed_psi(
                 &mut self.pat_asm,
                 demuxed,
                 payload_base,
                 self.config.max_psi_section_bytes,
+                remaining_total,
+                self.config.max_total_buffered_bytes,
+                current_total,
             )?;
             for (raw, slices) in sections {
                 self.handle_pat(demuxed.packet_seq, raw, slices, &mut |psi| {
@@ -844,6 +1077,9 @@ impl MpegTsStreamDemuxEngine {
                 demuxed,
                 payload_base,
                 self.config.max_psi_section_bytes,
+                remaining_total,
+                self.config.max_total_buffered_bytes,
+                current_total,
             )?;
             for (raw, slices) in sections {
                 self.handle_pmt(pkt.pid, demuxed.packet_seq, raw, slices, &mut |psi| {
@@ -852,10 +1088,9 @@ impl MpegTsStreamDemuxEngine {
             }
             return Ok(());
         }
-        let Some(&codec) = self.streams.get(&pkt.pid.get()) else {
+        if !self.streams.contains_key(&pkt.pid.get()) {
             return Ok(());
-        };
-        let _ = codec;
+        }
         self.feed_pes(demuxed, payload_base, &mut |df| {
             on_event(DemuxTraceEvent::Frame(Box::new(df)));
         })
@@ -888,7 +1123,11 @@ impl MpegTsStreamDemuxEngine {
             };
             if let Some(prog) = chosen {
                 self.selected_program = Some(prog.program_number);
-                self.pmt_pid = Some(prog.pid);
+                if self.pmt_pid != Some(prog.pid) {
+                    self.pmt_asm.clear();
+                    self.pmt_pid = Some(prog.pid);
+                    self.retain_active_pid_state();
+                }
             }
         }
         on_psi(&PsiEvent::Pat {
@@ -928,8 +1167,8 @@ impl MpegTsStreamDemuxEngine {
 
             for st in &section.streams {
                 if let Some(codec) = StreamCodec::from_pmt_stream(st) {
-                    next_streams.insert(st.elementary_pid.get(), codec);
                     if codec.is_video() && video_pid.is_none() {
+                        next_streams.insert(st.elementary_pid.get(), codec);
                         video_pid = Some(st.elementary_pid);
                         video_codec = Some(match codec {
                             StreamCodec::H264 => VideoCodecCommon::AVC,
@@ -937,6 +1176,7 @@ impl MpegTsStreamDemuxEngine {
                             _ => unreachable!(),
                         });
                     } else if !codec.is_video() && audio_pid.is_none() {
+                        next_streams.insert(st.elementary_pid.get(), codec);
                         audio_pid = Some(st.elementary_pid);
                         audio_codec = Some(match codec {
                             StreamCodec::Aac => AudioCodecCommon::AAC,
@@ -950,6 +1190,7 @@ impl MpegTsStreamDemuxEngine {
             }
             self.unsupported_pmt_seen = next_streams.is_empty() && !section.streams.is_empty();
             self.streams = next_streams;
+            self.retain_active_pid_state();
             self.stream_info = Some(MpegTsStreamInfo {
                 program_number: section.program_number,
                 pcr_pid: Some(section.pcr_pid),
@@ -982,126 +1223,195 @@ impl MpegTsStreamDemuxEngine {
         let pid_u16 = pkt.pid.get();
 
         if pkt.payload_unit_start_indicator {
-            // Flush prior completed or unbounded PES before starting the next one.
+            let mut prior_incomplete = false;
             if let Some(prev) = self.pes_buffers.remove(&pid_u16) {
-                let complete = prev
-                    .declared_payload_len
-                    .is_none_or(|declared| prev.bytes.len() == declared);
-                if complete && !prev.bytes.is_empty() {
+                if prev.is_incomplete() {
+                    if self.config.strict_eof {
+                        return Err(MpegTsAdapterError::TruncatedAtEof {
+                            pid: pid_u16,
+                            buffered_bytes: prev.buffered_len(),
+                        });
+                    }
+                    prior_incomplete = true;
+                } else if !prev.bytes.is_empty() {
                     self.emit_pes(pkt.pid, prev, on_frame)?;
                 }
             }
-            let mut reader = ByteReader::from_slice(&pkt.payload);
-            let header =
-                PesHeader::decode(&mut reader).ctx(MpegTsAdapterError::DecodePes, |e| {
-                    frame!(
-                        "mpegts.pes.header",
-                        pid = pid_u16,
-                        packet_seq = demuxed.packet_seq
-                    )
-                    .with_reason(e.diagnostic())
-                })?;
-            let header_len = header.encoded_len().min(pkt.payload.len());
-            let declared_payload_len = header.payload_len();
-            if let Some(declared) = declared_payload_len
-                && declared > self.config.max_pes_bytes
-            {
-                return Err(MpegTsAdapterError::PesByteBudgetExceeded {
-                    pid: pid_u16,
-                    bytes: declared,
-                    max_bytes: self.config.max_pes_bytes,
-                });
-            }
-            let body = &pkt.payload[header_len..];
-            let mut bytes = BytesMut::with_capacity(body.len());
-            bytes.extend_from_slice(body);
-            let mut payload_slices = Vec::new();
-            if !body.is_empty() {
-                payload_slices.push(PacketSliceRef {
+            self.check_total_budget(pkt.payload.len())?;
+            let mut buf = BytesMut::with_capacity(pkt.payload.len());
+            buf.extend_from_slice(&pkt.payload);
+            let mut slices = Vec::new();
+            if !pkt.payload.is_empty() {
+                slices.push(PacketSliceRef {
                     packet_seq: demuxed.packet_seq,
-                    byte_range: (payload_base + header_len)..(payload_base + pkt.payload.len()),
+                    byte_range: payload_base..(payload_base + pkt.payload.len()),
                 });
             }
             let mut packet_seqs = SmallVec::new();
             packet_seqs.push(demuxed.packet_seq);
             let pes = PesBuffer {
-                header,
-                declared_payload_len,
-                bytes,
+                state: PesState::Header { buf, slices },
+                bytes: BytesMut::new(),
                 packet_seqs,
-                pes_header_ref: Some(PacketSliceRef {
-                    packet_seq: demuxed.packet_seq,
-                    byte_range: payload_base..(payload_base + header_len),
-                }),
-                payload_slices,
+                pes_header_ref: None,
+                payload_slices: Vec::new(),
                 packets: 1,
                 random_access: pkt
                     .adaptation_field
                     .as_ref()
                     .is_some_and(|af| af.random_access_indicator),
-                after_discontinuity: demuxed.discontinuity,
+                after_discontinuity: demuxed.discontinuity || prior_incomplete,
             };
-            if pes
-                .declared_payload_len
-                .is_some_and(|declared| pes.bytes.len() >= declared)
-            {
-                self.emit_pes(pkt.pid, pes, on_frame)?;
-            } else {
-                self.pes_buffers.insert(pid_u16, pes);
-            }
-            return Ok(());
+            return self.try_advance_pes(pkt.pid, demuxed.packet_seq, pes, on_frame);
         }
 
-        let Some(pes) = self.pes_buffers.get_mut(&pid_u16) else {
+        let Some(mut pes) = self.pes_buffers.remove(&pid_u16) else {
             return Ok(());
         };
         pes.packets += 1;
         if pes.packets > self.config.max_pes_packets {
-            let packets = pes.packets;
-            self.pes_buffers.remove(&pid_u16);
             return Err(MpegTsAdapterError::PesPacketBudgetExceeded {
                 pid: pid_u16,
-                packets,
+                packets: pes.packets,
                 max_packets: self.config.max_pes_packets,
             });
         }
-        let next_len = pes.bytes.len().saturating_add(pkt.payload.len());
-        let allowed_append = match pes.declared_payload_len {
-            Some(declared) => declared
-                .saturating_sub(pes.bytes.len())
-                .min(pkt.payload.len()),
-            None => pkt.payload.len(),
+        pes.push_packet_ref(demuxed.packet_seq);
+
+        match &mut pes.state {
+            PesState::Header { buf, slices } => {
+                let next_hdr_len = buf.len().saturating_add(pkt.payload.len());
+                if next_hdr_len > self.config.max_pes_bytes {
+                    return Err(MpegTsAdapterError::PesByteBudgetExceeded {
+                        pid: pid_u16,
+                        bytes: next_hdr_len,
+                        max_bytes: self.config.max_pes_bytes,
+                    });
+                }
+                self.check_total_budget(pkt.payload.len())?;
+                buf.extend_from_slice(&pkt.payload);
+                if !pkt.payload.is_empty() {
+                    slices.push(PacketSliceRef {
+                        packet_seq: demuxed.packet_seq,
+                        byte_range: payload_base..(payload_base + pkt.payload.len()),
+                    });
+                }
+                self.try_advance_pes(pkt.pid, demuxed.packet_seq, pes, on_frame)
+            }
+            PesState::Body {
+                declared_payload_len,
+                ..
+            } => {
+                let next_len = pes.bytes.len().saturating_add(pkt.payload.len());
+                let allowed_append = match *declared_payload_len {
+                    Some(declared) => declared
+                        .saturating_sub(pes.bytes.len())
+                        .min(pkt.payload.len()),
+                    None => pkt.payload.len(),
+                };
+                if declared_payload_len.is_none() && next_len > self.config.max_pes_bytes {
+                    return Err(MpegTsAdapterError::PesByteBudgetExceeded {
+                        pid: pid_u16,
+                        bytes: next_len,
+                        max_bytes: self.config.max_pes_bytes,
+                    });
+                }
+                self.check_total_budget(allowed_append)?;
+                pes.bytes.extend_from_slice(&pkt.payload[..allowed_append]);
+                if allowed_append > 0 {
+                    pes.payload_slices.push(PacketSliceRef {
+                        packet_seq: demuxed.packet_seq,
+                        byte_range: payload_base..(payload_base + allowed_append),
+                    });
+                }
+                if declared_payload_len.is_some_and(|declared| pes.bytes.len() >= declared) {
+                    self.emit_pes(pkt.pid, pes, on_frame)
+                } else {
+                    self.pes_buffers.insert(pid_u16, pes);
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn try_advance_pes<FF>(
+        &mut self,
+        pid: Pid,
+        packet_seq: u64,
+        mut pes: PesBuffer,
+        on_frame: &mut FF,
+    ) -> MpegTsAdapterResult<()>
+    where
+        FF: FnMut(DemuxedFrame),
+    {
+        let pid_u16 = pid.get();
+        let (buf, slices) = match &mut pes.state {
+            PesState::Header { buf, slices } => (buf, slices),
+            PesState::Body { .. } => {
+                self.pes_buffers.insert(pid_u16, pes);
+                return Ok(());
+            }
         };
-        if pes.declared_payload_len.is_none() && next_len > self.config.max_pes_bytes {
-            self.pes_buffers.remove(&pid_u16);
+        if buf.is_empty() {
+            self.pes_buffers.insert(pid_u16, pes);
+            return Ok(());
+        }
+        let frozen = buf.clone().freeze();
+        let (header, rem) = match PesHeader::decode_prefix(frozen.clone()) {
+            Ok(parsed) => parsed,
+            Err(e) if e.is_truncated() && frozen.len() < MAX_PES_HEADER_BYTES => {
+                self.pes_buffers.insert(pid_u16, pes);
+                return Ok(());
+            }
+            Err(e) => {
+                return Err(e).ctx(MpegTsAdapterError::DecodePes, |err| {
+                    frame!("mpegts.pes.header", pid = pid_u16, packet_seq)
+                        .with_reason(err.diagnostic())
+                });
+            }
+        };
+        if header.pes_scrambling_control != 0 {
+            return Err(MpegTsAdapterError::ScrambledStreamUnsupported { pid: pid_u16 });
+        }
+        let declared_payload_len = header.payload_len();
+        if let Some(declared) = declared_payload_len
+            && declared > self.config.max_pes_bytes
+        {
             return Err(MpegTsAdapterError::PesByteBudgetExceeded {
                 pid: pid_u16,
-                bytes: next_len,
+                bytes: declared,
                 max_bytes: self.config.max_pes_bytes,
             });
         }
-        pes.bytes.extend_from_slice(&pkt.payload[..allowed_append]);
-        pes.push_packet_ref(demuxed.packet_seq);
-        if allowed_append > 0 {
-            pes.payload_slices.push(PacketSliceRef {
-                packet_seq: demuxed.packet_seq,
-                byte_range: payload_base..(payload_base + allowed_append),
-            });
-        }
-        if pes
-            .declared_payload_len
-            .is_some_and(|declared| pes.bytes.len() >= declared)
+        let header_consumed = frozen.len() - rem.len();
+        let header_slices = sub_slices_in_payload(slices, 0..header_consumed);
+        pes.pes_header_ref = header_slices.first().cloned();
+        let mut body_slices = sub_slices_in_payload(slices, header_consumed..frozen.len());
+        let mut body = BytesMut::from(&frozen[header_consumed..]);
+        if let Some(declared) = declared_payload_len
+            && body.len() > declared
         {
-            let complete = self.pes_buffers.remove(&pid_u16).expect("present");
-            self.emit_pes(pkt.pid, complete, on_frame)?;
+            body.truncate(declared);
+            body_slices = sub_slices_in_payload(&body_slices, 0..declared);
         }
-        Ok(())
+        pes.bytes = body;
+        pes.payload_slices = body_slices;
+        pes.state = PesState::Body {
+            header,
+            declared_payload_len,
+        };
+        if declared_payload_len.is_some_and(|declared| pes.bytes.len() >= declared) {
+            self.emit_pes(pid, pes, on_frame)
+        } else {
+            self.pes_buffers.insert(pid_u16, pes);
+            Ok(())
+        }
     }
 
     fn emit_pes<FF>(
         &mut self,
         pid: Pid,
-        pes: PesBuffer,
+        mut pes: PesBuffer,
         on_frame: &mut FF,
     ) -> MpegTsAdapterResult<()>
     where
@@ -1110,39 +1420,63 @@ impl MpegTsStreamDemuxEngine {
         let Some(&codec) = self.streams.get(&pid.get()) else {
             return Ok(());
         };
-        let (dts_abs, pts_abs, dts_ns, pts_ns) = match pes.header.pts {
-            Some(pts) => self.clock.unwrap_pts_dts(pts, pes.header.dts)?,
-            None => return Ok(()),
+        let (pts, dts) = match &pes.state {
+            PesState::Body { header, .. } => (header.pts, header.dts),
+            PesState::Header { .. } => return Ok(()),
         };
-        let origin = self.clock.origin_ticks().unwrap_or(dts_abs);
-        let dts_ticks_rel = u64::try_from((dts_abs - origin).max(0)).unwrap_or(0);
-        let pts_ticks_rel = u64::try_from((pts_abs - origin).max(0)).unwrap_or(0);
-        let mut pes = pes;
         let raw_payload = std::mem::take(&mut pes.bytes).freeze();
 
         match codec {
-            StreamCodec::H264 => self.emit_h264(
-                pid,
-                &pes,
-                raw_payload,
-                dts_ns,
-                pts_ns,
-                dts_ticks_rel,
-                pts_ticks_rel,
-                on_frame,
-            ),
-            StreamCodec::Hevc => self.emit_hevc(
-                pid,
-                &pes,
-                raw_payload,
-                dts_ns,
-                pts_ns,
-                dts_ticks_rel,
-                pts_ticks_rel,
-                on_frame,
-            ),
+            StreamCodec::H264 | StreamCodec::Hevc => {
+                let (allow_vcl, dts_ns, pts_ns, dts_ticks_rel, pts_ticks_rel) = match pts {
+                    Some(pts) => {
+                        let (dts_abs, pts_abs, dts_ns, pts_ns) =
+                            self.clock.unwrap_pts_dts(pts, dts)?;
+                        let origin = self.clock.origin_ticks().unwrap_or(dts_abs);
+                        let dts_ticks_rel = u64::try_from((dts_abs - origin).max(0)).unwrap_or(0);
+                        let pts_ticks_rel = u64::try_from((pts_abs - origin).max(0)).unwrap_or(0);
+                        (true, dts_ns, pts_ns, dts_ticks_rel, pts_ticks_rel)
+                    }
+                    None => (false, 0, 0, 0, 0),
+                };
+                match codec {
+                    StreamCodec::H264 => self.emit_h264(
+                        pid,
+                        &pes,
+                        raw_payload,
+                        allow_vcl,
+                        dts_ns,
+                        pts_ns,
+                        dts_ticks_rel,
+                        pts_ticks_rel,
+                        on_frame,
+                    ),
+                    StreamCodec::Hevc => self.emit_hevc(
+                        pid,
+                        &pes,
+                        raw_payload,
+                        allow_vcl,
+                        dts_ns,
+                        pts_ns,
+                        dts_ticks_rel,
+                        pts_ticks_rel,
+                        on_frame,
+                    ),
+                    _ => unreachable!(),
+                }
+            }
             StreamCodec::Aac | StreamCodec::Mp3 | StreamCodec::Ac3 | StreamCodec::Opus { .. } => {
-                self.emit_audio(pid, codec, pes, raw_payload, pts_abs, on_frame)
+                let pes_pts_abs = pts.map(|pts| self.clock.unwrap_abs_ticks(pts));
+                if pes_pts_abs.is_none()
+                    && self
+                        .audio_states
+                        .get(&pid.get())
+                        .and_then(|s| s.pes_pts_abs)
+                        .is_none()
+                {
+                    return Ok(());
+                }
+                self.emit_audio(pid, codec, pes, raw_payload, pes_pts_abs, on_frame)
             }
         }
     }
@@ -1153,6 +1487,7 @@ impl MpegTsStreamDemuxEngine {
         pid: Pid,
         pes: &PesBuffer,
         raw: Bytes,
+        allow_vcl: bool,
         dts_ns: u64,
         pts_ns: u64,
         dts_ticks_rel: u64,
@@ -1190,7 +1525,13 @@ impl MpegTsStreamDemuxEngine {
                     }
                 }
                 NALUType::PPS => {
-                    if let Ok(pps) = Pps::try_from((ChromaFormatIdc::Chroma420, &nal)) {
+                    let pps_chroma = peek_h264_pps_sps_id(&nal.body)
+                        .and_then(|sps_id| params.h264_sps.get(&sps_id))
+                        .and_then(|sps_bytes| NalUnit::decode_exact(sps_bytes.clone()).ok())
+                        .and_then(|sps_nal| Sps::try_from(&sps_nal).ok())
+                        .map(|sps| sps.chroma_format_idc_or_default())
+                        .unwrap_or(ChromaFormatIdc::Chroma420);
+                    if let Ok(pps) = Pps::try_from((pps_chroma, &nal)) {
                         let id = pps.pic_parameter_set_id;
                         if params.h264_pps.get(&id).map(Bytes::as_ref) != Some(slice.as_ref()) {
                             params.h264_pps.insert(id, slice);
@@ -1217,39 +1558,65 @@ impl MpegTsStreamDemuxEngine {
             && !params.h264_sps.is_empty()
             && !params.h264_pps.is_empty()
         {
-            let sps_bytes = params.h264_sps.values().next().expect("non-empty").clone();
-            let pps_bytes = params.h264_pps.values().next().expect("non-empty").clone();
-            if let (Ok(sps_nal), Ok(pps_nal)) = (
-                NalUnit::decode_exact(sps_bytes),
-                NalUnit::decode_exact(pps_bytes),
-            ) && let Ok(sps) = Sps::try_from(&sps_nal)
-                && let Ok(pps) = Pps::try_from((sps.chroma_format_idc_or_default(), &pps_nal))
-                && let Ok(avcc) = AvcDecoderConfigurationRecord::try_from((&sps, &pps))
-                && let Ok(avcc_bytes) = wire_codec::WireEncode::encode_to_bytes(&avcc)
-                && params.last_h264_avcc.as_ref() != Some(&avcc_bytes)
+            let mut sps_list = Vec::with_capacity(params.h264_sps.len());
+            let mut sps_chroma_by_id = HashMap::with_capacity(params.h264_sps.len());
+            for (&sps_id, sps_bytes) in &params.h264_sps {
+                if let Ok(sps_nal) = NalUnit::decode_exact(sps_bytes.clone())
+                    && let Ok(sps) = Sps::try_from(&sps_nal)
+                {
+                    sps_chroma_by_id.insert(sps_id, sps.chroma_format_idc_or_default());
+                    sps_list.push(sps);
+                }
+            }
+            let mut pps_list = Vec::with_capacity(params.h264_pps.len());
+            for pps_bytes in params.h264_pps.values() {
+                if let Ok(pps_nal) = NalUnit::decode_exact(pps_bytes.clone())
+                    && let Some(ref_sps_id) = peek_h264_pps_sps_id(&pps_nal.body)
+                    && let Some(&chroma) = sps_chroma_by_id.get(&ref_sps_id)
+                    && let Ok(pps) = Pps::try_from((chroma, &pps_nal))
+                {
+                    pps_list.push(pps);
+                }
+            }
+            if let Some(first_sps) = sps_list.first()
+                && !pps_list.is_empty()
             {
-                params.last_h264_avcc = Some(avcc_bytes);
-                on_frame(DemuxedFrame {
-                    frame: MediaFrame::VideoConfig {
-                        timestamp_nano: dts_ns,
-                        config: Box::new(VideoConfig::from(avcc)),
-                        layer_id: None,
-                    },
-                    pid,
-                    pts_ticks_rel,
-                    dts_ticks_rel,
-                    is_inband_config: true,
-                    packet_seqs: pes.packet_seqs.clone(),
-                    pes_header_ref: pes.pes_header_ref.clone(),
-                    payload_slices: Vec::new(),
-                    framed_slices: Vec::new(),
-                    after_discontinuity: pes.after_discontinuity,
-                    is_synthesized_config: true,
-                });
+                let compat = (u8::from(first_sps.constraint_set0_flag) << 7)
+                    | (u8::from(first_sps.constraint_set1_flag) << 6)
+                    | (u8::from(first_sps.constraint_set2_flag) << 5)
+                    | (u8::from(first_sps.constraint_set3_flag) << 4)
+                    | (u8::from(first_sps.constraint_set4_flag) << 3)
+                    | (u8::from(first_sps.constraint_set5_flag) << 2);
+                if let Ok(avcc) = AvcDecoderConfigurationRecord::try_from_parameter_sets(
+                    [first_sps.profile_idc, compat, first_sps.level_idc],
+                    &sps_list,
+                    &pps_list,
+                ) && let Ok(avcc_bytes) = wire_codec::WireEncode::encode_to_bytes(&avcc)
+                    && params.last_h264_avcc.as_ref() != Some(&avcc_bytes)
+                {
+                    params.last_h264_avcc = Some(avcc_bytes);
+                    on_frame(DemuxedFrame {
+                        frame: MediaFrame::VideoConfig {
+                            timestamp_nano: dts_ns,
+                            config: Box::new(VideoConfig::from(avcc)),
+                            layer_id: None,
+                        },
+                        pid,
+                        pts_ticks_rel,
+                        dts_ticks_rel,
+                        is_inband_config: true,
+                        packet_seqs: pes.packet_seqs.clone(),
+                        pes_header_ref: pes.pes_header_ref.clone(),
+                        payload_slices: Vec::new(),
+                        framed_slices: Vec::new(),
+                        after_discontinuity: pes.after_discontinuity,
+                        is_synthesized_config: true,
+                    });
+                }
             }
         }
 
-        if !saw_vcl || nal_units.is_empty() {
+        if !allow_vcl || !saw_vcl || nal_units.is_empty() {
             return Ok(());
         }
         on_frame(DemuxedFrame {
@@ -1285,6 +1652,7 @@ impl MpegTsStreamDemuxEngine {
         pid: Pid,
         pes: &PesBuffer,
         raw: Bytes,
+        allow_vcl: bool,
         dts_ns: u64,
         pts_ns: u64,
         dts_ticks_rel: u64,
@@ -1312,21 +1680,30 @@ impl MpegTsStreamDemuxEngine {
             };
             match nal.header.nal_unit_type {
                 HevcNaluType::VpsNut => {
-                    if params.hevc_vps.get(&0).map(Bytes::as_ref) != Some(slice.as_ref()) {
-                        params.hevc_vps.insert(0, slice);
-                        ps_updated = true;
+                    if let Ok(vps) = HevcVps::try_from(&nal) {
+                        let id = vps.vps_id.get();
+                        if params.hevc_vps.get(&id).map(Bytes::as_ref) != Some(slice.as_ref()) {
+                            params.hevc_vps.insert(id, slice);
+                            ps_updated = true;
+                        }
                     }
                 }
                 HevcNaluType::SpsNut => {
-                    if params.hevc_sps.get(&0).map(Bytes::as_ref) != Some(slice.as_ref()) {
-                        params.hevc_sps.insert(0, slice);
-                        ps_updated = true;
+                    if let Ok(sps) = HevcSps::try_from(&nal) {
+                        let id = sps.sps_id.get();
+                        if params.hevc_sps.get(&id).map(Bytes::as_ref) != Some(slice.as_ref()) {
+                            params.hevc_sps.insert(id, slice);
+                            ps_updated = true;
+                        }
                     }
                 }
                 HevcNaluType::PpsNut => {
-                    if params.hevc_pps.get(&0).map(Bytes::as_ref) != Some(slice.as_ref()) {
-                        params.hevc_pps.insert(0, slice);
-                        ps_updated = true;
+                    if let Ok(pps) = HevcPps::try_from(&nal) {
+                        let id = pps.pps_id.get();
+                        if params.hevc_pps.get(&id).map(Bytes::as_ref) != Some(slice.as_ref()) {
+                            params.hevc_pps.insert(id, slice);
+                            ps_updated = true;
+                        }
                     }
                 }
                 t if t.is_irap() => {
@@ -1351,7 +1728,7 @@ impl MpegTsStreamDemuxEngine {
             let pps_list: Vec<Bytes> = params.hevc_pps.values().cloned().collect();
             if let Some(first_sps_bytes) = sps_list.first()
                 && let Ok(sps_nal) = HevcNalUnit::decode_exact(first_sps_bytes.clone())
-                && let Ok(parsed_sps) = codec_hevc::params::HevcSps::try_from(&sps_nal)
+                && let Ok(parsed_sps) = HevcSps::try_from(&sps_nal)
                 && let Ok(hvcc) = HevcDecoderConfigurationRecord::try_from_parameter_sets(
                     vps_list,
                     sps_list,
@@ -1388,7 +1765,7 @@ impl MpegTsStreamDemuxEngine {
             }
         }
 
-        if !saw_vcl || nal_units.is_empty() {
+        if !allow_vcl || !saw_vcl || nal_units.is_empty() {
             return Ok(());
         }
         on_frame(DemuxedFrame {
@@ -1424,12 +1801,13 @@ impl MpegTsStreamDemuxEngine {
         codec: StreamCodec,
         pes: PesBuffer,
         raw: Bytes,
-        pes_pts_abs: i128,
+        pes_pts_abs: Option<i128>,
         on_frame: &mut FF,
     ) -> MpegTsAdapterResult<()>
     where
         FF: FnMut(DemuxedFrame),
     {
+        self.check_total_budget(raw.len())?;
         let state = self.audio_states.entry(pid.get()).or_default();
         if state.buf.len().saturating_add(raw.len()) > self.config.max_pes_bytes {
             let bytes = state.buf.len().saturating_add(raw.len());
@@ -1441,11 +1819,13 @@ impl MpegTsStreamDemuxEngine {
             });
         }
         let anchor_offset = state.buf.len();
-        state.pts_markers.push((anchor_offset, pes_pts_abs));
-        if state.pes_pts_abs.is_none() {
-            state.pes_pts_abs = Some(pes_pts_abs);
-            state.pes_pts_samples_emitted = 0;
-            state.pes_pts_anchor_offset = anchor_offset;
+        if let Some(pts_abs) = pes_pts_abs {
+            state.pts_markers.push((anchor_offset, pts_abs));
+            if state.pes_pts_abs.is_none() {
+                state.pes_pts_abs = Some(pts_abs);
+                state.pes_pts_samples_emitted = 0;
+                state.pes_pts_anchor_offset = anchor_offset;
+            }
         }
         state.buf.extend_from_slice(&raw);
         for slice in pes.payload_slices {
@@ -1456,15 +1836,17 @@ impl MpegTsStreamDemuxEngine {
         }
 
         loop {
-            // Advance anchor when crossing the next PES start marker.
-            if let Some(&(off, abs)) = state.pts_markers.first()
+            // Consume all PTS markers anchored at the current buffer head.
+            while let Some(&(off, abs)) = state.pts_markers.first()
                 && off == 0
             {
                 state.pes_pts_abs = Some(abs);
                 state.pes_pts_samples_emitted = 0;
                 state.pts_markers.remove(0);
             }
-            let anchor_pts = state.pes_pts_abs.unwrap_or(pes_pts_abs);
+            let Some(anchor_pts) = state.pes_pts_abs.or(pes_pts_abs) else {
+                break;
+            };
             match codec {
                 StreamCodec::Aac => {
                     let Some(skip) = find_adts_sync(&state.buf) else {
@@ -1505,11 +1887,21 @@ impl MpegTsStreamDemuxEngine {
                     let packet_seqs = state.map.distinct_packets(&framed_slices);
                     let sample_rate = adts.header.sample_rate;
                     state.sample_rate = sample_rate;
-                    let (ts_ns, ticks_rel) = self.clock.audio_sample_ns(
+                    let sample_ts = self.clock.audio_sample_ns_opt(
                         anchor_pts,
                         state.pes_pts_samples_emitted,
                         sample_rate,
                     )?;
+                    let channels = adts
+                        .header
+                        .channels()
+                        .map(|c| ChannelLayout::from_count(c as u8))
+                        .unwrap_or(ChannelLayout::Stereo);
+                    state.pes_pts_samples_emitted += 1024 * adts.header.block_count() as u64;
+                    state.drain_prefix(frame_len);
+                    let Some((ts_ns, ticks_rel)) = sample_ts else {
+                        continue;
+                    };
                     let after_disc = std::mem::take(&mut state.pending_after_disc);
 
                     if let Ok(Some(asc_vec)) =
@@ -1543,13 +1935,6 @@ impl MpegTsStreamDemuxEngine {
                         }
                     }
 
-                    let channels = adts
-                        .header
-                        .channels()
-                        .map(|c| ChannelLayout::from_count(c as u8))
-                        .unwrap_or(ChannelLayout::Stereo);
-                    state.pes_pts_samples_emitted += 1024 * adts.header.block_count() as u64;
-                    state.drain_prefix(frame_len);
                     on_frame(DemuxedFrame {
                         frame: MediaFrame::Audio {
                             frame_info: AudioFrameInfo::new(
@@ -1601,11 +1986,16 @@ impl MpegTsStreamDemuxEngine {
                     let cfg_key = Bytes::copy_from_slice(&raw_frame[..3]);
                     let payload_slices = state.map.sub_slices(0..frame_len);
                     let packet_seqs = state.map.distinct_packets(&payload_slices);
-                    let (ts_ns, ticks_rel) = self.clock.audio_sample_ns(
+                    let sample_ts = self.clock.audio_sample_ns_opt(
                         anchor_pts,
                         state.pes_pts_samples_emitted,
                         cfg.sample_rate(),
                     )?;
+                    state.pes_pts_samples_emitted += u64::from(cfg.samples_per_frame());
+                    state.drain_prefix(frame_len);
+                    let Some((ts_ns, ticks_rel)) = sample_ts else {
+                        continue;
+                    };
                     let after_disc = std::mem::take(&mut state.pending_after_disc);
 
                     if state.last_config_bytes.as_ref() != Some(&cfg_key) {
@@ -1632,8 +2022,6 @@ impl MpegTsStreamDemuxEngine {
                         }
                     }
 
-                    state.pes_pts_samples_emitted += u64::from(cfg.samples_per_frame());
-                    state.drain_prefix(frame_len);
                     on_frame(DemuxedFrame {
                         frame: MediaFrame::Audio {
                             frame_info: AudioFrameInfo::new(
@@ -1686,11 +2074,16 @@ impl MpegTsStreamDemuxEngine {
                         Bytes::from(vec![cfg.fscod(), cfg.acmod(), u8::from(cfg.lfeon())]);
                     let payload_slices = state.map.sub_slices(0..frame_len);
                     let packet_seqs = state.map.distinct_packets(&payload_slices);
-                    let (ts_ns, ticks_rel) = self.clock.audio_sample_ns(
+                    let sample_ts = self.clock.audio_sample_ns_opt(
                         anchor_pts,
                         state.pes_pts_samples_emitted,
                         cfg.sample_rate(),
                     )?;
+                    state.pes_pts_samples_emitted += 1536;
+                    state.drain_prefix(frame_len);
+                    let Some((ts_ns, ticks_rel)) = sample_ts else {
+                        continue;
+                    };
                     let after_disc = std::mem::take(&mut state.pending_after_disc);
 
                     if state.last_config_bytes.as_ref() != Some(&cfg_key) {
@@ -1717,8 +2110,6 @@ impl MpegTsStreamDemuxEngine {
                         }
                     }
 
-                    state.pes_pts_samples_emitted += 1536;
-                    state.drain_prefix(frame_len);
                     on_frame(DemuxedFrame {
                         frame: MediaFrame::Audio {
                             frame_info: AudioFrameInfo::new(
@@ -1776,11 +2167,16 @@ impl MpegTsStreamDemuxEngine {
                             frame!("mpegts.demux.opus", pid = pid.get()).with_reason(e.diagnostic())
                         },
                     )?;
-                    let (ts_ns, ticks_rel) = self.clock.audio_sample_ns(
+                    let sample_ts = self.clock.audio_sample_ns_opt(
                         anchor_pts,
                         state.pes_pts_samples_emitted,
                         48_000,
                     )?;
+                    state.pes_pts_samples_emitted += u64::from(samples_48k);
+                    state.drain_prefix(total_len);
+                    let Some((ts_ns, ticks_rel)) = sample_ts else {
+                        continue;
+                    };
                     let after_disc = std::mem::take(&mut state.pending_after_disc);
 
                     if !state.emitted_opus_config {
@@ -1807,8 +2203,6 @@ impl MpegTsStreamDemuxEngine {
                         }
                     }
 
-                    state.pes_pts_samples_emitted += u64::from(samples_48k);
-                    state.drain_prefix(total_len);
                     on_frame(DemuxedFrame {
                         frame: MediaFrame::Audio {
                             frame_info: AudioFrameInfo::new(
@@ -1864,15 +2258,45 @@ fn opus_config_from_pmt(channel_config_code: u8, start_trim: Option<u16>) -> Opu
     OpusConfig::from_opus_head(&head)
 }
 
+fn peek_h264_pps_sps_id(rbsp_payload: &[u8]) -> Option<u8> {
+    let mut br = RbspBitReader::new(rbsp_payload);
+    let _pps_id = br.read_ue().ok()?;
+    u8::try_from(br.read_ue().ok()?).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn feed_psi(
     asm: &mut PsiAssembler,
     demuxed: &DemuxedTsPacket,
     payload_base: usize,
     max_bytes: usize,
+    remaining_total: usize,
+    max_total: usize,
+    current_total: usize,
 ) -> MpegTsAdapterResult<Vec<(Bytes, Vec<PacketSliceRef>)>> {
     let pkt = &demuxed.packet;
     let mut completed = Vec::new();
     let payload = &pkt.payload;
+
+    let check_append = |add_len: usize, asm: &mut PsiAssembler| -> MpegTsAdapterResult<()> {
+        let next_sec = asm.buf.len().saturating_add(add_len);
+        if next_sec > max_bytes {
+            asm.clear();
+            return Err(MpegTsAdapterError::PsiSectionBudgetExceeded {
+                pid: pkt.pid.get(),
+                bytes: next_sec,
+                max_bytes,
+            });
+        }
+        if add_len > remaining_total {
+            asm.clear();
+            return Err(MpegTsAdapterError::TotalBufferBudgetExceeded {
+                bytes: current_total.saturating_add(add_len),
+                max_bytes: max_total,
+            });
+        }
+        Ok(())
+    };
 
     if pkt.payload_unit_start_indicator {
         let (filler, rest) =
@@ -1886,15 +2310,7 @@ fn feed_psi(
             })?;
         let rest_offset = payload_base + 1 + filler.len();
         if asm.active && !filler.is_empty() {
-            if asm.buf.len().saturating_add(filler.len()) > max_bytes {
-                let bytes = asm.buf.len().saturating_add(filler.len());
-                asm.clear();
-                return Err(MpegTsAdapterError::PsiSectionBudgetExceeded {
-                    pid: pkt.pid.get(),
-                    bytes,
-                    max_bytes,
-                });
-            }
+            check_append(filler.len(), asm)?;
             asm.buf.extend_from_slice(filler);
             asm.slices.push(PacketSliceRef {
                 packet_seq: demuxed.packet_seq,
@@ -1905,7 +2321,7 @@ fn feed_psi(
                 && asm.buf.len() >= total
             {
                 let sec = asm.buf.split_to(total).freeze();
-                let slices = std::mem::take(&mut asm.slices);
+                let slices = sub_slices_in_payload(&asm.slices, 0..total);
                 completed.push((sec, slices));
             }
         }
@@ -1919,6 +2335,7 @@ fn feed_psi(
         while cursor < rest.len() && rest[cursor] != 0xFF {
             let avail = &rest[cursor..];
             if avail.len() < 3 {
+                check_append(avail.len(), asm)?;
                 asm.buf.extend_from_slice(avail);
                 asm.slices.push(PacketSliceRef {
                     packet_seq: demuxed.packet_seq,
@@ -1946,6 +2363,7 @@ fn feed_psi(
                 cursor += total;
                 asm.active = false;
             } else {
+                check_append(avail.len(), asm)?;
                 asm.active = true;
                 asm.buf.extend_from_slice(avail);
                 asm.slices.push(PacketSliceRef {
@@ -1961,15 +2379,7 @@ fn feed_psi(
     if !asm.active {
         return Ok(completed);
     }
-    if asm.buf.len().saturating_add(payload.len()) > max_bytes {
-        let bytes = asm.buf.len().saturating_add(payload.len());
-        asm.clear();
-        return Err(MpegTsAdapterError::PsiSectionBudgetExceeded {
-            pid: pkt.pid.get(),
-            bytes,
-            max_bytes,
-        });
-    }
+    check_append(payload.len(), asm)?;
     asm.buf.extend_from_slice(payload);
     asm.slices.push(PacketSliceRef {
         packet_seq: demuxed.packet_seq,
@@ -1980,7 +2390,7 @@ fn feed_psi(
         && asm.buf.len() >= total
     {
         let sec = asm.buf.split_to(total).freeze();
-        let slices = std::mem::take(&mut asm.slices);
+        let slices = sub_slices_in_payload(&asm.slices, 0..total);
         asm.clear();
         completed.push((sec, slices));
     }
@@ -1996,9 +2406,4 @@ impl SpsChromaFallback for Sps {
         self.get_chroma_format_idc()
             .unwrap_or(ChromaFormatIdc::Chroma420)
     }
-}
-
-#[allow(dead_code)]
-fn _keep_ts_packet_len_used() -> usize {
-    TS_PACKET_LEN
 }

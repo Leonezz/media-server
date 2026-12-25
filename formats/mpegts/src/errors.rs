@@ -22,6 +22,19 @@ pub enum MpegTsFormatError {
     #[error("adaptation_field_extension_length {declared} exceeds remaining {remaining} bytes")]
     AdaptationExtensionLength { declared: u8, remaining: usize },
 
+    #[error("adaptation_field private_data_length {declared} exceeds remaining {remaining} bytes")]
+    AdaptationPrivateDataLength { declared: u8, remaining: usize },
+
+    #[error("adaptation_field body needs {needed} bytes for {flag}, only {remaining} remain")]
+    AdaptationFieldBodyTooShort {
+        flag: &'static str,
+        needed: usize,
+        remaining: usize,
+    },
+
+    #[error("PCR base {value:#x} exceeds 33-bit range")]
+    InvalidPcrBase { value: u64 },
+
     #[error("PCR extension {value} is outside 0..300")]
     InvalidPcrExtension { value: u16 },
 
@@ -76,6 +89,11 @@ pub enum MpegTsFormatError {
     #[error("PES optional header needs {needed} bytes but header_data_length is {declared}")]
     PesOptionalFieldsTruncated { needed: usize, declared: u8 },
 
+    #[error(
+        "PES packet length 0 is only permitted for video stream_id 0xe0..=0xef, got {stream_id:#04x}"
+    )]
+    UnboundedNonVideoPes { stream_id: u8 },
+
     #[error("invalid Opus TS control header syncword {actual:#05x}, expected 0x3ff")]
     OpusSyncword { actual: u16 },
 
@@ -116,6 +134,16 @@ impl Diagnostic for MpegTsFormatError {
                 declared,
                 remaining,
             } => reason!("mpegts.adaptation_ext_length", declared, remaining),
+            Self::AdaptationPrivateDataLength {
+                declared,
+                remaining,
+            } => reason!("mpegts.adaptation_private_len", declared, remaining),
+            Self::AdaptationFieldBodyTooShort {
+                flag,
+                needed,
+                remaining,
+            } => reason!("mpegts.adaptation_body_short", flag, needed, remaining),
+            Self::InvalidPcrBase { value } => reason!("mpegts.pcr_base", value),
             Self::InvalidPcrExtension { value } => reason!("mpegts.pcr_extension", value),
             Self::InvalidPid { value } => reason!("mpegts.invalid_pid", value),
             Self::PointerFieldOutOfBounds { pointer, available } => {
@@ -159,6 +187,9 @@ impl Diagnostic for MpegTsFormatError {
             } => reason!("mpegts.pes_header_length", header_data_len, packet_len),
             Self::PesOptionalFieldsTruncated { needed, declared } => {
                 reason!("mpegts.pes_optional_truncated", needed, declared)
+            }
+            Self::UnboundedNonVideoPes { stream_id } => {
+                reason!("mpegts.unbounded_non_video_pes", stream_id)
             }
             Self::OpusSyncword { actual } => reason!("mpegts.opus_syncword", actual),
             Self::OpusHeaderInvalid(_) => reason!("mpegts.opus_header_invalid"),
