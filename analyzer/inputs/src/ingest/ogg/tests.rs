@@ -282,3 +282,17 @@ fn checksum_sequence_continuation_and_granule_errors_never_publish_damaged_packe
     assert_eq!(s.ogg_stream(s.tracks[0].id).unwrap().end, None);
     assert_eq!(s.frames.len(), 3);
 }
+
+#[test]
+fn multipage_ogg_opus_reports_positive_presentation_duration() {
+    let mut data = init(77);
+    data.extend(single(77, 2, 0, 960, OPUS));
+    data.extend(single(77, 3, 0, 1920, OPUS));
+    data.extend(single(77, 4, 4, 2880, OPUS));
+    let s = open(data).unwrap();
+    assert!(
+        s.summary.duration_ms > 0,
+        "expected Ogg Opus duration_ms > 0, got {}",
+        s.summary.duration_ms
+    );
+}

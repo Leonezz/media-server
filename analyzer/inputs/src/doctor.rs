@@ -25,7 +25,7 @@ impl Default for DoctorConfig {
 }
 
 use crate::{
-    ByteSource, ClockDomain, FrameTime, InputFormat, PictureReferences,
+    ByteSource, ClockDomain, FrameTime, InputFormat, PictureReferences, SessionOrigin,
     index::SessionIndex,
     ingest::ContainerConfigs,
     model::{
@@ -305,6 +305,7 @@ fn group_diagnostics_inner<'a, 'b>(
 }
 
 pub(crate) struct DoctorContext<'a> {
+    pub(crate) origin: SessionOrigin,
     pub(crate) format: InputFormat,
     pub(crate) source: &'a ByteSource,
     pub(crate) index: &'a SessionIndex,
@@ -437,6 +438,7 @@ struct TrackState {
     last_dts_us: Option<i64>,
     seen_anchor: bool,
     broken_gop: bool,
+    first_unanchored_delta: Option<(FrameId, usize, Option<PacketId>, Option<i64>)>,
     reorder_buf: BinaryHeap<Reverse<ReorderEntry>>,
     last_presented: Option<ReorderEntry>,
     max_presented_pts_us: Option<i64>,
@@ -450,6 +452,7 @@ impl Default for TrackState {
             last_dts_us: None,
             seen_anchor: false,
             broken_gop: false,
+            first_unanchored_delta: None,
             reorder_buf: BinaryHeap::new(),
             last_presented: None,
             max_presented_pts_us: None,
@@ -508,6 +511,23 @@ impl StreamDoctor {
         let track_ids: Vec<_> = self.tracks.keys().copied().collect();
         for track_id in track_ids {
             self.flush_track(track_id, config, issues);
+            if let Some(state) = self.tracks.get_mut(&track_id)
+                && !state.seen_anchor
+                && let Some((fid, idx, pid, ts_ms)) = state.first_unanchored_delta.take()
+            {
+                issues.push(DiagnosticIssue {
+                    id: DiagnosticId(issues.len() as u32),
+                    code: "MISSING_DECODER_CONFIG".to_owned(),
+                    severity: DiagnosticSeverity::Error,
+                    title: format!("No keyframe or configuration received (first delta frame #{idx})"),
+                    detail: "The live stream ended before a configuration or a random access point arrived on this track.".to_owned(),
+                    frame_id: Some(fid),
+                    packet_id: pid,
+                    timestamp_ms: ts_ms,
+                    measured_ms: None,
+                    threshold_ms: None,
+                });
+            }
         }
     }
 
@@ -584,15 +604,27 @@ impl StreamDoctor {
 
             // 1. Track config / keyframe prerequisite + error propagation
             {
+                let is_live = context.is_some_and(|ctx| ctx.origin == SessionOrigin::LiveTransport);
                 let state = self.tracks.get_mut(&track_id).expect("track exists");
                 if track_kind == TrackKind::Video && restart == Some(Restart::MissingConfiguration)
                 {
                     frame.is_error_propagated = true;
                     state.broken_gop = true;
+                    let severity = if is_live && !state.seen_anchor {
+                        state.first_unanchored_delta.get_or_insert((
+                            frame.id,
+                            frame.index,
+                            packet_id,
+                            has_pts.then_some(frame.pts_ms),
+                        ));
+                        DiagnosticSeverity::Info
+                    } else {
+                        DiagnosticSeverity::Error
+                    };
                     issues.push(DiagnosticIssue {
                         id: DiagnosticId(issues.len() as u32),
                         code: "MISSING_DECODER_CONFIG".to_owned(),
-                        severity: DiagnosticSeverity::Error,
+                        severity,
                         title: format!("Missing configuration for frame #{}", frame.index),
                         detail: "No validated sequence is available for this frame header."
                             .to_owned(),
@@ -619,10 +651,21 @@ impl StreamDoctor {
                             if !state.seen_anchor {
                                 state.broken_gop = true;
                                 frame.is_error_propagated = true;
+                                let severity = if is_live {
+                                    state.first_unanchored_delta.get_or_insert((
+                                        frame.id,
+                                        frame.index,
+                                        packet_id,
+                                        has_pts.then_some(frame.pts_ms),
+                                    ));
+                                    DiagnosticSeverity::Info
+                                } else {
+                                    DiagnosticSeverity::Error
+                                };
                                 issues.push(DiagnosticIssue {
                                     id: DiagnosticId(issues.len() as u32),
                                     code: "MISSING_DECODER_CONFIG".to_owned(),
-                                    severity: DiagnosticSeverity::Error,
+                                    severity,
                                     title: format!(
                                         "Delta frame #{} before keyframe/config",
                                         frame.index
@@ -1568,6 +1611,7 @@ mod tests {
             ..DoctorConfig::default()
         };
         let context = DoctorContext {
+            origin: SessionOrigin::Recording,
             format: crate::formats::MP4,
             source: &source,
             index: &index,
@@ -3037,6 +3081,7 @@ mod tests {
         )
         .unwrap();
         let ctx = DoctorContext {
+            origin: SessionOrigin::Recording,
             format: crate::formats::FLV,
             source: &source,
             index: &index,
@@ -3153,5 +3198,159 @@ mod tests {
         }
         let finalized = builder.snapshot_final(source, &mut inc).unwrap();
         assert_eq!(finalized.track_gop_stats(TrackId(0)), expected);
+    }
+
+    #[test]
+    fn live_mid_gop_join_recovers_with_info_only() {
+        let (video, _, key) = test_video_and_audio_tracks();
+        let source = crate::ByteSource::from_bytes("live.flv", tokio_util::bytes::Bytes::new());
+        let mut draft = crate::ingest::IngestDraft {
+            tracks: vec![video],
+            ..Default::default()
+        };
+        draft.frames.push(mk_frame(
+            &key,
+            0,
+            TrackId(0),
+            FrameKind::VideoDelta,
+            0,
+            0,
+            Some(33),
+        ));
+        draft.frames.push(mk_frame(
+            &key,
+            1,
+            TrackId(0),
+            FrameKind::VideoDelta,
+            33,
+            33,
+            Some(33),
+        ));
+        draft.frames.push(mk_frame(
+            &key,
+            2,
+            TrackId(0),
+            FrameKind::VideoKey,
+            66,
+            66,
+            Some(33),
+        ));
+        let session = crate::SessionBuilder::new(crate::formats::FLV, SessionOrigin::LiveTransport)
+            .finish(source, draft)
+            .unwrap();
+        let missing: Vec<_> = session
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "MISSING_DECODER_CONFIG")
+            .collect();
+        assert!(
+            missing
+                .iter()
+                .all(|d| d.severity != DiagnosticSeverity::Error),
+            "expected no errors after live keyframe recovery: {missing:?}"
+        );
+        assert!(
+            missing
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Info),
+            "expected info diagnostics for pre-keyframe deltas: {missing:?}"
+        );
+        assert!(session.frames[0].is_error_propagated);
+        assert!(session.frames[1].is_error_propagated);
+        assert!(!session.frames[2].is_error_propagated);
+    }
+
+    #[test]
+    fn live_without_keyframe_appends_error_on_finish() {
+        let (video, _, key) = test_video_and_audio_tracks();
+        let source = crate::ByteSource::from_bytes("live.flv", tokio_util::bytes::Bytes::new());
+        let mut draft = crate::ingest::IngestDraft {
+            tracks: vec![video],
+            ..Default::default()
+        };
+        draft.frames.push(mk_frame(
+            &key,
+            0,
+            TrackId(0),
+            FrameKind::VideoDelta,
+            0,
+            0,
+            Some(33),
+        ));
+        draft.frames.push(mk_frame(
+            &key,
+            1,
+            TrackId(0),
+            FrameKind::VideoDelta,
+            33,
+            33,
+            Some(33),
+        ));
+        let mut builder =
+            crate::SessionBuilder::new(crate::formats::FLV, SessionOrigin::LiveTransport);
+        let live_snap = builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
+        let live_missing: Vec<_> = live_snap
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "MISSING_DECODER_CONFIG")
+            .collect();
+        assert_eq!(live_missing.len(), 2);
+        assert!(
+            live_missing
+                .iter()
+                .all(|d| d.severity == DiagnosticSeverity::Info),
+            "{live_missing:?}"
+        );
+        let finalized = builder.snapshot_final(source, &mut draft).unwrap();
+        let final_missing: Vec<_> = finalized
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "MISSING_DECODER_CONFIG")
+            .collect();
+        assert_eq!(final_missing.len(), 3, "{final_missing:?}");
+        assert_eq!(final_missing[0].severity, DiagnosticSeverity::Info);
+        assert_eq!(final_missing[1].severity, DiagnosticSeverity::Info);
+        assert_eq!(final_missing[2].severity, DiagnosticSeverity::Error);
+        assert_eq!(final_missing[2].frame_id, Some(finalized.frames[0].id));
+    }
+
+    #[test]
+    fn recording_delta_before_keyframe_emits_error_immediately() {
+        let (video, _, key) = test_video_and_audio_tracks();
+        let source = crate::ByteSource::from_bytes("rec.flv", tokio_util::bytes::Bytes::new());
+        let mut draft = crate::ingest::IngestDraft {
+            tracks: vec![video],
+            ..Default::default()
+        };
+        draft.frames.push(mk_frame(
+            &key,
+            0,
+            TrackId(0),
+            FrameKind::VideoDelta,
+            0,
+            0,
+            Some(33),
+        ));
+        draft.frames.push(mk_frame(
+            &key,
+            1,
+            TrackId(0),
+            FrameKind::VideoKey,
+            33,
+            33,
+            Some(33),
+        ));
+        let mut builder = crate::SessionBuilder::new(crate::formats::FLV, SessionOrigin::Recording);
+        let snap = builder.snapshot_appended(source, &mut draft).unwrap();
+        let errors: Vec<_> = snap
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.code == "MISSING_DECODER_CONFIG" && d.severity == DiagnosticSeverity::Error
+            })
+            .collect();
+        assert!(!errors.is_empty(), "{:?}", snap.diagnostics);
     }
 }
