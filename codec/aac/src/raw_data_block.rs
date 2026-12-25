@@ -68,13 +68,10 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
             return Err(LcConfigError::CoreCoder);
         }
         let layout = asc.channel_configuration;
-        let sample_rate = match asc.sampling_frequency_index {
-            SamplingFrequencyIndex::Escape => asc
-                .sampling_frequency
-                .filter(|&hz| SamplingFrequencyIndex::get_sampling_frequency_index(hz).is_some()),
-            index => index.get_sampling_frequency(),
-        }
-        .ok_or(LcConfigError::SampleRate)?;
+        let sample_rate = asc
+            .core_sample_rate()
+            .filter(|&hz| SamplingFrequencyIndex::get_sampling_frequency_index(hz).is_some())
+            .ok_or(LcConfigError::SampleRate)?;
         let routing = if layout == 0 {
             let pce = ga
                 .program_config_element
@@ -84,37 +81,15 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
         } else {
             Routing::indexed(layout)?
         };
-        let sync = asc.sync_extension_audio_object_type5.as_ref();
-        let ps = match asc.ps_present_flag {
-            1 => Some(true),
-            0 => Some(false),
-            _ => sync.and_then(|ext| ext.ps_present_flag),
-        };
-        let sbr = asc.sbr_present_flag == 1 || sync.is_some_and(|ext| ext.sbr_present_flag);
+        let ps = asc.signals_ps();
+        let sbr = asc.sbr_frequency().is_some();
         let output_rate = if sbr {
-            let (index, explicit) = if let Some(ext) = sync {
-                (
-                    ext.extension_sampling_frequency_index,
-                    ext.extension_sampling_frequency,
-                )
-            } else {
-                (
-                    asc.extension_sampling_frequency_index,
-                    asc.extension_sampling_frequency,
-                )
-            };
-            let rate = match index {
-                Some(SamplingFrequencyIndex::Escape) => explicit,
-                Some(index) => index.get_sampling_frequency(),
-                None => None,
-            }
-            .ok_or(LcConfigError::SampleRate)?;
-            if (rate != sample_rate && rate != sample_rate * 2)
-                || SamplingFrequencyIndex::get_sampling_frequency_index(sample_rate * 2).is_none()
-            {
+            // The decoder needs a band table at twice the core rate. This
+            // implementation limit does not change the clock in the ASC.
+            if SamplingFrequencyIndex::get_sampling_frequency_index(sample_rate * 2).is_none() {
                 return Err(LcConfigError::SampleRate);
             }
-            Some(rate)
+            Some(asc.output_sample_rate().ok_or(LcConfigError::SampleRate)?)
         } else {
             None
         };

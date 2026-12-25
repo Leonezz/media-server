@@ -761,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn annexes_and_table_labels_remain_structured() {
+    fn section_and_schema_locators_remain_structured() {
         for (label, valid) in [
             ("Annex 4.A", true),
             ("Table 4.A.1", true),
@@ -773,6 +773,15 @@ mod tests {
             ("Table A-", false),
             ("Table 5---3", false),
             ("Annex a", false),
+            ("XSD MPDtype", true),
+            ("XSD SegmentTimelineType/S", true),
+            ("XSD MultipleSegmentBaseType/@startNumber", true),
+            ("XSD ", false),
+            ("XSD /@id", false),
+            ("XSD Type/@", false),
+            ("XSD Type/S/extra", false),
+            ("XSD 2Type", false),
+            ("XSD Type comment", false),
         ] {
             let schema = parse_quote! {
                 #[wire(spec = A, clause = #label)]

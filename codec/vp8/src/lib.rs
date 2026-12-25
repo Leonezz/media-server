@@ -510,7 +510,7 @@ mod tests {
             .refs()
             .map(|r| r.citation())
             .collect();
-        assert!(box_refs.iter().any(|c| c == "ISO/IEC 14496-12 §4.2"));
+        assert!(box_refs.iter().any(|c| c == "ISO/IEC 14496-12 §4.2.2"));
         assert!(box_refs.iter().any(|c| c == "VP-ISOBMFF"));
 
         let depth = vpcc_report

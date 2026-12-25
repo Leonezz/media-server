@@ -58,6 +58,13 @@ pub enum SamplingFrequencyIndex {
 }
 
 impl SamplingFrequencyIndex {
+    pub(crate) fn resolve(self, explicit: Option<u32>) -> Option<u32> {
+        match self {
+            Self::Escape => explicit.filter(|&hz| (1..=0x00ff_ffff).contains(&hz)),
+            index => index.get_sampling_frequency(),
+        }
+    }
+
     pub fn get_sampling_frequency(&self) -> Option<u32> {
         match self {
             SamplingFrequencyIndex::F96000 => Some(96000),

@@ -35,23 +35,38 @@ fn zero_aac_timescale_is_rejected_before_any_muxer_accepts_the_config() {
     use codec_aac::mpeg4_configuration::audio_specific_config::{
         AudioSpecificConfig, sampling_frequency_index::SamplingFrequencyIndex,
     };
+    use codec_common::{audio::AudioFormat, errors::CodecCommonError};
+    use mp4_adapter::errors::Mp4AdapterError;
+
     let mut asc = AudioSpecificConfig::decode_exact(Bytes::from_static(&[0x11, 0x90])).unwrap();
+    let audio_format = AudioFormat::try_from(&asc).unwrap();
     asc.sampling_frequency_index = SamplingFrequencyIndex::Escape;
     asc.sampling_frequency = Some(0);
     let config = AudioConfig::from(asc);
+    assert!(matches!(
+        MediaFrame::audio_config(0, config.clone()),
+        Err(CodecCommonError::InvalidAacClock { core_index: 15 })
+    ));
+    // Directly constructed frames can carry a stale, valid format. Both
+    // muxers must still derive the timescale from the actual configuration.
     let frame = MediaFrame::AudioConfig {
         timestamp_nano: 0,
-        audio_format: config.audio_format().unwrap(),
+        audio_format,
         config: Box::new(config),
     };
     let mut file = Cursor::new(Vec::new());
     let mut fragmented = Vec::new();
-    assert!(Mp4Muxer::new(&mut file).write_frame(&frame).is_err());
-    assert!(
-        Fmp4Muxer::new(&mut fragmented, Fmp4MuxConfig::default())
-            .write_frame(&frame)
-            .is_err()
-    );
+    for result in [
+        Mp4Muxer::new(&mut file).write_frame(&frame),
+        Fmp4Muxer::new(&mut fragmented, Fmp4MuxConfig::default()).write_frame(&frame),
+    ] {
+        assert!(matches!(
+            result,
+            Err(Mp4AdapterError::CodecCommon(
+                CodecCommonError::InvalidAacClock { core_index: 15 }
+            ))
+        ));
+    }
     assert!(file.into_inner().is_empty() && fragmented.is_empty());
 }
 

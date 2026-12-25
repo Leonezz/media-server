@@ -1889,26 +1889,28 @@ mod tests {
         use crate::sdp::RtpMediaParameters;
         use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 
-        for (raw, step) in [
-            (&[0x2b, 0x11, 0x88, 0][..], 2_048_u64),
-            (&[0xeb, 0x09, 0x88, 0], 2_048),
-            (&[0x2b, 0x11, 0x8a, 0], 1_920),
-            (&[0x11, 0x94], 960),
-            (&[0x31, 0x94, 0], 960), // Scalable, layer 0
-            (&[0xa1, 0x94, 0], 960), // ER AAC Scalable, layer 0
-            (&[0xb9, 0x91, 0], 512), // ER AAC LD
-            (&[0xb9, 0x95, 0], 480),
-            (&[0xf8, 0xe6, 0x40, 0], 512), // ER AAC ELD
-            (&[0xf8, 0xe6, 0x50, 0], 480),
-            (&[0xf8, 0xe6, 0x41, 0x2a, 0xc0, 0], 512), // single-rate LD-SBR
-            (&[0xf8, 0xe6, 0x51, 0x2a, 0xc0, 0], 480),
-            (&[0xf8, 0xec, 0x41, 0xaa, 0xc0, 0], 1_024), // dual-rate, 24 kHz core
-            (&[0xf8, 0xec, 0x51, 0xaa, 0xc0, 0], 960),
-            (&[0x11, 0x90], 1_024),
+        for (raw, hz, step) in [
+            (&[0x2b, 0x11, 0x88, 0][..], 48_000, 2_048_u64),
+            (&[0xeb, 0x09, 0x88, 0], 48_000, 2_048),
+            (&[0x2b, 0x11, 0x8a, 0], 48_000, 1_920),
+            (&[0x11, 0x94], 48_000, 960),
+            (&[0x31, 0x94, 0], 48_000, 960), // Scalable, layer 0
+            (&[0xa1, 0x94, 0], 48_000, 960), // ER AAC Scalable, layer 0
+            (&[0xb9, 0x91, 0], 48_000, 512), // ER AAC LD
+            (&[0xb9, 0x95, 0], 48_000, 480),
+            (&[0xf8, 0xe6, 0x40, 0], 48_000, 512), // ER AAC ELD
+            (&[0xf8, 0xe6, 0x50, 0], 48_000, 480),
+            (&[0xf8, 0xe6, 0x41, 0x2a, 0xc0, 0], 48_000, 512), // single-rate LD-SBR
+            (&[0xf8, 0xe6, 0x51, 0x2a, 0xc0, 0], 48_000, 480),
+            (&[0xf8, 0xec, 0x41, 0xaa, 0xc0, 0], 48_000, 1_024), // dual-rate, 24 kHz core
+            (&[0xf8, 0xec, 0x51, 0xaa, 0xc0, 0], 48_000, 960),
+            (&[0x11, 0x90], 48_000, 1_024),
+            (&[0x2e, 0x17, 0x80, 0x1c, 0xb6, 0x08, 0], 14_700, 2_048),
+            (&[0x2b, 0x11, 0x89, 0, 0], 48_000, 2_048),
         ] {
             let config = AudioConfig::from(AudioSpecificConfig::parse(raw).unwrap());
             let offer = RtpMediaParameters::from_audio_config(&config).unwrap();
-            assert_eq!(offer.rtpmap.clock_rate, 48_000);
+            assert_eq!(offer.rtpmap.clock_rate, hz);
             assert_eq!(offer.rtpmap.encoding_params, Some(2));
             let mut fmtp = offer.fmtp.unwrap();
             let original = fmtp.params.clone();
@@ -1955,7 +1957,7 @@ mod tests {
                 assert_eq!(frames[1].get_presentation_timestamp_ns(), 0);
                 assert_eq!(
                     frames[2].get_presentation_timestamp_ns(),
-                    duration * 1_000_000_000 / 48_000
+                    duration * 1_000_000_000 / hz
                 );
             }
         }

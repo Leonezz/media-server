@@ -427,7 +427,7 @@ impl InspectByteReader {
         decode_entry: &F,
     ) -> Option<TableWindow>
     where
-        F: Fn(&mut Self, u32) -> Result<T, E>,
+        F: Fn(&mut Self, u32, Option<&T>) -> Result<T, E>,
     {
         let start_pos = self.pos;
         let options = Arc::clone(&self.options);
@@ -436,11 +436,13 @@ impl InspectByteReader {
             let saved_logical = self.logical_bits;
             self.silent = true;
             let mut hit = None;
+            let mut previous = None;
             for idx in 0..count {
                 let e_start = self.pos;
-                if decode_entry(self, idx as u32).is_err() {
+                let Ok(value) = decode_entry(self, idx as u32, previous.as_ref()) else {
                     break;
-                }
+                };
+                previous = Some(value);
                 let e_end = self.pos;
                 if e_start <= byte_offset && byte_offset < e_end {
                     hit = Some(idx);
@@ -537,7 +539,7 @@ impl InspectByteReader {
         decode_entry: &F,
     ) -> Result<(), E>
     where
-        F: Fn(&mut Self, u32) -> Result<T, E>,
+        F: Fn(&mut Self, u32, Option<&T>) -> Result<T, E>,
     {
         let mut omitted_start = range_start;
         let mut omitted_start_byte = self.pos;
@@ -545,7 +547,7 @@ impl InspectByteReader {
             let entry_start_pos = self.pos;
             let entry_start_logical = self.logical_bits;
             self.silent = true;
-            let res = decode_entry(self, idx as u32);
+            let res = decode_entry(self, idx as u32, out.last());
             self.silent = false;
             match res {
                 Ok(value) => out.push(value),
@@ -561,7 +563,7 @@ impl InspectByteReader {
                             BitSpan::from_byte_range(omitted_start_byte, entry_start_pos),
                         );
                     }
-                    let traced_value = decode_entry(self, idx as u32)?;
+                    let traced_value = decode_entry(self, idx as u32, out.last())?;
                     out.push(traced_value);
                     omitted_start = idx + 1;
                     omitted_start_byte = self.pos;

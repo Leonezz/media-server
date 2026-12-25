@@ -1,7 +1,7 @@
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
-    WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, FieldSpec, StructSchema, WireDecode,
+    WireDecodeWith, WireEncode, WireInspect, WireInspectWith, WireSchema,
 };
 
 use crate::{
@@ -36,7 +36,7 @@ pub enum ColourType {
 
 /// `ColourInformationBox` (`colr`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "colr", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.5")]
+#[wire(name = "colr", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.5.2")]
 #[wire_transient(
     colour_type,
     reference(spec = media_standards::QTFF, role = syntax),
@@ -186,24 +186,41 @@ impl WireEncode for ColourInformationBox {
 
 /// `CleanApertureBox` (`clap`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "clap", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.4")]
+#[wire(name = "clap", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.4.2", reference(spec = media_standards::ISO_14496_12_2026, role = informative, clause = "3.1.6"))]
 pub struct CleanApertureBox {
     /// Numerator of the rational clean aperture width in pixels.
-    pub clean_aperture_width_n: u32,
+    #[wire(constraint = "12.1.4.1", note = "Must be strictly positive.")]
+    pub clean_aperture_width_n: i32,
     /// Denominator of the rational clean aperture width.
-    pub clean_aperture_width_d: u32,
+    #[wire(constraint = "12.1.4.1", note = "Must be strictly positive.")]
+    pub clean_aperture_width_d: i32,
     /// Numerator of the rational clean aperture height in pixels.
-    pub clean_aperture_height_n: u32,
+    #[wire(constraint = "12.1.4.1", note = "Must be strictly positive.")]
+    pub clean_aperture_height_n: i32,
     /// Denominator of the rational clean aperture height.
-    pub clean_aperture_height_d: u32,
+    #[wire(constraint = "12.1.4.1", note = "Must be strictly positive.")]
+    pub clean_aperture_height_d: i32,
     /// Signed numerator of the rational horizontal offset from the image center to the clean aperture center in pixels.
     pub horiz_off_n: i32,
     /// Denominator of the rational horizontal offset.
-    pub horiz_off_d: u32,
+    #[wire(constraint = "12.1.4.1", note = "Must be strictly positive.")]
+    pub horiz_off_d: i32,
     /// Signed numerator of the rational vertical offset from the image center to the clean aperture center in pixels.
     pub vert_off_n: i32,
     /// Denominator of the rational vertical offset.
-    pub vert_off_d: u32,
+    #[wire(constraint = "12.1.4.1", note = "Must be strictly positive.")]
+    pub vert_off_d: i32,
+}
+
+fn positive_aperture(field: FieldSpec, value: i32) -> Mp4FormatResult<i32> {
+    if value <= 0 {
+        return Err(Mp4FormatError::InvalidField {
+            box_type: FourCC::CLAP,
+            field: field.descriptor().name,
+            reason: format!("expected a positive rational component, got {value}"),
+        });
+    }
+    Ok(value)
 }
 
 impl WireInspect for CleanApertureBox {
@@ -213,14 +230,23 @@ impl WireInspect for CleanApertureBox {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         Ok(Self {
-            clean_aperture_width_n: c.u32_be(f.clean_aperture_width_n)?,
-            clean_aperture_width_d: c.u32_be(f.clean_aperture_width_d)?,
-            clean_aperture_height_n: c.u32_be(f.clean_aperture_height_n)?,
-            clean_aperture_height_d: c.u32_be(f.clean_aperture_height_d)?,
+            clean_aperture_width_n: c.try_map_i32_be(f.clean_aperture_width_n, |v| {
+                positive_aperture(f.clean_aperture_width_n, v)
+            })?,
+            clean_aperture_width_d: c.try_map_i32_be(f.clean_aperture_width_d, |v| {
+                positive_aperture(f.clean_aperture_width_d, v)
+            })?,
+            clean_aperture_height_n: c.try_map_i32_be(f.clean_aperture_height_n, |v| {
+                positive_aperture(f.clean_aperture_height_n, v)
+            })?,
+            clean_aperture_height_d: c.try_map_i32_be(f.clean_aperture_height_d, |v| {
+                positive_aperture(f.clean_aperture_height_d, v)
+            })?,
             horiz_off_n: c.i32_be(f.horiz_off_n)?,
-            horiz_off_d: c.u32_be(f.horiz_off_d)?,
+            horiz_off_d: c
+                .try_map_i32_be(f.horiz_off_d, |v| positive_aperture(f.horiz_off_d, v))?,
             vert_off_n: c.i32_be(f.vert_off_n)?,
-            vert_off_d: c.u32_be(f.vert_off_d)?,
+            vert_off_d: c.try_map_i32_be(f.vert_off_d, |v| positive_aperture(f.vert_off_d, v))?,
         })
     }
 }
@@ -238,21 +264,32 @@ impl WireEncode for CleanApertureBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_u32_be(self.clean_aperture_width_n);
-        writer.write_u32_be(self.clean_aperture_width_d);
-        writer.write_u32_be(self.clean_aperture_height_n);
-        writer.write_u32_be(self.clean_aperture_height_d);
+        let f = &Self::F;
+        for (field, value) in [
+            (f.clean_aperture_width_n, self.clean_aperture_width_n),
+            (f.clean_aperture_width_d, self.clean_aperture_width_d),
+            (f.clean_aperture_height_n, self.clean_aperture_height_n),
+            (f.clean_aperture_height_d, self.clean_aperture_height_d),
+            (f.horiz_off_d, self.horiz_off_d),
+            (f.vert_off_d, self.vert_off_d),
+        ] {
+            positive_aperture(field, value)?;
+        }
+        writer.write_i32_be(self.clean_aperture_width_n);
+        writer.write_i32_be(self.clean_aperture_width_d);
+        writer.write_i32_be(self.clean_aperture_height_n);
+        writer.write_i32_be(self.clean_aperture_height_d);
         writer.write_i32_be(self.horiz_off_n);
-        writer.write_u32_be(self.horiz_off_d);
+        writer.write_i32_be(self.horiz_off_d);
         writer.write_i32_be(self.vert_off_n);
-        writer.write_u32_be(self.vert_off_d);
+        writer.write_i32_be(self.vert_off_d);
         Ok(())
     }
 }
 
 /// CTA-861.3 / ISO BMFF `ContentLightLevelBox` (`clli`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "clli", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.6")]
+#[wire(name = "clli", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.6.2")]
 pub struct ContentLightLevelBox {
     /// Maximum light level of any single pixel in the content, in candelas per square meter (cd/m2).
     pub max_content_light_level: u16,
@@ -294,7 +331,7 @@ impl WireEncode for ContentLightLevelBox {
 
 /// SMPTE ST 2086 / CTA-861.3 `MasteringDisplayColourVolumeBox` (`mdcv`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "mdcv", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.7")]
+#[wire(name = "mdcv", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.7.2")]
 pub struct MasteringDisplayColourVolumeBox {
     /// Three CIE 1931 (x, y) mastering display primary coordinates, stored as six sequential values in units of 0.00002.
     pub display_primaries: [(u16, u16); 3],
@@ -417,7 +454,7 @@ impl WireEncode for FieldHandlingBox {
 
 /// Speaker position entry inside `ChannelLayoutBox` (`chnl`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "chnl_position", spec = media_standards::ISO_14496_12_2022, syntax = "12.2.4")]
+#[wire(name = "chnl_position", spec = media_standards::ISO_14496_12_2026, syntax = "12.2.4.2")]
 pub struct ChannelPosition {
     /// CICP speaker position code. Value 126 signals explicit azimuth and elevation coordinates that follow.
     pub speaker_position: u8,
@@ -449,7 +486,7 @@ impl WireInspect for ChannelPosition {
 
 /// `ChannelLayoutBox` (`chnl` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "chnl", spec = media_standards::ISO_14496_12_2022, syntax = "12.2.4")]
+#[wire(name = "chnl", spec = media_standards::ISO_14496_12_2026, syntax = "12.2.4.2")]
 pub struct ChannelLayoutBox {
     /// Version and flags selecting the channel layout syntax.
     pub full_header: FullBoxHeader,
@@ -465,11 +502,11 @@ pub struct ChannelLayoutBox {
     pub object_count: Option<u8>,
 }
 
-impl WireInspect for ChannelLayoutBox {
+impl WireInspectWith<u16> for ChannelLayoutBox {
     type Error = Mp4FormatError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, channel_count: u16) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::CHNL))?;
         let stream_structure = c.u8(f.stream_structure)?;
@@ -483,15 +520,13 @@ impl WireInspect for ChannelLayoutBox {
             let layout = c.u8(f.defined_layout)?;
             defined_layout = Some(layout);
             if layout == 0 {
-                let tail = usize::from(has_objects);
-                let mut idx = 0u32;
-                while c.remaining() > tail {
+                // Version 0 takes this count from the enclosing audio sample entry.
+                for idx in 0..u32::from(channel_count) {
                     positions.push(c.scope_indexed(
                         f.positions,
                         idx,
                         ChannelPosition::decode_wire,
                     )?);
-                    idx = idx.saturating_add(1);
                 }
             } else {
                 omitted_channels_map = Some(c.u64_be(f.omitted_channels_map)?);
@@ -514,12 +549,30 @@ impl WireInspect for ChannelLayoutBox {
     }
 }
 
-impl WireDecode for ChannelLayoutBox {
+impl WireDecodeWith<u16> for ChannelLayoutBox {
     type Error = Mp4FormatError;
 
-    #[inline]
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        Self::decode_wire(reader)
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        channel_count: u16,
+    ) -> Mp4FormatResult<Self> {
+        Self::decode_wire_with(reader, channel_count)
+    }
+}
+
+impl ChannelLayoutBox {
+    pub(crate) fn validate_channel_count(&self, channel_count: u16) -> Mp4FormatResult<()> {
+        if self.defined_layout == Some(0) && self.positions.len() != usize::from(channel_count) {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::CHNL,
+                field: "positions",
+                reason: format!(
+                    "sample entry declares {channel_count} channels, got {} positions",
+                    self.positions.len()
+                ),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -527,27 +580,48 @@ impl WireEncode for ChannelLayoutBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode_v0(writer, FourCC::CHNL)?;
-        writer.write_u8(self.stream_structure);
-        if (self.stream_structure & 0x01) != 0 {
-            let layout = self.defined_layout.unwrap_or(0);
-            writer.write_u8(layout);
-            if layout == 0 {
-                for pos in &self.positions {
-                    writer.write_u8(pos.speaker_position);
-                    if pos.speaker_position == 126 {
-                        writer.write_i16_be(pos.azimuth.unwrap_or(0));
-                        writer.write_i8(pos.elevation.unwrap_or(0));
-                    }
-                }
-            } else {
-                writer.write_u64_be(self.omitted_channels_map.unwrap_or(0));
+        let invalid = |field| Mp4FormatError::InvalidField {
+            box_type: FourCC::CHNL,
+            field,
+            reason: "channel layout fields do not match the signalled structure".to_owned(),
+        };
+        if self.defined_layout.is_some() != (self.stream_structure & 1 != 0) {
+            return Err(invalid("defined_layout"));
+        }
+        if self.object_count.is_some() != (self.stream_structure & 2 != 0) {
+            return Err(invalid("object_count"));
+        }
+        if self.omitted_channels_map.is_some() != self.defined_layout.is_some_and(|v| v != 0) {
+            return Err(invalid("omitted_channels_map"));
+        }
+        if self.defined_layout != Some(0) && !self.positions.is_empty() {
+            return Err(invalid("positions"));
+        }
+        writer.transaction(|writer| {
+            self.full_header.encode_v0(writer, FourCC::CHNL)?;
+            writer.write_u8(self.stream_structure);
+            if let Some(layout) = self.defined_layout {
+                writer.write_u8(layout);
             }
-        }
-        if (self.stream_structure & 0x02) != 0 {
-            writer.write_u8(self.object_count.unwrap_or(0));
-        }
-        Ok(())
+            for pos in &self.positions {
+                writer.write_u8(pos.speaker_position);
+                match (pos.speaker_position, pos.azimuth, pos.elevation) {
+                    (126, Some(azimuth), Some(elevation)) => {
+                        writer.write_i16_be(azimuth);
+                        writer.write_i8(elevation);
+                    }
+                    (code, None, None) if code != 126 => {}
+                    _ => return Err(invalid("positions")),
+                }
+            }
+            if let Some(map) = self.omitted_channels_map {
+                writer.write_u64_be(map);
+            }
+            if let Some(count) = self.object_count {
+                writer.write_u8(count);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -587,5 +661,140 @@ impl VisualSampleExtensions {
             writer.write_slice(&encode_box(FourCC::FIEL, f)?);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::BytesMut;
+    use wire_codec::{BitHit, NodeStatus, SyntaxValue};
+
+    use super::*;
+
+    #[test]
+    fn clean_aperture_preserves_signed_offsets_and_validates_positive_components() {
+        let raw = [1920i32, 1, 1080, 1, -3, 2, 7, 2]
+            .map(i32::to_be_bytes)
+            .concat();
+        let report = CleanApertureBox::inspect_slice(&raw);
+        let aperture = CleanApertureBox::decode_exact(&raw[..]).unwrap();
+        assert_eq!(report.parsed.unwrap(), aperture);
+        assert_eq!(aperture.encode_to_bytes().unwrap().as_ref(), raw);
+        for (index, path, value) in [
+            (0, "clean_aperture_width_n", 1920),
+            (1, "clean_aperture_width_d", 1),
+            (2, "clean_aperture_height_n", 1080),
+            (3, "clean_aperture_height_d", 1),
+            (4, "horiz_off_n", -3),
+            (5, "horiz_off_d", 2),
+            (6, "vert_off_n", 7),
+            (7, "vert_off_d", 2),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            let span = index * 4..(index + 1) * 4;
+            assert_eq!(node.span.byte_range(), span);
+            assert_eq!(node.value, SyntaxValue::Int(value));
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            if matches!(index, 4 | 6) {
+                continue;
+            }
+            for bad in [0i32, -1] {
+                let mut bytes = raw.clone();
+                bytes[span.clone()].copy_from_slice(&bad.to_be_bytes());
+                let report = CleanApertureBox::inspect_slice(&bytes);
+                for error in [
+                    CleanApertureBox::decode_exact(bytes.as_slice()).unwrap_err(),
+                    report.parsed.unwrap_err(),
+                ] {
+                    assert!(
+                        matches!(error, Mp4FormatError::InvalidField { box_type: FourCC::CLAP, field, .. } if field == path)
+                    );
+                }
+                let failed = report.tree.find_by_path(path).unwrap();
+                assert_eq!(failed.status, NodeStatus::Invalid);
+                assert_eq!(failed.span.byte_range(), span);
+                assert_eq!(failed.value, SyntaxValue::Int(i64::from(bad)));
+            }
+        }
+        let mut out = BytesMut::from(&b"prefix"[..]);
+        let bad = CleanApertureBox {
+            vert_off_d: 0,
+            ..aperture
+        };
+        assert!(matches!(
+            bad.encode(&mut ByteWriter::new(&mut out)),
+            Err(Mp4FormatError::InvalidField {
+                field: "vert_off_d",
+                ..
+            })
+        ));
+        assert_eq!(out.as_ref(), b"prefix");
+    }
+
+    #[test]
+    fn explicit_channel_positions_use_sample_entry_count_before_object_count() {
+        // Two speakers, including explicit -30 degree azimuth, followed by four objects.
+        let raw = [0, 0, 0, 0, 3, 0, 1, 126, 0xff, 0xe2, 5, 4];
+        let report = ChannelLayoutBox::inspect_slice_with(&raw, 2);
+        let layout = ChannelLayoutBox::decode_with_exact(&raw[..], 2).unwrap();
+        assert_eq!(report.parsed.unwrap(), layout);
+        assert_eq!(layout.positions[1].azimuth, Some(-30));
+        assert_eq!(layout.object_count, Some(4));
+        assert_eq!(layout.encode_to_bytes().unwrap().as_ref(), raw);
+        let pos = report.tree.find_by_path("positions[1].azimuth").unwrap();
+        assert_eq!(pos.value, SyntaxValue::Int(-30));
+        assert_eq!(pos.span.byte_range(), 8..10);
+        assert_eq!(
+            report.tree.node_at_bit(pos.span.start),
+            BitHit::Node(pos.id)
+        );
+        let count = report.tree.find_by_path("object_count").unwrap();
+        assert_eq!(count.span.byte_range(), 11..12);
+
+        for count in [1, 3] {
+            let bad = ChannelLayoutBox::inspect_slice_with(&raw, count);
+            assert!(matches!(bad.parsed, Err(Mp4FormatError::Wire(_))));
+            assert!(matches!(
+                ChannelLayoutBox::decode_with_exact(&raw[..], count),
+                Err(Mp4FormatError::Wire(_))
+            ));
+            assert!(matches!(
+                layout.validate_channel_count(count),
+                Err(Mp4FormatError::InvalidField {
+                    field: "positions",
+                    ..
+                })
+            ));
+        }
+        let unsupported = ChannelLayoutBox::inspect_slice_with(&[1, 0, 0, 0], 2);
+        assert!(matches!(
+            unsupported.parsed,
+            Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::CHNL,
+                version: 1
+            })
+        ));
+        assert_eq!(
+            unsupported
+                .tree
+                .find_by_path("full_header.version")
+                .unwrap()
+                .status,
+            NodeStatus::Invalid
+        );
+        let mut bad = layout;
+        bad.positions[1].azimuth = None;
+        let mut out = BytesMut::from(&b"prefix"[..]);
+        assert!(matches!(
+            bad.encode(&mut ByteWriter::new(&mut out)),
+            Err(Mp4FormatError::InvalidField {
+                field: "positions",
+                ..
+            })
+        ));
+        assert_eq!(out.as_ref(), b"prefix");
     }
 }

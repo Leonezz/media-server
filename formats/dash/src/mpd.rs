@@ -15,12 +15,16 @@ use crate::{
     writer,
 };
 
+pub(crate) const MPD_NAMESPACE: &str = "urn:mpeg:dash:schema:mpd:2011";
+
 /// Root MPEG-DASH Media Presentation Description (<MPD>) document.
 #[derive(Debug, Clone, PartialEq, WireSchema)]
 #[wire(
     name = "dash_mpd",
-    spec = media_standards::ISO_23009_1_2022,
-    semantics = "5.3.1.2"
+    spec = media_standards::ISO_23009_1_2026,
+    semantics = "5.3.1.2",
+    reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MPDtype"),
+    reference(spec = media_standards::ISO_23009_1_2026, role = informative, clause = "3.1.27")
 )]
 #[wire_transient(
     xml_decl,
@@ -56,7 +60,12 @@ use crate::{
     semantics = "5.8.4.11",
     doc = "Parsed <UTCTiming> element scope."
 )]
-#[wire_scope(period, semantics = "5.3.2.2", doc = "Parsed <Period> element scope.")]
+#[wire_scope(
+    period,
+    semantics = "5.3.2.2",
+    reference(spec = media_standards::ISO_23009_1_2026, role = informative, clause = "3.1.37"),
+    doc = "Parsed <Period> element scope."
+)]
 pub struct Mpd {
     /// Presentation delivery mode (MPD@type: static or dynamic).
     #[wire(values = MpdType, note = "Optional; defaults to static when omitted.")]

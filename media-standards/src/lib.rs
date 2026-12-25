@@ -66,6 +66,7 @@ mod tests {
             (&VP_ISOBMFF_1_0, &VP_ISOBMFF_1_1),
             (&ISO_14496_12_2022, &ISO_14496_12_2026),
             (&ISO_23009_1_2022, &ISO_23009_1_2026),
+            (&DASH_MPD_XSD_5, &DASH_MPD_XSD_6),
         ] {
             assert_eq!(old.id, current.id);
             assert_ne!(old.edition, current.edition);

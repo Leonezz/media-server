@@ -20,7 +20,7 @@ use crate::{
 
 /// Top-level ISO BMFF / MP4 box AST enumerating all supported standard boxes plus [`RawBox`] fallback.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(spec = media_standards::ISO_14496_12_2022, syntax = "4.2")]
+#[wire(spec = media_standards::ISO_14496_12_2026, syntax = "4.2.2")]
 #[wire(name = "mp4_box", variant_scopes)]
 #[wire_scope(
     box_header,
@@ -82,8 +82,9 @@ impl Mp4Box {
             let Ok((header, body)) = BoxHeader::decode_prefix(payload) else {
                 break;
             };
-            let len = header.payload_size.unwrap_or(body.len() as u64);
-            let Ok(len) = usize::try_from(len) else { break };
+            let Ok(len) = header.child_payload_len() else {
+                break;
+            };
             let Some((child, suffix)) = body.split_at_checked(len) else {
                 break;
             };

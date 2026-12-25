@@ -101,6 +101,7 @@ pub(super) fn issue(
         severity: if matches!(
             code,
             "MP4_UNSUPPORTED_DESCRIPTION"
+                | "MP4_UNSUPPORTED_ESSENTIAL_GROUP"
                 | "MP4_ENCRYPTED_DESCRIPTION"
                 | "MP4_SYNC_CONFLICT"
                 | "MP4_UNSUPPORTED_TRACKS"
@@ -156,6 +157,11 @@ fn map_inventory_reason(
         R::UnsupportedSampleEntry { fourcc } => TrackCapabilityReason::UnsupportedSampleEntry {
             fourcc: fourcc.to_string(),
         },
+        R::UnsupportedEssentialGroup { grouping_type } => {
+            TrackCapabilityReason::UnsupportedEssentialGroup {
+                grouping_type: grouping_type.to_string(),
+            }
+        }
         R::HandlerSampleEntryMismatch {
             handler,
             sample_entry,
@@ -511,6 +517,11 @@ impl Mp4Stream {
                     .insert((init, track_id), edit);
             }
             self.defaults.insert(track_id, reader.defaults().clone());
+            // Keep the declared track and its counts, but do not schedule
+            // samples or use the edit as a clock origin for other tracks.
+            if reader.defaults().unsupported_essential_group.is_some() {
+                continue;
+            }
             if let Some((source, frame)) = reader.initial_configuration() {
                 self.indexer.push(
                     draft,
@@ -606,7 +617,7 @@ impl Mp4Stream {
                 present.insert(item.track_id);
             }
             for (id, defaults) in &self.defaults {
-                if !present.contains(id) {
+                if defaults.unsupported_essential_group.is_none() && !present.contains(id) {
                     first = first.min(defaults.edit_shift_ns);
                 }
             }
@@ -773,6 +784,34 @@ impl Mp4Stream {
                             {
                                 let total = info.declared_sample_count.get_or_insert(0);
                                 *total = total.saturating_add(count);
+                                if let Some(grouping_type) = self
+                                    .defaults
+                                    .get(&source)
+                                    .and_then(|track| track.unsupported_essential_group)
+                                    && !matches!(
+                                        info.capabilities.reason,
+                                        Some(
+                                            TrackCapabilityReason::UnsupportedEssentialGroup { .. }
+                                        )
+                                    )
+                                {
+                                    info.capabilities.demux_supported = false;
+                                    info.capabilities.preview_compatible = false;
+                                    info.capabilities.reason =
+                                        Some(TrackCapabilityReason::UnsupportedEssentialGroup {
+                                            grouping_type: grouping_type.to_string(),
+                                        });
+                                    issue(
+                                        draft,
+                                        packet,
+                                        None,
+                                        "MP4_UNSUPPORTED_ESSENTIAL_GROUP",
+                                        format!(
+                                            "Track {source} requires essential sample group {grouping_type}"
+                                        ),
+                                    );
+                                    continue;
+                                }
                                 if count != 0
                                     && matches!(
                                         info.capabilities.reason,

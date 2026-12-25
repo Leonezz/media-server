@@ -1301,6 +1301,7 @@
   "overview_track_reason_unsupported_av1_format": "Unsupported AV1 profile, bit depth or chroma sampling",
   "overview_track_reason_unsupported_avc_format": "Native H.264 analysis requires 8–14 bits per sample with matching depths for jointly coded components",
   "overview_track_reason_unsupported_entry": "Unsupported sample entry %{fourcc}",
+  "overview_track_reason_unsupported_essential_group": "Unsupported essential sample group %{grouping_type}",
   "overview_track_reason_unsupported_hevc_base_layer": "HEVC preview requires a base layer in this stream",
   "overview_track_reason_unsupported_hevc_format": "Native HEVC analysis requires 8–16 bits with a common depth and no separate colour planes",
   "overview_track_reason_unsupported_opus_mapping": "Preview does not support Opus mapping family %{family}",

@@ -109,27 +109,149 @@ fn explicit_aac_extensions_use_the_output_clock_for_file_and_fragment_tails() {
     }
 }
 
+// Stereo ASC, expected output frequency and samples per access unit.
+const AAC_CLOCK_CASES: &[(&[u8], u32, u32)] = &[
+    (&[0x11, 0x90], 48_000, 1_024),
+    (&[0x10, 0x90], 88_200, 1_024),
+    (&[0x10, 0x10], 96_000, 1_024),
+    (&[0x17, 0x80, 0x5d, 0xc0, 0x10], 48_000, 1_024),
+    (&[0x17, 0x80, 0xac, 0x44, 0x10], 88_200, 1_024),
+    (&[0x17, 0x80, 0xbb, 0x80, 0x10], 96_000, 1_024),
+    (&[0x2e, 0x17, 0x80, 0x1c, 0xb6, 0x08, 0], 14_700, 2_048),
+    (&[0x2b, 0x11, 0x89, 0, 0], 48_000, 2_048),
+];
+
+fn aac_clock_outputs(raw: &[u8], rate: u32) -> [(&'static str, Vec<u8>); 3] {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    use mp4_adapter::cmaf::merge_init_and_segment;
+    let asc = AudioSpecificConfig::parse(raw).unwrap();
+    let config = MediaFrame::audio_config(0, AudioConfig::from(asc)).unwrap();
+    let frame = MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            AudioCodecCommon::AAC,
+            FrameType::KeyFrame,
+            SampleRate::from_hz(rate),
+            SampleFormat::S16,
+            ChannelLayout::Stereo,
+            0,
+        ),
+        // Complete stereo raw_data_block from the MP4 doctor fixture.
+        payload: Bytes::from_static(&[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]),
+    };
+    let frames = [config, frame];
+    let mut cmaf = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_video: false,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(cmaf.push_frame(&frames[0]).unwrap().is_empty());
+    let init_events = cmaf.push_frame(&frames[1]).unwrap();
+    let [CmafEvent::Init(init)] = init_events.as_slice() else {
+        panic!("missing audio-only initialization")
+    };
+    let aot = raw[0] >> 3;
+    assert_eq!(init.codecs_attr().unwrap(), format!("mp4a.40.{aot}"));
+    let effective = init.audio_config.as_deref().unwrap();
+    assert_eq!(effective.audio_format().unwrap().sample_rate.as_hz(), rate);
+    let AudioConfig::AAC(effective) = effective else {
+        panic!("missing effective ASC");
+    };
+    let (entry, scale) = encode_audio_sample_entry(
+        1,
+        &AudioConfig::from(AudioSpecificConfig::parse(raw).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(scale.get(), rate);
+    let expected: &[u8] = match (aot, rate) {
+        (2, 48_000) => &[0x11, 0x90],
+        (2, 88_200) => &[0x10, 0x90],
+        (2, 96_000) => &[0x10, 0x10],
+        _ => raw,
+    };
+    assert_eq!(effective.to_bytes().unwrap().as_ref(), expected);
+    assert_eq!(entry.decoder_record().unwrap().as_ref(), expected);
+    let boxes = extract_top_level_boxes(&init.bytes);
+    let brands = FileTypeBox::decode_exact(
+        boxes
+            .iter()
+            .find(|(tag, _)| *tag == FourCC::FTYP)
+            .unwrap()
+            .1
+            .clone(),
+    )
+    .unwrap();
+    assert!(brands.compatible_brands.contains(&FourCC::CMFC));
+    assert!(
+        !brands
+            .compatible_brands
+            .iter()
+            .any(|b| matches!(&b.0, b"caac" | b"caaa"))
+    );
+    let media_events = cmaf.finish().unwrap();
+    let [CmafEvent::Part(_), CmafEvent::Segment(media)] = media_events.as_slice() else {
+        panic!("missing audio-only segment")
+    };
+    [
+        ("MP4", mux(&frames, false)),
+        ("fMP4", mux(&frames, true)),
+        (
+            "CMAF",
+            merge_init_and_segment(&init.bytes, &media.bytes).to_vec(),
+        ),
+    ]
+}
+
 #[test]
 fn high_rate_aac_keeps_mp4a_version_zero_and_exact_output_clock() {
-    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
-
-    for (raw, rate) in [([0x10, 0x10], 96_000u32), ([0x10, 0x90], 88_200)] {
-        let asc = AudioSpecificConfig::parse(&raw).unwrap();
-        let config = MediaFrame::audio_config(0, AudioConfig::from(asc)).unwrap();
-        let mut frame = aac_frame(0, ChannelLayout::Stereo);
-        let MediaFrame::Audio { frame_info, .. } = &mut frame else {
-            unreachable!()
-        };
-        frame_info.format.sample_rate = SampleRate::from_hz(rate);
-        let frames = [config, frame];
-        for fragmented in [false, true] {
-            let data = mux(&frames, fragmented);
-            let stsd = data.windows(4).position(|tag| tag == b"stsd").unwrap();
-            assert_eq!(data[stsd + 4], 0);
-            let mp4a = &data[stsd + 16..];
+    // No index represents 96,001 Hz. Preserve all 24 bits in this case.
+    let custom = (&[0x17, 0x80, 0xbb, 0x80, 0x90][..], 96_001, 1_024);
+    for &(raw, rate, ticks) in AAC_CLOCK_CASES.iter().chain([&custom]) {
+        for (kind, data) in aac_clock_outputs(raw, rate) {
+            let stsd_offset = data.windows(4).position(|tag| tag == b"stsd").unwrap();
+            let mp4a = &data[stsd_offset + 16..];
             assert_eq!(&mp4a[..4], b"mp4a");
             assert_eq!(&mp4a[12..14], &[0, 0]);
-            assert_eq!(&mp4a[28..32], &((rate / 2) << 16).to_be_bytes());
+            let expected_fixed = if rate > 65_535 {
+                rate << 15
+            } else {
+                rate << 16
+            };
+            assert_eq!(&mp4a[28..32], &expected_fixed.to_be_bytes());
+            let moov = extract_top_level_boxes(&data)
+                .into_iter()
+                .find(|(tag, _)| *tag == FourCC::MOOV)
+                .unwrap()
+                .1;
+            let movie = MovieBox::decode_exact(moov).unwrap();
+            let [track] = movie.tracks.as_slice() else {
+                panic!("expected one track in {kind}")
+            };
+            assert_eq!(track.mdia.mdhd.timescale.get(), rate);
+            let stsd = &track.mdia.minf.stbl.stsd;
+            assert_eq!(stsd.full_header.version, 0);
+            let [SampleEntry::Mp4a { audio, .. }] = stsd.entries.as_slice() else {
+                panic!("missing mp4a in {kind}")
+            };
+            assert_eq!(audio.version, 0);
+            assert_eq!(audio.sample_rate_fixed(), expected_fixed);
+            assert_eq!(audio.sample_rate_hz, rate);
+            // Independent check of the child boundaries. esds comes first, then
+            // the optional srat, whose 32-bit rate must agree with the ASC.
+            let end = u32::from_be_bytes(mp4a[32..36].try_into().unwrap()) as usize + 32;
+            assert_eq!(&mp4a[36..40], b"esds");
+            let entry_size =
+                u32::from_be_bytes(data[stsd_offset + 12..stsd_offset + 16].try_into().unwrap())
+                    as usize;
+            if rate > 65_535 {
+                assert_eq!(entry_size, end + 16 + 4);
+                assert_eq!(&mp4a[end..end + 12], b"\0\0\0\x10srat\0\0\0\0");
+                assert_eq!(&mp4a[end + 12..end + 16], &rate.to_be_bytes());
+            } else {
+                assert_eq!(entry_size, end + 4);
+            }
+            if rate == custom.1 {
+                assert_eq!(stsd.entries[0].decoder_record().unwrap().as_ref(), raw);
+            }
             let mut reader = Mp4Demuxer::open(Cursor::new(data), Default::default()).unwrap();
             assert!(matches!(
                 reader.next_frame().unwrap(),
@@ -144,7 +266,64 @@ fn high_rate_aac_keeps_mp4a_version_zero_and_exact_output_clock() {
             let SamplePayload::Data { clock, .. } = sample.source.unwrap().payload else {
                 panic!("missing audio sample");
             };
-            assert_eq!((clock.timescale.get(), clock.duration), (rate, 1_024));
+            assert_eq!((clock.timescale.get(), clock.duration), (rate, ticks));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg with an AAC decoder"]
+fn ffmpeg_decodes_high_rate_aac_on_the_output_clock() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    for &(raw, rate, ticks) in AAC_CLOCK_CASES {
+        for (kind, data) in aac_clock_outputs(raw, rate) {
+            let mut decoder = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-xerror",
+                    "-i",
+                    "pipe:0",
+                    "-map",
+                    "0:a:0",
+                    "-c:a",
+                    "pcm_s16le",
+                    "-f",
+                    "framecrc",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            decoder.stdin.take().unwrap().write_all(&data).unwrap();
+            let output = decoder.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{kind} {raw:x?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let report = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                report
+                    .lines()
+                    .any(|line| line == format!("#sample_rate 0: {rate}")),
+                "{kind} {raw:x?}: {report}"
+            );
+            let frames: Vec<_> = report
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .collect();
+            assert_eq!(frames.len(), 1, "{kind} {raw:x?}: {report}");
+            assert_eq!(
+                frames[0].split(',').nth(3).unwrap().trim(),
+                ticks.to_string(),
+                "{kind} {raw:x?}: {report}"
+            );
         }
     }
 }

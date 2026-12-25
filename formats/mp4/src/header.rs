@@ -16,11 +16,11 @@ use crate::{
 
 /// standard box header (`size`, `type`, optional `largesize` & `usertype`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "box_header", spec = media_standards::ISO_14496_12_2022, syntax = "4.2")]
+#[wire(name = "box_header", spec = media_standards::ISO_14496_12_2026, syntax = "4.2.2", reference(spec = media_standards::ISO_14496_12_2026, role = informative, clause = "3.1.3"))]
 #[wire_transient(
     size,
     unit = "bytes",
-    doc = "Compact 32-bit total box size in bytes including the header. 0 extends to EOF or parent end and 1 selects the 64-bit largesize field."
+    doc = "Compact 32-bit total box size in bytes including the header. 0 extends the last top-level box to end of file and 1 selects the 64-bit largesize field."
 )]
 #[wire_transient(
     largesize,
@@ -37,16 +37,29 @@ pub struct BoxHeader {
     #[wire(fourcc)]
     pub box_type: FourCC,
     /// 16-byte extended UUID box type, present only when box_type is 'uuid'.
-    #[wire(hex)]
+    #[wire(hex, constraint = "4.2.3")]
     pub user_type: Option<[u8; 16]>,
     #[wire(skip)]
     pub header_size: u64,
-    /// Payload size in bytes, or `None` when wire `size == 0` (box extends to EOF / parent end).
+    /// Payload size in bytes, or `None` when wire `size == 0` (last top-level box extends to EOF).
     #[wire(skip)]
     pub payload_size: Option<u64>,
 }
 
 impl BoxHeader {
+    // §4.2.3 reserves this UUID suffix for mapping a four-character type
+    // into a UUID. A user extension cannot claim that same namespace.
+    fn checked_user_type(uuid: [u8; 16]) -> Mp4FormatResult<[u8; 16]> {
+        if uuid[4..] == [0, 0x11, 0, 0x10, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71] {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::UUID,
+                field: "user_type",
+                reason: "reserved ISO box type mapping".to_owned(),
+            });
+        }
+        Ok(uuid)
+    }
+
     /// Total encoded box size (`header_size + payload_size`), or `None` when open-ended (`size == 0`).
     #[inline]
     pub fn total_size(&self) -> Option<u64> {
@@ -92,7 +105,7 @@ impl BoxHeader {
             let mut uuid = [0u8; 16];
             reader.read_exact(&mut uuid)?;
             header_size += 16;
-            Some(uuid)
+            Some(Self::checked_user_type(uuid)?)
         } else {
             None
         };
@@ -123,8 +136,29 @@ impl WireInspect for BoxHeader {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let size = c.u32_be(Self::F.size)?;
+        Self::decode_after_size(c, size)
+    }
+}
+
+impl BoxHeader {
+    /// ISO/IEC 14496-12:2026 §4.2.2 reserves size zero for the last
+    /// top-level box of a file, even if the parent has a known end.
+    pub fn decode_child<C: ByteCursor>(c: &mut C) -> Mp4FormatResult<Self> {
+        let size = c.try_map_u32_be(Self::F.size, |size| match size {
+            0 => Err(Mp4FormatError::OpenEndedChild),
+            n => Ok(n),
+        })?;
+        Self::decode_after_size(c, size)
+    }
+
+    pub fn child_payload_len(&self) -> Mp4FormatResult<usize> {
+        usize::try_from(self.payload_size.ok_or(Mp4FormatError::OpenEndedChild)?)
+            .map_err(|_| Mp4FormatError::SizeOverflow("child box payload"))
+    }
+
+    fn decode_after_size<C: ByteCursor>(c: &mut C, compact_size: u32) -> Mp4FormatResult<Self> {
         let f = &Self::F;
-        let compact_size = c.u32_be(f.size)?;
         let box_type = FourCC::from_be_u32(c.u32_be(f.box_type)?);
 
         let (total_size, mut header_size) = match compact_size {
@@ -135,7 +169,7 @@ impl WireInspect for BoxHeader {
 
         let user_type = if box_type == FourCC::UUID {
             header_size += 16;
-            Some(c.array::<16>(f.user_type)?)
+            Some(c.try_map_array(f.user_type, Self::checked_user_type)?)
         } else {
             None
         };
@@ -187,7 +221,8 @@ impl WireEncode for BoxHeader {
                 reason: "user_type must be present if and only if box_type is 'uuid'".to_owned(),
             });
         }
-        let uuid_len = if self.user_type.is_some() {
+        let uuid_len = if let Some(uuid) = self.user_type {
+            Self::checked_user_type(uuid)?;
             16u64
         } else {
             0u64
@@ -225,7 +260,7 @@ impl WireEncode for BoxHeader {
 
 /// FullBox extension (`version` u8 + 24-bit `flags`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "full_box_header", spec = media_standards::ISO_14496_12_2022, syntax = "4.2")]
+#[wire(name = "full_box_header", spec = media_standards::ISO_14496_12_2026, syntax = "4.2.2")]
 pub struct FullBoxHeader {
     /// 8-bit format version that controls version-dependent field widths and layout in the enclosing box.
     pub version: u8,
@@ -249,7 +284,7 @@ impl FullBoxHeader {
         }
     }
 
-    fn decode_checked<C: ByteCursor>(
+    pub(crate) fn decode_checked<C: ByteCursor>(
         c: &mut C,
         check: impl FnOnce(u8) -> Mp4FormatResult<u8>,
     ) -> Mp4FormatResult<Self> {
@@ -261,6 +296,20 @@ impl FullBoxHeader {
 
     pub(crate) fn decode_v0<C: ByteCursor>(c: &mut C, box_type: FourCC) -> Mp4FormatResult<Self> {
         Self::decode_checked(c, |v| Self::require_v0(box_type, v))
+    }
+
+    pub(crate) fn require_v0_v1(box_type: FourCC, version: u8) -> Mp4FormatResult<u8> {
+        match version {
+            0 | 1 => Ok(version),
+            _ => Err(Mp4FormatError::UnsupportedVersion { box_type, version }),
+        }
+    }
+
+    pub(crate) fn decode_v0_v1<C: ByteCursor>(
+        c: &mut C,
+        box_type: FourCC,
+    ) -> Mp4FormatResult<Self> {
+        Self::decode_checked(c, |v| Self::require_v0_v1(box_type, v))
     }
 
     pub(crate) fn encode_v0(
@@ -373,13 +422,34 @@ where
     ScPayload: ScopeTarget,
     F: FnMut(BoxHeader, &mut C::Sub, std::ops::Range<usize>) -> Mp4FormatResult<()>,
 {
-    decode_list_at(
+    decode_child_boxes_checked(
         c,
         box_scope,
         header_scope,
         payload_scope,
         base,
+        |_| Ok(()),
+        on_child,
+    )
+}
+
+/// Validate sibling types while the header scope still owns the type field.
+/// The header can include a large size or UUID after that field.
+pub(crate) fn decode_child_boxes_checked<C: ByteCursor>(
+    c: &mut C,
+    box_scope: impl ScopeTarget,
+    header_scope: impl ScopeTarget,
+    payload_scope: impl ScopeTarget,
+    base: usize,
+    check_type: impl FnMut(FourCC) -> Mp4FormatResult<()>,
+    on_child: impl FnMut(BoxHeader, &mut C::Sub, std::ops::Range<usize>) -> Mp4FormatResult<()>,
+) -> Mp4FormatResult<()> {
+    decode_list_at(
+        c,
+        (box_scope, header_scope, payload_scope),
+        base,
         None,
+        check_type,
         on_child,
     )?;
     Ok(())
@@ -398,22 +468,24 @@ pub(crate) fn decode_atom_list<C: ByteCursor>(
 ) -> Mp4FormatResult<bool> {
     decode_list_at(
         c,
-        box_scope,
-        header_scope,
-        payload_scope,
+        (box_scope, header_scope, payload_scope),
         0,
         terminator,
+        |_| Ok(()),
         |hdr, sub, _| on_child(hdr, sub),
     )
 }
 
 fn decode_list_at<C: ByteCursor>(
     c: &mut C,
-    box_scope: impl ScopeTarget,
-    header_scope: impl ScopeTarget,
-    payload_scope: impl ScopeTarget,
+    (box_scope, header_scope, payload_scope): (
+        impl ScopeTarget,
+        impl ScopeTarget,
+        impl ScopeTarget,
+    ),
     base: usize,
     terminator: Option<(FourCC, FieldSpec)>,
+    mut check_type: impl FnMut(FourCC) -> Mp4FormatResult<()>,
     mut on_child: impl FnMut(BoxHeader, &mut C::Sub, std::ops::Range<usize>) -> Mp4FormatResult<()>,
 ) -> Mp4FormatResult<bool> {
     let initial = c.remaining();
@@ -435,13 +507,14 @@ fn decode_list_at<C: ByteCursor>(
             });
         }
         c.scope_indexed(box_scope, idx, |bc| {
-            let header = bc.scope(header_scope, BoxHeader::decode_wire)?;
+            let header = bc.scope(header_scope, |hc| {
+                let header = BoxHeader::decode_child(hc)?;
+                check_type(header.box_type)
+                    .map_err(|e| hc.field_error(BoxHeader::F.box_type, e))?;
+                Ok::<_, Mp4FormatError>(header)
+            })?;
             bc.label_scope(|| Cow::Owned(header.box_type.to_string()));
-            let payload_len = match header.payload_size {
-                Some(sz) => usize::try_from(sz)
-                    .map_err(|_| Mp4FormatError::SizeOverflow("child box payload"))?,
-                None => bc.remaining(),
-            };
+            let payload_len = header.child_payload_len()?;
             if bc.remaining() < payload_len {
                 return Err(Mp4FormatError::BoxTruncated {
                     box_type: header.box_type,
@@ -473,12 +546,8 @@ pub fn parse_child_boxes(data: Bytes) -> Mp4FormatResult<Vec<RawBox>> {
     let mut reader = ByteReader::from_bytes(data);
     let mut boxes = Vec::new();
     while reader.has_remaining() {
-        let header = BoxHeader::decode(&mut reader)?;
-        let payload_len = match header.payload_size {
-            Some(sz) => usize::try_from(sz)
-                .map_err(|_| Mp4FormatError::SizeOverflow("child box payload"))?,
-            None => reader.remaining(),
-        };
+        let header = BoxHeader::decode_child(&mut reader)?;
+        let payload_len = header.child_payload_len()?;
         if reader.remaining() < payload_len {
             return Err(Mp4FormatError::BoxTruncated {
                 box_type: header.box_type,

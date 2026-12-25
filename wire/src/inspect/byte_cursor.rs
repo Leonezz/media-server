@@ -16,15 +16,16 @@ use crate::{
 
 pub use traced::InspectByteReader;
 
-fn unpack_u4(bytes: &[u8], count: usize) -> Vec<u16> {
+fn unpack_u4(bytes: &[u8], count: usize) -> (Vec<u16>, Option<u8>) {
     let mut values = Vec::with_capacity(count);
     for &byte in bytes {
         values.push(u16::from(byte >> 4));
-        if values.len() < count {
-            values.push(u16::from(byte & 0xf));
+        if values.len() == count {
+            return (values, Some(byte & 0xf));
         }
+        values.push(u16::from(byte & 0xf));
     }
-    values
+    (values, None)
 }
 
 /// Zero-overhead byte-level cursor contract accepting ONLY compile-time [`FieldSpec`],
@@ -152,6 +153,12 @@ pub trait ByteCursor {
         E: From<WireCodecError> + fmt::Display,
         F: FnOnce(i16) -> Result<T, E>;
 
+    fn try_map_i32_be<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(i32) -> Result<T, E>;
+
     fn try_map_i16_le<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
     where
         T: InspectLabel,
@@ -175,6 +182,13 @@ pub trait ByteCursor {
         T: InspectLabel,
         E: From<WireCodecError> + fmt::Display,
         F: FnOnce([u8; N]) -> Result<T, E>;
+
+    /// Pin a semantic error to the latest matching field in the current scope.
+    /// This preserves the original value and cursor position, as in [BitCursor::field_error].
+    #[inline(always)]
+    fn field_error<E: fmt::Display>(&mut self, _field: FieldSpec, error: E) -> E {
+        error
+    }
 
     /// Decode a variable-length field, keeping its raw byte range on validation
     /// failure. A short read consumes nothing and never calls the mapper.
@@ -212,15 +226,25 @@ pub trait ByteCursor {
 
     /// Read high-nibble-first packed values, with a trailing padding nibble for odd counts.
     /// Table windows, spans and indices refer to individual four-bit values.
-    fn packed_u4_table(
+    /// The format checks the low nibble only when it is padding, regardless of the table window.
+    fn packed_u4_table<E, F>(
         &mut self,
         field: FieldSpec,
         _padding: FieldSpec,
         count: u32,
-    ) -> WireCodecResult<Vec<u16>> {
+        check_padding: F,
+    ) -> Result<Vec<u16>, E>
+    where
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u8) -> Result<(), E>,
+    {
         let count = count as usize;
         let bytes = self.bytes(field, count.div_ceil(2))?;
-        Ok(unpack_u4(&bytes, count))
+        let (values, pad) = unpack_u4(&bytes, count);
+        if let Some(pad) = pad {
+            check_padding(pad)?;
+        }
+        Ok(values)
     }
 
     /// Decode `count` repeated table entries while allowing traced cursors to materialize only
@@ -240,7 +264,32 @@ pub trait ByteCursor {
     where
         Sc: ScopeTarget,
         E: fmt::Display,
-        F: Fn(&mut Self, u32) -> Result<T, E>;
+        F: Fn(&mut Self, u32) -> Result<T, E>,
+    {
+        self.table_entries_with_previous(entry_target, count, |c, idx, _| decode_entry(c, idx))
+    }
+
+    /// As [Self::table_entries], with the previous successfully decoded row.
+    /// The predecessor is local to each pass and stays the same when replaying
+    /// an error, including across the edges of the visible table window.
+    #[inline]
+    fn table_entries_with_previous<Sc, T, E, F>(
+        &mut self,
+        _entry_target: Sc,
+        count: usize,
+        decode_entry: F,
+    ) -> Result<Vec<T>, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: Fn(&mut Self, u32, Option<&T>) -> Result<T, E>,
+    {
+        let mut out = Vec::with_capacity(count.min(self.remaining()));
+        for idx in 0..count {
+            out.push(decode_entry(self, idx as u32, out.last())?);
+        }
+        Ok(out)
+    }
 
     /// Like [Self::sub_bytes], also return the entire original bounded slice.
     /// A wire object can retain its encoded bytes while the child cursor
@@ -414,6 +463,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn table_validation_is_local_to_each_probe_and_replays_only_the_failing_row() {
+        use crate::{BitHit, InspectOptions, NodeStatus, TableSelection};
+
+        fn parse(c: &mut impl ByteCursor) -> Result<Vec<u16>, WireCodecError> {
+            let field = Packet::F.byte;
+            c.table_entries_with_previous(field, 4, |ec, idx, prev| {
+                let value = ec.u16_be_indexed(field, idx)?;
+                if prev.is_some_and(|&prev| value <= prev) {
+                    return Err(ec.field_error(field, WireCodecError::InvalidData("out of order")));
+                }
+                Ok(value)
+            })
+        }
+
+        let data = Bytes::from_static(&[0, 1, 0, 3, 0, 2, 0, 9]);
+        for split in 0..=data.len() {
+            let mut plain = ByteReader::new(crate::tests::split_buffer(&data, split));
+            assert!(matches!(
+                parse(&mut plain),
+                Err(WireCodecError::InvalidData("out of order"))
+            ));
+            assert_eq!(plain.read_remaining_bytes(), data.slice(6..));
+        }
+
+        // The first probe encounters the failure. The second selects row 1,
+        // so row 2 fails silently before being replayed in the real pass.
+        let options = InspectOptions::new().with_table_selections([
+            TableSelection::containing_byte(7, 1),
+            TableSelection::containing_byte(3, 1),
+        ]);
+        let mut cursor =
+            InspectByteReader::new_root_with_options(Packet::SCHEMA.root, data.clone(), options);
+        let parsed = parse(&mut cursor);
+        let (report, suffix) = cursor.finish_prefix(parsed);
+        assert!(matches!(
+            report.parsed,
+            Err(WireCodecError::InvalidData("out of order"))
+        ));
+        assert_eq!(suffix, data.slice(6..));
+        let tree = report.tree;
+        assert_eq!(tree.omitted_entry_count(), 1);
+        assert_eq!(tree.find_by_path("byte[1]").unwrap().status, NodeStatus::Ok);
+        let bad = tree.find_by_path("byte[2]").unwrap();
+        assert_eq!(bad.status, NodeStatus::Invalid);
+        assert_eq!(bad.span.byte_range(), 4..6);
+        assert_eq!(bad.value, SyntaxValue::UInt(2));
+        assert_eq!(tree.node_at_bit(bad.span.start), BitHit::Node(bad.id));
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert_eq!(tree.diagnostics[0].node_id, bad.id);
+        assert_eq!(tree.diagnostics[0].span, bad.span);
     }
 
     #[test]

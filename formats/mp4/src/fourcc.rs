@@ -80,6 +80,7 @@ impl FourCC {
     pub const DPND: Self = Self(*b"dpnd");
     pub const SUBT: Self = Self(*b"subt");
     pub const ROLL: Self = Self(*b"roll");
+    pub const ESGH: Self = Self(*b"esgh");
 
     // Sample table boxes
     pub const STSD: Self = Self(*b"stsd");

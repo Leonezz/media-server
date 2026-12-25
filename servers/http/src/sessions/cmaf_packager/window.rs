@@ -305,8 +305,8 @@ impl CmafWindow {
             floor_ms = end;
             timeline.push(SegmentTimelineEntry {
                 t: Some(start),
-                d: end - start,
-                r: None,
+                d: Some(end - start),
+                ..Default::default()
             });
         };
         for seg in &self.segments {
@@ -330,7 +330,7 @@ impl CmafWindow {
         let first = timeline.first()?.t?;
         let last = timeline.last()?;
         // The period spans any time gaps, even though each S@d covers only emitted media.
-        let window_duration_ms = last.t?.saturating_add(last.d).saturating_sub(first);
+        let window_duration_ms = last.t?.saturating_add(last.d?).saturating_sub(first);
 
         Some(DashWindowSnapshot {
             init,
@@ -570,7 +570,7 @@ mod tests {
             let snap = window.dash_snapshot(2_000_000_000, 250_000_000).unwrap();
             for (idx, entry) in snap.timeline.iter().enumerate() {
                 assert_eq!(entry.t, Some(snap.start_number + idx as u64));
-                assert_eq!(entry.d, 1);
+                assert_eq!(entry.d, Some(1));
             }
         }
     }
@@ -625,9 +625,9 @@ mod tests {
         assert_eq!(live.trailing_parts.len(), 1);
         assert_eq!(live.discontinuity_sequence, Some(0));
         let active = dash(&window);
-        assert_eq!(active.timeline[0].d, 1334);
+        assert_eq!(active.timeline[0].d, Some(1334));
         assert_eq!(active.timeline[1].t, Some(2375));
-        assert_eq!(active.timeline[1].d, 500);
+        assert_eq!(active.timeline[1].d, Some(500));
 
         window.push_segment(segment(1, 2_375_250_000, 333_250_000));
         let completed = hls(&window);
@@ -637,7 +637,7 @@ mod tests {
         let finalized = dash(&window);
         assert_eq!(finalized.timeline[1].t, Some(2375));
         // Difference of rounded endpoints, not rounded duration.
-        assert_eq!(finalized.timeline[1].d, 334);
+        assert_eq!(finalized.timeline[1].d, Some(334));
         assert_eq!(finalized.window_duration_ms, 2709);
 
         window.push_segment(segment(2, 2_708_500_000, 500_000_000));

@@ -269,6 +269,16 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
     }
 
     #[inline(always)]
+    fn try_map_i32_be<T, E, F>(&mut self, _field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(i32) -> Result<T, E>,
+    {
+        f(self.read_i32_be()?)
+    }
+
+    #[inline(always)]
     fn try_map_i16_le<T, E, F>(&mut self, _field: FieldSpec, f: F) -> Result<T, E>
     where
         T: InspectLabel,
@@ -326,25 +336,6 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
         F: FnOnce(&mut Self) -> Result<T, E>,
     {
         f(self)
-    }
-
-    #[inline]
-    fn table_entries<Sc, T, E, F>(
-        &mut self,
-        _entry_target: Sc,
-        count: usize,
-        decode_entry: F,
-    ) -> Result<Vec<T>, E>
-    where
-        Sc: ScopeTarget,
-        E: fmt::Display,
-        F: Fn(&mut Self, u32) -> Result<T, E>,
-    {
-        let mut out = Vec::with_capacity(count.min(self.remaining()));
-        for idx in 0..count {
-            out.push(decode_entry(self, idx as u32)?);
-        }
-        Ok(out)
     }
 
     fn sub_bytes_with_raw<Sc, T, E, F>(
