@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 base64 = { workspace = true }
 bytes = { workspace = true }
+media-standards = { workspace = true }
 sha1 = { workspace = true }
 thiserror = { workspace = true }
 wire-codec = { workspace = true }

@@ -8,30 +8,49 @@ use wire_codec::{
 
 use crate::{errors::RtpError, packet::RtpTrivialPacket};
 
+/// ULPFEC Level-0 header and repair payload.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ulpfec_level0")]
+#[wire(name = "ulpfec_level0", spec = media_standards::RFC5109, syntax = "7.4")]
 pub struct UlpFecLevelHeader {
+    /// Length in bytes of the Level-0 FEC repair payload.
     pub protection_length: u16,
+    /// Bitmask indicating protected RTP packets relative to sn_base.
     #[wire(hex)]
     pub mask: u64,
+    /// XOR parity bytes protecting RTP headers beyond the fixed header and payloads.
     pub fec_payload: Bytes,
 }
 
+/// Generic forward error correction packet header and Level-0 section.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ulpfec_packet")]
-#[wire_scope(fec_header_flags)]
+#[wire(name = "ulpfec_packet", spec = media_standards::RFC5109, syntax = "7.3")]
+#[wire_scope(
+    fec_header_flags,
+    doc = "First two octets carrying E, L, and RTP header recovery fields."
+)]
 pub struct UlpFecPacket {
+    /// Extension flag, fixed to zero in this format.
     pub e_bit: bool,
+    /// Long-mask flag selecting a 48-bit mask (1) or 16-bit mask (0).
     pub l_bit: bool,
+    /// XOR recovery bit for the RTP padding flag.
     pub p_recovery: bool,
+    /// XOR recovery bit for the RTP header extension flag.
     pub x_recovery: bool,
+    /// XOR recovery value for the 4-bit RTP CSRC count field.
     pub cc_recovery: u8,
+    /// XOR recovery bit for the RTP marker flag.
     pub m_recovery: bool,
+    /// XOR recovery value for the 7-bit RTP payload type field.
     pub pt_recovery: u8,
+    /// Lowest RTP sequence number protected by this FEC packet.
     pub sn_base: u16,
+    /// XOR recovery value for the 32-bit RTP timestamp.
     #[wire(hex)]
     pub ts_recovery: u32,
+    /// XOR recovery value for the protected RTP payload lengths.
     pub length_recovery: u16,
+    /// ULP Level-0 header and parity payload.
     pub level0: UlpFecLevelHeader,
 }
 

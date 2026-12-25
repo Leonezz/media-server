@@ -486,7 +486,9 @@ fn signaling_error_json(err: &WebRtcSignalingError) -> String {
         WebRtcSignalingError::Conflict(_) => (409, "conflict"),
         WebRtcSignalingError::PreconditionFailed(_) => (412, "precondition_failed"),
         WebRtcSignalingError::PreconditionRequired(_) => (428, "precondition_required"),
-        WebRtcSignalingError::Unavailable => (503, "unavailable"),
+        WebRtcSignalingError::Unavailable | WebRtcSignalingError::SourceUnavailable(_) => {
+            (503, "unavailable")
+        }
         WebRtcSignalingError::OutcomeUnknown => (503, "outcome_unknown"),
         WebRtcSignalingError::Internal(_) => (500, "internal_error"),
     };

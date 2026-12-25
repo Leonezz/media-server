@@ -69,21 +69,41 @@ pub fn is_valid_close_code(code: u16) -> bool {
     matches!(code, 1000..=1003 | 1007..=1011 | 3000..=4999)
 }
 
+/// WebSocket base frame header carrying flags, opcode, payload length, and optional mask.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ws_frame_header")]
-#[wire_scope(byte0)]
-#[wire_scope(byte1)]
-#[wire_computed(payload_len)]
+#[wire(name = "ws_frame_header", spec = media_standards::RFC6455, syntax = "5.2")]
+#[wire_scope(
+    byte0,
+    doc = "First header byte containing FIN, RSV1..RSV3, and opcode."
+)]
+#[wire_scope(
+    byte1,
+    doc = "Second header byte containing MASK flag and 7-bit payload length code."
+)]
+#[wire_computed(
+    payload_len,
+    doc = "Resolved payload length in bytes from inline or extended length fields."
+)]
 pub struct WsFrameHeader {
+    /// Final fragment flag indicating whether this frame completes a message.
     pub fin: bool,
+    /// Extension reservation bit 1, required to be zero unless negotiated.
     pub rsv1: bool,
+    /// Extension reservation bit 2, required to be zero unless negotiated.
     pub rsv2: bool,
+    /// Extension reservation bit 3, required to be zero unless negotiated.
     pub rsv3: bool,
+    /// Four-bit opcode identifying frame interpretation.
     pub opcode: WsOpcode,
+    /// Mask flag indicating whether a 4-byte masking key follows and payload is masked.
     pub masked: bool,
+    /// Seven-bit payload length or sentinel selecting 16-bit (126) or 64-bit (127) extended length.
     pub payload_len_code: u8,
+    /// Unsigned 16-bit extended payload length present when length code is 126.
     pub ext_payload_len_16: Option<u16>,
+    /// Unsigned 64-bit extended payload length present when length code is 127.
     pub ext_payload_len_64: Option<u64>,
+    /// Four-byte client masking key present when the MASK bit is set.
     pub masking_key: Option<RedactedMaskKey>,
 }
 
@@ -233,10 +253,13 @@ impl WireEncode for WsFrameHeader {
     }
 }
 
+/// Complete WebSocket frame consisting of header and payload bytes.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ws_frame")]
+#[wire(name = "ws_frame", spec = media_standards::RFC6455, syntax = "5.2")]
 pub struct WsFrame {
+    /// Base frame header specifying framing flags, opcode, length, and optional masking key.
     pub header: WsFrameHeader,
+    /// Frame payload bytes as carried on the wire (masked if header.masked is true).
     pub payload: Bytes,
 }
 

@@ -99,11 +99,16 @@ impl InspectLabel for RedactedCookie {
     }
 }
 
+/// Optional TLV parameter carried within an INIT or INIT ACK chunk.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sctp_init_param", variant_scopes)]
+#[wire(name = "sctp_init_param", variant_scopes, spec = media_standards::RFC9260, syntax = "3.3.2")]
 pub enum SctpInitParam {
+    /// State cookie parameter echoing association state for verification.
     StateCookie(RedactedCookie),
+    /// Parameter advertising support for partial reliability FORWARD-TSN chunks.
+    #[wire(reference(spec = media_standards::RFC3758, role = syntax, clause = "3.3.1"))]
     ForwardTsnSupported,
+    /// Unrecognized optional TLV parameter retained with its type code and value bytes.
     Unknown {
         #[wire(hex)]
         param_type: u16,
@@ -111,13 +116,20 @@ pub enum SctpInitParam {
     },
 }
 
+/// Raw TLV envelope for an SCTP optional parameter.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sctp_init_param_raw")]
-#[wire_transient(padding)]
+#[wire(name = "sctp_init_param_raw", spec = media_standards::RFC9260, syntax = "3.2.1")]
+#[wire_transient(
+    padding,
+    doc = "Zero-byte padding aligning the parameter to a 4-byte boundary."
+)]
 struct SctpInitParamRaw {
+    /// Parameter type identifier.
     #[wire(hex)]
     param_type: u16,
+    /// Total parameter length in bytes including the 4-byte type and length header.
     length: u16,
+    /// Parameter value bytes excluding trailing alignment padding.
     value: Bytes,
 }
 
@@ -182,84 +194,153 @@ impl SctpInitParam {
     }
 }
 
+/// SCTP DATA chunk carrying user payload bytes for one stream.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sctp_data_chunk")]
-#[wire_scope(flags_byte)]
-#[wire_transient(reserved_flags)]
+#[wire(name = "sctp_data_chunk", spec = media_standards::RFC9260, syntax = "3.3.1")]
+#[wire_scope(
+    flags_byte,
+    doc = "Chunk flags byte containing reserved bits and U, B, and E flags."
+)]
+#[wire_transient(
+    reserved_flags,
+    doc = "Reserved upper five flag bits in the DATA chunk header."
+)]
 pub struct SctpDataChunk {
+    /// Unordered delivery flag allowing delivery without stream sequence ordering.
     pub unordered: bool,
+    /// Beginning fragment flag marking the first fragment of a user message.
     pub beginning: bool,
+    /// Ending fragment flag marking the last fragment of a user message.
     pub ending: bool,
+    /// Transmission sequence number uniquely identifying this DATA chunk.
     pub tsn: u32,
+    /// Stream identifier to which the user data belongs.
     pub stream_id: u16,
+    /// Stream sequence number ordering messages within the stream.
     pub stream_seq: u16,
+    /// Payload protocol identifier passed transparently to upper layers.
     pub ppid: u32,
+    /// User payload bytes carried by this DATA chunk fragment.
     pub user_data: Bytes,
 }
 
+/// SCTP INIT or INIT ACK chunk body establishing an association.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sctp_init_chunk")]
+#[wire(name = "sctp_init_chunk", spec = media_standards::RFC9260, syntax = "3.3.2")]
 pub struct SctpInitChunk {
+    /// Verification tag value the peer must place in outgoing packets for this association.
     #[wire(hex)]
     pub initiate_tag: u32,
+    /// Advertised receiver window credit in bytes.
     pub a_rwnd: u32,
+    /// Number of outbound streams requested by the sender.
     pub num_outbound_streams: u16,
+    /// Maximum number of inbound streams the sender supports.
     pub num_inbound_streams: u16,
+    /// Initial transmission sequence number chosen by the sender.
     pub initial_tsn: u32,
+    /// Optional TLV parameters attached to the INIT or INIT ACK chunk.
     pub params: Vec<SctpInitParam>,
 }
 
+/// Contiguous acknowledged TSN range encoded as offsets from the cumulative TSN ack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "sctp_gap_ack_block")]
+#[wire(name = "sctp_gap_ack_block", spec = media_standards::RFC9260, syntax = "3.3.4")]
 pub struct SctpGapAckBlock {
+    /// Starting offset relative to cumulative TSN ack for acknowledged chunks.
     pub start_offset: u16,
+    /// Ending offset relative to cumulative TSN ack for acknowledged chunks.
     pub end_offset: u16,
 }
 
+/// SCTP SACK chunk acknowledging received DATA chunks and reporting gaps or duplicates.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sctp_sack_chunk")]
-#[wire_transient(num_gap_blocks)]
-#[wire_transient(num_dup_tsns)]
+#[wire(name = "sctp_sack_chunk", spec = media_standards::RFC9260, syntax = "3.3.4")]
+#[wire_transient(
+    num_gap_blocks,
+    doc = "Number of Gap Ack Block entries following the fixed header."
+)]
+#[wire_transient(
+    num_dup_tsns,
+    doc = "Number of duplicate TSN entries following the Gap Ack Blocks."
+)]
 pub struct SctpSackChunk {
+    /// Highest TSN up to which all preceding chunks have been received.
     pub cum_tsn_ack: u32,
+    /// Updated advertised receiver window credit in bytes.
     pub a_rwnd: u32,
+    /// Out-of-order acknowledged TSN ranges relative to cumulative TSN ack.
     pub gap_ack_blocks: Vec<SctpGapAckBlock>,
+    /// TSNs received more than once since the previous SACK.
     pub dup_tsns: Vec<u32>,
 }
 
+/// Per-stream sequence advancement entry inside a FORWARD-TSN chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "sctp_forward_tsn_stream")]
+#[wire(name = "sctp_forward_tsn_stream", spec = media_standards::RFC3758, syntax = "3.2")]
 pub struct SctpForwardTsnStream {
+    /// Stream identifier affected by the cumulative TSN advancement.
     pub stream_id: u16,
+    /// New highest stream sequence number for skipped ordered messages.
     pub stream_seq: u16,
 }
 
+/// Partial reliability FORWARD-TSN chunk advancing the receiver cumulative TSN.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sctp_forward_tsn_chunk")]
+#[wire(name = "sctp_forward_tsn_chunk", spec = media_standards::RFC3758, syntax = "3.2")]
 pub struct SctpForwardTsnChunk {
+    /// New cumulative TSN replacing abandoned messages.
     pub new_cum_tsn: u32,
+    /// Stream and sequence pairs impacted by abandoned ordered messages.
     pub streams: Vec<SctpForwardTsnStream>,
 }
 
+/// SCTP chunk discriminated by chunk type.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sctp_chunk", variant_scopes)]
+#[wire(name = "sctp_chunk", variant_scopes, spec = media_standards::RFC9260, syntax = "3.2")]
 pub enum SctpChunk {
+    /// Payload data chunk carrying upper-layer message bytes.
+    #[wire(reference(spec = media_standards::RFC9260, role = syntax, clause = "3.3.1"))]
     Data(SctpDataChunk),
+    /// Initiation chunk starting an SCTP association.
+    #[wire(reference(spec = media_standards::RFC9260, role = syntax, clause = "3.3.2"))]
     Init(SctpInitChunk),
+    /// Initiation acknowledgement chunk completing the second handshake step.
+    #[wire(reference(spec = media_standards::RFC9260, role = syntax, clause = "3.3.3"))]
     InitAck(SctpInitChunk),
+    /// Selective acknowledgement chunk confirming received TSNs.
+    #[wire(reference(spec = media_standards::RFC9260, role = syntax, clause = "3.3.4"))]
     Sack(SctpSackChunk),
+    /// Heartbeat probe chunk checking peer reachability.
+    #[wire(reference(spec = media_standards::RFC9260, role = syntax, clause = "3.3.5"))]
     Heartbeat(Bytes),
+    /// Heartbeat acknowledgement chunk echoing probe information.
+    #[wire(reference(spec = media_standards::RFC9260, role = syntax, clause = "3.3.6"))]
     HeartbeatAck(Bytes),
+    /// Abort chunk terminating the association immediately.
+    #[wire(reference(spec = media_standards::RFC9260, role = syntax, clause = "3.3.7"))]
     Abort(Bytes),
-    Shutdown {
-        cum_tsn_ack: u32,
-    },
+    /// Shutdown chunk initiating graceful association termination.
+    #[wire(reference(spec = media_standards::RFC9260, role = syntax, clause = "3.3.8"))]
+    Shutdown { cum_tsn_ack: u32 },
+    /// Shutdown acknowledgement chunk confirming graceful termination.
+    #[wire(reference(spec = media_standards::RFC9260, role = syntax, clause = "3.3.9"))]
     ShutdownAck,
+    /// Operational error chunk carrying error cause parameters.
+    #[wire(reference(spec = media_standards::RFC9260, role = syntax, clause = "3.3.10"))]
     Error(Bytes),
+    /// Cookie echo chunk returning the state cookie to the peer.
+    #[wire(reference(spec = media_standards::RFC9260, role = syntax, clause = "3.3.11"))]
     CookieEcho(RedactedCookie),
+    /// Cookie acknowledgement chunk confirming association establishment.
+    #[wire(reference(spec = media_standards::RFC9260, role = syntax, clause = "3.3.12"))]
     CookieAck,
+    /// Stream reconfiguration chunk payload.
     Reconfig(Bytes),
+    /// Partial reliability forward cumulative TSN chunk.
+    #[wire(reference(spec = media_standards::RFC3758, role = syntax, clause = "3.2"))]
     ForwardTsn(SctpForwardTsnChunk),
+    /// Unrecognized chunk type preserved with raw flags and body bytes.
     Unknown {
         chunk_type: u8,
         flags: u8,
@@ -267,19 +348,29 @@ pub enum SctpChunk {
     },
 }
 
+/// SCTP SHUTDOWN chunk payload carrying cumulative TSN acknowledgement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "sctp_shutdown_chunk")]
+#[wire(name = "sctp_shutdown_chunk", spec = media_standards::RFC9260, syntax = "3.3.8")]
 struct SctpShutdownChunk {
+    /// Highest TSN up to which all preceding chunks have been received.
     cum_tsn_ack: u32,
 }
 
+/// Generic SCTP chunk header and body framing.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sctp_chunk_frame")]
-#[wire_transient(padding)]
+#[wire(name = "sctp_chunk_frame", spec = media_standards::RFC9260, syntax = "3.2")]
+#[wire_transient(
+    padding,
+    doc = "Zero-byte padding aligning the chunk to a 4-byte boundary."
+)]
 struct SctpChunkFrame {
+    /// Chunk type identifier.
     chunk_type: u8,
+    /// Chunk-specific flag bits.
     flags: u8,
+    /// Total chunk length in bytes including the 4-byte header and excluding padding.
     length: u16,
+    /// Chunk value bytes bounded by the declared chunk length.
     body: Bytes,
 }
 
@@ -673,15 +764,21 @@ impl SctpChunk {
     }
 }
 
+/// SCTP packet consisting of the 12-byte common header and zero or more chunks.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sctp_packet")]
+#[wire(name = "sctp_packet", spec = media_standards::RFC9260, syntax = "3.1")]
 pub struct SctpPacket {
+    /// SCTP source port number identifying the sending endpoint.
     pub src_port: u16,
+    /// SCTP destination port number identifying the receiving endpoint.
     pub dst_port: u16,
+    /// Association verification tag validating the packet belongs to the session.
     #[wire(hex)]
     pub verification_tag: u32,
+    /// Little-endian Castagnoli CRC-32C checksum covering the entire SCTP packet.
     #[wire(hex)]
     pub checksum: u32,
+    /// Sequence of SCTP chunks following the common header.
     pub chunks: Vec<SctpChunk>,
 }
 

@@ -3,8 +3,7 @@ use super::{
     http::{extract_header, send_http_request, send_http_request_with_headers, wait_for_session},
     peer::{
         WHEP_OFFER, WHIP_OFFER, establish_ice_dtls_srtp_client, is_srtp_packet,
-        offer_with_fingerprint,
-        parse_answer_ice_and_port,
+        offer_with_fingerprint, parse_answer_ice_and_port,
     },
     services,
 };

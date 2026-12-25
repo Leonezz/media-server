@@ -77,8 +77,7 @@ pub use lifetime::ResourceLifetime;
 pub(crate) use lifetime::ResourceOwner;
 pub use ownership::{
     Publication, PublicationTracks, PublishError, PublishRequest, SubscribeRequest, Subscription,
-    SubscriptionEvent,
-    TryRecvError,
+    SubscriptionEvent, TryRecvError,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]

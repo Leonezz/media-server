@@ -91,17 +91,33 @@ pub fn minimal_uint_bytes(val: u64) -> usize {
     }
 }
 
+/// Variable-length SFrame header carrying key identifier and frame counter.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sframe_header")]
-#[wire_scope(config_byte)]
-#[wire_computed(key_id)]
-#[wire_computed(counter)]
+#[wire(name = "sframe_header", spec = media_standards::RFC9605, syntax = "4.3")]
+#[wire_scope(
+    config_byte,
+    doc = "Leading byte encoding X, K, Y, and C header fields."
+)]
+#[wire_computed(
+    key_id,
+    doc = "Decoded key identifier derived from K or extended KID bytes."
+)]
+#[wire_computed(
+    counter,
+    doc = "Decoded frame counter derived from C or extended CTR bytes."
+)]
 pub struct SFrameHeader {
+    /// Extended key identifier flag selecting inline K (0) or K+1 byte KID field (1).
     pub x_extended_kid: bool,
+    /// Inline key identifier value (when X=0) or extended KID byte count minus one (when X=1).
     pub k_kid_or_len: u8,
+    /// Extended counter flag selecting inline C (0) or C+1 byte CTR field (1).
     pub y_extended_ctr: bool,
+    /// Inline counter value (when Y=0) or extended CTR byte count minus one (when Y=1).
     pub c_ctr_or_len: u8,
+    /// Big-endian extended key identifier bytes present when X=1.
     pub kid_bytes: Option<Bytes>,
+    /// Big-endian extended frame counter bytes present when Y=1.
     pub ctr_bytes: Option<Bytes>,
 }
 
@@ -286,12 +302,15 @@ impl InspectLabel for RedactedTag {
     }
 }
 
-/// RFC 9605 encrypted frame (`header || ciphertext [|| auth_tag]`).
+/// Protected SFrame consisting of header, ciphertext, and optional authentication tag.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sframe_packet")]
+#[wire(name = "sframe_packet", spec = media_standards::RFC9605, syntax = "4.2")]
 pub struct SFramePacket {
+    /// Unencrypted SFrame header carrying key identifier and counter.
     pub header: SFrameHeader,
+    /// Encrypted media payload bytes (including authentication tag when cipher suite is unspecified).
     pub ciphertext: Bytes,
+    /// Trailing authentication tag bytes separated according to the active cipher suite.
     pub auth_tag: Option<RedactedTag>,
 }
 

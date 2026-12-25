@@ -19,7 +19,7 @@ use server_utils::playback::LiveSubscription;
 use stream_center::{
     control::StreamControl,
     errors::{StreamCenterError, StreamCenterResult},
-    events::{PrimaryCodecs, Publication, PublishError, Subscription, TimedDataMessage},
+    events::{PrimaryCodecs, Publication, PublishError, TimedDataMessage},
     gop::MediaFrame,
 };
 use tokio::{net::UdpSocket, sync::mpsc, time};

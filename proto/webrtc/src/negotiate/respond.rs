@@ -277,7 +277,7 @@ impl Answerer<'_> {
             // A bundled-only offer can use port zero before its BUNDLE group
             // is accepted. Port zero in an answer always rejects that section.
             let is_bundle_only = media.attributes.iter().any(|a| a.name() == "bundle-only");
-            let active = direction(offer, media) != MediaDirection::Inactive
+            let active = super::media::direction(offer, media) != MediaDirection::Inactive
                 && (media.media_line.port.port != 0 || is_bundle_only);
             if media.media_line.media_type == SDPMediaType::Application {
                 if active

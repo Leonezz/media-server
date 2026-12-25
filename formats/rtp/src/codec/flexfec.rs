@@ -11,10 +11,11 @@ use wire_codec::{
 use super::fmtp_syntax::pairs;
 use crate::{errors::RtpError, packet::RtpTrivialPacket};
 
-/// Parsed RFC 8627 §5.1 `a=fmtp:<pt> repair-window=<microseconds>`.
+/// Parsed `a=fmtp:<pt> repair-window=<microseconds>` parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "flexfec_fmtp")]
+#[wire(name = "flexfec_fmtp", spec = media_standards::RFC8627, syntax = "5.1")]
 pub struct FlexFecFmtp {
+    /// Duration in microseconds during which repair packets remain valid for recovery.
     pub repair_window_us: u64,
 }
 
@@ -217,35 +218,73 @@ impl FlexFecMask {
     }
 }
 
+/// FlexFEC repair packet header and payload with retransmission bit clear.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "flexfec_packet")]
-#[wire_scope(header_flags)]
-#[wire_scope(mask)]
-#[wire_scope(mask_word_0)]
-#[wire_scope(mask_word_1)]
-#[wire_scope(mask_word_2)]
-#[wire_transient(reserved_24)]
-#[wire_transient(sn_base)]
-#[wire_transient(m_columns)]
-#[wire_transient(n_rows)]
-#[wire_transient(k_bit)]
-#[wire_transient(mask_bits, hex)]
+#[wire(name = "flexfec_packet", spec = media_standards::RFC8627, syntax = "4.2.2")]
+#[wire_scope(
+    header_flags,
+    doc = "First two octets carrying R, F, and RTP header recovery fields."
+)]
+#[wire_scope(
+    mask,
+    doc = "Protected sequence number base and mask or grid dimensions."
+)]
+#[wire_scope(
+    mask_word_0,
+    doc = "First 16-bit flexible packet mask word (K0 and 15 mask bits)."
+)]
+#[wire_scope(
+    mask_word_1,
+    doc = "Second 32-bit flexible packet mask word (K1 and 31 mask bits)."
+)]
+#[wire_scope(
+    mask_word_2,
+    doc = "Third 64-bit flexible packet mask word (K2 and 63 mask bits)."
+)]
+#[wire_transient(reserved_24, doc = "Reserved 24-bit field set to zero.")]
+#[wire_transient(
+    sn_base,
+    doc = "Lowest RTP sequence number protected by this repair packet."
+)]
+#[wire_transient(m_columns, doc = "Number of columns M in a fixed grid packet mask.")]
+#[wire_transient(n_rows, doc = "Number of rows N in a fixed grid packet mask.")]
+#[wire_transient(
+    k_bit,
+    doc = "Continuation bit indicating whether another mask word follows."
+)]
+#[wire_transient(
+    mask_bits,
+    hex,
+    doc = "Bitmask indicating protected packet offsets from sn_base."
+)]
 pub struct FlexFecPacket {
+    /// Retransmission flag, fixed to zero for forward error correction packets.
     pub r_bit: bool,
+    /// Mask format flag selecting flexible bitmask (0) or fixed grid (1).
     pub f_bit: bool,
+    /// XOR recovery bit for the RTP padding flag.
     pub p_recovery: bool,
+    /// XOR recovery bit for the RTP header extension flag.
     pub x_recovery: bool,
+    /// XOR recovery value for the 4-bit RTP CSRC count field.
     pub cc_recovery: u8,
+    /// XOR recovery bit for the RTP marker flag.
     pub m_recovery: bool,
+    /// XOR recovery value for the 7-bit RTP payload type field.
     pub pt_recovery: u8,
+    /// XOR recovery value for the length of protected RTP packet bytes after the fixed header.
     pub length_recovery: u16,
+    /// XOR recovery value for the 32-bit RTP timestamp.
     #[wire(hex)]
     pub ts_recovery: u32,
+    /// Number of protected source SSRCs carried in this packet.
     pub ssrc_count: u8,
+    /// SSRC of the media stream protected by this repair packet.
     #[wire(hex)]
     pub protected_ssrc: u32,
     #[wire(skip)]
     pub mask: FlexFecMask,
+    /// XOR repair payload covering protected RTP packets beyond the fixed header.
     pub repair_payload: Bytes,
 }
 

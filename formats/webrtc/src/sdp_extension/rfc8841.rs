@@ -23,10 +23,15 @@ use super::{
     rfc8853::Simulcast,
 };
 
+/// SDP `a=sctp-port` attribute specifying the SCTP port number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "sdp_sctp_port")]
-#[wire_transient(value)]
-#[wire_transient(padding)]
+#[wire(name = "sdp_sctp_port", spec = media_standards::RFC8841, syntax = "5")]
+#[wire_transient(value, doc = "Non-zero decimal SCTP port number.")]
+#[wire_transient(
+    padding,
+    local,
+    doc = "Leading or trailing ASCII whitespace around the attribute value."
+)]
 pub struct SctpPort(pub u16);
 
 impl SdpAttributeExtension for SctpPort {
@@ -81,10 +86,18 @@ impl fmt::Display for SctpPort {
     }
 }
 
+/// SDP `a=max-message-size` attribute specifying maximum SCTP message size in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "sdp_max_message_size")]
-#[wire_transient(value)]
-#[wire_transient(padding)]
+#[wire(name = "sdp_max_message_size", spec = media_standards::RFC8841, syntax = "6")]
+#[wire_transient(
+    value,
+    doc = "Maximum SCTP message size in bytes, with zero indicating no declared limit."
+)]
+#[wire_transient(
+    padding,
+    local,
+    doc = "Leading or trailing ASCII whitespace around the attribute value."
+)]
 pub struct MaxMessageSize(pub u64);
 
 impl SdpAttributeExtension for MaxMessageSize {

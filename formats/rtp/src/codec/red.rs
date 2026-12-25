@@ -12,12 +12,20 @@ use crate::{errors::RtpError, header::PayloadType, packet::RtpTrivialPacket};
 
 pub const MAX_RED_BLOCKS: usize = 8;
 
-/// Parsed RFC 2198 `a=fmtp:<red-pt> <pt0>/<pt1>/...` parameter list.
+/// Parsed `a=fmtp:<red-pt> <pt0>/<pt1>/...` parameter list.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "red_fmtp")]
-#[wire_transient(separator)]
-#[wire_transient(padding)]
+#[wire(name = "red_fmtp", spec = media_standards::RFC2198, syntax = "5")]
+#[wire_transient(
+    separator,
+    doc = "Slash delimiter separating redundant encoding payload types."
+)]
+#[wire_transient(
+    padding,
+    local,
+    doc = "Leading or trailing ASCII whitespace around the fmtp value."
+)]
 pub struct RedFmtp {
+    /// Ordered payload types referenced by the redundant encoding format parameter.
     pub encodings: Vec<u8>,
 }
 
@@ -74,28 +82,45 @@ impl fmt::Display for RedFmtp {
     }
 }
 
+/// Single redundant or primary block header in a RED RTP payload.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "red_block_header")]
+#[wire(name = "red_block_header", spec = media_standards::RFC2198, syntax = "3")]
 pub struct RedBlockHeader {
+    /// Continuation flag set to 1 when another block header follows.
     pub f_bit: bool,
+    /// Payload type of the encoded data block.
     pub block_pt: u8,
+    /// Unsigned 14-bit timestamp offset relative to the RTP header timestamp.
     pub timestamp_offset: Option<u16>,
+    /// Length in bytes of the redundant data block payload.
     pub block_length: Option<u16>,
 }
 
+/// Decoded redundant or primary media block from a RED payload.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "red_block")]
+#[wire(name = "red_block", spec = media_standards::RFC2198, syntax = "3")]
 pub struct RedBlock {
+    /// Payload type of the encoded data block.
     pub pt: u8,
+    /// Timestamp offset relative to the RTP header timestamp for redundant blocks.
     pub timestamp_offset: Option<u16>,
+    /// Encoded payload bytes for this block.
     pub payload: Bytes,
 }
 
+/// Redundant audio or video RTP payload containing block headers and data blocks.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "red_packet")]
-#[wire_scope(headers)]
-#[wire_scope(payloads)]
+#[wire(name = "red_packet", spec = media_standards::RFC2198, syntax = "3")]
+#[wire_scope(
+    headers,
+    doc = "Sequence of block headers terminated by a header with F=0."
+)]
+#[wire_scope(
+    payloads,
+    doc = "Sequence of block payloads corresponding to the headers."
+)]
 pub struct RedPacket {
+    /// Ordered redundant blocks followed by the primary block.
     pub blocks: Vec<RedBlock>,
 }
 

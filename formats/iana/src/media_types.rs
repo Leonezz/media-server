@@ -252,7 +252,7 @@ define_media_types!(
         "flexfec-03",
         None,
         None,
-        rfc_url!(rfc8627)
+        refs!(RFC8627)
     ),
     // Audio RTP Payload Format Media Types
     (
@@ -328,7 +328,7 @@ define_media_types!(
         "flexfec-03",
         None,
         None,
-        rfc_url!(rfc8627)
+        refs!(RFC8627)
     ),
 );
 

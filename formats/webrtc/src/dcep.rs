@@ -70,23 +70,37 @@ impl DcepChannelType {
     }
 }
 
+/// Payload of a DATA_CHANNEL_OPEN control message.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "dcep_open")]
-#[wire_transient(label_len)]
-#[wire_transient(protocol_len)]
+#[wire(name = "dcep_open", spec = media_standards::RFC8832, syntax = "5.1")]
+#[wire_transient(label_len, doc = "Length in bytes of the UTF-8 channel label field.")]
+#[wire_transient(protocol_len, doc = "Length in bytes of the UTF-8 subprotocol field.")]
 pub struct DataChannelOpen {
+    /// Channel reliability and ordering mode identifier.
     pub channel_type: DcepChannelType,
+    /// Channel scheduling priority value.
     pub priority: u16,
+    /// Maximum retransmissions or lifetime in milliseconds depending on channel type.
     pub reliability_parameter: u32,
+    /// UTF-8 label identifying the data channel.
     pub label: String,
+    /// UTF-8 subprotocol name for the data channel.
     pub protocol: String,
 }
 
+/// WebRTC Data Channel Establishment Protocol control message.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "dcep_message", variant_scopes)]
-#[wire_transient(msg_type)]
+#[wire(name = "dcep_message", variant_scopes, spec = media_standards::RFC8832, syntax = "5")]
+#[wire_transient(
+    msg_type,
+    doc = "Message type identifier selecting OPEN (0x03) or ACK (0x02)."
+)]
 pub enum DcepMessage {
+    /// Request to open a new data channel with negotiated parameters.
+    #[wire(reference(spec = media_standards::RFC8832, role = syntax, clause = "5.1"))]
     Open(DataChannelOpen),
+    /// Acknowledgement confirming receipt of a DATA_CHANNEL_OPEN message.
+    #[wire(reference(spec = media_standards::RFC8832, role = syntax, clause = "5.2"))]
     Ack,
 }
 
