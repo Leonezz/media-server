@@ -57,6 +57,8 @@ pub enum Availability {
     #[cfg(feature = "deep-analysis")]
     UnverifiedReconstruction,
     #[cfg(feature = "deep-analysis")]
+    UnverifiedPictureHash,
+    #[cfg(feature = "deep-analysis")]
     Cancelled,
 }
 

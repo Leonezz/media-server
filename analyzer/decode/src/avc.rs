@@ -257,6 +257,7 @@ fn present(
     Ok(DecodedVideoFrame {
         blocks,
         block_error: None,
+        picture_hash: None,
         planes,
         color: crate::video::h26x_color(picture.video_signal),
         pts_ms: target.pts_ms,

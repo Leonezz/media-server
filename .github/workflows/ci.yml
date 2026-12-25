@@ -204,6 +204,7 @@ jobs:
             done <<< "$graph"
           done
           check_deps analyzer-decode 'rusty_h265'
+          check_deps codec-hevc 'md-5|analyzer-[a-z-]+' --no-default-features
           check_deps codec-hevc 'rusty_h265|analyzer-[a-z-]+' --features decode
           cargo test -p codec-hevc --no-default-features
           cargo test -p codec-hevc --features decode

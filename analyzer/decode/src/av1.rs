@@ -413,6 +413,7 @@ fn preview(
         )?,
         blocks: map.map(analyzer_playback::BlockMap::new),
         block_error: None,
+        picture_hash: None,
         color: ColorConversion::new(analyzer_inputs::av1_signal(color), DefaultMatrix::Bt601),
         pts_ms: record.pts_ms,
         label: format!("{} (AV1)", record.summary),

@@ -126,6 +126,7 @@ fn reconstruct(
             })
         }),
         block_error: None,
+        picture_hash: None,
         color,
         pts_ms: target.pts_ms,
         label,

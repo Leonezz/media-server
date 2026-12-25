@@ -318,6 +318,12 @@ pub(crate) fn measurements(services: &AppServices, layout: InspectorLayout, cx: 
     if matches!(state, Some(DecodeState::CorruptedBestEffort { .. })) {
         probe = probe.child(note(t!("pixel_damaged")).text_color(colors::warning()));
     }
+    if let Some(check) = &frame.picture_hash {
+        let message = note(analyzer_app::picture_hash_label(check));
+        probe = probe.child(message.when(!check.is_verified(), |row| {
+            row.text_color(colors::warning())
+        }));
+    }
     probe = if let Some(pixel) = sampled {
         probe.child(sample_readout(frame, pixel, layout))
     } else {
@@ -652,6 +658,7 @@ mod tests {
         let frame = DecodedVideoFrame {
             blocks: None,
             block_error: None,
+            picture_hash: None,
             color: analyzer_playback::ColorConversion::new(
                 analyzer_core::VideoColor::new(1, 13, 0, true),
                 analyzer_playback::DefaultMatrix::Bt601,

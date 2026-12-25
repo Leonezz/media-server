@@ -6,7 +6,7 @@ use analyzer_core::{
     ReferenceTarget, SliceKind,
 };
 use analyzer_inputs::DecoderParameters;
-use analyzer_playback::{DecodedVideoFrame, PlaneLayout, VideoPlanes};
+use analyzer_playback::{DecodePurpose, DecodedVideoFrame, PlaneLayout, VideoPlanes};
 use codec_hevc::{
     decode::{AccessUnit, Capture, DecodeError, DecodedPicture, Decoder, Inspection, Segment},
     picture::ReferenceTarget as Target,
@@ -233,9 +233,16 @@ pub(super) fn preview(
     session: &AnalysisSession,
     frame: &MediaFrame,
     decoded: DecodedPicture,
+    purpose: DecodePurpose,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<DecodedVideoFrame, VideoIssue> {
     let image = decoded.image;
+    let picture_hash = match purpose {
+        DecodePurpose::Thumbnail => None,
+        DecodePurpose::Analysis | DecodePurpose::Preview(_) => {
+            super::hash::check(session, frame, &image, cancelled)?
+        }
+    };
     let depth = image.bit_depth;
     let (sub_w, sub_h) = image.chroma_format.sub_width_height_c(false);
     let layout = PlaneLayout::from_subsampling(!image.has_chroma(), sub_w == 2, sub_h == 2);
@@ -262,6 +269,7 @@ pub(super) fn preview(
             crate::blocks::indexed(map, geometry, session, frame.id)
         }),
         block_error: None,
+        picture_hash,
         pts_ms: frame.pts_ms,
         label: format!("{} (HEVC, {}-bit)", frame.summary, depth),
     })

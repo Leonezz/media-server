@@ -261,6 +261,71 @@ impl YuvMatrix {
     }
 }
 
+/// Method declared by the encoded picture, independent of its container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PictureHashMethod {
+    Md5,
+    Crc,
+    Checksum,
+}
+
+impl PictureHashMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Md5 => "MD5",
+            Self::Crc => "CRC",
+            Self::Checksum => "Checksum",
+        }
+    }
+}
+
+/// Verification is independent of picture availability. A monochrome picture
+/// has no chroma checks, even when its display conversion synthesizes chroma.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PictureHashCheck {
+    Compared {
+        method: PictureHashMethod,
+        y: bool,
+        chroma: Option<[bool; 2]>,
+    },
+    Unsupported {
+        hash_type: u8,
+    },
+    Invalid(Box<crate::FrameError>),
+}
+
+impl PictureHashCheck {
+    pub fn is_verified(&self) -> bool {
+        matches!(
+            self,
+            Self::Compared {
+                y: true,
+                chroma: None | Some([true, true]),
+                ..
+            }
+        )
+    }
+
+    pub fn components(&self) -> impl Iterator<Item = (Component, bool)> {
+        let checks = match *self {
+            Self::Compared {
+                y,
+                chroma: Some([cb, cr]),
+                ..
+            } => [Some(y), Some(cb), Some(cr)],
+            Self::Compared {
+                y, chroma: None, ..
+            } => [Some(y), None, None],
+            _ => [None; 3],
+        };
+        Component::ALL
+            .into_iter()
+            .zip(checks)
+            .filter_map(|(name, check)| Some((name, check?)))
+    }
+}
+
 /// Tightly packed visible planes at the source sampling resolution. A
 /// monochrome picture has empty U and V planes. Only display conversion
 /// introduces neutral chroma.
@@ -270,6 +335,8 @@ pub struct DecodedVideoFrame {
     pub blocks: Option<crate::BlockMap>,
     /// A failed optional inspection does not invalidate a decoded preview.
     pub block_error: Option<crate::BlockError>,
+    /// On the selected native picture before cropping or RGB conversion.
+    pub picture_hash: Option<PictureHashCheck>,
     pub planes: VideoPlanes,
     pub color: crate::ColorConversion,
     pub pts_ms: i64,
@@ -314,9 +381,7 @@ impl DecodedVideoFrame {
             (YuvMatrix::Identity, Component::Y) => "G",
             (YuvMatrix::Identity, Component::Cb) => "B",
             (YuvMatrix::Identity, Component::Cr) => "R",
-            (_, Component::Y) => "Y",
-            (_, Component::Cb) => "Cb",
-            (_, Component::Cr) => "Cr",
+            (_, component) => component.label(),
         }
     }
 
@@ -780,6 +845,7 @@ mod plane_tests {
             label: String::new(),
             color: color_signal(1, true),
             block_error: None,
+            picture_hash: None,
             blocks: None,
         }
     }

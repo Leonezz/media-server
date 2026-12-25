@@ -1,0 +1,277 @@
+//! ITU-T H.265 Annex D, decoded_picture_hash (suffix SEI payload 132).
+//! The message length distinguishes one and three components without
+//! guessing an active SPS. Reconstruction checks the actual component count.
+
+use codec_h26x::{SeiPayload, SeiReader, SeiRemainder};
+use wire_codec::{BitCursor, SyntaxTree, WireCodecError, WireCodecResult, WireSchema};
+
+const TYPE: u32 = 132;
+
+#[derive(WireSchema)]
+#[wire(name = "decoded_picture_hash")]
+#[wire_transient(hash_type)]
+#[wire_scope(component)]
+#[wire_scope(picture_md5)]
+#[wire_transient(byte, hex)]
+#[wire_transient(picture_crc, hex)]
+#[wire_transient(picture_checksum, hex)]
+struct HashSyntax;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Components<T> {
+    Monochrome(T),
+    Colour([T; 3]),
+}
+
+impl<T> Components<T> {
+    pub fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Monochrome(y) => std::slice::from_ref(y),
+            Self::Colour(values) => values,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureHash {
+    Md5(Components<[u8; 16]>),
+    Crc(Components<u16>),
+    Checksum(Components<u32>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Declaration {
+    Known(PictureHash),
+    Reserved(u8),
+}
+
+/// Collect the declaration for a single layer and picture. A malformed
+/// suffix cannot replace an earlier hash, nor can two conflicting messages
+/// silently overwrite one another. Reserved methods are ignored for checking.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct PictureHashSei {
+    declaration: Option<Declaration>,
+}
+
+impl PictureHashSei {
+    pub fn declaration(&self) -> Option<Declaration> {
+        self.declaration
+    }
+
+    /// Input is one complete suffix SEI EBSP after its NAL unit header.
+    /// Returns whether this NAL contained a decoded picture hash message.
+    pub fn read_suffix(&mut self, ebsp: &[u8]) -> WireCodecResult<bool> {
+        let mut candidate = *self;
+        let mut found = false;
+        codec_h26x::visit_sei(ebsp, |b, message| {
+            found |= message.kind == TYPE;
+            candidate.message(b, message)
+        })?;
+        *self = candidate;
+        Ok(found)
+    }
+
+    fn message(
+        &mut self,
+        b: &mut SeiReader<'_>,
+        message: SeiPayload,
+    ) -> WireCodecResult<SeiRemainder> {
+        if message.kind != TYPE {
+            return Ok(SeiRemainder::Opaque);
+        }
+        let next = b.scope(HashSyntax::SCHEMA.root, |b| decode(b, message.size))?;
+        match (self.declaration, next) {
+            (Some(Declaration::Known(old)), Declaration::Known(new)) if old != new => {
+                return Err(WireCodecError::InvalidData(
+                    "conflicting HEVC decoded picture hashes",
+                ));
+            }
+            (Some(Declaration::Known(_)), Declaration::Reserved(_)) => {}
+            _ => self.declaration = Some(next),
+        }
+        Ok(match next {
+            Declaration::Known(_) => SeiRemainder::Extension,
+            Declaration::Reserved(_) => SeiRemainder::Opaque,
+        })
+    }
+}
+
+pub(crate) fn inspect_suffix(ebsp: &[u8]) -> SyntaxTree {
+    let mut state = PictureHashSei::default();
+    codec_h26x::inspect_sei_with(ebsp, &[(TYPE, "decoded_picture_hash")], |b, message| {
+        state.message(b, message)
+    })
+}
+
+fn decode(b: &mut impl BitCursor, size: u32) -> WireCodecResult<Declaration> {
+    let f = HashSyntax::F;
+    let hash = match b.u8_bits(f.hash_type, 8)? {
+        0 => PictureHash::Md5(components(b, size, 16, |b| {
+            let mut md5 = [0; 16];
+            for (index, byte) in md5.iter_mut().enumerate() {
+                *byte = b.scope_indexed(f.picture_md5, index as u32, |b| b.u8_bits(f.byte, 8))?;
+            }
+            Ok(md5)
+        })?),
+        1 => PictureHash::Crc(components(b, size, 2, |b| b.u16_bits(f.picture_crc, 16))?),
+        2 => PictureHash::Checksum(components(b, size, 4, |b| {
+            b.u32_bits(f.picture_checksum, 32)
+        })?),
+        method => return Ok(Declaration::Reserved(method)),
+    };
+    Ok(Declaration::Known(hash))
+}
+
+fn components<C: BitCursor, T>(
+    b: &mut C,
+    size: u32,
+    width: u32,
+    mut read: impl FnMut(&mut C) -> WireCodecResult<T>,
+) -> WireCodecResult<Components<T>> {
+    let mut component = |i| b.scope_indexed(HashSyntax::F.component, i, &mut read);
+    match size {
+        n if n == 1 + width => Ok(Components::Monochrome(component(0)?)),
+        n if n == 1 + 3 * width => Ok(Components::Colour([
+            component(0)?,
+            component(1)?,
+            component(2)?,
+        ])),
+        _ => Err(WireCodecError::InvalidData(
+            "invalid HEVC decoded picture hash length",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nalu::HevcNalUnit;
+    use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue, WireDecode, WireInspect};
+
+    #[test]
+    fn checksum_components_and_escapes_use_original_nal_positions() {
+        let nal = [
+            0x50, 1, 132, 13, 2, 0, 5, 0x61, 0x5f, 0, 1, 0x2a, 0, 0, 3, 1, 0x27, 0xbd, 0x80,
+        ];
+        let mut state = PictureHashSei::default();
+        assert!(state.read_suffix(&nal[2..]).unwrap());
+        let sums = [0x5615fu32, 0x12a00, 0x127bd];
+        assert_eq!(
+            state.declaration(),
+            Some(Declaration::Known(PictureHash::Checksum(
+                Components::Colour(sums)
+            )))
+        );
+        let report = HevcNalUnit::inspect_slice(&nal);
+        assert_eq!(
+            report.parsed.unwrap(),
+            HevcNalUnit::decode_exact(&nal[..]).unwrap()
+        );
+        let tree = report.tree;
+        assert!(tree.diagnostics.is_empty() && tree.coverage().root_ok);
+        assert_eq!(tree.coverage().opaque_ranges, 0);
+        assert_eq!(tree.ebsp_escapes, [14]);
+        assert_eq!(
+            tree.find_by_path("decoded_picture_hash.hash_type")
+                .unwrap()
+                .span
+                .byte_range(),
+            4..5
+        );
+        for (i, bytes) in [5..9, 9..13, 13..18].into_iter().enumerate() {
+            let field = tree
+                .find_by_path(&format!(
+                    "decoded_picture_hash.component[{i}].picture_checksum"
+                ))
+                .unwrap();
+            assert_eq!(field.value, SyntaxValue::UInt(u64::from(sums[i])));
+            assert_eq!(field.span.byte_range(), bytes);
+            assert_eq!(field.span.effective_bits, 32);
+            assert_eq!(tree.node_at_bit(field.span.start), BitHit::Node(field.id));
+        }
+        assert!(matches!(
+            tree.node_at_bit(BitPos::from_byte(14)),
+            BitHit::EmulationPreventionByte { byte: 14, .. }
+        ));
+        assert_eq!(
+            tree.find_by_path("rbsp_stop_one_bit").unwrap().span.start,
+            BitPos::from_byte(18)
+        );
+    }
+
+    #[test]
+    fn digest_bytes_are_indexed_and_a_reserved_method_keeps_its_opaque_tail() {
+        let mut data = vec![132, 17, 0];
+        let digest: [u8; 16] = std::array::from_fn(|i| (i + 1) as u8);
+        data.extend(digest);
+        data.extend([132, 3, 55, 0xa4, 0xb5, 0x80]);
+        let mut state = PictureHashSei::default();
+        assert!(state.read_suffix(&data).unwrap());
+        assert_eq!(
+            state.declaration(),
+            Some(Declaration::Known(PictureHash::Md5(
+                Components::Monochrome(digest)
+            )))
+        );
+        let tree = inspect_suffix(&data);
+        let last = tree
+            .find_by_path("component[0].picture_md5[15].byte")
+            .unwrap();
+        assert_eq!(last.value, SyntaxValue::UInt(16));
+        assert_eq!(last.span.byte_range(), 18..19);
+        let rest = tree
+            .find_by_path("message[1].payload.payload_bytes")
+            .unwrap();
+        assert!(rest.is_opaque());
+        assert_eq!(rest.span.byte_range(), 22..24);
+        assert!(tree.diagnostics.is_empty());
+        let mut reserved = PictureHashSei::default();
+        assert!(reserved.read_suffix(&data[19..]).unwrap());
+        assert_eq!(reserved.declaration(), Some(Declaration::Reserved(55)));
+        assert!(!reserved.read_suffix(&[42, 1, 7, 0x80]).unwrap());
+    }
+
+    #[test]
+    fn truncation_or_conflict_never_commits_a_partial_declaration() {
+        let crc = [132, 3, 1, 0x12, 0x34, 0x80];
+        for end in 0..crc.len() {
+            let mut state = PictureHashSei::default();
+            assert!(state.read_suffix(&crc[..end]).is_err(), "end={end}");
+            assert!(state.declaration().is_none());
+            assert!(
+                !inspect_suffix(&crc[..end]).diagnostics.is_empty(),
+                "end={end}"
+            );
+        }
+        let short = inspect_suffix(&crc[..4]);
+        let field = short.find_by_path("component[0].picture_crc").unwrap();
+        assert_eq!(field.status, NodeStatus::Truncated);
+        assert_eq!(field.span.byte_range(), 3..4);
+        let mut state = PictureHashSei::default();
+        assert!(state.read_suffix(&crc).unwrap());
+        let saved = state.declaration();
+        assert!(state.read_suffix(&crc).unwrap());
+        for invalid in [
+            &[132, 3, 1, 0x12, 0x35, 0x80][..],
+            &[132, 2, 1, 7, 42, 1, 0x5f, 0x80],
+        ] {
+            assert!(matches!(
+                state.read_suffix(invalid),
+                Err(WireCodecError::InvalidData(_))
+            ));
+            assert_eq!(state.declaration(), saved);
+        }
+        let bad = inspect_suffix(&[132, 2, 1, 7, 42, 1, 0x5f, 0x80]);
+        assert_eq!(
+            bad.find_by_path("message[0]").unwrap().status,
+            NodeStatus::Invalid
+        );
+        assert_eq!(
+            bad.find_by_path("message[1].payload.payload_bytes")
+                .unwrap()
+                .span
+                .byte_range(),
+            6..7
+        );
+    }
+}

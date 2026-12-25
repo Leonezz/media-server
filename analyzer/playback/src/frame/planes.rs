@@ -500,6 +500,7 @@ mod tests {
                     .unwrap(),
                 blocks: None,
                 block_error: None,
+                picture_hash: None,
                 pts_ms: 0,
                 label: String::new(),
                 color: ColorConversion::new(Default::default(), DefaultMatrix::Bt709),

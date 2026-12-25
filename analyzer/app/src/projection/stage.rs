@@ -4,12 +4,38 @@ use analyzer_core::{
     AnalysisSession, EntityAnchor, FrameId, FrameKind, LineageStack, PictureReferences,
     SliceReferences, SnapshotVec, SubUnitId, TrackId, TransportId, WireLayout, WireRecord,
 };
+use analyzer_playback::PictureHashCheck;
 use analyzer_playback::model::{
     CoefficientSample, ComponentResidual, IntraDirection, LoopFilters, Prediction,
     SampleAdaptiveOffset, VideoBlock,
 };
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
+
+pub fn picture_hash_label(check: &PictureHashCheck) -> String {
+    match check {
+        PictureHashCheck::Compared { method, .. } if check.is_verified() => {
+            t!("picture_hash_verified", method = method.label()).into_owned()
+        }
+        PictureHashCheck::Compared { method, .. } => {
+            let components = check
+                .components()
+                .filter_map(|(c, matches)| (!matches).then_some(c.label()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            t!(
+                "picture_hash_mismatch",
+                method = method.label(),
+                components = components
+            )
+            .into_owned()
+        }
+        PictureHashCheck::Invalid(_) => t!("picture_hash_invalid").into_owned(),
+        PictureHashCheck::Unsupported { hash_type } => {
+            t!("picture_hash_unsupported", method = hash_type).into_owned()
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SummaryRow {

@@ -154,90 +154,125 @@ pub fn inspect_aud(ebsp: &[u8], is_hevc: bool) -> SyntaxTree {
     .tree
 }
 
+/// Validated SEI message envelope. The callback can only read the
+/// declared number of logical payload bytes, even across EBSP escapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeiPayload {
+    pub kind: u32,
+    pub size: u32,
+}
+
+/// How to finish the current bounded payload after its selected syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeiRemainder {
+    /// Interpret extension and alignment bits after a complete message.
+    Extension,
+    /// Keep unknown or context-dependent fields unparsed.
+    Opaque,
+}
+
+/// Visit selected messages without building a tree or interpreting unrelated
+/// payloads. The envelope always consumes the rest of the bounded message.
+/// Commit collected values only after the entire RBSP has been accepted.
+pub fn visit_sei(
+    ebsp: &[u8],
+    visit: impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiRemainder>,
+) -> WireCodecResult<()> {
+    wire_codec::decode_rbsp(ebsp, |c| read_sei(c, ebsp, &[], visit))
+}
+
 /// Inspect all SEI messages in an escaped NAL body, without the NAL header.
 /// Keep one RBSP cursor across all messages because an escape can straddle two messages.
 pub fn inspect_sei(ebsp: &[u8]) -> SyntaxTree {
-    inspect_sei_with(ebsp, &[], |_, _| Ok(false))
+    inspect_sei_with(ebsp, &[], |_, _| Ok(SeiRemainder::Opaque))
 }
 
 /// Parse common SEI fields and delegate codec-specific payloads to `decode`.
 /// `extra_names` labels payload types specific to the calling codec.
-/// Return true after reading the message syntax, leaving any alignment bits
-/// to this reader. Return false for an unknown type or unavailable context:
-/// the unparsed remainder stays addressable, even after a partial-byte field.
+/// The callback distinguishes extension bits from an opaque remainder.
+/// Both stay within the declared message even after a partial-byte field.
 pub fn inspect_sei_with(
     ebsp: &[u8],
     extra_names: &[(u32, &'static str)],
-    mut decode: impl FnMut(&mut SeiReader<'_>, u32) -> WireCodecResult<bool>,
+    mut decode: impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiRemainder>,
 ) -> SyntaxTree {
     inspect_rbsp(Sei::SCHEMA.root, ebsp, |c| {
-        check_inspection_len(ebsp)?;
-        // A byte-aligned message cannot start at the final stop bit. Find the
-        // last nonzero octet once, avoiding quadratic scans on empty messages.
-        // Validate the stop and alignment bits separately, even if malformed.
-        let last_nonzero = ebsp
-            .iter()
-            .enumerate()
-            .rposition(|(i, &b)| {
-                // A capture may have escaped the zero padding as well. Keep the
-                // original offset, but never treat its EPB as another message.
-                b != 0 && !(b == 3 && i >= 2 && ebsp[i - 2..].starts_with(&[0, 0, 3, 0]))
-            })
-            .unwrap_or(0);
-        let mut index = 0;
-        let mut invalid = None;
-        while (c.current_pos().byte as usize) < last_nonzero || (index == 0 && c.more_rbsp_data()) {
-            // Finish the current message before stopping optional inspection.
-            // The tree already reports the exhausted budget at this boundary.
-            if c.output_omitted() {
-                return invalid.map_or(Ok(()), Err);
-            }
-            if index == 4096 {
-                return Err(WireCodecError::InvalidData(
-                    "SEI message inspection limit exceeded",
-                ));
-            }
-            let mut at_boundary = false;
-            let result = c.scope_indexed(Sei::F.message, index, |c| {
-                let kind = extended_value(c, Sei::F.payload_type, extra_names)?;
-                let size = extended_value(c, Sei::F.payload_size, &[])?;
-                let start = c.logical_bits_read();
-                let result = c.with_rbsp_bytes(size as usize, |c| {
-                    c.scope(Sei::F.payload, |c| payload(c, kind, size, &mut decode))
-                });
-                at_boundary = c.is_byte_aligned() && (c.logical_bits_read() - start) / 8 == size;
-                result
-            });
-            if let Err(err) = result {
-                if !at_boundary {
-                    return Err(err);
-                }
-                invalid = Some(err);
-            }
-            index += 1;
-        }
-        trailing_bits(c, 7)?;
-        if index == 0 {
-            return Err(WireCodecError::InvalidData("missing SEI message"));
-        }
-        invalid.map_or(Ok(()), Err)
+        read_sei(c, ebsp, extra_names, |c, message| match message.kind {
+            4 => codec_video_metadata::registered(c).map(|_| SeiRemainder::Opaque),
+            5 => user_data::unregistered(c, message.size).map(|_| SeiRemainder::Opaque),
+            137 | 144 => hdr(c, message.kind).map(|_| SeiRemainder::Opaque),
+            _ => decode(c, message),
+        })
     })
     .tree
+}
+
+fn read_sei(
+    c: &mut SeiReader<'_>,
+    ebsp: &[u8],
+    extra_names: &[(u32, &'static str)],
+    mut decode: impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiRemainder>,
+) -> WireCodecResult<()> {
+    check_inspection_len(ebsp)?;
+    // A byte-aligned message cannot start at the final stop bit. Find the
+    // last nonzero octet once, avoiding quadratic scans on empty messages.
+    // Validate the stop and alignment bits separately, even if malformed.
+    let last_nonzero = ebsp
+        .iter()
+        .enumerate()
+        .rposition(|(i, &b)| {
+            // A capture may have escaped the zero padding as well. Keep the
+            // original offset, but never treat its EPB as another message.
+            b != 0 && !(b == 3 && i >= 2 && ebsp[i - 2..].starts_with(&[0, 0, 3, 0]))
+        })
+        .unwrap_or(0);
+    let mut index = 0;
+    let mut invalid = None;
+    while (c.current_pos().byte as usize) < last_nonzero || (index == 0 && c.more_rbsp_data()) {
+        // Finish the current message before stopping optional inspection.
+        // The tree already reports the exhausted budget at this boundary.
+        if c.output_omitted() {
+            return invalid.map_or(Ok(()), Err);
+        }
+        if index == 4096 {
+            return Err(WireCodecError::InvalidData(
+                "SEI message inspection limit exceeded",
+            ));
+        }
+        let mut at_boundary = false;
+        let result = c.scope_indexed(Sei::F.message, index, |c| {
+            let kind = extended_value(c, Sei::F.payload_type, extra_names)?;
+            let size = extended_value(c, Sei::F.payload_size, &[])?;
+            let start = c.logical_bits_read();
+            let result = c.with_rbsp_bytes(size as usize, |c| {
+                c.scope(Sei::F.payload, |c| payload(c, kind, size, &mut decode))
+            });
+            at_boundary = c.is_byte_aligned() && (c.logical_bits_read() - start) / 8 == size;
+            result
+        });
+        if let Err(err) = result {
+            if !at_boundary {
+                return Err(err);
+            }
+            invalid.get_or_insert(err);
+        }
+        index += 1;
+    }
+    trailing_bits(c, 7)?;
+    if index == 0 {
+        return Err(WireCodecError::InvalidData("missing SEI message"));
+    }
+    invalid.map_or(Ok(()), Err)
 }
 
 fn payload(
     c: &mut SeiReader<'_>,
     kind: u32,
     size: u32,
-    decode: &mut impl FnMut(&mut SeiReader<'_>, u32) -> WireCodecResult<bool>,
+    decode: &mut impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiRemainder>,
 ) -> WireCodecResult<()> {
     let start = c.logical_bits_read();
-    let parsed = match kind {
-        4 => codec_video_metadata::registered(c).map(|_| false),
-        5 => user_data::unregistered(c, size).map(|_| false),
-        137 | 144 => hdr(c, kind).map(|_| false),
-        _ => decode(c, kind),
-    };
+    let parsed = decode(c, SeiPayload { kind, size });
     // The streaming reader has already consumed all available bits and
     // attached the diagnostic to the field that ran out of data. Do not
     // synthesize an extra empty tail for the declared-but-missing bytes.
@@ -246,7 +281,7 @@ fn payload(
     }
     let used = c.logical_bits_read() - start;
     let remaining = size - used / 8;
-    if matches!(parsed, Ok(true)) {
+    if matches!(parsed, Ok(SeiRemainder::Extension)) {
         return payload_extension(c, remaining);
     }
     if matches!(kind, 0 | 1) && parsed.is_ok() {
@@ -649,14 +684,15 @@ mod tests {
     #[test]
     fn bounded_payload_stops_at_logical_end_and_resumes_after_an_escape() {
         let raw = [6, 3, 0, 0, 3, 0, 1, 2, 0x12, 0x34, 0x80];
-        let tree = inspect_sei_with(&raw, &[], |b, kind| {
+        let tree = inspect_sei_with(&raw, &[], |b, message| {
+            let kind = message.kind;
             if kind == 6 {
                 assert!(b.has_bits(24));
                 assert!(!b.has_bits(25));
                 assert!(!b.more_rbsp_data());
                 b.ue(Sei::F.payload_bits)?;
             }
-            Ok(false)
+            Ok(SeiRemainder::Opaque)
         });
         let first = node(&tree, "message[0]");
         assert_eq!(first.status, NodeStatus::Truncated);
@@ -683,11 +719,16 @@ mod tests {
         let raw = [
             6, 3, 0xf5, 0x11, 0x20, 6, 1, 0x80, 0, 2, 0xda, 0xff, 42, 1, 0x55, 0x80,
         ];
-        let tree = inspect_sei_with(&raw, &[], |b, kind| {
+        let tree = inspect_sei_with(&raw, &[], |b, message| {
+            let kind = message.kind;
             if kind == 6 || kind == 0 {
                 b.bit(Sei::F.reserved_payload_extension_data)?;
             }
-            Ok(kind == 6)
+            Ok(if kind == 6 {
+                SeiRemainder::Extension
+            } else {
+                SeiRemainder::Opaque
+            })
         });
         let marker = node(&tree, "message[0].payload.payload_bit_equal_to_one");
         assert_eq!(marker.span.start, BitPos::new(4, 2));

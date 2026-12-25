@@ -348,6 +348,7 @@ fn preview(
         )?,
         blocks: map.map(BlockMap::new),
         block_error: None,
+        picture_hash: None,
         color: ColorConversion::new(signal, DefaultMatrix::Bt601),
         pts_ms: record.pts_ms,
         label: format!("{} (VP9)", record.summary),

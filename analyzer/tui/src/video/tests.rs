@@ -141,6 +141,35 @@ fn preview_is_responsive_and_pending_decode_keeps_a_saved_probe() {
 }
 
 #[test]
+fn hevc_picture_hash_shows_the_failed_component_and_keeps_the_picture() {
+    let mut data =
+        include_bytes!("../../../../codec/hevc/tests/fixtures/layered-spatial.h265").to_vec();
+    let hash = data
+        .windows(5)
+        .position(|n| n == [0x50, 1, 132, 49, 0])
+        .unwrap();
+    data[hash + 5 + 16] ^= 1;
+    let source = ByteSource::from_bytes("hash.h265", data.into());
+    let engine = selected(
+        Inputs::from_source(source, formats::HEVC_ANNEX_B).unwrap(),
+        FrameId(3),
+    );
+    let picture = decode(&engine, analyzer_decode::playback());
+    let mut video = Video::default();
+    let text = draw(&mut video, &engine, Some(&picture), false, 80, 20);
+    assert!(
+        text.lines()
+            .any(|l| l.contains("MD5") && l.contains("Cb") && !l.contains("Cr")),
+        "{text}"
+    );
+    assert!(text.contains("64×48"), "{text}");
+    video
+        .locate(engine.active_tab(), Some(&picture), 1, 2)
+        .unwrap();
+    draw(&mut video, &engine, Some(&picture), false, 8, 4);
+}
+
+#[test]
 fn hevc_keeps_the_unused_slot_and_follows_the_verified_second_slot() {
     let mut engine = hevc();
     let picture = decode(&engine, analyzer_decode::playback());

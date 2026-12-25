@@ -7,6 +7,7 @@ mod cabac;
 mod coding;
 mod filter;
 mod frame;
+mod hash;
 mod inter;
 mod interpolation;
 mod intra;

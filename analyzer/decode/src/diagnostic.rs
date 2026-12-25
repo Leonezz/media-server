@@ -165,6 +165,7 @@ fn synthesize_yuv420_test_frame(
         .unwrap(),
         blocks: None,
         block_error: None,
+        picture_hash: None,
         color: analyzer_playback::ColorConversion::new(
             Default::default(),
             analyzer_playback::DefaultMatrix::Bt709,

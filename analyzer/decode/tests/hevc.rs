@@ -2097,6 +2097,129 @@ fn a_cu_with_no_cabac_refill_keeps_its_slice_without_claiming_adjacent_bits() {
     assert!(saw_empty && saw_nonempty);
 }
 
+fn with_first_suffix(bytes: &'static [u8], suffix: &[u8]) -> (AnalysisSession, Vec<FrameId>) {
+    let (session, ids) = stream(bytes);
+    let picture = session.picture_references(ids[0]).unwrap();
+    let last = session
+        .sub_unit(picture.slices.last().unwrap().sub_unit_id)
+        .unwrap();
+    let mut changed = bytes.to_vec();
+    let end = last.byte_range.end;
+    changed.splice(
+        end..end,
+        [0, 0, 1, 0x50].into_iter().chain(suffix.iter().copied()),
+    );
+    stream(changed)
+}
+
+#[test]
+fn picture_hash_checks_filtered_native_planes_before_crop_and_keeps_decode_order() {
+    use analyzer_playback::{PictureHashCheck, PictureHashMethod};
+    // Independent FFmpeg output with apply_cropping=0. Coded sizes are
+    // 128×112 (two slices), 56×40 and 72×56, respectively.
+    for (source, suffix, method, dimensions, chroma) in [
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/slices.h265").as_slice(),
+            &[1, 132, 7, 1, 0x48, 0x2b, 0x2d, 0x92, 0xb8, 0x1f, 0x80][..],
+            PictureHashMethod::Crc,
+            (126, 110, 10),
+            Some([true, true]),
+        ),
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/crop.h265").as_slice(),
+            &[
+                1, 132, 13, 2, 0, 5, 0x61, 0x5f, 0, 1, 0x2a, 0, 0, 3, 1, 0x27, 0xbd, 0x80,
+            ],
+            PictureHashMethod::Checksum,
+            (50, 34, 12),
+            Some([true, true]),
+        ),
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/mono10.h265").as_slice(),
+            &[1, 132, 3, 1, 0x61, 0x44, 0x80],
+            PictureHashMethod::Crc,
+            (65, 49, 10),
+            None,
+        ),
+    ] {
+        let (session, ids) = with_first_suffix(source, suffix);
+        let mut cursor = analyzer_decode::playback().video();
+        for index in [0, 1, 0] {
+            let DecodeState::Ready(frame) = cursor.decode_frame(&session, ids[index]) else {
+                panic!("missing picture {index}");
+            };
+            assert_eq!(
+                (frame.width(), frame.height(), frame.source_bit_depth()),
+                dimensions
+            );
+            let expected = PictureHashCheck::Compared {
+                method,
+                y: true,
+                chroma,
+            };
+            assert_eq!(frame.picture_hash, (index == 0).then_some(expected));
+        }
+    }
+}
+
+#[test]
+fn invalid_picture_hash_preserves_both_the_preview_and_the_typed_source() {
+    use analyzer_playback::PictureHashCheck;
+    use codec_hevc::decode::DecodeError;
+    use wire_codec::WireCodecError;
+
+    let bytes = include_bytes!("../../../codec/hevc/tests/fixtures/slices.h265");
+    for suffix in [
+        &[1, 132, 7, 1, 0x48, 0x2b, 0x80][..],
+        &[1, 132, 3, 1, 0x48, 0x2b, 0x80],
+        &[2, 132, 7, 1, 0x48, 0x2b, 0x2d, 0x92, 0xb8, 0x1f, 0x80],
+    ] {
+        let (session, ids) = with_first_suffix(bytes, suffix);
+        let mut cursor = analyzer_decode::playback().video();
+        let DecodeState::Ready(frame) = cursor.decode_frame(&session, ids[0]) else {
+            panic!("invalid optional metadata must not suppress the preview");
+        };
+        let Some(PictureHashCheck::Invalid(reason)) = frame.picture_hash else {
+            panic!("expected a metadata error");
+        };
+        assert_eq!(reason.stage(), "hevc.picture_hash");
+        assert_eq!(reason.frame_id(), ids[0]);
+        match (suffix[0], suffix[2]) {
+            (1, 7) => {
+                assert!(matches!(
+                    find_source::<WireCodecError>(&*reason),
+                    Some(WireCodecError::UnexpectedEof { .. })
+                ));
+                let report = DiagnosticReport::capture(&*reason);
+                assert_eq!(report.code(), "wire.unexpected_eof");
+                let context = report
+                    .frames()
+                    .iter()
+                    .find(|c| c.operation() == "hevc.suffix")
+                    .unwrap();
+                let unit = session
+                    .sub_unit(*session.frame(ids[0]).unwrap().sub_units.last().unwrap())
+                    .unwrap();
+                assert!(context.fields().iter().any(
+                    |f| f.key == "unit_id" && f.value == Value::Unsigned(u64::from(unit.id.0))
+                ));
+                assert!(context.fields().iter().any(|f| f.key == "offset"
+                    && f.value == Value::Unsigned(unit.byte_range.start as u64)));
+                assert!(context.location().file().ends_with("hash.rs"));
+            }
+            (1, 3) => assert!(matches!(
+                find_source::<DecodeError>(&*reason),
+                Some(DecodeError::Invalid(_))
+            )),
+            _ => assert!(reason.summary().contains("temporal ID")),
+        }
+        let DecodeState::Ready(next) = cursor.decode_frame(&session, ids[1]) else {
+            panic!("a metadata error must not damage the next reference");
+        };
+        assert!(next.picture_hash.is_none());
+    }
+}
+
 #[test]
 fn spatial_and_multiview_samples_replay_only_the_embedded_base() {
     use codec_hevc::slice::BaseLayer;
@@ -2136,6 +2259,8 @@ fn spatial_and_multiview_samples_replay_only_the_embedded_base() {
                 panic!("missing base thumbnail {index}");
             };
             assert_eq!(frame.planes, thumb.planes);
+            assert!(frame.picture_hash.as_ref().unwrap().is_verified());
+            assert!(thumb.picture_hash.is_none());
             let (x, y) = (dimensions.0 - 1, dimensions.1 - 1);
             let trace = cursor
                 .trace_prediction(&session, id, &frame, (x, y), || false)
