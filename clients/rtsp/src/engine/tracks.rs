@@ -133,7 +133,7 @@ pub(super) struct PendingSample {
 pub(super) struct ClientTrackState {
     descriptor: RtspTrackDescriptor,
     transport: RtspNegotiatedTransport,
-    rtp_engine: RtpTrackEngine,
+    pub(super) rtp_engine: RtpTrackEngine,
     srtp: Option<SrtpContextPair>,
     pub(super) srtp_profile: Option<SrtpProfile>,
     drops: rtp_session::errors::PacketDrops,
@@ -510,6 +510,20 @@ impl RtspClientEngine {
             }
         };
 
+        let remote_ssrc = server_th.ssrc_list.first().copied();
+        let mut local_ssrc = self.config.base_local_ssrc.wrapping_add(track_index as u32);
+        // Avoid colliding with SSRCs advertised by the remote SDP (`a=ssrc:`),
+        // the `SETUP` `Transport` header, or another local track in this session.
+        while descriptor.remote_ssrcs.contains(&local_ssrc)
+            || server_th.ssrc_list.contains(&local_ssrc)
+            || self
+                .tracks
+                .iter()
+                .any(|t| t.rtp_engine.local_ssrc() == local_ssrc)
+        {
+            local_ssrc = local_ssrc.wrapping_add(1);
+        }
+
         let requested_srtp = self
             .staged_srtp_requests
             .remove(&track_index)
@@ -528,7 +542,11 @@ impl RtspClientEngine {
                     detail: "unsupported SDES SRTP suite".to_owned(),
                 }
             })?;
-            let pair = SrtpContextPair::from_sdes_master(profile, &crypto.key_salt)?;
+            let pair = SrtpContextPair::from_sdes_master_with_local_ssrc(
+                profile,
+                &crypto.key_salt,
+                local_ssrc,
+            )?;
             (Some(pair), Some(profile))
         } else if requested_srtp && self.config.srtp == RtspSrtpPolicy::Required {
             return Err(RtspClientError::UnsupportedTransport {
@@ -539,7 +557,6 @@ impl RtspClientEngine {
             (None, None)
         };
 
-        let local_ssrc = self.config.base_local_ssrc.wrapping_add(track_index as u32);
         let mtu = match srtp_profile {
             Some(p) => self.config.rtp_mtu.saturating_sub(p.rtp_tag_len()),
             None => self.config.rtp_mtu,
@@ -590,7 +607,6 @@ impl RtspClientEngine {
             descriptor.rtpmap.encoding_name.clone(),
         );
 
-        let remote_ssrc = server_th.ssrc_list.first().copied();
         let committed_idx = self.tracks.len();
         self.events.push_back(RtspClientEvent::TrackSetupCompleted {
             track_index: committed_idx,

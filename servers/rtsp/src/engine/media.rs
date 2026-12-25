@@ -122,7 +122,9 @@ impl RtspTrackState {
         let fmtp = &plan.fmtp;
         let (srtp, mtu) = match plan.srtp {
             Some((profile, ref key_salt)) => {
-                let pair = SrtpContextPair::from_sdes_master(profile, key_salt)?;
+                let pair = SrtpContextPair::from_sdes_master_with_local_ssrc(
+                    profile, key_salt, local_ssrc,
+                )?;
                 (
                     Some(pair),
                     DEFAULT_RTSP_RTP_MTU.saturating_sub(profile.rtp_tag_len()),

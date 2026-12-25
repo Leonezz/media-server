@@ -33,6 +33,7 @@ pub struct RtspTrackDescriptor {
     pub fmtp: Option<FormatParameters>,
     pub bandwidth_kbps: Option<u64>,
     pub crypto: Option<SdpCryptoAttribute>,
+    pub remote_ssrcs: Vec<u32>,
 }
 
 impl std::fmt::Debug for RtspTrackDescriptor {
@@ -151,7 +152,8 @@ pub fn parse_describe_presentation(
         let control_raw = media_control.as_ref().map(|c| c.url_to_str().to_owned());
         let setup_url = resolve_rtsp_control_url(&aggregate_url, media_control.as_ref())?;
         let bandwidth_kbps = extract_bandwidth_kbps(media);
-        let crypto = select_supported_sdes_crypto(media);
+        let crypto = select_supported_sdes_crypto(media)?;
+        let remote_ssrcs = extract_media_ssrcs(media);
 
         tracks.push(RtspTrackDescriptor {
             media_type: media.media_line.media_type.clone(),
@@ -161,6 +163,7 @@ pub fn parse_describe_presentation(
             fmtp,
             bandwidth_kbps,
             crypto,
+            remote_ssrcs,
         });
     }
 
@@ -263,14 +266,50 @@ pub fn build_announce_presentation_with_srtp(
     parse_describe_presentation(&sdp_text, base_url)
 }
 
-fn select_supported_sdes_crypto(media: &SDPMediaDescription) -> Option<SdpCryptoAttribute> {
-    media.attributes.iter().find_map(|attr| {
+fn select_supported_sdes_crypto(
+    media: &SDPMediaDescription,
+) -> RtspClientResult<Option<SdpCryptoAttribute>> {
+    let mut seen_tags = std::collections::HashSet::new();
+    let mut selected = None;
+    for attr in &media.attributes {
         let SDPAttribute::Crypto(crypto) = attr else {
-            return None;
+            continue;
         };
-        let profile = SrtpProfile::from_sdes_suite(&crypto.suite)?;
-        (crypto.key_salt.len() == profile.master_key_salt_len()).then(|| crypto.clone())
-    })
+        // RFC 4568 §9.1 requires unique crypto tag values within a media description.
+        if !seen_tags.insert(crypto.tag) {
+            return Err(RtspClientError::UnsupportedTransport {
+                method: "SDP",
+                detail: "duplicate SDES a=crypto tag in media description".to_owned(),
+            });
+        }
+        if selected.is_none()
+            && let Some(profile) = SrtpProfile::from_sdes_suite(&crypto.suite)
+            && crypto.key_salt.len() == profile.master_key_salt_len()
+        {
+            selected = Some(crypto.clone());
+        }
+    }
+    Ok(selected)
+}
+
+fn extract_media_ssrcs(media: &SDPMediaDescription) -> Vec<u32> {
+    let mut ssrcs = Vec::new();
+    for attr in &media.attributes {
+        let SDPAttribute::Trivial(trivial) = attr else {
+            continue;
+        };
+        if !trivial.name.eq_ignore_ascii_case("ssrc") {
+            continue;
+        }
+        if let Some(value) = trivial.value.as_deref()
+            && let Some(id_str) = value.split_whitespace().next()
+            && let Ok(ssrc) = id_str.parse::<u32>()
+            && !ssrcs.contains(&ssrc)
+        {
+            ssrcs.push(ssrc);
+        }
+    }
+    ssrcs
 }
 
 fn extract_session_control(sdp: &Sdp) -> Option<RtspSDPControl> {
@@ -714,5 +753,27 @@ mod tests {
         assert_eq!(mapping.clock_rate, 48_000);
         assert_eq!(mapping.encoding_params, Some(2));
         assert_eq!(mapping.to_string(), announced.tracks[0].rtpmap.to_string());
+    }
+
+    #[test]
+    fn duplicate_sdes_crypto_tag_rejected_and_media_ssrcs_extracted() {
+        let base = Url::parse("rtsps://127.0.0.1:322/live/secure").unwrap();
+        let c1 = SdpCryptoAttribute::new(1, "AEAD_AES_128_GCM", vec![1u8; 28]);
+        let c2 = SdpCryptoAttribute::new(1, "AES_CM_128_HMAC_SHA1_80", vec![2u8; 30]);
+        let dup_sdp = format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=dup\r\nt=0 0\r\n\
+             m=video 0 RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n\
+             a=control:track0\r\na=crypto:{c1}\r\na=crypto:{c2}\r\n"
+        );
+        let err = parse_describe_presentation(&dup_sdp, &base).unwrap_err();
+        assert!(matches!(err, RtspClientError::UnsupportedTransport { .. }));
+
+        let ok_sdp = format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=ok\r\nt=0 0\r\n\
+             m=video 0 RTP/AVP 96\r\na=rtpmap:96 VP8/90000\r\n\
+             a=control:track0\r\na=crypto:{c1}\r\na=ssrc:12345 cname:srv\r\na=ssrc:67890\r\n"
+        );
+        let plan = parse_describe_presentation(&ok_sdp, &base).unwrap();
+        assert_eq!(plan.tracks[0].remote_ssrcs, vec![12345, 67890]);
     }
 }

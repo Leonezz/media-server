@@ -113,6 +113,8 @@ pub enum SrtpError {
     KeyExhausted,
     #[error("maximum tracked SRTP SSRCs ({limit}) exceeded")]
     SsrcLimit { limit: usize },
+    #[error("SRTP SSRC collision detected ({ssrc:#010x})")]
+    SsrcCollision { ssrc: u32 },
     #[context]
     #[error("truncated RTP header")]
     Header,
@@ -140,6 +142,7 @@ impl Diagnostic for SrtpError {
             Self::Replay => reason!("srtp.replay"),
             Self::KeyExhausted => reason!("srtp.key_exhausted"),
             Self::SsrcLimit { limit } => reason!("srtp.ssrc_limit", limit),
+            Self::SsrcCollision { ssrc } => reason!("srtp.ssrc_collision", ssrc),
             Self::Header(_) => reason!("srtp.header"),
             Self::Truncated {
                 part,
@@ -207,12 +210,29 @@ impl SrtpContextPair {
         })
     }
 
-    /// Construct independent inbound/outbound contexts from an RFC 4568 SDES `inline:` master key+salt.
+    /// Construct inbound/outbound contexts from an RFC 4568 SDES `inline:` master key+salt
+    /// without SSRC isolation. Single-direction or test callers must use distinct SSRCs
+    /// per direction; bidirectional RTSPS callers should use [`Self::from_sdes_master_with_local_ssrc`].
     pub fn from_sdes_master(profile: SrtpProfile, master_key_salt: &[u8]) -> SrtpResult<Self> {
         Ok(Self {
             inbound: SrtpContext::from_master_key_salt(profile, master_key_salt)?,
             outbound: SrtpContext::from_master_key_salt(profile, master_key_salt)?,
         })
+    }
+
+    /// Construct inbound/outbound contexts from an RFC 4568 SDES `inline:` master key+salt
+    /// with strict RFC 3711 §8 / RFC 7714 §14.1 SSRC isolation (`outbound` requires `local_ssrc`;
+    /// `inbound` rejects `local_ssrc`) to prevent reflection and AES-GCM nonce reuse.
+    pub fn from_sdes_master_with_local_ssrc(
+        profile: SrtpProfile,
+        master_key_salt: &[u8],
+        local_ssrc: u32,
+    ) -> SrtpResult<Self> {
+        let mut inbound = SrtpContext::from_master_key_salt(profile, master_key_salt)?;
+        let mut outbound = SrtpContext::from_master_key_salt(profile, master_key_salt)?;
+        inbound.rejected_local_ssrc = Some(local_ssrc);
+        outbound.required_local_ssrc = Some(local_ssrc);
+        Ok(Self { inbound, outbound })
     }
 }
 
@@ -428,6 +448,8 @@ pub struct SrtpContext {
     ssrc_states: HashMap<u32, SsrcState>,
     srtcp_replay: HashMap<u32, ReplayWindow>,
     srtcp_index: u32,
+    required_local_ssrc: Option<u32>,
+    rejected_local_ssrc: Option<u32>,
 }
 
 impl SrtpContext {
@@ -491,12 +513,19 @@ impl SrtpContext {
             ssrc_states: HashMap::new(),
             srtcp_replay: HashMap::new(),
             srtcp_index: 0,
+            required_local_ssrc: None,
+            rejected_local_ssrc: None,
         })
     }
 
     /// Encrypt a plaintext RTP packet into SRTP.
     pub fn protect_rtp(&mut self, rtp: &[u8]) -> SrtpResult<Vec<u8>> {
         let (header_len, seq, ssrc) = parse_rtp_header_meta(rtp)?;
+        if let Some(required) = self.required_local_ssrc
+            && ssrc != required
+        {
+            return Err(SrtpError::SsrcCollision { ssrc });
+        }
 
         let roc = if let Some(state) = self.ssrc_states.get(&ssrc) {
             state.estimate_roc(seq).ok_or(SrtpError::KeyExhausted)?
@@ -543,6 +572,11 @@ impl SrtpContext {
     /// Decrypt and authenticate an SRTP packet into plaintext RTP.
     pub fn unprotect_rtp(&mut self, srtp: &[u8]) -> SrtpResult<Vec<u8>> {
         let (header_len, seq, ssrc) = parse_rtp_header_meta(srtp)?;
+        if let Some(rejected) = self.rejected_local_ssrc
+            && ssrc == rejected
+        {
+            return Err(SrtpError::SsrcCollision { ssrc });
+        }
 
         // Read-only lookup prior to length and authentication checks so unauthenticated
         // packets can never grow `ssrc_states`.
@@ -624,12 +658,17 @@ impl SrtpContext {
                 available: rtcp.len(),
             });
         }
+        let ssrc = u32::from_be_bytes([rtcp[4], rtcp[5], rtcp[6], rtcp[7]]);
+        if let Some(required) = self.required_local_ssrc
+            && ssrc != required
+        {
+            return Err(SrtpError::SsrcCollision { ssrc });
+        }
         // RFC 3711 §3.4: SRTCP index is a 31-bit unsigned integer (0..=0x7FFF_FFFF).
         // Never wrap around to 0 and reuse nonces.
         if self.srtcp_index >= SRTCP_E_FLAG {
             return Err(SrtpError::KeyExhausted);
         }
-        let ssrc = u32::from_be_bytes([rtcp[4], rtcp[5], rtcp[6], rtcp[7]]);
         let index = self.srtcp_index;
         let e_and_index = (SRTCP_E_FLAG | index).to_be_bytes();
 
@@ -675,6 +714,11 @@ impl SrtpContext {
             });
         }
         let ssrc = u32::from_be_bytes([srtcp[4], srtcp[5], srtcp[6], srtcp[7]]);
+        if let Some(rejected) = self.rejected_local_ssrc
+            && ssrc == rejected
+        {
+            return Err(SrtpError::SsrcCollision { ssrc });
+        }
 
         match self.profile {
             SrtpProfile::AeadAes128Gcm | SrtpProfile::AeadAes256Gcm => {
@@ -1090,5 +1134,78 @@ mod tests {
             Err(SrtpError::KeyExhausted)
         ));
         assert_eq!(tx.outbound.srtcp_index, SRTCP_E_FLAG);
+    }
+
+    #[test]
+    fn sdes_local_ssrc_isolation_rejects_reflection_and_wrong_outbound_ssrc() {
+        let local_ssrc = 0x1234_5678;
+        let peer_ssrc = 0x8765_4321;
+        for profile in [
+            SrtpProfile::AeadAes128Gcm,
+            SrtpProfile::AeadAes256Gcm,
+            SrtpProfile::Aes128CmSha1_80,
+        ] {
+            let master: Vec<u8> = (0..profile.master_key_salt_len())
+                .map(|i| (i as u8).wrapping_mul(17).wrapping_add(5))
+                .collect();
+            let mut local =
+                SrtpContextPair::from_sdes_master_with_local_ssrc(profile, &master, local_ssrc)
+                    .unwrap();
+            let mut peer =
+                SrtpContextPair::from_sdes_master_with_local_ssrc(profile, &master, peer_ssrc)
+                    .unwrap();
+
+            // Outbound RTP/RTCP with wrong SSRC fails before mutating sender state.
+            let mut wrong_rtp = sample_rtp(1);
+            wrong_rtp[8..12].copy_from_slice(&peer_ssrc.to_be_bytes());
+            let err = local.outbound.protect_rtp(&wrong_rtp).unwrap_err();
+            assert!(matches!(err, SrtpError::SsrcCollision { ssrc } if ssrc == peer_ssrc));
+            assert_eq!(err.diagnostic().unwrap().code(), "srtp.ssrc_collision");
+            assert!(local.outbound.ssrc_states.is_empty());
+
+            let mut wrong_rtcp = sample_rtcp();
+            wrong_rtcp[4..8].copy_from_slice(&peer_ssrc.to_be_bytes());
+            assert!(matches!(
+                local.outbound.protect_rtcp(&wrong_rtcp),
+                Err(SrtpError::SsrcCollision { ssrc }) if ssrc == peer_ssrc
+            ));
+            assert_eq!(local.outbound.srtcp_index, 0);
+
+            // Reflected outbound RTP/RTCP is rejected by inbound before replay/decrypt.
+            let mut own_rtp = sample_rtp(1);
+            own_rtp[8..12].copy_from_slice(&local_ssrc.to_be_bytes());
+            let srtp = local.outbound.protect_rtp(&own_rtp).unwrap();
+            assert!(matches!(
+                local.inbound.unprotect_rtp(&srtp),
+                Err(SrtpError::SsrcCollision { ssrc }) if ssrc == local_ssrc
+            ));
+            assert!(local.inbound.ssrc_states.is_empty());
+
+            let mut own_rtcp = sample_rtcp();
+            own_rtcp[4..8].copy_from_slice(&local_ssrc.to_be_bytes());
+            let srtcp = local.outbound.protect_rtcp(&own_rtcp).unwrap();
+            assert!(matches!(
+                local.inbound.unprotect_rtcp(&srtcp),
+                Err(SrtpError::SsrcCollision { ssrc }) if ssrc == local_ssrc
+            ));
+            assert!(local.inbound.srtcp_replay.is_empty());
+
+            // Distinct peer SSRC succeeds in both directions.
+            assert_eq!(peer.inbound.unprotect_rtp(&srtp).unwrap(), own_rtp);
+            assert_eq!(peer.inbound.unprotect_rtcp(&srtcp).unwrap(), own_rtcp);
+
+            let mut peer_rtp = sample_rtp(2);
+            peer_rtp[8..12].copy_from_slice(&peer_ssrc.to_be_bytes());
+            let peer_srtp = peer.outbound.protect_rtp(&peer_rtp).unwrap();
+            assert_eq!(local.inbound.unprotect_rtp(&peer_srtp).unwrap(), peer_rtp);
+
+            let mut peer_rtcp = sample_rtcp();
+            peer_rtcp[4..8].copy_from_slice(&peer_ssrc.to_be_bytes());
+            let peer_srtcp = peer.outbound.protect_rtcp(&peer_rtcp).unwrap();
+            assert_eq!(
+                local.inbound.unprotect_rtcp(&peer_srtcp).unwrap(),
+                peer_rtcp
+            );
+        }
     }
 }

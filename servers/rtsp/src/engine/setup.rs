@@ -221,7 +221,7 @@ impl RtspServerEngine {
             ));
         }
         let srtp = if profile.is_savp() || media_is_savp {
-            let Some(selected) = select_supported_sdes_crypto(&media_sdp) else {
+            let Some(selected) = select_supported_sdes_crypto(&media_sdp)? else {
                 return Err(RtspServerError::SetupRejected(
                     RtspStatus::UnsupportedTransport,
                 ));
@@ -348,6 +348,10 @@ pub fn build_describe_sdp(media_description: &StreamDescription) -> RtspServerRe
 }
 
 /// Build `DESCRIBE` SDP, optionally attaching fresh RFC 4568 SDES `a=crypto:` offers for RTSPS.
+///
+/// Media lines intentionally remain `RTP/AVP` even when SDES offers are attached so RTSP 1.0
+/// clients (such as FFmpeg) using `RTP/AVP/TCP` inside TLS continue to interoperate;
+/// [`RtspServerEngine::prepare_setup`] still rejects plain UDP `RTP/AVP` over RTSPS with `461`.
 pub fn build_describe_sdp_with_options(
     media_description: &StreamDescription,
     include_sdes_crypto: bool,
@@ -406,15 +410,29 @@ pub(super) fn attach_sdes_crypto_offers(builder: SdpMediaBuilder) -> SdpMediaBui
     )))
 }
 
-fn select_supported_sdes_crypto(media: &SDPMediaDescription) -> Option<(SrtpProfile, Vec<u8>)> {
-    media.attributes.iter().find_map(|attr| {
+fn select_supported_sdes_crypto(
+    media: &SDPMediaDescription,
+) -> RtspServerResult<Option<(SrtpProfile, Vec<u8>)>> {
+    let mut seen_tags = std::collections::HashSet::new();
+    let mut selected = None;
+    for attr in &media.attributes {
         let SDPAttribute::Crypto(crypto) = attr else {
-            return None;
+            continue;
         };
-        let profile = SrtpProfile::from_sdes_suite(&crypto.suite)?;
-        (crypto.key_salt.len() == profile.master_key_salt_len())
-            .then(|| (profile, crypto.key_salt.clone()))
-    })
+        // RFC 4568 §9.1 requires unique crypto tag values within a media description.
+        if !seen_tags.insert(crypto.tag) {
+            return Err(RtspServerError::SetupRejected(
+                RtspStatus::UnsupportedTransport,
+            ));
+        }
+        if selected.is_none()
+            && let Some(profile) = SrtpProfile::from_sdes_suite(&crypto.suite)
+            && crypto.key_salt.len() == profile.master_key_salt_len()
+        {
+            selected = Some((profile, crypto.key_salt.clone()));
+        }
+    }
+    Ok(selected)
 }
 
 fn extract_media_control(media: &SDPMediaDescription) -> Option<RtspSDPControl> {
@@ -489,5 +507,23 @@ mod tests {
         ));
         assert_eq!(channels.lookup(255), Some((127, true)));
         assert_eq!(channels.lookup(0), Some((0, false)));
+    }
+
+    #[test]
+    fn duplicate_sdes_crypto_tag_is_rejected() {
+        let crypto1 = SdpCryptoAttribute::new(1, "AEAD_AES_128_GCM", vec![1u8; 28]);
+        let crypto2 = SdpCryptoAttribute::new(1, "AES_CM_128_HMAC_SHA1_80", vec![2u8; 30]);
+        let sdp: Sdp = format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=dup\r\nt=0 0\r\n\
+             m=video 0 RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n\
+             a=control:streamid=0\r\na=crypto:{crypto1}\r\na=crypto:{crypto2}\r\n"
+        )
+        .parse()
+        .unwrap();
+        let err = select_supported_sdes_crypto(&sdp.media_description[0]).unwrap_err();
+        assert!(matches!(
+            err,
+            RtspServerError::SetupRejected(RtspStatus::UnsupportedTransport)
+        ));
     }
 }

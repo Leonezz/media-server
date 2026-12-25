@@ -1259,3 +1259,65 @@ fn publish_prefer_on_tls_negotiates_savpf_with_sdes() {
     let transport = setup.headers().get_unique(RtspHeader::Transport).unwrap();
     assert!(transport.contains("RTP/SAVPF/TCP"), "{transport}");
 }
+
+#[test]
+fn play_setup_avoids_remote_sdp_and_transport_ssrc_collisions() {
+    let now = Instant::now();
+    let base_ssrc = 0x5941_4D53u32;
+    let crypto = sdp_formats::attributes::crypto::SdpCryptoAttribute::new(
+        1,
+        "AEAD_AES_128_GCM",
+        vec![0x42u8; 28],
+    );
+    let sdp = format!(
+        "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n\
+         m=video 0 RTP/AVP 96\r\na=rtpmap:96 VP8/90000\r\n\
+         a=control:video\r\na=crypto:{crypto}\r\na=ssrc:{base_ssrc} cname:srv\r\n"
+    );
+    let mut engine = RtspClientEngine::new_play(
+        RtspTargetUrl::parse("rtsps://127.0.0.1:322/live/secure").unwrap(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        RtspClientEngineConfig {
+            base_local_ssrc: base_ssrc,
+            srtp: RtspSrtpPolicy::Required,
+            send_options: false,
+            ..Default::default()
+        },
+        ClockAnchor::new(now, UNIX_EPOCH),
+        now,
+    );
+    let mut tap = MemoryTap::new();
+    engine.step(now, &mut tap).unwrap();
+    let _describe = drain_client_messages(&mut engine, now);
+    let describe_ok = RtspResponse::builder(RtspStatus::OK)
+        .header(RtspHeader::CSeq, "1")
+        .unwrap()
+        .body(rtsp_formats::header::ContentType::Sdp, sdp)
+        .build()
+        .unwrap();
+    engine.feed_inbound(now, &encode_server_msg(RtspMessage::Response(describe_ok)));
+    engine.step(now, &mut tap).unwrap();
+    let _setup = drain_client_messages(&mut engine, now);
+
+    // Server Transport header also claims base_ssrc + 1, forcing local_ssrc to step past both.
+    let colliding_transport_ssrc = base_ssrc.wrapping_add(1);
+    let setup_ok = RtspResponse::builder(RtspStatus::OK)
+        .header(RtspHeader::CSeq, "2")
+        .unwrap()
+        .header(RtspHeader::Session, "s1")
+        .unwrap()
+        .header(
+            RtspHeader::Transport,
+            format!("RTP/SAVPF/TCP;unicast;interleaved=0-1;ssrc={colliding_transport_ssrc:08X}"),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    engine.feed_inbound(now, &encode_server_msg(RtspMessage::Response(setup_ok)));
+    engine.step(now, &mut tap).unwrap();
+    assert_eq!(engine.tracks.len(), 1);
+    assert_eq!(
+        engine.tracks[0].rtp_engine.local_ssrc(),
+        base_ssrc.wrapping_add(2)
+    );
+}
