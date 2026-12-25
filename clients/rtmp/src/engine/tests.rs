@@ -237,6 +237,230 @@ fn error_level_cannot_complete_playback_or_echo_the_peer_description() {
     }
 }
 
+fn connected_publisher(
+    now: Instant,
+    peer: rtmp_formats::commands::EnhancedRtmpCapabilities,
+    config: RtmpClientEngineConfig,
+) -> RtmpClientEngine {
+    use amf_formats::Version;
+    use rtmp_formats::commands::RtmpStatusLevel;
+    let mut engine = RtmpClientEngine::new(
+        RtmpTargetUrl::parse("rtmp://localhost/live/av").unwrap(),
+        RtmpClientMode::publish_live(),
+        config,
+        now,
+    );
+    let mut advance = |bytes: &[u8]| {
+        engine.feed_inbound(now, bytes);
+        engine
+            .step(now, 0, &[0; 1528], &[0; 1528], &mut NoopTap)
+            .unwrap();
+        engine.take_outbound();
+    };
+    advance(&[]);
+    let mut handshake = vec![0; crate::handshake::RTMP_S0S1S2_LEN];
+    handshake[0] = 3;
+    advance(&handshake);
+    let mut server = chunk::writer::Writer::new();
+    server
+        .write_connect_response(
+            true,
+            1.0,
+            "test",
+            31.0,
+            peer,
+            RtmpStatusLevel::Status,
+            RtmpStatusCode::ConnectSuccess,
+            "ok",
+            Version::Amf0,
+        )
+        .unwrap();
+    advance(&server.take_bytes());
+    server
+        .write_create_stream_response(true, 4.0, None, 1.0)
+        .unwrap();
+    advance(&server.take_bytes());
+    server
+        .write_on_status_response(
+            RtmpStatusLevel::Status,
+            RtmpStatusCode::PublishStart,
+            "ok",
+            Version::Amf0,
+            None,
+        )
+        .unwrap();
+    advance(&server.take_bytes());
+    assert!(engine.is_publishing());
+    engine
+}
+
+#[test]
+fn publishing_uses_one_negotiated_mode_per_track_for_metadata_config_and_media() {
+    use amf_formats::amf0;
+    use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
+    use flv_formats::tag::flv_tag_header::FLVTagType::{Audio, Video};
+    use rtmp_formats::{
+        chunk::RtmpChunkMessageBody,
+        commands::{EnhancedRtmpCapabilities, FourCCInfo, caps_ex_mask, four_cc_info_mask},
+    };
+    use wire_codec::ByteReader;
+
+    let both = caps_ex_mask::MOD_EX | caps_ex_mask::TIMESTAMP_NANO_OFFSET;
+    let peer = |caps: u8, audio: u8, video: u8| EnhancedRtmpCapabilities {
+        caps_ex_info: Some(caps.into()),
+        // Explicit per-media maps win over this permissive legacy list.
+        four_cc_list: Some(vec!["*".into()]),
+        audio_four_cc_info: Some(HashMap::from([("mp4a".into(), FourCCInfo::from(audio))])),
+        video_four_cc_info: Some(HashMap::from([("avc1".into(), FourCCInfo::from(video))])),
+    };
+    let decode = four_cc_info_mask::CAN_DECODE;
+    let forward = four_cc_info_mask::CAN_FORWARD;
+    let encode = four_cc_info_mask::CAN_ENCODE;
+    let full = peer(both, decode, forward);
+    let list_only = EnhancedRtmpCapabilities {
+        caps_ex_info: Some(both.into()),
+        four_cc_list: Some(vec!["mp4a".into()]),
+        ..Default::default()
+    };
+    for (capabilities, enable_enhanced_rtmp, emit_mod_ex, aac, avc) in [
+        (Default::default(), true, true, false, false),
+        (
+            peer(caps_ex_mask::MOD_EX, decode, forward),
+            true,
+            true,
+            false,
+            false,
+        ),
+        (
+            peer(caps_ex_mask::TIMESTAMP_NANO_OFFSET, decode, forward),
+            true,
+            true,
+            false,
+            false,
+        ),
+        (peer(both, encode, forward), true, true, false, true),
+        (peer(both, decode, encode), true, true, true, false),
+        (list_only, true, true, true, false),
+        (full.clone(), false, true, false, false),
+        (full.clone(), true, false, false, false),
+        (full, true, true, true, true),
+    ] {
+        let now = Instant::now();
+        let mut engine = connected_publisher(
+            now,
+            capabilities,
+            RtmpClientEngineConfig {
+                enable_enhanced_rtmp,
+                emit_mod_ex,
+                ..Default::default()
+            },
+        );
+        let mut reader = chunk::reader::Reader::new();
+        let mut publish = |frame: &MediaFrame| {
+            engine
+                .push_media_frame(now, frame, &mut NoopTap)
+                .unwrap()
+                .unwrap();
+            let mut wire = engine.take_outbound();
+            let (chunk, _) = reader
+                .read_chunk(&mut wire, true)
+                .unwrap()
+                .unwrap()
+                .completed
+                .unwrap();
+            assert!(wire.is_empty());
+            assert_eq!(
+                chunk.header.timestamp,
+                frame.get_decode_timestamp_ms() as u32
+            );
+            let RtmpChunkMessageBody::RtmpUserMessage(body) = chunk.chunk_message_body else {
+                panic!()
+            };
+            match *body {
+                RtmpUserMessageBody::Audio { payload }
+                | RtmpUserMessageBody::Video { payload }
+                | RtmpUserMessageBody::MetaData { payload } => payload,
+                _ => panic!("expected media or metadata"),
+            }
+        };
+        let meta = publish(&MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Box::new(media_core::StreamMetadata {
+                audio_codec: Some(AudioCodecCommon::AAC),
+                video_codec: Some(VideoCodecCommon::AVC),
+                ..Default::default()
+            }),
+        });
+        let fields = amf0::Value::read_all(&mut ByteReader::new(meta)).unwrap();
+        let [_, amf0::Value::ECMAArray(fields)] = fields.as_slice() else {
+            panic!("expected onMetaData")
+        };
+        let audio_id = if aac {
+            u32::from_be_bytes(*b"mp4a")
+        } else {
+            10
+        };
+        let video_id = if avc { u32::from_be_bytes(*b"avc1") } else { 7 };
+        assert!(fields.contains(&("audiocodecid".into(), amf0::number(audio_id))));
+        assert!(fields.contains(&("videocodecid".into(), amf0::number(video_id))));
+
+        let mut source = FlvDemuxState::default();
+        let mut receiver = FlvDemuxState::default();
+        for (kind, ns, bytes) in [
+            (Audio, 0, b"\xaf\0\x11\x90".as_slice()),
+            (Video, 0, b"\x17\0\0\0\0\x01\x42\0\x1e\xff\xe0\0"),
+            (Audio, 0, b"\xaf\x01\x01"),
+            (Audio, 21_333_333, b"\xaf\x01\x02"),
+            (Video, 33_250_000, b"\x27\x01\xff\xff\xfe\0\0\0\x02\x41\x80"),
+            (Audio, 42_666_666, b"\xaf\x01\x03"),
+            (Audio, 64_000_000, b"\xaf\x01\x04"),
+            (Video, 66_000_000, b"\x27\x01\xff\xff\xfe\0\0\0\x02\x41\x80"),
+        ] {
+            let ms = (ns / 1_000_000) as u32;
+            let mut frame = source
+                .demux_body(kind, ms, Bytes::from_static(bytes))
+                .unwrap()
+                .pop()
+                .unwrap();
+            let video_sample = matches!(frame, MediaFrame::Video { .. });
+            frame.set_decode_timestamp_ns(ns);
+            if video_sample {
+                frame.set_presentation_timestamp_ns(ns - 2_000_000);
+            }
+            let payload = publish(&frame);
+            let enhanced = if kind == Audio { aac } else { avc };
+            if enhanced {
+                let index = if ns % 1_000_000 == 0 { 1 } else { 6 };
+                assert_eq!(
+                    &payload[index..index + 4],
+                    if kind == Audio { b"mp4a" } else { b"avc1" }
+                );
+            } else {
+                assert_eq!(payload.as_ref(), bytes);
+            }
+            let received = receiver
+                .demux_body(kind, ms, payload)
+                .unwrap()
+                .pop()
+                .unwrap();
+            let expected = if enhanced {
+                ns
+            } else {
+                u64::from(ms) * 1_000_000
+            };
+            assert_eq!(received.get_decode_timestamp_ns(), expected);
+            assert_eq!(
+                received.get_presentation_timestamp_ns(),
+                if video_sample {
+                    expected - 2_000_000
+                } else {
+                    expected
+                }
+            );
+        }
+    }
+}
+
 #[test]
 fn pull_keeps_enhanced_aac_format_across_tags() {
     let now = Instant::now();
@@ -333,6 +557,133 @@ fn aggregate_frames_retain_their_shared_chunk_lineage_and_relative_time() {
             matches!(event, TapEvent::Qos(TapQosEvent::FrameLineage {units: ids, frame_seq, ..})
             if ids == units && frame_seq == item.frame_seq)
         );
+    }
+}
+
+#[test]
+fn first_aggregate_keeps_an_interleaved_audio_sample_before_wrap() {
+    let now = Instant::now();
+    let mut engine = RtmpClientEngine::new(
+        RtmpTargetUrl::parse("rtmp://localhost/live/clock").unwrap(),
+        RtmpClientMode::play(),
+        Default::default(),
+        now,
+    );
+    engine.phase = RtmpClientPhase::Playing { stream_id: 1 };
+    // Video 50, audio 30, video 70. Renormalizing to 5 crosses zero
+    // backwards and forwards without reversing either track on its own.
+    let aggregate = Bytes::from_static(
+        b"\x09\0\0\x0b\0\0\x32\0\0\0\0\x17\x01\0\0\0\0\0\0\x02\x65\x88\0\0\0\x16\
+          \x08\0\0\x03\0\0\x1e\0\0\0\0\xaf\x01\x01\0\0\0\x0e\
+          \x09\0\0\x0b\0\0\x46\0\0\0\0\x27\x01\0\0\0\0\0\0\x02\x41\x80\0\0\0\x16",
+    );
+    for (time, message) in [
+        (5, RtmpUserMessageBody::Aggregate { payload: aggregate }),
+        (
+            26,
+            RtmpUserMessageBody::Audio {
+                payload: Bytes::from_static(b"\xaf\x01\x02"),
+            },
+        ),
+    ] {
+        engine
+            .handle_inbound_media(now, time, message, &ChunkUnits::new(), &mut NoopTap)
+            .unwrap();
+    }
+    let wrap = 1u64 << 32;
+    for (is_audio, time) in [
+        (false, wrap + 5),
+        (true, wrap - 15),
+        (false, wrap + 25),
+        (true, wrap + 26),
+    ] {
+        let Some(RtmpClientEvent::MediaFrame(item)) = engine.events.pop_front() else {
+            panic!("missing aggregate or following sample");
+        };
+        assert_eq!(item.frame.is_audio(), is_audio);
+        assert_eq!(item.frame.get_decode_timestamp_ms(), time);
+    }
+}
+
+#[test]
+fn aggregate_and_ordinary_messages_share_one_play_clock_until_reset() {
+    use rtmp_formats::chunk::reader::Reader;
+
+    let now = Instant::now();
+    let new_engine = |mode| {
+        RtmpClientEngine::new(
+            RtmpTargetUrl::parse("rtmp://localhost/live/clock").unwrap(),
+            mode,
+            Default::default(),
+            now,
+        )
+    };
+    let mut engine = new_engine(RtmpClientMode::play());
+    engine.phase = RtmpClientPhase::Playing { stream_id: 1 };
+    // The inner clock crosses bit 31. The outer clock wraps three ms later.
+    let aggregate = Bytes::from_static(
+        b"\x08\0\0\x04\xff\xff\xff\x7f\0\0\0\xaf\0\x12\x08\0\0\0\x0f\
+          \x08\0\0\x04\0\0\x02\x80\0\0\0\xaf\x01\x01\x02\0\0\0\x0f",
+    );
+    engine
+        .handle_inbound_media(
+            now,
+            0xffff_fffe,
+            RtmpUserMessageBody::Aggregate { payload: aggregate },
+            &ChunkUnits::new(),
+            &mut NoopTap,
+        )
+        .unwrap();
+    let ordinary = |engine: &mut RtmpClientEngine| {
+        engine
+            .handle_inbound_media(
+                now,
+                4,
+                RtmpUserMessageBody::Audio {
+                    payload: Bytes::from_static(b"\xaf\x01\x03"),
+                },
+                &ChunkUnits::new(),
+                &mut NoopTap,
+            )
+            .unwrap();
+    };
+    ordinary(&mut engine);
+    let mut publisher = new_engine(RtmpClientMode::publish_live());
+    publisher.phase = RtmpClientPhase::Publishing { stream_id: 1 };
+    let mut reader = Reader::new();
+    for ms in [0xffff_fffe, 0x1_0000_0001, 0x1_0000_0004] {
+        let Some(RtmpClientEvent::MediaFrame(item)) = engine.events.pop_front() else {
+            panic!("expected a demuxed frame");
+        };
+        assert_eq!(item.frame.get_decode_timestamp_ms(), ms);
+        publisher
+            .push_media_frame(now, &item.frame, &mut NoopTap)
+            .unwrap();
+        let mut wire = publisher.take_outbound();
+        let (message, _) = reader
+            .read_chunk(&mut wire, true)
+            .unwrap()
+            .unwrap()
+            .completed
+            .unwrap();
+        assert_eq!(message.header.timestamp, ms as u32);
+        assert!(wire.is_empty());
+    }
+    engine
+        .handle_s2c_command(
+            now,
+            peer_status("status", "NetStream.Play.Reset"),
+            &mut NoopTap,
+        )
+        .unwrap();
+    let mut reconnected = new_engine(RtmpClientMode::play());
+    reconnected.phase = RtmpClientPhase::Playing { stream_id: 1 };
+    for play in [&mut engine, &mut reconnected] {
+        ordinary(play);
+        let Some(RtmpClientEvent::MediaFrame(item)) = play.events.pop_front() else {
+            panic!("expected media on the new play clock");
+        };
+        assert_eq!(item.frame.get_decode_timestamp_ms(), 4);
     }
 }
 

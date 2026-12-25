@@ -197,7 +197,7 @@ impl RtmpSessionEngine {
             ingress_demux: FlvDemuxState::single_video_track(),
             pending_aggregate_error: None,
             flv_mux: flv_adapter::FlvMuxState::default(),
-            flv_options: flv_adapter::FlvMuxOptions::negotiated(true, false, false),
+            flv_options: flv_adapter::FlvMuxOptions::negotiated(false, false, false),
             client_receive_audio: true,
             client_receive_video: true,
             client_buffer_length_ms: None,

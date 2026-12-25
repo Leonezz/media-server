@@ -147,131 +147,111 @@ pub struct ConnectCommandRequestObject {
     pub video_function: u16,
     pub page_url: String,
     pub object_encoding: amf_formats::Version,
-    // the below are from enhanced rtmp
+    pub enhanced: EnhancedRtmpCapabilities,
+}
+
+/// E-RTMP advertises the same properties in connect and in the server's
+/// _result. An explicit, even empty, per-media map overrides fourCcList.
+#[derive(Debug, Clone, Default)]
+pub struct EnhancedRtmpCapabilities {
     pub caps_ex_info: Option<CapsExInfo>,
     pub four_cc_list: Option<Vec<String>>,
     pub video_four_cc_info: Option<HashMap<String, FourCCInfo>>,
     pub audio_four_cc_info: Option<HashMap<String, FourCCInfo>>,
 }
 
-impl TryFrom<HashMap<String, amf_formats::Value>> for ConnectCommandRequestObject {
-    type Error = ChunkMessageError;
-    fn try_from(value: HashMap<String, amf_formats::Value>) -> Result<Self, Self::Error> {
-        let extract_string_array_field = |key: &str| match value.extract_array_field(key) {
-            Some(values) => {
-                let mut result = vec![];
-                for v in values {
-                    result.push(v.try_as_str()?.to_string());
-                }
-                Some(result)
-            }
-            None => None,
-        };
-
-        let extract_four_cc_info = |key: &str| {
-            value.extract_object_field(key).map(|pairs| {
-                let mut info: HashMap<String, FourCCInfo> = HashMap::new();
-                for (k, v) in pairs {
-                    if let Some(flag) = v.try_as_f64() {
-                        info.insert(k, (flag as u8).into());
-                    }
-                }
-                info
-            })
-        };
-
-        let command_object = ConnectCommandRequestObject {
-            app: value
-                .extract_string_field("app")
-                .unwrap_or("default".into()),
-            flash_version: value
-                .extract_string_field("flashver")
-                .unwrap_or("default".into()),
-            swf_url: value
-                .extract_string_field("swfUrl")
-                .unwrap_or("default".into()),
-            tc_url: value
-                .extract_string_field("tcUrl")
-                .unwrap_or("default".into()),
-            fpad: value.extract_bool_field("fpad").unwrap_or(false),
-            audio_codecs: value
-                .extract_number_field("audioCodecs")
-                .unwrap_or(0.into()) as u16,
-            video_codecs: value
-                .extract_number_field("videoCodecs")
-                .unwrap_or(0.into()) as u16,
-            video_function: value
-                .extract_number_field("videoFunction")
-                .unwrap_or(0.into()) as u16,
-            page_url: value
-                .extract_string_field("pageUrl")
-                .unwrap_or("default".into()),
-            object_encoding: match value
-                .extract_number_field("objectEncoding")
-                .unwrap_or((amf_formats::Version::Amf0 as u8).into())
-                as u8
-            {
-                0 => amf_formats::Version::Amf0,
-                3 => amf_formats::Version::Amf3,
-                v => return Err(ChunkMessageError::UnknownAmfVersion(v)),
-            },
-            four_cc_list: extract_string_array_field("fourCcList"),
-            video_four_cc_info: extract_four_cc_info("videoFourCcInfoMap"),
-            audio_four_cc_info: extract_four_cc_info("audioFourCcInfoMap"),
-            caps_ex_info: value
-                .extract_number_field("capsEx")
-                .map(|v| (v as u8).into()),
-        };
-
-        Ok(command_object)
-    }
-}
-
-impl From<ConnectCommandRequestObject> for HashMap<String, amf_formats::Value> {
-    fn from(value: ConnectCommandRequestObject) -> Self {
-        let mut map: HashMap<String, amf_formats::Value> = HashMap::new();
-        let version = value.object_encoding;
-        map.insert("app".into(), amf_formats::string(value.app, version));
-        map.insert(
-            "flashver".into(),
-            amf_formats::string(value.flash_version, version),
-        );
-        map.insert("swfUrl".into(), amf_formats::string(value.swf_url, version));
-        map.insert("tcUrl".into(), amf_formats::string(value.tc_url, version));
-        map.insert("fpad".into(), amf_formats::bool(value.fpad, version));
-        map.insert(
-            "audioCodecs".into(),
-            amf_formats::number(value.audio_codecs, version),
-        );
-        map.insert(
-            "videoCodecs".into(),
-            amf_formats::number(value.video_codecs, version),
-        );
-        map.insert(
-            "videoFunction".into(),
-            amf_formats::number(value.video_function, version),
-        );
-        map.insert(
-            "pageUrl".into(),
-            amf_formats::string(value.page_url, version),
-        );
-        map.insert(
-            "objectEncoding".into(),
-            amf_formats::number::<u8>(
-                match value.object_encoding {
-                    amf_formats::Version::Amf0 => 0,
-                    amf_formats::Version::Amf3 => 3,
-                },
-                version,
+impl EnhancedRtmpCapabilities {
+    pub fn for_codecs(caps: CapsExInfo, flags: FourCCInfo, video: &[&str], audio: &[&str]) -> Self {
+        let map = |codecs: &[&str]| codecs.iter().map(|cc| ((*cc).to_owned(), flags)).collect();
+        Self {
+            caps_ex_info: Some(caps),
+            four_cc_list: Some(
+                video
+                    .iter()
+                    .chain(audio)
+                    .map(|cc| (*cc).to_owned())
+                    .collect(),
             ),
-        );
-        if let Some(caps) = value.caps_ex_info {
+            video_four_cc_info: Some(map(video)),
+            audio_four_cc_info: Some(map(audio)),
+        }
+    }
+
+    pub fn advertised(&self) -> bool {
+        self.caps_ex_info.is_some()
+            || self.four_cc_list.is_some()
+            || self.audio_four_cc_info.is_some()
+            || self.video_four_cc_info.is_some()
+    }
+
+    pub fn supports_nano_offsets(&self) -> bool {
+        self.caps_ex_info
+            .is_some_and(|caps| caps.support_mod_ex && caps.support_timestamp_nano)
+    }
+
+    pub fn accepts_audio(&self, cc: &str) -> bool {
+        self.accepts(cc, self.audio_four_cc_info.as_ref())
+    }
+
+    pub fn accepts_video(&self, cc: &str) -> bool {
+        self.accepts(cc, self.video_four_cc_info.as_ref())
+    }
+
+    fn accepts(&self, cc: &str, map: Option<&HashMap<String, FourCCInfo>>) -> bool {
+        if let Some(map) = map {
+            return map
+                .get("*")
+                .or_else(|| map.get(cc))
+                .is_some_and(|info| info.can_decode || info.can_forward);
+        }
+        self.four_cc_list
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|v| v == cc || v == "*"))
+    }
+
+    fn from_fields(fields: &HashMap<String, amf_formats::Value>) -> Self {
+        // Inspect the known low bits of integral masks. A saturating float
+        // cast could otherwise turn a future high bit into every capability.
+        let mask = |value: f64| {
+            let bits = value as u32;
+            (f64::from(bits) == value).then_some(bits as u8)
+        };
+        let info = |key: &str| {
+            fields.get(key)?;
+            let mut result = HashMap::new();
+            if let Some(pairs) = fields.extract_object_field(key) {
+                for (name, value) in pairs {
+                    let flags = value.try_as_f64().and_then(mask).unwrap_or(0);
+                    result.insert(name, FourCCInfo::from(flags));
+                }
+            }
+            Some(result)
+        };
+        Self {
+            caps_ex_info: fields
+                .extract_number_field("capsEx")
+                .and_then(mask)
+                .map(Into::into),
+            four_cc_list: fields
+                .extract_array_field("fourCcList")
+                .and_then(|values| values.map(|v| v.try_as_str().map(str::to_owned)).collect()),
+            video_four_cc_info: info("videoFourCcInfoMap"),
+            audio_four_cc_info: info("audioFourCcInfoMap"),
+        }
+    }
+
+    pub(crate) fn insert_into(
+        self,
+        map: &mut HashMap<String, amf_formats::Value>,
+        version: amf_formats::Version,
+    ) {
+        if let Some(caps) = self.caps_ex_info {
             map.insert(
                 "capsEx".into(),
                 amf_formats::number(u8::from(caps), version),
             );
         }
-        if let Some(four_cc_list) = value.four_cc_list {
+        if let Some(four_cc_list) = self.four_cc_list {
             let arr_val = match version {
                 amf_formats::Version::Amf0 => {
                     amf_formats::Value::AMF0Value(amf_formats::amf0::Value::StrictArray(
@@ -316,12 +296,99 @@ impl From<ConnectCommandRequestObject> for HashMap<String, amf_formats::Value> {
                 }
             }
         };
-        if let Some(v_map) = value.video_four_cc_info {
+        if let Some(v_map) = self.video_four_cc_info {
             map.insert("videoFourCcInfoMap".into(), encode_four_cc_map(v_map));
         }
-        if let Some(a_map) = value.audio_four_cc_info {
+        if let Some(a_map) = self.audio_four_cc_info {
             map.insert("audioFourCcInfoMap".into(), encode_four_cc_map(a_map));
         }
+    }
+}
+
+impl TryFrom<HashMap<String, amf_formats::Value>> for ConnectCommandRequestObject {
+    type Error = ChunkMessageError;
+    fn try_from(value: HashMap<String, amf_formats::Value>) -> Result<Self, Self::Error> {
+        let command_object = ConnectCommandRequestObject {
+            app: value
+                .extract_string_field("app")
+                .unwrap_or("default".into()),
+            flash_version: value
+                .extract_string_field("flashver")
+                .unwrap_or("default".into()),
+            swf_url: value
+                .extract_string_field("swfUrl")
+                .unwrap_or("default".into()),
+            tc_url: value
+                .extract_string_field("tcUrl")
+                .unwrap_or("default".into()),
+            fpad: value.extract_bool_field("fpad").unwrap_or(false),
+            audio_codecs: value
+                .extract_number_field("audioCodecs")
+                .unwrap_or(0.into()) as u16,
+            video_codecs: value
+                .extract_number_field("videoCodecs")
+                .unwrap_or(0.into()) as u16,
+            video_function: value
+                .extract_number_field("videoFunction")
+                .unwrap_or(0.into()) as u16,
+            page_url: value
+                .extract_string_field("pageUrl")
+                .unwrap_or("default".into()),
+            object_encoding: match value
+                .extract_number_field("objectEncoding")
+                .unwrap_or((amf_formats::Version::Amf0 as u8).into())
+                as u8
+            {
+                0 => amf_formats::Version::Amf0,
+                3 => amf_formats::Version::Amf3,
+                v => return Err(ChunkMessageError::UnknownAmfVersion(v)),
+            },
+            enhanced: EnhancedRtmpCapabilities::from_fields(&value),
+        };
+
+        Ok(command_object)
+    }
+}
+
+impl From<ConnectCommandRequestObject> for HashMap<String, amf_formats::Value> {
+    fn from(value: ConnectCommandRequestObject) -> Self {
+        let mut map: HashMap<String, amf_formats::Value> = HashMap::new();
+        let version = value.object_encoding;
+        map.insert("app".into(), amf_formats::string(value.app, version));
+        map.insert(
+            "flashver".into(),
+            amf_formats::string(value.flash_version, version),
+        );
+        map.insert("swfUrl".into(), amf_formats::string(value.swf_url, version));
+        map.insert("tcUrl".into(), amf_formats::string(value.tc_url, version));
+        map.insert("fpad".into(), amf_formats::bool(value.fpad, version));
+        map.insert(
+            "audioCodecs".into(),
+            amf_formats::number(value.audio_codecs, version),
+        );
+        map.insert(
+            "videoCodecs".into(),
+            amf_formats::number(value.video_codecs, version),
+        );
+        map.insert(
+            "videoFunction".into(),
+            amf_formats::number(value.video_function, version),
+        );
+        map.insert(
+            "pageUrl".into(),
+            amf_formats::string(value.page_url, version),
+        );
+        map.insert(
+            "objectEncoding".into(),
+            amf_formats::number::<u8>(
+                match value.object_encoding {
+                    amf_formats::Version::Amf0 => 0,
+                    amf_formats::Version::Amf3 => 3,
+                },
+                version,
+            ),
+        );
+        value.enhanced.insert_into(&mut map, version);
         map
     }
 }
@@ -362,6 +429,26 @@ pub struct ConnectCommandResponse {
     pub properties: Option<HashMap<String, amf_formats::Value>>,
     /// Optional AMF object or value conveying connection status details such as level, code, and description.
     pub information: Option<Either<amf_formats::Value, HashMap<String, amf_formats::Value>>>,
+}
+
+impl ConnectCommandResponse {
+    /// Servers may put enhancement fields in either AMF object. Prefer
+    /// explicit command properties when both declare the same field.
+    pub fn into_enhanced(self) -> EnhancedRtmpCapabilities {
+        let mut fields = match self.information {
+            Some(Either::Right(map)) => map,
+            // A non-object status value carries no capability properties.
+            Some(Either::Left(value)) => match value.try_into_pairs() {
+                Ok(pairs) => pairs.collect(),
+                Err(_) => HashMap::new(),
+            },
+            None => HashMap::new(),
+        };
+        if let Some(properties) = self.properties {
+            fields.extend(properties);
+        }
+        EnhancedRtmpCapabilities::from_fields(&fields)
+    }
 }
 
 #[derive(Debug, WireSchema)]

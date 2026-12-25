@@ -1,12 +1,12 @@
 //! NetConnection transactions and NetStream lifecycle.
-use std::{collections::HashMap, time::Instant};
+use std::time::Instant;
 
 use client_utils::tap::WireTap;
 use rtmp_formats::commands::{
     CallCommandRequest, CapsExInfo, ConnectCommandRequest, ConnectCommandRequestObject,
-    CreateStreamCommandRequest, DeleteStreamCommand, FourCCInfo, OnStatusCommand, PlayCommand,
-    PublishCommand, RtmpC2SCommands, RtmpS2CCommands, RtmpS2CCommandsType, RtmpStatusCode,
-    RtmpStatusLevel,
+    CreateStreamCommandRequest, DeleteStreamCommand, EnhancedRtmpCapabilities, FourCCInfo,
+    OnStatusCommand, PlayCommand, PublishCommand, RtmpC2SCommands, RtmpS2CCommands,
+    RtmpS2CCommandsType, RtmpStatusCode, RtmpStatusLevel,
     consts::{audio_codecs, c2s_command_names, four_cc, s2c_command_names, video_codecs},
     transaction_key,
 };
@@ -95,42 +95,31 @@ impl RtmpClientEngine {
             .write_window_ack_size_message(self.config.window_ack_size)?;
 
         let is_play = matches!(self.mode, RtmpClientMode::Play { .. });
-        let (caps_ex_info, four_cc_list, video_four_cc_info, audio_four_cc_info) =
-            if self.config.enable_enhanced_rtmp {
-                let caps = CapsExInfo {
+        let enhanced = if self.config.enable_enhanced_rtmp {
+            EnhancedRtmpCapabilities::for_codecs(
+                CapsExInfo {
                     support_reconnect: true,
                     support_mod_ex: true,
                     support_multi_track: true,
                     support_timestamp_nano: true,
-                };
-                let capability = FourCCInfo {
+                },
+                FourCCInfo {
                     can_decode: is_play,
                     can_encode: !is_play,
                     can_forward: true,
-                };
-                let v_list = [
+                },
+                &[
                     four_cc::HEVC,
                     four_cc::AV1,
                     four_cc::VP9,
                     four_cc::VP8,
                     four_cc::AVC,
-                ];
-                let a_list = [four_cc::OPUS, four_cc::AAC, four_cc::MP3, four_cc::AC3];
-                let mut four_ccs = Vec::with_capacity(v_list.len() + a_list.len());
-                let mut v_map = HashMap::with_capacity(v_list.len());
-                let mut a_map = HashMap::with_capacity(a_list.len());
-                for cc in v_list {
-                    four_ccs.push(cc.to_owned());
-                    v_map.insert(cc.to_owned(), capability);
-                }
-                for cc in a_list {
-                    four_ccs.push(cc.to_owned());
-                    a_map.insert(cc.to_owned(), capability);
-                }
-                (Some(caps), Some(four_ccs), Some(v_map), Some(a_map))
-            } else {
-                (None, None, None, None)
-            };
+                ],
+                &[four_cc::OPUS, four_cc::AAC, four_cc::MP3, four_cc::AC3],
+            )
+        } else {
+            EnhancedRtmpCapabilities::default()
+        };
 
         let req_obj = ConnectCommandRequestObject {
             app: self.target.app.clone(),
@@ -143,10 +132,7 @@ impl RtmpClientEngine {
             video_function: 1,
             page_url: String::new(),
             object_encoding: amf_formats::Version::Amf0,
-            caps_ex_info,
-            four_cc_list,
-            video_four_cc_info,
-            audio_four_cc_info,
+            enhanced,
         };
 
         self.pending_txs.insert(1, RtmpS2CCommandsType::Connect);
@@ -196,6 +182,20 @@ impl RtmpClientEngine {
                     return Ok(());
                 }
 
+                if self.config.enable_enhanced_rtmp
+                    && matches!(self.mode, RtmpClientMode::Publish { .. })
+                {
+                    let peer = resp.into_enhanced();
+                    self.flv_options = flv_adapter::FlvMuxOptions::negotiated(
+                        self.config.emit_mod_ex && peer.supports_nano_offsets(),
+                        peer.accepts_audio(four_cc::MP3),
+                        peer.accepts_audio(four_cc::AC3),
+                    )
+                    .restrict_fourcc(
+                        peer.accepts_audio(four_cc::AAC),
+                        peer.accepts_video(four_cc::AVC),
+                    );
+                }
                 self.events.push_back(RtmpClientEvent::Connected);
 
                 if matches!(
@@ -357,6 +357,13 @@ impl RtmpClientEngine {
             return Ok(());
         };
         match (self.phase, code) {
+            (
+                RtmpClientPhase::WaitingPlayStart { .. } | RtmpClientPhase::Playing { .. },
+                RtmpStatusCode::PlayReset,
+            ) => {
+                // A reset starts a new play timeline on the same connection.
+                self.flv_demux_state = Default::default();
+            }
             (RtmpClientPhase::WaitingPlayStart { stream_id }, RtmpStatusCode::PlayStart) => {
                 self.phase = RtmpClientPhase::Playing { stream_id };
                 self.events

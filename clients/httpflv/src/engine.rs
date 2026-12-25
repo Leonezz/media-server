@@ -482,6 +482,49 @@ mod tests {
     }
 
     #[test]
+    fn negative_flv_start_preserves_wire_time_and_rebases_all_tracks_once() {
+        let mut stream = b"FLV\x01\x05\0\0\0\x09\0\0\0\0".to_vec();
+        // A sequence header at zero precedes the actual media clock.
+        stream.extend_from_slice(b"\x08\0\0\x04\0\0\0\0\0\0\0\xaf\0\x12\x08\0\0\0\x0f");
+        stream.extend_from_slice(
+            b"\x08\0\0\x0b\xff\xff\xfe\xff\0\0\0\x97\x02\x07\xa1\x20\x01mp4a\x01\0\0\0\x16",
+        );
+        stream.extend_from_slice(
+            b"\x09\0\0\x0b\0\0\x01\0\0\0\0\x27\x01\xff\xff\xfe\0\0\0\x02\x41\x80\0\0\0\x16",
+        );
+        let mut engine = FlvStreamDemuxEngine::default();
+        let mut tap = MemoryTap::new();
+        let mut out = Vec::new();
+        for chunk in stream.chunks(3) {
+            engine
+                .push_bytes(chunk, Instant::now(), &mut tap, &mut out)
+                .unwrap();
+        }
+        engine.finish_eof().unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[1].frame.get_decode_timestamp_ns(), 500_000);
+        assert_eq!(out[2].frame.get_decode_timestamp_ns(), 3_000_000);
+        assert_eq!(out[2].frame.get_presentation_timestamp_ns(), 1_000_000);
+        let events = tap.snapshot();
+        let TapEvent::TransportUnit {
+            kind: TapTransportKind::FlvTag { timestamp_ms, .. },
+            payload,
+            ..
+        } = &events[2].1
+        else {
+            panic!("missing raw tag")
+        };
+        assert_eq!(*timestamp_ms, 0xffff_fffe);
+        assert_eq!(
+            FLVTag::decode_exact(payload.clone())
+                .unwrap()
+                .tag_header
+                .signed_timestamp_ms(),
+            -2
+        );
+    }
+
+    #[test]
     fn pull_keeps_enhanced_aac_format_across_tags() {
         let mut wire = BytesMut::new();
         let mut writer = ByteWriter::new(&mut wire);

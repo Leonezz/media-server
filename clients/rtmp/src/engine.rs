@@ -161,6 +161,7 @@ pub struct RtmpClientEngine {
 
     flv_demux_state: FlvDemuxState,
     flv_mux: flv_adapter::FlvMuxState,
+    flv_options: flv_adapter::FlvMuxOptions,
 
     sequencer: TapSequencer,
     inbound_csid_units: HashMap<u32, ChunkUnits>,
@@ -199,6 +200,7 @@ impl RtmpClientEngine {
             unknown_messages: FailureCount::default(),
             flv_demux_state: FlvDemuxState::default(),
             flv_mux: flv_adapter::FlvMuxState::default(),
+            flv_options: flv_adapter::FlvMuxOptions::STANDARD,
             sequencer: TapSequencer::new(),
             inbound_csid_units: HashMap::new(),
             frames_received: 0,

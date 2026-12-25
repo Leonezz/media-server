@@ -221,7 +221,7 @@ fn build_h264_aac_multichunk_sequence() -> Vec<MediaFrame> {
                 SampleRate::Hz48000,
                 SampleFormat::S16,
                 ChannelLayout::Stereo,
-                21_000_000,
+                21_333_333,
             ),
             payload: Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]),
         },
@@ -229,7 +229,7 @@ fn build_h264_aac_multichunk_sequence() -> Vec<MediaFrame> {
             frame_info: VideoFrameInfo::new(
                 VideoCodecCommon::AVC,
                 FrameType::CodedFrames,
-                MediaFrameTimestamp::with_timestamp_ms(33),
+                MediaFrameTimestamp::new(31_250_000, 33_250_000),
             ),
             payload: VideoFrameUnit::H264 {
                 nal_units: vec![pframe.clone()],
@@ -242,7 +242,7 @@ fn build_h264_aac_multichunk_sequence() -> Vec<MediaFrame> {
                 SampleRate::Hz48000,
                 SampleFormat::S16,
                 ChannelLayout::Stereo,
-                42_000_000,
+                42_666_666,
             ),
             payload: Bytes::from_static(&[0xCA, 0xFE]),
         },
@@ -436,9 +436,12 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
         ));
     }
 
-    // 2. Legacy AVC + AAC with 9,000-byte 3-chunk IDR keyframe & full WireTap lineage assertion
-    {
-        let url = format!("rtmp://{}/live/avc_aac_multichunk", env.addr);
+    // 2. Legacy and negotiated AVC + AAC with a 9,000-byte three-chunk IDR.
+    for enhanced in [false, true] {
+        let mut player = RtmpClientConfig::default();
+        player.engine.enable_enhanced_rtmp = enhanced;
+        let publisher = player.clone();
+        let url = format!("rtmp://{}/live/avc_aac_multichunk_{enhanced}", env.addr);
         let pub_tap = MemoryTap::new();
         let play_tap = MemoryTap::new();
 
@@ -446,7 +449,7 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
         let pub_url = url.clone();
         let pub_tap_clone = pub_tap.clone();
         let pub_handle = tokio::spawn(async move {
-            RtmpClient::default()
+            RtmpClient::new(publisher)
                 .with_tap(pub_tap_clone)
                 .push(&pub_url, &mut pub_rx, None)
                 .await
@@ -458,7 +461,7 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
         let play_url = url.clone();
         let play_tap_clone = play_tap.clone();
         let play_handle = tokio::spawn(async move {
-            RtmpClient::default()
+            RtmpClient::new(player)
                 .with_tap(play_tap_clone)
                 .pull_into_sink(&play_url, &mut play_sink)
                 .await
@@ -497,6 +500,18 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
             received.push(item);
         }
         assert_eq!(received.len() as u64, play_report.frames_received);
+
+        let audio_ns = if enhanced { 42_666_666 } else { 42_000_000 };
+        let video_ns = if enhanced { 33_250_000 } else { 33_000_000 };
+        assert!(
+            received
+                .iter()
+                .any(|item| item.frame.is_audio()
+                    && item.frame.get_decode_timestamp_ns() == audio_ns)
+        );
+        assert!(received.iter().any(|item| item.frame.is_video()
+            && item.frame.get_decode_timestamp_ns() == video_ns
+            && item.frame.get_presentation_timestamp_ns() == video_ns - 2_000_000));
 
         // Verify the 9,000-byte IDR keyframe arrived intact
         assert!(received.iter().any(|item| {

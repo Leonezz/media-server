@@ -81,7 +81,10 @@ impl View<'_> {
         {
             return Err(StreamCenterError::ReplayTooLarge);
         }
-        if let Some(metadata) = self.metadata() {
+        if let Some(mut metadata) = self.metadata() {
+            // This snapshot initializes a new subscription, like the decoder
+            // headers below. Its last live update can postdate the entire GOP.
+            metadata.set_decode_timestamp_ns(0);
             cursor.push(Arc::new(metadata))?;
         }
         if !audio_only && let Some(config) = &self.video.video_config {
