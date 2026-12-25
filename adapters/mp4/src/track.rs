@@ -236,7 +236,12 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
                     "mp4a esds missing DecoderSpecificInfo (AudioSpecificConfig)".to_owned(),
                 )
             })?;
-            let asc = AudioSpecificConfig::decode_exact(dsi)?;
+            let asc = match AudioSpecificConfig::decode_exact(dsi) {
+                Err(codec_aac::errors::AACCodecError::UnsupportedAudioObjectType(aot)) => {
+                    return Err(Mp4AdapterError::UnsupportedAudioObjectType { aot });
+                }
+                result => result?,
+            };
             if !asc.audio_object_type.is_aac_core() {
                 return Err(Mp4AdapterError::UnsupportedAudioObjectType {
                     aot: asc.audio_object_type.into(),
@@ -567,7 +572,6 @@ pub(crate) fn encode_audio_entry_with_layout(
     let fmt = config.audio_format()?;
     let channels = u16::from(fmt.channels.count());
     let sample_rate_hz = fmt.sample_rate.as_hz();
-    let audio = AudioSampleEntryHeader::new(channels, sample_rate_hz);
 
     match config {
         AudioConfig::AAC(asc) => {
@@ -580,11 +584,18 @@ pub(crate) fn encode_audio_entry_with_layout(
                 Mp4AdapterError::UnsupportedCodec("AAC sample rate must be non-zero".into())
             })?;
             let asc_bytes = asc.to_bytes()?;
+            // ISO/IEC 14496-14 §6.7.2 uses stsd version 0. Keep mp4a's advisory
+            // 16.16 field in range (e.g. 96 -> 48 kHz). The ASC and the media
+            // timescale retain the exact output rate, including explicit rates.
+            let mut header_rate = sample_rate_hz;
+            while header_rate > u32::from(u16::MAX) {
+                header_rate /= 2;
+            }
             // ISO/IEC 14496-14 §3.1.2 mandates `ES_ID = 0` inside `esds` stored in MP4 sample entries.
             let esds = EsdsBox::from_aac_audio_specific_config(0, asc_bytes, 0);
             Ok((
                 SampleEntry::Mp4a {
-                    audio,
+                    audio: AudioSampleEntryHeader::new(channels, header_rate),
                     esds,
                     btrt: None,
                     chnl: None,
@@ -621,7 +632,7 @@ pub(crate) fn encode_audio_entry_with_layout(
             };
             Ok((
                 SampleEntry::Mp4a {
-                    audio,
+                    audio: AudioSampleEntryHeader::new(channels, sample_rate_hz),
                     esds: EsdsBox::from_mpeg_audio(oti, 0)?,
                     btrt: None,
                     chnl: None,
@@ -705,12 +716,22 @@ pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
             };
             // A malformed description has no truthful decoder declaration.
             let record = VpCodecConfigurationRecord::decode_vpcc_flexible(vpcc, codec).ok()?;
-            Some(format!(
-                "{prefix}.{:02}.{:02}.{:02}",
-                record.profile.as_u8(),
-                record.level.as_u8(),
-                record.bit_depth.as_u8()
-            ))
+            // A short codec string implicitly declares all five default color fields.
+            let defaults = VpCodecConfigurationRecord::from_codec_fields(
+                record.profile,
+                record.level,
+                record.bit_depth,
+            );
+            if record == defaults {
+                Some(format!(
+                    "{prefix}.{:02}.{:02}.{:02}",
+                    record.profile.as_u8(),
+                    record.level.as_u8(),
+                    record.bit_depth.as_u8()
+                ))
+            } else {
+                Some(format!("{prefix}.{record}"))
+            }
         }
         SampleEntry::Mp4a { esds, .. } => {
             let dc = esds.es_descriptor.decoder_config.as_ref()?;

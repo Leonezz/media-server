@@ -59,17 +59,63 @@ impl InspectLabel for DopsVersion {}
 
 /// ISO BMFF `OpusSpecificBox` (`dOps`) payload body (excluding the 8-byte MP4 `size + "dOps"` box header).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "opus_specific_box")]
-#[wire_transient(mapping_family)]
+#[wire(
+    name = "opus_specific_box",
+    doc = "ISO BMFF OpusSpecificBox (dOps) decoder configuration payload.",
+    note = "Big-endian counterpart to Ogg OpusHead without the 8-byte magic signature.",
+    spec = media_standards::OPUS_ISOBMFF,
+    syntax = "4.3.2",
+    semantics = "4.3.2"
+)]
+#[wire_transient(
+    mapping_family,
+    doc = "Channel mapping family selecting channel layout and whether ChannelMappingTable follows.",
+    note = "0 = RTP mono/stereo (no table); 1 = Vorbis surround; 2/3 = Ambisonics; 255 = discrete.",
+    reference(spec = media_standards::RFC7845, clause = "5.1.1", role = semantics),
+    reference(spec = media_standards::RFC8486, clause = "3", role = semantics)
+)]
 pub struct OpusSpecificBox {
+    /// OpusSpecificBox format version byte.
+    #[wire(
+        note = "Must be 0 per Opus-in-ISOBMFF; readers must reject unsupported versions.",
+        constraint = "4.3.2"
+    )]
     pub version: DopsVersion,
+    /// Number of output channels (1..=255).
+    #[wire(
+        unit = "channels",
+        note = "Must be non-zero; matches Ogg OpusHead output channel count.",
+        constraint = "4.3.2",
+        reference(spec = media_standards::RFC7845, clause = "5.1", role = semantics)
+    )]
     pub output_channel_count: NonZeroU8,
-    #[wire(unit = "samples")]
+    /// Number of decoded 48 kHz samples per channel to discard from the start of playback.
+    #[wire(
+        unit = "samples",
+        note = "Big-endian 16-bit unsigned integer.",
+        reference(spec = media_standards::RFC7845, clause = "5.1", role = semantics)
+    )]
     pub pre_skip: u16,
     /// Informational original input sample rate in Hz (`None` = `0` / unspecified).
-    #[wire(unit = "Hz")]
+    #[wire(
+        unit = "Hz",
+        doc = "Informational sample rate of the original input audio before encoding.",
+        note = "Big-endian 32-bit unsigned integer; 0 means unspecified and does not affect the 48 kHz decoder clock.",
+        reference(spec = media_standards::RFC7845, clause = "5.1", role = semantics)
+    )]
     pub input_sample_rate: Option<NonZeroU32>,
+    /// Signed Q7.8 fixed-point playback gain in 1/256 dB steps.
+    #[wire(
+        unit = "1/256 dB",
+        note = "Big-endian 16-bit signed integer; linear amplitude scale is 10^(raw / (20 * 256)).",
+        reference(spec = media_standards::RFC7845, clause = "5.1", role = semantics)
+    )]
     pub output_gain: Q7_8Db,
+    /// Optional multistream channel mapping table present when mapping_family is non-zero.
+    #[wire(
+        reference(spec = media_standards::RFC7845, clause = "5.1.1", role = semantics),
+        reference(spec = media_standards::RFC8486, clause = "3", role = semantics)
+    )]
     pub channel_mapping: OpusChannelMapping,
 }
 

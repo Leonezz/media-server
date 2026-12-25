@@ -434,7 +434,8 @@ async fn e2e_ended_simulcast_uses_a_shared_pto_across_different_start_numbers() 
         let end_1 = tpl_1.timeline.last().map(|e| e.t.unwrap() + e.d).unwrap();
         let expected_dur_secs = (end_0.max(end_1) - expected_pto) as f64 / 1000.0;
         assert_eq!(
-            mpd.media_presentation_duration.map(|d| d.as_secs_f64()),
+            mpd.media_presentation_duration
+                .and_then(|d| d.as_secs_f64()),
             Some(expected_dur_secs)
         );
     }

@@ -44,8 +44,11 @@ pub struct FieldDescriptor {
     pub role: FieldRole,
     pub display: DisplayHint,
     pub unit: Option<&'static str>,
-    /// First-line normative summary extracted from `///` doc comments or `doc = "..."`.
-    pub doc: Option<&'static str>,
+    /// Versioned definition ID. Independent of nesting, indices and the current input.
+    pub key: &'static str,
+    pub semantics: &'static crate::Semantics,
+    /// Declaring schema, even for a node mounted beneath a different structure.
+    pub owner: Option<&'static FieldDescriptor>,
 }
 
 /// Strongly-typed 8-byte leaf field handle (`Stored` or `Transient`), banning ad-hoc string literals.
@@ -140,12 +143,17 @@ impl StructSchema {
 
     #[inline]
     pub const fn doc(&self) -> Option<&'static str> {
-        self.root.descriptor().doc
+        self.root.descriptor().semantics.summary
     }
 }
 
 /// Optional human-readable semantic label attached by enums and validated newtypes during inspection.
 pub trait InspectLabel {
+    /// Static information for a typed value when the code space is known.
+    fn value_info(&self) -> Option<&'static crate::ValueInfo> {
+        None
+    }
+
     fn inspect_label(&self) -> Option<Cow<'static, str>> {
         None
     }

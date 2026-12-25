@@ -11,14 +11,30 @@ use crate::{
 };
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::QTFF)]
 #[wire(name = "wave")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_scope(frma)]
-#[wire_scope(esds)]
-#[wire_transient(mp4a_reserved)]
-#[wire_transient(unknown_box)]
+#[wire_scope(
+    child_box,
+    doc = "One audio format extension atom, including an optional empty type-zero end marker."
+)]
+#[wire_scope(
+    box_header,
+    doc = "Size and type of an atom in the sound description extension."
+)]
+#[wire_scope(box_payload, doc = "Data bytes bounded by the child atom size.")]
+#[wire_scope(
+    frma,
+    doc = "Original audio compression format identified by its four-character code."
+)]
+#[wire_scope(
+    esds,
+    doc = "MPEG-4 elementary stream descriptor carrying the decoder configuration."
+)]
+#[wire_transient(mp4a_reserved, direct_only, spec = media_standards::FFMPEG_MOVENC_8, doc = "Reserved 32-bit word written as zero in the QuickTime mp4a child atom.")]
+#[wire_transient(
+    unknown_box,
+    doc = "Payload of an additional sound format extension atom."
+)]
 struct Wave {}
 
 pub(super) fn read_mp4a(c: &mut impl ByteCursor) -> Mp4FormatResult<EsdsBox> {

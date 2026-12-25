@@ -123,7 +123,7 @@ impl FetchMode {
 impl FetchRequest {
     pub(super) fn encode_after_id(&self, body: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
         body.write_u8(self.subscriber_priority.0);
-        write_varint_u64(body, self.group_order.to_wire())?;
+        body.write_u8(self.group_order.to_wire() as u8);
         self.mode.encode(body)?;
         MessageParameter::encode_list(&self.parameters, body)
     }
@@ -135,11 +135,7 @@ impl FetchRequest {
             p.u8(f.priority)
                 .map_err(|e| MoqFormatError::wire_field("fetch.priority", e))?,
         );
-        let group_order = GroupOrder::from_wire(read_varint_u64_cursor(
-            p,
-            f.group_order,
-            "fetch.group_order",
-        )?)?;
+        let group_order = p.try_map_u8(f.group_order, |raw| GroupOrder::from_wire(raw.into()))?;
         let mode = FetchMode::decode(p)?;
         let parameters = decode_parameters(p)?;
         Ok(Self {
@@ -154,7 +150,7 @@ impl FetchRequest {
 
 impl FetchOkMessage {
     pub(super) fn encode_after_id(&self, body: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
-        write_varint_u64(body, self.group_order.to_wire())?;
+        body.write_u8(self.group_order.explicit()?.to_wire() as u8);
         body.write_u8(u8::from(self.end_of_track));
         self.end_location.encode(body)?;
         MessageParameter::encode_list(&self.parameters, body)
@@ -163,11 +159,9 @@ impl FetchOkMessage {
     pub(super) fn decode<C: ByteCursor>(p: &mut C) -> MoqFormatResult<Self> {
         let f = &RequestStreamMessage::F;
         let request_id = read_request_id(p, "fetch_ok.request_id")?;
-        let group_order = GroupOrder::from_wire(read_varint_u64_cursor(
-            p,
-            f.group_order,
-            "fetch_ok.group_order",
-        )?)?;
+        let group_order = p.try_map_u8(f.group_order, |raw| {
+            GroupOrder::from_wire(raw.into())?.explicit()
+        })?;
         let end_of_track = read_bool_u8_cursor(p, f.end_of_track, "fetch_ok.end_of_track")?;
         let end_location = p.scope(f.location, Location::decode_wire)?;
         let parameters = decode_parameters(p)?;

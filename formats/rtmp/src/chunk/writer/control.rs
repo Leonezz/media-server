@@ -1,6 +1,5 @@
 use super::{ChunkMessageResult, RtmpChunkMessageBody, Writer, csid};
 use crate::{
-    chunk::errors::ChunkMessageError,
     protocol_control::{
         AbortMessage, Acknowledgement, ProtocolControlMessage, ProtocolControlMessageType,
         SetChunkSize, SetPeerBandWidthLimitType, SetPeerBandwidth, WindowAckSize,
@@ -14,15 +13,10 @@ use crate::{
 
 impl Writer {
     pub fn write_set_chunk_size(&mut self, chunk_size: u32) -> ChunkMessageResult<()> {
-        let chunk_size =
-            (chunk_size & 0x7FFF_FFFF).min(crate::protocol_control::consts::MAX_CHUNK_SIZE);
-        if chunk_size == 0 {
-            return Err(ChunkMessageError::InvalidChunkSize(chunk_size));
-        }
-        self.write_protocol_control(ProtocolControlMessage::SetChunkSize(SetChunkSize {
-            chunk_size,
-        }))?;
-        self.chunk_size = chunk_size as usize;
+        let message = SetChunkSize { chunk_size };
+        let effective = message.effective()?;
+        self.write_protocol_control(ProtocolControlMessage::SetChunkSize(message))?;
+        self.chunk_size = effective as usize;
         Ok(())
     }
 

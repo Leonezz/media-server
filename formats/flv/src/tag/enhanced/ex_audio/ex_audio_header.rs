@@ -12,15 +12,22 @@ use crate::{
     },
 };
 
+/// Enhanced RTMP v2 4-bit audio packet type discriminator.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, InspectLabel)]
+#[inspect(table = "flv.ex_audio_packet_type", spec = media_standards::ENHANCED_RTMP_V2)]
 pub enum AudioPacketType {
+    /// Codec-specific decoder configuration record starting an audio sequence.
     #[default]
     SequenceStart = 0,
+    /// Coded audio frames for the signaled FourCC codec.
     CodedFrames = 1,
+    /// End of the current audio sequence.
     SequenceEnd = 2,
     // 3 - reserved,
+    /// Explicit multichannel speaker layout configuration payload.
     MultichannelConfig = 4,
+    /// Multitrack audio container carrying one or more identified audio tracks.
     MultiTrack = 5,
     // 6 - reserved
 
@@ -32,6 +39,7 @@ pub enum AudioPacketType {
     // introduce new capabilities or modify existing ones, such as
     // enabling support for high-precision timestamps or other advanced
     // features that enhance the base packet structure.
+    /// Packet modifier/extension prefix preceding the inner audio packet type.
     ModEx = 7,
 }
 
@@ -100,9 +108,12 @@ impl TryInto<audio_tag_header::AACPacketType> for AudioPacketType {
     }
 }
 
+/// Enhanced RTMP v2 4-bit audio packet modifier/extension type.
 #[repr(u8)]
 #[derive(Debug, InspectLabel)]
+#[inspect(table = "flv.ex_audio_mod_ex_type", spec = media_standards::ENHANCED_RTMP_V2)]
 pub enum AudioPacketModExType {
+    /// 24-bit unsigned nanosecond offset added to the tag millisecond timestamp.
     TimestampOffsetNano = 0,
 }
 
@@ -127,21 +138,25 @@ impl TryFrom<u8> for AudioPacketModExType {
 /// for a FourCC codec MUST be signaled via the enhanced
 /// "connect" command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[inspect(table = "flv.ex_audio_fourcc", spec = media_standards::ENHANCED_RTMP_V2)]
 pub enum AudioFourCC {
-    // AC-3/E-AC-3 - <https://en.wikipedia.org/wiki/Dolby_Digital>
+    /// Dolby Digital (AC-3) audio (`ac-3`).
+    #[inspect(value = 0x6163_2d33)]
     AC3,
+    /// Dolby Digital Plus (Enhanced AC-3) audio (`ec-3`).
+    #[inspect(value = 0x6563_2d33)]
     EAC3,
-    // Opus audio - <https://opus-codec.org/>
+    /// Opus audio (`Opus`).
+    #[inspect(value = 0x4f70_7573)]
     OPUS,
-    // Mp3 audio - <https://en.wikipedia.org/wiki/MP3>
+    /// MPEG-1/2 Audio Layer III (`.mp3`).
+    #[inspect(value = 0x2e6d_7033)]
     MP3,
-    // Free Lossless Audio Codec - <https://xiph.org/flac/format.html>
+    /// Free Lossless Audio Codec (`fLaC`).
+    #[inspect(value = 0x664c_6143)]
     FLAC,
-    // Advanced Audio Coding - <https://en.wikipedia.org/wiki/Advanced_Audio_Coding>
-    // The following AAC profiles, denoted by their object types, are supported
-    // 1 = main profile
-    // 2 = low complexity, a.k.a., LC
-    // 5 = high efficiency / scale band replication, a.k.a., HE / SBR
+    /// Advanced Audio Coding (`mp4a`; Main, LC, and HE/SBR profiles).
+    #[inspect(value = 0x6d70_3461)]
     AAC,
 }
 
@@ -200,26 +215,81 @@ pub struct AudioTrackInfo {
     pub payload: Option<Bytes>,
 }
 
+/// Enhanced RTMP v2 extended audio tag header (`ExAudioTagHeader`).
 #[derive(Debug, Clone, Default, WireSchema)]
-#[wire(name = "ex_audio_tag_header")]
-#[wire_scope(flags)]
-#[wire_transient(sound_format)]
-#[wire_scope(mod_ex)]
-#[wire_transient(mod_ex_data_size)]
-#[wire_transient(mod_ex_data_size_extended)]
-#[wire_transient(timestamp_nano)]
-#[wire_transient(mod_ex_type)]
-#[wire_scope(multitrack_flags)]
-#[wire_transient(four_cc, fourcc)]
-#[wire_scope(track)]
-#[wire_transient(track_id)]
-#[wire_transient(track_data_size)]
-#[wire_transient(track_payload)]
+#[wire(
+    name = "ex_audio_tag_header",
+    reference(spec = media_standards::ENHANCED_RTMP_V2, role = syntax)
+)]
+#[wire_scope(
+    flags,
+    doc = "Packed 1-byte header or ModEx tail carrying two 4-bit nibbles (SoundFormat or ModExType in bits 7..4, AudioPacketType in bits 3..0)."
+)]
+#[wire_transient(
+    sound_format,
+    doc = "4-bit SoundFormat sentinel selecting the Enhanced RTMP v2 extended audio header.",
+    note = "Must equal 9 (SoundFormat::ExHeader)."
+)]
+#[wire_scope(
+    mod_ex,
+    doc = "Packet modifier/extension envelope preceding the next AudioPacketType."
+)]
+#[wire_transient(
+    mod_ex_data_size,
+    doc = "Modifier payload byte length minus 1; 255 indicates a 16-bit extended length follows.",
+    note = "Encoded as payload byte length minus 1; TimestampOffsetNano uses 2 (3 bytes) or 255 with extended value 2."
+)]
+#[wire_transient(
+    mod_ex_data_size_extended,
+    doc = "16-bit modifier payload byte length minus 1 present only when mod_ex_data_size is 255.",
+    note = "Encoded as payload byte length minus 1."
+)]
+#[wire_transient(
+    timestamp_nano,
+    unit = "ns",
+    doc = "24-bit unsigned sub-millisecond timestamp offset added to the tag millisecond timestamp."
+)]
+#[wire_transient(
+    mod_ex_type,
+    values = AudioPacketModExType,
+    doc = "4-bit modifier type identifying the preceding ModEx payload."
+)]
+#[wire_scope(
+    multitrack_flags,
+    doc = "Packed 1-byte multitrack header carrying AvMultiTrackType in bits 7..4 and inner AudioPacketType in bits 3..0."
+)]
+#[wire_transient(
+    four_cc,
+    fourcc,
+    values = AudioFourCC,
+    doc = "4-byte ASCII FourCC identifying the enhanced audio codec."
+)]
+#[wire_scope(
+    track,
+    doc = "Per-track entry inside a ManyTracks or ManyTracksManyCodecs audio packet."
+)]
+#[wire_transient(
+    track_id,
+    doc = "8-bit audio track identifier distinguishing concurrent tracks within a multitrack stream.",
+    note = "Must be unique within a single multitrack packet."
+)]
+#[wire_transient(
+    track_data_size,
+    unit = "bytes",
+    doc = "24-bit byte length of the following audio track payload."
+)]
+#[wire_transient(
+    track_payload,
+    doc = "Raw coded audio or sequence payload bytes for this multitrack entry."
+)]
 pub struct ExAudioTagHeader {
+    /// 4-bit enhanced audio packet type selecting sequence start, coded frames, multichannel config, multitrack, or ModEx.
+    #[wire(values = AudioPacketType)]
     pub packet_type: AudioPacketType,
     #[wire(skip)]
     pub packet_mod_ex: AudioModEx,
-    #[wire(rename = "multi_track_type")]
+    /// 4-bit multitrack framing mode present when AudioPacketType is MultiTrack (5).
+    #[wire(rename = "multi_track_type", values = AvMultiTrackType)]
     pub track_type: Option<AvMultiTrackType>,
 
     #[wire(skip)]

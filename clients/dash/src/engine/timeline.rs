@@ -186,13 +186,13 @@ pub(super) fn try_abs_period_start_secs(
     let mut acc = base_offset_secs;
     for (idx, p) in mpd.periods.iter().enumerate() {
         if let Some(start) = p.start {
-            acc = Some(start.as_secs_f64());
+            acc = start.as_secs_f64();
         }
         if idx == period_idx {
             return acc;
         }
         acc = match (acc, p.duration) {
-            (Some(s), Some(dur)) => Some(s + dur.as_secs_f64()),
+            (Some(s), Some(dur)) => Some(s + dur.as_secs_f64()?),
             _ => None,
         };
     }
@@ -206,13 +206,13 @@ pub(super) fn period_bound_duration_secs(
 ) -> Option<f64> {
     let period = mpd.periods.get(period_idx)?;
     if let Some(dur) = period.duration {
-        return Some(dur.as_secs_f64());
+        return dur.as_secs_f64();
     }
     let start_secs = try_abs_period_start_secs(mpd, period_idx, base_offset_secs)?;
     if let Some(next_p) = mpd.periods.get(period_idx + 1)
         && let Some(next_start) = next_p.start
     {
-        let diff = next_start.as_secs_f64() - start_secs;
+        let diff = next_start.as_secs_f64()? - start_secs;
         if diff > 0.0 {
             return Some(diff);
         }
@@ -220,7 +220,7 @@ pub(super) fn period_bound_duration_secs(
     if period_idx + 1 == mpd.periods.len()
         && let Some(total) = mpd.media_presentation_duration
     {
-        let diff = total.as_secs_f64() - start_secs;
+        let diff = total.as_secs_f64()? - start_secs;
         if diff > 0.0 {
             return Some(diff);
         }
@@ -318,7 +318,7 @@ impl PeriodClock {
             live,
             duration: period_bound_duration_secs(mpd, idx, base_offset_secs),
             elapsed,
-            depth: mpd.time_shift_buffer_depth.map(|d| d.as_secs_f64()),
+            depth: mpd.time_shift_buffer_depth.and_then(|d| d.as_secs_f64()),
             has_successor: idx + 1 < mpd.periods.len(),
             published_successor: published.is_some_and(|last| last > idx),
         }

@@ -49,15 +49,24 @@ impl From<HandlerType> for FourCC {
     }
 }
 
-/// ISO/IEC 14496-12 §8.4.3 `HandlerBox` (`hdlr` FullBox payload).
+/// `HandlerBox` (`hdlr` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "hdlr")]
-#[wire_transient(pre_defined)]
-#[wire_transient(reserved)]
+#[wire(name = "hdlr", spec = media_standards::ISO_14496_12_2022, syntax = "8.4.3")]
+#[wire_transient(
+    pre_defined,
+    doc = "4-byte pre-defined field, written as 0 and skipped on decode."
+)]
+#[wire_transient(
+    reserved,
+    doc = "12-byte reserved zero padding following handler_type."
+)]
 pub struct HandlerBox {
+    /// Version and flags preceding the handler type and its display name.
     pub full_header: FullBoxHeader,
+    /// Four-character media or metadata handler type code (such as 'vide', 'soun', 'hint', or 'meta').
     #[wire(fourcc)]
     pub handler_type: HandlerType,
+    /// Human-readable handler name spanning remaining bytes (UTF-8 NUL-terminated in ISO BMFF, or legacy length-prefixed Pascal string).
     pub name: String,
 }
 

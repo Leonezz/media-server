@@ -33,6 +33,48 @@ mod tests {
     };
 
     #[test]
+    fn nal_unit_type_table_matches_every_header_code() {
+        use wire_codec::{InspectLabel, InspectValues};
+
+        for code in 0..64u8 {
+            let raw = [code << 1, 1];
+            let plain = HevcNaluHeader::decode_exact(&raw[..]).unwrap();
+            let report = HevcNaluHeader::inspect_slice(&raw);
+            assert_eq!(report.parsed.unwrap(), plain);
+            let node = report
+                .tree
+                .find_by_path("nalu_header.nal_unit_type")
+                .unwrap();
+            assert_eq!(node.value, wire_codec::SyntaxValue::UInt(u64::from(code)));
+            let entry = HevcNaluType::TABLE.lookup(u64::from(code)).unwrap();
+            assert!(std::ptr::eq(
+                plain.nal_unit_type.value_info().unwrap(),
+                entry
+            ));
+            assert!(std::ptr::eq(node.value_info().unwrap(), entry));
+            assert_eq!(
+                plain.nal_unit_type.inspect_label().as_deref(),
+                Some(entry.label)
+            );
+            assert_eq!(node.meaning.as_deref(), Some(entry.label));
+            assert_eq!(
+                node.semantics().refs().next().unwrap().citation(),
+                "ITU-T H.265 Table 7-1"
+            );
+        }
+        assert!(HevcNaluType::TABLE.lookup(64).is_none());
+        assert!(HevcNaluType::ReservedVcl(33).value_info().is_none());
+        assert_eq!(
+            HevcNaluType::TABLE.lookup(22).unwrap().status,
+            wire_codec::ValueStatus::Reserved
+        );
+        assert_eq!(
+            HevcNaluType::TABLE.lookup(63).unwrap().status,
+            wire_codec::ValueStatus::Unspecified
+        );
+    }
+
+    #[test]
     fn hevc_suffix_tracks_repeated_constraint_bytes_and_preserves_parse_errors() {
         use wire_codec::{BitHit, SyntaxValue, TextInspect};
         use yams_diagnostics::{Diagnostic, find_source};
@@ -471,6 +513,16 @@ mod tests {
         assert_eq!(nalu_type_node.span.start, BitPos::new(0, 1));
         assert_eq!(nalu_type_node.span.end, BitPos::new(0, 7));
         assert_eq!(nalu_type_node.meaning.as_deref(), Some("SPS_NUT"));
+        let semantic = report.tree.semantics(nalu_type_node.id).unwrap();
+        assert_eq!(
+            semantic.value.unwrap().summary,
+            Some("Sequence parameter set.")
+        );
+        assert_eq!(semantic.field.owner.unwrap().name, "hevc_nalu_header");
+        assert_eq!(
+            semantic.refs().next().unwrap().citation(),
+            "ITU-T H.265 Table 7-1"
+        );
 
         let cflags = report
             .tree

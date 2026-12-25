@@ -15,12 +15,18 @@ pub mod writer;
 /// 5 = video info/command frame
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default, InspectLabel)]
+#[inspect(table = "flv.video_frame_type", spec = media_standards::FLV_10_1, clause = "Annex E.4.3.1")]
 pub enum FrameTypeFLV {
+    /// Keyframe (seekable frame for AVC and enhanced codecs).
     #[default]
     KeyFrame = 1,
+    /// Inter-predicted frame (non-seekable frame).
     InterFrame = 2,
+    /// Disposable inter frame (Sorenson H.263 only).
     DisposableInterFrame = 3,
+    /// Generated keyframe reserved for server use only.
     GeneratedKeyFrame = 4,
+    /// Video info or command frame carrying a VideoCommand payload.
     CommandFrame = 5,
 }
 
@@ -66,17 +72,26 @@ impl TryFrom<u8> for FrameTypeFLV {
 /// 7 = AVC
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default, InspectLabel)]
+#[inspect(table = "flv.video_codec_id", spec = media_standards::FLV_10_1, clause = "Annex E.4.3.1")]
 pub enum CodecID {
+    /// Sorenson H.263 video.
     SorensonH263 = 2,
+    /// Screen video version 1.
     ScreenVideo = 3,
+    /// On2 VP6 video.
     On2VP6 = 4,
+    /// On2 VP6 video with alpha channel.
     On2VP6WithAlpha = 5,
+    /// Screen video version 2.
     ScreenVideoV2 = 6,
+    /// H.264/AVC video with AVCPacketType and 24-bit composition time offset.
     #[default]
     AVC = 7,
-    // not standard, but used a lot in china, @see: https://github.com/CDN-Union/H265
+    /// Non-standard legacy CodecID extension for HEVC/H.265 (Enhanced RTMP uses FourCC hvc1 instead).
+    #[inspect(status = private)]
     HEVC = 12,
-    // not standard, but used a lot in china, @see: https://mp.weixin.qq.com/s/H3qI7zsON5sdf4oDJ9qlkg
+    /// Non-standard legacy CodecID extension for AV1 (Enhanced RTMP uses FourCC av01 instead).
+    #[inspect(status = private)]
     AV1 = 13,
 }
 
@@ -111,9 +126,13 @@ impl TryFrom<u8> for CodecID {
 /// 2 = AVC end of sequence (lower level NALU sequence ender is not required or supported)
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy, InspectLabel)]
+#[inspect(table = "flv.avc_packet_type", spec = media_standards::FLV_10_1, clause = "Annex E.4.3.1")]
 pub enum AVCPacketType {
+    /// Decoder configuration for subsequent AVC packets.
     SequenceHeader = 0,
+    /// Length-prefixed AVC NAL units.
     NALU = 1,
+    /// End of the AVC sequence.
     EndOfSequence = 2,
 }
 
@@ -135,10 +154,20 @@ impl TryFrom<u8> for AVCPacketType {
     }
 }
 
+/// Client-side seek control command carried when `FrameType` is `CommandFrame` (5).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[inspect(
+    table = "flv.video_command",
+    spec = media_standards::FLV_10_1,
+    clause = "Annex E.4.3.1",
+    reference(spec = media_standards::ENHANCED_RTMP_V1, role = value_table),
+    reference(spec = media_standards::ENHANCED_RTMP_V2, role = value_table)
+)]
 pub enum VideoCommand {
+    /// Start of a client-side seeking video frame sequence.
     StartSeek = 0,
+    /// End of a client-side seeking video frame sequence.
     EndSeek = 1,
     // 0x03 = reserved
     // ...
@@ -161,14 +190,27 @@ impl TryFrom<u8> for VideoCommand {
         }
     }
 }
+/// Legacy FLV video tag header preceding legacy video payloads.
 #[derive(Debug, Clone, Copy, Default, WireSchema)]
-#[wire(name = "legacy_video_tag_header")]
-#[wire_scope(flags)]
+#[wire(name = "legacy_video_tag_header", spec = media_standards::FLV_10_1, syntax = "Annex E.4.3.1")]
+#[wire_scope(
+    flags,
+    doc = "Packed video descriptor byte carrying FrameType in bits 7..4 and CodecID in bits 3..0."
+)]
 pub struct LegacyVideoTagHeader {
+    /// 4-bit video frame type classification.
+    #[wire(values = FrameTypeFLV)]
     pub frame_type: FrameTypeFLV,
+    /// 4-bit legacy video codec identifier.
+    #[wire(values = CodecID)]
     pub codec_id: CodecID,
+    /// Packet subtype present for AVC (and non-standard legacy HEVC/AV1) video tags.
+    #[wire(values = AVCPacketType)]
     pub avc_packet_type: Option<AVCPacketType>,
+    /// Video info/command byte present when FrameType is CommandFrame (5).
+    #[wire(values = VideoCommand)]
     pub video_command: Option<VideoCommand>,
+    /// Signed 24-bit difference between presentation and decoding timestamps.
     #[wire(unit = "ms")]
     pub composition_time: Option<i32>,
 }
@@ -225,9 +267,22 @@ impl LegacyVideoTagHeader {
     }
 }
 
+/// FLV video tag header dispatching between legacy VIDEODATA flags and Enhanced RTMP ExVideoTagHeader.
 #[derive(Debug, WireSchema)]
-#[wire(name = "video_tag_header")]
-#[wire_transient(enhanced)]
+#[wire(
+    name = "video_tag_header",
+    spec = media_standards::FLV_10_1,
+    syntax = "Annex E.4.3.1",
+    reference(spec = media_standards::ENHANCED_RTMP_V1, role = syntax),
+    reference(spec = media_standards::ENHANCED_RTMP_V2, role = syntax)
+)]
+#[wire_transient(
+    enhanced,
+    direct_only,
+    doc = "Enhanced RTMP extended video tag header entered when bit 7 (IsExHeader) is set.",
+    reference(spec = media_standards::ENHANCED_RTMP_V1, role = syntax),
+    reference(spec = media_standards::ENHANCED_RTMP_V2, role = syntax)
+)]
 pub enum VideoTagHeader {
     Legacy(LegacyVideoTagHeader),
     Enhanced(ExVideoTagHeader),

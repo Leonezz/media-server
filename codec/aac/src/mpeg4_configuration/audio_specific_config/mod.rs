@@ -4,8 +4,9 @@ use audio_object_type::AudioObjectType;
 use sampling_frequency_index::SamplingFrequencyIndex;
 use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
-    BitDecode, BitEncode, ByteCursor, ByteReader, ByteWriter, MsbBitReader, MsbBitWriter,
-    StructSchema, WireDecode, WireEncode, WireInspect, WireSchema,
+    BitDecode, BitEncode, ByteCursor, ByteReader, ByteWriter, InspectValues, MsbBitReader,
+    MsbBitWriter, RefRole, StructSchema, ValueInfo, ValueKey, ValueStatus, ValueTable, WireDecode,
+    WireEncode, WireInspect, WireSchema,
 };
 
 use crate::errors::{AACCodecError, AACCodecResult};
@@ -27,35 +28,84 @@ pub mod reader;
 pub mod sampling_frequency_index;
 pub mod writer;
 
+/// MPEG-4 AudioSpecificConfig() decoder initialization record.
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "aac_audio_specific_config")]
-#[wire_scope(bits)]
-#[wire_transient(audio_object_type_ext)]
-#[wire_transient(mpeg_extension)]
-#[wire_transient(als_fill_bits)]
+#[wire(
+    name = "aac_audio_specific_config",
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "1.6.2.1",
+    semantics = "1.6.3"
+)]
+#[wire_scope(
+    bits,
+    local,
+    doc = "Bit-level AudioSpecificConfig() syntax carrying the object type and decoder configuration."
+)]
+#[wire_transient(
+    audio_object_type_ext,
+    syntax = "Table 1.20",
+    semantics = "1.6.3.2",
+    values = audio_object_type::AudioObjectTypeExt,
+    note = "Present after escape code 31. The effective audio object type is 32 plus this six-bit value.",
+    doc = "6-bit extended audio object type offset from GetAudioObjectType()."
+)]
+#[wire_transient(
+    mpeg_extension,
+    doc = "1-bit extension flag from MPEG_1_2_SpecificConfig() for Layer-1/2/3 object types."
+)]
+#[wire_transient(
+    als_fill_bits,
+    semantics = "1.6.3.15",
+    doc = "5-bit fillBits field preceding ALSSpecificConfig() for Audio Lossless Coding (AOT 36)."
+)]
 pub struct AudioSpecificConfig {
+    /// Base (or initial extension) MPEG-4 Audio Object Type from GetAudioObjectType().
+    #[wire(syntax = "Table 1.20", semantics = "1.6.3.1", values = AudioObjectType)]
     pub audio_object_type: AudioObjectType,
+    /// 4-bit index selecting the core sampling rate, or 0xF when an explicit 24-bit rate follows.
+    #[wire(semantics = "1.6.3.4", values = SamplingFrequencyIndex)]
     pub sampling_frequency_index: SamplingFrequencyIndex, // 4 bits
-    pub sampling_frequency: Option<u32>,                  // 24 bits
-    pub channel_configuration: u8,                        // 4 bits
+    /// Explicit 24-bit core sampling frequency in Hz, present when sampling_frequency_index is 0xF.
+    #[wire(unit = "Hz", semantics = "1.6.3.3")]
+    pub sampling_frequency: Option<u32>, // 24 bits
+    /// 4-bit predefined channel layout index (1..=7, 11..=14), or 0 when channels are signalled in specific_config.
+    #[wire(semantics = "1.6.3.5", table = "Table 1.23")]
+    pub channel_configuration: u8, // 4 bits
     #[wire(skip)]
     pub sbr_present_flag: i32,
     #[wire(skip)]
     pub ps_present_flag: i32,
     #[wire(skip)]
     pub extension_audio_object_type: AudioObjectType,
+    /// 4-bit extension output sampling rate index for explicit hierarchical SBR/PS signalling (AOT 5 or 29).
+    #[wire(semantics = "1.6.3.8", clause = "1.6.5", values = SamplingFrequencyIndex)]
     pub extension_sampling_frequency_index: Option<SamplingFrequencyIndex>, // 4 bits
-    pub extension_sampling_frequency: Option<u32>,                          // 24 bits
-    pub extension_channel_configuration: Option<u8>,                        // 4 bits
+    /// Explicit 24-bit extension sampling frequency in Hz when extension_sampling_frequency_index is 0xF.
+    #[wire(unit = "Hz", semantics = "1.6.3.9", clause = "1.6.5")]
+    pub extension_sampling_frequency: Option<u32>, // 24 bits
+    /// 4-bit channel configuration override when the inner object type after explicit SBR/PS is ER BSAC (AOT 22).
+    #[wire(semantics = "1.6.3.16")]
+    pub extension_channel_configuration: Option<u8>, // 4 bits
+    /// Object-type-specific decoder configuration payload selected by audio_object_type.
     pub specific_config: SpecificConfig,
+    /// Error protection configuration present for error-resilient audio object types.
+    #[wire(semantics = "1.6.3.6")]
     pub ep_config: Option<EpConfig>,
-    #[wire(hex)]
+    /// 11-bit syncExtensionType marker for explicit backward-compatible extension signalling.
+    #[wire(
+        hex,
+        semantics = "1.6.3.11",
+        clause = "1.6.5",
+        note = "0x2B7 introduces an explicit backward-compatible extensionAudioObjectType."
+    )]
     pub sync_extension_type: Option<u16>, // 11 bits
     #[wire(skip)]
     pub sync_extension_audio_object_type: Option<AudioObjectType>,
-    #[wire(rename = "sync_extension_5")]
+    /// Explicit backward-compatible SBR (and optional PS) extension block for extensionAudioObjectType == 5.
+    #[wire(rename = "sync_extension_5", clause = "1.6.5")]
     pub sync_extension_audio_object_type5: Option<SyncExtensionAudioObjectType5>,
-    #[wire(rename = "sync_extension_22")]
+    /// Explicit backward-compatible SBR and channel extension block for extensionAudioObjectType == 22 (ER BSAC).
+    #[wire(rename = "sync_extension_22", clause = "1.6.5")]
     pub sync_extension_audio_object_type22: Option<SyncExtensionAudioObjectType22>,
 }
 
@@ -76,8 +126,16 @@ impl AudioSpecificConfig {
     /// Implicit extensions keep the core clock until the payload is decoded.
     /// Explicit SBR can double the sample count without changing wall time.
     pub fn output_samples_per_frame(&self) -> Option<u32> {
-        let SpecificConfig::Ga(ga) = &self.specific_config else {
-            return None;
+        let low_delay = |short| if short { 480 } else { 512 };
+        let ga = match (&self.specific_config, self.audio_object_type) {
+            (SpecificConfig::Ga(ga), AudioObjectType::ERAACLD) => {
+                return Some(low_delay(ga.frame_length_flag));
+            }
+            (SpecificConfig::ELD(eld), AudioObjectType::ERAACELD) => {
+                return Some(low_delay(eld.frame_length_flag) * eld.sampling_rate_factor());
+            }
+            (SpecificConfig::Ga(ga), _) => ga,
+            _ => return None,
         };
         if !matches!(
             self.audio_object_type,
@@ -184,36 +242,135 @@ pub enum SpecificConfig {
     Reserved,
 }
 
-#[derive(Debug, Clone, WireSchema)]
-pub struct EpConfig {
-    #[wire(rename = "ep_config_val")]
-    pub ep_config: u8, // 2 bits
-    // if ep_config == 2 || ep_config == 3 {
-    #[wire(skip)]
-    pub error_protection_specific_config: Option<ErrorProtectionSpecificConfig>,
-    // }
-    // if ep_config == 3 {
-    pub direct_mapping: Option<bool>, // 1 bit
-                                      //   if direct_mapping {
-                                      //      TBD
-                                      //   }
-                                      // }
+struct DirectMapping;
+
+static DIRECT_MAPPING: ValueTable = ValueTable::new(
+    "aac.direct_mapping",
+    &[media_standards::ISO_14496_3_2019.reference(RefRole::ValueTable, Some("Table 1.25"))],
+    &[
+        ValueInfo {
+            key: ValueKey::Exact(0),
+            label: "Reserved",
+            summary: None,
+            status: ValueStatus::Reserved,
+            refs: &[],
+        },
+        ValueInfo {
+            key: ValueKey::Exact(1),
+            label: "Direct",
+            summary: Some(
+                "Each protection class corresponds to one error sensitivity category instance.",
+            ),
+            status: ValueStatus::Assigned,
+            refs: &[],
+        },
+    ],
+);
+
+impl InspectValues for DirectMapping {
+    const TABLE: &'static ValueTable = &DIRECT_MAPPING;
 }
 
+/// Error protection configuration tail of AudioSpecificConfig() for error-resilient object types.
 #[derive(Debug, Clone, WireSchema)]
+#[wire(
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "1.6.2.1",
+    semantics = "1.6.3"
+)]
+pub struct EpConfig {
+    /// 2-bit error protection configuration selector.
+    #[wire(
+        rename = "ep_config_val",
+        semantics = "1.6.3.6",
+        table = "Table 1.24",
+        note = "Codes 0 and 1 group or separate the frame's error sensitivity instances. Codes 2 and 3 carry ErrorProtectionSpecificConfig()."
+    )]
+    pub ep_config: u8, // 2 bits
+    /// Protection classes, interleaving and frame concatenation for epConfig 2 and 3.
+    #[wire(syntax = "1.8.2.1", semantics = "1.8.3.1")]
+    pub error_protection_specific_config: Option<ErrorProtectionSpecificConfig>,
+    /// 1-bit directMapping flag present when ep_config equals 3.
+    #[wire(
+        values = DirectMapping,
+        semantics = "1.6.3.7",
+        note = "One maps each protection class to one error sensitivity category instance. Zero is reserved."
+    )]
+    pub direct_mapping: Option<bool>, // 1 bit
+}
+
+impl EpConfig {
+    fn check_mapping(value: bool) -> Result<bool, AACCodecError> {
+        value.then_some(true).ok_or(AACCodecError::InvalidSyntax(
+            "reserved directMapping value 0",
+        ))
+    }
+
+    fn validate(&self) -> Result<(), AACCodecError> {
+        match (
+            self.ep_config,
+            &self.error_protection_specific_config,
+            self.direct_mapping,
+        ) {
+            (0 | 1, None, None) => Ok(()),
+            (2, Some(config), None) => config.validate(),
+            (3, Some(config), Some(mapping)) => {
+                Self::check_mapping(mapping)?;
+                config.validate()
+            }
+            _ => Err(AACCodecError::InvalidSyntax(
+                "inconsistent error protection configuration",
+            )),
+        }
+    }
+}
+
+/// Explicit backward-compatible SBR and optional PS sync extension (extensionAudioObjectType == 5).
+#[derive(Debug, Clone, WireSchema)]
+#[wire(
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "1.6.2.1",
+    semantics = "1.6.5"
+)]
 pub struct SyncExtensionAudioObjectType5 {
+    /// 1-bit flag indicating that SBR tool data is present in the stream.
+    #[wire(semantics = "1.6.3.12")]
     pub sbr_present_flag: bool, // 1 bit
+    /// 4-bit SBR output sampling frequency index, present when sbr_present_flag is 1.
+    #[wire(semantics = "1.6.3.8", values = SamplingFrequencyIndex)]
     pub extension_sampling_frequency_index: Option<SamplingFrequencyIndex>, // 4 bits
+    /// Explicit 24-bit SBR output sampling frequency in Hz when extension_sampling_frequency_index is 0xF.
+    #[wire(unit = "Hz", semantics = "1.6.3.9")]
     pub extension_sampling_frequency: Option<u32>, // 24 bits
-    #[wire(hex)]
+    /// Optional 11-bit nested syncExtensionType following SBR extension fields.
+    #[wire(
+        hex,
+        clause = "1.6.6",
+        note = "0x548 introduces explicit backward-compatible Parametric Stereo signalling."
+    )]
     pub sync_extension_type: Option<u16>, // 11 bits
+    /// 1-bit flag indicating that Parametric Stereo data is present when nested syncExtensionType is 0x548.
+    #[wire(semantics = "1.6.3.14", clause = "1.6.6")]
     pub ps_present_flag: Option<bool>, // 1 bit
 }
 
+/// Explicit backward-compatible SBR and channel sync extension for ER BSAC (extensionAudioObjectType == 22).
 #[derive(Debug, Clone, WireSchema)]
+#[wire(
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "1.6.2.1",
+    semantics = "1.6.5"
+)]
 pub struct SyncExtensionAudioObjectType22 {
+    /// 1-bit flag indicating that SBR tool data is present for the ER BSAC stream.
     pub sbr_present_flag: bool, // 1 bit
+    /// 4-bit SBR output sampling frequency index, present when sbr_present_flag is 1.
+    #[wire(semantics = "1.6.3.8", values = SamplingFrequencyIndex)]
     pub extension_sampling_frequency_index: Option<SamplingFrequencyIndex>, // 4 bits
+    /// Explicit 24-bit SBR output sampling frequency in Hz when extension_sampling_frequency_index is 0xF.
+    #[wire(unit = "Hz", semantics = "1.6.3.9")]
     pub extension_sampling_frequency: Option<u32>, // 24 bits
+    /// 4-bit extended channel configuration for ER BSAC.
+    #[wire(semantics = "1.6.3.16")]
     pub extension_channel_configuration: u8, // 4 bits
 }

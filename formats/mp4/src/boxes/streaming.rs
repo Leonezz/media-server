@@ -98,15 +98,27 @@ fn write_be_uint(
 
 /// Entry inside `SegmentIndexBox` (`sidx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "sidx_reference")]
-#[wire_scope(word0)]
-#[wire_scope(word2)]
+#[wire(name = "sidx_reference", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.3")]
+#[wire_scope(
+    word0,
+    doc = "First 32-bit big-endian word packing 1-bit reference_type and 31-bit referenced_size."
+)]
+#[wire_scope(
+    word2,
+    doc = "Third 32-bit big-endian word packing 1-bit starts_with_sap, 3-bit sap_type, and 28-bit sap_delta_time."
+)]
 pub struct SegmentIndexReference {
+    /// Selects a media subsegment (0) or another segment index box (1) as the target of this reference.
     pub reference_type: bool,
+    /// 31-bit byte distance from the start of this referenced item to the next referenced item.
     pub referenced_size: u32,
+    /// 32-bit presentation duration covered by this reference in enclosing sidx timescale ticks.
     pub subsegment_duration: u32,
+    /// 1-bit flag indicating whether the referenced subsegment begins with a Stream Access Point (SAP).
     pub starts_with_sap: bool,
+    /// 3-bit Stream Access Point (SAP) type (1..=6 for defined SAP types, 0 when unknown or not signaled).
     pub sap_type: u8,
+    /// 28-bit time delta from the earliest presentation time of this subsegment to the first SAP in enclosing sidx timescale ticks.
     pub sap_delta_time: u32,
 }
 
@@ -141,17 +153,29 @@ impl WireInspect for SegmentIndexReference {
     }
 }
 
-/// ISO/IEC 14496-12 §8.16.3 `SegmentIndexBox` (`sidx` FullBox payload).
+/// `SegmentIndexBox` (`sidx` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sidx")]
-#[wire_transient(reserved)]
-#[wire_transient(reference_count)]
+#[wire(name = "sidx", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.3")]
+#[wire_transient(
+    reserved,
+    doc = "16-bit reserved field before reference_count (written as 0)."
+)]
+#[wire_transient(
+    reference_count,
+    doc = "16-bit count of 12-byte reference entries in references."
+)]
 pub struct SegmentIndexBox {
+    /// FullBox version and flags. Version 0 uses 32-bit earliest_presentation_time and first_offset, while version 1 uses 64-bit.
     pub full_header: FullBoxHeader,
+    /// Track identifier of the reference stream whose timeline defines the indexed subsegments.
     pub reference_id: u32,
+    /// Timebase in ticks per second used by earliest_presentation_time, subsegment_duration, and sap_delta_time.
     pub timescale: u32,
+    /// Earliest presentation time of the reference stream in the first indexed subsegment in sidx timescale ticks (32-bit in v0, 64-bit in v1).
     pub earliest_presentation_time: u64,
+    /// Byte distance from the first byte immediately after this sidx box to the start of the first referenced item (32-bit in v0, 64-bit in v1).
     pub first_offset: u64,
+    /// Contiguous subsegment or nested sidx index entries, indexed in segment order (0..reference_count).
     pub references: Vec<SegmentIndexReference>,
 }
 
@@ -273,9 +297,11 @@ impl WireEncode for SegmentIndexBox {
 
 /// Level-assigned byte range inside a `Subsegment`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "ssix_range")]
+#[wire(name = "ssix_range", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.4")]
 pub struct SubsegmentRange {
+    /// 8-bit level identifier assigned to this byte range (referencing the levels declared in leva).
     pub level: u8,
+    /// 24-bit byte length of this contiguous level-assigned range within the subsegment.
     pub range_size: u32,
 }
 
@@ -294,9 +320,13 @@ impl WireInspect for SubsegmentRange {
 
 /// Single subsegment inside `SubsegmentIndexBox` (`ssix`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ssix_subsegment")]
-#[wire_transient(range_count)]
+#[wire(name = "ssix_subsegment", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.4")]
+#[wire_transient(
+    range_count,
+    doc = "32-bit count of 4-byte level range entries in ranges for this subsegment."
+)]
 pub struct Subsegment {
+    /// Contiguous level-assigned byte ranges partitioning this subsegment, indexed in byte order (0..range_count).
     pub ranges: Vec<SubsegmentRange>,
 }
 
@@ -325,12 +355,17 @@ impl WireInspect for Subsegment {
     }
 }
 
-/// ISO/IEC 14496-12 §8.16.4 `SubsegmentIndexBox` (`ssix` FullBox payload).
+/// `SubsegmentIndexBox` (`ssix` FullBox payload).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ssix")]
-#[wire_transient(subsegment_count)]
+#[wire(name = "ssix", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.4")]
+#[wire_transient(
+    subsegment_count,
+    doc = "32-bit count of subsegment entries in subsegments (matching the referenced sidx subsegments)."
+)]
 pub struct SubsegmentIndexBox {
+    /// FullBox version (must be 0) and flags for this subsegment index box.
     pub full_header: FullBoxHeader,
+    /// Per-subsegment level range tables corresponding sequentially to the preceding sidx entries (0..subsegment_count).
     pub subsegments: Vec<Subsegment>,
 }
 
@@ -403,13 +438,17 @@ impl WireEncode for SubsegmentIndexBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.16.5 `ProducerReferenceTimeBox` (`prft` FullBox payload).
+/// `ProducerReferenceTimeBox` (`prft` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "prft")]
+#[wire(name = "prft", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.5")]
 pub struct ProducerReferenceTimeBox {
+    /// FullBox version and flags. Version 0 stores media_time as 32-bit and version 1 as 64-bit, while flags indicate the producer time reference point.
     pub full_header: FullBoxHeader,
+    /// Track identifier of the reference track whose media timeline media_time is expressed on.
     pub reference_track_id: u32,
+    /// 64-bit NTP-format wall-clock timestamp (32-bit seconds since 1900-01-01 and 32-bit fraction) corresponding to media_time.
     pub ntp_timestamp: u64,
+    /// Media time on the reference track's mdhd timescale aligned with ntp_timestamp (32-bit in v0, 64-bit in v1).
     pub media_time: u64,
 }
 
@@ -468,18 +507,25 @@ impl WireEncode for ProducerReferenceTimeBox {
     }
 }
 
-/// ISO/IEC 23009-1 §5.10.3.3 `EventMessageBox` (`emsg` FullBox v0/v1 payload).
+/// `EventMessageBox` (`emsg` FullBox v0/v1 payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "emsg")]
+#[wire(name = "emsg", spec = media_standards::ISO_23009_1_2022, syntax = "5.10.3.3")]
 pub struct EventMessageBox {
+    /// FullBox version and flags. Version 0 encodes strings first with a 32-bit relative presentation_time_delta, while version 1 encodes timing first with a 64-bit absolute presentation_time.
     pub full_header: FullBoxHeader,
+    /// NUL-terminated UTF-8 URI identifying the event message scheme (encoded before timing fields in v0 and after id in v1).
     pub scheme_id_uri: String,
+    /// NUL-terminated UTF-8 scheme-specific event value or subtype immediately following scheme_id_uri.
     pub value: String,
+    /// Timebase in ticks per second used by presentation_time and event_duration.
     pub timescale: u32,
     /// `presentation_time_delta` in v0, absolute `presentation_time` in v1.
     pub presentation_time: u64,
+    /// 32-bit event duration in emsg timescale ticks, or 0xFFFF_FFFF if the duration is unknown.
     pub event_duration: u32,
+    /// 32-bit identifier uniquely distinguishing this event message within its scheme_id_uri and value.
     pub id: u32,
+    /// Remaining box bytes carrying the scheme-specific event message payload.
     pub message_data: Bytes,
 }
 
@@ -614,12 +660,17 @@ impl WireEncode for EventMessageBox {
 
 /// Entry inside `TrackFragmentRandomAccessBox` (`tfra`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "tfra_entry")]
+#[wire(name = "tfra_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.10")]
 pub struct TrackFragmentRandomAccessEntry {
+    /// Presentation time of the random access sample in track mdhd timescale ticks (32-bit in tfra v0, 64-bit in v1).
     pub time: u64,
+    /// Byte offset from the start of the file to the moof box containing the sample (32-bit in tfra v0, 64-bit in v1).
     pub moof_offset: u64,
+    /// 1-based index of the target traf within the referenced moof, encoded in length_size_of_traf_num + 1 bytes.
     pub traf_number: u32,
+    /// 1-based index of the target trun within the referenced traf, encoded in length_size_of_trun_num + 1 bytes.
     pub trun_number: u32,
+    /// 1-based index of the random access sample within the referenced trun, encoded in length_size_of_sample_num + 1 bytes.
     pub sample_number: u32,
 }
 
@@ -663,18 +714,33 @@ impl WireInspectWith<TfraDecodeCtx> for TrackFragmentRandomAccessEntry {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.10 `TrackFragmentRandomAccessBox` (`tfra` FullBox payload).
+/// `TrackFragmentRandomAccessBox` (`tfra` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "tfra")]
-#[wire_scope(length_sizes)]
-#[wire_transient(reserved)]
-#[wire_transient(number_of_entry)]
+#[wire(name = "tfra", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.10")]
+#[wire_scope(
+    length_sizes,
+    doc = "32-bit big-endian bitfield packing 26 reserved bits and the three 2-bit entry index width codes."
+)]
+#[wire_transient(
+    reserved,
+    doc = "26 reserved upper bits (bits 31..6) of length_sizes (written as 0)."
+)]
+#[wire_transient(
+    number_of_entry,
+    doc = "Number of time-to-fragment mappings that follow for this track."
+)]
 pub struct TrackFragmentRandomAccessBox {
+    /// FullBox version and flags. Version 0 uses 32-bit time and moof_offset per entry, while version 1 uses 64-bit.
     pub full_header: FullBoxHeader,
+    /// Track identifier matching tkhd.track_id for the random access points listed in entries.
     pub track_id: u32,
+    /// 2-bit width code (0..=3) setting each entry's traf_number wire length to value + 1 bytes.
     pub length_size_of_traf_num: u8,
+    /// 2-bit width code (0..=3) setting each entry's trun_number wire length to value + 1 bytes.
     pub length_size_of_trun_num: u8,
+    /// 2-bit width code (0..=3) setting each entry's sample_number wire length to value + 1 bytes.
     pub length_size_of_sample_num: u8,
+    /// Random access index entries mapping presentation times to moof offsets and 1-based traf/trun/sample indices (0..number_of_entry).
     pub entries: Vec<TrackFragmentRandomAccessEntry>,
 }
 
@@ -801,12 +867,26 @@ impl WireEncode for TrackFragmentRandomAccessBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.11 `MovieFragmentRandomAccessOffsetBox` (`mfro` FullBox payload).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "mfro")]
+/// `MovieFragmentRandomAccessOffsetBox` (`mfro` FullBox payload).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "mfro", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.11")]
 pub struct MovieFragmentRandomAccessOffsetBox {
+    /// FullBox version (must be 0) and flags for this movie fragment random access offset box.
     pub full_header: FullBoxHeader,
+    /// 32-bit total byte length of the enclosing mfra box, used to seek backward from end of file to mfra.
     pub size: u32,
+}
+
+impl MovieFragmentRandomAccessOffsetBox {
+    fn decode_offset<C: ByteCursor>(
+        c: &mut C,
+        check_size: impl FnOnce(u32) -> Mp4FormatResult<()>,
+    ) -> Mp4FormatResult<Self> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::MFRO))?;
+        let size = c.try_map_u32_be(f.size, |size| check_size(size).map(|()| size))?;
+        Ok(Self { full_header, size })
+    }
 }
 
 impl WireInspect for MovieFragmentRandomAccessOffsetBox {
@@ -814,16 +894,7 @@ impl WireInspect for MovieFragmentRandomAccessOffsetBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::MFRO,
-                version: full_header.version,
-            });
-        }
-        let size = c.u32_be(f.size)?;
-        Ok(Self { full_header, size })
+        Self::decode_offset(c, |_| Ok(()))
     }
 }
 
@@ -840,39 +911,55 @@ impl WireEncode for MovieFragmentRandomAccessOffsetBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        if self.full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::MFRO,
-                version: self.full_header.version,
-            });
-        }
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::MFRO)?;
         writer.write_u32_be(self.size);
         Ok(())
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.9 `MovieFragmentRandomAccessBox` (`mfra`).
+/// `MovieFragmentRandomAccessBox` (`mfra`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mfra")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(unknown_box)]
+#[wire(name = "mfra", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.9")]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry parsed sequentially inside mfra."
+)]
+#[wire_scope(
+    box_header,
+    doc = "Standard box header delimiting a child box inside mfra."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload byte range of a child box inside mfra."
+)]
+#[wire_transient(
+    unknown_box,
+    doc = "Payload of an extension box preceding the final mfro."
+)]
 pub struct MovieFragmentRandomAccessBox {
+    /// Per-track TrackFragmentRandomAccessBox (tfra) index tables, indexed in encounter order.
     pub tfras: Vec<TrackFragmentRandomAccessBox>,
-    pub mfro: Option<MovieFragmentRandomAccessOffsetBox>,
+    /// Required final child recording the total byte size of the enclosing mfra for backward lookup.
+    pub mfro: MovieFragmentRandomAccessOffsetBox,
 }
 
-impl WireInspect for MovieFragmentRandomAccessBox {
-    type Error = Mp4FormatError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+impl MovieFragmentRandomAccessBox {
+    pub(crate) fn decode_payload<C: ByteCursor>(
+        c: &mut C,
+        header_size: Option<u64>,
+    ) -> Mp4FormatResult<Self> {
+        let payload_size = c.remaining() as u64;
         let f = &Self::F;
         let mut tfras = Vec::new();
         let mut mfro = None;
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
+            if mfro.is_some() {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::MFRA,
+                    field: "mfro",
+                    reason: "mfro must be the final child".to_owned(),
+                });
+            }
             let t = hdr.box_type;
             if t == FourCC::TFRA {
                 let idx = tfras.len() as u32;
@@ -880,8 +967,27 @@ impl WireInspect for MovieFragmentRandomAccessBox {
                     sub.scope_indexed(f.tfras, idx, TrackFragmentRandomAccessBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 tfras.push(parsed);
-            } else if t == FourCC::MFRO && mfro.is_none() {
-                let parsed = sub.scope(f.mfro, MovieFragmentRandomAccessOffsetBox::decode_wire)?;
+            } else if t == FourCC::MFRO {
+                let parsed = sub.scope(f.mfro, |c| {
+                    MovieFragmentRandomAccessOffsetBox::decode_offset(c, |size| {
+                        // A bare payload can have either a compact or a large-size header.
+                        let actual = u64::from(size).checked_sub(payload_size);
+                        let valid = match header_size {
+                            Some(expected) => actual == Some(expected),
+                            None => matches!(actual, Some(8 | 16)),
+                        };
+                        if !valid {
+                            return Err(Mp4FormatError::InvalidField {
+                                box_type: FourCC::MFRO,
+                                field: "size",
+                                reason: format!(
+                                    "mfra size {size} is inconsistent with {payload_size} payload bytes and header {header_size:?}"
+                                ),
+                            });
+                        }
+                        Ok(())
+                    })
+                })?;
                 finish_exact_sub(sub)?;
                 mfro = Some(parsed);
             } else {
@@ -889,7 +995,20 @@ impl WireInspect for MovieFragmentRandomAccessBox {
             }
             Ok(())
         })?;
+        let mfro = mfro.ok_or(Mp4FormatError::MissingRequiredBox {
+            parent: FourCC::MFRA,
+            child: FourCC::MFRO,
+        })?;
         Ok(Self { tfras, mfro })
+    }
+}
+
+impl WireInspect for MovieFragmentRandomAccessBox {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_payload(c, None)
     }
 }
 
@@ -906,32 +1025,20 @@ impl WireEncode for MovieFragmentRandomAccessBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        let mut encoded_tfras = Vec::with_capacity(self.tfras.len());
-        let mut tfras_len = 0usize;
-        for tfra in &self.tfras {
-            let encoded = encode_box(FourCC::TFRA, tfra)?;
-            tfras_len = tfras_len
-                .checked_add(encoded.len())
-                .ok_or(Mp4FormatError::SizeOverflow("mfra tfras size"))?;
-            encoded_tfras.push(encoded);
-        }
-        for encoded in &encoded_tfras {
-            writer.write_slice(encoded);
-        }
-        if let Some(mfro) = &self.mfro {
-            // Enclosing `mfra` box size = 8-byte `mfra` header + all `tfra` boxes + 16-byte `mfro` box.
-            let total_mfra_bytes = 8usize
-                .checked_add(tfras_len)
-                .and_then(|v| v.checked_add(16))
+        writer.transaction(|writer| {
+            let start = writer.len();
+            for tfra in &self.tfras {
+                writer.write_slice(&encode_box(FourCC::TFRA, tfra)?);
+            }
+            // mfro.size includes the compact mfra header and the final 16-byte mfro.
+            let size = (writer.len() - start)
+                .checked_add(8 + 16)
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or(Mp4FormatError::SizeOverflow("mfra total size"))?;
-            let resolved_mfro = MovieFragmentRandomAccessOffsetBox {
-                full_header: mfro.full_header,
-                size: total_mfra_bytes,
-            };
-            writer.write_slice(&encode_box(FourCC::MFRO, &resolved_mfro)?);
-        }
-        Ok(())
+            let offset = MovieFragmentRandomAccessOffsetBox { size, ..self.mfro };
+            writer.write_slice(&encode_box(FourCC::MFRO, &offset)?);
+            Ok(())
+        })
     }
 }
 
@@ -968,14 +1075,31 @@ impl LevelAssignmentKind {
 
 /// Entry inside `LevelAssignmentBox` (`leva`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "leva_level")]
-#[wire_scope(flags_byte)]
-#[wire_transient(assignment_type)]
-#[wire_transient(grouping_type)]
-#[wire_transient(grouping_type_parameter)]
-#[wire_transient(sub_track_id)]
+#[wire(name = "leva_level", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.13")]
+#[wire_scope(
+    flags_byte,
+    doc = "1-byte bitfield packing 1-bit padding_flag (bit 7) and 7-bit assignment_type (bits 6..0)."
+)]
+#[wire_transient(
+    assignment_type,
+    doc = "Assigns a level by sample group (0), parameterized group (1), track in a shared fragment (2), track in separate interleaved fragments (3) or sub-track (4)."
+)]
+#[wire_transient(
+    grouping_type,
+    doc = "4-byte sample grouping FourCC for this level, present when assignment_type is 0 or 1."
+)]
+#[wire_transient(
+    grouping_type_parameter,
+    doc = "32-bit sample grouping subtype parameter, present only when assignment_type is 1."
+)]
+#[wire_transient(
+    sub_track_id,
+    doc = "32-bit sub-track identifier assigned to this level, present only when assignment_type is 4."
+)]
 pub struct LevelAssignment {
+    /// Track identifier matching tkhd.track_id for the track associated with this level.
     pub track_id: u32,
+    /// 1-bit flag indicating whether omitted data for this level can be replaced with zero-byte padding.
     pub padding_flag: bool,
     #[wire(skip)]
     pub kind: LevelAssignmentKind,
@@ -1035,12 +1159,17 @@ impl WireInspect for LevelAssignment {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.13 `LevelAssignmentBox` (`leva` FullBox payload).
+/// `LevelAssignmentBox` (`leva` FullBox payload).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "leva")]
-#[wire_transient(level_count)]
+#[wire(name = "leva", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.13")]
+#[wire_transient(
+    level_count,
+    doc = "8-bit count of level assignment entries in levels."
+)]
 pub struct LevelAssignmentBox {
+    /// FullBox version (must be 0) and flags for this level assignment box.
     pub full_header: FullBoxHeader,
+    /// Ordered level assignment entries indexed in declaration order (0..level_count) for subsegment indexing.
     pub levels: Vec<LevelAssignment>,
 }
 
@@ -1134,15 +1263,27 @@ impl WireEncode for LevelAssignmentBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.15 `TrackExtensionPropertiesBox` (`trep` FullBox payload).
+/// `TrackExtensionPropertiesBox` (`trep` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "trep")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
+#[wire(name = "trep", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.15")]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry parsed sequentially inside trep."
+)]
+#[wire_scope(
+    box_header,
+    doc = "Standard box header delimiting a child box inside trep."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload byte range of a child box inside trep."
+)]
 pub struct TrackExtensionPropertiesBox {
+    /// FullBox version (must be 0) and flags for this track extension properties box.
     pub full_header: FullBoxHeader,
+    /// Track identifier matching tkhd.track_id to which the child extension boxes apply.
     pub track_id: u32,
+    /// Child extension boxes inside trep preserved as raw headers and payloads in encounter order.
     pub children: Vec<RawBox>,
 }
 

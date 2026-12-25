@@ -24,12 +24,37 @@ pub(super) struct Position {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire_transient(reserved)]
-#[wire_transient(coded_size_of_y_data)]
-#[wire_transient(coded_size_of_cb_data)]
-#[wire_transient(coded_size_of_cr_data)]
-#[wire_transient(extension)]
-#[wire_scope(flags)]
+#[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.3", semantics = "6.3")]
+#[wire_transient(
+    reserved,
+    semantics = "6.3.1",
+    doc = "Reserved low bits of the slice header size octet."
+)]
+#[wire_transient(
+    coded_size_of_y_data,
+    semantics = "6.3.1",
+    doc = "Number of bytes occupied by coded luma data."
+)]
+#[wire_transient(
+    coded_size_of_cb_data,
+    semantics = "6.3.1",
+    doc = "Number of bytes occupied by coded blue-difference chroma data."
+)]
+#[wire_transient(
+    coded_size_of_cr_data,
+    semantics = "6.3.1",
+    doc = "Number of bytes occupied by coded red-difference chroma data, signalled when alpha is present."
+)]
+#[wire_transient(
+    extension,
+    semantics = "6.4",
+    doc = "Additional bytes within the signalled slice header length."
+)]
+#[wire_scope(
+    flags,
+    semantics = "6.3.1",
+    doc = "Packed slice header length and reserved bits."
+)]
 pub struct Slice {
     #[wire(skip)]
     pub mb_x: u16,
@@ -41,13 +66,23 @@ pub struct Slice {
     pub offset: u32,
     #[wire(skip)]
     pub size: u16,
+    /// Byte length of the slice header including its size field.
+    #[wire(semantics = "6.3.1")]
     pub slice_header_size: u8,
+    /// Index from 1 to 224 specifying the quantization scale for the slice.
+    #[wire(semantics = "6.3.1")]
     pub quantization_index: u8,
+    /// Coded transform coefficients for the luma component.
+    #[wire(syntax = "5.3.2")]
     pub luma: Component,
     /// A luma-only slice codes both chroma lengths as zero. The two
     /// empty ranges still identify the precise end of the luma payload.
     pub cb: Component,
+    /// Coded red-difference chroma data, sized from the remaining slice extent when alpha is absent.
+    #[wire(syntax = "5.3.2")]
     pub cr: Component,
+    /// Run-length coded alpha samples following the colour components.
+    #[wire(syntax = "5.3.3")]
     pub alpha: Option<Component>,
 }
 

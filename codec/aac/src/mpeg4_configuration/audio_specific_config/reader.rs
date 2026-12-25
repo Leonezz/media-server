@@ -81,21 +81,10 @@ impl AudioSpecificConfig {
                 ),
             )
         })?;
-        let ep_config = match audio_object_type {
-            AudioObjectType::ERAACLC
-            | AudioObjectType::ERAACLTP
-            | AudioObjectType::ERAACScalable
-            | AudioObjectType::ERTwinVQ
-            | AudioObjectType::ERBSAC
-            | AudioObjectType::ERAACLD
-            | AudioObjectType::ERCELP
-            | AudioObjectType::ERHVXC
-            | AudioObjectType::ERHILN
-            | AudioObjectType::ERParametric
-            | AudioObjectType::ERAACELD => {
-                Some(cursor.scope(f.ep_config, EpConfig::decode_bits_cursor)?)
-            }
-            _ => None,
+        let ep_config = if audio_object_type.has_ep_config() {
+            Some(cursor.scope(f.ep_config, EpConfig::decode_bits_cursor)?)
+        } else {
+            None
         };
         let mut sync_extension_type = None;
         let mut sync_extension_audio_object_type = None;
@@ -149,6 +138,7 @@ impl SpecificConfig {
     ) -> Result<Self, AACCodecError> {
         let f = &AudioSpecificConfig::F;
         let (audio_object_type, channel_configuration, sampling_frequency_index) = header;
+        audio_object_type.check_specific_config()?;
         match audio_object_type {
             AudioObjectType::AACMain
             | AudioObjectType::AACLC
@@ -234,20 +224,18 @@ impl EpConfig {
         let f = &Self::F;
         let ep_config = cursor.bits(f.ep_config, 2)? as u8;
         let error_protection_specific_config = if ep_config == 2 || ep_config == 3 {
-            Some(ErrorProtectionSpecificConfig::decode_bits(cursor)?)
+            Some(cursor.scope(
+                f.error_protection_specific_config,
+                ErrorProtectionSpecificConfig::decode_bits_cursor,
+            )?)
         } else {
             None
         };
         let direct_mapping = if ep_config == 3 {
-            Some(cursor.bit(f.direct_mapping)?)
+            Some(cursor.try_map_bit(f.direct_mapping, EpConfig::check_mapping)?)
         } else {
             None
         };
-        if direct_mapping == Some(true) {
-            return Err(AACCodecError::InvalidSyntax(
-                "ep_config == 3 direct_mapping == true is TBD in ISO/IEC 14496-3",
-            ));
-        }
         Ok(Self {
             ep_config,
             error_protection_specific_config,

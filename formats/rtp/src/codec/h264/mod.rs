@@ -51,11 +51,24 @@ impl TryFrom<u8> for PayloadStructureType {
 }
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_h264_nal_unit")]
-#[wire_transient(first_byte)]
-#[wire_scope(single_nalu)]
-#[wire_scope(aggregated)]
-#[wire_scope(fragmented)]
+#[wire(name = "rtp_h264_nal_unit", spec = media_standards::RFC6184, syntax = "5.2")]
+#[wire_transient(
+    first_byte,
+    semantics = "5.3",
+    doc = "Leading octet (F, NRI, and 5-bit Type) dispatching between single (1..=23), aggregated (24..=27), and fragmented (28..=29) payloads."
+)]
+#[wire_scope(
+    single_nalu,
+    doc = "Single NAL unit payload body (types 1..=23) following the leading NAL header byte."
+)]
+#[wire_scope(
+    aggregated,
+    doc = "Aggregation packet containing one or more NAL units in STAP-A, STAP-B, MTAP16 or MTAP24 format (types 24 through 27)."
+)]
+#[wire_scope(
+    fragmented,
+    doc = "Fragment of a split NAL unit carried in FU-A (type 28) or FU-B (type 29) format."
+)]
 pub enum RtpH264NalUnit {
     SingleNalu(SingleNalUnit),
     Aggregated(AggregationNalUnits),

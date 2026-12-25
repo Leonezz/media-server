@@ -592,4 +592,100 @@ Content-Length: 120\r\n\r\n";
             Err(RtspMessageError::InvalidInterleavedDataLength(65_536))
         ));
     }
+
+    #[test]
+    fn rtsp_messages_and_interleaved_packets_expose_versioned_spec_citations() {
+        use wire_codec::{NodeStatus, RefRole, TextInspect, WireInspect};
+
+        let full_announce = format!("{ANNOUNCE_HEADERS}{ANNOUNCE_BODY}");
+        let req_report = RtspRequest::inspect_text(&full_announce);
+        assert!(req_report.parsed.is_ok());
+        let method = req_report.tree.find_by_path("request_line.method").unwrap();
+        let method_cites: Vec<_> = method.semantics().refs().map(|r| r.citation()).collect();
+        assert_eq!(
+            method_cites,
+            [
+                "RFC 7826 §7.1",
+                "RFC 2326 §6.1",
+                "RFC 7826 §7",
+                "RFC 2326 §6",
+            ]
+        );
+        let hdr_name = req_report
+            .tree
+            .find_by_path("header[0].header_name")
+            .unwrap();
+        assert_eq!(
+            hdr_name
+                .semantics()
+                .refs()
+                .take(2)
+                .map(|r| r.citation())
+                .collect::<Vec<_>>(),
+            ["RFC 7826 §5.2", "RFC 2326 §4.2"]
+        );
+        let body = req_report.tree.find_by_path("body").unwrap();
+        assert_eq!(
+            body.semantics()
+                .refs()
+                .take(2)
+                .map(|r| r.citation())
+                .collect::<Vec<_>>(),
+            ["RFC 7826 §9", "RFC 2326 §4.3"]
+        );
+
+        let resp_text = "RTSP/2.0 200 OK\r\nCSeq: 3\r\nContent-Length: 2\r\n\r\nab";
+        let resp_report = RtspResponse::inspect_text(resp_text);
+        assert!(resp_report.parsed.is_ok());
+        let status = resp_report.tree.find_by_path("status_line.status").unwrap();
+        assert_eq!(
+            status
+                .semantics()
+                .refs()
+                .take(2)
+                .map(|r| r.citation())
+                .collect::<Vec<_>>(),
+            ["RFC 7826 §8.1", "RFC 2326 §7.1.1"]
+        );
+        let reason = resp_report
+            .tree
+            .find_by_path("status_line.reason_phrase")
+            .unwrap();
+        assert_eq!(
+            reason
+                .semantics()
+                .refs()
+                .take(2)
+                .map(|r| r.citation())
+                .collect::<Vec<_>>(),
+            ["RFC 7826 §8.1", "RFC 2326 §7.1.1"]
+        );
+
+        let packet: [u8; 8] = [b'$', 0, 0, 4, 0x80, 0x60, 0x00, 0x01];
+        let pkt_report = RtspInterleavedPacket::inspect_slice(&packet);
+        assert!(pkt_report.parsed.is_ok());
+        let dollar = pkt_report.tree.find_by_path("dollar_sign").unwrap();
+        let dollar_first = dollar.semantics().refs().next().unwrap();
+        assert_eq!(dollar_first.role, RefRole::Constraint);
+        assert_eq!(dollar_first.citation(), "RFC 7826 §14");
+        let length = pkt_report.tree.find_by_path("length").unwrap();
+        assert_eq!(length.desc.unit, Some("bytes"));
+        assert_eq!(
+            length
+                .semantics()
+                .refs()
+                .map(|r| r.citation())
+                .collect::<Vec<_>>(),
+            ["RFC 7826 §14", "RFC 2326 §10.12"]
+        );
+
+        let bad_pkt = RtspInterleavedPacket::inspect_slice(&[b'!', 0, 0, 0]);
+        assert!(bad_pkt.parsed.is_err());
+        let bad_dollar = bad_pkt.tree.find_by_path("dollar_sign").unwrap();
+        assert_eq!(bad_dollar.status, NodeStatus::Invalid);
+        assert_eq!(
+            bad_dollar.semantics().refs().next().unwrap().role,
+            RefRole::Constraint
+        );
+    }
 }

@@ -164,7 +164,7 @@ fn split_track(
                 FourCC::MOOV if preroll != 0 => {
                     let mut movie = MovieBox::decode_exact(raw).unwrap();
                     movie.tracks[0].edts = Some(EditBox {
-                        elst: EditListBox {
+                        elst: Some(EditListBox {
                             full_header: FullBoxHeader::new(0, 0),
                             entries: vec![EditListEntry {
                                 segment_duration: 0,
@@ -172,7 +172,7 @@ fn split_track(
                                 media_rate_integer: 1,
                                 media_rate_fraction: 0,
                             }],
-                        },
+                        }),
                     });
                     encode_box(FourCC::MOOV, &movie).unwrap()
                 }

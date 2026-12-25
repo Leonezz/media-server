@@ -88,13 +88,7 @@ impl RtpMpeg4GenericPacketPacketizer {
         let duration = if self.access_units.len() == 1 {
             0
         } else {
-            self.params
-                .au_duration()
-                .and_then(|ticks| u32::try_from(ticks).ok())
-                .filter(|&ticks| ticks != 0)
-                .ok_or_else(|| {
-                    RtpMpeg4Error::SyntaxError("missing or invalid AU duration".into())
-                })?
+            self.params.au_duration()?
         };
         let mut result = Vec::new();
         for au in &self.access_units {
@@ -225,6 +219,7 @@ mod tests {
     fn fragments_repeat_full_size_and_index_until_the_marker() {
         let params = RtpMpeg4Fmtp {
             random_access_indication: Some(true),
+            config: Bytes::from_static(&[0x11, 0x94]),
             ..Default::default()
         };
         let mut packetizer = RtpMpeg4GenericPacketPacketizer::new(25, params.clone(), 42);
@@ -256,7 +251,7 @@ mod tests {
             body.extend_from_slice(&fragment.body);
         }
         assert_eq!(body, data);
-        assert_eq!(next.header.timestamp, first.timestamp.wrapping_add(1024));
+        assert_eq!(next.header.timestamp, first.timestamp.wrapping_add(960));
         assert!(next.header.marker);
         let decoded = RtpMpeg4GenericPacket::try_from((next, &params)).unwrap();
         assert_eq!(
@@ -300,6 +295,19 @@ mod tests {
             sequence.enqueue(pkt).unwrap();
         }
         assert_eq!(sequence.try_dump().len(), 1);
+    }
+
+    #[test]
+    fn multiple_aus_need_a_clock_but_a_single_au_does_not() {
+        let mut packetizer = RtpMpeg4GenericPacketPacketizer::new(1200, Default::default(), 42);
+        packetizer.set_frame_timestamp_ns(0);
+        let seq = packetizer.rtp_header.sequence_number;
+        packetizer.access_units = vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")];
+        assert!(packetizer.build().is_err());
+        assert_eq!(packetizer.rtp_header.sequence_number, seq);
+        packetizer.set_frame_timestamp_ns(0);
+        packetizer.access_units = vec![Bytes::from_static(b"a")];
+        assert_eq!(packetizer.build().unwrap().len(), 1);
     }
 
     #[test]

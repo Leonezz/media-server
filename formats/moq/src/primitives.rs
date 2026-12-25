@@ -1,7 +1,7 @@
 use std::fmt;
 
+use bytes::{Buf, Bytes};
 use serde::{Deserialize, Serialize};
-use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
     WireSchema,
@@ -9,10 +9,7 @@ use wire_codec::{
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
-    varint::{
-        QUIC_VARINT_MAX, QuicVarInt, read_varint_string_cursor, read_varint_u64_cursor,
-        varint_bytes_encoded_len, write_varint_str, write_varint_u64,
-    },
+    varint::{QUIC_VARINT_MAX, read_varint_u64_cursor, write_varint_u64},
 };
 
 /// Normative ALPN identifier for finalized IETF MOQT over raw QUIC.
@@ -177,9 +174,12 @@ impl Default for PublisherPriority {
     Deserialize,
     WireSchema,
 )]
-#[wire(name = "location")]
+#[wire(name = "location", spec = media_standards::MOQT_14, syntax = "1.4.1",
+    reference(spec = media_standards::MOQT_16, clause = "1.4.1", role = syntax))]
 pub struct Location {
+    /// Group identifier within the track.
     pub group: GroupId,
+    /// Object identifier within the group.
     pub object: ObjectId,
 }
 
@@ -190,7 +190,7 @@ impl Location {
     };
 
     pub const fn encoded_len(self) -> usize {
-        QuicVarInt::encoded_len(self.group.0) + QuicVarInt::encoded_len(self.object.0)
+        wire_codec::quic_varint_len(self.group.0) + wire_codec::quic_varint_len(self.object.0)
     }
 }
 
@@ -228,44 +228,104 @@ impl WireEncode for Location {
     }
 }
 
-/// Ordered tuple of `1..=32` namespace segments identifying a broadcast scope.
+/// Ordered tuple of up to 32 nonempty opaque namespace fields identifying a broadcast scope.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, WireSchema,
 )]
-#[wire(name = "track_namespace")]
-#[wire_transient(count)]
-#[wire_transient(segment_len)]
-pub struct TrackNamespace(#[wire(name = "segment")] pub Vec<String>);
+#[wire(
+    name = "track_namespace",
+    spec = media_standards::MOQT_23,
+    syntax = "8.7",
+    semantics = "2.4",
+)]
+#[wire_transient(
+    count,
+    doc = "Number of fields in the namespace tuple, from zero through 32.",
+    constraint = "8.7"
+)]
+#[wire_transient(
+    segment_len,
+    unit = "bytes",
+    doc = "Byte length of the following nonempty namespace field. All field values together occupy at most 4,096 bytes."
+)]
+pub struct TrackNamespace(
+    #[wire(name = "segment", doc = "Opaque bytes of one namespace field.")] pub Vec<Bytes>,
+);
 
 impl TrackNamespace {
-    pub const MIN_TUPLES: usize = 1;
+    pub const MAX_NAME_BYTES: u64 = 4096;
     pub const MAX_TUPLES: usize = 32;
     pub const YAMS_PREFIX: &'static str = "yams";
 
-    pub fn new(segments: Vec<String>) -> MoqFormatResult<Self> {
-        if !(Self::MIN_TUPLES..=Self::MAX_TUPLES).contains(&segments.len()) {
-            return Err(MoqFormatError::InvalidNamespaceLength(segments.len()));
+    pub fn new(segments: Vec<Bytes>) -> MoqFormatResult<Self> {
+        let namespace = Self(segments);
+        namespace.checked_len()?;
+        Ok(namespace)
+    }
+
+    fn check_count(count: u64) -> MoqFormatResult<usize> {
+        if count > Self::MAX_TUPLES as u64 {
+            return Err(MoqFormatError::InvalidNamespaceLength(count));
         }
-        Ok(Self(segments))
+        Ok(count as usize)
+    }
+
+    fn check_field(total: u64, length: u64, index: Option<usize>) -> MoqFormatResult<usize> {
+        if length == 0 {
+            return Err(match index {
+                Some(i) => MoqFormatError::EmptyNamespaceField(i),
+                None => MoqFormatError::ProtocolViolation("empty track name".to_owned()),
+            });
+        }
+        let total = total.saturating_add(length);
+        if total > Self::MAX_NAME_BYTES {
+            return Err(MoqFormatError::FieldLengthExceeded {
+                field: "full_track_name",
+                length: total,
+                max: Self::MAX_NAME_BYTES,
+            });
+        }
+        Ok(length as usize)
+    }
+
+    fn checked_len(&self) -> MoqFormatResult<u64> {
+        Self::check_count(self.0.len() as u64)?;
+        let mut total = 0;
+        for (i, seg) in self.0.iter().enumerate() {
+            total += Self::check_field(total, seg.len() as u64, Some(i))? as u64;
+        }
+        Ok(total)
+    }
+
+    fn write_fields(&self, writer: &mut ByteWriter<'_>) {
+        writer.write_vi64(self.0.len() as u64);
+        for field in &self.0 {
+            writer.write_vi64(field.len() as u64);
+            writer.write_slice(field);
+        }
     }
 
     /// Build the canonical YAMS namespace `["yams", app, stream_name]`.
     pub fn from_yams_stream(app: &str, stream_name: &str) -> Self {
         Self(vec![
-            Self::YAMS_PREFIX.to_owned(),
-            app.to_owned(),
-            stream_name.to_owned(),
+            Bytes::from_static(Self::YAMS_PREFIX.as_bytes()),
+            Bytes::copy_from_slice(app.as_bytes()),
+            Bytes::copy_from_slice(stream_name.as_bytes()),
         ])
     }
 
     /// Extract `(app, stream_name)` from either `["yams", app, stream]` or `[app, stream]`.
     pub fn to_yams_stream(&self) -> Option<(&str, &str)> {
         match self.0.as_slice() {
-            [prefix, app, stream] if prefix == Self::YAMS_PREFIX => {
-                Some((app.as_str(), stream.as_str()))
-            }
-            [app, stream] => Some((app.as_str(), stream.as_str())),
-            [single] => single.split_once('/'),
+            [prefix, app, stream] if prefix == Self::YAMS_PREFIX => Some((
+                std::str::from_utf8(app).ok()?,
+                std::str::from_utf8(stream).ok()?,
+            )),
+            [app, stream] => Some((
+                std::str::from_utf8(app).ok()?,
+                std::str::from_utf8(stream).ok()?,
+            )),
+            [single] => std::str::from_utf8(single).ok()?.split_once('/'),
             _ => None,
         }
     }
@@ -275,11 +335,11 @@ impl TrackNamespace {
     }
 
     pub fn encoded_len(&self) -> usize {
-        QuicVarInt::encoded_len(self.0.len() as u64)
+        wire_codec::vi64_len(self.0.len() as u64)
             + self
                 .0
                 .iter()
-                .map(|s| varint_bytes_encoded_len(s.as_bytes()))
+                .map(|s| wire_codec::vi64_len(s.len() as u64) + s.len())
                 .sum::<usize>()
     }
 }
@@ -290,18 +350,19 @@ impl WireInspect for TrackNamespace {
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let count = read_varint_u64_cursor(cursor, f.count, "track_namespace.count")? as usize;
-        if !(Self::MIN_TUPLES..=Self::MAX_TUPLES).contains(&count) {
-            return Err(MoqFormatError::InvalidNamespaceLength(count));
-        }
+        let count = cursor.try_map_vi64(f.count, Self::check_count)?;
         let mut segments = Vec::with_capacity(count);
-        for _ in 0..count {
-            segments.push(read_varint_string_cursor(
-                cursor,
-                f.segment_len,
-                f.segment,
-                "track_namespace.segment",
-            )?);
+        let mut total = 0;
+        for i in 0..count {
+            let len = cursor.try_map_vi64(f.segment_len, |length| {
+                Self::check_field(total, length, Some(i))
+            })?;
+            total += len as u64;
+            segments.push(
+                cursor
+                    .bytes_indexed(f.segment, i as u32, len)
+                    .map_err(|e| MoqFormatError::wire_field("track_namespace.segment", e))?,
+            );
         }
         Ok(Self(segments))
     }
@@ -319,13 +380,8 @@ impl WireEncode for TrackNamespace {
     type Error = MoqFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        if !(Self::MIN_TUPLES..=Self::MAX_TUPLES).contains(&self.0.len()) {
-            return Err(MoqFormatError::InvalidNamespaceLength(self.0.len()));
-        }
-        write_varint_u64(writer, self.0.len() as u64)?;
-        for seg in &self.0 {
-            write_varint_str(writer, seg)?;
-        }
+        self.checked_len()?;
+        self.write_fields(writer);
         Ok(())
     }
 
@@ -334,9 +390,22 @@ impl WireEncode for TrackNamespace {
     }
 }
 
+fn display_field(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => f.write_str(text),
+        Err(_) => write!(f, "{}", bytes.escape_ascii()),
+    }
+}
+
 impl fmt::Display for TrackNamespace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0.join("/"))
+        for (i, field) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str("/")?;
+            }
+            display_field(field, f)?;
+        }
+        Ok(())
     }
 }
 
@@ -344,11 +413,18 @@ impl fmt::Display for TrackNamespace {
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, WireSchema,
 )]
-#[wire(name = "full_track_name")]
-#[wire_transient(name_len)]
+#[wire(
+    name = "full_track_name",
+    spec = media_standards::MOQT_23,
+    semantics = "2.4",
+)]
+#[wire_transient(name_len, unit = "bytes", doc = "Byte length of the track name.")]
 pub struct FullTrackName {
+    /// Hierarchical track namespace prefix.
+    #[wire(syntax = "8.7")]
     pub namespace: TrackNamespace,
-    pub name: String,
+    /// Nonempty opaque byte sequence identifying a single track within the namespace.
+    pub name: Bytes,
 }
 
 impl FullTrackName {
@@ -356,15 +432,22 @@ impl FullTrackName {
     pub const VIDEO_TRACK_NAME: &'static str = "video";
     pub const AUDIO_TRACK_NAME: &'static str = "audio";
 
-    pub fn new(namespace: TrackNamespace, name: impl Into<String>) -> Self {
+    pub fn new(namespace: TrackNamespace, name: impl AsRef<[u8]>) -> Self {
         Self {
             namespace,
-            name: name.into(),
+            name: Bytes::copy_from_slice(name.as_ref()),
         }
     }
 
+    /// Text profiles such as MSF interpret the opaque name at the profile boundary.
+    pub fn name_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.name).ok()
+    }
+
     pub fn encoded_len(&self) -> usize {
-        self.namespace.encoded_len() + varint_bytes_encoded_len(self.name.as_bytes())
+        self.namespace.encoded_len()
+            + wire_codec::vi64_len(self.name.len() as u64)
+            + self.name.len()
     }
 }
 
@@ -375,7 +458,13 @@ impl WireInspect for FullTrackName {
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let namespace = cursor.scope(f.namespace, TrackNamespace::decode_wire)?;
-        let name = read_varint_string_cursor(cursor, f.name_len, f.name, "full_track_name.name")?;
+        let namespace_len = namespace.0.iter().map(|s| s.len() as u64).sum();
+        let len = cursor.try_map_vi64(f.name_len, |length| {
+            TrackNamespace::check_field(namespace_len, length, None)
+        })?;
+        let name = cursor
+            .bytes(f.name, len)
+            .map_err(|e| MoqFormatError::wire_field("full_track_name.name", e))?;
         Ok(Self { namespace, name })
     }
 }
@@ -392,8 +481,10 @@ impl WireEncode for FullTrackName {
     type Error = MoqFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.namespace.encode(writer)?;
-        write_varint_str(writer, &self.name)?;
+        TrackNamespace::check_field(self.namespace.checked_len()?, self.name.len() as u64, None)?;
+        self.namespace.write_fields(writer);
+        writer.write_vi64(self.name.len() as u64);
+        writer.write_slice(&self.name);
         Ok(())
     }
 
@@ -404,6 +495,7 @@ impl WireEncode for FullTrackName {
 
 impl fmt::Display for FullTrackName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}::{}", self.namespace, self.name)
+        write!(f, "{}::", self.namespace)?;
+        display_field(&self.name, f)
     }
 }

@@ -59,23 +59,57 @@ pub struct Fragment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::RFC3533, syntax = "6")]
 #[wire(name = "ogg_page")]
-#[wire_transient(capture_pattern)]
-#[wire_transient(version)]
-#[wire_scope(header_type)]
-#[wire_transient(reserved)]
-#[wire_transient(page_segments)]
-#[wire_transient(lacing_value, unit = "bytes")]
-#[wire_transient(packet_fragment)]
-#[wire_computed(checksum_valid)]
+#[wire_transient(
+    capture_pattern,
+    doc = "The four ASCII bytes OggS mark a potential page boundary."
+)]
+#[wire_transient(
+    version,
+    doc = "Ogg bitstream format version, zero for the original page layout."
+)]
+#[wire_scope(
+    header_type,
+    doc = "Flags for packet continuation and the beginning and end of a logical bitstream."
+)]
+#[wire_transient(
+    reserved,
+    doc = "Five high bits of the header type with no assigned flags in version zero."
+)]
+#[wire_transient(
+    page_segments,
+    doc = "Number of lacing values in the segment table, one per segment on this page."
+)]
+#[wire_transient(
+    lacing_value,
+    unit = "bytes",
+    semantics = "5",
+    doc = "Segment length in bytes. A value below 255 terminates a packet, including a zero-length final segment."
+)]
+#[wire_transient(
+    packet_fragment,
+    semantics = "5",
+    doc = "Contiguous segments of one packet carried by this page, possibly spanning a page boundary."
+)]
+#[wire_computed(
+    checksum_valid,
+    doc = "Whether the stored checksum equals the CRC computed over the page."
+)]
 pub struct Page {
+    /// The first packet fragment continues a packet from the preceding page of this logical stream.
     pub continued: bool,
+    /// Marks the first page of the logical bitstream.
     pub beginning: bool,
+    /// Marks the last page of the logical bitstream.
     pub end: bool,
     /// The all-ones value denotes a page without a completed packet.
     pub granule_position: u64,
+    /// Identifies the logical bitstream to which the page belongs.
     pub serial_number: u32,
+    /// Consecutive page number within the logical bitstream, used to detect missing pages.
     pub sequence_number: u32,
+    /// CRC of the entire page with the checksum field treated as zero.
     pub checksum: u32,
     #[wire(skip)]
     calculated_checksum: u32,

@@ -40,11 +40,13 @@ impl InspectLabel for SampleDependencyFlags {
     }
 }
 
-/// ISO/IEC 14496-12 §8.6.4 `SampleDependencyTypeBox` (`sdtp` FullBox payload).
+/// `SampleDependencyTypeBox` (`sdtp` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sdtp")]
+#[wire(name = "sdtp", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.4")]
 pub struct SampleDependencyTypeBox {
+    /// Version 0 and the 24-bit FullBox flags.
     pub full_header: FullBoxHeader,
+    /// Per-sample dependency bytes indexed from zero in sample order, each packing 2-bit leading, depends-on, depended-on, and redundancy flags.
     pub samples: Vec<SampleDependencyFlags>,
 }
 
@@ -54,13 +56,7 @@ impl WireInspect for SampleDependencyTypeBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::SDTP,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::SDTP))?;
         let count = c.remaining();
         let samples = c.table_entries(f.samples, count, |ec, idx| {
             Ok::<_, Mp4FormatError>(SampleDependencyFlags(ec.u8_indexed(f.samples, idx)?))
@@ -85,7 +81,7 @@ impl WireEncode for SampleDependencyTypeBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::SDTP)?;
         for s in &self.samples {
             writer.write_u8(s.0);
         }
@@ -95,9 +91,11 @@ impl WireEncode for SampleDependencyTypeBox {
 
 /// Entry inside `SampleToGroupBox` (`sbgp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "sbgp_entry")]
+#[wire(name = "sbgp_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.9.2")]
 pub struct SampleToGroupEntry {
+    /// Number of consecutive samples assigned to the same sample group description.
     pub sample_count: u32,
+    /// One-based index into the matching `sgpd` description table, or 0 when the run belongs to no group (values from `0x10001` select fragment-local descriptions).
     pub group_description_index: u32,
 }
 
@@ -114,15 +112,22 @@ impl WireInspect for SampleToGroupEntry {
     }
 }
 
-/// ISO/IEC 14496-12 §8.9.2 `SampleToGroupBox` (`sbgp` FullBox payload).
+/// `SampleToGroupBox` (`sbgp` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sbgp")]
-#[wire_transient(entry_count)]
+#[wire(name = "sbgp", spec = media_standards::ISO_14496_12_2022, syntax = "8.9.2")]
+#[wire_transient(
+    entry_count,
+    doc = "Number of sample-to-group run entries following the header."
+)]
 pub struct SampleToGroupBox {
+    /// FullBox version and flags header. Version 0 omits `grouping_type_parameter` and version 1 includes it.
     pub full_header: FullBoxHeader,
+    /// Four-character code identifying the sample grouping criterion shared with the corresponding `sgpd` box.
     #[wire(fourcc)]
     pub grouping_type: FourCC,
+    /// Sub-type parameter differentiating multiple groupings of the same `grouping_type`, present only in version 1.
     pub grouping_type_parameter: Option<u32>,
+    /// Run-length entries indexed from zero mapping consecutive samples to `sgpd` group descriptions.
     pub entries: Vec<SampleToGroupEntry>,
 }
 
@@ -203,8 +208,9 @@ impl WireEncode for SampleToGroupBox {
 
 /// Entry payload inside `SampleGroupDescriptionBox` (`sgpd`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sgpd_entry")]
+#[wire(name = "sgpd_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.9.3")]
 pub struct SampleGroupDescriptionEntry {
+    /// Raw sample group description entry bytes whose internal format is defined by the parent box's `grouping_type`.
     pub payload: Bytes,
 }
 
@@ -219,18 +225,32 @@ impl SampleGroupDescriptionEntry {
     }
 }
 
-/// ISO/IEC 14496-12 §8.9.3 `SampleGroupDescriptionBox` (`sgpd` FullBox payload).
+/// `SampleGroupDescriptionBox` (`sgpd` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sgpd")]
-#[wire_transient(entry_count)]
-#[wire_transient(description_length)]
-#[wire_transient(entry_payload)]
+#[wire(name = "sgpd", spec = media_standards::ISO_14496_12_2022, syntax = "8.9.3")]
+#[wire_transient(
+    entry_count,
+    doc = "Number of sample group description entries in the table."
+)]
+#[wire_transient(
+    description_length,
+    doc = "Byte length of the following entry payload, indexed from zero, present only when version is at least 1 and `default_length` is 0."
+)]
+#[wire_transient(
+    entry_payload,
+    doc = "Raw payload bytes for each sample group description entry, indexed from zero."
+)]
 pub struct SampleGroupDescriptionBox {
+    /// FullBox version and flags header. Version 1 adds `default_length` and version 2 also adds `default_sample_description_index`.
     pub full_header: FullBoxHeader,
+    /// Four-character code identifying the sample grouping criterion referenced by matching `sbgp` boxes.
     #[wire(fourcc)]
     pub grouping_type: FourCC,
+    /// Common entry byte length for version 1 and 2, or 0 when each entry carries its own `description_length` prefix.
     pub default_length: Option<u32>,
+    /// Default description for samples with no group mapping, introduced in version 2. Zero means none, track indices start at 1 and fragment-local indices at 0x10001.
     pub default_sample_description_index: Option<u32>,
+    /// Descriptions in wire order, indexed from zero in the trace. References in sbgp start at 1 for the track and 0x10001 for the fragment.
     pub entries: Vec<SampleGroupDescriptionEntry>,
 }
 

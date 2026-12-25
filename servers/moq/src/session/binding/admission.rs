@@ -2,7 +2,7 @@
 use super::{Rejection, RequestResult, SessionBindings, SourceNeed};
 use moq_adapter::egress::MoqStandardTrackKind;
 use moq_formats::{
-    primitives::{Location, RequestId, TrackNamespace},
+    primitives::{FullTrackName, Location, RequestId, TrackNamespace},
     transport::{
         error_codes::RequestErrorCode,
         messages::FetchMode,
@@ -496,7 +496,7 @@ impl Admission {
         let MoqtSessionEvent::SubscribeRequested { request, .. } = &self.event else {
             unreachable!("only open-ended subscriptions wait for source tracks");
         };
-        Ok(match standard_track(&request.track.name)? {
+        Ok(match standard_track(&request.track)? {
             MoqStandardTrackKind::Audio => TrackSelection::AudioOnly,
             MoqStandardTrackKind::Video => TrackSelection::VideoOnly,
             MoqStandardTrackKind::Catalog => TrackSelection::Auto,
@@ -613,7 +613,7 @@ impl SessionBindings {
             MoqtSessionEvent::PublishRequested { request, .. } => (
                 TokenScope::Publish(request.track.namespace.clone()),
                 MoqOperation::Publish {
-                    track: request.track.name.clone(),
+                    track: profile_name(&request.track)?.to_owned(),
                 },
             ),
             MoqtSessionEvent::SubscribeRequested { request, .. } => {
@@ -636,7 +636,7 @@ impl SessionBindings {
                 (
                     TokenScope::Play(request.track.namespace.clone()),
                     MoqOperation::Subscribe {
-                        track: request.track.name.clone(),
+                        track: profile_name(&request.track)?.to_owned(),
                         start,
                         end_group,
                         next_group: filter == SubscriptionFilter::NextGroupStart,
@@ -646,7 +646,7 @@ impl SessionBindings {
             MoqtSessionEvent::FetchRequested { request, .. } => {
                 let (namespace, kind, start, end, parent) = match &request.mode {
                     FetchMode::Standalone { track, start, end } => {
-                        let kind = standard_track(&track.name)?;
+                        let kind = standard_track(track)?;
                         (track.namespace.clone(), kind, *start, *end, None)
                     }
                     mode @ (FetchMode::RelativeJoining {
@@ -720,7 +720,11 @@ impl SessionBindings {
             Some(self.session_id.clone()),
         );
         meta.moq = Some(MoqTarget {
-            namespace: namespace.0.clone(),
+            namespace: vec![
+                TrackNamespace::YAMS_PREFIX.to_owned(),
+                stream.app().to_owned(),
+                stream.stream_name().to_owned(),
+            ],
             operation,
         });
         Ok(Admission {
@@ -809,7 +813,7 @@ impl SessionBindings {
             ));
         }
         if let MoqtSessionEvent::SubscribeRequested { request, .. } = event {
-            standard_track(&request.track.name)?;
+            standard_track(&request.track)?;
         }
         Ok(grant)
     }
@@ -839,8 +843,14 @@ fn invalid_token(code: RequestErrorCode) -> Rejection {
     Rejection::new(code, "invalid authorization token")
 }
 
-pub(super) fn standard_track(name: &str) -> RequestResult<MoqStandardTrackKind> {
-    MoqStandardTrackKind::from_track_name(name)
+fn profile_name(track: &FullTrackName) -> RequestResult<&str> {
+    track
+        .name_str()
+        .ok_or_else(|| Rejection::new(RequestErrorCode::TrackDoesNotExist, "non-text track name"))
+}
+
+pub(super) fn standard_track(track: &FullTrackName) -> RequestResult<MoqStandardTrackKind> {
+    MoqStandardTrackKind::from_track_name(profile_name(track)?)
         .ok_or_else(|| Rejection::new(RequestErrorCode::TrackDoesNotExist, "unknown track"))
 }
 

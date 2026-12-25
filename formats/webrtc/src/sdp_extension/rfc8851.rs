@@ -59,10 +59,13 @@ impl fmt::Display for RidDirection {
 
 /// RFC 8851 media-level `a=rid:<id> <send|recv> [pt=...;max-width=...;...]` attribute.
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
-#[wire(name = "sdp_rid")]
+#[wire(name = "sdp_rid", spec = media_standards::RFC8851, syntax = "4")]
 pub struct Rid {
+    /// Restriction identifier (1-255 ASCII alphanumeric, "-", or "_" chars) referenced by simulcast and RTP stream ID headers.
     pub id: String,
+    /// Direction ("send" or "recv") indicating whether this restriction applies to outgoing or incoming streams in the media section.
     pub direction: RidDirection,
+    /// Optional semicolon-separated restriction parameters (such as payload type bindings and max-width, max-height, or max-br limits).
     pub params: Option<String>,
 }
 

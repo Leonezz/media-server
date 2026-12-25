@@ -13,9 +13,11 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "stts_entry")]
+#[wire(name = "stts_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.1.2")]
 pub struct SttsEntry {
+    /// Number of consecutive samples sharing this decode duration delta.
     pub sample_count: u32,
+    /// Decode time delta between successive samples in the run, measured in media timescale ticks.
     #[wire(unit = "ticks")]
     pub sample_delta: u32,
 }
@@ -33,12 +35,17 @@ impl WireInspect for SttsEntry {
     }
 }
 
-/// ISO/IEC 14496-12 §8.6.1.2 `TimeToSampleBox` (`stts` FullBox payload).
+/// `TimeToSampleBox` (`stts` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stts")]
-#[wire_transient(entry_count)]
+#[wire(name = "stts", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.1.2")]
+#[wire_transient(
+    entry_count,
+    doc = "Number of decode-time-to-sample run entries following this count."
+)]
 pub struct TimeToSampleBox {
+    /// Version and flags for the run-length table of sample decoding durations.
     pub full_header: FullBoxHeader,
+    /// Run-length decode-time entries indexed from zero in sample decoding order.
     pub entries: Vec<SttsEntry>,
 }
 
@@ -96,9 +103,11 @@ impl WireEncode for TimeToSampleBox {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "ctts_entry_v0")]
+#[wire(name = "ctts_entry_v0", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.1.3")]
 pub struct CttsEntryV0 {
+    /// Number of consecutive samples sharing this unsigned composition offset.
     pub sample_count: u32,
+    /// Non-negative offset added to decoding time to obtain composition time (CTS - DTS) in media timescale ticks.
     #[wire(unit = "ticks")]
     pub sample_offset: u32,
 }
@@ -117,9 +126,11 @@ impl WireInspect for CttsEntryV0 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "ctts_entry_v1")]
+#[wire(name = "ctts_entry_v1", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.1.3")]
 pub struct CttsEntryV1 {
+    /// Number of consecutive samples sharing this signed composition offset.
     pub sample_count: u32,
+    /// Signed offset added to decoding time to obtain composition time (CTS - DTS) in media timescale ticks.
     #[wire(unit = "ticks")]
     pub sample_offset: i32,
 }
@@ -143,12 +154,17 @@ pub enum CttsEntries {
     V1(Vec<CttsEntryV1>),
 }
 
-/// ISO/IEC 14496-12 §8.6.1.3 `CompositionOffsetBox` (`ctts` FullBox payload).
+/// `CompositionOffsetBox` (`ctts` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ctts")]
-#[wire_transient(entry_count)]
+#[wire(name = "ctts", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.1.3")]
+#[wire_transient(
+    entry_count,
+    doc = "Number of composition-offset run entries following this count."
+)]
 pub struct CompositionOffsetBox {
+    /// FullBox version and flags header. Version 0 selects unsigned offsets and version 1 selects signed offsets.
     pub full_header: FullBoxHeader,
+    /// Run-length composition-offset entries indexed from zero, encoded as unsigned (`v0`) or signed (`v1`) according to `full_header.version`.
     pub entries: CttsEntries,
 }
 
@@ -231,10 +247,13 @@ impl WireEncode for CompositionOffsetBox {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "stsc_entry")]
+#[wire(name = "stsc_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.4")]
 pub struct StscEntry {
+    /// One-based index of the first chunk using this samples-per-chunk and sample-description run.
     pub first_chunk: NonZeroU32,
+    /// Number of consecutive samples stored in each chunk covered by this run.
     pub samples_per_chunk: u32,
+    /// One-based index into the track's `stsd` sample description table for samples in these chunks.
     pub sample_description_index: NonZeroU32,
 }
 
@@ -267,12 +286,17 @@ impl WireInspect for StscEntry {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.4 `SampleToChunkBox` (`stsc` FullBox payload).
+/// `SampleToChunkBox` (`stsc` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stsc")]
-#[wire_transient(entry_count)]
+#[wire(name = "stsc", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.4")]
+#[wire_transient(
+    entry_count,
+    doc = "Number of sample-to-chunk run entries following this count."
+)]
 pub struct SampleToChunkBox {
+    /// Version and flags for the table mapping chunk ranges to sample counts and description indices.
     pub full_header: FullBoxHeader,
+    /// Chunk-run entries indexed from zero mapping consecutive chunks to sample counts and `stsd` descriptions.
     pub entries: Vec<StscEntry>,
 }
 
@@ -339,13 +363,25 @@ pub enum SampleSizeMode {
     Variable(Vec<u32>),
 }
 
-/// ISO/IEC 14496-12 §8.7.3.2 `SampleSizeBox` (`stsz` FullBox payload).
+/// `SampleSizeBox` (`stsz` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stsz")]
-#[wire_transient(sample_size, unit = "bytes")]
-#[wire_transient(sample_count)]
-#[wire_transient(entry_size, unit = "bytes")]
+#[wire(name = "stsz", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.3.2")]
+#[wire_transient(
+    sample_size,
+    unit = "bytes",
+    doc = "Uniform byte size for every sample when non-zero, or 0 when individual sizes follow in `entry_size`."
+)]
+#[wire_transient(
+    sample_count,
+    doc = "Number of samples in the track, also the number of per-sample entries when the common sample size is zero."
+)]
+#[wire_transient(
+    entry_size,
+    unit = "bytes",
+    doc = "Per-sample byte size table indexed from zero in sample order, present only when `sample_size` is 0."
+)]
 pub struct SampleSizeBox {
+    /// Version and flags preceding the common sample size and any per-sample byte lengths.
     pub full_header: FullBoxHeader,
     #[wire(skip)]
     pub mode: SampleSizeMode,
@@ -454,15 +490,21 @@ impl WireEncode for SampleSizeBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.3.3 `CompactSampleSizeBox` (`stz2` FullBox payload).
+/// `CompactSampleSizeBox` (`stz2` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stz2")]
-#[wire_transient(padding)]
-#[wire_transient(reserved)]
-#[wire_transient(sample_count)]
+#[wire(name = "stz2", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.3.3")]
+#[wire_transient(
+    padding,
+    doc = "Trailing 4-bit zero padding in the final byte when `field_size` is 4 and `sample_count` is odd."
+)]
+#[wire_transient(reserved, doc = "Three reserved bytes preceding `field_size`.")]
+#[wire_transient(sample_count, doc = "Number of sample size entries in the table.")]
 pub struct CompactSampleSizeBox {
+    /// Version and flags before the compact sample size table. The field_size code selects the packing width.
     pub full_header: FullBoxHeader,
+    /// Number of bits per packed sample size, restricted to 4, 8 or 16.
     pub field_size: u8,
+    /// Per-sample byte sizes indexed from zero in sample order, stored as 4-bit nibbles (high nibble first), 8-bit, or 16-bit big-endian integers according to `field_size`.
     #[wire(unit = "bytes")]
     pub sample_sizes: Vec<u16>,
 }
@@ -586,12 +628,17 @@ impl WireEncode for CompactSampleSizeBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.5 `ChunkOffsetBox` (`stco` 32-bit or `co64` 64-bit).
+/// `ChunkOffsetBox` (`stco` 32-bit or `co64` 64-bit).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "chunk_offset_box")]
-#[wire_transient(entry_count)]
+#[wire(name = "chunk_offset_box", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.5")]
+#[wire_transient(
+    entry_count,
+    doc = "Number of chunk offset entries following this count."
+)]
 pub struct ChunkOffsetBox {
+    /// Version and flags preceding the chunk offsets. The box type selects 32-bit stco or 64-bit co64 entries.
     pub full_header: FullBoxHeader,
+    /// Byte offsets from the start of the file to each chunk, indexed from zero in chunk order, encoded as 32-bit in `stco` or 64-bit in `co64`.
     #[wire(hex)]
     pub offsets: Vec<u64>,
 }
@@ -668,13 +715,21 @@ impl ChunkOffsetBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.6.2 `SyncSampleBox` (`stss` FullBox payload, 1-based sample numbers).
+/// `SyncSampleBox` (`stss` FullBox payload, 1-based sample numbers).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stss")]
-#[wire_transient(entry_count)]
-#[wire_scope(entry)]
+#[wire(name = "stss", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.2")]
+#[wire_transient(
+    entry_count,
+    doc = "Number of sync sample entries following this count."
+)]
+#[wire_scope(
+    entry,
+    doc = "Sync sample table entry indexed from zero in ascending sample order."
+)]
 pub struct SyncSampleBox {
+    /// Version and flags preceding the list of one-based sync sample numbers.
     pub full_header: FullBoxHeader,
+    /// One-based sample numbers identifying sync samples that can serve as random access points.
     pub sample_numbers: Vec<NonZeroU32>,
 }
 

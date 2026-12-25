@@ -45,18 +45,56 @@ impl AlphaLayout {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
-#[wire_transient(escape)]
-#[wire_transient(delta)]
-#[wire_transient(abs_minus_one)]
-#[wire_transient(sign)]
-#[wire_transient(single)]
-#[wire_transient(short_run)]
-#[wire_transient(long_run)]
-#[wire_transient(zero_bit)]
-#[wire_transient(trailing_byte)]
-#[wire_scope(data)]
-#[wire_scope(entry)]
-#[wire_scope(padding_bit)]
+#[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.3.3", semantics = "6.3.3", semantics = "7.1.2")]
+#[wire_transient(
+    escape,
+    doc = "Selects a full-precision modular difference instead of a short signed difference."
+)]
+#[wire_transient(
+    delta,
+    doc = "Full-width difference added to the preceding alpha value modulo the sample range."
+)]
+#[wire_transient(
+    abs_minus_one,
+    doc = "Magnitude of the short alpha difference minus one."
+)]
+#[wire_transient(
+    sign,
+    doc = "Indicates subtraction of the short difference magnitude when set."
+)]
+#[wire_transient(
+    single,
+    table = "Table 12",
+    doc = "A set bit assigns the new alpha value to a single sample."
+)]
+#[wire_transient(
+    short_run,
+    table = "Table 12",
+    doc = "Four-bit run length minus one, with zero introducing the long form."
+)]
+#[wire_transient(
+    long_run,
+    table = "Table 12",
+    doc = "Eleven-bit run length minus one for a run of at least seventeen samples."
+)]
+#[wire_transient(
+    zero_bit,
+    doc = "A zero bit aligning the end of the alpha data to an octet boundary."
+)]
+#[wire_transient(
+    trailing_byte,
+    local,
+    doc = "Unexpected complete byte beyond the aligned end of the alpha samples."
+)]
+#[wire_scope(data, doc = "Run-length coded alpha values for one slice.")]
+#[wire_scope(
+    entry,
+    doc = "A change in alpha value followed by its repetition count."
+)]
+#[wire_scope(
+    padding_bit,
+    doc = "One position in the zero padding to the next byte boundary."
+)]
 pub struct AlphaSamples {
     #[wire(skip)]
     pub samples: Vec<u16>,

@@ -18,25 +18,57 @@ impl TrackHeaderFlags {
     pub const IN_PREVIEW: u32 = 0x0000_0004;
 }
 
-/// ISO/IEC 14496-12 §8.3.2 `TrackHeaderBox` (`tkhd` FullBox payload).
+/// `TrackHeaderBox` (`tkhd` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "tkhd")]
-#[wire_transient(reserved_32)]
-#[wire_transient(reserved_64)]
-#[wire_transient(reserved_16)]
-#[wire_computed(width_px, unit = "px")]
-#[wire_computed(height_px, unit = "px")]
+#[wire(name = "tkhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.3.2")]
+#[wire_transient(
+    reserved_32,
+    doc = "4-byte reserved zero field between track_id and duration."
+)]
+#[wire_transient(
+    reserved_64,
+    doc = "8-byte reserved zero field between duration and layer."
+)]
+#[wire_transient(
+    reserved_16,
+    doc = "2-byte reserved zero field between volume and matrix."
+)]
+#[wire_computed(
+    width_px,
+    unit = "px",
+    doc = "Integer part of the declared 16.16 display width."
+)]
+#[wire_computed(
+    height_px,
+    unit = "px",
+    doc = "Integer part of the declared 16.16 display height."
+)]
 pub struct TrackHeaderBox {
+    /// Version 0 uses 32-bit times and duration, version 1 uses 64 bits. Flags 1, 2 and 4 mark enabled, in-movie and in-preview tracks.
     pub full_header: FullBoxHeader,
+    /// Track creation time relative to the 1904 epoch.
+    #[wire(unit = "seconds")]
     pub creation_time: u64,
+    /// Most recent track modification relative to the 1904 epoch.
+    #[wire(unit = "seconds")]
     pub modification_time: u64,
+    /// Identifier of this track within the movie.
+    #[wire(
+        constraint = "8.3.2",
+        note = "Must be nonzero and unique within the movie."
+    )]
     pub track_id: u32,
-    #[wire(unit = "ticks")]
+    /// Track presentation duration in the movie timescale, after edits.
+    #[wire(unit = "ticks", semantics = "8.3.2")]
     pub duration: u64,
+    /// Front-to-back ordering of visual tracks. Lower values are closer.
     pub layer: i16,
+    /// Nonzero values group tracks that are alternatives for playback.
     pub alternate_group: i16,
+    /// Audio volume as a signed 8.8 fixed-point number.
     #[wire(hex)]
     pub volume: i16,
+    /// Transformation from track coordinates to movie coordinates.
     #[wire(hex)]
     pub matrix: [i32; 9],
     /// Fixed-point 16.16 display width.

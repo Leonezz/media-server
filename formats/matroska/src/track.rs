@@ -52,23 +52,84 @@ pub struct Audio {
 }
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::RFC9559, syntax = "5.1.4.1")]
 #[wire(name = "matroska_track")]
-#[wire_transient(track_number)]
-#[wire_transient(track_uid)]
-#[wire_transient(track_type)]
-#[wire_transient(codec_id)]
-#[wire_transient(codec_private)]
-#[wire_scope(content_encodings)]
-#[wire_transient(name)]
-#[wire_transient(language)]
-#[wire_transient(language_bcp47)]
-#[wire_transient(flag_lacing)]
-#[wire_transient(default_duration)]
-#[wire_transient(track_timestamp_scale)]
-#[wire_transient(codec_delay)]
-#[wire_transient(seek_pre_roll)]
-#[wire_scope(video)]
-#[wire_scope(audio)]
+#[wire_transient(
+    track_number,
+    semantics = "5.1.4.1.1",
+    doc = "Positive number used by blocks to select this track within the Segment."
+)]
+#[wire_transient(
+    track_uid,
+    semantics = "5.1.4.1.2",
+    doc = "Persistent identifier for this track across remuxing operations."
+)]
+#[wire_transient(
+    track_type,
+    semantics = "5.1.4.1.3",
+    doc = "Class of media carried by the track, such as video, audio or subtitles."
+)]
+#[wire_transient(
+    codec_id,
+    semantics = "5.1.4.1.21",
+    doc = "Registered codec identifier that determines how to interpret the track data."
+)]
+#[wire_transient(
+    codec_private,
+    semantics = "5.1.4.1.22",
+    doc = "Codec-specific initialization bytes for the track."
+)]
+#[wire_scope(
+    content_encodings,
+    semantics = "5.1.4.1.31",
+    doc = "Ordered transformations applied to track data, such as compression or encryption."
+)]
+#[wire_transient(name, semantics = "5.1.4.1.18", doc = "Human-readable track name.")]
+#[wire_transient(
+    language,
+    semantics = "5.1.4.1.19",
+    doc = "Legacy Matroska language identifier, superseded by LanguageBCP47 when present."
+)]
+#[wire_transient(
+    language_bcp47,
+    semantics = "5.1.4.1.20",
+    doc = "BCP 47 language tag for the track."
+)]
+#[wire_transient(
+    flag_lacing,
+    semantics = "5.1.4.1.12",
+    doc = "Whether a block of this track may contain multiple laced frames."
+)]
+#[wire_transient(
+    default_duration,
+    semantics = "5.1.4.1.13",
+    doc = "Nominal duration of a frame in nanoseconds."
+)]
+#[wire_transient(
+    track_timestamp_scale,
+    semantics = "5.1.4.1.15",
+    doc = "Multiplier converting Track Ticks to Segment Ticks."
+)]
+#[wire_transient(
+    codec_delay,
+    semantics = "5.1.4.1.25",
+    doc = "Codec-inherent delay in nanoseconds subtracted from the frame timestamp."
+)]
+#[wire_transient(
+    seek_pre_roll,
+    semantics = "5.1.4.1.26",
+    doc = "Nanoseconds of data to decode before presenting at a seek target."
+)]
+#[wire_scope(
+    video,
+    semantics = "5.1.4.1.28",
+    doc = "Image geometry, display and colour properties of a video track."
+)]
+#[wire_scope(
+    audio,
+    semantics = "5.1.4.1.29",
+    doc = "Sampling and channel properties of an audio track."
+)]
 struct Fields;
 
 pub(super) fn track(c: &mut impl ByteCursor, max: u8) -> Result<Track> {
@@ -136,16 +197,53 @@ pub(super) fn track(c: &mut impl ByteCursor, max: u8) -> Result<Track> {
 }
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::RFC9559, syntax = "5.1.4.1.28")]
 #[wire(name = "matroska_video")]
-#[wire_transient(pixel_width)]
-#[wire_transient(pixel_height)]
-#[wire_transient(alpha_mode)]
-#[wire_scope(colour)]
-#[wire_transient(matrix_coefficients)]
-#[wire_transient(transfer_characteristics)]
-#[wire_transient(primaries)]
-#[wire_transient(range)]
-#[wire_transient(bits_per_channel)]
+#[wire_transient(
+    pixel_width,
+    semantics = "5.1.4.1.28.6",
+    doc = "Encoded video width in pixels before cropping."
+)]
+#[wire_transient(
+    pixel_height,
+    semantics = "5.1.4.1.28.7",
+    doc = "Encoded video height in pixels before cropping."
+)]
+#[wire_transient(
+    alpha_mode,
+    semantics = "5.1.4.1.28.4",
+    doc = "Indicates whether supplementary block data can carry an alpha channel."
+)]
+#[wire_scope(
+    colour,
+    semantics = "5.1.4.1.28.16",
+    doc = "Colour representation and mastering information for the video."
+)]
+#[wire_transient(
+    matrix_coefficients,
+    semantics = "5.1.4.1.28.17",
+    doc = "Matrix used to derive luma and chroma from the colour components."
+)]
+#[wire_transient(
+    transfer_characteristics,
+    semantics = "5.1.4.1.28.26",
+    doc = "Transfer function relating colour values to the underlying light intensity."
+)]
+#[wire_transient(
+    primaries,
+    semantics = "5.1.4.1.28.27",
+    doc = "Chromaticities of the colour primaries and the reference white point."
+)]
+#[wire_transient(
+    range,
+    semantics = "5.1.4.1.28.25",
+    doc = "Code identifying the range of sample values, including broadcast and full range."
+)]
+#[wire_transient(
+    bits_per_channel,
+    semantics = "5.1.4.1.28.18",
+    doc = "Number of bits per colour channel, with zero denoting unspecified depth."
+)]
 struct Picture;
 
 fn video(c: &mut impl ByteCursor, max: u8) -> Result<Video> {
@@ -200,11 +298,28 @@ fn colour(c: &mut impl ByteCursor, max: u8) -> Result<Colour> {
 }
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::RFC9559, syntax = "5.1.4.1.29")]
 #[wire(name = "matroska_audio")]
-#[wire_transient(sampling_frequency)]
-#[wire_transient(output_sampling_frequency)]
-#[wire_transient(channels)]
-#[wire_transient(bit_depth)]
+#[wire_transient(
+    sampling_frequency,
+    semantics = "5.1.4.1.29.1",
+    doc = "Sampling frequency of the encoded audio in hertz."
+)]
+#[wire_transient(
+    output_sampling_frequency,
+    semantics = "5.1.4.1.29.2",
+    doc = "Output sampling frequency in hertz after any codec-specific reconstruction."
+)]
+#[wire_transient(
+    channels,
+    semantics = "5.1.4.1.29.3",
+    doc = "Number of channels in the audio track."
+)]
+#[wire_transient(
+    bit_depth,
+    semantics = "5.1.4.1.29.4",
+    doc = "Number of significant bits per audio sample."
+)]
 struct Sound;
 
 fn audio(c: &mut impl ByteCursor, max: u8) -> Result<Audio> {

@@ -9,8 +9,15 @@ use super::{
 };
 
 #[derive(WireSchema)]
-#[wire_transient(trailing_one_bit)]
-#[wire_transient(padding_zero_bits)]
+#[wire(spec = media_standards::AV1, syntax = "8.2")]
+#[wire_transient(
+    trailing_one_bit,
+    doc = "Mandatory one bit marking the end of the arithmetic-coded tile data."
+)]
+#[wire_transient(
+    padding_zero_bits,
+    doc = "Zero bits padding the rest of the tile buffer after the trailing stop bit."
+)]
 struct End;
 
 struct RangeDecoder<'a> {

@@ -12,16 +12,26 @@ use crate::{
     header::{FullBoxHeader, RawBox, decode_child_boxes, encode_box, finish_exact_sub},
 };
 
-/// ISO/IEC 23001-7 §8.1 `ProtectionSystemSpecificHeaderBox` (`pssh` FullBox payload).
+/// `ProtectionSystemSpecificHeaderBox` (`pssh` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "pssh")]
-#[wire_transient(kid_count)]
-#[wire_transient(data_size)]
+#[wire(name = "pssh", spec = media_standards::ISO_23001_7_2023, syntax = "8.1")]
+#[wire_transient(
+    kid_count,
+    doc = "Number of 16-byte key identifiers in key_ids, present only in version 1."
+)]
+#[wire_transient(
+    data_size,
+    doc = "Byte length of the system-specific data payload that follows."
+)]
 pub struct ProtectionSystemSpecificHeaderBox {
+    /// FullBox version and flags. Version 0 omits key_ids, while version 1 includes kid_count and key_ids.
     pub full_header: FullBoxHeader,
+    /// 16-byte UUID identifying the content protection system that interprets data.
     #[wire(hex)]
     pub system_id: [u8; 16],
+    /// List of 16-byte content key identifiers (KIDs) referenced by this header, present only in version 1.
     pub key_ids: Vec<[u8; 16]>,
+    /// Protection-system-specific payload bytes of length data_size.
     pub data: Bytes,
 }
 
@@ -117,10 +127,11 @@ impl WireEncode for ProtectionSystemSpecificHeaderBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.12.2 `OriginalFormatBox` (`frma`).
+/// `OriginalFormatBox` (`frma`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "frma")]
+#[wire(name = "frma", spec = media_standards::ISO_14496_12_2022, syntax = "8.12.3")]
 pub struct OriginalFormatBox {
+    /// FourCC of the original unprotected sample entry format replaced by the protected sample entry.
     #[wire(fourcc)]
     pub data_format: FourCC,
 }
@@ -155,14 +166,18 @@ impl WireEncode for OriginalFormatBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.12.5 `SchemeTypeBox` (`schm` FullBox payload).
+/// `SchemeTypeBox` (`schm` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "schm")]
+#[wire(name = "schm", spec = media_standards::ISO_14496_12_2022, syntax = "8.12.6")]
 pub struct SchemeTypeBox {
+    /// FullBox version (must be 0) and flags. Bit 0 (0x000001) indicates that scheme_uri is present.
     pub full_header: FullBoxHeader,
+    /// FourCC identifying the protection scheme (for example, cenc or cbcs).
     #[wire(fourcc)]
     pub scheme_type: FourCC,
+    /// 32-bit scheme version number defined by scheme_type.
     pub scheme_version: u32,
+    /// Optional NUL-terminated UTF-8 URI for obtaining scheme support, present when flags bit 0 (0x000001) is set.
     pub scheme_uri: Option<String>,
 }
 
@@ -247,21 +262,40 @@ impl WireEncode for SchemeTypeBox {
     }
 }
 
-/// ISO/IEC 23001-7 §8.2 `TrackEncryptionBox` (`tenc` FullBox payload).
+/// `TrackEncryptionBox` (`tenc` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "tenc")]
-#[wire_transient(reserved)]
-#[wire_scope(pattern)]
-#[wire_transient(pattern_reserved)]
-#[wire_transient(constant_iv_size)]
+#[wire(name = "tenc", spec = media_standards::ISO_23001_7_2023, syntax = "8.2")]
+#[wire_transient(
+    reserved,
+    doc = "First reserved byte before the pattern byte (written as 0)."
+)]
+#[wire_scope(
+    pattern,
+    doc = "1-byte bitfield holding reserved bits in version 0 or the 4-bit crypt and skip pattern counts in version 1."
+)]
+#[wire_transient(
+    pattern_reserved,
+    doc = "8-bit reserved pattern byte present in version 0 in place of crypt and skip block counts."
+)]
+#[wire_transient(
+    constant_iv_size,
+    doc = "Byte length of default_constant_iv, present only when default_is_protected is 1 and default_per_sample_iv_size is 0."
+)]
 pub struct TrackEncryptionBox {
+    /// FullBox version and flags. Version 0 reserves the pattern byte, while version 1 enables 4-bit crypt and skip pattern fields.
     pub full_header: FullBoxHeader,
+    /// Number of 16-byte blocks encrypted per pattern cycle, taken from the upper nibble in version 1 and zero in version 0.
     pub default_crypt_byte_block: u8,
+    /// Number of 16-byte blocks left clear per pattern cycle, taken from the lower nibble in version 1 and zero in version 0.
     pub default_skip_byte_block: u8,
+    /// Selects protected (1) or clear (0) samples by default. Protected samples with a per-sample IV size of zero use a constant IV.
     pub default_is_protected: u8,
+    /// Default per-sample initialization vector length in bytes (typically 0, 8, or 16). 0 with default_is_protected == 1 selects default_constant_iv.
     pub default_per_sample_iv_size: u8,
+    /// 16-byte default content key identifier (KID) applied to protected samples in this track.
     #[wire(hex)]
     pub default_kid: [u8; 16],
+    /// Constant initialization vector of length constant_iv_size, present only when default_is_protected is 1 and default_per_sample_iv_size is 0.
     pub default_constant_iv: Option<Bytes>,
 }
 
@@ -374,14 +408,25 @@ impl WireEncode for TrackEncryptionBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.12.6 `SchemeInformationBox` (`schi`).
+/// `SchemeInformationBox` (`schi`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "schi")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
+#[wire(name = "schi", spec = media_standards::ISO_14496_12_2022, syntax = "8.12.7")]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry parsed sequentially inside schi."
+)]
+#[wire_scope(
+    box_header,
+    doc = "Standard box header delimiting a child box inside schi."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload byte range of a child box inside schi."
+)]
 pub struct SchemeInformationBox {
+    /// Optional TrackEncryptionBox (tenc) carrying default track encryption parameters.
     pub tenc: Option<TrackEncryptionBox>,
+    /// Additional or unrecognized child boxes inside schi preserved as raw headers and payloads.
     pub children: Vec<RawBox>,
 }
 
@@ -434,16 +479,29 @@ impl WireEncode for SchemeInformationBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.12.1 `ProtectionSchemeInfoBox` (`sinf`).
+/// `ProtectionSchemeInfoBox` (`sinf`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sinf")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
+#[wire(name = "sinf", spec = media_standards::ISO_14496_12_2022, syntax = "8.12.2")]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry parsed sequentially inside sinf."
+)]
+#[wire_scope(
+    box_header,
+    doc = "Standard box header delimiting a child box inside sinf."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload byte range of a child box inside sinf."
+)]
 pub struct ProtectionSchemeInfoBox {
+    /// Required OriginalFormatBox (frma) recording the original unprotected sample entry FourCC.
     pub frma: OriginalFormatBox,
+    /// Optional SchemeTypeBox (schm) identifying the protection scheme type, version, and URI.
     pub schm: Option<SchemeTypeBox>,
+    /// Optional SchemeInformationBox (schi) carrying scheme-specific child boxes such as tenc.
     pub schi: Option<SchemeInformationBox>,
+    /// Additional or unrecognized child boxes inside sinf preserved as raw headers and payloads.
     pub children: Vec<RawBox>,
 }
 
@@ -520,16 +578,22 @@ impl WireEncode for ProtectionSchemeInfoBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.8 `SampleAuxiliaryInformationSizesBox` (`saiz` FullBox payload).
+/// `SampleAuxiliaryInformationSizesBox` (`saiz` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "saiz")]
+#[wire(name = "saiz", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.8")]
 pub struct SampleAuxiliaryInformationSizesBox {
+    /// FullBox version (must be 0) and flags. Bit 0 (0x000001) indicates aux_info_type and aux_info_type_parameter are present.
     pub full_header: FullBoxHeader,
+    /// Optional FourCC identifying the sample auxiliary information type, present when flags bit 0 (0x000001) is set.
     #[wire(fourcc)]
     pub aux_info_type: Option<FourCC>,
+    /// Optional 32-bit qualifier for aux_info_type, present when flags bit 0 (0x000001) is set.
     pub aux_info_type_parameter: Option<u32>,
+    /// Uniform auxiliary information size in bytes per sample, or 0 when per-sample sizes are listed in sample_info_sizes.
     pub default_sample_info_size: u8,
+    /// Number of samples described by this box, and the entry count of sample_info_sizes when default_sample_info_size is 0.
     pub sample_count: u32,
+    /// Per-sample auxiliary information sizes in bytes, indexed by sample order, present only when default_sample_info_size is 0.
     pub sample_info_sizes: Vec<u8>,
 }
 
@@ -643,15 +707,22 @@ impl WireEncode for SampleAuxiliaryInformationSizesBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.9 `SampleAuxiliaryInformationOffsetsBox` (`saio` FullBox payload).
+/// `SampleAuxiliaryInformationOffsetsBox` (`saio` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "saio")]
-#[wire_transient(entry_count)]
+#[wire(name = "saio", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.9")]
+#[wire_transient(
+    entry_count,
+    doc = "Number of offset entries in offsets (1 for contiguous auxiliary data, or one per chunk or track run)."
+)]
 pub struct SampleAuxiliaryInformationOffsetsBox {
+    /// FullBox version and flags. Version 0 uses 32-bit offsets and version 1 uses 64-bit offsets, while bit 0 (0x000001) enables aux_info_type fields.
     pub full_header: FullBoxHeader,
+    /// Optional FourCC identifying the sample auxiliary information type, present when flags bit 0 (0x000001) is set.
     #[wire(fourcc)]
     pub aux_info_type: Option<FourCC>,
+    /// Optional 32-bit qualifier for aux_info_type, present when flags bit 0 (0x000001) is set.
     pub aux_info_type_parameter: Option<u32>,
+    /// Byte offsets to sample auxiliary information blocks (32-bit in v0, 64-bit in v1), file-relative in moov or relative to the fragment base data offset in traf.
     pub offsets: Vec<u64>,
 }
 
@@ -779,12 +850,15 @@ pub struct SampleEncryptionEntry {
     pub subsamples: Vec<SampleEncryptionSubsample>,
 }
 
-/// ISO/IEC 23001-7 §7.2 `SampleEncryptionBox` (`senc` FullBox payload).
+/// `SampleEncryptionBox` (`senc` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "senc")]
+#[wire(name = "senc", spec = media_standards::ISO_23001_7_2023, syntax = "7.2")]
 pub struct SampleEncryptionBox {
+    /// FullBox version (must be 0) and flags. Bit 1 (0x000002) indicates per-sample subsample encryption tables follow each IV in payload.
     pub full_header: FullBoxHeader,
+    /// Number of per-sample encryption entries packed sequentially inside payload.
     pub sample_count: u32,
+    /// Unparsed per-sample IVs and optional subsample clear/protected byte-count tables, requiring the track's per-sample IV size (from tenc) to split.
     pub payload: Bytes,
 }
 

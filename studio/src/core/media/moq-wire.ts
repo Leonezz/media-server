@@ -1,7 +1,7 @@
 /**
- * Zero-dependency browser wire codec for IETF MOQT (`draft-ietf-moq-transport` main branch),
- * MSF Catalog (`draft-ietf-moq-msf`), and LOC Container (`draft-ietf-moq-loc`),
- * byte-for-byte aligned with YAMS `formats/moq`.
+ * Browser wire codec for the current YAMS endpoint. Control framing, request
+ * IDs and counted parameters use QUIC integers. SETUP properties, names,
+ * SUBGROUP and LOC use MOQT draft-23 vi64, matching formats/moq.
  */
 
 import { moqDiscovery } from '../api-client.ts';
@@ -114,6 +114,38 @@ export function tryDecodeVarInt(
   return { value: val, bytesRead: len };
 }
 
+/** Leading-one length prefix, with a ninth octet for the full u64 range. */
+export function encodeVi64(value: number | bigint): Uint8Array {
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) throw new RangeError('Inexact vi64');
+  let v = BigInt(value);
+  if (v < 0n || v > 0xffff_ffff_ffff_ffffn) throw new RangeError('Invalid vi64');
+  let width = 1;
+  while (width < 9 && v >= 1n << BigInt(width * 7)) width++;
+  const out = new Uint8Array(width);
+  for (let i = width - 1; i >= 0; i--) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  out[0] |= (0xff << (9 - width)) & 0xff;
+  return out;
+}
+
+export function tryDecodeVi64(buf: Uint8Array, offset = 0): { value: bigint; bytesRead: number } | null {
+  if (offset >= buf.length) return null;
+  const first = buf[offset];
+  let width = 1;
+  for (let bit = 0x80; first & bit; bit >>= 1) width++;
+  if (offset + width > buf.length) return null;
+  let value = BigInt(first & (0xff >>> width));
+  for (let i = 1; i < width; i++) value = (value << 8n) | BigInt(buf[offset + i]);
+  return { value, bytesRead: width };
+}
+
+function safeNumber(value: bigint): number {
+  if (value > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError('MoQ value exceeds JS precision');
+  return Number(value);
+}
+
 export function concatBytes(...chunks: Uint8Array[]): Uint8Array {
   let total = 0;
   for (const c of chunks) total += c.length;
@@ -129,12 +161,8 @@ export function concatBytes(...chunks: Uint8Array[]): Uint8Array {
 const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder();
 
-export function encodeVarIntBytes(bytes: Uint8Array): Uint8Array {
-  return concatBytes(encodeVarInt(bytes.length), bytes);
-}
-
-export function encodeVarIntString(s: string): Uint8Array {
-  return encodeVarIntBytes(utf8Enc.encode(s));
+function vi64Bytes(bytes: Uint8Array): Uint8Array {
+  return concatBytes(encodeVi64(bytes.length), bytes);
 }
 
 export interface KvpEntry {
@@ -143,56 +171,60 @@ export interface KvpEntry {
   bytes?: Uint8Array;
 }
 
-export function encodeDeltaKvps(entries: KvpEntry[], withCountPrefix: boolean): Uint8Array {
+function encodeDeltaKvps(entries: KvpEntry[], layout: 'parameters' | 'properties'): Uint8Array {
+  if (entries.length > 128) throw new RangeError('Too many MoQ key-value pairs');
+  const encode = layout === 'parameters' ? encodeVarInt : encodeVi64;
   const sorted = [...entries].sort((a, b) => a.key - b.key);
   const parts: Uint8Array[] = [];
-  if (withCountPrefix) {
+  if (layout === 'parameters') {
     parts.push(encodeVarInt(sorted.length));
   }
   let prev = 0;
   for (const e of sorted) {
     const delta = e.key - prev;
     prev = e.key;
-    parts.push(encodeVarInt(delta));
+    parts.push(encode(delta));
     if (e.key % 2 === 0) {
-      parts.push(encodeVarInt(e.varint ?? 0));
+      parts.push(encode(e.varint ?? 0));
     } else {
-      parts.push(encodeVarIntBytes(e.bytes ?? new Uint8Array(0)));
+      const bytes = e.bytes ?? new Uint8Array(0);
+      if (bytes.length > 0xffff) throw new RangeError('MoQ property is too long');
+      parts.push(encode(bytes.length), bytes);
     }
   }
   return concatBytes(...parts);
 }
 
-export function decodeDeltaKvps(buf: Uint8Array): Map<number, bigint | Uint8Array> {
-  const out = new Map<number, bigint | Uint8Array>();
+function decodeProperties(buf: Uint8Array) {
+  const out = new Map<bigint, bigint | Uint8Array>();
   let pos = 0;
-  let prevKey = 0n;
+  const read = () => {
+    const field = tryDecodeVi64(buf, pos);
+    if (!field) throw new RangeError('Truncated MoQ property');
+    pos += field.bytesRead;
+    return field.value;
+  };
+  let key = 0n;
+  let count = 0;
   while (pos < buf.length) {
-    const d = tryDecodeVarInt(buf, pos);
-    if (!d) break;
-    pos += d.bytesRead;
-    const key = prevKey + d.value;
-    prevKey = key;
-    const kNum = Number(key);
+    if (++count > 128) throw new RangeError('Too many MoQ properties');
+    key += read();
+    if (key > 0xffff_ffff_ffff_ffffn) throw new RangeError('MoQ property key overflow');
+    const value = read();
     if ((key & 1n) === 0n) {
-      const v = tryDecodeVarInt(buf, pos);
-      if (!v) break;
-      pos += v.bytesRead;
-      out.set(kNum, v.value);
+      out.set(key, value);
     } else {
-      const lenVi = tryDecodeVarInt(buf, pos);
-      if (!lenVi) break;
-      pos += lenVi.bytesRead;
-      const bLen = Number(lenVi.value);
-      if (pos + bLen > buf.length) break;
-      out.set(kNum, buf.slice(pos, pos + bLen));
-      pos += bLen;
+      if (value > 0xffffn || value > BigInt(buf.length - pos)) throw new RangeError('Invalid MoQ property length');
+      const end = pos + Number(value);
+      out.set(key, buf.subarray(pos, end));
+      pos = end;
     }
   }
   return out;
 }
 
 export function encodeFramedControlMessage(msgType: number, payload: Uint8Array): Uint8Array {
+  if (payload.length > 0xffff) throw new RangeError('MoQ control message is too long');
   const typeBytes = encodeVarInt(msgType);
   const lenBytes = new Uint8Array([(payload.length >> 8) & 0xff, payload.length & 0xff]);
   return concatBytes(typeBytes, lenBytes, payload);
@@ -205,20 +237,18 @@ export function encodeSetupMessage(path: string): Uint8Array {
       { key: 0x02, varint: 128 },
       { key: 0x07, bytes: utf8Enc.encode('yams-studio-web/0.1.0') },
     ],
-    false,
+    'properties',
   );
   return encodeFramedControlMessage(MSG_SETUP, payload);
 }
 
-export function encodeNamespace(segments: string[]): Uint8Array {
-  return concatBytes(
-    encodeVarInt(segments.length),
-    ...segments.map((seg) => encodeVarIntString(seg)),
-  );
-}
-
 export function encodeFullTrackName(namespace: string[], trackName: string): Uint8Array {
-  return concatBytes(encodeNamespace(namespace), encodeVarIntString(trackName));
+  if (namespace.length > 32) throw new RangeError('Too many MoQ namespace fields');
+  const fields = [...namespace, trackName].map(s => utf8Enc.encode(s));
+  if (fields.some(field => !field.length) || fields.reduce((n, field) => n + field.length, 0) > 4096) {
+    throw new RangeError('Invalid MoQ track name');
+  }
+  return concatBytes(encodeVi64(namespace.length), ...fields.map(vi64Bytes));
 }
 
 export function encodePublishRequest(opts: {
@@ -250,7 +280,7 @@ export function encodeSubscribeRequest(opts: {
       { key: 0x20, varint: opts.priority ?? 32 },
       { key: 0x21, bytes: filterBytes },
     ],
-    true,
+    'parameters',
   );
   const body = concatBytes(
     encodeVarInt(opts.requestId),
@@ -260,6 +290,8 @@ export function encodeSubscribeRequest(opts: {
   return encodeFramedControlMessage(MSG_SUBSCRIBE, body);
 }
 
+const MAX_OBJECT_BYTES = 16 * 1024 * 1024;
+
 export function encodeSubgroupHeader(opts: {
   trackAlias: number;
   groupId: number;
@@ -267,13 +299,14 @@ export function encodeSubgroupHeader(opts: {
   hasProperties: boolean;
   endOfGroupOnFin: boolean;
 }): Uint8Array {
-  let flags = 0x10; // SUBGROUP_MARKER, SubgroupIdMode = Zero (0b00)
+  // Each Studio publisher opens the stream at the first object of subgroup zero.
+  let flags = 0x10 | 0x40;
   if (opts.hasProperties) flags |= 0x01;
   if (opts.endOfGroupOnFin) flags |= 0x08;
   return concatBytes(
-    encodeVarInt(flags),
-    encodeVarInt(opts.trackAlias),
-    encodeVarInt(opts.groupId),
+    encodeVi64(flags),
+    encodeVi64(opts.trackAlias),
+    encodeVi64(opts.groupId),
     new Uint8Array([opts.priority & 0xff]),
   );
 }
@@ -284,17 +317,19 @@ export function encodeSubgroupObject(opts: {
   properties: KvpEntry[];
   payload: Uint8Array;
 }): Uint8Array {
-  const parts: Uint8Array[] = [encodeVarInt(opts.objectIdDelta)];
+  if (!opts.hasProperties && opts.properties.length) throw new RangeError('Unexpected MoQ properties');
+  const parts: Uint8Array[] = [encodeVi64(opts.objectIdDelta)];
   if (opts.hasProperties) {
-    const propBody = opts.properties.length > 0 ? encodeDeltaKvps(opts.properties, false) : new Uint8Array(0);
-    parts.push(encodeVarIntBytes(propBody));
+    const propBody = encodeDeltaKvps(opts.properties, 'properties');
+    parts.push(vi64Bytes(propBody));
   }
-  parts.push(encodeVarInt(opts.payload.length));
+  parts.push(encodeVi64(opts.payload.length));
   if (opts.payload.length === 0) {
-    parts.push(encodeVarInt(0)); // ObjectStatus::Normal
+    parts.push(encodeVi64(0)); // ObjectStatus::Normal
   } else {
     parts.push(opts.payload);
   }
+  if (parts.reduce((len, part) => len + part.length, 0) > MAX_OBJECT_BYTES) throw new RangeError('MoQ object is too long');
   return concatBytes(...parts);
 }
 
@@ -302,7 +337,6 @@ export function encodeSubgroupObject(opts: {
 export class MoqStreamReader {
   private reader: ReadableStreamDefaultReader<Uint8Array>;
   private buf: Uint8Array = new Uint8Array(0);
-  private eof = false;
 
   constructor(readable: ReadableStream<Uint8Array>) {
     this.reader = readable.getReader();
@@ -320,138 +354,109 @@ export class MoqStreamReader {
           return { msgType: Number(tVi.value), payload };
         }
       }
-      if (this.eof) return null;
       if (!(await this.pullMore())) return null;
     }
   }
 
-  async readSubgroupHeader(): Promise<{
-    trackAlias: number;
-    groupId: number;
-    hasProperties: boolean;
-  } | null> {
+  async readSubgroupHeader() {
     for (;;) {
-      let pos = 0;
-      const flagsVi = tryDecodeVarInt(this.buf, pos);
-      if (flagsVi) {
-        pos += flagsVi.bytesRead;
-        const flags = Number(flagsVi.value);
-        const aliasVi = tryDecodeVarInt(this.buf, pos);
-        if (aliasVi) {
-          pos += aliasVi.bytesRead;
-          const groupVi = tryDecodeVarInt(this.buf, pos);
-          if (groupVi) {
-            pos += groupVi.bytesRead;
-            const subMode = (flags & 0x06) >> 1;
-            let ok = true;
-            if (subMode === 0x02) {
-              const subVi = tryDecodeVarInt(this.buf, pos);
-              if (!subVi) ok = false;
-              else pos += subVi.bytesRead;
-            }
-            const hasPrio = (flags & 0x20) === 0;
-            if (ok && (!hasPrio || pos + 1 <= this.buf.length)) {
-              if (hasPrio) pos += 1;
-              this.buf = this.buf.slice(pos);
-              return {
-                trackAlias: Number(aliasVi.value),
-                groupId: Number(groupVi.value),
-                hasProperties: (flags & 0x01) !== 0,
-              };
-            }
-          }
-        }
-      }
-      if (this.eof) return null;
+      const header = this.trySubgroupHeader();
+      if (header) return header;
       if (!(await this.pullMore())) return null;
     }
   }
 
-  async readSubgroupObject(hasProperties: boolean): Promise<{
-    objectIdDelta: number;
-    timestampUs: number | null;
-    timescale: number;
-    isKeyFrame: boolean;
-    payload: Uint8Array;
-  } | null> {
+  private trySubgroupHeader() {
+    const type = tryDecodeVi64(this.buf);
+    if (!type) return null;
+    const flags = safeNumber(type.value);
+    if (flags > 0x7f || !(flags & 0x10) || (flags & 6) === 6) throw new RangeError('Invalid MoQ subgroup flags');
+    let pos = type.bytesRead;
+    const alias = tryDecodeVi64(this.buf, pos);
+    if (!alias) return null;
+    pos += alias.bytesRead;
+    const group = tryDecodeVi64(this.buf, pos);
+    if (!group) return null;
+    pos += group.bytesRead;
+    if ((flags & 0x06) === 0x04) {
+      const subgroup = tryDecodeVi64(this.buf, pos);
+      if (!subgroup) return null;
+      pos += subgroup.bytesRead;
+    }
+    if (!(flags & 0x20)) pos++; // Explicit publisher priority
+    if (pos > this.buf.length) return null;
+    const trackAlias = safeNumber(alias.value);
+    const groupId = safeNumber(group.value);
+    this.buf = this.buf.subarray(pos);
+    return { trackAlias, groupId, hasProperties: (flags & 0x01) !== 0 };
+  }
+
+  async readSubgroupObject(hasProperties: boolean) {
     for (;;) {
-      let pos = 0;
-      const deltaVi = tryDecodeVarInt(this.buf, pos);
-      if (deltaVi) {
-        pos += deltaVi.bytesRead;
-        let propSlice: Uint8Array | null = null;
-        let ok = true;
-        if (hasProperties) {
-          const propLenVi = tryDecodeVarInt(this.buf, pos);
-          if (!propLenVi) {
-            ok = false;
-          } else {
-            pos += propLenVi.bytesRead;
-            const pLen = Number(propLenVi.value);
-            if (pos + pLen > this.buf.length) {
-              ok = false;
-            } else {
-              propSlice = this.buf.slice(pos, pos + pLen);
-              pos += pLen;
-            }
-          }
-        }
-        if (ok) {
-          const payLenVi = tryDecodeVarInt(this.buf, pos);
-          if (payLenVi) {
-            pos += payLenVi.bytesRead;
-            const payLen = Number(payLenVi.value);
-            if (payLen === 0) {
-              const stVi = tryDecodeVarInt(this.buf, pos);
-              if (stVi) {
-                pos += stVi.bytesRead;
-                this.buf = this.buf.slice(pos);
-                return {
-                  objectIdDelta: Number(deltaVi.value),
-                  timestampUs: null,
-                  timescale: LOC_MICROSECOND_TIMESCALE,
-                  isKeyFrame: false,
-                  payload: new Uint8Array(0),
-                };
-              }
-            } else if (pos + payLen <= this.buf.length) {
-              const payload = this.buf.slice(pos, pos + payLen);
-              pos += payLen;
-              this.buf = this.buf.slice(pos);
-
-              let timestampUs: number | null = null;
-              let timescale = LOC_MICROSECOND_TIMESCALE;
-              let isKeyFrame = false;
-              if (propSlice && propSlice.length > 0) {
-                const kvps = decodeDeltaKvps(propSlice);
-                const tsScale = kvps.get(LOC_PROP_TIMESCALE);
-                if (typeof tsScale === 'bigint' && tsScale > 0n) {
-                  timescale = Number(tsScale);
-                }
-                const tsRaw = kvps.get(LOC_PROP_TIMESTAMP);
-                if (typeof tsRaw === 'bigint') {
-                  timestampUs = Math.round((Number(tsRaw) * 1_000_000) / timescale);
-                }
-                const marking = kvps.get(LOC_PROP_VIDEO_FRAME_MARKING);
-                if (marking instanceof Uint8Array && marking.length >= 1) {
-                  isKeyFrame = (marking[0] & 0x20) !== 0;
-                }
-              }
-
-              return {
-                objectIdDelta: Number(deltaVi.value),
-                timestampUs,
-                timescale,
-                isKeyFrame,
-                payload,
-              };
-            }
-          }
-        }
-      }
-      if (this.eof) return null;
+      const object = this.trySubgroupObject(hasProperties);
+      if (object) return object;
       if (!(await this.pullMore())) return null;
     }
+  }
+
+  private trySubgroupObject(hasProperties: boolean) {
+    const delta = tryDecodeVi64(this.buf);
+    if (!delta) return null;
+    let pos = delta.bytesRead;
+    let properties: Uint8Array | undefined;
+    if (hasProperties) {
+      const length = tryDecodeVi64(this.buf, pos);
+      if (!length) return null;
+      pos += length.bytesRead;
+      const end = pos + safeNumber(length.value);
+      if (end > MAX_OBJECT_BYTES) throw new RangeError('MoQ properties are too long');
+      if (end > this.buf.length) return null;
+      properties = this.buf.subarray(pos, end);
+      pos = end;
+    }
+    const length = tryDecodeVi64(this.buf, pos);
+    if (!length) return null;
+    pos += length.bytesRead;
+    const end = pos + safeNumber(length.value);
+    if (end > MAX_OBJECT_BYTES) throw new RangeError('MoQ object is too long');
+    if (end > this.buf.length) return null;
+    let next = end;
+    if (length.value === 0n) {
+      const status = tryDecodeVi64(this.buf, pos);
+      if (!status) return null;
+      if (status.value !== 0n && (properties?.length || (status.value !== 3n && status.value !== 4n))) {
+        throw new RangeError('Invalid MoQ subgroup status');
+      }
+      next += status.bytesRead;
+      if (next > MAX_OBJECT_BYTES) throw new RangeError('MoQ object is too long');
+    }
+
+    let timestampUs: number | null = null;
+    let timescale = LOC_MICROSECOND_TIMESCALE;
+    let isKeyFrame = false;
+    if (properties?.length) {
+      const kvps = decodeProperties(properties);
+      const scale = kvps.get(BigInt(LOC_PROP_TIMESCALE));
+      if (typeof scale === 'bigint') {
+        if (!scale) throw new RangeError('Invalid LOC timescale');
+        timescale = safeNumber(scale);
+      }
+      const timestamp = kvps.get(BigInt(LOC_PROP_TIMESTAMP));
+      if (typeof timestamp === 'bigint') {
+        const divisor = BigInt(timescale);
+        timestampUs = safeNumber((timestamp * 1_000_000n + divisor / 2n) / divisor);
+      }
+      const marking = kvps.get(BigInt(LOC_PROP_VIDEO_FRAME_MARKING));
+      if (marking instanceof Uint8Array) {
+        if (!marking.length || marking.length > 4) throw new RangeError('Invalid LOC frame marking');
+        // The four-octet extension is opaque in formats/moq.
+        isKeyFrame = marking.length <= 3 && (marking[0] & 0x20) !== 0;
+      }
+    }
+    const objectIdDelta = safeNumber(delta.value);
+    const payload = this.buf.slice(pos, end);
+    this.buf = this.buf.subarray(next);
+    return { objectIdDelta, timestampUs, timescale, isKeyFrame, payload };
   }
 
   async cancel(): Promise<void> {
@@ -465,7 +470,7 @@ export class MoqStreamReader {
   private async pullMore(): Promise<boolean> {
     const { value, done } = await this.reader.read();
     if (done) {
-      this.eof = true;
+      if (this.buf.length) throw new RangeError('Truncated MoQ record');
       return false;
     }
     if (value && value.length > 0) {

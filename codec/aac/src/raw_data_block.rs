@@ -216,11 +216,19 @@ impl LcConfig {
     }
 }
 
-/// Stable scope for replacing a packet's first-element preview with the
-/// complete, context-dependent syntax over exactly the same bytes.
+/// Externally delimited AAC raw_data_block() unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "aac_raw_data_block")]
-#[wire_scope(elements)]
+#[wire(
+    name = "aac_raw_data_block",
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "4.4.2.1",
+    semantics = "4.5.2.1",
+    reference(spec = media_standards::ISO_13818_7_2004, clause = "8.2.1", role = syntax)
+)]
+#[wire_scope(
+    elements,
+    doc = "Stable container scope covering the syntactic elements of one raw_data_block(), replaceable with full decoded AAC syntax."
+)]
 pub struct RawDataBlockUnit(#[wire(skip)] pub RawDataBlockPrefix);
 
 impl RawDataBlockUnit {
@@ -246,19 +254,63 @@ impl WireDecode for RawDataBlockUnit {
     }
 }
 
+/// Leading syntax of an externally delimited AAC raw_data_block().
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "aac_raw_data_block")]
-#[wire_scope(first_element)]
-#[wire_transient(common_window)]
-#[wire_transient(ind_sw_cce_flag)]
-#[wire_transient(data_byte_align_flag)]
-#[wire_transient(count)]
-#[wire_transient(element_data_prefix)]
-#[wire_transient(byte_alignment)]
-#[wire_transient(coded_data)]
-#[wire_transient(trailing_data)]
+#[wire(
+    name = "aac_raw_data_block",
+    id = "aac_raw_data_block_prefix",
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "4.4.2.1",
+    semantics = "4.5.2.1",
+    reference(spec = media_standards::ISO_13818_7_2004, clause = "8.2.1", role = syntax)
+)]
+#[wire_scope(
+    first_element,
+    local,
+    doc = "First byte of the leading syntactic element in a raw data block."
+)]
+#[wire_transient(
+    common_window,
+    doc = "1-bit CPE flag indicating that both channels share one ics_info() and optional M/S stereo mask."
+)]
+#[wire_transient(
+    ind_sw_cce_flag,
+    clause = "4.6.8.3",
+    doc = "1-bit CCE flag indicating an independently switched (time-domain) coupling channel."
+)]
+#[wire_transient(
+    data_byte_align_flag,
+    doc = "1-bit DSE flag indicating byte alignment before ancillary data bytes."
+)]
+#[wire_transient(
+    count,
+    unit = "bytes",
+    doc = "4-bit FIL byte count (15 signals an 8-bit esc_count extension)."
+)]
+#[wire_transient(
+    element_data_prefix,
+    local,
+    doc = "First element payload bit at the end of the leading byte."
+)]
+#[wire_transient(
+    byte_alignment,
+    doc = "5 alignment bits following a leading ID_END (7) element in the first byte."
+)]
+#[wire_transient(
+    coded_data,
+    local,
+    doc = "Remaining coded bytes of raw_data_block() following its first byte."
+)]
+#[wire_transient(
+    trailing_data,
+    local,
+    doc = "Trailing bytes present after a leading ID_END element and its byte alignment."
+)]
 pub struct RawDataBlockPrefix {
+    /// 3-bit syntactic element identifier selecting the leading element type.
+    #[wire(note = "0=SCE, 1=CPE, 2=CCE, 3=LFE, 4=DSE, 5=PCE, 6=FIL, 7=END.")]
     id_syn_ele: u8,
+    /// 4-bit instance tag identifying this channel, data, or program-config element within its type.
     pub element_instance_tag: Option<u8>,
 }
 
@@ -401,7 +453,14 @@ mod tests {
             } else {
                 "coded_data"
             };
-            assert_eq!(tree.find_by_path(rest).unwrap().span.byte_range(), 1..3);
+            let remainder = tree.find_by_path(rest).unwrap();
+            assert_eq!(remainder.span.byte_range(), 1..3);
+            assert!(remainder.semantics().refs().next().is_none());
+            assert!(
+                id.semantics()
+                    .refs()
+                    .any(|r| r.spec == &media_standards::ISO_14496_3_2019)
+            );
         }
         let empty = RawDataBlockPrefix::inspect_slice(&[]);
         assert!(RawDataBlockPrefix::decode_exact(&[][..]).is_err());

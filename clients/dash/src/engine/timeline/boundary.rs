@@ -323,7 +323,11 @@ pub(super) fn frame_ticks(source: &Selection<'_>) -> u64 {
 
     let codec = rep.codecs.as_deref().or(aset.codecs.as_deref());
     let codec_lc = codec.map(str::to_ascii_lowercase);
-    let sampling_rate = rep.audio_sampling_rate.or(aset.audio_sampling_rate);
+    // Use the fastest declared rate for the strictest frame-rounding bound.
+    let sampling_rate = rep
+        .audio_sampling_rate
+        .or(aset.audio_sampling_rate)
+        .map(|rate| rate.maximum());
     if codec_lc.as_deref() == Some("ac-3") {
         // Each AC-3 sync frame carries six 256-sample blocks. A template's
         // timescale can differ from the sample rate (e.g. milliseconds).

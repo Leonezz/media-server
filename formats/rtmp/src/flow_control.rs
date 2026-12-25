@@ -6,8 +6,8 @@ use std::cmp::min;
 use crate::{
     chunk::{self, errors::ChunkMessageResult},
     protocol_control::{
-        AbortMessage, Acknowledgement, ProtocolControlMessage, SetChunkSize,
-        SetPeerBandWidthLimitType, SetPeerBandwidth, WindowAckSize,
+        AbortMessage, Acknowledgement, ProtocolControlMessage, SetPeerBandWidthLimitType,
+        SetPeerBandwidth, WindowAckSize,
     },
 };
 
@@ -40,10 +40,10 @@ impl RtmpFlowControl {
         writer: &mut chunk::writer::Writer,
     ) -> ChunkMessageResult<()> {
         match msg {
-            ProtocolControlMessage::SetChunkSize(SetChunkSize { chunk_size }) => {
-                let effective = (chunk_size & 0x7FFF_FFFF).max(1);
+            ProtocolControlMessage::SetChunkSize(size) => {
+                let effective = size.effective()?;
                 self.in_chunk_size = effective;
-                let _ = reader.set_chunk_size(effective as usize);
+                reader.set_chunk_size(effective as usize);
             }
             ProtocolControlMessage::Abort(AbortMessage { chunk_stream_id }) => {
                 reader.abort_chunk_message(chunk_stream_id);

@@ -564,7 +564,9 @@ mod tests {
         role: super::super::FieldRole::Scope,
         display: super::super::DisplayHint::Default,
         unit: None,
-        doc: None,
+        key: "test/test@1",
+        semantics: &crate::Semantics::NONE,
+        owner: None,
     };
 
     #[test]

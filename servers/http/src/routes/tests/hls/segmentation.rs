@@ -666,7 +666,7 @@ async fn assert_low_fps_timeline(missing: Option<u64>) {
             .media_presentation_duration
             .unwrap()
             .as_secs_f64(),
-        11.88
+        Some(11.88)
     );
 
     // Inspect actual sample counts as well as the HLS and DASH declarations.

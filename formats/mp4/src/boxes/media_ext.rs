@@ -34,18 +34,49 @@ pub enum ColourType {
     },
 }
 
-/// ISO/IEC 14496-12 §12.1.5 `ColourInformationBox` (`colr`).
+/// `ColourInformationBox` (`colr`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "colr")]
-#[wire_transient(colour_type)]
-#[wire_transient(colour_primaries)]
-#[wire_transient(transfer_characteristics)]
-#[wire_transient(matrix_coefficients)]
-#[wire_scope(nclx_flags)]
-#[wire_transient(full_range_flag)]
-#[wire_transient(reserved)]
-#[wire_transient(icc_profile)]
-#[wire_transient(unknown_payload)]
+#[wire(name = "colr", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.5")]
+#[wire_transient(
+    colour_type,
+    reference(spec = media_standards::QTFF, role = syntax),
+    doc = "Four-character colour type selecting a coded description (`nclx` or QuickTime `nclc`) or an ICC profile (`rICC` or `prof`)."
+)]
+#[wire_transient(
+    colour_primaries,
+    reference(spec = media_standards::QTFF, role = syntax),
+    doc = "Chromaticity coordinates code for `nclx` or `nclc` colour information."
+)]
+#[wire_transient(
+    transfer_characteristics,
+    reference(spec = media_standards::QTFF, role = syntax),
+    doc = "Opto-electronic transfer function code for `nclx` or `nclc` colour information."
+)]
+#[wire_transient(
+    matrix_coefficients,
+    reference(spec = media_standards::QTFF, role = syntax),
+    doc = "Matrix coefficients code used to derive luma and chroma signals for `nclx` or `nclc` colour information."
+)]
+#[wire_scope(
+    nclx_flags,
+    doc = "Bit-packed byte holding the `nclx` full-range flag and trailing reserved bits."
+)]
+#[wire_transient(
+    full_range_flag,
+    doc = "One-bit `nclx` flag indicating full-range luma and chroma values when set, or limited range when clear."
+)]
+#[wire_transient(
+    reserved,
+    doc = "Seven trailing reserved bits in the `nclx` flags byte."
+)]
+#[wire_transient(
+    icc_profile,
+    doc = "Remaining bytes carrying the restricted (`rICC`) or unrestricted (`prof`) ICC colour profile payload."
+)]
+#[wire_transient(
+    unknown_payload,
+    doc = "Remaining unparsed payload bytes for an unrecognized colour type."
+)]
 pub struct ColourInformationBox {
     #[wire(skip)]
     pub colour_type: ColourType,
@@ -153,17 +184,25 @@ impl WireEncode for ColourInformationBox {
     }
 }
 
-/// ISO/IEC 14496-12 §12.1.4 `CleanApertureBox` (`clap`).
+/// `CleanApertureBox` (`clap`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "clap")]
+#[wire(name = "clap", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.4")]
 pub struct CleanApertureBox {
+    /// Numerator of the rational clean aperture width in pixels.
     pub clean_aperture_width_n: u32,
+    /// Denominator of the rational clean aperture width.
     pub clean_aperture_width_d: u32,
+    /// Numerator of the rational clean aperture height in pixels.
     pub clean_aperture_height_n: u32,
+    /// Denominator of the rational clean aperture height.
     pub clean_aperture_height_d: u32,
+    /// Signed numerator of the rational horizontal offset from the image center to the clean aperture center in pixels.
     pub horiz_off_n: i32,
+    /// Denominator of the rational horizontal offset.
     pub horiz_off_d: u32,
+    /// Signed numerator of the rational vertical offset from the image center to the clean aperture center in pixels.
     pub vert_off_n: i32,
+    /// Denominator of the rational vertical offset.
     pub vert_off_d: u32,
 }
 
@@ -213,9 +252,11 @@ impl WireEncode for CleanApertureBox {
 
 /// CTA-861.3 / ISO BMFF `ContentLightLevelBox` (`clli`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "clli")]
+#[wire(name = "clli", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.6")]
 pub struct ContentLightLevelBox {
+    /// Maximum light level of any single pixel in the content, in candelas per square meter (cd/m2).
     pub max_content_light_level: u16,
+    /// Maximum frame-average light level across the content, in candelas per square meter (cd/m2).
     pub max_pic_average_light_level: u16,
 }
 
@@ -253,11 +294,15 @@ impl WireEncode for ContentLightLevelBox {
 
 /// SMPTE ST 2086 / CTA-861.3 `MasteringDisplayColourVolumeBox` (`mdcv`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "mdcv")]
+#[wire(name = "mdcv", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.7")]
 pub struct MasteringDisplayColourVolumeBox {
+    /// Three CIE 1931 (x, y) mastering display primary coordinates, stored as six sequential values in units of 0.00002.
     pub display_primaries: [(u16, u16); 3],
+    /// Mastering display white point CIE 1931 (x, y) coordinates, stored as two sequential values in units of 0.00002.
     pub white_point: (u16, u16),
+    /// Nominal maximum display mastering luminance in units of 0.0001 cd/m2.
     pub max_display_mastering_luminance: u32,
+    /// Nominal minimum display mastering luminance in units of 0.0001 cd/m2.
     pub min_display_mastering_luminance: u32,
 }
 
@@ -321,11 +366,20 @@ impl WireEncode for MasteringDisplayColourVolumeBox {
     }
 }
 
-/// QuickTime / ISO extension `FieldHandlingBox` (`fiel`).
+/// Apple QuickTime File Format `fiel` (Field/Detail) video sample description extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "fiel")]
+#[wire(
+    name = "fiel",
+    reference(spec = media_standards::QUICKTIME, role = syntax)
+)]
 pub struct FieldHandlingBox {
+    /// Number of fields per video frame (`1` for progressive scan, `2` for interlaced two-field video).
+    #[wire(note = "1 for progressive scan; 2 for interlaced two-field video.")]
     pub field_count: u8,
+    /// Interlaced field storage and display ordering detail (`0` when progressive; `1`, `6`, `9`, or `14` when interlaced).
+    #[wire(
+        note = "0 for progressive; for interlaced: 1 (top displayed first, top stored first), 6 (bottom displayed first, bottom stored first), 9 (bottom displayed first, top stored first), 14 (top displayed first, bottom stored first)."
+    )]
     pub field_ordering: u8,
 }
 
@@ -363,10 +417,13 @@ impl WireEncode for FieldHandlingBox {
 
 /// Speaker position entry inside `ChannelLayoutBox` (`chnl`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "chnl_position")]
+#[wire(name = "chnl_position", spec = media_standards::ISO_14496_12_2022, syntax = "12.2.4")]
 pub struct ChannelPosition {
+    /// CICP speaker position code. Value 126 signals explicit azimuth and elevation coordinates that follow.
     pub speaker_position: u8,
+    /// Signed horizontal speaker angle in degrees, present only when `speaker_position` is 126.
     pub azimuth: Option<i16>,
+    /// Signed vertical speaker angle in degrees, present only when `speaker_position` is 126.
     pub elevation: Option<i8>,
 }
 
@@ -390,15 +447,21 @@ impl WireInspect for ChannelPosition {
     }
 }
 
-/// ISO/IEC 14496-12 §12.2.4 `ChannelLayoutBox` (`chnl` FullBox payload).
+/// `ChannelLayoutBox` (`chnl` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "chnl")]
+#[wire(name = "chnl", spec = media_standards::ISO_14496_12_2022, syntax = "12.2.4")]
 pub struct ChannelLayoutBox {
+    /// Version and flags selecting the channel layout syntax.
     pub full_header: FullBoxHeader,
+    /// Bitmask selecting channel layout fields when bit 0 (`0x01`) is set and object count when bit 1 (`0x02`) is set.
     pub stream_structure: u8,
+    /// Channel layout code for a channel-based stream. Zero signals explicit positions, while a predefined layout uses a bitmap of omitted channels.
     pub defined_layout: Option<u8>,
+    /// Explicit speaker position entries indexed from zero, present when bit 0 of `stream_structure` is set and `defined_layout` is 0.
     pub positions: Vec<ChannelPosition>,
+    /// Bitmask of channels omitted from `defined_layout`, present when bit 0 of `stream_structure` is set and `defined_layout` is non-zero.
     pub omitted_channels_map: Option<u64>,
+    /// Number of audio objects in the stream, present when bit 1 of `stream_structure` is set.
     pub object_count: Option<u8>,
 }
 
@@ -408,13 +471,7 @@ impl WireInspect for ChannelLayoutBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::CHNL,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::CHNL))?;
         let stream_structure = c.u8(f.stream_structure)?;
         let has_channels = (stream_structure & 0x01) != 0;
         let has_objects = (stream_structure & 0x02) != 0;
@@ -470,7 +527,7 @@ impl WireEncode for ChannelLayoutBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::CHNL)?;
         writer.write_u8(self.stream_structure);
         if (self.stream_structure & 0x01) != 0 {
             let layout = self.defined_layout.unwrap_or(0);

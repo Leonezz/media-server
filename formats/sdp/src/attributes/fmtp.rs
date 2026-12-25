@@ -5,10 +5,15 @@ use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 use crate::errors::SDPError;
 
 #[derive(Clone, WireSchema)]
-#[wire(name = "fmtp")]
-#[wire_transient(space)]
+#[wire(name = "fmtp", spec = media_standards::RFC8866, syntax = "6.15")]
+#[wire_transient(
+    space,
+    doc = "Single ASCII space separating the format identifier from the parameter string."
+)]
 pub struct FormatParameters {
+    /// Media format or RTP payload type within the enclosing media description to which these parameters apply.
     pub fmt: u8,
+    /// Format-specific parameter text bound to the referenced media format.
     pub params: String,
 }
 

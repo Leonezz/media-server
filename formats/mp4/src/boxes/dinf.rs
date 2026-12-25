@@ -22,11 +22,13 @@ fn decode_c_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(trimmed).into_owned()
 }
 
-/// ISO/IEC 14496-12 §8.7.2 `DataEntryUrlBox` (`url ` FullBox payload).
+/// `DataEntryUrlBox` (`url ` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "url ")]
+#[wire(name = "url ", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.2")]
 pub struct DataEntryUrlBox {
+    /// FullBox header (version 0). Flag bit 0x000001 indicates media data is in the same file.
     pub full_header: FullBoxHeader,
+    /// NUL-terminated UTF-8 URL of external media data, omitted when self-contained flag 0x000001 is set and payload is empty.
     pub location: String,
 }
 
@@ -107,12 +109,15 @@ impl WireEncode for DataEntryUrlBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.2 `DataEntryUrnBox` (`urn ` FullBox payload).
+/// `DataEntryUrnBox` (`urn ` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "urn ")]
+#[wire(name = "urn ", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.2")]
 pub struct DataEntryUrnBox {
+    /// FullBox header (version 0). Flag bit 0x000001 indicates media data is in the same file.
     pub full_header: FullBoxHeader,
+    /// NUL-terminated UTF-8 URN name identifying external media data, omitted when the payload is empty (self-contained).
     pub name: String,
+    /// Optional NUL-terminated UTF-8 location URL following the NUL-terminated name.
     pub location: String,
 }
 
@@ -210,9 +215,12 @@ impl WireEncode for DataEntryUrnBox {
 /// QuickTime media data reference of type alis. The alias record belongs
 /// to the platform file system and is never resolved while parsing media.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::QTFF)]
 #[wire(name = "alis")]
 pub struct DataEntryAliasBox {
+    /// Version and flags of the alias data reference, with bit zero set for media in the same file.
     pub full_header: FullBoxHeader,
+    /// Macintosh alias record identifying the file containing the referenced media data.
     pub record: Bytes,
 }
 
@@ -277,18 +285,29 @@ impl DataReferenceEntry {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.2 `DataReferenceBox` (`dref` FullBox payload).
+/// `DataReferenceBox` (`dref` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "dref")]
-#[wire_transient(entry_count)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_scope(alias)]
-#[wire_scope(url)]
-#[wire_scope(urn)]
-#[wire_transient(unknown_payload)]
+#[wire(name = "dref", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.2")]
+#[wire_transient(
+    entry_count,
+    doc = "32-bit count of data reference child boxes following this field."
+)]
+#[wire_scope(box_header, doc = "Header of the current data reference child box.")]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of the current data reference child box."
+)]
+#[wire_scope(alias, direct_only, spec = media_standards::QTFF, doc = "QuickTime alias data reference selecting the file that contains the media.")]
+#[wire_scope(url, doc = "Parsed 'url ' data entry payload when box_type is 'url '.")]
+#[wire_scope(urn, doc = "Parsed 'urn ' data entry payload when box_type is 'urn '.")]
+#[wire_transient(
+    unknown_payload,
+    doc = "Unparsed payload bytes of an unrecognized data reference entry box."
+)]
 pub struct DataReferenceBox {
+    /// Version and flags introducing the data reference table. The version is 0.
     pub full_header: FullBoxHeader,
+    /// Indexed data reference entries (0..entry_count) referenced by 1-based sample entry data_reference_index.
     pub entries: Vec<DataReferenceEntry>,
 }
 
@@ -307,13 +326,7 @@ impl WireInspect for DataReferenceBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::DREF,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::DREF))?;
         let entry_count = c.u32_be(f.entry_count)? as usize;
         let min_bytes = entry_count
             .checked_mul(8)
@@ -386,7 +399,7 @@ impl WireEncode for DataReferenceBox {
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         let count = u32::try_from(self.entries.len())
             .map_err(|_| Mp4FormatError::SizeOverflow("dref entry count"))?;
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::DREF)?;
         writer.write_u32_be(count);
         for entry in &self.entries {
             writer.write_slice(&entry.encode_box_bytes()?);
@@ -395,14 +408,24 @@ impl WireEncode for DataReferenceBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.1 `DataInformationBox` (`dinf`).
+/// `DataInformationBox` (`dinf`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "dinf")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(unknown_box)]
+#[wire(name = "dinf", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.1")]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry within the data information container."
+)]
+#[wire_scope(box_header, doc = "Header of the current child box within dinf.")]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of the current child box within dinf."
+)]
+#[wire_transient(
+    unknown_box,
+    doc = "Skipped payload bytes of an unrecognized or duplicate child box within dinf."
+)]
 pub struct DataInformationBox {
+    /// Required 'dref' child box declaring the locations of media data for the track.
     pub dref: DataReferenceBox,
 }
 

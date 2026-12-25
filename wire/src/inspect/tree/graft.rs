@@ -378,7 +378,9 @@ mod tests {
         role: FieldRole::Scope,
         display: DisplayHint::Default,
         unit: None,
-        doc: None,
+        key: "test/entries@1",
+        semantics: &crate::Semantics::NONE,
+        owner: None,
     };
     static FIELD_REF: FieldDescriptor = FIELD;
 

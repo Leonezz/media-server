@@ -16,8 +16,8 @@ use codec_common::audio::{Ac3Config, AudioConfig};
 use dash_formats::{
     mpd::Mpd,
     types::{
-        AdaptationSet, AudioChannelConfiguration, ContentType, IsoDuration, Latency, MpdType,
-        Period, Representation, SegmentTemplate, ServiceDescription, UtcTiming,
+        AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, ContentType, IsoDuration,
+        Latency, MpdType, Period, Representation, SegmentTemplate, ServiceDescription, UtcTiming,
     },
 };
 
@@ -191,7 +191,9 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
                 width: snap.init.video_dimensions.map(|(w, _)| w),
                 height: snap.init.video_dimensions.map(|(_, h)| h),
                 frame_rate: None,
-                audio_sampling_rate: ac3.map(Ac3Config::sample_rate),
+                audio_sampling_rate: ac3
+                    .map(Ac3Config::sample_rate)
+                    .map(AudioSamplingRate::Single),
                 audio_channel_configurations: ac3
                     .map(ac3_channel_configuration)
                     .into_iter()
@@ -434,7 +436,8 @@ mod tests {
         let mpd = build_mpd(entries, "");
         assert_eq!(mpd.mpd_type, MpdType::Static);
         assert_eq!(
-            mpd.media_presentation_duration.map(|d| d.as_secs_f64()),
+            mpd.media_presentation_duration
+                .and_then(|d| d.as_secs_f64()),
             Some(8.0)
         );
         let reps = &mpd.periods[0].adaptation_sets[0].representations;

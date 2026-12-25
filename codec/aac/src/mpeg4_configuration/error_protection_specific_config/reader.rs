@@ -1,59 +1,58 @@
-use wire_codec::{BitDecode, BitDecodeWith, BitRead};
+use wire_codec::{BitCursor, BitDecode, BitDecodeWith, BitRead, BitReadCursor};
 
 use crate::errors::AACCodecError;
 
 use super::{ErrorProtectionSpecificConfig, PredefinedSet, PredefinedSetClass};
 
-impl BitDecodeWith<(u8, u8)> for PredefinedSetClass {
-    type Error = AACCodecError;
-
-    fn decode_bits_with<R: BitRead + ?Sized>(
-        reader: &mut R,
+impl PredefinedSetClass {
+    fn decode_bits_cursor<C: BitCursor>(
+        reader: &mut C,
         header: (u8, u8),
-    ) -> Result<Self, Self::Error> {
+    ) -> Result<Self, AACCodecError> {
+        let f = &Self::F;
         let (interleave_type, number_of_concatenated_frame) = header;
-        let length_escape = reader.read_bit()?;
-        let rate_escape = reader.read_bit()?;
-        let crclen_escape = reader.read_bit()?;
+        let length_escape = reader.bit(f.length_escape)?;
+        let rate_escape = reader.bit(f.rate_escape)?;
+        let crclen_escape = reader.bit(f.crclen_escape)?;
         let concatenate_flag = if number_of_concatenated_frame != 1 {
-            Some(reader.read_bit()?)
+            Some(reader.bit(f.concatenate_flag)?)
         } else {
             None
         };
-        let fec_type = reader.read_u8(2)?;
+        let fec_type = reader.u8_bits(f.fec_type, 2)?;
         let termination_switch = if fec_type == 0 {
-            Some(reader.read_bit()?)
+            Some(reader.bit(f.termination_switch)?)
         } else {
             None
         };
         let interleave_switch = if interleave_type == 2 {
-            Some(reader.read_u8(2)?)
+            Some(reader.u8_bits(f.interleave_switch, 2)?)
         } else {
             None
         };
-        let class_optional = reader.read_bit()?;
+        let class_optional = reader.bit(f.class_optional)?;
         let number_of_bits_for_length = if length_escape {
-            Some(reader.read_u8(4)?)
+            Some(reader.u8_bits(f.number_of_bits_for_length, 4)?)
         } else {
             None
         };
         let class_length = if !length_escape {
-            Some(reader.read_u16(16)?)
+            Some(reader.u16_bits(f.class_length, 16)?)
         } else {
             None
         };
         let class_rate_7bits = if !rate_escape && fec_type != 0 {
-            Some(reader.read_u8(7)?)
+            Some(reader.u8_bits(f.class_rate_7bits, 7)?)
         } else {
             None
         };
         let class_rate_5bits = if !rate_escape && fec_type == 0 {
-            Some(reader.read_u8(5)?)
+            Some(reader.u8_bits(f.class_rate_5bits, 5)?)
         } else {
             None
         };
         let class_crclen = if !crclen_escape {
-            Some(reader.read_u8(5)?)
+            Some(reader.u8_bits(f.class_crclen, 5)?)
         } else {
             None
         };
@@ -75,60 +74,85 @@ impl BitDecodeWith<(u8, u8)> for PredefinedSetClass {
     }
 }
 
-impl BitDecodeWith<(u8, u8)> for PredefinedSet {
-    type Error = AACCodecError;
-
-    fn decode_bits_with<R: BitRead + ?Sized>(
-        reader: &mut R,
+impl PredefinedSet {
+    fn decode_bits_cursor<C: BitCursor>(
+        reader: &mut C,
         header: (u8, u8),
-    ) -> Result<Self, Self::Error> {
-        let number_of_class = reader.read_u8(6)?;
+    ) -> Result<Self, AACCodecError> {
+        let f = &Self::F;
+        let number_of_class = reader.u8_bits(f.number_of_class, 6)?;
         let mut class = Vec::with_capacity(number_of_class as usize);
-        for _ in 0..number_of_class {
-            class.push(PredefinedSetClass::decode_bits_with(reader, header)?);
+        for index in 0..number_of_class {
+            class.push(reader.scope_indexed(f.class, u32::from(index), |c| {
+                PredefinedSetClass::decode_bits_cursor(c, header)
+            })?);
         }
-        let class_reordered_output = reader.read_bit()?;
+        let class_reordered_output = reader.bit(f.class_reordered_output)?;
         let class_output_order = if class_reordered_output {
             let mut output_order = Vec::with_capacity(number_of_class as usize);
-            for _ in 0..number_of_class {
-                output_order.push(reader.read_u8(6)?);
+            for index in 0..number_of_class {
+                output_order.push(reader.scope_indexed(
+                    f.class_output_order,
+                    u32::from(index),
+                    |c| {
+                        c.try_map_bits(f.class_index, 6, |v| {
+                            if v >= u64::from(number_of_class) {
+                                return Err(AACCodecError::InvalidSyntax(
+                                    "invalid protection class index",
+                                ));
+                            }
+                            Ok(v as u8)
+                        })
+                    },
+                )?);
             }
             Some(output_order)
         } else {
             None
         };
         Ok(Self {
-            number_of_class,
             class,
-            class_reordered_output,
             class_output_order,
         })
     }
 }
 
-impl BitDecode for ErrorProtectionSpecificConfig {
-    type Error = AACCodecError;
-
-    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
-        let number_of_predefined_set = reader.read_u8(8)?;
-        let interleave_type = reader.read_u8(2)?;
-        let bit_stuffing = reader.read_u8(3)?;
-        let number_of_concatenated_frame = reader.read_u8(3)?;
+impl ErrorProtectionSpecificConfig {
+    pub(in crate::mpeg4_configuration) fn decode_bits_cursor<C: BitCursor>(
+        reader: &mut C,
+    ) -> Result<Self, AACCodecError> {
+        let f = &Self::F;
+        let number_of_predefined_set = reader.u8_bits(f.number_of_predefined_set, 8)?;
+        let interleave_type =
+            reader.try_map_bits(f.interleave_type, 2, |v| Self::check_interleave(v as u8))?;
+        let bit_stuffing = reader.u8_bits(f.bit_stuffing, 3)?;
+        let number_of_concatenated_frame =
+            reader.try_map_bits(f.number_of_concatenated_frame, 3, |v| {
+                Self::check_frame_count(v as u8)
+            })?;
         let mut predefined_sets = Vec::with_capacity(number_of_predefined_set as usize);
-        for _ in 0..number_of_predefined_set {
-            predefined_sets.push(PredefinedSet::decode_bits_with(
-                reader,
-                (interleave_type, number_of_concatenated_frame),
+        for index in 0..number_of_predefined_set {
+            predefined_sets.push(reader.scope_indexed(
+                f.predefined_sets,
+                u32::from(index),
+                |c| {
+                    PredefinedSet::decode_bits_cursor(
+                        c,
+                        (interleave_type, number_of_concatenated_frame),
+                    )
+                },
             )?);
         }
-        let header_protection = reader.read_bit()?;
+        let header_protection = reader.bit(f.header_protection)?;
         let (header_rate, header_crclen) = if header_protection {
-            (Some(reader.read_u8(5)?), Some(reader.read_u8(5)?))
+            (
+                Some(reader.u8_bits(f.header_rate, 5)?),
+                Some(reader.u8_bits(f.header_crclen, 5)?),
+            )
         } else {
             (None, None)
         };
         Ok(Self {
-            number_of_predefined_set,
             interleave_type,
             bit_stuffing,
             number_of_concatenated_frame,
@@ -137,5 +161,32 @@ impl BitDecode for ErrorProtectionSpecificConfig {
             header_rate,
             header_crclen,
         })
+    }
+}
+
+impl BitDecodeWith<(u8, u8)> for PredefinedSetClass {
+    type Error = AACCodecError;
+    fn decode_bits_with<R: BitRead + ?Sized>(
+        reader: &mut R,
+        header: (u8, u8),
+    ) -> Result<Self, Self::Error> {
+        Self::decode_bits_cursor(&mut BitReadCursor::new(reader), header)
+    }
+}
+
+impl BitDecodeWith<(u8, u8)> for PredefinedSet {
+    type Error = AACCodecError;
+    fn decode_bits_with<R: BitRead + ?Sized>(
+        reader: &mut R,
+        header: (u8, u8),
+    ) -> Result<Self, Self::Error> {
+        Self::decode_bits_cursor(&mut BitReadCursor::new(reader), header)
+    }
+}
+
+impl BitDecode for ErrorProtectionSpecificConfig {
+    type Error = AACCodecError;
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        Self::decode_bits_cursor(&mut BitReadCursor::new(reader))
     }
 }

@@ -30,14 +30,19 @@ pub const VPCC_FULLBOX_VERSION_1: u8 = 1;
 /// Closed 2-bit VPx profile (`0..=3`) in `VPCodecConfigurationRecord`.
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, InspectLabel)]
+#[inspect(table = "vpcc.profile", spec = media_standards::VP_ISOBMFF_1_1)]
 pub enum VpProfile {
+    /// 8-bit 4:2:0 coding (only profile permitted for VP8).
     #[default]
     #[inspect(label = "Profile 0")]
     Profile0 = 0,
+    /// 8-bit 4:2:2 or 4:4:4 coding (VP9).
     #[inspect(label = "Profile 1")]
     Profile1 = 1,
+    /// 10-bit or 12-bit 4:2:0 coding (VP9).
     #[inspect(label = "Profile 2")]
     Profile2 = 2,
+    /// 10-bit or 12-bit 4:2:2 or 4:4:4 coding (VP9).
     #[inspect(label = "Profile 3")]
     Profile3 = 3,
 }
@@ -75,16 +80,14 @@ impl From<VpProfile> for u8 {
     }
 }
 
-/// Normative WebM / W3C WebCodecs `VPCodecConfigurationRecord` level table.
+/// VP Codec ISO Media File Format Binding v1.1, level table.
 ///
 /// Per the VP Codec ISO Media File Format Binding specification, values outside
-/// `{0, 10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62, 255}` are undefined and forbidden.
+/// `{10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62}` are undefined and forbidden.
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VpLevel {
-    /// `0`: Undefined (mandatory for VP8; allowed for VP9 when level is unspecified).
     #[default]
-    Undefined = 0,
     L1_0 = 10,
     L1_1 = 11,
     L2_0 = 20,
@@ -99,14 +102,11 @@ pub enum VpLevel {
     L6_0 = 60,
     L6_1 = 61,
     L6_2 = 62,
-    /// `255`: Maximum parameters level.
-    MaxParams = 255,
 }
 
 impl VpLevel {
     pub fn try_from_u8(val: u8) -> Vp8CodecResult<Self> {
         match val {
-            0 => Ok(Self::Undefined),
             10 => Ok(Self::L1_0),
             11 => Ok(Self::L1_1),
             20 => Ok(Self::L2_0),
@@ -121,7 +121,6 @@ impl VpLevel {
             60 => Ok(Self::L6_0),
             61 => Ok(Self::L6_1),
             62 => Ok(Self::L6_2),
-            255 => Ok(Self::MaxParams),
             other => Err(Vp8CodecError::InvalidVpccLevel(other)),
         }
     }
@@ -131,31 +130,46 @@ impl VpLevel {
         self as u8
     }
 
-    pub const fn label(self) -> Option<&'static str> {
+    /// Lower bound based on coded picture size. Rate and bitrate require stream context.
+    pub const fn estimate_for_picture(width: u32, height: u32) -> Self {
+        let samples = width as u64 * height as u64;
+        let side = if width > height { width } else { height };
+        match (samples, side) {
+            (..=36_864, ..=512) => Self::L1_0,
+            (..=73_728, ..=768) => Self::L1_1,
+            (..=122_880, ..=960) => Self::L2_0,
+            (..=245_760, ..=1344) => Self::L2_1,
+            (..=552_960, ..=2048) => Self::L3_0,
+            (..=983_040, ..=2752) => Self::L3_1,
+            (..=2_228_224, ..=4160) => Self::L4_0,
+            (..=8_912_896, ..=8384) => Self::L5_0,
+            _ => Self::L6_0,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
         match self {
-            Self::Undefined => None,
-            Self::L1_0 => Some("1.0"),
-            Self::L1_1 => Some("1.1"),
-            Self::L2_0 => Some("2.0"),
-            Self::L2_1 => Some("2.1"),
-            Self::L3_0 => Some("3.0"),
-            Self::L3_1 => Some("3.1"),
-            Self::L4_0 => Some("4.0"),
-            Self::L4_1 => Some("4.1"),
-            Self::L5_0 => Some("5.0"),
-            Self::L5_1 => Some("5.1"),
-            Self::L5_2 => Some("5.2"),
-            Self::L6_0 => Some("6.0"),
-            Self::L6_1 => Some("6.1"),
-            Self::L6_2 => Some("6.2"),
-            Self::MaxParams => Some("Max"),
+            Self::L1_0 => "1.0",
+            Self::L1_1 => "1.1",
+            Self::L2_0 => "2.0",
+            Self::L2_1 => "2.1",
+            Self::L3_0 => "3.0",
+            Self::L3_1 => "3.1",
+            Self::L4_0 => "4.0",
+            Self::L4_1 => "4.1",
+            Self::L5_0 => "5.0",
+            Self::L5_1 => "5.1",
+            Self::L5_2 => "5.2",
+            Self::L6_0 => "6.0",
+            Self::L6_1 => "6.1",
+            Self::L6_2 => "6.2",
         }
     }
 }
 
 impl InspectLabel for VpLevel {
     fn inspect_label(&self) -> Option<std::borrow::Cow<'static, str>> {
-        self.label().map(std::borrow::Cow::Borrowed)
+        Some(std::borrow::Cow::Borrowed(self.label()))
     }
 }
 
@@ -178,12 +192,16 @@ impl From<VpLevel> for u8 {
 /// Validated `VPCodecConfigurationRecord` bit depth (`8`, `10`, or `12` bits per component).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, InspectLabel)]
+#[inspect(table = "vpcc.bit_depth", spec = media_standards::VP_ISOBMFF_1_1)]
 pub enum VpBitDepth {
+    /// 8 bits per component (profiles 0 and 1).
     #[default]
     #[inspect(label = "8-bit")]
     Bit8 = 8,
+    /// 10 bits per component (profiles 2 and 3).
     #[inspect(label = "10-bit")]
     Bit10 = 10,
+    /// 12 bits per component (profiles 2 and 3).
     #[inspect(label = "12-bit")]
     Bit12 = 12,
 }
@@ -223,18 +241,19 @@ impl From<VpBitDepth> for u8 {
 /// Validated `VPCodecConfigurationRecord` 3-bit chroma subsampling code (`0..=3`).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "vpcc.chroma_subsampling", spec = media_standards::VP_ISOBMFF_1_1)]
 pub enum VpChromaSubsampling {
-    /// `0`: 4:2:0 vertical.
+    /// 4:2:0 chroma vertically aligned (left-sited).
     #[default]
     #[inspect(label = "4:2:0 vertical")]
     Yuv420Vertical = 0,
-    /// `1`: 4:2:0 colocated with luma `(0, 0)`.
+    /// 4:2:0 chroma colocated with luma (0, 0).
     #[inspect(label = "4:2:0 colocated")]
     Yuv420Colocated = 1,
-    /// `2`: 4:2:2.
+    /// 4:2:2 horizontal chroma subsampling.
     #[inspect(label = "4:2:2")]
     Yuv422 = 2,
-    /// `3`: 4:4:4.
+    /// 4:4:4 full-resolution chroma (required for identity/RGB matrix).
     #[inspect(label = "4:4:4")]
     Yuv444 = 3,
 }
@@ -272,25 +291,67 @@ impl From<VpChromaSubsampling> for u8 {
     }
 }
 
-/// 8-byte `VPCodecConfigurationRecord` (`vpcC` v1 payload body without the 4-byte `FullBox` header).
+/// 8-byte `VPCodecConfigurationRecord` payload inside a `vpcC` box or Enhanced FLV sequence header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "vpcc_record")]
-#[wire_scope(pixel_format)]
-#[wire_transient(codec_initialization_data_size, doc = "MUST be 0 for VP8/VP9")]
+#[wire(name = "vpcc_record", spec = media_standards::VP_ISOBMFF_1_1)]
+#[wire_scope(
+    pixel_format,
+    doc = "Packed pixel-format byte carrying 4-bit bitDepth, 3-bit chromaSubsampling, and 1-bit videoFullRangeFlag."
+)]
+#[wire_transient(
+    codec_initialization_data_size,
+    unit = "bytes",
+    doc = "16-bit big-endian byte length of trailing codec initialization data.",
+    note = "Must be 0 for VP8 and VP9."
+)]
 pub struct VpCodecConfigurationRecord {
+    /// VP codec coding profile identifier (0..=3).
+    #[wire(
+        values = VpProfile,
+        note = "Must be 0 for VP8; 0..=3 for VP9 matching bitDepth and chromaSubsampling."
+    )]
     pub profile: VpProfile,
+    /// Level code from the VP codec level table, in tenths of a level.
     pub level: VpLevel,
-    #[wire(rename = "bitDepth")]
+    /// Bit depth per luma and chroma sample.
+    #[wire(
+        rename = "bitDepth",
+        unit = "bits",
+        values = VpBitDepth,
+        note = "4-bit field; permitted values are 8 (profiles 0–1) or 10/12 (profiles 2–3)."
+    )]
     pub bit_depth: VpBitDepth,
-    #[wire(rename = "chromaSubsampling")]
+    /// 3-bit chroma subsampling layout and 4:2:0 sample siting.
+    #[wire(
+        rename = "chromaSubsampling",
+        values = VpChromaSubsampling,
+        note = "4:2:0 codes (0–1) require even profiles; 4:2:2/4:4:4 codes (2–3) require odd profiles."
+    )]
     pub chroma_subsampling: VpChromaSubsampling,
-    #[wire(rename = "videoFullRangeFlag")]
+    /// 1-bit range flag selecting studio/limited swing (0) or full range (1).
+    #[wire(
+        rename = "videoFullRangeFlag",
+        note = "0 for studio swing; 1 for full range."
+    )]
     pub video_full_range_flag: bool,
-    #[wire(rename = "colourPrimaries")]
+    /// CICP colour primaries code point specifying source chromaticity coordinates.
+    #[wire(
+        rename = "colourPrimaries",
+        reference(spec = media_standards::H273_V4, clause = "8.1", role = value_table)
+    )]
     pub colour_primaries: CicpColorPrimaries,
-    #[wire(rename = "transferCharacteristics")]
+    /// CICP opto-electronic transfer characteristics code point.
+    #[wire(
+        rename = "transferCharacteristics",
+        reference(spec = media_standards::H273_V4, clause = "8.2", role = value_table)
+    )]
     pub transfer_characteristics: CicpTransferCharacteristics,
-    #[wire(rename = "matrixCoefficients")]
+    /// CICP matrix coefficients code point for luma and chroma derivation.
+    #[wire(
+        rename = "matrixCoefficients",
+        reference(spec = media_standards::H273_V4, clause = "8.3", role = value_table),
+        note = "Identity matrix (0) requires 4:4:4 chroma subsampling."
+    )]
     pub matrix_coefficients: CicpMatrixCoefficients,
 }
 
@@ -314,13 +375,32 @@ impl VpCodecConfigurationRecord {
     pub const fn vp8_default() -> Self {
         Self {
             profile: VpProfile::Profile0,
-            level: VpLevel::Undefined,
+            level: VpLevel::L1_0,
             bit_depth: VpBitDepth::Bit8,
             chroma_subsampling: VpChromaSubsampling::Yuv420Vertical,
             video_full_range_flag: false,
             colour_primaries: CicpColorPrimaries::Unspecified,
             transfer_characteristics: CicpTransferCharacteristics::Unspecified,
             matrix_coefficients: CicpMatrixCoefficients::Unspecified,
+        }
+    }
+
+    /// VP-ISOBMFF v1.1, Optional Fields. These defaults apply only when the
+    /// entire color group is omitted from a codecs parameter string.
+    pub const fn from_codec_fields(
+        profile: VpProfile,
+        level: VpLevel,
+        bit_depth: VpBitDepth,
+    ) -> Self {
+        Self {
+            profile,
+            level,
+            bit_depth,
+            chroma_subsampling: VpChromaSubsampling::Yuv420Colocated,
+            video_full_range_flag: false,
+            colour_primaries: CicpColorPrimaries::Bt709,
+            transfer_characteristics: CicpTransferCharacteristics::Bt709,
+            matrix_coefficients: CicpMatrixCoefficients::Bt709,
         }
     }
 
@@ -390,6 +470,24 @@ impl VpCodecConfigurationRecord {
             });
         }
         Ok(())
+    }
+}
+
+/// Full codecs parameter suffix shared by the VP8 and VP9 sample entries.
+impl std::fmt::Display for VpCodecConfigurationRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:02}.{:02}.{:02}.{:02}.{:02}.{:02}.{:02}.{:02}",
+            self.profile.as_u8(),
+            self.level.as_u8(),
+            self.bit_depth.as_u8(),
+            self.chroma_subsampling.as_u8(),
+            self.colour_primaries.as_u8(),
+            self.transfer_characteristics.as_u8(),
+            self.matrix_coefficients.as_u8(),
+            u8::from(self.video_full_range_flag),
+        )
     }
 }
 
@@ -516,13 +614,28 @@ impl From<VpcCFlags> for u32 {
 
 impl InspectLabel for VpcCFlags {}
 
-/// 12-byte ISO-BMFF / Enhanced-FLV `vpcC` `FullBox` body (`version = 1` + 24-bit `flags` + [`VpCodecConfigurationRecord`]).
+/// 12-byte ISO-BMFF `vpcC` `FullBox` body (`version = 1` + 24-bit `flags` + [`VpCodecConfigurationRecord`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "vpcc_full_box")]
-#[wire_transient(version, doc = "ISO-BMFF FullBox version (MUST be 1)")]
+#[wire(
+    name = "vpcc_full_box",
+    spec = media_standards::VP_ISOBMFF_1_1,
+    reference(spec = media_standards::ISO_14496_12_2022, clause = "4.2", role = syntax)
+)]
+#[wire_transient(
+    version,
+    reference(spec = media_standards::ISO_14496_12_2022, clause = "4.2", role = syntax),
+    doc = "ISO-BMFF FullBox version byte.",
+    note = "Must be 1 for VPCodecConfigurationBox version 1."
+)]
 pub struct VpcCFullBox {
-    #[wire(hex)]
+    /// 24-bit ISO-BMFF FullBox flags field.
+    #[wire(
+        hex,
+        reference(spec = media_standards::ISO_14496_12_2022, clause = "4.2", role = syntax),
+        note = "Must be 0 for vpcC version 1."
+    )]
     pub flags: VpcCFlags,
+    /// 8-byte VPCodecConfigurationRecord payload.
     pub record: VpCodecConfigurationRecord,
 }
 

@@ -8,45 +8,184 @@ use super::{
     tables::DELTAS,
 };
 
+/// Syntax elements of sbr_extension_data() and nested SBR channel, envelope, noise, sinusoidal, and extension blocks.
 #[derive(WireSchema)]
-#[wire_transient(bs_sbr_crc_bits, hex)]
-#[wire_transient(bs_header_flag)]
-#[wire_scope(unresolved_sbr_data)]
-#[wire_transient(unresolved_bits, binary)]
-#[wire_scope(sbr_header)]
-#[wire_transient(bs_data_extra)]
-#[wire_scope(extra)]
-#[wire_transient(bs_reserved)]
-#[wire_transient(bs_coupling)]
-#[wire_scope(sbr_grid)]
-#[wire_scope(sbr_dtdf)]
-#[wire_scope(envelope)]
-#[wire_scope(noise)]
-#[wire_transient(bs_df_env)]
-#[wire_transient(bs_df_noise)]
-#[wire_scope(sbr_invf)]
-#[wire_scope(band)]
-#[wire_transient(bs_invf_mode)]
-#[wire_scope(sbr_envelope)]
-#[wire_scope(sbr_noise)]
-#[wire_transient(bs_env_start_value_level)]
-#[wire_transient(bs_env_start_value_balance)]
-#[wire_transient(bs_noise_start_value_level)]
-#[wire_transient(bs_noise_start_value_balance)]
-#[wire_transient(bs_codeword, binary)]
-#[wire_computed(delta)]
-#[wire_computed(scalefactor)]
-#[wire_scope(sbr_sinusoidal_coding)]
-#[wire_transient(bs_add_harmonic_flag)]
-#[wire_transient(bs_add_harmonic)]
-#[wire_transient(bs_extended_data)]
-#[wire_transient(bs_extension_size)]
-#[wire_transient(bs_esc_count)]
-#[wire_scope(sbr_extension)]
-#[wire_transient(bs_extension_id)]
-#[wire_scope(ps_data)]
-#[wire_transient(reserved_extension, binary)]
-#[wire_transient(bs_fill_bits, binary)]
+#[wire(
+    id = "sbr",
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "4.4.2.8",
+    semantics = "4.5.2.8"
+)]
+#[wire_transient(
+    bs_sbr_crc_bits,
+    hex,
+    note = "10-bit CRC covering bs_header_flag through bs_fill_bits when extension_type is EXT_SBR_DATA_CRC (14).",
+    doc = "10-bit SBR payload CRC checksum."
+)]
+#[wire_transient(
+    bs_header_flag,
+    doc = "1-bit flag indicating a new sbr_header() is transmitted in this SBR frame."
+)]
+#[wire_scope(
+    unresolved_sbr_data,
+    local,
+    doc = "SBR payload and fill bits whose syntax depends on unavailable frequency tables from an earlier header."
+)]
+#[wire_transient(
+    unresolved_bits,
+    binary,
+    local,
+    doc = "Contiguous raw bits within the unresolved SBR extension."
+)]
+#[wire_scope(
+    sbr_header,
+    doc = "SBR header (sbr_header()) updating frequency band tables and synthesis parameters."
+)]
+#[wire_transient(
+    bs_data_extra,
+    doc = "1-bit flag indicating 4 reserved bits per channel follow."
+)]
+#[wire_scope(
+    extra,
+    doc = "One channel's 4-bit bs_reserved field when bs_data_extra is 1."
+)]
+#[wire_transient(
+    bs_reserved,
+    doc = "4-bit reserved per-channel field present when bs_data_extra is 1."
+)]
+#[wire_transient(
+    bs_coupling,
+    doc = "1-bit CPE flag enabling channel-coupled SBR coding (channel 0 carries level, channel 1 carries balance)."
+)]
+#[wire_scope(
+    sbr_grid,
+    doc = "Time-frequency envelope grid (sbr_grid()) for one SBR channel (shared when bs_coupling is 1)."
+)]
+#[wire_scope(
+    sbr_dtdf,
+    doc = "Time/frequency differential coding direction flags (sbr_dtdf()) for one SBR channel."
+)]
+#[wire_scope(
+    envelope,
+    doc = "One SBR time envelope within sbr_dtdf or sbr_envelope."
+)]
+#[wire_scope(
+    noise,
+    doc = "One SBR noise-floor time segment within sbr_dtdf or sbr_noise."
+)]
+#[wire_transient(
+    bs_df_env,
+    doc = "1-bit differential coding direction for an SBR envelope: 0 for frequency-differential, 1 for time-differential."
+)]
+#[wire_transient(
+    bs_df_noise,
+    doc = "1-bit differential coding direction for an SBR noise floor: 0 for frequency-differential, 1 for time-differential."
+)]
+#[wire_scope(
+    sbr_invf,
+    clause = "4.6.18.6",
+    doc = "Inverse filtering modes per noise-floor band (sbr_invf()) for one SBR channel."
+)]
+#[wire_scope(
+    band,
+    doc = "One frequency band inside sbr_invf, sbr_envelope, sbr_noise, or sbr_sinusoidal_coding."
+)]
+#[wire_transient(
+    bs_invf_mode,
+    clause = "4.6.18.6",
+    note = "0=OFF, 1=LOW, 2=MID, 3=HIGH inverse filtering strength.",
+    doc = "2-bit inverse filtering level selector for a noise-floor band."
+)]
+#[wire_scope(
+    sbr_envelope,
+    doc = "Huffman- and DPCM-coded SBR spectral envelope scalefactors (sbr_envelope())."
+)]
+#[wire_scope(
+    sbr_noise,
+    doc = "Huffman- and DPCM-coded SBR noise-floor level scalefactors (sbr_noise())."
+)]
+#[wire_transient(
+    bs_env_start_value_level,
+    doc = "6-bit (3 dB) or 7-bit (1.5 dB) initial absolute envelope level for frequency-differential band 0."
+)]
+#[wire_transient(
+    bs_env_start_value_balance,
+    doc = "5-bit (3 dB) or 6-bit (1.5 dB) initial absolute coupled-channel envelope balance (scaled by 2) for band 0."
+)]
+#[wire_transient(
+    bs_noise_start_value_level,
+    doc = "5-bit initial absolute noise-floor level for frequency-differential band 0."
+)]
+#[wire_transient(
+    bs_noise_start_value_balance,
+    doc = "5-bit initial absolute coupled-channel noise-floor balance (scaled by 2) for band 0."
+)]
+#[wire_transient(
+    bs_codeword,
+    binary,
+    doc = "Huffman codeword from the selected SBR time/frequency level/balance table encoding a centered signed delta."
+)]
+#[wire_computed(
+    delta,
+    clause = "4.6.18",
+    doc = "Signed Huffman-decoded differential step (centered around 0) from bs_codeword before applying the balance multiplier (2x for coupled balance, 1x for level)."
+)]
+#[wire_computed(
+    scalefactor,
+    clause = "4.6.18",
+    doc = "Reconstructed quantized SBR envelope or noise-floor index: initial start value * multiplier for frequency-coded band 0, or predictor + multiplier * delta mapped from the prior envelope/band grid."
+)]
+#[wire_scope(
+    sbr_sinusoidal_coding,
+    doc = "Optional additional missing-harmonic sine flags per high-resolution band (sbr_sinusoidal_coding())."
+)]
+#[wire_transient(
+    bs_add_harmonic_flag,
+    doc = "1-bit flag indicating per-band additional sinusoidal flags follow."
+)]
+#[wire_transient(
+    bs_add_harmonic,
+    doc = "1-bit flag enabling an additional synthesized sine component in this high-resolution SBR band."
+)]
+#[wire_transient(
+    bs_extended_data,
+    doc = "1-bit flag indicating an SBR extension container (such as Parametric Stereo) follows."
+)]
+#[wire_transient(
+    bs_extension_size,
+    unit = "bytes",
+    doc = "4-bit byte length of the SBR extension container (15 adds an 8-bit bs_esc_count)."
+)]
+#[wire_transient(
+    bs_esc_count,
+    unit = "bytes",
+    doc = "8-bit escape length added to bs_extension_size when bs_extension_size equals 15."
+)]
+#[wire_scope(
+    sbr_extension,
+    doc = "One typed extension payload inside the SBR extension container."
+)]
+#[wire_transient(
+    bs_extension_id,
+    note = "2 identifies EXTENSION_ID_PS (Parametric Stereo).",
+    doc = "2-bit SBR extension type identifier."
+)]
+#[wire_scope(
+    ps_data,
+    clause = "8.4",
+    reference(spec = media_standards::ISO_14496_3_2019, clause = "8.6.4", role = semantics),
+    doc = "Parametric Stereo side-information payload (ps_data()) carried under bs_extension_id == 2."
+)]
+#[wire_transient(
+    reserved_extension,
+    binary,
+    doc = "Unrecognized or reserved SBR extension bits skipped to the end of the extension byte budget."
+)]
+#[wire_transient(
+    bs_fill_bits,
+    binary,
+    doc = "Trailing alignment bits padding the SBR extension container or sbr_extension_data() to a byte boundary."
+)]
 struct Fields;
 
 pub(in crate::decode) fn read(

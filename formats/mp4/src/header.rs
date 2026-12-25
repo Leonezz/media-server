@@ -14,15 +14,29 @@ use crate::{
     fourcc::FourCC,
 };
 
-/// ISO/IEC 14496-12 §4.2 standard box header (`size`, `type`, optional `largesize` & `usertype`).
+/// standard box header (`size`, `type`, optional `largesize` & `usertype`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "box_header")]
-#[wire_transient(size, unit = "bytes")]
-#[wire_transient(largesize, unit = "bytes")]
-#[wire_computed(computed_payload_size, unit = "bytes")]
+#[wire(name = "box_header", spec = media_standards::ISO_14496_12_2022, syntax = "4.2")]
+#[wire_transient(
+    size,
+    unit = "bytes",
+    doc = "Compact 32-bit total box size in bytes including the header. 0 extends to EOF or parent end and 1 selects the 64-bit largesize field."
+)]
+#[wire_transient(
+    largesize,
+    unit = "bytes",
+    doc = "Extended 64-bit total box size in bytes including the header, present only when size is 1."
+)]
+#[wire_computed(
+    computed_payload_size,
+    unit = "bytes",
+    doc = "Declared box size minus the complete header, including any large size and UUID. Absent for open-ended boxes."
+)]
 pub struct BoxHeader {
+    /// Four-character box type identifier. 'uuid' indicates a 16-byte extended user_type follows.
     #[wire(fourcc)]
     pub box_type: FourCC,
+    /// 16-byte extended UUID box type, present only when box_type is 'uuid'.
     #[wire(hex)]
     pub user_type: Option<[u8; 16]>,
     #[wire(skip)]
@@ -209,11 +223,13 @@ impl WireEncode for BoxHeader {
     }
 }
 
-/// ISO/IEC 14496-12 §4.2 FullBox extension (`version` u8 + 24-bit `flags`).
+/// FullBox extension (`version` u8 + 24-bit `flags`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "full_box_header")]
+#[wire(name = "full_box_header", spec = media_standards::ISO_14496_12_2022, syntax = "4.2")]
 pub struct FullBoxHeader {
+    /// 8-bit format version that controls version-dependent field widths and layout in the enclosing box.
     pub version: u8,
+    /// 24-bit box-specific option flags.
     #[wire(hex)]
     pub flags: u32,
 }
@@ -225,6 +241,36 @@ impl FullBoxHeader {
             flags: flags & 0x00FF_FFFF,
         }
     }
+
+    fn require_v0(box_type: FourCC, version: u8) -> Mp4FormatResult<u8> {
+        match version {
+            0 => Ok(version),
+            _ => Err(Mp4FormatError::UnsupportedVersion { box_type, version }),
+        }
+    }
+
+    fn decode_checked<C: ByteCursor>(
+        c: &mut C,
+        check: impl FnOnce(u8) -> Mp4FormatResult<u8>,
+    ) -> Mp4FormatResult<Self> {
+        let f = &Self::F;
+        let version = c.try_map_u8(f.version, check)?;
+        let flags = c.u24_be(f.flags)?;
+        Ok(Self { version, flags })
+    }
+
+    pub(crate) fn decode_v0<C: ByteCursor>(c: &mut C, box_type: FourCC) -> Mp4FormatResult<Self> {
+        Self::decode_checked(c, |v| Self::require_v0(box_type, v))
+    }
+
+    pub(crate) fn encode_v0(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        box_type: FourCC,
+    ) -> Mp4FormatResult<()> {
+        Self::require_v0(box_type, self.version)?;
+        self.encode(writer)
+    }
 }
 
 impl WireInspect for FullBoxHeader {
@@ -232,10 +278,7 @@ impl WireInspect for FullBoxHeader {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        let f = &Self::F;
-        let version = c.u8(f.version)?;
-        let flags = c.u24_be(f.flags)?;
-        Ok(Self { version, flags })
+        Self::decode_checked(c, Ok)
     }
 }
 

@@ -127,6 +127,66 @@ fn contextual_expansion_uses_the_original_bytes_and_covers_each_field() {
         tree.find_by_path("tuple[0].w").unwrap().value,
         SyntaxValue::Int(1)
     );
+    // Semantic metadata, value tables, and computed field derivations.
+    let id = tree.find_by_path("element[0].id_syn_ele").unwrap();
+    assert_eq!(id.value_info().unwrap().label, "SCE");
+    assert!(
+        id.semantics()
+            .refs()
+            .any(|r| r.citation() == "ISO/IEC 14496-3 §4.4.2.1")
+    );
+    let win_seq = tree.find_by_path("ics_info.window_sequence").unwrap();
+    assert_eq!(win_seq.value_info().unwrap().label, "ONLY_LONG");
+    let win_shape = tree.find_by_path("ics_info.window_shape").unwrap();
+    assert_eq!(win_shape.value_info().unwrap().label, "Sine");
+    for (path, unit, expected_clause) in [
+        (
+            "section[0].sect_start",
+            Some("bands"),
+            "ISO/IEC 14496-3 §4.6.3",
+        ),
+        (
+            "section[0].sect_end",
+            Some("bands"),
+            "ISO/IEC 14496-3 §4.6.3",
+        ),
+        (
+            "scale_factor_data.group[0].sfb[0].scalefactor",
+            None,
+            "ISO/IEC 14496-3 §4.6.3",
+        ),
+        (
+            "spectral_data.group[0].sfb[0].codebook",
+            None,
+            "ISO/IEC 14496-3 §4.6.3",
+        ),
+        ("tuple[0].w", None, "ISO/IEC 14496-3 §4.6.3"),
+    ] {
+        let computed = tree.find_by_path(path).unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(computed.role(), FieldRole::Computed, "{path}");
+        assert!(computed.desc.semantics.summary.is_some(), "{path}");
+        assert_eq!(computed.desc.unit, unit, "{path}");
+        assert!(
+            computed
+                .semantics()
+                .refs()
+                .any(|r| r.citation() == expected_clause),
+            "{path}"
+        );
+    }
+    let first = tree.find_by_path("window[0].first_line").unwrap();
+    assert_eq!(first.role(), FieldRole::Computed);
+    assert_eq!(
+        first.value,
+        SyntaxValue::UInt(channel.bands[0].lines.start as u64)
+    );
+    assert_eq!(first.desc.unit, Some("lines"));
+    assert_eq!(
+        first.desc.semantics.citation_policy,
+        wire_codec::CitationPolicy::Local
+    );
+    assert!(first.desc.semantics.summary.is_some());
+    assert!(first.semantics().refs().next().is_none());
     let code = tree.find_by_path("tuple[0].codeword").unwrap();
     assert_eq!(&SINGLE[code.span.byte_range()], &[0x21, 0x0e]);
 }

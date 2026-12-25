@@ -15,7 +15,7 @@ use codec_hevc::{
     nalu::{HevcNalUnit, HevcNaluType},
 };
 use codec_opus::head::OpusHead;
-use codec_vp8::vpcc::{VpCodec, VpCodecConfigurationRecord};
+use codec_vp8::vpcc::{VpCodec, VpCodecConfigurationRecord, VpLevel};
 use codec_vp9::config::Vp09CodecStringParams;
 use moq_formats::{
     codec_id::WebCodecsCodec,
@@ -334,7 +334,13 @@ pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Opti
         Some(WebCodecsCodec::Vp8) => {
             let vpcc = match track.decoded_init_data()? {
                 Some(raw) => VpCodecConfigurationRecord::decode_vpcc_flexible(&raw, VpCodec::Vp8)?,
-                None => VpCodecConfigurationRecord::vp8_default(),
+                None => {
+                    let mut record = VpCodecConfigurationRecord::vp8_default();
+                    if let (Some(width), Some(height)) = (track.width, track.height) {
+                        record.level = VpLevel::estimate_for_picture(width, height);
+                    }
+                    record
+                }
             };
             Ok(Some(VideoConfig::Vp8(Vp8VideoConfig {
                 width: track.width,

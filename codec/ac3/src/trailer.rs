@@ -5,11 +5,31 @@ use wire_codec::{BitCursor, FieldSpec, ScopeSpec, WireSchema};
 use crate::Ac3Error;
 
 #[derive(WireSchema)]
-#[wire_scope(user_data)]
-#[wire_scope(word)]
-#[wire_transient(auxbits, hex)]
-#[wire_transient(auxdatal)]
-#[wire_transient(auxdatae)]
+#[wire(id = "auxiliary_data", spec = media_standards::ETSI_TS_102_366_V141, syntax = "4.3.4", semantics = "4.4.4", syntax = "Annex E.1.2.5")]
+#[wire_scope(
+    user_data,
+    doc = "User-supplied auxiliary data occupying the indicated number of bits before the length field."
+)]
+#[wire_scope(
+    word,
+    doc = "A consecutive group of auxiliary bits in transmission order."
+)]
+#[wire_transient(
+    auxbits,
+    hex,
+    semantics = "4.4.4.1",
+    doc = "Bits between the coded audio blocks and the auxiliary length or presence flag."
+)]
+#[wire_transient(
+    auxdatal,
+    semantics = "4.4.4.2",
+    doc = "Number of user auxiliary data bits immediately preceding this length."
+)]
+#[wire_transient(
+    auxdatae,
+    semantics = "4.4.4.3",
+    doc = "Indicates that the preceding fourteen bits give the auxiliary data length."
+)]
 struct Syntax;
 
 /// Both plain and inspecting bit cursors expose has_bits. The largest

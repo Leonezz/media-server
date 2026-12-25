@@ -115,7 +115,9 @@ impl WireEncodeWith<amf_formats::Version> for PlayCommand {
         amf_formats::Value::write_str(&self.stream_name, writer, version)?;
         amf_formats::Value::write_number(self.start.to_f64().unwrap(), writer, version)?;
         amf_formats::Value::write_number(self.duration.to_f64().unwrap(), writer, version)?;
-        amf_formats::Value::write_bool(self.reset, writer, version)?;
+        if let Some(reset) = self.reset {
+            amf_formats::Value::write_bool(reset, writer, version)?;
+        }
         Ok(())
     }
 }

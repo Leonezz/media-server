@@ -128,11 +128,13 @@ impl From<FuIndicator> for u8 {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "rtp_h264_fu_a")]
+#[wire(name = "rtp_h264_fu_a", spec = media_standards::RFC6184, syntax = "5.8")]
 pub struct FUAPacket {
     #[wire(skip)]
     pub indicator: FuIndicator,
+    /// 1-byte FU header carrying Start (S), End (E), reserved (R) bits and the original 5-bit NAL unit type.
     pub fu_header: FUHeader,
+    /// Fragment of the original NAL unit payload excluding the reconstructed 1-byte NAL header.
     pub payload: Bytes,
 }
 
@@ -204,12 +206,15 @@ impl WireEncode for FUAPacket {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_h264_fu_b")]
+#[wire(name = "rtp_h264_fu_b", spec = media_standards::RFC6184, syntax = "5.8")]
 pub struct FUBPacket {
     #[wire(skip)]
     pub indicator: FuIndicator,
+    /// 1-byte FU header carrying Start (S), End (E), reserved (R) bits and the original 5-bit NAL unit type.
     pub fu_header: FUHeader,
+    /// 16-bit decoding order number (DON) identifying the fragmented NAL unit in interleaved mode.
     pub decode_order_number: u16,
+    /// Fragment of the original NAL unit payload excluding the reconstructed 1-byte NAL header.
     pub payload: Bytes,
 }
 
@@ -270,7 +275,7 @@ impl WireEncode for FUBPacket {
 }
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_h264_fragmented_unit")]
+#[wire(name = "rtp_h264_fragmented_unit", spec = media_standards::RFC6184, syntax = "5.8")]
 pub enum FragmentedUnit {
     FuA(FUAPacket),
     FuB(FUBPacket),

@@ -63,7 +63,10 @@ async fn hls_ll_hls_blocking_reload_preload_hint_and_segments_roundtrip() {
     let vcfg = VideoConfig::from(Vp8VideoConfig {
         width: Some(320),
         height: Some(180),
-        ..Vp8VideoConfig::default()
+        vpcc: codec_vp8::vpcc::VpCodecConfigurationRecord {
+            level: codec_vp8::vpcc::VpLevel::estimate_for_picture(320, 180),
+            ..Default::default()
+        },
     });
     let acfg = AudioConfig::from(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap());
     let afmt = acfg.audio_format().unwrap();
@@ -176,7 +179,7 @@ async fn hls_ll_hls_blocking_reload_preload_hint_and_segments_roundtrip() {
     assert!(inst_prefix.starts_with("instances/") && inst_prefix.ends_with('/'));
     assert_eq!(
         master.variants[0].codecs.as_deref(),
-        Some("vp08.00.00.08,mp4a.40.2")
+        Some("vp08.00.11.08.00.02.02.02.00,mp4a.40.2")
     );
 
     // Entry-point `index.m3u8` prefixes derived assets with `instances/{id}/`.

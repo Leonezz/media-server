@@ -211,6 +211,27 @@ fn invalid_switch_keeps_the_current_decode_boundary_and_declared_tail() {
 }
 
 #[test]
+fn calendar_reload_keeps_the_previous_schedule() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default());
+    let xml = live_periods(3, true, 60, false);
+    engine.schedule_manifest_at(&url, &xml, 2500).unwrap();
+    let prior = engine.reload_delay;
+    let invalid = xml.replace("<MPD ", r#"<MPD minimumUpdatePeriod="P1M" "#);
+    assert!(matches!(
+        engine.schedule_manifest_at(&url, &invalid, 3000),
+        Err(DashClientError::CalendarDuration {
+            attribute: "MPD@minimumUpdatePeriod"
+        })
+    ));
+    assert_eq!(engine.reload_delay, prior);
+    assert_eq!(
+        engine.last_mpd.as_ref().unwrap().1.minimum_update_period,
+        None
+    );
+}
+
+#[test]
 fn manifest_reload_must_fit_a_timer() {
     let url = Url::parse("https://example.org/manifest.mpd").unwrap();
     let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default());

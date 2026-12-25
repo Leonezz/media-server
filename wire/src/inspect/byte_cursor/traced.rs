@@ -266,46 +266,44 @@ impl InspectByteReader {
         }
     }
 
-    fn read_quic_varint(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
-        let desc = field.descriptor();
+    fn read_mapped_varint<T: InspectLabel, E: From<WireCodecError> + fmt::Display>(
+        &mut self,
+        field: FieldSpec,
+        coding: BitCoding,
+        peek: impl FnOnce(&ByteReader<&[u8]>) -> WireCodecResult<(u64, usize)>,
+        map: impl FnOnce(u64) -> Result<T, E>,
+    ) -> Result<T, E> {
         let start = self.pos;
-        let r = ByteReader::from_slice(&self.root[self.pos..self.limit]);
-        match r.peek_quic_varint() {
-            Ok((val, len)) => {
-                self.pos += len;
-                self.logical_bits += (len * 8) as u32;
-                if !self.silent {
-                    let span = BitSpan::from_byte_range(start, self.pos);
-                    self.builder.push_node(
-                        desc,
-                        None,
-                        span,
-                        BitCoding::QuicVarInt,
-                        SyntaxValue::UInt(val),
-                        None,
-                        NodeStatus::Ok,
-                    );
-                }
-                Ok(val)
+        let reader = ByteReader::from_slice(&self.root[start..self.limit]);
+        let (val, len) = peek(&reader).map_err(|err| {
+            if !self.silent {
+                let span = BitSpan::from_byte_range(start, self.limit);
+                let id = self.builder.push_node(
+                    field.descriptor(),
+                    None,
+                    span,
+                    coding,
+                    SyntaxValue::Incomplete,
+                    None,
+                    NodeStatus::Truncated,
+                );
+                self.builder.push_diagnostic(id, span, err.to_string());
             }
-            Err(err) => {
-                // Record the attempted range but leave the cursor uncommitted.
-                if !self.silent {
-                    let span = BitSpan::from_byte_range(start, self.limit);
-                    let id = self.builder.push_node(
-                        desc,
-                        None,
-                        span,
-                        BitCoding::QuicVarInt,
-                        SyntaxValue::Incomplete,
-                        None,
-                        NodeStatus::Truncated,
-                    );
-                    self.builder.push_diagnostic(id, span, err.to_string());
-                }
-                Err(err)
-            }
+            E::from(err)
+        })?;
+        self.pos += len;
+        self.logical_bits += (len * 8) as u32;
+        let result = map(val);
+        if self.silent {
+            return result;
         }
+        self.builder.push_mapped(
+            field,
+            BitSpan::from_byte_range(start, self.pos),
+            coding,
+            SyntaxValue::UInt(val),
+            result,
+        )
     }
 
     fn run_scope<T, E: fmt::Display>(

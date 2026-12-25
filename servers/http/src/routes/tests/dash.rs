@@ -896,6 +896,7 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
         .media_presentation_duration
         .unwrap()
         .as_secs_f64()
+        .unwrap()
         * 1000.0)
         .round() as u64;
     assert_eq!(mpd_dur_ms, retained_sum_ms);

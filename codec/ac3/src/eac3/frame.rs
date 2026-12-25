@@ -16,11 +16,26 @@ pub enum Eac3StreamType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
-#[wire_transient(syncword, hex)]
-#[wire_scope(codes)]
+#[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex E.1.2.1", id = "eac3_header", syntax = "Annex E.1.2.2")]
+#[wire_transient(
+    syncword,
+    hex,
+    semantics = "4.4.1.1",
+    doc = "Fixed 16-bit synchronization pattern 0x0B77 at the beginning of a syncframe."
+)]
+#[wire_scope(
+    codes,
+    doc = "First sixteen bits of bitstream information giving stream type, substream number and frame extent."
+)]
 struct Header {
+    /// Identifies an independent substream, a dependent substream or a stream converted from AC-3.
+    #[wire(semantics = "Annex E.1.3.1.1")]
     strmtyp: u8,
+    /// Three-bit substream identifier interpreted in the context of the stream type.
+    #[wire(semantics = "Annex E.1.3.1.2")]
     substreamid: u8,
+    /// Syncframe size in 16-bit words minus one, including the syncword and checksum.
+    #[wire(semantics = "Annex E.1.3.1.3")]
     frmsiz: u16,
 }
 
@@ -73,19 +88,52 @@ impl Header {
 /// An Enhanced AC-3 syncframe. A syncframe has its own CRC and block
 /// count. One MP4 sample can contain several such frames.
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex E.1.2.0")]
 #[wire(name = "eac3_syncframe")]
-#[wire_scope(body)]
-#[wire_scope(bits)]
-#[wire_scope(audio_blocks_and_fill)]
-#[wire_scope(auxdata)]
-#[wire_transient(encinfo)]
-#[wire_computed(crc2_valid)]
+#[wire_scope(
+    body,
+    local,
+    doc = "Bytes between the frame size and the final checksum."
+)]
+#[wire_scope(
+    bits,
+    local,
+    doc = "Bitstream information, audio data and trailer preceding the checksum."
+)]
+#[wire_scope(
+    audio_blocks_and_fill,
+    local,
+    doc = "Coded audio and any fill preceding user auxiliary data or the auxiliary trailer."
+)]
+#[wire_scope(
+    auxdata,
+    syntax = "Annex E.1.2.5",
+    semantics = "4.4.4",
+    doc = "Optional auxiliary data, its length and presence information before the error check."
+)]
+#[wire_transient(
+    encinfo,
+    syntax = "Annex E.1.2.6",
+    semantics = "Annex D.1.3.12",
+    doc = "Encoder information bit immediately before the frame checksum."
+)]
+#[wire_computed(
+    crc2_valid,
+    semantics = "Annex E.2.2",
+    doc = "Whether the CRC of the entire syncframe after the syncword has a zero remainder."
+)]
 pub struct Eac3Frame {
+    /// Synchronization word and initial bitstream fields identifying the substream and frame size.
+    #[wire(syntax = "Annex E.1.2.1", syntax = "Annex E.1.2.2")]
     header: Header,
+    /// Stream parameters and optional metadata following the frame size.
+    #[wire(syntax = "Annex E.1.2.2", semantics = "Annex E.1.3.1")]
     bsi: EnhancedBitStreamInfo,
     #[wire(skip)]
     auxdatal: Option<u16>,
     #[wire(hex)]
+    /// Sixteen-bit error detection word covering the syncframe after the synchronization word.
+    #[wire(syntax = "Annex E.1.2.6", semantics = "Annex E.2.2")]
     crc2: u16,
     #[wire(skip)]
     residue: u16,

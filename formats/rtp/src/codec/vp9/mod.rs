@@ -288,6 +288,57 @@ mod tests {
     use wire_codec::WireEncode;
 
     #[test]
+    fn picture_group_has_full_width_deltas_while_flexible_references_reserve_a_flag_bit() {
+        use wire_codec::{ByteWriter, NodeStatus, WireInspect};
+        // V, G, one PG entry with two P_DIFF octets (RFC 9628, Fig. 4).
+        let raw = [0x02, 0x08, 1, 0x08, 0x80, 0xff];
+        let report = Vp9PayloadDescriptor::inspect_slice(&raw);
+        let mut descriptor = report.parsed.unwrap();
+        assert_eq!(descriptor.encode_to_vec().unwrap(), raw);
+        let pg = descriptor
+            .scalability_structure
+            .as_ref()
+            .unwrap()
+            .picture_group
+            .as_ref()
+            .unwrap();
+        let p_diffs = pg[0].p_diffs;
+        assert_eq!(
+            p_diffs
+                .as_slice()
+                .iter()
+                .map(|pd| pd.get())
+                .collect::<Vec<_>>(),
+            [128, 255]
+        );
+        descriptor.reference_mode = Vp9ReferenceMode::Flexible {
+            layer: None,
+            p_diffs,
+        };
+        let mut out = BytesMut::from(&[0xaa][..]);
+        assert!(descriptor.encode(&mut ByteWriter::new(&mut out)).is_err());
+        assert_eq!(&out[..], &[0xaa]);
+        let invalid = Vp9PayloadDescriptor::inspect_slice(&[0x02, 0x08, 1, 0x04, 0]);
+        assert!(invalid.parsed.is_err());
+        assert_eq!(
+            invalid
+                .tree
+                .find_by_path("scalability_structure.ss_p_diff")
+                .unwrap()
+                .status,
+            NodeStatus::Invalid
+        );
+        let flexible = [0xd0, 1, 0xfe];
+        assert_eq!(
+            Vp9PayloadDescriptor::decode_exact(&flexible[..])
+                .unwrap()
+                .encode_to_vec()
+                .unwrap(),
+            flexible
+        );
+    }
+
+    #[test]
     fn test_rfc9628_vp9_descriptor_flexible_and_scalability_structure_roundtrip() {
         let desc = Vp9PayloadDescriptor {
             picture_id: Some(Vp9PictureId::try_fifteen_bit(0x1234).unwrap()),

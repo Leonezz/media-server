@@ -43,12 +43,14 @@ impl FramedAudio {
     }
 }
 
-/// Optional MPEG audio restrictions (RFC 3555 §4.1.17). Mode and bitrate
-/// restrictions cannot be verified from the negotiated decoder configuration.
+/// Optional MPEG audio mode and bitrate restrictions.
+/// These cannot be verified from the negotiated decoder configuration.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtp_mpa_fmtp")]
+#[wire(name = "rtp_mpa_fmtp", spec = media_standards::RFC3555, semantics = "4.1.17")]
 pub struct MpaFmtp {
+    /// MPEG audio layer signaled for the stream.
     pub layer: Option<u8>,
+    /// Audio sampling rate in Hz. RTP timestamps still use the fixed 90 kHz clock.
     #[wire(rename = "samplerate", unit = "Hz")]
     pub sample_rate: Option<u32>,
 }
@@ -102,13 +104,18 @@ impl TextInspect for MpaFmtp {
     }
 }
 
-/// RFC 2250 §3.5. A zero offset can start either an aggregate or a fragment.
+/// MPEG audio payload header. A zero offset can begin an aggregate or a fragment.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mpa_payload")]
-#[wire_transient(mbz)]
+#[wire(name = "mpa_payload", spec = media_standards::RFC2250, syntax = "3.5")]
+#[wire_transient(
+    mbz,
+    doc = "Reserved 16-bit field that must be zero in an MPEG audio payload header."
+)]
 pub struct MpaPayload {
+    /// Byte offset within the MPEG audio frame. Zero starts a complete frame, aggregate, or initial fragment.
     #[wire(unit = "bytes")]
     pub frag_offset: u16,
+    /// MPEG audio payload bytes carrying one or more complete frames or a single frame fragment.
     pub data: Bytes,
 }
 
@@ -182,12 +189,21 @@ impl Ac3FrameType {
 
 /// NF counts complete frames for FT=0 and all fragments of one frame otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ac3_payload")]
-#[wire_scope(flags)]
-#[wire_transient(mbz)]
+#[wire(name = "ac3_payload", spec = media_standards::RFC4184, syntax = "4.1")]
+#[wire_scope(
+    flags,
+    doc = "First payload-header byte packing the reserved bits and frame-type indicator."
+)]
+#[wire_transient(
+    mbz,
+    doc = "Six reserved header bits set to zero by senders and ignored by receivers."
+)]
 pub struct Ac3Payload {
+    /// Two-bit frame type identifying complete frames (0), an initial fragment (1 or 2) or a later fragment (3).
     pub ft: Ac3FrameType,
+    /// Complete AC-3 frame count when ft is 0 (at least 1), or total fragments of the frame otherwise (at least 2).
     pub nf: u8,
+    /// AC-3 payload bytes containing complete sync frames (ft=0) or one fragment of a single frame.
     pub data: Bytes,
 }
 

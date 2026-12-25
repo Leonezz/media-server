@@ -51,7 +51,7 @@ pub(super) fn edit_box(delay: u64, duration: u64, media_time: i64) -> EditBox {
         full_header: FullBoxHeader::new(u8::from(use_v1), 0),
         entries,
     };
-    EditBox { elst }
+    EditBox { elst: Some(elst) }
 }
 
 #[inline]

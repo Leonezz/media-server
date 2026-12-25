@@ -99,6 +99,10 @@ pub enum DashClientError {
     ReadIdleTimeout(Duration),
     #[error("invalid DASH MPD: {0}")]
     InvalidManifest(#[from] ManifestError),
+    #[error(
+        "cannot schedule calendar-dependent MPD duration {attribute} without a calendar anchor"
+    )]
+    CalendarDuration { attribute: &'static str },
     #[error("MPD contains no selectable periods or representations")]
     EmptyManifest,
     #[error("selected representation is missing <SegmentTemplate>")]
@@ -125,6 +129,9 @@ impl Diagnostic for DashClientError {
                 timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
             ),
             Self::InvalidManifest(error) => reason!(error.code()),
+            Self::CalendarDuration { attribute } => {
+                reason!("dash.calendar_duration", attribute = *attribute)
+            }
             Self::EmptyManifest => reason!("dash.empty_manifest"),
             Self::MissingSegmentTemplate => reason!("dash.missing_template"),
             Self::ManifestBudgetExceeded { limit } => reason!("dash.segment_limit", limit = *limit),

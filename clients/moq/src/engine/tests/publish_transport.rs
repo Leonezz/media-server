@@ -698,7 +698,7 @@ async fn publish_tracks_waits_for_catalog_accept_and_sends_catalog_before_media(
         else {
             panic!("expected PUBLISH");
         };
-        reqs.insert(req.track.name.clone(), (bi, req));
+        reqs.insert(req.track.name_str().unwrap().to_owned(), (bi, req));
     }
     let (cat_bi, cat_req) = reqs.remove("catalog").unwrap();
     let (video_bi, video_req) = reqs.remove("video").unwrap();
@@ -977,8 +977,14 @@ async fn frames_published_counts_only_submitted_media_objects() {
     announce.exchange();
     assert_eq!(announce.client.frames_published(), 3);
 
-    // 3) Second and third overlapping SUBSCRIBEs (including a bounded range ending at (0, 0) and
-    //    full LatestObject replay of (0, 0)..=(0, 2)) must neither double-count nor regress tail.
+    let RequestStreamMessage::SubscribeOk(first) =
+        RequestStreamMessage::decode_exact(announce.received(sub1_bi)).unwrap()
+    else {
+        panic!("expected first subscription");
+    };
+    let mut aliases = vec![first.track_alias];
+    // A second subscription replays the open group from zero. The default
+    // two-group budget cannot admit a third simultaneous video stream.
     for (req_id, params) in [
         (
             RequestId(5),
@@ -1003,6 +1009,56 @@ async fn frames_published_counts_only_submitted_media_objects() {
             .unwrap(),
         );
         announce.exchange();
+        let reply = RequestStreamMessage::decode_exact(announce.received(sub_bi)).unwrap();
+        match (req_id, reply) {
+            (RequestId(5), RequestStreamMessage::SubscribeOk(ok)) => {
+                assert_ne!(ok.track_alias, first.track_alias);
+                aliases.push(ok.track_alias);
+            }
+            (RequestId(7), RequestStreamMessage::RequestError(error)) => {
+                assert_eq!(
+                    error.error_code,
+                    moq_formats::transport::error_codes::RequestErrorCode::NotSupported
+                );
+            }
+            other => panic!("unexpected overlapping subscription response: {other:?}"),
+        }
         assert_eq!(announce.client.frames_published(), 3);
+    }
+    // Replaying the current GOP for another subscription must leave live delivery usable.
+    announce
+        .client
+        .push_frame(announce.now, &delta_video(99))
+        .unwrap();
+    announce.exchange();
+    assert_eq!(announce.client.frames_published(), 4);
+    // Only the open-ended subscription covers the next GOP.
+    announce
+        .client
+        .push_frame(announce.now, &keyframe(132, 512))
+        .unwrap();
+    announce.exchange();
+    assert_eq!(announce.client.frames_published(), 5);
+    announce.client.begin_graceful_push_drain(announce.now);
+    announce.exchange();
+    let mut streams = Vec::new();
+    while let Some(id) = announce.peer.streams().accept(Dir::Uni) {
+        let (header, mut rest) = UniStreamHeader::decode_prefix(announce.received(id)).unwrap();
+        let UniStreamHeader::Subgroup(header) = header else {
+            continue;
+        }; // standalone FETCH
+        let mut objects = Vec::new();
+        while !rest.is_empty() {
+            let (record, tail) =
+                SubgroupObjectRecord::decode_with_prefix(rest, header.has_properties).unwrap();
+            objects.push(record.object_id(objects.last().copied()).unwrap());
+            rest = tail;
+        }
+        streams.push((header.track_alias, header.group_id, objects));
+    }
+    assert_eq!(streams.len(), 3);
+    assert!(streams.contains(&(first.track_alias, GroupId(1), vec![ObjectId(0)])));
+    for (alias, start) in aliases.into_iter().zip([1, 0]) {
+        assert!(streams.contains(&(alias, GroupId(0), (start..=3).map(ObjectId).collect())));
     }
 }

@@ -24,6 +24,329 @@ mod tests {
     };
 
     #[test]
+    fn tag_header_preserves_all_timestamp_bits_and_exposes_signed_time() {
+        use wire_codec::SyntaxValue;
+        let raw = [9, 0, 0, 0, 0xff, 0xff, 0xfe, 0xff, 0, 0, 0];
+        let decoded = FLVTagHeader::decode_exact(&raw[..]).unwrap();
+        assert_eq!(decoded.timestamp, 0xffff_fffe);
+        assert_eq!(decoded.signed_timestamp_ms(), -2);
+        assert_eq!(decoded.encode_to_vec().unwrap(), raw);
+        let report = FLVTagHeader::inspect_slice(&raw);
+        assert_eq!(report.parsed.unwrap().timestamp, decoded.timestamp);
+        for (path, value, span) in [
+            ("timestamp_low24", SyntaxValue::UInt(0xff_fffe), 4..7),
+            ("timestamp_extended", SyntaxValue::UInt(0xff), 7..8),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.span.byte_range(), span);
+            assert_eq!(node.value, value);
+        }
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("effective_timestamp_ms")
+                .unwrap()
+                .value,
+            SyntaxValue::Int(-2)
+        );
+    }
+
+    #[test]
+    fn declared_tag_and_packet_codes_agree_with_typed_decoding() {
+        use wire_codec::{InspectLabel, InspectValues};
+
+        fn check<T: InspectLabel + InspectValues + TryFrom<u8>>() {
+            for code in 0..=u8::MAX {
+                let entry = T::TABLE.lookup(u64::from(code));
+                match T::try_from(code) {
+                    Ok(typed) => {
+                        assert_eq!(entry, typed.value_info());
+                        assert_eq!(entry.unwrap().label, typed.inspect_label().unwrap());
+                    }
+                    Err(_) => assert!(entry.is_none()),
+                }
+            }
+        }
+        check::<FLVTagType>();
+        check::<AVCPacketType>();
+        check::<crate::tag::audio_tag_header::SoundFormat>();
+        check::<crate::tag::audio_tag_header::SoundRate>();
+        check::<crate::tag::video_tag_header::FrameTypeFLV>();
+        check::<crate::tag::video_tag_header::CodecID>();
+        check::<crate::tag::video_tag_header::VideoCommand>();
+        check::<crate::tag::enhanced::AvMultiTrackType>();
+        check::<crate::tag::enhanced::ex_audio::ex_audio_header::AudioPacketType>();
+        check::<crate::tag::enhanced::ex_audio::ex_audio_header::AudioPacketModExType>();
+        check::<crate::tag::enhanced::ex_audio::ex_audio_body::AudioChannelOrder>();
+        check::<crate::tag::enhanced::ex_audio::ex_audio_body::AudioChannel>();
+        check::<crate::tag::enhanced::ex_video::ex_video_header::VideoPacketType>();
+        check::<crate::tag::enhanced::ex_video::ex_video_header::VideoPacketModExType>();
+
+        use crate::tag::enhanced::{
+            ex_audio::ex_audio_header::{AudioFourCC, audio_four_cc_value},
+            ex_video::ex_video_header::{VideoFourCC, video_four_cc_value},
+        };
+        for raw in [
+            audio_four_cc_value::AC3_VALUE,
+            audio_four_cc_value::EAC3_VALUE,
+            audio_four_cc_value::OPUS_VALUE,
+            audio_four_cc_value::MP3_VALUE,
+            audio_four_cc_value::FLAC_VALUE,
+            audio_four_cc_value::AAC_VALUE,
+        ] {
+            let typed = AudioFourCC::try_from(raw).unwrap();
+            let entry = AudioFourCC::TABLE.lookup(u64::from(raw)).unwrap();
+            assert_eq!(Some(entry), typed.value_info());
+            assert_eq!(entry.label, typed.inspect_label().unwrap());
+        }
+        for raw in [
+            video_four_cc_value::VP8_VALUE,
+            video_four_cc_value::VP9_VALUE,
+            video_four_cc_value::AV1_VALUE,
+            video_four_cc_value::AVC_VALUE,
+            video_four_cc_value::HEVC_VALUE,
+        ] {
+            let typed = VideoFourCC::try_from(raw).unwrap();
+            let entry = VideoFourCC::TABLE.lookup(u64::from(raw)).unwrap();
+            assert_eq!(Some(entry), typed.value_info());
+            assert_eq!(entry.label, typed.inspect_label().unwrap());
+        }
+    }
+
+    #[test]
+    fn flv_semantics_distinguish_flv10_1_filter_and_enhanced_v1_v2() {
+        use wire_codec::{BitHit, BitPos, FieldRole, RefRole, SyntaxValue, ValueStatus};
+
+        use crate::tag::{
+            audio_tag_header::AudioTagHeader,
+            enhanced::ex_audio::ex_audio_body::AudioMultichannelConfig,
+        };
+
+        // 1. Filtered FLV video tag with full-packet AES-CBC EncryptionFilterParams
+        let mut enc_body = Vec::new();
+        enc_body.push(1); // num_filters
+        enc_body.extend_from_slice(b"\x02\x00\x0aEncryption"); // AMF0 string
+        enc_body.extend_from_slice(&16u32.to_be_bytes()[1..]); // length = 16
+        enc_body.extend_from_slice(&[0x11; 16]); // 16-byte IV
+        enc_body.extend_from_slice(b"\x17\x01\x00\x00\x00\xaa\xbb"); // AVC NALU + payload
+        let mut filtered_tag = vec![0x20 | u8::from(FLVTagType::Video)];
+        filtered_tag.extend_from_slice(&(enc_body.len() as u32).to_be_bytes()[1..]);
+        filtered_tag.extend_from_slice(&[0; 7]);
+        filtered_tag.extend_from_slice(&enc_body);
+        let report = FLVTag::inspect_slice(&filtered_tag);
+        assert!(report.is_ok(), "{}", report.tree);
+        let num_filters = report
+            .tree
+            .find_by_path("body_with_filter.body.filter.encryption_header.num_filters")
+            .unwrap();
+        assert_eq!(num_filters.span.byte_range(), 11..12);
+        assert_eq!(
+            num_filters.semantics().refs().next().unwrap().citation(),
+            "Adobe Flash Video Annex F.3.1"
+        );
+        let filter_name = report
+            .tree
+            .find_by_path("body_with_filter.body.filter.encryption_header.filter_name")
+            .unwrap();
+        assert_eq!(filter_name.role(), FieldRole::Computed);
+        assert_eq!(filter_name.span.wire_bits(), 0);
+        assert_eq!(filter_name.value, SyntaxValue::Text("Encryption".into()));
+        assert_eq!(
+            filter_name.semantics().refs().next().unwrap().citation(),
+            "Adobe Flash Video Annex F.3.1"
+        );
+        let iv = report
+            .tree
+            .find_by_path("body_with_filter.body.filter.filter_params.iv")
+            .unwrap();
+        assert_eq!(iv.span.byte_range(), 28..44);
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::from_byte(28)),
+            BitHit::Node(iv.id)
+        );
+        assert_eq!(
+            iv.semantics().refs().next().unwrap().citation(),
+            "Adobe Flash Video Annex F.3.2"
+        );
+
+        // 2. Selective Encryption ("SE") filter params with EncryptedAU = 1
+        let mut se_body = Vec::new();
+        se_body.push(1);
+        se_body.extend_from_slice(b"\x02\x00\x02SE");
+        se_body.extend_from_slice(&17u32.to_be_bytes()[1..]);
+        se_body.push(0x80); // EncryptedAU = 1
+        se_body.extend_from_slice(&[0x22; 16]);
+        se_body.extend_from_slice(b"\xaf\x01\xde\xad");
+        let mut se_tag = vec![0x20 | u8::from(FLVTagType::Audio)];
+        se_tag.extend_from_slice(&(se_body.len() as u32).to_be_bytes()[1..]);
+        se_tag.extend_from_slice(&[0; 7]);
+        se_tag.extend_from_slice(&se_body);
+        let se_report = FLVTag::inspect_slice(&se_tag);
+        assert!(se_report.is_ok(), "{}", se_report.tree);
+        let enc_au = se_report
+            .tree
+            .find_by_path("body_with_filter.body.filter.filter_params.encrypted_au")
+            .unwrap();
+        assert_eq!(enc_au.span.byte_range(), 20..21);
+        assert_eq!(
+            enc_au.semantics().refs().next().unwrap().citation(),
+            "Adobe Flash Video Annex F.3.2"
+        );
+
+        // 3. Legacy non-standard CodecID (HEVC = 12) marked Private under FLV 10.1
+        let legacy_hevc = VideoTagHeader::inspect_slice(&[0x1c, 0x01, 0x00, 0x00, 0x00]);
+        assert!(legacy_hevc.is_ok(), "{}", legacy_hevc.tree);
+        let codec_id = legacy_hevc.tree.find_by_path("flags.codec_id").unwrap();
+        assert_eq!(codec_id.span.start, BitPos::new(0, 4));
+        assert_eq!(codec_id.span.end, BitPos::new(1, 0));
+        assert_eq!(codec_id.value_info().unwrap().status, ValueStatus::Private);
+        assert_eq!(
+            codec_id.semantics().refs().next().unwrap().citation(),
+            "Adobe Flash Video Annex E.4.3.1"
+        );
+
+        // 4. Enhanced RTMP v2 Audio (ModEx + FourCC Opus) & MultichannelConfig cite V2 only
+        let ex_audio = AudioTagHeader::inspect_slice(b"\x97\x02\x00\x01\x02\x01Opus");
+        assert!(ex_audio.is_ok(), "{}", ex_audio.tree);
+        let nano = ex_audio
+            .tree
+            .find_by_path("enhanced.mod_ex[0].timestamp_nano")
+            .unwrap();
+        assert_eq!(nano.span.byte_range(), 2..5);
+        assert_eq!(nano.desc.unit, Some("ns"));
+        let nano_specs: Vec<_> = nano.semantics().refs().map(|r| r.spec).collect();
+        assert_eq!(nano_specs, vec![&media_standards::ENHANCED_RTMP_V2]);
+        let audio_cc = ex_audio.tree.find_by_path("enhanced.four_cc").unwrap();
+        assert_eq!(audio_cc.span.byte_range(), 6..10);
+        assert_eq!(audio_cc.value_info().unwrap().label, "OPUS");
+        assert!(
+            audio_cc
+                .semantics()
+                .refs()
+                .all(|r| r.spec == &media_standards::ENHANCED_RTMP_V2)
+        );
+
+        let mc = AudioMultichannelConfig::inspect_slice(&[2, 2, 0, 1]);
+        assert!(mc.is_ok(), "{}", mc.tree);
+        let ch0 = mc.tree.find_by_path("channel[0].channel_mapping").unwrap();
+        assert_eq!(ch0.span.byte_range(), 2..3);
+        assert_eq!(ch0.value_info().unwrap().label, "FrontLeft");
+        assert!(
+            ch0.semantics()
+                .refs()
+                .all(|r| r.spec == &media_standards::ENHANCED_RTMP_V2)
+        );
+
+        // 5. Enhanced RTMP Video distinguishes v1+v2 fields from v2-only ModEx/Multitrack
+        let ex_hevc = VideoTagHeader::inspect_slice(b"\x91hvc1\x00\x00\x21");
+        assert!(ex_hevc.is_ok(), "{}", ex_hevc.tree);
+        let hvc_cc = ex_hevc.tree.find_by_path("enhanced.four_cc").unwrap();
+        assert_eq!(hvc_cc.span.byte_range(), 1..5);
+        assert_eq!(hvc_cc.value_info().unwrap().label, "HEVC");
+        let hvc_specs: Vec<_> = hvc_cc.semantics().refs().map(|r| r.spec).collect();
+        assert!(hvc_specs.contains(&&media_standards::ENHANCED_RTMP_V1));
+        assert!(hvc_specs.contains(&&media_standards::ENHANCED_RTMP_V2));
+        let cts = ex_hevc
+            .tree
+            .find_by_path("enhanced.composition_time")
+            .unwrap();
+        assert_eq!(cts.span.byte_range(), 5..8);
+        assert_eq!(cts.desc.unit, Some("ms"));
+        let cts_specs: Vec<_> = cts.semantics().refs().map(|r| r.spec).collect();
+        assert!(cts_specs.contains(&&media_standards::ENHANCED_RTMP_V1));
+        assert!(cts_specs.contains(&&media_standards::ENHANCED_RTMP_V2));
+
+        // ModEx + OneTrack video header: ModEx and track_id cite V2 only, never V1
+        let ex_v2 = VideoTagHeader::inspect_slice(b"\x97\x02\x00\x00\x05\x06\x03avc1\x07");
+        assert!(ex_v2.is_ok(), "{}", ex_v2.tree);
+        for path in [
+            "enhanced.timestamp_nano",
+            "enhanced.multi_track_type",
+            "enhanced.track_id",
+        ] {
+            let node = ex_v2.tree.find_by_path(path).unwrap();
+            let specs: Vec<_> = node.semantics().refs().map(|r| r.spec).collect();
+            assert_eq!(
+                specs,
+                vec![&media_standards::ENHANCED_RTMP_V2],
+                "unexpected specs for {path}"
+            );
+        }
+        assert_eq!(
+            ex_v2
+                .tree
+                .find_by_path("enhanced.timestamp_nano")
+                .unwrap()
+                .role(),
+            FieldRole::Computed
+        );
+
+        // Enhanced CommandFrame cites V1, V2, and FLV 10.1 Annex E.4.3.1
+        let ex_cmd = VideoTagHeader::inspect_slice(&[0xd0, 0x00]);
+        assert!(ex_cmd.is_ok(), "{}", ex_cmd.tree);
+        let cmd = ex_cmd.tree.find_by_path("enhanced.video_command").unwrap();
+        assert_eq!(cmd.span.byte_range(), 1..2);
+        assert_eq!(cmd.value_info().unwrap().label, "StartSeek");
+        assert!(cmd.semantics().refs().any(|r| {
+            r.spec == &media_standards::FLV_10_1
+                && r.clause == Some("Annex E.4.3.1")
+                && r.role == RefRole::Semantics
+        }));
+
+        // 6. ScriptData tag cites FLV 10.1 Annex E.4.4.1 and AMF 0 §2
+        let mut script_wire = vec![u8::from(FLVTagType::Script), 0, 0, 5, 0, 0, 0, 0, 0, 0, 0];
+        script_wire.extend_from_slice(b"\x02\x00\x02hi");
+        let sr = FLVTag::inspect_slice(&script_wire);
+        assert!(sr.is_ok(), "{}", sr.tree);
+        let sd = sr
+            .tree
+            .find_by_path("body_with_filter.body.script_data")
+            .unwrap();
+        assert_eq!(sd.span.byte_range(), 11..16);
+        assert_eq!(
+            sd.semantics().refs().next().unwrap().citation(),
+            "Adobe Flash Video Annex E.4.4.1"
+        );
+        let sv = sr
+            .tree
+            .find_by_path("body_with_filter.body.script_data.value[0]")
+            .unwrap();
+        assert_eq!(sv.span.byte_range(), 11..16);
+        assert_eq!(sv.semantics().refs().next().unwrap().citation(), "AMF 0 §2");
+    }
+
+    #[test]
+    fn aac_semantics_keep_the_original_code_even_when_the_decoder_normalizes_it() {
+        use wire_codec::{InspectLabel, SyntaxValue};
+
+        use crate::tag::audio_tag_header::{AACPacketType, AudioTagHeader};
+
+        for code in 0..=u8::MAX {
+            let raw = [0xaf, code];
+            let report = AudioTagHeader::inspect_slice(&raw);
+            let AudioTagHeader::Legacy(header) = report.parsed.unwrap() else {
+                panic!("expected a legacy AAC packet")
+            };
+            let typed = header.aac_packet_type.unwrap();
+            let node = report.tree.find_by_path("aac_packet_type").unwrap();
+            assert_eq!(node.span.byte_range(), 1..2);
+            assert_eq!(node.value, SyntaxValue::UInt(u64::from(code)));
+            if code <= 1 {
+                assert_eq!(node.value_info(), typed.value_info());
+                assert_eq!(
+                    node.value_info().unwrap().label,
+                    typed.inspect_label().unwrap()
+                );
+            } else {
+                // The legacy decoder folds every nonzero byte into AACRaw.
+                assert_eq!(typed, AACPacketType::AACRaw);
+                assert!(node.value_info().is_none());
+                assert!(node.semantics().refs().next().is_some());
+            }
+        }
+    }
+
+    #[test]
     fn video_composition_time_is_signed_and_round_trips_all_three_bytes() {
         use wire_codec::SyntaxValue;
 
@@ -82,13 +405,19 @@ mod tests {
         let encoded_script = script_tag.encode_to_bytes().unwrap();
         let hdr_report = FLVTagHeader::inspect_slice(&encoded_script[..FLVTagHeader::LEN]);
         assert!(hdr_report.is_ok(), "tree:\n{}", hdr_report.tree);
+        let kind = hdr_report.tree.find_by_path("tag_flags.tag_type").unwrap();
+        assert_eq!(kind.value_info().unwrap().label, "Script");
+        assert_eq!(
+            kind.semantics().refs().next().unwrap().citation(),
+            "Adobe Flash Video Annex E.4.1"
+        );
         assert_eq!(
             hdr_report
                 .tree
                 .find_by_path("effective_timestamp_ms")
                 .unwrap()
                 .value,
-            wire_codec::SyntaxValue::UInt(1234)
+            wire_codec::SyntaxValue::Int(1234)
         );
         let decoded_script = FLVTag::decode_exact(encoded_script.clone()).unwrap();
         assert_eq!(decoded_script.tag_header.tag_type, FLVTagType::Script);

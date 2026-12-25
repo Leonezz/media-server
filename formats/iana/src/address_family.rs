@@ -3,7 +3,7 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
-use crate::rfc_url;
+use wire_codec::{SpecRef, ValueInfo, ValueKey, ValueStatus};
 
 // https://www.iana.org/assignments/address-family-numbers/address-family-numbers.xhtml
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,7 +42,7 @@ impl fmt::Debug for AddressFamily {
                 .field("decimal", &a.decimal)
                 .field("name", &a.name)
                 .field("description", &a.description)
-                .field("reference", &a.reference)
+                .field("refs", &a.refs)
                 .finish()
         } else {
             write!(f, "unknown({})", self.0)
@@ -56,7 +56,9 @@ pub struct AddressFamilyInfo {
     pub address_family: AddressFamily,
     pub name: &'static str,
     pub description: &'static str,
-    pub reference: &'static str,
+    pub refs: &'static [SpecRef],
+    /// Original registry attribution when it is not a standard.
+    pub registration_note: Option<&'static str>,
 }
 
 pub trait AddressFamilyStatic {
@@ -64,7 +66,7 @@ pub trait AddressFamilyStatic {
     const ADDRESS_FAMILY: AddressFamily;
     const NAME: &'static str;
     const DESCRIPTION: &'static str;
-    const REFERENCE: &'static str;
+    const REFS: &'static [SpecRef];
 }
 
 pub fn is_registered(number: u16) -> bool {
@@ -93,7 +95,7 @@ pub fn for_ip_address(ip_addr: &IpAddr) -> AddressFamily {
 }
 
 macro_rules! define_address_families {
-    ($(($number:expr, $name:ident, $description:expr, $reference:expr)),* $(,)?) => {
+    ($(($number:expr, $name:ident, $description:expr, $refs:expr $(, $note:literal)?)),* $(,)?) => {
         $(
             #[allow(non_camel_case_types)]
             pub struct $name;
@@ -109,7 +111,7 @@ macro_rules! define_address_families {
                     f.debug_struct(stringify!($name))
                         .field("decimal", &$number)
                         .field("description", &$description)
-                        .field("reference", &$reference)
+                        .field("refs", &Self::REFS)
                         .finish()
                 }
             }
@@ -119,7 +121,7 @@ macro_rules! define_address_families {
                 const ADDRESS_FAMILY: AddressFamily = AddressFamily($number);
                 const NAME: &'static str = stringify!($name);
                 const DESCRIPTION: &'static str = $description;
-                const REFERENCE: &'static str = $reference;
+                const REFS: &'static [SpecRef] = $refs;
             }
         )*
 
@@ -130,7 +132,8 @@ macro_rules! define_address_families {
                     address_family: AddressFamily($number),
                     name: stringify!($name),
                     description: $description,
-                    reference: $reference,
+                    refs: $refs,
+                    registration_note: registration_note!($($note)?),
                 },
             )*
         ];
@@ -138,161 +141,184 @@ macro_rules! define_address_families {
 }
 
 define_address_families!(
-    (1, IPv4, "IP (IP version 4)", ""),
-    (2, IPv6, "IP6 (IP version 6)", ""),
-    (3, NSAP, "NSAP", ""),
-    (4, HDLC, "HDLC (8-bit multidrop)", ""),
-    (5, BBN_1822, "BBN 1822", ""),
+    (1, IPv4, "IP (IP version 4)", &[]),
+    (2, IPv6, "IP6 (IP version 6)", &[]),
+    (3, NSAP, "NSAP", &[]),
+    (4, HDLC, "HDLC (8-bit multidrop)", &[]),
+    (5, BBN_1822, "BBN 1822", &[]),
     (
         6,
         A_802,
         "802 (includes all 802 media plus Ethernet \"canonical format\")",
-        ""
+        &[]
     ),
-    (7, E_163, "E.163", ""),
-    (8, E_164, "E.164 (SMDS, Frame Relay, ATM)", ""),
-    (9, F_69, "F.69 (Telex)", ""),
-    (10, X_121, "X.121 (X.25, Frame Relay)", ""),
-    (11, IPX, "IPX", ""),
-    (12, Appletalk, "Appletalk", ""),
-    (13, DecnetIV, "Decnet IV", ""),
-    (14, BanyanVines, "Banyan Vines", ""),
+    (7, E_163, "E.163", &[]),
+    (8, E_164, "E.164 (SMDS, Frame Relay, ATM)", &[]),
+    (9, F_69, "F.69 (Telex)", &[]),
+    (10, X_121, "X.121 (X.25, Frame Relay)", &[]),
+    (11, IPX, "IPX", &[]),
+    (12, Appletalk, "Appletalk", &[]),
+    (13, DecnetIV, "Decnet IV", &[]),
+    (14, BanyanVines, "Banyan Vines", &[]),
     (
         15,
         E_164_NSAP,
         "E.164 with NSAP format subaddress",
+        &[],
         "[ATM Forum UNI 3.1. October 1995.][Andy Malis](mailto:agmalis&gmail.com)"
     ),
-    (16, DNS, "DNS (Domain Name System)", ""),
+    (16, DNS, "DNS (Domain Name System)", &[]),
     (
         17,
         DistinguishedName,
         "Distinguished Name",
+        &[],
         "[Charles Lynn](mailto:clynn&bbn.com)"
     ),
     (
         18,
         ASNumber,
         "AS Number",
+        &[],
         "[Charles Lynn](mailto:clynn&bbn.com)"
     ),
     (
         19,
         XTP_IPv4,
         "XTP over IP version 4",
+        &[],
         "[Mike Saul](mailto:mike&nentat.com)"
     ),
     (
         20,
         XTP_IPv6,
         "XTP over IP version 6",
+        &[],
         "[Mike Saul](mailto:mike&nentat.com)"
     ),
     (
         21,
         XTP_NATIVE,
         "XTP native mode XTP",
+        &[],
         "[Mike Saul](mailto:mike&nentat.com)"
     ),
     (
         22,
         FCWWPN,
         "Fibre Channel World-Wide Port Name",
+        &[],
         "[Mark Bakke](mailto:mbakke&cisco.com)"
     ),
     (
         23,
         FCWWNN,
         "Fibre Channel World-Wide Node Name",
+        &[],
         "[Mark Bakke](mailto:mbakke&cisco.com)"
     ),
-    (24, GWID, "GWID", "[Subra Hegde](mailto:subrah&cisco.com)"),
+    (
+        24,
+        GWID,
+        "GWID",
+        &[],
+        "[Subra Hegde](mailto:subrah&cisco.com)"
+    ),
     (
         25,
         AFI,
         "AFI for L2VPN information",
-        rfc_url!(rfc4761, rfc4762)
+        refs!(RFC4761, RFC4762)
     ),
     (
         26,
         MPLS_TP_EI,
         "MPLS-TP Section Endpoint Identifier",
-        rfc_url!(rfc7212)
+        refs!(RFC7212)
     ),
     (
         27,
         MPLS_TP_LSP_EI,
         "MPLS-TP LSP Endpoint Identifier",
-        rfc_url!(rfc7212)
+        refs!(RFC7212)
     ),
     (
         28,
         MPLS_TP_PEI,
         "MPLS-TP Pseudowire Endpoint Identifier",
-        rfc_url!(rfc7212)
+        refs!(RFC7212)
     ),
     (
         29,
         MP_IPv4,
         "MT IP: Multi-Topology IP version 4",
-        rfc_url!(rfc7307)
+        refs!(RFC7307)
     ),
     (
         30,
         MT_IPv6,
         "MT IPv6: Multi-Topology IP version 6",
-        rfc_url!(rfc7307)
+        refs!(RFC7307)
     ),
-    (31, BGP_SFC, "BGP SFC", rfc_url!(rfc9015)),
+    (31, BGP_SFC, "BGP SFC", refs!(RFC9015)),
     (
         16384,
         EIGRP_COMMON,
         "EIGRP Common Service Family",
+        &[],
         "[Donnie Savage](mailto:dsavage&cisco.com)"
     ),
     (
         16385,
         EIGRP_IPv4,
         "EIGRP IPv4 Service Family",
+        &[],
         "[Donnie Savage](mailto:dsavage&cisco.com)"
     ),
     (
         16386,
         EIGRP_IPv6,
         "EIGRP IPv6 Service Family",
+        &[],
         "[Donnie Savage](mailto:dsavage&cisco.com)"
     ),
     (
         16387,
         LCAF,
         "LISP Canonical Address Format (LCAF)",
+        &[],
         "[David Meyer](mailto:dmm&1-4-5.net)"
     ),
-    (16388, BGP_LS, "BGP-LS", rfc_url!(rfc9552)),
-    (16389, MAC_48, "48-bit MAC", rfc_url!(rfc7042)),
-    (16390, MAC_64, "64-bit MAC", rfc_url!(rfc7042)),
-    (16391, OUI, "OUI", rfc_url!(rfc7961)),
-    (16392, MAC_24, "MAC/24", rfc_url!(rfc7961)),
-    (16393, MAC_40, "MAC/40", rfc_url!(rfc7961)),
-    (16394, IPv6_64, "IPv6/64", rfc_url!(rfc7961)),
-    (16395, RBPI, "RBridge Port ID", rfc_url!(rfc7961)),
-    (16396, TRILL, "TRILL Nickname", rfc_url!(rfc7455)),
+    (16388, BGP_LS, "BGP-LS", refs!(RFC9552)),
+    (16389, MAC_48, "48-bit MAC", refs!(RFC7042)),
+    (16390, MAC_64, "64-bit MAC", refs!(RFC7042)),
+    (16391, OUI, "OUI", refs!(RFC7961)),
+    (16392, MAC_24, "MAC/24", refs!(RFC7961)),
+    (16393, MAC_40, "MAC/40", refs!(RFC7961)),
+    (16394, IPv6_64, "IPv6/64", refs!(RFC7961)),
+    (16395, RBPI, "RBridge Port ID", refs!(RFC7961)),
+    (16396, TRILL, "TRILL Nickname", refs!(RFC7455)),
     (
         16397,
         UUID,
         "Universally Unique Identifier (UUID)",
+        &[],
         "[Nischal Sheth](mailto:nischal.sheth&gmail.com)"
     ),
-    (
-        16398,
-        RPAFI,
-        "Routing Policy AFI",
-        "[draft-ietf-idr-rpd-02](https://datatracker.ietf.org/doc/draft-ietf-idr-rpd/02/)"
-    ),
-    (
-        16399,
-        MPLS,
-        "MPLS Namespaces",
-        "[draft-kaliraj-bess-bgp-sig-private-mpls-labels-03](https://datatracker.ietf.org/doc/draft-kaliraj-bess-bgp-sig-private-mpls-labels/03/)"
-    ),
+    (16398, RPAFI, "Routing Policy AFI", refs!(RPD_02)),
+    (16399, MPLS, "MPLS Namespaces", refs!(MPLS_NAMESPACES_03)),
+);
+
+inspect_registry!(
+    AddressFamily,
+    "iana.address_family",
+    IANA_ADDRESS_FAMILIES,
+    REGISTERED_ADDRESS_FAMILIES,
+    |row| ValueInfo {
+        key: ValueKey::Exact(row.decimal as u64),
+        label: row.name,
+        summary: Some(row.description),
+        status: ValueStatus::Assigned,
+        refs: row.refs,
+    }
 );

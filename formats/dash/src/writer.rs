@@ -8,8 +8,8 @@ use crate::{
     errors::{DashFormatError, DashFormatResult, NumberError},
     mpd::Mpd,
     types::{
-        AdaptationSet, AudioChannelConfiguration, Period, Representation, SegmentTemplate,
-        ServiceDescription, UtcTiming, format_decimal,
+        AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, Period, Representation,
+        SegmentTemplate, ServiceDescription, UtcTiming, format_decimal,
     },
 };
 
@@ -56,12 +56,12 @@ fn validate_segment_template(tpl: &SegmentTemplate) -> DashFormatResult<()> {
     Ok(())
 }
 
-fn validate_rates(frame_rate: Option<&str>, sampling_rate: Option<u32>) -> DashFormatResult<()> {
-    if sampling_rate == Some(0) {
-        return Err(DashFormatError::number(
-            "audioSamplingRate",
-            NumberError::Positive,
-        ));
+fn validate_rates(
+    frame_rate: Option<&str>,
+    sampling_rate: Option<AudioSamplingRate>,
+) -> DashFormatResult<()> {
+    if let Some(rate) = sampling_rate {
+        rate.validate()?;
     }
     if let Some(fps) = frame_rate {
         check_xml_str("frameRate", fps)?;
@@ -282,7 +282,7 @@ fn write_period<W: Write>(out: &mut W, period: &Period) -> std::fmt::Result {
 fn write_rates<W: Write>(
     out: &mut W,
     frame_rate: Option<&str>,
-    sampling_rate: Option<u32>,
+    sampling_rate: Option<AudioSamplingRate>,
 ) -> std::fmt::Result {
     if let Some(fps) = frame_rate {
         out.write_str(" frameRate=\"")?;

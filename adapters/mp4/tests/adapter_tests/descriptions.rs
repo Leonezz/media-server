@@ -679,7 +679,7 @@ fn one_init_preserves_preroll_when_tracks_arrive_in_separate_fragments() {
     init.truncate(init.len() - raw.len() - 8);
     let mut movie = MovieBox::decode_exact(raw).unwrap();
     movie.tracks[1].edts = Some(EditBox {
-        elst: EditListBox {
+        elst: Some(EditListBox {
             full_header: FullBoxHeader::new(0, 0),
             entries: vec![EditListEntry {
                 segment_duration: 0,
@@ -687,7 +687,7 @@ fn one_init_preserves_preroll_when_tracks_arrive_in_separate_fragments() {
                 media_rate_integer: 1,
                 media_rate_fraction: 0,
             }],
-        },
+        }),
     });
     init.extend(encode_box(FourCC::MOOV, &movie).unwrap());
     let video = len_prefixed_sample(TEST_IDR_NALU);
@@ -738,7 +738,7 @@ fn first_fragment_applies_the_edit_on_the_clock_selected_by_tfhd() {
         chnl: None,
     };
     audio.edts = Some(EditBox {
-        elst: EditListBox {
+        elst: Some(EditListBox {
             full_header: FullBoxHeader::new(0, 0),
             entries: vec![EditListEntry {
                 segment_duration: 10,
@@ -746,7 +746,7 @@ fn first_fragment_applies_the_edit_on_the_clock_selected_by_tfhd() {
                 media_rate_integer: 1,
                 media_rate_fraction: 0,
             }],
-        },
+        }),
     });
     wire.extend(encode_box(FourCC::MOOV, &movie).unwrap());
     for seq in [1, 2] {
