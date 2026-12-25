@@ -122,38 +122,77 @@ pub(crate) const fn indexed_channels(index: u8) -> Option<u8> {
 }
 
 impl AudioSpecificConfig {
+    /// Output clock signalled by the ASC, independent of decoder support.
+    /// Implicit extensions cannot be inferred until the media is decoded.
+    pub fn output_sample_rate(&self) -> Option<u32> {
+        let core = self.core_sample_rate()?;
+        if let SpecificConfig::ELD(eld) = &self.specific_config {
+            return core.checked_mul(eld.sampling_rate_factor());
+        }
+        let Some((index, explicit)) = self.sbr_frequency() else {
+            return Some(core);
+        };
+        let output = index?.resolve(explicit)?;
+        (output == core || core.checked_mul(2) == Some(output)).then_some(output)
+    }
+
+    pub(crate) fn core_sample_rate(&self) -> Option<u32> {
+        self.sampling_frequency_index
+            .resolve(self.sampling_frequency)
+    }
+
+    // Keep absent SBR distinct from an advertised extension with no usable rate.
+    pub(crate) fn sbr_frequency(&self) -> Option<(Option<SamplingFrequencyIndex>, Option<u32>)> {
+        if self.sbr_present_flag == 1 {
+            Some((
+                self.extension_sampling_frequency_index,
+                self.extension_sampling_frequency,
+            ))
+        } else if let Some(ext) = &self.sync_extension_audio_object_type5 {
+            ext.sbr_present_flag.then_some((
+                ext.extension_sampling_frequency_index,
+                ext.extension_sampling_frequency,
+            ))
+        } else {
+            let ext = self.sync_extension_audio_object_type22.as_ref()?;
+            ext.sbr_present_flag.then_some((
+                ext.extension_sampling_frequency_index,
+                ext.extension_sampling_frequency,
+            ))
+        }
+    }
+
+    pub(crate) fn signals_ps(&self) -> bool {
+        self.ps_present_flag == 1
+            || self
+                .sync_extension_audio_object_type5
+                .as_ref()
+                .is_some_and(|ext| ext.ps_present_flag == Some(true))
+    }
+
+    /// Channel count after explicitly signalled parametric stereo.
+    pub fn output_channels(&self) -> Option<u8> {
+        let core = self.core_channels()?;
+        if self.signals_ps() {
+            return (core == 1 && self.sbr_frequency().is_some()).then_some(2);
+        }
+        Some(core)
+    }
+
     /// Duration of one raw data block in ticks of the declared output clock.
     /// Implicit extensions keep the core clock until the payload is decoded.
     /// Explicit SBR can double the sample count without changing wall time.
     pub fn output_samples_per_frame(&self) -> Option<u32> {
         let low_delay = |short| if short { 480 } else { 512 };
-        let ga = match (&self.specific_config, self.audio_object_type) {
-            (SpecificConfig::Ga(ga), AudioObjectType::ERAACLD) => {
-                return Some(low_delay(ga.frame_length_flag));
-            }
+        let samples = match (&self.specific_config, self.audio_object_type) {
+            (SpecificConfig::Ga(ga), AudioObjectType::ERAACLD) => low_delay(ga.frame_length_flag),
             (SpecificConfig::ELD(eld), AudioObjectType::ERAACELD) => {
-                return Some(low_delay(eld.frame_length_flag) * eld.sampling_rate_factor());
+                low_delay(eld.frame_length_flag)
             }
-            (SpecificConfig::Ga(ga), _) => ga,
+            (SpecificConfig::Ga(ga), aot) if aot.is_aac_core() => ga.aac_core_samples(),
             _ => return None,
         };
-        if !matches!(
-            self.audio_object_type,
-            AudioObjectType::AACMain
-                | AudioObjectType::AACLC
-                | AudioObjectType::AACSSR
-                | AudioObjectType::AACLTP
-                | AudioObjectType::AACScalable
-                | AudioObjectType::ERAACLC
-                | AudioObjectType::ERAACLTP
-                | AudioObjectType::ERAACScalable
-        ) {
-            return None;
-        }
-        Some(match crate::raw_data_block::LcConfig::try_from(self) {
-            Ok(config) => config.output_samples_per_frame() as u32,
-            Err(_) => ga.aac_core_samples(),
-        })
+        samples.checked_mul(self.output_sample_rate()? / self.core_sample_rate()?)
     }
 
     /// Coded channels before extensions such as parametric stereo. Returns

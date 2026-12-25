@@ -109,14 +109,16 @@ fn explicit_aac_extensions_use_the_output_clock_for_file_and_fragment_tails() {
     }
 }
 
-// AAC-LC, stereo, with either a four-bit index or an explicit 24-bit frequency.
-const AAC_CLOCK_CASES: &[(&[u8], u32)] = &[
-    (&[0x11, 0x90], 48_000),
-    (&[0x10, 0x90], 88_200),
-    (&[0x10, 0x10], 96_000),
-    (&[0x17, 0x80, 0x5d, 0xc0, 0x10], 48_000),
-    (&[0x17, 0x80, 0xac, 0x44, 0x10], 88_200),
-    (&[0x17, 0x80, 0xbb, 0x80, 0x10], 96_000),
+// Stereo ASC, expected output frequency and samples per access unit.
+const AAC_CLOCK_CASES: &[(&[u8], u32, u32)] = &[
+    (&[0x11, 0x90], 48_000, 1_024),
+    (&[0x10, 0x90], 88_200, 1_024),
+    (&[0x10, 0x10], 96_000, 1_024),
+    (&[0x17, 0x80, 0x5d, 0xc0, 0x10], 48_000, 1_024),
+    (&[0x17, 0x80, 0xac, 0x44, 0x10], 88_200, 1_024),
+    (&[0x17, 0x80, 0xbb, 0x80, 0x10], 96_000, 1_024),
+    (&[0x2e, 0x17, 0x80, 0x1c, 0xb6, 0x08, 0], 14_700, 2_048),
+    (&[0x2b, 0x11, 0x89, 0, 0], 48_000, 2_048),
 ];
 
 fn aac_clock_outputs(raw: &[u8], rate: u32) -> [(&'static str, Vec<u8>); 3] {
@@ -147,7 +149,8 @@ fn aac_clock_outputs(raw: &[u8], rate: u32) -> [(&'static str, Vec<u8>); 3] {
     let [CmafEvent::Init(init)] = init_events.as_slice() else {
         panic!("missing audio-only initialization")
     };
-    assert_eq!(init.codecs_attr().as_deref(), Some("mp4a.40.2"));
+    let aot = raw[0] >> 3;
+    assert_eq!(init.codecs_attr().unwrap(), format!("mp4a.40.{aot}"));
     let effective = init.audio_config.as_deref().unwrap();
     assert_eq!(effective.audio_format().unwrap().sample_rate.as_hz(), rate);
     let AudioConfig::AAC(effective) = effective else {
@@ -159,10 +162,10 @@ fn aac_clock_outputs(raw: &[u8], rate: u32) -> [(&'static str, Vec<u8>); 3] {
     )
     .unwrap();
     assert_eq!(scale.get(), rate);
-    let expected: &[u8] = match rate {
-        48_000 => &[0x11, 0x90],
-        88_200 => &[0x10, 0x90],
-        96_000 => &[0x10, 0x10],
+    let expected: &[u8] = match (aot, rate) {
+        (2, 48_000) => &[0x11, 0x90],
+        (2, 88_200) => &[0x10, 0x90],
+        (2, 96_000) => &[0x10, 0x10],
         _ => raw,
     };
     assert_eq!(effective.to_bytes().unwrap().as_ref(), expected);
@@ -201,8 +204,8 @@ fn aac_clock_outputs(raw: &[u8], rate: u32) -> [(&'static str, Vec<u8>); 3] {
 #[test]
 fn high_rate_aac_keeps_mp4a_version_zero_and_exact_output_clock() {
     // No index represents 96,001 Hz. Preserve all 24 bits in this case.
-    let custom = (&[0x17, 0x80, 0xbb, 0x80, 0x90][..], 96_001);
-    for &(raw, rate) in AAC_CLOCK_CASES.iter().chain([&custom]) {
+    let custom = (&[0x17, 0x80, 0xbb, 0x80, 0x90][..], 96_001, 1_024);
+    for &(raw, rate, ticks) in AAC_CLOCK_CASES.iter().chain([&custom]) {
         for (kind, data) in aac_clock_outputs(raw, rate) {
             let stsd_offset = data.windows(4).position(|tag| tag == b"stsd").unwrap();
             let mp4a = &data[stsd_offset + 16..];
@@ -263,7 +266,7 @@ fn high_rate_aac_keeps_mp4a_version_zero_and_exact_output_clock() {
             let SamplePayload::Data { clock, .. } = sample.source.unwrap().payload else {
                 panic!("missing audio sample");
             };
-            assert_eq!((clock.timescale.get(), clock.duration), (rate, 1_024));
+            assert_eq!((clock.timescale.get(), clock.duration), (rate, ticks));
         }
     }
 }
@@ -275,7 +278,7 @@ fn ffmpeg_decodes_high_rate_aac_on_the_output_clock() {
         io::Write,
         process::{Command, Stdio},
     };
-    for &(raw, rate) in AAC_CLOCK_CASES {
+    for &(raw, rate, ticks) in AAC_CLOCK_CASES {
         for (kind, data) in aac_clock_outputs(raw, rate) {
             let mut decoder = Command::new("ffmpeg")
                 .args([
@@ -318,7 +321,7 @@ fn ffmpeg_decodes_high_rate_aac_on_the_output_clock() {
             assert_eq!(frames.len(), 1, "{kind} {raw:x?}: {report}");
             assert_eq!(
                 frames[0].split(',').nth(3).unwrap().trim(),
-                "1024",
+                ticks.to_string(),
                 "{kind} {raw:x?}: {report}"
             );
         }

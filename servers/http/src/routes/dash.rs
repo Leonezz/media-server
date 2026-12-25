@@ -402,6 +402,24 @@ mod tests {
     }
 
     #[test]
+    fn manifest_uses_the_signalled_sbr_clock_even_for_unsupported_decoder_configs() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+
+        for (raw, hz) in [
+            (&[0x2e, 0x17, 0x80, 0x1c, 0xb6, 0x08, 0][..], 14_700),
+            (&[0x2b, 0x11, 0x89, 0, 0], 48_000),
+        ] {
+            let mut snapshot = dummy_snapshot(42, 1, 0, &[1000]);
+            let asc = AudioSpecificConfig::parse(raw).unwrap();
+            snapshot.init.has_audio = true;
+            snapshot.init.audio_config = Some(AudioConfig::from(asc).into());
+            let mpd = build_mpd(vec![("main".into(), "stream/".into(), snapshot)], "").unwrap();
+            let rep = &mpd.periods[0].adaptation_sets[0].representations[0];
+            assert_eq!(rep.audio_sampling_rate, Some(AudioSamplingRate::Single(hz)));
+        }
+    }
+
+    #[test]
     fn manifest_keeps_the_decoder_error_if_the_output_clock_is_missing() {
         use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
         use codec_common::errors::CodecCommonError;

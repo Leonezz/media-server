@@ -1,6 +1,5 @@
 use std::num::NonZeroU64;
 
-use codec_aac::mpeg4_configuration::audio_specific_config::SpecificConfig;
 pub use codec_ac3::Ac3Config;
 pub use codec_mp3::{Mp3Config, MpegVersion};
 
@@ -284,35 +283,23 @@ impl TryFrom<&codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecif
     fn try_from(
         value: &codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
     ) -> Result<Self, Self::Error> {
-        // Explicit SBR and PS change the output clock and channel count.
-        // The core configuration still determines the compressed duration.
-        if let Ok(config) = codec_aac::raw_data_block::LcConfig::try_from(value) {
-            return Ok(Self {
-                sample_rate: SampleRate::from_hz(config.output_sample_rate()),
-                sample_format: SampleFormat::S16,
-                channels: ChannelLayout::from_count(config.output_channels() as u8),
-            });
-        }
-        let sample_rate = match value.sampling_frequency_index {
-            AACSamplingFrequencyIndex::Escape => {
-                let hz = value
-                    .sampling_frequency
-                    .ok_or(CodecCommonError::InvalidSamplingFrequencyIndex(0xF))?;
-                SampleRate::from_hz(hz)
-            }
-            idx => idx.try_into()?,
-        };
-        let sample_rate = if let SpecificConfig::ELD(eld) = &value.specific_config {
-            let hz = sample_rate
-                .as_hz()
-                .checked_mul(eld.sampling_rate_factor())
-                .ok_or(CodecCommonError::InvalidSamplingFrequencyIndex(0xF))?;
-            SampleRate::from_hz(hz)
-        } else {
-            sample_rate
-        };
+        let hz =
+            value
+                .output_sample_rate()
+                .ok_or_else(|| match value.sampling_frequency_index {
+                    AACSamplingFrequencyIndex::Reserved(index) => {
+                        CodecCommonError::InvalidSamplingFrequencyIndex(index)
+                    }
+                    AACSamplingFrequencyIndex::Escape if value.sampling_frequency.is_none() => {
+                        CodecCommonError::InvalidSamplingFrequencyIndex(0xf)
+                    }
+                    index => CodecCommonError::InvalidAacClock {
+                        core_index: index.into(),
+                    },
+                })?;
+        let sample_rate = SampleRate::from_hz(hz);
         let count = value
-            .core_channels()
+            .output_channels()
             .ok_or(CodecCommonError::UnknownAacChannels {
                 configuration: value.channel_configuration,
             })?;
@@ -593,6 +580,49 @@ mod tests {
             SampleRate::try_from(AACSamplingFrequencyIndex::F8000).unwrap(),
             SampleRate::Hz8000
         );
+    }
+
+    #[test]
+    fn signalled_aac_clock_is_independent_of_lc_decoder_support() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+
+        for (raw, hz) in [
+            // SBR with a 7,350 Hz core and an explicit 14,700 Hz extension.
+            (&[0x2e, 0x17, 0x80, 0x1c, 0xb6, 0x08, 0][..], 14_700),
+            // The GA core depends on another coder. Its SBR clock is still known.
+            (&[0x2b, 0x11, 0x89, 0, 0], 48_000),
+            // AAC-LC with a trailing sync extension carrying the SBR rate.
+            (&[0x13, 0x10, 0x56, 0xe5, 0x98], 48_000),
+        ] {
+            let asc = AudioSpecificConfig::parse(raw).unwrap();
+            assert_eq!(AudioFormat::try_from(&asc).unwrap().sample_rate.as_hz(), hz);
+            assert_eq!(asc.output_samples_per_frame(), Some(2_048));
+        }
+    }
+
+    #[test]
+    fn invalid_sbr_clocks_do_not_fall_back_to_the_core() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        use yams_diagnostics::Diagnostic;
+
+        let mut asc = AudioSpecificConfig::parse(&[0x2b, 0x11, 0x88, 0]).unwrap();
+        for (index, frequency) in [
+            (None, None),
+            (Some(AACSamplingFrequencyIndex::Escape), None),
+            (Some(AACSamplingFrequencyIndex::Escape), Some(0)),
+            (Some(AACSamplingFrequencyIndex::Reserved(13)), None),
+            (Some(AACSamplingFrequencyIndex::F44100), None),
+        ] {
+            asc.extension_sampling_frequency_index = index;
+            asc.extension_sampling_frequency = frequency;
+            assert_eq!(asc.output_samples_per_frame(), None);
+            let error = AudioFormat::try_from(&asc).unwrap_err();
+            assert!(matches!(
+                error,
+                CodecCommonError::InvalidAacClock { core_index: 6 }
+            ));
+            assert_eq!(error.diagnostic().unwrap().code(), "aac.invalid_clock");
+        }
     }
 
     #[test]
