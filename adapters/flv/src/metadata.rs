@@ -3,13 +3,14 @@ use std::collections::HashMap;
 use amf_formats::amf0;
 use num::ToPrimitive;
 
-use codec_common::audio::AudioCodecCommon;
+use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use flv_formats::{
     errors::FLVError,
     tag::{
         audio_tag_header::SoundFormat,
         enhanced::ex_audio::ex_audio_header::AudioFourCC,
-        on_meta_data::{AudioCodecId, OnMetaData},
+        on_meta_data::{AudioCodecId, OnMetaData, VideoCodecId},
+        video_tag_header::CodecID,
     },
 };
 use media_core::StreamMetadata;
@@ -20,10 +21,11 @@ use crate::{FlvMuxOptions, errors::FlvAdapterResult};
 pub(super) fn audio_id(
     codec: AudioCodecCommon,
     sample_rate: Option<u32>,
-    mp3_fourcc: bool,
+    options: FlvMuxOptions,
 ) -> Result<AudioCodecId, FLVError> {
     match codec {
-        AudioCodecCommon::MP3 if mp3_fourcc => Ok(AudioCodecId::FourCC(AudioFourCC::MP3)),
+        AudioCodecCommon::AAC if options.aac_fourcc => Ok(AudioCodecId::FourCC(AudioFourCC::AAC)),
+        AudioCodecCommon::MP3 if options.mp3_fourcc() => Ok(AudioCodecId::FourCC(AudioFourCC::MP3)),
         AudioCodecCommon::MP3 if sample_rate == Some(8_000) => {
             Ok(AudioCodecId::Legacy(SoundFormat::MP38KHZ))
         }
@@ -34,17 +36,35 @@ pub(super) fn audio_id(
     }
 }
 
+pub(super) fn video_id(
+    codec: VideoCodecCommon,
+    options: FlvMuxOptions,
+) -> Result<VideoCodecId, FLVError> {
+    if codec == VideoCodecCommon::AVC && !options.avc_fourcc {
+        return Ok(VideoCodecId::Legacy(CodecID::AVC));
+    }
+    codec.try_into().map(VideoCodecId::FourCC)
+}
+
 /// Project optional metadata without a delivery context, using the default
 /// enhanced mux mode. Delivery performs its own capability check in encode_script.
 pub fn stream_metadata_to_on_meta_data(meta: &StreamMetadata) -> OnMetaData {
-    let id = meta.audio_codec.and_then(|codec| {
-        // A codec with no FLV identifier has no corresponding metadata field.
-        audio_id(codec, meta.audio_sample_rate, true).ok()
-    });
-    metadata_fields(meta, id)
+    let options = FlvMuxOptions::enhanced(true);
+    // A codec with no FLV identifier has no corresponding metadata field.
+    let audio = meta
+        .audio_codec
+        .and_then(|codec| audio_id(codec, meta.audio_sample_rate, options).ok());
+    let video = meta
+        .video_codec
+        .and_then(|codec| video_id(codec, options).ok());
+    metadata_fields(meta, audio, video)
 }
 
-fn metadata_fields(meta: &StreamMetadata, audio_codec_id: Option<AudioCodecId>) -> OnMetaData {
+fn metadata_fields(
+    meta: &StreamMetadata,
+    audio_codec_id: Option<AudioCodecId>,
+    video_codec_id: Option<VideoCodecId>,
+) -> OnMetaData {
     OnMetaData {
         audio_codec_id,
         audio_data_rate: meta.audio_data_rate,
@@ -58,7 +78,7 @@ fn metadata_fields(meta: &StreamMetadata, audio_codec_id: Option<AudioCodecId>) 
         frame_rate: meta.frame_rate,
         height: meta.height.map(f64::from),
         stereo: meta.audio_channels.map(|ch| ch > 1),
-        video_codec_id: meta.video_codec,
+        video_codec_id,
         video_data_rate: meta.video_data_rate,
         width: meta.width.map(f64::from),
         audio_track_id_info_map: None,
@@ -82,7 +102,10 @@ pub fn on_meta_data_to_stream_metadata(meta: &OnMetaData) -> StreamMetadata {
         ),
     };
     StreamMetadata {
-        video_codec: meta.video_codec_id,
+        video_codec: meta.video_codec_id.map(|id| match id {
+            VideoCodecId::Legacy(codec) => codec.into(),
+            VideoCodecId::FourCC(codec) => codec.into(),
+        }),
         audio_codec,
         width: meta.width.and_then(|v| v.to_u32()),
         height: meta.height.and_then(|v| v.to_u32()),
@@ -102,15 +125,15 @@ pub(super) fn encode_script(
 ) -> FlvAdapterResult<Vec<amf0::Value>> {
     let id = if let Some(codec) = metadata.audio_codec {
         options.check_audio(codec)?;
-        Some(audio_id(
-            codec,
-            metadata.audio_sample_rate,
-            options.mp3_fourcc(),
-        )?)
+        Some(audio_id(codec, metadata.audio_sample_rate, options)?)
     } else {
         None
     };
-    let meta = metadata_fields(metadata, id);
+    let video = metadata
+        .video_codec
+        .map(|codec| video_id(codec, options))
+        .transpose()?;
+    let meta = metadata_fields(metadata, id, video);
     Ok(vec![
         amf0::string("onMetaData"),
         amf0::Value::ECMAArray((&meta).into()),
@@ -154,6 +177,18 @@ mod tests {
             (standard, AudioCodecCommon::G711ALawLogarithmicPCM, 8_000, 7),
             (enhanced, AudioCodecCommon::Speex, 16_000, 11),
             (enhanced, AAC, 44_100, 10),
+            (
+                FlvMuxOptions::enhanced(true),
+                AAC,
+                48_000,
+                u32::from_be_bytes(*b"mp4a"),
+            ),
+            (
+                FlvMuxOptions::enhanced(true).restrict_fourcc(false, true),
+                AAC,
+                48_000,
+                10,
+            ),
         ] {
             let metadata = StreamMetadata {
                 audio_codec: Some(codec),

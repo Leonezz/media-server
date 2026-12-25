@@ -207,8 +207,8 @@ pub fn flv_tag_to_media_frames(
     let origin_ms = state.flv_origin_ms.unwrap_or_else(|| timestamp_ms.min(0));
     let dts_ms = u64::try_from(i64::from(timestamp_ms) - i64::from(origin_ms)).map_err(|_| {
         FlvAdapterError::BeforeFlvOrigin {
-            timestamp_ms,
-            origin_ms,
+            timestamp_ms: i64::from(timestamp_ms),
+            origin_ms: i64::from(origin_ms),
         }
     })?;
     let frames = state.decode_at(tag.body_with_filter.body, dts_ms)?;

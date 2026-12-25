@@ -106,6 +106,53 @@ mod tests {
     use wire_codec::ByteWriter;
 
     #[test]
+    fn connect_result_accepts_information_maps_but_never_invents_capabilities() {
+        use amf_formats::amf0::{self, Value::ECMAArray};
+        use wire_codec::WireEncodeWith;
+        let information = ECMAArray(vec![
+            ("capsEx".into(), amf0::number(12)),
+            (
+                "audioFourCcInfoMap".into(),
+                ECMAArray(vec![
+                    ("mp4a".into(), amf0::number(1)),
+                    ("*".into(), amf0::number(2)),
+                ]),
+            ),
+            (
+                "videoFourCcInfoMap".into(),
+                ECMAArray(vec![
+                    ("avc1".into(), amf0::number(2)),
+                    ("*".into(), amf0::number(4)),
+                ]),
+            ),
+        ]);
+        for (mask, nano) in [
+            (None, true),
+            (Some(0.0), false),
+            (Some(256.0), false),
+            (Some(12.5), false),
+        ] {
+            let response = ConnectCommandResponse {
+                success: true,
+                transaction_id: 1,
+                properties: mask
+                    .map(|n| HashMap::from([("capsEx".into(), amf0::number(n).into())])),
+                information: Some(Either::Left(information.clone().into())),
+            };
+            let wire = response.encode_with_to_bytes(Version::Amf0).unwrap();
+            let inspected = ConnectCommandResponse::inspect_bytes_with(wire.clone(), Version::Amf0);
+            assert!(inspected.tree.diagnostics.is_empty());
+            let normal = ConnectCommandResponse::decode_with_exact(wire, Version::Amf0).unwrap();
+            for result in [normal, inspected.parsed.unwrap()] {
+                let peer = result.into_enhanced();
+                assert_eq!(peer.supports_nano_offsets(), nano);
+                assert!(!peer.accepts_audio("mp4a"));
+                assert!(peer.accepts_video("avc1"));
+            }
+        }
+    }
+
+    #[test]
     fn large_connect_response_over_2048_bytes_and_optional_fields_inspect_cleanly() {
         let mut buf = BytesMut::new();
         let mut bw = ByteWriter::new(&mut buf);

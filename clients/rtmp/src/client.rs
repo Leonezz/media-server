@@ -657,6 +657,7 @@ mod tests {
                     1.0,
                     "test",
                     31.0,
+                    Default::default(),
                     "NetConnection.Connect.Success",
                     "status",
                     "ok",

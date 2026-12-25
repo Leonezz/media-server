@@ -36,22 +36,17 @@ impl RtmpClientEngine {
             )));
         };
 
-        let options = if self.config.enable_enhanced_rtmp {
-            flv_adapter::FlvMuxOptions::enhanced(self.config.emit_mod_ex)
-        } else {
-            flv_adapter::FlvMuxOptions::STANDARD
-        };
-        let tag =
-            self.flv_mux
-                .mux_rtmp(frame, options)
-                .ctx(RtmpClientError::FlvAdapter, |error| {
-                    frame!(
-                        "rtmp.mux",
-                        dts_ns = frame.get_decode_timestamp_ns(),
-                        payload_bytes = frame.payload_bytes_len()
-                    )
-                    .with_reason(error.diagnostic())
-                })?;
+        let tag = self.flv_mux.mux_rtmp(frame, self.flv_options).ctx(
+            RtmpClientError::FlvAdapter,
+            |error| {
+                frame!(
+                    "rtmp.mux",
+                    dts_ns = frame.get_decode_timestamp_ns(),
+                    payload_bytes = frame.payload_bytes_len()
+                )
+                .with_reason(error.diagnostic())
+            },
+        )?;
         let Some(tag) = tag else { return Ok(None) };
         let payload =
             tag.body_with_filter

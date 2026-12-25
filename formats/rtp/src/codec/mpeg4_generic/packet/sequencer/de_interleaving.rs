@@ -20,6 +20,9 @@ pub(super) struct Interleaving {
     displacement: i64,
     byte_limit: usize,
     next: Option<i64>,
+    expected_sequence: Option<u16>,
+    transport_gap: bool,
+    loss_through: Option<i64>,
     early: BTreeMap<i64, RtpMpeg4GenericBufferItem>,
     early_bytes: usize,
     gaps: FailureCount,
@@ -80,10 +83,26 @@ impl Interleaving {
             displacement: displacement as i64,
             byte_limit: bytes as usize,
             next: None,
+            expected_sequence: None,
+            transport_gap: false,
+            loss_through: None,
             early: BTreeMap::new(),
             early_bytes: 0,
             gaps: FailureCount::default(),
         }))
+    }
+
+    /// The outer sequencer skips missing packets only after abandoning
+    /// repair. Count every physical packet, including individual fragments.
+    pub(super) fn observe_sequence(&mut self, sequence: u16) {
+        self.transport_gap |= self.expected_sequence.is_some_and(|n| sequence != n);
+        self.expected_sequence = Some(sequence.wrapping_add(1));
+    }
+
+    pub(super) fn visit_pending_packet_timestamps(&self, visit: &mut dyn FnMut(u32)) {
+        for item in self.early.values() {
+            visit(item.rtp_header.timestamp);
+        }
     }
 
     pub(super) fn enqueue(
@@ -98,11 +117,18 @@ impl Interleaving {
             .map(|(&t, _)| t)
             .or_else(|| self.next.map(|next| next - self.duration))
             .unwrap_or_else(|| i64::from(first_timestamp));
+        let extend = |raw: u32| reference + i64::from(raw.wrapping_sub(reference as u32) as i32);
+        // An AU in a lost packet could precede the first complete AU after
+        // the loss in transmission order by at most maxDisplacement in media
+        // time. Later, unrelated overflows must still be rejected.
+        let mut loss_through = self.loss_through;
+        if self.transport_gap {
+            loss_through = loss_through.max(Some(extend(first_timestamp) + self.displacement));
+        }
         let mut added = Vec::with_capacity(packet.len());
         let mut bytes = self.early_bytes;
         for item in packet {
-            let raw = item.access_unit.rtp_timestamp;
-            let ts = reference + i64::from(raw.wrapping_sub(reference as u32) as i32);
+            let ts = extend(item.access_unit.rtp_timestamp);
             if self.next.is_some_and(|next| ts < next) {
                 continue;
             }
@@ -121,14 +147,13 @@ impl Interleaving {
         let mut next = self.next;
         let mut count = 0;
         for (&ts, item) in &self.early {
-            // At startup a predecessor would make every buffered AU early.
-            // If their sum exceeds the signaled size, an earlier start is
-            // impossible even before the time window has elapsed (§3.2.3.3).
-            let start_known = next.is_none() && bytes > self.byte_limit;
-            if next != Some(ts)
-                && !start_known
-                && latest - (ts - self.duration) <= self.displacement
-            {
+            // If the predecessor were still coming, every remaining AU
+            // would count as early (§3.2.3.3). Byte pressure can therefore
+            // establish a start or resolve an actual transport loss.
+            let predecessor = ts - self.duration;
+            let missing = bytes > self.byte_limit
+                && (next.is_none() || loss_through.is_some_and(|end| predecessor <= end));
+            if next != Some(ts) && !missing && latest - predecessor <= self.displacement {
                 break;
             }
             bytes -= item.access_unit.body.len();
@@ -143,6 +168,8 @@ impl Interleaving {
             }
             return Err(RtpError::ReorderCapacity.into());
         }
+        self.transport_gap = false;
+        self.loss_through = loss_through.filter(|end| next.is_none_or(|time| time <= *end));
         self.release(count, bytes, ready);
         Ok(())
     }

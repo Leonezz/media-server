@@ -79,14 +79,17 @@ pub enum FlvAdapterError {
     #[error("FLV {tag_type:?} tag exceeds the 24-bit data size with at least {bytes} bytes")]
     TagTooLarge { tag_type: FLVTagType, bytes: usize },
     #[error("FLV timestamp {timestamp_ms} ms precedes stream origin {origin_ms} ms")]
-    BeforeFlvOrigin { timestamp_ms: i32, origin_ms: i32 },
+    BeforeFlvOrigin { timestamp_ms: i64, origin_ms: i64 },
     #[error("RTMP timestamp {timestamp_ms} cannot be extended from {previous_ms} ms")]
     InvalidRtmpTimestamp { previous_ms: u64, timestamp_ms: u32 },
     #[error("media time at {dts_ms} ms plus {offset_ns} ns exceeds the nanosecond clock")]
     MediaTimeOverflow { dts_ms: u64, offset_ns: u64 },
-    #[error("FLV decode timestamp of {dts_ns} ns exceeds the signed millisecond timestamp range")]
+    #[error(
+        "FLV decode timestamp of {dts_ns} ns exceeds the signed millisecond range relative to {origin_ms} ms"
+    )]
     TimestampOutOfRange {
         dts_ns: u64,
+        origin_ms: u64,
         source: TryFromIntError,
     },
     #[error("FLV composition time of {cts_ms} ms exceeds signed 24-bit range")]
@@ -200,9 +203,12 @@ impl Diagnostic for FlvAdapterError {
                 dts_ms = *dts_ms,
                 offset_ns = *offset_ns
             )),
-            Self::TimestampOutOfRange { dts_ns, .. } => Some(reason!(
+            Self::TimestampOutOfRange {
+                dts_ns, origin_ms, ..
+            } => Some(reason!(
                 "flv.timestamp",
                 dts_ns = *dts_ns,
+                origin_ms = *origin_ms,
                 max_ms = i32::MAX
             )),
             Self::CompositionTimeOutOfRange { cts_ms } => Some(reason!(

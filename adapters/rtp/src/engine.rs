@@ -1,7 +1,10 @@
 //! Pure Sans-I/O multi-codec RTP <-> `MediaFrame` track bridge engines shared across
 //! RTSP (`ANNOUNCE`/`PLAY`) and WebRTC (`WHIP`/`WHEP`).
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use codec_common::audio::{AudioConfig, AudioFormat, ChannelLayout, SampleFormat};
 use codec_common::errors::CodecCommonError;
@@ -55,6 +58,9 @@ pub struct RtpIngestFrame {
 #[derive(Debug, Default)]
 pub struct RtpIngestOutput {
     pub frames: Vec<RtpIngestFrame>,
+    /// Further ordered input is ready. In live operation the next deadline
+    /// is immediate. At EOF call finish again after delivering this batch.
+    pub more: bool,
     /// Recoverable per-packet failures, alongside other completed access units.
     pub rejected_packets: Vec<(u16, rtp_formats::errors::RtpError)>,
     /// Completed units rejected before configuration or clock updates, by RTP timestamp.
@@ -87,6 +93,9 @@ pub struct RtpIngestTrackEngine {
     retired_source: Option<(u32, Instant)>,
     latest_pts_ns: u64,
     pkt_sequencer: RtpTrivialSequencer,
+    ordered: VecDeque<RtpTrivialPacket>,
+    ordered_bytes: usize,
+    resume_at: Option<Instant>,
     gap_watchdog: SequencerGapWatchdog,
     depacketizer: Box<dyn RtpBufferedSequencer + Send>,
     clock_rate: u64,
@@ -140,6 +149,9 @@ impl RtpIngestTrackEngine {
             retired_source: None,
             latest_pts_ns: 0,
             pkt_sequencer: RtpTrivialSequencer::new_realtime(reorder_capacity.max(16)),
+            ordered: VecDeque::new(),
+            ordered_bytes: 0,
+            resume_at: None,
             gap_watchdog: SequencerGapWatchdog::new(max_gap_wait),
             depacketizer,
             clock_rate,
@@ -176,10 +188,29 @@ impl RtpIngestTrackEngine {
         self.last_dimensions
     }
 
-    /// Return the next monotonic deadline when a head-of-line sequence gap should be skipped.
+    /// Resume an incomplete batch immediately, or wait for a transport gap.
     #[inline]
     pub fn poll_timeout(&self) -> Option<Instant> {
-        self.gap_watchdog.next_timeout()
+        self.resume_at.or_else(|| self.gap_watchdog.next_timeout())
+    }
+
+    /// A driver waiting for its sink can defer this batch while continuing
+    /// to run protocol timers on the same track.
+    pub fn has_pending_batch(&self) -> bool {
+        !self.ordered.is_empty()
+    }
+
+    /// Visit the original RTP timestamps still needed by either reorder
+    /// window. Used on demand by observers retaining packet-to-frame links.
+    pub fn visit_pending_packet_timestamps(&self, mut visit: impl FnMut(u32)) {
+        for packet in &self.ordered {
+            visit(packet.header.timestamp);
+        }
+        self.pkt_sequencer
+            .pending_packet_timestamps()
+            .for_each(&mut visit);
+        self.depacketizer
+            .visit_pending_packet_timestamps(&mut visit);
     }
 
     /// Push a newly received (or RTX-recovered) RTP packet into the reorder buffer + depacketizer.
@@ -240,13 +271,14 @@ impl RtpIngestTrackEngine {
             *self = next;
         }
         self.ssrc = Some(ssrc);
-        self.pkt_sequencer.enqueue(packet)?;
+        self.pkt_sequencer
+            .enqueue_with_reserved_bytes(packet, self.ordered_bytes)?;
         let mut ordered = self.pkt_sequencer.try_dump();
         ordered.extend(
             self.gap_watchdog
                 .observe_and_poll(now, &mut self.pkt_sequencer),
         );
-        Ok(self.feed_ordered_packets(ordered))
+        Ok(self.feed_live(now, ordered))
     }
 
     /// Advance the gap watchdog at `now`, flushing any buffered packets held behind an expired gap.
@@ -254,10 +286,10 @@ impl RtpIngestTrackEngine {
         let ordered = self
             .gap_watchdog
             .observe_and_poll(now, &mut self.pkt_sequencer);
-        if ordered.is_empty() {
+        if ordered.is_empty() && self.ordered.is_empty() {
             return Ok(RtpIngestOutput::default());
         }
-        Ok(self.feed_ordered_packets(ordered))
+        Ok(self.feed_live(now, ordered))
     }
 
     /// Skip sequence numbers permanently abandoned by NACK loss detection.
@@ -274,15 +306,30 @@ impl RtpIngestTrackEngine {
             self.gap_watchdog
                 .observe_and_poll(now, &mut self.pkt_sequencer),
         );
-        if ordered.is_empty() {
+        if ordered.is_empty() && self.ordered.is_empty() {
             return Ok(RtpIngestOutput::default());
         }
-        Ok(self.feed_ordered_packets(ordered))
+        Ok(self.feed_live(now, ordered))
+    }
+
+    fn feed_live(&mut self, now: Instant, ordered: Vec<RtpTrivialPacket>) -> RtpIngestOutput {
+        let out = self.feed_ordered_packets(ordered);
+        self.resume_at = out.more.then_some(now);
+        out
     }
 
     fn feed_ordered_packets(&mut self, packets: Vec<RtpTrivialPacket>) -> RtpIngestOutput {
         let mut out = RtpIngestOutput::default();
-        for pkt in packets {
+        let mut packets = packets.into_iter();
+        let mut remaining = self.depacketizer.output_batch_limit();
+        while let Some(pkt) = self
+            .ordered
+            .pop_front()
+            .inspect(|packet| {
+                self.ordered_bytes -= packet.encoded_len();
+            })
+            .or_else(|| packets.next())
+        {
             let sequence = pkt.header.sequence_number;
             let timestamp = pkt.header.timestamp;
             let ssrc = pkt.header.ssrc;
@@ -304,15 +351,33 @@ impl RtpIngestTrackEngine {
                 }
                 out.rejected_packets.push((sequence, error));
             }
+            // Keep a packet and the early AUs it unlocks atomic. Defer the
+            // unexpanded tail so a large repair cannot amplify the entire
+            // transport window into frames in a single turn.
+            if let Some(left) = &mut remaining {
+                let units = self.depacketizer.try_dump();
+                *left = left.saturating_sub(units.len().max(1));
+                self.emit_units(units, &mut out);
+                if *left == 0 {
+                    break;
+                }
+            }
         }
-
-        let units = self.depacketizer.try_dump();
-        self.emit_units(units, &mut out);
+        if remaining.is_none() {
+            let units = self.depacketizer.try_dump();
+            self.emit_units(units, &mut out);
+        }
+        for packet in packets {
+            self.ordered_bytes += packet.encoded_len();
+            self.ordered.push_back(packet);
+        }
+        out.more = self.has_pending_batch();
         out
     }
 
     /// At a clean end of input both the transport window and the codec's
     /// reordering window can contain complete, independently usable AUs.
+    /// Deliver each batch and repeat while `RtpIngestOutput::more` is set.
     pub fn finish(&mut self) -> RtpIngestOutput {
         let ordered = std::mem::replace(
             &mut self.pkt_sequencer,
@@ -320,9 +385,12 @@ impl RtpIngestTrackEngine {
         )
         .finish();
         self.gap_watchdog = SequencerGapWatchdog::new(self.source_config.max_gap_wait);
+        self.resume_at = None;
         let mut out = self.feed_ordered_packets(ordered);
-        let units = self.depacketizer.finish();
-        self.emit_units(units, &mut out);
+        if !out.more {
+            let units = self.depacketizer.finish();
+            self.emit_units(units, &mut out);
+        }
         out
     }
 
