@@ -14,7 +14,12 @@
    - **客户端与命令行工具**：`clients/*`、`clients/utils`、`yam_client/`、`stun_client/`、`stun_server/`、`turn_server/` 及 `src/` 二进制入口（`DeliveryDriver`、`CredentialScope`、`Dialer`、`WireTap` 采集点、CLI 参数与推拉流管线）。
    - **媒体分析器与分析 CLI**：`analyzer/core`、`analyzer/inputs`、`analyzer/live`、`analyzer/playback`、`analyzer/display-source`、`analyzer/decode`、硬件显示后端 `analyzer/videotoolbox` / `analyzer/gstreamer`、`analyzer/runtime`、`analyzer/app`、`analyzer/tui`、桌面工作台 `analyzer/gpui`（`yams-analyzer`）与命令行工具 `analyzer/cli`（`yams-probe`）（格式探测与 `ingest`、跨层血缘 `lineage`、上下文状态时间线、`StreamDoctor` 规则、`FieldRegistry` 查询、解码与导出）。
    - **可观测性与 Web 控制台**：`observability/`、`servers/http` 管理/SSE/Prometheus 路由、`studio/` 前端控制台（`*Obs` Probe、快照/事件 schema、REST/SSE 游标与权限过滤、Studio TypeScript 类型、拉流客户端、拓扑里程碑与错误码映射）。
-   - **CI 门禁与参考文档**：根 [Cargo.toml](Cargo.toml) feature 组合、[CI 依赖与特性检查](.github/workflows/ci.yml)、[docs/reference.md](docs/reference.md) 与相关设计文档。
+   - **文档、双语 README、官网 Landing Page 与示例配置**：评估新增或变更的功能、协议/编码支持矩阵、CLI 命令与参数、HTTP/REST/SSE 接口、配置字段或发布包产物是否影响用户与开发者文档，按需同步更新：
+     - 中英双语首页 [README.md](README.md) 与 [README.zh-CN.md](README.zh-CN.md)（功能定位、工具选择表与快速上手命令须双语同步）；
+     - 技术参考手册 [docs/reference.md](docs/reference.md)、相关 `docs/design/*` 设计文档与子系统架构文档（如 [Analyzer 架构](analyzer/ARCHITECTURE.md)）；
+     - 官网静态站点 [landing/index.html](landing/index.html)（默认中文与 `data-en` 英文双语文案、功能/架构展示、`#packages` 下载清单）及交互脚本（`landing/app.js`、`landing/quickstart.js`、`landing/analyzer.js`、`landing/scene.js`）；
+     - 默认示例配置 [config/config.example.ini](config/config.example.ini)（与 `AppConfig` 字段及默认行为保持一致）。
+   - **CI 门禁与静态站点构建**：根 [Cargo.toml](Cargo.toml) feature 组合、[CI 依赖与特性检查](.github/workflows/ci.yml) 及 [GitHub Pages 构建检查](.github/workflows/pages.yml)。
 
 ## 代码分层、职责边界与基础能力下沉
 
@@ -39,6 +44,7 @@
 | `analyzer/*` | `core`（不可变会话、索引与查询）、`inputs`（读取器/分析器/检查与导出）、`live`（实时采集）、`playback`（解码与显示契约）、`display-source`（显示重放定位）、`decode`（音视频解码后端）、`videotoolbox`/`gstreamer`（硬件显示后端）、`runtime`（重任务调度）、`app`（无头工作台状态）、`tui`（终端交互）、`gpui`（`yams-analyzer` 桌面端）、`cli`（`yams-probe`） | `core` 与 `cli` 不强制链接解码器重依赖；分析能力独立于 AI 与 UI；基础协议/编码 crate 严禁反向依赖 `analyzer/*` |
 | `studio/` | Web 实时流媒体控制台（拉流客户端、拓扑、里程碑、事件/指标订阅与错误呈现） | 与服务端 REST/SSE 游标、参数语法及权限范围保持严格一致 |
 | `yam_server/`、`yam_client/`、`stun_*`、`turn_server`、`src/` | 配置合并、依赖装配根、命令行与推拉流管线、信号处理与进程退出码 | 库接收最小依赖集；宿主独占全局 Runtime、日志 Subscriber 与信号 |
+| `landing/`、`docs/`、`README*.md`、`config/` | 官网 Landing Page、技术参考与设计规范、中英双语 README 及默认配置示例 | 与实际协议/编码能力、CLI 参数、`AppConfig` 字段、发布包清单及 Studio 嵌入契约严格一致；中英文（`README.md` / `README.zh-CN.md`、`landing/index.html` 的中文与 `data-en`）同步维护 |
 
 ### 标准语法与通用原语下沉原则
 
@@ -56,6 +62,7 @@
 - **新协议**：对照 [RTMP Engine](servers/rtmp/src/engine/session_engine.rs) 和 [Session](servers/rtmp/src/session.rs) 划分纯状态机与异步驱动。独立请求优先用函数或 Tower Service。HTTP 流式输出参考 [HTTP-FLV Body](servers/http/src/sessions/httpflv/session.rs) 按需拉取，避免额外的无界生产任务。
 - **新编码或容器**：先在基础层完备定义常量/枚举、有效配置、样本表示与统一的 `WireInspect` 语法，再沿“输入定界解析 → `Adapter` 双向映射与时钟换算 → 输出协商与初始化数据派生 → `StreamCenter` 回放/切层 → `yam_client` 推拉流 → `Analyzer` 摄取/血缘/Doctor 规则”逐段闭环；无法表示的组合在交付前明确拒绝。参考 [Wire 契约](wire/src/traits.rs) 和 [FLV 单一解析入口](formats/flv/src/tag/reader.rs)。
 - **新公共能力或分析能力**：先确定策略归属再复用机制，例如客户端 [DeliveryDriver](clients/utils/src/sink/driver.rs)、中心 [Publication / Subscription](streamcenter/src/events/ownership.rs)、信令交接 [OpenHandoff](servers/signaling/src/handoff.rs)、分析模型 [analyzer-core](analyzer/core/src/lib.rs) 与 [Analyzer 架构](analyzer/ARCHITECTURE.md)。不要在各协议或 UI 层再造同义版本。
+- **面向用户的对外变化**：上述新增协议、新编码/容器或新能力若涉及对外功能、CLI 参数、配置项、接口或支持矩阵变化，同步评估并更新 [docs/reference.md](docs/reference.md)、[README.md](README.md) / [README.zh-CN.md](README.zh-CN.md)、[config/config.example.ini](config/config.example.ini) 与 [landing/](landing/index.html)。
 
 ## 模式选择与必须保持的契约
 
@@ -183,7 +190,8 @@
   5. 资源生命周期是否由类型系统、Typestate 与 RAII 管理，有无依赖散落布尔/分支逻辑或 `Drop` 阻塞/无主 `spawn`；
   6. 错误传播是否完整保留源链并经 `yams-diagnostics` 补全上下文，日志是否满足单点输出与快速排障五要素，有无敏感信息泄露或静默吞错；
   7. `obs` 是否覆盖关键节点、关键参数与关键状态，指标标签是否低基数且快照受节流保护；
-  8. 影响面是否已闭环至 `media-standards/`、`relay/`、`servers/*`、`clients/*`、`yam_client`、`analyzer/*`（含 `yams-probe`、`yams-analyzer` 与可选后端）、`observability`、`studio/` 与 CI 依赖隔离检查。
+  8. 影响面是否已闭环至 `media-standards/`、`relay/`、`servers/*`、`clients/*`、`yam_client`、`analyzer/*`（含 `yams-probe`、`yams-analyzer` 与可选后端）、`observability`、`studio/` 与 CI 依赖隔离检查；
+  9. 新增或修改功能、协议/编码支持、CLI 参数、配置项、管理接口或发布产物时，是否已评估并按需同步更新 [docs/reference.md](docs/reference.md)、相关设计/架构文档、[README.md](README.md) 与 [README.zh-CN.md](README.zh-CN.md)、[config/config.example.ini](config/config.example.ini) 以及官网 [landing/](landing/index.html)（含双语 `data-en` 文案与交互脚本）。
 - **测试要求**：
   - 新协议先测纯同步状态机，再测异步驱动与真实端点，覆盖慢消费者、TCP 半写、取消、超时（优先 `#[tokio::test(start_paused = true)]` 虚拟时钟）、旧代次结果晚到、同名重建、鉴权失败与分段关停。
   - 新编码和格式优先用属性测试与独立规范字节向量覆盖往返、零拷贝 `Bytes` 指针偏移、逐字节拆包/截断、尾随、越界、`ByteWriter::transaction` 失败回滚及 `InspectReport` 双路径一致性。
@@ -212,6 +220,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 git diff --check
 
-# Studio 前端（改动涉及管理 API、拉流客户端或拓扑模型时）
-npm --prefix studio test && npm --prefix studio run build
+# Studio 前端与 Landing Page 静态站点（改动涉及管理 API、控制台、官网或打包配置时）
+(cd landing && node --check analyzer.js && node --check app.js && node --check quickstart.js && node --check scene.js)
+npm --prefix studio test && npm --prefix studio run build && npm --prefix studio run build:pages
 ```
