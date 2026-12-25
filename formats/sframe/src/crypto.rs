@@ -10,7 +10,7 @@ use aes_gcm::{
 use bytes::{Bytes, BytesMut};
 use hmac::{Hmac, Mac};
 use ring::hkdf;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use wire_codec::{ByteWriter, WireDecode, WireEncode};
 
 use crate::{
@@ -23,18 +23,15 @@ type HmacSha256 = Hmac<Sha256>;
 
 const MAX_REPLAY_WINDOW: usize = 128;
 
-fn hkdf_derive(
-    suite: SFrameCipherSuite,
-    ikm: &[u8],
-    info: &[u8],
-    out: &mut [u8],
-) -> SFrameResult<()> {
+fn hkdf_extract(suite: SFrameCipherSuite, ikm: &[u8]) -> hkdf::Prk {
     let alg = match suite {
         SFrameCipherSuite::Aes256GcmSha512_128 => hkdf::HKDF_SHA512,
         _ => hkdf::HKDF_SHA256,
     };
-    let salt = hkdf::Salt::new(alg, b"");
-    let prk = salt.extract(ikm);
+    hkdf::Salt::new(alg, b"").extract(ikm)
+}
+
+fn hkdf_expand(prk: &hkdf::Prk, info: &[u8], out: &mut [u8]) -> SFrameResult<()> {
     let info_slices = [info];
     let okm = prk
         .expand(&info_slices, SliceLen(out.len()))
@@ -108,50 +105,44 @@ impl Drop for SFrameKeyContext {
 }
 
 impl SFrameKeyContext {
-    /// Derive SFrame encryption, salt, and (for CTR+HMAC) authentication keys per RFC 9605 §4.3.
+    /// Derive SFrame encryption, salt, and (for CTR+HMAC) authentication keys per RFC 9605 §4.4.2 & §4.5.1.
     pub fn from_base_key(
         suite: SFrameCipherSuite,
         key_id: u64,
         base_key: &[u8],
     ) -> SFrameResult<Self> {
-        let expected = suite.hash_len();
-        if base_key.len() < 16 {
+        let expected = suite.key_len();
+        if base_key.len() < expected {
             return Err(SFrameError::InvalidKeyLength {
                 expected,
                 actual: base_key.len(),
             });
         }
-        let secret_label = sframe_label(b"SFrame 1.0 Secret key ", key_id, suite);
-        let mut sframe_secret = vec![0u8; suite.hash_len()];
-        hkdf_derive(suite, base_key, &secret_label, &mut sframe_secret)?;
+        let sframe_secret = hkdf_extract(suite, base_key);
 
-        let mut enc_key = vec![0u8; suite.key_len()];
-        hkdf_derive(
-            suite,
+        let derived_key_len = if suite.is_ctr_hmac() {
+            suite.key_len() + suite.hash_len()
+        } else {
+            suite.key_len()
+        };
+        let mut sframe_key = vec![0u8; derived_key_len];
+        hkdf_expand(
             &sframe_secret,
             &sframe_label(b"SFrame 1.0 Secret key ", key_id, suite),
-            &mut enc_key,
+            &mut sframe_key,
         )?;
+        let enc_key = sframe_key[..suite.key_len()].to_vec();
+        let auth_key = suite
+            .is_ctr_hmac()
+            .then(|| sframe_key[suite.key_len()..].to_vec());
+        scrub_bytes(&mut sframe_key);
+
         let mut salt = [0u8; 12];
-        hkdf_derive(
-            suite,
+        hkdf_expand(
             &sframe_secret,
             &sframe_label(b"SFrame 1.0 Secret salt ", key_id, suite),
             &mut salt,
         )?;
-        let auth_key = if suite.is_ctr_hmac() {
-            let mut ak = vec![0u8; suite.hash_len()];
-            hkdf_derive(
-                suite,
-                &sframe_secret,
-                &sframe_label(b"SFrame 1.0 Secret auth ", key_id, suite),
-                &mut ak,
-            )?;
-            Some(ak)
-        } else {
-            None
-        };
-        scrub_bytes(&mut sframe_secret);
 
         Ok(Self {
             suite,
@@ -228,7 +219,7 @@ impl SFrameKeyContext {
                 let mut cipher = Aes128Ctr::new_from_slices(&self.enc_key, &iv)
                     .map_err(|_| SFrameError::Crypto("invalid AES-128-CTR key"))?;
                 cipher.apply_keystream(&mut ct);
-                let tag = self.compute_hmac_tag(&aad, &ct)?;
+                let tag = self.compute_hmac_tag(&nonce, &aad, &ct)?;
                 out.extend_from_slice(&ct);
                 out.extend_from_slice(&tag);
             }
@@ -236,7 +227,7 @@ impl SFrameKeyContext {
         Ok(out.freeze())
     }
 
-    fn compute_hmac_tag(&self, aad: &[u8], ct: &[u8]) -> SFrameResult<Vec<u8>> {
+    fn compute_hmac_tag(&self, nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> SFrameResult<Vec<u8>> {
         let auth_key = self
             .auth_key
             .as_deref()
@@ -246,6 +237,7 @@ impl SFrameKeyContext {
         mac.update(&(aad.len() as u64).to_be_bytes());
         mac.update(&(ct.len() as u64).to_be_bytes());
         mac.update(&(self.suite.tag_len() as u64).to_be_bytes());
+        mac.update(nonce);
         mac.update(aad);
         mac.update(ct);
         let full = mac.finalize().into_bytes();
@@ -257,7 +249,7 @@ impl SFrameKeyContext {
             return Err(SFrameError::ReplayRejected);
         }
         if let Some(high) = self.highest_seen
-            && counter + MAX_REPLAY_WINDOW as u64 <= high
+            && high.saturating_sub(counter) >= MAX_REPLAY_WINDOW as u64
         {
             return Err(SFrameError::ReplayRejected);
         }
@@ -326,7 +318,7 @@ impl SFrameKeyContext {
                 let split = rest.len() - tag_len;
                 let ct = &rest[..split];
                 let tag = &rest[split..];
-                let expected = self.compute_hmac_tag(&aad, ct)?;
+                let expected = self.compute_hmac_tag(&nonce, &aad, ct)?;
                 if !constant_time_eq(&expected, tag) {
                     return Err(SFrameError::AuthenticationFailed);
                 }
@@ -369,8 +361,135 @@ pub fn encode_unencrypted_envelope(
     Ok(buf.freeze())
 }
 
-// Keep `sha2::Digest` linked cleanly without unused warnings across targets.
-#[allow(dead_code)]
-fn _sha256_digest(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex_decode(s: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(s.len() / 2);
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            let pair = std::str::from_utf8(&bytes[i..i + 2]).unwrap();
+            out.push(u8::from_str_radix(pair, 16).unwrap());
+            i += 2;
+        }
+        out
+    }
+
+    #[test]
+    fn rfc9605_hkdf_key_derivation_and_ctr_hmac_tag_match_spec() {
+        // RFC 9605 §4.4.2 / Appendix C test vector for AES_128_CTR_HMAC_SHA256_80 (0x0001).
+        let base_key = hex_decode("000102030405060708090a0b0c0d0e0f");
+        let suite = SFrameCipherSuite::Aes128CtrHmacSha256_80;
+        let kid = 0x123u64;
+        let ctx = SFrameKeyContext::from_base_key(suite, kid, &base_key).unwrap();
+        let expected_key = hex_decode(
+            "3f7d9a7c83ae8e1c8a11ae695ab59314\
+             b367e359fadac7b9c46b2bc6f81f46e16b96f0811868d59402b7e870102720b3",
+        );
+        let expected_salt = hex_decode("50b29329a04dc0f184ac3168");
+        assert_eq!(ctx.enc_key, expected_key[..16]);
+        assert_eq!(ctx.auth_key.as_deref().unwrap(), &expected_key[16..]);
+        assert_eq!(ctx.salt.as_slice(), expected_salt.as_slice());
+
+        // Short base key rejected for both AES-128 and AES-256 suites.
+        assert!(matches!(
+            SFrameKeyContext::from_base_key(suite, kid, &[0u8; 15]),
+            Err(SFrameError::InvalidKeyLength {
+                expected: 16,
+                actual: 15
+            })
+        ));
+        assert!(matches!(
+            SFrameKeyContext::from_base_key(
+                SFrameCipherSuite::Aes256GcmSha512_128,
+                kid,
+                &[0u8; 16],
+            ),
+            Err(SFrameError::InvalidKeyLength {
+                expected: 32,
+                actual: 16
+            })
+        ));
+
+        // Independently verify RFC 9605 §4.5.1 tag includes nonce.
+        let mut tx = SFrameKeyContext::from_base_key(suite, kid, &base_key).unwrap();
+        let sealed = tx.protect(b"payload", b"hdr-aad").unwrap();
+        let (hdr, rest) = SFrameHeader::decode_prefix(sealed.clone()).unwrap();
+        let hdr_len = hdr.encoded_len();
+        let split = rest.len() - suite.tag_len();
+        let ct = &rest[..split];
+        let tag = &rest[split..];
+        let nonce = xor_nonce(&ctx.salt, hdr.counter());
+        let mut mac =
+            <HmacSha256 as Mac>::new_from_slice(ctx.auth_key.as_deref().unwrap()).unwrap();
+        mac.update(&((hdr_len + b"hdr-aad".len()) as u64).to_be_bytes());
+        mac.update(&(ct.len() as u64).to_be_bytes());
+        mac.update(&(suite.tag_len() as u64).to_be_bytes());
+        mac.update(&nonce);
+        mac.update(&sealed[..hdr_len]);
+        mac.update(b"hdr-aad");
+        mac.update(ct);
+        let full = mac.finalize().into_bytes();
+        assert_eq!(tag, &full[..suite.tag_len()]);
+    }
+
+    #[test]
+    fn rfc9605_aes128_gcm_uses_single_extract_and_expand() {
+        let base_key = hex_decode("000102030405060708090a0b0c0d0e0f");
+        let suite = SFrameCipherSuite::Aes128GcmSha256_128;
+        let kid = 0x123u64;
+        let ctx = SFrameKeyContext::from_base_key(suite, kid, &base_key).unwrap();
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, b"").extract(&base_key);
+        let mut expected_key = [0u8; 16];
+        let mut expected_salt = [0u8; 12];
+        hkdf_expand(
+            &prk,
+            &sframe_label(b"SFrame 1.0 Secret key ", kid, suite),
+            &mut expected_key,
+        )
+        .unwrap();
+        hkdf_expand(
+            &prk,
+            &sframe_label(b"SFrame 1.0 Secret salt ", kid, suite),
+            &mut expected_salt,
+        )
+        .unwrap();
+        assert_eq!(ctx.enc_key.as_slice(), expected_key.as_slice());
+        assert_eq!(ctx.salt.as_slice(), expected_salt.as_slice());
+        assert!(ctx.auth_key.is_none());
+    }
+
+    #[test]
+    fn replay_window_handles_u64_max_and_boundaries_without_overflow() {
+        let base_key = [0x11u8; 16];
+        let mut rx =
+            SFrameKeyContext::from_base_key(SFrameCipherSuite::Aes128GcmSha256_128, 1, &base_key)
+                .unwrap();
+
+        // Simulate receiving valid frame at counter 10 first.
+        rx.commit_replay(10);
+        // Receiving counter u64::MAX must NOT panic on `counter + MAX_REPLAY_WINDOW`.
+        assert!(rx.check_replay(u64::MAX).is_ok());
+        rx.commit_replay(u64::MAX);
+
+        // Exact boundary checks around u64::MAX.
+        assert!(matches!(
+            rx.check_replay(u64::MAX),
+            Err(SFrameError::ReplayRejected)
+        ));
+        assert!(
+            rx.check_replay(u64::MAX - (MAX_REPLAY_WINDOW as u64 - 1))
+                .is_ok()
+        );
+        assert!(matches!(
+            rx.check_replay(u64::MAX - MAX_REPLAY_WINDOW as u64),
+            Err(SFrameError::ReplayRejected)
+        ));
+        assert!(matches!(
+            rx.check_replay(0),
+            Err(SFrameError::ReplayRejected)
+        ));
+    }
 }

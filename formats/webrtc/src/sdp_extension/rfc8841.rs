@@ -26,6 +26,7 @@ use super::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "sdp_sctp_port")]
 #[wire_transient(value)]
+#[wire_transient(padding)]
 pub struct SctpPort(pub u16);
 
 impl SdpAttributeExtension for SctpPort {
@@ -54,15 +55,15 @@ impl TextInspect for SctpPort {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let raw = cursor.remaining_str().trim();
-        let port = cursor.try_map_str(Self::F.value, raw, |s| {
-            let p: u16 = s.parse().map_err(|e| SDPError::integer("sctp-port", e))?;
-            if p == 0 {
+        cursor.with_trimmed_str(Self::F.padding, |c, raw| {
+            let port = c.parse_uint_str::<u16, _, _>(Self::F.value, raw, |e| {
+                SDPError::integer("sctp-port", e)
+            })?;
+            if port == 0 {
                 return Err(SDPError::SyntaxError("sctp-port must be non-zero"));
             }
-            Ok(p)
-        })?;
-        Ok(Self(port))
+            Ok(Self(port))
+        })
     }
 }
 
@@ -83,6 +84,7 @@ impl fmt::Display for SctpPort {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "sdp_max_message_size")]
 #[wire_transient(value)]
+#[wire_transient(padding)]
 pub struct MaxMessageSize(pub u64);
 
 impl SdpAttributeExtension for MaxMessageSize {
@@ -111,17 +113,13 @@ impl TextInspect for MaxMessageSize {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let raw = cursor.remaining_str().trim();
-        let size = cursor.try_map_str(Self::F.value, raw, |s| {
-            let n: u64 = s
-                .parse()
-                .map_err(|e| SDPError::integer("max-message-size", e))?;
-            if n == 0 {
-                return Err(SDPError::SyntaxError("max-message-size must be non-zero"));
-            }
-            Ok(n)
-        })?;
-        Ok(Self(size))
+        cursor.with_trimmed_str(Self::F.padding, |c, raw| {
+            // RFC 8841 §6 allows max-message-size:0 meaning unlimited (bounded locally by receiver).
+            let size = c.parse_uint_str::<u64, _, _>(Self::F.value, raw, |e| {
+                SDPError::integer("max-message-size", e)
+            })?;
+            Ok(Self(size))
+        })
     }
 }
 
@@ -171,5 +169,32 @@ impl SdpExtensionInspector for WebRtcSdpInspector {
             "ssrc-group" => expand::<SsrcGroup>(c, value),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc8841_sctp_port_and_max_message_size_accept_zero_max_and_preserve_trim_spans() {
+        let port_rep = SctpPort::inspect_text(" 5000 ");
+        assert_eq!(port_rep.parsed.unwrap().0, 5000);
+        assert!(SctpPort::parse_text("0").is_err());
+        assert!(SctpPort::parse_text("abc").is_err());
+
+        // RFC 8841 §6 allows 0 (unlimited, bounded locally by receiver).
+        let max_zero = MaxMessageSize::inspect_text(" 0 ");
+        assert_eq!(max_zero.parsed.unwrap().0, 0);
+        assert_eq!(
+            max_zero
+                .tree
+                .find_by_path("value")
+                .unwrap()
+                .span
+                .byte_range(),
+            1..2
+        );
+        assert!(MaxMessageSize::parse_text("abc").is_err());
     }
 }

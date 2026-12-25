@@ -55,6 +55,7 @@ pub struct HttpServerContext {
 pub struct Capacity {
     opens: Arc<Semaphore>,
     control: Arc<Semaphore>,
+    ws_control: Arc<Semaphore>,
     delete: Arc<Semaphore>,
     streams: Arc<Semaphore>,
     ingest: Arc<Semaphore>,
@@ -68,6 +69,7 @@ impl Capacity {
             streams: Arc::new(Semaphore::new(streams)),
             ingest: Arc::new(Semaphore::new(64)),
             control: Arc::new(Semaphore::new(32)),
+            ws_control: Arc::new(Semaphore::new(64)),
             delete: Arc::new(Semaphore::new(16)),
             queries: Arc::new(Semaphore::new(64)),
             profile: Arc::new(Semaphore::new(1)),
@@ -76,6 +78,52 @@ impl Capacity {
 
     pub fn available_streams(&self) -> usize {
         self.streams.available_permits()
+    }
+}
+
+/// Shared handle to the per-listener `control` semaphore acquired transiently by
+/// WebRTC WebSocket commands so idle WS connections never starve HTTP PATCH/DELETE.
+#[derive(Clone)]
+pub(crate) struct ControlPermits(pub Arc<Semaphore>);
+
+/// Managed `JoinSet` tracking upgraded WebSocket tasks so server shutdown awaits them.
+#[derive(Clone, Default)]
+pub(crate) struct WsTasks(Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>);
+
+impl WsTasks {
+    pub(crate) fn spawn<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if let Ok(mut set) = self.0.lock() {
+            while let Some(res) = set.try_join_next() {
+                if let Err(err) = res {
+                    yams_diagnostics::log_task_exit!("http.ws", &err);
+                }
+            }
+            set.spawn(fut);
+        }
+    }
+
+    pub(crate) async fn shutdown_and_wait(&self, deadline: std::time::Duration) {
+        let mut set = match self.0.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => return,
+        };
+        let _ = tokio::time::timeout(deadline, async {
+            while let Some(res) = set.join_next().await {
+                if let Err(err) = res {
+                    yams_diagnostics::log_task_exit!("http.ws", &err);
+                }
+            }
+        })
+        .await;
+        set.abort_all();
+        while let Some(res) = set.join_next().await {
+            if let Err(err) = res {
+                yams_diagnostics::log_task_exit!("http.ws", &err);
+            }
+        }
     }
 }
 /// Transferred into a `101 Switching Protocols` response extension so `limit_request`
@@ -112,7 +160,7 @@ async fn limit_request(
     }
     let lane = match (req.method(), route) {
         (&Method::GET, "/debug/pprof/profile") => capacity.profile,
-        (&Method::GET, "/webrtc/v1/resource/{session_id}/ws") => capacity.control,
+        (&Method::GET, "/webrtc/v1/resource/{session_id}/ws") => capacity.ws_control,
         (&Method::DELETE, "/webrtc/v1/resource/{session_id}/layer") => capacity.control,
         (&Method::DELETE, "/webrtc/v1/resource/{session_id}" | "/rest/v1/relays/{id}")
         | (&Method::POST, "/rest/v1/relays/{id}/stop") => capacity.delete,
@@ -412,9 +460,13 @@ impl HttpServer {
         context: HttpServerContext,
         capacity: Capacity,
     ) -> axum::Router {
-        Self::router_with_capacity(context, capacity)
+        Self::router_with_capacity(context, capacity, None)
     }
-    fn router_with_capacity(context: HttpServerContext, capacity: Capacity) -> axum::Router {
+    fn router_with_capacity(
+        context: HttpServerContext,
+        capacity: Capacity,
+        ws_tasks: Option<WsTasks>,
+    ) -> axum::Router {
         let router = axum::Router::new()
             .route("/rest/v1/hello", get(routes::hello::hello))
             .route("/metrics", get(routes::observability::serve_prometheus))
@@ -537,11 +589,13 @@ impl HttpServer {
             router
         };
         let media_ctx = context.clone();
-        router
+        let control_permits = ControlPermits(capacity.control.clone());
+        let router = router
             .route_layer(axum::middleware::from_fn_with_state(
                 capacity,
                 limit_request,
             ))
+            .layer(axum::Extension(control_permits))
             .layer(axum::middleware::from_fn_with_state(
                 media_ctx,
                 media_response,
@@ -553,7 +607,12 @@ impl HttpServer {
                 context.auth.browser_origins().clone(),
                 cors::handle,
             ))
-            .with_state(context)
+            .with_state(context);
+        if let Some(tasks) = ws_tasks {
+            router.layer(axum::Extension(tasks))
+        } else {
+            router
+        }
     }
 
     pub async fn run_until(self, shutdown: CancellationToken) -> HttpServerResult<()> {
@@ -683,7 +742,8 @@ impl HttpServer {
         let owns_packager_shutdown = self.owns_packager_shutdown;
         let observe_writes = self.context.observability.is_active();
         let mut discovery = self.context.protocols_info.clone();
-        let app = Self::build_router_with_capacity(self.context, self.capacity);
+        let ws_tasks = WsTasks::default();
+        let app = Self::router_with_capacity(self.context, self.capacity, Some(ws_tasks.clone()));
         // The first pending poll acknowledges takeover to the host. It can
         // publish the complete endpoint snapshot only after all drivers agree.
         tokio::select! {
@@ -753,6 +813,9 @@ impl HttpServer {
         if owns_packager_shutdown {
             packager.shutdown_and_wait().await;
         }
+        ws_tasks
+            .shutdown_and_wait(std::time::Duration::from_secs(5))
+            .await;
         serve_result?;
         Ok(())
     }
@@ -821,10 +884,12 @@ async fn media_response(
     if let Some(request) = signaling {
         request.on_status(resp.status());
     }
-    if let Some(request) = pending
-        && resp.status() != StatusCode::SWITCHING_PROTOCOLS
-    {
-        resp = span.in_scope(|| egress::observe_response(resp, request, started, shutdown));
+    if let Some(request) = pending {
+        if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let _ = request.on_status(resp.status());
+        } else {
+            resp = span.in_scope(|| egress::observe_response(resp, request, started, shutdown));
+        }
     }
     resp
 }
@@ -1011,7 +1076,7 @@ mod tests {
         .unwrap()
         .with_observability(ObservabilityHub::with_defaults())
         .context;
-        let router = HttpServer::router_with_capacity(ctx, Capacity::new(1, 1)).layer(
+        let router = HttpServer::router_with_capacity(ctx, Capacity::new(1, 1), None).layer(
             axum::Extension(axum::extract::ConnectInfo(
                 "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
             )),
@@ -1104,9 +1169,11 @@ mod tests {
         .unwrap()
         .context;
         let limits = Capacity::new(1, 1);
-        let router = HttpServer::router_with_capacity(ctx, limits.clone()).layer(axum::Extension(
-            axum::extract::ConnectInfo("127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap()),
-        ));
+        let router = HttpServer::router_with_capacity(ctx, limits.clone(), None).layer(
+            axum::Extension(axum::extract::ConnectInfo(
+                "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
+            )),
+        );
         let available = limits.queries.available_permits();
         let buffered = router
             .clone()
@@ -1328,9 +1395,11 @@ mod tests {
             httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
         };
         let limits = Capacity::new(1, 1);
-        let router = HttpServer::router_with_capacity(ctx, limits.clone()).layer(axum::Extension(
-            axum::extract::ConnectInfo("127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap()),
-        ));
+        let router = HttpServer::router_with_capacity(ctx, limits.clone(), None).layer(
+            axum::Extension(axum::extract::ConnectInfo(
+                "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
+            )),
+        );
 
         let sid = StreamIdentifier::new("live".into(), "lease_dash".into()).unwrap();
         let mut pub_handle = handle
@@ -1634,5 +1703,98 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
         }
+    }
+
+    #[tokio::test]
+    async fn ws_control_lane_is_isolated_from_http_control_and_101_metrics_are_not_cancelled() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let stats = Arc::new(delivery::DeliveryStats::default());
+        let pending = PendingRequest::new(Protocol::Flv, Some(stats.clone()), None);
+        assert!(pending.on_status(StatusCode::SWITCHING_PROTOCOLS).is_none());
+        let snap = stats.snapshot(std::time::Instant::now());
+        assert_eq!(snap.cancelled_before_headers, 0);
+        assert_eq!(snap.request_errors, 0);
+
+        let limits = Capacity {
+            opens: Arc::new(Semaphore::new(1)),
+            control: Arc::new(Semaphore::new(1)),
+            ws_control: Arc::new(Semaphore::new(1)),
+            delete: Arc::new(Semaphore::new(1)),
+            streams: Arc::new(Semaphore::new(1)),
+            ingest: Arc::new(Semaphore::new(1)),
+            queries: Arc::new(Semaphore::new(1)),
+            profile: Arc::new(Semaphore::new(1)),
+        };
+        let _ws_held = limits.ws_control.clone().try_acquire_owned().unwrap();
+        assert_eq!(limits.control.available_permits(), 1);
+        let app = axum::Router::new()
+            .route(
+                "/webrtc/v1/resource/{session_id}/ws",
+                get(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/webrtc/v1/resource/{session_id}",
+                patch(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route_layer(axum::middleware::from_fn_with_state(
+                limits.clone(),
+                limit_request,
+            ));
+        // Exhausted ws_control returns 503 for /ws while HTTP PATCH control still succeeds!
+        let ws_resp = app
+            .clone()
+            .oneshot(
+                Request::get("/webrtc/v1/resource/sess-1/ws")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let patch_resp = app
+            .oneshot(
+                Request::patch("/webrtc/v1/resource/sess-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn webrtc_ws_rejects_query_string_and_distinct_error_codes() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let center = stream_center::stream_center::StreamCenter::new();
+        let (sig, _rx) = webrtc_signaling::server::channel();
+        let mut ctx = HttpServer::try_new(
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            center.handle(),
+            Some(sig),
+            AdmissionService::local_development(),
+        )
+        .unwrap()
+        .context;
+        let _ = &mut ctx;
+        let router = HttpServer::build_router(ctx).layer(axum::Extension(
+            axum::extract::ConnectInfo("127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap()),
+        ));
+        let resp = router
+            .oneshot(
+                Request::get("/webrtc/v1/resource/sess-1/ws?token=abc")
+                    .header("upgrade", "websocket")
+                    .header("connection", "Upgrade")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 }

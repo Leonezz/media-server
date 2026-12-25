@@ -9,7 +9,6 @@ use sdp_formats::{
 };
 use webrtc_formats::sdp_extension::{
     rfc8830::{Msid, MsidSemantic},
-    rfc8841::{MaxMessageSize, SctpPort},
     rfc8843::Mid,
 };
 
@@ -128,12 +127,15 @@ impl Answerer<'_> {
         payloads: &[RtpPayload<'_>],
         mid: &str,
         cname: &str,
-    ) -> Option<(NegotiatedTrack<RtpVideoCodec>, Option<NegotiatedVideoFec>)> {
-        let (pt, codec, fmtp) = match self {
+    ) -> WebRtcProtoResult<Option<(NegotiatedTrack<RtpVideoCodec>, Option<NegotiatedVideoFec>)>>
+    {
+        let Some((pt, codec, fmtp)) = (match self {
             Self::WhipServer => match_video_codec(payloads, None),
             Self::WhepServer(config) => match_video_codec(payloads, config.preferred_video_codec),
             Self::WhepClient => match_first_video_in_media(payloads),
-        }?;
+        }) else {
+            return Ok(None);
+        };
         let ssrc: u32 = rand::rng().random_range(100_000..u32::MAX - 3);
         let (remote_ssrc, remote_rtx_ssrc) = extract_media_ssrcs(media);
         let rtx = match_rtx_for_pt(payloads, pt, u64::from(codec.clock_rate())).map(
@@ -144,11 +146,28 @@ impl Answerer<'_> {
                 rtx_time_ms,
             },
         );
-        let video_fec = if let Some((payload_type, repair_window_us)) = match_flexfec(payloads) {
+        let (rids, simulcast, simulcast_layers) = if matches!(self, Self::WhipServer) {
+            extract_simulcast_info(media)
+        } else {
+            Default::default()
+        };
+        let mut used_ssrcs = vec![ssrc];
+        if let Some(rtx) = rtx {
+            used_ssrcs.push(rtx.ssrc);
+        }
+        for l in &simulcast_layers {
+            if let Some(s) = l.ssrc {
+                used_ssrcs.push(s);
+            }
+            if let Some(rs) = l.rtx_ssrc {
+                used_ssrcs.push(rs);
+            }
+        }
+        let video_fec = if let Some((payload_type, repair_window_us)) = match_flexfec(payloads)? {
             let remote_fec_ssrc = extract_fec_fr_ssrc(media, remote_ssrc);
             Some(NegotiatedVideoFec::FlexFec {
                 payload_type,
-                ssrc: ssrc.wrapping_add(2),
+                ssrc: super::alloc_distinct_ssrc(&used_ssrcs, ssrc.wrapping_add(2)),
                 remote_ssrc: remote_fec_ssrc,
                 repair_window_us,
             })
@@ -156,12 +175,7 @@ impl Answerer<'_> {
             match_red_ulpfec(payloads)
                 .map(|(red_pt, ulpfec_pt)| NegotiatedVideoFec::RedUlpFec { red_pt, ulpfec_pt })
         };
-        let (rids, simulcast, simulcast_layers) = if matches!(self, Self::WhipServer) {
-            extract_simulcast_info(media)
-        } else {
-            Default::default()
-        };
-        Some((
+        Ok(Some((
             NegotiatedTrack {
                 mid: mid.to_owned(),
                 payload_type: pt,
@@ -177,7 +191,7 @@ impl Answerer<'_> {
                 simulcast_layers,
             },
             video_fec,
-        ))
+        )))
     }
 
     fn audio(
@@ -268,6 +282,7 @@ impl Answerer<'_> {
             if media.media_line.media_type == SDPMediaType::Application {
                 if active
                     && datachannel.is_none()
+                    && super::bundle_contains_mid(offer, &mid)
                     && matches!(media.media_line.protocol, SDPMediaProtocol::UdpDtlsSctp)
                     && media
                         .media_line
@@ -275,23 +290,16 @@ impl Answerer<'_> {
                         .iter()
                         .any(|f| f == "webrtc-datachannel")
                 {
-                    let remote_sctp_port = media
-                        .attributes
-                        .iter()
-                        .find_map(|a| SctpPort::try_from_attr(a).ok())
-                        .map(|p| p.0)
-                        .unwrap_or(DEFAULT_SCTP_PORT);
-                    let remote_max = media
-                        .attributes
-                        .iter()
-                        .find_map(|a| MaxMessageSize::try_from_attr(a).ok())
-                        .map(|m| m.0)
-                        .unwrap_or(DEFAULT_MAX_MESSAGE_SIZE);
+                    let (remote_sctp_port, remote_max) = super::parse_datachannel_attrs(
+                        media,
+                        DEFAULT_SCTP_PORT,
+                        DEFAULT_MAX_MESSAGE_SIZE,
+                    )?;
                     let dc = NegotiatedDataChannel {
                         mid: mid.clone(),
                         local_sctp_port: DEFAULT_SCTP_PORT,
                         remote_sctp_port,
-                        max_message_size: DEFAULT_MAX_MESSAGE_SIZE.min(remote_max),
+                        max_message_size: super::effective_max_message_size(remote_max),
                     };
                     datachannel = Some(dc.clone());
                     pending.push(PendingSection::DataChannel { dc });
@@ -317,7 +325,7 @@ impl Answerer<'_> {
                     None
                 }
                 (SDPMediaType::Video, Some(payloads)) if has_video && video.is_none() => self
-                    .video(media, payloads, &mid, &local.cname)
+                    .video(media, payloads, &mid, &local.cname)?
                     .map(|(track, vf)| {
                         video = Some(track.clone());
                         video_fec = vf;
@@ -401,7 +409,7 @@ impl Answerer<'_> {
                 }
             }
         }
-        super::validate_bundle(video.as_ref(), audio.as_ref())?;
+        super::validate_bundle(video.as_ref(), audio.as_ref(), video_fec, audio_fec)?;
         if video.is_none() && audio.is_none() && datachannel.is_none() {
             if missing_video || missing_audio {
                 return Err(WebRtcProtoError::NoCompatibleWhepTracks {

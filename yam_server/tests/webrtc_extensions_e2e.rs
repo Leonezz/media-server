@@ -142,7 +142,7 @@ async fn fec_high_loss_high_rtt_recovery_and_nack_holdoff_plus_live_loopback() {
                 .marker(i == 2)
                 .build();
             let pkt = RtpTrivialPacket::new(hdr, Bytes::from(format!("video-{seq}")));
-            if let Some(f) = v_tx.on_media_packet(&pkt).unwrap() {
+            if let Some(f) = v_tx.on_media_packet(&pkt, || unreachable!()).unwrap() {
                 repair = Some(f);
             }
             group_pkts.push(pkt);

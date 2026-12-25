@@ -4,8 +4,8 @@ use std::{fmt, str::FromStr};
 
 use tokio_util::bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, TextCursor, TextInspect,
-    WireDecode, WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, DelimitedFields, StructSchema, TextCursor,
+    TextInspect, WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
 use crate::{errors::RtpError, header::PayloadType, packet::RtpTrivialPacket};
@@ -15,6 +15,8 @@ pub const MAX_RED_BLOCKS: usize = 8;
 /// Parsed RFC 2198 `a=fmtp:<red-pt> <pt0>/<pt1>/...` parameter list.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "red_fmtp")]
+#[wire_transient(separator)]
+#[wire_transient(padding)]
 pub struct RedFmtp {
     pub encodings: Vec<u8>,
 }
@@ -24,27 +26,31 @@ impl TextInspect for RedFmtp {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let raw = cursor.remaining_str().trim();
-        if raw.is_empty() {
-            return Err(RtpError::FecPacket("empty RED fmtp payload-type list"));
-        }
-        let mut encodings = Vec::new();
-        for (idx, part) in raw.split('/').enumerate() {
-            if idx >= MAX_RED_BLOCKS {
-                return Err(RtpError::FecPacket("RED fmtp exceeds MAX_RED_BLOCKS"));
+        cursor.with_trimmed_str(Self::F.padding, |c, raw| {
+            if raw.is_empty() {
+                return Err(RtpError::FecPacket("empty RED fmtp payload-type list"));
             }
-            let pt = cursor.try_map_str(Self::F.encodings, part, |s| {
-                let v: u8 = s
-                    .parse()
-                    .map_err(|_| RtpError::FecPacket("invalid RED fmtp payload type"))?;
-                if v > 127 {
-                    return Err(RtpError::FecPacket("RED payload type must be 0..=127"));
+            let mut fields = DelimitedFields::new(raw, '/', Self::F.separator);
+            let mut encodings = Vec::new();
+            let mut idx = 0u32;
+            while let Some(part) = fields.next(c) {
+                if idx as usize >= MAX_RED_BLOCKS {
+                    return Err(RtpError::FecPacket("RED fmtp exceeds MAX_RED_BLOCKS"));
                 }
-                Ok(v)
-            })?;
-            encodings.push(pt);
-        }
-        Ok(Self { encodings })
+                let pt = c.try_map_uint_str(Self::F.encodings, part, |s| {
+                    let v: u8 = s
+                        .parse()
+                        .map_err(|_| RtpError::FecPacket("invalid RED fmtp payload type"))?;
+                    if v > 127 {
+                        return Err(RtpError::FecPacket("RED payload type must be 0..=127"));
+                    }
+                    Ok((u64::from(v), v))
+                })?;
+                encodings.push(pt);
+                idx += 1;
+            }
+            Ok(Self { encodings })
+        })
     }
 }
 
@@ -135,29 +141,37 @@ impl RedPacket {
         let mut total_redundant_len = 0usize;
         cursor.scope(Self::F.headers, |hc| {
             loop {
-                if hdrs.len() >= MAX_RED_BLOCKS {
+                let idx = hdrs.len();
+                if idx >= MAX_RED_BLOCKS {
                     return Err(RtpError::FecPacket(
                         "RED header count exceeds MAX_RED_BLOCKS",
                     ));
                 }
-                let (f_bit, pt) =
-                    hc.msb_fields::<1, _, _, _, _>(RedBlockHeader::F.block_pt, |bc| {
-                        let f = bc.bit(RedBlockHeader::F.f_bit)?;
-                        let pt = bc.u8_bits(RedBlockHeader::F.block_pt, 7)?;
-                        Ok::<_, RtpError>((f, pt))
-                    })?;
-                if !f_bit {
-                    hdrs.push((pt, None, None));
+                let entry = hc.scope_indexed(Self::F.headers, idx as u32, |ehc| {
+                    let (f_bit, pt) =
+                        ehc.msb_fields::<1, _, _, _, _>(RedBlockHeader::F.block_pt, |bc| {
+                            let f = bc.bit(RedBlockHeader::F.f_bit)?;
+                            let pt = bc.u8_bits(RedBlockHeader::F.block_pt, 7)?;
+                            Ok::<_, RtpError>((f, pt))
+                        })?;
+                    if !f_bit {
+                        return Ok::<_, RtpError>((pt, None, None));
+                    }
+                    let (ts_off, block_len) =
+                        ehc.msb_fields::<3, _, _, _, _>(RedBlockHeader::F.block_length, |bc| {
+                            let ts = bc.u16_bits(RedBlockHeader::F.timestamp_offset, 14)?;
+                            let len = bc.u16_bits(RedBlockHeader::F.block_length, 10)?;
+                            Ok::<_, RtpError>((ts, len))
+                        })?;
+                    Ok((pt, Some(ts_off), Some(usize::from(block_len))))
+                })?;
+                if let Some(len) = entry.2 {
+                    total_redundant_len = total_redundant_len.saturating_add(len);
+                    hdrs.push(entry);
+                } else {
+                    hdrs.push(entry);
                     break;
                 }
-                let (ts_off, block_len) =
-                    hc.msb_fields::<3, _, _, _, _>(RedBlockHeader::F.block_length, |bc| {
-                        let ts = bc.u16_bits(RedBlockHeader::F.timestamp_offset, 14)?;
-                        let len = bc.u16_bits(RedBlockHeader::F.block_length, 10)?;
-                        Ok::<_, RtpError>((ts, len))
-                    })?;
-                total_redundant_len = total_redundant_len.saturating_add(usize::from(block_len));
-                hdrs.push((pt, Some(ts_off), Some(usize::from(block_len))));
             }
             Ok::<_, RtpError>(())
         })?;
@@ -311,5 +325,15 @@ mod tests {
         let fmtp = RedFmtp::inspect_text("111/111");
         assert_eq!(fmtp.parsed.unwrap().encodings, vec![111, 111]);
         assert!(RedFmtp::parse_text("128").is_err());
+
+        // Indexed header scopes + trimmed separator spans + truncation parity.
+        assert!(rep.tree.find_by_path("headers.headers[0]").is_some());
+        assert!(rep.tree.find_by_path("headers.headers[1]").is_some());
+        let trimmed = RedFmtp::inspect_text(" 111/111 ");
+        assert_eq!(trimmed.parsed.unwrap().encodings, vec![111, 111]);
+        assert!(trimmed.tree.find_by_path("separator[0]").is_some());
+        let trunc = Bytes::from_static(&[0xEF, 0x00]);
+        assert!(RedPacket::decode_exact(trunc.clone()).is_err());
+        assert!(RedPacket::inspect_bytes(trunc).parsed.is_err());
     }
 }

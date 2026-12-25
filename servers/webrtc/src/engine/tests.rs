@@ -774,3 +774,259 @@ fn rtcp_parse_failure_is_separate_from_srtp_auth_failure_and_feedback_honors_rtc
         }
     }
 }
+
+#[test]
+fn whep_egress_multi_packet_flexfec_and_red_ulpfec_fit_mtu_unique_seq_and_recover() {
+    use std::collections::HashSet;
+
+    use rtp_formats::payload_types::RtpVideoCodec;
+    use rtp_session::fec::FecReceiver;
+
+    use crate::negotiate::{NegotiatedExtMap, NegotiatedTrack, NegotiatedVideoFec};
+
+    let t0 = Instant::now();
+    let anchor = ClockAnchor::new(t0, UNIX_EPOCH + Duration::from_secs(1_750_000_000));
+    let srv_cert = ServerCertificate::generate().unwrap();
+    let cli_cert = ServerCertificate::generate().unwrap();
+    let cli_addr: SocketAddr = "127.0.0.1:43000".parse().unwrap();
+
+    // >3.8 KiB VP8 keyframe payload (guarantees 4+ RTP packets even under 1200B MTU).
+    let mut vp8_kf = vec![0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x80, 0x02, 0xE0, 0x01];
+    vp8_kf.extend((0..3800).map(|i| ((i * 31) & 0xFF) as u8));
+
+    for use_flex in [true, false] {
+        let mut srv_ice = IceAgent::new(t0, IceAgentConfig::default());
+        let mut cli_ice = IceAgent::new(t0, IceAgentConfig::default());
+        cli_ice.set_role(IceRole::Controlling);
+        srv_ice.set_remote_credentials(
+            cli_ice.local_ufrag().to_owned(),
+            cli_ice.local_pwd().to_owned(),
+        );
+        cli_ice.set_remote_credentials(
+            srv_ice.local_ufrag().to_owned(),
+            srv_ice.local_pwd().to_owned(),
+        );
+        let cli_ufrag = cli_ice.local_ufrag().to_owned();
+        let srv_ufrag = srv_ice.local_ufrag().to_owned();
+        let srv_pwd = srv_ice.local_pwd().to_owned();
+
+        let video_ssrc = 0x5555_1000u32;
+        let video_fec = if use_flex {
+            NegotiatedVideoFec::FlexFec {
+                payload_type: 118,
+                ssrc: 0x5555_1002,
+                remote_ssrc: None,
+                repair_window_us: 200_000,
+            }
+        } else {
+            NegotiatedVideoFec::RedUlpFec {
+                red_pt: 116,
+                ulpfec_pt: 117,
+            }
+        };
+        let negotiated = crate::negotiate::NegotiatedSession {
+            role: SessionRole::WhepPlay,
+            remote_ufrag: cli_ufrag.clone(),
+            remote_pwd: cli_ice.local_pwd().to_owned(),
+            remote_fingerprint: Some(cli_cert.sha256_fingerprint.clone()),
+            remote_candidates: vec![],
+            dtls_setup: webrtc_formats::sdp_extension::rfc8122::SetupRole::Passive,
+            transport_cc: true,
+            rtcp_rsize: true,
+            extmap: NegotiatedExtMap {
+                mid: Some(1),
+                abs_send_time: Some(3),
+                transport_wide_cc: Some(5),
+                ..Default::default()
+            },
+            msid_semantic: webrtc_formats::sdp_extension::rfc8830::MsidSemantic::wms_empty(),
+            video: Some(NegotiatedTrack {
+                mid: "0".into(),
+                payload_type: 96,
+                clock_rate: 90_000,
+                ssrc: video_ssrc,
+                remote_ssrc: None,
+                codec: RtpVideoCodec::Vp8,
+                fmtp: None,
+                rtx: None,
+                msids: vec![],
+                rids: vec![],
+                simulcast: None,
+                simulcast_layers: vec![],
+            }),
+            audio: None,
+            video_fec: Some(video_fec),
+            audio_fec: None,
+            datachannel: None,
+            answer_sdp: String::new(),
+        };
+        let hub = observability::ObservabilityHub::noop();
+        let sess_id = if use_flex { "flex-mtu" } else { "red-mtu" };
+        let obs = WebRtcSessionObs::register(
+            &hub,
+            sess_id.into(),
+            "live/vp8".into(),
+            IceMode::Lite,
+            IceRole::Controlled,
+            &negotiated,
+            &[],
+            8080,
+        );
+        let mut peer = WebRtcPeerEngine::new(
+            sess_id.into(),
+            anchor,
+            srv_ice,
+            srv_cert.dtls_cert.clone(),
+            negotiated,
+            (vec![], None),
+            obs,
+        )
+        .unwrap();
+
+        let stun = make_stun_binding_request(&srv_ufrag, &cli_ufrag, &srv_pwd);
+        peer.handle_packet(t0, TransportId::UdpV4, cli_addr, &stun)
+            .unwrap();
+        while peer.pop_transmit().is_some() {}
+
+        let mut cli_dtls = DtlsSession::new_client(cli_cert.dtls_cert.clone(), t0).unwrap();
+        let mut c2s = cli_dtls.handle_timeout(t0).unwrap().outgoing_packets;
+        let mut cli_keys = None;
+        let mut now = t0;
+        for _ in 0..20 {
+            now += Duration::from_millis(2);
+            for pkt in c2s.drain(..) {
+                peer.handle_packet(now, TransportId::UdpV4, cli_addr, &pkt)
+                    .unwrap();
+            }
+            while let Some(tx) = peer.pop_transmit() {
+                let res = cli_dtls.handle_packet(now, &tx.bytes).unwrap();
+                if let Some(k) = res.srtp_keys {
+                    cli_keys = Some(k);
+                }
+                c2s.extend(res.outgoing_packets);
+            }
+            if peer.is_srtp_ready() && cli_keys.is_some() {
+                break;
+            }
+        }
+        assert!(peer.is_srtp_ready(), "DTLS-SRTP must establish");
+        let (ckm, cprof) = cli_keys.unwrap();
+        let mut cli_srtp =
+            webrtc_proto::srtp::from_dimpl_dtls_keying_material(&ckm, cprof, false).unwrap();
+
+        peer.push_egress_frame(
+            now,
+            MediaFrame::Video {
+                frame_info: VideoFrameInfo {
+                    codec_id: VideoCodecCommon::VP8,
+                    frame_type: FrameType::KeyFrame,
+                    timestamp: MediaFrameTimestamp::with_timestamp_ms(33),
+                    ingested_at: now,
+                    layer_id: None,
+                },
+                payload: VideoFrameUnit::Vp8 {
+                    frame: Bytes::from(vp8_kf.clone()),
+                },
+            },
+        )
+        .unwrap();
+        while peer.has_pending_egress() {
+            peer.advance_egress(now).unwrap();
+        }
+
+        let mut wire_packets = Vec::new();
+        while let Some(tx) = peer.pop_transmit() {
+            assert!(
+                tx.bytes.len() <= super::egress::WEBRTC_MTU,
+                "wire packet {} bytes exceeds WEBRTC_MTU (flex={use_flex})",
+                tx.bytes.len()
+            );
+            let plain = cli_srtp.inbound.unprotect_rtp(&tx.bytes).unwrap();
+            wire_packets.push(RtpTrivialPacket::decode_exact(Bytes::from(plain)).unwrap());
+        }
+
+        let media_pkts: Vec<_> = wire_packets
+            .iter()
+            .filter(|p| p.header.ssrc == video_ssrc && p.header.payload_type() == 96)
+            .collect();
+        assert!(
+            media_pkts.len() >= 3,
+            "expected >3 media packets for >3.5KiB VP8 keyframe"
+        );
+
+        if use_flex {
+            let repair_pkts: Vec<_> = wire_packets
+                .iter()
+                .filter(|p| p.header.payload_type() == 118)
+                .collect();
+            assert!(!repair_pkts.is_empty(), "expected FlexFEC repair packet");
+            let mut rx = FecReceiver::new(Some(video_ssrc)).with_media_pt(96);
+            let lost_seq = media_pkts[1].header.sequence_number;
+            let mut recovered = Vec::new();
+            for p in &wire_packets {
+                if p.header.payload_type() == 96 && p.header.sequence_number == lost_seq {
+                    continue;
+                }
+                if p.header.payload_type() == 118 {
+                    recovered.extend(rx.on_flexfec_packet(p).unwrap());
+                } else {
+                    recovered.extend(rx.on_media_packet(p));
+                }
+            }
+            assert!(
+                recovered
+                    .iter()
+                    .any(|r| r.header.sequence_number == lost_seq),
+                "expected FlexFEC to recover seq {lost_seq}"
+            );
+        } else {
+            // Every packet on media SSRC (media + RED/ULPFEC) must have unique monotonic seq!
+            let mut seen = HashSet::new();
+            let mut repair_count = 0usize;
+            for p in &wire_packets {
+                assert_eq!(p.header.ssrc, video_ssrc);
+                assert!(
+                    seen.insert(p.header.sequence_number),
+                    "duplicate seq {} on media SSRC",
+                    p.header.sequence_number
+                );
+                if p.header.payload_type() == 116 {
+                    repair_count += 1;
+                }
+            }
+            let seqs: Vec<u16> = wire_packets
+                .iter()
+                .map(|p| p.header.sequence_number)
+                .collect();
+            for w in seqs.windows(2) {
+                assert_eq!(
+                    w[1],
+                    w[0].wrapping_add(1),
+                    "expected monotonic seqs, got {seqs:?}"
+                );
+            }
+            assert!(repair_count > 0, "expected RED+ULPFEC repair packet");
+
+            let mut rx = FecReceiver::new(Some(video_ssrc)).with_media_pt(96);
+            let lost_seq = media_pkts[1].header.sequence_number;
+            let mut recovered = Vec::new();
+            for p in &wire_packets {
+                if p.header.payload_type() == 96 && p.header.sequence_number == lost_seq {
+                    continue;
+                }
+                if p.header.payload_type() == 116 {
+                    let (_, rec) = rx.on_red_packet(p, Some(117)).unwrap();
+                    recovered.extend(rec);
+                } else {
+                    recovered.extend(rx.on_media_packet(p));
+                }
+            }
+            assert!(
+                recovered
+                    .iter()
+                    .any(|r| r.header.sequence_number == lost_seq),
+                "expected RED+ULPFEC to recover seq {lost_seq}"
+            );
+        }
+    }
+}

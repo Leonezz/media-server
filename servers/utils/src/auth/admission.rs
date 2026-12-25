@@ -330,6 +330,41 @@ impl AuthorizedRequest<ResourceIntent> {
     }
 }
 
+impl AuthorizedRequest<ResourceIntent> {
+    /// Re-evaluate admission policy for a subsequent command on the same WebRTC
+    /// resource without retaining raw credentials. Inherits the earliest grant expiry.
+    pub fn reauthorize(
+        &self,
+        action: ResourceAction,
+    ) -> Result<AuthorizedRequest<ResourceIntent>, AuthError> {
+        if self.grant.is_expired() {
+            return Err(AuthError::unauthorized("grant expired"));
+        }
+        let payload = ResourceIntent {
+            session_id: self.payload.session_id.clone(),
+            action,
+        };
+        let mut meta = self.meta.clone();
+        meta.request_id = Uuid::now_v7();
+        meta.received_at = Instant::now();
+        let grant = AdmissionService::evaluate(
+            self.policy.as_ref(),
+            &meta,
+            payload.action(),
+            Identity {
+                subject: self.grant.subject.clone(),
+                expires_at: self.grant.expires_at,
+            },
+        )?;
+        Ok(AuthorizedRequest {
+            meta,
+            payload,
+            grant,
+            policy: self.policy.clone(),
+        })
+    }
+}
+
 impl AuthorizedRequest<PlayIntent> {
     /// Re-evaluate admission policy when an authorized master/manifest request fans out to a
     /// fixed simulcast layer (preserving the verified subject, request metadata, and earliest

@@ -85,6 +85,7 @@ mod sctp_dcep_tests {
         let sdp_rep = Sdp::inspect_text_with(sdp, &WebRtcSdpInspector);
         assert!(sdp_rep.parsed.is_ok());
         assert!(SctpPort::parse_text("0").is_err());
-        assert!(MaxMessageSize::parse_text("0").is_err());
+        assert_eq!(MaxMessageSize::parse_text("0").unwrap().0, 0);
+        assert!(MaxMessageSize::parse_text("abc").is_err());
     }
 }

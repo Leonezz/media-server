@@ -8,3 +8,5 @@ pub mod http;
 pub mod sink;
 pub mod tap;
 pub mod tls;
+#[cfg(feature = "ws-client")]
+pub mod ws;

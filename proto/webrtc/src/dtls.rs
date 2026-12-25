@@ -1,4 +1,4 @@
-//! Pure Sans-I/O DTLS 1.2 endpoint wrapper built on `dimpl` (pure-Rust `rust-crypto` backend)
+//! Pure Sans-I/O DTLS 1.2 / 1.3 endpoint wrapper built on `dimpl` (pure-Rust `rust-crypto` backend)
 //! driven exclusively by caller-supplied monotonic [`Instant`] timestamps.
 
 use std::{sync::Arc, time::Instant};

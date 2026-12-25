@@ -17,27 +17,31 @@ use futures::StreamExt;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use server_utils::{
-    auth::{AuthCredential, AuthProtocol, RequestMeta, ResourceAction, ResourceIntent, authorize},
+    auth::{
+        AuthCredential, AuthError, AuthProtocol, AuthorizedRequest, RequestMeta, ResourceAction,
+        ResourceIntent, authorize,
+    },
     params::decode_segment,
 };
 use stream_types::{LayerId, LayerSelection};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{OwnedSemaphorePermit, oneshot},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_util::{bytes::Bytes, sync::CancellationToken};
 use webrtc_signaling::{
     MutationDecision, WebRtcPatchPayload, WebRtcPatchSessionRequest, WebRtcPatchSessionResponse,
-    WebRtcSelectLayerRequest,
+    WebRtcSelectLayerRequest, WebRtcSignalingError,
 };
 use ws_formats::{
     WsAssemblerConfig, WsFrame, WsMessage, WsMessageAssembler, WsOpcode, compute_websocket_accept,
 };
+use yams_diagnostics::DiagnosticReport;
 
 use crate::{
     errors::{HttpServerError, HttpServerResult},
-    server::{HttpServerContext, UpgradePermitSender},
+    server::{ControlPermits, HttpServerContext, UpgradePermitSender, WsTasks},
     sessions::{
         httpflv::session::{HttpFlvSession, HttpFlvSessionConfig},
         httpfmp4::session::HttpFmp4Session,
@@ -47,7 +51,8 @@ use crate::{
 use super::media::{Flv, Fmp4, single_header};
 
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-const WS_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
+const WS_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const WS_MAX_CONTROL_MSG_BYTES: usize = 32 * 1024;
 
 pub(crate) fn is_ws_upgrade_request(headers: &HeaderMap) -> bool {
@@ -101,13 +106,24 @@ fn build_switching_response(
     Ok((resp, permit_rx))
 }
 
+fn spawn_ws_task<F>(tasks: Option<&WsTasks>, fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Some(registry) = tasks {
+        registry.spawn(fut);
+    } else {
+        tokio::spawn(fut);
+    }
+}
+
 async fn write_ws_frame(
     io: &mut TokioIo<hyper::upgrade::Upgraded>,
     frame: &WsFrame,
 ) -> std::io::Result<()> {
     let raw = frame
         .encode_to_bytes()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     timeout(WS_WRITE_TIMEOUT, async {
         io.write_all(&raw).await?;
         io.flush().await
@@ -117,14 +133,15 @@ async fn write_ws_frame(
 }
 
 async fn stream_media_over_ws<S, E>(
+    operation: &'static str,
     on_upgrade: hyper::upgrade::OnUpgrade,
     permit_rx: oneshot::Receiver<OwnedSemaphorePermit>,
     mut stream: S,
     shutdown: Option<CancellationToken>,
-    expiry: Option<tokio::time::Instant>,
+    expiry: Option<Instant>,
 ) where
     S: futures::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
-    E: std::fmt::Display + Send + 'static,
+    E: std::error::Error + Send + 'static,
 {
     let Ok(upgraded) = on_upgrade.await else {
         return;
@@ -146,6 +163,8 @@ async fn stream_media_over_ws<S, E>(
         }
     };
     tokio::pin!(expired);
+    let mut ping_at = Instant::now() + WS_PING_INTERVAL;
+    let mut idle_deadline = Instant::now() + WS_READ_IDLE_TIMEOUT;
 
     loop {
         tokio::select! {
@@ -158,10 +177,21 @@ async fn stream_media_over_ws<S, E>(
                 let _ = write_ws_frame(&mut io, &close_frame(1008, "grant expired")).await;
                 break;
             }
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                let _ = write_ws_frame(&mut io, &close_frame(1001, "idle timeout")).await;
+                break;
+            }
+            _ = tokio::time::sleep_until(ping_at) => {
+                if write_ws_frame(&mut io, &ping_frame()).await.is_err() {
+                    break;
+                }
+                ping_at = Instant::now() + WS_PING_INTERVAL;
+            }
             read_res = io.read(&mut read_buf) => {
                 match read_res {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        idle_deadline = Instant::now() + WS_READ_IDLE_TIMEOUT;
                         if asm.push_bytes(&read_buf[..n]).is_err() {
                             let _ = write_ws_frame(&mut io, &close_frame(1002, "protocol error")).await;
                             break;
@@ -196,7 +226,22 @@ async fn stream_media_over_ws<S, E>(
                         }
                     }
                     Some(Ok(_)) => {}
-                    Some(Err(_)) | None => {
+                    Some(Err(err)) => {
+                        if tracing::enabled!(tracing::Level::WARN) {
+                            let report = DiagnosticReport::capture(&err);
+                            tracing::warn!(
+                                operation = "http.ws.media",
+                                stream_kind = operation,
+                                code = report.code(),
+                                truncated = report.truncated(),
+                                error = %report,
+                                "WebSocket media stream failed"
+                            );
+                        }
+                        let _ = write_ws_frame(&mut io, &close_frame(1011, "stream error")).await;
+                        break;
+                    }
+                    None => {
                         let _ = write_ws_frame(&mut io, &close_frame(1000, "")).await;
                         break;
                     }
@@ -209,6 +254,7 @@ async fn stream_media_over_ws<S, E>(
 pub(crate) async fn serve_flv(
     State(ctx): State<HttpServerContext>,
     shutdown: Option<Extension<CancellationToken>>,
+    ws_tasks: Option<Extension<WsTasks>>,
     Flv(request, mode): Flv,
     mut req: Request,
 ) -> HttpServerResult<Response> {
@@ -229,15 +275,17 @@ pub(crate) async fn serve_flv(
     body.lifetime.shutdown = shutdown.clone();
     let on_upgrade = hyper::upgrade::on(&mut req);
     let (resp, permit_rx) = build_switching_response(&accept, Some(&session_id))?;
-    tokio::spawn(stream_media_over_ws(
-        on_upgrade, permit_rx, body, shutdown, expiry,
-    ));
+    spawn_ws_task(
+        ws_tasks.as_ref().map(|Extension(t)| t),
+        stream_media_over_ws("http.ws.flv", on_upgrade, permit_rx, body, shutdown, expiry),
+    );
     Ok(resp)
 }
 
 pub(crate) async fn serve_fmp4(
     State(ctx): State<HttpServerContext>,
     shutdown: Option<Extension<CancellationToken>>,
+    ws_tasks: Option<Extension<WsTasks>>,
     Fmp4(request): Fmp4,
     mut req: Request,
 ) -> HttpServerResult<Response> {
@@ -251,9 +299,17 @@ pub(crate) async fn serve_fmp4(
     body.lifetime.shutdown = shutdown.clone();
     let on_upgrade = hyper::upgrade::on(&mut req);
     let (resp, permit_rx) = build_switching_response(&accept, Some(&session_id))?;
-    tokio::spawn(stream_media_over_ws(
-        on_upgrade, permit_rx, body, shutdown, expiry,
-    ));
+    spawn_ws_task(
+        ws_tasks.as_ref().map(|Extension(t)| t),
+        stream_media_over_ws(
+            "http.ws.fmp4",
+            on_upgrade,
+            permit_rx,
+            body,
+            shutdown,
+            expiry,
+        ),
+    );
     Ok(resp)
 }
 
@@ -275,8 +331,13 @@ enum WebRtcWsCommand {
 pub(crate) async fn serve_webrtc_ws(
     State(ctx): State<HttpServerContext>,
     shutdown: Option<Extension<CancellationToken>>,
+    control_permits: Option<Extension<ControlPermits>>,
+    ws_tasks: Option<Extension<WsTasks>>,
     mut req: Request,
 ) -> HttpServerResult<Response> {
+    if req.uri().query().is_some() {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
     let signaling = ctx
         .signaling
         .clone()
@@ -306,6 +367,7 @@ pub(crate) async fn serve_webrtc_ws(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|a| a.0);
     // Validate initial resource access BEFORE returning 101 Switching Protocols.
+    // The verified authorization retains the identity/policy/expiry without keeping raw credentials.
     let initial = authorize(
         &ctx.auth,
         RequestMeta::new(AuthProtocol::WebRtcResource, peer, None),
@@ -316,12 +378,14 @@ pub(crate) async fn serve_webrtc_ws(
         &credential,
     )
     .await?;
+    drop(credential);
     let initial_expiry = initial.grant().expires_at;
     let shutdown = shutdown.map(|Extension(stop)| stop);
+    let control_permits = control_permits.map(|Extension(p)| p);
     let on_upgrade = hyper::upgrade::on(&mut req);
     let (resp, permit_rx) = build_switching_response(&accept, Some(&session_id))?;
 
-    tokio::spawn(async move {
+    spawn_ws_task(ws_tasks.as_ref().map(|Extension(t)| t), async move {
         let Ok(upgraded) = on_upgrade.await else {
             return;
         };
@@ -384,11 +448,9 @@ pub(crate) async fn serve_webrtc_ws(
                     }
                     WsMessage::Text(text) => {
                         let reply_json = handle_webrtc_ws_cmd(
-                            &ctx,
                             &signaling,
-                            &session_id,
-                            peer,
-                            &credential,
+                            &initial,
+                            control_permits.as_ref(),
                             &text,
                         )
                         .await;
@@ -405,31 +467,57 @@ pub(crate) async fn serve_webrtc_ws(
     Ok(resp)
 }
 
+fn auth_error_json(err: &AuthError) -> String {
+    let (status, code) = match err {
+        AuthError::Unauthorized { .. } => (401u16, "unauthorized"),
+        AuthError::Forbidden { .. } => (403, "forbidden"),
+        AuthError::Unavailable { .. } => (503, "unavailable"),
+    };
+    serde_json::json!({ "type": "error", "status": status, "code": code }).to_string()
+}
+
+fn signaling_error_json(err: &WebRtcSignalingError) -> String {
+    let (status, code) = match err {
+        WebRtcSignalingError::Forbidden => (403u16, "forbidden"),
+        WebRtcSignalingError::BadRequest(_) | WebRtcSignalingError::InvalidDescription(_) => {
+            (400, "bad_request")
+        }
+        WebRtcSignalingError::NotFound(_) => (404, "not_found"),
+        WebRtcSignalingError::Conflict(_) => (409, "conflict"),
+        WebRtcSignalingError::PreconditionFailed(_) => (412, "precondition_failed"),
+        WebRtcSignalingError::PreconditionRequired(_) => (428, "precondition_required"),
+        WebRtcSignalingError::Unavailable => (503, "unavailable"),
+        WebRtcSignalingError::OutcomeUnknown => (503, "outcome_unknown"),
+        WebRtcSignalingError::Internal(_) => (500, "internal_error"),
+    };
+    serde_json::json!({ "type": "error", "status": status, "code": code }).to_string()
+}
+
 async fn handle_webrtc_ws_cmd(
-    ctx: &HttpServerContext,
     signaling: &webrtc_signaling::WebRtcSignaling,
-    session_id: &str,
-    peer: Option<SocketAddr>,
-    credential: &AuthCredential,
+    initial: &AuthorizedRequest<ResourceIntent>,
+    control_permits: Option<&ControlPermits>,
     text: &str,
 ) -> String {
     let Ok(cmd) = serde_json::from_str::<WebRtcWsCommand>(text) else {
-        return r#"{"type":"error","code":"invalid_command"}"#.to_owned();
+        return r#"{"type":"error","status":400,"code":"invalid_command"}"#.to_owned();
+    };
+    // Acquire global control concurrency only for the duration of this single command.
+    let _cmd_permit = if let Some(permits) = control_permits {
+        match permits.0.try_acquire() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                return r#"{"type":"error","status":429,"code":"too_many_requests"}"#.to_owned();
+            }
+        }
+    } else {
+        None
     };
     match cmd {
         WebRtcWsCommand::Trickle { sdp_frag, if_match } => {
-            let Ok(authorization) = authorize(
-                &ctx.auth,
-                RequestMeta::new(AuthProtocol::WebRtcResource, peer, None),
-                ResourceIntent {
-                    session_id: session_id.to_owned(),
-                    action: ResourceAction::Patch,
-                },
-                credential,
-            )
-            .await
-            else {
-                return r#"{"type":"error","code":"forbidden"}"#.to_owned();
+            let authorization = match initial.reauthorize(ResourceAction::Patch) {
+                Ok(auth) => auth,
+                Err(err) => return auth_error_json(&err),
             };
             match signaling
                 .patch(WebRtcPatchSessionRequest {
@@ -449,31 +537,23 @@ async fn handle_webrtc_ws_cmd(
                     })
                     .to_string()
                 }
-                Err(_) => r#"{"type":"error","code":"patch_failed"}"#.to_owned(),
+                Err(err) => signaling_error_json(&err),
             }
         }
         WebRtcWsCommand::SelectLayer { encoding_id } => {
             let (action, layer) = match encoding_id {
                 Some(id) => {
                     let Ok(lid) = LayerId::new(id) else {
-                        return r#"{"type":"error","code":"invalid_layer"}"#.to_owned();
+                        return r#"{"type":"error","status":400,"code":"invalid_layer"}"#
+                            .to_owned();
                     };
                     (ResourceAction::SelectLayer, LayerSelection::Fixed(lid))
                 }
                 None => (ResourceAction::ResetLayer, LayerSelection::Auto),
             };
-            let Ok(authorization) = authorize(
-                &ctx.auth,
-                RequestMeta::new(AuthProtocol::WebRtcResource, peer, None),
-                ResourceIntent {
-                    session_id: session_id.to_owned(),
-                    action,
-                },
-                credential,
-            )
-            .await
-            else {
-                return r#"{"type":"error","code":"forbidden"}"#.to_owned();
+            let authorization = match initial.reauthorize(action) {
+                Ok(auth) => auth,
+                Err(err) => return auth_error_json(&err),
             };
             match signaling
                 .select_layer(WebRtcSelectLayerRequest {
@@ -491,7 +571,7 @@ async fn handle_webrtc_ws_cmd(
                     "switchCount": res.switch_count,
                 })
                 .to_string(),
-                Err(_) => r#"{"type":"error","code":"layer_failed"}"#.to_owned(),
+                Err(err) => signaling_error_json(&err),
             }
         }
     }
@@ -502,6 +582,10 @@ fn close_frame(code: u16, reason: &str) -> WsFrame {
         .unwrap_or_else(|_| WsFrame::new(true, WsOpcode::Close, Bytes::new(), None).unwrap())
 }
 
+fn ping_frame() -> WsFrame {
+    WsFrame::ping(Bytes::new()).expect("valid ping frame")
+}
+
 fn pong_frame(payload: Bytes) -> WsFrame {
     WsFrame::new(true, WsOpcode::Pong, payload, None)
         .unwrap_or_else(|_| WsFrame::new(true, WsOpcode::Pong, Bytes::new(), None).unwrap())
@@ -509,4 +593,44 @@ fn pong_frame(payload: Bytes) -> WsFrame {
 
 fn text_frame(text: String) -> WsFrame {
     WsFrame::new(true, WsOpcode::Text, Bytes::from(text), None).expect("unmasked server text frame")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webrtc_ws_error_json_preserves_distinct_status_codes() {
+        let v: serde_json::Value =
+            serde_json::from_str(&auth_error_json(&AuthError::unauthorized("nope"))).unwrap();
+        assert_eq!(v["status"], 401);
+        assert_eq!(v["code"], "unauthorized");
+
+        let v: serde_json::Value =
+            serde_json::from_str(&auth_error_json(&AuthError::forbidden("nope"))).unwrap();
+        assert_eq!(v["status"], 403);
+
+        let v: serde_json::Value =
+            serde_json::from_str(&auth_error_json(&AuthError::unavailable())).unwrap();
+        assert_eq!(v["status"], 503);
+
+        for (err, status, code) in [
+            (WebRtcSignalingError::NotFound("s".into()), 404, "not_found"),
+            (
+                WebRtcSignalingError::PreconditionFailed("e".into()),
+                412,
+                "precondition_failed",
+            ),
+            (
+                WebRtcSignalingError::PreconditionRequired("e".into()),
+                428,
+                "precondition_required",
+            ),
+            (WebRtcSignalingError::Unavailable, 503, "unavailable"),
+        ] {
+            let v: serde_json::Value = serde_json::from_str(&signaling_error_json(&err)).unwrap();
+            assert_eq!(v["status"], status);
+            assert_eq!(v["code"], code);
+        }
+    }
 }

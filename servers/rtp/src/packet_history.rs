@@ -56,8 +56,8 @@ impl PacketHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use rtp_formats::header::RtpHeaderBuilder;
-    use tokio_util::bytes::Bytes;
 
     fn make_pkt(seq: u16) -> RtpTrivialPacket {
         let hdr = RtpHeaderBuilder::new(Default::default())

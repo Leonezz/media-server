@@ -267,6 +267,12 @@ pub enum SctpChunk {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "sctp_shutdown_chunk")]
+struct SctpShutdownChunk {
+    cum_tsn_ack: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sctp_chunk_frame")]
 #[wire_transient(padding)]
@@ -398,17 +404,22 @@ impl SctpChunk {
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> SctpResult<Self> {
         let f = SctpChunkFrame::F;
         let chunk_type = cursor.u8(f.chunk_type)?;
-        let flags_snapshot = if chunk_type == SCTP_CHUNK_DATA {
-            cursor.msb_fields::<1, _, _, _, _>(SctpDataChunk::F.flags_byte, |bc| {
-                let _r = bc.u8_bits(SctpDataChunk::F.reserved_flags, 5)?;
+        let (raw_flags, flags_snapshot) = if chunk_type == SCTP_CHUNK_DATA {
+            let snap = cursor.msb_fields::<1, _, _, _, _>(SctpDataChunk::F.flags_byte, |bc| {
+                let r = bc.u8_bits(SctpDataChunk::F.reserved_flags, 5)?;
                 let u = bc.bit(SctpDataChunk::F.unordered)?;
                 let b = bc.bit(SctpDataChunk::F.beginning)?;
                 let e = bc.bit(SctpDataChunk::F.ending)?;
-                Ok::<_, SctpError>((u, b, e))
-            })?
+                Ok::<_, SctpError>((r, u, b, e))
+            })?;
+            let byte = (snap.0 << 3)
+                | (u8::from(snap.1) << 2)
+                | (u8::from(snap.2) << 1)
+                | u8::from(snap.3);
+            (byte, (snap.1, snap.2, snap.3))
         } else {
-            let _ = cursor.u8(f.flags)?;
-            (false, false, false)
+            let byte = cursor.u8(f.flags)?;
+            (byte, (false, false, false))
         };
         let length = cursor.try_map_u16_be(f.length, |l| {
             if l < 4 {
@@ -555,14 +566,14 @@ impl SctpChunk {
                     }
                     let mut dup_tsns = Vec::with_capacity(num_dup);
                     for i in 0..num_dup {
-                        let tsn = sub.scope_indexed(sf.dup_tsns, i as u32, |dc| {
-                            dc.u32_be(SctpSackChunk::F.cum_tsn_ack)
-                        })?;
+                        let tsn =
+                            sub.scope_indexed(sf.dup_tsns, i as u32, |dc| dc.u32_be(sf.dup_tsns))?;
                         dup_tsns.push(tsn);
                     }
-                    let tail = sub.remaining();
-                    if tail > 0 {
-                        let _ = sub.bytes(SctpChunkFrame::F.padding, tail)?;
+                    if sub.remaining() != 0 {
+                        return Err(SctpError::InvalidChunk(
+                            "SACK chunk contains unexpected trailing bytes",
+                        ));
                     }
                     SctpChunk::Sack(SctpSackChunk {
                         cum_tsn_ack,
@@ -588,7 +599,7 @@ impl SctpChunk {
                         return Err(SctpError::InvalidChunk("SHUTDOWN length must be 8"));
                     }
                     SctpChunk::Shutdown {
-                        cum_tsn_ack: sub.u32_be(SctpSackChunk::F.cum_tsn_ack)?,
+                        cum_tsn_ack: sub.u32_be(SctpShutdownChunk::F.cum_tsn_ack)?,
                     }
                 }
                 SCTP_CHUNK_SHUTDOWN_ACK => {
@@ -646,7 +657,7 @@ impl SctpChunk {
                     let n = sub.remaining();
                     SctpChunk::Unknown {
                         chunk_type: other,
-                        flags: 0,
+                        flags: raw_flags,
                         value: sub.bytes(f.body, n)?,
                     }
                 }
@@ -748,5 +759,107 @@ impl WireEncode for SctpPacket {
             chunk.encode_to(writer)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sctp_inspect_preserves_unknown_flags_sack_dup_handle_shutdown_and_rejects_sack_tail() {
+        let pkt = SctpPacket {
+            src_port: 5000,
+            dst_port: 5000,
+            verification_tag: 0xAABB_CCDD,
+            checksum: 0,
+            chunks: vec![
+                SctpChunk::Unknown {
+                    chunk_type: 0x42,
+                    flags: 0x5A,
+                    value: Bytes::from_static(b"xyz"),
+                },
+                SctpChunk::Sack(SctpSackChunk {
+                    cum_tsn_ack: 10,
+                    a_rwnd: 65536,
+                    gap_ack_blocks: vec![SctpGapAckBlock {
+                        start_offset: 2,
+                        end_offset: 3,
+                    }],
+                    dup_tsns: vec![12],
+                }),
+                SctpChunk::Shutdown { cum_tsn_ack: 9 },
+            ],
+        };
+        let raw = pkt.encode_with_checksum().unwrap();
+        let rep = SctpPacket::inspect_bytes(raw.clone());
+        let parsed = rep.parsed.unwrap();
+        assert_eq!(
+            parsed.chunks[0],
+            SctpChunk::Unknown {
+                chunk_type: 0x42,
+                flags: 0x5A,
+                value: Bytes::from_static(b"xyz"),
+            }
+        );
+        assert!(
+            rep.tree
+                .find_by_path("chunks[1].body.dup_tsns[0]")
+                .is_some()
+        );
+        assert!(
+            rep.tree
+                .find_by_path("chunks[2].body.cum_tsn_ack")
+                .is_some()
+        );
+
+        // SACK with unexpected trailing bytes inside declared length must be rejected.
+        let mut bad_sack = vec![
+            0x13,
+            0x88,
+            0x13,
+            0x88,
+            0x00,
+            0x00,
+            0x00,
+            0x01,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            SCTP_CHUNK_SACK,
+            0,
+            0,
+            20, // declares 16B body (4B extra!)
+            0,
+            0,
+            0,
+            1, // cum_tsn_ack
+            0,
+            1,
+            0,
+            0, // a_rwnd
+            0,
+            0,
+            0,
+            0, // num_gap=0, num_dup=0
+            0xDE,
+            0xAD,
+            0xBE,
+            0xEF, // trailing garbage
+        ];
+        let crc = compute_sctp_crc32c(&bad_sack);
+        bad_sack[8..12].copy_from_slice(&crc.to_le_bytes());
+        assert!(SctpPacket::decode_exact(Bytes::from(bad_sack.clone())).is_err());
+        assert!(
+            SctpPacket::inspect_bytes(Bytes::from(bad_sack))
+                .parsed
+                .is_err()
+        );
+
+        // Truncation parity on header/chunk prefix.
+        let trunc = raw.slice(..16);
+        assert!(SctpPacket::decode_exact(trunc.clone()).is_err());
+        assert!(SctpPacket::inspect_bytes(trunc).parsed.is_err());
     }
 }

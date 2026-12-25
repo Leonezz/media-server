@@ -22,16 +22,13 @@ tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
 tokio-util = { workspace = true }
 url = { workspace = true }
 
-client-utils = { workspace = true, default-features = false, features = ["media-sink"] }
-base64 = { workspace = true }
-rand = { workspace = true }
+client-utils = { workspace = true, default-features = false, features = ["media-sink", "ws-client"] }
 media-core = { workspace = true }
 mp4-adapter = { workspace = true }
 mp4-formats = { workspace = true }
 mpegts-adapter = { workspace = true }
 mpegts-formats = { workspace = true }
 wire-codec = { workspace = true }
-ws-formats = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

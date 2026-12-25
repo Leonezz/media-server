@@ -329,6 +329,9 @@ impl PendingRequest {
         } else {
             scopes.protocol.on_status(status, None);
         }
+        if status == StatusCode::SWITCHING_PROTOCOLS {
+            return None;
+        }
         if !status.is_success() {
             for stats in scopes.iter() {
                 stats.request_errors.inc();

@@ -428,8 +428,17 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                             self.media.on_media_established(self.engine.negotiated());
                         }
                         WebRtcClientEvent::DataMessage(msg) => {
-                            if let Some(tx) = &client.config.data_message_tx {
-                                let _ = tx.try_send(msg);
+                            if let Some(tx) = &client.config.data_message_tx
+                                && let Err(err) = tx.try_send(msg)
+                            {
+                                tracing::warn!(
+                                    operation = "webrtc.datachannel.rx_deliver",
+                                    full = matches!(
+                                        err,
+                                        tokio::sync::mpsc::error::TrySendError::Full(_)
+                                    ),
+                                    "dropped inbound DataChannel message"
+                                );
                             }
                         }
                         WebRtcClientEvent::Closed(reason) => {

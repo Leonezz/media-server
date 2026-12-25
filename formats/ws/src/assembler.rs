@@ -1,7 +1,9 @@
 //! Bounded Sans-I/O RFC 6455 §5.4 frame decoder and message reassembler.
 
+use std::io::Cursor;
+
 use bytes::{Bytes, BytesMut};
-use wire_codec::WireDecode;
+use wire_codec::{ByteReader, WireDecode};
 
 use crate::{
     errors::{WsFormatError, WsFormatResult},
@@ -65,9 +67,14 @@ impl WsMessageAssembler {
     }
 
     pub fn push_bytes(&mut self, chunk: &[u8]) -> WsFormatResult<()> {
-        if self.buf.len().saturating_add(chunk.len())
-            > self.cfg.max_message_bytes.saturating_add(64)
-        {
+        // Reserve room for one full buffered frame plus coalesced next frame header/payload
+        // bytes (e.g., trailing close/ping or next frame header in the same TCP read).
+        let max_buf = self
+            .cfg
+            .max_message_bytes
+            .saturating_add(self.cfg.max_frame_bytes)
+            .saturating_add(14);
+        if self.buf.len().saturating_add(chunk.len()) > max_buf {
             return Err(WsFormatError::MessageTooLarge {
                 limit: self.cfg.max_message_bytes,
             });
@@ -76,37 +83,48 @@ impl WsMessageAssembler {
         Ok(())
     }
 
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn peek_complete_frame_len(&self) -> WsFormatResult<Option<(WsFrameHeader, usize)>> {
+        if self.buf.len() < 2 {
+            return Ok(None);
+        }
+        // RFC 6455 header is at most 14 bytes (2 base + 8 ext64 + 4 mask).
+        // Decode directly from a borrowed slice with zero heap allocation.
+        let peek = &self.buf[..self.buf.len().min(14)];
+        let mut reader = ByteReader::new(Cursor::new(peek));
+        let header = match WsFrameHeader::decode_wire(&mut reader) {
+            Ok(h) => h,
+            Err(WsFormatError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        if header.masked != self.cfg.require_masked {
+            return Err(WsFormatError::MaskingViolation);
+        }
+        let payload_len =
+            usize::try_from(header.payload_len()).map_err(|_| WsFormatError::MessageTooLarge {
+                limit: self.cfg.max_frame_bytes,
+            })?;
+        if payload_len > self.cfg.max_frame_bytes {
+            return Err(WsFormatError::MessageTooLarge {
+                limit: self.cfg.max_frame_bytes,
+            });
+        }
+        let total = header.encoded_len().saturating_add(payload_len);
+        Ok((self.buf.len() >= total).then_some((header, total)))
+    }
+
     /// Try to decode the next complete WebSocket message from buffered bytes.
     /// Returns `Ok(None)` when more network bytes are required.
     pub fn poll_message(&mut self) -> WsFormatResult<Option<WsMessage>> {
         loop {
-            if self.buf.len() < 2 {
+            let Some((_header, total)) = self.peek_complete_frame_len()? else {
                 return Ok(None);
-            }
-            let (header, _) = match WsFrameHeader::decode_prefix(self.buf.clone().freeze()) {
-                Ok(pair) => pair,
-                Err(WsFormatError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })) => {
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
             };
-            if header.masked != self.cfg.require_masked {
-                return Err(WsFormatError::MaskingViolation);
-            }
-            let payload_len = usize::try_from(header.payload_len()).map_err(|_| {
-                WsFormatError::MessageTooLarge {
-                    limit: self.cfg.max_frame_bytes,
-                }
-            })?;
-            if payload_len > self.cfg.max_frame_bytes {
-                return Err(WsFormatError::MessageTooLarge {
-                    limit: self.cfg.max_frame_bytes,
-                });
-            }
-            let total = header.encoded_len().saturating_add(payload_len);
-            if self.buf.len() < total {
-                return Ok(None);
-            }
             let raw = self.buf.split_to(total).freeze();
             let frame = WsFrame::decode_exact(raw)?;
             let payload = frame.unmasked_payload();

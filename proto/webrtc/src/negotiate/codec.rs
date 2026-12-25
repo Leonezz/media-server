@@ -190,22 +190,24 @@ pub(super) fn match_red_ulpfec(payloads: &[RtpPayload<'_>]) -> Option<(u8, u8)> 
     Some((red_pt, ulpfec_pt))
 }
 
-pub(super) fn match_flexfec(payloads: &[RtpPayload<'_>]) -> Option<(u8, u64)> {
-    payloads.iter().find_map(|candidate| {
+pub(super) fn match_flexfec(
+    payloads: &[RtpPayload<'_>],
+) -> crate::errors::WebRtcProtoResult<Option<(u8, u64)>> {
+    for candidate in payloads {
         let map = candidate.map;
         if !map.encoding_name.eq_ignore_ascii_case(SUBTYPE_FLEXFEC)
             || map.clock_rate != 90_000
             || map.encoding_params.is_some()
         {
-            return None;
+            continue;
         }
-        let repair_window_us = candidate
-            .fmtp
-            .and_then(|f| f.params.parse::<FlexFecFmtp>().ok())
-            .map(|p| p.repair_window_us)
-            .unwrap_or(200_000);
-        Some((map.payload_type, repair_window_us))
-    })
+        let repair_window_us = match candidate.fmtp {
+            Some(f) => f.params.parse::<FlexFecFmtp>()?.repair_window_us,
+            None => 200_000,
+        };
+        return Ok(Some((map.payload_type, repair_window_us)));
+    }
+    Ok(None)
 }
 
 pub(super) fn match_audio_red(payloads: &[RtpPayload<'_>], opus_pt: u8) -> Option<u8> {

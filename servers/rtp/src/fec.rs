@@ -2,6 +2,7 @@
 
 use std::collections::{HashSet, VecDeque};
 
+use bytes::Bytes;
 use rtp_formats::{
     codec::{
         flexfec::{FlexFecPacket, generate_flexfec, recover_flexfec},
@@ -12,7 +13,6 @@ use rtp_formats::{
     header::{PayloadType, RtpHeaderBuilder},
     packet::RtpTrivialPacket,
 };
-use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
 
 const MAX_MEDIA_CACHE: usize = 128;
@@ -35,6 +35,7 @@ pub struct FecTxStats {
 /// Bounded Sans-I/O FEC receiver handling RFC 2198 `RED`, RFC 5109 `ULPFEC`, and RFC 8627 `FlexFEC-03`.
 pub struct FecReceiver {
     media_ssrc: Option<u32>,
+    expected_media_pt: Option<u8>,
     media_cache: VecDeque<RtpTrivialPacket>,
     pending_ulpfec: VecDeque<UlpFecPacket>,
     pending_flexfec: VecDeque<FlexFecPacket>,
@@ -53,6 +54,7 @@ impl FecReceiver {
     pub fn new(media_ssrc: Option<u32>) -> Self {
         Self {
             media_ssrc,
+            expected_media_pt: None,
             media_cache: VecDeque::with_capacity(MAX_MEDIA_CACHE),
             pending_ulpfec: VecDeque::with_capacity(MAX_PARITY_WINDOW),
             pending_flexfec: VecDeque::with_capacity(MAX_PARITY_WINDOW),
@@ -60,6 +62,18 @@ impl FecReceiver {
             seen_set: HashSet::with_capacity(MAX_SEEN_SEQS),
             stats: FecRxStats::default(),
         }
+    }
+
+    /// Constrain recovered packets to the negotiated primary media payload type.
+    #[inline]
+    pub fn with_media_pt(mut self, pt: u8) -> Self {
+        self.expected_media_pt = Some(pt);
+        self
+    }
+
+    #[inline]
+    pub fn set_media_pt(&mut self, pt: u8) {
+        self.expected_media_pt = Some(pt);
     }
 
     #[inline]
@@ -134,15 +148,47 @@ impl FecReceiver {
             Some(primary)
         };
 
-        // Reconstruct any missing redundant blocks in reverse distance order.
-        let red_len = redundant.len();
-        for (idx, (block_pt, ts_offset, payload)) in redundant.into_iter().enumerate() {
+        // Separate ULPFEC parity blocks before computing media sequence distances.
+        let mut media_blocks = Vec::with_capacity(redundant.len());
+        for (block_pt, ts_offset, payload) in redundant {
             if ulpfec_pt == Some(block_pt) {
                 recovered.extend(self.on_ulpfec_bytes(media_ssrc, payload)?);
+            } else {
+                media_blocks.push((block_pt, ts_offset, payload));
+            }
+        }
+        // Reconstruct any missing redundant media blocks in reverse distance order.
+        let red_len = media_blocks.len();
+        let mut prev_ts_offset: Option<u16> = None;
+        for (idx, (block_pt, ts_offset, payload)) in media_blocks.into_iter().enumerate() {
+            if let Some(prev) = prev_ts_offset
+                && ts_offset > prev
+            {
+                return Err(RtpError::FecPacket(
+                    "RED redundant block timestamp offsets must decrease",
+                ));
+            }
+            prev_ts_offset = Some(ts_offset);
+            if let Some(expected_pt) = self.expected_media_pt
+                && block_pt != expected_pt
+            {
                 continue;
             }
             let dist = (red_len - idx) as u16;
             let seq = red_pkt.header.sequence_number.wrapping_sub(dist);
+            let expected_ts = red_pkt.header.timestamp.wrapping_sub(u32::from(ts_offset));
+            if let Some(existing) = self
+                .media_cache
+                .iter()
+                .find(|p| p.header.ssrc == media_ssrc && p.header.sequence_number == seq)
+            {
+                if existing.header.timestamp != expected_ts {
+                    return Err(RtpError::FecPacket(
+                        "RED timestamp offset inconsistent with cached packet",
+                    ));
+                }
+                continue;
+            }
             if self.seen_set.contains(&seq) {
                 continue;
             }
@@ -151,7 +197,7 @@ impl FecReceiver {
             };
             let hdr = RtpHeaderBuilder::new(pt)
                 .sequence_number(seq)
-                .timestamp(red_pkt.header.timestamp.wrapping_sub(ts_offset as u32))
+                .timestamp(expected_ts)
                 .ssrc(media_ssrc)
                 .build();
             let rec_pkt = RtpTrivialPacket::new(hdr, payload);
@@ -185,6 +231,11 @@ impl FecReceiver {
         media_ssrc: u32,
         fec: UlpFecPacket,
     ) -> Vec<RtpTrivialPacket> {
+        if let Some(expected_ssrc) = self.media_ssrc
+            && media_ssrc != expected_ssrc
+        {
+            return Vec::new();
+        }
         if self.media_ssrc.is_none() {
             self.media_ssrc = Some(media_ssrc);
         }
@@ -200,12 +251,29 @@ impl FecReceiver {
     }
 
     /// Decode and process an RFC 8627 `FlexFEC-03` RTP packet.
+    ///
+    /// When `allowed_ssrcs` is non-empty, `fec.protected_ssrc` must match one of them.
     pub fn on_flexfec_packet(
         &mut self,
         rtp_pkt: &RtpTrivialPacket,
     ) -> Result<Vec<RtpTrivialPacket>, RtpError> {
+        let allowed = self.media_ssrc;
+        self.on_flexfec_packet_for(rtp_pkt, allowed.as_slice())
+    }
+
+    /// Decode and process an RFC 8627 `FlexFEC-03` RTP packet restricted to `allowed_ssrcs`.
+    pub fn on_flexfec_packet_for(
+        &mut self,
+        rtp_pkt: &RtpTrivialPacket,
+        allowed_ssrcs: &[u32],
+    ) -> Result<Vec<RtpTrivialPacket>, RtpError> {
         let raw_len = rtp_pkt.encoded_len() as u64;
         let fec = FlexFecPacket::decode_exact(rtp_pkt.payload.clone())?;
+        if !allowed_ssrcs.is_empty() && !allowed_ssrcs.contains(&fec.protected_ssrc) {
+            return Err(RtpError::FecPacket(
+                "FlexFEC protected_ssrc does not match any known media layer",
+            ));
+        }
         self.stats.fec_packets_rx = self.stats.fec_packets_rx.saturating_add(1);
         self.stats.fec_bytes_rx = self.stats.fec_bytes_rx.saturating_add(raw_len);
         if self.media_ssrc.is_none() {
@@ -222,8 +290,13 @@ impl FecReceiver {
         Ok(Vec::new())
     }
 
+    fn matches_expected_pt(&self, pkt: &RtpTrivialPacket) -> bool {
+        self.expected_media_pt
+            .is_none_or(|pt| pkt.header.payload_type() == pt)
+    }
+
     fn accept_recovered(&mut self, pkt: RtpTrivialPacket) -> Vec<RtpTrivialPacket> {
-        if self.seen_set.contains(&pkt.header.sequence_number) {
+        if !self.matches_expected_pt(&pkt) || self.seen_set.contains(&pkt.header.sequence_number) {
             return Vec::new();
         }
         self.cache_media(&pkt);
@@ -244,7 +317,10 @@ impl FecReceiver {
                 while let Some(fec) = self.pending_ulpfec.pop_front() {
                     let refs: Vec<&RtpTrivialPacket> = self.media_cache.iter().collect();
                     match recover_ulpfec(&fec, ssrc, &refs) {
-                        Ok(Some(pkt)) if !self.seen_set.contains(&pkt.header.sequence_number) => {
+                        Ok(Some(pkt))
+                            if self.matches_expected_pt(&pkt)
+                                && !self.seen_set.contains(&pkt.header.sequence_number) =>
+                        {
                             self.cache_media(&pkt);
                             self.stats.fec_repaired_pkts =
                                 self.stats.fec_repaired_pkts.saturating_add(1);
@@ -269,7 +345,10 @@ impl FecReceiver {
             while let Some(fec) = self.pending_flexfec.pop_front() {
                 let refs: Vec<&RtpTrivialPacket> = self.media_cache.iter().collect();
                 match recover_flexfec(&fec, &refs) {
-                    Ok(Some(pkt)) if !self.seen_set.contains(&pkt.header.sequence_number) => {
+                    Ok(Some(pkt))
+                        if self.matches_expected_pt(&pkt)
+                            && !self.seen_set.contains(&pkt.header.sequence_number) =>
+                    {
                         self.cache_media(&pkt);
                         self.stats.fec_repaired_pkts =
                             self.stats.fec_repaired_pkts.saturating_add(1);
@@ -279,9 +358,9 @@ impl FecReceiver {
                     Ok(Some(_)) | Err(_) => {}
                     Ok(None) => {
                         let all_seen = fec
-                            .protected_sequences()
-                            .iter()
-                            .all(|s| self.seen_set.contains(s));
+                            .mask
+                            .protected_sequences_iter()
+                            .all(|s| self.seen_set.contains(&s));
                         if !all_seen {
                             still_flex.push_back(fec);
                         }
@@ -326,10 +405,12 @@ impl AudioRedSender {
     pub fn wrap(&mut self, primary: &RtpTrivialPacket) -> Result<RtpTrivialPacket, RtpError> {
         let mut redundant_owned: Vec<(u8, u16, Bytes)> = Vec::new();
         let mut est_overhead = 1usize; // terminating F=0 byte
-        for (pt, ts, payload) in &self.history {
+        // Iterate newest-to-oldest and stop on the first packet that cannot fit so we
+        // never skip a middle packet and create a sequence-distance hole.
+        for (pt, ts, payload) in self.history.iter().rev() {
             let ts_off = primary.header.timestamp.wrapping_sub(*ts);
             if ts_off >= (1 << 14) || payload.len() >= (1 << 10) {
-                continue;
+                break;
             }
             let next_len = primary
                 .header
@@ -339,11 +420,13 @@ impl AudioRedSender {
                 .saturating_add(payload.len())
                 .saturating_add(primary.payload.len());
             if next_len > self.mtu {
-                continue;
+                break;
             }
             est_overhead += 4 + payload.len();
             redundant_owned.push((*pt, ts_off as u16, payload.clone()));
         }
+        // RFC 2198 wire order is oldest-to-newest.
+        redundant_owned.reverse();
         let redundant_refs: Vec<(u8, u16, &[u8])> = redundant_owned
             .iter()
             .map(|(pt, off, b)| (*pt, *off, b.as_ref()))
@@ -402,9 +485,13 @@ impl VideoFecSender {
     }
 
     /// Observe one outgoing primary video RTP packet and optionally emit a repair packet.
+    ///
+    /// For `VideoFecMode::RedUlpFec`, `alloc_red_seq` must allocate the next wire sequence number
+    /// from the media SSRC's single sequence allocator so media and RED+ULPFEC packets never collide.
     pub fn on_media_packet(
         &mut self,
         pkt: &RtpTrivialPacket,
+        alloc_red_seq: impl FnOnce() -> u16,
     ) -> Result<Option<RtpTrivialPacket>, RtpError> {
         if let Some(first) = self.group.first() {
             let span = pkt
@@ -443,7 +530,7 @@ impl VideoFecSender {
                 let fec = generate_ulpfec(&refs)?;
                 let body = fec.encode_to_bytes()?;
                 let hdr = RtpHeaderBuilder::new(*ulpfec_pt)
-                    .sequence_number(last.header.sequence_number.wrapping_add(1))
+                    .sequence_number(alloc_red_seq())
                     .timestamp(last.header.timestamp)
                     .ssrc(last.header.ssrc)
                     .build();
@@ -458,6 +545,10 @@ impl VideoFecSender {
             .fec_bytes_tx
             .saturating_add(repair.encoded_len() as u64);
         Ok(Some(repair))
+    }
+
+    pub fn is_red_ulpfec(&self) -> bool {
+        matches!(self.mode, VideoFecMode::RedUlpFec { .. })
     }
 }
 
@@ -509,9 +600,17 @@ mod tests {
         let p0 = mk(0x1111, 96, 100, 90_000, false, b"pkt-0");
         let p1 = mk(0x1111, 96, 101, 90_000, false, b"pkt-1-lost");
         let p2 = mk(0x1111, 96, 102, 90_000, true, b"pkt-2");
-        assert!(tx.on_media_packet(&p0).unwrap().is_none());
-        assert!(tx.on_media_packet(&p1).unwrap().is_none());
-        let fec = tx.on_media_packet(&p2).unwrap().unwrap();
+        assert!(
+            tx.on_media_packet(&p0, || unreachable!())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tx.on_media_packet(&p1, || unreachable!())
+                .unwrap()
+                .is_none()
+        );
+        let fec = tx.on_media_packet(&p2, || unreachable!()).unwrap().unwrap();
         assert_eq!(tx.stats().fec_packets_tx, 1);
 
         // Receive p0, then FEC arrives before p2 -> queued, then p2 unlocks p1!
@@ -522,5 +621,108 @@ mod tests {
         assert_eq!(rec[0].header.sequence_number, 101);
         assert_eq!(rec[0].payload.as_ref(), b"pkt-1-lost");
         assert_eq!(rx.stats().fec_repaired_pkts, 1);
+    }
+
+    #[test]
+    fn red_ulpfec_uses_caller_sequence_allocator_and_recovers_only_matching_pt() {
+        let mut next_seq = 50u16;
+        let mut alloc = || {
+            let s = next_seq;
+            next_seq = next_seq.wrapping_add(1);
+            s
+        };
+        let mut tx = VideoFecSender::new(
+            VideoFecMode::RedUlpFec {
+                red_pt: PayloadType::try_from(116).unwrap(),
+                ulpfec_pt: PayloadType::try_from(117).unwrap(),
+            },
+            2,
+        );
+        let p0 = mk(0x1111, 96, alloc(), 90_000, false, b"first");
+        let p1 = mk(0x1111, 96, alloc(), 90_000, true, b"second");
+        assert!(tx.on_media_packet(&p0, &mut alloc).unwrap().is_none());
+        let repair = tx.on_media_packet(&p1, &mut alloc).unwrap().unwrap();
+        assert_eq!(repair.header.sequence_number, 52);
+        let p2 = mk(0x1111, 96, alloc(), 93_000, true, b"third");
+        assert_eq!(p2.header.sequence_number, 53);
+
+        // Wrong expected PT drops recovered packet.
+        let mut rx_wrong_pt = FecReceiver::new(Some(0x1111)).with_media_pt(97);
+        assert!(rx_wrong_pt.on_media_packet(&p0).is_empty());
+        let (_, rec) = rx_wrong_pt.on_red_packet(&repair, Some(117)).unwrap();
+        assert!(rec.is_empty());
+
+        // Matching expected PT recovers p1.
+        let mut rx_ok = FecReceiver::new(Some(0x1111)).with_media_pt(96);
+        assert!(rx_ok.on_media_packet(&p0).is_empty());
+        let (_, rec) = rx_ok.on_red_packet(&repair, Some(117)).unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].header.sequence_number, 51);
+        assert_eq!(rec[0].payload.as_ref(), b"second");
+    }
+
+    #[test]
+    fn audio_red_sender_stops_at_first_mtu_hole() {
+        let mut tx = AudioRedSender::new(PayloadType::try_from(63).unwrap(), 59, 2);
+        let p0 = mk(0x1111, 111, 1, 0, false, b"tiny");
+        let p1 = mk(0x1111, 111, 2, 960, false, &[0xAA; 40]); // 12+1+4+40+3 = 60 > 59
+        let p2 = mk(0x1111, 111, 3, 1920, false, b"cur");
+        let _ = tx.wrap(&p0).unwrap();
+        let _ = tx.wrap(&p1).unwrap();
+        let w2 = tx.wrap(&p2).unwrap();
+        let mut rx = FecReceiver::new(Some(0x1111)).with_media_pt(111);
+        let (prim, rec) = rx.on_red_packet(&w2, None).unwrap();
+        assert_eq!(prim.unwrap().header.sequence_number, 3);
+        // Must NOT skip p1 and attach p0 as distance 1!
+        assert!(rec.is_empty());
+    }
+
+    #[test]
+    fn flexfec_rejects_unknown_protected_ssrc() {
+        let mut tx = VideoFecSender::new(
+            VideoFecMode::FlexFec {
+                payload_type: PayloadType::try_from(118).unwrap(),
+                fec_ssrc: 0x2222,
+                next_seq: 1,
+            },
+            2,
+        );
+        let p0 = mk(0x9999, 96, 1, 90_000, false, b"a");
+        let p1 = mk(0x9999, 96, 2, 90_000, true, b"b");
+        let _ = tx.on_media_packet(&p0, || unreachable!()).unwrap();
+        let fec = tx.on_media_packet(&p1, || unreachable!()).unwrap().unwrap();
+        let mut rx = FecReceiver::new(Some(0x1111)).with_media_pt(96);
+        assert!(rx.on_flexfec_packet(&fec).is_err());
+    }
+
+    #[test]
+    fn red_filters_ulpfec_before_distance_and_checks_ts_offset_consistency() {
+        let mut rx = FecReceiver::new(Some(0x1111)).with_media_pt(96);
+        let p0 = mk(0x1111, 96, 10, 90_000, false, b"m0");
+        let p1 = mk(0x1111, 96, 11, 93_000, false, b"m1");
+        let fec = generate_ulpfec(&[&p0, &p1])
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        let red_payload = rtp_formats::codec::red::RedPacket::encode_blocks(
+            &[(96, 3_000, b"m0"), (117, 0, &fec)],
+            96,
+            b"m1",
+        )
+        .unwrap();
+        let red_pkt = mk(0x1111, 116, 11, 93_000, false, &red_payload);
+        let (prim, rec) = rx.on_red_packet(&red_pkt, Some(117)).unwrap();
+        assert_eq!(prim.unwrap().header.sequence_number, 11);
+        assert_eq!(rec.len(), 1);
+        // Because ULPFEC block (117) is excluded before distance calculation, m0 maps to seq 10 (not 9).
+        assert_eq!(rec[0].header.sequence_number, 10);
+        assert_eq!(rec[0].header.timestamp, 90_000);
+
+        // Inconsistent ts_offset for cached seq 10 must be rejected.
+        let bad_payload =
+            rtp_formats::codec::red::RedPacket::encode_blocks(&[(96, 1_000, b"m0")], 96, b"m1")
+                .unwrap();
+        let bad_pkt = mk(0x1111, 116, 11, 93_000, false, &bad_payload);
+        assert!(rx.on_red_packet(&bad_pkt, Some(117)).is_err());
     }
 }

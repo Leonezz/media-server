@@ -69,9 +69,16 @@ impl UlpFecPacket {
         let level0 = cursor.scope(Self::F.level0, |lc| {
             let protection_length = lc.u16_be(UlpFecLevelHeader::F.protection_length)?;
             let mask = if l_bit {
-                let hi = lc.u16_be(UlpFecLevelHeader::F.mask)?;
-                let lo = lc.u32_be(UlpFecLevelHeader::F.mask)?;
-                (u64::from(hi) << 32) | u64::from(lo)
+                lc.try_map_bytes(UlpFecLevelHeader::F.mask, 6, |b| {
+                    Ok::<_, RtpError>(
+                        (u64::from(b[0]) << 40)
+                            | (u64::from(b[1]) << 32)
+                            | (u64::from(b[2]) << 24)
+                            | (u64::from(b[3]) << 16)
+                            | (u64::from(b[4]) << 8)
+                            | u64::from(b[5]),
+                    )
+                })?
             } else {
                 u64::from(lc.u16_be(UlpFecLevelHeader::F.mask)?)
             };
@@ -360,6 +367,27 @@ mod tests {
         // E=1 rejected.
         let bad = Bytes::from_static(&[0x80, 0x60, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert!(UlpFecPacket::decode_exact(bad).is_err());
+
+        // L=1 (48-bit mask) produces a single 6-byte mask node spanning bytes 12..18.
+        let p_far = mk(125, 99_000, b"far");
+        let fec_long = generate_ulpfec(&[&p0, &p_far]).unwrap();
+        assert!(fec_long.l_bit);
+        let raw_long = fec_long.encode_to_bytes().unwrap();
+        let rep_long = UlpFecPacket::inspect_bytes(raw_long.clone());
+        assert!(rep_long.parsed.is_ok());
+        assert_eq!(
+            rep_long
+                .tree
+                .find_by_path("level0.mask")
+                .unwrap()
+                .span
+                .byte_range(),
+            12..18
+        );
+        // Truncation parity at mask boundary.
+        let trunc = raw_long.slice(..15);
+        assert!(UlpFecPacket::decode_exact(trunc.clone()).is_err());
+        assert!(UlpFecPacket::inspect_bytes(trunc).parsed.is_err());
     }
 
     #[test]

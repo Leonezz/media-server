@@ -248,6 +248,7 @@ pub struct TransportEngine {
     transmits: VecDeque<Transmit>,
     received: VecDeque<ReceivedMedia>,
     received_app_data: VecDeque<Bytes>,
+    app_data_drops: FailureCount,
 }
 
 impl TransportEngine {
@@ -265,6 +266,7 @@ impl TransportEngine {
             transmits: VecDeque::new(),
             received: VecDeque::new(),
             received_app_data: VecDeque::new(),
+            app_data_drops: FailureCount::default(),
         }
     }
 
@@ -306,6 +308,7 @@ impl TransportEngine {
         self.closed = true;
         self.srtp = None;
         self.received.clear();
+        self.received_app_data.clear();
     }
 
     /// Queue a final authenticated alert on the nominated pair. The driver
@@ -627,11 +630,6 @@ impl TransportEngine {
         for packet in poll.outgoing_packets {
             self.queue(now, Bytes::from(packet), false, fallback);
         }
-        for app in poll.app_data {
-            if self.received_app_data.len() < MAX_PENDING_APP_PACKETS {
-                self.received_app_data.push_back(app);
-            }
-        }
         if poll.closed {
             self.terminate(CloseReason::CloseNotify, observe);
         } else if let Some((material, profile)) = poll.srtp_keys {
@@ -661,6 +659,20 @@ impl TransportEngine {
                 peer_cert_len: self.dtls.peer_cert_len(),
                 keying_material: &material,
             });
+        }
+        if !self.closed && self.srtp.is_some() {
+            for app in poll.app_data {
+                if self.received_app_data.len() < MAX_PENDING_APP_PACKETS {
+                    self.received_app_data.push_back(app);
+                } else if let Some(count) = self.app_data_drops.record() {
+                    tracing::warn!(
+                        operation = "webrtc.dtls.app_data",
+                        dropped = count,
+                        limit = MAX_PENDING_APP_PACKETS,
+                        "dropping DTLS app_data because pending queue is full"
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -776,5 +788,45 @@ impl TransportEngine {
             bytes,
         });
         true
+    }
+}
+
+#[cfg(test)]
+mod app_data_tests {
+    use super::*;
+    use crate::{cert::ServerCertificate, ice::IceAgentConfig};
+
+    #[test]
+    fn transport_engine_guards_app_data_before_verification_and_clears_on_close() {
+        let now = Instant::now();
+        let cert = ServerCertificate::generate().unwrap();
+        let ice = IceAgent::new(now, IceAgentConfig::default());
+        let dtls = DtlsSession::new_server(cert.dtls_cert.clone(), now).unwrap();
+        let mut engine = TransportEngine::new(ice, dtls, Some(cert.sha256_fingerprint.clone()));
+
+        // Before SRTP/fingerprint verification completes, app_data must NOT be queued.
+        let mut saw_event = false;
+        let poll = DtlsPollResult {
+            outgoing_packets: vec![],
+            app_data: vec![Bytes::from_static(b"early")],
+            peer_fingerprint: None,
+            srtp_keys: None,
+            negotiated_version: None,
+            next_timeout: None,
+            connected: false,
+            closed: false,
+        };
+        engine
+            .apply_dtls(now, poll, None, &mut |_| saw_event = true)
+            .unwrap();
+        assert!(!saw_event);
+        assert!(engine.pop_received_app_data().is_none());
+
+        // `close()` must clear any previously buffered app_data.
+        engine
+            .received_app_data
+            .push_back(Bytes::from_static(b"queued"));
+        engine.close();
+        assert!(engine.pop_received_app_data().is_none());
     }
 }

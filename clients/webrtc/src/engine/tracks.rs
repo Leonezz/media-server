@@ -1,7 +1,8 @@
 //! Build exactly one media pipeline from the accepted SDP. The RTP mux is shared
 //! by the tracks, while each decoder and simulcast packetizer has its own state.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+use yams_diagnostics::FailureCount;
 
 use rtp_adapter::{
     engine::{RtpEgressTrackEngine, RtpIngestTrackEngine},
@@ -21,7 +22,9 @@ use webrtc_proto::negotiate::{
 use super::lineage::TrackLineageRing;
 use crate::errors::WebRtcClientResult;
 
-const RED_HEADER_OVERHEAD: usize = 12;
+const FLEXFEC_HEADER_OVERHEAD: usize = 32;
+const RED_ULPFEC_HEADER_OVERHEAD: usize = 20;
+const AUDIO_RED_OVERHEAD: usize = 12;
 const FEC_NACK_HOLDOFF: Duration = Duration::from_millis(15);
 const DEFAULT_VIDEO_FEC_GROUP: usize = 4;
 
@@ -48,8 +51,8 @@ pub(super) struct Publisher {
     pub(super) pending: Option<super::whip::PendingFrame>,
     pub(super) layers: Vec<VideoLayer>,
     pub(super) audio: Option<RtpEgressTrackEngine>,
-    pub(super) video_fec_tx: Option<VideoFecSender>,
     pub(super) audio_red_tx: Option<AudioRedSender>,
+    pub(super) fec_failures: FailureCount,
     pub(super) twcc_seq: u16,
     pub(super) frames_published: u64,
 }
@@ -57,7 +60,9 @@ pub(super) struct Publisher {
 pub(super) struct VideoLayer {
     pub(super) rid: Option<String>,
     pub(super) rtx_ssrc: Option<u32>,
+    pub(super) fec_ssrc: Option<u32>,
     pub(super) egress: RtpEgressTrackEngine,
+    pub(super) video_fec_tx: Option<VideoFecSender>,
 }
 
 impl ClientMedia {
@@ -149,7 +154,8 @@ impl TrackSetup<'_> {
         }
         Ok(RecvTrack {
             remote_ssrc: track.remote_ssrc,
-            fec_rx: has_fec.then(|| FecReceiver::new(track.remote_ssrc)),
+            fec_rx: has_fec
+                .then(|| FecReceiver::new(track.remote_ssrc).with_media_pt(track.payload_type)),
             ingest: RtpIngestTrackEngine::from_sdp(
                 kind,
                 &params.map,
@@ -170,6 +176,56 @@ impl TrackSetup<'_> {
         if let Some(v) = &negotiated.video {
             let params =
                 RtpTrackSpec::negotiated(v.codec, v.payload_type, v.clock_rate, v.fmtp.as_deref())?;
+            let make_layer_fec = |layer_idx: usize,
+                                  used_ssrcs: &[u32]|
+             -> WebRtcClientResult<Option<VideoFecSender>> {
+                match negotiated.video_fec {
+                    Some(NegotiatedVideoFec::FlexFec {
+                        payload_type, ssrc, ..
+                    }) => {
+                        let pt = PayloadType::try_from(payload_type)
+                            .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
+                        let mut fec_ssrc = ssrc.wrapping_add(layer_idx as u32);
+                        while fec_ssrc == 0 || used_ssrcs.contains(&fec_ssrc) {
+                            fec_ssrc = fec_ssrc.wrapping_add(1);
+                        }
+                        Ok(Some(VideoFecSender::new(
+                            VideoFecMode::FlexFec {
+                                payload_type: pt,
+                                fec_ssrc,
+                                next_seq: 1,
+                            },
+                            DEFAULT_VIDEO_FEC_GROUP,
+                        )))
+                    }
+                    Some(NegotiatedVideoFec::RedUlpFec { red_pt, ulpfec_pt }) => {
+                        let red_pt = PayloadType::try_from(red_pt)
+                            .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
+                        let ulpfec_pt = PayloadType::try_from(ulpfec_pt)
+                            .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
+                        Ok(Some(VideoFecSender::new(
+                            VideoFecMode::RedUlpFec { red_pt, ulpfec_pt },
+                            DEFAULT_VIDEO_FEC_GROUP,
+                        )))
+                    }
+                    None => Ok(None),
+                }
+            };
+            let mut used_ssrcs = vec![v.ssrc];
+            if let Some(rtx) = v.rtx {
+                used_ssrcs.push(rtx.ssrc);
+            }
+            for l in &v.simulcast_layers {
+                if let Some(s) = l.ssrc {
+                    used_ssrcs.push(s);
+                }
+                if let Some(rs) = l.rtx_ssrc {
+                    used_ssrcs.push(rs);
+                }
+            }
+            if let Some(a) = &negotiated.audio {
+                used_ssrcs.push(a.ssrc);
+            }
             let mut add_layer =
                 |rid: Option<String>, ssrc: u32, rtx_ssrc: Option<u32>| -> WebRtcClientResult<()> {
                     self.register(ssrc, &params.map, 2_500_000, 512);
@@ -185,16 +241,52 @@ impl TrackSetup<'_> {
                     } else {
                         None
                     };
-                    let mtu = negotiated.extmap.packetizer_mtu(
-                        mtu,
+                    let ext_overhead = negotiated
+                        .extmap
+                        .outbound_extension(
+                            Some(&v.mid),
+                            rid.as_deref(),
+                            false,
+                            SystemTime::UNIX_EPOCH,
+                            0,
+                        )?
+                        .map_or(0, |ext| ext.encoded_len());
+                    let fec_overhead = match negotiated.video_fec {
+                        Some(NegotiatedVideoFec::FlexFec { .. }) => {
+                            FLEXFEC_HEADER_OVERHEAD.saturating_add(ext_overhead)
+                        }
+                        Some(NegotiatedVideoFec::RedUlpFec { .. }) => {
+                            RED_ULPFEC_HEADER_OVERHEAD.saturating_add(ext_overhead)
+                        }
+                        None => 0,
+                    };
+                    let layer_mtu = negotiated.extmap.packetizer_mtu(
+                        mtu.saturating_sub(fec_overhead),
                         &v.mid,
                         rid.as_deref(),
                         rtx_ssrc.is_some(),
                     )?;
+                    let layer_idx = layers.len();
+                    let video_fec_tx = make_layer_fec(layer_idx, &used_ssrcs)?;
+                    let fec_ssrc =
+                        if let Some(NegotiatedVideoFec::FlexFec { ssrc: base_fec, .. }) =
+                            negotiated.video_fec
+                        {
+                            let mut reserved = base_fec.wrapping_add(layer_idx as u32);
+                            while reserved == 0 || used_ssrcs.contains(&reserved) {
+                                reserved = reserved.wrapping_add(1);
+                            }
+                            used_ssrcs.push(reserved);
+                            Some(reserved)
+                        } else {
+                            None
+                        };
                     layers.push(VideoLayer {
                         rid,
                         rtx_ssrc,
-                        egress: params.packetizer(ssrc, mtu)?,
+                        fec_ssrc,
+                        egress: params.packetizer(ssrc, layer_mtu)?,
+                        video_fec_tx,
                     });
                     Ok(())
                 };
@@ -208,33 +300,6 @@ impl TrackSetup<'_> {
                 add_layer(None, v.ssrc, v.rtx.map(|r| r.ssrc))?;
             }
         }
-        let video_fec_tx = match negotiated.video_fec {
-            Some(NegotiatedVideoFec::FlexFec {
-                payload_type, ssrc, ..
-            }) => PayloadType::try_from(payload_type).ok().map(|pt| {
-                VideoFecSender::new(
-                    VideoFecMode::FlexFec {
-                        payload_type: pt,
-                        fec_ssrc: ssrc,
-                        next_seq: 1,
-                    },
-                    DEFAULT_VIDEO_FEC_GROUP,
-                )
-            }),
-            Some(NegotiatedVideoFec::RedUlpFec { red_pt, ulpfec_pt }) => {
-                match (
-                    PayloadType::try_from(red_pt),
-                    PayloadType::try_from(ulpfec_pt),
-                ) {
-                    (Ok(red_pt), Ok(ulpfec_pt)) => Some(VideoFecSender::new(
-                        VideoFecMode::RedUlpFec { red_pt, ulpfec_pt },
-                        DEFAULT_VIDEO_FEC_GROUP,
-                    )),
-                    _ => None,
-                }
-            }
-            None => None,
-        };
         let audio = if let Some(track) = &negotiated.audio {
             let params = RtpTrackSpec::negotiated(
                 track.codec,
@@ -244,7 +309,7 @@ impl TrackSetup<'_> {
             )?;
             self.register(track.ssrc, &params.map, 128_000, 128);
             let red_overhead = if negotiated.audio_fec.is_some() {
-                RED_HEADER_OVERHEAD
+                AUDIO_RED_OVERHEAD
             } else {
                 0
             };
@@ -260,17 +325,23 @@ impl TrackSetup<'_> {
         } else {
             None
         };
-        let audio_red_tx = negotiated.audio_fec.and_then(|af| {
-            PayloadType::try_from(af.red_pt)
-                .ok()
-                .map(|pt| AudioRedSender::new(pt, mtu, 1))
-        });
+        let audio_red_tx =
+            if let (Some(af), Some(track)) = (negotiated.audio_fec, &negotiated.audio) {
+                let pt = PayloadType::try_from(af.red_pt)
+                    .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
+                let red_mtu = negotiated
+                    .extmap
+                    .packetizer_mtu(mtu, &track.mid, None, false)?;
+                Some(AudioRedSender::new(pt, red_mtu, 1))
+            } else {
+                None
+            };
         Ok(Publisher {
             pending: None,
             layers,
             audio,
-            video_fec_tx,
             audio_red_tx,
+            fec_failures: FailureCount::default(),
             twcc_seq: 1,
             frames_published: 0,
         })

@@ -286,7 +286,7 @@ impl LocalDescription<'_> {
         attrs.push(Fingerprint::sha256(self.fingerprint).into_attr());
         attrs.push(Setup(self.setup).into_attr());
         attrs.push(SctpPort(dc.local_sctp_port).into_attr());
-        attrs.push(MaxMessageSize(dc.max_message_size).into_attr());
+        attrs.push(MaxMessageSize(crate::sctp::DEFAULT_MAX_MESSAGE_SIZE).into_attr());
         if bundle_tag {
             self.add_candidates(&mut attrs);
         }

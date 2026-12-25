@@ -146,10 +146,24 @@ impl WhipIngress {
             remote_audio_ssrc: negotiated.audio.as_ref().and_then(|a| a.remote_ssrc),
             video_fec_rx: (negotiated.role == SessionRole::WhipPublish
                 && negotiated.video_fec.is_some())
-            .then(|| FecReceiver::new(negotiated.video.as_ref().and_then(|v| v.remote_ssrc))),
+            .then(|| {
+                let mut rx =
+                    FecReceiver::new(negotiated.video.as_ref().and_then(|v| v.remote_ssrc));
+                if let Some(v) = &negotiated.video {
+                    rx.set_media_pt(v.payload_type);
+                }
+                rx
+            }),
             audio_fec_rx: (negotiated.role == SessionRole::WhipPublish
                 && negotiated.audio_fec.is_some())
-            .then(|| FecReceiver::new(negotiated.audio.as_ref().and_then(|a| a.remote_ssrc))),
+            .then(|| {
+                let mut rx =
+                    FecReceiver::new(negotiated.audio.as_ref().and_then(|a| a.remote_ssrc));
+                if let Some(a) = &negotiated.audio {
+                    rx.set_media_pt(a.payload_type);
+                }
+                rx
+            }),
             twcc_receiver: TwccReceiver::with_epoch(now),
             audio: None,
             rejected_audio: FailureCount::default(),
@@ -378,27 +392,36 @@ impl WebRtcPeerEngine {
         if let Some(NegotiatedVideoFec::FlexFec { payload_type, .. }) = self.negotiated.video_fec
             && pt == payload_type
             && let Some(fec_rx) = self.ingress.video_fec_rx.as_mut()
-            && let Ok(recovered) = fec_rx.on_flexfec_packet(&pkt)
         {
-            if let Some(local_v_ssrc) = self.negotiated.video.as_ref().map(|v| v.ssrc) {
-                self.mux_engine
-                    .record_fec_rx(local_v_ssrc, pkt.encoded_len() as u64, 0);
+            let allowed_ssrcs: Vec<u32> = self
+                .ingress
+                .video_layers
+                .iter()
+                .filter_map(|l| l.primary_ssrc)
+                .collect();
+            if allowed_ssrcs.is_empty() {
+                return;
             }
-            for rec in recovered {
-                let rec_ssrc = rec.header.ssrc;
-                let rec_seq = rec.header.sequence_number;
-                if let Some(layer_idx) = self
-                    .ingress
-                    .video_layers
-                    .iter()
-                    .position(|l| l.primary_ssrc == Some(rec_ssrc))
-                    .or_else(|| (!self.ingress.video_layers.is_empty()).then_some(0))
-                {
-                    let local_rx_ssrc = self.ingress.video_layers[layer_idx].local_rx_ssrc;
+            if let Ok(recovered) = fec_rx.on_flexfec_packet_for(&pkt, &allowed_ssrcs) {
+                if let Some(local_v_ssrc) = self.negotiated.video.as_ref().map(|v| v.ssrc) {
                     self.mux_engine
-                        .mark_fec_repaired(local_rx_ssrc, rec_ssrc, rec_seq);
-                    self.obs.on_fec_recovered(1);
-                    self.push_layer_rtp_packet(now, layer_idx, rec);
+                        .record_fec_rx(local_v_ssrc, pkt.encoded_len() as u64, 0);
+                }
+                for rec in recovered {
+                    let rec_ssrc = rec.header.ssrc;
+                    let rec_seq = rec.header.sequence_number;
+                    if let Some(layer_idx) = self
+                        .ingress
+                        .video_layers
+                        .iter()
+                        .position(|l| l.primary_ssrc == Some(rec_ssrc))
+                    {
+                        let local_rx_ssrc = self.ingress.video_layers[layer_idx].local_rx_ssrc;
+                        self.mux_engine
+                            .mark_fec_repaired(local_rx_ssrc, rec_ssrc, rec_seq);
+                        self.obs.on_fec_recovered(1);
+                        self.push_layer_rtp_packet(now, layer_idx, rec);
+                    }
                 }
             }
             return;
@@ -430,7 +453,6 @@ impl WebRtcPeerEngine {
                                 .video_layers
                                 .iter()
                                 .position(|l| l.primary_ssrc == Some(rec_ssrc))
-                                .or_else(|| (!self.ingress.video_layers.is_empty()).then_some(0))
                             {
                                 let local_rx_ssrc =
                                     self.ingress.video_layers[layer_idx].local_rx_ssrc;

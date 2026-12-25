@@ -242,6 +242,7 @@ impl LossDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use rtp_formats::{
         header::RtpHeaderBuilder,
         packet::{
@@ -249,7 +250,6 @@ mod tests {
             sequencer::{RtpTrivialSequencer, SequencerGapWatchdog},
         },
     };
-    use tokio_util::bytes::Bytes;
 
     fn pkt(seq: u16) -> RtpTrivialPacket {
         let hdr = RtpHeaderBuilder::new(Default::default())

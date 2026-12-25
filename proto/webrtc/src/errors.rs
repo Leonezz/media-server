@@ -64,7 +64,7 @@ pub enum WebRtcProtoError {
     Ice(String),
 
     #[error("SCTP/DataChannel error: {0}")]
-    Sctp(String),
+    Sctp(#[from] crate::sctp::SctpError),
 }
 
 impl Diagnostic for WebRtcProtoError {

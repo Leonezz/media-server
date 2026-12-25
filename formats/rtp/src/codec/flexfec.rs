@@ -67,7 +67,9 @@ impl fmt::Display for FlexFecFmtp {
     }
 }
 
-/// RFC 8627 §4.2.2 packet mask (`F=0` flexible cascaded 15/46/109-bit mask, `F=1` 2D grid).
+const MAX_FLEXFEC_PROTECTED: usize = 128;
+
+/// RFC 8627 §4.2.2 packet mask (`F=0` flexible cascaded 15/46/109-bit mask, `F=1` fixed row/column).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlexFecMask {
     Flexible {
@@ -82,38 +84,136 @@ pub enum FlexFecMask {
     },
 }
 
+/// Zero-allocation bounded iterator over protected sequence numbers in a [`FlexFecMask`].
+pub struct FlexFecProtectedIter {
+    sn_base: u16,
+    state: FlexFecIterState,
+}
+
+enum FlexFecIterState {
+    Flexible {
+        mask_bits: u128,
+        bit_len: u8,
+        idx: u8,
+    },
+    Row {
+        remaining: u8,
+        offset: u16,
+    },
+    Column {
+        stride: u16,
+        remaining: u8,
+        offset: u16,
+    },
+}
+
+impl Iterator for FlexFecProtectedIter {
+    type Item = u16;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.state {
+            FlexFecIterState::Flexible {
+                mask_bits,
+                bit_len,
+                idx,
+            } => {
+                while *idx < *bit_len {
+                    let i = *idx;
+                    *idx += 1;
+                    if (*mask_bits >> (u32::from(*bit_len) - 1 - u32::from(i))) & 1 == 1 {
+                        return Some(self.sn_base.wrapping_add(u16::from(i)));
+                    }
+                }
+                None
+            }
+            FlexFecIterState::Row { remaining, offset } => {
+                if *remaining == 0 {
+                    return None;
+                }
+                let seq = self.sn_base.wrapping_add(*offset);
+                *remaining -= 1;
+                *offset = offset.wrapping_add(1);
+                Some(seq)
+            }
+            FlexFecIterState::Column {
+                stride,
+                remaining,
+                offset,
+            } => {
+                if *remaining == 0 {
+                    return None;
+                }
+                let seq = self.sn_base.wrapping_add(*offset);
+                *remaining -= 1;
+                *offset = offset.wrapping_add(*stride);
+                Some(seq)
+            }
+        }
+    }
+}
+
+fn validate_grid(m_columns: u8, n_rows: u8) -> Result<(), RtpError> {
+    if m_columns == 0 {
+        return Err(RtpError::FecPacket(
+            "FlexFEC F=1 M (columns) must be non-zero",
+        ));
+    }
+    let count = if n_rows <= 1 {
+        usize::from(m_columns)
+    } else {
+        usize::from(n_rows)
+    };
+    if count > MAX_FLEXFEC_PROTECTED {
+        return Err(RtpError::FecPacket(
+            "FlexFEC F=1 protected packet count exceeds limit",
+        ));
+    }
+    Ok(())
+}
+
 impl FlexFecMask {
-    pub fn protected_sequences(&self) -> Vec<u16> {
+    /// Return a zero-allocation bounded iterator over protected RTP sequence numbers per RFC 8627 §4.2.2.
+    pub fn protected_sequences_iter(&self) -> FlexFecProtectedIter {
         match *self {
             Self::Flexible {
                 sn_base,
                 mask_bits,
                 bit_len,
-            } => {
-                let mut out = Vec::new();
-                for i in 0..u32::from(bit_len) {
-                    if (mask_bits >> (u32::from(bit_len) - 1 - i)) & 1 == 1 {
-                        out.push(sn_base.wrapping_add(i as u16));
-                    }
-                }
-                out
-            }
+            } => FlexFecProtectedIter {
+                sn_base,
+                state: FlexFecIterState::Flexible {
+                    mask_bits,
+                    bit_len,
+                    idx: 0,
+                },
+            },
             Self::Grid {
                 sn_base,
                 m_columns,
                 n_rows,
             } => {
-                let cols = u16::from(m_columns).max(1);
-                let rows = u16::from(n_rows).max(1);
-                let mut out = Vec::with_capacity(usize::from(cols) * usize::from(rows));
-                for r in 0..rows {
-                    for c in 0..cols {
-                        out.push(sn_base.wrapping_add(r * cols + c));
+                // Per RFC 8627 §4.2.2.2:
+                // - M > 0, N == 0 or N == 1: single row of M consecutive packets (SN, SN+1, ..., SN+M-1).
+                // - M > 0, N > 1: single column of N packets spaced by stride M (SN, SN+M, ..., SN+(N-1)*M).
+                let state = if n_rows <= 1 {
+                    FlexFecIterState::Row {
+                        remaining: m_columns,
+                        offset: 0,
                     }
-                }
-                out
+                } else {
+                    FlexFecIterState::Column {
+                        stride: u16::from(m_columns),
+                        remaining: n_rows,
+                        offset: 0,
+                    }
+                };
+                FlexFecProtectedIter { sn_base, state }
             }
         }
+    }
+
+    pub fn protected_sequences(&self) -> Vec<u16> {
+        self.protected_sequences_iter().collect()
     }
 }
 
@@ -121,7 +221,9 @@ impl FlexFecMask {
 #[wire(name = "flexfec_packet")]
 #[wire_scope(header_flags)]
 #[wire_scope(mask)]
-#[wire_scope(mask_word)]
+#[wire_scope(mask_word_0)]
+#[wire_scope(mask_word_1)]
+#[wire_scope(mask_word_2)]
 #[wire_transient(reserved_24)]
 #[wire_transient(sn_base)]
 #[wire_transient(m_columns)]
@@ -189,15 +291,26 @@ impl FlexFecPacket {
         let mask = cursor.scope(Self::F.mask, |mc| {
             let sn_base = mc.u16_be(Self::F.sn_base)?;
             if f_bit {
-                let m_columns = mc.u8(Self::F.m_columns)?;
-                let n_rows = mc.u8(Self::F.n_rows)?;
+                let m_columns = mc.try_map_u8(Self::F.m_columns, |m| {
+                    if m == 0 {
+                        Err(RtpError::FecPacket(
+                            "FlexFEC F=1 M (columns) must be non-zero",
+                        ))
+                    } else {
+                        Ok(m)
+                    }
+                })?;
+                let n_rows = mc.try_map_u8(Self::F.n_rows, |n| {
+                    validate_grid(m_columns, n)?;
+                    Ok::<_, RtpError>(n)
+                })?;
                 Ok::<_, RtpError>(FlexFecMask::Grid {
                     sn_base,
                     m_columns,
                     n_rows,
                 })
             } else {
-                let (k0, m0) = mc.msb_fields::<2, _, _, _, _>(Self::F.mask_word, |bc| {
+                let (k0, m0) = mc.msb_fields::<2, _, _, _, _>(Self::F.mask_word_0, |bc| {
                     let k = bc.bit(Self::F.k_bit)?;
                     let bits = bc.u16_bits(Self::F.mask_bits, 15)?;
                     Ok::<_, RtpError>((k, bits))
@@ -209,7 +322,7 @@ impl FlexFecPacket {
                         bit_len: 15,
                     })
                 } else {
-                    let (k1, m1) = mc.msb_fields::<4, _, _, _, _>(Self::F.mask_word, |bc| {
+                    let (k1, m1) = mc.msb_fields::<4, _, _, _, _>(Self::F.mask_word_1, |bc| {
                         let k = bc.bit(Self::F.k_bit)?;
                         let bits = bc.u32_bits(Self::F.mask_bits, 31)?;
                         Ok::<_, RtpError>((k, bits))
@@ -222,11 +335,12 @@ impl FlexFecPacket {
                             bit_len: 46,
                         })
                     } else {
-                        let (k2, m2) = mc.msb_fields::<8, _, _, _, _>(Self::F.mask_word, |bc| {
-                            let k = bc.bit(Self::F.k_bit)?;
-                            let bits = bc.bits(Self::F.mask_bits, 63)?;
-                            Ok::<_, RtpError>((k, bits))
-                        })?;
+                        let (k2, m2) =
+                            mc.msb_fields::<8, _, _, _, _>(Self::F.mask_word_2, |bc| {
+                                let k = bc.bit(Self::F.k_bit)?;
+                                let bits = bc.bits(Self::F.mask_bits, 63)?;
+                                Ok::<_, RtpError>((k, bits))
+                            })?;
                         if k2 {
                             return Err(RtpError::FecPacket("FlexFEC mask exceeds 109 bits"));
                         }
@@ -313,6 +427,7 @@ impl WireEncode for FlexFecPacket {
                 m_columns,
                 n_rows,
             } => {
+                validate_grid(m_columns, n_rows)?;
                 writer.write_u16_be(sn_base);
                 writer.write_u8(m_columns);
                 writer.write_u8(n_rows);
@@ -441,13 +556,11 @@ pub fn recover_flexfec(
     fec: &FlexFecPacket,
     received: &[&RtpTrivialPacket],
 ) -> Result<Option<RtpTrivialPacket>, RtpError> {
-    let protected = fec.protected_sequences();
-    if protected.is_empty() {
-        return Ok(None);
-    }
     let mut missing_seq = None;
-    let mut present = Vec::with_capacity(protected.len());
-    for seq in protected {
+    let mut present = Vec::new();
+    let mut any_protected = false;
+    for seq in fec.mask.protected_sequences_iter() {
+        any_protected = true;
         if let Some(pkt) = received
             .iter()
             .copied()
@@ -459,6 +572,9 @@ pub fn recover_flexfec(
         } else {
             return Ok(None);
         }
+    }
+    if !any_protected {
+        return Ok(None);
     }
     let Some(target_seq) = missing_seq else {
         return Ok(None);
@@ -555,7 +671,8 @@ mod tests {
                 .byte_range(),
             16..18
         );
-        assert!(rep.tree.find_by_path("mask.mask_word.k_bit").is_some());
+        assert!(rep.tree.find_by_path("mask.mask_word_0.k_bit").is_some());
+        assert!(rep.tree.find_by_path("mask.mask_word_1.k_bit").is_some());
 
         let rec = recover_flexfec(&parsed, &[&p0, &p2]).unwrap().unwrap();
         assert_eq!(rec.header.ssrc, 0xCAFE);
@@ -594,5 +711,39 @@ mod tests {
         let fmtp = FlexFecFmtp::inspect_text("repair-window=200000");
         assert_eq!(fmtp.parsed.unwrap().repair_window_us, 200_000);
         assert!(FlexFecFmtp::parse_text("repair-window=0").is_err());
+
+        // RFC 8627 §4.2.2.2 F=1 row/column mask validation.
+        let row_mask = FlexFecMask::Grid {
+            sn_base: 10,
+            m_columns: 4,
+            n_rows: 0,
+        };
+        assert_eq!(row_mask.protected_sequences(), vec![10, 11, 12, 13]);
+        let col_mask = FlexFecMask::Grid {
+            sn_base: 10,
+            m_columns: 3,
+            n_rows: 4,
+        };
+        assert_eq!(col_mask.protected_sequences(), vec![10, 13, 16, 19]);
+        let row_n1 = FlexFecMask::Grid {
+            sn_base: 10,
+            m_columns: 3,
+            n_rows: 1,
+        };
+        assert_eq!(row_n1.protected_sequences(), vec![10, 11, 12]);
+        let bad_grid = FlexFecPacket {
+            f_bit: true,
+            mask: FlexFecMask::Grid {
+                sn_base: 10,
+                m_columns: 0,
+                n_rows: 2,
+            },
+            ..parsed.clone()
+        };
+        assert!(bad_grid.encode_to_bytes().is_err());
+        let wire_m0 = Bytes::from_static(&[
+            0x40, 0x60, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0xCA, 0xFE, 0, 10, 0, 2,
+        ]);
+        assert!(FlexFecPacket::decode_exact(wire_m0).is_err());
     }
 }

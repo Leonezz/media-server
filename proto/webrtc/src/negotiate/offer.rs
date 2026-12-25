@@ -128,7 +128,8 @@ impl Offer {
 fn make_extensions(
     has_video: bool,
     has_audio: bool,
-    video_ssrc: Option<u32>,
+    used_ssrcs: &[u32],
+    preferred_video_ssrc: Option<u32>,
     ext: OfferExtensions,
 ) -> (
     Option<NegotiatedVideoFec>,
@@ -136,9 +137,13 @@ fn make_extensions(
     Option<NegotiatedDataChannel>,
 ) {
     let video_fec = if has_video && ext.video_fec {
+        let ssrc = super::alloc_distinct_ssrc(
+            used_ssrcs,
+            preferred_video_ssrc.unwrap_or(100_000).wrapping_add(2),
+        );
         Some(NegotiatedVideoFec::FlexFec {
             payload_type: 118,
-            ssrc: video_ssrc.unwrap_or(100_000).wrapping_add(2),
+            ssrc,
             remote_ssrc: None,
             repair_window_us: 200_000,
         })
@@ -332,9 +337,28 @@ pub fn build_whip_client_offer_with_extensions(
         extensions.rtp_stream_id = Some(10);
         extensions.repaired_rtp_stream_id = params.enable_video_rtx.then_some(11);
     }
+    let mut used_ssrcs = Vec::new();
+    if let Some(v) = &video {
+        used_ssrcs.push(v.ssrc);
+        if let Some(rtx) = v.rtx {
+            used_ssrcs.push(rtx.ssrc);
+        }
+        for l in &v.simulcast_layers {
+            if let Some(s) = l.ssrc {
+                used_ssrcs.push(s);
+            }
+            if let Some(rs) = l.rtx_ssrc {
+                used_ssrcs.push(rs);
+            }
+        }
+    }
+    if let Some(a) = &audio {
+        used_ssrcs.push(a.ssrc);
+    }
     let (video_fec, audio_fec, datachannel) = make_extensions(
         video.is_some(),
         audio.is_some(),
+        &used_ssrcs,
         video.as_ref().map(|v| v.ssrc),
         ext,
     );
@@ -384,9 +408,20 @@ pub fn build_whep_client_offer_with_extensions(
     let audio = params
         .want_audio
         .then(|| audio_track(params.want_video, RtpAudioCodec::Opus, Vec::new()));
+    let mut used_ssrcs = Vec::new();
+    if let Some(v) = &video {
+        used_ssrcs.push(v.ssrc);
+        if let Some(rtx) = v.rtx {
+            used_ssrcs.push(rtx.ssrc);
+        }
+    }
+    if let Some(a) = &audio {
+        used_ssrcs.push(a.ssrc);
+    }
     let (video_fec, audio_fec, datachannel) = make_extensions(
         video.is_some(),
         audio.is_some(),
+        &used_ssrcs,
         video.as_ref().map(|v| v.ssrc),
         ext,
     );
@@ -457,9 +492,20 @@ pub fn generate_whep_offer_with_extensions(
         );
         audio_track(params.has_video, RtpAudioCodec::Opus, msids)
     });
+    let mut used_ssrcs = Vec::new();
+    if let Some(v) = &video {
+        used_ssrcs.push(v.ssrc);
+        if let Some(rtx) = v.rtx {
+            used_ssrcs.push(rtx.ssrc);
+        }
+    }
+    if let Some(a) = &audio {
+        used_ssrcs.push(a.ssrc);
+    }
     let (video_fec, audio_fec, datachannel) = make_extensions(
         video.is_some(),
         audio.is_some(),
+        &used_ssrcs,
         video.as_ref().map(|v| v.ssrc),
         ext,
     );

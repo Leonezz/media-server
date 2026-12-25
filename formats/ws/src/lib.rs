@@ -128,4 +128,58 @@ mod tests {
             Err(WsFormatError::MaskingViolation)
         ));
     }
+
+    #[test]
+    fn assembler_handles_partial_headers_coalesced_frames_and_rejects_oversized_unmasked_early() {
+        let mut asm = WsMessageAssembler::new(WsAssemblerConfig {
+            require_masked: true,
+            max_frame_bytes: 16,
+            max_message_bytes: 16,
+            max_fragments: 4,
+        });
+        // Two 12-byte frames coalesced into one read exceed max_message_bytes (16) individually? No, each is 12B.
+        let f1 = WsFrame::new(
+            true,
+            WsOpcode::Binary,
+            Bytes::from(vec![0xAA; 12]),
+            Some([1, 2, 3, 4]),
+        )
+        .unwrap()
+        .encode_to_bytes()
+        .unwrap();
+        let f2 = WsFrame::new(
+            true,
+            WsOpcode::Binary,
+            Bytes::from(vec![0xBB; 12]),
+            Some([5, 6, 7, 8]),
+        )
+        .unwrap()
+        .encode_to_bytes()
+        .unwrap();
+        // Trickle f1 byte-by-byte to exercise zero-copy partial header decoding.
+        for &b in &f1[..f1.len() - 1] {
+            asm.push_bytes(&[b]).unwrap();
+            assert_eq!(asm.poll_message().unwrap(), None);
+        }
+        let mut tail = Vec::with_capacity(1 + f2.len());
+        tail.push(f1[f1.len() - 1]);
+        tail.extend_from_slice(&f2);
+        asm.push_bytes(&tail).unwrap();
+        assert_eq!(
+            asm.poll_message().unwrap(),
+            Some(WsMessage::Binary(Bytes::from(vec![0xAA; 12])))
+        );
+        assert_eq!(
+            asm.poll_message().unwrap(),
+            Some(WsMessage::Binary(Bytes::from(vec![0xBB; 12])))
+        );
+        assert_eq!(asm.buffered_len(), 0);
+
+        // Unmasked header with declared length > max_frame_bytes rejected immediately before payload arrives.
+        asm.push_bytes(&[0x82, 0x7E, 0x01, 0x00]).unwrap();
+        assert!(matches!(
+            asm.poll_message(),
+            Err(WsFormatError::MaskingViolation)
+        ));
+    }
 }

@@ -115,6 +115,8 @@ jobs:
           done
           check_deps codec-video-metadata 'codec-(common|av1|h26x|hevc|h264)|media-core|stream-center|tokio|tokio-util|analyzer-[a-z-]+' --no-default-features
           cargo test --target-dir "$MIN_TARGET" -p codec-video-metadata --no-default-features
+          check_deps sframe-formats 'codec-[a-z0-9-]+|media-core|stream-center|tokio|tokio-util|analyzer-[a-z-]+' --features crypto
+          cargo test --target-dir "$MIN_TARGET" -p sframe-formats --features crypto
           for package in codec-mp3 codec-ac3 codec-prores; do
             check_deps "$package" 'codec-common|media-core|stream-center|tokio|tokio-util' --no-default-features
             cargo test --target-dir "$MIN_TARGET" -p "$package" --no-default-features

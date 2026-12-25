@@ -16,7 +16,12 @@ pub(crate) async fn serve(
     req: axum::extract::Request,
 ) -> HttpServerResult<Response> {
     if super::ws::is_ws_upgrade_request(req.headers()) {
-        return super::ws::serve_flv(State(ctx), shutdown, flv, req).await;
+        let ws_tasks = req
+            .extensions()
+            .get::<crate::server::WsTasks>()
+            .cloned()
+            .map(Extension);
+        return super::ws::serve_flv(State(ctx), shutdown, ws_tasks, flv, req).await;
     }
     let Flv(request, mode) = flv;
     let shutdown = shutdown.map(|Extension(stop)| stop);

@@ -93,6 +93,8 @@ pub struct WebRtcPeerEngine {
 
     mux_engine: RtpMuxedEngine,
     sctp: Option<SctpDataChannelEngine>,
+    sctp_drain_pending: Option<Instant>,
+    sctp_failures: yams_diagnostics::FailureCount,
     ingress: WhipIngress,
     egress: WhepEgress,
     next_maintenance_at: Instant,
@@ -191,6 +193,8 @@ impl WebRtcPeerEngine {
             bound_udp_peer: None,
             mux_engine,
             sctp,
+            sctp_drain_pending: None,
+            sctp_failures: yams_diagnostics::FailureCount::default(),
 
             ingress,
             egress,
@@ -303,6 +307,7 @@ impl WebRtcPeerEngine {
             self.sctp
                 .as_ref()
                 .and_then(SctpDataChannelEngine::next_timeout),
+            self.sctp_drain_pending,
             maintenance,
         ]
         .into_iter()
@@ -317,8 +322,18 @@ impl WebRtcPeerEngine {
             return Ok(());
         }
         self.poll_ingress_gaps(now);
-        if let Some(sctp) = self.sctp.as_mut() {
-            let _ = sctp.handle_timeout(now);
+        if let Some(sctp) = self.sctp.as_mut()
+            && let Err(err) = sctp.handle_timeout(now)
+            && let Some(count) = self.sctp_failures.record()
+        {
+            yams_diagnostics::log_failure!(
+                WARN,
+                "webrtc.sctp.timeout",
+                &err,
+                reason!("webrtc.sctp_timeout"),
+                "SCTP timer handling failed",
+                count = count
+            );
         }
         self.drain_sctp_events(now);
         self.drain_sctp_outbound(now)?;
@@ -361,8 +376,18 @@ impl WebRtcPeerEngine {
             self.handle_media(now, packet)?;
         }
         while let Some(app_data) = self.transport.pop_received_app_data() {
-            if let Some(sctp) = self.sctp.as_mut() {
-                let _ = sctp.handle_packet(now, &app_data);
+            if let Some(sctp) = self.sctp.as_mut()
+                && let Err(err) = sctp.handle_packet(now, &app_data)
+                && let Some(count) = self.sctp_failures.record()
+            {
+                yams_diagnostics::log_failure!(
+                    WARN,
+                    "webrtc.sctp.rx",
+                    &err,
+                    reason!("webrtc.sctp_rx"),
+                    "SCTP packet handling failed",
+                    count = count
+                );
             }
         }
         self.drain_sctp_events(now);
@@ -417,8 +442,10 @@ impl WebRtcPeerEngine {
     }
 
     /// Cap outbound SCTP drain per poll cycle so DataChannel bursts never starve A/V media.
+    /// When queued chunks remain after hitting the burst cap, schedule immediate continuation.
     pub(crate) fn drain_sctp_outbound(&mut self, now: Instant) -> WebRtcServerResult<()> {
         if !self.transport.can_send_media() {
+            self.sctp_drain_pending = None;
             return Ok(());
         }
         let mut packets = 0usize;
@@ -435,6 +462,11 @@ impl WebRtcPeerEngine {
             packets += 1;
             let _ = self.transport.send_app_data(now, &pkt)?;
         }
+        let has_more = self
+            .sctp
+            .as_ref()
+            .is_some_and(SctpDataChannelEngine::has_pending_outbound);
+        self.sctp_drain_pending = has_more.then_some(now);
         Ok(())
     }
 

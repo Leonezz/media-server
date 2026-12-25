@@ -98,6 +98,7 @@ pub struct WebRtcClientEngine<T: WireTap = NoopTap> {
     clock_anchor: ClockAnchor,
     mux_engine: RtpMuxedEngine,
     sctp: Option<SctpDataChannelEngine>,
+    sctp_drain_pending: Option<Instant>,
     media: ClientMedia,
     mtu: usize,
     next_maintenance_at: Option<Instant>,
@@ -109,6 +110,7 @@ pub struct WebRtcClientEngine<T: WireTap = NoopTap> {
     invalid_srtp: FailureCount,
     invalid_rtp: FailureCount,
     invalid_rtcp: FailureCount,
+    sctp_failures: FailureCount,
 }
 
 impl<T: WireTap> WebRtcClientEngine<T> {
@@ -160,6 +162,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             clock_anchor,
             mux_engine,
             sctp,
+            sctp_drain_pending: None,
             media,
             mtu,
             next_maintenance_at: None,
@@ -170,6 +173,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             invalid_srtp: FailureCount::default(),
             invalid_rtp: FailureCount::default(),
             invalid_rtcp: FailureCount::default(),
+            sctp_failures: FailureCount::default(),
         };
 
         let candidates = engine.negotiated.remote_candidates.clone();
@@ -332,6 +336,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             self.sctp
                 .as_ref()
                 .and_then(SctpDataChannelEngine::next_timeout),
+            self.sctp_drain_pending,
             self.next_maintenance_at,
             self.next_rtcp_report_at,
         ]
@@ -348,8 +353,18 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         }
 
         self.poll_watchdogs(now)?;
-        if let Some(sctp) = self.sctp.as_mut() {
-            let _ = sctp.handle_timeout(now);
+        if let Some(sctp) = self.sctp.as_mut()
+            && let Err(err) = sctp.handle_timeout(now)
+            && let Some(count) = self.sctp_failures.record()
+        {
+            log_failure!(
+                WARN,
+                "webrtc.client.sctp.timeout",
+                &err,
+                yams_diagnostics::reason!("webrtc.sctp_timeout"),
+                "SCTP timer handling failed",
+                count = count
+            );
         }
         self.drain_sctp_events();
         self.drain_sctp_outbound(now)?;
@@ -410,8 +425,18 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     },
                 );
             }
-            if let Some(sctp) = self.sctp.as_mut() {
-                let _ = sctp.handle_packet(now, &app_data);
+            if let Some(sctp) = self.sctp.as_mut()
+                && let Err(err) = sctp.handle_packet(now, &app_data)
+                && let Some(count) = self.sctp_failures.record()
+            {
+                log_failure!(
+                    WARN,
+                    "webrtc.client.sctp.rx",
+                    &err,
+                    yams_diagnostics::reason!("webrtc.sctp_rx"),
+                    "SCTP packet handling failed",
+                    count = count
+                );
             }
         }
         self.drain_sctp_events();
@@ -448,6 +473,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
 
     pub(crate) fn drain_sctp_outbound(&mut self, now: Instant) -> WebRtcClientResult<()> {
         if !self.transport.can_send_media() {
+            self.sctp_drain_pending = None;
             return Ok(());
         }
         let mut packets = 0usize;
@@ -480,6 +506,11 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             }
             let _ = self.transport.send_app_data(now, &pkt)?;
         }
+        let has_more = self
+            .sctp
+            .as_ref()
+            .is_some_and(SctpDataChannelEngine::has_pending_outbound);
+        self.sctp_drain_pending = has_more.then_some(now);
         Ok(())
     }
 

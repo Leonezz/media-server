@@ -15,7 +15,12 @@ pub(crate) async fn serve_pull(
     req: axum::extract::Request,
 ) -> HttpServerResult<Response> {
     if super::ws::is_ws_upgrade_request(req.headers()) {
-        return super::ws::serve_fmp4(State(ctx), shutdown, fmp4, req).await;
+        let ws_tasks = req
+            .extensions()
+            .get::<crate::server::WsTasks>()
+            .cloned()
+            .map(Extension);
+        return super::ws::serve_fmp4(State(ctx), shutdown, ws_tasks, fmp4, req).await;
     }
     let Fmp4(request) = fmp4;
     let shutdown = shutdown.map(|Extension(stop)| stop);

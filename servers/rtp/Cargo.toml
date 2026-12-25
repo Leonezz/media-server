@@ -15,8 +15,8 @@ aes = { workspace = true }
 aes-gcm = { workspace = true }
 ctr = { workspace = true }
 thiserror = { workspace = true }
+bytes = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 iana-formats = { workspace = true }
