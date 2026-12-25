@@ -21,7 +21,7 @@ use super::{
 struct Source {
     key: Arc<OnceLock<PublicationKey>>,
     owner: Arc<Semaphore>,
-    acquisitions: Arc<AtomicUsize>,
+    acquired: Arc<OnceLock<TrackSelection>>,
     retentions: Arc<AtomicUsize>,
 }
 
@@ -30,7 +30,7 @@ impl Source {
         let source = Self {
             key: Arc::default(),
             owner: Arc::new(Semaphore::new(1)),
-            acquisitions: Arc::default(),
+            acquired: Arc::default(),
             retentions: Arc::default(),
         };
         let session = Session::with_playback(auth, vec![], Playback::new(source.clone())).await;
@@ -49,7 +49,7 @@ impl Source {
     }
 
     fn check(&self, starts: usize, retained: usize, active: bool) {
-        assert_eq!(self.acquisitions.load(Ordering::SeqCst), starts);
+        assert_eq!(usize::from(self.acquired.get().is_some()), starts);
         assert_eq!(self.retentions.load(Ordering::SeqCst), retained);
         assert_eq!(self.owner.available_permits(), usize::from(!active));
     }
@@ -75,9 +75,8 @@ impl SourceProvider for Source {
         tracks: TrackSelection,
     ) -> SourceReply<'a> {
         Box::pin(async move {
-            self.acquisitions.fetch_add(1, Ordering::SeqCst);
+            self.acquired.set(tracks).expect("a session acquires once");
             assert_eq!(stream, &self.key.get().unwrap().stream_id);
-            assert_eq!(tracks, TrackSelection::Auto);
             Ok(Some(self.lease()))
         })
     }
@@ -136,6 +135,39 @@ async fn denied_unknown_and_historical_requests_do_not_start_a_source() {
     assert!(session.bindings.egress().is_none());
     source.check(0, 0, false);
     session.bindings.close().await;
+}
+
+#[tokio::test]
+async fn first_live_alias_waits_for_its_own_track_without_narrowing_the_shared_subscription() {
+    for (kind, expected) in [
+        (MoqStandardTrackKind::Audio, TrackSelection::AudioOnly),
+        (MoqStandardTrackKind::Video, TrackSelection::VideoOnly),
+        (MoqStandardTrackKind::Catalog, TrackSelection::Auto),
+    ] {
+        let (source, mut session) = Source::session(AdmissionService::local_development()).await;
+        let publisher = source.publish(&session).await;
+        assert!(matches!(
+            session
+                .request(subscribe(0, "a", kind.track_name()))
+                .await
+                .0,
+            Message::SubscribeOk(_)
+        ));
+        assert_eq!(source.acquired.get(), Some(&expected));
+        let desc = session
+            .center
+            .describe(&publisher.key().stream_id)
+            .await
+            .unwrap();
+        assert_eq!(desc.subscriber_count, 1);
+        assert_eq!(
+            desc.subscribers.values().next().unwrap().options.tracks(),
+            TrackSelection::Auto
+        );
+        session.bindings.close().await;
+        source.check(1, 0, false);
+        publisher.close().await.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -23,6 +23,12 @@ pub type SourceReply<'a> =
     Pin<Box<dyn Future<Output = StreamCenterResult<Option<SourceLease>>> + Send + 'a>>;
 
 pub trait SourceProvider: Send + Sync {
+    /// Read-only routing check for admission before a possible cold start.
+    /// Providers with a limited set of names must report unmapped streams.
+    fn is_mapped(&self, _stream: &StreamIdentifier) -> bool {
+        true
+    }
+
     /// Hold this exact existing generation. Never start a new source.
     fn retain(&self, key: &PublicationKey) -> StreamCenterResult<Option<SourceLease>>;
 
@@ -74,6 +80,12 @@ impl fmt::Debug for Playback {
 impl Playback {
     pub fn new(provider: impl SourceProvider + 'static) -> Self {
         Self(Some(Arc::new(provider)))
+    }
+
+    pub fn is_mapped(&self, stream: &StreamIdentifier) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|provider| provider.is_mapped(stream))
     }
 
     /// Keep a known live generation for a newly committed consumer.

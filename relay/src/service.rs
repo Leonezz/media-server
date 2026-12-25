@@ -46,6 +46,8 @@ pub struct JobStatus {
     pub last_error: Option<&'static str>,
     pub retry_at: Option<Instant>,
     pub(crate) playable_since: Option<Instant>,
+    // The center announces publication before replying to its owner.
+    pub(crate) claiming: bool,
     pub(crate) audio_sample: bool,
     pub(crate) video_key: bool,
 }
@@ -62,8 +64,8 @@ pub use registry::RelayService;
 pub struct JobMonitor {
     /// Changes when the job is recreated or explicitly restarted, not on retries.
     pub revision: Uuid,
-    /// Configured jobs can be stopped but only runtime jobs can be deleted.
-    pub managed: bool,
+    /// Only runtime jobs have a public template ID and can be deleted.
+    pub template: Option<String>,
     pub id: String,
     pub local: StreamIdentifier,
     pub direction: Direction,
@@ -75,7 +77,7 @@ pub struct JobMonitor {
 impl JobMonitor {
     /// Includes requests waiting for their first playable generation.
     pub fn demand(&self) -> Option<usize> {
-        self.usage.as_ref().map(|usage| usage.borrow().count)
+        self.usage.as_ref().map(|usage| usage.borrow().count())
     }
 
     /// Return an owned value so observers cannot hold a watch read guard
@@ -84,18 +86,38 @@ impl JobMonitor {
         self.status.borrow().clone()
     }
 
+    /// Each monitor follows exactly one revision. A terminal snapshot remains
+    /// readable while the registry holds the route for a possible restart.
     pub async fn wait_for(
         &mut self,
         mut ready: impl FnMut(&JobStatus) -> bool,
-    ) -> Result<JobStatus, watch::error::RecvError> {
+    ) -> Result<JobStatus, JobWaitError> {
         loop {
             let status = self.status.borrow_and_update().clone();
             if ready(&status) {
                 return Ok(status);
             }
+            if matches!(status.phase, JobPhase::Stopped | JobPhase::Failed) {
+                return Err(JobWaitError::Terminated(status.phase));
+            }
             self.status.changed().await?;
         }
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum JobWaitError {
+    #[error("relay revision ended in {0:?} before the requested state")]
+    Terminated(JobPhase),
+    #[error("relay status owner closed")]
+    Closed(#[from] watch::error::RecvError),
+}
+
+// Only the registry publishes a terminal phase, after observing the join.
+enum WorkerExit {
+    Stopped,
+    Failed(&'static str),
+    Unconfirmed(Box<RelayError>),
 }
 
 #[derive(thiserror::Error)]
@@ -153,7 +175,7 @@ impl Job {
         };
         JobMonitor {
             revision: self.revision,
-            managed: self.template.is_some(),
+            template: self.template.clone(),
             id: self.id.clone(),
             local: self.transfer.local().clone(),
             direction,
@@ -163,11 +185,7 @@ impl Job {
         }
     }
 
-    async fn run(
-        &self,
-        center: &StreamCenterHandle,
-        stop: &CancellationToken,
-    ) -> Result<(), ServiceError> {
+    async fn run(&self, center: &StreamCenterHandle, stop: &CancellationToken) -> WorkerExit {
         if let Some(demand) = &self.demand {
             return demand.run(self, center, stop).await;
         }
@@ -178,9 +196,12 @@ impl Job {
         &self,
         center: &StreamCenterHandle,
         stop: &CancellationToken,
-    ) -> Result<(), ServiceError> {
+    ) -> WorkerExit {
         let mut backoff = Backoff::default();
         while !stop.is_cancelled() {
+            if self.demand.as_ref().is_some_and(|d| !d.has_waiters()) {
+                break;
+            }
             let mut attempt = Attempt::monitored(&self.status);
             let outcome = match self.transfer.as_ref() {
                 Transfer::Pull(pull) => Box::pin(pull.run_once(center, stop, &mut attempt)).await,
@@ -188,6 +209,9 @@ impl Job {
                     Box::pin(push.run_once(center, stop, &mut attempt, true)).await
                 }
             };
+            if let Some(demand) = &self.demand {
+                demand.end_generation();
+            }
             backoff.record_progress(attempt.media_duration());
             let error = match outcome {
                 Ok(report) if report.end == SessionEnd::Stopped => break,
@@ -201,11 +225,6 @@ impl Job {
                 Ok(_) => None,
                 Err(error) if error.retryable() => Some(error),
                 Err(error) => {
-                    let code = status_code(&error, "relay.failed");
-                    self.status.send_modify(|s| {
-                        s.last_error = Some(code);
-                        s.phase = JobPhase::Failed;
-                    });
                     log_failure!(
                         ERROR,
                         "relay.run",
@@ -219,15 +238,14 @@ impl Job {
                     return match error {
                         RelayError::Close(_)
                         | RelayError::CloseTimeout(_)
-                        | RelayError::Unconfirmed { .. } => Err(ServiceError::Release {
-                            job_id: self.id.clone(),
-                            source: Box::new(error),
-                        }),
-                        _ => Ok(()),
+                        | RelayError::Unconfirmed { .. } => {
+                            WorkerExit::Unconfirmed(Box::new(error))
+                        }
+                        _ => WorkerExit::Failed(status_code(&error, "relay.failed")),
                     };
                 }
             };
-            if stop.is_cancelled() {
+            if stop.is_cancelled() || self.demand.as_ref().is_some_and(|d| !d.has_waiters()) {
                 break;
             }
             let delay = backoff.next();
@@ -235,6 +253,7 @@ impl Job {
             let code = error.as_ref().map(|e| status_code(e, "relay.retry"));
             self.status.send_modify(|s| {
                 s.phase = JobPhase::Backoff;
+                s.claiming = false;
                 s.retries = s.retries.saturating_add(1);
                 s.last_error = code;
                 s.retry_at = Some(until);
@@ -260,11 +279,7 @@ impl Job {
                 _ = sleep_until(until) => {}
             }
         }
-        self.status.send_modify(|s| {
-            s.phase = JobPhase::Stopped;
-            s.retry_at = None;
-        });
-        Ok(())
+        WorkerExit::Stopped
     }
 }
 
@@ -279,7 +294,7 @@ mod tests {
         let (tx, rx) = watch::channel(JobStatus::default());
         let mut watcher = JobMonitor {
             revision: Uuid::now_v7(),
-            managed: false,
+            template: None,
             id: "camera".into(),
             local: StreamIdentifier::new("live".into(), "camera".into()).unwrap(),
             direction: Direction::Pull,

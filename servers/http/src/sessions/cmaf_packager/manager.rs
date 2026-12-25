@@ -13,11 +13,11 @@ use tokio_util::sync::CancellationToken;
 
 use observability::ObservabilityHub;
 use server_utils::auth::{AuthProtocol, AuthorizedRequest, PlayIntent};
-use server_utils::playback::{Playback, SourceLease};
+use server_utils::playback::SourceLease;
 use stream_center::{
     errors::StreamCenterError, events::PublicationKey, stream_center::StreamCenterHandle,
 };
-use stream_types::{StreamIdentifier, TrackSelection};
+use stream_types::StreamIdentifier;
 use yams_diagnostics::{ContextError, frame, log_failure, log_task_exit, reason};
 
 use super::{
@@ -35,23 +35,23 @@ const MAX_DESCRIBE_RETRIES: usize = 4;
 /// actually win a registration keep the reservation after the request ends.
 #[derive(Debug)]
 pub(crate) enum SelectedPublication {
-    Live(PublicationKey, Playback),
-    Started(Arc<SourceLease>),
+    Local(PublicationKey),
+    Leased(Arc<SourceLease>),
     Retained(PublicationKey),
 }
 
 impl SelectedPublication {
     fn key(&self) -> &PublicationKey {
         match self {
-            Self::Live(key, _) | Self::Retained(key) => key,
-            Self::Started(source) => source.key(),
+            Self::Local(key) | Self::Retained(key) => key,
+            Self::Leased(source) => source.key(),
         }
     }
 
     fn for_worker(&self) -> CmafPackagerResult<Option<Arc<SourceLease>>> {
         match self {
-            Self::Live(key, playback) => Ok(playback.retain(key)?.map(Arc::new)),
-            Self::Started(source) => Ok(Some(source.clone())),
+            Self::Local(_) => Ok(None),
+            Self::Leased(source) => Ok(Some(source.clone())),
             Self::Retained(_) => Err(CmafPackagerError::NotFound),
         }
     }
@@ -162,14 +162,36 @@ impl CmafPackagerManager {
         self.registry().count()
     }
 
+    pub(crate) fn covers(
+        &self,
+        intent: &PlayIntent,
+        key: &PublicationKey,
+        layers: &[String],
+    ) -> bool {
+        self.registry().covers(intent, key, layers)
+    }
+
     pub(crate) fn resolve_retained_manifest_layers(
         &self,
-        stream: &StreamIdentifier,
-        tracks: TrackSelection,
-        preferred_layer: Option<&str>,
+        intent: &PlayIntent,
+        expand: bool,
     ) -> Option<(PublicationKey, Vec<String>)> {
-        self.registry()
-            .retained_layers(stream, tracks, preferred_layer)
+        self.registry().retained_layers(
+            &intent.stream,
+            intent.options.tracks(),
+            intent.options.preferred_layer(),
+            expand,
+        )
+    }
+
+    pub(crate) fn check_cold_capacity(&self, stream: &StreamIdentifier) -> CmafPackagerResult<()> {
+        if !self
+            .registry()
+            .can_start_generation(stream, self.config().max_packagers())
+        {
+            return Err(StreamCenterError::Busy.into());
+        }
+        Ok(())
     }
 
     pub fn shutdown(&self) {
@@ -344,8 +366,8 @@ impl CmafPackagerManager {
                 return Ok(handle);
             }
 
-            // No provider call under registry locks. A concurrent winner or
-            // revision change drops this provisional reservation immediately.
+            // Every new layer of this manifest uses the same reservation.
+            // A concurrent winner never inherits the loser's lease.
             let source = match selection {
                 Some(selection) => selection.for_worker()?,
                 None => None,

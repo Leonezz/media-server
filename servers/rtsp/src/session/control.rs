@@ -24,7 +24,7 @@ use stream_center::{
     stream_source::{PlayProtocol, PublishProtocol},
 };
 use stream_types::EndpointInfo;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::Instrument;
 use utils::random::{random_u32, uniform_random_f64};
 use uuid::Uuid;
@@ -78,6 +78,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         };
         let response = match res {
             Ok(resp) => resp,
+            Err(error @ (RtspServerError::GracefulExit | RtspServerError::IoError(_)))
+                if request.method() == RtspMethod::Describe =>
+            {
+                return Err(error);
+            }
             Err(error) => self.reject_control(&request, &error)?,
         };
         let starting_play =
@@ -247,10 +252,32 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         if description.grant().is_expired() {
             return Err(AuthError::forbidden("expired grant").into());
         }
-        let resolved = tokio::select! {
-            biased;
-            _ = description.grant().expired() => return Err(AuthError::forbidden("expired grant").into()),
-            result = self.playback.describe(&self.center, stream_id, options) => result,
+        let resolved = {
+            let lookup = self.playback.describe(&self.center, stream_id, options);
+            tokio::pin!(lookup);
+            // A cold source can take seconds. Observe disconnects during the
+            // wait, preserving pipelined bytes for the normal ordered driver.
+            let mut scratch = [0u8; 1024];
+            loop {
+                let available = super::TCP_READ_SCRATCH_LEN
+                    .saturating_sub(self.engine.buffered_input_len())
+                    .min(scratch.len());
+                tokio::select! {
+                    biased;
+                    _ = description.grant().expired() => return Err(AuthError::forbidden("expired grant").into()),
+                    result = &mut lookup => break result,
+                    read = self.reader.read(&mut scratch[..available]), if available > 0 => {
+                        let n = read?;
+                        if n == 0 {
+                            return Err(RtspServerError::GracefulExit);
+                        }
+                        self.engine.feed_inbound(&scratch[..n]);
+                    }
+                    written = self.writer.write(self.engine.out_buf()), if self.engine.has_pending_outbound() => {
+                        super::advance_tcp_write(&mut self.engine, written?)?;
+                    }
+                }
+            }
         };
         let (mut media_description, source) = match resolved {
             Ok(description) => description,

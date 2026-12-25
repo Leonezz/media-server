@@ -131,6 +131,28 @@ impl std::fmt::Debug for PublishError {
     }
 }
 
+/// Read-only state of a single publication. Holding a receiver does not keep
+/// the source alive or expose the watch lock to a caller's predicate.
+#[derive(Clone, Debug)]
+pub struct PublicationCodecs(pub(crate) watch::Receiver<PrimaryCodecs>);
+
+impl PublicationCodecs {
+    pub async fn wait_for(
+        &mut self,
+        mut accept: impl FnMut(PrimaryCodecs) -> bool,
+    ) -> Option<PrimaryCodecs> {
+        loop {
+            let current = *self.0.borrow_and_update();
+            if accept(current) {
+                return Some(current);
+            }
+            if self.0.changed().await.is_err() {
+                return None; // The timeline owner has exited.
+            }
+        }
+    }
+}
+
 /// Sole owner of the ingress sender. Cancellation or Drop closes ingress by EOF.
 #[must_use = "dropping a publication ends the source"]
 #[derive(Debug)]
@@ -138,12 +160,19 @@ pub struct Publication {
     pub(crate) key: PublicationKey,
     pub(crate) center: Center,
     pub(crate) frames: IngressSender,
+    pub(crate) codecs: PublicationCodecs,
     pub(crate) lifetime: ResourceLifetime,
     pub(crate) ticket: Weak<CleanupTicket>,
     pub(crate) control: mpsc::Receiver<StreamControl>,
 }
 
 impl Publication {
+    /// A successful send only admits a frame. This observer follows the
+    /// codecs already applied to the source's timeline.
+    pub fn observe_codecs(&self) -> PublicationCodecs {
+        self.codecs.clone()
+    }
+
     pub fn key(&self) -> &PublicationKey {
         &self.key
     }
@@ -230,7 +259,7 @@ pub struct Subscription {
     pub(crate) registration: Registration,
     pub(crate) frames: MediaReceiver,
     pub(crate) control: mpsc::Sender<StreamControl>,
-    pub(crate) codecs: watch::Receiver<PrimaryCodecs>,
+    pub(crate) codecs: PublicationCodecs,
     pub(crate) snapshot: TrackSnapshot,
     pub(crate) selected_layer: Option<String>,
     pub(crate) available_layers: Vec<String>,
@@ -251,23 +280,13 @@ impl Subscription {
     /// predicate never holds the watch lock, and the source owns the sender.
     pub fn wait_for_codecs<F>(
         &self,
-        mut accept: F,
+        accept: F,
     ) -> impl Future<Output = Option<PrimaryCodecs>> + Send + use<F>
     where
         F: FnMut(PrimaryCodecs) -> bool + Send,
     {
         let mut codecs = self.codecs.clone();
-        async move {
-            loop {
-                let current = *codecs.borrow_and_update();
-                if accept(current) {
-                    return Some(current);
-                }
-                if codecs.changed().await.is_err() {
-                    return None;
-                }
-            }
-        }
+        async move { codecs.wait_for(accept).await }
     }
     pub fn has_audio(&self) -> bool {
         self.snapshot.audio != TrackState::Absent

@@ -13,8 +13,8 @@ use webrtc_formats::sdp_extension::{
 
 use super::{
     ClientNegotiatedSession, NegotiatedExtMap, NegotiatedRtx, NegotiatedSession,
-    NegotiatedSimulcastLayer, NegotiatedTrack, SessionRole, WhepClientOfferParams, WhepOfferParams,
-    WhipClientOfferParams, build_local_candidates,
+    NegotiatedSimulcastLayer, NegotiatedTrack, ServerDescriptionParams, SessionRole,
+    WhepClientOfferParams, WhipClientOfferParams, build_local_candidates,
     codec::{OPUS_FMTP, VIDEO_CODECS, default_video_fmtp, whip_audio_codec},
     media::LocalDescription,
     tracks::{collect_tracks_msid_semantic, resolve_outbound_msids},
@@ -319,7 +319,9 @@ pub fn build_whep_client_offer(
 }
 
 /// Generate a server-initiated WHEP Offer SDP for empty-`POST` requests (`draft-ietf-wish-whep` §4.1).
-pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcProtoResult<NegotiatedSession> {
+pub fn generate_whep_offer(
+    params: ServerDescriptionParams<'_>,
+) -> WebRtcProtoResult<NegotiatedSession> {
     if !params.has_video && !params.has_audio {
         return Err(WebRtcProtoError::Negotiation(
             "cannot generate WHEP offer with neither video nor audio".into(),

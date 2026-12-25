@@ -76,6 +76,171 @@ async fn packager_event(hub: &ObservabilityHub, kind: &str, instance: Option<&st
     .unwrap()
 }
 
+const UNPINNED_MANIFESTS: [&str; 3] = [
+    "/hls/v1/live/cold/master.m3u8?tracks=video",
+    "/hls/v1/live/cold/index.m3u8?tracks=video",
+    "/dash/v1/live/cold/manifest.mpd?tracks=video",
+];
+
+#[tokio::test]
+async fn full_packager_rejects_a_cold_manifest_before_source_access() {
+    use server_utils::playback::{Playback, SourceLease, SourceProvider, SourceReply};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stream_center::errors::{StreamCenterError, StreamCenterResult};
+
+    struct Source(Arc<AtomicUsize>);
+    impl SourceProvider for Source {
+        fn is_mapped(&self, stream: &StreamIdentifier) -> bool {
+            stream.stream_name() == "cold"
+        }
+
+        fn retain(
+            &self,
+            _: &stream_center::events::PublicationKey,
+        ) -> StreamCenterResult<Option<SourceLease>> {
+            Ok(None)
+        }
+        fn acquire<'a>(&'a self, _: &'a StreamIdentifier, _: TrackSelection) -> SourceReply<'a> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(StreamCenterError::Busy) })
+        }
+    }
+
+    let (center, task) = spawn_center();
+    let manager = CmafPackagerManager::new(
+        CmafPackagerConfig::builder()
+            .max_packagers(1)
+            .build()
+            .unwrap(),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = super::playback_router(
+        &center,
+        manager.clone(),
+        AdmissionService::local_development(),
+        ObservabilityHub::noop(),
+        Playback::new(Source(calls.clone())),
+    );
+    let sid = StreamIdentifier::new("live".into(), "active".into()).unwrap();
+    let mut publisher = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+        .await
+        .unwrap();
+    publisher.ignore_control();
+    send_first_part(&mut publisher).await;
+    let active = "/hls/v1/live/active/index.m3u8?tracks=video";
+    read_window_response(&app, active).await;
+    for path in UNPINNED_MANIFESTS {
+        let response = app
+            .clone()
+            .oneshot(request(Method::GET, path, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+    read_window_response(&app, active).await;
+    assert_eq!(manager.active_packager_count(), 1);
+    let missing = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/unmapped/master.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    publisher.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !std::str::from_utf8(&read_window_response(&app, active).await)
+            .unwrap()
+            .contains("#EXT-X-ENDLIST")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // An ended window is reclaimable. Failed admission must leave it intact.
+    let response = app
+        .clone()
+        .oneshot(request(Method::GET, UNPINNED_MANIFESTS[0], Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    read_window_response(&app, active).await;
+    manager.shutdown_and_wait().await;
+    task.abort();
+}
+
+#[tokio::test]
+async fn unpinned_manifests_reselect_a_retiring_publication_before_starting_a_worker() {
+    use server_utils::playback::{Playback, SourceLease, SourceProvider, SourceReply};
+    use stream_center::{
+        errors::{StreamCenterError, StreamCenterResult},
+        events::PublicationKey,
+        stream_center::StreamCenterHandle,
+    };
+    struct Retiring {
+        center: StreamCenterHandle,
+        old: std::sync::Mutex<Option<Publication>>,
+    }
+    impl SourceProvider for Retiring {
+        fn retain(&self, key: &PublicationKey) -> StreamCenterResult<Option<SourceLease>> {
+            assert_eq!(self.old.lock().unwrap().as_ref().unwrap().key(), key);
+            Err(StreamCenterError::PublicationChanged)
+        }
+        fn acquire<'a>(
+            &'a self,
+            stream: &'a StreamIdentifier,
+            tracks: TrackSelection,
+        ) -> SourceReply<'a> {
+            assert_eq!(tracks, TrackSelection::VideoOnly);
+            Box::pin(async move {
+                let old = self.old.lock().unwrap().take().unwrap();
+                old.close().await?;
+                let mut fresh = self
+                    .center
+                    .publish(PublishRequest::new(PublishProtocol::RTMP, stream.clone()))
+                    .await?;
+                fresh.ignore_control();
+                send_first_part(&mut fresh).await;
+                Ok(Some(SourceLease::new(fresh.key().clone(), fresh)))
+            })
+        }
+    }
+    for path in UNPINNED_MANIFESTS {
+        let (center, task) = spawn_center();
+        let manager = CmafPackagerManager::default();
+        let sid = StreamIdentifier::new("live".into(), "cold".into()).unwrap();
+        let old = center
+            .publish(PublishRequest::new(PublishProtocol::RTMP, sid.clone()))
+            .await
+            .unwrap();
+        let key = old.key().clone();
+        let app = super::playback_router(
+            &center,
+            manager.clone(),
+            AdmissionService::local_development(),
+            ObservabilityHub::noop(),
+            Playback::new(Retiring {
+                center: center.clone(),
+                old: std::sync::Mutex::new(Some(old)),
+            }),
+        );
+        read_window_response(&app, path).await;
+        let desc = center.describe(&sid).await.unwrap();
+        assert_ne!(desc.key(), key);
+        assert_eq!(desc.subscriber_count, 1);
+        assert_eq!(manager.active_packager_count(), 1);
+        manager.shutdown_and_wait().await;
+        task.abort();
+    }
+}
+
 #[tokio::test]
 async fn only_live_windows_retain_a_source_and_cached_assets_never_reacquire_it() {
     use server_utils::playback::{Playback, SourceLease, SourceProvider, SourceReply};
