@@ -574,3 +574,126 @@ async fn rtmp_flv_and_fmp4_share_one_upstream_until_the_last_body_drops() {
         c.tasks.shutdown()
     );
 }
+
+#[tokio::test]
+async fn closing_an_rtsp_describe_cancels_only_that_waiter_before_the_open_timeout() {
+    let mut edge = Node::new();
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut monitor = edge.on_demand(&format!(
+        "rtmp://{}/live/stalled",
+        upstream.local_addr().unwrap()
+    ));
+    let url = edge.serve("rtsp", "out").await;
+    let dial = || async {
+        let authority = url
+            .strip_prefix("rtsp://")
+            .unwrap()
+            .split_once('/')
+            .unwrap()
+            .0;
+        let mut peer = tokio::net::TcpStream::connect(authority).await.unwrap();
+        peer.write_all(
+            format!("DESCRIBE {url} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        peer
+    };
+    timeout(Duration::from_secs(2), async {
+        let second = dial().await;
+        let (_stalled, _) = upstream.accept().await.unwrap();
+        for bytes in [64, 16 * 1024, 16 * 1024 + 1] {
+            let mut first = dial().await;
+            while monitor.demand() != Some(2) {
+                tokio::task::yield_now().await;
+            }
+            // FIN must remain observable even at the exact lookahead limit.
+            let mut pipeline = b"OPTIONS * RTSP/1.0\r\nCSeq: 2\r\nUser-Agent: ".to_vec();
+            pipeline.resize(bytes - 4, b'x');
+            pipeline.extend_from_slice(b"\r\n\r\n");
+            first.write_all(&pipeline).await.unwrap();
+            drop(first);
+            while monitor.demand() != Some(1) {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(monitor.snapshot().phase, JobPhase::Connecting);
+        }
+        drop(second);
+        monitor
+            .wait_for(|s| s.phase == JobPhase::Dormant)
+            .await
+            .unwrap();
+        assert_eq!(monitor.demand(), Some(0));
+        assert_eq!(monitor.snapshot().attempts, 1);
+    })
+    .await
+    .expect("RTSP disconnect must not wait for the five-second source deadline");
+    edge.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn rtsp_and_whep_keep_the_same_live_source_across_negotiation() {
+    let mut origin = Node::new();
+    let mut edge = Node::new();
+    let (rtsp_view, whep_view) = (Node::new(), Node::new());
+    let url = origin.serve("rtsp", "in").await;
+    let mut monitor = edge.on_demand(&url);
+    let rtsp = Pull::try_new(&edge.serve("rtsp", "out").await, stream("out")).unwrap();
+    let whep = Pull::try_with_options(
+        &edge.serve("whep", "out").await,
+        stream("out"),
+        EndpointOptions {
+            protocol: Some(Protocol::Whep),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let publisher = origin.publish("in").await;
+    let stop = CancellationToken::new();
+    let viewers = async {
+        origin.ready("in").await;
+        let verify = async {
+            tokio::join!(
+                rtsp_view.verify_tracks(AudioCodecCommon::OPUS),
+                whep_view.verify_tracks(AudioCodecCommon::OPUS)
+            );
+            assert_eq!(monitor.snapshot().attempts, 1);
+            assert_eq!(monitor.demand(), Some(2));
+            assert_eq!(origin.ready("in").await.subscriber_count, 1);
+            assert_eq!(edge.ready("out").await.subscriber_count, 2);
+            stop.cancel();
+        };
+        let (a, b, ()) = tokio::join!(
+            Box::pin(async {
+                rtsp.run(&rtsp_view.center, stop.clone())
+                    .await
+                    .expect("RTSP")
+            }),
+            Box::pin(async {
+                whep.run(&whep_view.center, stop.clone())
+                    .await
+                    .expect("WHEP")
+            }),
+            verify,
+        );
+        assert_eq!(a.end, SessionEnd::Stopped);
+        assert_eq!(b.end, SessionEnd::Stopped);
+        monitor
+            .wait_for(|s| s.phase == JobPhase::Dormant)
+            .await
+            .unwrap();
+        assert_eq!(monitor.demand(), Some(0));
+    };
+    tokio::select! {
+        _ = live::feed(&publisher, OpusConfig::default().into()) => unreachable!(),
+        result = timeout(LIMIT, viewers) => result.unwrap(),
+    }
+    publisher.close().await.unwrap();
+    tokio::join!(
+        origin.tasks.shutdown(),
+        edge.tasks.shutdown(),
+        rtsp_view.tasks.shutdown(),
+        whep_view.tasks.shutdown()
+    );
+}

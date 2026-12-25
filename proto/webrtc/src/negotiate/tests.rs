@@ -171,7 +171,7 @@ fn test_negotiate_whip_and_whep_answer_bundle_and_tcp_candidates() {
 
     let full_ans = negotiate_sdp(NegotiateParams {
         role: SessionRole::WhepPlay,
-        offer_sdp: SAMPLE_OFFER,
+        offer_sdp: &SAMPLE_OFFER.replace("a=sendonly", "a=recvonly"),
         local_ufrag: "srvUfrag",
         local_pwd: "srvPassword1234567890123",
         cert_fingerprint: fp,
@@ -214,7 +214,7 @@ fn test_whep_server_offer_and_apply_client_answer() {
     let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
     let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
 
-    let mut offer_sess = generate_whep_offer(WhepOfferParams {
+    let mut offer_sess = generate_whep_offer(ServerDescriptionParams {
         local_ufrag: "whepSrvU",
         local_pwd: "whepSrvPwd12345678901234",
         cert_fingerprint: fp,
@@ -356,7 +356,7 @@ a=ssrc:777888 msid:- mic0\r\n";
         "WMS streamA streamB"
     );
 
-    let whep_offer = generate_whep_offer(WhepOfferParams {
+    let whep_offer = generate_whep_offer(ServerDescriptionParams {
         local_ufrag: "whepU",
         local_pwd: "whepPassword123456789012",
         cert_fingerprint: fp,
@@ -510,7 +510,7 @@ a=fmtp:99 apt=98\r\n";
     assert!(whip.answer_sdp.contains("a=rtpmap:98 VP8/90000\r\n"));
     assert!(!whip.answer_sdp.contains("H264"));
 
-    let whep_offer = generate_whep_offer(WhepOfferParams {
+    let whep_offer = generate_whep_offer(ServerDescriptionParams {
         local_ufrag: "whepU",
         local_pwd: "whepPassword123456789012",
         cert_fingerprint: fp,
@@ -529,7 +529,7 @@ a=fmtp:99 apt=98\r\n";
     assert_eq!(whep_offer.video.as_ref().unwrap().codec, RtpVideoCodec::Vp8);
     assert!(whep_offer.answer_sdp.contains("a=rtpmap:98 VP8/90000\r\n"));
 
-    let whep_vp9 = generate_whep_offer(WhepOfferParams {
+    let whep_vp9 = generate_whep_offer(ServerDescriptionParams {
         local_ufrag: "whepU9",
         local_pwd: "whepPassword123456789012",
         cert_fingerprint: fp,
@@ -549,7 +549,7 @@ a=fmtp:99 apt=98\r\n";
     assert!(whep_vp9.answer_sdp.contains("a=rtpmap:100 VP9/90000\r\n"));
     assert!(whep_vp9.answer_sdp.contains("a=fmtp:100 profile-id=0\r\n"));
 
-    let whep_hevc = generate_whep_offer(WhepOfferParams {
+    let whep_hevc = generate_whep_offer(ServerDescriptionParams {
         local_ufrag: "whepU265",
         local_pwd: "whepPassword123456789012",
         cert_fingerprint: fp,
@@ -568,7 +568,7 @@ a=fmtp:99 apt=98\r\n";
     assert_eq!(whep_hevc.video.as_ref().unwrap().codec, RtpVideoCodec::H265);
     assert!(whep_hevc.answer_sdp.contains("a=rtpmap:104 H265/90000\r\n"));
 
-    let whep_av1 = generate_whep_offer(WhepOfferParams {
+    let whep_av1 = generate_whep_offer(ServerDescriptionParams {
         local_ufrag: "whepUAv1",
         local_pwd: "whepPassword123456789012",
         cert_fingerprint: fp,
@@ -708,7 +708,7 @@ fn test_client_whip_simulcast_and_whep_offer_answer_roundtrip_with_server() {
     );
 
     // And test WHEP Server-Offer -> Client-Answer -> apply_whep_answer
-    let mut srv_offer_sess = generate_whep_offer(WhepOfferParams {
+    let mut srv_offer_sess = generate_whep_offer(ServerDescriptionParams {
         local_ufrag: "srvOffU",
         local_pwd: "srvOffPassword12345678901",
         cert_fingerprint: srv_fp,
@@ -761,7 +761,7 @@ fn pending_offers() -> (ClientNegotiatedSession, NegotiatedSession) {
         enable_trickle: false,
     })
     .unwrap();
-    let server = generate_whep_offer(WhepOfferParams {
+    let server = generate_whep_offer(ServerDescriptionParams {
         local_ufrag: "srvU",
         local_pwd: "srvPassword12345678901234",
         cert_fingerprint: fp,

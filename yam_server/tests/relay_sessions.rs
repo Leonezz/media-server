@@ -140,7 +140,8 @@ impl Node {
                 self.tasks.start(|stop| server.run_until(stop));
             }
             "rtsp" => {
-                let server = RtspServer::new(listener, center, auth);
+                let server =
+                    RtspServer::new(listener, center, auth).with_playback(self.playback.clone());
                 self.tasks.start(|stop| server.run_until(stop));
             }
             "whep" | "whip" => {
@@ -157,6 +158,7 @@ impl Node {
                 .prepare()
                 .await
                 .unwrap();
+                let server = server.with_playback(self.playback.clone());
                 let signaling = server.signaling();
                 self.tasks.start(|stop| server.run_until(stop));
                 let server = HttpServer::try_new(listener, center, Some(signaling), auth).unwrap();

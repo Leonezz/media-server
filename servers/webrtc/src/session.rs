@@ -15,10 +15,11 @@ use dimpl::DtlsCertificate;
 use futures::future::BoxFuture;
 use rtp_session::clock::ClockAnchor;
 use server_utils::auth::{AuthError, AuthorizedRequest, ResourceIntent};
+use server_utils::playback::LiveSubscription;
 use stream_center::{
     control::StreamControl,
     errors::{StreamCenterError, StreamCenterResult},
-    events::{PrimaryCodecs, Publication, PublishError, Subscription},
+    events::{PrimaryCodecs, Publication, PublishError},
     gop::MediaFrame,
 };
 use tokio::{net::UdpSocket, sync::mpsc, time};
@@ -222,7 +223,7 @@ pub(crate) async fn settle_release(
 
 pub enum StreamHandle {
     Publish(Publication),
-    Subscribe(Box<Subscription>),
+    Subscribe(Box<LiveSubscription>),
 }
 
 pub struct WebRtcSession {

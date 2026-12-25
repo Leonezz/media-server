@@ -19,6 +19,8 @@ use super::{Job, JobPhase, JobStatus, WorkerExit};
 
 const OPEN: Duration = Duration::from_secs(5);
 const WAITERS: usize = 256;
+// Allow the other RTP track to arrive before finalizing a dual-track SDP.
+const DISCOVERY: Duration = Duration::from_millis(150);
 
 #[derive(Debug, thiserror::Error)]
 pub enum DemandError {
@@ -222,7 +224,21 @@ impl Route {
                             }
                             ready = observer.wait_for(|s| s.ready_for(tracks)) => ready,
                         };
-                        if ready.is_some() {
+                        if let Some(ready) = ready {
+                            if tracks == TrackSelection::Auto
+                                && (ready.audio_sample.is_none() || ready.video_key.is_none())
+                                && let Some(at) = ready
+                                    .first_sample_at
+                                    .map(|t| Instant::from_std(t) + DISCOVERY)
+                                && Instant::now() < at
+                            {
+                                tokio::select! {
+                                    _ = sleep_until(at) => {}
+                                    _ = observer.wait_for(|current| current != ready) => {}
+                                    changed = status.changed() => changed.map_err(|_| DemandError::Closed)?,
+                                }
+                                continue;
+                            }
                             if interest.bind(&status, id, tracks) {
                                 return Ok(DemandLease {
                                     key: PublicationKey {
@@ -575,25 +591,29 @@ mod tests {
             s.tracks = Some(publication.observe_tracks());
         });
         if tracks.audio() {
-            publication
-                .send(MediaFrame::Audio {
-                    frame_info: AudioFrameInfo::new(
-                        AudioCodecCommon::OPUS,
-                        FrameType::CodedFrames,
-                        SampleRate::Hz48000,
-                        SampleFormat::S16,
-                        ChannelLayout::Stereo,
-                        0,
-                    ),
-                    payload: Bytes::from_static(&[0xfc, 0xff, 0xfe]),
-                })
-                .await
-                .unwrap();
+            send_audio(&publication, 0).await;
         }
         if tracks.video() {
             send_key(&publication).await;
         }
         publication
+    }
+
+    async fn send_audio(publication: &Publication, dts_ns: u64) {
+        publication
+            .send(MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::CodedFrames,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    dts_ns,
+                ),
+                payload: Bytes::from_static(&[0xfc, 0xff, 0xfe]),
+            })
+            .await
+            .unwrap();
     }
 
     async fn send_key(publication: &Publication) {
@@ -610,6 +630,52 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn automatic_discovery_is_per_generation_and_never_delays_explicit_tracks() {
+        for companion in [true, false] {
+            let (mut coordinator, status, _, stream) = setup();
+            let _owner = start_center(&mut coordinator);
+            let publisher =
+                delivering(&coordinator, &status, &stream, TrackSelection::AudioOnly).await;
+            let applied = publisher
+                .observe_tracks()
+                .wait_for(|s| s.audio_sample.is_some())
+                .await
+                .unwrap();
+            let first = Instant::from_std(applied.first_sample_at.unwrap());
+            let auto = coordinator.acquire(&stream, TrackSelection::Auto);
+            tokio::pin!(auto);
+            assert!(poll!(&mut auto).is_pending());
+            let audio = coordinator
+                .acquire(&stream, TrackSelection::AudioOnly)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(Instant::now(), first);
+            tokio::time::advance(DISCOVERY / 2).await;
+            assert!(poll!(&mut auto).is_pending());
+            if companion {
+                send_key(&publisher).await;
+                send_audio(&publisher, 520_000_000).await;
+            }
+            let selected = auto.await.unwrap().unwrap();
+            assert_eq!(selected.key(), audio.key());
+            let elapsed = first.elapsed();
+            if companion {
+                assert_eq!(elapsed, DISCOVERY / 2);
+            } else {
+                assert!(elapsed >= DISCOVERY && elapsed < DISCOVERY + Duration::from_millis(5));
+            }
+            let later = coordinator
+                .acquire(&stream, TrackSelection::Auto)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(later.key(), selected.key());
+            assert_eq!(first.elapsed(), elapsed);
+        }
     }
 
     #[tokio::test(start_paused = true)]

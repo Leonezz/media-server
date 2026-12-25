@@ -16,6 +16,7 @@ use server_utils::{
         PlayIntent, PublishIntent, RequestMeta, RtspRequestLine, authorize_rtsp,
     },
     params::{self, ParamError},
+    playback::LiveSubscription,
 };
 use stream_center::{
     errors::StreamCenterError,
@@ -23,7 +24,7 @@ use stream_center::{
     stream_source::{PlayProtocol, PublishProtocol},
 };
 use stream_types::EndpointInfo;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::Instrument;
 use utils::random::{random_u32, uniform_random_f64};
 use uuid::Uuid;
@@ -77,6 +78,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         };
         let response = match res {
             Ok(resp) => resp,
+            Err(error @ (RtspServerError::PipelineLimit { .. } | RtspServerError::IoError(_)))
+                if request.method() == RtspMethod::Describe =>
+            {
+                return Err(error);
+            }
             Err(error) => self.reject_control(&request, &error)?,
         };
         let starting_play =
@@ -107,6 +113,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             E::Authorization(AuthError::Unavailable { .. })
             | E::StreamCenterError(
                 StreamCenterError::Busy
+                | StreamCenterError::Source(_)
                 | StreamCenterError::DuplicateStream(_)
                 | StreamCenterError::PublicationChanged
                 | StreamCenterError::NegotiationStale,
@@ -242,11 +249,44 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             .await?;
         let stream_id = &description.payload().stream;
         let options = &description.payload().options;
-        let mut media_description = match self
-            .center
-            .describe_layer(stream_id, options.preferred_layer())
-            .await
-        {
+        if description.grant().is_expired() {
+            return Err(AuthError::forbidden("expired grant").into());
+        }
+        let resolved = {
+            let lookup = self.playback.describe(&self.center, stream_id, options);
+            tokio::pin!(lookup);
+            // A cold source can take seconds. Observe disconnects during the
+            // wait, preserving pipelined bytes for the normal ordered driver.
+            let mut scratch = [0u8; 1024];
+            loop {
+                let available = super::TCP_READ_SCRATCH_LEN
+                    .saturating_sub(self.engine.buffered_input_len())
+                    .min(scratch.len());
+                tokio::select! {
+                    biased;
+                    _ = description.grant().expired() => return Err(AuthError::forbidden("expired grant").into()),
+                    _ = super::sleep_until_opt(self.read_eof_deadline) => {
+                        return Ok(rtsp_server_simple_response(RtspStatus::ServiceUnavailable));
+                    }
+                    result = &mut lookup => break result,
+                    // At capacity a one-byte probe distinguishes FIN from overflow.
+                    // Never resume parsing after consuming an over-budget byte.
+                    read = self.reader.read(&mut scratch[..available.max(1)]), if self.read_eof_deadline.is_none() => {
+                        match read? {
+                            0 => self.read_eof_deadline = Some(super::engine_now() + super::HALF_CLOSE_GRACE),
+                            _ if available == 0 => return Err(RtspServerError::PipelineLimit {
+                                limit_bytes: super::TCP_READ_SCRATCH_LEN,
+                            }),
+                            n => self.engine.feed_inbound(&scratch[..n]),
+                        }
+                    }
+                    written = self.writer.write(self.engine.out_buf()), if self.engine.has_pending_outbound() => {
+                        super::advance_tcp_write(&mut self.engine, written?)?;
+                    }
+                }
+            }
+        };
+        let (mut media_description, source) = match resolved {
             Ok(description) => description,
             Err(StreamCenterError::InvalidLayer(_)) => {
                 return Ok(rtsp_server_simple_response(RtspStatus::NotAcceptable));
@@ -291,6 +331,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             )),
             selected_layer: media_description.selected_layer,
             description,
+            source,
         };
         Ok(response)
     }
@@ -391,6 +432,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             negotiation,
             selected_layer,
             description,
+            ..
         } = &self.role
         else {
             return Ok(rtsp_server_simple_response(
@@ -451,7 +493,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         )?;
         request.endpoint = self.endpoint();
         request.attributes = grant.attributes.clone();
-        let subscription = match self.center.subscribe(request).await {
+        let result = tokio::select! {
+            biased;
+            _ = grant.expired() => return Err(AuthError::forbidden("expired grant").into()),
+            result = self.center.subscribe(request) => result,
+        };
+        let subscription = match result {
             Ok(subscription) => subscription,
             Err(err) => {
                 // Busy is retryable with the existing Session ID and SETUP transports.
@@ -467,7 +514,16 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 .await?;
             return Err(AuthError::forbidden("expired grant").into());
         }
-        self.expires_at = grant.expires_at;
+        self.expires_at = description
+            .grant()
+            .expires_at
+            .into_iter()
+            .chain(grant.expires_at)
+            .min();
+        let ActiveRtspRole::Described { source, .. } = &mut self.role else {
+            unreachable!()
+        };
+        let subscription = LiveSubscription::try_new(subscription, source.take())?;
         self.obs
             .on_stream_bound(&subscription.publication().stream_id);
         self.role = ActiveRtspRole::Playing(subscription);

@@ -62,6 +62,7 @@ impl Timeline {
     pub(super) fn new(snapshot: TrackSnapshot) -> Self {
         let applied = AppliedTracks {
             codecs: snapshot.primary_codecs(),
+            first_sample_at: None,
             audio_sample: None,
             video_key: None,
         };
@@ -158,6 +159,9 @@ impl Timeline {
         // The source owns this snapshot. No watch lock on steady-state frames.
         self.applied.codecs = self.snapshot.primary_codecs();
         if self.applied != before {
+            if self.applied.audio_sample.is_some() || self.applied.video_key.is_some() {
+                self.applied.first_sample_at.get_or_insert(now);
+            }
             self.tracks.send_replace(self.applied);
         }
         Ok(FrameUpdate { primary, best })

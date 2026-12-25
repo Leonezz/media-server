@@ -217,6 +217,8 @@ pub struct PrimaryCodecs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppliedTracks {
     pub codecs: PrimaryCodecs,
+    /// First usable sample on this timeline, independent of later track changes.
+    pub first_sample_at: Option<std::time::Instant>,
     pub audio_sample: Option<TrackRevision>,
     pub video_key: Option<TrackRevision>,
 }

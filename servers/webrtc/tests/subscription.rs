@@ -21,6 +21,7 @@ use server_utils::{
         PolicyInput, PublishIntent, RequestMeta, ResourceAction, ResourceIntent, authorize,
     },
     params::parse_playback,
+    playback::{Playback, SourceLease, SourceProvider, SourceReply},
 };
 use stream_center::{
     events::{Publication, PublishRequest, StreamTrackIds},
@@ -210,6 +211,14 @@ async fn start_server_until(
     tx: StreamCenterHandle,
     shutdown: CancellationToken,
 ) -> (WebRtcSignaling, AbortOnDropHandle<()>) {
+    start_with_playback(tx, shutdown, Playback::default()).await
+}
+
+async fn start_with_playback(
+    tx: StreamCenterHandle,
+    shutdown: CancellationToken,
+    playback: Playback,
+) -> (WebRtcSignaling, AbortOnDropHandle<()>) {
     let server = WebRtcServer::new(
         WebRtcServerConfig {
             address: "127.0.0.1".parse().unwrap(),
@@ -223,6 +232,7 @@ async fn start_server_until(
     .prepare()
     .await
     .unwrap();
+    let server = server.with_playback(playback);
     let bus = server.signaling();
     let task = tokio::spawn(async move {
         server.run_until(shutdown).await.unwrap();
@@ -333,19 +343,122 @@ async fn cancelled_setup_releases_a_pending_slot_without_waiting_for_the_source(
     }).await.expect("cancelled setup retained its StreamCenter request");
 }
 
+struct ReservedSource(
+    stream_center::events::PublicationKey,
+    Arc<tokio::sync::Semaphore>,
+    Arc<std::sync::atomic::AtomicUsize>,
+);
+impl SourceProvider for ReservedSource {
+    fn acquire<'a>(
+        &'a self,
+        stream: &'a StreamIdentifier,
+        _: stream_types::TrackSelection,
+    ) -> SourceReply<'a> {
+        assert_eq!(stream, &self.0.stream_id);
+        self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            let permit = self.1.clone().try_acquire_owned().unwrap();
+            Ok(Some(SourceLease::new(self.0.clone(), permit)))
+        })
+    }
+}
+
+#[tokio::test]
+async fn whep_waits_for_the_receivable_tracks_and_answers_only_those_sections() {
+    use stream_types::TrackSelection::{self, AudioOnly, Auto, VideoOnly};
+
+    struct Observe(tokio::sync::mpsc::Sender<TrackSelection>);
+    impl SourceProvider for Observe {
+        fn acquire<'a>(
+            &'a self,
+            _: &'a StreamIdentifier,
+            tracks: TrackSelection,
+        ) -> SourceReply<'a> {
+            self.0.try_send(tracks).unwrap();
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    timeout(Duration::from_secs(5), async {
+        let (tx, _center) = start_center();
+        let publisher = publish_declared(
+            &tx,
+            Some(VideoCodecCommon::VP8),
+            Some(AudioCodecCommon::OPUS),
+            true,
+        )
+        .await;
+        let (send, mut received) = tokio::sync::mpsc::channel(1);
+        let (bus, _server) =
+            start_with_playback(tx, CancellationToken::new(), Playback::new(Observe(send))).await;
+        let both = client_offer(true, true);
+        let audio_only = both.replacen("a=recvonly", "a=sendonly", 1);
+        let video_override = both
+            .replace("t=0 0\r\n", "t=0 0\r\na=sendonly\r\n")
+            .replacen("a=recvonly\r\n", "a=sendrecv\r\n", 1)
+            .replace("a=recvonly\r\n", "");
+        for (offer, query, tracks) in [
+            (client_offer(true, false), None, VideoOnly),
+            (client_offer(false, true), None, AudioOnly),
+            (audio_only.clone(), None, AudioOnly),
+            (video_override, None, VideoOnly),
+            (both.clone(), Some("tracks=audio"), AudioOnly),
+            (both.replace("a=recvonly\r\n", ""), None, Auto),
+        ] {
+            let response = open_play(&bus, play_request(Some(offer), query))
+                .await
+                .unwrap();
+            assert_eq!(received.try_recv().unwrap(), tracks);
+            assert_eq!(response.sdp.contains("m=video 9 "), tracks.video());
+            assert_eq!(response.sdp.contains("m=audio 9 "), tracks.audio());
+            assert!(
+                bus.delete(delete(&response.session_id))
+                    .await
+                    .unwrap()
+                    .deleted
+            );
+        }
+        for query in ["tracks=video", "layer=low"] {
+            assert!(matches!(
+                open_play(&bus, play_request(Some(audio_only.clone()), Some(query))).await,
+                Err(WebRtcSignalingError::BadRequest(_))
+            ));
+            assert!(received.try_recv().is_err());
+        }
+        publisher.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
     timeout(Duration::from_secs(5), async {
         let (tx, _center) = start_center();
-        let _publisher = publish(&tx).await;
-        let (bus, _server) = start_server(tx.clone()).await;
-        for _ in 0..3 {
-            let malformed = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
-            assert!(
-                open_play(&bus, request(Some(malformed.into())))
-                    .await
-                    .is_err()
-            );
+        let publisher = publish(&tx).await;
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let playback = Playback::new(ReservedSource(
+            publisher.key().clone(),
+            slot.clone(),
+            starts.clone(),
+        ));
+        let (bus, _server) =
+            start_with_playback(tx.clone(), CancellationToken::new(), playback).await;
+        for malformed in [
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n".into(),
+            client_offer(true, true) + "a=rtpmap:111 PRIVATE/48000/2\r\n",
+            client_offer(true, true).replace("a=recvonly", "a=sendonly"),
+            client_offer(true, true)
+                .replace("a=recvonly\r\n", "")
+                .replace("t=0 0\r\n", "t=0 0\r\na=sendonly\r\n"),
+        ] {
+            assert!(matches!(
+                open_play(&bus, request(Some(malformed))).await,
+                Err(WebRtcSignalingError::InvalidDescription(_))
+            ));
+            assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(slot.available_permits(), 1);
             assert!(
                 tx.describe(&stream_id())
                     .await
@@ -355,13 +468,25 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
             );
         }
 
+        let incompatible = play_request(Some(client_offer(false, true)), Some("tracks=video"));
+        assert!(matches!(
+            open_play(&bus, incompatible).await,
+            Err(WebRtcSignalingError::BadRequest(_))
+        ));
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
         // Drop the response before the dispatcher starts the abandoned call.
         assert!(open_play(&bus, request(None)).now_or_never().is_none());
         let mut abandoned = bus.play(request(None)).await.unwrap();
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
         let (_reply, lease) = abandoned.take_reply().unwrap();
         wait_for_subscribers(&tx, 1).await;
+        assert_eq!(slot.available_permits(), 0);
         drop((abandoned, lease));
         wait_for_subscribers(&tx, 0).await;
+        while slot.available_permits() == 0 {
+            yield_now().await;
+        }
         for client_offer in [None, Some(client_offer(true, true))] {
             let is_answer = client_offer.is_some();
             let response = open_play(&bus, request(client_offer)).await.unwrap();
@@ -382,8 +507,10 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
                 Some(response.session_id.as_str())
             );
             assert_eq!(sub.attributes.label(), Some("retained"));
+            assert_eq!(slot.available_permits(), 0);
             let deleted = bus.delete(delete(&response.session_id)).await.unwrap();
             assert!(deleted.deleted);
+            assert_eq!(slot.available_permits(), 1);
             assert!(
                 tx.describe(&stream_id())
                     .await

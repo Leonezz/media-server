@@ -1,7 +1,10 @@
 //! RID-driven simulcast, targeted PLI and single-SSRC continuity.
 use super::{
     http::{extract_header, send_http_request, wait_for_session},
-    peer::{establish_ice_dtls_srtp_client, offer_with_fingerprint, parse_answer_ice_and_port},
+    peer::{
+        WHEP_OFFER, establish_ice_dtls_srtp_client, offer_with_fingerprint,
+        parse_answer_ice_and_port,
+    },
     services,
 };
 use tokio::time::Duration;
@@ -316,7 +319,7 @@ pub(super) async fn switch_layers(valid_audio: bool) {
 
     // 3. Connect WHEP subscriber -> verify `urn:ietf:params:whep:ext:core:layer` Link header & default `h` delivery!
     let whep_cert = webrtc_server::cert::ServerCertificate::generate().unwrap();
-    let whep_offer = offer_with_fingerprint(&whep_cert.sha256_fingerprint);
+    let whep_offer = offer_with_fingerprint(&WHEP_OFFER, &whep_cert.sha256_fingerprint);
     let (code, whep_head, whep_ans) = send_http_request(
         http_port,
         "POST",

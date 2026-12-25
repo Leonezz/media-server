@@ -1018,6 +1018,225 @@ fn request_rejections_preserve_the_source_and_hide_credential_data() {
 }
 
 #[tokio::test]
+async fn half_closed_describe_drains_complete_requests_in_order() {
+    let center = spawn_stream_center();
+    let publisher = video_source(&center).await;
+    for (name, status) in [
+        ("missing", RtspStatus::NotFound),
+        ("source", RtspStatus::OK),
+    ] {
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let mut session = RtspSession::new(
+            center.clone(),
+            io,
+            "127.0.0.1:50000".parse().unwrap(),
+            AdmissionService::local_development(),
+        );
+        let pipeline = format!(
+            "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n\
+             DESCRIBE rtsp://127.0.0.1/live/{name} RTSP/1.0\r\nCSeq: 2\r\n\r\n\
+             OPTIONS * RTSP/1.0\r\nCSeq: 3\r\n\r\n"
+        );
+        peer.write_all(pipeline.as_bytes()).await.unwrap();
+        peer.shutdown().await.unwrap();
+        session.run().await.unwrap();
+        drop(session);
+        let mut client = Framed::new(peer, RtspMessageFramed::default());
+        for (cseq, status) in [(1, RtspStatus::OK), (2, status), (3, RtspStatus::OK)] {
+            let Some(Ok(RtspMessage::Response(reply))) = client.next().await else {
+                panic!("missing response for {name} CSeq {cseq}");
+            };
+            assert_eq!(reply.headers().cseq(), Some(cseq));
+            assert_eq!(reply.status(), status);
+        }
+        assert!(client.next().await.is_none());
+    }
+    publisher.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_bounds_cold_lookahead_and_shares_one_fin_deadline() {
+    use server_utils::playback::{SourceProvider, SourceReply};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Stalled(Arc<AtomicUsize>);
+    impl SourceProvider for Stalled {
+        fn acquire<'a>(
+            &'a self,
+            _: &'a StreamIdentifier,
+            _: stream_types::TrackSelection,
+        ) -> SourceReply<'a> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let center = spawn_stream_center();
+    for overflow in [false, true] {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let mut session = RtspSession::new(
+            center.clone(),
+            io,
+            "127.0.0.1:50000".parse().unwrap(),
+            AdmissionService::local_development(),
+        )
+        .with_playback(Playback::new(Stalled(starts.clone())));
+        peer.write_all(b"DESCRIBE rtsp://localhost/live/out RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+            .await
+            .unwrap();
+        if overflow {
+            peer.write_all(&vec![b'x'; TCP_READ_SCRATCH_LEN + 1])
+                .await
+                .unwrap();
+        } else {
+            peer.write_all(b"DESCRIBE rtsp://localhost/live/out RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        peer.shutdown().await.unwrap();
+        let start = engine_now();
+        let result = session.run().await;
+        drop(session);
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+        if overflow {
+            let err = result.unwrap_err();
+            assert!(matches!(
+                err,
+                RtspServerError::PipelineLimit {
+                    limit_bytes: TCP_READ_SCRATCH_LEN
+                }
+            ));
+            assert_eq!(err.reason().code(), "rtsp.pipeline_limit");
+        } else {
+            result.unwrap();
+            assert_eq!(engine_now() - start, HALF_CLOSE_GRACE);
+            let mut client = Framed::new(peer, RtspMessageFramed::default());
+            for cseq in [1, 2] {
+                let Some(Ok(RtspMessage::Response(reply))) = client.next().await else {
+                    panic!("missing response for CSeq {cseq}");
+                };
+                assert_eq!(reply.headers().cseq(), Some(cseq));
+                assert_eq!(reply.status(), RtspStatus::ServiceUnavailable);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn describe_preserves_pipelined_control_in_request_order() {
+    let center = spawn_stream_center();
+    let publisher = video_source(&center).await;
+    let (io, mut peer) = tokio::io::duplex(64 * 1024);
+    let mut session = RtspSession::new(
+        center,
+        io,
+        "127.0.0.1:50000".parse().unwrap(),
+        AdmissionService::local_development(),
+    );
+    let next = b"OPTIONS * RTSP/1.0
+CSeq: 2
+
+";
+    peer.write_all(next).await.unwrap();
+    session
+        .respond(control(RtspMethod::Describe, "source").build().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(session.engine.buffered_input_len(), next.len());
+    session.drain_engine().await.unwrap();
+    session.flush_tcp().await.unwrap();
+    let mut client = Framed::new(peer, RtspMessageFramed::default());
+    for cseq in [1, 2] {
+        let RtspMessage::Response(reply) =
+            tokio::time::timeout(Duration::from_secs(1), client.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected control response")
+        };
+        assert_eq!(reply.headers().cseq(), Some(cseq));
+        assert_eq!(reply.status(), RtspStatus::OK);
+    }
+    session.cleanup_stream_role().await.unwrap();
+    publisher.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn describe_holds_one_source_through_play_and_cannot_renew_its_grant() {
+    use server_utils::{
+        auth::{AuthFuture, AuthRequest, Authenticator, Identity, RequireIdentity},
+        playback::{Playback, SourceLease, SourceProvider, SourceReply},
+    };
+    use std::sync::Arc;
+    use stream_types::TrackSelection;
+    use tokio::sync::Semaphore;
+
+    #[derive(Debug)]
+    struct Limit(tokio::time::Instant);
+    impl Authenticator for Limit {
+        fn authenticate<'a>(&'a self, req: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+            let mut id = Identity::authenticated("tests", "viewer");
+            if req.rtsp.unwrap().method == "DESCRIBE" {
+                id.expires_at = Some(self.0);
+            }
+            Box::pin(async { Ok(id) })
+        }
+    }
+    struct Source(stream_center::events::PublicationKey, Arc<Semaphore>);
+    impl SourceProvider for Source {
+        fn acquire<'a>(
+            &'a self,
+            stream: &'a StreamIdentifier,
+            _: TrackSelection,
+        ) -> SourceReply<'a> {
+            assert_eq!(stream, &self.0.stream_id);
+            Box::pin(async move {
+                Ok(Some(SourceLease::new(
+                    self.0.clone(),
+                    self.1.clone().try_acquire_owned().unwrap(),
+                )))
+            })
+        }
+    }
+    let center = spawn_stream_center();
+    let publisher = video_source(&center).await;
+    let (io, _peer) = tokio::io::duplex(64 * 1024);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let auth = AdmissionService::new(Arc::new(Limit(deadline)), Arc::new(RequireIdentity));
+    let slot = Arc::new(Semaphore::new(1));
+    let mut session =
+        RtspSession::new(center.clone(), io, "127.0.0.1:50000".parse().unwrap(), auth)
+            .with_playback(Playback::new(Source(publisher.key().clone(), slot.clone())));
+    session
+        .respond(control(RtspMethod::Describe, "source").build().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(slot.available_permits(), 0);
+    assert_eq!(
+        center.describe(&test_id()).await.unwrap().subscriber_count,
+        0
+    );
+    session.cleanup_stream_role().await.unwrap();
+    assert_eq!(slot.available_permits(), 1);
+    start_player(&mut session, PLAY_TRANSPORT).await;
+    assert_eq!(session.expires_at, Some(deadline));
+    assert_eq!(slot.available_permits(), 0);
+    assert_eq!(
+        center.describe(&test_id()).await.unwrap().subscriber_count,
+        1
+    );
+    session.cleanup_stream_role().await.unwrap();
+    assert_eq!(slot.available_permits(), 1);
+    publisher.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn expired_describe_during_play_returns_forbidden_and_releases_setup() {
     let center = spawn_stream_center();
     let _source = video_source(&center).await;
