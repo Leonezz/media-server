@@ -211,73 +211,27 @@ impl InspectByteReader {
         }
     }
 
-    fn read_uleb128(&mut self, field: FieldSpec, max_bytes: usize) -> WireCodecResult<u64> {
-        let desc = field.descriptor();
-        let start = self.pos;
-        let mut r = ByteReader::from_slice(&self.root[self.pos..self.limit]);
-        let before = r.remaining();
-        match r.read_uleb128_bounded(max_bytes) {
-            Ok(val) => {
-                let consumed = before - r.remaining();
-                self.pos += consumed;
-                let bits = (consumed * 8) as u32;
-                self.logical_bits += bits;
-                if !self.silent {
-                    let span = BitSpan::from_byte_range(start, self.pos);
-                    self.builder.push_node(
-                        desc,
-                        None,
-                        span,
-                        BitCoding::Leb128,
-                        SyntaxValue::UInt(val),
-                        None,
-                        NodeStatus::Ok,
-                    );
-                }
-                Ok(val)
-            }
-            Err(err) => {
-                let consumed = before - r.remaining();
-                let end = match err {
-                    WireCodecError::UnexpectedEof { .. } => self.limit,
-                    _ => start + consumed,
-                };
-                self.pos = end;
-                self.logical_bits += ((end - start) * 8) as u32;
-                if !self.silent {
-                    let status = match err {
-                        WireCodecError::UnexpectedEof { .. } => NodeStatus::Truncated,
-                        _ => NodeStatus::Invalid,
-                    };
-                    let span = BitSpan::from_byte_range(start, end);
-                    let id = self.builder.push_node(
-                        desc,
-                        None,
-                        span,
-                        BitCoding::Leb128,
-                        SyntaxValue::Incomplete,
-                        None,
-                        status,
-                    );
-                    self.builder.push_diagnostic(id, span, err.to_string());
-                }
-                Err(err)
-            }
-        }
-    }
-
     fn read_mapped_varint<T: InspectLabel, E: From<WireCodecError> + fmt::Display>(
         &mut self,
         field: FieldSpec,
         coding: BitCoding,
-        peek: impl FnOnce(&ByteReader<&[u8]>) -> WireCodecResult<(u64, usize)>,
+        read: impl FnOnce(&mut ByteReader<&[u8]>) -> WireCodecResult<u64>,
         map: impl FnOnce(u64) -> Result<T, E>,
     ) -> Result<T, E> {
         let start = self.pos;
-        let reader = ByteReader::from_slice(&self.root[start..self.limit]);
-        let (val, len) = peek(&reader).map_err(|err| {
+        let mut reader = ByteReader::from_slice(&self.root[start..self.limit]);
+        let raw = read(&mut reader);
+        // The plain reader owns progress. ULEB128 consumes each group whereas
+        // VI64 and QUIC commit only after the complete integer is available.
+        self.pos = self.limit - reader.remaining();
+        self.logical_bits += ((self.pos - start) * 8) as u32;
+        let val = raw.map_err(|err| {
             if !self.silent {
-                let span = BitSpan::from_byte_range(start, self.limit);
+                let (end, status) = match err {
+                    WireCodecError::UnexpectedEof { .. } => (self.limit, NodeStatus::Truncated),
+                    _ => (self.pos, NodeStatus::Invalid),
+                };
+                let span = BitSpan::from_byte_range(start, end);
                 let id = self.builder.push_node(
                     field.descriptor(),
                     None,
@@ -285,14 +239,12 @@ impl InspectByteReader {
                     coding,
                     SyntaxValue::Incomplete,
                     None,
-                    NodeStatus::Truncated,
+                    status,
                 );
                 self.builder.push_diagnostic(id, span, err.to_string());
             }
             E::from(err)
         })?;
-        self.pos += len;
-        self.logical_bits += (len * 8) as u32;
         let result = map(val);
         if self.silent {
             return result;
@@ -581,4 +533,27 @@ impl InspectByteReader {
         }
         Ok(())
     }
+}
+
+#[test]
+fn optional_subtrees_stop_building_when_the_parent_omits_output() {
+    #[derive(crate::WireSchema)]
+    #[wire_transient(byte)]
+    struct Record;
+
+    let bytes = Bytes::from_static(&[7, 8]);
+    let mut plain = ByteReader::from_bytes(bytes.clone());
+    plain.mount_subtree_with(0, || panic!("plain parser built an inspection"));
+    let mut traced = InspectByteReader::new_root(Record::SCHEMA.root, bytes);
+    traced.silent = true;
+    assert_eq!(traced.u8(Record::F.byte).unwrap(), 7);
+    traced.mount_subtree_with(0, || panic!("folded range built an inspection"));
+    traced.silent = false;
+    traced.builder.omit_output();
+    assert_eq!(traced.u8(Record::F.byte).unwrap(), 8);
+    traced.mount_subtree_with(1, || panic!("exhausted parent built an inspection"));
+    assert_eq!(traced.remaining(), 0);
+    let report = traced.finish(Ok::<_, WireCodecError>(()));
+    assert!(report.parsed.is_ok());
+    assert!(report.tree.coverage().budget_exhausted);
 }

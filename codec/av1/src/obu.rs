@@ -570,8 +570,9 @@ impl Av1Obu {
         let f = &Self::F;
         let header = c.scope(f.header, Av1ObuHeader::decode_wire)?;
         let size = if header.has_size_field {
-            let raw = c.uleb128_bounded(f.obu_size, 8)?;
-            u32::try_from(raw).map_err(|_| Av1CodecError::InvalidObuSizeOverflow(raw))? as usize
+            c.try_map_uleb128_bounded(f.obu_size, 8, |raw| {
+                u32::try_from(raw).map_err(|_| Av1CodecError::InvalidObuSizeOverflow(raw))
+            })? as usize
         } else {
             c.remaining()
         };
@@ -592,6 +593,14 @@ impl Av1Obu {
     fn decode_framing<C: ByteCursor>(c: &mut C) -> Av1CodecResult<Self> {
         let (header, size) = Self::envelope(c)?;
         let payload = c.bytes(Self::payload_field(header.obu_type), size)?;
+        if C::TRACING && header.obu_type == Av1ObuType::Metadata {
+            // The optional interpretation owns its own diagnostics. A broken
+            // metadata OBU must not hide the following frame or change framing.
+            let start = c.current_byte_offset() - size;
+            c.mount_subtree_with(start as u32, || {
+                crate::metadata::inspect(payload.clone()).tree
+            });
+        }
         Ok(Self { header, payload })
     }
 

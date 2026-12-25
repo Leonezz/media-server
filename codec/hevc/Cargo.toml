@@ -20,4 +20,5 @@ thiserror = { workspace = true }
 tokio-util = { workspace = true }
 
 codec-h26x = { workspace = true }
+codec-video-metadata = { workspace = true }
 wire-codec = { workspace = true }

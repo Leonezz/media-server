@@ -309,6 +309,25 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
         )
     }
 
+    fn bit_range(&mut self, field: FieldSpec, count: u32) -> WireCodecResult<()> {
+        let ((), span) = self.read_spanned(field, BitCoding::Blob, |s| s.skip_bits(count))?;
+        if !self.silent {
+            self.builder.push_node(
+                field.descriptor(),
+                None,
+                span,
+                BitCoding::Blob,
+                SyntaxValue::BytesRange {
+                    start: span.start.byte,
+                    len: span.byte_range().len() as u32,
+                },
+                None,
+                NodeStatus::Ok,
+            );
+        }
+        Ok(())
+    }
+
     fn u8_bits(&mut self, field: FieldSpec, count: u32) -> WireCodecResult<u8> {
         self.trace_primitive(
             field,

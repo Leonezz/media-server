@@ -40,6 +40,18 @@ documents! {
         Some("https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf")),
     (ETSI_TS_103_420_V121, Etsi, Specification, "ETSI TS 103 420", "V1.2.1", "Backwards-compatible object audio carriage using Enhanced AC-3",
         Some("https://www.etsi.org/deliver/etsi_TS/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf")),
+    // ATSC A/341:2024-04 §6.3.2.2.2 identifies CTA-861-H Annex S.2 and S.3
+    // as the registered message syntax and semantics for ST 2094-40.
+    (CTA_861_H, Other("CTA"), Specification, "CTA-861-H", "2020-12", "A DTV Profile for Uncompressed High Speed Digital Interfaces",
+        None),
+    (SMPTE_ST_2094_40_2020, Other("SMPTE"), Specification, "SMPTE ST 2094-40", "2020", "Dynamic Metadata for Color Volume Transformation – Application #4",
+        Some("https://pub.smpte.org/doc/st2094-40/20200409-pub/st2094-40-2020.pdf")),
+    (DOVI_AV1_3_5, Other("dovi_tool"), ReferenceImplementation, "dolby_vision/src/av1/mod.rs", "3.5.0", "Dolby Vision RPU carriage in AV1 registered metadata",
+        Some("https://github.com/quietvoid/dovi_tool/blob/9c1340cf026e2aabe6df20520d86622f9d791c64/dolby_vision/src/av1/mod.rs")),
+    (DOVI_EMDF_3_5, Other("dovi_tool"), ReferenceImplementation, "dolby_vision/src/av1/emdf.rs", "3.5.0", "EMDF payload and framing for Dolby Vision in AV1",
+        Some("https://github.com/quietvoid/dovi_tool/blob/9c1340cf026e2aabe6df20520d86622f9d791c64/dolby_vision/src/av1/emdf.rs")),
+    (DOVI_RPU_HEADER_3_5, Other("dovi_tool"), ReferenceImplementation, "dolby_vision/src/rpu/rpu_data_header.rs", "3.5.0", "Dolby Vision RPU data header",
+        Some("https://github.com/quietvoid/dovi_tool/blob/9c1340cf026e2aabe6df20520d86622f9d791c64/dolby_vision/src/rpu/rpu_data_header.rs")),
     (SMPTE_RDD_36_2015, Other("SMPTE"), Specification, "SMPTE RDD 36", "2015", "Apple ProRes Bitstream Syntax and Decoding Process",
         Some("https://pub.smpte.org/doc/rdd36/20151026-pub/rdd36-2015.pdf")),
     (ISO_11172_3_1993, IsoIec, Specification, "ISO/IEC 11172-3", "1993", "Coding of moving pictures and associated audio for digital storage media at up to about 1,5 Mbit/s — Part 3: Audio",

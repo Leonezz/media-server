@@ -155,13 +155,13 @@ struct Aud;
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
     reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
 )]
-#[wire_transient(
+#[wire_opaque(
     payload_bytes,
     doc = "Unparsed byte-aligned remainder of an SEI payload.",
     syntax = "Annex D.1",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax)
 )]
-#[wire_transient(
+#[wire_opaque(
     payload_bits,
     doc = "Unparsed sub-byte bits remaining before byte alignment inside an SEI payload.",
     syntax = "Annex D.1",
@@ -200,7 +200,7 @@ struct Aud;
     doc = "Missing SPS timing context for buffering_period (type 0) or pic_timing (type 1).",
     note = "Derived from payload_type and caller-supplied active SPS VUI/HRD parameters; occupies zero wire bits."
 )]
-#[wire_transient(
+#[wire_opaque(
     user_data_payload_byte,
     doc = "Opaque payload bytes remaining in a registered T.35 (type 4) or unregistered (type 5) user-data SEI message.",
     syntax = "Annex D.1",
@@ -455,7 +455,7 @@ fn payload(
 ) -> WireCodecResult<()> {
     let start = c.logical_bits_read();
     let parsed = match kind {
-        4 => user_data::registered(c).map(|_| false),
+        4 => codec_video_metadata::registered(c).map(|_| false),
         5 => user_data::unregistered(c, size).map(|_| false),
         137 | 144 => hdr(c, kind).map(|_| false),
         _ => decode(c, kind),
@@ -940,6 +940,47 @@ mod tests {
     }
 
     #[test]
+    fn truncated_dynamic_hdr_stops_before_the_next_sei_even_if_the_next_byte_fits() {
+        let data = [
+            0xb5, 0, 0x3c, 0, 1, 4, 1, 0x40, 0, 0x1f, 0x41, 0x86, 0xa0, 0x9c, 0x40, 0x3a, 0x98,
+            0x13, 0x88, 8, 0x28, 0x2e, 0xe2, 0xfa, 0x71, 0, 0x40, 0x4c, 0x80, 0xe1, 8, 0xc8, 0x96,
+            0x24, 0,
+        ];
+        for end in 6..=data.len() {
+            let mut raw = vec![4, end as u8];
+            raw.extend_from_slice(&data[..end]);
+            raw.extend([144, 4, 3, 0xe8, 1, 0x90, 0x80]);
+            let tree = inspect_sei(&raw);
+            let message = node(&tree, "message[0]");
+            assert_eq!(message.span.end, BitPos::from_byte(2 + end));
+            if end == data.len() {
+                assert!(tree.diagnostics.is_empty() && !tree.is_partial());
+                let knee = node(
+                    &tree,
+                    "message[0].payload.hdr10_plus.mapping[0].knee_point_x",
+                );
+                assert_eq!(knee.value, SyntaxValue::UInt(800));
+                assert_eq!(knee.span.start, BitPos::new(29, 2));
+                assert!(
+                    matches!(tree.node_at_bit(knee.span.start),BitHit::Node(id) if id == knee.id)
+                );
+            } else {
+                assert_eq!(message.status, NodeStatus::Truncated, "{end}");
+                assert!(
+                    tree.diagnostics
+                        .iter()
+                        .all(|d| d.span.end <= message.span.end)
+                );
+            }
+            assert_eq!(
+                node(&tree, "message[1].payload.max_content_light_level").value,
+                SyntaxValue::UInt(1000)
+            );
+            assert_eq!(node(&tree, "message[1]").status, NodeStatus::Ok);
+        }
+    }
+
+    #[test]
     fn registered_captions_are_identified_and_bound_to_their_own_message() {
         let mut rbsp = vec![];
         for (provider, count) in [(0x31, 1), (0x31, 2), (0x3c, 1)] {
@@ -970,10 +1011,14 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
+            node(&tree, "message[2].payload.provider_oriented_code").value,
+            SyntaxValue::UInt(u16::from_be_bytes(*b"GA").into())
+        );
+        assert_eq!(
             node(&tree, "message[2].payload.user_data_payload_byte")
                 .span
                 .byte_range(),
-            37..48
+            39..48
         );
     }
 

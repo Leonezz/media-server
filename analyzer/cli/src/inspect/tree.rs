@@ -106,6 +106,7 @@ impl<'a> Output<'a> {
             .collect::<Vec<_>>();
         self.trees.push(json!({"tree":id,"layer":layer,"attachment":attachment,
             "nodes":tree.nodes.len(),"omitted_ranges":coverage.omitted_ranges,
+            "opaque_ranges":coverage.opaque_ranges,
             "omitted_entries":coverage.omitted_entries,"budget_exhausted":coverage.budget_exhausted,
             "root_ok":coverage.root_ok,"diagnostics":diagnostics,"diagnostic_count":tree.diagnostics.len(),
             "ebsp_escapes":tree.ebsp_escapes}));
@@ -113,6 +114,7 @@ impl<'a> Output<'a> {
             self.report.partial(
                 json!({"code":if coverage.budget_exhausted {"budget_exceeded"}
                 else if !coverage.root_ok || !tree.diagnostics.is_empty() {"syntax_diagnostic"}
+                else if coverage.opaque_ranges > 0 {"opaque_payload"}
                 else {"omitted_ranges"},"tree":id}),
             );
         }
@@ -231,7 +233,7 @@ fn node_row(tree: &SyntaxTree, id: usize, n: &SyntaxNode, base: Option<usize>) -
     json!({"tree":id, "node":n.id.0, "parent":n.parent.map(|v|v.0),
         "depth":n.depth,"path":tree.logical_node_path(n.id),"name":n.name(),"index":n.index,
         "type":kind,"value":value,"coding":format!("{:?}",n.coding),
-        "status":format!("{:?}",n.status),"unit":n.unit(),"span":span(n.span,base)})
+        "status":format!("{:?}",n.status),"opaque":n.is_opaque(),"unit":n.unit(),"span":span(n.span,base)})
 }
 
 fn span(bits: BitSpan, base: Option<usize>) -> Value {

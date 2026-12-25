@@ -272,3 +272,32 @@ fn mount_subtree_preserves_preorder_ancestors_and_shifted_offsets() {
     ));
     assert_eq!(parent.find_by_path("profile").unwrap().id, NodeId(4));
 }
+
+#[test]
+fn opaque_ranges_preserve_physical_ownership_without_claiming_interpretation() {
+    #[derive(crate::WireSchema)]
+    #[wire_transient(identifier)]
+    #[wire_opaque(extension)]
+    struct Envelope;
+    for (raw, count) in [(b"A".as_slice(), 0), (b"ABC", 1)] {
+        let mut c = InspectByteReader::new_root(Envelope::SCHEMA.root, Bytes::from_static(raw));
+        assert_eq!(c.u8(Envelope::F.identifier).unwrap(), b'A');
+        let extension = c.remaining_bytes(Envelope::F.extension);
+        let report = c.finish(Ok::<_, WireCodecError>(extension));
+        assert_eq!(&report.parsed.unwrap()[..], &raw[1..]);
+        let tree = report.tree;
+        let summary = tree.coverage();
+        assert!(summary.root_ok && tree.diagnostics.is_empty());
+        assert_eq!(summary.opaque_ranges, count);
+        assert_eq!(summary.is_partial(), count == 1);
+        assert_eq!(tree.is_partial(), summary.is_partial());
+        assert!(!summary.budget_exhausted && !tree.has_omitted_ranges());
+        if count == 1 {
+            let n = tree.find_by_path("extension").unwrap();
+            assert!(n.is_opaque());
+            assert_eq!(n.span.start, BitPos::new(1, 0));
+            assert_eq!(n.span.effective_bits, 16);
+            assert!(matches!(tree.node_at_bit(BitPos::new(2,7)), BitHit::Node(id) if id == n.id));
+        }
+    }
+}

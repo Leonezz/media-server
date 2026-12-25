@@ -18,4 +18,5 @@ media-standards = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 thiserror = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"] }
+codec-video-metadata = { workspace = true }
 wire-codec = { workspace = true }

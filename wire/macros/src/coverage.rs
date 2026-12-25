@@ -21,6 +21,7 @@ struct Inventory {
     summaries: usize,
     stored: usize,
     transient: usize,
+    opaque: usize,
     scopes: usize,
     computed: usize,
     problems: Vec<String>,
@@ -125,6 +126,7 @@ impl Inventory {
                 match field.role {
                     ItemRole::Stored => self.stored += 1,
                     ItemRole::Transient => self.transient += 1,
+                    ItemRole::Opaque => self.opaque += 1,
                     ItemRole::Scope => self.scopes += 1,
                     ItemRole::Computed => self.computed += 1,
                 }
@@ -183,6 +185,7 @@ fn audit_distinguishes_local_metadata_from_missing_evidence() {
         #[wire(spec = A, syntax = "3")]
         #[wire_computed(diagnostic, local, doc = "Reports the missing input.")]
         #[wire_transient(id, doc = "Selects the record type.")]
+        #[wire_opaque(tail, doc = "Uninterpreted extension bytes.")]
         #[wire_transient(extra, direct_only, spec = B, doc = "Indicates an extended header.")]
         struct Header;
 
@@ -199,7 +202,8 @@ fn audit_distinguishes_local_metadata_from_missing_evidence() {
     let mut audit = Inventory::default();
     audit.items(Path::new("example.rs"), &file.items);
     assert_eq!((audit.roots, audit.local_roots), (3, 1));
-    assert_eq!((audit.direct, audit.inherited, audit.local), (2, 1, 1));
+    assert_eq!((audit.direct, audit.inherited, audit.local), (2, 2, 1));
+    assert_eq!(audit.opaque, 1);
     assert_eq!(audit.problems.len(), 1);
     assert!(audit.problems[0].contains("Incomplete.code has no source"));
 }
@@ -285,7 +289,7 @@ fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
             let mut inventory = Inventory::default();
             inventory.directory(&dir.join("src"));
             eprintln!(
-                "{name}: {} schemas ({} local), {} fields ({} direct, {} inherited, {} local), {} summaries ({} stored, {} transient, {} scopes, {} computed)",
+                "{name}: {} schemas ({} local), {} fields ({} direct, {} inherited, {} local), {} summaries ({} stored, {} transient, {} opaque, {} scopes, {} computed)",
                 inventory.roots,
                 inventory.local_roots,
                 inventory.fields,
@@ -295,6 +299,7 @@ fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
                 inventory.summaries,
                 inventory.stored,
                 inventory.transient,
+                inventory.opaque,
                 inventory.scopes,
                 inventory.computed,
             );

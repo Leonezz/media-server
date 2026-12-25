@@ -150,6 +150,54 @@ mod tests {
     }
 
     #[test]
+    fn dolby_rpu_requires_the_transport_and_prefix_and_preserves_escaped_tail_positions() {
+        use wire_codec::{BitHit, SyntaxValue};
+        for (ty, second, prefix, matched) in [
+            (0x7c, 1, 0x19, true),
+            (0x7c, 1, 0x18, false),
+            (0x7c, 2, 0x19, false),
+            (0x7c, 9, 0x19, false),
+            (0x7e, 1, 0x19, false),
+        ] {
+            let data = [ty, second, prefix, 8, 9, 8, 0x40, 0, 0, 3, 1, 0x80];
+            let report = HevcNalUnit::inspect_slice(&data);
+            assert_eq!(
+                report.parsed.unwrap(),
+                HevcNalUnit::decode_exact(&data[..]).unwrap()
+            );
+            let tree = report.tree;
+            assert!(tree.diagnostics.is_empty() && tree.coverage().root_ok);
+            assert_eq!(tree.coverage().opaque_ranges, 1);
+            let payload = tree.find_by_path("ebsp_payload").unwrap();
+            let expected = if matched {
+                HevcNalUnit::F.payload
+            } else {
+                HevcNalUnit::F.unspecified_payload
+            };
+            assert_eq!(payload.semantics().field.key, expected.descriptor().key);
+            assert_eq!(payload.is_opaque(), !matched);
+            let kind = tree.find_by_path("rpu_type");
+            assert_eq!(kind.is_some(), matched);
+            if let Some(kind) = kind {
+                assert_eq!(kind.value, SyntaxValue::UInt(2));
+                assert_eq!(kind.span.start, BitPos::from_byte(3));
+                assert_eq!(tree.ebsp_escapes, vec![9]);
+                assert!(matches!(
+                    tree.node_at_bit(BitPos::new(9, 0)),
+                    BitHit::EmulationPreventionByte { byte: 9, .. }
+                ));
+                let rest = tree.find_by_path("rpu_payload_and_trailer").unwrap();
+                assert_eq!(rest.span.start, BitPos::new(6, 2));
+                assert_eq!(rest.span.end, BitPos::from_byte(data.len()));
+                assert_eq!(rest.span.effective_bits, 38);
+                assert!(
+                    matches!(tree.node_at_bit(BitPos::new(6,2)),BitHit::Node(id) if id==rest.id)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_hevc_nalu_header_and_forbidden_zero_and_temporal_id_validation() {
         let hdr = HevcNaluHeader::try_from([0x40, 0x01]).unwrap();
         assert_eq!(hdr.nal_unit_type, HevcNaluType::VpsNut);

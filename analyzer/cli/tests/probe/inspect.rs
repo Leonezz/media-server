@@ -283,3 +283,76 @@ fn indexed_paths_replay_folded_groups_without_guessing_a_byte() {
     assert_eq!(diff["data"]["counts"]["equal"], 1);
     assert_eq!(diff["data"]["rows"][0]["left"]["span"], value["span"]);
 }
+
+#[test]
+fn hdr_inspection_distinguishes_unknown_content_and_broken_syntax_from_framing() {
+    // Insert complete metadata OBUs after the first sequence header of this
+    // IVF sample. The last CLL message remains readable in every case.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hdr.ivf");
+    let original = include_bytes!("../../../decode/tests/av1-10.ivf");
+    let cll = [0x2a, 6, 1, 3, 0xe8, 1, 0x90, 0x80];
+    for (prefix, reason) in [
+        (&[][..], None),
+        (&[0x2a, 1, 5], Some("syntax_diagnostic")),
+        (&[0x2a, 2, 5, 0], Some("syntax_diagnostic")),
+        (
+            &[0x2a, 6, 4, 0xff, 0x42, 0xfc, 0x12, 0x80],
+            Some("opaque_payload"),
+        ),
+        (
+            &[0x2a, 8, 4, 0xb5, 0, 0x3c, 0, 1, 4, 0x80],
+            Some("syntax_diagnostic"),
+        ),
+    ] {
+        let mut file = original.to_vec();
+        let size = u32::from_le_bytes(file[32..36].try_into().unwrap());
+        let added = (prefix.len() + cll.len()) as u32;
+        file[32..36].copy_from_slice(&(size + added).to_le_bytes());
+        file.splice(58..58, prefix.iter().chain(&cll).copied());
+        std::fs::write(&path, file).unwrap();
+        let result = json_status(
+            &[
+                "inspect",
+                path.to_str().unwrap(),
+                "--record",
+                "0",
+                "--layer",
+                "unit",
+                "--require-complete",
+            ],
+            if reason.is_some() { 5 } else { 0 },
+        );
+        let rows = result["data"]["rows"].as_array().unwrap();
+        let node = rows.iter().find(|r| r["name"] == "max_cll").unwrap();
+        assert_eq!(node["value"], 1000);
+        assert_eq!(node["unit"], "cd/m²");
+        let start = (58 + prefix.len() + 3) * 8;
+        assert_eq!(node["span"]["media_bits"], json!([start, start + 16]));
+        assert_eq!(node["opaque"], false);
+        if let Some(reason) = reason {
+            assert_eq!(result["diagnostics"][0]["code"], reason);
+            if reason == "opaque_payload" {
+                let raw = rows.iter().find(|r| r["opaque"] == true).unwrap();
+                assert_eq!(raw["span"]["effective_bits"], 16);
+                let tree = &result["data"]["trees"][raw["tree"].as_u64().unwrap() as usize];
+                assert_eq!(tree["opaque_ranges"], 1);
+                assert_eq!(tree["root_ok"], true);
+                assert_eq!(tree["omitted_ranges"], 0);
+                assert_eq!(tree["budget_exhausted"], false);
+            } else {
+                let (name, status) = match prefix {
+                    [0x2a, 1, 5] => ("trailing_one_bit", "Truncated"),
+                    [0x2a, 2, 5, 0] => ("trailing_one_bit", "Invalid"),
+                    _ => ("application_version", "Truncated"),
+                };
+                assert!(
+                    rows.iter()
+                        .any(|r| r["name"] == name && r["status"] == status)
+                );
+            }
+        } else {
+            assert!(result["diagnostics"].as_array().unwrap().is_empty());
+        }
+    }
+}

@@ -131,6 +131,7 @@ pub(super) fn render_syntax_row(
         ));
     }
     let role_color = match node.role() {
+        FieldRole::Opaque => colors::warning(),
         FieldRole::Transient => colors::text_muted(),
         FieldRole::Computed => colors::config(),
         _ => colors::text_primary(),

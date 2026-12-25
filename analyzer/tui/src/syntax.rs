@@ -7,7 +7,7 @@ use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph}
 
 use analyzer_app::{AppCommand, SessionState, SyntaxRow, SyntaxScope};
 use analyzer_core::{ByteBacking, InspectView, PayloadKind};
-use wire_codec::{BitPos, NodeId, NodeStatus, SyntaxNode, SyntaxValue};
+use wire_codec::{BitPos, Coverage, NodeId, NodeStatus, SyntaxNode, SyntaxValue};
 
 use crate::ui::{ACCENT, DIM, SELECTED, WARNING, clean, panel};
 
@@ -74,7 +74,7 @@ struct Outline {
     cursor: Option<usize>,
     first: usize,
     page: usize,
-    omitted: u64,
+    coverage: Coverage,
     attachment: usize,
 }
 
@@ -104,7 +104,7 @@ impl Outline {
             || self.pending.is_some_and(|id| !tab.unit_loading(id))
         {
             if changed {
-                self.omitted = view.tree.coverage().omitted_entries;
+                self.coverage = view.tree.coverage();
             }
             self.owner = owner;
             self.scope = tab.syntax_scope;
@@ -224,8 +224,11 @@ impl Outline {
             if view.tree.output_budget_exhausted || view.expansion_limited() {
                 title += " · limited";
             }
-            if self.omitted != 0 {
-                title += &format!(" · {} omitted", self.omitted);
+            if self.coverage.omitted_entries != 0 {
+                title += &format!(" · {} omitted", self.coverage.omitted_entries);
+            }
+            if self.coverage.opaque_ranges != 0 {
+                title += &format!(" · {} opaque", self.coverage.opaque_ranges);
             }
         }
         let area = panel(frame, area, &title, focused);
@@ -397,6 +400,9 @@ fn tree_line(
 }
 
 fn value(view: &InspectView, node: &SyntaxNode) -> String {
+    if node.is_opaque() {
+        return format!("{} bits (opaque)", node.span.effective_bits);
+    }
     match &node.value {
         SyntaxValue::Text(_)
             if view.payload_kind == PayloadKind::TextUtf8

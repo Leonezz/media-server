@@ -151,6 +151,13 @@ impl SyntaxNode {
         self.desc.role
     }
 
+    /// Only a nonempty uninterpreted range makes coverage partial. An empty
+    /// extension or a field that failed before reading any data owns no bits.
+    #[inline]
+    pub const fn is_opaque(&self) -> bool {
+        matches!(self.role(), FieldRole::Opaque) && self.span.effective_bits > 0
+    }
+
     #[inline]
     pub const fn display_hint(&self) -> DisplayHint {
         self.desc.display
@@ -241,6 +248,8 @@ pub struct Coverage {
     pub omitted_entries: u64,
     /// Number of unexpanded [`SyntaxValue::OmittedRange`] nodes.
     pub omitted_ranges: usize,
+    /// Number of populated fields whose internal syntax was left uninterpreted.
+    pub opaque_ranges: usize,
     /// Output hit a syntax tree safety budget.
     pub budget_exhausted: bool,
     /// The root node reports [`NodeStatus::Ok`], i.e. the record decoded without error.
@@ -250,7 +259,7 @@ pub struct Coverage {
 impl Coverage {
     #[inline]
     pub const fn is_partial(&self) -> bool {
-        self.budget_exhausted || self.omitted_ranges > 0
+        self.budget_exhausted || self.omitted_ranges > 0 || self.opaque_ranges > 0
     }
 }
 
@@ -310,12 +319,13 @@ impl SyntaxTree {
         !self.omitted_ranges().is_empty()
     }
 
-    /// Summarize omitted ranges, budget state and root decode status in one pass.
+    /// Summarize pagination, uninterpreted data, budget state and root decode status.
     pub fn coverage(&self) -> Coverage {
         let omitted = self.omitted_ranges();
         Coverage {
             omitted_entries: omitted.iter().map(|n| omitted_len(n)).sum(),
             omitted_ranges: omitted.len(),
+            opaque_ranges: self.nodes.iter().filter(|n| n.is_opaque()).count(),
             budget_exhausted: self.output_budget_exhausted,
             root_ok: self.root().is_some_and(|r| r.status == NodeStatus::Ok),
         }
@@ -332,10 +342,12 @@ impl SyntaxTree {
         self.omitted_ranges().into_iter().map(omitted_len).sum()
     }
 
-    /// True when this tree omits content due to either table pagination or an output budget.
+    /// True for folded ranges, uninterpreted syntax or a limited inspection.
     #[inline]
     pub fn is_partial(&self) -> bool {
-        self.output_budget_exhausted || self.has_omitted_ranges()
+        self.output_budget_exhausted
+            || self.nodes.iter().any(SyntaxNode::is_opaque)
+            || self.has_omitted_ranges()
     }
 
     /// Reverse hit-test: locate the deepest leaf node (or `0x03` escape byte) owning `pos`.
@@ -621,6 +633,8 @@ impl fmt::Display for SyntaxTree {
             }
             if node.desc.role == FieldRole::Transient {
                 f.write_str(" [transient]")?;
+            } else if node.is_opaque() {
+                f.write_str(" [opaque]")?;
             }
             if node.status != NodeStatus::Ok {
                 write!(f, " [{:?}]", node.status)?;

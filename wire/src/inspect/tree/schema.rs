@@ -15,6 +15,9 @@ pub enum FieldRole {
     /// Present on the wire (e.g. presence flag, sync code, reserved/padding bits, length prefix)
     /// and captured in [`SyntaxTree`](super::SyntaxTree), but not stored on the domain `struct`.
     Transient,
+    /// The syntax owner preserved this range without interpreting its contents.
+    /// Use only on the uninterpreted leaf, never on a wrapper for a subgrammar.
+    Opaque,
     /// Structural grouping scope enclosing child fields.
     Scope,
     /// Zero-bit derived metadata computed from decoded fields (e.g. `cropped_resolution`).
@@ -51,7 +54,7 @@ pub struct FieldDescriptor {
     pub owner: Option<&'static FieldDescriptor>,
 }
 
-/// Strongly-typed 8-byte leaf field handle (`Stored` or `Transient`), banning ad-hoc string literals.
+/// Strongly-typed 8-byte leaf field handle (`Stored`, `Transient` or `Opaque`), banning ad-hoc string literals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FieldSpec(&'static FieldDescriptor);
 
