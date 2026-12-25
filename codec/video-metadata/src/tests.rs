@@ -168,13 +168,87 @@ fn known_applications_are_bounded_and_future_versions_do_not_use_the_v1_layout()
     );
 }
 
+const EMDF: [u8; 22] = [
+    0xb5, 0, 0x3b, 0, 0, 8, 0, 0x37, 0xcd, 8, 0x21, 0, 0x80, 0x90, 0x84, 0, 0, 0, 0x18, 0, 0x20, 7,
+];
+
+#[test]
+fn emdf_rejects_the_whole_integer_or_the_offending_continuation_bit() {
+    let mut zero = EMDF;
+    zero[10] = 0x20;
+    assert!(matches!(
+        registered(&mut MsbBitReader::new(&zero)),
+        Err(WireCodecError::ValueOutOfRange {
+            value: 0,
+            min: 6,
+            max: 512
+        })
+    ));
+    let tree = inspect(&zero);
+    let size = tree.find_by_path("emdf_payload_size").unwrap();
+    assert_eq!(size.status, NodeStatus::Invalid);
+    assert_eq!(
+        (size.span.start, size.span.end),
+        (BitPos::new(10, 3), BitPos::new(11, 4))
+    );
+    for field in ["value", "read_more"] {
+        let node = tree
+            .find_by_path(&format!("emdf_payload_size.group[0].{field}"))
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Ok);
+    }
+    assert!(
+        tree.diagnostics
+            .iter()
+            .any(|d| d.node_id == size.id && d.span == size.span)
+    );
+
+    let mut id = EMDF;
+    id[9] ^= 8;
+    assert!(matches!(
+        registered(&mut MsbBitReader::new(&id)),
+        Err(WireCodecError::ValueOutOfRange {
+            value: 224,
+            min: 225,
+            max: 225
+        })
+    ));
+    let tree = inspect(&id);
+    let field = tree.find_by_path("emdf_payload_id_ext").unwrap();
+    assert_eq!(field.status, NodeStatus::Invalid);
+    assert_eq!(
+        (field.span.start, field.span.end),
+        (BitPos::new(8, 2), BitPos::new(9, 6))
+    );
+    for group in 0..=1 {
+        let flag = tree
+            .find_by_path(&format!("emdf_payload_id_ext.group[{group}].read_more"))
+            .unwrap();
+        assert_eq!(flag.status, NodeStatus::Ok);
+    }
+
+    let mut continuation = EMDF;
+    continuation[9] |= 4;
+    let tree = inspect(&continuation);
+    let flag = tree
+        .find_by_path("emdf_payload_id_ext.group[1].read_more")
+        .unwrap();
+    assert_eq!(flag.status, NodeStatus::Invalid);
+    assert_eq!(
+        (flag.span.start, flag.span.end),
+        (BitPos::new(9, 5), BitPos::new(9, 6))
+    );
+    assert!(
+        tree.diagnostics
+            .iter()
+            .any(|d| d.node_id == flag.id && d.span == flag.span)
+    );
+}
+
 #[test]
 fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
     // Same synthetic RPU in an unaligned EMDF payload and an escaped NAL.
-    let t35 = [
-        0xb5, 0, 0x3b, 0, 0, 8, 0, 0x37, 0xcd, 8, 0x21, 0, 0x80, 0x90, 0x84, 0, 0, 0, 0x18, 0,
-        0x20, 7,
-    ];
+    let t35 = EMDF;
     let nalu = [0x19, 8, 9, 8, 0x40, 0, 0, 3, 1, 0x80];
     let header = dovi::RpuHeader::Vdr {
         rpu_format: 18,

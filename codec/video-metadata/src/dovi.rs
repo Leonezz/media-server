@@ -37,7 +37,7 @@ use wire_codec::{
     spec = media_standards::DOVI_EMDF_3_5,
     doc = "Five-bit payload identifier. The escape value 31 introduces an extension."
 )]
-#[wire_scope(
+#[wire_transient(
     emdf_payload_id_ext,
     spec = media_standards::DOVI_EMDF_3_5,
     doc = "Variable-length identifier extension, 225 for a Dolby Vision RPU."
@@ -67,7 +67,7 @@ use wire_codec::{
     spec = media_standards::DOVI_EMDF_3_5,
     doc = "Indicates whether an unknown payload may be discarded."
 )]
-#[wire_scope(
+#[wire_transient(
     emdf_payload_size,
     unit = "bytes",
     spec = media_standards::DOVI_EMDF_3_5,
@@ -225,16 +225,37 @@ pub fn inspect_nalu(ebsp: &[u8]) -> InspectReport<RpuHeader, WireCodecError> {
 
 // In the specified EMDF profile both variable fields fit in two groups.
 // Reject a continuation at the second flag, before it could consume the RPU.
-fn variable(c: &mut impl BitCursor, width: u32, min: u32, max: u32) -> WireCodecResult<u32> {
+fn variable(
+    c: &mut impl BitCursor,
+    field: FieldSpec,
+    width: u32,
+    min: u32,
+    max: u32,
+) -> WireCodecResult<u32> {
+    let value = c.scope(field, |c| groups(c, width))?;
+    if !(min..=max).contains(&value) {
+        return Err(c.field_error(
+            field,
+            WireCodecError::ValueOutOfRange {
+                value: value.into(),
+                min: min.into(),
+                max: max.into(),
+            },
+        ));
+    }
+    Ok(value)
+}
+
+fn groups(c: &mut impl BitCursor, width: u32) -> WireCodecResult<u32> {
     let f = Dolby::F;
     let mut value = 0;
     for i in 0..2 {
         let more = c.scope_indexed(f.group, i, |c| -> WireCodecResult<bool> {
             value |= c.u32_bits(f.value, width)?;
             c.try_map_bit(f.read_more, |more| {
-                if (more && i == 1) || (!more && !(min..=max).contains(&value)) {
+                if more && i == 1 {
                     return Err(WireCodecError::InvalidData(
-                        "invalid Dolby Vision EMDF variable field",
+                        "Dolby Vision EMDF integer exceeds two groups",
                     ));
                 }
                 Ok(more)
@@ -253,13 +274,13 @@ pub(super) fn emdf(c: &mut impl BitCursor) -> WireCodecResult<RpuHeader> {
     fixed(c, f.emdf_version, 2, 0)?;
     fixed(c, f.key_id, 3, 6)?;
     fixed(c, f.emdf_payload_id, 5, 31)?;
-    c.scope(f.emdf_payload_id_ext, |c| variable(c, 5, 225, 225))?;
+    variable(c, f.emdf_payload_id_ext, 5, 225, 225)?;
     fixed(c, f.smploffste, 1, 0)?;
     fixed(c, f.duratione, 1, 0)?;
     fixed(c, f.groupide, 1, 0)?;
     fixed(c, f.codecdatae, 1, 0)?;
     fixed(c, f.discard_unknown_payload, 1, 1)?;
-    let bytes = c.scope(f.emdf_payload_size, |c| variable(c, 8, 6, 512))?;
+    let bytes = variable(c, f.emdf_payload_size, 8, 6, 512)?;
     let header = c.scope(f.rpu, |c| rpu(c, bytes * 8))?;
     fixed(c, f.next_payload_id, 5, 0)?;
     fixed(c, f.protection_length_primary, 2, 1)?;

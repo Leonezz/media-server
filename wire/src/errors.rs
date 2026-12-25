@@ -76,6 +76,9 @@ pub enum WireCodecError {
     #[error("length overflow: {value} exceeds maximum {max}")]
     LengthOverflow { value: usize, max: usize },
 
+    #[error("wire value {value} outside {min}..={max}")]
+    ValueOutOfRange { value: u64, min: u64, max: u64 },
+
     #[error("variable-length integer overflow in {0}")]
     VarIntOverflow(&'static str),
 
@@ -130,6 +133,9 @@ impl Diagnostic for WireCodecError {
             } => reason!("wire.unexpected_eof", needed, remaining, unit).with_origin(origin),
             Self::TrailingBytes(remaining) => reason!("wire.trailing_bytes", remaining),
             Self::LengthOverflow { value, max } => reason!("wire.length_overflow", value, max),
+            Self::ValueOutOfRange { value, min, max } => {
+                reason!("wire.value_out_of_range", value, min, max)
+            }
             Self::InvalidBitCount { count, max } => reason!("wire.invalid_bit_count", count, max),
             Self::VarIntOverflow(_) => reason!("wire.varint_overflow"),
             Self::InvalidUtf8(error) => {
