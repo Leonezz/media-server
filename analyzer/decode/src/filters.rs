@@ -77,22 +77,19 @@ impl FilterCapture {
         map: &analyzer_playback::BlockMap,
         frame: &DecodedVideoFrame,
         reconstruction: &Reconstruction,
+        rows: analyzer_core::model::SampleRows,
     ) -> Result<Box<FilterTrace>, &'static str> {
         let settings = self.settings.ok_or("Missing loop filter settings")?;
         let crop = map.picture_geometry().crop;
         let depth = reconstruction.bit_depth;
-        if !(8..=12).contains(&depth)
-            || frame.source_bit_depth != depth
-            || reconstruction.layout != frame.layout
+        if !(8..=16).contains(&depth)
+            || frame.source_bit_depth() != depth
+            || reconstruction.layout != frame.layout()
         {
             return Err("Unexpected filter sample format");
         }
-        let adaptive = map
-            .at(0, 0)
-            .ok_or("Missing filter grid")?
-            .evidence
-            .filters
-            .is_some();
+        let evidence = map.at(0, 0).ok_or("Missing filter grid")?.evidence;
+        let adaptive = evidence.filters.is_some();
         let (deblock, sao) = match (adaptive, settings) {
             (false, FilterSettings::SliceOffsets { disable_idc, .. }) => (disable_idc != 1, false),
             (
@@ -107,7 +104,8 @@ impl FilterCapture {
         };
         for component in Component::ALL {
             let region = &self.regions[component as usize];
-            if frame.layout.sampling(component).is_none()
+            if (frame.layout().sampling(component).is_none()
+                || evidence.colour_plane.is_some_and(|c| c != component))
                 && (!region.pre_filter.is_empty()
                     || !region.deblocked.is_empty()
                     || region.after_sao.is_some())
@@ -115,12 +113,20 @@ impl FilterCapture {
                 return Err("Unexpected samples for an absent component");
             }
         }
-        for &component in frame.layout.components() {
+        for &component in frame.layout().components() {
+            if evidence.colour_plane.is_some_and(|c| c != component) {
+                continue;
+            }
             let c = component as usize;
             let region = &self.regions[c];
+            let window = frame
+                .layout()
+                .window(component, crop)
+                .ok_or("Missing visible component")?;
             let area = region.rect;
             let n = area.width as usize;
-            let valid = |v: &[u16]| v.len() == n * n && v.iter().all(|&v| v < 1 << depth);
+            let max = u16::MAX >> (16 - depth);
+            let valid = |v: &[u16]| v.len() == n * n && v.iter().all(|&v| v <= max);
             if n == 0
                 || area.width != area.height
                 || !valid(&region.pre_filter)
@@ -147,11 +153,21 @@ impl FilterCapture {
                         return Err("Filter input disagrees with the reconstructed block");
                     }
                 }
-                let (u, v) = frame
-                    .layout
-                    .visible_luma(component, crop, (x, y))
+                // A field window can cross into a frame-coded neighbour.
+                // Compare the exact plane rows, independently of the
+                // neighbouring block's chroma upsampling policy.
+                let line = rows
+                    .display_row(y)
+                    .ok_or("Filter line outside the picture")?;
+                let pos = x
+                    .checked_sub(window.x)
+                    .zip(line.checked_sub(window.y))
                     .ok_or("Filter position outside the preview")?;
                 let (bypass, sao_off) = if adaptive {
+                    let (u, v) = frame
+                        .layout()
+                        .visible_luma(component, crop, (x, line))
+                        .ok_or("Missing filter position")?;
                     let site = map
                         .at(u, v)
                         .and_then(|b| b.evidence.filters)
@@ -166,9 +182,9 @@ impl FilterCapture {
                     return Err("A disabled or bypassed filter changed a sample");
                 }
                 let shown = frame
-                    .component_at(component, u, v)
+                    .component_sample(component, pos)
                     .ok_or("Filter output outside the preview")?;
-                if output >> (depth - 8) != u16::from(shown) {
+                if output != shown {
                     return Err("Filtered sample disagrees with the displayed picture");
                 }
             }
@@ -221,11 +237,11 @@ mod tests {
         let valid = trace.filters.unwrap();
         let check = |change: fn(&mut FilterRegion)| {
             let mut capture =
-                FilterCapture::new(trace.coded, map.picture_geometry().crop, frame.layout);
+                FilterCapture::new(trace.coded, map.picture_geometry().crop, frame.layout());
             capture.settings = Some(valid.settings);
             capture.regions = valid.planes.clone();
             change(&mut capture.regions[1]);
-            capture.finish(map, frame, &trace.reconstruction)
+            capture.finish(map, frame, &trace.reconstruction, trace.block.evidence.rows)
         };
         assert_eq!(check(|_| {}).unwrap(), valid);
         assert!(check(|r| r.after_sao = None).is_err());

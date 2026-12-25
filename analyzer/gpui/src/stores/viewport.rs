@@ -952,6 +952,7 @@ mod tests {
         assert!(pane.contains(&view.geometry().unwrap().pixel_center((570, 240)).unwrap()));
         let before = view;
         let p = ReferencePoint {
+            rows: Default::default(),
             x_quarters: 401,
             y_quarters: 402,
             region: ReferenceRegion::Visible,

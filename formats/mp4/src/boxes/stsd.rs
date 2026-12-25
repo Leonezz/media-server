@@ -1,3 +1,8 @@
+mod prores;
+mod wave;
+
+pub use prores::{ProResSampleEntryKind, QuickTimeImageDescription};
+
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, SyntaxValue, WireDecode,
@@ -16,8 +21,8 @@ use crate::{
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
     header::{
-        FullBoxHeader, RawBox, decode_child_boxes, decode_child_boxes_at, encode_box,
-        encode_raw_box, finish_exact_sub,
+        FullBoxHeader, RawBox, decode_atom_list, decode_child_boxes, decode_child_boxes_at,
+        encode_box, encode_raw_box, finish_exact_sub,
     },
 };
 
@@ -177,28 +182,38 @@ impl VisualSampleEntryHeader {
             depth: 0x0018,
         }
     }
-}
 
-impl WireInspect for VisualSampleEntryHeader {
-    type Error = Mp4FormatError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+    fn read_visual(
+        c: &mut impl ByteCursor,
+        mut qt: Option<&mut QuickTimeImageDescription>,
+    ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         c.advance(f.reserved_6, 6)?;
         let data_reference_index = c.u16_be(f.data_reference_index)?;
-        c.advance(f.pre_defined_2, 2)?;
-        c.advance(f.reserved_2, 2)?;
-        c.advance(f.pre_defined_12, 12)?;
+        if let Some(q) = &mut qt {
+            q.read_prefix(c)?;
+        } else {
+            c.advance(f.pre_defined_2, 2)?;
+            c.advance(f.reserved_2, 2)?;
+            c.advance(f.pre_defined_12, 12)?;
+        }
         let width = c.u16_be(f.width)?;
         let height = c.u16_be(f.height)?;
         let horiz_resolution = c.u32_be(f.horiz_resolution)?;
         let vert_resolution = c.u32_be(f.vert_resolution)?;
-        c.advance(f.reserved_4, 4)?;
+        if let Some(q) = &mut qt {
+            q.data_size = c.u32_be(QuickTimeImageDescription::F.data_size)?;
+        } else {
+            c.advance(f.reserved_4, 4)?;
+        }
         let frame_count = c.u16_be(f.frame_count)?;
         let compressor_name = c.array::<32>(f.compressor_name)?;
         let depth = c.u16_be(f.depth)?;
-        c.advance(f.pre_defined_trailing, 2)?;
+        if let Some(q) = qt {
+            q.color_table_id = c.i16_be(QuickTimeImageDescription::F.color_table_id)?;
+        } else {
+            c.advance(f.pre_defined_trailing, 2)?;
+        }
 
         Ok(Self {
             data_reference_index,
@@ -210,6 +225,34 @@ impl WireInspect for VisualSampleEntryHeader {
             compressor_name,
             depth,
         })
+    }
+
+    fn write_visual(&self, writer: &mut ByteWriter<'_>, qt: Option<&QuickTimeImageDescription>) {
+        writer.write_slice(&[0u8; 6]);
+        writer.write_u16_be(self.data_reference_index);
+        if let Some(q) = qt {
+            q.write_prefix(writer);
+        } else {
+            writer.write_slice(&[0; 16]);
+        }
+        writer.write_u16_be(self.width);
+        writer.write_u16_be(self.height);
+        writer.write_u32_be(self.horiz_resolution);
+        writer.write_u32_be(self.vert_resolution);
+        writer.write_u32_be(qt.map_or(0, |q| q.data_size));
+        writer.write_u16_be(self.frame_count);
+        writer.write_slice(&self.compressor_name);
+        writer.write_u16_be(self.depth);
+        writer.write_i16_be(qt.map_or(-1, |q| q.color_table_id));
+    }
+}
+
+impl WireInspect for VisualSampleEntryHeader {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::read_visual(c, None)
     }
 }
 
@@ -226,20 +269,7 @@ impl WireEncode for VisualSampleEntryHeader {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_slice(&[0u8; 6]);
-        writer.write_u16_be(self.data_reference_index);
-        writer.write_u16_be(0);
-        writer.write_u16_be(0);
-        writer.write_slice(&[0u8; 12]);
-        writer.write_u16_be(self.width);
-        writer.write_u16_be(self.height);
-        writer.write_u32_be(self.horiz_resolution);
-        writer.write_u32_be(self.vert_resolution);
-        writer.write_u32_be(0);
-        writer.write_u16_be(self.frame_count);
-        writer.write_slice(&self.compressor_name);
-        writer.write_u16_be(self.depth);
-        writer.write_i16_be(-1);
+        self.write_visual(writer, None);
         Ok(())
     }
 }
@@ -688,13 +718,14 @@ impl HevcSampleEntryKind {
     }
 }
 
-/// Strongly-typed `stsd` Sample Entry (ISO/IEC 14496-12 / -14 / -15, AV1, VPx, Opus and AC-3).
+/// Strongly-typed `stsd` Sample Entry (ISO/IEC 14496-12 / -14 / -15, AV1, VPx, ProRes, Opus, AC-3 and E-AC-3).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sample_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.5.2")]
 #[wire_scope(
     visual,
     doc = "Common 78-byte visual sample entry header for video and `encv` entries."
 )]
+#[wire_transient(terminator, direct_only, spec = media_standards::QTFF, doc = "Optional four-byte zero terminating the QuickTime image description extensions.")]
 #[wire_scope(
     audio,
     doc = "Audio sample entry header (including any QuickTime v1/v2 extension) for audio and `enca` entries."
@@ -718,7 +749,7 @@ impl HevcSampleEntryKind {
 )]
 #[wire_transient(
     codec_config,
-    doc = "Raw codec-specific configuration box payload (`avcC`, `hvcC`, `av1C`, `vpcC`, `dOps`, or 3-byte `dac3`)."
+    doc = "Raw codec-specific configuration box payload (`avcC`, `hvcC`, `av1C`, `vpcC`, `dOps`, 3-byte `dac3`, or variable-length `dec3`)."
 )]
 #[wire_scope(
     pasp,
@@ -732,6 +763,7 @@ impl HevcSampleEntryKind {
     esds,
     doc = "Required `EsdsBox` (`esds`) child carrying MPEG-4 descriptors inside an `mp4a` entry."
 )]
+#[wire_scope(wave, direct_only, spec = media_standards::QTFF, doc = "QuickTime sound description extension carrying the original audio format and decoder configuration.")]
 #[wire_scope(
     colr,
     doc = "Optional `ColourInformationBox` (`colr`) child inside a visual sample entry."
@@ -781,6 +813,14 @@ impl HevcSampleEntryKind {
     doc = "Remaining unparsed bytes of an unrecognized sample entry after its base header, or full payload if shorter than 8 bytes."
 )]
 pub enum SampleEntry {
+    ProRes {
+        kind: ProResSampleEntryKind,
+        visual: VisualSampleEntryHeader,
+        quicktime: QuickTimeImageDescription,
+        pasp: Option<PixelAspectRatioBox>,
+        btrt: Option<BitRateBox>,
+        visual_ext: VisualSampleExtensions,
+    },
     Avc {
         kind: AvcSampleEntryKind,
         visual: VisualSampleEntryHeader,
@@ -830,6 +870,13 @@ pub enum SampleEntry {
         btrt: Option<BitRateBox>,
         chnl: Option<ChannelLayoutBox>,
     },
+    Eac3 {
+        audio: AudioSampleEntryHeader,
+        /// Bounded, variable-length EC3SpecificBox payload (Annex F.6).
+        dec3: Bytes,
+        btrt: Option<BitRateBox>,
+        chnl: Option<ChannelLayoutBox>,
+    },
     Ac3 {
         audio: AudioSampleEntryHeader,
         /// Original 24-bit AC3SpecificBox payload (ETSI TS 102 366, F.4).
@@ -872,6 +919,22 @@ impl SampleEntry {
         entry_header_size: u64,
     ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
+        if let Some(kind) = ProResSampleEntryKind::from_fourcc(format) {
+            let mut quicktime = QuickTimeImageDescription::default();
+            let visual = c.scope(f.visual, |c| {
+                VisualSampleEntryHeader::read_visual(c, Some(&mut quicktime))
+            })?;
+            let mut children = VisualChildren::default();
+            children.read(c, format, VisualEntry::QuickTime(&mut quicktime))?;
+            return Ok(Self::ProRes {
+                kind,
+                visual,
+                quicktime,
+                pasp: children.pasp,
+                btrt: children.btrt,
+                visual_ext: children.visual_ext,
+            });
+        }
         if format == FourCC::AVC1 || format == FourCC::AVC3 {
             let visual = c.scope(f.visual, VisualSampleEntryHeader::decode_wire)?;
             let (avcc, pasp, btrt, visual_ext) = extract_visual_children(c, format, FourCC::AVCC)?;
@@ -944,8 +1007,19 @@ impl SampleEntry {
             let mut btrt = None;
             let mut chnl = None;
             decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
-                if hdr.box_type == FourCC::ESDS && esds.is_none() {
-                    let parsed = sub.scope(f.esds, EsdsBox::decode_wire)?;
+                if hdr.box_type == FourCC::ESDS || hdr.box_type == FourCC::WAVE {
+                    if esds.is_some() {
+                        return Err(Mp4FormatError::InvalidField {
+                            box_type: format,
+                            field: "esds",
+                            reason: "duplicate audio configuration".into(),
+                        });
+                    }
+                    let parsed = if hdr.box_type == FourCC::ESDS {
+                        sub.scope(f.esds, EsdsBox::decode_wire)?
+                    } else {
+                        sub.scope(f.wave, wave::read_mp4a)?
+                    };
                     finish_exact_sub(sub)?;
                     esds = Some(parsed);
                 } else if hdr.box_type == FourCC::BTRT && btrt.is_none() {
@@ -974,15 +1048,10 @@ impl SampleEntry {
                 chnl,
             });
         }
-        if matches!(format, FourCC::OPUS | FourCC::AC_3) {
+        if let Some(record_type) = audio_record_type(format) {
             let mut audio = c.scope(f.audio, |c| {
                 AudioSampleEntryHeader::decode_header(c, stsd_version, entry_header_size)
             })?;
-            let record_type = if format == FourCC::AC_3 {
-                FourCC::DAC3
-            } else {
-                FourCC::DOPS
-            };
             let mut record = None;
             let mut btrt = None;
             let mut chnl = None;
@@ -1021,7 +1090,14 @@ impl SampleEntry {
                 parent: format,
                 child: record_type,
             })?;
-            return Ok(if format == FourCC::AC_3 {
+            return Ok(if format == FourCC::EC_3 {
+                Self::Eac3 {
+                    audio,
+                    dec3: record,
+                    btrt,
+                    chnl,
+                }
+            } else if format == FourCC::AC_3 {
                 Self::Ac3 {
                     audio,
                     dac3: record,
@@ -1119,7 +1195,8 @@ impl SampleEntry {
     /// One-based index into the owning track's data reference table.
     pub fn data_reference_index(&self) -> u16 {
         match self {
-            Self::Avc { visual, .. }
+            Self::ProRes { visual, .. }
+            | Self::Avc { visual, .. }
             | Self::Hevc { visual, .. }
             | Self::Av1 { visual, .. }
             | Self::Vp8 { visual, .. }
@@ -1131,6 +1208,7 @@ impl SampleEntry {
             Self::Mp4a { audio, .. }
             | Self::Opus { audio, .. }
             | Self::Ac3 { audio, .. }
+            | Self::Eac3 { audio, .. }
             | Self::Encrypted {
                 audio: Some(audio), ..
             } => audio.data_reference_index,
@@ -1157,6 +1235,7 @@ impl SampleEntry {
                 .as_ref(),
             Self::Opus { dops, .. } => Some(dops),
             Self::Ac3 { dac3, .. } => Some(dac3),
+            Self::Eac3 { dec3, .. } => Some(dec3),
             _ => None,
         }
     }
@@ -1164,6 +1243,8 @@ impl SampleEntry {
     pub fn format(&self) -> FourCC {
         match self {
             Self::Avc { kind, .. } => kind.fourcc(),
+            Self::ProRes { kind, .. } => kind.fourcc(),
+            Self::Eac3 { .. } => FourCC::EC_3,
             Self::Hevc { kind, .. } => kind.fourcc(),
             Self::Av1 { .. } => FourCC::AV01,
             Self::Vp8 { .. } => FourCC::VP08,
@@ -1188,6 +1269,19 @@ impl SampleEntry {
     fn encode_entry_box(&self) -> Mp4FormatResult<Bytes> {
         let mut body = BytesMut::with_capacity(128);
         match self {
+            Self::ProRes {
+                visual,
+                quicktime,
+                pasp,
+                btrt,
+                visual_ext,
+                ..
+            } => {
+                let mut w = ByteWriter::new(&mut body);
+                visual.write_visual(&mut w, Some(quicktime));
+                write_extensions(&mut w, pasp, btrt, visual_ext)?;
+                quicktime.write_extensions(&mut w)?;
+            }
             Self::Avc {
                 visual,
                 avcc,
@@ -1280,24 +1374,32 @@ impl SampleEntry {
                 btrt,
                 chnl,
             }
+            | Self::Eac3 {
+                audio,
+                dec3: record,
+                btrt,
+                chnl,
+            }
             | Self::Ac3 {
                 audio,
                 dac3: record,
                 btrt,
                 chnl,
             } => {
-                let record_type = if matches!(self, Self::Ac3 { .. }) {
-                    if record.len() != 3 {
-                        return Err(Mp4FormatError::InvalidField {
-                            box_type: FourCC::DAC3,
-                            field: "codec_config",
-                            reason: format!("expected 3 bytes, got {}", record.len()),
-                        });
+                let record_type = audio_record_type(self.format()).ok_or_else(|| {
+                    Mp4FormatError::InvalidField {
+                        box_type: self.format(),
+                        field: "codec_config",
+                        reason: "unsupported audio configuration".into(),
                     }
-                    FourCC::DAC3
-                } else {
-                    FourCC::DOPS
-                };
+                })?;
+                if record_type == FourCC::DAC3 && record.len() != 3 {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::DAC3,
+                        field: "codec_config",
+                        reason: format!("expected 3 bytes, got {}", record.len()),
+                    });
+                }
                 let mut w = ByteWriter::new(&mut body);
                 audio.encode_with_rate(&mut w)?;
                 w.write_slice(&encode_raw_box(record_type, record)?);
@@ -1367,6 +1469,15 @@ impl SampleEntry {
     }
 }
 
+fn audio_record_type(format: FourCC) -> Option<FourCC> {
+    match format {
+        FourCC::AC_3 => Some(FourCC::DAC3),
+        FourCC::EC_3 => Some(FourCC::DEC3),
+        FourCC::OPUS => Some(FourCC::DOPS),
+        _ => None,
+    }
+}
+
 fn encode_visual_entry(
     body: &mut BytesMut,
     visual: &VisualSampleEntryHeader,
@@ -1379,13 +1490,22 @@ fn encode_visual_entry(
     let mut w = ByteWriter::new(body);
     visual.encode(&mut w)?;
     w.write_slice(&encode_raw_box(cfg_fourcc, cfg_bytes)?);
+    write_extensions(&mut w, pasp, btrt, visual_ext)
+}
+
+fn write_extensions(
+    w: &mut ByteWriter<'_>,
+    pasp: &Option<PixelAspectRatioBox>,
+    btrt: &Option<BitRateBox>,
+    visual_ext: &VisualSampleExtensions,
+) -> Mp4FormatResult<()> {
     if let Some(p) = pasp {
         w.write_slice(&encode_box(FourCC::PASP, p)?);
     }
     if let Some(b) = btrt {
         w.write_slice(&encode_box(FourCC::BTRT, b)?);
     }
-    visual_ext.encode_all(&mut w)?;
+    visual_ext.encode_all(w)?;
     Ok(())
 }
 
@@ -1399,53 +1519,92 @@ fn extract_visual_children<C: ByteCursor>(
     Option<BitRateBox>,
     VisualSampleExtensions,
 )> {
-    let f = &SampleEntry::F;
-    let mut cfg = None;
-    let mut pasp = None;
-    let mut btrt = None;
-    let mut visual_ext = VisualSampleExtensions::default();
-    decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
-        let t = hdr.box_type;
-        if t == cfg_fourcc && cfg.is_none() {
-            cfg = Some(sub.remaining_bytes(f.codec_config));
-        } else if t == FourCC::PASP && pasp.is_none() {
-            let parsed = sub.scope(f.pasp, PixelAspectRatioBox::decode_wire)?;
-            finish_exact_sub(sub)?;
-            pasp = Some(parsed);
-        } else if t == FourCC::BTRT && btrt.is_none() {
-            let parsed = sub.scope(f.btrt, BitRateBox::decode_wire)?;
-            finish_exact_sub(sub)?;
-            btrt = Some(parsed);
-        } else if t == FourCC::COLR && visual_ext.colr.is_none() {
-            let parsed = sub.scope(f.colr, ColourInformationBox::decode_wire)?;
-            finish_exact_sub(sub)?;
-            visual_ext.colr = Some(parsed);
-        } else if t == FourCC::CLAP && visual_ext.clap.is_none() {
-            let parsed = sub.scope(f.clap, CleanApertureBox::decode_wire)?;
-            finish_exact_sub(sub)?;
-            visual_ext.clap = Some(parsed);
-        } else if t == FourCC::CLLI && visual_ext.clli.is_none() {
-            let parsed = sub.scope(f.clli, ContentLightLevelBox::decode_wire)?;
-            finish_exact_sub(sub)?;
-            visual_ext.clli = Some(parsed);
-        } else if t == FourCC::MDCV && visual_ext.mdcv.is_none() {
-            let parsed = sub.scope(f.mdcv, MasteringDisplayColourVolumeBox::decode_wire)?;
-            finish_exact_sub(sub)?;
-            visual_ext.mdcv = Some(parsed);
-        } else if t == FourCC::FIEL && visual_ext.fiel.is_none() {
-            let parsed = sub.scope(f.fiel, FieldHandlingBox::decode_wire)?;
-            finish_exact_sub(sub)?;
-            visual_ext.fiel = Some(parsed);
-        } else {
-            sub.advance(f.unknown_box, sub.remaining())?;
-        }
-        Ok(())
-    })?;
-    let cfg = cfg.ok_or(Mp4FormatError::MissingRequiredBox {
+    let mut children = VisualChildren::default();
+    children.read(c, parent, VisualEntry::Record(cfg_fourcc))?;
+    let cfg = children.record.ok_or(Mp4FormatError::MissingRequiredBox {
         parent,
         child: cfg_fourcc,
     })?;
-    Ok((cfg, pasp, btrt, visual_ext))
+    Ok((cfg, children.pasp, children.btrt, children.visual_ext))
+}
+
+enum VisualEntry<'a> {
+    Record(FourCC),
+    QuickTime(&'a mut QuickTimeImageDescription),
+}
+
+#[derive(Default)]
+struct VisualChildren {
+    record: Option<Bytes>,
+    pasp: Option<PixelAspectRatioBox>,
+    btrt: Option<BitRateBox>,
+    visual_ext: VisualSampleExtensions,
+}
+
+impl VisualChildren {
+    fn read(
+        &mut self,
+        c: &mut impl ByteCursor,
+        parent: FourCC,
+        mut entry: VisualEntry<'_>,
+    ) -> Mp4FormatResult<()> {
+        let f = &SampleEntry::F;
+        let terminator =
+            matches!(entry, VisualEntry::QuickTime(_)).then_some((parent, f.terminator));
+        let terminated = decode_atom_list(
+            c,
+            f.child_box,
+            f.box_header,
+            f.box_payload,
+            terminator,
+            |hdr, sub| {
+                let t = hdr.box_type;
+                if let VisualEntry::Record(kind) = &entry
+                    && t == *kind
+                    && self.record.is_none()
+                {
+                    self.record = Some(sub.remaining_bytes(f.codec_config));
+                } else if t == FourCC::PASP && self.pasp.is_none() {
+                    let parsed = sub.scope(f.pasp, PixelAspectRatioBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    self.pasp = Some(parsed);
+                } else if t == FourCC::BTRT && self.btrt.is_none() {
+                    let parsed = sub.scope(f.btrt, BitRateBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    self.btrt = Some(parsed);
+                } else if t == FourCC::COLR && self.visual_ext.colr.is_none() {
+                    let parsed = sub.scope(f.colr, ColourInformationBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    self.visual_ext.colr = Some(parsed);
+                } else if t == FourCC::CLAP && self.visual_ext.clap.is_none() {
+                    let parsed = sub.scope(f.clap, CleanApertureBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    self.visual_ext.clap = Some(parsed);
+                } else if t == FourCC::CLLI && self.visual_ext.clli.is_none() {
+                    let parsed = sub.scope(f.clli, ContentLightLevelBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    self.visual_ext.clli = Some(parsed);
+                } else if t == FourCC::MDCV && self.visual_ext.mdcv.is_none() {
+                    let parsed = sub.scope(f.mdcv, MasteringDisplayColourVolumeBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    self.visual_ext.mdcv = Some(parsed);
+                } else if t == FourCC::FIEL && self.visual_ext.fiel.is_none() {
+                    let parsed = sub.scope(f.fiel, FieldHandlingBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    self.visual_ext.fiel = Some(parsed);
+                } else if let VisualEntry::QuickTime(qt) = &mut entry {
+                    qt.read_extension(parent, t, sub)?;
+                } else {
+                    sub.advance(f.unknown_box, sub.remaining())?;
+                }
+                Ok(())
+            },
+        )?;
+        if let VisualEntry::QuickTime(qt) = entry {
+            qt.terminated = terminated;
+        }
+        Ok(())
+    }
 }
 
 /// `SampleDescriptionBox` (`stsd` FullBox payload).

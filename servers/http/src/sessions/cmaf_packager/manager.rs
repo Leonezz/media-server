@@ -13,10 +13,11 @@ use tokio_util::sync::CancellationToken;
 
 use observability::ObservabilityHub;
 use server_utils::auth::{AuthProtocol, AuthorizedRequest, PlayIntent};
+use server_utils::playback::{Playback, SourceLease};
 use stream_center::{
     errors::StreamCenterError, events::PublicationKey, stream_center::StreamCenterHandle,
 };
-use stream_types::{StreamIdentifier, TrackSelection};
+use stream_types::StreamIdentifier;
 use yams_diagnostics::{ContextError, frame, log_failure, log_task_exit, reason};
 
 use super::{
@@ -29,6 +30,43 @@ use super::{
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DESCRIBE_RETRIES: usize = 4;
+
+/// A manifest may expand into several authorized layers. Only workers that
+/// actually win a registration keep the reservation after the request ends.
+#[derive(Debug)]
+pub(crate) enum SelectedPublication {
+    Local(PublicationKey),
+    Leased(Arc<SourceLease>),
+    /// Existing workers hold their own leases. A late miss can rebuild only
+    /// this live generation, never a retained or newly dialed publication.
+    ReuseLive(PublicationKey),
+    Retained(PublicationKey),
+}
+
+impl SelectedPublication {
+    fn key(&self) -> &PublicationKey {
+        match self {
+            Self::Local(key) | Self::Retained(key) | Self::ReuseLive(key) => key,
+            Self::Leased(source) => source.key(),
+        }
+    }
+
+    fn for_worker(
+        &self,
+        manager: &CmafPackagerManager,
+        playback: &Playback,
+    ) -> CmafPackagerResult<Option<Arc<SourceLease>>> {
+        match self {
+            Self::Local(_) => Ok(None),
+            Self::Leased(source) => Ok(Some(source.clone())),
+            Self::ReuseLive(key) => {
+                manager.check_start_capacity(&key.stream_id, Some(key))?;
+                Ok(playback.retain(key)?.map(Arc::new))
+            }
+            Self::Retained(_) => Err(CmafPackagerError::NotFound),
+        }
+    }
+}
 
 // Worker-level packaging errors are already reported by the handle. The
 // manager owns only failures to complete the task itself.
@@ -135,14 +173,60 @@ impl CmafPackagerManager {
         self.registry().count()
     }
 
+    pub(crate) fn select_live(
+        &self,
+        intent: &PlayIntent,
+        key: &PublicationKey,
+        layers: &[String],
+        playback: &Playback,
+    ) -> Result<SelectedPublication, StreamCenterError> {
+        {
+            let registry = self.registry();
+            let covered = registry.covered_windows(intent, key, layers);
+            if covered == layers.len().max(1)
+                || !registry.can_start_generation(
+                    &intent.stream,
+                    Some(key),
+                    self.config().max_packagers(),
+                )
+            {
+                // A full registry can still serve the available subset. No
+                // live interest is taken until a missing layer can start.
+                if covered == 0 {
+                    return Err(StreamCenterError::Busy);
+                }
+                return Ok(SelectedPublication::ReuseLive(key.clone()));
+            }
+        }
+        // Never call a provider under the registry lock. Commit checks the
+        // slot again after authorization and any intervening describe.
+        Ok(match playback.retain(key)? {
+            Some(source) => SelectedPublication::Leased(Arc::new(source)),
+            None => SelectedPublication::Local(key.clone()),
+        })
+    }
+
     pub(crate) fn resolve_retained_manifest_layers(
         &self,
-        stream: &StreamIdentifier,
-        tracks: TrackSelection,
-        preferred_layer: Option<&str>,
+        intent: &PlayIntent,
+        expected: Option<&PublicationKey>,
+        expand: bool,
     ) -> Option<(PublicationKey, Vec<String>)> {
-        self.registry()
-            .retained_layers(stream, tracks, preferred_layer)
+        self.registry().retained_layers(intent, expected, expand)
+    }
+
+    pub(crate) fn check_start_capacity(
+        &self,
+        stream: &StreamIdentifier,
+        current: Option<&PublicationKey>,
+    ) -> CmafPackagerResult<()> {
+        if !self
+            .registry()
+            .can_start_generation(stream, current, self.config().max_packagers())
+        {
+            return Err(StreamCenterError::Busy.into());
+        }
+        Ok(())
     }
 
     pub fn shutdown(&self) {
@@ -186,7 +270,10 @@ impl CmafPackagerManager {
         }
     }
 
-    fn check_access(&self, request: &AuthorizedRequest<PlayIntent>) -> CmafPackagerResult<()> {
+    pub(crate) fn check_access(
+        &self,
+        request: &AuthorizedRequest<PlayIntent>,
+    ) -> CmafPackagerResult<()> {
         if request.grant().is_expired()
             || !matches!(
                 request.meta().protocol,
@@ -235,22 +322,24 @@ impl CmafPackagerManager {
         center: &StreamCenterHandle,
         obs_hub: &ObservabilityHub,
     ) -> CmafPackagerResult<Arc<CmafPackagerHandle>> {
-        self.get_or_start_for_publication(request, None, center, obs_hub)
+        self.get_or_start_for_publication(request, None, center, &Playback::default(), obs_hub)
             .await
             .map(|window| window.handle)
     }
 
-    /// Same as [`Self::get_or_start`], except when `expected_publication` is `Some(pub_key)`,
+    /// Same as [`Self::get_or_start`], except when a manifest selection is provided,
     /// strictly binds to or spawns against that exact [`PublicationKey`] so multi-layer master
     /// playlists and MPDs never mix layers across publication generations.
     pub(crate) async fn get_or_start_for_publication(
         &self,
         request: &AuthorizedRequest<PlayIntent>,
-        expected_publication: Option<&PublicationKey>,
+        selection: Option<&SelectedPublication>,
         center: &StreamCenterHandle,
+        playback: &Playback,
         obs_hub: &ObservabilityHub,
     ) -> CmafPackagerResult<ResolvedWindow> {
         self.check_access(request)?;
+        let expected_publication = selection.map(SelectedPublication::key);
         if let Ok(mut tasks) = self.inner.tasks.try_lock() {
             reap_finished_workers(&mut tasks);
         }
@@ -271,7 +360,7 @@ impl CmafPackagerManager {
             };
 
             let desc = match expiry
-                .run_control(center.describe_layer(&intent.stream, layer))
+                .run_control(playback.inspect(center, &intent.stream, layer))
                 .await
             {
                 crate::sessions::BoundedControl::GrantExpired => {
@@ -313,6 +402,12 @@ impl CmafPackagerManager {
                 return Ok(handle);
             }
 
+            // Every new layer of this manifest uses the same reservation.
+            // A concurrent winner never inherits the loser's lease.
+            let source = match selection {
+                Some(selection) => selection.for_worker(self, playback)?,
+                None => None,
+            };
             // No await between committing a slot and assigning its worker. Shutdown
             // takes the task set under the same mutex before draining the registry.
             let (entry, evicted) = {
@@ -340,6 +435,8 @@ impl CmafPackagerManager {
                     center.clone(),
                     obs_hub.clone(),
                     self.inner.registry.clone(),
+                    playback.clone(),
+                    source,
                 ));
                 (entry, evicted)
             };
@@ -585,6 +682,8 @@ mod tests {
             _center.handle(),
             ObservabilityHub::noop(),
             registry,
+            Playback::default(),
+            None,
         )
         .await;
         let output = logs.contents();

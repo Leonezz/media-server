@@ -286,9 +286,13 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
                 bitrate_bps: btrt.map(|b| b.avg_bitrate).filter(|&br| br > 0),
             })
         }
-        SampleEntry::Encrypted { format, .. } | SampleEntry::Unknown { format, .. } => Err(
-            Mp4AdapterError::UnsupportedCodec(format!("unsupported sample entry '{format}'")),
-        ),
+        SampleEntry::ProRes { .. }
+        | SampleEntry::Eac3 { .. }
+        | SampleEntry::Encrypted { .. }
+        | SampleEntry::Unknown { .. } => Err(Mp4AdapterError::UnsupportedCodec(format!(
+            "unsupported sample entry '{}'",
+            entry.format()
+        ))),
     }
 }
 
@@ -751,7 +755,7 @@ pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
             }
         }
         SampleEntry::Opus { .. } => Some("Opus".to_owned()),
-        SampleEntry::Ac3 { .. } => Some("ac-3".to_owned()),
+        SampleEntry::Ac3 { .. } | SampleEntry::Eac3 { .. } => Some(entry.format().to_string()),
         _ => None,
     }
 }

@@ -25,6 +25,12 @@ impl PictureBoundary {
         self.previous.as_ref().map(|(_, size)| *size)
     }
 
+    /// Parsed slice for the most recent NAL, if it was a recognized
+    /// primary slice. Presentation grouping can span two access units.
+    pub fn last_slice(&self) -> Option<&SliceHeader> {
+        self.previous.as_ref().map(|(slice, _)| slice)
+    }
+
     /// Consume a NAL without its length or start code. A missing NAL breaks
     /// grouping without discarding the stream's parameter sets.
     pub fn observe(&mut self, nal: Bytes) -> NalPlacement {

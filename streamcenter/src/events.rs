@@ -70,7 +70,8 @@ pub use ingress::{PublicationPermit, ReserveError};
 pub use lifetime::ResourceLifetime;
 pub(crate) use lifetime::ResourceOwner;
 pub use ownership::{
-    Publication, PublishError, PublishRequest, SubscribeRequest, Subscription, TryRecvError,
+    Publication, PublicationTracks, PublishError, PublishRequest, SubscribeRequest, Subscription,
+    TryRecvError,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
@@ -179,11 +180,15 @@ impl<C: Copy> TrackState<C> {
         }
     }
 
+    pub(crate) fn revision(&self) -> Option<TrackRevision> {
+        match self {
+            Self::Present { revision, .. } => Some(*revision),
+            _ => None,
+        }
+    }
+
     pub(crate) fn observe(&mut self, codec: C, changed: bool) {
-        let revision = match self {
-            Self::Present { revision, .. } => revision.0,
-            _ => 0,
-        };
+        let revision = self.revision().map_or(0, |revision| revision.0);
         *self = Self::Present {
             codec,
             revision: TrackRevision(revision + u64::from(changed)),
@@ -199,7 +204,40 @@ pub struct TrackSnapshot {
     pub layers: HashMap<String, TrackState<VideoCodecCommon>>,
 }
 
+/// Codecs on the current primary tracks of one publication. A codec change
+/// is not authorization to expand an existing subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrimaryCodecs {
+    pub audio: Option<AudioCodecCommon>,
+    pub video: Option<VideoCodecCommon>,
+}
+
+/// Timeline facts for one publication. Signaling and sequence headers can
+/// establish a codec before a usable sample reaches its decoder revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppliedTracks {
+    pub codecs: PrimaryCodecs,
+    /// First usable sample on this timeline, independent of later track changes.
+    pub first_sample_at: Option<std::time::Instant>,
+    pub audio_sample: Option<TrackRevision>,
+    pub video_key: Option<TrackRevision>,
+}
+
+impl AppliedTracks {
+    pub fn ready_for(self, tracks: stream_types::TrackSelection) -> bool {
+        (tracks.audio() && self.audio_sample.is_some())
+            || (tracks.video() && self.video_key.is_some())
+    }
+}
+
 impl TrackSnapshot {
+    pub fn primary_codecs(&self) -> PrimaryCodecs {
+        PrimaryCodecs {
+            audio: self.audio.codec(),
+            video: self.video.codec(),
+        }
+    }
+
     pub fn for_layer(&self, rid: Option<&str>) -> TrackState<VideoCodecCommon> {
         match rid {
             Some(rid) => self.layers.get(rid).copied().unwrap_or(TrackState::Unknown),

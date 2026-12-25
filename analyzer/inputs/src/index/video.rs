@@ -1,17 +1,46 @@
 //! Install independent timelines, including reference lists only for
 //! algorithms that actually produce them.
+mod fields;
+
 use super::{parameters, references};
 use crate::ingest::presentation::{Algorithm, Producers, RecordProducer};
 use analyzer_core::{
     AnalyzerResult, FrameId, Key, RecordContext, ReferenceLists, TrackId, VideoAnalyzer,
-    ViewDescriptor, ViewKind, presentation::PresentationIndex,
+    ViewDescriptor, ViewKind,
+    presentation::{PresentationIndex, Restart},
 };
 use imbl::HashMap;
+
+/// The track summary covers every configuration observed so far. Only a
+/// restriction derived from selected parameters may be refined per picture.
+pub fn record_preview_compatible(
+    session: &crate::AnalysisSession,
+    frame: &crate::MediaFrame,
+) -> bool {
+    use crate::{DecoderParameters, index::BuiltinSession};
+    let Some(caps) = session.track_capabilities(frame.track_id) else {
+        return true;
+    };
+    if frame.codec == crate::codecs::HEVC
+        && caps.indexed
+        && caps.demux_supported
+        && let Some(summary) = session
+            .builtin()
+            .and_then(|s| s.video(crate::codecs::HEVC_ID))
+            .and_then(|v| v.hevc.get(&frame.track_id))
+        && summary == &caps.reason
+        && let Some(selected) = session.hevc_decoder_parameters(frame.id)
+    {
+        return selected.supports_reconstruction;
+    }
+    caps.preview_compatible
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NalVideo {
     configs: Producers<NalConfig>,
     lists: Lists,
+    hevc: HashMap<TrackId, Option<crate::TrackCapabilityReason>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -29,10 +58,15 @@ impl Algorithm for NalConfig {
 struct Lists {
     parameters: HashMap<TrackId, parameters::ParameterTimeline>,
     references: references::ReferenceIndex,
+    fields: fields::Fields,
     epochs: HashMap<TrackId, u64>,
 }
 impl Lists {
-    fn observe(&mut self, record: RecordContext<'_>) {
+    fn observe(
+        &mut self,
+        record: RecordContext<'_>,
+        graph: &mut PresentationIndex,
+    ) -> Option<FrameId> {
         let RecordContext {
             format,
             source,
@@ -56,12 +90,12 @@ impl Lists {
                 timeline.discontinuity(frame.id);
                 self.references
                     .reject(frame, crate::ReferenceError::Damaged { frame: frame.id });
-                return;
+                return None;
             };
             if let Err(error) = timeline.observe_projected(record, units) {
                 timeline.discontinuity(frame.id);
                 self.references.reject(frame, error);
-                return;
+                return None;
             }
             if units.iter().any(|unit| unit.unit.is_none()) {
                 // A synthetic slice header has no physical unit ID. Keep its
@@ -69,7 +103,7 @@ impl Lists {
                 if frame.kind != crate::FrameKind::Config {
                     self.references.interrupt(frame.track_id);
                 }
-                return;
+                return None;
             }
         } else {
             for unit in record.children() {
@@ -90,18 +124,84 @@ impl Lists {
                 }
             }
         }
-        self.references.observe(
-            frame,
-            record.units,
-            source,
-            self.parameters.get(&frame.track_id),
-        );
+        let parameters = self.parameters.get(&frame.track_id);
+        if frame.codec == crate::codecs::AVC
+            && (format == crate::formats::MP4 || format == crate::formats::MATROSKA)
+            && record.projected.is_none()
+        {
+            return self
+                .fields
+                .observe(record, parameters, &mut self.references, graph);
+        }
+        self.references
+            .observe(frame, None, record.units, record.source, parameters);
+        None
     }
 }
 
 impl NalVideo {
+    // Keep one result per resolved track. Missing entries still use the
+    // declaration, e.g. damaged pictures without a usable slice header.
+    fn observe_hevc(&mut self, record: RecordContext<'_>) {
+        let frame = record.frame;
+        if frame.codec != crate::codecs::HEVC
+            || !(record.format == crate::formats::MP4
+                || record.format == crate::formats::MATROSKA
+                || record.format == crate::formats::HEVC_ANNEX_B)
+            || matches!(self.hevc.get(&frame.track_id), Some(Some(_)))
+        {
+            return;
+        }
+        let Some(picture) = self.lists.references.picture(frame.id) else {
+            return;
+        };
+        let Some(active) = references::selected_hevc(picture, |id| {
+            let first = record.units.get(id.0 as usize)?;
+            Some(
+                self.parameters(frame.track_id)?
+                    .at_frame(first.frame_id, first.byte_range.start)
+                    .hevc(),
+            )
+        }) else {
+            return;
+        };
+        let reason = crate::codecs::hevc_limit(active.base_layer.present(), Some(active.sequence))
+            .or_else(|| {
+                (!active.supports_reconstruction).then(|| {
+                    crate::TrackCapabilityReason::InvalidDecoderConfig {
+                        code: "inconsistent_hevc_parameters".into(),
+                    }
+                })
+            });
+        if reason.is_some() || !self.hevc.contains_key(&frame.track_id) {
+            self.hevc.insert(frame.track_id, reason);
+        }
+    }
+
     pub(super) fn parameters(&self, track: TrackId) -> Option<&parameters::ParameterTimeline> {
         self.lists.parameters.get(&track)
+    }
+}
+
+impl super::SessionIndex {
+    pub(crate) fn resolve_video_preview(&self, draft: &mut crate::ingest::IngestDraft) {
+        let Some(video) = self.video(crate::codecs::HEVC_ID) else {
+            return;
+        };
+        for (&id, active) in &video.hevc {
+            let Some(caps) = crate::ingest::track_capabilities_mut(draft, id) else {
+                continue;
+            };
+            // The selected PPS supersedes the provisional hvcC format,
+            // never an invalid configuration or a container restriction.
+            if caps.indexed
+                && caps.demux_supported
+                && crate::codecs::hevc_provisional(caps.reason.as_ref())
+            {
+                caps.reason.clone_from(active);
+                caps.preview_compatible = caps.reason.is_none();
+            }
+        }
     }
 }
 impl VideoAnalyzer for NalVideo {
@@ -120,8 +220,30 @@ impl VideoAnalyzer for NalVideo {
         graph: &mut PresentationIndex,
     ) -> AnalyzerResult<Option<FrameId>> {
         self.configs.record(graph, record)?;
-        self.lists.observe(record);
-        Ok(None)
+        let recovered = self.lists.observe(record, graph);
+        self.observe_hevc(record);
+        // A container key flag remains visible on the source record. An
+        // active reference to an earlier picture rules out a cold restart.
+        let id = record.frame.id;
+        if graph.restart(id) == Restart::Candidate
+            && self
+                .lists
+                .references
+                .picture(id)
+                .is_some_and(|picture| picture.slots().flatten().any(|&source| source < id))
+        {
+            graph.set_restart(id, Restart::Dependent);
+        }
+        Ok(recovered)
+    }
+    fn pending_start(&self, _: &PresentationIndex) -> Option<usize> {
+        self.lists.fields.pending_start()
+    }
+    fn prefix_unchanged(&self, before: &PresentationIndex, after: &PresentationIndex) -> bool {
+        self.lists.fields.prefix_unchanged(before, after)
+    }
+    fn finish(&mut self, graph: &mut PresentationIndex) {
+        self.lists.fields.finish(&mut self.lists.references, graph)
     }
     fn references(&self) -> Option<&dyn ReferenceLists> {
         Some(&self.lists.references)

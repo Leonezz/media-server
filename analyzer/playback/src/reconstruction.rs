@@ -41,11 +41,46 @@ pub struct ReconstructionBlock {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResidualSource {
     Coded(Box<Transform>),
+    /// Chroma residual includes (scale * luma residual) >> 3. The local
+    /// transform is absent when the chroma coded block flag was zero.
+    CrossComponent {
+        scale: i8,
+        transform: Option<Box<Transform>>,
+    },
+    /// The three residual arrays are combined after component prediction.
+    /// A local transform can be absent even with a nonzero final residual.
+    AdaptiveColour {
+        scale: Option<i8>,
+        transform: Option<Box<Transform>>,
+        before: Vec<i32>,
+        bypass: bool,
+    },
     /// The decoder visited a block with no nonzero residual inputs.
     Uncoded,
     Skip,
     NoTransformTree,
     Pcm,
+    /// Row-major palette decisions on this component's sample grid.
+    Palette(Vec<PaletteSample>),
+}
+
+impl ResidualSource {
+    pub fn has_predictor(&self) -> bool {
+        !matches!(self, Self::Pcm | Self::Palette(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteSample {
+    Entry {
+        index: u8,
+        predictor: Option<u8>,
+    },
+    /// The signalled escape value, before scaling with QP′. Bypass has no QP′.
+    Escape {
+        value: u16,
+        qp: Option<u8>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +96,7 @@ pub enum TransformKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scan {
+    Named(&'static str),
     Zigzag,
     /// AVC CAVLC 8×8 uses four interleaved 16-coefficient lists.
     Interleaved,
@@ -82,7 +118,7 @@ pub struct Transform {
     pub levels: Vec<i32>,
     /// Actual inverse transform input, including routed DC. Absent for bypass.
     pub dequantized: Option<Vec<i32>>,
-    /// Saved only when rotation or RDPCM runs after the inverse step.
+    /// Saved when rotation, RDPCM or cross-component prediction follows the inverse step.
     /// Otherwise the block residual is already the output of that step.
     pub before_modification: Option<Vec<i32>>,
 }
@@ -90,6 +126,8 @@ pub struct Transform {
 /// Separately coded DC group. Each matrix records the output of its named step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DcGroup {
+    /// AVC has 2×2, 2×4 and 4×4 groups. VP8 has one 4×4 group.
+    pub columns: usize,
     pub scan_to_raster: Vec<u16>,
     pub levels: Vec<i32>,
     pub hadamard: Vec<i32>,

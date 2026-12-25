@@ -3,6 +3,8 @@
 //   -c:v libvpx -threads 1 -deadline best -cpu-used 0 -b:v 128k -g 4
 //   -auto-alt-ref 0 -lag-in-frames 0 -f ivf vp8.ivf
 // ffmpeg -i vp8.ivf -fps_mode passthrough -pix_fmt yuv420p -f rawvideo vp8.yuv
+mod common;
+
 use analyzer_core::{AnalysisSession, FrameId};
 use analyzer_decode::{DecodeState, DecodedVideoFrame, VideoDecoder, playback};
 use analyzer_inputs::Inputs;
@@ -22,21 +24,24 @@ fn check(state: DecodeState, index: usize) -> DecodedVideoFrame {
         panic!("missing VP8 picture {index}: {state:?}")
     };
     assert_eq!(
-        (frame.width, frame.height, frame.source_bit_depth),
+        (frame.width(), frame.height(), frame.source_bit_depth()),
         (50, 34, 8)
     );
     assert_eq!(frame.pts_ms, index as i64 * 100);
     let expected = &PLANES[index * FRAME..][..FRAME];
-    assert_eq!(frame.y_plane, &expected[..Y]);
-    assert_eq!(frame.u_plane, &expected[Y..Y + Y / 4]);
-    assert_eq!(frame.v_plane, &expected[Y + Y / 4..]);
+    assert_eq!(frame.planes.as_u8().unwrap()[0], &expected[..Y]);
+    assert_eq!(frame.planes.as_u8().unwrap()[1], &expected[Y..Y + Y / 4]);
+    assert_eq!(frame.planes.as_u8().unwrap()[2], &expected[Y + Y / 4..]);
     assert_eq!(
         frame.yuv_at(49, 33),
-        Some([
-            expected[Y - 1],
-            expected[Y + Y / 4 - 1],
-            expected[FRAME - 1]
-        ])
+        Some(
+            [
+                expected[Y - 1],
+                expected[Y + Y / 4 - 1],
+                expected[FRAME - 1]
+            ]
+            .map(u16::from)
+        )
     );
     frame
 }
@@ -145,8 +150,8 @@ fn vp8_locks_reconstruct_every_visible_component_and_track_hidden_origins() {
         assert!(native.layout((50, 33)).is_none());
         let last = native.layout((49, 33)).unwrap();
         assert_eq!((last.transform.width, last.transform.height), (2, 2));
-        for y in 0..frame.height {
-            for x in 0..frame.width {
+        for y in 0..frame.height() {
+            for x in 0..frame.width() {
                 let point = (x, y);
                 let details = native.details(point).unwrap();
                 let id = details.picture;
@@ -179,7 +184,7 @@ fn vp8_locks_reconstruct_every_visible_component_and_track_hidden_origins() {
                         .stages
                         .last()
                         .map_or(block.pre_filter[i], |f| f.values[i]);
-                    assert_eq!(result, u16::from(expected[p]));
+                    assert_eq!(result, expected[p]);
                     let input = &sample.inputs[0];
                     if let Some(picture) = input.picture {
                         assert!(
@@ -231,9 +236,9 @@ fn vp8_real_altref_update_and_motion() {
             panic!("{state:?}")
         };
         let planes = &expected[display * 9504..(display + 1) * 9504];
-        assert_eq!(frame.y_plane, &planes[..6336]);
-        assert_eq!(frame.u_plane, &planes[6336..7920]);
-        assert_eq!(frame.v_plane, &planes[7920..]);
+        assert_eq!(frame.planes.as_u8().unwrap()[0], &planes[..6336]);
+        assert_eq!(frame.planes.as_u8().unwrap()[1], &planes[6336..7920]);
+        assert_eq!(frame.planes.as_u8().unwrap()[2], &planes[7920..]);
         let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
         for y in (0..66).step_by(4) {
             for x in (0..96).step_by(4) {
@@ -350,9 +355,9 @@ fn vp8_segmentation_is_effective_per_macroblock() {
         let y = 128 * 96;
         let planes =
             &include_bytes!("vp8-segments.yuv")[index as usize * (y * 3 / 2)..][..y * 3 / 2];
-        assert_eq!(frame.y_plane, &planes[..y]);
-        assert_eq!(frame.u_plane, &planes[y..y * 5 / 4]);
-        assert_eq!(frame.v_plane, &planes[y * 5 / 4..]);
+        assert_eq!(frame.planes.as_u8().unwrap()[0], &planes[..y]);
+        assert_eq!(frame.planes.as_u8().unwrap()[1], &planes[y..y * 5 / 4]);
+        assert_eq!(frame.planes.as_u8().unwrap()[2], &planes[y * 5 / 4..]);
         let map = frame.blocks.as_ref().unwrap().regions().unwrap();
         let expected = [
             [("0", "4"), ("0", "4")],
@@ -376,7 +381,10 @@ fn vp8_segmentation_is_effective_per_macroblock() {
                 );
             }
         }
-        assert_eq!(frame.y_plane[4000], [47, 48, 51][index as usize]);
+        assert_eq!(
+            frame.planes.as_u8().unwrap()[0][4000],
+            [47, 48, 51][index as usize]
+        );
     }
 }
 
@@ -393,14 +401,12 @@ fn vp8_replacing_a_source_or_key_picture_replaces_the_reference_geometry() {
     let DecodeState::Ready(expected) = cursor.decode_frame(&standalone, FrameId(1)) else {
         panic!("replacement session failed");
     };
-    assert_eq!((expected.width, expected.height), (128, 96));
+    assert_eq!((expected.width(), expected.height()), (128, 96));
     check(cursor.decode_frame(&combined, FrameId(6)), 6);
     let DecodeState::Ready(next) = cursor.decode_frame(&combined, FrameId(8)) else {
         panic!("replacement keyframe failed");
     };
-    assert_eq!(next.y_plane, expected.y_plane);
-    assert_eq!(next.u_plane, expected.u_plane);
-    assert_eq!(next.v_plane, expected.v_plane);
+    assert_eq!(next.planes, expected.planes);
     assert_eq!(next.blocks.unwrap().picture_geometry().crop.width, 128);
     check(cursor.decode_frame(&combined, FrameId(2)), 2);
 }
@@ -441,7 +447,7 @@ fn vp8_clamps_the_segment_index_before_the_component_deltas() {
         let DecodeState::Ready(frame) = cursor.decode_frame(&s, FrameId(0)) else {
             panic!("missing picture");
         };
-        assert_eq!(frame.u_plane[0], expected);
+        assert_eq!(frame.planes.as_u8().unwrap()[1][0], expected);
         let map = frame.blocks.unwrap();
         let cb = map
             .regions()
@@ -605,8 +611,7 @@ fn vp8_motion_boundaries_keep_the_first_failing_decision_and_prior_slots() {
             panic!("record {i}")
         };
         assert!(
-            preview
-                .y_plane
+            preview.planes.as_u8().unwrap()[0]
                 .chunks_exact(width)
                 .all(|row| row == expected)
         );
@@ -725,7 +730,7 @@ fn vp8_all_versions_keep_odd_chroma_edges_and_independent_token_partitions() {
         let DecodeState::Ready(preview) = cursor.decode_frame(&session, frame.id) else {
             panic!("no VP8 picture {i}")
         };
-        assert_eq!((preview.width, preview.height), (53, 37));
+        assert_eq!((preview.width(), preview.height()), (53, 37));
         let map = preview.blocks.as_ref().unwrap().regions().unwrap();
         for (channel, c) in [
             codec_vp8::decode::Component::Y,
@@ -735,7 +740,7 @@ fn vp8_all_versions_keep_odd_chroma_edges_and_independent_token_partitions() {
         .into_iter()
         .enumerate()
         {
-            let plane = [&preview.y_plane, &preview.u_plane, &preview.v_plane][channel];
+            let plane = &preview.planes.as_u8().unwrap()[channel];
             for picture in [
                 plain.picture.as_ref().unwrap(),
                 deep.picture.as_ref().unwrap(),
@@ -770,9 +775,9 @@ fn vp8_large_preview_keeps_the_map_and_replays_only_the_requested_point() {
         panic!("4K preview")
     };
     for (plane, value) in [
-        (&frame.y_plane, 84),
-        (&frame.u_plane, 96),
-        (&frame.v_plane, 245),
+        (&frame.planes.as_u8().unwrap()[0], 84),
+        (&frame.planes.as_u8().unwrap()[1], 96),
+        (&frame.planes.as_u8().unwrap()[2], 245),
     ] {
         assert!(plane.iter().all(|&v| v == value));
     }
@@ -919,7 +924,7 @@ fn vp8_selected_replay_matches_history_and_rejects_stale_or_cancelled_queries() 
     });
     assert!(result.unwrap_err().to_string().contains("cancelled"));
     let mut mismatch = scan.clone();
-    mismatch.v_plane[0] ^= 1;
+    common::flip_low_bit(&mut mismatch, Component::Cr);
     assert!(
         replay(&s, id, &mismatch, point, component, &mut || false)
             .unwrap_err()
@@ -1015,7 +1020,7 @@ fn vp8_selected_replay_is_bounded_even_with_a_warm_preview() {
         let DecodeState::Ready(frame) = decoder.decode_frame(&s, id) else {
             panic!("preview {count}")
         };
-        assert_eq!(frame.y_plane, [128; 256]);
+        assert_eq!(frame.planes.as_u8().unwrap()[0], [128; 256]);
         let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
         let replay = probe.sample_replay().unwrap();
         let result = replay(&s, id, &frame, (4, 8), Component::Y, &mut || false);

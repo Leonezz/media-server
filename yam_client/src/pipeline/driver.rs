@@ -23,7 +23,7 @@ type Output = mpsc::Sender<MediaFrame>;
 enum ForwardEnd {
     Eof,
     Limit,
-    OutputClosed,
+    OutputClosed(usize),
 }
 
 async fn forward(
@@ -39,9 +39,9 @@ async fn forward(
         };
         // No await after the final reservation. A deadline cannot split a
         // single frame across outputs, even if a preceding output was full.
-        for tx in outputs {
+        for (index, tx) in outputs.iter().enumerate() {
             let Ok(permit) = tx.reserve().await else {
-                return ForwardEnd::OutputClosed;
+                return ForwardEnd::OutputClosed(index);
             };
             permits.push(permit);
         }
@@ -160,14 +160,20 @@ pub(crate) async fn run_with_tap(
         .collect();
     let abort_tokens: Vec<_> = sinks
         .iter()
-        .filter_map(|s| match &s.kind {
-            SinkKind::Network { abort } => Some(abort.clone()),
+        .enumerate()
+        .filter_map(|(index, s)| match &s.kind {
+            SinkKind::Network { abort } => Some((index, abort.clone())),
             _ => None,
         })
         .collect();
-    let abort = || {
-        for token in &abort_tokens {
-            token.cancel();
+    let abort = |closing: Option<usize>| {
+        // A network worker may drop its receiver before its final handshake
+        // (e.g. WHIP DELETE). Abort siblings before EOF, but give the owner
+        // its normal bounded stop interval to finish and report the cause.
+        for (index, token) in &abort_tokens {
+            if Some(*index) != closing {
+                token.cancel();
+            }
         }
         source.stop.cancel();
         cancel.cancel();
@@ -196,7 +202,7 @@ pub(crate) async fn run_with_tap(
         && let Err(err) = super::validate_timeout("duration", d)
     {
         outcomes.error = Some(err);
-        abort();
+        abort(None);
     } else if outputs.is_empty() {
         limit_stopped = true;
         source.stop.cancel();
@@ -219,22 +225,23 @@ pub(crate) async fn run_with_tap(
                 _ = cancel.cancelled() => break,
                 _ = &mut limit => ForwardEnd::Limit,
                 Some(done) = workers.next() => {
-                    let output = matches!(done, Completion::Sink(..));
+                    let output = match &done {
+                        Completion::Source(_) => None,
+                        Completion::Sink(index, _) => Some(*index),
+                    };
                     if outcomes.record(done, limit_stopped && !cancel.is_cancelled(), started) {
-                        abort();
+                        abort(None);
                         break;
                     }
-                    if !output {
-                        continue;
-                    }
-                    ForwardEnd::OutputClosed
+                    let Some(index) = output else { continue };
+                    ForwardEnd::OutputClosed(index)
                 }
                 error = tap.write_failure() => {
                     outcomes.error = Some(error);
-                    abort();
+                    abort(None);
                     break;
                 }
-                _ = &mut closed => ForwardEnd::OutputClosed,
+                (_, index, _) = &mut closed => ForwardEnd::OutputClosed(index),
                 end = &mut pump, if !eof => end,
             };
             match end {
@@ -244,10 +251,10 @@ pub(crate) async fn run_with_tap(
                     source.stop.cancel();
                     break;
                 }
-                ForwardEnd::OutputClosed => {
+                ForwardEnd::OutputClosed(index) => {
                     outcomes.premature_close = !cancel.is_cancelled();
                     if outcomes.premature_close {
-                        abort();
+                        abort(Some(index));
                     }
                     break;
                 }
@@ -271,14 +278,14 @@ pub(crate) async fn run_with_tap(
             Some(done) = workers.next() => done,
             error = tap.write_failure(), if outcomes.error.is_none() => {
                 outcomes.error = Some(error);
-                abort();
+                abort(None);
                 continue;
             }
         };
         if outcomes.record(done, limit_stopped && !cancel.is_cancelled(), started)
             && (!cancel.is_cancelled() || outcomes.error.is_some())
         {
-            abort();
+            abort(None);
         }
     }
     drop(workers);

@@ -48,7 +48,7 @@ iana-formats = { workspace = true }
 codec-common = { workspace = true }
 webrtc-signaling = { workspace = true }
 ice-formats = { workspace = true }
-server-utils = { workspace = true,features=["tcp-server"] }
+server-utils = { workspace = true, features = ["tcp-server", "playback"] }
 wire-codec = { workspace = true }
 
 [dev-dependencies]

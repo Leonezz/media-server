@@ -17,7 +17,7 @@ use wire_codec::WireDecode;
 use crate::{
     AnalyzerError, AnalyzerResult, ByteBacking, ByteSource, FrameKind, MediaFrame, SnapshotVec,
     SourceUnit, SubUnit, SubUnitId, SubUnitKind, TrackId,
-    ingest::{IngestDraft, UnitInput, index_nalu},
+    ingest::{IngestDraft, NaluSample, UnitInput},
 };
 
 const MAX_AU_BYTES: usize = 64 << 20;
@@ -283,7 +283,9 @@ pub(super) fn index(
             }
             if contiguous && let ByteBacking::StreamSlice { layer_range, .. } = &nal {
                 let id = SubUnitId(draft.sub_units.len() as u32);
-                let (unit, _) = index_nalu(id, frame.id, layer_range.start, bytes, false);
+                let mut sample = NaluSample::default();
+                let (unit, _) = sample.index(id, frame.id, layer_range.start, bytes, false);
+                frame.is_corrupted |= sample.damaged;
                 draft.sub_units.push(unit);
                 frame.sub_units.push(id);
             }

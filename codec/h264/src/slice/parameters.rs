@@ -76,7 +76,7 @@ fn valid_pps(p: &Pps, s: &Sps) -> bool {
     p.num_ref_idx_10_default_active_minus1 <= 31
         && p.num_ref_idx_11_default_active_minus1 <= 31
         && p.weighted_bipred_idc <= 2
-        && p.num_slice_groups_minus1 <= 7
+        && p.groups_fit(s)
         && (-26 - qp_offset..=25).contains(&i64::from(p.pic_init_qp_minus26))
         && (-26..=25).contains(&p.pic_init_qs_minus26)
         && (-12..=12).contains(&p.chroma_qp_index_offset)
@@ -99,6 +99,14 @@ fn check_trailing_bits(c: &mut impl BitRead) -> H264CodecResult<()> {
 }
 
 impl AvcParameterSets {
+    /// A negative answer lets a sample reader skip field pairing entirely.
+    /// The selected SPS and slice header still decide each actual picture.
+    pub fn may_contain_fields(&self) -> bool {
+        self.sequences
+            .values()
+            .any(|(_, sps)| !sps.frame_mbs_only())
+    }
+
     /// Replay the entire active configuration in dependency order. Each map
     /// is keyed by parameter-set ID, including IDs unused by the first slice.
     pub fn annex_b(&self) -> Vec<u8> {
@@ -157,8 +165,14 @@ impl AvcParameterSets {
             if bytes.as_ref() == body {
                 return false;
             }
-            if previous.get_chroma_format_idc() != sps.get_chroma_format_idc() {
-                Arc::make_mut(&mut self.pictures).retain(|_, (_, p)| p.seq_parameter_set_id != id);
+            let chroma_changed = previous.get_chroma_format_idc() != sps.get_chroma_format_idc();
+            if chroma_changed
+                || previous.pic_width_in_mbs_minus1 != sps.pic_width_in_mbs_minus1
+                || previous.pic_height_in_map_units_minus1 != sps.pic_height_in_map_units_minus1
+            {
+                Arc::make_mut(&mut self.pictures).retain(|_, (_, p)| {
+                    p.seq_parameter_set_id != id || (!chroma_changed && p.groups_fit(&sps))
+                });
             }
         }
         Arc::make_mut(&mut self.sequences)

@@ -70,7 +70,10 @@ fn client_event_debug_omits_candidates_media_and_rids() {
             },
             "KeyframeRequested(..)",
         ),
-        (WebRtcClientEvent::Closed("PRIVATE_REASON"), "Closed(..)"),
+        (
+            WebRtcClientEvent::Closed(webrtc_proto::peer::CloseReason::CloseNotify),
+            "Closed(..)",
+        ),
     ] {
         assert_eq!(format!("{event:?}"), expected);
         assert_eq!(format!("{event:#?}"), expected);

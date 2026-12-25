@@ -7,7 +7,7 @@ use analyzer_app::{
     ReferenceGraph, ReferencePoint, ReferenceRegion, ReferenceSlot, StageDataKind, VideoComparison,
     project_reference_point,
 };
-use analyzer_core::model::{MotionVector, Prediction, PredictionCell};
+use analyzer_core::model::{MotionVector, PredictionCell};
 use analyzer_decode::{DecodeState, DecodedVideoFrame};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Corners, InteractiveElement, IntoElement, ParentElement,
@@ -20,10 +20,15 @@ use crate::{design::colors, stores::AppServices};
 
 pub(super) fn locked_cell(services: &AppServices, cx: &App) -> Option<PredictionCell> {
     let (x, y) = services.viewport.read(cx).video.locked?;
-    let DecodeState::Ready(frame) = services.engine.read(cx).active_decode_state()? else {
+    let store = services.engine.read(cx);
+    let DecodeState::Ready(frame) = store.active_decode_state()? else {
         return None;
     };
-    frame.blocks.as_ref()?.prediction_at(x, y)
+    frame
+        .blocks
+        .as_ref()?
+        .for_component(store.prediction_component((x, y)))
+        .prediction_at(x, y)
 }
 
 pub(super) fn initial_slot(
@@ -78,12 +83,18 @@ fn projection(
     let (x, y) = pixel.ok_or(t!("pair_select"))?;
     let map = current.blocks.as_ref().ok_or(t!("pair_no_motion"))?;
     let cell = map.prediction_at(x, y).ok_or(t!("pair_no_motion"))?;
-    if slot.slice != cell.slice_index {
-        return Err(t!("pair_slice"));
+    // The explicit slot can be pinned while the inspector is displaying
+    // a different component. Only the owning slice can supply its vector.
+    let cell = if let Some(planes) = map.independent_planes() {
+        planes
+            .iter()
+            .filter_map(|m| m.prediction_at(x, y))
+            .find(|c| c.slice_index == slot.slice)
+    } else {
+        (slot.slice == cell.slice_index).then_some(cell)
     }
-    if cell.motion.iter().all(Option::is_none)
-        && !matches!(cell.mode, Prediction::Intra | Prediction::Pcm)
-    {
+    .ok_or(t!("pair_slice"))?;
+    if cell.motion.iter().all(Option::is_none) && !cell.mode.is_intra() {
         return Err(t!("pair_no_motion"));
     }
     let mv = slot.motion(cell).ok_or(t!("pair_unused"))?;
@@ -131,15 +142,19 @@ pub(super) fn render(
         VideoComparison::Pinned(pinned) => {
             let point = available.and_then(|frame| {
                 let (x, y) = locked.ok_or(t!("pair_select"))?;
+                if frame.source_bit_depth() != current.source_bit_depth() || frame.matrix() != current.matrix() {
+                    return Err(t!("pair_format_mismatch"));
+                }
                 let target = frame.probe_pixel(x, y).ok_or(t!("pair_outside_pin"))?;
                 let sample = current.probe_pixel(x, y).ok_or(t!("pair_outside_current"))?;
                 Ok((
                     ReferencePoint {
+ rows: Default::default(),
                         x_quarters: i64::from(x) * 4,
                         y_quarters: i64::from(y) * 4,
                         region: ReferenceRegion::Visible,
                     },
-                    t!("pair_delta", luma = target.luma_y, delta = i16::from(sample.luma_y) - i16::from(target.luma_y) : {:+}).into_owned(),
+                    t!("pair_delta", plane = frame.component_name(analyzer_playback::reconstruction::Component::Y), luma = target.luma_y, delta = i32::from(sample.luma_y) - i32::from(target.luma_y) : {:+}).into_owned(),
                 ))
             });
             let (marker, detail) = match point {
@@ -174,8 +189,8 @@ pub(super) fn render(
                 Ok((p, mv)) => {
                     source.push_str(&format!(
                         " · MV ({:+}, {:+}) px",
-                        f32::from(mv.dx) / 4.,
-                        f32::from(mv.dy) / 4.
+                        mv.display_pixels()[0],
+                        mv.display_pixels()[1]
                     ));
                     let text = match p.region {
                         ReferenceRegion::Visible => format!("→ {p}"),
@@ -188,7 +203,7 @@ pub(super) fn render(
             };
             let sample = marker.and_then(|point| {
                 let frame = state?.frame()?;
-                point.nearest_sample(frame.width, frame.height)
+                point.nearest_sample(frame.width(), frame.height())
             });
             let action = if sample.is_some() {
                 t!("pair_source")
@@ -259,7 +274,7 @@ pub(super) fn render(
         .border_color(gpui::white().opacity(0.18))
         .overflow_hidden();
     if let (Some(frame), Some(img)) = (state.and_then(DecodeState::frame), pair.image.cloned()) {
-        let dims = (frame.width, frame.height);
+        let dims = (frame.width(), frame.height());
         let marker = projected;
         right = right.child(
             canvas(

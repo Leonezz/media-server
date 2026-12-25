@@ -76,7 +76,7 @@ fn pps_heap(pps: &codec_h264::pps::Pps) -> usize {
         .map_or(0, |groups| match &groups.slice_group_map_type_related {
             Type0(map) => size_of_val(map.run_length_minus1.as_slice()),
             Type2(map) => size_of_val(map.items.as_slice()),
-            Type345(_) => 0,
+            Type1 | Type345(_) => 0,
             Type6(map) => size_of_val(map.slice_group_id.as_slice()),
         })
 }

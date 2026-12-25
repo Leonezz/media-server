@@ -40,6 +40,7 @@ use super::viewport::BlockOverlay;
 struct DisplayFrame {
     key: DecodeKey,
     picture: DecodedPicture,
+    display_only: bool,
     image: Option<Arc<RenderImage>>,
     overviews: [OnceCell<Arc<RenderImage>>; 3],
 }
@@ -48,6 +49,7 @@ impl DisplayFrame {
     fn new(result: RenderedPicture) -> Self {
         Self {
             key: result.key,
+            display_only: result.display_only(),
             picture: result.picture,
             image: result.bgra.map(render_image),
             overviews: Default::default(),
@@ -273,6 +275,11 @@ impl EngineStore {
 
     pub fn active_render_image(&self) -> Option<Arc<RenderImage>> {
         self.frame_for(self.active_tab())?.image.clone()
+    }
+
+    pub(crate) fn active_display_only(&self) -> bool {
+        self.frame_for(self.active_tab())
+            .is_some_and(|frame| frame.display_only)
     }
 
     /// Each sampled overlay is independent of the pointer and zoom. Evict
@@ -918,6 +925,70 @@ mod tests {
     use analyzer_inputs::{
         ByteSource, EntityAnchor, FrameKind, SessionBuilder, SessionOrigin, demo, ingest,
     };
+
+    #[test]
+    fn display_only_cache_tracks_the_selected_record_and_leaves_probes_empty() {
+        use analyzer_playback::{
+            Playback,
+            display::{DisplayBackend, DisplayBounds, DisplaySurface},
+        };
+        struct Renderer;
+        impl DisplayBackend for Renderer {
+            fn render(
+                &mut self,
+                _: &analyzer_core::AnalysisSession,
+                id: FrameId,
+                _: DisplayBounds,
+                _: &mut dyn FnMut() -> bool,
+            ) -> Option<DisplaySurface> {
+                DisplaySurface::from_bgra(id, 1, 1, vec![0, 0, 0, 255])
+            }
+        }
+
+        let bytes = include_bytes!("../../../decode/tests/vp8.ivf");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("v.ivf", bytes.as_slice().into(), None).unwrap();
+        let mut store =
+            EngineStore::new(vec![("video".into(), None, PreparedSession::new(session))]);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(FrameId(1))));
+        let key = DecodeKey {
+            action: None,
+            session_id: store.engine.active_tab,
+            frame_id: FrameId(1),
+            decode_gen: store.active_tab().decode_gen,
+            mode: DecodeMode::Video(ChannelView::Rgb),
+        };
+        let mut queue = DecodeQueue::new(Playback::default().with_display(|| Box::new(Renderer)));
+        queue.enqueue(key, store.active_tab().session.clone(), None);
+        let done = queue.next_job(key.session_id).unwrap().run();
+        let Some(DecodeOutput::Video(rendered)) = queue.finish(done) else {
+            panic!()
+        };
+        store.caches.entry(key.session_id).or_default().frame = Some(DisplayFrame::new(rendered));
+        assert!(store.active_display_only());
+        store.engine.active_tab_mut().analysis_view = analyzer_app::AnalysisView::Video;
+        let hint = crate::widgets::guide::GuideStrip::guide(&store, BlockOverlay::Off).unwrap();
+        assert_eq!(hint.title, rust_i18n::t!("preview_display_only"));
+        assert_eq!(hint.body, rust_i18n::t!("guide_display_only_help"));
+        assert!(store.active_render_image().is_some());
+        assert!(matches!(
+            store.active_decode_state(),
+            Some(DecodeState::Undecodable { .. })
+        ));
+        assert!(store.active_histogram().is_none());
+        assert!(store.active_reference_usage().is_none());
+        store.caches.get_mut(&key.session_id).unwrap().channel = ChannelView::LumaY;
+        assert!(!store.active_display_only());
+        assert!(store.active_render_image().is_none());
+        store.caches.get_mut(&key.session_id).unwrap().channel = ChannelView::Rgb;
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(FrameId(2))));
+        assert!(!store.active_display_only());
+        assert!(store.active_render_image().is_none());
+    }
 
     #[test]
     fn comparing_tabs_discards_the_pair_and_cancels_its_in_flight_decode() {

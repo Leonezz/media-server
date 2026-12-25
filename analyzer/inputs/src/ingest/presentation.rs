@@ -49,6 +49,22 @@ pub(crate) trait Algorithm:
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProRes;
+
+impl Algorithm for ProRes {
+    fn process(p: &mut RecordProducer<'_, Self>, record: RecordContext<'_>) -> AnalyzerResult<()> {
+        if let Some(unit) = record
+            .children()
+            .find(|u| u.kind == crate::units::PRORES_FRAME)
+        {
+            p.graph
+                .reconstruct(p.frame.id, p.frame.track_id, None, unit.id, None, true);
+        }
+        Ok(())
+    }
+}
+
 impl Algorithm for () {
     fn process(_: &mut RecordProducer<'_, Self>, _: RecordContext<'_>) -> AnalyzerResult<()> {
         Ok(())

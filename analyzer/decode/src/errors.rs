@@ -10,6 +10,12 @@ pub use analyzer_playback::errors::*;
 #[with_context]
 #[derive(Debug, Error)]
 pub(crate) enum VideoIssue {
+    #[error("{source}")]
+    InRecord {
+        id: FrameId,
+        #[source]
+        source: Box<Self>,
+    },
     #[error("{0}")]
     Invalid(&'static str),
     #[error("Video seek cancelled")]
@@ -18,8 +24,13 @@ pub(crate) enum VideoIssue {
     Corrupted,
     #[error("Error propagated from a damaged reference in GOP #{0}")]
     Propagated(u32),
+    #[error("Preview requires a separate alpha bitstream. Bitstream inspection is available.")]
+    SeparateAlpha,
     #[error("No picture decoder for {codec} {kind}. Bitstream inspection is available.")]
     Unsupported { codec: String, kind: &'static str },
+    #[context(from = analyzer_playback::PlaneError, diagnostic)]
+    #[error("Could not copy visible video samples")]
+    Planes,
     #[context(from = AnalyzerError, diagnostic)]
     #[error("Video sample data unavailable")]
     Data,
@@ -44,12 +55,25 @@ pub(crate) enum VideoIssue {
     #[context(from = codec_vp8::decode::DecodeError)]
     #[error("{}", vp8_failure(.0).1)]
     Vp8,
+    #[context(from = wire_codec::GraftError, diagnostic)]
+    #[error("Could not attach video partition syntax")]
+    Partition,
+    #[context(from = codec_prores::ProResError, diagnostic)]
+    #[error("Could not reconstruct ProRes frame")]
+    ProRes,
     #[context(from = codec_hevc::decode::DecodeError, diagnostic)]
     #[error("{}", hevc_failure(.0))]
     Hevc,
 }
 
 impl VideoIssue {
+    pub(crate) fn in_record(self, id: FrameId) -> Self {
+        Self::InRecord {
+            id,
+            source: Box::new(self),
+        }
+    }
+
     fn detail(&self) -> &dyn fmt::Display {
         // Only the local, reviewed projection is suitable for the UI.
         match self {
@@ -101,6 +125,9 @@ impl VideoIssue {
 
     #[track_caller]
     pub(crate) fn at(self, frame: FrameId, stage: &'static str) -> FrameError {
+        if let Self::InRecord { id, source } = self {
+            return source.at(id, stage);
+        }
         let context =
             frame!("decode.video", frame_id = frame.0, stage).with_reason(self.diagnostic());
         FrameError::new(
@@ -121,20 +148,37 @@ impl From<&'static str> for VideoIssue {
 impl Diagnostic for VideoIssue {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
+            Self::InRecord { source, .. } => return source.diagnostic(),
             Self::Invalid(_) => reason!("video.invalid"),
             Self::Cancelled => reason!("video.cancelled"),
             Self::Corrupted => reason!("video.corrupted"),
             Self::Propagated(gop) => reason!("video.propagated", gop = *gop),
             Self::Unsupported { .. } => reason!("video.unsupported"),
+            Self::SeparateAlpha => reason!("video.separate_alpha"),
+            Self::Planes(source) => source.diagnostic_or("video.planes"),
             Self::Data(source) => source.diagnostic_or("video.data"),
             Self::Index(source) => source.diagnostic_or("video.index"),
-            Self::Avc(source) => reason!(avc_failure(source).0),
+            Self::Avc(source) => {
+                use codec_h264::decode::DecodeError;
+                let reason = reason!(avc_failure(source).0);
+                match find_source::<DecodeError>(source) {
+                    Some(DecodeError::Macroblock { slice, address, .. }) => {
+                        reason.field("slice", *slice).field("address", *address)
+                    }
+                    Some(DecodeError::ComplementaryField { slice, .. }) => {
+                        reason.field("slice", *slice)
+                    }
+                    _ => reason,
+                }
+            }
             Self::Missing(_) => reason!("video.missing_dependency"),
             Self::VpConfig(_) => reason!("vp.config"),
             Self::Av1(source) => reason!(av1_failure(source).0),
             Self::Vp9(source) => reason!(vp9_failure(source).0),
             Self::Vp8(source) => reason!(vp8_failure(source).0),
             Self::Hevc(source) => source.diagnostic_or("hevc.decoder"),
+            Self::Partition(source) => source.diagnostic_or("video.partition"),
+            Self::ProRes(source) => source.diagnostic_or("prores.decoder"),
         })
     }
 }
@@ -144,7 +188,9 @@ fn avc_failure(source: &ContextError) -> (&'static str, &'static str) {
     let Some(mut cause) = find_source::<DecodeError>(source) else {
         return ("avc.decode", "AVC picture decoding failed");
     };
-    while let DecodeError::Macroblock { source, .. } = cause {
+    while let DecodeError::Macroblock { source, .. }
+    | DecodeError::ComplementaryField { source, .. } = cause
+    {
         cause = source;
     }
     match cause {
@@ -284,6 +330,10 @@ fn hevc_failure(source: &ContextError) -> &'static str {
 #[with_context]
 #[derive(Debug, Error)]
 pub(crate) enum AudioIssue {
+    /// A prerequisite has already been attributed to its physical packet.
+    /// Decoding and syntax inspection share the same warm-up routines.
+    #[error("{0}")]
+    Preroll(#[source] DecodeError),
     #[error("Audio analysis cancelled")]
     Cancelled,
     #[error("Invalid indexed audio access unit")]
@@ -299,7 +349,7 @@ pub(crate) enum AudioIssue {
     #[error("{}", layer3_failure(.0))]
     Layer3,
     #[context(from = codec_ac3::Ac3Error, diagnostic)]
-    #[error("Invalid AC-3 syncframe or audio block")]
+    #[error("{}", ac3_failure(.0))]
     Ac3,
     #[error("{0}")]
     Unsupported(&'static str),
@@ -352,9 +402,35 @@ fn layer3_failure(source: &ContextError) -> &'static str {
     }
 }
 
+fn ac3_failure(source: &ContextError) -> &'static str {
+    use codec_ac3::{Ac3Error, Eac3Feature::*};
+    match find_source::<Ac3Error>(source) {
+        Some(Ac3Error::UnsupportedEac3(feature)) => match feature {
+            DependentSubstream => "E-AC-3 dependent substream rendering unavailable",
+            AdditionalService => "E-AC-3 additional programme rendering unavailable",
+            TransientProcessing => "E-AC-3 transient processing unavailable",
+            AdaptiveHybridTransform => "E-AC-3 adaptive hybrid transform unavailable",
+            SpectralExtension => "E-AC-3 spectral extension unavailable",
+            EnhancedCoupling => "E-AC-3 enhanced coupling unavailable",
+        },
+        _ => "Invalid AC-3 or E-AC-3 sync frame or audio block",
+    }
+}
+
 impl AudioIssue {
     #[track_caller]
+    pub(crate) fn preroll(self, frame: &MediaFrame, stage: &'static str) -> Self {
+        Self::Preroll(self.at(frame, stage))
+    }
+
+    #[track_caller]
     pub(crate) fn inspection(self, id: FrameId) -> FrameError {
+        if let Self::Preroll(
+            DecodeError::DecoderFailed(error) | DecodeError::UnsupportedTrack(error),
+        ) = self
+        {
+            return error;
+        }
         let context = frame!("audio.inspect", frame_id = id.0).with_reason(self.diagnostic());
         FrameError::new(
             id,
@@ -366,6 +442,9 @@ impl AudioIssue {
 
     #[track_caller]
     pub(crate) fn at(self, frame: &MediaFrame, stage: &'static str) -> DecodeError {
+        if let Self::Preroll(error) = self {
+            return error;
+        }
         if matches!(self, Self::Cancelled) {
             return DecodeError::Cancelled;
         }
@@ -379,7 +458,15 @@ impl AudioIssue {
             bytes = frame.payload_range.len()
         )
         .with_reason(self.diagnostic());
-        let wrap = match self {
+        let wrap = match &self {
+            Self::Ac3(source)
+                if matches!(
+                    find_source::<codec_ac3::Ac3Error>(source),
+                    Some(codec_ac3::Ac3Error::UnsupportedEac3(_))
+                ) =>
+            {
+                DecodeError::UnsupportedTrack
+            }
             Self::Unsupported(_) | Self::ObjectType(_) | Self::AacInit(_) => {
                 DecodeError::UnsupportedTrack
             }
@@ -397,6 +484,7 @@ impl AudioIssue {
 impl Diagnostic for AudioIssue {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
+            Self::Preroll(source) => return source.diagnostic(),
             Self::Cancelled => reason!("audio.cancelled"),
             Self::InvalidUnit => reason!("audio.invalid_unit"),
             Self::Configuration => reason!("audio.config_mismatch"),

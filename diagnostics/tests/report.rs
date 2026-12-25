@@ -183,6 +183,7 @@ fn formatting_and_recording_never_touch_private_sources() {
     const SECRET: &str = "https://alice:pwd@example.invalid/in?sig=private";
     let sink = Counter::default();
     let source = Private(SECRET);
+    assert!(DiagnosticReport::attached_reason(&source).is_none());
     let bare = DiagnosticReport::capture(&source);
     assert_eq!(bare.to_string(), "unclassified");
     let inner = ContextError::with_frame(
@@ -196,6 +197,7 @@ fn formatting_and_recording_never_touch_private_sources() {
         frame!("client.connect").with_reason(reason!("client.failed")),
     );
     let report = DiagnosticReport::capture(&outer);
+    assert_eq!(DiagnosticReport::attached_reason(&outer), report.reason());
     assert!(!format!("{outer:?} {outer}").contains(SECRET));
     drop(outer);
 

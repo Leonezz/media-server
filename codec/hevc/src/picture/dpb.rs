@@ -70,7 +70,8 @@ impl Dpb {
     ) -> HevcCodecResult<(Vec<Reference>, Self)> {
         use ReferenceTarget::*;
         let count = set.short_term.len() + set.long_term.len();
-        if count >= usize::from(first.sps.max_dec_pic_buffering) {
+        let extra = usize::from(first.pps.two_versions(&first.sps));
+        if count + extra >= usize::from(first.sps.max_dec_pic_buffering) {
             return Err(invalid("HEVC RPS exceeds SPS decoded picture buffer"));
         }
         let mut next = Self(Vec::with_capacity(count + 1));
@@ -183,6 +184,7 @@ impl Dpb {
 pub(super) fn lists(
     header: &IndependentSlice,
     rps: &[Reference],
+    current: Option<u32>,
 ) -> HevcCodecResult<SliceReferences> {
     let mut result = SliceReferences {
         slice_type: header.slice_type,
@@ -196,7 +198,10 @@ pub(super) fn lists(
     };
     // The RPS places StCurrBefore before StCurrAfter. Swap only those
     // groups for L1. Unlike AVC there is no identical-list swap.
-    let mut curr: Vec<_> = rps.iter().filter(|r| r.used).collect();
+    let mut curr: Vec<_> = rps.iter().filter(|r| r.used).map(|r| r.id).collect();
+    if current.is_some() {
+        curr.push(current);
+    }
     if curr.is_empty() {
         return Err(invalid("HEVC inter slice has no current references"));
     }
@@ -223,7 +228,11 @@ pub(super) fn lists(
             let reference = curr
                 .get(idx)
                 .ok_or_else(|| invalid("invalid HEVC list modification"))?;
-            result.lists[i].push(reference.id);
+            result.lists[i].push(*reference);
+        }
+        // (8-9) Only an unmodified L0 reserves its last active slot.
+        if i == 0 && current.is_some() && edits.is_empty() && curr.len() > count {
+            result.lists[i][count - 1] = current;
         }
     }
     Ok(result)

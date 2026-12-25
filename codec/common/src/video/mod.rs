@@ -12,7 +12,7 @@ use codec_h264::{
 };
 use codec_hevc::{
     hvcc::HevcDecoderConfigurationRecord,
-    nalu::HevcNaluType,
+    nalu::{HevcAccessUnitHeaders, HevcNaluType},
     params::{HevcPps, HevcSps, HevcVps},
 };
 use codec_vp8::{
@@ -116,18 +116,16 @@ impl HevcVideoConfig {
     pub fn has_vps(&self) -> bool {
         self.vps.is_some()
             || self.hvcc.as_ref().is_some_and(|h| {
-                h.arrays
-                    .iter()
-                    .any(|a| a.nal_unit_type == HevcNaluType::VpsNut && !a.nalus.is_empty())
+                h.first_base_nalu_of_type(HevcNaluType::VpsNut)
+                    .is_ok_and(|v| v.is_some())
             })
     }
 
     pub fn has_pps(&self) -> bool {
         self.pps.is_some()
             || self.hvcc.as_ref().is_some_and(|h| {
-                h.arrays
-                    .iter()
-                    .any(|a| a.nal_unit_type == HevcNaluType::PpsNut && !a.nalus.is_empty())
+                h.first_base_nalu_of_type(HevcNaluType::PpsNut)
+                    .is_ok_and(|v| v.is_some())
             })
     }
 }
@@ -491,13 +489,19 @@ impl VideoFrameUnit {
     }
 
     pub fn is_random_access(&self) -> bool {
+        self.is_random_access_with_hint(false)
+    }
+
+    /// Accept an explicit sync hint only when it applies to this picture.
+    pub fn is_random_access_with_hint(&self, declared_sync: bool) -> bool {
         match self {
+            Self::Hevc { nal_units } => {
+                HevcAccessUnitHeaders::from_nalus(nal_units).is_random_access(declared_sync)
+            }
+            _ if declared_sync => true,
             Self::H264 { nal_units } => nal_units
                 .iter()
                 .any(|v| matches!(v.header.nal_unit_type, NALUType::IDRSlice)),
-            Self::Hevc { nal_units } => nal_units
-                .iter()
-                .any(|v| v.header.nal_unit_type.is_random_access()),
             Self::Av1 { frame } => {
                 inspect_av1_sample(frame.clone()).is_ok_and(|info| info.is_keyframe)
             }
@@ -519,6 +523,74 @@ mod tests {
     use wire_codec::WireDecode;
 
     use super::*;
+
+    #[test]
+    fn layered_hvcc_keeps_the_wire_arrays_and_only_installs_layer_zero() {
+        use codec_hevc::{nalu::HevcLayerId, params::HevcVps};
+        use std::num::NonZeroU32;
+
+        let dim = NonZeroU32::new(64).unwrap();
+        let sps = HevcSps::minimal_main(dim, dim, Default::default());
+        let mut other = sps;
+        other.pic_width_in_luma_samples = NonZeroU32::new(128).unwrap();
+        let upper = |mut n: codec_hevc::nalu::HevcNalUnit| {
+            n.header.layer_id = HevcLayerId::try_new(1).unwrap();
+            n.encode_to_bytes().unwrap()
+        };
+        let foreign_pps = upper(HevcPps::default().to_nalu());
+        let foreign_vps = upper(HevcVps::default().to_nalu());
+        let mut record = HevcDecoderConfigurationRecord::try_from_parameter_sets(
+            vec![foreign_vps.clone()],
+            vec![
+                upper(other.to_nalu()),
+                sps.to_nalu().encode_to_bytes().unwrap(),
+            ],
+            vec![foreign_pps.clone()],
+            &sps,
+        )
+        .unwrap();
+        let VideoConfig::Hevc(active) = VideoConfig::try_from(record.clone()).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(active.sps, Some(sps));
+        assert_eq!(active.hvcc.as_ref(), Some(&record));
+        assert!(!active.has_vps());
+        assert!(!active.has_pps());
+        assert!(
+            VideoConfig::from_inband_hevc(
+                &[],
+                &[sps.to_nalu().encode_to_bytes().unwrap()],
+                &[foreign_pps]
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Layer filtering must never bypass the declared array type.
+        record.arrays[1].nalus[0] = foreign_vps;
+        assert!(VideoConfig::try_from(record).is_err());
+    }
+
+    #[test]
+    fn layered_access_units_only_restart_at_a_base_picture() {
+        use codec_hevc::nalu::{HevcLayerId, HevcNalUnit, HevcNaluHeader};
+        let nal = |kind, layer| {
+            let mut header = HevcNaluHeader::new(kind);
+            header.layer_id = HevcLayerId::try_new(layer).unwrap();
+            HevcNalUnit::new(header, Bytes::from_static(&[0x80]))
+        };
+        let upper = nal(HevcNaluType::IdrWRadl, 1);
+        let unit = |nal_units| VideoFrameUnit::Hevc { nal_units };
+        assert!(!unit(vec![upper.clone()]).is_random_access());
+        assert!(!unit(vec![upper.clone()]).is_random_access_with_hint(true));
+        assert!(
+            !unit(vec![upper.clone(), nal(HevcNaluType::TrailR, 0)])
+                .is_random_access_with_hint(true)
+        );
+        assert!(unit(vec![nal(HevcNaluType::TrailR, 0)]).is_random_access_with_hint(true));
+        assert!(!unit(vec![upper.clone(), nal(HevcNaluType::TrailR, 0)]).is_random_access());
+        assert!(unit(vec![upper, nal(HevcNaluType::IdrWRadl, 0)]).is_random_access());
+    }
 
     #[test]
     fn hvcc_installs_the_pps_chain_without_skipping_other_broken_entries() {

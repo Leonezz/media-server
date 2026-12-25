@@ -228,6 +228,112 @@ fn explicit(aot: u64, channels: u64, rate: u64, output: u64) -> AudioSpecificCon
 }
 
 #[test]
+fn declared_sbr_can_start_with_core_audio_until_a_header_arrives() {
+    // Drop the entire FIL at bit 2303, append ID_END=7 and align.
+    let core = Bytes::from([&HE[1][..288], &[0xc0]].concat());
+    let packet = Bytes::from_static(HE[1]);
+    for output in [4, 7] {
+        let asc = explicit(5, 2, 7, output);
+        let mut reference = Decoder::try_new(&asc).unwrap();
+        let mut decoder = Decoder::try_new(&asc).unwrap();
+        let mut seek = Decoder::try_new(&asc)
+            .unwrap()
+            .with_sbr_startup(SbrStartup::RequireHeader);
+        assert!(matches!(
+            seek.decode_pcm(packet.clone()),
+            Err(DecodeError::MissingHeader { bit: 2314 })
+        ));
+        assert!(matches!(
+            seek.inspect(packet.clone()).parsed,
+            Err(DecodeError::MissingHeader { bit: 2314 })
+        ));
+        for _ in 0..2 {
+            let frame = decoder.decode_inspected(packet.clone()).unwrap();
+            let expected = reference.decode_pcm(core.clone()).unwrap();
+            assert_eq!(frame.pcm, expected);
+            assert_eq!(frame.pcm.len(), if output == 4 { 4096 } else { 2048 });
+            assert!(frame.sbr.is_empty());
+            assert_eq!(
+                frame.pending_sbr,
+                [PendingSbr {
+                    channels: 0..2,
+                    bits: 2310..2382
+                }]
+            );
+            let tree = frame.tree.unwrap();
+            check_tree(&tree, packet.len());
+            let node = tree.find_by_path("unresolved_sbr_data").unwrap();
+            assert_eq!(node.span.start.to_wire_bits(), 2315);
+            assert_eq!(node.span.end.to_wire_bits(), 2382);
+            assert!(tree.find_by_path("sbr_grid[0]").is_none());
+        }
+        for (index, data) in HE[..2].iter().enumerate() {
+            let frame = decoder.decode(Bytes::from_static(data)).unwrap();
+            assert_eq!(
+                frame.pcm,
+                reference.decode_pcm(Bytes::from_static(data)).unwrap()
+            );
+            assert_eq!(frame.sbr.len(), 2);
+            assert!(frame.pending_sbr.is_empty());
+            assert!(frame.sbr.iter().all(|ext| ext.header == (index == 0)));
+        }
+    }
+}
+
+#[test]
+fn pending_mono_sbr_reserves_stereo_without_claiming_ps_data() {
+    let mut packet = PS[0].to_vec();
+    packet[5] &= !0x80; // No header yet.
+    let asc = AudioSpecificConfig::parse(&[0x14, 0x00, 0x06, 0x04, 0, 0, 0, 0, 0x56, 0xe5, 0xa8])
+        .unwrap();
+    let mut decoder = Decoder::try_new(&asc).unwrap();
+    let first = decoder.decode(packet.clone().into()).unwrap();
+    assert_eq!(decoder.channels(), 2);
+    assert_eq!(first.profile, OutputProfile::He);
+    assert_eq!(first.pcm.len(), 4096);
+    assert!(first.pcm.as_chunks::<2>().0.iter().all(|p| p[0] == p[1]));
+    assert_eq!(first.pending_sbr[0].channels, 0..1);
+    assert!(first.sbr.is_empty());
+    let mut mono = asc;
+    mono.sync_extension_audio_object_type5
+        .as_mut()
+        .unwrap()
+        .ps_present_flag = Some(false);
+    let mut mono = Decoder::try_new(&mono).unwrap();
+    assert_eq!(mono.decode_pcm(packet.clone().into()).unwrap().len(), 2048);
+    assert_eq!(mono.channels(), 1);
+    let mut configured = Decoder::try_new(&explicit(29, 1, 6, 3)).unwrap();
+    let mut implicit = Decoder::try_new(&explicit(5, 1, 6, 3)).unwrap();
+    for data in [packet.as_slice(), PS[0], PS[1]] {
+        let bytes = Bytes::copy_from_slice(data);
+        assert_eq!(
+            configured.decode_pcm(bytes.clone()).unwrap(),
+            implicit.decode_pcm(bytes).unwrap()
+        );
+    }
+    assert_eq!(implicit.channels(), 2);
+}
+
+#[test]
+fn declared_sbr_still_requires_differential_history_and_complete_input() {
+    let mut decoder = Decoder::try_new(&explicit(5, 2, 7, 4)).unwrap();
+    let mut differential = HE[0].to_vec();
+    differential[9] |= 2; // bs_df_env[0] at bit 78 needs a previous envelope.
+    assert!(matches!(
+        decoder.decode_pcm(differential.into()),
+        Err(DecodeError::MissingHeader { bit: 86 })
+    ));
+    let packet = Bytes::from_static(HE[1]);
+    for len in 0..packet.len() {
+        let short = packet.slice(..len);
+        let error = decoder.decode_pcm(short.clone()).unwrap_err();
+        let traced = decoder.inspect(short).parsed.unwrap_err();
+        assert_eq!(traced.to_string(), error.to_string(), "length {len}");
+        assert_eq!(decoder.frame_index, 0);
+    }
+}
+
+#[test]
 fn parametric_stereo_requires_a_mono_core_in_indexed_and_program_layouts() {
     // AOT 29, 24 -> 48 kHz, channelConfiguration 0, AAC-LC PCE, front SCE tag 0.
     let raw = [0xeb, 0x01, 0x88, 0x02, 0xc2, 0, 0, 0, 0];
@@ -348,6 +454,18 @@ fn sbr_crc_covers_header_through_fill_bits_and_no_other_payload() {
     assert_eq!(node.value, SyntaxValue::UInt(0x203));
     let mut gold = high_efficiency();
     assert_eq!(out.pcm, gold.decode_pcm(Bytes::from_static(HE[0])).unwrap());
+    let mut cold = PROTECTED.to_vec();
+    cold[8] ^= 0x80; // Clear bs_header_flag without updating the CRC.
+    let mut decoder = Decoder::try_new(&explicit(5, 2, 7, 4)).unwrap();
+    assert!(matches!(
+        decoder.decode_pcm(cold.clone().into()),
+        Err(DecodeError::Checksum { bit: 54, .. })
+    ));
+    assert_eq!(decoder.frame_index, 0);
+    cold[6..8].copy_from_slice(&[0xbb, 0xe8]); // CRC-10 over bits [64, 162).
+    let frame = decoder.decode_inspected(cold.into()).unwrap();
+    check_tree(&frame.tree.unwrap(), PROTECTED.len());
+    assert!(frame.sbr.is_empty());
     for (offset, mask) in [(7, 1), (20, 0x40)] {
         let mut damaged = PROTECTED.to_vec();
         damaged[offset] ^= mask;

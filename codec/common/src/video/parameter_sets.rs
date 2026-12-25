@@ -10,7 +10,7 @@ use codec_h264::{
 use codec_hevc::{
     errors::{HevcCodecError, HevcCodecResult},
     hvcc::HevcDecoderConfigurationRecord,
-    nalu::{HevcNalUnit, HevcNaluType},
+    nalu::{HevcLayerId, HevcNalUnit, HevcNaluType},
     params::{HevcPps, HevcSps, HevcVps},
     slice::HevcParameterSets,
 };
@@ -40,7 +40,7 @@ impl VideoConfig {
         let Some(parsed) = HevcVideoConfig::from_parameter_sets(vps, sps, pps)? else {
             return Ok(None);
         };
-        if pps.is_empty() {
+        if parsed.pps.is_none() {
             return Ok(None);
         }
         let record = parsed
@@ -322,7 +322,7 @@ impl HevcVideoConfig {
     }
 
     /// Build an out-of-band decoder configuration. A missing SPS permits
-    /// in-band discovery, but every supplied NAL must still be valid.
+    /// in-band discovery. Check all headers and parse layer-zero parameters.
     pub fn from_parameter_sets(
         vps: &[Bytes],
         sps: &[Bytes],
@@ -377,6 +377,11 @@ fn read_hevc_parameters<'a>(
                         expected: kind,
                         actual: unit.header.nal_unit_type,
                     });
+                }
+                // Other layers have their own syntax and ID namespace. Keep
+                // their NALs in hvcC without installing them in layer zero.
+                if unit.header.layer_id != HevcLayerId::BASE {
+                    return Ok(None);
                 }
                 Ok(Some(match kind {
                     HevcNaluType::VpsNut => {
@@ -615,7 +620,7 @@ impl InbandParameterSets {
                 let (prefix, tail) = nal_units.split_at(
                     nal_units
                         .iter()
-                        .position(|n| n.header.nal_unit_type.is_vcl())
+                        .position(|n| n.header.is_base_vcl())
                         .unwrap_or(nal_units.len()),
                 );
                 for n in prefix {

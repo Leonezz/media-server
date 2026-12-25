@@ -4,7 +4,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use server_utils::auth::AdmissionService;
+use server_utils::{auth::AdmissionService, playback::Playback};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -15,7 +15,7 @@ use yams_diagnostics::{FailureCount, ResultExt, frame, log_failure, reason};
 
 use crate::{
     config::RtmpSessionConfig,
-    engine::{RtmpSessionEngine, RtmpTimeoutKind},
+    engine::{PlayRejection, RtmpSessionEngine, RtmpTimeoutKind},
     errors::{RtmpServerError, RtmpServerResult},
     obs::RtmpSessionObs,
 };
@@ -39,6 +39,7 @@ pub struct RtmpSession {
     failed_requests: FailureCount,
     center: StreamCenterHandle,
     obs: RtmpSessionObs,
+    playback: Playback,
     auth: AdmissionService,
     connection: Option<server_utils::auth::VerifiedConnection>,
     grant: Option<server_utils::auth::Grant>,
@@ -65,9 +66,15 @@ impl RtmpSession {
             center,
             obs: RtmpSessionObs::noop(),
             auth,
+            playback: Playback::default(),
             connection: None,
             grant: None,
         }
+    }
+
+    pub fn with_playback(mut self, playback: Playback) -> Self {
+        self.playback = playback;
+        self
     }
 
     pub fn with_observability(
@@ -407,7 +414,10 @@ impl RtmpSession {
     // Codec discovery can follow Play.Start, including after a track change.
     // Send Play.Failed before closing so a viewer cannot mistake EOF for success.
     async fn reject_playback_audio(&mut self, now: Instant) {
-        match self.engine.reject_play(now, "audio codec not negotiated") {
+        match self
+            .engine
+            .reject_play(now, PlayRejection::UnsupportedAudio)
+        {
             Ok(()) => self.flush_after_exit().await,
             Err(error) => log_failure!(
                 WARN,

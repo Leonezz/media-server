@@ -8,6 +8,28 @@ use crate::{
     ReferenceLists, SnapshotVec, SubUnit,
 };
 
+/// CICP description from one source. Preserve unrecognized code points and
+/// distinguish an absent full-range flag from an explicit limited range.
+/// Container fields can be wider than the eight bits used in a video stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct VideoColor {
+    pub primaries: Option<u16>,
+    pub transfer: Option<u16>,
+    pub matrix: Option<u16>,
+    pub full_range: Option<bool>,
+}
+
+impl VideoColor {
+    pub fn new(primaries: u16, transfer: u16, matrix: u16, full_range: bool) -> Self {
+        Self {
+            primaries: Some(primaries),
+            transfer: Some(transfer),
+            matrix: Some(matrix),
+            full_range: Some(full_range),
+        }
+    }
+}
+
 /// Fields attested by a container. An absent description is distinct from
 /// a description whose configuration was unreadable.
 #[derive(Debug, Clone, Copy)]

@@ -145,30 +145,78 @@ pub struct Sps {
 }
 
 impl Sps {
+    /// Video signal attached to this sequence, independent of pixel decoding.
+    pub fn video_signal(&self) -> Option<codec_h26x::VideoSignal> {
+        let signal = self
+            .vui_parameters
+            .as_ref()
+            .and_then(|vui| vui.video_signal_type.as_ref());
+        signal.map(|v| codec_h26x::VideoSignal {
+            full_range: v.video_full_range_flag,
+            colour: v.colour_description.map(|c| codec_h26x::ColourDescription {
+                primaries: c.colour_primaries,
+                transfer: c.transfer_characteristics,
+                matrix: c.matrix_coefficients,
+            }),
+        })
+    }
+
     pub fn frame_mbs_only(&self) -> bool {
         self.frame_mbs_only_flag
     }
 
+    /// §7.4.2.1.1. With ChromaArrayType 0 each independent plane
+    /// uses the luma depth, prediction and quantization rules.
+    pub fn separate_colour_planes(&self) -> bool {
+        self.profile_idc_related
+            .as_ref()
+            .and_then(|p| p.separate_colour_plane_flag)
+            == Some(true)
+    }
+
+    /// Sample-format eligibility only. Slice tools and picture budgets
+    /// are checked using the active parameter sets by the decoder.
+    pub fn supports_reconstruction(&self) -> bool {
+        self.reconstruction_limit().is_none()
+    }
+
+    pub(crate) fn reconstruction_limit(&self) -> Option<&'static str> {
+        let depth = self.get_bit_depth_luma_minus8().unwrap_or(0);
+        let chroma_depth = self.get_bit_depth_chroma_minus8().unwrap_or(0);
+        // §7.4.2.1.1. A monochrome sequence still carries both fields,
+        // but only the luma bit depth is used to reconstruct samples.
+        let mono = self.get_chroma_format_idc() == Some(ChromaFormatIdc::Monochrome);
+        let independent = self.separate_colour_planes();
+        if independent && self.get_chroma_format_idc() != Some(ChromaFormatIdc::Chroma444) {
+            Some("invalid independent colour format")
+        } else if depth > 6 || chroma_depth > 6 || (!mono && !independent && chroma_depth != depth)
+        {
+            Some("sample bit depth")
+        } else {
+            None
+        }
+    }
+
     // H.264 §7.4.2.1.1. A field pair doubles the vertical crop unit.
-    fn crop_units(&self) -> (u64, u64) {
-        let (x, y) = match self
+    pub(crate) fn crop_units(&self) -> (u64, u64) {
+        let (x, y) = self
             .get_chroma_format_idc()
             .unwrap_or(ChromaFormatIdc::Chroma420)
-        {
-            ChromaFormatIdc::Monochrome | ChromaFormatIdc::Chroma444 => (1, 1),
-            ChromaFormatIdc::Chroma420 => (2, 2),
-            ChromaFormatIdc::Chroma422 => (2, 1),
-        };
-        (x, y * (2 - self.frame_mbs_only_flag as u64))
+            .subsampling()
+            .unwrap_or((0, 0));
+        (1 << x, (2 - self.frame_mbs_only_flag as u64) << y)
+    }
+
+    /// H.264 (7-18). Map units in a field-capable sequence are two
+    /// macroblocks high even when the selected picture is a frame.
+    pub(crate) fn frame_height_in_mbs(&self) -> u64 {
+        self.pic_height_in_map_units_minus1
+            .saturating_add(1)
+            .saturating_mul(2 - u64::from(self.frame_mbs_only_flag))
     }
 
     pub fn get_video_height(&self) -> u64 {
-        let field_factor = 2u64.saturating_sub(self.frame_mbs_only_flag as u64);
-        let raw_h = self
-            .pic_height_in_map_units_minus1
-            .saturating_add(1)
-            .saturating_mul(16)
-            .saturating_mul(field_factor);
+        let raw_h = self.frame_height_in_mbs().saturating_mul(16);
         let cropped = self.frame_cropping.as_ref().map_or(0, |v| {
             v.frame_crop_top_offset
                 .saturating_add(v.frame_crop_bottom_offset)

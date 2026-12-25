@@ -113,7 +113,7 @@ impl BlockDetail<'_> {
                         self.store,
                         trace,
                         report,
-                        analyzer_playback::reconstruction::Component::Y,
+                        trace.block.evidence.colour_plane.unwrap_or_default(),
                         self.layout,
                     )));
                 } else {
@@ -218,6 +218,9 @@ impl BlockDetail<'_> {
     fn quantization(&self) -> Div {
         let b = self.block;
         let title = section_title(t!("inspector_quantization"), format!("{} bit", self.depth));
+        if b.mode == Prediction::Palette {
+            return group().child(title).child(note(t!("recon_palette_help")));
+        }
         if b.mode == Prediction::Pcm {
             return group().child(title).child(note(t!("inspector_raw")));
         }
@@ -300,7 +303,7 @@ impl BlockDetail<'_> {
         let max = motion
             .iter()
             .flatten()
-            .flat_map(|m| [m.dx.unsigned_abs(), m.dy.unsigned_abs()])
+            .flat_map(|m| m.display_delta().map(i32::unsigned_abs))
             .max()
             .unwrap_or(0);
         if max == 0 {
@@ -311,7 +314,7 @@ impl BlockDetail<'_> {
             move |area, _, window, _| {
                 let c = area.center();
                 let radius = area.size.height.min(area.size.width) * 0.5 - px(10.);
-                let scale = f32::from(radius) * 4. / f32::from(max.max(1));
+                let scale = f32::from(radius) * 4. / max.max(1) as f32;
                 for n in -2..=2 {
                     let k = radius * (n as f32 / 2.);
                     let ink = if n == 0 {
@@ -353,7 +356,7 @@ impl BlockDetail<'_> {
             )
             .child(note(t!(
                 "inspector_vector_axis",
-                range = f32::from(max.max(1)) / 4.
+                range = max.max(1) as f32 / 4.
             )))
             .child(self.entries(false))
             .child(note(t!("inspector_vector_help")))
@@ -369,6 +372,7 @@ impl BlockDetail<'_> {
             return section.child(note(match b.mode {
                 Prediction::Intra => t!("inspector_intra"),
                 Prediction::Pcm => t!("inspector_raw"),
+                Prediction::Palette => t!("recon_palette_help"),
                 _ => t!("pair_no_motion"),
             }));
         }
@@ -390,7 +394,7 @@ impl BlockDetail<'_> {
             let slot = ReferenceSlot {
                 list,
                 slice: self.block.slice_index,
-                index: usize::from(mv.ref_idx),
+                index: mv.slot(),
             };
             let target = picture.and_then(|p| slot.target(p));
             let label = format!("L{list}[{}]", slot.index);
@@ -426,8 +430,8 @@ impl BlockDetail<'_> {
             if !usage {
                 let delta = format!(
                     "({:+}, {:+}) px",
-                    f32::from(mv.dx) / 4.,
-                    f32::from(mv.dy) / 4.
+                    mv.display_pixels()[0],
+                    mv.display_pixels()[1]
                 );
                 entry = entry.child(
                     readout(("vector", list), format!("{label} {delta}"))
@@ -436,7 +440,20 @@ impl BlockDetail<'_> {
                         .gap_2()
                         .flex_wrap()
                         .child(heading(delta))
-                        .child(note(format!("({}, {}) × ¼ px", mv.dx, mv.dy))),
+                        .child(note(if let Some(field) = mv.field {
+                            let target =
+                                if field.target == analyzer_core::model::SampleRows::TopField {
+                                    t!("block_top_field")
+                                } else {
+                                    t!("block_bottom_field")
+                                };
+                            format!(
+                                "ref_idx {} · {} · ({}, {}) × ¼",
+                                mv.ref_idx, target, mv.dx, mv.dy
+                            )
+                        } else {
+                            format!("({}, {}) × ¼ px", mv.dx, mv.dy)
+                        })),
                 );
             }
             entry = entry.child(note(t!("inspector_coordinate", point = location)));
@@ -456,5 +473,9 @@ impl BlockDetail<'_> {
 /// coded luma position is known. Do not round a quarter sample for display.
 pub(super) fn coded_location((x, y): (u32, u32), crop: BlockRect, mv: MotionVector) -> String {
     let axis = |value, offset, delta| f64::from(value) + f64::from(offset) + f64::from(delta) / 4.;
-    format!("({}, {})", axis(x, crop.x, mv.dx), axis(y, crop.y, mv.dy))
+    format!(
+        "({}, {})",
+        axis(x, crop.x, mv.display_delta()[0]),
+        axis(y, crop.y, mv.display_delta()[1])
+    )
 }

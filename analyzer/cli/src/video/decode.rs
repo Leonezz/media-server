@@ -1,6 +1,6 @@
 use analyzer_core::{
     AnalysisSession,
-    model::{BlockRect, MotionVector},
+    model::{BlockRect, MotionVector, SampleRows},
 };
 use analyzer_playback::{
     BlockMap, ChannelView, DecodeState, DecodedVideoFrame, regions::Displacement,
@@ -50,8 +50,10 @@ pub(super) fn run(
         Operation::Refs => unreachable!("handled by reference index"),
     };
     let mut report = target.report(s, command);
-    let info = json!({"width":frame.width,"height":frame.height,"source_bit_depth":frame.source_bit_depth,
-        "preview_bit_depth":8,"layout":frame.layout,"matrix":format!("{:?}",frame.matrix),
+    let info = json!({"width":frame.width(),"height":frame.height(),"source_bit_depth":frame.source_bit_depth(),
+        "preview_bit_depth":8,"layout":frame.layout(),"matrix":format!("{:?}",frame.matrix()),
+        "color":{"coded":frame.color.coded(),"container":frame.color.container(),
+            "effective":frame.color.effective(),"conflict":frame.color.conflicting(),"mapping":frame.color.mapping()},
         "pts_us":s.frame(target.record).and_then(|f|crate::selection::Clock::Pts.read(s,f)),
         "geometry":frame.blocks.as_ref().map(|b|b.picture_geometry())});
     let allow_write = damage.is_none() || !strict;
@@ -63,7 +65,7 @@ pub(super) fn run(
             .partial(json!({"code":"corrupted","record":reason.frame_id(),"stage":reason.stage()}));
     }
     if let Some((x, y)) = q.xy {
-        if x >= frame.width || y >= frame.height {
+        if x >= frame.width() || y >= frame.height() {
             return Err(ProbeError::Usage("--xy outside the visible picture"));
         }
         report.selection["xy"] = json!([x, y]);
@@ -79,8 +81,8 @@ pub(super) fn run(
                 let mut png = Vec::new();
                 PngEncoder::new(&mut png).write_image(
                     &frame.to_rgba(ChannelView::Rgb),
-                    frame.width,
-                    frame.height,
+                    frame.width(),
+                    frame.height(),
                     ExtendedColorType::Rgba8,
                 )?;
                 analyzer_core::export::write_export(
@@ -95,15 +97,26 @@ pub(super) fn run(
         }
         Operation::Histogram => {
             let h = frame.yuv_histogram();
-            report.data = json!({"bin_width":4,"y":h.y_bins.as_slice(),
-                "cb":(!frame.u_plane.is_empty()).then_some(h.u_bins.as_slice()),
-                "cr":(!frame.v_plane.is_empty()).then_some(h.v_bins.as_slice())});
+            // The six high bits select the same bin at either precision.
+            let color = frame.layout() != analyzer_playback::PlaneLayout::Monochrome;
+            report.data = json!({"bin_width":4,"native_bin_width":h.bin_width,"y":h.y_bins.as_slice(),
+                "cb":color.then_some(h.u_bins.as_slice()),
+                "cr":color.then_some(h.v_bins.as_slice())});
         }
         Operation::Blocks | Operation::Motion => {
             let blocks = frame.blocks.as_ref().ok_or(ProbeError::Unavailable(
                 "decoder did not capture a block map",
             ))?;
-            report.data = block_rows(blocks, q)?;
+            let plane = q.component.unwrap_or_default();
+            let component = analyzer_playback::reconstruction::Component::from(plane);
+            if blocks.independent_planes().is_some() {
+                report.selection["component"] = json!(plane);
+            } else if component != analyzer_playback::reconstruction::Component::Y {
+                return Err(ProbeError::Unavailable(
+                    "picture has no independent component grid",
+                ));
+            }
+            report.data = block_rows(blocks.for_component(component), q)?;
         }
         Operation::Pixel | Operation::Trace => {
             super::samples::probe(s, target, &frame, q, &mut report)?
@@ -119,25 +132,29 @@ pub(super) fn vector(v: Displacement) -> Value {
 }
 
 fn motion(v: Option<MotionVector>) -> Value {
-    v.map_or(
-        Value::Null,
-        |v| json!({"delta":[v.dx,v.dy],"denominator":4,"slot":v.ref_idx}),
-    )
+    let Some(v) = v else { return Value::Null };
+    let mut result = json!({"delta":v.display_delta(),"denominator":4,"slot":v.slot()});
+    if let Some(field) = v.field {
+        result["field"] = json!({"source":field.source,"target":field.target,"ref_idx":v.ref_idx,"delta":[v.dx,v.dy],"denominator":4});
+    }
+    result
 }
 
-fn bounds(map: &BlockMap, point: (u32, u32), motion: bool) -> Option<BlockRect> {
+fn bounds(map: &BlockMap, point: (u32, u32), motion: bool) -> Option<(BlockRect, SampleRows)> {
     let (x, y) = point;
     if let Some(grid) = map.motion_grid() {
         return if motion {
-            Some(grid.prediction_at(x, y)?.cell)
+            let p = grid.prediction_at(x, y)?;
+            Some((p.cell, p.rows))
         } else {
-            Some(grid.at(x, y)?.unit)
+            let b = grid.at(x, y)?;
+            Some((b.unit, b.evidence.rows))
         };
     }
     if motion {
-        Some(map.regions()?.layout(point)?.prediction)
+        Some((map.regions()?.layout(point)?.prediction, SampleRows::Frame))
     } else {
-        Some(map.region_at(x, y)?.rect)
+        Some((map.region_at(x, y)?.rect, SampleRows::Frame))
     }
 }
 
@@ -145,10 +162,10 @@ fn row(map: &BlockMap, point: (u32, u32), rect: BlockRect) -> Value {
     let (x, y) = point;
     if let Some(b) = map.at(x, y) {
         let e = b.evidence;
-        return json!({"rect":rect,"grid":b.grid,"address":b.address,"unit":b.unit,
+        return json!({"rect":rect,"grid":b.grid,"address":b.address,"unit":b.unit,"sample_rows":e.rows,
             "slice":b.slice_index,"mode":format!("{:?}",b.mode),"qp_y":b.qp_y,"slice_qp_y":b.slice_qp_y,
             "l0":motion(b.motion[0]),"l1":motion(b.motion[1]),"entropy":e.entropy,
-            "tile":e.tile,"intra_mode":e.intra_mode,"transform_size":e.transform_size,
+            "tile":e.tile,"slice_group":e.slice_group,"colour_plane_id":e.colour_plane.map(|c|c as u8),"intra_mode":e.intra_mode,"transform_size":e.transform_size,
             "luma_coded":e.luma_coded,"unit_id":map.region_at(x,y).and_then(|r|r.unit)});
     }
     let region = map.region_at(x, y);
@@ -188,7 +205,7 @@ fn block_rows(map: &BlockMap, q: &Request) -> Result<Value, ProbeError> {
     let missing =
         || ProbeError::Unavailable("no verified coding or motion region at this location");
     if let Some(point) = q.xy {
-        let rect = bounds(map, point, motion).ok_or_else(missing)?;
+        let (rect, _) = bounds(map, point, motion).ok_or_else(missing)?;
         return Ok(q.page.collect([row(map, point, rect)]));
     }
     let size = map.picture_geometry().crop;
@@ -198,7 +215,7 @@ fn block_rows(map: &BlockMap, q: &Request) -> Result<Value, ProbeError> {
         let mut next_y = size.height;
         let mut x = 0;
         while x < size.width {
-            let rect = bounds(map, (x, y), motion).ok_or_else(missing)?;
+            let (rect, grid) = bounds(map, (x, y), motion).ok_or_else(missing)?;
             let end_x = rect.x.checked_add(rect.width).ok_or_else(missing)?;
             let end_y = rect.y.checked_add(rect.height).ok_or_else(missing)?;
             if rect.x > x || rect.y > y || end_x <= x || end_y <= y {
@@ -213,7 +230,14 @@ fn block_rows(map: &BlockMap, q: &Request) -> Result<Value, ProbeError> {
                 }
                 seen += 1;
             }
-            next_y = next_y.min(end_y);
+            // Enter the other field before skipping past the pair. In a
+            // mixed row an earlier column can have forced a shorter step.
+            let step = if grid == SampleRows::TopField && rect.y == y {
+                y + 1
+            } else {
+                end_y
+            };
+            next_y = next_y.min(step);
             x = end_x;
         }
         y = next_y;

@@ -376,6 +376,16 @@ impl IceAgent {
         self.selected_pair.as_ref()
     }
 
+    /// Physical route for the active pair. Queued TURN datagrams have
+    /// already been wrapped and must be flushed to the relay endpoint.
+    pub fn selected_route(&self) -> Option<(TransportId, SocketAddr)> {
+        let pair = self.selected_pair()?;
+        match pair.transport_id {
+            TransportId::TurnRelay(index) => self.turn_relay_endpoint(index),
+            id => Some((id, pair.peer_addr)),
+        }
+    }
+
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.selected_pair.as_ref().map(|p| p.peer_addr)
     }

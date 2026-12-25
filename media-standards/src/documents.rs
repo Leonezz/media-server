@@ -1,10 +1,10 @@
 use wire_codec::{DocumentKind, Publisher, Spec};
 
 macro_rules! documents {
-    ($(($name:ident, $publisher:ident, $kind:ident, $id:literal, $edition:literal, $title:literal, $url:expr)),* $(,)?) => {
+    ($(($name:ident, $publisher:ident $(($org:literal))?, $kind:ident, $id:literal, $edition:literal, $title:literal, $url:expr)),* $(,)?) => {
         $(
             pub static $name: Spec = Spec {
-                publisher: Publisher::$publisher,
+                publisher: Publisher::$publisher $(($org))?,
                 id: $id,
                 edition: $edition,
                 title: $title,
@@ -38,6 +38,10 @@ documents! {
         Some("https://webstore.ansi.org/standards/scte/ANSISCTE1282013")),
     (ETSI_TS_102_366_V141, Etsi, Specification, "ETSI TS 102 366", "V1.4.1", "Digital Audio Compression (AC-3, Enhanced AC-3) Standard",
         Some("https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf")),
+    (ETSI_TS_103_420_V121, Etsi, Specification, "ETSI TS 103 420", "V1.2.1", "Backwards-compatible object audio carriage using Enhanced AC-3",
+        Some("https://www.etsi.org/deliver/etsi_TS/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf")),
+    (SMPTE_RDD_36_2015, Other("SMPTE"), Specification, "SMPTE RDD 36", "2015", "Apple ProRes Bitstream Syntax and Decoding Process",
+        Some("https://pub.smpte.org/doc/rdd36/20151026-pub/rdd36-2015.pdf")),
     (ISO_11172_3_1993, IsoIec, Specification, "ISO/IEC 11172-3", "1993", "Coding of moving pictures and associated audio for digital storage media at up to about 1,5 Mbit/s — Part 3: Audio",
         Some("https://www.iso.org/standard/22412.html")),
     (ISO_13818_3_1998, IsoIec, Specification, "ISO/IEC 13818-3", "1998", "Generic coding of moving pictures and associated audio information — Part 3: Audio",
@@ -82,6 +86,12 @@ documents! {
         Some("https://www.opus-codec.org/docs/opus_in_isobmff.html")),
     (QUICKTIME, Apple, TechnicalNote, "Apple TN2162", "1999-12-14", "Uncompressed Y´CbCr Video in QuickTime Files",
         Some("https://developer.apple.com/library/archive/technotes/tn2162/_index.html")),
+    (QTFF, Apple, Specification, "QuickTime File Format", "2016-09-13", "QuickTime File Format",
+        Some("https://developer.apple.com/documentation/quicktime-file-format")),
+    (QT_CONSTANTS, Apple, TechnicalNote, "QuickTime Constants Reference", "2006-05-23", "QuickTime Constants Reference — Color Modes",
+        Some("https://leopard-adc.pepas.com/documentation/QuickTime/Reference/QTRef_Constants/QTRef_Constants.pdf#page=54")),
+    (FFMPEG_MOVENC_8, Other("FFmpeg"), ReferenceImplementation, "libavformat/movenc.c", "n8.0", "QuickTime and ISO base media file muxer",
+        Some("https://github.com/FFmpeg/FFmpeg/blob/n8.0/libavformat/movenc.c")),
     (QT_SOUND_V1, Apple, Specification, "QuickTime sound sample description", "1", "QuickTime File Format — Sound sample description version 1",
         Some("https://developer.apple.com/documentation/quicktime-file-format/sound_sample_description_version_1")),
     (QT_SOUND_V2, Apple, Specification, "QuickTime sound sample description", "2", "QuickTime File Format — Sound sample description version 2",

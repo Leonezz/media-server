@@ -188,7 +188,7 @@ fn verify(
                 let motion = unit.motion[list].ok_or("Unexpected reference list")?;
                 if inter[list]
                     || group.reads.is_empty()
-                    || slot != usize::from(motion.ref_idx)
+                    || slot != motion.slot()
                     || slots[list].get(slot) != Some(&Some(frame))
                     || motion_qpel != [motion.dx, motion.dy]
                 {

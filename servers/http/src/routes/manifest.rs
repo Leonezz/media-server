@@ -8,57 +8,102 @@ use axum::{
 };
 
 use server_utils::auth::{AuthError, AuthorizedRequest, PlayIntent};
-use stream_center::{errors::StreamCenterError, events::PublicationKey};
+use stream_center::errors::StreamCenterError;
 use stream_types::{LayerId, LayerSelection};
 
 use crate::{
     errors::{HttpServerError, HttpServerResult},
     server::{HttpServerContext, delivery::WindowRequest},
-    sessions::cmaf_packager::{CmafPackagerHandle, CmafPackagerResult, ResolvedWindow},
+    sessions::cmaf_packager::{
+        CmafPackagerError, CmafPackagerHandle, CmafPackagerResult, ResolvedWindow,
+        manager::SelectedPublication,
+    },
 };
 
 use super::media::encode_path_segment;
 
-async fn select_publication(
+#[derive(Clone, Copy)]
+pub(super) enum ManifestScope {
+    SingleWindow,
+    AllLayers,
+}
+
+pub(super) async fn select_publication(
     ctx: &HttpServerContext,
     request: &AuthorizedRequest<PlayIntent>,
-) -> CmafPackagerResult<(PublicationKey, Vec<String>)> {
-    if request.grant().is_expired() {
-        return Err(crate::sessions::cmaf_packager::CmafPackagerError::Forbidden);
-    }
+    scope: ManifestScope,
+) -> CmafPackagerResult<(SelectedPublication, Vec<String>)> {
+    use crate::sessions::{BoundedControl, GrantDeadline};
+
+    ctx.cmaf_packager.check_access(request)?;
+    let mut expiry = GrantDeadline::new(request.grant().expires_at);
     let intent = request.payload();
     let layer = intent.options.preferred_layer();
     let tracks = intent.options.tracks();
-    let mut expiry = crate::sessions::GrantDeadline::new(request.grant().expires_at);
-    let desc = match expiry
-        .run_control(ctx.stream_center.describe_layer(&intent.stream, layer))
-        .await
-    {
-        crate::sessions::BoundedControl::GrantExpired => {
-            return Err(crate::sessions::cmaf_packager::CmafPackagerError::Forbidden);
+    let expand = matches!(scope, ManifestScope::AllLayers) && layer.is_none() && tracks.video();
+    let layers_for = |desc: stream_center::events::StreamDescription| {
+        if expand {
+            desc.track_ids.simulcast_rids
+        } else {
+            Vec::new()
         }
-        crate::sessions::BoundedControl::Timeout(elapsed) => {
-            return Err(
-                crate::sessions::cmaf_packager::CmafPackagerError::describe_timeout(elapsed),
-            );
-        }
-        crate::sessions::BoundedControl::Ready(desc) => desc,
     };
-    match desc {
-        Ok(desc) => {
-            let publication = desc.key();
-            let layers = if layer.is_none() && tracks.video() {
-                desc.track_ids.simulcast_rids
-            } else {
-                Vec::new()
-            };
-            Ok((publication, layers))
+    let select = async {
+        let (miss, observed) = match ctx
+            .playback
+            .inspect(&ctx.stream_center, &intent.stream, layer)
+            .await
+        {
+            Ok(desc) => {
+                let key = desc.key();
+                let layers = layers_for(desc);
+                match ctx
+                    .cmaf_packager
+                    .select_live(intent, &key, &layers, &ctx.playback)
+                {
+                    Ok(selection) => return Ok((selection, layers)),
+                    Err(error @ StreamCenterError::PublicationChanged) => (error, Some(key)),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(error @ StreamCenterError::StreamNotFound(_)) => (error, None),
+            Err(error) => return Err(error.into()),
+        };
+
+        // Once a live generation was observed, an older EOS window cannot
+        // stand in for it, even if the observed generation is now retiring.
+        if let Some((key, layers)) =
+            ctx.cmaf_packager
+                .resolve_retained_manifest_layers(intent, observed.as_ref(), expand)
+        {
+            return Ok((SelectedPublication::Retained(key), layers));
         }
-        Err(err @ StreamCenterError::StreamNotFound(_)) => ctx
-            .cmaf_packager
-            .resolve_retained_manifest_layers(&intent.stream, tracks, layer)
-            .ok_or_else(|| err.into()),
-        Err(err) => Err(err.into()),
+        if !ctx.playback.is_mapped(&intent.stream) {
+            return Err(miss.into());
+        }
+        ctx.cmaf_packager
+            .check_start_capacity(&intent.stream, None)?;
+        let source = ctx
+            .playback
+            .acquire(&intent.stream, tracks)
+            .await?
+            .ok_or(miss)?;
+        let desc = ctx
+            .playback
+            .inspect(&ctx.stream_center, &intent.stream, layer)
+            .await?;
+        if desc.snapshot.publication_id != source.key().id {
+            return Err(StreamCenterError::PublicationChanged.into());
+        }
+        Ok((
+            SelectedPublication::Leased(Arc::new(source)),
+            layers_for(desc),
+        ))
+    };
+    match expiry.run_control(select).await {
+        BoundedControl::GrantExpired => Err(CmafPackagerError::Forbidden),
+        BoundedControl::Timeout(elapsed) => Err(CmafPackagerError::describe_timeout(elapsed)),
+        BoundedControl::Ready(result) => result,
     }
 }
 
@@ -73,7 +118,7 @@ pub(super) async fn collect_layers<T, F>(
 where
     F: Future<Output = CmafPackagerResult<T>> + Send,
 {
-    let (publication, layers) = select_publication(ctx, &request).await?;
+    let (publication, layers) = select_publication(ctx, &request, ManifestScope::AllLayers).await?;
     let load = |authorized: AuthorizedRequest<PlayIntent>| {
         let publication = &publication;
         let prepare = &prepare;
@@ -84,6 +129,7 @@ where
                     &authorized,
                     Some(publication),
                     &ctx.stream_center,
+                    &ctx.playback,
                     &ctx.observability,
                 )
                 .await?
@@ -209,6 +255,8 @@ mod tests {
         let ctx = HttpServerContext {
             protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
             moq_cert_hashes_getter: None,
+            relays: None,
+            playback: Default::default(),
             stream_center: _center.handle(),
             signaling: None,
             observability: ObservabilityHub::noop(),
@@ -244,7 +292,9 @@ mod tests {
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
 
-        let err = select_publication(&ctx, &auth).await.unwrap_err();
+        let err = select_publication(&ctx, &auth, ManifestScope::AllLayers)
+            .await
+            .unwrap_err();
         assert!(matches!(err, CmafPackagerError::ControlTimeout(_)));
         assert!(find_source::<tokio::time::error::Elapsed>(&err).is_some());
         let http = HttpServerError::from(err);
@@ -276,7 +326,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let err = select_publication(&ctx, &auth).await.unwrap_err();
+        let err = select_publication(&ctx, &auth, ManifestScope::AllLayers)
+            .await
+            .unwrap_err();
         assert!(matches!(err, CmafPackagerError::Forbidden));
     }
 }

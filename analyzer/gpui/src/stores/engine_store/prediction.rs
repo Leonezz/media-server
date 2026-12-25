@@ -10,7 +10,7 @@ use analyzer_core::SourceId;
 use analyzer_decode::{DecodeState, PredictionError};
 use analyzer_playback::{
     dependencies::{DependencyError, DependencyGraph, DependencyResult, InputIndex, Limits},
-    prediction::PredictionTrace,
+    prediction::{PredictionTrace, TracePoint},
 };
 use analyzer_runtime::{
     Export,
@@ -130,6 +130,27 @@ impl PredictionView {
         }
     }
 
+    /// A joint trace already owns every component. Independent coding
+    /// needs a new pass through the selected plane's slice and field grid.
+    fn select_component(&mut self) -> bool {
+        self.dependencies.stop();
+        self.dependencies.graph = None;
+        self.dependencies.previous = None;
+        self.dependencies.selected = 0;
+        self.dependencies.error = None;
+        if self
+            .result
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|trace| trace.block.evidence.colour_plane)
+            .is_some_and(|c| c != self.selection.component)
+        {
+            self.result = None;
+            return true;
+        }
+        false
+    }
+
     fn current(&self, tab: &SessionState) -> bool {
         !self.stop.load(Ordering::Relaxed)
             && matches_target(tab, self.key)
@@ -155,6 +176,16 @@ impl EngineStore {
         self.prediction.as_ref().filter(|v| v.current(tab))
     }
 
+    pub(crate) fn prediction_component(
+        &self,
+        point: (u32, u32),
+    ) -> analyzer_playback::reconstruction::Component {
+        self.active_prediction()
+            .filter(|v| v.point == point)
+            .map(|v| v.selection.component)
+            .unwrap_or_default()
+    }
+
     fn active_prediction_mut(&mut self) -> Option<&mut PredictionView> {
         self.active_prediction()?;
         self.prediction.as_mut()
@@ -174,29 +205,32 @@ impl EngineStore {
         update: impl FnOnce(&mut TracePage, &mut ReconstructionSelection),
     ) {
         let session = self.active_tab().session.clone();
-        if let Some(view) = self.active_prediction_mut()
+        let Some(view) = self.active_prediction_mut() else {
+            return;
+        };
+        if !matches!(view.result, Some(Ok(_))) {
+            return;
+        }
+        let previous = view.selection.component;
+        update(&mut view.page, &mut view.selection);
+        let component = view.selection.component;
+        if previous != component && view.select_component() {
+            // A cancelled dependency walk releases its slot on completion.
+            if view.dependencies.pending.is_none() {
+                self.start_prediction(cx);
+            }
+        } else if view.page == TracePage::Dependencies
+            && view.dependencies.graph.is_none()
             && let Some(Ok(trace)) = view.result.as_ref()
         {
-            let previous = view.selection.component;
-            update(&mut view.page, &mut view.selection);
-            let component = view.selection.component;
-            if previous != component {
-                view.dependencies.stop();
-                view.dependencies.graph = None;
-                view.dependencies.previous = None;
-                view.dependencies.selected = 0;
-                view.dependencies.error = None;
-            }
-            if view.page == TracePage::Dependencies && view.dependencies.graph.is_none() {
-                view.dependencies.publish(DependencyGraph::start(
-                    &session,
-                    trace,
-                    component,
-                    Limits::default(),
-                ));
-            }
-            cx.notify();
+            view.dependencies.publish(DependencyGraph::start(
+                &session,
+                trace,
+                component,
+                Limits::default(),
+            ));
         }
+        cx.notify();
     }
 
     pub(super) fn cancel_prediction(&mut self) {
@@ -328,7 +362,9 @@ impl EngineStore {
                 .spawn(async move { task(&stop) })
                 .await;
             let _ = this.update(cx, |store, cx| {
-                store.finish_dependencies(&token, result);
+                if store.finish_dependencies(&token, result) {
+                    store.start_prediction(cx);
+                }
                 cx.notify();
             });
         })
@@ -340,9 +376,9 @@ impl EngineStore {
         &mut self,
         token: &Arc<AtomicBool>,
         result: DependencyResult<DependencyGraph>,
-    ) {
+    ) -> bool {
         let Some(view) = self.prediction.as_ref() else {
-            return;
+            return false;
         };
         if !view
             .dependencies
@@ -350,17 +386,18 @@ impl EngineStore {
             .as_ref()
             .is_some_and(|(_, t)| Arc::ptr_eq(token, t))
         {
-            return;
+            return false;
         }
         if self.active_prediction().is_none() {
             self.prediction = None;
-            return;
+            return false;
         }
         let view = self.prediction.as_mut().unwrap();
         view.dependencies.pending = None;
         if !token.load(Ordering::Relaxed) {
             view.dependencies.publish(result);
         }
+        view.result.is_none()
     }
 
     pub(crate) fn export_dependencies(&mut self, cx: &mut Context<Self>) {
@@ -390,11 +427,26 @@ impl EngineStore {
             .try_active_tab()
             .is_some_and(|tab| view.current(tab))
             && self.engine.secondary_tab().is_none()
-            && result
-                .as_ref()
-                .ok()
-                .is_none_or(|trace| trace.frame == view.key.frame_id && trace.visible == view.point)
+            && result.as_ref().ok().is_none_or(|trace| {
+                trace.frame == view.key.frame_id
+                    && trace.visible == view.point
+                    && trace
+                        .block
+                        .evidence
+                        .colour_plane
+                        .is_none_or(|c| c == view.selection.component)
+            })
         {
+            if view.page == TracePage::Dependencies
+                && let Ok(trace) = &result
+            {
+                view.dependencies.publish(DependencyGraph::start(
+                    &self.active_tab().session,
+                    trace,
+                    view.selection.component,
+                    Limits::default(),
+                ));
+            }
             view.result = Some(result);
             self.prediction = Some(view);
         }
@@ -436,7 +488,23 @@ impl EngineStore {
         {
             return;
         }
-        let view = PredictionView::new(tab, frame.key, point);
+        self.prediction = Some(PredictionView::new(tab, frame.key, point));
+        self.start_prediction(cx);
+    }
+
+    fn start_prediction(&mut self, cx: &mut Context<Self>) {
+        let tab = self.active_tab();
+        let Some(view) = self.active_prediction() else {
+            return;
+        };
+        let Some(frame) = self.frame_for(tab).filter(|f| f.key == view.key) else {
+            self.prediction = None;
+            return;
+        };
+        let point = TracePoint {
+            visible: view.point,
+            component: view.selection.component,
+        };
         let stop = view.stop.clone();
         let picture = frame.picture.clone();
         let session = tab.session.clone();
@@ -445,7 +513,6 @@ impl EngineStore {
             .take()
             .map(|(_, decoder)| decoder)
             .unwrap_or_else(|| crate::playback().video());
-        self.prediction = Some(view);
         cx.spawn(async move |this, cx| {
             let (result, decoder) = cx
                 .background_executor()
@@ -510,6 +577,74 @@ mod tests {
         assert_eq!(state.empty_message(), t!("stopping"));
         state.pending = None;
         assert_eq!(state.empty_message(), "No chroma inputs");
+    }
+
+    #[test]
+    fn an_independent_plane_change_drops_the_old_trace_until_replayed() {
+        use analyzer_playback::reconstruction::Component;
+        let bytes = include_bytes!("../../../../../codec/h264/tests/fixtures/separate-rows.264");
+        let input =
+            analyzer_inputs::Inputs::from_bytes("independent.h264", bytes.as_slice().into(), None)
+                .unwrap();
+        let mut store =
+            EngineStore::new(vec![("planes".into(), None, PreparedSession::new(input))]);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(FrameId(4))));
+        begin(&mut store);
+        let session = store.active_tab().session.clone();
+        let view = store.active_prediction().unwrap();
+        let id = view.key.frame_id;
+        let visible = view.point;
+        let mut decoder = analyzer_decode::playback().video();
+        let state = decoder.decode_frame(&session, id);
+        let mut trace = |component| {
+            decoder
+                .trace_prediction(
+                    &session,
+                    id,
+                    state.frame().unwrap(),
+                    TracePoint { visible, component },
+                    || false,
+                )
+                .unwrap()
+        };
+        let y = trace(Component::Y);
+        let y_slice = y.slice;
+        store.finish_prediction(Ok(y));
+        let token = Arc::new(AtomicBool::new(false));
+        let view = store.active_prediction_mut().unwrap();
+        view.dependencies.pending = Some((Limits::default(), token.clone()));
+        view.selection.component = Component::Cb;
+        view.page = TracePage::Dependencies;
+        assert!(view.select_component());
+        assert!(view.result.is_none() && view.dependencies.stopping());
+        assert!(store.finish_dependencies(
+            &token,
+            Err(DependencyError::Reconstruction {
+                frame: id,
+                detail: "cancelled"
+            })
+        ));
+        let cb = trace(Component::Cb);
+        assert_ne!(cb.slice, y_slice);
+        store.finish_prediction(Ok(cb));
+        let view = store.active_prediction().unwrap();
+        assert_eq!(
+            view.dependencies.graph.as_ref().unwrap().component,
+            Component::Cb
+        );
+        assert_eq!(
+            view.result
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .block
+                .evidence
+                .colour_plane,
+            Some(Component::Cb)
+        );
     }
 
     #[test]

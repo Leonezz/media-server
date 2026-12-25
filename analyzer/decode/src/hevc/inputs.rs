@@ -8,7 +8,9 @@ use analyzer_playback::{
         Amvp, CandidateOrigin, Collocated, Decision, MergeCandidate, PredictionUnit, TemporalScale,
         Weight, Weighting,
     },
-    reconstruction::{FilterSettings, ResidualSource, SaoMerge, Scan, Transform, TransformKind},
+    reconstruction::{
+        FilterSettings, PaletteSample, ResidualSource, SaoMerge, Scan, Transform, TransformKind,
+    },
 };
 use codec_hevc::decode::{DecodedPicture, Image, SaoMerge as Merge, Segment, trace as h};
 
@@ -104,6 +106,17 @@ impl h::Observer for Probe<'_> {
     fn prediction(&mut self, unit: h::Prediction) {
         let decision = match unit.decision {
             h::Decision::Pcm => Decision::Pcm,
+            h::Decision::Palette {
+                entries,
+                reused,
+                escape,
+                transpose,
+            } => Decision::Palette {
+                entries,
+                reused,
+                escape,
+                transpose,
+            },
             h::Decision::Intra {
                 mode,
                 most_probable,
@@ -117,9 +130,11 @@ impl h::Observer for Probe<'_> {
                 selected,
                 candidates,
                 suppressed_l1,
+                integer_mv,
             } => Decision::Merge {
                 selected,
                 suppressed_l1,
+                integer_mv,
                 candidates: candidates
                     .into_iter()
                     .map(|candidate| MergeCandidate {
@@ -128,16 +143,26 @@ impl h::Observer for Probe<'_> {
                     })
                     .collect(),
             },
-            h::Decision::Amvp(lists) => Decision::Amvp(lists.map(|item| {
-                item.map(|p| Amvp {
-                    candidates: p.candidates.map(|(src, v)| (origin(src), v)),
-                    selected: p.selected,
-                    difference: p.mvd,
-                    inferred_zero: p.inferred_zero,
-                })
-            })),
+            h::Decision::Amvp {
+                lists,
+                suppressed_l1,
+            } => Decision::Amvp {
+                suppressed_l1,
+                lists: lists.map(|item| {
+                    item.map(|p| Amvp {
+                        candidates: p.candidates.map(|(src, v)| (origin(src), v)),
+                        selected: p.selected,
+                        difference: p.mvd,
+                        integer_mv: p.integer_mv,
+                        inferred_zero: p.inferred_zero,
+                    })
+                }),
+            },
         };
-        if matches!(decision, Decision::Pcm | Decision::Intra { .. }) {
+        if matches!(
+            decision,
+            Decision::Pcm | Decision::Palette { .. } | Decision::Intra { .. }
+        ) {
             self.capture
                 .intra(area(unit.rect), unit.index, unit.partition, decision);
             return;
@@ -194,39 +219,74 @@ impl h::Observer for Probe<'_> {
         match block {
             h::Residual::Skip(r) => out.coding_unit(r.x, r.y, r.width, ResidualSource::Skip),
             h::Residual::Pcm(r) => out.coding_unit(r.x, r.y, r.width, ResidualSource::Pcm),
+            h::Residual::Palette { c, rect, samples } => {
+                let samples = samples
+                    .into_iter()
+                    .map(|s| match s {
+                        h::PaletteSample::Entry { index, predictor } => {
+                            PaletteSample::Entry { index, predictor }
+                        }
+                        h::PaletteSample::Escape { value, qp } => {
+                            PaletteSample::Escape { value, qp }
+                        }
+                    })
+                    .collect();
+                out.direct(c, area(rect), ResidualSource::Palette(samples), None);
+            }
             h::Residual::NoTree(r) => {
                 out.coding_unit(r.x, r.y, r.width, ResidualSource::NoTransformTree)
             }
             h::Residual::Uncoded { c, rect: r } => out.uncoded(c, r.x, r.y, r.width, None),
-            h::Residual::Coded {
+            h::Residual::Applied {
                 c,
                 rect,
-                transform: t,
-            } => out.coded(
-                c,
-                area(rect),
-                Transform {
-                    kind: match t.kind {
-                        h::TransformKind::Dct => TransformKind::Dct,
-                        h::TransformKind::Dst => TransformKind::Dst,
-                        h::TransformKind::Skip => TransformKind::TransformSkip,
-                        h::TransformKind::Bypass => TransformKind::TransquantBypass,
+                input,
+                predictor,
+                residual,
+            } => {
+                let transform = |t: h::Transform| {
+                    Box::new(Transform {
+                        kind: match t.kind {
+                            h::TransformKind::Dct => TransformKind::Dct,
+                            h::TransformKind::Dst => TransformKind::Dst,
+                            h::TransformKind::Skip => TransformKind::TransformSkip,
+                            h::TransformKind::Bypass => TransformKind::TransquantBypass,
+                        },
+                        qp: t.qp,
+                        scan: match t.scan {
+                            h::Scan::Diagonal => Scan::Diagonal,
+                            h::Scan::Horizontal => Scan::Horizontal,
+                            h::Scan::Vertical => Scan::Vertical,
+                        },
+                        scan_to_raster: t.scan_to_raster.to_vec(),
+                        levels: t.levels,
+                        dequantized: t.dequantized,
+                        before_modification: t.before_modification,
+                    })
+                };
+                let source = match input {
+                    h::ResidualInput::Transform(t) => ResidualSource::Coded(transform(t)),
+                    h::ResidualInput::AdaptiveColour {
+                        transform: local,
+                        scale,
+                        before,
+                        bypass,
+                    } => ResidualSource::AdaptiveColour {
+                        transform: local.map(transform),
+                        scale,
+                        before,
+                        bypass,
                     },
-                    qp: t.qp,
-                    scan: match t.scan {
-                        h::Scan::Diagonal => Scan::Diagonal,
-                        h::Scan::Horizontal => Scan::Horizontal,
-                        h::Scan::Vertical => Scan::Vertical,
+                    h::ResidualInput::CrossComponent {
+                        scale,
+                        transform: local,
+                    } => ResidualSource::CrossComponent {
+                        scale,
+                        transform: local.map(transform),
                     },
-                    scan_to_raster: t.scan_to_raster.to_vec(),
-                    levels: t.levels.to_vec(),
-                    dequantized: t.dequantized.map(<[i32]>::to_vec),
-                    before_modification: t.before_modification.map(<[i32]>::to_vec),
-                },
-                None,
-                t.predictor.to_vec(),
-                t.residual.to_vec(),
-            ),
+                };
+                out.applied(c, area(rect), source, predictor.to_vec(), residual.to_vec());
+            }
         }
     }
 
@@ -235,7 +295,12 @@ impl h::Observer for Probe<'_> {
     }
 
     fn stage(&mut self, stage: h::Stage, image: &Image) {
-        for (c, plane) in image.planes.iter().enumerate() {
+        for (c, plane) in image
+            .planes
+            .iter()
+            .take(image.component_count())
+            .enumerate()
+        {
             let stride = image.stride(c);
             match stage {
                 h::Stage::BeforeDeblocking => self.capture.pre_filter(c, plane, stride),
@@ -280,6 +345,7 @@ fn record_inputs(inputs: &mut crate::dependencies::InputCapture, c: usize, reads
             list,
             motion,
             frame,
+            before_filter,
             image,
             phase,
             interpolated,
@@ -302,6 +368,7 @@ fn record_inputs(inputs: &mut crate::dependencies::InputCapture, c: usize, reads
                     list,
                     slot: usize::from(motion.index),
                     frame: FrameId(frame),
+                    before_filter,
                     geometry: geometry(image.width, image.height, image.crop),
                     motion_qpel: motion.mv,
                     phase,
@@ -379,8 +446,8 @@ mod tests {
                 height: 12,
             },
             bit_depth: 12,
-            matrix_coeffs: None,
-            full_range: false,
+            chroma_format: codec_hevc::params::HevcChromaFormatIdc::Chroma420,
+            video_signal: None,
             planes: [vec![0; 256], vec![4079; 64], vec![0; 64]],
         };
         let area = geometry(image.width, image.height, image.crop);
@@ -417,6 +484,7 @@ mod tests {
                     mv: [-4, -8],
                 },
                 frame: 11,
+                before_filter: false,
                 image: &image,
                 phase: [4, 0],
                 interpolated: -71,

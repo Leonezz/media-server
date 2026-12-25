@@ -10,7 +10,8 @@ use codec_hevc::{
         AccessUnit, Capture, DecodeError, DecodedPicture, Decoder, Image, Inspection, Segment,
         trace::{Inputs, Observer, Prediction, Residual, Stage, Watch},
     },
-    nalu::HevcNalUnit,
+    nalu::{HevcLayerId, HevcNalUnit, HevcNaluHeader},
+    params::HevcChromaFormatIdc,
     slice::HevcParameterSets,
 };
 use wire_codec::{
@@ -69,6 +70,11 @@ fn pictures(data: Bytes) -> Vec<PictureInput> {
                 sets.observe_bytes(nal);
             }
             0..=31 => {
+                let header = HevcNaluHeader::from_prefix(&nal).unwrap();
+                if header.layer_id != HevcLayerId::BASE {
+                    assert!(sets.parse_slice(&nal).is_err());
+                    continue;
+                }
                 if sets.parse_slice(&nal).unwrap().address == 0 {
                     pictures.push(PictureInput::default());
                 }
@@ -101,16 +107,16 @@ impl Observer for Evidence {
 }
 
 // FNV-1a over each visible plane in decode order. Goldens come from
-// FFmpeg's native rawvideo output (8-bit or little-endian 16-bit samples)
+// FFmpeg (unless another oracle is named), 8-bit or little-endian 16-bit,
 // reordered by ffprobe packet positions, independent of this POC tracker.
 fn update_planes(hashes: &mut [u64; 3], image: &Image) {
     let bytes = if image.bit_depth == 8 { 1 } else { 2 };
-    for (c, hash) in hashes.iter_mut().enumerate() {
-        let area = image.crop.component(c);
+    for (c, hash) in hashes.iter_mut().take(image.component_count()).enumerate() {
+        let area = image.component_crop(c);
         for y in area.y..area.y + area.height {
             let start = y * image.stride(c) + area.x;
             for &value in &image.planes[c][start..start + area.width] {
-                assert!(value < (1 << image.bit_depth));
+                assert!(u32::from(value) < (1 << image.bit_depth));
                 for &b in &value.to_le_bytes()[..bytes] {
                     *hash = (*hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
                 }
@@ -123,9 +129,11 @@ const INIT: [u64; 3] = [0xcbf29ce484222325; 3];
 
 #[test]
 fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
-    for (bytes, depth, dims, pocs, goldens) in [
+    use HevcChromaFormatIdc::{Chroma420, Chroma422, Chroma444, Monochrome};
+    for (bytes, format, depth, dims, pocs, goldens) in [
         (
             MAIN,
+            Chroma420,
             8,
             (64, 48),
             &[0, 3, 2, 1][..],
@@ -133,6 +141,7 @@ fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
         ),
         (
             SLICES,
+            Chroma420,
             10,
             (126, 110),
             &[0, 1, 2],
@@ -140,10 +149,180 @@ fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
         ),
         (
             CROP,
+            Chroma420,
             12,
             (50, 34),
             &[0, 1, 2],
             [0xca611d479e1cabf8, 0x82519ee3a6613005, 0x6f995834600d53d8],
+        ),
+        // x265 monochrome moving gradients with an odd conformance crop.
+        (
+            include_bytes!("fixtures/mono8.h265").as_slice(),
+            Monochrome,
+            8,
+            (65, 49),
+            &[0, 3, 2, 1, 4],
+            [0xe12cf8e6be6a122c, INIT[1], INIT[2]],
+        ),
+        (
+            include_bytes!("fixtures/mono10.h265").as_slice(),
+            Monochrome,
+            10,
+            (65, 49),
+            &[0, 3, 2, 1, 4],
+            [0xf253027011d157b0, INIT[1], INIT[2]],
+        ),
+        (
+            include_bytes!("fixtures/mono12.h265").as_slice(),
+            Monochrome,
+            12,
+            (65, 49),
+            &[0, 3, 2, 1, 4],
+            [0x82f28941f172027f, INIT[1], INIT[2]],
+        ),
+        // Independently varying luma, Cb and Cr gradients with B frames
+        // and a non-square crop. Values are hashed at source precision.
+        (
+            include_bytes!("fixtures/422-10.h265").as_slice(),
+            Chroma422,
+            10,
+            (66, 49),
+            &[0, 3, 2, 1, 4],
+            [0x6254622bee9512df, 0x76559c4af54468ab, 0x6a108d6ce3c51e14],
+        ),
+        (
+            include_bytes!("fixtures/422-12.h265").as_slice(),
+            Chroma422,
+            12,
+            (66, 49),
+            &[0, 3, 2, 1, 4],
+            [0xa959c9d603b3a641, 0x906699a6a977efa4, 0x07c6f0e897effa9a],
+        ),
+        (
+            include_bytes!("fixtures/422-8.h265").as_slice(),
+            Chroma422,
+            8,
+            (66, 49),
+            &[0, 3, 2, 1, 4],
+            [0x98d40e3e3bf2a21b, 0x7e950021fef6318f, 0x054b0ac33730c395],
+        ),
+        (
+            include_bytes!("fixtures/444-10.h265").as_slice(),
+            Chroma444,
+            10,
+            (65, 49),
+            &[0, 3, 2, 1, 4],
+            [0x7d681bfba53b76da, 0x21721d81fd13337b, 0xd351444ea5d3f289],
+        ),
+        (
+            include_bytes!("fixtures/444-12.h265").as_slice(),
+            Chroma444,
+            12,
+            (65, 49),
+            &[0, 3, 2, 1, 4],
+            [0x928c00b3114b3a2d, 0xb88aba70db1d9c22, 0x8411d44e4f511310],
+        ),
+        (
+            include_bytes!("fixtures/444-8.h265").as_slice(),
+            Chroma444,
+            8,
+            (65, 49),
+            &[0, 3, 2, 1, 4],
+            [0x864f0e0fb583043a, 0xf36e364dd11eeb62, 0xd93face421aa84ef],
+        ),
+        // HM 20.0 with scalable and multiview extensions. The reference
+        // decoder's layer 0 output also matches an isolated FFmpeg decode.
+        (
+            include_bytes!("fixtures/layered-spatial.h265").as_slice(),
+            Chroma420,
+            8,
+            (64, 48),
+            &[0, 1, 2],
+            [0x5ced0c2ac4ee7a1f, 0x23ba00e5b5a9042b, 0x355c20f6dee669f5],
+        ),
+        (
+            include_bytes!("fixtures/layered-views.h265").as_slice(),
+            Chroma420,
+            10,
+            (128, 96),
+            &[0, 8, 4, 2, 1, 3, 6, 5, 7],
+            [0x79142c8f3d1553ed, 0xf2f829b6bc541c28, 0xfed48f42d4dcd7ea],
+        ),
+        // HM 20.0 high-bit-depth build. Hash reconstructed and independently
+        // decoded output in the reference decoder's logged picture order.
+        (
+            include_bytes!("fixtures/420-9.h265").as_slice(),
+            Chroma420,
+            9,
+            (64, 64),
+            &[0],
+            [0x24af799efef1d790, 0x219242ffa0e4c970, 0x60229990dcd475a0],
+        ),
+        (
+            include_bytes!("fixtures/422-11.h265").as_slice(),
+            Chroma422,
+            11,
+            (64, 64),
+            &[0],
+            [0x5b590bb6b96a86ea, 0x8e08edf90010d30d, 0x79c95fd1f8db0d90],
+        ),
+        (
+            include_bytes!("fixtures/mono13.h265").as_slice(),
+            Monochrome,
+            13,
+            (64, 64),
+            &[0, 8, 4, 2, 1, 3, 6, 5, 7],
+            [0xdfe94164cd0d28d9, INIT[1], INIT[2]],
+        ),
+        (
+            include_bytes!("fixtures/444-14.h265").as_slice(),
+            Chroma444,
+            14,
+            (64, 64),
+            &[0],
+            [0xe0ad6529cfe82b44, 0x6afa757081643083, 0x108a3a7252b786fd],
+        ),
+        (
+            include_bytes!("fixtures/mono15.h265").as_slice(),
+            Monochrome,
+            15,
+            (64, 64),
+            &[0, 1, 2, 3, 4],
+            [0x50128ecd8984c149, INIT[1], INIT[2]],
+        ),
+        (
+            include_bytes!("fixtures/mono16.h265").as_slice(),
+            Monochrome,
+            16,
+            (64, 64),
+            &[0, 8, 4, 2, 1, 3, 6, 5, 7],
+            [0xfc48e313b594e2ca, INIT[1], INIT[2]],
+        ),
+        (
+            include_bytes!("fixtures/444-16.h265").as_slice(),
+            Chroma444,
+            16,
+            (64, 64),
+            &[0],
+            [0x90b2b490989bebcb, 0xdea6bd3e21021ac0, 0x90b2b490989bebcb],
+        ),
+        // HM 20.0 main-RExt with cross-component prediction enabled.
+        // The reconstructed YUV written by HM also matches FFmpeg exactly.
+        (
+            include_bytes!("fixtures/cross-intra.h265").as_slice(),
+            Chroma444,
+            10,
+            (32, 32),
+            &[0, 1, 2],
+            [0xcd705c87d9e71434, 0xdbb0317ea3e98fda, 0x96e6fbdc03c2d3fc],
+        ),
+        (
+            include_bytes!("fixtures/cross-inter.h265").as_slice(),
+            Chroma444,
+            12,
+            (64, 64),
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0x9fbc5d41b0ed9113, 0x609ee2b7a0384e51, 0x12bbe8272c963110],
         ),
     ] {
         let inputs = pictures(Bytes::from_static(bytes));
@@ -160,7 +339,11 @@ fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
             assert_eq!(unobserved.picture.poc, pocs[id]);
             let image = &unobserved.image;
             assert_eq!(image.bit_depth, depth);
+            assert_eq!(image.chroma_format, format);
             assert_eq!((image.crop.width, image.crop.height), dims);
+            for plane in &image.planes[1..] {
+                assert_eq!(plane.is_empty(), format == Monochrome);
+            }
             update_planes(&mut hashes, image);
 
             let point = (dims.0 - 1, dims.1 - 1);
@@ -200,7 +383,7 @@ fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
             assert_eq!(origin.segment, segment);
             assert_eq!(ctu.segment, segment);
             assert_eq!(origin.ctu_address, map.address(point.0, point.1));
-            assert_eq!(origin.substream, usize::from(depth == 10));
+            assert_eq!(origin.substream, usize::from(bytes == SLICES));
             assert_eq!(cell.motion, evidence.predictions[0].motion);
             assert!(map.at(image.width, 0).is_none());
 
@@ -410,20 +593,73 @@ fn hevc_conformance_native_planes() {
             [0x1835d033727ba4b4, 0x8b4d66ef5a31f995, 0x0359136d350c8163],
         ),
     ] {
-        let inputs = pictures(Bytes::from(
-            fs::read(root.join(format!("{name}.bit"))).unwrap(),
-        ));
-        assert_eq!(inputs.len(), count, "{name}");
-        let mut decoder = Decoder::default();
-        let mut hashes = INIT;
-        for (i, input) in inputs.iter().enumerate() {
-            let frame = input
-                .decode(&mut decoder, i as u32, Capture::default())
-                .unwrap_or_else(|e| panic!("{name} frame {i}: {e:?}"));
-            update_planes(&mut hashes, &frame.image);
-        }
-        assert_eq!(hashes, expected, "{name}");
+        conformance_planes(root.join(format!("{name}.bit")), count, expected);
     }
+}
+
+#[test]
+#[ignore = "requires the H.265.1 range-extension files in YAMS_HEVC_REXT_DIR"]
+fn hevc_range_extension_native_planes() {
+    let root = PathBuf::from(std::env::var_os("YAMS_HEVC_REXT_DIR").unwrap());
+    for (name, count, expected) in [
+        (
+            "ADJUST_IPRED_ANGLE_A_RExt_Mitsubishi_1.bit",
+            3,
+            [0x5b9d6058b2bcaf51, 0xc4f7df49e979bfee, 0xb4ce6c75247dde68],
+        ),
+        (
+            "IPCM_A_RExt_NEC.bit",
+            1,
+            [0xb862898dabc44725, 0xc2a9aef003352b66, 0x5167f40931cb7afe],
+        ),
+        (
+            "IPCM_B_RExt_NEC.bit",
+            1,
+            [0x8bc132b70ed88f0b, 0xcc73f0d3edb52512, 0xe6bdd4593d09b0d5],
+        ),
+        (
+            "Main_422_10_A_RExt_Sony_1.bin",
+            24,
+            [0x5f242e633147b5fa, 0xb25c7df35e3fbfe3, 0xfd1d42e5a86cfab8],
+        ),
+        (
+            "Main_422_10_B_RExt_Sony_1.bin",
+            17,
+            [0x96a30f05735ffc82, 0xb1abcc5d7875ac5e, 0x9fb83451588c6d7a],
+        ),
+        (
+            "PERSIST_RPARAM_A_RExt_Sony_3.bit",
+            2,
+            [0x910380a5f4dfa7fd, 0xebac115e2ba2c2ee, 0x4b739be7d456dca7],
+        ),
+        (
+            "QMATRIX_A_RExt_Sony_1.bit",
+            20,
+            [0xae7c09cb37f87351, 0x2add93548127ed22, 0xda4758d825fb4ab1],
+        ),
+        (
+            "SAO_A_RExt_MediaTek_1.bit",
+            8,
+            [0x3d1fef5cb3865c56, 0x8ef6688b636ba259, 0xaeee76c01a24d195],
+        ),
+    ] {
+        conformance_planes(root.join(name), count, expected);
+    }
+}
+
+fn conformance_planes(path: PathBuf, count: usize, expected: [u64; 3]) {
+    let name = path.display();
+    let inputs = pictures(Bytes::from(fs::read(&path).unwrap()));
+    assert_eq!(inputs.len(), count, "{name}");
+    let mut decoder = Decoder::default();
+    let mut hashes = INIT;
+    for (i, input) in inputs.iter().enumerate() {
+        let frame = input
+            .decode(&mut decoder, i as u32, Capture::default())
+            .unwrap_or_else(|e| panic!("{name} frame {i}: {e:?}"));
+        update_planes(&mut hashes, &frame.image);
+    }
+    assert_eq!(hashes, expected, "{name}");
 }
 
 fn inspect_first(
@@ -444,6 +680,41 @@ fn inspect_first(
         },
     );
     (result, observed.unwrap())
+}
+
+#[test]
+fn cross_component_cabac_bins_remain_attached_to_their_plane() {
+    let input = pictures(Bytes::from_static(include_bytes!(
+        "fixtures/cross-intra.h265"
+    )))
+    .remove(0);
+    let (decoded, tree) = inspect_first(&input, None);
+    decoded.unwrap();
+    let (nal, sets) = &input.0[0];
+    check_nal(&tree, nal, sets);
+    // In the first TU the encoder chose +8 for Cb and -8 for Cr. Both
+    // truncated unary values occupy four bins with no terminating zero.
+    for c in 0..2 {
+        let scope = tree.find_by_path(&format!("cross_comp_pred[{c}]")).unwrap();
+        let bins: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|node| node.parent == Some(scope.id))
+            .collect();
+        assert_eq!(bins.len(), 5);
+        for bin in &bins[..4] {
+            assert_eq!(bin.name(), "log2_res_scale_abs_plus1");
+            assert_eq!(bin.value, SyntaxValue::Bool(true));
+        }
+        assert_eq!(bins[4].name(), "res_scale_sign_flag");
+        assert_eq!(bins[4].value, SyntaxValue::Bool(c == 1));
+        let read = bins
+            .iter()
+            .find(|node| node.span.effective_bits > 0)
+            .unwrap();
+        assert_eq!(tree.node_at_bit(read.span.start), BitHit::Node(read.id));
+        assert!(read.span.byte_range().end <= nal.len());
+    }
 }
 
 #[test]
@@ -574,7 +845,7 @@ fn interrupted_or_incomplete_pictures_cannot_publish_reference_updates() {
 }
 
 #[test]
-fn unsupported_sampling_still_exposes_the_original_slice_header() {
+fn full_resolution_chroma_preserves_the_original_slice_header() {
     let data = Bytes::from_static(include_bytes!("fixtures/chroma444.hevc"));
     let input = pictures(data).remove(0);
     let (nal, sets) = &input.0[0];
@@ -587,8 +858,331 @@ fn unsupported_sampling_still_exposes_the_original_slice_header() {
             .is_some()
     );
     assert!(report.tree.diagnostics.is_empty());
-    assert!(matches!(
-        input.decode(&mut Decoder::default(), 0, Capture::default()),
-        Err(DecodeError::Unsupported(_))
-    ));
+    let decoded = input
+        .decode(&mut Decoder::default(), 0, Capture::default())
+        .unwrap();
+    assert_eq!(decoded.image.chroma_format, HevcChromaFormatIdc::Chroma444);
+    for (plane, expected) in decoded.image.planes.iter().zip([174, 106, 144]) {
+        assert_eq!(plane, &vec![expected; 32 * 32]);
+    }
+}
+
+// SCM 8.8 (HM 16.21), gradients and synthetic screen patterns from 32×32 to 192×192. Plane hashes use the reference
+// decoder's native little-endian output. Low-delay files have no reordering.
+#[test]
+fn screen_content_uses_active_tools_instead_of_a_profile_gate() {
+    for (data, count, expected) in [
+        (
+            include_bytes!("fixtures/scc-tools.h265").as_slice(),
+            1,
+            [0x317f63d255ee3f5d, 0x36a17559ebf3a37d, 0x4fe2ba1f9820020d],
+        ),
+        (
+            include_bytes!("fixtures/scc-ibc-delay.h265").as_slice(),
+            5,
+            [0x7d2e7830fdb918cb, 0xd59350447e7bd639, 0xb62145eb5edfcb8d],
+        ),
+        (
+            include_bytes!("fixtures/scc-ibc-palette.h265").as_slice(),
+            1,
+            [0x19447d47e356854f, 0x9028fccf5f06c9ad, 0x56c825faa4f2e200],
+        ),
+        (
+            include_bytes!("fixtures/scc-ibc-422.h265").as_slice(),
+            1,
+            [0x51a9633a4fdd676e, 0xa4721f2eec3e6a8a, 0x20e9527789f618de],
+        ),
+        (
+            include_bytes!("fixtures/scc-ibc-wpp.h265").as_slice(),
+            1,
+            [0x5ce1c2d866591295, 0xbd8d2d27fc567eaf, 0x71699e9044ced7e2],
+        ),
+        (
+            include_bytes!("fixtures/scc-palette-mono.h265").as_slice(),
+            2,
+            [0xb517b9dce50cf4a5, 0xcbf29ce484222325, 0xcbf29ce484222325],
+        ),
+        (
+            include_bytes!("fixtures/scc-palette-pps.h265").as_slice(),
+            2,
+            [0xdfbe720e04caee70, 0x132ce73af4d4e35e, 0x0acbaa8508f95308],
+        ),
+        (
+            include_bytes!("fixtures/scc-palette-422.h265").as_slice(),
+            2,
+            [0x439d0c83c15d13e1, 0x315de84a6e5c5b9a, 0xf35c155d498f4972],
+        ),
+        (
+            include_bytes!("fixtures/scc-palette-wavefront.h265").as_slice(),
+            1,
+            [0xc1a027a87d01b3c5, 0x4c2ac0af3f8c2945, 0xf8f6ab48340a3485],
+        ),
+        (
+            include_bytes!("fixtures/scc-palette-tiles.h265").as_slice(),
+            1,
+            [0xc1a027a87d01b3c5, 0x4c2ac0af3f8c2945, 0xf8f6ab48340a3485],
+        ),
+        (
+            include_bytes!("fixtures/scc-act.h265").as_slice(),
+            1,
+            [0xcee9fb4e1187ad2c, 0xe0ff98fa0dabbabb, 0x083d2c683966f36a],
+        ),
+        (
+            include_bytes!("fixtures/scc-act-offsets.h265").as_slice(),
+            5,
+            [0xbe1e7fb277d978ce, 0x762d11713b27d359, 0x5094e0d54001ba1f],
+        ),
+        (
+            include_bytes!("fixtures/scc-act-bypass.h265").as_slice(),
+            2,
+            [0x9310f03047c05b9d, 0xd62860e914a9d4b2, 0xad19b95fcdecb0cf],
+        ),
+        (
+            include_bytes!("fixtures/scc-intra.h265").as_slice(),
+            1,
+            [0xce730d73926e74ce, 0x4c66e66b121ba5e4, 0xacf6567e09e2c8d6],
+        ),
+        (
+            include_bytes!("fixtures/scc-integer.h265").as_slice(),
+            5,
+            [0x3f61e314fc5e310c, 0x6d24af1f83ce2810, 0x080109cec989e916],
+        ),
+        (
+            include_bytes!("fixtures/scc-adaptive.h265").as_slice(),
+            5,
+            [0x3ba0d18d44a157b2, 0xb8f627aa15887888, 0x0dc5816d1ce1a50e],
+        ),
+    ] {
+        let inputs = pictures(Bytes::from_static(data));
+        assert_eq!(inputs.len(), count);
+        let mut hashes = INIT;
+        let mut decoder = Decoder::default();
+        for (id, input) in inputs.iter().enumerate() {
+            let (nal, sets) = &input.0[0];
+            let parsed = sets.parse_slice(nal).unwrap();
+            assert!(
+                sets.decoder_parameters(parsed.pps_id)
+                    .unwrap()
+                    .supports_reconstruction
+            );
+            let frame = input
+                .decode(&mut decoder, id as u32, Capture::default())
+                .unwrap();
+            update_planes(&mut hashes, &frame.image);
+        }
+        assert_eq!(hashes, expected);
+    }
+}
+
+#[test]
+fn screen_content_signals_motion_precision_only_in_adaptive_inter_slices() {
+    for (data, adaptive) in [
+        (
+            include_bytes!("fixtures/scc-adaptive.h265").as_slice(),
+            true,
+        ),
+        (
+            include_bytes!("fixtures/scc-integer.h265").as_slice(),
+            false,
+        ),
+    ] {
+        let inputs = pictures(Bytes::from_static(data));
+        assert_eq!(inputs.len(), 5);
+        for (input, expected) in inputs.iter().zip([
+            None,
+            Some((42, true)),
+            Some((47, true)),
+            Some((47, false)),
+            Some((41, false)),
+        ]) {
+            let (nal, sets) = &input.0[0];
+            let (_, start) = sets.slice_and_data(nal).unwrap();
+            let report = HevcNalUnit::inspect_bytes_with(nal.clone(), sets);
+            assert_eq!(report.parsed.unwrap().payload, nal.slice(2..));
+            assert!(report.tree.diagnostics.is_empty());
+            let flag = report
+                .tree
+                .find_by_path("slice_segment_header.use_integer_mv_flag");
+            if let Some((bit, integer)) = expected.filter(|_| adaptive) {
+                let node = flag.unwrap();
+                assert_eq!(node.value, SyntaxValue::Bool(integer));
+                assert_eq!(node.span.start.to_wire_bits(), bit);
+                assert_eq!(node.span.end.to_wire_bits(), bit + 1);
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+                let i = bit as usize;
+                assert!(i < start * 8);
+                assert_eq!(nal[i / 8] & (128 >> (i % 8)) != 0, integer);
+                let mut changed = nal.to_vec();
+                changed[i / 8] ^= 128 >> (i % 8);
+                assert_eq!(sets.slice_and_data(&changed).unwrap().1, start);
+            } else {
+                assert!(flag.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn palette_symbols_and_escape_values_preserve_their_cabac_positions() {
+    let mut input = pictures(Bytes::from_static(include_bytes!(
+        "fixtures/scc-palette-pps.h265"
+    )))
+    .remove(0);
+    let (decoded, tree) = inspect_first(&input, None);
+    let (nal, sets) = &input.0[0];
+    check_nal(&tree, nal, sets);
+    let direct = input
+        .decode(&mut Decoder::default(), 0, Capture::default())
+        .unwrap();
+    assert_eq!(decoded.unwrap().image, direct.image);
+    for (name, parent) in [
+        ("palette_idx_idc", "palette_index"),
+        ("palette_run_prefix", "palette_run"),
+        ("palette_escape_val", "palette_escape"),
+    ] {
+        let mut found = false;
+        for node in tree.nodes.iter().filter(|n| n.name() == name) {
+            assert_eq!(tree.get(node.parent.unwrap()).unwrap().name(), parent);
+            if node.span.effective_bits != 0 {
+                assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+                found = true;
+            }
+        }
+        assert!(found, "{name}");
+    }
+    let boundary = tree
+        .nodes
+        .iter()
+        .rev()
+        .find(|n| {
+            n.name() == "palette_escape_val" && n.span.effective_bits != 0 && n.span.start.bit == 0
+        })
+        .unwrap()
+        .span
+        .start
+        .byte as usize;
+    check_truncated_symbol(&mut input, boundary, "palette_escape_val");
+}
+
+#[test]
+fn adaptive_colour_flags_belong_to_their_transform_units() {
+    let mut input = pictures(Bytes::from_static(include_bytes!("fixtures/scc-act.h265"))).remove(0);
+    let (decoded, tree) = inspect_first(&input, None);
+    let (nal, sets) = &input.0[0];
+    check_nal(&tree, nal, sets);
+    let direct = input
+        .decode(&mut Decoder::default(), 0, Capture::default())
+        .unwrap();
+    assert_eq!(decoded.unwrap().image, direct.image);
+    let flags: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|n| n.name() == "tu_residual_act_flag")
+        .collect();
+    assert!(flags.iter().any(|n| n.value == SyntaxValue::Bool(true)));
+    for flag in &flags {
+        assert_eq!(
+            tree.get(flag.parent.unwrap()).unwrap().name(),
+            "transform_unit"
+        );
+        if flag.span.effective_bits != 0 {
+            assert_eq!(tree.node_at_bit(flag.span.start), BitHit::Node(flag.id));
+        }
+    }
+    let boundary = flags
+        .iter()
+        .rev()
+        .find(|n| n.span.effective_bits != 0)
+        .unwrap()
+        .span
+        .start
+        .byte as usize;
+    check_truncated_symbol(&mut input, boundary, "tu_residual_act_flag");
+}
+
+fn check_truncated_symbol(input: &mut PictureInput, boundary: usize, name: &str) {
+    input.0[0].0.truncate(boundary);
+    let plain = input
+        .decode(&mut Decoder::default(), 0, Capture::default())
+        .unwrap_err();
+    let (inspected, prefix) = inspect_first(input, None);
+    for error in [plain, inspected.unwrap_err()] {
+        let DecodeError::Segment {
+            segment: 0,
+            position,
+            source,
+            ..
+        } = error
+        else {
+            panic!("{error:?}")
+        };
+        assert_eq!(position, BitPos::from_byte(boundary));
+        assert!(matches!(
+            *source,
+            DecodeError::Data(wire_codec::WireCodecError::UnexpectedEof { .. })
+        ));
+    }
+    assert_eq!(prefix.root().unwrap().status, NodeStatus::Truncated);
+    let failed = prefix
+        .nodes
+        .iter()
+        .find(|n| n.name() == name && n.status == NodeStatus::Truncated)
+        .unwrap();
+    assert_eq!(prefix.diagnostics[0].span, failed.span);
+    assert_eq!(failed.span.start, BitPos::from_byte(boundary));
+}
+
+#[test]
+fn wavefront_rejects_a_mid_row_slice_that_continues_into_the_next_row() {
+    // The independent slice starts at CTU 2 in a 3-column picture.
+    // Its dependent segment at CTU 3 would carry stale predictor state.
+    let input = pictures(Bytes::from_static(include_bytes!(
+        "fixtures/scc-palette-mid-row.h265"
+    )))
+    .remove(0);
+    let plain = input.decode(&mut Decoder::default(), 0, Capture::default());
+    let mut observed = None;
+    let watched = input.decode(
+        &mut Decoder::default(),
+        0,
+        Capture {
+            inspect: Some(Inspection {
+                segment: 2,
+                focus: None,
+                receive: &mut |tree| observed = Some(tree),
+            }),
+            ..Default::default()
+        },
+    );
+    let (nal, sets) = &input.0[2];
+    let (_, start) = sets.slice_and_data(nal).unwrap();
+    for result in [plain, watched] {
+        let DecodeError::Segment {
+            segment: 2,
+            ctu: 3,
+            position,
+            source,
+            ..
+        } = result.unwrap_err()
+        else {
+            panic!("unreported WPP boundary")
+        };
+        assert_eq!(position, BitPos::from_byte(start));
+        assert!(matches!(
+            *source,
+            DecodeError::Invalid("mid-row WPP slice or segment crosses rows")
+        ));
+    }
+    let tree = observed.unwrap();
+    assert!(!tree.diagnostics.is_empty());
+    assert_eq!(tree.root().unwrap().status, NodeStatus::Invalid);
+    assert_eq!(
+        tree.find_by_path("slice_segment_header.dependent_slice_segment_flag")
+            .unwrap()
+            .value,
+        SyntaxValue::Bool(true)
+    );
 }
