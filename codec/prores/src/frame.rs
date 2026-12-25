@@ -22,14 +22,33 @@ pub enum Framing {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.1", semantics = "6.1")]
 #[wire(name = "prores_frame")]
-#[wire_transient(frame_identifier, hex)]
-#[wire_scope(body)]
-#[wire_scope(picture)]
-#[wire_transient(stuffing)]
+#[wire_transient(
+    frame_identifier,
+    hex,
+    doc = "Four-character signature icpf identifying a ProRes frame."
+)]
+#[wire_scope(
+    body,
+    doc = "Frame header and coded pictures with any trailing stuffing, excluding the length and signature."
+)]
+#[wire_scope(
+    picture,
+    syntax = "5.2",
+    doc = "One progressive picture or one of two coded fields in field order."
+)]
+#[wire_transient(
+    stuffing,
+    syntax = "5.1.2",
+    semantics = "6.1.2",
+    doc = "Zero-valued bytes filling the declared frame extent after its pictures."
+)]
 pub struct ProResFrame {
     /// Physical record length, including the prefix only when present.
     pub frame_size: u32,
+    /// Frame-level coding parameters common to the pictures of this frame.
+    #[wire(syntax = "5.1.1", semantics = "6.1.1")]
     pub header: FrameHeader,
     #[wire(skip)]
     pub pictures: Vec<Picture>,

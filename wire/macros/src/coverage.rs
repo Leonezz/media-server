@@ -1,0 +1,310 @@
+//! Audit the same definitions used by the derive. This intentionally visits
+//! explicit schemas in library sources, including optional feature modules.
+//! It cannot see code emitted by other macros.
+
+use std::{collections::BTreeMap, fs, path::Path};
+
+use quote::quote;
+use syn::{Attribute, Item, Meta, Token, punctuated::Punctuated};
+
+use super::{ItemRole, Metadata, parse_schema};
+
+#[derive(Default)]
+struct Inventory {
+    keys: BTreeMap<String, String>,
+    roots: usize,
+    local_roots: usize,
+    fields: usize,
+    direct: usize,
+    inherited: usize,
+    local: usize,
+    summaries: usize,
+    stored: usize,
+    transient: usize,
+    opaque: usize,
+    scopes: usize,
+    computed: usize,
+    problems: Vec<String>,
+}
+
+impl Inventory {
+    fn record(&mut self, key: String, item: String, doc: Option<&str>, metadata: &Metadata) {
+        if let Some(other) = self.keys.insert(key.clone(), item.clone()) {
+            self.problems
+                .push(format!("{key} shared by {other} and {item}"));
+        }
+        if doc.is_some_and(|d| d.trim().is_empty()) {
+            self.problems.push(format!("{item} has an empty summary"));
+        }
+        if doc.is_some_and(|d| d.contains('§')) {
+            self.problems
+                .push(format!("{item} embeds its citation in its summary"));
+        }
+        // Check summaries and notes on both direct and inherited definitions.
+        // Avoid matching normative statements about senders or receivers.
+        if !metadata.is_local() {
+            for (part, value) in [("summary", doc), ("note", metadata.note())] {
+                let Some(value) = value else { continue };
+                let lower = value.to_ascii_lowercase();
+                if [
+                    "yams",
+                    "this parser",
+                    "this reader",
+                    "this decoder",
+                    "this implementation",
+                    "parser accepts",
+                    "parser stores",
+                    "implementation grouping",
+                ]
+                .iter()
+                .any(|phrase| lower.contains(phrase))
+                {
+                    self.problems.push(format!(
+                        "{item} describes implementation behavior in its {part}"
+                    ));
+                }
+            }
+        }
+    }
+
+    fn items(&mut self, path: &Path, items: &[Item]) {
+        for item in items {
+            let attrs = match item {
+                Item::Struct(s) => &s.attrs,
+                Item::Enum(e) => &e.attrs,
+                Item::Mod(m) => {
+                    if !test_only(&m.attrs)
+                        && let Some((_, body)) = &m.content
+                    {
+                        self.items(path, body);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if test_only(attrs) || !attrs.iter().any(is_schema) {
+                continue;
+            }
+            let input = syn::parse2(quote!(#item)).unwrap();
+            let schema = parse_schema(&input)
+                .unwrap_or_else(|e| panic!("{}::{}: {e}", path.display(), input.ident));
+            let root = format!("{}::{}", path.display(), input.ident);
+            let key = schema.schema_key;
+            self.roots += 1;
+            self.record(
+                key.clone(),
+                root.clone(),
+                schema.root_doc.as_deref(),
+                &schema.root_metadata,
+            );
+            let inherits = schema.root_metadata.refs.inheritable();
+            if schema.root_metadata.is_local() {
+                self.local_roots += 1;
+            } else if schema.root_metadata.refs.is_empty() {
+                self.problems.push(format!("{root} has no source"));
+            }
+            for field in &schema.items {
+                self.fields += 1;
+                let name = format!("{root}.{}", field.rust_ident);
+                self.record(
+                    format!("{key}.{}", field.key()),
+                    name.clone(),
+                    field.doc.as_deref(),
+                    &field.metadata,
+                );
+                // A value table alone does not define the field. Count a direct
+                // reference only once, even if a schema reference also applies.
+                if field.metadata.is_local() {
+                    self.local += 1;
+                } else if !field.metadata.refs.is_empty() {
+                    self.direct += 1;
+                } else if inherits {
+                    self.inherited += 1;
+                } else {
+                    self.problems.push(format!("{name} has no source"));
+                }
+                match field.role {
+                    ItemRole::Stored => self.stored += 1,
+                    ItemRole::Transient => self.transient += 1,
+                    ItemRole::Opaque => self.opaque += 1,
+                    ItemRole::Scope => self.scopes += 1,
+                    ItemRole::Computed => self.computed += 1,
+                }
+                if field.doc.is_some() {
+                    self.summaries += 1;
+                } else {
+                    self.problems.push(format!("{name} lacks a field summary"));
+                }
+            }
+        }
+    }
+
+    fn directory(&mut self, dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if !path.ends_with("tests") {
+                    self.directory(&path);
+                }
+            } else if path.extension().is_some_and(|x| x == "rs") && !path.ends_with("tests.rs") {
+                let source = fs::read_to_string(&path).unwrap();
+                if source.contains("WireSchema") {
+                    let file = syn::parse_file(&source)
+                        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                    self.items(&path, &file.items);
+                }
+            }
+        }
+    }
+}
+
+fn test_only(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("cfg") && a.parse_args::<syn::Ident>().is_ok_and(|x| x == "test")
+    })
+}
+
+fn is_schema(attr: &Attribute) -> bool {
+    attr.path().is_ident("derive")
+        && attr
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .unwrap()
+            .iter()
+            .any(|m| {
+                m.path()
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "WireSchema")
+            })
+}
+
+#[test]
+fn audit_distinguishes_local_metadata_from_missing_evidence() {
+    let file: syn::File = syn::parse_quote! {
+        #[derive(WireSchema)]
+        #[wire(spec = A, syntax = "3")]
+        #[wire_computed(diagnostic, local, doc = "Reports the missing input.")]
+        #[wire_transient(id, doc = "Selects the record type.")]
+        #[wire_opaque(tail, doc = "Uninterpreted extension bytes.")]
+        #[wire_transient(extra, direct_only, spec = B, doc = "Indicates an extended header.")]
+        struct Header;
+
+        #[derive(WireSchema)]
+        #[wire(local, doc = "Groups decoded data by the selected version.")]
+        #[wire_scope(payload, spec = A, doc = "Contains the version-specific record.")]
+        struct Wrapper;
+
+        #[derive(WireSchema)]
+        #[wire(spec = A, constraint = "5")]
+        #[wire_transient(code, values = Codes, doc = "Selects the payload format.")]
+        struct Incomplete;
+    };
+    let mut audit = Inventory::default();
+    audit.items(Path::new("example.rs"), &file.items);
+    assert_eq!((audit.roots, audit.local_roots), (3, 1));
+    assert_eq!((audit.direct, audit.inherited, audit.local), (2, 2, 1));
+    assert_eq!(audit.opaque, 1);
+    assert_eq!(audit.problems.len(), 1);
+    assert!(audit.problems[0].contains("Incomplete.code has no source"));
+}
+
+#[test]
+fn audit_keeps_implementation_notes_out_of_standard_definitions() {
+    let file: syn::File = syn::parse_quote! {
+        #[derive(WireSchema)]
+        #[wire(spec = A, syntax = "3", doc = "YAMS accepts either version.")]
+        #[wire_computed(diagnostic, local, doc = "This parser reports missing data here.")]
+        #[wire_transient(flags, doc = "This reader ignores the high bit.")]
+        struct Header {
+            /// Identifies the header layout.
+            #[wire(semantics = "3.1", note = "This parser accepts only version zero.")]
+            version: u8,
+            /// Receivers must ignore reserved bits.
+            reserved: u8,
+        }
+    };
+    let mut audit = Inventory::default();
+    audit.items(Path::new("example.rs"), &file.items);
+    assert_eq!(audit.problems.len(), 3);
+    for (field, part) in [
+        ("Header", "summary"),
+        ("Header.flags", "summary"),
+        ("Header.version", "note"),
+    ] {
+        assert!(audit.problems.contains(&format!(
+            "example.rs::{field} describes implementation behavior in its {part}"
+        )));
+    }
+}
+
+#[test]
+fn audit_requires_a_summary_for_each_field_even_with_a_documented_parent() {
+    let file: syn::File = syn::parse_quote! {
+        /// Header shared by all messages.
+        #[derive(WireSchema)]
+        #[wire(spec = A, syntax = "3")]
+        #[wire_transient(flags)]
+        #[wire_scope(entry)]
+        #[wire_computed(count, spec = B)]
+        struct Header {
+            version: u8,
+            /// Size of the payload in bytes.
+            length: u16,
+        }
+
+        #[derive(WireSchema)]
+        #[wire(spec = A, variant_scopes)]
+        enum Payload {
+            Audio,
+            #[wire(skip)]
+            Unknown,
+        }
+    };
+    let mut audit = Inventory::default();
+    audit.items(Path::new("example.rs"), &file.items);
+    assert_eq!((audit.fields, audit.summaries, audit.computed), (6, 1, 1));
+    assert_eq!(
+        audit.problems,
+        [
+            "example.rs::Header.version lacks a field summary",
+            "example.rs::Header.flags lacks a field summary",
+            "example.rs::Header.entry lacks a field summary",
+            "example.rs::Header.count lacks a field summary",
+            "example.rs::Payload.audio lacks a field summary",
+        ]
+    );
+}
+
+#[test]
+fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut problems = Vec::new();
+    for lib in ["codec", "formats"] {
+        for entry in fs::read_dir(root.join(lib)).unwrap() {
+            let dir = entry.unwrap().path();
+            if !dir.join("src").is_dir() {
+                continue;
+            }
+            let name = format!("{lib}/{}", dir.file_name().unwrap().to_string_lossy());
+            let mut inventory = Inventory::default();
+            inventory.directory(&dir.join("src"));
+            eprintln!(
+                "{name}: {} schemas ({} local), {} fields ({} direct, {} inherited, {} local), {} summaries ({} stored, {} transient, {} opaque, {} scopes, {} computed)",
+                inventory.roots,
+                inventory.local_roots,
+                inventory.fields,
+                inventory.direct,
+                inventory.inherited,
+                inventory.local,
+                inventory.summaries,
+                inventory.stored,
+                inventory.transient,
+                inventory.opaque,
+                inventory.scopes,
+                inventory.computed,
+            );
+            problems.extend(inventory.problems);
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}

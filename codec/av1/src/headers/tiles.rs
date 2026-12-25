@@ -15,18 +15,51 @@ const MAX_AXIS: usize = 64;
 const MAX_TILES: usize = 512;
 
 #[derive(WireSchema)]
-#[wire(name = "tile_info")]
-#[wire_transient(uniform_tile_spacing_flag)]
-#[wire_scope(column)]
-#[wire_scope(row)]
-#[wire_transient(increment_tile_cols_log2)]
-#[wire_transient(increment_tile_rows_log2)]
-#[wire_transient(width_in_sbs_minus_1)]
-#[wire_transient(height_in_sbs_minus_1)]
-#[wire_transient(context_update_tile_id)]
-#[wire_transient(tile_size_bytes_minus_1)]
-#[wire_computed(tile_cols)]
-#[wire_computed(tile_rows)]
+#[wire(name = "tile_info", spec = media_standards::AV1, syntax = "5.9.15")]
+#[wire_transient(
+    uniform_tile_spacing_flag,
+    doc = "Selects uniform tile spacing. A clear bit introduces explicit column widths and row heights in superblocks."
+)]
+#[wire_scope(
+    column,
+    doc = "Tile column entry indexed by candidate log2 step in uniform mode or by 0-based tile column index in explicit mode."
+)]
+#[wire_scope(
+    row,
+    doc = "Tile row entry indexed by candidate log2 step in uniform mode or by 0-based tile row index in explicit mode."
+)]
+#[wire_transient(
+    increment_tile_cols_log2,
+    doc = "Adds one to the tile column log2 value for uniform spacing. A zero bit ends the column count increments."
+)]
+#[wire_transient(
+    increment_tile_rows_log2,
+    doc = "Adds one to the tile row log2 value for uniform spacing. A zero bit ends the row count increments."
+)]
+#[wire_transient(
+    width_in_sbs_minus_1,
+    doc = "Non-symmetric unsigned width of one tile column in superblocks, biased by -1, in non-uniform tile mode."
+)]
+#[wire_transient(
+    height_in_sbs_minus_1,
+    doc = "Non-symmetric unsigned height of one tile row in superblocks, biased by -1, in non-uniform tile mode."
+)]
+#[wire_transient(
+    context_update_tile_id,
+    doc = "Raster-order index of the tile whose adapted CDFs update frame context at frame end, omitted for single-tile frames."
+)]
+#[wire_transient(
+    tile_size_bytes_minus_1,
+    doc = "Raw 2-bit value biased by -1 giving the byte width (1..=4) of each tile_size_minus_1 field in tile groups, omitted for single-tile frames."
+)]
+#[wire_computed(
+    tile_cols,
+    doc = "Number of column intervals between the decoded tile boundaries, including the right edge."
+)]
+#[wire_computed(
+    tile_rows,
+    doc = "Number of row intervals between the decoded tile boundaries, including the bottom edge."
+)]
 struct Layout;
 
 fn tile_log2(block: usize, target: usize) -> u8 {
@@ -161,14 +194,36 @@ impl TileInfo {
 }
 
 #[derive(WireSchema)]
-#[wire(name = "tile_group")]
-#[wire_scope(tile_group_header)]
-#[wire_transient(tile_start_and_end_present_flag)]
-#[wire_transient(tg_start)]
-#[wire_transient(tg_end)]
-#[wire_scope(tile)]
-#[wire_transient(tile_size_minus_1, unit = "bytes")]
-#[wire_transient(tile_data)]
+#[wire(name = "tile_group", spec = media_standards::AV1, syntax = "5.11")]
+#[wire_scope(
+    tile_group_header,
+    doc = "Bit-level tile group header carrying optional tile range bounds and trailing byte alignment, omitted for single-tile frames."
+)]
+#[wire_transient(
+    tile_start_and_end_present_flag,
+    doc = "Signals explicit first and last tile indices. Required for continuation groups and forbidden inside a frame OBU."
+)]
+#[wire_transient(
+    tg_start,
+    doc = "First tile in raster order for this group, immediately following the preceding group if any."
+)]
+#[wire_transient(
+    tg_end,
+    doc = "Inclusive last raster-order tile index in this tile group when explicit bounds are present."
+)]
+#[wire_scope(
+    tile,
+    doc = "Single tile partition indexed by raster tile index from tg_start through tg_end."
+)]
+#[wire_transient(
+    tile_size_minus_1,
+    unit = "bytes",
+    doc = "Little-endian byte length of the following tile_data partition, biased by -1, omitted for the final tile in the group."
+)]
+#[wire_transient(
+    tile_data,
+    doc = "Entropy-coded byte payload of the tile partition, spanning the declared size or the remainder of the tile group for the last tile."
+)]
 struct Group;
 
 fn group_error(field: &'static str, reason: &'static str) -> Av1CodecError {

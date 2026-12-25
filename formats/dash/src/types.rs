@@ -1,18 +1,25 @@
 //! Strongly-typed ISO/IEC 23009-1 MPEG-DASH & LL-DASH MPD data structures.
 
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeSet, fmt, str::FromStr};
 
 use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema};
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use crate::errors::{DashFormatError, DashFormatResult, DurationError, TemplateError};
+use crate::errors::{DashFormatError, DashFormatResult, DurationError, NumberError, TemplateError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[inspect(
+    table = "dash.mpd_type",
+    spec = media_standards::ISO_23009_1_2026,
+    clause = "5.3.1.2"
+)]
 pub enum MpdType {
-    #[inspect(label = "static")]
+    /// On-demand presentation whose segments are all available between availabilityStartTime and availabilityEndTime.
+    #[inspect(value = "static", label = "static")]
     Static,
-    #[inspect(label = "dynamic")]
+    /// Live or updating presentation whose segments become available over time.
+    #[inspect(value = "dynamic", label = "dynamic")]
     Dynamic,
 }
 
@@ -72,13 +79,27 @@ impl ContentType {
     }
 }
 
-/// ISO 8601 `xs:duration` (`P[nD]T[nH][nM][n[.n]S]`).
+/// Non-negative XML Schema xs:duration (`P[nY][nM][nD][T[nH][nM][n[.n]S]]`) used by MPD timing attributes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, WireSchema)]
-#[wire(name = "dash_iso_duration")]
+#[wire(
+    name = "dash_iso_duration",
+    spec = media_standards::XSD_DATATYPES_10,
+    syntax = "3.2.6.1",
+    reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "5.2.2")
+)]
+#[wire_transient(
+    calendar_duration,
+    doc = "Duration with year or month components. Its length in seconds depends on the calendar start date."
+)]
 pub struct IsoDuration {
+    /// Elapsed time in seconds for a duration made up of days, hours, minutes and seconds.
     #[wire(unit = "s")]
     seconds: f64,
+    #[wire(skip)]
+    months: u64,
 }
+
+impl InspectLabel for IsoDuration {}
 
 impl IsoDuration {
     pub fn try_from_secs_f64(seconds: f64) -> DashFormatResult<Self> {
@@ -89,17 +110,25 @@ impl IsoDuration {
         }
         Ok(Self {
             seconds: if seconds == 0.0 { 0.0 } else { seconds },
+            months: 0,
         })
     }
 
     pub fn from_millis(ms: u64) -> Self {
         Self {
             seconds: (ms as f64) / 1000.0,
+            months: 0,
         }
     }
 
-    pub fn as_secs_f64(self) -> f64 {
-        self.seconds
+    /// Fixed elapsed time, available without a start date only for day/time durations.
+    pub fn as_secs_f64(self) -> Option<f64> {
+        (self.months == 0).then_some(self.seconds)
+    }
+
+    /// Calendar months and the independent day/time component in seconds.
+    pub fn components(self) -> (u64, f64) {
+        (self.months, self.seconds)
     }
 
     pub(crate) fn decode_from_cursor<'a, C: TextCursor<'a>>(
@@ -107,18 +136,23 @@ impl IsoDuration {
         raw: &'a str,
         value: &str,
     ) -> DashFormatResult<Self> {
-        let secs = c
-            .try_map_float_str(Self::F.seconds, raw, |_| {
-                parse_iso8601_duration(value).map(|seconds| (seconds, seconds))
+        let date = value.split_once('T').map_or(value, |(date, _)| date);
+        if date.contains(['Y', 'M']) {
+            c.try_map_str(Self::F.calendar_duration, raw, |_| {
+                parse_iso8601_duration(value)
             })
-            .ctx(DashFormatError::InvalidDuration, |e| {
-                let frame = frame!("dash.duration").with_reason(e.diagnostic());
-                match c.byte_offset_of(raw) {
-                    Some(byte_offset) => frame.field("byte_offset", byte_offset),
-                    None => frame,
-                }
-            })?;
-        Ok(Self { seconds: secs })
+        } else {
+            c.try_map_float_str(Self::F.seconds, raw, |_| {
+                parse_iso8601_duration(value).map(|duration| (duration.seconds, duration))
+            })
+        }
+        .ctx(DashFormatError::InvalidDuration, |e| {
+            let frame = frame!("dash.duration").with_reason(e.diagnostic());
+            match c.byte_offset_of(raw) {
+                Some(byte_offset) => frame.field("byte_offset", byte_offset),
+                None => frame,
+            }
+        })
     }
 
     pub fn parse(raw: &str) -> DashFormatResult<Self> {
@@ -146,7 +180,17 @@ impl TextInspect for IsoDuration {
 
 impl fmt::Display for IsoDuration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "PT{}S", format_decimal(self.seconds))
+        f.write_str("P")?;
+        if self.months >= 12 {
+            write!(f, "{}Y", self.months / 12)?;
+        }
+        if !self.months.is_multiple_of(12) {
+            write!(f, "{}M", self.months % 12)?;
+        }
+        if self.seconds != 0.0 || self.months == 0 {
+            write!(f, "T{}S", format_decimal(self.seconds))?;
+        }
+        Ok(())
     }
 }
 
@@ -183,7 +227,7 @@ fn parse_unsigned_digits_f64(num_str: &str, allow_fraction: bool) -> Result<f64,
     Ok(val)
 }
 
-fn parse_iso8601_duration(raw: &str) -> Result<f64, DurationError> {
+fn parse_iso8601_duration(raw: &str) -> Result<IsoDuration, DurationError> {
     let s = raw.trim();
     let Some(rest) = s.strip_prefix('P') else {
         return Err(DurationError::Syntax);
@@ -202,6 +246,7 @@ fn parse_iso8601_duration(raw: &str) -> Result<f64, DurationError> {
         None => (rest, None),
     };
 
+    let mut months = 0u64;
     let mut total_secs = 0.0f64;
     let mut saw_component = false;
 
@@ -212,18 +257,29 @@ fn parse_iso8601_duration(raw: &str) -> Result<f64, DurationError> {
             if ch.is_ascii_digit() || ch == '.' {
                 continue;
             }
-            let (rank, factor) = match ch {
-                'Y' => (1u8, 365.0 * 86_400.0),
-                'M' => (2u8, 30.0 * 86_400.0),
-                'D' => (3u8, 86_400.0),
+            let rank = match ch {
+                'Y' => 1,
+                'M' => 2,
+                'D' => 3,
                 _ => return Err(DurationError::Syntax),
             };
             if rank <= last_rank {
                 return Err(DurationError::Syntax);
             }
-            let val = parse_unsigned_digits_f64(&date_part[num_start..i], false)?;
             last_rank = rank;
-            total_secs += val * factor;
+            let digits = &date_part[num_start..i];
+            if ch == 'D' {
+                total_secs = parse_unsigned_digits_f64(digits, false)? * 86_400.0;
+            } else {
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(DurationError::Component);
+                }
+                let n = digits.parse::<u64>().map_err(DurationError::Calendar)?;
+                months = n
+                    .checked_mul(if ch == 'Y' { 12 } else { 1 })
+                    .and_then(|n| months.checked_add(n))
+                    .ok_or(DurationError::OutOfRange)?;
+            }
             saw_component = true;
             num_start = i + ch.len_utf8();
         }
@@ -265,79 +321,544 @@ fn parse_iso8601_duration(raw: &str) -> Result<f64, DurationError> {
     if !saw_component {
         return Err(DurationError::Syntax);
     }
-    Ok(total_secs)
+    Ok(IsoDuration {
+        months,
+        seconds: total_secs,
+    })
 }
 
+/// Low-latency live playback target and bounds from ServiceDescription/Latency.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, WireSchema)]
-#[wire(name = "dash_latency")]
-#[wire_transient(unknown_attribute)]
+#[wire(
+    name = "dash_latency",
+    spec = media_standards::ISO_23009_1_2026,
+    reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD LatencyType"),
+    semantics = "Annex K.4.2.2"
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <Latency> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Additional child element of <Latency> recorded verbatim."
+)]
 pub struct Latency {
-    #[wire(unit = "ms")]
+    /// Identifier of the Producer Reference Time used to measure this latency (Latency@referenceId).
+    #[wire(
+        semantics = "Annex K.3.2",
+        note = "Required when multiple Producer Reference Times are present."
+    )]
+    pub reference_id: Option<u32>,
+    /// Target live-edge presentation latency (Latency@target).
+    #[wire(unit = "ms", note = "Optional unsigned integer in milliseconds.")]
     pub target_ms: Option<u64>,
-    #[wire(unit = "ms")]
+    /// Minimum allowable presentation latency (Latency@min).
+    #[wire(unit = "ms", note = "Optional unsigned integer in milliseconds.")]
     pub min_ms: Option<u64>,
-    #[wire(unit = "ms")]
+    /// Maximum allowable presentation latency (Latency@max).
+    #[wire(unit = "ms", note = "Optional unsigned integer in milliseconds.")]
     pub max_ms: Option<u64>,
 }
 
+/// Descriptor selecting the clients to which a ServiceDescription applies.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(
+    name = "dash_service_scope",
+    spec = media_standards::ISO_23009_1_2026,
+    reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD DescriptorType"),
+    semantics = "Annex K.4.2.1",
+    reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "5.8.2")
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Additional attribute on a Scope descriptor."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Additional child of a Scope descriptor."
+)]
+pub struct ServiceScope {
+    /// URI identifying the client selection scheme (Scope@schemeIdUri).
+    pub scheme_id_uri: String,
+    /// Optional selection value interpreted by the named scheme (Scope@value).
+    pub value: Option<String>,
+    /// Optional descriptor identifier (Scope@id).
+    pub id: Option<String>,
+}
+
+/// Operational parameters and client constraints declared by <ServiceDescription>.
 #[derive(Debug, Clone, Default, PartialEq, Eq, WireSchema)]
-#[wire(name = "dash_service_description")]
-#[wire_transient(unknown_attribute)]
-#[wire_transient(unknown_element)]
+#[wire(
+    name = "dash_service_description",
+    spec = media_standards::ISO_23009_1_2026,
+    reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD ServiceDescriptionType"),
+    semantics = "Annex K.4.2.1"
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <ServiceDescription> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child element inside <ServiceDescription> skipped and recorded verbatim."
+)]
 pub struct ServiceDescription {
-    pub id: Option<String>,
-    pub latency: Option<Latency>,
+    /// Identifier of this service description (ServiceDescription@id).
+    #[wire(
+        reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD ServiceDescriptionType/@id"),
+        note = "Required unsigned integer unique among all service descriptions in the MPD."
+    )]
+    pub id: u32,
+    /// Client scopes in document order. Without a Scope the description applies to all clients.
+    #[wire(rename = "scope", semantics = "Annex K.4.2.1")]
+    pub scopes: Vec<ServiceScope>,
+    /// Live latency targets and bounds, in document order (<Latency> elements).
+    #[wire(rename = "latency", semantics = "Annex K.4.2.2")]
+    pub latencies: Vec<Latency>,
 }
 
+pub(crate) fn register_service_id(ids: &mut BTreeSet<u32>, id: u32) -> DashFormatResult<()> {
+    if !ids.insert(id) {
+        return Err(DashFormatError::InvalidAttribute {
+            name: "ServiceDescription@id",
+            detail: "service description identifiers must be unique within the MPD",
+            byte_offset: None,
+        });
+    }
+    Ok(())
+}
+
+/// Wall-clock time synchronization descriptor declared by <UTCTiming>.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "dash_utc_timing")]
-#[wire_transient(unknown_attribute)]
-#[wire_transient(unknown_element)]
+#[wire(
+    name = "dash_utc_timing",
+    spec = media_standards::ISO_23009_1_2026,
+    reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD DescriptorType"),
+    semantics = "5.8.4.11",
+    reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "5.8.2")
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <UTCTiming> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child element inside <UTCTiming> skipped and recorded verbatim."
+)]
 pub struct UtcTiming {
+    /// URI identifying the UTC timing synchronization scheme (@schemeIdUri).
+    #[wire(
+        semantics = "5.8.5.7",
+        note = "Required non-empty URI, e.g., urn:mpeg:dash:utc:http-xsdate:2014 or urn:mpeg:dash:utc:direct:2014."
+    )]
     pub scheme_id_uri: String,
+    /// Scheme-specific timing source or direct ISO 8601 UTC timestamp (@value).
+    #[wire(semantics = "5.8.5.7")]
     pub value: Option<String>,
 }
 
-/// The channel assignment in `value` is interpreted according to `scheme_id_uri`.
+/// Audio channel layout descriptor declared by <AudioChannelConfiguration>.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "dash_audio_channel_configuration")]
-#[wire_transient(unknown_attribute)]
-#[wire_transient(unknown_element)]
+#[wire(
+    name = "dash_audio_channel_configuration",
+    spec = media_standards::ISO_23009_1_2026,
+    reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD DescriptorType"),
+    semantics = "5.8.5.4",
+    reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "5.8.2"),
+    reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "5.3.7.2")
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <AudioChannelConfiguration> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child element inside <AudioChannelConfiguration> skipped and recorded verbatim."
+)]
 pub struct AudioChannelConfiguration {
+    /// URI identifying the audio channel configuration scheme (@schemeIdUri).
+    #[wire(
+        semantics = "5.8.5.4",
+        note = "Required non-empty URI, e.g., urn:mpeg:mpegB:cicp:ChannelConfiguration."
+    )]
     pub scheme_id_uri: String,
+    /// Channel configuration value interpreted according to schemeIdUri (@value).
+    #[wire(semantics = "5.8.2")]
     pub value: Option<String>,
+    /// Optional descriptor identifier (@id).
+    #[wire(semantics = "5.8.2")]
     pub id: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "dash_segment_timeline_entry")]
-#[wire_transient(unknown_attribute)]
-pub struct SegmentTimelineEntry {
-    pub t: Option<u64>,
-    pub d: u64,
-    pub r: Option<i64>,
+/// A duration pattern declared by `SegmentTimeline/Pattern`.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(
+    name = "dash_segment_pattern",
+    spec = media_standards::ISO_23009_1_2026,
+    reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD PatternType"),
+    semantics = "5.3.9.6.5.2"
+)]
+#[wire_transient(unknown_attribute, local, doc = "Extension attribute on Pattern.")]
+#[wire_transient(unknown_element, local, doc = "Extension element inside Pattern.")]
+pub struct SegmentPattern {
+    /// Pattern identifier referenced by S@p, S@ssp or P@ssp.
+    pub id: u64,
+    /// Ordered duration runs (P).
+    pub runs: Vec<SegmentPatternRun>,
 }
 
+/// Pattern identifiers are unique within a single timeline (§5.3.9.6.5.2).
+/// An S@p must have exactly one match across that timeline and its ancestors
+/// (§5.3.9.6.3). Borrow parent sets so siblings never share local definitions.
+#[derive(Default)]
+pub(crate) struct PatternScope<'a> {
+    parent: Option<&'a PatternScope<'a>>,
+    ids: BTreeSet<u64>,
+}
+
+impl PatternScope<'_> {
+    pub(crate) fn child(&self) -> PatternScope<'_> {
+        PatternScope {
+            parent: Some(self),
+            ids: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn register(&mut self, id: u64) -> DashFormatResult<()> {
+        if !self.ids.insert(id) {
+            return Err(DashFormatError::InvalidAttribute {
+                name: "Pattern@id",
+                detail: "pattern identifiers must be unique within a SegmentTimeline",
+                byte_offset: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_reference(&self, reference: u32) -> DashFormatResult<()> {
+        let id = u64::from(reference);
+        let count = std::iter::successors(Some(self), |scope| scope.parent)
+            .filter(|scope| scope.ids.contains(&id))
+            .count();
+        let detail = match count {
+            1 => return Ok(()),
+            0 => "no matching pattern in this SegmentTimeline or its ancestors",
+            _ => "ambiguous pattern reference across SegmentTimeline levels",
+        };
+        Err(DashFormatError::InvalidAttribute {
+            name: "S@p",
+            detail,
+            byte_offset: None,
+        })
+    }
+}
+
+/// A finite run of segments or segment sequences in a duration pattern.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, WireSchema)]
+#[wire(
+    name = "dash_segment_pattern_run",
+    spec = media_standards::ISO_23009_1_2026,
+    reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD RunLengthType"),
+    semantics = "5.3.9.6.5.2"
+)]
+#[wire_transient(unknown_attribute, local, doc = "Extension attribute on P.")]
+#[wire_transient(unknown_element, local, doc = "Extension element inside P.")]
+pub struct SegmentPatternRun {
+    /// Duration of a segment or sequence in timescale units.
+    #[wire(unit = "ticks")]
+    pub d: Option<u64>,
+    /// Count of additional runs of the same duration.
+    pub r: Option<u32>,
+    /// Nominal number of partial segments in a sequence.
+    pub k: Option<u32>,
+    /// Pattern identifier for a segment sequence.
+    pub ssp: Option<u32>,
+}
+
+impl SegmentPatternRun {
+    pub(crate) fn validate(&self) -> DashFormatResult<()> {
+        if self.d.is_none() && self.ssp.is_none() {
+            return Err(DashFormatError::MissingAttribute {
+                element: "P",
+                name: "d",
+            });
+        }
+        validate_sequence_size(self.k, self.d, "P@k")
+    }
+}
+
+fn validate_sequence_size(
+    k: Option<u32>,
+    d: Option<u64>,
+    name: &'static str,
+) -> DashFormatResult<()> {
+    if k == Some(0) {
+        return Err(DashFormatError::number(name, NumberError::Positive));
+    }
+    if k.is_some() && d.is_none() {
+        return Err(DashFormatError::InvalidAttribute {
+            name,
+            detail: "a sequence size requires an explicit duration",
+            byte_offset: None,
+        });
+    }
+    Ok(())
+}
+
+/// Media segment timing entry (<S>) inside <SegmentTimeline>.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, WireSchema)]
+#[wire(
+    name = "dash_segment_timeline_entry",
+    spec = media_standards::ISO_23009_1_2026,
+    reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD SegmentTimelineType/S"),
+    semantics = "5.3.9.6.3"
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <S> preserved verbatim."
+)]
+pub struct SegmentTimelineEntry {
+    /// Segment earliest presentation start time in timescale units (S@t).
+    #[wire(
+        unit = "ticks",
+        note = "Optional; defaults to 0 on the first S, otherwise derived from previous S as prev_t + prev_d * (prev_r + 1)."
+    )]
+    pub t: Option<u64>,
+    /// Duration of each segment described by this S entry in timescale units (S@d).
+    #[wire(
+        unit = "ticks",
+        reference(spec = media_standards::ISO_23009_1_2026, role = constraint, clause = "5.3.9.6.2"),
+        note = "Unsigned duration in SegmentTemplate@timescale units for an explicit-duration entry."
+    )]
+    pub d: Option<u64>,
+    /// Repeat count of consecutive equal-duration segments following the first (S@r).
+    #[wire(
+        note = "Optional signed integer; defaults to 0 (single segment). Negative value repeats until the next S element, Period end, or MPD update."
+    )]
+    pub r: Option<i64>,
+    /// Number of the first segment in the series (S@n).
+    pub n: Option<u64>,
+    /// Nominal number of segments in each segment sequence (S@k). Defaults to one.
+    pub k: Option<u32>,
+    /// Reference to the pattern describing a segment sequence (S@ssp).
+    pub ssp: Option<u32>,
+    /// Reference to a duration pattern on a SegmentTimeline entry (S@p).
+    pub p: Option<u32>,
+    /// Zero-based entry point into the duration pattern referenced by S@p.
+    #[wire(rename = "pE")]
+    pub p_e: Option<u32>,
+}
+
+impl SegmentTimelineEntry {
+    pub(crate) fn validate(&self, patterns: &PatternScope<'_>) -> DashFormatResult<()> {
+        if self.p.is_some() && self.d.is_some() {
+            return Err(DashFormatError::InvalidAttribute {
+                name: "S@p",
+                detail: "a duration pattern and an explicit duration are mutually exclusive",
+                byte_offset: None,
+            });
+        }
+        if self.p_e.is_some() && self.p.is_none() {
+            return Err(DashFormatError::InvalidAttribute {
+                name: "S@pE",
+                detail: "a pattern entry point requires a pattern reference",
+                byte_offset: None,
+            });
+        }
+        if self.d.is_none() && self.p.is_none() && self.ssp.is_none() {
+            return Err(DashFormatError::MissingAttribute {
+                element: "S",
+                name: "d",
+            });
+        }
+        if let Some(reference) = self.p {
+            patterns.validate_reference(reference)?;
+        }
+        validate_sequence_size(self.k, self.d, "S@k")
+    }
+
+    pub(crate) fn non_sequential_attribute(&self) -> Option<&'static str> {
+        if self.p.is_some() {
+            Some("S@p")
+        } else if self.ssp.is_some() {
+            Some("S@ssp")
+        } else if self.k.is_some_and(|k| k != 1) {
+            Some("S@k")
+        } else if self.n.is_some() {
+            Some("S@n")
+        } else {
+            None
+        }
+    }
+}
+
+/// Root-relative offsets for diagnostics deferred until template inheritance
+/// or representation selection. They are not part of the MPD's semantic value.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TemplateOffsets {
+    pub(crate) duration: Option<usize>,
+    pub(crate) k: Option<usize>,
+    pub(crate) end_number: Option<usize>,
+    pub(crate) end_sub_number: Option<usize>,
+    pub(crate) timeline: Option<usize>,
+}
+
+type TimingAttribute = (&'static str, Option<usize>);
+
+/// Inherited timing features that need more than sequential numbering.
+/// A client can check alternatives without cloning a shared timeline for
+/// every candidate or expanding a single repeat.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TimingRequirements {
+    sequence: Option<TimingAttribute>,
+    end: Option<TimingAttribute>,
+    timeline: Option<TimingAttribute>,
+}
+
+impl TimingRequirements {
+    pub fn with_template(mut self, template: Option<&SegmentTemplate>) -> Self {
+        let Some(tpl) = template else {
+            return self;
+        };
+        if let Some(k) = tpl.k {
+            self.sequence = (k != 1).then_some(("SegmentTemplate@k", tpl.offsets.k));
+        }
+        if tpl.end_sub_number.is_some() {
+            self.end = Some(("SegmentTemplate@endSubNumber", tpl.offsets.end_sub_number));
+        } else if tpl.end_number.is_some() {
+            self.end = Some(("SegmentTemplate@endNumber", tpl.offsets.end_number));
+        }
+        if !tpl.timeline.is_empty() {
+            self.timeline = tpl
+                .timeline
+                .iter()
+                .find_map(SegmentTimelineEntry::non_sequential_attribute)
+                .map(|name| (name, tpl.offsets.timeline));
+        }
+        self
+    }
+
+    pub fn is_sequential(self) -> bool {
+        self.unsupported_attribute().is_none()
+    }
+
+    fn unsupported_attribute(self) -> Option<TimingAttribute> {
+        self.sequence.or(self.end).or(self.timeline)
+    }
+}
+
+/// Template-based segment addressing and timing parameters (<SegmentTemplate>).
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "dash_segment_template")]
-#[wire_transient(unknown_attribute)]
-#[wire_transient(unknown_element)]
-#[wire_scope(timeline_entry)]
+#[wire(
+    name = "dash_segment_template",
+    spec = media_standards::ISO_23009_1_2026,
+    reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD SegmentTemplateType"),
+    semantics = "5.3.9.4.2",
+    reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "5.3.9.2.2")
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <SegmentTemplate> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child element inside <SegmentTemplate> skipped and recorded verbatim."
+)]
+#[wire_scope(
+    timeline_entry,
+    semantics = "5.3.9.6.3",
+    doc = "Individual <S> entry inside <SegmentTimeline>."
+)]
 pub struct SegmentTemplate {
+    /// Number of time units per second for segment durations and timestamps (@timescale).
+    #[wire(
+        unit = "ticks/s",
+        semantics = "5.3.9.2.2",
+        constraint = "5.3.9.2.2",
+        reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD SegmentBaseType/@timescale"),
+        note = "Positive integer; defaults to 1 when omitted and merges across Period -> AdaptationSet -> Representation."
+    )]
     pub timescale: u64,
     #[wire(skip)]
     pub has_timescale: bool,
+    /// Constant approximate media segment duration in timescale units (@duration).
+    #[wire(
+        unit = "ticks",
+        semantics = "5.3.9.2.2",
+        reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@duration"),
+        note = "Optional; alternative to <SegmentTimeline>."
+    )]
     pub duration: Option<u64>,
+    /// Nominal partial segment count for a fixed-duration sequence (@k).
+    #[wire(semantics = "5.3.9.7.1", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@k"))]
+    pub k: Option<u64>,
+    /// Number of the last media segment in the Period (@endNumber).
+    #[wire(rename = "endNumber", semantics = "5.3.9.2.2", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@endNumber"))]
+    pub end_number: Option<u64>,
+    /// Sub-number of the final partial segment in the last sequence (@endSubNumber).
+    #[wire(rename = "endSubNumber", semantics = "5.3.9.7.2", constraint = "5.3.9.2.2", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@endSubNumber"))]
+    pub end_sub_number: Option<u64>,
+    /// Segment number of the first Media Segment in the Period (@startNumber).
+    #[wire(semantics = "5.3.9.2.2", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@startNumber"), note = "Defaults to 1 when omitted.")]
     pub start_number: u64,
     #[wire(skip)]
     pub has_start_number: bool,
+    /// URL template for the Initialization Segment (@initialization).
+    #[wire(
+        semantics = "5.3.9.4.2",
+        reference(spec = media_standards::ISO_23009_1_2026, role = syntax, clause = "5.3.9.4.4"),
+        note = "May contain $RepresentationID$ and $Bandwidth$ (not $Number$ or $Time$)."
+    )]
     pub initialization: Option<String>,
+    /// URL template for Media Segments (@media).
+    #[wire(
+        semantics = "5.3.9.4.2",
+        reference(spec = media_standards::ISO_23009_1_2026, role = syntax, clause = "5.3.9.4.4"),
+        note = "Template identifiers include $RepresentationID$, $Bandwidth$, $Number$ and $Time$. $SubNumber$ requires $Number$ or $Time$. A literal dollar sign is escaped as $$."
+    )]
     pub media: Option<String>,
+    /// Presentation time offset relative to the start of the Period in timescale units (@presentationTimeOffset).
+    #[wire(
+        unit = "ticks",
+        semantics = "5.3.9.2.2",
+        note = "Defaults to 0 when omitted."
+    )]
     pub presentation_time_offset: Option<u64>,
-    #[wire(unit = "s")]
+    /// Early availability offset subtracted from segment availability start time (@availabilityTimeOffset).
+    #[wire(
+        unit = "s",
+        semantics = "5.3.9.2.2",
+        note = "Subtract the offset in seconds when computing adjusted availability. INF signals availability from MPD@availabilityStartTime."
+    )]
     pub availability_time_offset: Option<f64>,
+    /// Whether segments are completely available at their adjusted availability start time (@availabilityTimeComplete).
+    #[wire(
+        semantics = "5.3.9.2.2",
+        note = "Defaults to true when omitted; false signals incremental low-latency chunk delivery."
+    )]
     pub availability_time_complete: Option<bool>,
+    /// Duration patterns defined by this SegmentTimeline.
+    #[wire(semantics = "5.3.9.6.5.2")]
+    pub patterns: Vec<SegmentPattern>,
+    /// Ordered segment timing entries from <SegmentTimeline>.
+    #[wire(semantics = "5.3.9.6.3")]
     pub timeline: Vec<SegmentTimelineEntry>,
+    #[wire(skip)]
+    pub offsets: TemplateOffsets,
 }
 
 impl PartialEq for SegmentTemplate {
@@ -345,6 +866,9 @@ impl PartialEq for SegmentTemplate {
         self.timescale == other.timescale
             && self.explicit_timescale().is_some() == other.explicit_timescale().is_some()
             && self.duration == other.duration
+            && self.k == other.k
+            && self.end_number == other.end_number
+            && self.end_sub_number == other.end_sub_number
             && self.start_number == other.start_number
             && self.explicit_start_number().is_some() == other.explicit_start_number().is_some()
             && self.initialization == other.initialization
@@ -352,6 +876,7 @@ impl PartialEq for SegmentTemplate {
             && self.presentation_time_offset == other.presentation_time_offset
             && self.availability_time_offset == other.availability_time_offset
             && self.availability_time_complete == other.availability_time_complete
+            && self.patterns == other.patterns
             && self.timeline == other.timeline
     }
 }
@@ -362,6 +887,9 @@ impl Default for SegmentTemplate {
             timescale: 1,
             has_timescale: false,
             duration: None,
+            k: None,
+            end_number: None,
+            end_sub_number: None,
             start_number: 1,
             has_start_number: false,
             initialization: None,
@@ -369,7 +897,9 @@ impl Default for SegmentTemplate {
             presentation_time_offset: None,
             availability_time_offset: None,
             availability_time_complete: None,
+            patterns: Vec::new(),
             timeline: Vec::new(),
+            offsets: TemplateOffsets::default(),
         }
     }
 }
@@ -386,7 +916,7 @@ impl SegmentTemplate {
     }
 
     /// Merge `<SegmentTemplate>` across `Period -> AdaptationSet -> Representation`
-    /// per ISO/IEC 23009-1 §5.3.9.2.2, overriding only explicitly present attributes
+    /// per ISO/IEC 23009-1 §5.3.9.2.1, overriding only explicitly present attributes
     /// and non-empty `<SegmentTimeline>` entries at lower levels.
     pub fn resolve_hierarchy(
         period: Option<&Self>,
@@ -407,6 +937,19 @@ impl SegmentTemplate {
                     }
                     if level.duration.is_some() {
                         acc.duration = level.duration;
+                        acc.offsets.duration = level.offsets.duration;
+                    }
+                    if level.k.is_some() {
+                        acc.k = level.k;
+                        acc.offsets.k = level.offsets.k;
+                    }
+                    if level.end_number.is_some() {
+                        acc.end_number = level.end_number;
+                        acc.offsets.end_number = level.offsets.end_number;
+                    }
+                    if level.end_sub_number.is_some() {
+                        acc.end_sub_number = level.end_sub_number;
+                        acc.offsets.end_sub_number = level.offsets.end_sub_number;
                     }
                     if let Some(sn) = level.explicit_start_number() {
                         acc.start_number = sn;
@@ -429,11 +972,24 @@ impl SegmentTemplate {
                     }
                     if !level.timeline.is_empty() {
                         acc.timeline.clone_from(&level.timeline);
+                        acc.offsets.timeline = level.offsets.timeline;
+                        // A lower-level S@p may reference an ancestor's Pattern.
+                        acc.patterns.extend_from_slice(&level.patterns);
                     }
                 }
             }
         }
         merged
+    }
+
+    /// Check an effective template before interpreting it as one segment per
+    /// duration, numbered consecutively without an explicit upper bound.
+    pub fn validate_sequential_timing(&self) -> DashFormatResult<()> {
+        let timing = TimingRequirements::default().with_template(Some(self));
+        if let Some((name, byte_offset)) = timing.unsupported_attribute() {
+            return Err(DashFormatError::UnsupportedTimelineAttribute { name, byte_offset });
+        }
+        Ok(())
     }
 
     pub fn resolve_initialization(
@@ -547,56 +1103,313 @@ fn format_template_u64(out: &mut String, val: u64, spec: &str) -> Result<(), Tem
     Ok(())
 }
 
+/// Sampling frequency in Hz, or the inclusive endpoints of the frequency range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioSamplingRate {
+    Single(u32),
+    Range { min: u32, max: u32 },
+}
+
+impl AudioSamplingRate {
+    pub(crate) fn validate(self) -> DashFormatResult<Self> {
+        let (min, max) = match self {
+            Self::Single(rate) => (rate, rate),
+            Self::Range { min, max } => (min, max),
+        };
+        if min == 0 || max == 0 {
+            return Err(DashFormatError::number(
+                "audioSamplingRate",
+                NumberError::Positive,
+            ));
+        }
+        if min > max {
+            return Err(DashFormatError::number(
+                "audioSamplingRate",
+                NumberError::RateOrder,
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Upper bound in Hz, equal to the declared rate for a single frequency.
+    pub fn maximum(self) -> u32 {
+        match self {
+            Self::Single(rate) => rate,
+            Self::Range { max, .. } => max,
+        }
+    }
+}
+
+impl InspectLabel for AudioSamplingRate {}
+
+impl fmt::Display for AudioSamplingRate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Single(rate) => write!(f, "{rate}"),
+            Self::Range { min, max } => write!(f, "{min} {max}"),
+        }
+    }
+}
+
+/// Deliverable encoded alternative of a media component (<Representation>).
 #[derive(Debug, Clone, PartialEq, WireSchema)]
-#[wire(name = "dash_representation")]
-#[wire_transient(unknown_attribute)]
-#[wire_transient(unknown_element)]
+#[wire(
+    name = "dash_representation",
+    spec = media_standards::ISO_23009_1_2026,
+    reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD RepresentationType"),
+    semantics = "5.3.5.2"
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <Representation> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child element inside <Representation> skipped and recorded verbatim."
+)]
 pub struct Representation {
+    /// Identifier of this Representation within its Period (Representation@id).
+    #[wire(
+        reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD StringNoWhitespaceType"),
+        note = "Required without whitespace. Only functionally identical Representations may share an identifier within a Period."
+    )]
     pub id: String,
-    #[wire(unit = "bps")]
+    /// Minimum hypothetical constant bit rate required to play this Representation (@bandwidth).
+    #[wire(unit = "bps", note = "Required unsigned integer in bits per second.")]
     pub bandwidth: u64,
+    /// Comma-separated RFC 6381 codec parameter strings (@codecs).
+    #[wire(
+        semantics = "5.3.7.2",
+        reference(spec = media_standards::RFC6381, role = syntax),
+        note = "May be inherited from AdaptationSet."
+    )]
     pub codecs: Option<String>,
+    /// MIME media type of the Representation container (@mimeType).
+    #[wire(semantics = "5.3.7.2", note = "May be inherited from AdaptationSet.")]
     pub mime_type: Option<String>,
+    /// Horizontal visual presentation size in pixels (@width).
+    #[wire(unit = "px", semantics = "5.3.7.2")]
     pub width: Option<u32>,
+    /// Vertical visual presentation size in pixels (@height).
+    #[wire(unit = "px", semantics = "5.3.7.2")]
     pub height: Option<u32>,
+    /// Video output frame rate as integer or rational num/den string (@frameRate).
+    #[wire(unit = "fps", semantics = "5.3.7.2")]
     pub frame_rate: Option<String>,
-    #[wire(unit = "Hz")]
-    pub audio_sampling_rate: Option<u32>,
+    /// Audio sampling rate in Hz (@audioSamplingRate).
+    #[wire(
+        unit = "Hz",
+        semantics = "5.3.7.2",
+        reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD AudioSamplingRateType"),
+        note = "One sampling frequency or a whitespace-separated pair specifying the minimum and maximum frequencies, in that order."
+    )]
+    pub audio_sampling_rate: Option<AudioSamplingRate>,
+    /// Audio channel layout descriptors (<AudioChannelConfiguration>).
+    #[wire(
+        semantics = "5.3.7.2",
+        reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "5.8.5.4")
+    )]
     pub audio_channel_configurations: Vec<AudioChannelConfiguration>,
+    /// Representation-level BaseURL resolved against enclosing BaseURLs (<BaseURL>).
+    #[wire(semantics = "5.6")]
     pub base_url: Option<String>,
+    /// Representation-level SegmentTemplate overriding inherited Period/AdaptationSet templates (<SegmentTemplate>).
+    #[wire(semantics = "5.3.9.4.2")]
     pub segment_template: Option<SegmentTemplate>,
 }
 
+/// Set of interchangeable encoded versions of one or more media content components (<AdaptationSet>).
 #[derive(Debug, Clone, Default, PartialEq, WireSchema)]
-#[wire(name = "dash_adaptation_set")]
-#[wire_transient(unknown_attribute)]
-#[wire_transient(unknown_element)]
+#[wire(
+    name = "dash_adaptation_set",
+    spec = media_standards::ISO_23009_1_2026,
+    reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD AdaptationSetType"),
+    semantics = "5.3.3.2"
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <AdaptationSet> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child element inside <AdaptationSet> skipped and recorded verbatim."
+)]
 pub struct AdaptationSet {
+    /// Unique unsigned integer identifier within the Period (AdaptationSet@id).
     pub id: Option<u32>,
+    /// Top-level media content type of the AdaptationSet (@contentType).
+    #[wire(reference(spec = media_standards::RFC6838, role = informative))]
     pub content_type: Option<ContentType>,
+    /// Default MIME media type inherited by contained Representations (@mimeType).
+    #[wire(semantics = "5.3.7.2")]
     pub mime_type: Option<String>,
+    /// Default comma-separated RFC 6381 codec strings inherited by contained Representations (@codecs).
+    #[wire(
+        semantics = "5.3.7.2",
+        reference(spec = media_standards::RFC6381, role = syntax)
+    )]
     pub codecs: Option<String>,
+    /// Default video frame rate as integer or rational num/den string (@frameRate).
+    #[wire(unit = "fps", semantics = "5.3.7.2")]
     pub frame_rate: Option<String>,
-    #[wire(unit = "Hz")]
-    pub audio_sampling_rate: Option<u32>,
+    /// Default audio sampling rate in Hz (@audioSamplingRate).
+    #[wire(
+        unit = "Hz",
+        semantics = "5.3.7.2",
+        reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD AudioSamplingRateType"),
+        note = "One sampling frequency or a whitespace-separated pair specifying the minimum and maximum frequencies, in that order."
+    )]
+    pub audio_sampling_rate: Option<AudioSamplingRate>,
+    /// Default audio channel layout descriptors (<AudioChannelConfiguration>).
+    #[wire(
+        semantics = "5.3.7.2",
+        reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "5.8.5.4")
+    )]
     pub audio_channel_configurations: Vec<AudioChannelConfiguration>,
+    /// Indicates whether segment boundaries align across Representations for seamless switching (@segmentAlignment).
+    #[wire(note = "Defaults to false when omitted.")]
     pub segment_alignment: Option<bool>,
+    /// Upper bound on the type of Stream Access Point at the start of each segment or segment sequence (@startWithSAP).
+    #[wire(
+        semantics = "5.3.7.2",
+        reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD SAPType"),
+        note = "Values 1 through 6 provide an upper bound. Zero makes no guarantee."
+    )]
     pub start_with_sap: Option<u8>,
+    /// Language code for the media content in RFC 5646 format (@lang).
     pub lang: Option<String>,
+    /// AdaptationSet-level BaseURL resolved against enclosing BaseURLs (<BaseURL>).
+    #[wire(semantics = "5.6")]
     pub base_url: Option<String>,
+    /// AdaptationSet-level SegmentTemplate inherited by contained Representations (<SegmentTemplate>).
+    #[wire(semantics = "5.3.9.4.2")]
     pub segment_template: Option<SegmentTemplate>,
+    /// Contained <Representation> alternatives.
+    #[wire(semantics = "5.3.5.2", reference(spec = media_standards::ISO_23009_1_2026, role = informative, clause = "3.1.43"))]
     pub representations: Vec<Representation>,
 }
 
+/// Temporal interval of a DASH Media Presentation (<Period>).
 #[derive(Debug, Clone, Default, PartialEq, WireSchema)]
-#[wire(name = "dash_period")]
-#[wire_transient(unknown_attribute)]
-#[wire_transient(unknown_element)]
+#[wire(
+    name = "dash_period",
+    spec = media_standards::ISO_23009_1_2026,
+    reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD PeriodType"),
+    semantics = "5.3.2.2"
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <Period> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child element inside <Period> skipped and recorded verbatim."
+)]
 pub struct Period {
+    /// Optional identifier unique within the MPD (Period@id).
     pub id: Option<String>,
+    /// Period start time relative to the start of the Media Presentation (Period@start).
+    #[wire(
+        note = "Optional xs:duration; derived from previous Period end or PT0S for the first static Period when omitted."
+    )]
     pub start: Option<IsoDuration>,
+    /// Duration of this Period (Period@duration).
+    #[wire(
+        note = "Optional xs:duration; derived from next Period@start or MPD@mediaPresentationDuration when omitted."
+    )]
     pub duration: Option<IsoDuration>,
+    /// Period-level BaseURL resolved against MPD-level BaseURL (<BaseURL>).
+    #[wire(semantics = "5.6")]
     pub base_url: Option<String>,
+    /// Period-level SegmentTemplate inherited by AdaptationSets and Representations (<SegmentTemplate>).
+    #[wire(semantics = "5.3.9.4.2")]
     pub segment_template: Option<SegmentTemplate>,
+    /// Service descriptions that override MPD-level descriptions of the same scope for this Period.
+    #[wire(rename = "service_description", semantics = "5.3.2.2", reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "Annex K.4.2.1"))]
+    pub service_descriptions: Vec<ServiceDescription>,
+    /// Contained <AdaptationSet> elements.
+    #[wire(semantics = "5.3.3.2", reference(spec = media_standards::ISO_23009_1_2026, role = informative, clause = "3.1.3"))]
     pub adaptation_sets: Vec<AdaptationSet>,
+}
+
+pub(crate) fn validate_representation_id(value: &str) -> DashFormatResult<()> {
+    if value.is_empty() || value.contains(char::is_whitespace) {
+        return Err(DashFormatError::InvalidAttribute {
+            name: "Representation@id",
+            detail: "expected a non-empty identifier without whitespace",
+            byte_offset: None,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_start_with_sap(value: u8) -> DashFormatResult<()> {
+    if value > 6 {
+        return Err(DashFormatError::InvalidAttribute {
+            name: "startWithSAP",
+            detail: "SAP type must be in 0..=6",
+            byte_offset: None,
+        });
+    }
+    Ok(())
+}
+
+impl Period {
+    /// Check the effective template at each leaf (§§5.3.9.2.1–2). A higher
+    /// level can supply endSubNumber while a lower one supplies k, or vice versa.
+    pub(crate) fn validate_template_timing(&self) -> DashFormatResult<()> {
+        fn check(levels: [Option<&SegmentTemplate>; 3]) -> DashFormatResult<()> {
+            let mut duration = None;
+            let mut end_sub_number = None;
+            let mut has_k = false;
+            let mut has_timeline = false;
+            for level in levels.into_iter().flatten() {
+                if level.duration.is_some() {
+                    duration = Some(level);
+                }
+                if level.end_sub_number.is_some() {
+                    end_sub_number = Some(level);
+                }
+                has_k |= level.k.is_some();
+                has_timeline |= !level.timeline.is_empty();
+            }
+            if let Some(template) = end_sub_number
+                && (!has_k || has_timeline)
+            {
+                return Err(DashFormatError::InvalidAttribute {
+                    name: "SegmentTemplate@endSubNumber",
+                    detail: "endSubNumber requires an explicit k and no SegmentTimeline",
+                    byte_offset: template.offsets.end_sub_number,
+                });
+            }
+            if has_timeline && let Some(template) = duration {
+                return Err(DashFormatError::InvalidAttribute {
+                    name: "SegmentTemplate@duration",
+                    detail: "duration and SegmentTimeline are mutually exclusive, including inherited values",
+                    byte_offset: template.offsets.duration,
+                });
+            }
+            Ok(())
+        }
+        let period = self.segment_template.as_ref();
+        if self.adaptation_sets.is_empty() {
+            return check([period, None, None]);
+        }
+        for set in &self.adaptation_sets {
+            let adaptation = set.segment_template.as_ref();
+            if set.representations.is_empty() {
+                check([period, adaptation, None])?;
+            }
+            for representation in &set.representations {
+                check([period, adaptation, representation.segment_template.as_ref()])?;
+            }
+        }
+        Ok(())
+    }
 }

@@ -68,13 +68,10 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
             return Err(LcConfigError::CoreCoder);
         }
         let layout = asc.channel_configuration;
-        let sample_rate = match asc.sampling_frequency_index {
-            SamplingFrequencyIndex::Escape => asc
-                .sampling_frequency
-                .filter(|&hz| SamplingFrequencyIndex::get_sampling_frequency_index(hz).is_some()),
-            index => index.get_sampling_frequency(),
-        }
-        .ok_or(LcConfigError::SampleRate)?;
+        let sample_rate = asc
+            .core_sample_rate()
+            .filter(|&hz| SamplingFrequencyIndex::get_sampling_frequency_index(hz).is_some())
+            .ok_or(LcConfigError::SampleRate)?;
         let routing = if layout == 0 {
             let pce = ga
                 .program_config_element
@@ -84,37 +81,15 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
         } else {
             Routing::indexed(layout)?
         };
-        let sync = asc.sync_extension_audio_object_type5.as_ref();
-        let ps = match asc.ps_present_flag {
-            1 => Some(true),
-            0 => Some(false),
-            _ => sync.and_then(|ext| ext.ps_present_flag),
-        };
-        let sbr = asc.sbr_present_flag == 1 || sync.is_some_and(|ext| ext.sbr_present_flag);
+        let ps = asc.signals_ps();
+        let sbr = asc.sbr_frequency().is_some();
         let output_rate = if sbr {
-            let (index, explicit) = if let Some(ext) = sync {
-                (
-                    ext.extension_sampling_frequency_index,
-                    ext.extension_sampling_frequency,
-                )
-            } else {
-                (
-                    asc.extension_sampling_frequency_index,
-                    asc.extension_sampling_frequency,
-                )
-            };
-            let rate = match index {
-                Some(SamplingFrequencyIndex::Escape) => explicit,
-                Some(index) => index.get_sampling_frequency(),
-                None => None,
-            }
-            .ok_or(LcConfigError::SampleRate)?;
-            if (rate != sample_rate && rate != sample_rate * 2)
-                || SamplingFrequencyIndex::get_sampling_frequency_index(sample_rate * 2).is_none()
-            {
+            // The decoder needs a band table at twice the core rate. This
+            // implementation limit does not change the clock in the ASC.
+            if SamplingFrequencyIndex::get_sampling_frequency_index(sample_rate * 2).is_none() {
                 return Err(LcConfigError::SampleRate);
             }
-            Some(rate)
+            Some(asc.output_sample_rate().ok_or(LcConfigError::SampleRate)?)
         } else {
             None
         };
@@ -216,11 +191,19 @@ impl LcConfig {
     }
 }
 
-/// Stable scope for replacing a packet's first-element preview with the
-/// complete, context-dependent syntax over exactly the same bytes.
+/// Externally delimited AAC raw_data_block() unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "aac_raw_data_block")]
-#[wire_scope(elements)]
+#[wire(
+    name = "aac_raw_data_block",
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "4.4.2.1",
+    semantics = "4.5.2.1",
+    reference(spec = media_standards::ISO_13818_7_2004, clause = "8.2.1", role = syntax)
+)]
+#[wire_scope(
+    elements,
+    doc = "Stable container scope covering the syntactic elements of one raw_data_block(), replaceable with full decoded AAC syntax."
+)]
 pub struct RawDataBlockUnit(#[wire(skip)] pub RawDataBlockPrefix);
 
 impl RawDataBlockUnit {
@@ -246,19 +229,63 @@ impl WireDecode for RawDataBlockUnit {
     }
 }
 
+/// Leading syntax of an externally delimited AAC raw_data_block().
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "aac_raw_data_block")]
-#[wire_scope(first_element)]
-#[wire_transient(common_window)]
-#[wire_transient(ind_sw_cce_flag)]
-#[wire_transient(data_byte_align_flag)]
-#[wire_transient(count)]
-#[wire_transient(element_data_prefix)]
-#[wire_transient(byte_alignment)]
-#[wire_transient(coded_data)]
-#[wire_transient(trailing_data)]
+#[wire(
+    name = "aac_raw_data_block",
+    id = "aac_raw_data_block_prefix",
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "4.4.2.1",
+    semantics = "4.5.2.1",
+    reference(spec = media_standards::ISO_13818_7_2004, clause = "8.2.1", role = syntax)
+)]
+#[wire_scope(
+    first_element,
+    local,
+    doc = "First byte of the leading syntactic element in a raw data block."
+)]
+#[wire_transient(
+    common_window,
+    doc = "1-bit CPE flag indicating that both channels share one ics_info() and optional M/S stereo mask."
+)]
+#[wire_transient(
+    ind_sw_cce_flag,
+    clause = "4.6.8.3",
+    doc = "1-bit CCE flag indicating an independently switched (time-domain) coupling channel."
+)]
+#[wire_transient(
+    data_byte_align_flag,
+    doc = "1-bit DSE flag indicating byte alignment before ancillary data bytes."
+)]
+#[wire_transient(
+    count,
+    unit = "bytes",
+    doc = "4-bit FIL byte count (15 signals an 8-bit esc_count extension)."
+)]
+#[wire_transient(
+    element_data_prefix,
+    local,
+    doc = "First element payload bit at the end of the leading byte."
+)]
+#[wire_transient(
+    byte_alignment,
+    doc = "5 alignment bits following a leading ID_END (7) element in the first byte."
+)]
+#[wire_transient(
+    coded_data,
+    local,
+    doc = "Remaining coded bytes of raw_data_block() following its first byte."
+)]
+#[wire_transient(
+    trailing_data,
+    local,
+    doc = "Trailing bytes present after a leading ID_END element and its byte alignment."
+)]
 pub struct RawDataBlockPrefix {
+    /// 3-bit syntactic element identifier selecting the leading element type.
+    #[wire(note = "0=SCE, 1=CPE, 2=CCE, 3=LFE, 4=DSE, 5=PCE, 6=FIL, 7=END.")]
     id_syn_ele: u8,
+    /// 4-bit instance tag identifying this channel, data, or program-config element within its type.
     pub element_instance_tag: Option<u8>,
 }
 
@@ -401,7 +428,14 @@ mod tests {
             } else {
                 "coded_data"
             };
-            assert_eq!(tree.find_by_path(rest).unwrap().span.byte_range(), 1..3);
+            let remainder = tree.find_by_path(rest).unwrap();
+            assert_eq!(remainder.span.byte_range(), 1..3);
+            assert!(remainder.semantics().refs().next().is_none());
+            assert!(
+                id.semantics()
+                    .refs()
+                    .any(|r| r.spec == &media_standards::ISO_14496_3_2019)
+            );
         }
         let empty = RawDataBlockPrefix::inspect_slice(&[]);
         assert!(RawDataBlockPrefix::decode_exact(&[][..]).is_err());

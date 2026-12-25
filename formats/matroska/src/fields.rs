@@ -7,13 +7,30 @@ use wire_codec::{ByteCursor, FieldSpec, SyntaxValue, WireCodecError, WireSchema}
 use crate::{ElementHeader, MatroskaError as Error, Result};
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::RFC8794, syntax = "7.7")]
 #[wire(name = "matroska_children")]
-#[wire_scope(child)]
-#[wire_scope(header)]
-#[wire_scope(value)]
-#[wire_transient(extension)]
-#[wire_transient(void)]
-#[wire_transient(crc32)]
+#[wire_scope(child, doc = "One nested EBML element, including its header and data.")]
+#[wire_scope(
+    header,
+    syntax = "5",
+    syntax = "6",
+    doc = "Element ID and encoded byte length of the child."
+)]
+#[wire_scope(value, doc = "Child element data bounded by its declared size.")]
+#[wire_transient(
+    extension,
+    doc = "Data of an extension element delimited by its EBML header."
+)]
+#[wire_transient(
+    void,
+    semantics = "11.3.2",
+    doc = "Padding bytes occupying space that readers can ignore."
+)]
+#[wire_transient(
+    crc32,
+    semantics = "11.3.1",
+    doc = "CRC-32 over the parent element data excluding the CRC-32 element itself."
+)]
 struct Children;
 
 pub(super) fn children<C: ByteCursor>(

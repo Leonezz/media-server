@@ -20,6 +20,14 @@ pub struct RtpMpeg4GenericFragmentationBuffer {
 }
 
 impl RtpMpeg4GenericFragmentationBuffer {
+    pub(super) fn pending_timestamp(&self) -> Option<u32> {
+        self.current.as_ref().map(|item| item.timestamp)
+    }
+
+    pub(super) fn discard(&mut self) {
+        self.current = None;
+    }
+
     pub fn new(capacity: usize) -> Self {
         Self {
             current: None,

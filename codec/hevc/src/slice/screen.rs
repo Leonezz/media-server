@@ -49,29 +49,138 @@ pub(crate) struct PicturePalette {
 }
 
 #[derive(WireSchema)]
-#[wire_transient(sps_curr_pic_ref_enabled_flag)]
-#[wire_transient(palette_mode_enabled_flag)]
-#[wire_transient(palette_max_size)]
-#[wire_transient(delta_palette_max_predictor_size)]
-#[wire_transient(sps_palette_predictor_initializers_present_flag)]
-#[wire_transient(sps_num_palette_predictor_initializers_minus1)]
-#[wire_transient(sps_palette_predictor_initializer)]
-#[wire_transient(motion_vector_resolution_control_idc)]
-#[wire_transient(intra_boundary_filtering_disabled_flag)]
-#[wire_transient(pps_curr_pic_ref_enabled_flag)]
-#[wire_transient(residual_adaptive_colour_transform_enabled_flag)]
-#[wire_transient(pps_slice_act_qp_offsets_present_flag)]
-#[wire_transient(pps_act_y_qp_offset_plus5)]
-#[wire_transient(pps_act_cb_qp_offset_plus5)]
-#[wire_transient(pps_act_cr_qp_offset_plus3)]
-#[wire_transient(pps_palette_predictor_initializers_present_flag)]
-#[wire_transient(pps_num_palette_predictor_initializers)]
-#[wire_transient(monochrome_palette_flag)]
-#[wire_transient(luma_bit_depth_entry_minus8)]
-#[wire_transient(chroma_bit_depth_entry_minus8)]
-#[wire_transient(pps_palette_predictor_initializer)]
-#[wire_scope(component)]
-#[wire_scope(entry)]
+#[wire(spec = media_standards::H265_V10, syntax = "7.3.2.2.3", semantics = "7.4.3.2.3", syntax = "7.3.2.3.3", semantics = "7.4.3.3.3")]
+#[wire_transient(
+    sps_curr_pic_ref_enabled_flag,
+    syntax = "7.3.2.2.3",
+    semantics = "7.4.3.2.3",
+    doc = "Allows pictures in the sequence to use the current picture as a reference."
+)]
+#[wire_transient(
+    palette_mode_enabled_flag,
+    syntax = "7.3.2.2.3",
+    semantics = "7.4.3.2.3",
+    doc = "Enables palette coding of blocks in the coded video sequence."
+)]
+#[wire_transient(
+    palette_max_size,
+    syntax = "7.3.2.2.3",
+    semantics = "7.4.3.2.3",
+    doc = "Maximum number of entries in a block palette."
+)]
+#[wire_transient(
+    delta_palette_max_predictor_size,
+    syntax = "7.3.2.2.3",
+    semantics = "7.4.3.2.3",
+    doc = "Difference between the maximum palette predictor size and the maximum palette size."
+)]
+#[wire_transient(
+    sps_palette_predictor_initializers_present_flag,
+    syntax = "7.3.2.2.3",
+    semantics = "7.4.3.2.3",
+    doc = "Signals sequence-level initial entries for the palette predictor."
+)]
+#[wire_transient(
+    sps_num_palette_predictor_initializers_minus1,
+    syntax = "7.3.2.2.3",
+    semantics = "7.4.3.2.3",
+    doc = "Number of sequence-level palette predictor initializers minus one."
+)]
+#[wire_transient(
+    sps_palette_predictor_initializer,
+    syntax = "7.3.2.2.3",
+    semantics = "7.4.3.2.3",
+    doc = "Value of one component of a sequence-level palette predictor entry."
+)]
+#[wire_transient(
+    motion_vector_resolution_control_idc,
+    syntax = "7.3.2.2.3",
+    semantics = "7.4.3.2.3",
+    doc = "Selects quarter-sample, integer-sample or slice-controlled motion vector resolution."
+)]
+#[wire_transient(
+    intra_boundary_filtering_disabled_flag,
+    syntax = "7.3.2.2.3",
+    semantics = "7.4.3.2.3",
+    doc = "Disables boundary filtering for applicable intra prediction modes."
+)]
+#[wire_transient(
+    pps_curr_pic_ref_enabled_flag,
+    syntax = "7.3.2.3.3",
+    semantics = "7.4.3.3.3",
+    doc = "Enables use of the current picture as a reference for pictures using this PPS."
+)]
+#[wire_transient(
+    residual_adaptive_colour_transform_enabled_flag,
+    syntax = "7.3.2.3.3",
+    semantics = "7.4.3.3.3",
+    doc = "Enables adaptive colour transformation of residual samples."
+)]
+#[wire_transient(
+    pps_slice_act_qp_offsets_present_flag,
+    syntax = "7.3.2.3.3",
+    semantics = "7.4.3.3.3",
+    doc = "Signals that slices carry additional adaptive colour transform quantizer offsets."
+)]
+#[wire_transient(
+    pps_act_y_qp_offset_plus5,
+    syntax = "7.3.2.3.3",
+    semantics = "7.4.3.3.3",
+    doc = "Picture-level luma quantizer offset for adaptive colour transform plus five."
+)]
+#[wire_transient(
+    pps_act_cb_qp_offset_plus5,
+    syntax = "7.3.2.3.3",
+    semantics = "7.4.3.3.3",
+    doc = "Picture-level Cb quantizer offset for adaptive colour transform plus five."
+)]
+#[wire_transient(
+    pps_act_cr_qp_offset_plus3,
+    syntax = "7.3.2.3.3",
+    semantics = "7.4.3.3.3",
+    doc = "Picture-level Cr quantizer offset for adaptive colour transform plus three."
+)]
+#[wire_transient(
+    pps_palette_predictor_initializers_present_flag,
+    syntax = "7.3.2.3.3",
+    semantics = "7.4.3.3.3",
+    doc = "Signals picture-level palette predictor initialization information."
+)]
+#[wire_transient(
+    pps_num_palette_predictor_initializers,
+    syntax = "7.3.2.3.3",
+    semantics = "7.4.3.3.3",
+    doc = "Number of picture-level initial entries for the palette predictor."
+)]
+#[wire_transient(
+    monochrome_palette_flag,
+    syntax = "7.3.2.3.3",
+    semantics = "7.4.3.3.3",
+    doc = "Specifies that each palette initializer has only a luma component."
+)]
+#[wire_transient(
+    luma_bit_depth_entry_minus8,
+    syntax = "7.3.2.3.3",
+    semantics = "7.4.3.3.3",
+    doc = "Number of bits per luma initializer value minus eight."
+)]
+#[wire_transient(
+    chroma_bit_depth_entry_minus8,
+    syntax = "7.3.2.3.3",
+    semantics = "7.4.3.3.3",
+    doc = "Number of bits per chroma initializer value minus eight."
+)]
+#[wire_transient(
+    pps_palette_predictor_initializer,
+    syntax = "7.3.2.3.3",
+    semantics = "7.4.3.3.3",
+    doc = "Value of one component of a picture-level palette predictor entry."
+)]
+#[wire_scope(
+    component,
+    doc = "Initializer values for one component in palette order."
+)]
+#[wire_scope(entry, doc = "One indexed initializer within the current component.")]
 struct Fields;
 
 fn component_depths(sps: &HevcSps) -> [u8; 3] {

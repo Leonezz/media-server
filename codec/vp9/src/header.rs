@@ -17,18 +17,19 @@ pub const VP9_FRAME_MARKER: u8 = 0b10;
 /// Normative 3-byte `frame_sync_code` in VP9 keyframe and intra-only headers (`0x49 0x83 0x42`, §6.2.1).
 pub const VP9_FRAME_SYNC_CODE: [u8; 3] = [0x49, 0x83, 0x42];
 
-/// Normative VP9 coding profile (`0..=3`, §6.2).
+/// Normative VP9 coding profile (`0..=3`).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, InspectLabel)]
+#[inspect(table = "vp9.profile", spec = media_standards::VP9, clause = "7.2")]
 pub enum Vp9Profile {
-    /// Profile 0: `8-bit` sample depth, `4:2:0` chroma subsampling only.
+    /// Profile 0: 8-bit sample depth, 4:2:0 chroma subsampling only.
     #[default]
     Profile0 = 0,
-    /// Profile 1: `8-bit` sample depth, `4:2:2` / `4:4:4` / `4:4:0`.
+    /// Profile 1: 8-bit sample depth, 4:2:2 / 4:4:4 / 4:4:0 chroma subsampling.
     Profile1 = 1,
-    /// Profile 2: `10-bit` or `12-bit` sample depth, `4:2:0` chroma subsampling only.
+    /// Profile 2: 10-bit or 12-bit sample depth, 4:2:0 chroma subsampling only.
     Profile2 = 2,
-    /// Profile 3: `10-bit` or `12-bit` sample depth, `4:2:2` / `4:4:4` / `4:4:0`.
+    /// Profile 3: 10-bit or 12-bit sample depth, 4:2:2 / 4:4:4 / 4:4:0 chroma subsampling.
     Profile3 = 3,
 }
 
@@ -122,11 +123,14 @@ impl From<Vp9Profile> for VpProfile {
     }
 }
 
-/// VP9 coded frame prediction type (`0` = `KeyFrame`, `1` = `NonKeyFrame`, §6.2).
+/// VP9 coded frame prediction type (`0` = `KeyFrame`, `1` = `NonKeyFrame`).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "vp9.frame_type", spec = media_standards::VP9, clause = "7.2")]
 pub enum Vp9FrameType {
+    /// Independent keyframe resetting all reference slots and probability contexts.
     KeyFrame = 0,
+    /// Non-keyframe (predicted interframe or hidden intra-only frame).
     NonKeyFrame = 1,
 }
 
@@ -137,18 +141,28 @@ impl Vp9FrameType {
     }
 }
 
-/// VP9 §6.2.2 `color_space` 3-bit enumeration.
+/// VP9 `color_space` 3-bit enumeration.
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "vp9.color_space", spec = media_standards::VP9, clause = "7.2.2")]
 pub enum Vp9ColorSpace {
+    /// Unknown or unspecified color space.
     #[default]
     Unknown = 0,
+    /// Rec. ITU-R BT.601-7 YCbCr.
     Bt601 = 1,
+    /// Rec. ITU-R BT.709 YCbCr.
     Bt709 = 2,
+    /// SMPTE 170M YCbCr.
     Smpte170 = 3,
+    /// SMPTE 240M YCbCr.
     Smpte240 = 4,
+    /// Rec. ITU-R BT.2020 non-constant luminance YCbCr.
     Bt2020 = 5,
+    /// Reserved color space code point.
+    #[inspect(status = reserved)]
     Reserved = 6,
+    /// sRGB / RGB identity matrix (requires full range and 4:4:4 in profile 1 or 3).
     Srgb = 7,
 }
 
@@ -245,12 +259,15 @@ impl From<Vp9ColorSpace> for u8 {
     }
 }
 
-/// VP9 §6.2.2 `color_range` flag (`0` = Studio swing, `1` = Full swing).
+/// VP9 `color_range` flag (`0` = Studio swing, `1` = Full swing).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "vp9.color_range", spec = media_standards::VP9, clause = "7.2.2")]
 pub enum Vp9ColorRange {
+    /// Studio (limited) luma and chroma swing.
     #[default]
     StudioSwing = 0,
+    /// Full sample value range.
     FullSwing = 1,
 }
 
@@ -383,41 +400,212 @@ pub enum Vp9FrameHeaderKind {
     },
 }
 
-/// Parsed VP9 §6.2 uncompressed frame header summary.
+/// Uncompressed VP9 frame header prefix covering profile, sync code, color config, dimensions, and context control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "vp9_uncompressed_header")]
-#[wire_scope(header_bits)]
-#[wire_transient(unparsed_header_bits)]
-#[wire_transient(zero_bit)]
-#[wire_scope(color_config)]
-#[wire_transient(frame_marker)]
-#[wire_transient(profile_low_bit)]
-#[wire_transient(profile_high_bit)]
-#[wire_transient(reserved_zero)]
-#[wire_transient(show_existing_frame)]
-#[wire_transient(frame_to_show_map_idx)]
-#[wire_transient(frame_type)]
-#[wire_transient(show_frame)]
-#[wire_transient(error_resilient_mode)]
-#[wire_transient(intra_only)]
-#[wire_transient(reset_frame_context)]
-#[wire_transient(refresh_frame_context)]
-#[wire_transient(frame_parallel_decoding_mode)]
-#[wire_transient(frame_context_idx)]
-#[wire_transient(frame_sync_code, hex)]
-#[wire_transient(ten_or_twelve_bit)]
-#[wire_transient(color_space)]
-#[wire_transient(color_range)]
-#[wire_transient(subsampling_x)]
-#[wire_transient(subsampling_y)]
-#[wire_transient(refresh_frame_flags, hex)]
-#[wire_transient(frame_width_minus_1, unit = "px")]
-#[wire_transient(frame_height_minus_1, unit = "px")]
-#[wire_transient(render_and_frame_size_different)]
-#[wire_transient(render_width_minus_1, unit = "px")]
-#[wire_transient(render_height_minus_1, unit = "px")]
+#[wire(name = "vp9_uncompressed_header", spec = media_standards::VP9, syntax = "6.2", semantics = "7.2")]
+#[wire_scope(
+    header_bits,
+    local,
+    doc = "Byte-aligned prefix containing the frame marker and leading header flags."
+)]
+#[wire_transient(
+    unparsed_header_bits,
+    local,
+    doc = "Bits of subsequent syntax sharing the last byte of the header prefix."
+)]
+#[wire_transient(
+    zero_bit,
+    syntax = "6.1.1",
+    constraint = "6.1.1",
+    doc = "Trailing alignment bit padding the uncompressed header to a byte boundary.",
+    note = "Must be 0."
+)]
+#[wire_scope(
+    color_config,
+    syntax = "6.2.2",
+    semantics = "7.2.2",
+    doc = "Bit depth, color space, sample range, and chroma subsampling parameters."
+)]
+#[wire_transient(
+    frame_marker,
+    syntax = "6.2",
+    semantics = "7.2",
+    constraint = "7.2",
+    doc = "2-bit VP9 frame marker starting every frame.",
+    note = "Must equal 2 (0b10)."
+)]
+#[wire_transient(
+    profile_low_bit,
+    syntax = "6.2",
+    semantics = "7.2",
+    doc = "Least-significant bit (bit 0) of the 2-bit VP9 coding profile."
+)]
+#[wire_transient(
+    profile_high_bit,
+    syntax = "6.2",
+    semantics = "7.2",
+    doc = "Most-significant bit (bit 1) of the 2-bit VP9 coding profile."
+)]
+#[wire_transient(
+    reserved_zero,
+    syntax = "6.2",
+    syntax = "6.2.2",
+    constraint = "7.2",
+    doc = "Reserved zero bit following Profile 3 profile bits or inside color_config.",
+    note = "Must be 0."
+)]
+#[wire_transient(
+    show_existing_frame,
+    syntax = "6.2",
+    semantics = "7.2",
+    doc = "1-bit flag instructing the decoder to redisplay an already decoded reference slot without coded frame data."
+)]
+#[wire_transient(
+    frame_to_show_map_idx,
+    syntax = "6.2",
+    semantics = "7.2",
+    doc = "3-bit reference buffer slot index (0..=7) output when show_existing_frame is 1."
+)]
+#[wire_transient(
+    frame_type,
+    syntax = "6.2",
+    semantics = "7.2",
+    values = Vp9FrameType,
+    doc = "1-bit coded frame prediction type (0 = KEY_FRAME, 1 = NON_KEY_FRAME)."
+)]
+#[wire_transient(
+    show_frame,
+    syntax = "6.2",
+    semantics = "7.2",
+    doc = "1-bit flag controlling whether this decoded frame is output immediately (1) or kept hidden as a reference (0)."
+)]
+#[wire_transient(
+    error_resilient_mode,
+    syntax = "6.2",
+    semantics = "7.2",
+    doc = "1-bit flag disabling cross-frame probability adaptation and temporal MV prediction for independent decoding."
+)]
+#[wire_transient(
+    intra_only,
+    syntax = "6.2",
+    semantics = "7.2",
+    doc = "1-bit flag on hidden non-keyframes indicating an intra-only frame carrying a sync code and dimensions."
+)]
+#[wire_transient(
+    reset_frame_context,
+    syntax = "6.2",
+    semantics = "7.2",
+    doc = "2-bit context reset control on non-resilient intra-only/inter frames (0–1 = none, 2 = reset selected context, 3 = reset all 4 contexts)."
+)]
+#[wire_transient(
+    refresh_frame_context,
+    syntax = "6.2",
+    semantics = "7.2",
+    doc = "1-bit flag saving backward-adapted probability updates back into the selected entropy context after decoding."
+)]
+#[wire_transient(
+    frame_parallel_decoding_mode,
+    syntax = "6.2",
+    semantics = "7.2",
+    doc = "1-bit flag disabling backward probability adaptation so subsequent frames can parse entropy data in parallel."
+)]
+#[wire_transient(
+    frame_context_idx,
+    syntax = "6.2",
+    semantics = "7.2",
+    doc = "2-bit index (0..=3) selecting which of the 4 persistent entropy probability contexts is loaded and updated."
+)]
+#[wire_transient(
+    frame_sync_code,
+    hex,
+    syntax = "6.2.1",
+    semantics = "7.2.1",
+    constraint = "7.2.1",
+    doc = "3-byte synchronization code present in keyframe and intra-only headers.",
+    note = "Must equal 0x49 0x83 0x42."
+)]
+#[wire_transient(
+    ten_or_twelve_bit,
+    syntax = "6.2.2",
+    semantics = "7.2.2",
+    doc = "1-bit high bit-depth selector for profiles 2 and 3 (0 = 10-bit, 1 = 12-bit)."
+)]
+#[wire_transient(
+    color_space,
+    syntax = "6.2.2",
+    semantics = "7.2.2",
+    values = Vp9ColorSpace,
+    constraint = "7.2.2",
+    doc = "3-bit coded color space identifier (0..=7).",
+    note = "Value 6 is reserved; sRGB (7) requires profile 1 or 3 with 4:4:4 full range."
+)]
+#[wire_transient(
+    color_range,
+    syntax = "6.2.2",
+    semantics = "7.2.2",
+    values = Vp9ColorRange,
+    doc = "1-bit sample range flag (0 = studio swing, 1 = full swing; implicit 1 for sRGB)."
+)]
+#[wire_transient(
+    subsampling_x,
+    syntax = "6.2.2",
+    semantics = "7.2.2",
+    doc = "1-bit horizontal chroma subsampling flag (1 = half width, 0 = full width; implicit 1 for profiles 0 and 2)."
+)]
+#[wire_transient(
+    subsampling_y,
+    syntax = "6.2.2",
+    semantics = "7.2.2",
+    constraint = "7.2.2",
+    doc = "1-bit vertical chroma subsampling flag (1 = half height, 0 = full height; profiles 1 and 3 forbid 4:2:0).",
+    note = "subsampling_x and subsampling_y cannot both be 1 in profile 1 or 3."
+)]
+#[wire_transient(
+    refresh_frame_flags,
+    hex,
+    syntax = "6.2",
+    semantics = "7.2",
+    doc = "8-bit bitmask selecting which of the 8 reference buffer slots are overwritten with this decoded frame."
+)]
+#[wire_transient(
+    frame_width_minus_1,
+    unit = "px",
+    syntax = "6.2.3",
+    semantics = "7.2.3",
+    doc = "16-bit coded frame width minus one (yields 1..=65536 px)."
+)]
+#[wire_transient(
+    frame_height_minus_1,
+    unit = "px",
+    syntax = "6.2.3",
+    semantics = "7.2.3",
+    doc = "16-bit coded frame height minus one (yields 1..=65536 px)."
+)]
+#[wire_transient(
+    render_and_frame_size_different,
+    syntax = "6.2.4",
+    semantics = "7.2.4",
+    doc = "1-bit flag indicating explicit display render dimensions follow rather than matching coded dimensions."
+)]
+#[wire_transient(
+    render_width_minus_1,
+    unit = "px",
+    syntax = "6.2.4",
+    semantics = "7.2.4",
+    doc = "16-bit display render width minus one (yields 1..=65536 px)."
+)]
+#[wire_transient(
+    render_height_minus_1,
+    unit = "px",
+    syntax = "6.2.4",
+    semantics = "7.2.4",
+    doc = "16-bit display render height minus one (yields 1..=65536 px)."
+)]
 pub struct Vp9FrameHeader {
+    /// Decoded VP9 coding profile (0..=3) assembled from profile_low_bit and profile_high_bit.
+    #[wire(values = Vp9Profile)]
     pub profile: Vp9Profile,
+    /// Decoded uncompressed header variant (show-existing, keyframe, intra-only, or interframe).
     pub kind: Vp9FrameHeaderKind,
 }
 
@@ -840,14 +1028,34 @@ impl ContextControl {
     }
 }
 
-/// One delimited frame. A stateless read exposes the independently
-/// interpretable prefix and owns the entire range of the contextual data.
+/// One delimited VP9 frame carrying an uncompressed header, coded payload, or show-existing padding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "vp9_frame")]
-#[wire_scope(coded_frame)]
-#[wire_scope(uncompressed_header)]
-#[wire_transient(frame_data)]
-#[wire_transient(padding)]
+#[wire(name = "vp9_frame", spec = media_standards::VP9, syntax = "6.1")]
+#[wire_scope(
+    coded_frame,
+    local,
+    doc = "Groups the uncompressed header continuation and coded payload after a frame-start probe."
+)]
+#[wire_scope(
+    uncompressed_header,
+    syntax = "6.2",
+    semantics = "7.2",
+    doc = "Uncompressed frame header fields following the initial frame-start prefix."
+)]
+#[wire_transient(
+    frame_data,
+    syntax = "6.1",
+    syntax = "6.3",
+    syntax = "6.4",
+    doc = "Remaining opaque coded bytes carrying the compressed header and tile partitions during a stateless frame probe."
+)]
+#[wire_transient(
+    padding,
+    syntax = "6.1",
+    constraint = "6.1",
+    doc = "Trailing zero padding bytes allowed after a show_existing_frame header.",
+    note = "All trailing padding bytes must be 0."
+)]
 pub struct Vp9Frame {
     #[wire(skip)]
     pub header: Vp9FrameHeader,

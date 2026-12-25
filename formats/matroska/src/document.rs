@@ -30,14 +30,43 @@ pub struct Document {
 }
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::RFC8794, syntax = "11.2", reference(spec = media_standards::RFC9559, role = constraint, clause = "4.3"))]
 #[wire(name = "matroska_document")]
-#[wire_transient(ebml_version)]
-#[wire_transient(ebml_read_version)]
-#[wire_transient(ebml_max_id_length)]
-#[wire_transient(ebml_max_size_length)]
-#[wire_transient(doc_type)]
-#[wire_transient(doc_type_version)]
-#[wire_transient(doc_type_read_version)]
+#[wire_transient(
+    ebml_version,
+    semantics = "11.2.2",
+    doc = "Version of the EBML specification used to encode the document."
+)]
+#[wire_transient(
+    ebml_read_version,
+    semantics = "11.2.3",
+    doc = "Minimum EBML reader version required to interpret the document."
+)]
+#[wire_transient(
+    ebml_max_id_length,
+    semantics = "11.2.4",
+    doc = "Maximum encoded width of an Element ID in bytes."
+)]
+#[wire_transient(
+    ebml_max_size_length,
+    semantics = "11.2.5",
+    doc = "Maximum encoded width of an Element Data Size in bytes."
+)]
+#[wire_transient(
+    doc_type,
+    semantics = "11.2.6",
+    doc = "ASCII identifier of the document type that supplies the EBML body schema."
+)]
+#[wire_transient(
+    doc_type_version,
+    semantics = "11.2.7",
+    doc = "Version of the document type used by the writer."
+)]
+#[wire_transient(
+    doc_type_read_version,
+    semantics = "11.2.8",
+    doc = "Minimum document type version that a reader must support to read the document."
+)]
 struct Header;
 
 pub(super) fn document(c: &mut impl ByteCursor) -> Result<Document> {
@@ -108,14 +137,43 @@ pub struct Info {
 }
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::RFC9559, syntax = "5.1.2")]
 #[wire(name = "matroska_info")]
-#[wire_transient(timestamp_scale)]
-#[wire_transient(duration)]
-#[wire_transient(title)]
-#[wire_transient(muxing_app)]
-#[wire_transient(writing_app)]
-#[wire_transient(date_utc)]
-#[wire_transient(segment_uuid)]
+#[wire_transient(
+    timestamp_scale,
+    semantics = "5.1.2.9",
+    doc = "Number of nanoseconds per Segment Tick."
+)]
+#[wire_transient(
+    duration,
+    semantics = "5.1.2.10",
+    doc = "Presentation duration of the Segment in Segment Ticks."
+)]
+#[wire_transient(
+    title,
+    semantics = "5.1.2.12",
+    doc = "Human-readable name of the Segment."
+)]
+#[wire_transient(
+    muxing_app,
+    semantics = "5.1.2.13",
+    doc = "Name and version of the muxing library or application."
+)]
+#[wire_transient(
+    writing_app,
+    semantics = "5.1.2.14",
+    doc = "Name and version of the application that created the file."
+)]
+#[wire_transient(
+    date_utc,
+    semantics = "5.1.2.11",
+    doc = "Creation time of the Segment as a signed nanosecond offset from 2001-01-01 00:00:00 UTC."
+)]
+#[wire_transient(
+    segment_uuid,
+    semantics = "5.1.2.1",
+    doc = "Binary 128-bit identifier that distinguishes this Segment from other Segments."
+)]
 struct SegmentFields;
 
 pub(super) fn info(c: &mut impl ByteCursor, max: u8) -> Result<Info> {

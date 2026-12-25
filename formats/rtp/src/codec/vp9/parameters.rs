@@ -8,9 +8,9 @@ use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 
 use crate::{codec::fmtp, errors::RtpError};
 
-/// Normative RFC 9628 §6 SDP `a=fmtp` parameters for `VP9/90000`.
+/// SDP `a=fmtp` parameters for `VP9/90000`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtp_vp9_fmtp")]
+#[wire(name = "rtp_vp9_fmtp", spec = media_standards::RFC9628, syntax = "6.1.1", semantics = "7")]
 pub struct RtpVp9Fmtp {
     /// VP9 coding profile (`profile-id` in `0..=3`, default `Profile0` when omitted).
     pub profile_id: Option<Vp9Profile>,

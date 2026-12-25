@@ -123,10 +123,8 @@ impl WireEncode for Value {
                 }
             }
             Value::Date {
-                time_zone,
                 millis_timestamp: unix_timestamp,
             } => {
-                assert!(time_zone.eq(&0x0000));
                 writer.write_u8(amf0_marker::DATE);
                 writer.write_f64_be(unix_timestamp.as_millis() as f64);
                 writer.write_i16_be(0x0000);
@@ -320,7 +318,6 @@ mod tests {
     fn date() {
         assert_eq!(
             encode!(Value::Date {
-                time_zone: 0,
                 millis_timestamp: time::Duration::from_millis(1_590_796_800_000)
             }),
             include_bytes!("../../test_data/amf0-date.bin")
@@ -328,7 +325,6 @@ mod tests {
 
         assert_eq!(
             encode!(Value::Date {
-                time_zone: 0,
                 millis_timestamp: time::Duration::from_millis(1_045_112_400_000)
             }),
             include_bytes!("../../test_data/amf0-time.bin")

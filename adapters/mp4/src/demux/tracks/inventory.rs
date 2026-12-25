@@ -36,12 +36,21 @@ impl SampleInterpreter {
     ) -> (Self, Vec<Option<Mp4AdapterError>>) {
         let (frag, index) = track_defaults(movie, track, true);
         let (entries, errors) = (0..track.mdia.minf.stbl.stsd.entries.len())
-            .map(
-                |slot| match decode_description(track, track.mdia.hdlr.handler_type, slot) {
+            .map(|slot| {
+                if let Some(grouping_type) = frag.unsupported_essential_group {
+                    return (
+                        None,
+                        Some(Mp4AdapterError::UnsupportedEssentialGroup {
+                            track_id: frag.track_id,
+                            grouping_type,
+                        }),
+                    );
+                }
+                match decode_description(track, track.mdia.hdlr.handler_type, slot) {
                     Ok(description) => (Some(description), None),
                     Err(error) => (None, Some(error)),
-                },
-            )
+                }
+            })
             .unzip();
         // An invalid default cannot make a later explicit tfhd unusable.
         let initial = frag.description_slot(index).ok();

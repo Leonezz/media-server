@@ -145,7 +145,12 @@ impl From<StreamType> for u8 {
 }
 
 #[derive(WireSchema)]
-#[wire_transient(size_byte, hex)]
+#[wire(spec = media_standards::ISO_14496_1_2010)]
+#[wire_transient(
+    size_byte,
+    hex,
+    doc = "One byte of a 1-to-4-byte variable-length descriptor size, indexed from zero. Bit 7 (`0x80`) signals continuation and bits 6..0 carry 7 size bits, MSB-first."
+)]
 struct ExpandableSizeHelper;
 
 /// Read an expandable 1..=4-byte big-endian 7-bit-per-byte size field via [`ByteCursor`].
@@ -214,25 +219,56 @@ fn write_tagged_descriptor(
     Ok(())
 }
 
-/// ISO/IEC 14496-1 §7.2.6.6 `DecoderConfigDescriptor` (tag `0x04`).
+/// `DecoderConfigDescriptor` (tag `0x04`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ISO_14496_1_2010, syntax = "7.2.6.6")]
 #[wire(name = "decoder_config_descriptor")]
-#[wire_scope(stream_flags)]
-#[wire_transient(reserved_1bit)]
-#[wire_scope(sub_descriptor)]
-#[wire_transient(sub_tag, hex)]
-#[wire_transient(sub_size_byte, hex)]
-#[wire_computed(sub_size, unit = "bytes")]
-#[wire_transient(unknown_sub_descriptor)]
+#[wire_scope(
+    stream_flags,
+    doc = "Packed byte holding `stream_type` (6 bits), `up_stream` (1 bit), and `reserved_1bit` (1 bit)."
+)]
+#[wire_transient(
+    reserved_1bit,
+    doc = "Trailing reserved bit in `stream_flags`, normally set to 1."
+)]
+#[wire_scope(
+    sub_descriptor,
+    doc = "Child descriptor nested inside `DecoderConfigDescriptor`, indexed from zero in wire order."
+)]
+#[wire_transient(
+    sub_tag,
+    hex,
+    doc = "Descriptor class tag byte identifying the child descriptor type (such as `0x05` for `DecoderSpecificInfo`)."
+)]
+#[wire_transient(
+    sub_size_byte,
+    hex,
+    doc = "One byte of the child descriptor's 1-to-4-byte variable-length body size, indexed from zero. Bit 7 signals continuation and bits 6..0 carry 7 size bits, MSB-first."
+)]
+#[wire_computed(
+    sub_size,
+    unit = "bytes",
+    doc = "Child descriptor body length from the low seven bits of successive size bytes, most significant group first."
+)]
+#[wire_transient(
+    unknown_sub_descriptor,
+    doc = "Skipped payload bytes of a child descriptor that is unrecognized or a duplicate `DecoderSpecificInfo`."
+)]
 pub struct DecoderConfigDescriptor {
+    /// MPEG-4 object type code identifying the codec family (for example `0x40` for MPEG-4 Audio or `0x20` for MPEG-4 Visual).
     #[wire(hex)]
     pub object_type_indication: ObjectTypeIndication,
+    /// Six-bit elementary stream class code (such as `0x04` for visual or `0x05` for audio).
     pub stream_type: StreamType,
+    /// One-bit flag indicating an upstream-only elementary stream when set.
     pub up_stream: bool,
+    /// 24-bit size of the decoding buffer for the elementary stream.
     #[wire(unit = "bytes")]
     pub buffer_size_db: u32,
+    /// Maximum bitrate of the elementary stream over any one-second window.
     #[wire(unit = "bps")]
     pub max_bitrate: u32,
+    /// Average bitrate of the elementary stream, or 0 for variable bitrate streams with unspecified average.
     #[wire(unit = "bps")]
     pub avg_bitrate: u32,
     /// Raw `DecoderSpecificInfo` (`0x05`) payload bytes (for AAC: `AudioSpecificConfig`).
@@ -327,26 +363,61 @@ impl DecoderConfigDescriptor {
     }
 }
 
-/// ISO/IEC 14496-1 §7.2.6.5 `ES_Descriptor` (tag `0x03`).
+/// `ES_Descriptor` (tag `0x03`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "es_descriptor")]
-#[wire_scope(es_flags)]
-#[wire_transient(url_length, unit = "bytes")]
-#[wire_scope(sub_descriptor)]
-#[wire_transient(sub_tag, hex)]
-#[wire_transient(sub_size_byte, hex)]
-#[wire_computed(sub_size, unit = "bytes")]
-#[wire_transient(unknown_sub_descriptor)]
+#[wire(name = "es_descriptor", spec = media_standards::ISO_14496_1_2010, syntax = "7.2.6.5")]
+#[wire_scope(
+    es_flags,
+    doc = "Packed byte holding `stream_dependence_flag`, `url_flag`, `ocr_stream_flag`, and 5-bit `stream_priority`."
+)]
+#[wire_transient(
+    url_length,
+    unit = "bytes",
+    doc = "Byte length of the following UTF-8 `url` string, present only when `url_flag` is set."
+)]
+#[wire_scope(
+    sub_descriptor,
+    doc = "Child descriptor nested inside `ES_Descriptor`, indexed from zero in wire order."
+)]
+#[wire_transient(
+    sub_tag,
+    hex,
+    doc = "Descriptor class tag byte identifying the child descriptor (such as `0x04` for `DecoderConfigDescriptor` or `0x06` for `SLConfigDescriptor`)."
+)]
+#[wire_transient(
+    sub_size_byte,
+    hex,
+    doc = "One byte of the child descriptor's 1-to-4-byte variable-length body size, indexed from zero. Bit 7 signals continuation and bits 6..0 carry 7 size bits, MSB-first."
+)]
+#[wire_computed(
+    sub_size,
+    unit = "bytes",
+    doc = "Child descriptor body length from the low seven bits of successive size bytes, most significant group first."
+)]
+#[wire_transient(
+    unknown_sub_descriptor,
+    doc = "Skipped bytes of an unrecognized child descriptor, a duplicate `DecoderConfigDescriptor`, or trailing bytes after `sl_config_predefined`."
+)]
 pub struct EsDescriptor {
+    /// Elementary stream identifier within the presentation (typically 0 in MP4 `esds`).
     pub es_id: u16,
+    /// One-bit flag indicating that `depends_on_es_id` follows.
     pub stream_dependence_flag: bool,
+    /// One-bit flag indicating that `url_length` and `url` follow.
     pub url_flag: bool,
+    /// One-bit flag indicating that `ocr_es_id` follows.
     pub ocr_stream_flag: bool,
+    /// Five-bit relative priority of the elementary stream (0 is lowest, 31 is highest).
     pub stream_priority: u8,
+    /// Identifier of another elementary stream that this stream depends on, present only when `stream_dependence_flag` is set.
     pub depends_on_es_id: Option<u16>,
+    /// UTF-8 URL string referencing the elementary stream location, present only when `url_flag` is set.
     pub url: Option<String>,
+    /// Identifier of the elementary stream carrying the object clock reference, present only when `ocr_stream_flag` is set.
     pub ocr_es_id: Option<u16>,
+    /// Nested `DecoderConfigDescriptor` (tag `0x04`) carrying codec type, bitrates, and optional `DecoderSpecificInfo`.
     pub decoder_config: Option<DecoderConfigDescriptor>,
+    /// First byte (`predefined` profile code, typically `2` for MP4) of a nested `SLConfigDescriptor` (tag `0x06`) when non-empty.
     pub sl_config_predefined: Option<u8>,
 }
 
@@ -498,14 +569,24 @@ impl EsDescriptor {
     }
 }
 
-/// ISO/IEC 14496-14 §5.6 `ESDBox` (`esds` FullBox payload).
+/// `ESDBox` (`esds` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "esds")]
-#[wire_transient(descriptor_tag, hex)]
-#[wire_transient(descriptor_size_byte, hex)]
-#[wire_computed(descriptor_size, unit = "bytes")]
+#[wire(name = "esds", spec = media_standards::ISO_14496_14_2020, syntax = "6.7.2")]
+#[wire_transient(
+    descriptor_tag,
+    hex,
+    doc = "Top-level MPEG-4 descriptor tag identifying an elementary stream descriptor (0x03)."
+)]
+#[wire_transient(
+    descriptor_size_byte,
+    hex,
+    doc = "One byte of the `ES_Descriptor` 1-to-4-byte variable-length body size, indexed from zero. Bit 7 signals continuation and bits 6..0 carry 7 size bits, MSB-first."
+)]
+#[wire_computed(descriptor_size, unit = "bytes", spec = media_standards::ISO_14496_1_2010, doc = "ES descriptor body length from the low seven bits of successive size bytes, most significant group first.")]
 pub struct EsdsBox {
+    /// Version 0 and the 24-bit FullBox flags.
     pub full_header: FullBoxHeader,
+    /// Top-level `ES_Descriptor` payload bounded by `descriptor_size`.
     pub es_descriptor: EsDescriptor,
 }
 
@@ -573,13 +654,7 @@ impl WireInspect for EsdsBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::ESDS,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::ESDS))?;
         let _tag = c.try_map_u8(f.descriptor_tag, |raw_tag| {
             let tag = DescriptorTag::from(raw_tag);
             if tag != DescriptorTag::EsDescr {
@@ -623,7 +698,7 @@ impl WireEncode for EsdsBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::ESDS)?;
         let body = self.es_descriptor.encode_body()?;
         write_tagged_descriptor(writer, DescriptorTag::EsDescr, &body)
     }

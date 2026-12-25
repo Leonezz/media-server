@@ -37,12 +37,36 @@ impl Budget<'_> {
     }
 }
 
+/// Reassembled logical Layer III main_data buffer spanning scalefactors and Huffman-coded spectral data across granules and channels.
 #[derive(WireSchema)]
-#[wire(name = "mp3_main_data")]
-#[wire_scope(main_data)]
-#[wire_scope(granule)]
-#[wire_scope(channel)]
-#[wire_transient(following_bits, binary)]
+#[wire(
+    name = "mp3_main_data",
+    spec = media_standards::ISO_11172_3_1993,
+    syntax = "2.4.1.7",
+    semantics = "2.4.2.7",
+    reference(spec = media_standards::ISO_13818_3_1998, clause = "2.4.1.7", role = syntax),
+    reference(spec = media_standards::ISO_13818_3_1998, clause = "2.4.3.2", role = semantics)
+)]
+#[wire_scope(
+    main_data,
+    local,
+    doc = "Reassembled main_data in most-significant-bit order, beginning at the byte selected by main_data_begin."
+)]
+#[wire_scope(
+    granule,
+    doc = "Indexed granule main_data block (0..=1 in MPEG-1; 0 only in MPEG-2 LSF and MPEG-2.5)."
+)]
+#[wire_scope(
+    channel,
+    doc = "Indexed channel main_data block bounded by side_info part2_3_length bits, containing scalefactors, Huffman symbols, and stuffing."
+)]
+#[wire_transient(
+    following_bits,
+    binary,
+    local,
+    doc = "Byte-alignment remainder (0..=7 bits) in the final byte of the reassembled main_data buffer after the last channel's part2_3_length budget ends.",
+    note = "Not part of this frame's part2_3 data; arises because main_data is gathered in whole bytes from the reservoir."
+)]
 pub(super) struct MainData {
     #[wire(skip)]
     pub(super) channels: Vec<ChannelEvidence>,

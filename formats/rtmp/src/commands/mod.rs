@@ -147,131 +147,111 @@ pub struct ConnectCommandRequestObject {
     pub video_function: u16,
     pub page_url: String,
     pub object_encoding: amf_formats::Version,
-    // the below are from enhanced rtmp
+    pub enhanced: EnhancedRtmpCapabilities,
+}
+
+/// E-RTMP advertises the same properties in connect and in the server's
+/// _result. An explicit, even empty, per-media map overrides fourCcList.
+#[derive(Debug, Clone, Default)]
+pub struct EnhancedRtmpCapabilities {
     pub caps_ex_info: Option<CapsExInfo>,
     pub four_cc_list: Option<Vec<String>>,
     pub video_four_cc_info: Option<HashMap<String, FourCCInfo>>,
     pub audio_four_cc_info: Option<HashMap<String, FourCCInfo>>,
 }
 
-impl TryFrom<HashMap<String, amf_formats::Value>> for ConnectCommandRequestObject {
-    type Error = ChunkMessageError;
-    fn try_from(value: HashMap<String, amf_formats::Value>) -> Result<Self, Self::Error> {
-        let extract_string_array_field = |key: &str| match value.extract_array_field(key) {
-            Some(values) => {
-                let mut result = vec![];
-                for v in values {
-                    result.push(v.try_as_str()?.to_string());
-                }
-                Some(result)
-            }
-            None => None,
-        };
-
-        let extract_four_cc_info = |key: &str| {
-            value.extract_object_field(key).map(|pairs| {
-                let mut info: HashMap<String, FourCCInfo> = HashMap::new();
-                for (k, v) in pairs {
-                    if let Some(flag) = v.try_as_f64() {
-                        info.insert(k, (flag as u8).into());
-                    }
-                }
-                info
-            })
-        };
-
-        let command_object = ConnectCommandRequestObject {
-            app: value
-                .extract_string_field("app")
-                .unwrap_or("default".into()),
-            flash_version: value
-                .extract_string_field("flashver")
-                .unwrap_or("default".into()),
-            swf_url: value
-                .extract_string_field("swfUrl")
-                .unwrap_or("default".into()),
-            tc_url: value
-                .extract_string_field("tcUrl")
-                .unwrap_or("default".into()),
-            fpad: value.extract_bool_field("fpad").unwrap_or(false),
-            audio_codecs: value
-                .extract_number_field("audioCodecs")
-                .unwrap_or(0.into()) as u16,
-            video_codecs: value
-                .extract_number_field("videoCodecs")
-                .unwrap_or(0.into()) as u16,
-            video_function: value
-                .extract_number_field("videoFunction")
-                .unwrap_or(0.into()) as u16,
-            page_url: value
-                .extract_string_field("pageUrl")
-                .unwrap_or("default".into()),
-            object_encoding: match value
-                .extract_number_field("objectEncoding")
-                .unwrap_or((amf_formats::Version::Amf0 as u8).into())
-                as u8
-            {
-                0 => amf_formats::Version::Amf0,
-                3 => amf_formats::Version::Amf3,
-                v => return Err(ChunkMessageError::UnknownAmfVersion(v)),
-            },
-            four_cc_list: extract_string_array_field("fourCcList"),
-            video_four_cc_info: extract_four_cc_info("videoFourCcInfoMap"),
-            audio_four_cc_info: extract_four_cc_info("audioFourCcInfoMap"),
-            caps_ex_info: value
-                .extract_number_field("capsEx")
-                .map(|v| (v as u8).into()),
-        };
-
-        Ok(command_object)
-    }
-}
-
-impl From<ConnectCommandRequestObject> for HashMap<String, amf_formats::Value> {
-    fn from(value: ConnectCommandRequestObject) -> Self {
-        let mut map: HashMap<String, amf_formats::Value> = HashMap::new();
-        let version = value.object_encoding;
-        map.insert("app".into(), amf_formats::string(value.app, version));
-        map.insert(
-            "flashver".into(),
-            amf_formats::string(value.flash_version, version),
-        );
-        map.insert("swfUrl".into(), amf_formats::string(value.swf_url, version));
-        map.insert("tcUrl".into(), amf_formats::string(value.tc_url, version));
-        map.insert("fpad".into(), amf_formats::bool(value.fpad, version));
-        map.insert(
-            "audioCodecs".into(),
-            amf_formats::number(value.audio_codecs, version),
-        );
-        map.insert(
-            "videoCodecs".into(),
-            amf_formats::number(value.video_codecs, version),
-        );
-        map.insert(
-            "videoFunction".into(),
-            amf_formats::number(value.video_function, version),
-        );
-        map.insert(
-            "pageUrl".into(),
-            amf_formats::string(value.page_url, version),
-        );
-        map.insert(
-            "objectEncoding".into(),
-            amf_formats::number::<u8>(
-                match value.object_encoding {
-                    amf_formats::Version::Amf0 => 0,
-                    amf_formats::Version::Amf3 => 3,
-                },
-                version,
+impl EnhancedRtmpCapabilities {
+    pub fn for_codecs(caps: CapsExInfo, flags: FourCCInfo, video: &[&str], audio: &[&str]) -> Self {
+        let map = |codecs: &[&str]| codecs.iter().map(|cc| ((*cc).to_owned(), flags)).collect();
+        Self {
+            caps_ex_info: Some(caps),
+            four_cc_list: Some(
+                video
+                    .iter()
+                    .chain(audio)
+                    .map(|cc| (*cc).to_owned())
+                    .collect(),
             ),
-        );
-        if let Some(caps) = value.caps_ex_info {
+            video_four_cc_info: Some(map(video)),
+            audio_four_cc_info: Some(map(audio)),
+        }
+    }
+
+    pub fn advertised(&self) -> bool {
+        self.caps_ex_info.is_some()
+            || self.four_cc_list.is_some()
+            || self.audio_four_cc_info.is_some()
+            || self.video_four_cc_info.is_some()
+    }
+
+    pub fn supports_nano_offsets(&self) -> bool {
+        self.caps_ex_info
+            .is_some_and(|caps| caps.support_mod_ex && caps.support_timestamp_nano)
+    }
+
+    pub fn accepts_audio(&self, cc: &str) -> bool {
+        self.accepts(cc, self.audio_four_cc_info.as_ref())
+    }
+
+    pub fn accepts_video(&self, cc: &str) -> bool {
+        self.accepts(cc, self.video_four_cc_info.as_ref())
+    }
+
+    fn accepts(&self, cc: &str, map: Option<&HashMap<String, FourCCInfo>>) -> bool {
+        if let Some(map) = map {
+            return map
+                .get("*")
+                .or_else(|| map.get(cc))
+                .is_some_and(|info| info.can_decode || info.can_forward);
+        }
+        self.four_cc_list
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|v| v == cc || v == "*"))
+    }
+
+    fn from_fields(fields: &HashMap<String, amf_formats::Value>) -> Self {
+        // Inspect the known low bits of integral masks. A saturating float
+        // cast could otherwise turn a future high bit into every capability.
+        let mask = |value: f64| {
+            let bits = value as u32;
+            (f64::from(bits) == value).then_some(bits as u8)
+        };
+        let info = |key: &str| {
+            fields.get(key)?;
+            let mut result = HashMap::new();
+            if let Some(pairs) = fields.extract_object_field(key) {
+                for (name, value) in pairs {
+                    let flags = value.try_as_f64().and_then(mask).unwrap_or(0);
+                    result.insert(name, FourCCInfo::from(flags));
+                }
+            }
+            Some(result)
+        };
+        Self {
+            caps_ex_info: fields
+                .extract_number_field("capsEx")
+                .and_then(mask)
+                .map(Into::into),
+            four_cc_list: fields
+                .extract_array_field("fourCcList")
+                .and_then(|values| values.map(|v| v.try_as_str().map(str::to_owned)).collect()),
+            video_four_cc_info: info("videoFourCcInfoMap"),
+            audio_four_cc_info: info("audioFourCcInfoMap"),
+        }
+    }
+
+    pub(crate) fn insert_into(
+        self,
+        map: &mut HashMap<String, amf_formats::Value>,
+        version: amf_formats::Version,
+    ) {
+        if let Some(caps) = self.caps_ex_info {
             map.insert(
                 "capsEx".into(),
                 amf_formats::number(u8::from(caps), version),
             );
         }
-        if let Some(four_cc_list) = value.four_cc_list {
+        if let Some(four_cc_list) = self.four_cc_list {
             let arr_val = match version {
                 amf_formats::Version::Amf0 => {
                     amf_formats::Value::AMF0Value(amf_formats::amf0::Value::StrictArray(
@@ -316,21 +296,113 @@ impl From<ConnectCommandRequestObject> for HashMap<String, amf_formats::Value> {
                 }
             }
         };
-        if let Some(v_map) = value.video_four_cc_info {
+        if let Some(v_map) = self.video_four_cc_info {
             map.insert("videoFourCcInfoMap".into(), encode_four_cc_map(v_map));
         }
-        if let Some(a_map) = value.audio_four_cc_info {
+        if let Some(a_map) = self.audio_four_cc_info {
             map.insert("audioFourCcInfoMap".into(), encode_four_cc_map(a_map));
         }
+    }
+}
+
+impl TryFrom<HashMap<String, amf_formats::Value>> for ConnectCommandRequestObject {
+    type Error = ChunkMessageError;
+    fn try_from(value: HashMap<String, amf_formats::Value>) -> Result<Self, Self::Error> {
+        let command_object = ConnectCommandRequestObject {
+            app: value
+                .extract_string_field("app")
+                .unwrap_or("default".into()),
+            flash_version: value
+                .extract_string_field("flashver")
+                .unwrap_or("default".into()),
+            swf_url: value
+                .extract_string_field("swfUrl")
+                .unwrap_or("default".into()),
+            tc_url: value
+                .extract_string_field("tcUrl")
+                .unwrap_or("default".into()),
+            fpad: value.extract_bool_field("fpad").unwrap_or(false),
+            audio_codecs: value
+                .extract_number_field("audioCodecs")
+                .unwrap_or(0.into()) as u16,
+            video_codecs: value
+                .extract_number_field("videoCodecs")
+                .unwrap_or(0.into()) as u16,
+            video_function: value
+                .extract_number_field("videoFunction")
+                .unwrap_or(0.into()) as u16,
+            page_url: value
+                .extract_string_field("pageUrl")
+                .unwrap_or("default".into()),
+            object_encoding: match value
+                .extract_number_field("objectEncoding")
+                .unwrap_or((amf_formats::Version::Amf0 as u8).into())
+                as u8
+            {
+                0 => amf_formats::Version::Amf0,
+                3 => amf_formats::Version::Amf3,
+                v => return Err(ChunkMessageError::UnknownAmfVersion(v)),
+            },
+            enhanced: EnhancedRtmpCapabilities::from_fields(&value),
+        };
+
+        Ok(command_object)
+    }
+}
+
+impl From<ConnectCommandRequestObject> for HashMap<String, amf_formats::Value> {
+    fn from(value: ConnectCommandRequestObject) -> Self {
+        let mut map: HashMap<String, amf_formats::Value> = HashMap::new();
+        let version = value.object_encoding;
+        map.insert("app".into(), amf_formats::string(value.app, version));
+        map.insert(
+            "flashver".into(),
+            amf_formats::string(value.flash_version, version),
+        );
+        map.insert("swfUrl".into(), amf_formats::string(value.swf_url, version));
+        map.insert("tcUrl".into(), amf_formats::string(value.tc_url, version));
+        map.insert("fpad".into(), amf_formats::bool(value.fpad, version));
+        map.insert(
+            "audioCodecs".into(),
+            amf_formats::number(value.audio_codecs, version),
+        );
+        map.insert(
+            "videoCodecs".into(),
+            amf_formats::number(value.video_codecs, version),
+        );
+        map.insert(
+            "videoFunction".into(),
+            amf_formats::number(value.video_function, version),
+        );
+        map.insert(
+            "pageUrl".into(),
+            amf_formats::string(value.page_url, version),
+        );
+        map.insert(
+            "objectEncoding".into(),
+            amf_formats::number::<u8>(
+                match value.object_encoding {
+                    amf_formats::Version::Amf0 => 0,
+                    amf_formats::Version::Amf3 => 3,
+                },
+                version,
+            ),
+        );
+        value.enhanced.insert_into(&mut map, version);
         map
     }
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.1")]
 pub struct ConnectCommandRequest {
+    /// AMF string command name identifying a NetConnection connect request ("connect").
     pub command_name: String, // "connect"
-    pub transaction_id: u8,   // always 1
+    /// AMF numeric transaction ID correlating the connect request (1 per RTMP convention, decoded as u8).
+    pub transaction_id: u8, // always 1
+    /// AMF object carrying client connection properties such as app, tcUrl, flashVer, codec masks, objectEncoding, and E-RTMP capabilities.
     pub command_object: ConnectCommandRequestObject,
+    /// Optional trailing AMF object containing application-specific user arguments for connect.
     pub optional_user_arguments: Option<HashMap<String, amf_formats::Value>>,
 }
 
@@ -346,34 +418,73 @@ impl ConnectCommandRequest {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.1")]
 pub struct ConnectCommandResponse {
     // command_name: String, // "_result" or "_error"
+    /// Outcome derived from the AMF response command name ("_result" for true, "_error" for false).
     pub success: bool,
+    /// AMF numeric transaction ID echoing the client's connect request (typically 1, decoded as u8).
     pub transaction_id: u8, // always 1
+    /// Optional AMF object conveying server properties such as fmsVer and capabilities.
     pub properties: Option<HashMap<String, amf_formats::Value>>,
+    /// Optional AMF object or value conveying connection status details such as level, code, and description.
     pub information: Option<Either<amf_formats::Value, HashMap<String, amf_formats::Value>>>,
 }
 
+impl ConnectCommandResponse {
+    /// Servers may put enhancement fields in either AMF object. Prefer
+    /// explicit command properties when both declare the same field.
+    pub fn into_enhanced(self) -> EnhancedRtmpCapabilities {
+        let mut fields = match self.information {
+            Some(Either::Right(map)) => map,
+            // A non-object status value carries no capability properties.
+            Some(Either::Left(value)) => match value.try_into_pairs() {
+                Ok(pairs) => pairs.collect(),
+                Err(_) => HashMap::new(),
+            },
+            None => HashMap::new(),
+        };
+        if let Some(properties) = self.properties {
+            fields.extend(properties);
+        }
+        EnhancedRtmpCapabilities::from_fields(&fields)
+    }
+}
+
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.2")]
 pub struct CallCommandRequest {
+    /// AMF string name of the remote procedure invoked on the peer (e.g., releaseStream, FCPublish, or custom RPC).
     pub procedure_name: String,
+    /// AMF numeric transaction identifier correlating an RPC request with its response, or 0 when no reply is expected.
     pub transaction_id: f64,
+    /// Optional AMF object carrying command-level metadata for the remote call, or null if omitted.
     pub command_object: Option<HashMap<String, amf_formats::Value>>,
+    /// Optional trailing AMF value or object supplying procedure-specific call arguments.
     pub optional_arguments: Option<Either<amf_formats::Value, HashMap<String, amf_formats::Value>>>,
 }
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.2")]
 pub struct CallCommandResponse {
+    /// AMF string response command name (typically "_result", "_error", or a server-invoked callback name).
     pub command_name: String,
+    /// AMF numeric transaction identifier echoing the corresponding call request.
     pub transaction_id: f64,
+    /// Optional AMF object carrying command-level response properties, or null if omitted.
     pub command_object: Option<HashMap<String, amf_formats::Value>>,
+    /// Optional AMF object carrying the return payload or error details of the remote procedure call.
     pub response: Option<HashMap<String, amf_formats::Value>>,
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.3")]
 pub struct CreateStreamCommandRequest {
+    /// AMF string command name requesting allocation of a logical message stream ("createStream").
     pub command_name: String, // "createStream"
+    /// AMF numeric transaction identifier used to match the server's createStream response.
     pub transaction_id: f64,
+    /// Optional AMF object with command properties, or null when unused.
     pub command_object: Option<HashMap<String, amf_formats::Value>>,
 }
 
@@ -388,31 +499,47 @@ impl CreateStreamCommandRequest {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.3")]
 pub struct CreateStreamCommandResponse {
     // command_name: String, // "_result" or "_error"
+    /// Outcome derived from the AMF response command name ("_result" for true, "_error" for false).
     pub success: bool,
+    /// AMF numeric transaction identifier echoing the client's createStream request.
     pub transaction_id: f64,
+    /// Optional AMF object carrying command response metadata, or null if omitted.
     pub command_object: Option<HashMap<String, amf_formats::Value>>,
+    /// AMF numeric message stream ID allocated by the server on _result, or 0 when omitted on _error.
     pub stream_id: f64,
 }
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2")]
 pub struct OnStatusCommand {
+    /// AMF string command name for asynchronous server status notifications ("onStatus").
     pub command_name: String, // "onStatus"
-    pub transaction_id: u8,   // 0
+    /// AMF numeric transaction identifier for onStatus notifications (always 0).
+    pub transaction_id: u8, // 0
     // command_object is null
+    /// AMF object describing the status event, required to contain at least level ("warning", "status", or "error") and code.
     pub info_object: HashMap<String, amf_formats::Value>, // at least: level, code, description
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.1")]
 pub struct PlayCommand {
+    /// AMF string command name initiating stream playback ("play").
     _command_name: String, // "play"
-    _transaction_id: u8,   // 0
+    /// AMF numeric transaction identifier for play commands (0, as no RPC response is sent).
+    _transaction_id: u8, // 0
     // command_object is null
+    /// AMF string identifying the live or recorded stream to play.
     pub stream_name: String,
-    pub start: i64,    // default to -2
+    /// AMF numeric playback start position in seconds (-2 tries live then recorded, -1 live only, >= 0 recorded offset).
+    pub start: i64, // default to -2
+    /// Requested playback duration in seconds. An omitted duration defaults to -1 for playback through the end of the stream.
     pub duration: i64, // default to -1
-    pub reset: bool,
+    /// Optional Boolean or numeric flag. A true value clears the previous playlist before playback.
+    pub reset: Option<bool>,
 }
 
 impl PlayCommand {
@@ -423,16 +550,20 @@ impl PlayCommand {
             stream_name: stream_name.into(),
             start,
             duration,
-            reset,
+            reset: Some(reset),
         }
     }
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.2")]
 pub struct Play2Command {
+    /// AMF string command name requesting adaptive bitrate stream switching ("play2").
     _command_name: String, // "play2"
-    _transaction_id: u8,   // 0
+    /// AMF numeric transaction identifier for play2 commands (0).
+    _transaction_id: u8, // 0
     // command_object is null
+    /// AMF object containing NetStreamPlayOptions parameters such as streamName, oldStreamName, start, len, and transition.
     pub parameters: HashMap<String, amf_formats::Value>,
 }
 
@@ -447,10 +578,14 @@ impl Play2Command {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.3")]
 pub struct DeleteStreamCommand {
+    /// AMF string command name requesting destruction of a logical NetStream ("deleteStream").
     _command_name: String, // "deleteStream"
-    _transaction_id: u8,   // 0
+    /// AMF numeric transaction identifier for deleteStream commands (0).
+    _transaction_id: u8, // 0
     // command_object is null
+    /// AMF numeric message stream ID of the NetStream to delete.
     pub stream_id: f64,
 }
 
@@ -465,10 +600,14 @@ impl DeleteStreamCommand {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.4")]
 pub struct ReceiveAudioCommand {
+    /// AMF string command name toggling audio delivery on a NetStream ("receiveAudio").
     _command_name: String, // "receiveAudio"
-    _transaction_id: u8,   // 0
+    /// AMF numeric transaction identifier for receiveAudio commands (0).
+    _transaction_id: u8, // 0
     // command_object is null
+    /// AMF boolean requesting the server to send audio packets (true) or suppress them (false).
     pub bool_flag: bool,
 }
 
@@ -483,10 +622,14 @@ impl ReceiveAudioCommand {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.5")]
 pub struct ReceiveVideoCommand {
+    /// AMF string command name toggling video delivery on a NetStream ("receiveVideo").
     _command_name: String, // "receiveVideo"
-    _transaction_id: u8,   // 0
+    /// AMF numeric transaction identifier for receiveVideo commands (0).
+    _transaction_id: u8, // 0
     // command_object is null
+    /// AMF boolean requesting the server to send video packets (true) or suppress them (false).
     pub bool_flag: bool,
 }
 
@@ -501,11 +644,16 @@ impl ReceiveVideoCommand {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.6")]
 pub struct PublishCommand {
+    /// AMF string command name registering a client-to-server media stream ("publish").
     _command_name: String, // "publish"
-    _transaction_id: u8,   // 0
+    /// AMF numeric transaction identifier for publish commands (0).
+    _transaction_id: u8, // 0
     // command_object is null
+    /// AMF string stream key under which the client publishes media.
     pub publishing_name: String, // stream name
+    /// AMF string publish mode specifying how the server handles the stream ("live", "record", or "append").
     pub publishing_type: String, // "live", "record", "append"
 }
 
@@ -521,10 +669,14 @@ impl PublishCommand {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.7")]
 pub struct SeekCommand {
+    /// AMF string command name repositioning playback within a stream ("seek").
     _command_name: String, // "seek"
-    _transaction_id: u8,   // 0
+    /// AMF numeric transaction identifier for seek commands (0).
+    _transaction_id: u8, // 0
     // command_object is null
+    /// AMF numeric target playback offset from the start of the stream in milliseconds.
     pub milliseconds: u64,
 }
 
@@ -539,11 +691,16 @@ impl SeekCommand {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.8")]
 pub struct PauseCommand {
+    /// AMF string command name pausing or resuming stream playback ("pause").
     _command_name: String, // "pause"
-    _transaction_id: u8,   // 0
+    /// AMF numeric transaction identifier for pause commands (0).
+    _transaction_id: u8, // 0
     // command_object is null
+    /// AMF boolean selecting pause (true) or resume (false).
     pub pause_flag: bool, // pause or unpause
+    /// AMF numeric stream timestamp in milliseconds at which playback is paused or resumed.
     pub milliseconds: u64,
 }
 
@@ -559,6 +716,7 @@ impl PauseCommand {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2")]
 pub enum RtmpC2SCommands {
     Connect(ConnectCommandRequest),
     Call(CallCommandRequest),
@@ -574,6 +732,7 @@ pub enum RtmpC2SCommands {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2")]
 pub enum RtmpS2CCommands {
     Connect(ConnectCommandResponse),
     Call(CallCommandResponse),

@@ -12,45 +12,214 @@ use super::{
 };
 use crate::{Ac3Error, config::DecoderConfig};
 
+/// AC-3 audio block parametric bit allocation parameters, SNR offsets, coupling leak values, and delta bit allocation segments.
 #[derive(WireSchema)]
-#[wire_transient(baie)]
-#[wire_transient(sdcycod)]
-#[wire_transient(fdcycod)]
-#[wire_transient(sgaincod)]
-#[wire_transient(dbpbcod)]
-#[wire_transient(floorcod)]
-#[wire_transient(snroffste)]
-#[wire_transient(blkfsnroffst)]
-#[wire_transient(fgaincode)]
-#[wire_scope(fast_gain)]
-#[wire_transient(convsnroffste)]
-#[wire_transient(convsnroffst)]
-#[wire_transient(csnroffst)]
-#[wire_transient(cplfsnroffst)]
-#[wire_transient(cplfgaincod)]
-#[wire_scope(snr)]
-#[wire_transient(fsnroffst)]
-#[wire_transient(fgaincod)]
-#[wire_transient(lfefsnroffst)]
-#[wire_transient(lfefgaincod)]
-#[wire_transient(cplleake)]
-#[wire_transient(cplfleak)]
-#[wire_transient(cplsleak)]
-#[wire_transient(deltbaie)]
-#[wire_transient(cpldeltbae)]
-#[wire_scope(delta_mode)]
-#[wire_transient(deltbae)]
-#[wire_scope(coupling_delta)]
-#[wire_scope(delta)]
-#[wire_scope(segment)]
-#[wire_transient(cpldeltnseg)]
-#[wire_transient(cpldeltoffst)]
-#[wire_transient(cpldeltlen)]
-#[wire_transient(cpldeltba)]
-#[wire_transient(deltnseg)]
-#[wire_transient(deltoffst)]
-#[wire_transient(deltlen)]
-#[wire_transient(deltba)]
+#[wire(
+    id = "bit_allocation",
+    spec = media_standards::ETSI_TS_102_366_V141,
+    syntax = "4.3.3",
+    semantics = "4.4.3",
+    reference(spec = media_standards::ETSI_TS_102_366_V141, clause = "6.2", role = semantics)
+)]
+#[wire_transient(
+    baie,
+    doc = "Bit allocation information exists flag; required in block 0.",
+    constraint = "4.4.3",
+    note = "Must be 1 in audblk[0]."
+)]
+#[wire_transient(
+    sdcycod,
+    doc = "Two-bit slow decay code indexing slowdec [15, 17, 19, 21].",
+    table = "Table 6.6"
+)]
+#[wire_transient(
+    fdcycod,
+    doc = "Two-bit fast decay code indexing fastdec [63, 83, 103, 123].",
+    table = "Table 6.7"
+)]
+#[wire_transient(
+    sgaincod,
+    doc = "Two-bit slow gain code indexing slowgain [0x540, 0x4d8, 0x478, 0x410].",
+    table = "Table 6.8"
+)]
+#[wire_transient(
+    dbpbcod,
+    doc = "Two-bit dB-per-bit knee code indexing dbpbtab [0, 0x700, 0x900, 0xb00].",
+    table = "Table 6.9"
+)]
+#[wire_transient(
+    floorcod,
+    doc = "Three-bit masking floor code indexing floortab (codes 0..=6 positive, code 7 = -0x800).",
+    table = "Table 6.10"
+)]
+#[wire_transient(
+    snroffste,
+    doc = "SNR offset exists flag; required in block 0.",
+    constraint = "4.4.3",
+    note = "Must be 1 in audblk[0]."
+)]
+#[wire_transient(
+    blkfsnroffst,
+    direct_only,
+    syntax = "Annex E.1.2.4",
+    semantics = "Annex E.1.3.3.23",
+    doc = "Fine component of the signal-to-noise ratio offset shared by the channels in this block."
+)]
+#[wire_transient(
+    fgaincode,
+    direct_only,
+    syntax = "Annex E.1.2.4",
+    semantics = "Annex E.1.3.3.24",
+    doc = "Signals the presence of fast gain codes for this audio block."
+)]
+#[wire_scope(
+    fast_gain,
+    syntax = "Annex E.1.2.4",
+    semantics = "4.4.3.41",
+    doc = "Fast gain selection for one full-bandwidth channel in the block."
+)]
+#[wire_transient(
+    convsnroffste,
+    direct_only,
+    syntax = "Annex E.1.2.4",
+    semantics = "Annex E.1.3.3.25",
+    doc = "Signals the presence of an SNR offset for conversion to AC-3."
+)]
+#[wire_transient(
+    convsnroffst,
+    direct_only,
+    syntax = "Annex E.1.2.4",
+    semantics = "Annex E.1.3.3.26",
+    doc = "Signal-to-noise ratio offset supplied for the AC-3 converter."
+)]
+#[wire_transient(
+    csnroffst,
+    doc = "Six-bit coarse SNR offset shared across all channels; combined offset is (csnroffst - 15) * 64 + fine * 4 in 3/64 dB units, and all-zero coarse and fine forces zero BAPs.",
+    semantics = "6.2"
+)]
+#[wire_transient(
+    cplfsnroffst,
+    doc = "Four-bit coupling channel fine SNR offset in 3/16 dB steps.",
+    semantics = "6.2"
+)]
+#[wire_transient(
+    cplfgaincod,
+    doc = "Three-bit coupling channel fast gain code setting gain = 128 * (1 + code).",
+    semantics = "6.2"
+)]
+#[wire_scope(
+    snr,
+    doc = "Per-full-bandwidth-channel fine SNR offset and fast gain pair."
+)]
+#[wire_transient(
+    fsnroffst,
+    doc = "Four-bit full-bandwidth channel fine SNR offset in 3/16 dB steps.",
+    semantics = "6.2"
+)]
+#[wire_transient(
+    fgaincod,
+    doc = "Three-bit full-bandwidth channel fast gain code setting gain = 128 * (1 + code).",
+    semantics = "6.2"
+)]
+#[wire_transient(
+    lfefsnroffst,
+    doc = "Four-bit LFE channel fine SNR offset in 3/16 dB steps.",
+    semantics = "6.2"
+)]
+#[wire_transient(
+    lfefgaincod,
+    doc = "Three-bit LFE channel fast gain code setting gain = 128 * (1 + code).",
+    semantics = "6.2"
+)]
+#[wire_transient(
+    cplleake,
+    doc = "Coupling leak initialization exists flag; required when coupling newly activates.",
+    constraint = "4.4.3",
+    note = "Must be 1 in the first block where coupling becomes active."
+)]
+#[wire_transient(
+    cplfleak,
+    doc = "Three-bit coupling fast leak initialization setting fast_leak = 768 + 256 * cplfleak.",
+    semantics = "6.2"
+)]
+#[wire_transient(
+    cplsleak,
+    doc = "Three-bit coupling slow leak initialization setting slow_leak = 768 + 256 * cplsleak.",
+    semantics = "6.2"
+)]
+#[wire_transient(deltbaie, doc = "Delta bit allocation information exists flag.")]
+#[wire_transient(
+    cpldeltbae,
+    doc = "Two-bit coupling delta bit allocation mode (0 = reuse, 1 = new segments follow, 2 = clear, 3 = reserved).",
+    constraint = "4.4.3",
+    note = "Value 3 is reserved; 0 (reuse) is invalid when coupling newly activates."
+)]
+#[wire_scope(
+    delta_mode,
+    doc = "Per-full-bandwidth-channel delta bit allocation mode entry."
+)]
+#[wire_transient(
+    deltbae,
+    doc = "Two-bit channel delta bit allocation mode (0 = reuse, 1 = new segments follow, 2 = clear, 3 = reserved).",
+    constraint = "4.4.3",
+    note = "Value 3 is reserved; 0 (reuse) is invalid in block 0."
+)]
+#[wire_scope(
+    coupling_delta,
+    doc = "Coupling channel delta bit allocation segment list, present when cpldeltbae == 1."
+)]
+#[wire_scope(
+    delta,
+    doc = "Per-full-bandwidth-channel delta bit allocation segment list, present when deltbae == 1."
+)]
+#[wire_scope(
+    segment,
+    doc = "Single delta bit allocation band run (offset, length, and adjustment code)."
+)]
+#[wire_transient(
+    cpldeltnseg,
+    doc = "Three-bit coupling delta segment count minus one (1..=8 segments follow)."
+)]
+#[wire_transient(
+    cpldeltoffst,
+    doc = "Five-bit coupling delta band offset relative to the current band cursor starting at coupling's first allocation band.",
+    semantics = "4.4.3.51",
+    constraint = "4.4.3.51",
+    note = "Cumulative band offset must not exceed 50 - band_for_bin(cpl.start)."
+)]
+#[wire_transient(
+    cpldeltlen,
+    doc = "Four-bit number of consecutive allocation bands receiving this coupling delta adjustment.",
+    constraint = "4.4.3.51",
+    note = "Segment end must not exceed 50 - band_for_bin(cpl.start)."
+)]
+#[wire_transient(
+    cpldeltba,
+    doc = "Three-bit coupling delta bit allocation adjustment code (0..=3 map to -4..-1, 4..=7 map to +1..+4; scaled by 128 = 3 dB per step).",
+    semantics = "6.2"
+)]
+#[wire_transient(
+    deltnseg,
+    doc = "Three-bit channel delta segment count minus one (1..=8 segments follow)."
+)]
+#[wire_transient(
+    deltoffst,
+    doc = "Five-bit channel delta band offset relative to the current band cursor.",
+    semantics = "6.2",
+    constraint = "6.2",
+    note = "Cumulative band offset must not exceed 50 allocation bands."
+)]
+#[wire_transient(
+    deltlen,
+    doc = "Four-bit number of consecutive allocation bands receiving this channel delta adjustment.",
+    constraint = "6.2",
+    note = "Segment end must not exceed 50 allocation bands."
+)]
+#[wire_transient(
+    deltba,
+    doc = "Three-bit channel delta bit allocation adjustment code (0..=3 map to -4..-1, 4..=7 map to +1..+4; scaled by 128 = 3 dB per step).",
+    semantics = "6.2"
+)]
 struct Syntax;
 
 #[derive(Default)]

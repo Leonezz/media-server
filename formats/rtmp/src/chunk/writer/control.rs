@@ -1,10 +1,10 @@
-use super::{ChunkMessageResult, RtmpChunkMessageBody, Writer, csid};
+use super::{ChunkMessage, ChunkMessageResult, RtmpChunkMessageBody, Writer, csid};
 use crate::{
     chunk::errors::ChunkMessageError,
     protocol_control::{
-        AbortMessage, Acknowledgement, ProtocolControlMessage, ProtocolControlMessageType,
-        SetChunkSize, SetPeerBandWidthLimitType, SetPeerBandwidth, WindowAckSize,
-        consts::PROTOCOL_CONTROL_MESSAGE_STREAM_ID,
+        AbortMessage, Acknowledgement, ChunkSize, ProtocolControlMessage,
+        ProtocolControlMessageType, SetChunkSize, SetPeerBandWidthLimitType, SetPeerBandwidth,
+        WindowAckSize, consts::PROTOCOL_CONTROL_MESSAGE_STREAM_ID,
     },
     user_control::{
         UserControlEvent,
@@ -12,18 +12,43 @@ use crate::{
     },
 };
 
-impl Writer {
-    pub fn write_set_chunk_size(&mut self, chunk_size: u32) -> ChunkMessageResult<()> {
-        let chunk_size =
-            (chunk_size & 0x7FFF_FFFF).min(crate::protocol_control::consts::MAX_CHUNK_SIZE);
-        if chunk_size == 0 {
-            return Err(ChunkMessageError::InvalidChunkSize(chunk_size));
+// The receiver dispatches by header type. A mismatch can change the chunk
+// size on just one side and corrupt subsequent messages.
+pub(super) fn validate_protocol_control(message: &ChunkMessage) -> ChunkMessageResult<()> {
+    let header_type = message.header.message_type_id;
+    let body_control_type = match &message.chunk_message_body {
+        RtmpChunkMessageBody::ProtocolControl(control) => Some(u8::from(control.message_type())),
+        _ => None,
+    };
+    match body_control_type {
+        Some(expected) if header_type == expected => {
+            // RTMP §5.4 routes all protocol control messages on the control
+            // stream, including those sent through the generic writer.
+            let csid = message.header.basic_header.chunk_stream_id();
+            let message_stream_id = message.header.message_stream_id;
+            if csid != u32::from(csid::PROTOCOL_CONTROL)
+                || message_stream_id != u32::from(PROTOCOL_CONTROL_MESSAGE_STREAM_ID)
+            {
+                return Err(ChunkMessageError::InvalidControlRoute {
+                    csid,
+                    message_stream_id,
+                });
+            }
+            Ok(())
         }
+        None if ProtocolControlMessageType::try_from(header_type).is_err() => Ok(()),
+        _ => Err(ChunkMessageError::ProtocolControlTypeMismatch {
+            header_type,
+            body_control_type,
+        }),
+    }
+}
+
+impl Writer {
+    pub fn write_set_chunk_size(&mut self, chunk_size: ChunkSize) -> ChunkMessageResult<()> {
         self.write_protocol_control(ProtocolControlMessage::SetChunkSize(SetChunkSize {
             chunk_size,
-        }))?;
-        self.chunk_size = chunk_size as usize;
-        Ok(())
+        }))
     }
 
     pub fn write_abort_message(&mut self, chunk_stream_id: u32) -> ChunkMessageResult<()> {
@@ -100,20 +125,11 @@ impl Writer {
         &mut self,
         message: ProtocolControlMessage,
     ) -> ChunkMessageResult<()> {
-        let kind = match &message {
-            ProtocolControlMessage::SetChunkSize(_) => ProtocolControlMessageType::SetChunkSize,
-            ProtocolControlMessage::Abort(_) => ProtocolControlMessageType::Abort,
-            ProtocolControlMessage::Ack(_) => ProtocolControlMessageType::Acknowledgement,
-            ProtocolControlMessage::WindowAckSize(_) => ProtocolControlMessageType::WindowAckSize,
-            ProtocolControlMessage::SetPeerBandwidth(_) => {
-                ProtocolControlMessageType::SetPeerBandwidth
-            }
-        };
         self.write_message(
             csid::PROTOCOL_CONTROL,
             PROTOCOL_CONTROL_MESSAGE_STREAM_ID.into(),
             0,
-            kind.into(),
+            message.message_type().into(),
             RtmpChunkMessageBody::ProtocolControl(message),
             amf_formats::Version::Amf0,
         )

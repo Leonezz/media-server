@@ -514,6 +514,87 @@ fn test_id() -> StreamIdentifier {
 }
 
 #[tokio::test]
+async fn recording_drains_interleaved_aac_before_teardown_or_clean_tcp_eof() {
+    use stream_center::{events::SubscribeRequest, stream_source::PlayProtocol};
+
+    for teardown in [true, false] {
+        let center = spawn_stream_center();
+        let mut client = spawn_rtsp_session(center.clone());
+        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=live/source\r\nt=0 0\r\n\
+            m=audio 0 RTP/AVP 98\r\na=rtpmap:98 MPEG4-GENERIC/48000/2\r\n\
+            a=fmtp:98 streamtype=5;profile-level-id=1;mode=AAC-hbr;config=1194;sizeLength=13;indexLength=3;indexDeltaLength=3;constantDuration=960;maxDisplacement=6720;de-interleaveBufferSize=4\r\n\
+            a=control:streamid=0\r\n";
+        let announce = control(RtspMethod::Announce, "source")
+            .body(rtsp_formats::header::ContentType::Sdp, sdp.to_owned())
+            .build()
+            .unwrap();
+        assert_eq!(
+            send_and_recv_response(&mut client, announce).await.status(),
+            RtspStatus::OK
+        );
+        let setup = control(RtspMethod::Setup, "source/streamid=0")
+            .header(RtspHeader::Transport, RECORD_TRANSPORT)
+            .unwrap()
+            .build()
+            .unwrap();
+        let response = send_and_recv_response(&mut client, setup).await;
+        assert_eq!(response.status(), RtspStatus::OK);
+        let sid = session_id(&response);
+        let request = |method| {
+            control(method, "source")
+                .header(RtspHeader::Session, &sid)
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        assert_eq!(
+            send_and_recv_response(&mut client, request(RtspMethod::Record))
+                .await
+                .status(),
+            RtspStatus::OK
+        );
+        let mut sub = center
+            .subscribe(SubscribeRequest::current(
+                PlayProtocol::RTSP,
+                test_id(),
+                Default::default(),
+            ))
+            .await
+            .unwrap();
+        let packet = RtspInterleavedPacket::try_new(
+            0,
+            Bytes::from_static(&[
+                0x80, 0xe2, 0, 100, 0, 0, 0, 0, 0, 0, 0, 1, 0, 80, 0, 8, 0, 9, 0, 9, 0, 9, 0, 9, 0,
+                2, 4, 6, 8,
+            ]),
+        )
+        .unwrap();
+        client.send(RtspMessage::Interleaved(packet)).await.unwrap();
+        if teardown {
+            assert_eq!(
+                send_and_recv_response(&mut client, request(RtspMethod::TearDown))
+                    .await
+                    .status(),
+                RtspStatus::OK
+            );
+        } else {
+            drop(client);
+        }
+        let mut ids = Vec::new();
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            if let MediaFrame::Audio { payload, .. } = frame {
+                ids.push(payload[0]);
+            }
+        }
+        assert_eq!(ids, [0, 2, 4, 6, 8]);
+    }
+}
+
+#[tokio::test]
 async fn bad_announce_is_sampled_and_cannot_commit_a_presentation() {
     let logs = yams_diagnostics::testing::LogBuffer::default();
     let subscriber = tracing_subscriber::fmt()

@@ -3,52 +3,227 @@
 
 use wire_codec::{BitCursor, FieldSpec, WireCodecError, WireCodecResult, WireSchema};
 
-/// Common summary. The inspection tree retains the individual window,
-/// distribution, grid and mapping fields in transmission order.
+/// Window geometry, per-window colour statistics and display mapping
+/// parameters carried by an HDR10+ dynamic metadata message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
-#[wire_scope(window)]
-#[wire_transient(window_upper_left_corner_x)]
-#[wire_transient(window_upper_left_corner_y)]
-#[wire_transient(window_lower_right_corner_x)]
-#[wire_transient(window_lower_right_corner_y)]
-#[wire_transient(center_of_ellipse_x)]
-#[wire_transient(center_of_ellipse_y)]
-#[wire_transient(rotation_angle, unit = "degrees")]
-#[wire_transient(semimajor_axis_internal_ellipse)]
-#[wire_transient(semimajor_axis_external_ellipse)]
-#[wire_transient(semiminor_axis_external_ellipse)]
-#[wire_transient(overlap_process_option)]
-#[wire_transient(targeted_system_display_actual_peak_luminance_flag)]
-#[wire_scope(targeted_system_display_actual_peak_luminance)]
-#[wire_transient(mastering_display_actual_peak_luminance_flag)]
-#[wire_scope(mastering_display_actual_peak_luminance)]
-#[wire_transient(num_rows)]
-#[wire_transient(num_cols)]
-#[wire_scope(row)]
-#[wire_scope(column)]
-#[wire_transient(peak_luminance, unit = "1/15")]
-#[wire_scope(statistics)]
-#[wire_scope(maxscl)]
-#[wire_transient(maximum, unit = "1/100000")]
-#[wire_transient(average_maxrgb, unit = "1/100000")]
-#[wire_transient(num_distribution_maxrgb_percentiles)]
-#[wire_scope(distribution)]
-#[wire_transient(distribution_maxrgb_percentages, unit = "%")]
-#[wire_transient(distribution_maxrgb_percentiles, unit = "1/100000")]
-#[wire_transient(fraction_bright_pixels, unit = "1/1000")]
-#[wire_scope(mapping)]
-#[wire_transient(tone_mapping_flag)]
-#[wire_transient(knee_point_x, unit = "1/4095")]
-#[wire_transient(knee_point_y, unit = "1/4095")]
-#[wire_transient(num_bezier_curve_anchors)]
-#[wire_scope(bezier_curve_anchors)]
-#[wire_transient(anchor, unit = "1/1023")]
-#[wire_transient(color_saturation_mapping_flag)]
-#[wire_transient(color_saturation_weight, unit = "1/8")]
-#[wire_transient(alignment_zero_bit)]
+#[wire(
+    spec = media_standards::CTA_861_H,
+    syntax = "Annex S.2",
+    semantics = "Annex S.3",
+    reference(spec = media_standards::SMPTE_ST_2094_40_2020, clause = "9.1", role = semantics)
+)]
+#[wire_scope(
+    window,
+    doc = "Geometry of an additional processing window. Window zero covers the complete picture."
+)]
+#[wire_transient(
+    window_upper_left_corner_x,
+    unit = "pixels",
+    doc = "Horizontal position of the left edge of the window."
+)]
+#[wire_transient(
+    window_upper_left_corner_y,
+    unit = "pixels",
+    doc = "Vertical position of the top edge of the window."
+)]
+#[wire_transient(
+    window_lower_right_corner_x,
+    unit = "pixels",
+    doc = "Horizontal position of the right edge of the window."
+)]
+#[wire_transient(
+    window_lower_right_corner_y,
+    unit = "pixels",
+    doc = "Vertical position of the bottom edge of the window."
+)]
+#[wire_transient(
+    center_of_ellipse_x,
+    unit = "pixels",
+    doc = "Horizontal coordinate of the ellipse centre.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "6.2"
+)]
+#[wire_transient(
+    center_of_ellipse_y,
+    unit = "pixels",
+    doc = "Vertical coordinate of the ellipse centre.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "6.2"
+)]
+#[wire_transient(
+    rotation_angle,
+    unit = "degrees",
+    doc = "Rotation of the major axis of the ellipse.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "6.3"
+)]
+#[wire_transient(
+    semimajor_axis_internal_ellipse,
+    unit = "pixels",
+    doc = "Semi-major axis of the inner ellipse.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "6.4"
+)]
+#[wire_transient(
+    semimajor_axis_external_ellipse,
+    unit = "pixels",
+    doc = "Semi-major axis of the outer ellipse.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "6.5"
+)]
+#[wire_transient(
+    semiminor_axis_external_ellipse,
+    unit = "pixels",
+    doc = "Semi-minor axis of the outer ellipse.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "6.6"
+)]
+#[wire_transient(
+    overlap_process_option,
+    doc = "Selects weighted averaging or layering for overlapping windows.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "6.7"
+)]
+#[wire_transient(
+    targeted_system_display_actual_peak_luminance_flag,
+    doc = "Indicates that a target display peak luminance grid follows."
+)]
+#[wire_scope(
+    targeted_system_display_actual_peak_luminance,
+    doc = "Actual peak luminance lookup table for the target display.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "7.2"
+)]
+#[wire_transient(
+    mastering_display_actual_peak_luminance_flag,
+    doc = "Indicates that a mastering display peak luminance grid follows."
+)]
+#[wire_scope(
+    mastering_display_actual_peak_luminance,
+    doc = "Actual peak luminance lookup table for the mastering display.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "8.2"
+)]
+#[wire_transient(num_rows, doc = "Number of rows in this peak luminance table.")]
+#[wire_transient(num_cols, doc = "Number of columns in this peak luminance table.")]
+#[wire_scope(row, doc = "Indexed row of the current display table.")]
+#[wire_scope(column, doc = "Indexed cell in the current row.")]
+#[wire_transient(
+    peak_luminance,
+    unit = "1/15",
+    doc = "Normalised actual peak luminance at this table position."
+)]
+#[wire_scope(
+    statistics,
+    doc = "Signal statistics for one processing window, starting with the whole picture."
+)]
+#[wire_scope(
+    maxscl,
+    doc = "Maximum scene level for one colour component in red, green, blue order."
+)]
+#[wire_transient(
+    maximum,
+    unit = "1/100000",
+    doc = "Maximum linearised component value within the selected pixels.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "8.3"
+)]
+#[wire_transient(
+    average_maxrgb,
+    unit = "1/100000",
+    doc = "Mean of the per-pixel maxima of the linearised RGB components.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "8.4"
+)]
+#[wire_transient(
+    num_distribution_maxrgb_percentiles,
+    doc = "Number of percentage and MaxRGB value pairs in this window."
+)]
+#[wire_scope(
+    distribution,
+    doc = "One point in the distribution of per-pixel RGB maxima.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "8.5"
+)]
+#[wire_transient(
+    distribution_maxrgb_percentages,
+    unit = "%",
+    doc = "Percentage associated with this MaxRGB distribution value."
+)]
+#[wire_transient(
+    distribution_maxrgb_percentiles,
+    unit = "1/100000",
+    doc = "Linearised MaxRGB value at the associated percentage."
+)]
+#[wire_transient(
+    fraction_bright_pixels,
+    unit = "1/1000",
+    doc = "Fraction of selected pixels classified as bright.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "8.6"
+)]
+#[wire_scope(
+    mapping,
+    doc = "Tone and saturation mapping parameters for one processing window."
+)]
+#[wire_transient(
+    tone_mapping_flag,
+    doc = "Indicates that a knee point and Bézier control points follow.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "8.7"
+)]
+#[wire_transient(
+    knee_point_x,
+    unit = "1/4095",
+    doc = "Normalised input coordinate where the linear segment meets the curve.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "8.7.2"
+)]
+#[wire_transient(
+    knee_point_y,
+    unit = "1/4095",
+    doc = "Normalised output coordinate at the tone mapping knee.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "8.7.2"
+)]
+#[wire_transient(
+    num_bezier_curve_anchors,
+    doc = "Count of intermediate Bézier curve anchors."
+)]
+#[wire_scope(
+    bezier_curve_anchors,
+    doc = "One indexed control point between the knee and the endpoint."
+)]
+#[wire_transient(
+    anchor,
+    unit = "1/1023",
+    doc = "Normalised Bézier anchor value.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "8.7.3"
+)]
+#[wire_transient(
+    color_saturation_mapping_flag,
+    doc = "Indicates the presence of a saturation adjustment weight."
+)]
+#[wire_transient(
+    color_saturation_weight,
+    unit = "1/8",
+    doc = "Weight governing saturation adjustment after tone mapping.",
+    spec = media_standards::SMPTE_ST_2094_40_2020,
+    semantics = "8.8"
+)]
+#[wire_transient(
+    alignment_zero_bit,
+    doc = "Zero padding up to the next whole byte of registered data."
+)]
 pub struct Hdr10Plus {
+    /// Version of application 4 carried by this message.
+    #[wire(spec = media_standards::SMPTE_ST_2094_40_2020, semantics = "5")]
     pub application_version: u8,
+    /// Number of processing windows including the full picture.
+    #[wire(spec = media_standards::SMPTE_ST_2094_40_2020, semantics = "9.2")]
     pub num_windows: u8,
+    /// Nominal maximum luminance of the target system display.
     #[wire(unit = "cd/m²")]
     pub targeted_system_display_maximum_luminance: u32,
 }

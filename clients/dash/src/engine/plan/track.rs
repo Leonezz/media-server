@@ -72,7 +72,7 @@ impl PeriodPlan<'_> {
 
         let ll_cte = selected.chunked(mode, is_live);
 
-        let target_seg_secs = estimate_target_seg_secs(tpl);
+        let target_seg_secs = selected.estimated_segment_secs();
         let window = expand_available_segments(
             clock,
             selected,
@@ -356,15 +356,4 @@ impl TrackSchedule {
 
         Ok(newly_skipped)
     }
-}
-
-fn estimate_target_seg_secs(tpl: &SegmentTemplate) -> f64 {
-    let ts = tpl.timescale.max(1) as f64;
-    if let Some(dur) = tpl.duration.filter(|&d| d > 0) {
-        return ((dur as f64) / ts).max(0.1);
-    }
-    if let Some(last) = tpl.timeline.last().filter(|e| e.d > 0) {
-        return ((last.d as f64) / ts).max(0.1);
-    }
-    2.0
 }

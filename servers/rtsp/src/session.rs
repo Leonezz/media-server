@@ -265,7 +265,10 @@ where
                 _ = tokio::task::yield_now(), if resume_input || self.engine.can_resume_egress() => {}
                 res = self.reader.read(tcp_scratch), if !resume_input => match res {
                     Ok(0) if input.is_some() => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated RTSP frame").into()),
-                    Ok(0) => break,
+                    Ok(0) => {
+                        self.finish_recording().await?;
+                        break;
+                    }
                     Ok(n) => self.engine.feed_inbound(&tcp_scratch[..n]),
                     Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {
                         tracing::info!("rtsp connection reset by peer: {}", self.peer_addr);
@@ -349,22 +352,7 @@ where
 
     async fn handle_engine_event(&mut self, event: RtspEngineEvent) -> RtspServerResult<()> {
         match event {
-            RtspEngineEvent::IngressMediaFrames(frames) => {
-                if let ActiveRtspRole::Publishing(publication, _) = &self.role {
-                    for frame in frames {
-                        let timeout =
-                            tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-                        tokio::time::timeout_at(
-                            self.expires_at.map_or(timeout, |d| d.min(timeout)),
-                            publication.send(frame),
-                        )
-                        .await
-                        .map_err(|elapsed| {
-                            RtspServerError::timeout(elapsed, frame!("rtsp.publish_frame"))
-                        })??;
-                    }
-                }
-            }
+            RtspEngineEvent::IngressMediaFrames(frames) => self.publish_ingress(frames).await?,
             RtspEngineEvent::KeyFrameRequested => {
                 if let ActiveRtspRole::Playing(subscription) = &self.role
                     && let Err(error) = subscription.request_keyframe()
@@ -382,6 +370,33 @@ where
                 }
             }
             RtspEngineEvent::ControlRequest(request) => self.respond(request).await?,
+        }
+        Ok(())
+    }
+
+    async fn finish_recording(&mut self) -> RtspServerResult<()> {
+        loop {
+            let (frames, finished) = self.engine.finish_recording();
+            self.publish_ingress(frames).await?;
+            if finished {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn publish_ingress(&mut self, frames: Vec<MediaFrame>) -> RtspServerResult<()> {
+        if let ActiveRtspRole::Publishing(publication, _) = &self.role {
+            for frame in frames {
+                let timeout = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                tokio::time::timeout_at(
+                    self.expires_at.map_or(timeout, |d| d.min(timeout)),
+                    publication.send(frame),
+                )
+                .await
+                .map_err(|elapsed| {
+                    RtspServerError::timeout(elapsed, frame!("rtsp.publish_frame"))
+                })??;
+            }
         }
         Ok(())
     }

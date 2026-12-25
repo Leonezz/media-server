@@ -645,6 +645,434 @@ fn check_fragmented_readers(wire: &[u8], channels: u8, expected: &[String]) {
     check(&frames);
 }
 
+fn essential_groups(default_index: u32) -> Vec<mp4_formats::boxes::SampleGroupDescriptionBox> {
+    use mp4_formats::boxes::SampleGroupDescriptionBox;
+    [
+        b"\x03\0\0\0esgh\0\0\0\x08\0\0\0\x01\0\0\0\x01\0\0\0\x01extn".as_slice(),
+        b"\x03\0\0\0extn\0\0\0\x01\0\0\0\x01\0\0\0\x01\xff",
+    ]
+    .into_iter()
+    .map(|b| {
+        let mut group = SampleGroupDescriptionBox::decode_exact(b).unwrap();
+        group.default_sample_description_index = Some(default_index);
+        group
+    })
+    .collect()
+}
+
+#[test]
+fn essential_groups_keep_track_metadata_but_prevent_selection_and_interpretation() {
+    use mp4_adapter::{
+        demux::{Mp4File, SampleInterpreter},
+        errors::Mp4AdapterError,
+        inventory::Mp4TrackCapabilityReason,
+    };
+    let init = edit_init(1, |movie| {
+        movie.tracks[0].mdia.minf.stbl.sgpd = essential_groups(1);
+    });
+    let (_, raw) = extract_top_level_boxes(&init).remove(1);
+    let movie = MovieBox::decode_exact(raw.clone()).unwrap();
+    let (reader, failures) = SampleInterpreter::new(&movie, &movie.tracks[0], &raw, 8);
+    assert!(reader.initial_configuration().is_none());
+    assert!(reader.description(1).is_none() && reader.description(2).is_none());
+    assert!(failures.iter().all(|failure| matches!(
+        failure,
+        Some(Mp4AdapterError::UnsupportedEssentialGroup { track_id: 1, grouping_type })
+            if *grouping_type == FourCC(*b"extn")
+    )));
+    assert!(reader.record(1).is_some());
+
+    let mut wire = init;
+    wire.extend(description_fragment(1, None, b"not AVC", true));
+    let mut file = Mp4File::scan(Cursor::new(&wire)).unwrap();
+    let inventory = file.inventory_tracks().unwrap().remove(0);
+    assert_eq!(inventory.tracks.len(), 2);
+    let excluded = &inventory.tracks[0];
+    assert!(excluded.capabilities.discovered && excluded.capabilities.syntax_inspectable);
+    assert!(excluded.box_spans.stsd_range.is_some());
+    assert_eq!(excluded.sample_count, 1);
+    assert!(!excluded.capabilities.demux_supported);
+    assert_eq!(
+        excluded.capabilities.reason,
+        Some(Mp4TrackCapabilityReason::UnsupportedEssentialGroup {
+            grouping_type: FourCC(*b"extn"),
+        })
+    );
+    assert!(!inventory.demux_config().include_video);
+    assert_eq!(inventory.demux_config().audio_track_id, Some(2));
+    let error = file
+        .demux(Mp4DemuxConfig {
+            video_track_id: Some(1),
+            ..Default::default()
+        })
+        .err()
+        .unwrap();
+    assert_eq!(
+        yams_diagnostics::DiagnosticReport::capture(&error).code(),
+        "mp4.unsupported_essential_group"
+    );
+    check_fragmented_readers(&wire, 2, &["acfg:2ch".into(), "a:2ch".into()]);
+}
+
+#[test]
+fn selection_skips_an_essential_track_but_keeps_an_optional_group_of_the_same_type() {
+    let init = edit_init(1, |movie| {
+        let mut first = movie.tracks[0].clone();
+        first.tkhd.track_id = 3;
+        first.mdia.minf.stbl.sgpd = essential_groups(1);
+        let mut optional = first.mdia.minf.stbl.sgpd[1].clone();
+        optional.full_header.version = 2;
+        movie.tracks[0].mdia.minf.stbl.sgpd.push(optional);
+        movie.tracks.insert(0, first);
+        let trexs = &mut movie.mvex.as_mut().unwrap().trexs;
+        let mut trex = trexs[0];
+        trex.track_id = 3;
+        trexs.push(trex);
+        movie.mvhd.next_track_id = 4;
+    });
+    let reader = Mp4Demuxer::open(Cursor::new(init), Mp4DemuxConfig::default()).unwrap();
+    assert_eq!(reader.file_info().video_track_id, Some(1));
+    assert_eq!(reader.file_info().audio_track_id, Some(2));
+}
+
+fn two_audio_init(video: bool) -> Vec<u8> {
+    edit_init(1, |movie| {
+        let mut mono = movie.tracks[1].clone();
+        mono.tkhd.track_id = 3;
+        movie.tracks.insert(1, mono);
+        let trexs = &mut movie.mvex.as_mut().unwrap().trexs;
+        let mut trex = trexs[1];
+        trex.track_id = 3;
+        trex.default_sample_description_index = 2;
+        trexs.push(trex);
+        movie.mvhd.next_track_id = 4;
+        if !video {
+            movie.tracks.remove(0);
+            trexs.remove(0);
+        }
+    })
+}
+
+fn two_audio_fragment(seq: u32, video: bool, restricted: &[u32]) -> Vec<u8> {
+    let idr = len_prefixed_sample(TEST_IDR_NALU);
+    let video = if video { &idr[..] } else { &[] };
+    let base = description_fragment(seq, None, video, seq == 1);
+    let mut moof =
+        MovieFragmentBox::decode_exact(extract_top_level_boxes(&base).remove(0).1).unwrap();
+    let mut stereo = moof.trafs.pop().unwrap();
+    let mut mono = stereo.clone();
+    mono.tfhd.track_id = 3;
+    // The alternate starts at the end of the restricted track's run.
+    stereo.tfhd.full_header.flags &= !TfhdFlags::DEFAULT_BASE_IS_MOOF;
+    stereo.truns[0].data_offset = None;
+    stereo.truns[0].full_header.flags &= !TrunFlags::DATA_OFFSET_PRESENT;
+    moof.trafs.extend([mono, stereo]);
+    for traf in &mut moof.trafs {
+        if restricted.contains(&traf.tfhd.track_id) {
+            traf.sgpd = essential_groups(0x10001);
+        }
+    }
+    let mut offset = (encode_box(FourCC::MOOF, &moof).unwrap().len() + 8) as i32;
+    for traf in &mut moof.trafs {
+        let run = &mut traf.truns[0];
+        if run.data_offset.is_some() {
+            run.data_offset = Some(offset);
+        }
+        offset += run.samples[0].size.unwrap() as i32;
+    }
+    let payload = [video, b"\x01\x18\x20\x07", b"\x21\x10\x04\x60"].concat();
+    [
+        encode_box(FourCC::MOOF, &moof).unwrap(),
+        encode_raw_box(FourCC::MDAT, &payload).unwrap(),
+    ]
+    .concat()
+}
+
+#[test]
+fn first_fragment_essential_group_reselects_automatic_audio_before_its_first_sample() {
+    use media_core::sample::SamplePayload;
+    for video in [false, true] {
+        let mut wire = two_audio_init(video);
+        wire.extend(two_audio_fragment(1, video, &[3]));
+        wire.extend(two_audio_fragment(2, video, &[]));
+        let check = |frames: &[MediaFrame], info: &mp4_adapter::demux::Mp4FileInfo| {
+            assert_eq!((info.audio_track_id, info.channels), (Some(2), Some(2)));
+            assert_eq!(info.total_audio_samples, 2);
+            assert_eq!(info.total_video_samples, if video { 2 } else { 0 });
+            let mut channels = None;
+            let mut timestamps = Vec::new();
+            for frame in frames {
+                match frame {
+                    MediaFrame::AudioConfig { audio_format, .. } => {
+                        channels = Some(audio_format.channels.count());
+                    }
+                    MediaFrame::Audio { payload, .. } => {
+                        assert_eq!(channels, Some(2));
+                        assert_eq!(payload.as_ref(), b"\x21\x10\x04\x60");
+                        timestamps.push(frame.get_decode_timestamp_ns());
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(timestamps, [0, 21_333_333]);
+        };
+
+        let mut file = Mp4Demuxer::open(Cursor::new(&wire), Mp4DemuxConfig::default()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(file.file_info().audio_track_id, Some(3));
+            let mut frames = Vec::new();
+            while let Some(next) = file.next_frame_with_source().unwrap() {
+                if let MediaFrame::Audio { .. } = next.frame {
+                    assert_eq!(next.source.unwrap().track_id, 2);
+                }
+                frames.push(next.frame);
+            }
+            check(&frames, file.file_info());
+            file.rewind().unwrap();
+        }
+        let mut pipe =
+            Fmp4StreamDemuxer::open(NoSeek(Cursor::new(&wire)), Default::default()).unwrap();
+        let mut frames = Vec::new();
+        while let Some(frame) = pipe.next_frame().unwrap() {
+            frames.push(frame);
+        }
+        check(&frames, pipe.file_info());
+
+        let mut live = Fmp4StreamDemuxEngine::new(Default::default());
+        frames.clear();
+        let mut sources = Vec::new();
+        for chunk in wire.chunks(17) {
+            live.push_bytes_with_sources(chunk, &mut frames, Some(&mut sources), |_, _, _| {})
+                .unwrap();
+        }
+        live.finish_eof().unwrap();
+        check(&frames, live.file_info().unwrap());
+        assert_eq!(sources.len(), frames.len());
+        let first = frames
+            .iter()
+            .position(|f| matches!(f, MediaFrame::Audio { .. }))
+            .unwrap();
+        let cfg = sources[first - 1].unwrap();
+        assert_eq!((cfg.track_id, cfg.description_index), (2, 1));
+        assert!(matches!(cfg.payload, SamplePayload::Description(_)));
+        assert_eq!(sources[first].unwrap().generation, cfg.generation);
+    }
+}
+
+#[test]
+fn fragment_restrictions_do_not_replace_explicit_or_already_playing_tracks() {
+    use mp4_adapter::errors::Mp4AdapterError;
+    for explicit in [false, true] {
+        let mut wire = two_audio_init(false);
+        if !explicit {
+            wire.extend(two_audio_fragment(1, false, &[]));
+        }
+        wire.extend(two_audio_fragment(
+            if explicit { 1 } else { 2 },
+            false,
+            &[3],
+        ));
+        let config = Mp4DemuxConfig {
+            audio_track_id: explicit.then_some(3),
+            ..Default::default()
+        };
+        let mut reader = Mp4Demuxer::open(Cursor::new(&wire), config).unwrap();
+        let mut count = 0;
+        let error = loop {
+            match reader.next_frame() {
+                Ok(Some(MediaFrame::Audio { .. })) => count += 1,
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("restriction lost"),
+                Err(err) => break err,
+            }
+        };
+        assert_eq!(count, usize::from(!explicit));
+        assert!(matches!(
+            error,
+            Mp4AdapterError::UnsupportedEssentialGroup { track_id: 3, .. }
+        ));
+        assert_eq!(reader.file_info().audio_track_id, None);
+    }
+}
+
+#[test]
+fn pending_alternate_preserves_prior_fragment_clock_and_restrictions() {
+    for restricted in [false, true] {
+        // No samples yet. Only the alternate's earlier traf establishes its
+        // decode time; no later tfdt can supply it or erase its restriction.
+        let base = two_audio_fragment(1, true, if restricted { &[2] } else { &[] });
+        let mut moof =
+            MovieFragmentBox::decode_exact(extract_top_level_boxes(&base).remove(0).1).unwrap();
+        moof.trafs.retain(|t| t.tfhd.track_id == 2);
+        moof.trafs[0].truns.clear();
+        moof.trafs[0].tfdt.as_mut().unwrap().base_media_decode_time = 2048;
+        let mut wire = two_audio_init(true);
+        wire.extend(encode_box(FourCC::MOOF, &moof).unwrap());
+        wire.extend(two_audio_fragment(2, true, &[3]));
+        let mut live = Fmp4StreamDemuxEngine::new(Default::default());
+        let mut frames = Vec::new();
+        live.push_bytes(&wire, &mut frames).unwrap();
+        live.finish_eof().unwrap();
+        let info = live.file_info().unwrap();
+        assert_eq!(info.total_video_samples, 1);
+        let audio = frames
+            .iter()
+            .find(|f| matches!(f, MediaFrame::Audio { .. }));
+        if restricted {
+            assert!(audio.is_none() && info.audio_track_id.is_none());
+        } else {
+            assert_eq!(audio.unwrap().get_decode_timestamp_ns(), 42_666_666);
+            assert_eq!(info.audio_track_id, Some(2));
+        }
+    }
+}
+
+#[test]
+fn failed_mdat_keeps_the_restriction_but_not_the_alternates_sample_clock() {
+    use mp4_adapter::errors::Mp4AdapterError;
+    let mut live = Fmp4StreamDemuxEngine::new(Default::default());
+    let mut frames = Vec::new();
+    live.push_bytes(&two_audio_init(false), &mut frames)
+        .unwrap();
+    frames.clear();
+    let mut bad = two_audio_fragment(1, false, &[3]);
+    let mdat = u32::from_be_bytes(bad[..4].try_into().unwrap()) as usize;
+    bad.pop();
+    let len = (bad.len() - mdat) as u32;
+    bad[mdat..mdat + 4].copy_from_slice(&len.to_be_bytes());
+    assert!(matches!(
+        live.push_bytes(&bad, &mut frames),
+        Err(Mp4AdapterError::InvalidFragment(_))
+    ));
+    assert!(frames.is_empty());
+    let info = live.file_info().unwrap();
+    assert_eq!(
+        (info.audio_track_id, info.total_audio_samples),
+        (Some(2), 0)
+    );
+    live.push_bytes(&two_audio_fragment(2, false, &[]), &mut frames)
+        .unwrap();
+    live.finish_eof().unwrap();
+    assert_eq!(summarize(&frames), ["acfg:2ch", "a:2ch"]);
+    assert_eq!(frames[1].get_decode_timestamp_ns(), 0);
+}
+
+#[test]
+fn fragment_essential_groups_isolate_all_runs_until_the_next_initialization() {
+    use mp4_adapter::{demux::Mp4File, errors::Mp4AdapterError};
+    let init = description_init(1);
+    let fragment = description_fragment(1, None, b"not AVC", true);
+    let mut boxes = extract_top_level_boxes(&fragment);
+    let mut moof = MovieFragmentBox::decode_exact(boxes.remove(0).1).unwrap();
+    let mut restricted = moof.trafs[0].clone();
+    restricted.truns.clear();
+    restricted.sgpd = essential_groups(0x10001);
+    // Even an earlier traf of the same track must be excluded. The next
+    // track uses the end of its bytes as the implicit base data offset.
+    moof.trafs.push(restricted);
+    moof.trafs[1].tfhd.full_header.flags &= !TfhdFlags::DEFAULT_BASE_IS_MOOF;
+    moof.trafs[1].truns[0].data_offset = None;
+    moof.trafs[1].truns[0].full_header.flags &= !TrunFlags::DATA_OFFSET_PRESENT;
+    let offset = encode_box(FourCC::MOOF, &moof).unwrap().len() + 8;
+    moof.trafs[0].truns[0].data_offset = Some(offset as i32);
+    let mut wire = init.clone();
+    wire.extend(encode_box(FourCC::MOOF, &moof).unwrap());
+    wire.extend(encode_raw_box(FourCC::MDAT, &boxes.remove(0).1).unwrap());
+    wire.extend(description_fragment(2, None, b"still not AVC", true));
+    let mut file = Mp4File::scan(Cursor::new(&wire)).unwrap();
+    let inventory = file.inventory_tracks().unwrap().remove(0);
+    assert_eq!(inventory.tracks[0].sample_count, 2);
+    assert!(!inventory.tracks[0].capabilities.demux_supported);
+    assert_eq!(inventory.tracks[1].sample_count, 2);
+    assert!(inventory.tracks[1].capabilities.demux_supported);
+    let expected = [
+        format!("vcfg:lvl={},len=4", TEST_SPS_NALU[3]),
+        "acfg:2ch".into(),
+        "a:2ch".into(),
+        "a:2ch".into(),
+    ];
+    check_fragmented_readers(&wire, 2, &expected);
+    let mut video_only = Mp4Demuxer::open(
+        Cursor::new(&wire),
+        Mp4DemuxConfig {
+            include_audio: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        video_only.next_frame(),
+        Ok(Some(MediaFrame::Metadata { .. }))
+    ));
+    assert!(matches!(
+        video_only.next_frame(),
+        Ok(Some(MediaFrame::VideoConfig { .. }))
+    ));
+    assert!(matches!(
+        video_only.next_frame(),
+        Err(Mp4AdapterError::UnsupportedEssentialGroup { track_id: 1, grouping_type })
+            if grouping_type == FourCC(*b"extn")
+    ));
+    assert_eq!(video_only.file_info().video_track_id, None);
+    let mut live = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut frames = Vec::new();
+    live.push_bytes(&wire, &mut frames).unwrap();
+    assert_eq!(live.file_info().unwrap().video_track_id, None);
+    frames.clear();
+    wire = init;
+    wire.extend(description_fragment(
+        1,
+        None,
+        &len_prefixed_sample(TEST_IDR_NALU),
+        true,
+    ));
+    live.push_bytes(&wire, &mut frames).unwrap();
+    assert!(frames.iter().any(|f| matches!(f, MediaFrame::Video { .. })));
+    assert_eq!(live.file_info().unwrap().video_track_id, Some(1));
+}
+
+#[test]
+fn a_failed_fragment_layout_does_not_clear_an_essential_group() {
+    use mp4_adapter::{
+        errors::Mp4AdapterError,
+        fragment::{FragmentTrackKind, TrackFragmentDefaults, resolve_moof_samples},
+    };
+    let fragment = description_fragment(1, None, b"not AVC", true);
+    let (_, raw) = extract_top_level_boxes(&fragment).remove(0);
+    let mut moof = MovieFragmentBox::decode_exact(raw).unwrap();
+    moof.trafs[0].sgpd = essential_groups(0x10001);
+    for traf in &mut moof.trafs {
+        traf.tfhd.default_sample_duration = Some(1);
+    }
+    moof.trafs[1].tfdt.as_mut().unwrap().base_media_decode_time = u64::MAX;
+    let mut video = TrackFragmentDefaults {
+        track_id: 1,
+        timescale: NonZeroU32::new(90_000).unwrap(),
+        edit_shift_ns: 0,
+        next_dts_ticks: Some(7),
+        stsd_entry_count: 2,
+        unsupported_essential_group: None,
+    };
+    let mut audio = TrackFragmentDefaults {
+        track_id: 2,
+        timescale: NonZeroU32::new(48_000).unwrap(),
+        ..video.clone()
+    };
+    assert!(matches!(
+        resolve_moof_samples(&moof, 0, Some(&mut video), Some(&mut audio), &[]),
+        Err(Mp4AdapterError::FragmentLayout(issue)) if issue.track_id == 2
+    ));
+    assert_eq!(
+        (video.next_dts_ticks, audio.next_dts_ticks),
+        (Some(7), Some(7))
+    );
+    moof.trafs[0].sgpd.clear();
+    moof.trafs[1].tfdt.as_mut().unwrap().base_media_decode_time = 0;
+    let samples = resolve_moof_samples(&moof, 0, Some(&mut video), Some(&mut audio), &[]).unwrap();
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].kind, FragmentTrackKind::Audio);
+}
+
 #[test]
 fn trex_selects_startup_metadata_and_configuration_for_every_demuxer() {
     let mut wire = description_init(2);
@@ -679,7 +1107,7 @@ fn one_init_preserves_preroll_when_tracks_arrive_in_separate_fragments() {
     init.truncate(init.len() - raw.len() - 8);
     let mut movie = MovieBox::decode_exact(raw).unwrap();
     movie.tracks[1].edts = Some(EditBox {
-        elst: EditListBox {
+        elst: Some(EditListBox {
             full_header: FullBoxHeader::new(0, 0),
             entries: vec![EditListEntry {
                 segment_duration: 0,
@@ -687,7 +1115,7 @@ fn one_init_preserves_preroll_when_tracks_arrive_in_separate_fragments() {
                 media_rate_integer: 1,
                 media_rate_fraction: 0,
             }],
-        },
+        }),
     });
     init.extend(encode_box(FourCC::MOOV, &movie).unwrap());
     let video = len_prefixed_sample(TEST_IDR_NALU);
@@ -738,7 +1166,7 @@ fn first_fragment_applies_the_edit_on_the_clock_selected_by_tfhd() {
         chnl: None,
     };
     audio.edts = Some(EditBox {
-        elst: EditListBox {
+        elst: Some(EditListBox {
             full_header: FullBoxHeader::new(0, 0),
             entries: vec![EditListEntry {
                 segment_duration: 10,
@@ -746,7 +1174,7 @@ fn first_fragment_applies_the_edit_on_the_clock_selected_by_tfhd() {
                 media_rate_integer: 1,
                 media_rate_fraction: 0,
             }],
-        },
+        }),
     });
     wire.extend(encode_box(FourCC::MOOV, &movie).unwrap());
     for seq in [1, 2] {
@@ -811,6 +1239,7 @@ fn invalid_later_traf_cannot_advance_an_earlier_tracks_clock() {
         edit_shift_ns: 0,
         next_dts_ticks: Some(7),
         stsd_entry_count: 2,
+        unsupported_essential_group: None,
     };
     let mut audio = TrackFragmentDefaults {
         track_id: 2,
@@ -845,6 +1274,7 @@ fn a_lost_fragment_clock_requires_its_own_tfdt_even_with_known_offsets() {
         edit_shift_ns: 0,
         next_dts_ticks: Some(7),
         stsd_entry_count: 2,
+        unsupported_essential_group: None,
     };
     let mut audio = TrackFragmentDefaults {
         track_id: 2,
@@ -910,6 +1340,7 @@ fn an_empty_duration_traf_does_not_move_either_decode_cursor() {
         edit_shift_ns: 0,
         next_dts_ticks: Some(7),
         stsd_entry_count: 2,
+        unsupported_essential_group: None,
     };
     let mut tracks = HashMap::from([(1, video.clone())]);
     assert!(

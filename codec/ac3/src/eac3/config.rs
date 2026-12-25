@@ -13,19 +13,55 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire_transient(reserved)]
-#[wire_transient(reserved_2)]
-#[wire_transient(reserved_3)]
-#[wire_transient(asvc)]
-#[wire_transient(num_dep_sub)]
-#[wire_transient(chan_loc)]
+#[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex F.6.1", semantics = "Annex F.6.2")]
+#[wire_transient(
+    reserved,
+    semantics = "Annex F.6.2.6",
+    doc = "Reserved zero bit following the bitstream identification."
+)]
+#[wire_transient(
+    reserved_2,
+    semantics = "Annex F.6.2.11",
+    doc = "Three reserved zero bits following the LFE indication."
+)]
+#[wire_transient(
+    reserved_3,
+    semantics = "Annex F.6.2.14",
+    doc = "Reserved zero bit in place of the channel location mask when there are no dependent substreams."
+)]
+#[wire_transient(
+    asvc,
+    semantics = "Annex F.6.2.7",
+    doc = "Distinguishes an associated service intended for mixing from a standalone main service."
+)]
+#[wire_transient(
+    num_dep_sub,
+    semantics = "Annex F.6.2.12",
+    doc = "Number of dependent substreams associated with the independent substream."
+)]
+#[wire_transient(
+    chan_loc,
+    semantics = "Annex F.6.2.13",
+    table = "Table F.6.1",
+    doc = "Mask of additional speaker positions beyond the standard 5.1 arrangement carried by dependent substreams."
+)]
 pub struct IndependentSubstream {
+    /// Sampling frequency code of the independent substream.
+    #[wire(semantics = "Annex F.6.2.4")]
     fscod: u8,
+    /// Bitstream identification value of the independent substream.
+    #[wire(semantics = "Annex F.6.2.5")]
     pub bsid: u8,
     #[wire(skip)]
     pub associated_service: bool,
+    /// Audio service mode of the independent substream.
+    #[wire(semantics = "Annex F.6.2.8")]
     pub bsmod: u8,
+    /// Full-bandwidth channel arrangement of the independent substream.
+    #[wire(semantics = "Annex F.6.2.9")]
     acmod: u8,
+    /// Indicates a low-frequency effects channel in the independent substream.
+    #[wire(semantics = "Annex F.6.2.10")]
     pub lfeon: bool,
     #[wire(skip)]
     pub dependent_substreams: u8,
@@ -109,20 +145,37 @@ impl IndependentSubstream {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex F.6.1", semantics = "Annex F.6.2")]
 #[wire(name = "ec3_specific_box")]
-#[wire_scope(fields)]
-#[wire_scope(stream)]
-#[wire_scope(extension)]
-#[wire_transient(num_ind_sub)]
-#[wire_transient(reserved)]
-#[wire_transient(flag_ec3_extension_type_a)]
+#[wire_scope(
+    fields,
+    doc = "Bit-packed data rate, substream count and independent substream descriptions."
+)]
+#[wire_scope(
+    stream,
+    doc = "One independent substream description including its dependent channel locations."
+)]
+#[wire_scope(extension, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", doc = "Extension indicator octet following all independent substream records.")]
+#[wire_transient(
+    num_ind_sub,
+    semantics = "Annex F.6.2.3",
+    doc = "Number of independent substreams minus one."
+)]
+#[wire_transient(reserved, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", doc = "Seven reserved bits preceding the Type A extension flag in the box.")]
+#[wire_transient(flag_ec3_extension_type_a, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", semantics = "Annex C.3.2.2", doc = "Indicates that the audio track carries the Enhanced AC-3 Type A object audio extension.")]
 pub struct Eac3Config {
+    /// Combined bit rate of all substreams in kilobits per second, using the maximum rate for variable-rate coding.
+    #[wire(semantics = "Annex F.6.2.2")]
     data_rate: u16,
     #[wire(skip)]
     streams: Vec<IndependentSubstream>,
     #[wire(skip)]
     extension_flags: Option<u8>,
+    /// Type A decoding complexity expressed as the total object count in the audio metadata.
+    #[wire(direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", semantics = "Annex C.3.2.3")]
     complexity_index_type_a: Option<u8>,
+    /// Additional reserved bytes extending to the end of the EC3SpecificBox.
+    #[wire(semantics = "Annex F.6.2.14")]
     reserved_bytes: Bytes,
 }
 

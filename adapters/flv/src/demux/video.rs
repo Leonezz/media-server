@@ -24,7 +24,7 @@ use crate::errors::{FlvAdapterError, FlvAdapterResult};
 impl FlvDemuxState {
     pub(super) fn decode_video(
         &mut self,
-        dts_ms: u32,
+        dts_ms: u64,
         header: VideoTagHeader,
         body: Bytes,
     ) -> FlvAdapterResult<SmallVec<[MediaFrame; 1]>> {
@@ -93,7 +93,7 @@ impl FlvDemuxState {
 
     fn decode_track(
         &self,
-        dts_ms: u32,
+        dts_ms: u64,
         track_id: u8,
         info: VideoTagHeaderWithoutMultiTrack,
         body: Bytes,
@@ -101,7 +101,7 @@ impl FlvDemuxState {
         let layer_id = self
             .video_tracks
             .select(track_id, info.track_type.is_some())?;
-        let timestamp_nano = timestamp_ns(dts_ms, info.timestamp_nano);
+        let timestamp_nano = timestamp_ns(dts_ms, info.timestamp_nano)?;
         let codec_id = info.codec_id;
         match info.packet_type {
             VideoPacketType::SequenceStart => {

@@ -211,101 +211,51 @@ impl InspectByteReader {
         }
     }
 
-    fn read_uleb128(&mut self, field: FieldSpec, max_bytes: usize) -> WireCodecResult<u64> {
-        let desc = field.descriptor();
+    fn read_mapped_varint<T: InspectLabel, E: From<WireCodecError> + fmt::Display>(
+        &mut self,
+        field: FieldSpec,
+        coding: BitCoding,
+        read: impl FnOnce(&mut ByteReader<&[u8]>) -> WireCodecResult<u64>,
+        map: impl FnOnce(u64) -> Result<T, E>,
+    ) -> Result<T, E> {
         let start = self.pos;
-        let mut r = ByteReader::from_slice(&self.root[self.pos..self.limit]);
-        let before = r.remaining();
-        match r.read_uleb128_bounded(max_bytes) {
-            Ok(val) => {
-                let consumed = before - r.remaining();
-                self.pos += consumed;
-                let bits = (consumed * 8) as u32;
-                self.logical_bits += bits;
-                if !self.silent {
-                    let span = BitSpan::from_byte_range(start, self.pos);
-                    self.builder.push_node(
-                        desc,
-                        None,
-                        span,
-                        BitCoding::Leb128,
-                        SyntaxValue::UInt(val),
-                        None,
-                        NodeStatus::Ok,
-                    );
-                }
-                Ok(val)
-            }
-            Err(err) => {
-                let consumed = before - r.remaining();
-                let end = match err {
-                    WireCodecError::UnexpectedEof { .. } => self.limit,
-                    _ => start + consumed,
+        let mut reader = ByteReader::from_slice(&self.root[start..self.limit]);
+        let raw = read(&mut reader);
+        // The plain reader owns progress. ULEB128 consumes each group whereas
+        // VI64 and QUIC commit only after the complete integer is available.
+        self.pos = self.limit - reader.remaining();
+        self.logical_bits += ((self.pos - start) * 8) as u32;
+        let val = raw.map_err(|err| {
+            if !self.silent {
+                let (end, status) = match err {
+                    WireCodecError::UnexpectedEof { .. } => (self.limit, NodeStatus::Truncated),
+                    _ => (self.pos, NodeStatus::Invalid),
                 };
-                self.pos = end;
-                self.logical_bits += ((end - start) * 8) as u32;
-                if !self.silent {
-                    let status = match err {
-                        WireCodecError::UnexpectedEof { .. } => NodeStatus::Truncated,
-                        _ => NodeStatus::Invalid,
-                    };
-                    let span = BitSpan::from_byte_range(start, end);
-                    let id = self.builder.push_node(
-                        desc,
-                        None,
-                        span,
-                        BitCoding::Leb128,
-                        SyntaxValue::Incomplete,
-                        None,
-                        status,
-                    );
-                    self.builder.push_diagnostic(id, span, err.to_string());
-                }
-                Err(err)
+                let span = BitSpan::from_byte_range(start, end);
+                let id = self.builder.push_node(
+                    field.descriptor(),
+                    None,
+                    span,
+                    coding,
+                    SyntaxValue::Incomplete,
+                    None,
+                    status,
+                );
+                self.builder.push_diagnostic(id, span, err.to_string());
             }
+            E::from(err)
+        })?;
+        let result = map(val);
+        if self.silent {
+            return result;
         }
-    }
-
-    fn read_quic_varint(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
-        let desc = field.descriptor();
-        let start = self.pos;
-        let r = ByteReader::from_slice(&self.root[self.pos..self.limit]);
-        match r.peek_quic_varint() {
-            Ok((val, len)) => {
-                self.pos += len;
-                self.logical_bits += (len * 8) as u32;
-                if !self.silent {
-                    let span = BitSpan::from_byte_range(start, self.pos);
-                    self.builder.push_node(
-                        desc,
-                        None,
-                        span,
-                        BitCoding::QuicVarInt,
-                        SyntaxValue::UInt(val),
-                        None,
-                        NodeStatus::Ok,
-                    );
-                }
-                Ok(val)
-            }
-            Err(err) => {
-                // Record the attempted range but leave the cursor uncommitted.
-                if !self.silent {
-                    let span = BitSpan::from_byte_range(start, self.limit);
-                    let id = self.builder.push_node(
-                        desc,
-                        None,
-                        span,
-                        BitCoding::QuicVarInt,
-                        SyntaxValue::Incomplete,
-                        None,
-                        NodeStatus::Truncated,
-                    );
-                    self.builder.push_diagnostic(id, span, err.to_string());
-                }
-                Err(err)
-            }
-        }
+        self.builder.push_mapped(
+            field,
+            BitSpan::from_byte_range(start, self.pos),
+            coding,
+            SyntaxValue::UInt(val),
+            result,
+        )
     }
 
     fn run_scope<T, E: fmt::Display>(
@@ -429,7 +379,7 @@ impl InspectByteReader {
         decode_entry: &F,
     ) -> Option<TableWindow>
     where
-        F: Fn(&mut Self, u32) -> Result<T, E>,
+        F: Fn(&mut Self, u32, Option<&T>) -> Result<T, E>,
     {
         let start_pos = self.pos;
         let options = Arc::clone(&self.options);
@@ -438,11 +388,13 @@ impl InspectByteReader {
             let saved_logical = self.logical_bits;
             self.silent = true;
             let mut hit = None;
+            let mut previous = None;
             for idx in 0..count {
                 let e_start = self.pos;
-                if decode_entry(self, idx as u32).is_err() {
+                let Ok(value) = decode_entry(self, idx as u32, previous.as_ref()) else {
                     break;
-                }
+                };
+                previous = Some(value);
                 let e_end = self.pos;
                 if e_start <= byte_offset && byte_offset < e_end {
                     hit = Some(idx);
@@ -539,7 +491,7 @@ impl InspectByteReader {
         decode_entry: &F,
     ) -> Result<(), E>
     where
-        F: Fn(&mut Self, u32) -> Result<T, E>,
+        F: Fn(&mut Self, u32, Option<&T>) -> Result<T, E>,
     {
         let mut omitted_start = range_start;
         let mut omitted_start_byte = self.pos;
@@ -547,7 +499,7 @@ impl InspectByteReader {
             let entry_start_pos = self.pos;
             let entry_start_logical = self.logical_bits;
             self.silent = true;
-            let res = decode_entry(self, idx as u32);
+            let res = decode_entry(self, idx as u32, out.last());
             self.silent = false;
             match res {
                 Ok(value) => out.push(value),
@@ -563,7 +515,7 @@ impl InspectByteReader {
                             BitSpan::from_byte_range(omitted_start_byte, entry_start_pos),
                         );
                     }
-                    let traced_value = decode_entry(self, idx as u32)?;
+                    let traced_value = decode_entry(self, idx as u32, out.last())?;
                     out.push(traced_value);
                     omitted_start = idx + 1;
                     omitted_start_byte = self.pos;

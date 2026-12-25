@@ -39,6 +39,30 @@ fn mp3(header: [u8; 4], len: usize) -> Vec<u8> {
 }
 
 #[test]
+fn signed_tag_times_preserve_raw_ticks_and_offsets_across_zero() {
+    let frame = mp3([0xff, 0xfb, 0xa4, 0x44], 480);
+    let raw = 0xffff_fffe;
+    let data = file(&[tag(raw, &[b"\x20", &frame, &frame])]);
+    let session = Inputs::from_bytes("negative.flv", data, None).unwrap();
+    assert_eq!(session.packets[0].arrival_us, -2_000);
+    assert_eq!(session.frames[0].dts_ms, -2);
+    assert_eq!(session.frames[1].dts_ms, 22);
+    let start = session.frame_time(FrameId(0)).unwrap();
+    assert_eq!(start.ticks, u64::from(raw));
+    assert_eq!(start.micros(), -2_000);
+    assert_eq!(session.frame_time(FrameId(1)).unwrap().micros(), 22_000);
+
+    let data = file(&[tag(
+        raw,
+        &[b"\x97\x02\x07\xa1\x20\x01ac-3", SURROUND, SURROUND],
+    )]);
+    let session = Inputs::from_bytes("modex.flv", data, None).unwrap();
+    assert_eq!(session.packets[0].arrival_us, -1_500);
+    assert_eq!(session.frame_time(FrameId(0)).unwrap().micros(), -1_500);
+    assert_eq!(session.frame_time(FrameId(1)).unwrap().micros(), 30_500);
+}
+
+#[test]
 fn legacy_and_enhanced_mp3_share_the_physical_tag_and_the_sample_clock() {
     let a = mp3([0xff, 0xfb, 0xa4, 0x44], 480);
     let b = mp3([0xff, 0xfb, 0x96, 0x04], 385);

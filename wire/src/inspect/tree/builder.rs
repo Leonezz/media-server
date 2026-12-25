@@ -169,6 +169,47 @@ impl SyntaxTreeBuilder {
         }
     }
 
+    /// A cross-field constraint may only become known after a child scope
+    /// closed. Match the actual token, not the last occurrence of its name.
+    pub(in crate::inspect) fn invalidate_text_at(
+        &mut self,
+        field: FieldSpec,
+        start: BitPos,
+        error: &impl fmt::Display,
+    ) {
+        let Some(parent) = self.current_parent() else {
+            return;
+        };
+        let Some(node) = self.tree.nodes[parent.index() + 1..]
+            .iter_mut()
+            .rev()
+            .find(|node| {
+                node.span.start == start
+                    && node.coding == BitCoding::Text
+                    && std::ptr::eq(node.desc, field.descriptor())
+            })
+        else {
+            // An omitted node must never redirect a diagnostic to another field.
+            return;
+        };
+        if node.status == NodeStatus::Ok {
+            node.status = NodeStatus::Invalid;
+            let (id, span) = (node.id, node.span);
+            // Closed scopes will not see the later error unwind.
+            let mut ancestor = node.parent;
+            while let Some(id) = ancestor
+                && id != parent
+            {
+                let scope = &mut self.tree.nodes[id.index()];
+                if scope.status == NodeStatus::Ok {
+                    scope.status = NodeStatus::Invalid;
+                }
+                ancestor = scope.parent;
+            }
+            self.push_diagnostic(id, span, error.to_string());
+        }
+    }
+
     #[inline]
     fn current_depth(&self) -> u16 {
         self.scope_stack.len() as u16
@@ -564,7 +605,9 @@ mod tests {
         role: super::super::FieldRole::Scope,
         display: super::super::DisplayHint::Default,
         unit: None,
-        doc: None,
+        key: "test/test@1",
+        semantics: &crate::Semantics::NONE,
+        owner: None,
     };
 
     #[test]

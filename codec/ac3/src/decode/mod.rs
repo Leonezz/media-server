@@ -311,10 +311,33 @@ impl Pending<'_> {
     }
 }
 
+/// Decoded AC-3 sync frame body layout covering BSI, six sequential audio blocks, and auxiliary data bits.
 #[derive(WireSchema)]
-#[wire_scope(bits)]
-#[wire_scope(audblk)]
-#[wire_scope(fill)]
+#[wire(
+    id = "frame",
+    spec = media_standards::ETSI_TS_102_366_V141,
+    syntax = "4.3",
+    semantics = "4.4"
+)]
+#[wire_scope(
+    bits,
+    local,
+    doc = "Frame body between the six-byte header and crc2, in most-significant-bit order."
+)]
+#[wire_scope(
+    audblk,
+    doc = "One 256-sample audio block in coding order. AC-3 has six blocks per frame and Enhanced AC-3 signals the block count.",
+    syntax = "4.3.3",
+    semantics = "4.4.3",
+    syntax = "Annex E.1.2.4",
+    semantics = "Annex E.1.3.3"
+)]
+#[wire_scope(
+    fill,
+    doc = "Partition of unused padding bits between the end of audblk[5] and the start of user auxiliary data (or auxdatae when auxdatae is clear).",
+    syntax = "4.3.4",
+    semantics = "4.4.4"
+)]
 struct Syntax;
 
 impl WireDecodeWith<Pending<'_>> for DecodedPcm<Ac3Frame> {

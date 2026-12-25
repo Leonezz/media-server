@@ -15,10 +15,35 @@ pub enum NalPlacement {
 }
 
 #[derive(WireSchema)]
-#[wire(name = "annex_b")]
-#[wire_transient(start_code, hex)]
-#[wire_transient(payload)]
-#[wire_transient(trailing_zero_8bits)]
+#[wire(
+    name = "annex_b",
+    doc = "Byte-stream NAL unit framing (Annex B) shared by AVC and HEVC.",
+    spec = media_standards::H264_V15,
+    syntax = "Annex B.1.1",
+    semantics = "Annex B.1.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex B.2.1", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = semantics)
+)]
+#[wire_transient(
+    start_code,
+    hex,
+    doc = "3-byte (0x000001) or 4-byte (0x00000001) Annex B start code prefix.",
+    note = "Optional leading zero_byte followed by start_code_prefix_one_3bytes (0x000001)."
+)]
+#[wire_transient(
+    payload,
+    doc = "Escaped NAL unit bytes (EBSP) excluding the start code and trailing zero bytes.",
+    note = "Must be non-empty; parsed by the codec-specific AVC or HEVC NAL unit grammar.",
+    reference(spec = media_standards::H264_V15, clause = "7.3.1", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "7.3.1.1", role = syntax)
+)]
+#[wire_transient(
+    trailing_zero_8bits,
+    doc = "Zero-valued padding bytes following the NAL unit before the next start code or end of stream.",
+    note = "Each byte must be 0x00.",
+    constraint = "Annex B.1.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = constraint)
+)]
 pub struct AnnexB;
 
 impl AnnexB {

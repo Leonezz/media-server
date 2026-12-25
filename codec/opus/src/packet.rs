@@ -161,24 +161,120 @@ impl OpusPacketSummary {
 
 /// Zero-copy parsed RFC 6716 Opus packet containing `1..=48` sub-frames and explicit [`OpusFramePacking`].
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "opus_packet")]
-#[wire_scope(toc)]
-#[wire_scope(code3_header)]
-#[wire_scope(code3_payload)]
-#[wire_scope(frame_length_entry)]
-#[wire_transient(frame_length, unit = "bytes")]
-#[wire_transient(frame_length_b1)]
-#[wire_transient(frame_length_b2)]
-#[wire_computed(frame_length_decoded, unit = "bytes")]
-#[wire_transient(vbr)]
-#[wire_transient(padding_flag)]
-#[wire_transient(frame_count)]
-#[wire_transient(padding_len_indicator)]
-#[wire_transient(padding_bytes)]
+#[wire(
+    name = "opus_packet",
+    doc = "Opus packet carrying 1..=48 coded frames under Code 0..=3 framing.",
+    spec = media_standards::RFC6716,
+    syntax = "3.2",
+    semantics = "3.2",
+    reference(spec = media_standards::RFC6716, clause = "Appendix B", role = syntax),
+    reference(spec = media_standards::RFC8251, clause = "4", role = semantics)
+)]
+#[wire_scope(
+    toc,
+    doc = "1-byte Opus Table of Contents header signaling config, stereo flag, and frame count code.",
+    syntax = "3.1",
+    semantics = "3.1"
+)]
+#[wire_scope(
+    code3_header,
+    doc = "Code 3 frame count byte packing the VBR flag, padding flag, and 6-bit frame count M.",
+    syntax = "3.2.5",
+    semantics = "3.2.5"
+)]
+#[wire_scope(
+    code3_payload,
+    doc = "Code 3 frame length table (for VBR or self-delimited CBR) and coded audio frames.",
+    syntax = "3.2.5",
+    semantics = "3.2.5",
+    reference(spec = media_standards::RFC6716, clause = "Appendix B", role = syntax)
+)]
+#[wire_scope(
+    frame_length_entry,
+    doc = "1- or 2-byte coded frame length entry.",
+    syntax = "3.2.1",
+    semantics = "3.2.1"
+)]
+#[wire_transient(
+    frame_length,
+    unit = "bytes",
+    doc = "Single-byte coded frame length (0..=251 bytes).",
+    note = "0 indicates DTX or missing frame data; values >= 252 select 2-byte length coding.",
+    syntax = "3.2.1",
+    semantics = "3.2.1"
+)]
+#[wire_transient(
+    frame_length_b1,
+    doc = "First byte of a 2-byte frame length code (252..=255).",
+    note = "Contributes b1 to the decoded length b1 + 4 * b2.",
+    syntax = "3.2.1",
+    constraint = "3.2.1"
+)]
+#[wire_transient(
+    frame_length_b2,
+    doc = "Second byte of a 2-byte frame length code (0..=255).",
+    note = "Contributes 4 * b2 to the decoded length b1 + 4 * b2 (maximum 1275 bytes).",
+    syntax = "3.2.1",
+    constraint = "3.2.1"
+)]
+#[wire_computed(
+    frame_length_decoded,
+    unit = "bytes",
+    doc = "Decoded frame byte length computed as frame_length_b1 + 4 * frame_length_b2.",
+    note = "Derived from frame_length_b1 and frame_length_b2 (range 252..=1275 bytes); occupies zero wire bits.",
+    semantics = "3.2.1",
+    constraint = "3.2.1"
+)]
+#[wire_transient(
+    vbr,
+    doc = "Code 3 variable-bitrate flag (0 = CBR equal frame sizes, 1 = VBR explicit lengths).",
+    syntax = "3.2.5",
+    semantics = "3.2.5"
+)]
+#[wire_transient(
+    padding_flag,
+    doc = "Code 3 padding presence flag (1 = padding length indicators and trailing padding follow).",
+    syntax = "3.2.5",
+    semantics = "3.2.5",
+    reference(spec = media_standards::RFC8251, clause = "4", role = semantics)
+)]
+#[wire_transient(
+    frame_count,
+    unit = "frames",
+    doc = "6-bit Code 3 frame count M.",
+    note = "Must be in 1..=48 and total packet duration (M * frame_duration) must not exceed 120 ms (5760 samples at 48 kHz).",
+    syntax = "3.2.5",
+    constraint = "3.2.5"
+)]
+#[wire_transient(
+    padding_len_indicator,
+    unit = "bytes",
+    doc = "Code 3 padding length indicator byte; 255 adds 254 padding bytes and continues to another indicator byte.",
+    note = "Final indicator below 255 adds its literal value; total padding must not exceed remaining packet bytes.",
+    syntax = "3.2.5",
+    semantics = "3.2.5",
+    reference(spec = media_standards::RFC8251, clause = "4", role = constraint)
+)]
+#[wire_transient(
+    padding_bytes,
+    doc = "Trailing Opus-layer padding bytes at the end of a Code 3 packet.",
+    note = "Ignored by decoders; must be zero-filled by encoders.",
+    syntax = "3.2.5",
+    semantics = "3.2.5",
+    reference(spec = media_standards::RFC8251, clause = "4", role = semantics)
+)]
 pub struct OpusPacket {
+    /// 5-bit TOC configuration index selecting coding mode, audio bandwidth, and frame duration.
+    #[wire(syntax = "3.1", table = "Table 2")]
     pub config: OpusTocConfig,
+    /// 1-bit TOC stereo flag selecting mono (0) or stereo (1) for this elementary stream.
+    #[wire(syntax = "3.1", semantics = "3.1")]
     pub channel_mode: OpusChannelMode,
+    /// Packet frame-packing mode (Code 0..=3, CBR/VBR, and optional Code 3 padding length).
+    #[wire(syntax = "3.2", semantics = "3.2")]
     pub packing: OpusFramePacking,
+    /// Coded Opus audio frame payloads (0..=1275 bytes each; 0 bytes signals DTX/missing audio).
+    #[wire(syntax = "3.2", constraint = "3.2.1")]
     pub frames: Vec<Bytes>,
 }
 

@@ -1,6 +1,282 @@
 use super::*;
 
 #[test]
+fn preferred_layer_matches_ids_across_sets_before_any_base_url_alias() {
+    let url = Url::parse("https://example.org/vod.mpd").unwrap();
+    let mpd = r#"<MPD profiles="vod" minBufferTime="PT1S" mediaPresentationDuration="PT3S">
+      <Period><SegmentTemplate duration="1" media="$RepresentationID$-$Number$.m4s"/>
+        <AdaptationSet contentType="video"><Representation id="legacy" bandwidth="100"/></AdaptationSet>
+        <AdaptationSet contentType="video"><Representation id="other" bandwidth="300">
+          <BaseURL>players/main/</BaseURL>
+        </Representation></AdaptationSet>
+        <AdaptationSet contentType="video"><Representation id="main" bandwidth="200"/></AdaptationSet>
+      </Period></MPD>"#;
+    for alias in ["players/main/", "layers/main/", "main"] {
+        let xml = mpd.replace("players/main/", alias);
+        let mut engine = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("main".into()),
+            Default::default(),
+        )
+        .with_require_complete(true);
+        engine.schedule_manifest_at(&url, &xml, 0).unwrap();
+        take_segment(&mut engine, "/main-1.m4s");
+        assert!(engine.set_preferred_layer(None).unwrap());
+        take_segment(&mut engine, "/legacy-2.m4s");
+        assert!(engine.set_preferred_layer(Some("main".into())).unwrap());
+        take_segment(&mut engine, "/main-3.m4s");
+        assert_eq!(engine.next_action().unwrap(), DashAction::Finished);
+    }
+}
+
+#[test]
+fn preferred_layer_only_matches_complete_layer_path_segments() {
+    let url = Url::parse("https://example.org/vod.mpd").unwrap();
+    for (base, expected) in [
+        ("players/main/", "/legacy-1.m4s"),
+        ("layers/mainland/", "/legacy-1.m4s"),
+        ("https://layers/main/", "/legacy-1.m4s"),
+        ("//layers/main/", "/legacy-1.m4s"),
+        ("other/?next=/layers/main/", "/legacy-1.m4s"),
+        ("other/#/layers/main/", "/legacy-1.m4s"),
+        ("main", "/other-1.m4s"),
+        ("layers/main/", "/layers/main/other-1.m4s"),
+        (
+            "https://cdn.example.org/live/layers/main/instances/2/",
+            "/live/layers/main/instances/2/other-1.m4s",
+        ),
+    ] {
+        let xml = format!(
+            r#"<MPD profiles="vod" minBufferTime="PT1S" mediaPresentationDuration="PT1S">
+              <Period><SegmentTemplate duration="1" media="$RepresentationID$-$Number$.m4s"/>
+                <AdaptationSet contentType="video"><Representation id="legacy" bandwidth="100"/></AdaptationSet>
+                <AdaptationSet contentType="video"><Representation id="other" bandwidth="300">
+                  <BaseURL>{base}</BaseURL>
+                </Representation></AdaptationSet>
+              </Period></MPD>"#
+        );
+        let mut engine = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("main".into()),
+            Default::default(),
+        );
+        engine.schedule_manifest_at(&url, &xml, 0).unwrap();
+        take_segment(&mut engine, expected);
+    }
+}
+
+#[test]
+fn automatic_selection_skips_unsupported_templates_and_rejected_switches_keep_the_queue() {
+    let url = Url::parse("https://example.org/vod.mpd").unwrap();
+    let xml = r#"<MPD profiles="vod" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
+      <Period>
+        <AdaptationSet contentType="video">
+          <Representation id="file" bandwidth="500"><BaseURL>file.mp4</BaseURL></Representation>
+          <Representation id="one" bandwidth="400"><SegmentTemplate media="one.m4s"/></Representation>
+        </AdaptationSet>
+        <AdaptationSet contentType="video">
+          <SegmentTemplate duration="1"/>
+          <Representation id="missing" bandwidth="300"/>
+          <Representation id="main" bandwidth="200"><SegmentTemplate media="main-$Number$.m4s"/></Representation>
+        </AdaptationSet>
+      </Period></MPD>"#;
+    let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    engine.schedule_manifest_at(&url, xml, 0).unwrap();
+    take_segment(&mut engine, "/main-1.m4s");
+    let queue = engine.queue.clone();
+    for (id, code) in [
+        ("file", "dash.missing_template"),
+        ("one", "dash.unsupported_single_segment"),
+        ("missing", "dash.missing_media_url"),
+    ] {
+        let error = engine.set_preferred_layer(Some(id.into())).unwrap_err();
+        assert_eq!(error.diagnostic().unwrap().code(), code);
+        assert_eq!(engine.queue, queue);
+        assert!(engine.preferred_layer.is_none());
+    }
+    take_segment(&mut engine, "/main-2.m4s");
+    assert_eq!(engine.next_action().unwrap(), DashAction::Finished);
+}
+
+#[test]
+fn an_untimed_live_window_can_wait_but_cannot_finish_as_empty_static_media() {
+    let url = Url::parse("https://example.org/live.mpd").unwrap();
+    let xml = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
+      <Period id="p0"><AdaptationSet contentType="video">
+        <Representation id="zero" bandwidth="200"><SegmentTemplate duration="0" media="zero-$Number$.m4s"/></Representation>
+        <Representation id="main" bandwidth="100"><SegmentTemplate media="v-$Number$.m4s"/></Representation>
+      </AdaptationSet></Period></MPD>"#;
+    let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    engine.schedule_manifest_at(&url, xml, 0).unwrap();
+    assert!(matches!(
+        engine.next_action().unwrap(),
+        DashAction::WaitThenReload { .. }
+    ));
+    let final_mpd = xml.replace(
+        r#"type="dynamic""#,
+        r#"type="static" mediaPresentationDuration="PT1S""#,
+    );
+    assert!(matches!(
+        engine.schedule_manifest_at(&url, &final_mpd, 0),
+        Err(DashClientError::UnsupportedSingleSegment)
+    ));
+    assert!(!engine.static_seen);
+    let published = final_mpd.replace(r#"media="v-"#, r#"duration="1" media="v-"#);
+    engine.schedule_manifest_at(&url, &published, 0).unwrap();
+    take_segment(&mut engine, "/v-1.m4s");
+    assert_eq!(engine.next_action().unwrap(), DashAction::Finished);
+}
+
+#[test]
+fn sequence_timing_is_checked_on_the_effective_layer_before_any_requests() {
+    use dash_formats::errors::DashFormatError;
+
+    let url = Url::parse("https://example.org/vod.mpd").unwrap();
+    for (timing, name) in [
+        (r#"duration="2" k="2"/>"#, "SegmentTemplate@k"),
+        (
+            r#"duration="2" k="1" endSubNumber="0"/>"#,
+            "SegmentTemplate@endSubNumber",
+        ),
+        (
+            r#"duration="2" endNumber="3"/>"#,
+            "SegmentTemplate@endNumber",
+        ),
+        (
+            r#"><SegmentTimeline><S d="2" k="2"/></SegmentTimeline></SegmentTemplate>"#,
+            "S@k",
+        ),
+        (
+            r#"><SegmentTimeline><S d="2" n="3"/></SegmentTimeline></SegmentTemplate>"#,
+            "S@n",
+        ),
+        (
+            r#"><SegmentTimeline><Pattern id="7"><P d="2"/></Pattern><S p="7" pE="0"/></SegmentTimeline></SegmentTemplate>"#,
+            "S@p",
+        ),
+        (
+            r#"><SegmentTimeline><Pattern id="7"><P d="1" r="1"/></Pattern><S ssp="7"/></SegmentTimeline></SegmentTemplate>"#,
+            "S@ssp",
+        ),
+    ] {
+        let xml = format!(
+            r#"<MPD profiles="p" minBufferTime="PT1S" mediaPresentationDuration="PT4S">
+          <Period><SegmentTemplate media="$RepresentationID$-$Number$.m4s"/>
+            <AdaptationSet contentType="video">
+              <Representation id="low" bandwidth="100"><SegmentTemplate duration="1" k="1"/></Representation>
+              <Representation id="high" bandwidth="200"><SegmentTemplate {timing}</Representation>
+            </AdaptationSet>
+          </Period></MPD>"#
+        );
+        let mut explicit = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("high".into()),
+            Default::default(),
+        )
+        .with_require_complete(true);
+        let error = explicit.schedule_manifest_at(&url, &xml, 0).unwrap_err();
+        assert!(matches!(error, DashClientError::DashFormat(_)));
+        let attribute = format!("{}=\"", name.split_once('@').unwrap().1);
+        let start = xml.rfind(&attribute).unwrap() + attribute.len();
+        assert!(
+            matches!(
+                yams_diagnostics::find_source::<DashFormatError>(&error),
+                Some(DashFormatError::UnsupportedTimelineAttribute { name: field, byte_offset })
+                    if *field == name && *byte_offset == Some(start)
+            ),
+            "{error:?}"
+        );
+        assert!(explicit.queue.is_empty() && explicit.last_mpd.is_none());
+
+        for preferred in [None, Some("low".into())] {
+            let mut e = DashPullEngine::new(
+                DashPullMode::StandardSegments,
+                preferred,
+                Default::default(),
+            )
+            .with_require_complete(true);
+            e.schedule_manifest_at(&url, &xml, 0).unwrap();
+            take_segment(&mut e, "/low-1.m4s");
+            let retained = e.queue.clone();
+            assert!(matches!(
+                e.set_preferred_layer(Some("high".into())),
+                Err(DashClientError::DashFormat(_))
+            ));
+            assert_eq!(e.queue, retained);
+            for n in 2..=4 {
+                take_segment(&mut e, &format!("/low-{n}.m4s"));
+            }
+            assert_eq!(e.next_action().unwrap(), DashAction::Finished);
+        }
+    }
+}
+
+#[test]
+fn auto_selection_checks_inherited_timing_across_sets_and_reload() {
+    let url = Url::parse("https://example.org/live.mpd").unwrap();
+    let xml = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
+      <Period id="p0"><SegmentTemplate media="$RepresentationID$-$Number$.m4s">
+        <SegmentTimeline><S d="2" k="2"/></SegmentTimeline>
+      </SegmentTemplate>
+      <AdaptationSet contentType="video"><Representation id="ssr" bandwidth="500"/></AdaptationSet>
+      <AdaptationSet contentType="video">
+        <Representation id="another-ssr" bandwidth="400"/>
+        <Representation id="main" bandwidth="300">
+          <SegmentTemplate><SegmentTimeline><S d="1" r="1"/></SegmentTimeline></SegmentTemplate>
+        </Representation>
+      </AdaptationSet>
+      <AdaptationSet contentType="audio">
+        <Representation id="ssr-audio" bandwidth="150"/>
+        <Representation id="audio" bandwidth="100">
+          <SegmentTemplate><SegmentTimeline><S d="1" r="1"/></SegmentTimeline></SegmentTemplate>
+        </Representation>
+      </AdaptationSet>
+      </Period></MPD>"#;
+    let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    engine.schedule_manifest_at(&url, xml, 2500).unwrap();
+    take_segment(&mut engine, "/main-1.m4s");
+    take_segment(&mut engine, "/audio-1.m4s");
+    let next = xml.replace(r#"r="1""#, r#"r="2""#);
+    engine.schedule_manifest_at(&url, &next, 3500).unwrap();
+    for n in 2..=3 {
+        take_segment(&mut engine, &format!("/main-{n}.m4s"));
+        take_segment(&mut engine, &format!("/audio-{n}.m4s"));
+    }
+    assert_eq!(engine.segments_skipped(), 0);
+    assert!(matches!(
+        engine.next_action().unwrap(),
+        DashAction::WaitThenReload { .. }
+    ));
+}
+
+#[test]
+fn explicit_unit_sequence_overrides_inherited_size_without_hiding_an_unsupported_video() {
+    let url = Url::parse("https://example.org/vod.mpd").unwrap();
+    let xml = r#"<MPD profiles="vod" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
+        <Period><SegmentTemplate duration="1" media="$RepresentationID$-$Number$.m4s"/>
+          <AdaptationSet contentType="video"><SegmentTemplate k="2"/>
+            <Representation id="ssr" bandwidth="200"/>
+            <Representation id="plain" bandwidth="100"><SegmentTemplate k="1"/></Representation>
+          </AdaptationSet>
+          <AdaptationSet contentType="audio"><Representation id="audio" bandwidth="100"/></AdaptationSet>
+        </Period></MPD>"#;
+    let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    let unavailable = xml.replace(r#"<SegmentTemplate k="1"/>"#, "");
+    assert!(matches!(
+        engine.schedule_manifest_at(&url, &unavailable, 0),
+        Err(DashClientError::DashFormat(_))
+    ));
+    assert!(engine.queue.is_empty());
+    engine.schedule_manifest_at(&url, xml, 0).unwrap();
+    take_segment(&mut engine, "/plain-1.m4s");
+    take_segment(&mut engine, "/audio-1.m4s");
+}
+
+#[test]
 fn a_live_candidate_is_rechecked_against_the_reloaded_manifest() {
     let url = Url::parse("https://example.org/live.mpd").unwrap();
     let mpd = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
@@ -46,6 +322,11 @@ fn a_live_candidate_is_rechecked_against_the_reloaded_manifest() {
         mpd.replace(
             r#"startNumber="1">
             <SegmentTimeline><S t="0" d="1" r="1"/>"#,
+            r#"startNumber="1"><SegmentTimeline><S t="0" d="2" k="2"/>"#,
+        ),
+        mpd.replace(
+            r#"startNumber="1">
+            <SegmentTimeline><S t="0" d="1" r="1"/>"#,
             r#"startNumber="5"><SegmentTimeline><S t="4" d="1" r="1"/>"#,
         ),
         mpd.replace(
@@ -79,10 +360,14 @@ fn a_live_candidate_is_rechecked_against_the_reloaded_manifest() {
     let output = logs.contents();
     assert_eq!(
         output.matches("segmented.layer_fallback").count(),
-        3,
+        4,
         "{output}"
     );
     assert_eq!(output.matches("code=\"dash.missing_segment\"").count(), 2);
+    assert!(
+        output.contains("dash.unsupported_timeline_attribute"),
+        "{output}"
+    );
     assert!(output.contains("dash.refresh") && output.contains("dash.invalid_url"));
     assert!(!output.contains("PRIVATE"));
 }
@@ -297,16 +582,14 @@ fn multi_aset_live_join_aligns_audio_to_primary_pts_and_delayed_audio_startup() 
           <Representation id="v" bandwidth="1000"/>
         </AdaptationSet>
         <AdaptationSet contentType="audio">
-          <SegmentTemplate timescale="1000" startNumber="1" media="a-$Number$.m4s">
-            <SegmentTimeline/>
-          </SegmentTemplate>
+          <SegmentTemplate timescale="1000" startNumber="1" media="a-$Number$.m4s"/>
           <Representation id="a" bandwidth="128"/>
         </AdaptationSet>
       </Period>
     </MPD>"#;
     let mpd_a_ready = mpd_a_empty.replace(
-        "<SegmentTimeline/>",
-        r#"<SegmentTimeline><S t="0" d="1000" r="2"/></SegmentTimeline>"#,
+        r#"media="a-$Number$.m4s"/>"#,
+        r#"media="a-$Number$.m4s"><SegmentTimeline><S t="0" d="1000" r="2"/></SegmentTimeline></SegmentTemplate>"#,
     );
     let mut e1 = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
         .with_require_complete(true);
@@ -339,7 +622,7 @@ fn multi_aset_live_join_aligns_audio_to_primary_pts_and_delayed_audio_startup() 
     take_segment(&mut e2, "/a-5.m4s");
     take_segment(&mut e2, "/v-20.m4s");
 
-    // 3. Without AST, pre-announced `p1` with video `<S>` but empty audio `<SegmentTimeline/>`
+    // 3. Without AST, pre-announced p1 with video but no audio timeline
     //    does NOT prematurely close `p0` until `p1` audio also publishes!
     let no_ast_p1_half = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
       <Period id="p0">
@@ -364,9 +647,7 @@ fn multi_aset_live_join_aligns_audio_to_primary_pts_and_delayed_audio_startup() 
           <Representation id="v" bandwidth="1000"/>
         </AdaptationSet>
         <AdaptationSet contentType="audio">
-          <SegmentTemplate timescale="1000" startNumber="1" media="a1-$Number$.m4s">
-            <SegmentTimeline/>
-          </SegmentTemplate>
+          <SegmentTemplate timescale="1000" startNumber="1" media="a1-$Number$.m4s"/>
           <Representation id="a" bandwidth="128"/>
         </AdaptationSet>
       </Period>

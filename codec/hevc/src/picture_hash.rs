@@ -3,18 +3,68 @@
 //! guessing an active SPS. Reconstruction checks the actual component count.
 
 use codec_h26x::{SeiPayload, SeiReader, SeiRemainder};
-use wire_codec::{BitCursor, SyntaxTree, WireCodecError, WireCodecResult, WireSchema};
+use wire_codec::{
+    BitCursor, InspectLabel, SyntaxTree, WireCodecError, WireCodecResult, WireSchema,
+};
 
 const TYPE: u32 = 132;
 
+#[derive(InspectLabel)]
+#[inspect(table = "hevc.hash_type", spec = media_standards::H265_V10, clause = "Annex D.3.20")]
+enum HashType {
+    /// MD5 digest of the decoded component.
+    #[inspect(value = 0, label = "MD5")]
+    Md5,
+    /// Cyclic redundancy check of the decoded component.
+    #[inspect(value = 1, label = "CRC")]
+    Crc,
+    /// Position-dependent checksum of the decoded component.
+    #[inspect(value = 2)]
+    Checksum,
+    /// Method reserved for future use.
+    #[inspect(range = 3..=255, status = reserved)]
+    Reserved(u8),
+}
+
+impl From<u8> for HashType {
+    fn from(value: u8) -> Self {
+        match value {
+            0 => Self::Md5,
+            1 => Self::Crc,
+            2 => Self::Checksum,
+            _ => Self::Reserved(value),
+        }
+    }
+}
+
 #[derive(WireSchema)]
-#[wire(name = "decoded_picture_hash")]
-#[wire_transient(hash_type)]
-#[wire_scope(component)]
-#[wire_scope(picture_md5)]
-#[wire_transient(byte, hex)]
-#[wire_transient(picture_crc, hex)]
-#[wire_transient(picture_checksum, hex)]
+#[wire(
+    name = "decoded_picture_hash",
+    spec = media_standards::H265_V10,
+    syntax = "Annex D.2.20",
+    semantics = "Annex D.3.20",
+    doc = "Decoded picture hash SEI carrying a separate value for each reconstructed component."
+)]
+#[wire_transient(hash_type, values = HashType, doc = "Hash method for all components of this picture.")]
+#[wire_scope(
+    component,
+    doc = "Hash for one decoded component in luma, Cb, Cr order. A monochrome picture has only luma."
+)]
+#[wire_scope(
+    picture_md5,
+    doc = "Sixteen MD5 octets for this component in bitstream order."
+)]
+#[wire_transient(byte, hex, doc = "One octet of the component MD5 digest.")]
+#[wire_transient(
+    picture_crc,
+    hex,
+    doc = "16-bit cyclic redundancy check of the decoded component samples."
+)]
+#[wire_transient(
+    picture_checksum,
+    hex,
+    doc = "32-bit checksum using the decoded samples and their positions within this component."
+)]
 struct HashSyntax;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,19 +155,21 @@ pub(crate) fn inspect_suffix(ebsp: &[u8]) -> SyntaxTree {
 
 fn decode(b: &mut impl BitCursor, size: u32) -> WireCodecResult<Declaration> {
     let f = HashSyntax::F;
-    let hash = match b.u8_bits(f.hash_type, 8)? {
-        0 => PictureHash::Md5(components(b, size, 16, |b| {
+    let hash = match HashType::from(b.u8_bits(f.hash_type, 8)?) {
+        HashType::Md5 => PictureHash::Md5(components(b, size, 16, |b| {
             let mut md5 = [0; 16];
             for (index, byte) in md5.iter_mut().enumerate() {
                 *byte = b.scope_indexed(f.picture_md5, index as u32, |b| b.u8_bits(f.byte, 8))?;
             }
             Ok(md5)
         })?),
-        1 => PictureHash::Crc(components(b, size, 2, |b| b.u16_bits(f.picture_crc, 16))?),
-        2 => PictureHash::Checksum(components(b, size, 4, |b| {
+        HashType::Crc => {
+            PictureHash::Crc(components(b, size, 2, |b| b.u16_bits(f.picture_crc, 16))?)
+        }
+        HashType::Checksum => PictureHash::Checksum(components(b, size, 4, |b| {
             b.u32_bits(f.picture_checksum, 32)
         })?),
-        method => return Ok(Declaration::Reserved(method)),
+        HashType::Reserved(method) => return Ok(Declaration::Reserved(method)),
     };
     Ok(Declaration::Known(hash))
 }
@@ -171,13 +223,17 @@ mod tests {
         assert!(tree.diagnostics.is_empty() && tree.coverage().root_ok);
         assert_eq!(tree.coverage().opaque_ranges, 0);
         assert_eq!(tree.ebsp_escapes, [14]);
-        assert_eq!(
-            tree.find_by_path("decoded_picture_hash.hash_type")
-                .unwrap()
-                .span
-                .byte_range(),
-            4..5
-        );
+        let method = tree.find_by_path("decoded_picture_hash.hash_type").unwrap();
+        assert_eq!(method.span.byte_range(), 4..5);
+        assert_eq!(method.value_info().unwrap().label, "Checksum");
+        for clause in ["Annex D.2.20", "Annex D.3.20"] {
+            assert!(
+                method
+                    .semantics()
+                    .refs()
+                    .any(|r| r.spec == &media_standards::H265_V10 && r.clause == Some(clause))
+            );
+        }
         for (i, bytes) in [5..9, 9..13, 13..18].into_iter().enumerate() {
             let field = tree
                 .find_by_path(&format!(
@@ -214,6 +270,13 @@ mod tests {
             )))
         );
         let tree = inspect_suffix(&data);
+        let unknown = tree
+            .find_by_path("message[1].payload.decoded_picture_hash.hash_type")
+            .unwrap();
+        assert_eq!(
+            unknown.value_info().unwrap().status,
+            wire_codec::ValueStatus::Reserved
+        );
         let last = tree
             .find_by_path("component[0].picture_md5[15].byte")
             .unwrap();

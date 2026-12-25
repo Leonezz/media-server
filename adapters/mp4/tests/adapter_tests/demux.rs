@@ -47,7 +47,7 @@ fn interleaved_avc_aac_file(last_audio_ticks: u32) -> Vec<u8> {
         tkhd: TrackHeaderBox::default_video(1, 640, 360, 200),
         tref: None,
         edts: Some(EditBox {
-            elst: EditListBox {
+            elst: Some(EditListBox {
                 full_header: FullBoxHeader::new(0, 0),
                 entries: vec![EditListEntry {
                     segment_duration: 200,
@@ -55,7 +55,7 @@ fn interleaved_avc_aac_file(last_audio_ticks: u32) -> Vec<u8> {
                     media_rate_integer: 1,
                     media_rate_fraction: 0,
                 }],
-            },
+            }),
         }),
         mdia: MediaBox {
             mdhd: MediaHeaderBox {
@@ -679,7 +679,7 @@ fn check_aac_edit(duration: u64) {
     audio.mdia.mdhd.duration = 2048;
     audio.tkhd.duration = duration;
     audio.edts = Some(EditBox {
-        elst: EditListBox {
+        elst: Some(EditListBox {
             full_header: FullBoxHeader::new(0, 0),
             entries: vec![EditListEntry {
                 segment_duration: duration,
@@ -687,7 +687,7 @@ fn check_aac_edit(duration: u64) {
                 media_rate_integer: 1,
                 media_rate_fraction: 0,
             }],
-        },
+        }),
     });
     file.extend(encode_box(FourCC::MOOV, &moov).unwrap());
     let audible = if duration == 0 { 1024 } else { duration };
@@ -724,6 +724,8 @@ fn check_aac_edit(duration: u64) {
             .as_ref()
             .expect("lost AAC presentation window")
             .elst
+            .as_ref()
+            .unwrap()
             .entries;
         assert_eq!(edit.len(), 1);
         assert_eq!(edit[0].media_time, 1024);
@@ -787,7 +789,7 @@ fn fragmented_recording_keeps_aac_priming_and_video_reordering_on_separate_clock
         let init = MovieBox::decode_exact(boxes[1].1.clone()).unwrap();
         let video = &init.tracks[0];
         let audio = &init.tracks[1];
-        let edits = &audio.edts.as_ref().unwrap().elst.entries;
+        let edits = &audio.edts.as_ref().unwrap().elst.as_ref().unwrap().entries;
         if cts < 0 {
             assert_eq!(edits.len(), 2);
             assert_eq!((edits[0].media_time, edits[0].segment_duration), (-1, 2624));
@@ -799,7 +801,7 @@ fn fragmented_recording_keeps_aac_priming_and_video_reordering_on_separate_clock
         if cts <= 0 {
             assert!(video.edts.is_none());
         } else {
-            let edits = &video.edts.as_ref().unwrap().elst.entries;
+            let edits = &video.edts.as_ref().unwrap().elst.as_ref().unwrap().entries;
             assert_eq!(edits.len(), 1);
             assert_eq!((edits[0].media_time, edits[0].segment_duration), (6000, 0));
         }

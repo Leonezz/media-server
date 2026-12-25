@@ -59,11 +59,22 @@ impl HevcNaluLengthSize {
 
 /// A length-prefixed HEVC sample using the length width advertised in hvcC.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "hvcc_nalu_stream")]
-#[wire_scope(entry)]
-#[wire_transient(nalu_length, unit = "bytes")]
-#[wire_scope(nalu)]
+#[wire(name = "hvcc_nalu_stream", spec = media_standards::ISO_14496_15_2022, syntax = "8.3")]
+#[wire_scope(
+    entry,
+    doc = "Length-prefixed NAL unit entry indexed in sample order, containing its length prefix and bounded NAL unit."
+)]
+#[wire_transient(
+    nalu_length,
+    unit = "bytes",
+    doc = "Sample NAL unit length. The HEVC configuration selects the prefix width."
+)]
+#[wire_scope(
+    nalu,
+    doc = "Bounded NAL unit payload of nalu_length bytes decoded as an HEVC NAL unit."
+)]
 pub struct HvccNaluStream {
+    /// Ordered list of length-prefixed HEVC NAL units decoded from the sample.
     pub nalus: Vec<HevcNalUnit>,
 }
 
@@ -330,16 +341,35 @@ impl InspectLabel for HevcTemporalLayerCount {}
 
 /// NALU array inside `HEVCDecoderConfigurationRecord` (e.g. `VPS`, `SPS`, `PPS`, or `SEI`).
 #[derive(Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "hevc_parameter_set_array")]
-#[wire_scope(array_header)]
-#[wire_transient(reserved_1bit)]
-#[wire_transient(num_nalus)]
-#[wire_transient(nal_unit_length, unit = "bytes")]
-#[wire_transient(nal_unit)]
+#[wire(name = "hevc_parameter_set_array", spec = media_standards::ISO_14496_15_2022, syntax = "8.3.3.1.2")]
+#[wire_scope(
+    array_header,
+    doc = "Packed 1-byte array header containing array_completeness, 1 reserved bit, and 6-bit NAL_unit_type."
+)]
+#[wire_transient(
+    reserved_1bit,
+    doc = "Reserved 1-bit filler between array_completeness and NAL_unit_type, written as 0."
+)]
+#[wire_transient(
+    num_nalus,
+    doc = "16-bit big-endian count of NAL units carried in this array."
+)]
+#[wire_transient(
+    nal_unit_length,
+    unit = "bytes",
+    doc = "Fixed 16-bit length of an array element."
+)]
+#[wire_transient(
+    nal_unit,
+    doc = "Raw HEVC NAL unit bytes of length nal_unit_length, including its 2-byte NAL header."
+)]
 pub struct HevcParameterSetArray {
+    /// 1-bit flag indicating whether all NAL units of this type are in the array (1) or additional ones may appear in-band (0).
     pub array_completeness: bool,
-    #[wire(rename = "NAL_unit_type")]
+    /// 6-bit HEVC NAL unit type shared by all NAL units in this array (e.g., VPS, SPS, PPS, or SEI).
+    #[wire(rename = "NAL_unit_type", values = HevcNaluType)]
     pub nal_unit_type: HevcNaluType,
+    /// Indexed NAL unit entries in this array (0..num_nalus), each carrying a 16-bit length prefix and raw NAL unit bytes.
     pub nalus: Vec<Bytes>,
 }
 
@@ -353,38 +383,86 @@ impl std::fmt::Debug for HevcParameterSetArray {
     }
 }
 
-/// Normative ISO/IEC 14496-15 §8.3.3.1.2 `HEVCDecoderConfigurationRecord` (`hvcC`).
+/// `HEVCDecoderConfigurationRecord` (`hvcC`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ISO_14496_15_2022, syntax = "8.3.3.1.2", semantics = "8.3.3.1.3")]
 #[wire(name = "hevc_decoder_configuration_record")]
-#[wire_scope(general_profile_flags)]
-#[wire_scope(min_spatial_segmentation_bytes)]
-#[wire_scope(parallelism_byte)]
-#[wire_scope(chroma_format_byte)]
-#[wire_scope(bit_depth_luma_byte)]
-#[wire_scope(bit_depth_chroma_byte)]
-#[wire_scope(frame_rate_and_length_byte)]
+#[wire_scope(
+    general_profile_flags,
+    doc = "Packed 1-byte profile header containing 2-bit general_profile_space, 1-bit general_tier_flag, and 5-bit general_profile_idc."
+)]
+#[wire_scope(
+    min_spatial_segmentation_bytes,
+    doc = "Packed 2-byte field containing 4 reserved bits and 12-bit min_spatial_segmentation_idc."
+)]
+#[wire_scope(
+    parallelism_byte,
+    doc = "Packed 1-byte field containing 6 reserved bits and 2-bit parallelism_type."
+)]
+#[wire_scope(
+    chroma_format_byte,
+    doc = "Packed 1-byte field containing 6 reserved bits and 2-bit chroma_format."
+)]
+#[wire_scope(
+    bit_depth_luma_byte,
+    doc = "Packed 1-byte field containing 5 reserved bits and 3-bit luma bit depth minus 8."
+)]
+#[wire_scope(
+    bit_depth_chroma_byte,
+    doc = "Packed 1-byte field containing 5 reserved bits and 3-bit chroma bit depth minus 8."
+)]
+#[wire_scope(
+    frame_rate_and_length_byte,
+    doc = "Packed 1-byte field containing 2-bit constant_frame_rate, 3-bit num_temporal_layers, 1-bit temporal_id_nested, and 2-bit lengthSizeMinusOne."
+)]
 #[wire_transient(
     configuration_version,
-    doc = "MUST be 1 per ISO/IEC 14496-15 §8.3.3.1.2"
+    doc = "HEVC configuration record version.",
+    constraint = "8.3.3.1.2",
+    note = "Must be one."
 )]
-#[wire_transient(reserved_4bits)]
-#[wire_transient(reserved_6bits)]
-#[wire_transient(reserved_5bits)]
-#[wire_transient(num_of_arrays)]
-#[wire_computed(rfc6381_codec, doc = "ISO/IEC 14496-15 Annex E.3 codec string")]
+#[wire_transient(
+    reserved_4bits,
+    doc = "Reserved 4-bit padding preceding min_spatial_segmentation_idc, written as all 1s (0b1111)."
+)]
+#[wire_transient(
+    reserved_6bits,
+    doc = "Reserved 6-bit padding preceding parallelism_type and chroma_format, written as all 1s (0b111111)."
+)]
+#[wire_transient(
+    reserved_5bits,
+    doc = "Reserved 5-bit padding preceding luma and chroma bit depth minus 8, written as all 1s (0b11111)."
+)]
+#[wire_transient(
+    num_of_arrays,
+    doc = "8-bit count of NAL unit arrays following the fixed 23-byte configuration header."
+)]
+#[wire_computed(rfc6381_codec, doc = "HEVC codec string derived from profile, tier, level and compatibility flags.", spec = media_standards::ISO_14496_15_2022, semantics = "Annex E.3")]
 pub struct HevcDecoderConfigurationRecord {
+    /// General 12-byte profile, tier, compatibility flags, constraint flags, and level for the configured stream.
     pub profile_tier_level: HevcProfileTierLevel,
+    /// 12-bit minimum spatial segmentation indicator (0..=4095). 0 means unspecified, higher values bound picture segmentation.
     pub min_spatial_segmentation_idc: HevcSpatialSegmentationIdc,
+    /// 2-bit parallel decoding mode (0 = mixed or unknown, 1 = slice-based, 2 = tile-based, 3 = wavefront).
     pub parallelism_type: HevcParallelismType,
+    /// 2-bit chroma subsampling format code (0 = 4:0:0 monochrome, 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4).
     pub chroma_format: HevcChromaFormatIdc,
+    /// 3-bit luma sample bit depth minus 8 on the wire (0..=7), decoded as 8..=15 bits per luma sample.
     pub bit_depth_luma: HevcBitDepth,
+    /// 3-bit chroma sample bit depth minus 8 on the wire (0..=7), decoded as 8..=15 bits per chroma sample.
     pub bit_depth_chroma: HevcBitDepth,
+    /// 16-bit average frame rate in units of frames per 256 seconds. 0 indicates an unspecified frame rate.
     pub avg_frame_rate: u16,
+    /// 2-bit constant frame rate indicator (0 = unknown, 1 = constant, 2 = constant per temporal layer, 3 = reserved).
     pub constant_frame_rate: HevcConstantFrameRate,
+    /// 3-bit temporal layer count (0 = unknown, 1 = single non-scalable layer, 2..=7 = number of temporal sub-layers).
     pub num_temporal_layers: HevcTemporalLayerCount,
+    /// 1-bit flag indicating whether all active SPSs guarantee temporal sub-layer upswitching nesting (1) or not (0).
     pub temporal_id_nested: bool,
+    /// NAL unit length prefix width in bytes minus one. Codes 0, 1 and 3 select one, two and four bytes respectively.
     #[wire(rename = "lengthSizeMinusOne")]
     pub length_size: HevcNaluLengthSize,
+    /// Indexed NAL unit arrays (0..num_of_arrays) carrying configuration parameter sets and optional SEI units.
     pub arrays: Vec<HevcParameterSetArray>,
 }
 

@@ -18,6 +18,21 @@ pub struct ELDSpecificConfig {
     pub eld_ext_data: Vec<EldExtData>,
 }
 
+impl ELDSpecificConfig {
+    /// LD-SBR can double both the output clock and the samples per access unit.
+    pub fn sampling_rate_factor(&self) -> u32 {
+        if self
+            .ld_sbr
+            .as_ref()
+            .is_some_and(|sbr| sbr.ld_sbr_sampling_rate)
+        {
+            2
+        } else {
+            1
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EldExtData {
     pub eld_ext_type: u8,    // 4 bits

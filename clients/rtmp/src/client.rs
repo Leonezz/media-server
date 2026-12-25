@@ -660,6 +660,7 @@ mod tests {
                     1.0,
                     "test",
                     31.0,
+                    Default::default(),
                     RtmpStatusLevel::Status,
                     RtmpStatusCode::ConnectSuccess,
                     "ok",

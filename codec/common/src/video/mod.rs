@@ -17,10 +17,10 @@ use codec_hevc::{
 };
 use codec_vp8::{
     frame::{Vp8Frame, Vp8KeyFrameHeader},
-    vpcc::VpCodecConfigurationRecord,
+    vpcc::{VpCodecConfigurationRecord, VpLevel},
 };
 use codec_vp9::{
-    config::{DEFAULT_VP9_LEVEL, inspect_vp9_sample, vpcc_from_vp9_intra_info},
+    config::{inspect_vp9_sample, vpcc_from_vp9_intra_info},
     header::{Vp9IntraFrameInfo, Vp9Profile},
 };
 use tokio_util::bytes::Bytes;
@@ -143,7 +143,10 @@ impl Vp8VideoConfig {
         Self {
             width: Some(w),
             height: Some(h),
-            vpcc: VpCodecConfigurationRecord::vp8_default(),
+            vpcc: VpCodecConfigurationRecord {
+                level: VpLevel::estimate_for_picture(kf.width.get().into(), kf.height.get().into()),
+                ..VpCodecConfigurationRecord::vp8_default()
+            },
         }
     }
 
@@ -156,23 +159,11 @@ impl Vp8VideoConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Vp9VideoConfig {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub vpcc: VpCodecConfigurationRecord,
-}
-
-impl Default for Vp9VideoConfig {
-    fn default() -> Self {
-        let mut vpcc = VpCodecConfigurationRecord::vp8_default();
-        vpcc.level = DEFAULT_VP9_LEVEL;
-        Self {
-            width: None,
-            height: None,
-            vpcc,
-        }
-    }
 }
 
 impl Vp9VideoConfig {

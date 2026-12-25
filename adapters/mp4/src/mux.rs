@@ -27,7 +27,7 @@ use wire_codec::{ByteWriter, NaluPackaging, WireEncodeWith};
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    track::{audio_default_sample_ticks, encode_audio_entry_with_layout},
+    track::{audio_default_sample_ticks, encode_audio_entry_with_layout, mp4_audio_config},
 };
 
 pub(crate) const MOVIE_TIMESCALE: u32 = 1_000;
@@ -74,13 +74,14 @@ fn encode_video_sample_payload(
 }
 
 pub(crate) fn build_mux_audio_config(config: &AudioConfig) -> Mp4AdapterResult<MuxAudioConfig> {
-    let (entry, timescale, opus_streams) = encode_audio_entry_with_layout(config)?;
+    let config = mp4_audio_config(config);
+    let (entry, timescale, opus_streams) = encode_audio_entry_with_layout(&config)?;
     Ok(MuxAudioConfig {
-        config: Arc::new(config.clone()),
-        codec: AudioCodecCommon::from(config),
+        codec: AudioCodecCommon::from(config.as_ref()),
         entry,
         timescale,
-        default_sample_ticks: audio_default_sample_ticks(config),
+        default_sample_ticks: audio_default_sample_ticks(&config),
+        config: Arc::new(config.into_owned()),
         opus_streams,
     })
 }

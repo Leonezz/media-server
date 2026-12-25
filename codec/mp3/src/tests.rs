@@ -430,3 +430,141 @@ fn protected_header_and_side_information_are_checked_without_hiding_damaged_fram
         }
     }
 }
+
+#[test]
+fn semantics_distinguish_mpeg1_mpeg2_lsf_and_mpeg25_with_computed_values() {
+    use wire_codec::{InspectLabel, InspectValues, RefOrigin, ValueStatus};
+
+    use crate::{Emphasis, GranuleChannel, SideInfo};
+
+    for schema in [
+        &Mp3Header::SCHEMA,
+        &Mp3Frame::SCHEMA,
+        &SideInfo::SCHEMA,
+        &GranuleChannel::SCHEMA,
+    ] {
+        let root_summary = schema.root.descriptor().semantics.summary.unwrap();
+        assert!(!root_summary.is_empty() && !root_summary.contains('§'));
+        for item in schema.items {
+            let summary = item.semantics.summary.unwrap_or_else(|| {
+                panic!("missing summary for {}", item.key);
+            });
+            assert!(
+                !summary.is_empty() && !summary.contains('§'),
+                "{}",
+                item.key
+            );
+            assert_eq!(
+                item.resolve(None).refs().next().is_none(),
+                item.semantics.citation_policy == wire_codec::CitationPolicy::Local,
+                "{}",
+                item.key
+            );
+        }
+    }
+
+    // MPEG-1 vs MPEG-2 LSF vs non-standard MPEG-2.5 value-table provenance.
+    let v1 = MpegVersion::Mpeg1.value_info().unwrap();
+    assert_eq!(v1.status, ValueStatus::Assigned);
+    assert_eq!(v1.refs.len(), 1);
+    assert_eq!(v1.refs[0].spec, &media_standards::ISO_11172_3_1993);
+    assert_eq!(v1.refs[0].clause, Some("2.4.2.3"));
+
+    let v2 = MpegVersion::Mpeg2.value_info().unwrap();
+    assert_eq!(v2.status, ValueStatus::Assigned);
+    assert_eq!(v2.refs.len(), 1);
+    assert_eq!(v2.refs[0].spec, &media_standards::ISO_13818_3_1998);
+    assert_eq!(v2.refs[0].clause, Some("2.4.2.3"));
+
+    let v25 = MpegVersion::Mpeg25.value_info().unwrap();
+    assert_eq!(v25.status, ValueStatus::Private);
+    assert!(v25.refs.is_empty());
+    assert!(MpegVersion::TABLE.refs.is_empty());
+
+    // Independent MPEG-2.5 (8 kHz, 8 kbit/s, mono, 72-byte frame) header check.
+    let mut mpeg25_frame = [0u8; 72];
+    mpeg25_frame[..4].copy_from_slice(&[0xff, 0xe3, 0x18, 0xc4]);
+    let report25 = Mp3Frame::inspect_slice(&mpeg25_frame);
+    assert_eq!(
+        report25.parsed.unwrap(),
+        Mp3Frame::decode_exact(&mpeg25_frame[..]).unwrap()
+    );
+    check_coverage(&report25.tree, 72);
+    let ver25 = report25.tree.find_by_path("header.version").unwrap();
+    assert_eq!(ver25.value_info(), Some(v25));
+    assert!(
+        !ver25
+            .semantics()
+            .sources()
+            .any(|(origin, _)| matches!(origin, RefOrigin::Value | RefOrigin::Table))
+    );
+    for (path, expected, unit) in [
+        ("header.bitrate", 8_000, "bit/s"),
+        ("header.sample_rate", 8_000, "Hz"),
+        ("header.samples_per_frame", 576, "samples"),
+        ("header.frame_length", 72, "bytes"),
+    ] {
+        let node = report25.tree.find_by_path(path).unwrap();
+        assert_eq!(node.role(), FieldRole::Computed);
+        assert_eq!(node.span.effective_bits, 0);
+        assert_eq!(node.value, SyntaxValue::UInt(expected));
+        assert_eq!(node.desc.unit, Some(unit));
+    }
+
+    // MPEG-2 LSF with CRC and switched block_type value-table resolution.
+    let lsf_report = Mp3Frame::inspect_slice(&LSF);
+    assert_eq!(
+        lsf_report.parsed.unwrap(),
+        Mp3Frame::decode_exact(&LSF[..]).unwrap()
+    );
+    assert_eq!(
+        lsf_report
+            .tree
+            .find_by_path("header.version")
+            .unwrap()
+            .value_info(),
+        Some(v2)
+    );
+    assert_eq!(
+        lsf_report
+            .tree
+            .find_by_path("header.channel_mode")
+            .unwrap()
+            .value_info(),
+        ChannelMode::Mono.value_info()
+    );
+    assert_eq!(
+        lsf_report
+            .tree
+            .find_by_path("header.emphasis")
+            .unwrap()
+            .value_info(),
+        Emphasis::None.value_info()
+    );
+    assert_eq!(
+        lsf_report
+            .tree
+            .find_by_path("side_info.granule[0].channel[0].block_type")
+            .unwrap()
+            .value_info(),
+        BlockType::Short.value_info()
+    );
+    let crc_valid = lsf_report.tree.find_by_path("crc_valid").unwrap();
+    assert_eq!(crc_valid.role(), FieldRole::Computed);
+    assert_eq!(crc_valid.span.effective_bits, 0);
+    assert!(
+        crc_valid
+            .semantics()
+            .refs()
+            .any(|r| r.spec == &media_standards::ISO_13818_3_1998 && r.clause == Some("2.4.2.4"))
+    );
+    assert!(
+        lsf_report
+            .tree
+            .find_by_path("side_info.granule[0].channel[0].scalefac_compress")
+            .unwrap()
+            .semantics()
+            .refs()
+            .any(|r| r.spec == &media_standards::ISO_13818_3_1998 && r.clause == Some("2.4.3.2"))
+    );
+}

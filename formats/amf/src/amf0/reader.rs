@@ -190,12 +190,9 @@ impl WireInspectWith<&mut Amf0DecodeContext> for Value {
                         milliseconds: timestamp,
                     });
                 }
-                let time_zone = cursor.i16_be(f.time_zone)?;
-                if time_zone != 0x0000 {
-                    return Err(AmfError::UnexpectedTimeZone { offset: time_zone });
-                }
+                // AMF 0 §2.13 reserves the offset. The preceding number is already UTC.
+                cursor.i16_be(f.time_zone)?;
                 Ok(Value::Date {
-                    time_zone,
                     millis_timestamp: time::Duration::from_millis(timestamp as u64),
                 })
             }
@@ -536,18 +533,30 @@ mod tests {
     }
 
     #[test]
+    fn date_offset_is_observable_but_does_not_shift_the_utc_instant() {
+        use wire_codec::{SyntaxValue, WireEncode, WireInspect};
+        let raw = [0x0b, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xc4];
+        let report = Value::inspect_slice(&raw);
+        let date = report.parsed.unwrap();
+        let offset = report.tree.find_by_path("time_zone").unwrap();
+        assert_eq!(offset.value, SyntaxValue::Int(-60));
+        assert_eq!(offset.span.byte_range(), 9..11);
+        let encoded = date.encode_to_vec().unwrap();
+        assert_eq!(&encoded[..9], &raw[..9]);
+        assert_eq!(&encoded[9..], &[0, 0]);
+    }
+
+    #[test]
     fn date() {
         assert_eq!(
             decode!("../../test_data/amf0-date.bin").unwrap(),
             Value::Date {
-                time_zone: 0,
                 millis_timestamp: time::Duration::from_millis(1_590_796_800_000)
             }
         );
         assert_eq!(
             decode!("../../test_data/amf0-time.bin").unwrap(),
             Value::Date {
-                time_zone: 0,
                 millis_timestamp: time::Duration::from_millis(1_045_112_400_000)
             }
         );

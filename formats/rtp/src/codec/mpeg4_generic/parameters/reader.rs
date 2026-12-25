@@ -150,6 +150,24 @@ mod tests {
     use wire_codec::NodeStatus;
 
     #[test]
+    fn interleaved_aac_must_signal_its_access_unit_duration() {
+        let base = "mode=AAC-hbr;config=1194;maxDisplacement=5";
+        for suffix in ["", ";constantDuration=0", ";constantDuration=4294967296"] {
+            let text = format!("{base}{suffix}");
+            assert!(matches!(
+                RtpMpeg4Fmtp::parse_text(&text),
+                Err(RtpMpeg4Error::IncompatibleFmtp { .. })
+            ));
+            assert!(RtpMpeg4Fmtp::inspect_text(&text).parsed.is_err());
+        }
+        let text = format!("{base};constantDuration=960");
+        let report = RtpMpeg4Fmtp::inspect_text(&text);
+        assert_eq!(report.parsed.unwrap().constant_duration, Some(960));
+        let node = report.tree.find_by_path("constant_duration").unwrap();
+        assert_eq!(&text[node.span.byte_range()], "960");
+    }
+
+    #[test]
     fn damaged_hex_config_keeps_the_original_pair_and_integer_error() {
         use yams_diagnostics::{DiagnosticReport, find_source};
         let prefix = "\u{2603}\u{2606}=12zz;mode=AAC-hbr;config=";

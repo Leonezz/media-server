@@ -12,6 +12,11 @@ impl BitEncode for AudioObjectType {
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         let value: u8 = (*self).into();
+        if value == 31 || Self::try_from(value)? != *self {
+            return Err(AACCodecError::InvalidSyntax(
+                "invalid standalone audio object type",
+            ));
+        }
         if value < 31 {
             writer.write_bits(5, value as u64)?;
             return Ok(());
@@ -26,6 +31,15 @@ impl BitEncode for AudioSpecificConfig {
     type Error = AACCodecError;
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        self.audio_object_type.check_specific_config()?;
+        if self.ep_config.is_some() != self.audio_object_type.has_ep_config() {
+            return Err(AACCodecError::InvalidSyntax(
+                "epConfig presence does not match audioObjectType",
+            ));
+        }
+        if let Some(ep) = &self.ep_config {
+            ep.validate()?;
+        }
         if self.extension_audio_object_type == AudioObjectType::SBR {
             let outer_aot = if self.ps_present_flag == 1 {
                 AudioObjectType::PS
@@ -57,7 +71,7 @@ impl BitEncode for AudioSpecificConfig {
         }
         self.specific_config.encode_bits(writer)?;
         if let Some(ep_config) = self.ep_config.as_ref() {
-            ep_config.encode_bits(writer)?;
+            ep_config.write_validated(writer)?;
         }
         if let Some(sync_extension_type) = self.sync_extension_type {
             writer.write_bits(11, sync_extension_type as u64)?;
@@ -79,9 +93,16 @@ impl BitEncode for EpConfig {
     type Error = AACCodecError;
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        self.validate()?;
+        self.write_validated(writer)
+    }
+}
+
+impl EpConfig {
+    fn write_validated<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), AACCodecError> {
         writer.write_bits(2, self.ep_config as u64)?;
         if let Some(config) = self.error_protection_specific_config.as_ref() {
-            config.encode_bits(writer)?;
+            config.write_validated(writer)?;
         }
         if let Some(mapping) = self.direct_mapping {
             writer.write_bit(mapping);

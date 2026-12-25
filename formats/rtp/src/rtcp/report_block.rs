@@ -9,22 +9,29 @@ use crate::errors::RtpError;
 use super::simple_ntp::SimpleShortNtp;
 
 #[derive(Debug, Default, Clone, WireSchema)]
-#[wire(name = "rtcp_report_block")]
+#[wire(name = "rtcp_report_block", spec = media_standards::RFC3550, syntax = "6.4.1")]
 pub struct ReportBlock {
+    /// Source being reported on.
     #[wire(hex)]
     pub ssrc: u32,
+    /// Loss over this reporting interval. Divide the encoded octet by 256.
+    #[wire(unit = "1/256", semantics = "6.4.1")]
     pub fraction_lost: f64,
+    /// Signed total loss since reception began. Duplicates can make it negative.
+    #[wire(unit = "packets")]
     pub cumulative_packet_lost: i32,
+    /// Low 16 bits of the extended highest sequence number.
     pub highest_sequence_number_received: u16,
+    /// High 16 bits of the extended highest sequence number.
     pub sequence_number_cycles: u16,
+    /// Smoothed variation in relative packet transit time.
+    #[wire(unit = "RTP clock ticks")]
     pub interarrival_jitter: u32,
+    /// Middle 32 bits of the most recent sender report's NTP timestamp, or zero.
     #[wire(hex)]
     pub last_sender_report_timestamp: SimpleShortNtp,
-    /// The delay, expressed in units of 1/65536 seconds,
-    /// between receiving the last SR packet from source SSRC n
-    /// and sending this reception report block.
-    /// If no SR packet has been received yet from SSRC n,
-    /// the DLSR field is set to zero.
+    /// Time since receiving the last sender report, or zero if none was received.
+    #[wire(unit = "1/65536 s", semantics = "6.4.1")]
     pub delay_since_last_sender_report: u32,
 }
 
@@ -148,5 +155,41 @@ impl RtcpReportBlockBuilder {
 
     pub fn build(self) -> ReportBlock {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wire_codec::SyntaxValue;
+
+    use super::*;
+
+    #[test]
+    fn raw_fraction_and_delay_keep_their_distinct_scales() {
+        let mut raw = [0; ReportBlock::LEN];
+        raw[4] = 64;
+        raw[5..8].fill(0xff);
+        raw[20..].copy_from_slice(&32768u32.to_be_bytes());
+        let report = ReportBlock::inspect_slice(&raw);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(parsed.fraction_lost, 0.25);
+        assert_eq!(parsed.cumulative_packet_lost, -1);
+        assert_eq!(parsed.delay_since_last_sender_report, 32768);
+
+        let loss = report.tree.find_by_path("fraction_lost").unwrap();
+        assert_eq!(loss.value, SyntaxValue::UInt(64));
+        assert_eq!(loss.span.byte_range(), 4..5);
+        assert_eq!(loss.desc.unit, Some("1/256"));
+        let delay = report
+            .tree
+            .find_by_path("delay_since_last_sender_report")
+            .unwrap();
+        assert_eq!(delay.value, SyntaxValue::UInt(32768));
+        assert_eq!(delay.span.byte_range(), 20..24);
+        assert_eq!(delay.desc.unit, Some("1/65536 s"));
+        assert_eq!(
+            delay.semantics().refs().next().unwrap().citation(),
+            "RFC 3550 §6.4.1"
+        );
     }
 }

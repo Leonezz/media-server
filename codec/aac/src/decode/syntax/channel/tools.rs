@@ -7,26 +7,114 @@ use wire_codec::{BitCursor, SyntaxValue, WireSchema};
 use super::{DecodeError, Input, WindowInfo, WindowSequence};
 use crate::decode::TnsFilter;
 
+/// Syntax elements of pulse_data() and tns_data() channel tools.
 #[derive(WireSchema)]
-#[wire_transient(number_pulse)]
-#[wire_transient(pulse_start_sfb)]
-#[wire_scope(pulse)]
-#[wire_transient(pulse_offset)]
-#[wire_transient(pulse_amp)]
-#[wire_computed(line)]
-#[wire_scope(window)]
-#[wire_transient(n_filt)]
-#[wire_transient(coef_res)]
-#[wire_scope(filter)]
-#[wire_transient(length)]
-#[wire_transient(order)]
-#[wire_transient(direction)]
-#[wire_transient(coef_compress)]
-#[wire_scope(coefficient)]
-#[wire_transient(coef)]
-#[wire_computed(reflection)]
-#[wire_computed(start_line)]
-#[wire_computed(end_line)]
+#[wire(
+    id = "channel_tools",
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "4.4.2",
+    semantics = "4.5.2"
+)]
+#[wire_transient(
+    number_pulse,
+    clause = "4.6.3",
+    note = "Actual pulse count is value + 1 (1 to 4 pulses).",
+    doc = "2-bit number of pulse escape corrections minus 1."
+)]
+#[wire_transient(
+    pulse_start_sfb,
+    clause = "4.6.3",
+    constraint = "4.6.3",
+    note = "Must be strictly less than max_sfb.",
+    doc = "6-bit starting scalefactor band index from whose first spectral line pulse offsets accumulate."
+)]
+#[wire_scope(pulse, clause = "4.6.3", doc = "One pulse offset and amplitude pair.")]
+#[wire_transient(
+    pulse_offset,
+    clause = "4.6.3",
+    unit = "lines",
+    doc = "5-bit positive spectral-line offset added cumulatively from the prior pulse position."
+)]
+#[wire_transient(
+    pulse_amp,
+    clause = "4.6.3",
+    doc = "4-bit magnitude added to (or subtracted from when negative) the quantized spectral line at the pulse index."
+)]
+#[wire_computed(
+    line,
+    clause = "4.6.3",
+    unit = "lines",
+    doc = "Target spectral line index for this pulse, initialized at swb_offset[pulse_start_sfb] and accumulated by adding each pulse_offset."
+)]
+#[wire_scope(
+    window,
+    clause = "4.6.9",
+    doc = "One transform window's TNS filter list (1 for long, 8 for EIGHT_SHORT)."
+)]
+#[wire_transient(
+    n_filt,
+    clause = "4.6.9",
+    note = "1 bit for EIGHT_SHORT, 2 bits for long windows.",
+    doc = "Number of TNS prediction filters applied to this transform window."
+)]
+#[wire_transient(
+    coef_res,
+    clause = "4.6.9",
+    note = "0 selects 3-bit resolution, 1 selects 4-bit resolution.",
+    doc = "1-bit TNS reflection-coefficient quantization resolution selector."
+)]
+#[wire_scope(filter, clause = "4.6.9", doc = "One TNS filter specification.")]
+#[wire_transient(
+    length,
+    clause = "4.6.9",
+    unit = "bands",
+    note = "4 bits for EIGHT_SHORT, 6 bits for long windows.",
+    doc = "Span of this TNS filter in scalefactor bands counted downward from the prior filter's bottom band."
+)]
+#[wire_transient(
+    order,
+    clause = "4.6.9",
+    constraint = "4.6.9",
+    note = "3 bits for EIGHT_SHORT, 5 bits for long windows; max 12 for AAC-LC.",
+    doc = "LPC filter order (number of reflection coefficients) for this TNS filter."
+)]
+#[wire_transient(
+    direction,
+    clause = "4.6.9",
+    doc = "1-bit TNS filtering direction: 0 filters upward in frequency, 1 filters downward."
+)]
+#[wire_transient(
+    coef_compress,
+    clause = "4.6.9",
+    doc = "1-bit flag reducing each transmitted TNS coefficient width by 1 bit (resolution - coef_compress)."
+)]
+#[wire_scope(
+    coefficient,
+    clause = "4.6.9",
+    doc = "One quantized TNS reflection coefficient."
+)]
+#[wire_transient(
+    coef,
+    clause = "4.6.9",
+    doc = "Signed (resolution - coef_compress)-bit quantized index of a TNS reflection coefficient."
+)]
+#[wire_computed(
+    reflection,
+    clause = "4.6.9",
+    doc = "Dequantized TNS reflection coefficient k_i = sin(pi * coef / (2^resolution + sign_adj)), where sign_adj is +1 for coef < 0 and -1 otherwise, before Levinson-Durbin conversion to LPC taps."
+)]
+#[wire_computed(
+    start_line,
+    clause = "4.6.9",
+    unit = "lines",
+    doc = "Inclusive starting spectral line index of this TNS filter region in the channel buffer, derived from window base plus clamped bottom band offset."
+)]
+#[wire_computed(
+    end_line,
+    clause = "4.6.9",
+    unit = "lines",
+    doc = "Exclusive ending spectral line index of this TNS filter region in the channel buffer, derived from window base plus clamped top band offset."
+)]
 struct Fields;
 
 pub(super) struct Pulse {

@@ -6,46 +6,194 @@ use super::{enhanced::unsupported_if_set, spectrum::strategy};
 use crate::{Ac3Error, Eac3Feature, Eac3StreamType, EnhancedBitStreamInfo, config::checked};
 
 #[derive(WireSchema)]
-#[wire_transient(expstre)]
-#[wire_transient(ahte)]
-#[wire_transient(snroffststr)]
-#[wire_transient(transproce)]
-#[wire_transient(blkswe)]
-#[wire_transient(dithflage)]
-#[wire_transient(bamode)]
-#[wire_transient(frmfgaincode)]
-#[wire_transient(dbaflde)]
-#[wire_transient(skipflde)]
-#[wire_transient(spxattene)]
-#[wire_transient(cplstre)]
-#[wire_transient(cplinu)]
-#[wire_transient(cplexpstr)]
-#[wire_transient(chexpstr)]
-#[wire_transient(frmcplexpstr)]
-#[wire_transient(frmchexpstr)]
-#[wire_transient(lfeexpstr)]
-#[wire_transient(convexpstre)]
-#[wire_transient(convexpstr)]
-#[wire_transient(cplahtinu)]
-#[wire_transient(chahtinu)]
-#[wire_transient(lfeahtinu)]
-#[wire_transient(frmcsnroffst)]
-#[wire_transient(frmfsnroffst)]
-#[wire_transient(chintransproc)]
-#[wire_transient(chinspxatten)]
-#[wire_transient(spxattencod)]
-#[wire_transient(blkstrtinfoe)]
-#[wire_transient(blkstrtinfo)]
-#[wire_scope(coupling)]
-#[wire_scope(exponents)]
-#[wire_scope(channel)]
-#[wire_scope(frame_channel)]
-#[wire_scope(lfe)]
-#[wire_scope(converter)]
-#[wire_scope(aht)]
-#[wire_scope(transient)]
-#[wire_scope(attenuation)]
-#[wire_scope(block_start)]
+#[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex E.1.2.3", semantics = "Annex E.1.3.2", id = "enhanced_audio_frame")]
+#[wire_transient(
+    expstre,
+    semantics = "Annex E.1.3.2.1",
+    doc = "Selects explicit exponent strategies per block instead of a frame-wide strategy code."
+)]
+#[wire_transient(
+    ahte,
+    semantics = "Annex E.1.3.2.2",
+    doc = "Enables signalling of adaptive hybrid transform use in the frame."
+)]
+#[wire_transient(
+    snroffststr,
+    semantics = "Annex E.1.3.2.3",
+    doc = "Selects SNR offsets shared by the frame, shared by a block or specified per channel."
+)]
+#[wire_transient(
+    transproce,
+    semantics = "Annex E.1.3.2.4",
+    doc = "Enables per-channel signalling of transient pre-noise processing."
+)]
+#[wire_transient(
+    blkswe,
+    semantics = "Annex E.1.3.2.5",
+    doc = "Enables block switching flags in the audio blocks."
+)]
+#[wire_transient(
+    dithflage,
+    semantics = "Annex E.1.3.2.6",
+    doc = "Enables per-channel dither flags in the audio blocks."
+)]
+#[wire_transient(
+    bamode,
+    semantics = "Annex E.1.3.2.7",
+    doc = "Enables explicit bit allocation model parameters in the audio blocks."
+)]
+#[wire_transient(
+    frmfgaincode,
+    semantics = "Annex E.1.3.2.8",
+    doc = "Enables transmission of fast gain codes instead of the default gains."
+)]
+#[wire_transient(
+    dbaflde,
+    semantics = "Annex E.1.3.2.9",
+    doc = "Enables delta bit allocation information in the audio blocks."
+)]
+#[wire_transient(
+    skipflde,
+    semantics = "Annex E.1.3.2.10",
+    doc = "Enables skip field signalling in the audio blocks."
+)]
+#[wire_transient(
+    spxattene,
+    semantics = "Annex E.1.3.2.11",
+    doc = "Enables signalling of attenuation for spectral extension in individual channels."
+)]
+#[wire_transient(
+    cplstre,
+    semantics = "4.4.3.7",
+    doc = "Indicates a new coupling strategy for the corresponding audio block."
+)]
+#[wire_transient(
+    cplinu,
+    semantics = "4.4.3.8",
+    doc = "Indicates whether channels participate in coupling in this block."
+)]
+#[wire_transient(
+    cplexpstr,
+    semantics = "4.4.3.21",
+    doc = "Exponent coding or reuse strategy for the coupling channel of one block."
+)]
+#[wire_transient(
+    chexpstr,
+    semantics = "4.4.3.22",
+    doc = "Exponent coding or reuse strategy for one full-bandwidth channel of a block."
+)]
+#[wire_transient(
+    frmcplexpstr,
+    semantics = "Annex E.1.3.2.12",
+    doc = "Index selecting a sequence of coupling exponent strategies across the frame."
+)]
+#[wire_transient(
+    frmchexpstr,
+    semantics = "Annex E.1.3.2.13",
+    doc = "Index selecting a sequence of full-bandwidth channel exponent strategies across the frame."
+)]
+#[wire_transient(
+    lfeexpstr,
+    semantics = "4.4.3.23",
+    doc = "Selects new or reused exponents for the low-frequency effects channel of a block."
+)]
+#[wire_transient(
+    convexpstre,
+    semantics = "Annex E.1.3.2.14",
+    doc = "Signals the presence of exponent strategies for an AC-3 converter."
+)]
+#[wire_transient(
+    convexpstr,
+    semantics = "Annex E.1.3.2.15",
+    doc = "Exponent strategy index for one full-bandwidth channel during conversion to AC-3."
+)]
+#[wire_transient(
+    cplahtinu,
+    semantics = "Annex E.1.3.2.16",
+    doc = "Indicates application of the adaptive hybrid transform to the coupling channel."
+)]
+#[wire_transient(
+    chahtinu,
+    semantics = "Annex E.1.3.2.17",
+    doc = "Indicates application of the adaptive hybrid transform to one full-bandwidth channel."
+)]
+#[wire_transient(
+    lfeahtinu,
+    semantics = "Annex E.1.3.2.18",
+    doc = "Indicates application of the adaptive hybrid transform to the low-frequency effects channel."
+)]
+#[wire_transient(
+    frmcsnroffst,
+    semantics = "Annex E.1.3.2.19",
+    doc = "Coarse SNR offset common to all blocks and channels of the frame."
+)]
+#[wire_transient(
+    frmfsnroffst,
+    semantics = "Annex E.1.3.2.20",
+    doc = "Fine SNR offset common to all blocks and channels of the frame."
+)]
+#[wire_transient(
+    chintransproc,
+    semantics = "Annex E.1.3.2.21",
+    doc = "Indicates transient pre-noise processing for the indexed channel."
+)]
+#[wire_transient(
+    chinspxatten,
+    semantics = "Annex E.1.3.2.24",
+    doc = "Indicates spectral extension attenuation for the indexed channel."
+)]
+#[wire_transient(
+    spxattencod,
+    semantics = "Annex E.1.3.2.25",
+    doc = "Attenuation code for the high-frequency components synthesized by spectral extension."
+)]
+#[wire_transient(
+    blkstrtinfoe,
+    semantics = "Annex E.1.3.2.26",
+    doc = "Signals start positions of the audio blocks following the first block."
+)]
+#[wire_transient(
+    blkstrtinfo,
+    semantics = "Annex E.1.3.2.27",
+    doc = "Packed location of a subsequent audio block within the syncframe."
+)]
+#[wire_scope(
+    coupling,
+    doc = "Coupling strategy and participation for one audio block."
+)]
+#[wire_scope(
+    exponents,
+    doc = "Coupling and full-bandwidth exponent strategies for one audio block."
+)]
+#[wire_scope(
+    channel,
+    doc = "Per-block exponent strategy of an indexed full-bandwidth channel."
+)]
+#[wire_scope(
+    frame_channel,
+    doc = "Frame-wide exponent strategy of an indexed full-bandwidth channel."
+)]
+#[wire_scope(lfe, doc = "Low-frequency effects exponent strategy for one block.")]
+#[wire_scope(
+    converter,
+    doc = "Exponent strategy for one channel of the converted programme."
+)]
+#[wire_scope(
+    aht,
+    doc = "Transform selection for an eligible channel spanning the frame."
+)]
+#[wire_scope(
+    transient,
+    doc = "Transient pre-noise settings for one full-bandwidth channel."
+)]
+#[wire_scope(
+    attenuation,
+    doc = "Spectral extension attenuation settings for one channel."
+)]
+#[wire_scope(
+    block_start,
+    doc = "Start position of the indexed noninitial audio block."
+)]
 struct Syntax;
 
 #[derive(Clone, Copy)]

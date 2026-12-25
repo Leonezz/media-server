@@ -46,6 +46,30 @@ use wire_codec::{
 };
 
 #[test]
+fn track_dimensions_distinguish_fixed_point_storage_from_derived_pixels() {
+    let mut bytes = [0u8; 84];
+    bytes[15] = 1;
+    bytes[76..80].copy_from_slice(&[0x02, 0x80, 0x80, 0x00]);
+    let report = TrackHeaderBox::inspect_slice(&bytes);
+    assert_eq!(
+        report.parsed.unwrap(),
+        TrackHeaderBox::decode_exact(&bytes[..]).unwrap()
+    );
+    let fixed = report.tree.find_by_path("width_fixed").unwrap();
+    let computed = report.tree.find_by_path("width_px").unwrap();
+    assert_eq!(fixed.span.byte_range(), 76..80);
+    assert_eq!(fixed.value, SyntaxValue::UInt(0x0280_8000));
+    assert_eq!(computed.value, SyntaxValue::UInt(640));
+    assert_eq!(computed.role(), wire_codec::FieldRole::Computed);
+    assert_eq!(computed.span.start, computed.span.end);
+    assert_ne!(fixed.desc.key, computed.desc.key);
+    assert_eq!(
+        computed.semantics().refs().next().unwrap().citation(),
+        "ISO/IEC 14496-12 §8.3.2.2"
+    );
+}
+
+#[test]
 fn invalid_utf8_is_attached_to_the_consumed_mp4_field_without_copying_it_into_errors() {
     use wire_codec::{BitHit, BitPos};
     use yams_diagnostics::{Diagnostic, Value, find_source};
@@ -210,23 +234,117 @@ fn unsupported_tfhd_version_identifies_the_correct_box_in_both_paths() {
     let mut tfhd =
         TrackFragmentHeaderBox::decode_exact(Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0, 1]))
             .unwrap();
-    tfhd.full_header.version = 2;
-    let bytes = Bytes::from_static(&[2, 0, 0, 0, 0, 0, 0, 1]);
-    for error in [
-        TrackFragmentHeaderBox::decode_exact(bytes.clone()).unwrap_err(),
-        TrackFragmentHeaderBox::inspect_slice(&bytes)
-            .parsed
-            .unwrap_err(),
-        tfhd.encode_to_bytes().unwrap_err(),
-    ] {
-        assert!(matches!(
-            error,
-            Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::TFHD,
-                version: 2
-            }
-        ));
+    for version in [1, 2, 255] {
+        tfhd.full_header.version = version;
+        let bytes = [version, 0, 0, 0, 0, 0, 0, 1];
+        let report = TrackFragmentHeaderBox::inspect_slice(&bytes);
+        for error in [
+            TrackFragmentHeaderBox::decode_exact(Bytes::copy_from_slice(&bytes)).unwrap_err(),
+            report.parsed.unwrap_err(),
+            tfhd.encode_to_bytes().unwrap_err(),
+        ] {
+            assert!(matches!(
+                error, Mp4FormatError::UnsupportedVersion {
+                    box_type: FourCC::TFHD, version: actual
+                } if actual == version
+            ));
+        }
+        let node = report.tree.find_by_path("full_header.version").unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
     }
+}
+
+#[test]
+fn version_zero_header_is_checked_before_writing() {
+    let mut dref = DataReferenceBox::self_contained();
+    dref.full_header.version = 1;
+    let mut buffer = bytes::BytesMut::from(&b"prefix"[..]);
+    let result = dref.encode(&mut ByteWriter::new(&mut buffer));
+    assert!(matches!(
+        result,
+        Err(Mp4FormatError::UnsupportedVersion {
+            box_type: FourCC::DREF,
+            version: 1
+        })
+    ));
+    assert_eq!(&buffer[..], b"prefix");
+}
+
+#[test]
+fn mfra_ends_with_one_offset_matching_the_complete_outer_box() {
+    let compact = b"\x00\x00\x00\x18mfra\x00\x00\x00\x10mfro\x00\x00\x00\x00\x00\x00\x00\x18";
+    let extended = b"\x00\x00\x00\x01mfra\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x10mfro\x00\x00\x00\x00\x00\x00\x00\x20";
+    for (bytes, header_size) in [(compact.as_slice(), 8), (extended.as_slice(), 16)] {
+        let parsed = Mp4Box::decode_exact(Bytes::copy_from_slice(bytes)).unwrap();
+        let report = Mp4Box::inspect_slice(bytes);
+        assert_eq!(report.parsed.unwrap(), parsed);
+        let size = report
+            .tree
+            .find_by_path("box_payload.mfra.child_box[0].box_payload.mfro.size")
+            .unwrap();
+        assert_eq!(size.status, NodeStatus::Ok);
+        let Mp4Box::Mfra(index) = parsed else {
+            panic!("expected mfra")
+        };
+        let payload = &bytes[header_size..];
+        assert_eq!(
+            MovieFragmentRandomAccessBox::decode_exact(payload).unwrap(),
+            index
+        );
+        assert_eq!(
+            MovieFragmentRandomAccessBox::inspect_slice(payload)
+                .parsed
+                .unwrap(),
+            index
+        );
+        assert_eq!(encode_box(FourCC::MFRA, &index).unwrap().as_ref(), compact);
+    }
+
+    let mut wrong = *compact;
+    wrong[23] = 16;
+    assert!(MovieFragmentRandomAccessBox::decode_exact(&wrong[8..]).is_err());
+    let mut wrong_header = *compact;
+    wrong_header[23] = 32;
+    assert!(Mp4Box::decode_exact(&wrong_header[..]).is_err());
+    let duplicate = [
+        b"\0\0\0\x28mfra".as_slice(),
+        &compact[8..23],
+        &[40],
+        &compact[8..23],
+        &[40],
+    ]
+    .concat();
+    let invalid = Mp4Box::inspect_slice(&wrong);
+    assert_eq!(
+        invalid
+            .tree
+            .find_by_path("box_payload.mfra.child_box[0].box_payload.mfro.size")
+            .unwrap()
+            .status,
+        NodeStatus::Invalid
+    );
+    let trailing = [
+        b"\0\0\0\x20mfra".as_slice(),
+        &extended[16..],
+        b"\0\0\0\x08free",
+    ]
+    .concat();
+    for bytes in [b"\0\0\0\x08mfra".as_slice(), &wrong, &duplicate, &trailing] {
+        assert!(Mp4Box::decode_exact(Bytes::copy_from_slice(bytes)).is_err());
+        assert!(Mp4Box::inspect_slice(bytes).parsed.is_err());
+    }
+}
+
+#[test]
+fn edit_container_can_omit_the_edit_list() {
+    let parsed = EditBox::decode_exact(Bytes::new()).unwrap();
+    assert_eq!(EditBox::inspect_slice(&[]).parsed.unwrap(), parsed);
+    assert!(parsed.elst.is_none());
+    assert_eq!(parsed.encode_to_bytes().unwrap().len(), 0);
+    let elst = b"\0\0\0\x10elst\0\0\0\0\0\0\0\0";
+    let duplicate = [elst.as_slice(), elst.as_slice()].concat();
+    assert!(EditBox::decode_exact(Bytes::copy_from_slice(&duplicate)).is_err());
+    assert!(EditBox::inspect_slice(&duplicate).parsed.is_err());
 }
 
 #[test]
@@ -554,6 +672,60 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
     assert_eq!(parsed_v2.sample_rate_hz, 44_100);
     assert_eq!(parsed_v2.channel_count, 2);
     assert!(!r.has_remaining());
+    assert_eq!(parsed_v2.encode_to_bytes().unwrap().as_ref(), qt_v2);
+    let report = AudioSampleEntryHeader::inspect_slice(&qt_v2);
+    assert_eq!(report.parsed.unwrap(), parsed_v2);
+    let rate = report.tree.find_by_path("qt_v2_sample_rate").unwrap();
+    assert_eq!(rate.span.byte_range(), 32..40);
+    assert!(
+        rate.semantics()
+            .refs()
+            .map(|r| r.spec)
+            .eq([&media_standards::QT_SOUND_V2])
+    );
+    for size in [71u32, 80] {
+        let mut invalid = qt_v2.clone();
+        invalid[28..32].copy_from_slice(&size.to_be_bytes());
+        assert!(AudioSampleEntryHeader::decode_exact(&invalid[..]).is_err());
+        let report = AudioSampleEntryHeader::inspect_slice(&invalid);
+        assert!(report.parsed.is_err());
+        let field = report.tree.find_by_path("qt_v2_struct_size").unwrap();
+        assert_eq!(field.span.byte_range(), 28..32);
+        assert_eq!(field.status, NodeStatus::Invalid);
+    }
+    // A large-size sample entry includes its 16-byte header in the offset.
+    // The four extra structure bytes precede (and are not part of) esds.
+    let mut extended = b"\0\0\0\0\0\0\0\x01\0\0\0\x01mp4a\0\0\0\0\0\0\0\0".to_vec();
+    extended.extend_from_slice(&qt_v2);
+    extended[52..56].copy_from_slice(&84u32.to_be_bytes());
+    extended.extend_from_slice(b"more");
+    let esds =
+        EsdsBox::from_aac_audio_specific_config(0, Bytes::from_static(&[0x12, 0x10]), 128_000);
+    extended.extend_from_slice(&encode_box(FourCC::ESDS, &esds).unwrap());
+    let total = extended.len() as u64 - 8;
+    extended[16..24].copy_from_slice(&total.to_be_bytes());
+    let stsd = SampleDescriptionBox::decode_exact(&extended[..]).unwrap();
+    let report = SampleDescriptionBox::inspect_slice(&extended);
+    assert_eq!(report.parsed.unwrap(), stsd);
+    let extra = report
+        .tree
+        .find_by_path("entries[0].box_payload.audio.qt_v2_extra")
+        .unwrap();
+    assert_eq!(extra.span.byte_range(), 88..92);
+    let compact = stsd.encode_to_bytes().unwrap();
+    assert_eq!(&compact[44..48], &76u32.to_be_bytes());
+    assert_eq!(&compact[80..84], b"more");
+    assert_eq!(SampleDescriptionBox::decode_exact(compact).unwrap(), stsd);
+
+    let mut invalid = qt_v2.clone();
+    invalid[40..44].copy_from_slice(&65_536u32.to_be_bytes());
+    let report = AudioSampleEntryHeader::inspect_slice(&invalid);
+    assert!(AudioSampleEntryHeader::decode_exact(&invalid[..]).is_err());
+    assert!(report.parsed.is_err());
+    assert_eq!(
+        report.tree.find_by_path("qt_v2_channels").unwrap().status,
+        NodeStatus::Invalid
+    );
 
     // Full ftyp + moov roundtrip
     let ftyp = FileTypeBox {
@@ -573,7 +745,7 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
             tkhd: TrackHeaderBox::default_video(1, 1280, 720, 1000),
             tref: None,
             edts: Some(EditBox {
-                elst: EditListBox {
+                elst: Some(EditListBox {
                     full_header: FullBoxHeader::new(0, 0),
                     entries: vec![EditListEntry {
                         segment_duration: 1000,
@@ -581,7 +753,7 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
                         media_rate_integer: 1,
                         media_rate_fraction: 0,
                     }],
-                },
+                }),
             }),
             mdia: MediaBox {
                 mdhd: MediaHeaderBox {
@@ -784,6 +956,123 @@ fn check_movie_inventory(mut movie: MovieBox, other: SampleEntry) {
 }
 
 #[test]
+fn bmff_header_and_segment_index_cite_the_eighth_edition() {
+    use wire_codec::RefRole;
+    let header = b"\0\0\0\x08free";
+    let report = BoxHeader::inspect_slice(header);
+    assert_eq!(
+        report.parsed.unwrap(),
+        BoxHeader::decode_exact(&header[..]).unwrap()
+    );
+    assert!(
+        report
+            .tree
+            .root()
+            .unwrap()
+            .semantics()
+            .refs()
+            .any(|r| r.spec == &media_standards::ISO_14496_12_2026
+                && r.role == RefRole::Informative
+                && r.clause == Some("3.1.3"))
+    );
+
+    // v0 sidx with reference_ID 1, 1000 ticks/s and a 100-byte media reference.
+    let raw = [
+        0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 3, 232, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 100, 0,
+        0, 3, 232, 0x90, 0, 0, 0,
+    ];
+    let report = SegmentIndexBox::inspect_slice(&raw);
+    let index = report.parsed.unwrap();
+    assert_eq!(index, SegmentIndexBox::decode_exact(&raw[..]).unwrap());
+    assert_eq!(index.timescale, 1_000);
+    assert_eq!(index.encode_to_bytes().unwrap().as_ref(), raw);
+    let field = report.tree.find_by_path("timescale").unwrap();
+    assert_eq!(field.span.byte_range(), 8..12);
+    assert_eq!(field.value, SyntaxValue::UInt(1_000));
+    assert_eq!(
+        report.tree.node_at_bit(field.span.start),
+        wire_codec::BitHit::Node(field.id)
+    );
+    assert!(
+        field
+            .semantics()
+            .refs()
+            .any(|r| r.spec == &media_standards::ISO_14496_12_2026
+                && r.role == RefRole::Syntax
+                && r.clause == Some("8.14.3.2"))
+    );
+}
+
+#[test]
+fn user_boxes_cannot_use_the_iso_fourcc_mapping() {
+    let wire = b"\0\0\0\x18uuidfree\0\x11\0\x10\x80\0\0\xaa\0\x38\x9b\x71";
+    let report = BoxHeader::inspect_slice(wire);
+    let uuid = report.tree.find_by_path("user_type").unwrap();
+    assert_eq!(uuid.span.byte_range(), 8..24);
+    assert_eq!(uuid.status, wire_codec::NodeStatus::Invalid);
+    let mut buf = bytes::BytesMut::from(&b"pre"[..]);
+    let header = BoxHeader {
+        box_type: FourCC::UUID,
+        user_type: Some(wire[8..].try_into().unwrap()),
+        payload_size: Some(0),
+        header_size: 24,
+    };
+    for error in [
+        report.parsed.unwrap_err(),
+        BoxHeader::decode_exact(&wire[..]).unwrap_err(),
+        BoxHeader::read_from_reader(&mut Cursor::new(wire)).unwrap_err(),
+        header
+            .encode(&mut wire_codec::ByteWriter::new(&mut buf))
+            .unwrap_err(),
+    ] {
+        assert!(matches!(
+            error,
+            Mp4FormatError::InvalidField {
+                box_type: FourCC::UUID,
+                field: "user_type",
+                ..
+            }
+        ));
+    }
+    assert_eq!(buf.as_ref(), b"pre");
+    let mut valid = *wire;
+    valid[23] ^= 1;
+    let checked = BoxHeader::decode_exact(&valid[..]).unwrap();
+    assert_eq!(checked.encode_to_bytes().unwrap().as_ref(), valid);
+}
+
+#[test]
+fn zero_size_extends_to_eof_only_at_the_top_level() {
+    let bytes = b"\0\0\0\0freeabc";
+    let report = Mp4Box::inspect_slice(bytes);
+    assert_eq!(
+        report.parsed.unwrap(),
+        Mp4Box::decode_exact(&bytes[..]).unwrap()
+    );
+    assert_eq!(
+        report.tree.root().unwrap().span.byte_range(),
+        0..bytes.len()
+    );
+    let nested = MovieBox::inspect_slice(bytes);
+    for err in [
+        nested.parsed.unwrap_err(),
+        MovieBox::decode_exact(&bytes[..]).unwrap_err(),
+        parse_child_boxes(Bytes::from_static(bytes)).unwrap_err(),
+    ] {
+        assert!(matches!(err, Mp4FormatError::OpenEndedChild));
+    }
+    let size = nested
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.name() == "size")
+        .unwrap();
+    assert_eq!(size.span.byte_range(), 0..4);
+    assert_eq!(size.status, wire_codec::NodeStatus::Invalid);
+    assert_eq!(size.value, SyntaxValue::UInt(0));
+}
+
+#[test]
 fn inspect_box_header_and_ftyp_syntax_trees() {
     // 1. Compact, largesize, and uuid BoxHeader inspection
     let uuid = [0xAAu8; 16];
@@ -803,6 +1092,16 @@ fn inspect_box_header_and_ftyp_syntax_trees() {
         .find(|n| n.name() == "computed_payload_size")
         .unwrap();
     assert_eq!(computed_node.value, SyntaxValue::UInt(64));
+    assert_eq!(computed_node.span.effective_bits, 0);
+    assert_eq!(computed_node.desc.unit, Some("bytes"));
+    assert_eq!(
+        computed_node.semantics().sources().next(),
+        Some((
+            wire_codec::RefOrigin::Schema,
+            &media_standards::ISO_14496_12_2026
+                .reference(wire_codec::RefRole::Syntax, Some("4.2.2"))
+        ))
+    );
 
     // 2. FileTypeBox inspection & FourCC DisplayHint
     let ftyp = FileTypeBox {
@@ -835,6 +1134,116 @@ fn inspect_box_header_and_ftyp_syntax_trees() {
 }
 
 #[test]
+fn iso_audio_v1_and_quicktime_v1_use_the_enclosing_stsd_version() {
+    // An ISO v1 entry starts its child boxes immediately after the base fields.
+    // QuickTime v1 has four additional words occupying exactly the size of srat.
+    let mut iso = b"\x01\0\0\0\0\0\0\x01\0\0\0\x3fmp4a".to_vec();
+    iso.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+    iso.extend_from_slice(&[0, 2, 0, 16, 0, 0, 0, 0, 0, 1, 0, 0]);
+    iso.extend_from_slice(b"\0\0\0\x10srat\0\0\0\0\0\x01\x77\0");
+    let esds =
+        EsdsBox::from_aac_audio_specific_config(1, Bytes::from_static(&[0x10, 0x10]), 160_000);
+    iso.extend_from_slice(&encode_box(FourCC::ESDS, &esds).unwrap());
+    let entry_size = (iso.len() as u32 - 8).to_be_bytes();
+    iso[8..12].copy_from_slice(&entry_size);
+
+    let parsed = SampleDescriptionBox::decode_exact(&iso[..]).unwrap();
+    let report = SampleDescriptionBox::inspect_slice(&iso);
+    assert_eq!(report.parsed.unwrap(), parsed);
+    let SampleEntry::Mp4a { audio, .. } = &parsed.entries[0] else {
+        panic!("expected mp4a")
+    };
+    assert_eq!(audio.sample_rate_hz, 96_000);
+    let path = "entries[0].box_payload.child_box[0].box_payload.srat.sampling_rate";
+    let node = report.tree.find_by_path(path).unwrap();
+    assert_eq!(node.value, SyntaxValue::UInt(96_000));
+    assert_eq!(node.span.byte_range(), 56..60);
+    // Legacy srat-before-esds is accepted. Re-emit the codec child first (§12.2.3.1).
+    let mut ordered = iso.clone();
+    ordered[44..].rotate_left(16);
+    assert_eq!(parsed.encode_to_bytes().unwrap().as_ref(), ordered);
+
+    let mut qt = iso.clone();
+    qt[0] = 0;
+    qt[40..42].copy_from_slice(&48_000u16.to_be_bytes());
+    qt[44..60].copy_from_slice(&[0, 0, 4, 0, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 2]);
+    let report = SampleDescriptionBox::inspect_slice(&qt);
+    let parsed = report.parsed.unwrap();
+    assert_eq!(SampleDescriptionBox::decode_exact(&qt[..]).unwrap(), parsed);
+    let SampleEntry::Mp4a { audio, .. } = &parsed.entries[0] else {
+        panic!("expected mp4a")
+    };
+    assert_eq!(audio.sample_rate_hz, 48_000);
+    let ext = report
+        .tree
+        .find_by_path("entries[0].box_payload.audio.qt_v1_ext")
+        .unwrap();
+    assert_eq!(ext.span.byte_range(), 44..60);
+    assert!(
+        ext.semantics()
+            .refs()
+            .map(|r| r.spec)
+            .eq([&media_standards::QT_SOUND_V1])
+    );
+    assert!(report.tree.find_by_path(path).is_none());
+    assert_eq!(parsed.encode_to_bytes().unwrap().as_ref(), qt);
+
+    // v0 may document the rate with srat when the codec has its own clock.
+    let mut v0 = ordered.clone();
+    v0[0] = 0;
+    v0[25] = 0;
+    v0[40..42].copy_from_slice(&48_000u16.to_be_bytes());
+    let decoded = SampleDescriptionBox::decode_exact(&v0[..]).unwrap();
+    assert_eq!(
+        SampleDescriptionBox::inspect_slice(&v0).parsed.unwrap(),
+        decoded
+    );
+    assert_eq!(decoded.encode_to_bytes().unwrap().as_ref(), v0);
+    let SampleEntry::Mp4a { audio, .. } = &decoded.entries[0] else {
+        panic!("expected mp4a")
+    };
+    assert_eq!(audio.version, 0);
+    assert_eq!(audio.sample_rate_fixed(), 48_000 << 16);
+    assert_eq!(audio.sample_rate_hz, 96_000);
+    let mut duplicate = iso.clone();
+    duplicate.splice(60..60, iso[44..60].iter().copied());
+    let n = (duplicate.len() as u32 - 8).to_be_bytes();
+    duplicate[8..12].copy_from_slice(&n);
+    assert!(SampleDescriptionBox::decode_exact(&duplicate[..]).is_err());
+}
+
+#[test]
+fn high_rate_audio_never_saturates_a_16_16_field() {
+    let stsd = SampleDescriptionBox {
+        full_header: FullBoxHeader::default(),
+        entries: vec![SampleEntry::Mp4a {
+            audio: AudioSampleEntryHeader::new(2, 96_000),
+            esds: EsdsBox::from_aac_audio_specific_config(
+                1,
+                Bytes::from_static(&[0x10, 0x10]),
+                160_000,
+            ),
+            btrt: None,
+            chnl: None,
+        }],
+    };
+    let bytes = stsd.encode_to_bytes().unwrap();
+    assert_eq!(bytes[0], 1);
+    assert_eq!(&bytes[24..26], &[0, 1]);
+    assert_eq!(&bytes[40..44], &[0, 1, 0, 0]);
+    assert_eq!(&bytes[48..52], b"esds");
+    assert_eq!(
+        &bytes[bytes.len() - 16..],
+        b"\0\0\0\x10srat\0\0\0\0\0\x01\x77\0"
+    );
+    let parsed = SampleDescriptionBox::inspect_bytes(bytes).parsed.unwrap();
+    let SampleEntry::Mp4a { audio, .. } = &parsed.entries[0] else {
+        panic!("expected mp4a")
+    };
+    assert_eq!(audio.sample_rate_hz, 96_000);
+}
+
+#[test]
 fn ac3_sample_entry_preserves_exact_decoder_range_and_rejects_bad_records() {
     use wire_codec::{BitHit, BitPos};
     // An independent stsd with one AC3SampleEntry and one 11-byte dac3 box.
@@ -852,6 +1261,14 @@ fn ac3_sample_entry_preserves_exact_decoder_range_and_rejects_bad_records() {
     assert_eq!(stsd.encode_to_bytes().unwrap(), bytes);
     let report = SampleDescriptionBox::inspect_bytes(bytes.clone());
     assert_eq!(report.parsed.unwrap(), stsd);
+    let count = report.tree.find_by_path("entry_count").unwrap();
+    assert_eq!(count.role(), wire_codec::FieldRole::Transient);
+    assert_eq!(count.value, SyntaxValue::UInt(1));
+    assert_eq!(count.span.byte_range(), 4..8);
+    assert_eq!(
+        count.semantics().refs().next().unwrap().citation(),
+        "ISO/IEC 14496-12 §8.5.2.2"
+    );
     let path = "entries[0].box_payload.child_box[0].box_payload.codec_config";
     let node = report.tree.find_by_path(path).unwrap();
     assert_eq!(node.value, SyntaxValue::BytesRange { start: 52, len: 3 });
@@ -983,6 +1400,25 @@ fn inspect_esds_descriptors_and_labels() {
     let rep = EsdsBox::inspect_bytes(wire);
     assert!(rep.is_ok());
     assert!(rep.tree.diagnostics.is_empty());
+    let length = rep.tree.find_by_path("descriptor_size").unwrap();
+    assert_eq!(length.span.effective_bits, 0);
+    assert_eq!(
+        length
+            .semantics()
+            .sources()
+            .map(|(origin, r)| (origin, r.spec))
+            .collect::<Vec<_>>(),
+        [
+            (
+                wire_codec::RefOrigin::Field,
+                &media_standards::ISO_14496_1_2010
+            ),
+            (
+                wire_codec::RefOrigin::Schema,
+                &media_standards::ISO_14496_14_2020
+            ),
+        ]
+    );
 
     let oti_node = rep
         .tree
@@ -1054,7 +1490,7 @@ fn inspect_full_multi_track_moov_syntax_tree() {
                 tkhd: TrackHeaderBox::default_video(1, 1280, 720, 2000),
                 tref: None,
                 edts: Some(EditBox {
-                    elst: EditListBox {
+                    elst: Some(EditListBox {
                         full_header: FullBoxHeader::new(0, 0),
                         entries: vec![EditListEntry {
                             segment_duration: 2000,
@@ -1062,7 +1498,7 @@ fn inspect_full_multi_track_moov_syntax_tree() {
                             media_rate_integer: 1,
                             media_rate_fraction: 0,
                         }],
-                    },
+                    }),
                 }),
                 mdia: MediaBox {
                     mdhd: MediaHeaderBox {
@@ -1370,7 +1806,6 @@ fn fragment_sample_flags_mvex_and_moof_roundtrip_and_inspect() {
         full_header: FullBoxHeader::new(
             1,
             TrunFlags::DATA_OFFSET_PRESENT
-                | TrunFlags::FIRST_SAMPLE_FLAGS_PRESENT
                 | TrunFlags::SAMPLE_DURATION_PRESENT
                 | TrunFlags::SAMPLE_SIZE_PRESENT
                 | TrunFlags::SAMPLE_FLAGS_PRESENT
@@ -1378,7 +1813,7 @@ fn fragment_sample_flags_mvex_and_moof_roundtrip_and_inspect() {
         ),
         sample_count: 2,
         data_offset: Some(256),
-        first_sample_flags: Some(SampleFlags::keyframe()),
+        first_sample_flags: None,
         samples: vec![
             TrunSample {
                 duration: Some(3000),
@@ -1750,10 +2185,16 @@ fn streaming_media_ext_cenc_and_mp4_box_ast_roundtrip() {
     let ssix = SubsegmentIndexBox {
         full_header: FullBoxHeader::new(0, 0),
         subsegments: vec![Subsegment {
-            ranges: vec![SubsegmentRange {
-                level: 1,
-                range_size: 1024,
-            }],
+            ranges: vec![
+                SubsegmentRange {
+                    level: 1,
+                    range_size: 1024,
+                },
+                SubsegmentRange {
+                    level: 2,
+                    range_size: 0,
+                },
+            ],
         }],
     };
     assert_eq!(
@@ -1778,10 +2219,10 @@ fn streaming_media_ext_cenc_and_mp4_box_ast_roundtrip() {
                 sample_number: 513,
             }],
         }],
-        mfro: Some(MovieFragmentRandomAccessOffsetBox {
+        mfro: MovieFragmentRandomAccessOffsetBox {
             full_header: FullBoxHeader::new(0, 0),
             size: 0,
-        }),
+        },
     };
     let mfra_box_wire = encode_box(FourCC::MFRA, &mfra).unwrap();
     let parsed_mfra = MovieFragmentRandomAccessBox::inspect_bytes(mfra.encode_to_bytes().unwrap())
@@ -1789,24 +2230,30 @@ fn streaming_media_ext_cenc_and_mp4_box_ast_roundtrip() {
         .unwrap();
     assert_eq!(parsed_mfra.tfras, mfra.tfras);
     assert_eq!(
-        parsed_mfra.mfro.unwrap().size,
+        parsed_mfra.mfro.size,
         u32::try_from(mfra_box_wire.len()).unwrap()
     );
+
+    let mut invalid = mfra;
+    invalid.mfro.full_header.version = 1;
+    let mut prefix = bytes::BytesMut::from(&b"prefix"[..]);
+    assert!(invalid.encode(&mut ByteWriter::new(&mut prefix)).is_err());
+    assert_eq!(&prefix[..], b"prefix");
 
     let leva = LevelAssignmentBox {
         full_header: FullBoxHeader::new(0, 0),
         levels: vec![
+            LevelAssignment {
+                track_id: 2,
+                padding_flag: false,
+                kind: LevelAssignmentKind::TrackFraction,
+            },
             LevelAssignment {
                 track_id: 1,
                 padding_flag: true,
                 kind: LevelAssignmentKind::SampleGroup {
                     grouping_type: FourCC::ROLL,
                 },
-            },
-            LevelAssignment {
-                track_id: 2,
-                padding_flag: false,
-                kind: LevelAssignmentKind::TrackFraction,
             },
         ],
     };
@@ -2006,6 +2453,22 @@ fn streaming_media_ext_cenc_and_mp4_box_ast_roundtrip() {
         sinf,
         children: Vec::new(),
     };
+    let mut duplicate = enca.clone();
+    if let SampleEntry::Encrypted {
+        audio, children, ..
+    } = &mut duplicate
+    {
+        *audio = Some(AudioSampleEntryHeader::new(2, 96_000));
+        *children =
+            parse_child_boxes(Bytes::from_static(b"\0\0\0\x10srat\0\0\0\0\0\x01\x77\0")).unwrap();
+    }
+    let invalid = SampleDescriptionBox {
+        full_header: FullBoxHeader::default(),
+        entries: vec![duplicate],
+    };
+    let mut prefix = bytes::BytesMut::from(&b"prefix"[..]);
+    assert!(invalid.encode(&mut ByteWriter::new(&mut prefix)).is_err());
+    assert_eq!(&prefix[..], b"prefix");
     let stsd = SampleDescriptionBox {
         full_header: FullBoxHeader::new(0, 0),
         entries: vec![avc_with_ext, opus_with_chnl, encv, enca],
@@ -2122,11 +2585,18 @@ fn bitfield_boxes_and_urn_emit_distinct_wire_inspect_nodes() {
 
     let leva = LevelAssignmentBox {
         full_header: FullBoxHeader::new(0, 0),
-        levels: vec![LevelAssignment {
-            track_id: 1,
-            padding_flag: true,
-            kind: LevelAssignmentKind::IndependentTrack,
-        }],
+        levels: vec![
+            LevelAssignment {
+                track_id: 1,
+                padding_flag: true,
+                kind: LevelAssignmentKind::IndependentTrack,
+            },
+            LevelAssignment {
+                track_id: 2,
+                padding_flag: false,
+                kind: LevelAssignmentKind::IndependentTrack,
+            },
+        ],
     };
     let leva_rep = LevelAssignmentBox::inspect_bytes(leva.encode_to_bytes().unwrap());
     assert!(leva_rep.is_ok());
@@ -2430,6 +2900,14 @@ fn mp4_review_regressions_dos_bounds_and_strict_encode_decode() {
         .collect();
     assert_eq!(uri_nodes.len(), 1);
     assert_eq!(uri_nodes[0].span.effective_bits, 9 * 8);
+    for clause in ["5.10.3.3.3", "5.10.3.3.4"] {
+        assert!(
+            uri_nodes[0]
+                .semantics()
+                .refs()
+                .any(|r| r.spec == &media_standards::ISO_23009_1_2026 && r.clause == Some(clause))
+        );
+    }
 
     let mut emsg_v0_overflow = emsg_v0.clone();
     emsg_v0_overflow.presentation_time = u64::from(u32::MAX) + 1;
@@ -2478,14 +2956,21 @@ fn mp4_review_regressions_dos_bounds_and_strict_encode_decode() {
     // 9. leva unknown assignment_type > 4 rejected on decode & encode
     let bad_leva = LevelAssignmentBox {
         full_header: FullBoxHeader::new(0, 0),
-        levels: vec![LevelAssignment {
-            track_id: 1,
-            padding_flag: false,
-            kind: LevelAssignmentKind::Other(5),
-        }],
+        levels: vec![
+            LevelAssignment {
+                track_id: 1,
+                padding_flag: false,
+                kind: LevelAssignmentKind::IndependentTrack,
+            },
+            LevelAssignment {
+                track_id: 2,
+                padding_flag: false,
+                kind: LevelAssignmentKind::Other(5),
+            },
+        ],
     };
     assert!(bad_leva.encode_to_bytes().is_err());
-    let bad_leva_wire = Bytes::from_static(&[0, 0, 0, 0, 1, 0, 0, 0, 1, 5]);
+    let bad_leva_wire = Bytes::from_static(&[0, 0, 0, 0, 2, 0, 0, 0, 1, 2, 0, 0, 0, 2, 5]);
     assert!(LevelAssignmentBox::decode_exact(bad_leva_wire.clone()).is_err());
     assert!(
         LevelAssignmentBox::inspect_bytes(bad_leva_wire)
@@ -2631,7 +3116,7 @@ fn mp4_box_inspect_anchors_sub_bytes_trailing_and_child_version_diagnostics() {
         BitSpan::empty(BitPos::from_byte(28), BitOrder::Msb0)
     );
 
-    // 3. `moof` containing a child `tfhd` with unsupported version = 2 anchors diagnostic to `tfhd`, not root.
+    // 3. `moof` containing a child `tfhd` with unsupported version = 2 identifies the version byte within the nested header.
     let bad_tfhd = encode_raw_box(FourCC::TFHD, &[2, 0, 0, 0, 0, 0, 0, 1]).unwrap();
     let bad_traf = encode_raw_box(FourCC::TRAF, &bad_tfhd).unwrap();
     let bad_moof = encode_raw_box(FourCC::MOOF, &bad_traf).unwrap();
@@ -2649,13 +3134,11 @@ fn mp4_box_inspect_anchors_sub_bytes_trailing_and_child_version_diagnostics() {
         .tree
         .get(moof_rep.tree.diagnostics[0].node_id)
         .unwrap();
-    assert_eq!(diag_node.name(), "tfhd");
-    assert_ne!(diag_node.id, wire_codec::NodeId(0));
-    // 8 (moof) + 8 (traf) + 8 (tfhd) + 4 (FullBoxHeader) = byte 28
-    assert_eq!(
-        moof_rep.tree.diagnostics[0].span,
-        BitSpan::empty(BitPos::from_byte(28), BitOrder::Msb0)
-    );
+    assert_eq!(diag_node.name(), "version");
+    assert_eq!(diag_node.status, NodeStatus::Invalid);
+    // Three compact headers precede the one-byte version.
+    assert_eq!(diag_node.span.byte_range(), 24..25);
+    assert_eq!(moof_rep.tree.diagnostics[0].span, diag_node.span);
 }
 
 fn build_oversized_three_track_moov(ctts_count: usize, use_co64: bool) -> (bytes::Bytes, usize) {
@@ -3579,7 +4062,7 @@ fn review_saiz_and_saio_tables_are_bounded_and_expandable() {
         aux_info_type_parameter: None,
         default_sample_info_size: 0,
         sample_count: n,
-        sample_info_sizes: (0..n).map(|i| (i % 200) as u8).collect(),
+        sample_info_sizes: (0..n).map(|i| i % 200).collect(),
     };
     let bytes = saiz.encode_to_bytes().unwrap();
     let rep = SampleAuxiliaryInformationSizesBox::inspect_bytes(bytes.clone());
@@ -3705,4 +4188,62 @@ fn review_multi_track_out_of_range_query_reports_out_of_range_not_ambiguous() {
             total: 200,
         })
     );
+}
+
+#[test]
+fn fiel_box_localizes_fields_and_cites_quicktime_extension() {
+    use wire_codec::{BitHit, BitPos, RefRole};
+
+    for (raw, expected) in [
+        (
+            [1u8, 0u8],
+            FieldHandlingBox {
+                field_count: 1,
+                field_ordering: 0,
+            },
+        ),
+        (
+            [2u8, 9u8],
+            FieldHandlingBox {
+                field_count: 2,
+                field_ordering: 9,
+            },
+        ),
+    ] {
+        let report = FieldHandlingBox::inspect_slice(&raw);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed, FieldHandlingBox::decode_exact(&raw[..]).unwrap());
+        assert_eq!(&parsed.encode_to_bytes().unwrap()[..], &raw);
+
+        let root = report.tree.root().unwrap();
+        assert_eq!(root.span.byte_range(), 0..2);
+        assert_eq!(
+            root.semantics()
+                .refs()
+                .map(|r| (r.spec, r.clause, r.role))
+                .collect::<Vec<_>>(),
+            vec![(&media_standards::QUICKTIME, None, RefRole::Syntax)]
+        );
+
+        for (path, byte, val) in [
+            ("field_count", 0usize, u64::from(raw[0])),
+            ("field_ordering", 1usize, u64::from(raw[1])),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.span.byte_range(), byte..byte + 1);
+            assert_eq!(node.value, SyntaxValue::UInt(val));
+            assert_eq!(
+                report.tree.node_at_bit(BitPos::from_byte(byte)),
+                BitHit::Node(node.id)
+            );
+            assert_eq!(
+                node.semantics()
+                    .refs()
+                    .map(|r| (r.spec, r.clause, r.role))
+                    .collect::<Vec<_>>(),
+                vec![(&media_standards::QUICKTIME, None, RefRole::Syntax)]
+            );
+        }
+    }
 }

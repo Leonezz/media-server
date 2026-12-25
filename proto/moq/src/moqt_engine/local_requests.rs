@@ -634,7 +634,11 @@ impl MoqtSessionEngine {
                     });
                 }
                 (RequestStreamMessage::PublishOk(ok), RequestState::Publishing(track, alias)) => {
-                    self.egress_track_aliases.insert(track.clone(), *alias);
+                    self.egress_track_aliases
+                        .entry(track.clone())
+                        .or_default()
+                        .push((id, *alias));
+                    self.next_egress_alias = self.next_egress_alias.max(alias.0 + 1);
                     self.pending_events.push(MoqtSessionEvent::PublishAccepted {
                         request_id: id,
                         track: track.clone(),

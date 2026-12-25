@@ -12,61 +12,227 @@ use crate::{
 };
 
 #[derive(WireSchema)]
-#[wire_transient(bp_seq_parameter_set_id)]
-#[wire_transient(irap_cpb_params_present_flag)]
-#[wire_transient(cpb_delay_offset)]
-#[wire_transient(dpb_delay_offset)]
-#[wire_transient(concatenation_flag)]
-#[wire_transient(au_cpb_removal_delay_delta_minus1)]
-#[wire_scope(nal_cpb)]
-#[wire_transient(nal_initial_cpb_removal_delay)]
-#[wire_transient(nal_initial_cpb_removal_offset)]
-#[wire_transient(nal_initial_alt_cpb_removal_delay)]
-#[wire_transient(nal_initial_alt_cpb_removal_offset)]
-#[wire_scope(vcl_cpb)]
-#[wire_transient(vcl_initial_cpb_removal_delay)]
-#[wire_transient(vcl_initial_cpb_removal_offset)]
-#[wire_transient(vcl_initial_alt_cpb_removal_delay)]
-#[wire_transient(vcl_initial_alt_cpb_removal_offset)]
-#[wire_transient(use_alt_cpb_params_flag)]
-#[wire_transient(pic_struct)]
-#[wire_transient(source_scan_type)]
-#[wire_transient(duplicate_flag)]
-#[wire_transient(au_cpb_removal_delay_minus1)]
-#[wire_transient(pic_dpb_output_delay)]
-#[wire_transient(pic_dpb_output_du_delay)]
-#[wire_transient(num_decoding_units_minus1)]
-#[wire_transient(du_common_cpb_removal_delay_flag)]
-#[wire_transient(du_common_cpb_removal_delay_increment_minus1)]
-#[wire_scope(decoding_unit)]
-#[wire_transient(num_nalus_in_du_minus1)]
-#[wire_transient(du_cpb_removal_delay_increment_minus1)]
-#[wire_transient(recovery_poc_cnt)]
-#[wire_transient(exact_match_flag)]
-#[wire_transient(broken_link_flag)]
-#[wire_transient(active_video_parameter_set_id)]
-#[wire_transient(self_contained_cvs_flag)]
-#[wire_transient(no_parameter_set_update_flag)]
-#[wire_transient(num_sps_ids_minus1)]
-#[wire_scope(active_sps)]
-#[wire_transient(active_seq_parameter_set_id)]
-#[wire_transient(num_clock_ts)]
-#[wire_scope(clock_timestamp)]
-#[wire_transient(clock_timestamp_flag)]
-#[wire_transient(units_field_based_flag)]
-#[wire_transient(counting_type)]
-#[wire_transient(full_timestamp_flag)]
-#[wire_transient(discontinuity_flag)]
-#[wire_transient(cnt_dropped_flag)]
-#[wire_transient(n_frames)]
-#[wire_transient(seconds_flag)]
-#[wire_transient(seconds_value)]
-#[wire_transient(minutes_flag)]
-#[wire_transient(minutes_value)]
-#[wire_transient(hours_flag)]
-#[wire_transient(hours_value)]
-#[wire_transient(time_offset_length)]
-#[wire_transient(time_offset_value)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
+#[wire_transient(
+    bp_seq_parameter_set_id,
+    doc = "SPS ID (0..15) selecting the HRD parameters for this buffering period and subsequent timing/recovery SEIs in the same NAL unit."
+)]
+#[wire_transient(
+    irap_cpb_params_present_flag,
+    doc = "When sub-picture HRD is absent, signals IRAP delay offsets and alternate initial CPB parameters."
+)]
+#[wire_transient(
+    cpb_delay_offset,
+    doc = "Unsigned offset in clock ticks (au_cpb_removal_delay_length_minus1 + 1 bits) adjusting CPB removal delays after an IRAP picture."
+)]
+#[wire_transient(
+    dpb_delay_offset,
+    doc = "Clock-tick offset adjusting the DPB output time of the associated CRA or BLA picture when its leading RASL pictures are absent."
+)]
+#[wire_transient(
+    concatenation_flag,
+    doc = "After the first picture, selects the previous buffering period (0) or the preceding non-discardable picture (1) as the nominal CPB removal time reference."
+)]
+#[wire_transient(
+    au_cpb_removal_delay_delta_minus1,
+    doc = "CPB removal delay increment in clock ticks minus one, measured from the preceding non-discardable picture for splicing."
+)]
+#[wire_scope(
+    nal_cpb,
+    doc = "Initial NAL HRD CPB removal delay and offset entries (plus alternate pair when IRAP or sub-picture HRD applies), indexed by SchedSelIdx."
+)]
+#[wire_transient(
+    nal_initial_cpb_removal_delay,
+    doc = "Nonzero default initial NAL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
+)]
+#[wire_transient(
+    nal_initial_cpb_removal_offset,
+    doc = "Default initial NAL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
+)]
+#[wire_transient(
+    nal_initial_alt_cpb_removal_delay,
+    doc = "Nonzero alternate initial NAL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
+)]
+#[wire_transient(
+    nal_initial_alt_cpb_removal_offset,
+    doc = "Alternate initial NAL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
+)]
+#[wire_scope(
+    vcl_cpb,
+    doc = "Initial VCL HRD CPB removal delay and offset entries (plus alternate pair when IRAP or sub-picture HRD applies), indexed by SchedSelIdx."
+)]
+#[wire_transient(
+    vcl_initial_cpb_removal_delay,
+    doc = "Nonzero default initial VCL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
+)]
+#[wire_transient(
+    vcl_initial_cpb_removal_offset,
+    doc = "Default initial VCL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
+)]
+#[wire_transient(
+    vcl_initial_alt_cpb_removal_delay,
+    doc = "Nonzero alternate initial VCL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
+)]
+#[wire_transient(
+    vcl_initial_alt_cpb_removal_offset,
+    doc = "Alternate initial VCL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
+)]
+#[wire_transient(
+    use_alt_cpb_params_flag,
+    doc = "Optional trailing flag (when more payload bits remain) selecting alternate (1) vs default (0) initial CPB parameters."
+)]
+#[wire_transient(
+    pic_struct,
+    doc = "Four-bit display structure code for a frame, fields or repeated display, present when frame_field_info_present_flag is set."
+)]
+#[wire_transient(
+    source_scan_type,
+    doc = "2-bit source scan format (0 = interlaced, 1 = progressive, 2 = unspecified), present when frame_field_info_present_flag is 1."
+)]
+#[wire_transient(
+    duplicate_flag,
+    doc = "Indicates whether the picture duplicates the previous picture in output order, present when frame_field_info_present_flag is 1."
+)]
+#[wire_transient(
+    au_cpb_removal_delay_minus1,
+    doc = "Access-unit CPB removal delay minus 1 in clock ticks (au_cpb_removal_delay_length_minus1 + 1 bits) from the buffering period."
+)]
+#[wire_transient(
+    pic_dpb_output_delay,
+    doc = "DPB output delay in clock ticks (dpb_output_delay_length_minus1 + 1 bits) after CPB removal of the access unit."
+)]
+#[wire_transient(
+    pic_dpb_output_du_delay,
+    doc = "DPB output delay in clock sub-ticks (dpb_output_delay_du_length_minus1 + 1 bits) when sub-picture HRD parameters are present."
+)]
+#[wire_transient(
+    num_decoding_units_minus1,
+    doc = "Number of decoding units in the access unit minus 1 (bounded by picture CTB count), present when sub-picture CPB info is in pic_timing."
+)]
+#[wire_transient(
+    du_common_cpb_removal_delay_flag,
+    doc = "Selects a single shared decoding-unit CPB removal delay increment (1) vs per-decoding-unit increments (0)."
+)]
+#[wire_transient(
+    du_common_cpb_removal_delay_increment_minus1,
+    doc = "Shared decoding-unit CPB removal delay increment minus 1 in clock sub-ticks (du_cpb_removal_delay_increment_length_minus1 + 1 bits)."
+)]
+#[wire_scope(
+    decoding_unit,
+    doc = "Per-decoding-unit NALU count and optional CPB removal delay increment (omitted for the last unit or with common delay), indexed by decoding unit."
+)]
+#[wire_transient(
+    num_nalus_in_du_minus1,
+    doc = "Number of NAL units belonging to this decoding unit minus 1."
+)]
+#[wire_transient(
+    du_cpb_removal_delay_increment_minus1,
+    doc = "CPB removal delay increment minus 1 in clock sub-ticks (du_cpb_removal_delay_increment_length_minus1 + 1 bits) to the next decoding unit, present on non-final units when common delay is 0."
+)]
+#[wire_transient(
+    recovery_poc_cnt,
+    doc = "Signed POC offset to the recovery point picture in output order, bounded by the active SPS POC LSB range (or 16-bit signed range when unknown)."
+)]
+#[wire_transient(
+    exact_match_flag,
+    doc = "Indicates whether pictures from the recovery point onward exactly match (1) or approximate (0) decoding from an earlier IRAP."
+)]
+#[wire_transient(
+    broken_link_flag,
+    doc = "Indicates a broken bitstream link at this access unit (1), warning that pictures before the recovery point may contain artifacts."
+)]
+#[wire_transient(
+    active_video_parameter_set_id,
+    doc = "4-bit active VPS ID (0..15) for the coded video sequence containing this SEI message."
+)]
+#[wire_transient(
+    self_contained_cvs_flag,
+    doc = "Indicates whether all parameter sets needed by the CVS are contained within the CVS (1) or may reside outside it (0)."
+)]
+#[wire_transient(
+    no_parameter_set_update_flag,
+    doc = "Indicates that no VPS, SPS, or PPS parameter sets are updated within the CVS (1)."
+)]
+#[wire_transient(
+    num_sps_ids_minus1,
+    doc = "Number of active_sps entries minus 1 (0..15). A value of 0 uniquely selects the base-layer SPS for following SEIs in this NAL."
+)]
+#[wire_scope(
+    active_sps,
+    doc = "Indexed entry carrying one active_seq_parameter_set_id, from 0 to num_sps_ids_minus1."
+)]
+#[wire_transient(
+    active_seq_parameter_set_id,
+    doc = "Active SPS ID (0..15) declared for the CVS, paired with active_video_parameter_set_id when a single entry is listed."
+)]
+#[wire_transient(
+    num_clock_ts,
+    doc = "2-bit count (1..3, 0 invalid) of clock_timestamp slots in this time_code SEI message."
+)]
+#[wire_scope(
+    clock_timestamp,
+    doc = "One clock timestamp slot (presence flag and optional time-code fields), indexed from 0 to num_clock_ts - 1."
+)]
+#[wire_transient(
+    clock_timestamp_flag,
+    doc = "Indicates whether time-code fields follow in this clock_timestamp slot (1) or the slot is omitted (0)."
+)]
+#[wire_transient(
+    units_field_based_flag,
+    doc = "Indicates whether n_frames counts fields (1) or frames (0) in the clock timestamp calculation."
+)]
+#[wire_transient(
+    counting_type,
+    doc = "5-bit n_frames counting and drop-frame rule (0..6, values 7..31 are invalid)."
+)]
+#[wire_transient(
+    full_timestamp_flag,
+    doc = "When 1, seconds, minutes, and hours values follow unconditionally. When 0, each component is gated by its presence flag."
+)]
+#[wire_transient(
+    discontinuity_flag,
+    doc = "Indicates whether this clock timestamp is discontinuous (1) or continuous (0) relative to the previous one in output order."
+)]
+#[wire_transient(
+    cnt_dropped_flag,
+    doc = "Indicates that frame count values were skipped per counting_type (1)."
+)]
+#[wire_transient(
+    n_frames,
+    doc = "9-bit frame or field count component (0..511) of the clock timestamp."
+)]
+#[wire_transient(
+    seconds_flag,
+    doc = "Present when full_timestamp_flag is 0. 1 indicates seconds_value and minutes_flag follow."
+)]
+#[wire_transient(
+    seconds_value,
+    doc = "6-bit seconds component (0..59) of the clock timestamp, present when full_timestamp_flag or seconds_flag is 1."
+)]
+#[wire_transient(
+    minutes_flag,
+    doc = "Present when full_timestamp_flag is 0 and seconds_flag is 1. 1 indicates minutes_value and hours_flag follow."
+)]
+#[wire_transient(
+    minutes_value,
+    doc = "6-bit minutes component (0..59) of the clock timestamp, present when full_timestamp_flag or minutes_flag is 1."
+)]
+#[wire_transient(
+    hours_flag,
+    doc = "Present when full_timestamp_flag is 0 and minutes_flag is 1. 1 indicates hours_value follows."
+)]
+#[wire_transient(
+    hours_value,
+    doc = "5-bit hours component (0..23) of the clock timestamp, present when full_timestamp_flag or hours_flag is 1."
+)]
+#[wire_transient(
+    time_offset_length,
+    doc = "5-bit bit width (0..31) of the following signed time_offset_value field. 0 omits time_offset_value."
+)]
+#[wire_transient(
+    time_offset_value,
+    doc = "Signed offset in units of 1/vui_time_scale seconds, encoded in two's complement when time_offset_length is nonzero."
+)]
 struct Sei;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

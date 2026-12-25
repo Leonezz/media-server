@@ -14,6 +14,7 @@ default = []
 decode = []
 
 [dependencies]
+media-standards = { workspace = true }
 yams-diagnostics = { workspace = true }
 thiserror = { workspace = true }
 tokio-util = { workspace = true, features = ["full"] }

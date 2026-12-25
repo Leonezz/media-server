@@ -6,8 +6,26 @@ use wire_codec::{BitRead, SyntaxValue, WireCodecResult, WireSchema};
 use super::{SeiReader, byte_range, skip_bytes};
 
 #[derive(WireSchema)]
-#[wire_transient(uuid_iso_iec_11578)]
-#[wire_transient(encoder_info)]
+#[wire(
+    doc = "Unregistered SEI user data identified by a 128-bit UUID.",
+    spec = media_standards::H264_V15,
+    informative = "Annex D.1",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = informative)
+)]
+#[wire_transient(
+    uuid_iso_iec_11578,
+    doc = "128-bit UUID identifying the syntax and owner of an unregistered SEI user-data payload.",
+    spec = media_standards::H264_V15,
+    syntax = "Annex D.1",
+    semantics = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+)]
+#[wire_transient(
+    encoder_info,
+    local,
+    doc = "Private UTF-8 encoder parameter string emitted by x264 or x265 after its unregistered SEI UUID."
+)]
 struct UserData;
 
 pub(super) fn unregistered(c: &mut SeiReader<'_>, size: u32) -> WireCodecResult<()> {

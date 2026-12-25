@@ -177,15 +177,19 @@ impl InspectLabel for MessageType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "stun_header")]
+#[wire(name = "stun_header", spec = media_standards::RFC8489, syntax = "5")]
 pub struct MessageHeader {
-    #[wire(hex)]
+    /// Interleaved method and class bits, with the two most significant bits clear.
+    #[wire(hex, constraint = "5", note = "The method code is not the raw message type.",
+        reference(spec = media_standards::IANA_STUN_PARAMETERS, role = informative))]
     pub stun_message_type: MessageType,
     /// Size of the message body in bytes (excluding the 20-byte header), always multiple of 4.
-    #[wire(unit = "bytes")]
+    #[wire(unit = "bytes", constraint = "5", note = "Must be a multiple of four.")]
     pub message_length: u16,
-    #[wire(hex)]
+    /// Fixed cookie distinguishing this message format from classic STUN.
+    #[wire(hex, constraint = "5", note = "Must be 0x2112A442.")]
     pub magic_cookie: u32,
+    /// 96-bit transaction identifier used to associate responses with requests.
     pub transaction_id: TransactionId,
 }
 

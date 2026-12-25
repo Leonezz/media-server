@@ -10,14 +10,58 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::errors::{FlvAdapterError, FlvAdapterResult};
 
+/// One RTMP media message or a normalized Aggregate sub-message. The
+/// timestamp exposed to diagnostics always retains its unsigned wire value.
+#[derive(Debug)]
+pub struct RtmpTag {
+    pub kind: FLVTagType,
+    pub timestamp_ms: u32,
+    pub payload: Bytes,
+    pub(super) initial_reference_ms: Option<u64>,
+}
+
+impl RtmpTag {
+    pub fn new(kind: FLVTagType, timestamp_ms: u32, payload: Bytes) -> Self {
+        Self {
+            kind,
+            timestamp_ms,
+            payload,
+            initial_reference_ms: None,
+        }
+    }
+}
+
+// Only the first Aggregate on an unanchored stream needs header lookahead.
+// An interleaved track can precede the outer timestamp across zero. Give
+// the first sub-message one cycle of headroom without changing its low bits.
+// Never commit this hint to the decoder before a timed tag actually succeeds.
+pub(super) fn initial_reference(timestamp_ms: u32, payload: &Bytes) -> Option<u64> {
+    let mut previous = timestamp_ms;
+    let mut elapsed = i64::from(timestamp_ms);
+    for tag in aggregate_tags(timestamp_ms, payload.clone()) {
+        // The delivery pass reports the actual error after its valid prefix.
+        let Ok((_, time, _)) = tag else { break };
+        let delta = time.wrapping_sub(previous) as i32;
+        if delta == i32::MIN {
+            break;
+        }
+        elapsed += i64::from(delta);
+        if elapsed < 0 {
+            return Some((1u64 << 32) + u64::from(timestamp_ms));
+        }
+        previous = time;
+    }
+    None
+}
+
 /// Yield the type, rebased timestamp in milliseconds and body of each tag.
 /// A malformed or filtered tag terminates the iterator after the complete prefix.
 /// The output body has no filter header, so a filtered tag cannot be forwarded.
 /// The caller retains its normal per-stream decoder and any packet lineage.
-pub fn aggregate_tags(
+pub(super) fn aggregate_tags(
     timestamp_ms: u32,
     payload: Bytes,
-) -> impl Iterator<Item = FlvAdapterResult<(FLVTagType, u32, Bytes)>> {
+) -> impl Iterator<Item = FlvAdapterResult<(FLVTagType, u32, Bytes)>> + use<> {
     let payload_bytes = payload.len();
     let mut reader = ByteReader::from_bytes(payload);
     let mut time_offset = None;
@@ -38,10 +82,12 @@ pub fn aggregate_tags(
                         offset,
                     });
                 }
-                let delta = *time_offset
-                    .get_or_insert_with(|| i64::from(timestamp_ms) - i64::from(header.timestamp));
-                let timestamp = (i64::from(header.timestamp) + delta).clamp(0, i64::from(u32::MAX));
-                Ok((header.tag_type, timestamp as u32, body))
+                // RTMP §7.1.6 normalizes every sub-message to the outer
+                // clock. Both sets of timestamps are 32-bit serial numbers.
+                let delta =
+                    *time_offset.get_or_insert_with(|| timestamp_ms.wrapping_sub(header.timestamp));
+                let timestamp = header.timestamp.wrapping_add(delta);
+                Ok((header.tag_type, timestamp, body))
             });
         failed = tag.is_err();
         Some(tag)
@@ -81,10 +127,10 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_timestamps_are_relative_to_the_first_sub_tag_and_saturate() {
+    fn aggregate_timestamps_are_relative_to_the_first_sub_tag_and_wrap() {
         for (start, expected) in [
-            (5, [5, 0, 25]),
-            (u32::MAX, [u32::MAX, u32::MAX - 20, u32::MAX]),
+            (5, [5, 5u32.wrapping_sub(20), 25]),
+            (u32::MAX, [u32::MAX, u32::MAX - 20, 19]),
         ] {
             let decoded: Vec<_> = aggregate_tags(start, aggregate())
                 .map(|tag| {

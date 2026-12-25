@@ -5,37 +5,147 @@ use wire_codec::{BitCursor, FieldSpec, SyntaxValue, WireSchema};
 
 use super::{Cues, Data, DecodeError, Header, Input, books};
 
+/// Parametric Stereo side-information payload (ps_data()) and extensions carried inside SBR.
 #[derive(WireSchema)]
-#[wire_transient(enable_ps_header)]
-#[wire_transient(enable_iid)]
-#[wire_transient(iid_mode)]
-#[wire_transient(enable_icc)]
-#[wire_transient(icc_mode)]
-#[wire_transient(enable_ext)]
-#[wire_transient(frame_class)]
-#[wire_transient(num_env_idx)]
-#[wire_scope(border)]
-#[wire_transient(border_position)]
-#[wire_scope(iid_data)]
-#[wire_scope(icc_data)]
-#[wire_scope(ipd_data)]
-#[wire_scope(opd_data)]
-#[wire_transient(iid_dt)]
-#[wire_transient(icc_dt)]
-#[wire_transient(ipd_dt)]
-#[wire_transient(opd_dt)]
-#[wire_scope(parameter)]
-#[wire_transient(bs_codeword, binary)]
-#[wire_computed(delta)]
-#[wire_computed(index)]
-#[wire_transient(ps_extension_size)]
-#[wire_transient(esc_count)]
-#[wire_scope(ps_extension)]
-#[wire_transient(ps_extension_id)]
-#[wire_transient(enable_ipdopd)]
-#[wire_transient(reserved_ps)]
-#[wire_transient(reserved_extension, binary)]
-#[wire_transient(fill_bits, binary)]
+#[wire(
+    id = "parametric_stereo",
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "8.4",
+    semantics = "8.6.4"
+)]
+#[wire_transient(
+    enable_ps_header,
+    doc = "1-bit flag indicating a new PS configuration header (IID/ICC modes and extension enable) follows."
+)]
+#[wire_transient(
+    enable_iid,
+    doc = "1-bit flag enabling Inter-channel Intensity Difference (IID) parameter transmission."
+)]
+#[wire_transient(
+    iid_mode,
+    constraint = "8.6.4",
+    note = "Valid range 0..=5: mode % 3 selects 10/20/34 bands; modes 0..=2 use coarse quantization, 3..=5 use fine quantization.",
+    doc = "3-bit IID frequency resolution and quantization step selector."
+)]
+#[wire_transient(
+    enable_icc,
+    doc = "1-bit flag enabling Inter-channel Coherence (ICC) parameter transmission."
+)]
+#[wire_transient(
+    icc_mode,
+    constraint = "8.6.4",
+    note = "Valid range 0..=5: mode % 3 selects 10/20/34 bands; modes 0..=2 use mixing mode A, 3..=5 use mixing mode B.",
+    doc = "3-bit ICC frequency resolution and stereo mixing mode selector."
+)]
+#[wire_transient(
+    enable_ext,
+    doc = "1-bit flag indicating a PS extension container (carrying optional IPD/OPD phase cues) follows."
+)]
+#[wire_transient(
+    frame_class,
+    doc = "1-bit PS time-envelope framing selector: 0 for fixed equal-length envelopes, 1 for explicit variable borders."
+)]
+#[wire_transient(
+    num_env_idx,
+    note = "Fixed class maps 0..=3 to 0, 1, 2, or 4 envelopes; variable class maps 0..=3 to 1..=4 envelopes.",
+    doc = "2-bit PS envelope count selector."
+)]
+#[wire_scope(border, doc = "One variable PS envelope stop-border entry.")]
+#[wire_transient(
+    border_position,
+    unit = "slots",
+    constraint = "8.6.4",
+    note = "Actual stop slot is value + 1; must strictly increase and not exceed the frame's hybrid QMF slots.",
+    doc = "5-bit ending QMF time-slot index minus 1 for a variable-class PS envelope."
+)]
+#[wire_scope(
+    iid_data,
+    doc = "Differentially Huffman-coded IID cue vector for one PS envelope."
+)]
+#[wire_scope(
+    icc_data,
+    doc = "Differentially Huffman-coded ICC cue vector for one PS envelope."
+)]
+#[wire_scope(
+    ipd_data,
+    doc = "Differentially Huffman-coded Inter-channel Phase Difference (IPD) cue vector for one PS envelope."
+)]
+#[wire_scope(
+    opd_data,
+    doc = "Differentially Huffman-coded Overall Phase Difference (OPD) cue vector for one PS envelope."
+)]
+#[wire_transient(
+    iid_dt,
+    doc = "1-bit differential coding direction for an IID envelope: 0 for frequency-differential, 1 for time-differential."
+)]
+#[wire_transient(
+    icc_dt,
+    doc = "1-bit differential coding direction for an ICC envelope: 0 for frequency-differential, 1 for time-differential."
+)]
+#[wire_transient(
+    ipd_dt,
+    doc = "1-bit differential coding direction for an IPD envelope: 0 for frequency-differential, 1 for time-differential."
+)]
+#[wire_transient(
+    opd_dt,
+    doc = "1-bit differential coding direction for an OPD envelope: 0 for frequency-differential, 1 for time-differential."
+)]
+#[wire_scope(
+    parameter,
+    doc = "One parameter band's Huffman codeword and reconstructed index."
+)]
+#[wire_transient(
+    bs_codeword,
+    binary,
+    doc = "Huffman codeword from the selected PS parameter (IID/ICC/IPD/OPD, df/dt) codebook."
+)]
+#[wire_computed(
+    delta,
+    doc = "Signed differential step decoded from bs_codeword using the active PS parameter and coding-direction Huffman book."
+)]
+#[wire_computed(
+    index,
+    doc = "Reconstructed quantized PS parameter index (predictor + delta; wrapped modulo 8 for IPD/OPD; checked within -7..=7 coarse IID, -15..=15 fine IID, or 0..=7 ICC/IPD/OPD)."
+)]
+#[wire_transient(
+    ps_extension_size,
+    unit = "bytes",
+    doc = "4-bit byte length of the PS extension container (15 adds an 8-bit esc_count)."
+)]
+#[wire_transient(
+    esc_count,
+    unit = "bytes",
+    doc = "8-bit escape length added to ps_extension_size when ps_extension_size equals 15."
+)]
+#[wire_scope(
+    ps_extension,
+    doc = "One typed extension payload inside the PS extension container."
+)]
+#[wire_transient(
+    ps_extension_id,
+    note = "0 carries IPD/OPD phase parameter data; other IDs are reserved.",
+    doc = "2-bit PS extension type identifier."
+)]
+#[wire_transient(
+    enable_ipdopd,
+    doc = "1-bit flag enabling IPD and OPD phase parameter vectors inside ps_extension_id == 0 (requires enable_iid)."
+)]
+#[wire_transient(
+    reserved_ps,
+    constraint = "8.6.4",
+    note = "Must be 0.",
+    doc = "1-bit reserved flag trailing ps_extension_id == 0."
+)]
+#[wire_transient(
+    reserved_extension,
+    binary,
+    doc = "Reserved PS extension bits skipped to the end of the extension byte budget for ps_extension_id != 0."
+)]
+#[wire_transient(
+    fill_bits,
+    binary,
+    doc = "Trailing alignment bits padding the PS extension container to a byte boundary."
+)]
 struct Fields;
 
 fn mode(

@@ -6,20 +6,51 @@ use wire_codec::{
 
 use crate::{Mp3Config, Mp3Error, Mp3Header, SideInfo};
 
-/// One physical Layer III frame. The coded data area includes the reservoir and
-/// any ancillary bytes. Its boundaries generally differ from those of an ADU.
+/// Single physical MPEG Audio Layer III frame containing header, optional CRC-16, side information, and physical main-data/ancillary payload.
+///
+/// The coded data area includes the bit reservoir and any ancillary bytes; its boundaries generally differ from those of an ADU.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mp3_frame")]
-#[wire_computed(crc_valid)]
-#[wire_scope(main_data)]
+#[wire(
+    name = "mp3_frame",
+    spec = media_standards::ISO_11172_3_1993,
+    syntax = "2.4.1.2",
+    semantics = "2.4.2.7",
+    reference(spec = media_standards::ISO_13818_3_1998, clause = "2.4.2.7", role = semantics)
+)]
+#[wire_computed(
+    crc_valid,
+    doc = "Whether the transmitted 16-bit crc matches the CRC-16 (polynomial x^16 + x^15 + x^2 + 1, initial 0xffff) computed over header bytes 2..4 and side_info; emitted only when crc is present.",
+    semantics = "2.4.2.4",
+    reference(spec = media_standards::ISO_11172_3_1993, clause = "Table B.5", role = constraint),
+    reference(spec = media_standards::ISO_13818_3_1998, clause = "2.4.2.4", role = semantics)
+)]
+#[wire_scope(
+    main_data,
+    local,
+    doc = "Physical payload envelope holding main-data reservoir bytes and any trailing ancillary bytes in this frame."
+)]
 pub struct Mp3Frame {
     #[wire(skip)]
     pub header: Mp3Header,
-    #[wire(hex)]
+    /// Optional 16-bit CRC present when header.protection_absent is false, protecting header bits 16..32 and side_info.
+    #[wire(
+        hex,
+        syntax = "2.4.1.4",
+        semantics = "2.4.2.4",
+        reference(spec = media_standards::ISO_13818_3_1998, clause = "2.4.2.4", role = semantics)
+    )]
     pub crc: Option<u16>,
     #[wire(skip)]
     calculated_crc: Option<u16>,
+    /// Fixed-length Layer III side information (17/32 bytes for MPEG-1 mono/stereo; 9/17 bytes for MPEG-2 LSF and MPEG-2.5 mono/stereo).
+    #[wire(
+        syntax = "2.4.1.7",
+        semantics = "2.4.2.7",
+        reference(spec = media_standards::ISO_13818_3_1998, clause = "2.4.1.7", role = syntax),
+        reference(spec = media_standards::ISO_13818_3_1998, clause = "2.4.2.7", role = semantics)
+    )]
     pub side_info: SideInfo,
+    /// Physical frame payload bytes following side_info (frame_length - 4 - crc_bytes - side_info_len), carrying bit-reservoir bytes and optional ancillary data.
     pub main_data_and_ancillary: Bytes,
 }
 

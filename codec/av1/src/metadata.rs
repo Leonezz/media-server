@@ -2,7 +2,7 @@
 //! even when the optional metadata interpretation reports a diagnostic.
 use tokio_util::bytes::Bytes;
 use wire_codec::{
-    ByteCursor, ByteReader, InspectReport, StructSchema, WireInspectWith, WireSchema,
+    ByteCursor, ByteReader, InspectLabel, InspectReport, StructSchema, WireInspectWith, WireSchema,
 };
 
 pub use codec_video_metadata::RegisteredData;
@@ -30,27 +30,181 @@ pub struct MasteringDisplay {
     pub luminance_min: u32,
 }
 
+// The type can be identified even if its payload cannot be expanded.
+#[derive(InspectLabel)]
+#[inspect(table = "av1.metadata_type", spec = media_standards::AV1, clause = "6.7.1")]
+enum MetadataType {
+    /// Content light level.
+    #[inspect(value = 1, label = "METADATA_TYPE_HDR_CLL")]
+    ContentLightLevel,
+    /// Mastering display colour volume.
+    #[inspect(value = 2, label = "METADATA_TYPE_HDR_MDCV")]
+    MasteringDisplay,
+    /// Scalability structure.
+    #[inspect(value = 3, label = "METADATA_TYPE_SCALABILITY")]
+    Scalability,
+    /// User data registered under ITU-T T.35.
+    #[inspect(value = 4, label = "METADATA_TYPE_ITUT_T35")]
+    Registered,
+    /// Timecode for the associated temporal unit.
+    #[inspect(value = 5, label = "METADATA_TYPE_TIMECODE")]
+    Timecode,
+    /// Unregistered private metadata.
+    #[inspect(range = 6..=31, status = private)]
+    Private(u32),
+    /// Code point reserved for AOM use.
+    #[inspect(value = 0, range = 32..=4_294_967_295, status = reserved)]
+    Reserved(u32),
+}
+
+impl From<u32> for MetadataType {
+    fn from(value: u32) -> Self {
+        match value {
+            1 => Self::ContentLightLevel,
+            2 => Self::MasteringDisplay,
+            3 => Self::Scalability,
+            4 => Self::Registered,
+            5 => Self::Timecode,
+            6..=31 => Self::Private(value),
+            _ => Self::Reserved(value),
+        }
+    }
+}
+
 #[derive(WireSchema)]
-#[wire(name = "metadata_obu")]
-#[wire_transient(metadata_type)]
-#[wire_scope(metadata_hdr_cll)]
-#[wire_transient(max_cll, unit = "cd/m²")]
-#[wire_transient(max_fall, unit = "cd/m²")]
-#[wire_scope(metadata_hdr_mdcv)]
-#[wire_scope(primary, doc = "0 = red, 1 = green, 2 = blue")]
-#[wire_transient(primary_chromaticity_x, unit = "1/65536")]
-#[wire_transient(primary_chromaticity_y, unit = "1/65536")]
-#[wire_transient(white_point_chromaticity_x, unit = "1/65536")]
-#[wire_transient(white_point_chromaticity_y, unit = "1/65536")]
-#[wire_transient(luminance_max, unit = "1/256 cd/m²")]
-#[wire_transient(luminance_min, unit = "1/16384 cd/m²")]
-#[wire_scope(metadata_itut_t35)]
-#[wire_scope(registered_data)]
-#[wire_opaque(itu_t_t35_payload_bytes)]
-#[wire_opaque(uninterpreted_metadata)]
-#[wire_scope(trailing_bits)]
-#[wire_transient(trailing_one_bit)]
-#[wire_transient(trailing_zero_bit)]
+#[wire(
+    name = "metadata_obu",
+    spec = media_standards::AV1,
+    syntax = "5.8",
+    semantics = "6.7",
+    doc = "Metadata OBU carrying a type discriminator, its type-specific data and trailing bits."
+)]
+#[wire_transient(
+    metadata_type,
+    values = MetadataType,
+    syntax = "5.8.1",
+    semantics = "6.7.1",
+    doc = "LEB128 code selecting the metadata payload syntax."
+)]
+#[wire_scope(
+    metadata_hdr_cll,
+    syntax = "5.8.3",
+    semantics = "6.7.3",
+    doc = "Content light levels for the video sequence."
+)]
+#[wire_transient(
+    max_cll,
+    unit = "cd/m²",
+    syntax = "5.8.3",
+    semantics = "6.7.3",
+    doc = "Maximum content light level."
+)]
+#[wire_transient(
+    max_fall,
+    unit = "cd/m²",
+    syntax = "5.8.3",
+    semantics = "6.7.3",
+    doc = "Maximum of the frame-average light levels."
+)]
+#[wire_scope(
+    metadata_hdr_mdcv,
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "Colour volume of the mastering display."
+)]
+#[wire_scope(
+    primary,
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "Chromaticity pair in primary order (0 red, 1 green, 2 blue)."
+)]
+#[wire_transient(
+    primary_chromaticity_x,
+    unit = "1/65536",
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "CIE 1931 x coordinate of this display primary."
+)]
+#[wire_transient(
+    primary_chromaticity_y,
+    unit = "1/65536",
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "CIE 1931 y coordinate of this display primary."
+)]
+#[wire_transient(
+    white_point_chromaticity_x,
+    unit = "1/65536",
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "CIE 1931 x coordinate of the display white point."
+)]
+#[wire_transient(
+    white_point_chromaticity_y,
+    unit = "1/65536",
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "CIE 1931 y coordinate of the display white point."
+)]
+#[wire_transient(
+    luminance_max,
+    unit = "1/256 cd/m²",
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "Maximum display luminance as an unsigned 24.8 fixed-point value."
+)]
+#[wire_transient(
+    luminance_min,
+    unit = "1/16384 cd/m²",
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "Minimum display luminance as an unsigned 18.14 fixed-point value."
+)]
+#[wire_scope(
+    metadata_itut_t35,
+    syntax = "5.8.2",
+    semantics = "6.7.2",
+    doc = "Registered ITU-T T.35 message bounded by the OBU trailing bits."
+)]
+#[wire_scope(
+    registered_data,
+    syntax = "5.8.2",
+    semantics = "6.7.2",
+    doc = "Country code and any provider-specific data inside the T.35 message."
+)]
+#[wire_opaque(
+    itu_t_t35_payload_bytes,
+    syntax = "5.8.2",
+    semantics = "6.7.2",
+    doc = "Remaining provider data before the OBU trailing bits."
+)]
+#[wire_opaque(
+    uninterpreted_metadata,
+    syntax = "5.8.1",
+    semantics = "6.7.1",
+    doc = "Payload after the metadata type, including any trailing bits whose position depends on the type."
+)]
+#[wire_scope(
+    trailing_bits,
+    direct_only,
+    syntax = "5.3.4",
+    semantics = "6.2.4",
+    doc = "End marker and padding extending to the OBU boundary."
+)]
+#[wire_transient(
+    trailing_one_bit,
+    direct_only,
+    syntax = "5.3.4",
+    semantics = "6.2.4",
+    doc = "One bit terminating the metadata payload."
+)]
+#[wire_transient(
+    trailing_zero_bit,
+    direct_only,
+    syntax = "5.3.4",
+    semantics = "6.2.4",
+    doc = "Zero padding following the end marker."
+)]
 struct Metadata;
 
 // T.35 carries whole bytes. Bound its reader before the final one bit
@@ -87,23 +241,29 @@ impl WireInspectWith<Trailing> for Av1Metadata {
 
     fn decode_wire_with<C: ByteCursor>(c: &mut C, trailing: Trailing) -> Av1CodecResult<Self> {
         let f = Metadata::F;
-        let raw = c.uleb128_bounded(f.metadata_type, 8)?;
-        let kind = u32::try_from(raw).map_err(|_| Av1CodecError::InvalidMetadataType(raw))?;
-        let data = match kind {
-            1 => c.scope(f.metadata_hdr_cll, |c| -> Av1CodecResult<_> {
-                Ok(Self::ContentLightLevel {
-                    max_cll: c.u16_be(f.max_cll)?,
-                    max_fall: c.u16_be(f.max_fall)?,
-                })
-            })?,
-            2 => c
+        let kind = c.try_map_uleb128_bounded(f.metadata_type, 8, |raw| {
+            u32::try_from(raw).map_err(|_| Av1CodecError::InvalidMetadataType(raw))
+        })?;
+        let data = match MetadataType::from(kind) {
+            MetadataType::ContentLightLevel => {
+                c.scope(f.metadata_hdr_cll, |c| -> Av1CodecResult<_> {
+                    Ok(Self::ContentLightLevel {
+                        max_cll: c.u16_be(f.max_cll)?,
+                        max_fall: c.u16_be(f.max_fall)?,
+                    })
+                })?
+            }
+            MetadataType::MasteringDisplay => c
                 .scope(f.metadata_hdr_mdcv, mastering_display)
                 .map(Self::MasteringDisplay)?,
-            4 => {
+            MetadataType::Registered => {
                 let len = c.remaining().saturating_sub(trailing.0);
                 Self::Registered(c.sub_bytes(f.metadata_itut_t35, len, registered)?)
             }
-            _ => {
+            MetadataType::Timecode
+            | MetadataType::Scalability
+            | MetadataType::Private(_)
+            | MetadataType::Reserved(_) => {
                 // Other metadata types can end mid-byte. Without that syntax,
                 // the boundary between data and trailing bits is unknown.
                 c.remaining_bytes(f.uninterpreted_metadata);
@@ -208,6 +368,16 @@ mod tests {
                 let node = tree.find_by_path(path).unwrap();
                 assert_eq!(node.value, SyntaxValue::UInt(value));
                 assert_eq!(node.unit(), Some(unit));
+                let clause = if matches!(path, "max_cll" | "max_fall") {
+                    "6.7.3"
+                } else {
+                    "6.7.4"
+                };
+                assert!(
+                    node.semantics()
+                        .refs()
+                        .any(|r| r.spec == &media_standards::AV1 && r.clause == Some(clause))
+                );
                 assert_eq!(node.span.start, BitPos::from_byte(base + start));
                 assert!(
                     matches!(tree.node_at_bit(node.span.start), BitHit::Node(id) if id == node.id)
@@ -267,7 +437,68 @@ mod tests {
             overflow.parsed,
             Err(Av1CodecError::InvalidMetadataType(4294967296))
         ));
-        assert!(!overflow.tree.diagnostics.is_empty());
+        let oversized_obu = Av1Obu::inspect_slice(&[0x2a, 0x80, 0x80, 0x80, 0x80, 0x10, 0x80]);
+        assert!(matches!(
+            oversized_obu.parsed,
+            Err(Av1CodecError::InvalidObuSizeOverflow(4294967296))
+        ));
+        for (tree, path, start) in [
+            (&overflow.tree, "metadata_type", 0),
+            (&oversized_obu.tree, "obu_size", 1),
+        ] {
+            let field = tree.find_by_path(path).unwrap();
+            assert_eq!(field.status, NodeStatus::Invalid, "{path}");
+            assert_eq!(field.value, SyntaxValue::UInt(1 << 32));
+            assert_eq!(field.span.byte_range(), start..start + 5);
+            assert_eq!(
+                tree.node_at_bit(BitPos::from_byte(start)),
+                BitHit::Node(field.id)
+            );
+            assert!(
+                tree.diagnostics
+                    .iter()
+                    .any(|d| d.node_id == field.id && d.span == field.span)
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_type_is_identified_independently_of_payload_coverage() {
+        use wire_codec::ValueStatus;
+
+        for (code, label, status) in [
+            (0, "Reserved", ValueStatus::Reserved),
+            (3, "METADATA_TYPE_SCALABILITY", ValueStatus::Assigned),
+            (5, "METADATA_TYPE_TIMECODE", ValueStatus::Assigned),
+            (6, "Private", ValueStatus::Private),
+            (31, "Private", ValueStatus::Private),
+            (32, "Reserved", ValueStatus::Reserved),
+        ] {
+            let report = inspect(Bytes::from(vec![code, 0x80]));
+            assert_eq!(report.parsed.unwrap(), Av1Metadata::Other(code.into()));
+            let info = report
+                .tree
+                .find_by_path("metadata_type")
+                .unwrap()
+                .value_info()
+                .unwrap();
+            assert_eq!((info.label, info.status), (label, status));
+            assert_eq!(report.tree.coverage().opaque_ranges, 1);
+        }
+        for (raw, label) in [
+            (CLL, "METADATA_TYPE_HDR_CLL"),
+            (MDCV, "METADATA_TYPE_HDR_MDCV"),
+        ] {
+            let report = Av1Obu::inspect_slice(raw);
+            assert!(report.parsed.is_ok() && !report.tree.is_partial());
+            let info = report
+                .tree
+                .find_by_path("metadata_type")
+                .unwrap()
+                .value_info()
+                .unwrap();
+            assert_eq!(info.label, label);
+        }
     }
 
     #[test]

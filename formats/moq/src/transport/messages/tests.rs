@@ -118,7 +118,7 @@ fn truncated_parameter_values_keep_wire_cause_and_session_code() {
 
 #[test]
 fn truncated_setup_value_counts_from_the_first_delta_key() {
-    let raw = [0x6f, 0, 0, 2, 2, 0x40];
+    let raw = [0x6f, 0, 0, 2, 2, 0x80];
     assert!(matches!(
         ControlStreamMessage::decode_exact(&raw[..]),
         Err(MoqFormatError::TruncatedKeyValue {

@@ -4,19 +4,68 @@ use wire_codec::{BitCursor, WireSchema};
 
 use super::{DecodeError, Input};
 
+/// SBR time-frequency envelope grid (sbr_grid()) expressed in analysis QMF time slots.
 #[derive(Clone, Debug, WireSchema)]
-#[wire_transient(bs_frame_class)]
-#[wire_transient(bs_num_env)]
-#[wire_transient(bs_var_bord_0)]
-#[wire_transient(bs_var_bord_1)]
-#[wire_transient(bs_num_rel_0)]
-#[wire_transient(bs_num_rel_1)]
-#[wire_scope(relative)]
-#[wire_transient(bs_rel_bord_0)]
-#[wire_transient(bs_rel_bord_1)]
-#[wire_transient(bs_pointer)]
-#[wire_scope(resolution)]
-#[wire_transient(bs_freq_res)]
+#[wire(
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "4.4.2.8",
+    semantics = "4.5.2.8"
+)]
+#[wire_transient(
+    bs_frame_class,
+    note = "0=FIXFIX, 1=FIXVAR, 2=VARFIX, 3=VARVAR.",
+    doc = "2-bit SBR frame class selecting fixed or variable leading/trailing envelope borders."
+)]
+#[wire_transient(
+    bs_num_env,
+    constraint = "4.6.18.3",
+    note = "In FIXFIX frames, envelope count is 2^bs_num_env; value 3 is invalid (max 4 envelopes).",
+    doc = "2-bit log2 envelope count for FIXFIX frames."
+)]
+#[wire_transient(
+    bs_var_bord_0,
+    unit = "slots",
+    doc = "2-bit leading variable border offset in 2-QMF-slot units (VARFIX and VARVAR frames)."
+)]
+#[wire_transient(
+    bs_var_bord_1,
+    unit = "slots",
+    doc = "2-bit trailing variable border offset beyond the nominal frame length in 2-QMF-slot units (FIXVAR and VARVAR frames)."
+)]
+#[wire_transient(
+    bs_num_rel_0,
+    doc = "2-bit count of relative envelope borders anchored to the leading border (VARFIX and VARVAR frames)."
+)]
+#[wire_transient(
+    bs_num_rel_1,
+    constraint = "4.6.18.3",
+    note = "Total envelopes (1 + bs_num_rel_0 + bs_num_rel_1) must not exceed 5.",
+    doc = "2-bit count of relative envelope borders anchored to the trailing border (FIXVAR and VARVAR frames)."
+)]
+#[wire_scope(relative, doc = "One relative envelope border step.")]
+#[wire_transient(
+    bs_rel_bord_0,
+    unit = "slots",
+    doc = "2-bit forward step of 2 * (value + 1) QMF time slots (4 * (value + 1) half-slots) from the preceding leading border."
+)]
+#[wire_transient(
+    bs_rel_bord_1,
+    unit = "slots",
+    doc = "2-bit backward step of 2 * (value + 1) QMF time slots (4 * (value + 1) half-slots) from the following trailing border."
+)]
+#[wire_transient(
+    bs_pointer,
+    clause = "4.6.18.3",
+    doc = "ceil(log2(num_env + 1))-bit transient/attack envelope pointer determining the noise-floor split and interpolation border."
+)]
+#[wire_scope(
+    resolution,
+    doc = "One envelope's frequency resolution flag in non-FIXFIX frames."
+)]
+#[wire_transient(
+    bs_freq_res,
+    doc = "1-bit envelope frequency resolution: 0 for low-resolution table, 1 for high-resolution table."
+)]
 pub(super) struct Grid {
     #[wire(skip)]
     pub borders: Vec<usize>,

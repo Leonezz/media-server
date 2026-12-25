@@ -791,7 +791,7 @@ fn rewrite_moov_elst(init: &[u8], media_time: i64) -> tokio_util::bytes::Bytes {
         if hdr.box_type == FourCC::MOOV {
             let mut movie = MovieBox::decode_exact(body).unwrap();
             movie.tracks[0].edts = Some(EditBox {
-                elst: EditListBox {
+                elst: Some(EditListBox {
                     full_header: FullBoxHeader::new(0, 0),
                     entries: vec![EditListEntry {
                         segment_duration: 0,
@@ -799,7 +799,7 @@ fn rewrite_moov_elst(init: &[u8], media_time: i64) -> tokio_util::bytes::Bytes {
                         media_rate_integer: 1,
                         media_rate_fraction: 0,
                     }],
-                },
+                }),
             });
             out.extend_from_slice(&encode_box(FourCC::MOOV, &movie).unwrap());
         } else {

@@ -570,19 +570,29 @@ impl CandidateExtension {
     }
 }
 
-/// RFC 8839 §5.1 ICE Candidate (`a=candidate:<foundation> <component> <transport> <priority> <addr> <port> typ <type> ...`).
+/// ICE Candidate (`a=candidate:<foundation> <component> <transport> <priority> <addr> <port> typ <type> ...`).
 #[derive(Clone, PartialEq, Eq, wire_codec::WireSchema)]
-#[wire(name = "sdp_ice_candidate")]
+#[wire(name = "sdp_ice_candidate", spec = media_standards::RFC8839, syntax = "5.1")]
 pub struct Candidate {
+    /// Opaque token grouping candidates that share type, base address, server, and transport for ICE freezing.
     pub foundation: String,
+    /// ICE component number from 1 to 256, conventionally 1 for RTP and 2 for separate RTCP.
     pub component: CandidateComponent,
+    /// Transport protocol token used by this candidate (such as udp or tcp).
     pub transport: CandidateTransport,
+    /// 32-bit candidate priority combining type preference, local preference and component ID, used to compute pair priority.
     pub priority: u32,
+    /// Candidate IP address or FQDN (including mDNS hostnames) for ICE checks and media transport.
     pub connection_address: CandidateAddress,
+    /// Candidate transport port number (e.g., port 9 for active-only TCP candidates).
     pub port: u16,
+    /// Candidate type token following "typ" (host, srflx, prflx, relay, or an extension type).
     pub candidate_type: CandidateType,
+    /// Optional related address following "raddr", conveying the base or reflexive address for non-host candidates.
     pub rel_addr: Option<CandidateAddress>,
+    /// Optional related transport port following "rport", paired with rel_addr for non-host candidates.
     pub rel_port: Option<u16>,
+    /// Optional TCP role following "tcptype" (active, passive, or simultaneous-open "so") for TCP candidates.
     pub tcp_type: Option<CandidateTcpType>,
     #[wire(skip)]
     pub extensions: Vec<CandidateExtension>,

@@ -131,7 +131,7 @@ async fn setup_does_not_grant_media_or_supply_a_fallback_target() {
     let Message::PublishNamespace(request) = &mut invalid else {
         unreachable!()
     };
-    request.namespace = TrackNamespace::new(vec!["bad".to_owned()]).unwrap();
+    request.namespace = TrackNamespace::new(vec!["bad".into()]).unwrap();
     rejected(&mut session, invalid, RequestErrorCode::NotSupported).await;
     rejected(
         &mut session,

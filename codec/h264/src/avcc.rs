@@ -2,13 +2,25 @@ use wire_codec::{ByteCursor, StructSchema, WireInspectWith, WireSchema};
 
 use crate::{errors::H264CodecError, nalu::NalUnit, nalu_type::NALUType, slice::AvcParameterSets};
 
-/// AVCC length-prefixed H.264 NALU sample sequence (ISO/IEC 14496-15).
+/// Length-prefixed AVC NAL units in a sample.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "avcc_nalu_stream")]
-#[wire_scope(entry)]
-#[wire_transient(nalu_length, unit = "bytes")]
-#[wire_scope(nalu)]
+#[wire(name = "avcc_nalu_stream", spec = media_standards::ISO_14496_15_2022, syntax = "5.3")]
+#[wire_scope(
+    entry,
+    doc = "One length-prefixed NAL unit entry in the sample stream, indexed sequentially from 0."
+)]
+#[wire_transient(
+    nalu_length,
+    unit = "bytes",
+    doc = "Sample NAL unit length. The active AVC configuration selects the prefix width.",
+    semantics = "5.3.3.1"
+)]
+#[wire_scope(
+    nalu,
+    doc = "Single NAL unit payload bounded by the entry's preceding nalu_length prefix."
+)]
 pub struct AvccNaluStream {
+    /// Sequence of NAL units decoded from the sample's length-prefixed entries.
     pub nalus: Vec<NalUnit>,
 }
 
@@ -90,6 +102,18 @@ mod tests {
             let report =
                 AvccNaluStream::inspect_bytes_with(sample.slice(4 - usize::from(width)..), width);
             assert_eq!(report.parsed.unwrap().nalus.len(), 1);
+            let prefix = report.tree.find_by_path("entry[0].nalu_length").unwrap();
+            assert_eq!(prefix.span.byte_range(), 0..usize::from(width));
+            let config = crate::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::F
+                .nalu_length
+                .descriptor();
+            assert_eq!(config.name, prefix.desc.name);
+            assert_ne!(config.key, prefix.desc.key);
+            assert!(config.semantics.summary.unwrap().contains("16-bit"));
+            assert_eq!(
+                prefix.semantics().refs().next().unwrap().citation(),
+                "ISO/IEC 14496-15 §5.3.3.1"
+            );
         }
     }
 

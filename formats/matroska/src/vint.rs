@@ -5,10 +5,23 @@ use wire_codec::{BitCursor, ByteCursor, ScopeTarget, WireSchema};
 use crate::{MatroskaError, Result};
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::RFC8794, syntax = "4")]
 #[wire(name = "ebml_vint")]
-#[wire_transient(width)]
-#[wire_transient(marker)]
-#[wire_transient(data)]
+#[wire_transient(
+    width,
+    semantics = "4.1",
+    doc = "Leading zero bits whose count gives the encoded octet length minus one."
+)]
+#[wire_transient(
+    marker,
+    semantics = "4.2",
+    doc = "One bit that terminates the width prefix and precedes the payload."
+)]
+#[wire_transient(
+    data,
+    semantics = "4.3",
+    doc = "Remaining value bits interpreted according to the enclosing EBML field."
+)]
 struct Fields;
 
 pub(super) fn read<C: ByteCursor>(

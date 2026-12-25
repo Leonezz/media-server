@@ -15,71 +15,276 @@ use super::{DecodeError::Invalid, Precision, Result};
 use crate::slice::SliceType;
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::H264_2026, syntax = "7.3.5", semantics = "7.4.5")]
 #[wire(name = "coded_slice")]
-#[wire_scope(nal_header)]
-#[wire_scope(slice_header)]
-#[wire_scope(slice_data)]
-#[wire_transient(cabac_alignment_one_bit)]
-#[wire_transient(cod_i_offset)]
-#[wire_transient(renormalization_bits)]
-#[wire_transient(bypass_bit)]
-#[wire_computed(ctx_idx)]
-#[wire_computed(bin_val)]
-#[wire_computed(bypass_val)]
-#[wire_computed(termination)]
-#[wire_computed(initial_offset)]
-#[wire_transient(cabac_bin)]
-#[wire_transient(cabac_bypass)]
-#[wire_transient(cabac_terminate)]
-#[wire_scope(macroblock)]
-#[wire_computed(mb_addr)]
-#[wire_computed(mb_origin_x)]
-#[wire_computed(mb_origin_y)]
-#[wire_computed(skipped)]
-#[wire_computed(qp_y)]
-#[wire_transient(mb_skip_run)]
-#[wire_scope(mb_skip_flag)]
-#[wire_scope(mb_field_decoding_flag)]
-#[wire_scope(mb_type)]
-#[wire_scope(sub_mb_type)]
-#[wire_scope(transform_size_8x8_flag)]
-#[wire_scope(intra_mode)]
-#[wire_scope(prev_intra_pred_mode_flag)]
-#[wire_scope(rem_intra_pred_mode)]
-#[wire_scope(intra_chroma_pred_mode)]
-#[wire_scope(ref_idx_l0)]
-#[wire_scope(ref_idx_l1)]
-#[wire_scope(mvd_l0)]
-#[wire_scope(mvd_l1)]
-#[wire_scope(component)]
-#[wire_scope(coded_block_pattern)]
-#[wire_scope(mb_qp_delta)]
-#[wire_scope(residual)]
-#[wire_scope(residual_block)]
-#[wire_scope(coded_block_flag)]
-#[wire_scope(significant_coeff_flag)]
-#[wire_scope(last_significant_coeff_flag)]
-#[wire_scope(coeff_abs_level_minus1)]
-#[wire_scope(coeff_sign_flag)]
-#[wire_scope(coeff_token)]
-#[wire_transient(trailing_ones_sign_flag)]
-#[wire_scope(level)]
-#[wire_transient(level_prefix)]
-#[wire_transient(level_suffix)]
-#[wire_scope(total_zeros)]
-#[wire_scope(run_before)]
-#[wire_computed(total_coeff)]
-#[wire_computed(trailing_ones)]
-#[wire_transient(code_num)]
-#[wire_transient(code_bit)]
-#[wire_computed(value)]
-#[wire_transient(pcm_alignment_zero_bit)]
-#[wire_scope(pcm_plane)]
-#[wire_transient(pcm_sample)]
-#[wire_scope(end_of_slice_flag)]
-#[wire_transient(rbsp_stop_one_bit)]
-#[wire_transient(rbsp_alignment_zero_bit)]
-#[wire_transient(cabac_zero_word)]
+#[wire_scope(
+    nal_header,
+    doc = "Syntax group containing the one-byte NAL unit header fields preceding the slice header."
+)]
+#[wire_scope(
+    slice_header,
+    doc = "Syntax group containing the slice header elements preceding slice_data."
+)]
+#[wire_scope(
+    slice_data,
+    doc = "Syntax group covering the entropy-coded macroblock sequence of the slice prior to RBSP trailing bits."
+)]
+#[wire_transient(
+    cabac_alignment_one_bit,
+    doc = "Byte-alignment padding bit (fixed to 1) inserted after the slice header before CABAC initialization."
+)]
+#[wire_transient(
+    cod_i_offset,
+    doc = "Nine-bit initial CABAC arithmetic offset (0 to 509) loaded at slice start or after an I_PCM macroblock."
+)]
+#[wire_transient(
+    renormalization_bits,
+    doc = "Bitstream refill bits shifted into the CABAC offset register during interval renormalization."
+)]
+#[wire_transient(
+    bypass_bit,
+    doc = "Single bitstream bit shifted into the CABAC offset register for an equiprobable bypass bin."
+)]
+#[wire_computed(
+    ctx_idx,
+    semantics = "9.3.3.1",
+    doc = "CABAC probability context selected for this bin from the syntax element and decoding state."
+)]
+#[wire_computed(
+    bin_val,
+    semantics = "9.3.3.2",
+    doc = "Bin decoded by comparing the arithmetic offset with the context-dependent subinterval boundary."
+)]
+#[wire_computed(
+    bypass_val,
+    semantics = "9.3.3.2.3",
+    doc = "Bypass bin obtained by shifting in one bit and comparing the new offset with the arithmetic range."
+)]
+#[wire_computed(
+    termination,
+    semantics = "9.3.3.2.4",
+    doc = "True when the arithmetic offset falls within the final two units of the interval."
+)]
+#[wire_computed(
+    initial_offset,
+    semantics = "9.3.1.2",
+    doc = "CABAC arithmetic offset initialized from nine lookahead bits at startup or after an I_PCM block."
+)]
+#[wire_transient(
+    cabac_bin,
+    doc = "Context-coded CABAC bin symbol spanning the normalized arithmetic bits attributed to that bin."
+)]
+#[wire_transient(
+    cabac_bypass,
+    doc = "Equiprobable bypass-coded CABAC bin symbol spanning the arithmetic bit attributed to that bin."
+)]
+#[wire_transient(
+    cabac_terminate,
+    doc = "CABAC termination bin symbol decoded against the final two units of the arithmetic interval (used for I_PCM and end_of_slice_flag)."
+)]
+#[wire_scope(
+    macroblock,
+    doc = "Syntax group for one macroblock layer, indexed by raster-scan macroblock address in the picture."
+)]
+#[wire_computed(
+    mb_addr,
+    doc = "Current macroblock address as the decoder advances from the first macroblock of the slice."
+)]
+#[wire_computed(
+    mb_origin_x,
+    unit = "px",
+    doc = "Horizontal luma origin, 16 times the remainder of dividing the macroblock address by the row width in macroblocks."
+)]
+#[wire_computed(
+    mb_origin_y,
+    unit = "px",
+    doc = "Vertical luma origin, 16 times the integer quotient of the macroblock address and row width in macroblocks."
+)]
+#[wire_computed(
+    skipped,
+    doc = "True for a macroblock covered by a skip run or marked skipped by a CABAC skip flag."
+)]
+#[wire_computed(
+    qp_y,
+    doc = "Luma quantizer after applying the macroblock delta, if present, to the previous quantizer modulo 52."
+)]
+#[wire_transient(
+    mb_skip_run,
+    doc = "CAVLC Exp-Golomb codeword giving the number of consecutive skipped macroblocks in P or B slices."
+)]
+#[wire_scope(
+    mb_skip_flag,
+    doc = "Syntax group for the CABAC flag indicating whether the current P or B macroblock is skipped."
+)]
+#[wire_scope(
+    mb_field_decoding_flag,
+    syntax = "7.3.4",
+    semantics = "7.4.4",
+    doc = "Selects field decoding for a macroblock pair in an MBAFF frame when set, or frame decoding when clear."
+)]
+#[wire_scope(
+    mb_type,
+    doc = "Syntax group for the macroblock type codeword selecting prediction mode, partitioning, and I_PCM or Intra_16x16 parameters."
+)]
+#[wire_scope(
+    sub_mb_type,
+    doc = "Syntax group for a sub-macroblock type codeword, indexed by 8x8 sub-macroblock (0 to 3), selecting sub-partition shape and list usage."
+)]
+#[wire_scope(
+    transform_size_8x8_flag,
+    doc = "Syntax group for the flag selecting 8x8 (true) versus 4x4 (false) luma transform and Intra_NxN block size."
+)]
+#[wire_scope(
+    intra_mode,
+    doc = "Syntax group for one Intra_4x4 or Intra_8x8 luma prediction mode, indexed by block coding order (0 to 15 or 0 to 3)."
+)]
+#[wire_scope(
+    prev_intra_pred_mode_flag,
+    doc = "Syntax group for the flag indicating whether the luma intra block uses the predicted mode (true) or codes rem_intra_pred_mode (false)."
+)]
+#[wire_scope(
+    rem_intra_pred_mode,
+    doc = "Syntax group for the 3-bit remaining intra prediction mode codeword (0 to 7) coded when prev_intra_pred_mode_flag is false."
+)]
+#[wire_scope(
+    intra_chroma_pred_mode,
+    doc = "Syntax group for the intra chroma prediction mode codeword (0 DC, 1 horizontal, 2 vertical, 3 plane)."
+)]
+#[wire_scope(
+    ref_idx_l0,
+    doc = "Syntax group for the reference picture list 0 index codeword, indexed by macroblock partition."
+)]
+#[wire_scope(
+    ref_idx_l1,
+    doc = "Syntax group for the reference picture list 1 index codeword in B slices, indexed by macroblock partition."
+)]
+#[wire_scope(
+    mvd_l0,
+    doc = "Syntax group for a list 0 motion vector difference pair, indexed by partition or sub-partition slot."
+)]
+#[wire_scope(
+    mvd_l1,
+    doc = "Syntax group for a list 1 motion vector difference pair in B slices, indexed by partition or sub-partition slot."
+)]
+#[wire_scope(
+    component,
+    doc = "Syntax group for one signed motion vector difference component in quarter-luma-sample units, indexed by axis (0 horizontal, 1 vertical)."
+)]
+#[wire_scope(
+    coded_block_pattern,
+    doc = "Coded block pattern with a four-bit luma mask and a two-bit chroma code for no coefficients (0), DC only (1) or DC and AC (2)."
+)]
+#[wire_scope(
+    mb_qp_delta,
+    doc = "Syntax group for the signed macroblock QP delta codeword (-26 to 25) applied modulo 52 to the previous luma quantizer."
+)]
+#[wire_scope(
+    residual,
+    doc = "Syntax group containing all coded luma and chroma transform residual blocks for the macroblock."
+)]
+#[wire_scope(
+    residual_block,
+    doc = "Syntax group for one transform block residual, indexed by block slot (0 luma DC, 1 to 16 luma blocks, 17 to 18 chroma DC, 19 to 26 chroma AC)."
+)]
+#[wire_scope(
+    coded_block_flag,
+    doc = "Syntax group for the CABAC flag indicating whether this transform block contains at least one nonzero coefficient."
+)]
+#[wire_scope(
+    significant_coeff_flag,
+    doc = "Syntax group for the CABAC flag indicating whether the coefficient at this scan position is nonzero, indexed by scan position."
+)]
+#[wire_scope(
+    last_significant_coeff_flag,
+    doc = "Syntax group for the CABAC flag indicating whether this nonzero coefficient is the last in scan order, indexed by scan position."
+)]
+#[wire_scope(
+    coeff_abs_level_minus1,
+    doc = "Syntax group for the CABAC coefficient magnitude minus 1 codeword, indexed by scan position and coded in reverse scan order."
+)]
+#[wire_scope(
+    coeff_sign_flag,
+    doc = "Syntax group for the CABAC bypass sign flag (true for negative, false for positive), indexed by scan position."
+)]
+#[wire_scope(
+    coeff_token,
+    doc = "Syntax group for the CAVLC codeword jointly encoding TotalCoeff and TrailingOnes for this transform block."
+)]
+#[wire_transient(
+    trailing_ones_sign_flag,
+    doc = "Single CAVLC sign bit for a trailing unit-magnitude coefficient in reverse scan order (true for -1, false for +1)."
+)]
+#[wire_scope(
+    level,
+    doc = "Syntax group for one CAVLC nonzero coefficient level after trailing ones, indexed by reverse-scan coefficient ordinal."
+)]
+#[wire_transient(
+    level_prefix,
+    doc = "Bit of a CAVLC coefficient level prefix. The number of zeros before the terminating one gives the prefix value."
+)]
+#[wire_transient(
+    level_suffix,
+    doc = "Fixed-width unsigned suffix bits completing a CAVLC coefficient level codeword when required by suffix length or escape prefix."
+)]
+#[wire_scope(
+    total_zeros,
+    doc = "Syntax group for the CAVLC codeword giving the total number of zero coefficients before the last nonzero coefficient."
+)]
+#[wire_scope(
+    run_before,
+    doc = "Syntax group for the CAVLC codeword giving the run of consecutive zeros before a nonzero coefficient, indexed by reverse-scan coefficient ordinal."
+)]
+#[wire_computed(
+    total_coeff,
+    semantics = "9.2.1",
+    doc = "Number of nonzero transform coefficients decoded from the CAVLC coefficient token."
+)]
+#[wire_computed(
+    trailing_ones,
+    semantics = "9.2.1",
+    doc = "Count of trailing coefficients of magnitude one from the CAVLC coefficient token, capped at three."
+)]
+#[wire_transient(
+    code_num,
+    doc = "Raw CAVLC numeric codeword (Exp-Golomb, truncated Exp-Golomb, or fixed-width bits) decoded by the enclosing syntax element."
+)]
+#[wire_transient(
+    code_bit,
+    doc = "Single raw CAVLC flag bit or variable-length codeword bit read within the enclosing syntax element."
+)]
+#[wire_computed(
+    value,
+    semantics = "9",
+    doc = "Integer reconstructed by decoding the bins or codeword of the enclosing syntax element."
+)]
+#[wire_transient(
+    pcm_alignment_zero_bit,
+    doc = "Byte-alignment padding bit (fixed to 0) preceding raw I_PCM sample bytes."
+)]
+#[wire_scope(
+    pcm_plane,
+    doc = "Syntax group of raw I_PCM samples for one colour plane, indexed by component (0 for Y, 1 for Cb, 2 for Cr)."
+)]
+#[wire_transient(
+    pcm_sample,
+    doc = "Uncompressed 8-bit luma or chroma sample in raster order within an I_PCM macroblock."
+)]
+#[wire_scope(
+    end_of_slice_flag,
+    doc = "Syntax group for the CABAC termination flag indicating whether this macroblock ends the slice."
+)]
+#[wire_transient(
+    rbsp_stop_one_bit,
+    doc = "Fixed 1-bit RBSP trailing stop marker terminating CAVLC slice data before zero-bit alignment."
+)]
+#[wire_transient(
+    rbsp_alignment_zero_bit,
+    doc = "Byte-alignment trailing padding bit (expected 0) completing the final byte of the slice RBSP."
+)]
+#[wire_transient(
+    cabac_zero_word,
+    doc = "Sixteen-bit zero padding word (fixed to 0x0000) optionally appended after CABAC slice RBSP alignment."
+)]
 pub(super) struct Syntax;
 
 fn value(c: &mut impl BitCursor, number: impl Into<i64>) {

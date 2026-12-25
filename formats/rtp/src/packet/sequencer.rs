@@ -79,7 +79,7 @@ pub(crate) struct ReassemblyBudget {
 #[cfg(feature = "codecs")]
 impl ReassemblyBudget {
     pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
-    const MAX_PACKETS: usize = 8192;
+    pub(crate) const MAX_PACKETS: usize = 8192;
 
     /// An invalid packet before the marker also invalidates later packets
     /// belonging to this unit. The caller returns the original typed error.
@@ -240,6 +240,23 @@ mod media {
     pub trait RtpBufferedSequencer {
         fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError>;
         fn try_dump(&mut self) -> Vec<RtpBufferItem>;
+
+        /// A codec with large aggregates can request a drain after each
+        /// packet and a yield at the first packet boundary past this many
+        /// units. Other codecs own their per-drain budget.
+        fn output_batch_limit(&self) -> Option<usize> {
+            None
+        }
+
+        /// Source packets still retained for media reordering. A packet
+        /// contributing several access units may be visited more than once.
+        fn visit_pending_packet_timestamps(&self, _visit: &mut dyn FnMut(u32)) {}
+
+        /// End of an ordered input. Release complete units still waiting
+        /// for reordering, never an unfinished fragment.
+        fn finish(&mut self) -> Vec<RtpBufferItem> {
+            self.try_dump()
+        }
     }
 
     /// A single enqueue can release a whole reordered batch. Process every
@@ -347,11 +364,15 @@ impl RtpTrivialSequencer {
 
     const MAX_REORDER_BYTES: usize = 8 * 1024 * 1024;
 
-    pub fn timestamp_minmax(&self) -> Option<(u32, u32)> {
-        let mut iter = self.pending.values().filter_map(|slot| match slot {
+    pub fn pending_packet_timestamps(&self) -> impl Iterator<Item = u32> + '_ {
+        self.pending.values().filter_map(|slot| match slot {
             SequencerSlot::Packet(pkt) => Some(pkt.header.timestamp),
             SequencerSlot::Skipped => None,
-        });
+        })
+    }
+
+    pub fn timestamp_minmax(&self) -> Option<(u32, u32)> {
+        let mut iter = self.pending_packet_timestamps();
         let first = iter.next()?;
         Some(iter.fold((first, first), |(min, max), ts| {
             (cmp::min(min, ts), cmp::max(max, ts))
@@ -482,9 +503,24 @@ impl RtpTrivialSequencer {
     /// Report whether this packet was retained for delivery. A late or
     /// duplicate packet must not replace the source of an accepted one.
     pub fn enqueue_if_new(&mut self, packet: RtpTrivialPacket) -> Result<bool, RtpError> {
+        self.enqueue_with_reserved_bytes(packet, 0)
+    }
+
+    /// Packets released in order but still waiting to be decoded share
+    /// the transport's byte budget with packets waiting for repair.
+    pub fn enqueue_with_reserved_bytes(
+        &mut self,
+        packet: RtpTrivialPacket,
+        reserved_bytes: usize,
+    ) -> Result<bool, RtpError> {
         let seq = packet.header.sequence_number;
         let size = packet.encoded_len();
-        if self.retained_bytes.saturating_add(size) > Self::MAX_REORDER_BYTES {
+        if self
+            .retained_bytes
+            .saturating_add(size)
+            .saturating_add(reserved_bytes)
+            > Self::MAX_REORDER_BYTES
+        {
             // Keep the existing queue drainable even when the first buffering
             // threshold cannot be reached within the byte limit.
             if self.initialized {
@@ -608,6 +644,20 @@ mod tests {
         order.enqueue(pkt(1000)).unwrap();
         assert_eq!(seqs(order.finish()), [12, 14, 1000]);
         assert!(RtpTrivialSequencer::new(8, 2).finish().is_empty());
+    }
+
+    #[test]
+    fn decoding_backlog_shares_the_reorder_byte_limit() {
+        let mut seq = RtpTrivialSequencer::new_realtime(8);
+        let reserved = RtpTrivialSequencer::MAX_REORDER_BYTES - pkt(1).encoded_len();
+        assert!(seq.enqueue_with_reserved_bytes(pkt(1), reserved).unwrap());
+        assert!(matches!(
+            seq.enqueue_with_reserved_bytes(pkt(2), reserved),
+            Err(RtpError::ReorderCapacity)
+        ));
+        assert_eq!(seq.try_dump().len(), 1);
+        assert!(seq.enqueue_with_reserved_bytes(pkt(2), reserved).unwrap());
+        assert_eq!(seq.try_dump()[0].header.sequence_number, 2);
     }
 
     #[test]

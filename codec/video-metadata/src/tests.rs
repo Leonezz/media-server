@@ -93,10 +93,18 @@ fn dynamic_windows_keep_their_indices_units_bit_positions_and_escapes() {
                     "{name}"
                 );
             }
-            assert_eq!(
-                tree.find_by_path("knee_point_x").unwrap().unit(),
-                Some("1/4095")
-            );
+            let knee = tree.find_by_path("knee_point_x").unwrap();
+            assert_eq!(knee.unit(), Some("1/4095"));
+            for (spec, clause) in [
+                (&media_standards::CTA_861_H, "Annex S.2"),
+                (&media_standards::SMPTE_ST_2094_40_2020, "8.7.2"),
+            ] {
+                assert!(
+                    knee.semantics()
+                        .refs()
+                        .any(|r| r.spec == spec && r.clause == Some(clause))
+                );
+            }
         } else {
             assert!(!tree.ebsp_escapes.is_empty());
             assert_eq!(windows.value, SyntaxValue::UInt(2));
@@ -182,7 +190,33 @@ fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
         RegisteredData::DolbyVision(header)
     );
     let emdf = inspect(&t35);
+    // The wire name is shared, the code space and field widths are not.
+    let hdr = inspect(HDR);
+    let code = |tree: &SyntaxTree| {
+        let node = tree.find_by_path("provider_oriented_code").unwrap();
+        (node.semantics().field, node.span.effective_bits)
+    };
+    let (hdr_code, hdr_width) = code(&hdr);
+    let (dolby_code, dolby_width) = code(&emdf);
+    assert_eq!((hdr_width, dolby_width), (16, 32));
+    assert_ne!(hdr_code.key, dolby_code.key);
+    for (field, expected) in [
+        (hdr_code, &media_standards::CTA_861_H),
+        (dolby_code, &media_standards::DOVI_AV1_3_5),
+    ] {
+        let semantics = field.resolve(None);
+        let mut refs = semantics.refs().map(|r| r.spec);
+        assert_eq!(refs.next(), Some(expected));
+        assert!(refs.all(|spec| spec == expected));
+    }
     for tree in [&emdf, &nal.tree] {
+        let field = tree.find_by_path("vdr_rpu_profile").unwrap();
+        let source = field.semantics().refs().next().unwrap().spec;
+        assert_eq!(source, &media_standards::DOVI_RPU_HEADER_3_5);
+        assert_eq!(
+            source.kind,
+            wire_codec::DocumentKind::ReferenceImplementation
+        );
         assert_eq!(tree.coverage().opaque_ranges, 1);
         assert!(tree.coverage().root_ok && tree.diagnostics.is_empty());
         continuous(tree);

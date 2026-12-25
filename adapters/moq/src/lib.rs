@@ -1672,6 +1672,29 @@ mod tests {
     }
 
     #[test]
+    fn vp8_track_dimensions_supply_a_level_only_without_init_data() {
+        use crate::codec_bridge::{build_video_msf_track, decode_video_config_from_track};
+        use codec_common::video::Vp8VideoConfig;
+        use codec_vp8::vpcc::VpLevel;
+
+        for (declared, expected) in [(None, VpLevel::L3_1), (Some(VpLevel::L4_0), VpLevel::L4_0)] {
+            let mut config = Vp8VideoConfig::default();
+            if let Some(level) = declared {
+                config.vpcc.level = level;
+            }
+            let (track, init) =
+                build_video_msf_track(&VideoConfig::Vp8(config), Some(1280), Some(720), None, None)
+                    .unwrap();
+            assert_eq!(init.is_some(), declared.is_some());
+            let Some(VideoConfig::Vp8(video)) = decode_video_config_from_track(&track).unwrap()
+            else {
+                panic!("missing VP8 config");
+            };
+            assert_eq!(video.vpcc.level, expected);
+        }
+    }
+
+    #[test]
     fn test_moq_vp8_egress_and_ingest_roundtrip() {
         let mut egress = MoqEgressEngine::new(2);
         let mut ingest = MoqIngestEngine::new();

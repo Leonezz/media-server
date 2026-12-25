@@ -6,27 +6,51 @@ use crate::errors::H264CodecError;
 /// Table 7-1 – NAL unit type codes, syntax element categories, and NAL unit type classes
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[inspect(table = "h264.nal_unit_type", spec = media_standards::H264_V15, clause = "Table 7-1")]
 pub enum NALUType {
+    /// Coded slice of a non-IDR picture.
     NonIDRSlice = 1,
+    /// Coded slice data partition A.
     DataPartitionASlice = 2,
+    /// Coded slice data partition B.
     DataPartitionBSlice = 3,
+    /// Coded slice data partition C.
     DataPartitionCSlice = 4,
+    /// Coded slice of an instantaneous decoding refresh picture.
     IDRSlice = 5,
+    /// Supplemental enhancement information.
     SEI = 6,
+    /// Sequence parameter set.
     SPS = 7,
+    /// Picture parameter set.
     PPS = 8,
+    /// Access unit delimiter.
     AccessUnitDelimiter = 9,
+    /// End of sequence.
     EndOfSequence = 10,
+    /// End of stream.
     EndOfStream = 11,
+    /// Filler data.
     FillerData = 12,
+    /// Sequence parameter set extension.
     SPSExtension = 13,
+    /// Prefix NAL unit.
     PrefixNALU = 14,
+    /// Subset sequence parameter set.
     SubsetSPS = 15,
+    /// Depth parameter set.
     DPS = 16,
+    /// Coded slice of an auxiliary coded picture without partitioning.
     SliceWithoutPartitioning = 19,
+    /// Coded slice extension.
     SliceExtension = 20,
+    /// Coded slice extension for a depth view or 3D-AVC texture view.
     SliceExtensionForDepthViewOr3DAVCTextureView = 21,
+    /// The specification does not assign a payload syntax to these codes.
+    #[inspect(value = 0, range = 24..=31, status = unspecified)]
     Unspecified(u8),
+    /// Reserved for future specification.
+    #[inspect(range = 17..=18, range = 22..=23, status = reserved)]
     Reserved(u8),
 }
 

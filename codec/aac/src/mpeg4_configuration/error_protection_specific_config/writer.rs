@@ -8,6 +8,16 @@ impl BitEncode for ErrorProtectionSpecificConfig {
     type Error = AACCodecError;
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        self.validate()?;
+        self.write_validated(writer)
+    }
+}
+
+impl ErrorProtectionSpecificConfig {
+    pub(in crate::mpeg4_configuration) fn write_validated<W: BitWrite + ?Sized>(
+        &self,
+        writer: &mut W,
+    ) -> Result<(), AACCodecError> {
         writer.write_bits(8, self.predefined_sets.len() as u64)?;
         writer.write_bits(2, self.interleave_type as u64)?;
         writer.write_bits(3, self.bit_stuffing as u64)?;

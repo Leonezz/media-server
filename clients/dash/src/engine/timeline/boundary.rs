@@ -52,15 +52,16 @@ impl TrackExtent {
             let mut end = tpl.timeline[0].t.unwrap_or(pto);
             let mut next_number = tpl.start_number;
             for (i, entry) in tpl.timeline.iter().enumerate() {
+                let d = entry.d?;
                 let t0 = entry.t.or(cur_t).unwrap_or(pto);
                 let count = match entry.r.unwrap_or(0) {
                     r if r >= 0 => (r as u64).saturating_add(1),
                     _ => match tpl.timeline.get(i + 1).and_then(|n| n.t) {
-                        Some(nt) if entry.d > 0 && nt >= t0 => (nt - t0) / entry.d,
+                        Some(nt) if d > 0 && nt >= t0 => (nt - t0) / d,
                         _ => 1,
                     },
                 };
-                let next_t = t0.saturating_add(count.saturating_mul(entry.d));
+                let next_t = t0.saturating_add(count.saturating_mul(d));
                 cur_t = Some(next_t);
                 end = end.max(next_t);
                 next_number = next_number.saturating_add(count);
@@ -86,7 +87,7 @@ impl TrackExtent {
             .timeline
             .last()
             .filter(|s| s.r.is_some_and(|r| r < 0))
-            .map(|s| s.d);
+            .and_then(|s| s.d);
         Self {
             timescale: tpl.timescale,
             start_number: tpl.start_number,
@@ -97,7 +98,11 @@ impl TrackExtent {
                 end,
                 next_number,
                 repeat,
-                frame_ticks: tpl.timeline.last().map_or(0, |s| frame_ticks.min(s.d)),
+                frame_ticks: tpl
+                    .timeline
+                    .last()
+                    .and_then(|s| s.d)
+                    .map_or(0, |d| frame_ticks.min(d)),
             },
         }
     }
@@ -186,13 +191,16 @@ impl TrackExtent {
                 let mut next_end = next_first_t;
                 let mut exclusive_num = next.start_number;
                 for entry in &next.timeline {
+                    let Some(d) = entry.d else {
+                        return false;
+                    };
                     let r = entry.r.unwrap_or(0);
                     if r < 0 {
                         return true;
                     }
                     let count = (r as u64).saturating_add(1);
                     let t0 = entry.t.or(cur_t).unwrap_or(pto);
-                    let end_t = t0.saturating_add(count.saturating_mul(entry.d));
+                    let end_t = t0.saturating_add(count.saturating_mul(d));
                     cur_t = Some(end_t);
                     next_end = next_end.max(end_t);
                     exclusive_num = exclusive_num.saturating_add(count);
@@ -248,25 +256,30 @@ fn timeline_start_at(tpl: &SegmentTemplate, number: u64) -> Option<u64> {
     let mut remaining = number.checked_sub(tpl.start_number)?;
     let mut time = tpl.presentation_time_offset.unwrap_or(0);
     for (i, entry) in tpl.timeline.iter().enumerate() {
+        let d = entry.d?;
         time = entry.t.unwrap_or(time);
         let count = match entry.r.unwrap_or(0) {
             r if r >= 0 => r as u64 + 1,
             _ => match tpl.timeline.get(i + 1).and_then(|next| next.t) {
-                Some(next) => next.checked_sub(time)?.checked_div(entry.d)?,
-                None => return time.checked_add(remaining.checked_mul(entry.d)?),
+                Some(next) => next.checked_sub(time)?.checked_div(d)?,
+                None => return time.checked_add(remaining.checked_mul(d)?),
             },
         };
         if remaining < count {
-            return time.checked_add(remaining.checked_mul(entry.d)?);
+            return time.checked_add(remaining.checked_mul(d)?);
         }
         remaining -= count;
-        time = time.checked_add(count.checked_mul(entry.d)?)?;
+        time = time.checked_add(count.checked_mul(d)?)?;
     }
     None
 }
 
 fn min_timeline_d(tpl: &SegmentTemplate) -> Option<u64> {
-    tpl.timeline.iter().map(|s| s.d).filter(|&d| d > 0).min()
+    tpl.timeline
+        .iter()
+        .filter_map(|s| s.d)
+        .filter(|&d| d > 0)
+        .min()
 }
 
 /// Fallback sub-segment frame rounding bound (`<= 50ms` AND strictly `< min_seg_d / 2`)
@@ -291,11 +304,16 @@ fn observable_audio_cadence(
         // An AAC declaration and sample-aligned durations are evidence even
         // when only one run remains. Otherwise require observable variation.
         (declared_aac
-            || tpl
+            || tpl.timeline.windows(2).any(|pair| {
+                pair[0]
+                    .d
+                    .zip(pair[1].d)
+                    .is_some_and(|(a, b)| a.abs_diff(b) == d)
+            }))
+            && tpl
                 .timeline
-                .windows(2)
-                .any(|pair| pair[0].d.abs_diff(pair[1].d) == d))
-            && tpl.timeline.iter().all(|s| s.d.is_multiple_of(d))
+                .iter()
+                .all(|s| s.d.is_some_and(|duration| duration.is_multiple_of(d)))
     })
 }
 
@@ -323,7 +341,11 @@ pub(super) fn frame_ticks(source: &Selection<'_>) -> u64 {
 
     let codec = rep.codecs.as_deref().or(aset.codecs.as_deref());
     let codec_lc = codec.map(str::to_ascii_lowercase);
-    let sampling_rate = rep.audio_sampling_rate.or(aset.audio_sampling_rate);
+    // Use the fastest declared rate for the strictest frame-rounding bound.
+    let sampling_rate = rep
+        .audio_sampling_rate
+        .or(aset.audio_sampling_rate)
+        .map(|rate| rate.maximum());
     if codec_lc.as_deref() == Some("ac-3") {
         // Each AC-3 sync frame carries six 256-sample blocks. A template's
         // timescale can differ from the sample rate (e.g. milliseconds).
@@ -357,9 +379,9 @@ pub(super) fn frame_ticks(source: &Selection<'_>) -> u64 {
     if let Some(rate) = sampling_rate.filter(|&rate| is_aac && rate != 0) {
         let rate_u = u128::from(rate);
         let aligned = |samples: u128| {
-            tpl.timeline
-                .iter()
-                .all(|s| (u128::from(s.d) * rate_u).is_multiple_of(samples * scale))
+            tpl.timeline.iter().all(|s| {
+                s.d.is_some_and(|d| (u128::from(d) * rate_u).is_multiple_of(samples * scale))
+            })
         };
         let samples: u128 = if is_he_aac && rate >= 32_000 {
             if aligned(1920) && !aligned(2048) {
