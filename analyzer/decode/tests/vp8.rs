@@ -816,11 +816,11 @@ fn vp8_control_bits_reopen_the_selected_unit_and_its_first_invalid_symbol() {
             panic!("record {id}")
         };
         let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
-        let origin = probe.origin((x, 0)).unwrap();
+        let origin = probe.origin((x, 0).into()).unwrap();
         let unit = origin.resolve(&s).unwrap();
         assert_eq!(unit.frame_id, FrameId(id));
         assert!(origin.resolve(&open(MOTION)).is_none());
-        assert!(probe.origin((8352, 0)).is_none());
+        assert!(probe.origin((8352, 0).into()).is_none());
         let inspect = playback().unit_inspector(&s, unit.id).unwrap();
         let bit = origin.bits.start;
         let page = inspect(

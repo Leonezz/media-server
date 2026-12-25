@@ -10,6 +10,76 @@ use analyzer_playback::{
 };
 use rust_i18n::t;
 
+/// A compact projection of the verified graph. Node numbers are local to
+/// this trace. Multiple inputs may reference the same sample.
+pub struct RegionDependencyReport {
+    pub steps: Vec<RegionStep>,
+    pub notices: Vec<String>,
+}
+
+pub struct RegionStep {
+    pub picture: analyzer_core::presentation::PictureId,
+    pub sample: String,
+    pub detail: String,
+}
+
+pub fn project_region_dependencies(
+    graph: &analyzer_playback::dependencies::regions::RegionGraph,
+) -> RegionDependencyReport {
+    use analyzer_playback::dependencies::regions::Boundary;
+    let mut notices = Vec::new();
+    let mut steps = Vec::with_capacity(graph.nodes.len());
+    for (i, node) in graph.nodes.iter().enumerate() {
+        let mut inputs = Vec::new();
+        for edge in node.operations.iter().flat_map(|op| &op.edges) {
+            match edge.link {
+                Link::Node(n) if !inputs.contains(&n) => inputs.push(n),
+                link if link.incomplete() && link != Link::DepthLimit => {
+                    let message = stop(link).into_owned();
+                    if !notices.contains(&message) {
+                        notices.push(message)
+                    }
+                }
+                _ => {}
+            }
+        }
+        if node.issue.is_some() {
+            let message = stop(Link::Unverified).into_owned();
+            if !notices.contains(&message) {
+                notices.push(message)
+            }
+        }
+        let stage = match node.address.stage {
+            Boundary::Display => t!("dep_output"),
+            Boundary::Reference => t!("dep_reference_sample"),
+            Boundary::PreFilter => t!("dep_unfiltered"),
+            Boundary::Prediction => t!("dep_prior_prediction"),
+        };
+        let (x, y) = node.address.at;
+        let sample = format!(
+            "{} · {:?} ({x},{y}) = {}",
+            i + 1,
+            node.address.component,
+            node.value
+        );
+        let mut detail = format!("{} · {}", t!("dep_layers", count = node.depth), stage);
+        if !inputs.is_empty() {
+            let ids = inputs
+                .into_iter()
+                .map(|n| (n + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            detail.push_str(&format!(" ← {ids}"));
+        }
+        steps.push(RegionStep {
+            picture: node.address.picture,
+            sample,
+            detail,
+        });
+    }
+    RegionDependencyReport { steps, notices }
+}
+
 pub struct DependencyReport {
     pub title: String,
     pub path: String,
@@ -82,6 +152,7 @@ fn role(role: ReadRole) -> String {
         ReadRole::Center => t!("dep_center").into(),
         ReadRole::SaoNeighbor => t!("dep_edge_neighbor").into(),
         ReadRole::Kernel => t!("dep_input").into(),
+        ReadRole::PriorPrediction => t!("dep_prior_prediction").into(),
     }
 }
 

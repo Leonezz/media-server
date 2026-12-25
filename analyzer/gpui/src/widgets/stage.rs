@@ -80,7 +80,7 @@ impl MediaStage {
             let video = this.services.viewport.read(cx).video;
             store.update(cx, |engine, cx| {
                 engine.sync_prediction(video.locked, cx);
-                engine.sync_region(video.locked, video.region_component, cx)
+                engine.sync_region(video.locked, video.region_component, video.region_depth, cx)
             });
             cx.notify();
         });
@@ -97,10 +97,10 @@ impl MediaStage {
                     cx.notify();
                 });
             }
-            let component = viewport.read(cx).video.region_component;
+            let video = viewport.read(cx).video;
             this.services.engine.update(cx, |store, cx| {
                 store.sync_prediction(locked, cx);
-                store.sync_region(locked, component, cx);
+                store.sync_region(locked, video.region_component, video.region_depth, cx);
             });
             cx.notify();
         });

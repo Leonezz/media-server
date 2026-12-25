@@ -65,17 +65,18 @@ fn continuous(a: Option<Sample>, b: Option<Sample>) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Display {
-    pub trigger: DecodeActionId,
+pub(super) struct PictureTarget {
+    /// Absent for a reference replay, including a hidden producer.
+    pub trigger: Option<DecodeActionId>,
     pub picture: PictureId,
     pub producer: DecodeActionId,
     pub record: FrameId,
 }
 
-impl Display {
+impl PictureTarget {
     /// An explicit selection never falls through to a neighbouring display.
     /// A record selection presents the last display in bitstream order.
-    pub fn resolve(
+    pub fn display(
         s: &AnalysisSession,
         id: FrameId,
         purpose: DecodePurpose,
@@ -92,17 +93,24 @@ impl Display {
             _ => graph.displays_for_record(id).last(),
         }
         .ok_or("No display for this selection. Hidden pictures only update decoder state")?;
-        let picture = event.target?;
+        let mut target = Self::reconstruction(s, event.target?)?;
+        target.trigger = Some(event.trigger);
+        Ok(target)
+    }
+
+    pub fn reconstruction(s: &AnalysisSession, picture: PictureId) -> Result<Self, &'static str> {
+        let graph = s.presentation();
         let producer = graph
             .picture(picture)
             .ok_or("Missing reconstruction")?
             .producer;
         let record = graph
             .action(producer)
+            .filter(|a| a.kind == ActionKind::Reconstruct(picture))
             .ok_or("Missing producer record")?
             .record;
         Ok(Self {
-            trigger: event.trigger,
+            trigger: None,
             picture,
             producer,
             record,

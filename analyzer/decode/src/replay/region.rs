@@ -6,22 +6,46 @@ use analyzer_playback::{
     BlockProbe, DecodePurpose, DecodedVideoFrame, FrameError, PredictionError,
     dependencies::Point,
     reconstruction::Component,
-    regions::{RegionProbe, SampleEvidence},
+    regions::{ProducerReplay, RegionProbe, RegionSource, SampleEvidence},
 };
 
-use super::Display;
+use super::PictureTarget;
 use crate::errors::VideoIssue;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Source {
     pub source_id: SourceId,
     pub revision: u64,
-    pub display: Display,
+    pub selected: PictureTarget,
+}
+
+impl Source {
+    pub(crate) fn dependencies(self, bit_depth: u8, replay: ProducerReplay) -> RegionSource {
+        RegionSource {
+            source_id: self.source_id,
+            revision: self.revision,
+            picture: self.selected.picture,
+            bit_depth,
+            trigger: self.selected.trigger,
+            replay,
+        }
+    }
+}
+
+pub(crate) fn producer(
+    session: &AnalysisSession,
+    picture: analyzer_core::presentation::PictureId,
+) -> Result<(&MediaFrame, PictureTarget), PredictionError> {
+    let target = PictureTarget::reconstruction(session, picture)?;
+    let record = session
+        .frame(target.record)
+        .ok_or("Missing producer record")?;
+    Ok((record, target))
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Selection<C> {
-    pub display: Display,
+    pub selected: PictureTarget,
     pub purpose: DecodePurpose,
     pub capture: C,
 }
@@ -32,7 +56,7 @@ pub(crate) trait PointReplay: BlockProbe + RegionProbe + Sized {
     fn render_point(
         session: &AnalysisSession,
         target: &MediaFrame,
-        display: Display,
+        display: PictureTarget,
         component: Component,
         at: Point,
         cancelled: &mut dyn FnMut() -> bool,
@@ -62,13 +86,18 @@ pub(crate) trait PointReplay: BlockProbe + RegionProbe + Sized {
         {
             return Err("Stale or damaged sample replay target".into());
         }
-        let display = Display::resolve(
+        let display = PictureTarget::display(
             session,
             id,
-            DecodePurpose::Preview(Some(source.display.trigger)),
+            DecodePurpose::Preview(Some(
+                source
+                    .selected
+                    .trigger
+                    .ok_or("Reference maps are not previews")?,
+            )),
         )
         .map_err(|e| e.at(id, "sample.display"))?;
-        if display != source.display {
+        if display != source.selected {
             return Err("Sample replay refers to a different producer".into());
         }
         let at = expected
@@ -88,7 +117,7 @@ pub(crate) trait PointReplay: BlockProbe + RegionProbe + Sized {
             .as_ref()
             .and_then(|b| b.native::<Self>())
             .ok_or("Missing point reconstruction")?;
-        if observed.source().display != display
+        if observed.source().selected != display
             || !original.same_reconstruction(observed)
             || original.layout(point) != observed.layout(point)
             || frame.planes != expected.planes

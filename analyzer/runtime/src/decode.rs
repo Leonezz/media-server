@@ -13,7 +13,9 @@ use analyzer_playback::{
     PredictionError, VideoCursor, YuvHistogram, display::DisplayCursor,
 };
 use analyzer_playback::{
-    prediction::PredictionTrace, reconstruction::Component, regions::SampleEvidence,
+    dependencies::Limits,
+    prediction::{PredictionTrace, TracePoint},
+    reconstruction::Component,
 };
 use image::RgbaImage;
 
@@ -79,41 +81,30 @@ impl DecodedPicture {
 
     /// This never takes a playback cursor. A region provider can restore
     /// references on a bounded private timeline for this one component.
-    pub fn replay_region(
+    pub fn probe_region(
         &self,
         session: &AnalysisSession,
         point: (u32, u32),
         component: Component,
-        mut cancelled: impl FnMut() -> bool,
-    ) -> Result<SampleEvidence, PredictionError> {
+        depth: u8,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<crate::dependencies::RegionTrace, PredictionError> {
         let frame = self.verified_picture(session)?;
-        if point.0 >= frame.width()
-            || point.1 >= frame.height()
-            || frame.layout().sampling(component).is_none()
-        {
-            return Err("Sample is outside the requested plane".into());
-        }
-        let replay = frame
-            .blocks
-            .as_ref()
-            .and_then(|blocks| blocks.regions())
-            .and_then(|regions| regions.sample_replay())
-            .ok_or("No selected sample replay for this picture")?;
-        if cancelled() {
-            return Err("Sample request cancelled".into());
-        }
-        let evidence = replay(
+        let limits = (depth > 0).then_some(Limits {
+            depth,
+            ..Limits::default()
+        });
+        crate::dependencies::probe_region(
             session,
             self.decoded_for.frame_id,
             frame,
-            point,
-            component,
-            &mut cancelled,
-        )?;
-        if cancelled() {
-            return Err("Sample request cancelled".into());
-        }
-        Ok(evidence)
+            TracePoint {
+                visible: point,
+                component,
+            },
+            limits,
+            cancelled,
+        )
     }
 
     /// Run on a background executor. A single-location replay shares the
@@ -904,13 +895,13 @@ mod tests {
                 .is_err()
         );
         assert!(matches!(
-            picture.replay_region(&session(), point, Component::Y, || false),
+            picture.probe_region(&session(), point, Component::Y, 0, || false),
             Err(PredictionError::Unavailable(
                 "The source changed after this picture was decoded"
             ))
         ));
         assert!(matches!(
-            picture.replay_region(&input, (u32::MAX, 0), Component::Y, || false),
+            picture.probe_region(&input, (u32::MAX, 0), Component::Y, 0, || false),
             Err(PredictionError::Unavailable(
                 "Sample is outside the requested plane"
             ))

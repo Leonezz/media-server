@@ -6,7 +6,7 @@ use analyzer_playback::{
     BlockProbe, CodingRegion,
     dependencies::Point,
     model::{BlockRect, PictureGeometry},
-    prediction::UnitOrigin,
+    prediction::{TracePoint, UnitOrigin},
     reconstruction::Component,
     regions::{
         Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, RegionReplay,
@@ -27,6 +27,7 @@ pub(super) struct Observation {
     pub revision: u64,
     pub unit: SubUnitId,
     pub picture: PictureId,
+    pub trigger: Option<analyzer_core::presentation::DecodeActionId>,
     pub references: References<PictureId>,
     pub inspection: Inspection,
 }
@@ -116,7 +117,19 @@ fn submode(mode: Direction) -> &'static str {
 }
 
 impl RegionProbe for Observation {
-    fn origin(&self, (x, y): Point) -> Option<UnitOrigin> {
+    fn dependency_source(&self) -> Option<analyzer_playback::regions::RegionSource> {
+        Some(analyzer_playback::regions::RegionSource {
+            source_id: self.source_id,
+            revision: self.revision,
+            picture: self.picture,
+            trigger: self.trigger,
+            bit_depth: 8,
+            replay: super::replay_producer,
+        })
+    }
+
+    fn origin(&self, point: TracePoint) -> Option<UnitOrigin> {
+        let (x, y) = point.visible;
         Some(UnitOrigin {
             source_id: self.source_id,
             revision: self.revision,

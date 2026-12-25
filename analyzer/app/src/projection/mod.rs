@@ -34,7 +34,10 @@ mod reference_usage;
 mod stage;
 mod timeline;
 mod timing;
-pub use dependencies::{DependencyGroup, DependencyReport, DependencyRow, project_dependencies};
+pub use dependencies::{
+    DependencyGroup, DependencyReport, DependencyRow, RegionDependencyReport, RegionStep,
+    project_dependencies, project_region_dependencies,
+};
 pub use filters::{FilterMatrix, FilterReport, FilterStep, project_filters};
 pub use prediction::{
     DecisionGroup, DecisionLink, DecisionRow, PredictionReport, project_prediction,

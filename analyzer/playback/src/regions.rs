@@ -1,7 +1,10 @@
 //! Optional coding-region evidence. The provider owns the partition tree,
 //! reference storage, coordinate scales and order of reconstruction stages.
 //! Lookups only inspect the retained target. None of them may decode or seek.
-use analyzer_core::presentation::PictureId;
+use analyzer_core::{
+    AnalysisSession, SourceId,
+    presentation::{DecodeActionId, PictureId},
+};
 
 use crate::{
     dependencies::{Point, ReadRole, SampleRead},
@@ -9,7 +12,7 @@ use crate::{
     reconstruction::{Component, ReconstructionBlock},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Displacement {
     /// Signed numerator in native component samples.
     pub delta: [i32; 2],
@@ -96,7 +99,8 @@ pub struct SampleEvidence {
     pub stages: Vec<SampleStage>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EvidenceError {
     #[error("Point outside the picture")]
     OutsidePicture,
@@ -121,6 +125,15 @@ pub struct PictureUse {
 pub type PictureUses = Result<Vec<PictureUse>, crate::FrameError>;
 
 impl SampleEvidence {
+    /// Value at the output of this observation, including any change of
+    /// grid at super-resolution and display-only processing when present.
+    pub fn output_value(&self) -> Option<u16> {
+        match self.stages.iter().enumerate().next_back() {
+            Some((i, stage)) => stage.values.get(self.stage_grid(i).1).copied(),
+            None => self.block.pre_filter.get(self.selected).copied(),
+        }
+    }
+
     pub fn stage_grid(&self, stage: usize) -> (BlockRect, usize) {
         match &self.resampling {
             Some(r) if stage >= r.first_stage => (r.rect, r.selected),
@@ -141,9 +154,79 @@ pub type RegionReplay = fn(
     &mut dyn FnMut() -> bool,
 ) -> Result<SampleEvidence, crate::PredictionError>;
 
+/// A producer may be hidden or have multiple display events. Only a map
+/// attached to a displayed picture has a trigger. Source sample positions
+/// are in native component coordinates, without display-only grain.
+#[derive(Clone, Copy)]
+pub struct RegionSource {
+    pub source_id: SourceId,
+    pub revision: u64,
+    pub picture: PictureId,
+    pub trigger: Option<DecodeActionId>,
+    pub bit_depth: u8,
+    pub replay: ProducerReplay,
+}
+
+impl RegionSource {
+    pub(crate) fn belongs_to(self, session: &AnalysisSession) -> bool {
+        self.source_id == session.source_id
+            && (self.revision == session.revision || session.extends_revision(self.revision))
+    }
+
+    /// A retained sample must belong to this display even when the caller
+    /// does not request any dependency nodes. Redisplays reuse a producer
+    /// but have their own trigger and timestamp.
+    pub fn matches_display(
+        self,
+        session: &AnalysisSession,
+        target: &analyzer_core::MediaFrame,
+        frame: &crate::DecodedVideoFrame,
+    ) -> bool {
+        let index = session.presentation();
+        self.belongs_to(session)
+            && self.bit_depth == frame.source_bit_depth()
+            && target.pts_ms == frame.pts_ms
+            && self
+                .trigger
+                .and_then(|trigger| index.action(trigger))
+                .filter(|a| a.record == target.id)
+                .and_then(|a| a.display)
+                .and_then(|d| index.display(d))
+                .is_some_and(|d| d.target == Ok(self.picture))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProducerCapture {
+    Samples,
+    Point { component: Component, at: Point },
+}
+
+/// Run only on a worker, on a private decoder timeline. A reference map is
+/// independent of any display or container event for the requested picture.
+pub type ProducerReplay = fn(
+    &AnalysisSession,
+    PictureId,
+    ProducerCapture,
+    &mut dyn FnMut() -> bool,
+) -> Result<crate::BlockMap, crate::PredictionError>;
+
 pub trait RegionProbe: Send + Sync {
-    /// Physical span of a verified coding decision in the owning unit.
-    fn origin(&self, _point: Point) -> Option<crate::prediction::UnitOrigin> {
+    fn dependency_source(&self) -> Option<RegionSource> {
+        None
+    }
+
+    /// First output sample belonging to a pre-filter component coordinate.
+    fn output_point(&self, _component: Component, at: Point) -> Option<Point> {
+        Some(at)
+    }
+
+    /// Physical span of the coding decision owning the selected component.
+    /// Never substitute an adjacent luma decision for an unmapped sample.
+    fn origin(
+        &self,
+        _point: crate::prediction::TracePoint,
+    ) -> Option<crate::prediction::UnitOrigin> {
         None
     }
     /// Return a worker entry point. Snapshot lookups never run the replay.

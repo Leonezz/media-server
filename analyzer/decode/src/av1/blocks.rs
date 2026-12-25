@@ -4,7 +4,7 @@ use analyzer_playback::{
     BlockProbe, CodingRegion, PlaneLayout,
     dependencies::Point,
     model::{BlockRect, PictureGeometry},
-    prediction::UnitOrigin,
+    prediction::{TracePoint, UnitOrigin},
     reconstruction::Component,
     regions::{
         Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, SampleEvidence, Slot,
@@ -104,10 +104,21 @@ fn mode(b: &Leaf, plane: usize) -> &'static str {
 impl fmt::Debug for Map {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AV1")
-            .field("picture", &self.source.display.picture)
+            .field("picture", &self.source.selected.picture)
             .field("blocks", &self.inspection.block_count())
             .finish_non_exhaustive()
     }
+}
+
+/// The transform and the wire span must refer to the same coded sample.
+/// In particular, several small luma leaves can share one chroma transform.
+struct SampleLocation<'a> {
+    output: Point,
+    coded: Point,
+    scale: Option<Upscale>,
+    index: usize,
+    block: &'a Leaf,
+    tx: &'a Transform,
 }
 
 impl Map {
@@ -116,12 +127,37 @@ impl Map {
         (self.header.superres_denom != 8).then(|| Upscale::new(&self.header, u32::from(sx)))
     }
 
-    fn at(&self, (x, y): Point) -> Option<(usize, &Leaf, &Transform)> {
+    fn locate(&self, point: TracePoint) -> Result<SampleLocation<'_>, EvidenceError> {
+        let TracePoint {
+            visible: (x, y),
+            component,
+        } = point;
         if x as usize >= self.header.upscaled_width || y as usize >= self.header.height {
-            return None;
+            return Err(EvidenceError::OutsidePicture);
         }
-        let (cx, cy) = self.coded_luma((x, y));
-        self.inspection.at(0, cx as usize, cy as usize)
+        let output = self
+            .layout
+            .point(component, (x, y))
+            .ok_or(EvidenceError::OutsidePicture)?;
+        let scale = self.scale(component);
+        let coded = (scale.map_or(output.0, |s| s.coded(output.0)), output.1);
+        let (index, block, tx) = self
+            .inspection
+            .at(component as usize, coded.0 as usize, coded.1 as usize)
+            .ok_or(EvidenceError::Unverified)?;
+        Ok(SampleLocation {
+            output,
+            coded,
+            scale,
+            index,
+            block,
+            tx,
+        })
+    }
+
+    fn at(&self, point: Point) -> Option<(usize, &Leaf, &Transform)> {
+        let at = self.locate(point.into()).ok()?;
+        Some((at.index, at.block, at.tx))
     }
 
     fn visible(&self, mut rect: BlockRect) -> BlockRect {
@@ -187,12 +223,27 @@ impl BlockProbe for Map {
 }
 
 impl RegionProbe for Map {
+    fn dependency_source(&self) -> Option<analyzer_playback::regions::RegionSource> {
+        Some(
+            self.source
+                .dependencies(self.reference.bit_depth, super::replay_producer),
+        )
+    }
+
+    fn output_point(&self, component: Component, (x, y): Point) -> Option<Point> {
+        let Some(scale) = self.scale(component) else {
+            return Some((x, y));
+        };
+        let column = scale.edge(x);
+        (scale.coded(column) == x).then_some((column, y))
+    }
+
     fn sample_replay(&self) -> Option<analyzer_playback::regions::RegionReplay> {
         Some(<Self as super::PointReplay>::replay_point)
     }
 
-    fn origin(&self, point: Point) -> Option<UnitOrigin> {
-        let (index, block, _) = self.at(point)?;
+    fn origin(&self, point: TracePoint) -> Option<UnitOrigin> {
+        let SampleLocation { index, block, .. } = self.locate(point).ok()?;
         Some(UnitOrigin {
             source_id: self.source.source_id,
             revision: self.source.revision,
@@ -237,7 +288,7 @@ impl RegionProbe for Map {
         if let Some(slot) = self.redisplay {
             fields.push((
                 "show_existing_frame",
-                format!("slot {slot} → P{}", self.source.display.picture.0),
+                format!("slot {slot} → P{}", self.source.selected.picture.0),
             ));
         }
         fields.push(("order_hint", h.order_hint.to_string()));
@@ -335,7 +386,7 @@ impl RegionProbe for Map {
             .collect();
         self.vectors(b, |slot, mv| slots[slot].motion = Some(mv));
         Some(RegionDetails {
-            picture: self.source.display.picture,
+            picture: self.source.selected.picture,
             mode: mode(b, 0),
             fields,
             slots,

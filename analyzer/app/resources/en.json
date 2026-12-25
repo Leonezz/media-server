@@ -487,6 +487,8 @@
   "dep_h": "Horizontal",
   "dep_horizontal": "Horizontal %{taps}",
   "dep_implicit": " · Implicit weight %{weight} / 64",
+  "dep_reference_sample": "Reference sample",
+  "dep_prior_prediction": "Previous prediction",
   "dep_input": "Filter input",
   "dep_block_copy": "Intra block copy · Before filtering",
   "dep_integer": "Integer pixel",

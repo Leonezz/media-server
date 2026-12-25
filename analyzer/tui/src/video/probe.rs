@@ -6,7 +6,7 @@ use analyzer_app::SessionState;
 use analyzer_core::{FrameId, SubUnitId, model::PredictionCell};
 use analyzer_playback::{
     DecodeState, DecodedVideoFrame,
-    prediction::UnitOrigin,
+    prediction::{TracePoint, UnitOrigin},
     reconstruction::Component,
     regions::{EvidenceError, RegionDetails, SampleEvidence},
 };
@@ -161,7 +161,10 @@ impl Probe {
                 .push(Line::styled("Native sample needs replay", DIM));
             return;
         };
-        self.origin = probe.origin((x, y));
+        self.origin = probe.origin(TracePoint {
+            visible: (x, y),
+            component: self.component,
+        });
         self.regions = probe.details((x, y));
         if let Some(details) = &self.regions {
             self.lines.push(Line::from(format!(

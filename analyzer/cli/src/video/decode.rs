@@ -222,7 +222,7 @@ fn row(map: &BlockMap, point: (u32, u32), rect: BlockRect) -> Value {
     let mut row =
         json!({"rect":rect,"index":region.map(|r|r.index),"unit_id":region.and_then(|r|r.unit)});
     if let Some(probe) = map.regions() {
-        row["origin"] = json!(probe.origin(point));
+        row["origin"] = json!(probe.origin(point.into()));
         if let Some(layout) = probe.layout(point) {
             row["prediction"] = json!(layout.prediction);
             row["transform"] = json!(layout.transform);

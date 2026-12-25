@@ -100,6 +100,8 @@ impl Diagnostic for BlockError {
 
 #[derive(Debug, Error)]
 pub enum PredictionError {
+    #[error("Prediction request cancelled")]
+    Cancelled,
     #[error("{0}")]
     Evidence(#[from] crate::regions::EvidenceError),
     #[error("{0}")]

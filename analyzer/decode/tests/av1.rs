@@ -144,7 +144,7 @@ fn hidden_update_is_not_displayed_until_requested() {
     let frame = ready(analysis);
     let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
     assert!(probe.details((81, 66)).is_some());
-    assert_eq!(probe.origin((0, 0)).unwrap().bits, 175..192);
+    assert_eq!(probe.origin((0, 0).into()).unwrap().bits, 175..192);
     assert_eq!(
         probe.sample((81, 66), Component::Y).unwrap_err(),
         analyzer_playback::regions::EvidenceError::NotCaptured
@@ -399,7 +399,7 @@ fn separate_tile_groups_link_to_their_own_bytes_in_ivf_and_raw_obu() {
             for (x, n) in [(0, 1), (127, 1), (128, 2), (191, 2)] {
                 let u = map.region_at(x, 32).unwrap().unit.unwrap();
                 assert_eq!(u, a.units[n]);
-                let origin = map.regions().unwrap().origin((x, 32)).unwrap();
+                let origin = map.regions().unwrap().origin((x, 32).into()).unwrap();
                 assert_eq!(origin.resolve(s).unwrap().id, u);
                 assert_eq!(graph.action_for_unit(u).unwrap().id, a.id);
                 let raw = s
@@ -1215,8 +1215,8 @@ fn check_origin(
     use wire_codec::{BitHit, BitPos, InspectFocus};
     let map = frame.blocks.as_ref().unwrap();
     let probe = map.regions().unwrap();
-    assert!(probe.origin((frame.width(), 0)).is_none());
-    let origin = probe.origin(point).unwrap();
+    assert!(probe.origin((frame.width(), 0).into()).is_none());
+    let origin = probe.origin(point.into()).unwrap();
     assert_eq!(origin.bits, expected);
     assert_eq!(map.region_at(point.0, point.1).unwrap().unit, Some(owner));
     let unit = origin.resolve(s).unwrap();
@@ -1273,7 +1273,7 @@ fn locked_points_follow_the_coded_block_across_super_resolution_and_redisplay() 
         let frame = ready(playback().video().decode_frame(&s, FrameId(display as u32)));
         check_origin(&s, &frame, point, action.units[0], index, bits);
         let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
-        let mut origin = probe.origin(point).unwrap();
+        let mut origin = probe.origin(point.into()).unwrap();
         assert!(origin.resolve(&foreign).is_none());
         origin.revision = s.revision + 1;
         assert!(origin.resolve(&s).is_none());
@@ -1289,7 +1289,7 @@ fn zero_bit_decisions_keep_sample_details_without_borrowing_a_neighboring_span()
     let point = (12, 12);
     assert!(probe.details(point).is_some());
     assert!(probe.sample(point, Component::Y).is_ok());
-    assert!(probe.origin(point).is_none());
+    assert!(probe.origin(point.into()).is_none());
     let owner = map.region_at(point.0, point.1).unwrap().unit.unwrap();
     let unit = s.sub_unit(owner).unwrap();
     assert_eq!(unit.frame_id, FrameId(1));

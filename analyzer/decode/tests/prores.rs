@@ -52,7 +52,7 @@ fn independent_records_keep_exact_native_samples_and_signal() {
         let blocks = p.blocks.as_ref().unwrap();
         let region = blocks.regions().unwrap();
         assert!(!region.interleaved_fields());
-        let origin = region.origin((15, 15)).unwrap();
+        let origin = region.origin((15, 15).into()).unwrap();
         let start = if index == 0 { 30 } else { 38 };
         assert_eq!(origin.bits, start * 8..(start + 12) * 8);
         assert_eq!(origin.resolve(&session).unwrap().frame_id, id);

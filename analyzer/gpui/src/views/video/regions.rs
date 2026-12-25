@@ -3,6 +3,7 @@ use analyzer_core::{AnalysisEntity, AnalysisSession, FrameId, ViewKind, presenta
 use analyzer_playback::{
     dependencies::{Point, ReadRole},
     model::BlockRect,
+    prediction::TracePoint,
     reconstruction::{Component, ResidualSource},
     regions::{
         Displacement, EvidenceError, RegionDetails, RegionProbe, SampleEvidence, SampleRows,
@@ -300,10 +301,19 @@ pub(super) fn inspect(
     if video.locked.is_none() {
         return panel.child(block.child(note(t!("pixel_help"))));
     }
-    if let Some(origin) = probe.origin(point)
-        && origin
-            .resolve(&services.engine.read(cx).active_tab().session)
-            .is_some()
+    let layout = probe.plane_layout();
+    if !layout.components().contains(&video.region_component) {
+        video.region_component = Component::Y;
+        video.region_coefficient = 0;
+        video.region_input_page = 0;
+    }
+    let component = video.region_component;
+    if let Some(origin) = probe.origin(TracePoint {
+        visible: point,
+        component,
+    }) && origin
+        .resolve(&services.engine.read(cx).active_tab().session)
+        .is_some()
     {
         let svc = services.clone();
         block = block.child(
@@ -334,16 +344,9 @@ pub(super) fn inspect(
     let crop = map.picture_geometry().crop;
     let coded = probe.coded_luma((point.0 + crop.x, point.1 + crop.y));
     let viewport = services.viewport.clone();
-    let layout = probe.plane_layout();
     if layout != frame.layout() {
         return panel.child(note(t!("region_unverified")));
     }
-    if !layout.components().contains(&video.region_component) {
-        video.region_component = Component::Y;
-        video.region_coefficient = 0;
-        video.region_input_page = 0;
-    }
-    let component = video.region_component;
     let choices: Vec<_> = layout
         .components()
         .iter()
@@ -373,12 +376,29 @@ pub(super) fn inspect(
                 })
             },
         ));
+    let depth = if probe.dependency_source().is_some() {
+        let viewport = services.viewport.clone();
+        let levels = (0..=analyzer_playback::dependencies::MAX_DEPTH)
+            .map(|n| (n.to_string(), n))
+            .collect::<Vec<_>>();
+        sample = sample.child(heading(t!("trace_depth"))).child(segmented(
+            "region-trace-depth",
+            t!("trace_depth"),
+            video.region_depth,
+            &levels,
+            move |depth, _, cx| update_video(&viewport, cx, |v| v.region_depth = depth),
+        ));
+        video.region_depth
+    } else {
+        0
+    };
+    let active = store.active_region(point, component, depth);
     let evidence = match probe.sample(point, component) {
         Err(EvidenceError::Budget | EvidenceError::NotCaptured)
             if probe.sample_replay().is_some() =>
         {
-            match store.active_region(point, component) {
-                Some(Ok(result)) => Ok(result.clone()),
+            match active {
+                Some(Ok(result)) => Ok(result.sample.clone()),
                 Some(Err(error)) => return panel.child(sample.child(note(error.to_string()))),
                 None => return panel.child(sample.child(note(t!("region_loading")))),
             }
@@ -410,7 +430,21 @@ pub(super) fn inspect(
                 format!("{} · X, Y", frame.component_name(component)),
                 format!("{}, {}", position.0, position.1),
             ));
-            panel.child(sample).child(samples(
+            panel = panel.child(sample);
+            if depth > 0 {
+                let session = &store.active_tab().session;
+                let dependencies = match active {
+                    Some(Ok(trace)) => match &trace.graph {
+                        Some(Ok(graph)) => dependency_panel(services, session, graph),
+                        Some(Err(error)) => note(error.to_string()),
+                        None => note(t!("region_unverified")),
+                    },
+                    Some(Err(error)) => note(error.to_string()),
+                    None => note(t!("region_loading")),
+                };
+                panel = panel.child(dependencies);
+            }
+            panel.child(samples(
                 services,
                 &store.active_tab().session,
                 &video,
@@ -427,6 +461,27 @@ pub(super) fn inspect(
             EvidenceError::OutsidePicture | EvidenceError::Unverified => t!("region_unverified"),
         }))),
     }
+}
+
+fn dependency_panel(
+    services: &AppServices,
+    session: &AnalysisSession,
+    graph: &analyzer_playback::dependencies::regions::RegionGraph,
+) -> Div {
+    let projected = analyzer_app::project_region_dependencies(graph);
+    let mut panel = group().child(heading(t!("trace_inputs")));
+    for message in projected.notices {
+        panel = panel.child(note(message));
+    }
+    for (i, step) in projected.steps.into_iter().enumerate() {
+        panel = panel.child(
+            div()
+                .id(("region-trace-step", i))
+                .child(picture_link(services, session, Some(step.picture), i))
+                .child(value(step.sample, step.detail)),
+        );
+    }
+    panel
 }
 
 #[derive(Clone, Copy)]

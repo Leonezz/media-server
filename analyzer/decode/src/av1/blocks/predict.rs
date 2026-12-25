@@ -107,7 +107,7 @@ impl Map {
                     Some(slot) => {
                         self.before[usize::from(slot)].ok_or(EvidenceError::MissingReference)?
                     }
-                    None => self.source.display.picture,
+                    None => self.source.selected.picture,
                 });
                 let sampling = self
                     .layout
@@ -117,7 +117,12 @@ impl Map {
                 input.source_patch = Some(source.patch);
             }
             for read in prediction.reads {
-                if let Some(sample) = sample(read) {
+                if let Some(mut sample) = sample(read) {
+                    if matches!(prediction.detail, PredictionDetail::FilterIntra(_))
+                        && matches!(read.tap, Tap::Kernel)
+                    {
+                        sample.role = ReadRole::PriorPrediction;
+                    }
                     input.reads.push(sample);
                 } else {
                     input.defaults.push((role(read.tap), read.value));

@@ -277,7 +277,7 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
             }
             VideoProbes::Regions => {
                 probes["motion_model"] = "picture_slots".into();
-                probes["max_trace_depth"] = 0.into();
+                probes["max_trace_depth"] = analyzer_playback::dependencies::MAX_DEPTH.into();
             }
         }
     }

@@ -487,6 +487,8 @@
   "dep_h": "水平",
   "dep_horizontal": "水平 %{taps}",
   "dep_implicit": " · 隐式权重 %{weight} / 64",
+  "dep_reference_sample": "参考图像样本",
+  "dep_prior_prediction": "先前的预测值",
   "dep_input": "滤波输入",
   "dep_block_copy": "帧内块复制 · 滤波前",
   "dep_integer": "整像素",

@@ -1,7 +1,10 @@
 //! Bounded traversal of verified sample reads. Work is limited separately
 //! by replay count, depth, coded picture prerequisites and exported bytes.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, hash::Hash};
+
+mod regions;
+pub use regions::{RegionTrace, probe_region};
 
 use analyzer_core::{AnalysisSession, FrameId, model::PictureGeometry};
 use analyzer_playback::{DecodeState, DecodedVideoFrame, VideoCursor};
@@ -16,6 +19,73 @@ use analyzer_playback::{
 
 use crate::reference_scan::{ScanStatus, replay_picture};
 
+/// A cache entry represents a verified source position, not an input tap.
+/// Different taps can still disagree with the value of that same position.
+struct Probes<A> {
+    visited: HashMap<A, Link>,
+    remaining: usize,
+    full: bool,
+}
+
+impl<A: Copy + Eq + Hash> Probes<A> {
+    fn new(limit: usize, roots: impl ExactSizeIterator<Item = A>) -> Self {
+        let remaining = limit.saturating_sub(roots.len());
+        let visited: HashMap<_, _> = roots.enumerate().map(|(i, a)| (a, Link::Node(i))).collect();
+        Self {
+            remaining,
+            visited,
+            full: false,
+        }
+    }
+
+    /// None grants one replay. Existing nodes can be used after either limit.
+    fn claim(&mut self, address: A) -> Option<Link> {
+        if let Some(link) = self.visited.get(&address) {
+            return Some(*link);
+        }
+        if self.full {
+            return Some(Link::ByteLimit);
+        }
+        if self.remaining == 0 {
+            return Some(Link::ProbeLimit);
+        }
+        self.remaining -= 1;
+        None
+    }
+
+    fn complete(&mut self, address: A, link: Link) -> Link {
+        self.full |= link == Link::ByteLimit;
+        // A different edge can supply a valid expected value and crop.
+        if !matches!(link, Link::InputMismatch | Link::OutsideCrop) {
+            self.visited.insert(address, link);
+        }
+        link
+    }
+}
+
+/// Group taps by the actual source in first-use order. Keep repeated reads
+/// (including edge extension) even though their probes may be shared.
+struct Batches<K> {
+    slots: HashMap<K, usize>,
+    items: Vec<Vec<InputIndex>>,
+}
+
+impl<K: Eq + Hash> Batches<K> {
+    fn new() -> Self {
+        Self {
+            slots: HashMap::new(),
+            items: Vec::new(),
+        }
+    }
+    fn push(&mut self, group: K, input: InputIndex) {
+        let index = *self.slots.entry(group).or_insert_with(|| {
+            self.items.push(Vec::new());
+            self.items.len() - 1
+        });
+        self.items[index].push(input);
+    }
+}
+
 struct Traversal<'a, F> {
     session: &'a AnalysisSession,
     graph: DependencyGraph,
@@ -24,9 +94,7 @@ struct Traversal<'a, F> {
     // in this picture. No picture buffers are retained by the graph.
     verified: Option<(FrameId, Result<DecodedVideoFrame, Link>)>,
     decoder: VideoCursor,
-    visited: HashMap<Address, Link>,
-    remaining: usize,
-    full: bool,
+    probes: Probes<Address>,
 }
 
 pub fn trace_dependencies(
@@ -113,21 +181,13 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
             cancelled,
             decoder: playback.video(),
             verified: None,
-            visited: graph
-                .nodes
-                .iter()
-                .enumerate()
-                .map(|(i, n)| (n.address, Link::Node(i)))
-                .collect(),
-            remaining: graph.limits.probes.saturating_sub(graph.nodes.len()),
+            probes: Probes::new(graph.limits.probes, graph.nodes.iter().map(|n| n.address)),
             graph,
-            full: false,
         }
     }
 
     fn batches(&self, nodes: std::ops::Range<usize>) -> DependencyResult<Vec<Vec<InputIndex>>> {
-        let mut slots = HashMap::new();
-        let mut batches = Vec::new();
+        let mut batches = Batches::new();
         for i in nodes {
             self.check_cancelled()?;
             let node = &self.graph.nodes[i];
@@ -140,19 +200,18 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
                         continue;
                     }
                     let frame = node.source(op, e.read).0.frame;
-                    let index = *slots.entry(frame).or_insert_with(|| {
-                        batches.push(Vec::new());
-                        batches.len() - 1
-                    });
-                    batches[index].push(InputIndex {
-                        node: i,
-                        operation,
-                        edge,
-                    });
+                    batches.push(
+                        frame,
+                        InputIndex {
+                            node: i,
+                            operation,
+                            edge,
+                        },
+                    );
                 }
             }
         }
-        Ok(batches)
+        Ok(batches.items)
     }
 
     fn set_link(&mut self, input: InputIndex, link: Link) {
@@ -191,37 +250,17 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
         expected: Option<u16>,
     ) -> DependencyResult<Link> {
         self.check_cancelled()?;
-        let link = if let Some(&link) = self.visited.get(&address) {
+        let link = if let Some(link) = self.probes.claim(address) {
             link
-        } else if self.full {
-            Link::ByteLimit
-        } else if self.remaining == 0 {
-            Link::ProbeLimit
         } else {
-            self.remaining -= 1;
             let result = self.observe(address, geometry, depth);
             self.check_cancelled()?;
             let link = match result {
                 Ok(node) if expected.is_some_and(|v| node.value != v) => Link::InputMismatch,
-                Ok(node) => {
-                    let id = self.graph.nodes.len();
-                    self.graph.nodes.push(node);
-                    if self.graph.fits_budget()? {
-                        Link::Node(id)
-                    } else {
-                        self.graph.nodes.pop();
-                        self.full = true;
-                        Link::ByteLimit
-                    }
-                }
+                Ok(node) => self.graph.try_push(node)?,
                 Err(reason) => reason,
             };
-            // A different edge to the same address can supply a valid
-            // expected value and crop. Do not poison it with this edge.
-            if !matches!(link, Link::InputMismatch | Link::OutsideCrop) {
-                self.visited.insert(address, link);
-            }
-            link
+            self.probes.complete(address, link)
         };
         if let Link::Node(id) = link {
             let node = &self.graph.nodes[id];
@@ -782,7 +821,7 @@ mod tests {
                 .unwrap(),
             Link::InputMismatch
         );
-        assert!(!job.visited.contains_key(&target));
+        assert!(!job.probes.visited.contains_key(&target));
         assert_eq!(
             job.resolve(target, geometry, 1, Some(read.value)).unwrap(),
             Link::Node(1)
@@ -792,7 +831,7 @@ mod tests {
                 .unwrap(),
             Link::InputMismatch
         );
-        assert_eq!(job.visited[&target], Link::Node(1));
+        assert_eq!(job.probes.visited[&target], Link::Node(1));
     }
 
     #[test]

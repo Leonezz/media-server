@@ -2,6 +2,7 @@ use analyzer_core::AnalysisSession;
 use analyzer_playback::{
     DecodedVideoFrame,
     dependencies::{Limits, Link, Observation, Stage},
+    prediction::TracePoint,
     reconstruction::Component,
     regions::{EvidenceError, SampleEvidence},
 };
@@ -20,6 +21,10 @@ pub(super) fn probe(
     let point = q.xy.ok_or(ProbeError::Usage("expected --xy"))?;
     let plane = q.component.unwrap_or_default();
     let component = Component::from(plane);
+    let trace_point = TracePoint {
+        visible: point,
+        component,
+    };
     let pixel = frame
         .probe_pixel(point.0, point.1)
         .ok_or(ProbeError::Usage("point is outside picture"))?;
@@ -55,33 +60,43 @@ pub(super) fn probe(
         return Ok(());
     };
     if let Some(region) = blocks.regions() {
-        report.data["origin"] = json!(region.origin(point));
-        let sample = match region.sample(point, component) {
-            Ok(sample) => sample,
-            Err(EvidenceError::NotCaptured | EvidenceError::Budget)
-                if region.sample_replay().is_some() =>
-            {
-                let replay = region
-                    .sample_replay()
-                    .ok_or(ProbeError::Unavailable("no single-sample replay"))?;
-                match replay(s, target.record, frame, point, component, &mut || false) {
-                    Err(analyzer_playback::PredictionError::Evidence(error)) => {
-                        report.partial(json!({"code":reason(error)}));
-                        return Ok(());
-                    }
-                    result => result?,
-                }
-            }
-            Err(error) => {
+        report.data["origin"] = json!(region.origin(trace_point));
+        let limits = (q.operation == Operation::Trace).then_some(Limits {
+            depth,
+            ..Limits::default()
+        });
+        let result = analyzer_runtime::dependencies::probe_region(
+            s,
+            target.record,
+            frame,
+            trace_point,
+            limits,
+            || false,
+        );
+        let trace = match result {
+            Err(analyzer_playback::PredictionError::Evidence(error)) => {
                 report.partial(json!({"code":reason(error)}));
                 return Ok(());
             }
+            result => result?,
         };
-        if let Some(error) = sample.input_error {
+        if let Some(error) = trace.sample.input_error {
             report.partial(json!({"code":reason(error)}));
         }
-        report.data["native"] = native_sample(&sample, frame.source_bit_depth());
-        if depth > 0 {
+        report.data["native"] = native_sample(&trace.sample, frame.source_bit_depth());
+        if let Some(graph) = trace.graph {
+            let graph = graph?;
+            if graph.nodes.iter().any(|n| {
+                n.issue.is_some()
+                    || n.operations
+                        .iter()
+                        .flat_map(|op| &op.edges)
+                        .any(|edge| edge.link.incomplete() && edge.link != Link::DepthLimit)
+            }) {
+                report.partial(json!({"code":"incomplete_dependencies"}));
+            }
+            report.data["graph"] = serde_json::from_slice(&graph.json()?)?;
+        } else if depth > 0 {
             report.partial(
                 json!({"code":"not_implemented","operation":"recursive_trace","available_depth":0}),
             );
@@ -89,16 +104,9 @@ pub(super) fn probe(
         return Ok(());
     }
     let playback = analyzer_decode::playback();
-    let trace = playback.video().trace_prediction(
-        s,
-        target.record,
-        frame,
-        analyzer_playback::prediction::TracePoint {
-            visible: point,
-            component,
-        },
-        || false,
-    )?;
+    let trace = playback
+        .video()
+        .trace_prediction(s, target.record, frame, trace_point, || false)?;
     if let Some(c) = trace.block.evidence.colour_plane {
         report.data["colour_plane_id"] = (c as u8).into();
         report.data["unit_id"] = json!(trace.slice);
