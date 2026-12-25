@@ -13,7 +13,7 @@ use crate::{
     delivery::{Account, MediaBudget, SubscriberRetention},
     errors::{StreamCenterError, StreamCenterResult},
     events::{
-        IngressFrame, LayerSelectionResult, PublicationCodecs, PublicationKey, PublishRequest,
+        IngressFrame, LayerSelectionResult, PublicationKey, PublicationTracks, PublishRequest,
         SubscriptionId, TrackSnapshot,
     },
     gop::MediaFrame,
@@ -135,8 +135,8 @@ impl StreamSource {
         }
     }
 
-    pub(crate) fn observe_codecs(&self) -> PublicationCodecs {
-        PublicationCodecs(self.timeline.codecs.subscribe())
+    pub(crate) fn observe_tracks(&self) -> PublicationTracks {
+        PublicationTracks(self.timeline.tracks.subscribe())
     }
 
     pub fn key(&self) -> PublicationKey {

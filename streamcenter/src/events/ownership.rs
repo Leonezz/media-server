@@ -21,8 +21,8 @@ use crate::{
 };
 
 use super::{
-    LayerSelectionResult, PrimaryCodecs, PublicationId, PublicationKey, StreamTrackIds,
-    SubscribeCondition, SubscriptionId, TrackSnapshot, TrackState,
+    AppliedTracks, LayerSelectionResult, PrimaryCodecs, PublicationId, PublicationKey,
+    StreamTrackIds, SubscribeCondition, SubscriptionId, TrackSnapshot, TrackState,
 };
 
 type Center = Weak<Dispatch>;
@@ -134,20 +134,30 @@ impl std::fmt::Debug for PublishError {
 /// Read-only state of a single publication. Holding a receiver does not keep
 /// the source alive or expose the watch lock to a caller's predicate.
 #[derive(Clone, Debug)]
-pub struct PublicationCodecs(pub(crate) watch::Receiver<PrimaryCodecs>);
+pub struct PublicationTracks(pub(crate) watch::Receiver<AppliedTracks>);
 
-impl PublicationCodecs {
+impl PublicationTracks {
+    pub fn current(&self) -> Option<AppliedTracks> {
+        // A closed timeline must not satisfy a late waiter with its last value.
+        self.0.has_changed().ok()?;
+        Some(*self.0.borrow())
+    }
+
     pub async fn wait_for(
-        &mut self,
-        mut accept: impl FnMut(PrimaryCodecs) -> bool,
-    ) -> Option<PrimaryCodecs> {
+        &self,
+        mut accept: impl FnMut(AppliedTracks) -> bool,
+    ) -> Option<AppliedTracks> {
+        let mut updates = self.0.clone();
         loop {
-            let current = *self.0.borrow_and_update();
+            let current = *updates.borrow_and_update();
+            if updates.has_changed().is_err() {
+                return None;
+            }
             if accept(current) {
                 return Some(current);
             }
-            if self.0.changed().await.is_err() {
-                return None; // The timeline owner has exited.
+            if updates.changed().await.is_err() {
+                return None; // No successor can publish into this receiver.
             }
         }
     }
@@ -160,17 +170,16 @@ pub struct Publication {
     pub(crate) key: PublicationKey,
     pub(crate) center: Center,
     pub(crate) frames: IngressSender,
-    pub(crate) codecs: PublicationCodecs,
+    pub(crate) tracks: PublicationTracks,
     pub(crate) lifetime: ResourceLifetime,
     pub(crate) ticket: Weak<CleanupTicket>,
     pub(crate) control: mpsc::Receiver<StreamControl>,
 }
 
 impl Publication {
-    /// A successful send only admits a frame. This observer follows the
-    /// codecs already applied to the source's timeline.
-    pub fn observe_codecs(&self) -> PublicationCodecs {
-        self.codecs.clone()
+    /// Ingress acceptance precedes mixing and timeline application.
+    pub fn observe_tracks(&self) -> PublicationTracks {
+        self.tracks.clone()
     }
 
     pub fn key(&self) -> &PublicationKey {
@@ -259,7 +268,7 @@ pub struct Subscription {
     pub(crate) registration: Registration,
     pub(crate) frames: MediaReceiver,
     pub(crate) control: mpsc::Sender<StreamControl>,
-    pub(crate) codecs: PublicationCodecs,
+    pub(crate) tracks: PublicationTracks,
     pub(crate) snapshot: TrackSnapshot,
     pub(crate) selected_layer: Option<String>,
     pub(crate) available_layers: Vec<String>,
@@ -280,13 +289,18 @@ impl Subscription {
     /// predicate never holds the watch lock, and the source owns the sender.
     pub fn wait_for_codecs<F>(
         &self,
-        accept: F,
+        mut accept: F,
     ) -> impl Future<Output = Option<PrimaryCodecs>> + Send + use<F>
     where
         F: FnMut(PrimaryCodecs) -> bool + Send,
     {
-        let mut codecs = self.codecs.clone();
-        async move { codecs.wait_for(accept).await }
+        let tracks = self.tracks.clone();
+        async move {
+            tracks
+                .wait_for(|t| accept(t.codecs))
+                .await
+                .map(|t| t.codecs)
+        }
     }
     pub fn has_audio(&self) -> bool {
         self.snapshot.audio != TrackState::Absent

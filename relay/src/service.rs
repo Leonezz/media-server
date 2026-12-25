@@ -2,7 +2,10 @@
 //! connection attempts sequentially, including cleanup and retry deadlines.
 use std::{fmt, sync::Arc};
 
-use stream_center::{events::PublicationId, stream_center::StreamCenterHandle};
+use stream_center::{
+    events::{PublicationId, PublicationTracks},
+    stream_center::StreamCenterHandle,
+};
 use stream_types::StreamIdentifier;
 use tokio::{
     sync::watch,
@@ -47,8 +50,9 @@ pub struct JobStatus {
     pub retry_at: Option<Instant>,
     // The center announces publication before replying to its owner.
     pub(crate) claiming: bool,
-    pub(crate) audio_sample: bool,
-    pub(crate) video_key: bool,
+    // A receiver never owns the source. Read the timeline directly during
+    // acquisition so that a config change cannot leave a stale ready bit here.
+    pub(crate) tracks: Option<PublicationTracks>,
 }
 
 mod control;
@@ -245,6 +249,22 @@ impl Job {
                 }
             };
             if stop.is_cancelled() || self.demand.as_ref().is_some_and(|d| !d.has_waiters()) {
+                // Releasing the generation removes its bound viewers. A failed
+                // transfer is still observable even when nobody needs a retry.
+                if let Some(error) = error {
+                    let code = status_code(&error, "relay.interrupted");
+                    self.status.send_modify(|s| s.last_error = Some(code));
+                    log_failure!(
+                        WARN,
+                        "relay.interrupted",
+                        &error,
+                        error.diagnostic_or("relay.interrupted"),
+                        "relay transfer ended without retry",
+                        job_id = self.id.as_str(),
+                        revision = tracing::field::display(self.revision),
+                        session_id = tracing::field::display(attempt.id)
+                    );
+                }
                 break;
             }
             let delay = backoff.next();
