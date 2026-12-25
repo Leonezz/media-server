@@ -94,8 +94,7 @@ impl TurnServer {
 
     pub async fn bind_udp(self, address: SocketAddr) -> TurnSessionResult<BoundTurnServer> {
         if let Some(ref resolver) = self.dtls_resolver {
-            let cert = resolver.current_dtls_certificate()?;
-            validate_dtls_certificate(&cert)?;
+            resolver.require_dtls_compatibility()?;
         } else if let Some(ref cert) = self.dtls_cert {
             validate_dtls_certificate(cert)?;
         }
@@ -227,6 +226,12 @@ impl TurnServer {
         const MAX_DTLS_HANDSHAKES_PER_IP: usize = 8;
         const MAX_DTLS_ESTABLISHED: usize = 256;
         const MAX_DTLS_ESTABLISHED_PER_IP: usize = 16;
+
+        if let Some(ref resolver) = self.dtls_resolver {
+            resolver.require_dtls_compatibility()?;
+        } else if let Some(ref cert) = self.dtls_cert {
+            validate_dtls_certificate(cert)?;
+        }
 
         struct DtlsSlot {
             dtls: ServerDtlsSession,
@@ -365,7 +370,7 @@ impl TurnServer {
                         } else {
                             continue;
                         };
-                        let Ok(dtls) = ServerDtlsSession::new(cert, now) else {
+                        let Some(dtls) = init_dtls_session(cert, now, &mut dtls_failures) else {
                             continue;
                         };
                         peers.entry(peer).or_insert(DtlsSlot {
@@ -501,8 +506,9 @@ impl TurnServer {
         stop: CancellationToken,
     ) -> TurnSessionResult<()> {
         let local_addr = listener.local_addr()?;
-        // Separate control and RFC 6062 CONNECTION-BIND data semaphores so full control slots
-        // never deadlock data connection binds.
+        // Separate pre-auth, control, and RFC 6062 CONNECTION-BIND data semaphores so idle
+        // unauthenticated sockets or full control slots never starve admission or data binds.
+        let preauth_capacity = Arc::new(tokio::sync::Semaphore::new(256));
         let control_capacity = Arc::new(tokio::sync::Semaphore::new(256));
         let bind_capacity = Arc::new(tokio::sync::Semaphore::new(256));
         let reservations = self.reservations.clone();
@@ -523,6 +529,7 @@ impl TurnServer {
                     pending_tcp,
                     auth,
                     obs_hub,
+                    preauth_capacity,
                     control_capacity,
                     bind_capacity,
                 ) = (
@@ -531,6 +538,7 @@ impl TurnServer {
                     self.pending_tcp.clone(),
                     self.auth.clone(),
                     self.obs_hub.clone(),
+                    preauth_capacity.clone(),
                     control_capacity.clone(),
                     bind_capacity.clone(),
                 );
@@ -549,6 +557,7 @@ impl TurnServer {
                                     auth,
                                     obs_hub,
                                     peer_policy,
+                                    preauth_capacity,
                                     control_capacity,
                                     bind_capacity,
                                     shutdown,
@@ -583,6 +592,7 @@ impl TurnServer {
                                 auth,
                                 obs_hub,
                                 peer_policy,
+                                preauth_capacity,
                                 control_capacity,
                                 bind_capacity,
                                 shutdown,
@@ -609,6 +619,30 @@ impl TurnServer {
 
 const DTLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DTLS_IDLE: Duration = Duration::from_secs(120);
+const INITIAL_TCP_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn init_dtls_session(
+    cert: dimpl::DtlsCertificate,
+    now: Instant,
+    failures: &mut FailureCount,
+) -> Option<ServerDtlsSession> {
+    match ServerDtlsSession::new(cert, now) {
+        Ok(session) => Some(session),
+        Err(err) => {
+            if let Some(count) = failures.record() {
+                log_failure!(
+                    WARN,
+                    "turn.dtls.init",
+                    &err,
+                    err.diagnostic_or("dtls.config"),
+                    "TURNS DTLS session initialization failed",
+                    count = count
+                );
+            }
+            None
+        }
+    }
+}
 
 fn retain_dtls_slot(
     connected: bool,
@@ -708,6 +742,7 @@ async fn run_tcp_or_bind<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     auth: Arc<StunAuthenticator>,
     obs_hub: ObservabilityHub,
     peer_policy: RelayPeerPolicy,
+    preauth_capacity: Arc<tokio::sync::Semaphore>,
     control_capacity: Arc<tokio::sync::Semaphore>,
     bind_capacity: Arc<tokio::sync::Semaphore>,
     shutdown: CancellationToken,
@@ -724,6 +759,7 @@ async fn run_tcp_or_bind<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             auth,
             obs_hub,
             peer_policy,
+            preauth_capacity,
             control_capacity,
             bind_capacity,
             shutdown.clone(),
@@ -751,19 +787,25 @@ async fn handle_tcp_session<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>
     auth: Arc<StunAuthenticator>,
     obs_hub: ObservabilityHub,
     peer_policy: RelayPeerPolicy,
+    preauth_capacity: Arc<tokio::sync::Semaphore>,
     control_capacity: Arc<tokio::sync::Semaphore>,
     bind_capacity: Arc<tokio::sync::Semaphore>,
     shutdown: CancellationToken,
 ) -> TurnSessionResult<()> {
+    let Ok(preauth_permit) = preauth_capacity.try_acquire_owned() else {
+        return Ok(());
+    };
     let mut framed = Framed::new(stream, MessageFramed);
     const IDLE: Duration = Duration::from_secs(120);
-    let first =
-        tokio::time::timeout(IDLE, framed.next())
-            .await
-            .ctx(TurnSessionError::Read, |_| {
-                frame!("turn.tcp.read", timeout_s = IDLE.as_secs())
-                    .with_reason(yams_diagnostics::reason!("turn.idle_timeout"))
-            })?;
+    let first = tokio::time::timeout(INITIAL_TCP_FRAME_TIMEOUT, framed.next())
+        .await
+        .ctx(TurnSessionError::Read, |_| {
+            frame!(
+                "turn.tcp.read",
+                timeout_s = INITIAL_TCP_FRAME_TIMEOUT.as_secs()
+            )
+            .with_reason(yams_diagnostics::reason!("turn.initial_frame_timeout"))
+        })?;
     let Some(first) = first else {
         return Ok(());
     };
@@ -779,6 +821,7 @@ async fn handle_tcp_session<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>
         let Ok(_bind_permit) = bind_capacity.try_acquire_owned() else {
             return Ok(());
         };
+        drop(preauth_permit);
         let engine = crate::session_engine::TurnServerSessionEngine::new(tuple.clone())
             .with_peer_policy(peer_policy);
         let auth_req = match engine.build_auth_request(req, server_utils::auth::StunAction::Manage)
@@ -836,6 +879,15 @@ async fn handle_tcp_session<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>
                 return Ok(());
             }
         };
+        if entry.cancel.is_cancelled() {
+            let reply = TurnSessionError::InvalidAllocate.into_error_response(
+                req,
+                stun_formats::builder::Signing::fingerprint()
+                    .with_optional_integrity_key(signing_key.as_deref()),
+            )?;
+            let _ = framed.send(reply.into()).await;
+            return Ok(());
+        }
         let ok_reply = engine.build_empty_response(req, signing_key)?;
         framed
             .send(ok_reply.into())
@@ -879,6 +931,7 @@ async fn handle_tcp_session<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>
     let Ok(_control_permit) = control_capacity.try_acquire_owned() else {
         return Ok(());
     };
+    drop(preauth_permit);
     let (in_tx, in_rx) = mpsc::channel(32);
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(32);
     let session = Session::new(
@@ -1310,5 +1363,282 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_preauth_first_frame_times_out_quickly_and_is_bounded() {
+        let tuple = FiveTuple::new(
+            iana_formats::protocol_numbers::TCP::PROTOCOL,
+            "127.0.0.1:3478".parse().unwrap(),
+            "127.0.0.1:50000".parse().unwrap(),
+        );
+        let relays = RelayAddresses {
+            ipv4: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            ipv6: SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, 0, 0, 0),
+        };
+        let auth = Arc::new(StunAuthenticator::new(Arc::new(
+            server_utils::auth::OpenBinding,
+        )));
+
+        // Exhausted pre-auth semaphore returns immediately without blocking on read.
+        let (srv_io, mut cli_io) = tokio::io::duplex(1024);
+        let start = tokio::time::Instant::now();
+        handle_tcp_session(
+            srv_io,
+            tuple.clone(),
+            relays,
+            Reservations::default(),
+            PendingTcpConnections::default(),
+            auth.clone(),
+            ObservabilityHub::noop(),
+            RelayPeerPolicy::PublicOnly,
+            Arc::new(tokio::sync::Semaphore::new(0)),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let mut probe = [0u8; 1];
+        assert_eq!(
+            tokio::io::AsyncReadExt::read(&mut cli_io, &mut probe)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Idle unauthenticated socket times out at INITIAL_TCP_FRAME_TIMEOUT (5s), not 120s.
+        let (srv_io2, _cli_io2) = tokio::io::duplex(1024);
+        let start2 = tokio::time::Instant::now();
+        let err = handle_tcp_session(
+            srv_io2,
+            tuple,
+            relays,
+            Reservations::default(),
+            PendingTcpConnections::default(),
+            auth,
+            ObservabilityHub::noop(),
+            RelayPeerPolicy::PublicOnly,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(start2.elapsed(), INITIAL_TCP_FRAME_TIMEOUT);
+        assert!(matches!(err, TurnSessionError::Read(_)));
+        let report = yams_diagnostics::DiagnosticReport::capture(&err);
+        assert_eq!(report.code(), "turn.initial_frame_timeout");
+    }
+
+    #[tokio::test]
+    async fn turn_dtls_init_failure_logs_rate_limited_warning() {
+        let mut failures = FailureCount::default();
+        let invalid = dimpl::DtlsCertificate {
+            certificate: Vec::new(),
+            private_key: Vec::new(),
+        };
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(logs.writer())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..4 {
+                assert!(
+                    init_dtls_session(invalid.clone(), Instant::now(), &mut failures).is_none()
+                );
+            }
+        });
+        let output = logs.contents();
+        // FailureCount logs at powers of two (1, 2, 4 -> 3 lines for 4 failures).
+        assert_eq!(output.lines().count(), 3, "{output}");
+        for expected in ["WARN", "turn.dtls.init", "tls.empty_chain", "count=4"] {
+            assert!(output.contains(expected), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_bind_rejects_cancelled_pending_entry_with_400() {
+        use server_utils::auth::{
+            StunAuthFuture, StunAuthRequest, StunCredentialProvider, StunSecret,
+        };
+        use stun_formats::{
+            attributes::rfc8489::{Nonce, Realm, Username},
+            builder::Signing,
+            header::TransactionId,
+        };
+
+        #[derive(Debug)]
+        struct TestAuth;
+        impl StunCredentialProvider for TestAuth {
+            fn lookup<'a>(&'a self, _: &'a StunAuthRequest) -> StunAuthFuture<'a> {
+                Box::pin(async {
+                    Ok(server_utils::auth::StunDecision::Verify(
+                        StunSecret::long_term_from_password("alice", "r", "n", "secret"),
+                    ))
+                })
+            }
+        }
+
+        // Spin up a TCP allocation, open a peer connection to create a pending entry,
+        // cancel the pending entry directly by dropping the allocation (Wait: use a real
+        // peer listener + CONNECT + Refresh(0) to expire/cancel the allocation!).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let srv = TurnServer::new(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, 0, 0, 0),
+            Arc::new(TestAuth),
+        )
+        .with_peer_policy(RelayPeerPolicy::AllowLoopback);
+        let task = tokio::spawn(srv.from_tcp(listener).serve(stop.clone()));
+
+        let ctrl_stream = tokio::net::TcpStream::connect(server_addr).await.unwrap();
+        let mut ctrl = Framed::new(ctrl_stream, MessageFramed);
+        let sign = || Signing::fingerprint().with_long_term_integrity("alice", "r", "secret");
+        let alloc =
+            stun_formats::message::Message::request(methods::ALLOCATE, TransactionId::new_random())
+                .attr(&turn_formats::attributes::rfc8656::RequestedTransport::new(
+                    iana_formats::protocol_numbers::TCP::PROTOCOL,
+                ))
+                .unwrap()
+                .attr(&Username("alice".into()))
+                .unwrap()
+                .attr(&Realm("r".into()))
+                .unwrap()
+                .attr(&Nonce("n".into()))
+                .unwrap()
+                .finish(sign())
+                .unwrap();
+        ctrl.send(alloc.into()).await.unwrap();
+        let Some(Ok(Message::Stun(alloc_resp))) = ctrl.next().await else {
+            panic!("expected allocate response");
+        };
+        assert_eq!(
+            alloc_resp.message_class(),
+            stun_formats::header::MessageClass::SuccessResponse
+        );
+
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        let perm = stun_formats::message::Message::request(
+            methods::CREATE_PERMISSION,
+            TransactionId::new_random(),
+        )
+        .attr(&turn_formats::attributes::rfc8656::XorPeerAddress::new(
+            SocketAddr::new(peer_addr.ip(), 0),
+        ))
+        .unwrap()
+        .attr(&Username("alice".into()))
+        .unwrap()
+        .attr(&Realm("r".into()))
+        .unwrap()
+        .attr(&Nonce("n".into()))
+        .unwrap()
+        .finish(sign())
+        .unwrap();
+        ctrl.send(perm.into()).await.unwrap();
+        let Some(Ok(Message::Stun(perm_resp))) = ctrl.next().await else {
+            panic!("expected create-permission response");
+        };
+        assert_eq!(
+            perm_resp.message_class(),
+            stun_formats::header::MessageClass::SuccessResponse
+        );
+        let peer_accept = tokio::spawn(async move { peer_listener.accept().await.unwrap().0 });
+        let connect =
+            stun_formats::message::Message::request(methods::CONNECT, TransactionId::new_random())
+                .attr(&turn_formats::attributes::rfc8656::XorPeerAddress::new(
+                    peer_addr,
+                ))
+                .unwrap()
+                .attr(&Username("alice".into()))
+                .unwrap()
+                .attr(&Realm("r".into()))
+                .unwrap()
+                .attr(&Nonce("n".into()))
+                .unwrap()
+                .finish(sign())
+                .unwrap();
+        ctrl.send(connect.into()).await.unwrap();
+        let Some(Ok(Message::Stun(connect_resp))) = ctrl.next().await else {
+            panic!("expected connect response");
+        };
+        assert_eq!(
+            connect_resp.message_class(),
+            stun_formats::header::MessageClass::SuccessResponse
+        );
+        let _peer_side = peer_accept.await.unwrap();
+        let cid = connect_resp
+            .get_attr::<ConnectionId>()
+            .unwrap()
+            .unwrap()
+            .value();
+
+        // Deallocate via REFRESH(LIFETIME=0), cancelling the allocation token.
+        let refresh =
+            stun_formats::message::Message::request(methods::REFRESH, TransactionId::new_random())
+                .attr(&turn_formats::attributes::rfc8656::Lifetime::new(0))
+                .unwrap()
+                .attr(&Username("alice".into()))
+                .unwrap()
+                .attr(&Realm("r".into()))
+                .unwrap()
+                .attr(&Nonce("n".into()))
+                .unwrap()
+                .finish(sign())
+                .unwrap();
+        ctrl.send(refresh.into()).await.unwrap();
+        let Some(Ok(Message::Stun(refresh_resp))) = ctrl.next().await else {
+            panic!("expected refresh response");
+        };
+        assert_eq!(
+            refresh_resp.message_class(),
+            stun_formats::header::MessageClass::SuccessResponse
+        );
+
+        // Give the cancelled allocation task a tick to drop and cancel pending entries.
+        tokio::task::yield_now().await;
+
+        let data_stream = tokio::net::TcpStream::connect(server_addr).await.unwrap();
+        let mut data = Framed::new(data_stream, MessageFramed);
+        let bind_req = stun_formats::message::Message::request(
+            methods::CONNECTION_BIND,
+            TransactionId::new_random(),
+        )
+        .attr(&ConnectionId::new(cid))
+        .unwrap()
+        .attr(&Username("alice".into()))
+        .unwrap()
+        .attr(&Realm("r".into()))
+        .unwrap()
+        .attr(&Nonce("n".into()))
+        .unwrap()
+        .finish(sign())
+        .unwrap();
+        data.send(bind_req.into()).await.unwrap();
+        let Some(Ok(Message::Stun(bind_resp))) = data.next().await else {
+            panic!("expected CONNECTION-BIND error response");
+        };
+        assert_eq!(
+            bind_resp.message_class(),
+            stun_formats::header::MessageClass::ErrorResponse
+        );
+        assert_eq!(
+            bind_resp
+                .get_attr::<stun_formats::attributes::rfc8489::ErrorCode>()
+                .unwrap()
+                .unwrap()
+                .code,
+            400
+        );
+        stop.cancel();
+        let _ = task.await;
     }
 }

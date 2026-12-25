@@ -75,11 +75,22 @@ impl RelayPeerPolicy {
                 let s = v6.segments();
                 // Unconditionally reject unspecified (::), multicast (ff00::/8),
                 // documentation (2001:db8::/32), benchmarking (2001:2::/48),
-                // discard-only (100::/64), and deprecated site-local (fec0::/10).
+                // discard-only (100::/64), deprecated site-local (fec0::/10),
+                // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48),
+                // 6to4 (2002::/16), and Teredo (2001::/32).
                 if v6.is_unspecified()
                     || v6.is_multicast()
                     || (s[0] == 0x2001 && s[1] == 0x0db8)
                     || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
+                    || (s[0] == 0x2001 && s[1] == 0x0000)
+                    || s[0] == 0x2002
+                    || (s[0] == 0x0064
+                        && s[1] == 0xff9b
+                        && s[2] == 0
+                        && s[3] == 0
+                        && s[4] == 0
+                        && s[5] == 0)
+                    || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
                     || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
                     || (s[0] & 0xffc0) == 0xfec0
                 {
@@ -421,6 +432,15 @@ mod tests {
             "[fd12::1]:443",
             "[2001:db8::1]:443",
             "[ff02::1]:443",
+            "[64:ff9b::127.0.0.1]:80",
+            "[64:ff9b::169.254.169.254]:80",
+            "[64:ff9b::93.184.216.34]:443",
+            "[64:ff9b:1::10.0.0.1]:80",
+            "[64:ff9b:1:abcd::1]:443",
+            "[2002:7f00:1::1]:80",
+            "[2002:a9fe:a9fe::1]:80",
+            "[2001:0:4136:e378:8000:63bf:3fff:fdd2]:443",
+            "[2001::1]:443",
         ] {
             let addr: SocketAddr = blocked.parse().unwrap();
             assert!(!public.check_addr(addr), "PublicOnly allowed {addr}");
@@ -435,6 +455,17 @@ mod tests {
 
         assert!(public.check_addr("93.184.216.34:443".parse().unwrap()));
         assert!(public.check_addr("[2606:2800:220:1:248:1893:25c8:1946]:443".parse().unwrap()));
+        // Boundary addresses just outside blocked IPv6 transition prefixes remain permitted.
+        for allowed in [
+            "[64:ff9c::1]:443",
+            "[64:ff9b:2::1]:443",
+            "[64:ff9b:0:1::1]:443",
+            "[2001:1::1]:443",
+            "[2003::1]:443",
+        ] {
+            let addr: SocketAddr = allowed.parse().unwrap();
+            assert!(public.check_addr(addr), "PublicOnly rejected {addr}");
+        }
         // Port 0 allowed for IP-only checks (CREATE-PERMISSION).
         assert!(public.check_ip("93.184.216.34".parse().unwrap()));
         assert!(!public.check_ip("::ffff:127.0.0.1".parse().unwrap()));

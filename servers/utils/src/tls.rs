@@ -7,7 +7,10 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -48,6 +51,8 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_EPHEMERAL_VALIDITY_DAYS: i64 = 13;
 /// Default maximum number of concurrent in-flight TLS handshakes per acceptor.
 pub const DEFAULT_MAX_CONCURRENT_HANDSHAKES: usize = 128;
+/// Maximum buffered inbound ciphertext bytes awaiting consumption by `rustls`.
+pub const MAX_TLS_RX_STAGING_BYTES: usize = 64 * 1024;
 
 /// Validated PEM certificate chain and matching private key file paths.
 #[derive(Clone, PartialEq, Eq)]
@@ -466,6 +471,8 @@ pub struct DynamicServerCertResolver {
     pem_source: Option<PemFiles>,
     ephemeral: Option<EphemeralSpec>,
     provider: Arc<CryptoProvider>,
+    require_dtls_compat: AtomicBool,
+    commit_lock: Mutex<()>,
 }
 
 #[derive(Debug, Clone)]
@@ -510,6 +517,8 @@ impl DynamicServerCertResolver {
             pem_source,
             ephemeral,
             provider,
+            require_dtls_compat: AtomicBool::new(false),
+            commit_lock: Mutex::new(()),
         }))
     }
 
@@ -530,6 +539,8 @@ impl DynamicServerCertResolver {
             pem_source: None,
             ephemeral: Some(spec),
             provider,
+            require_dtls_compat: AtomicBool::new(false),
+            commit_lock: Mutex::new(()),
         }))
     }
 
@@ -670,8 +681,23 @@ impl DynamicServerCertResolver {
             read_pem_file(&files.key, "private_key")
         )?;
         let candidate = ValidatedCertBundle::from_pem_slices(&cert_pem, &key_pem, &self.provider)?;
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.require_dtls_compat.load(Ordering::Acquire) {
+            crate::dtls::validate_dtls_certificate(&candidate.dtls_certificate())?;
+        }
         self.active.store(Arc::new(candidate));
         Ok(())
+    }
+
+    /// Persist DTLS key compatibility checks on this resolver and validate the active certificate.
+    pub fn require_dtls_compatibility(&self) -> ServerTlsResult<DtlsCertificate> {
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let bundle = self.active.load();
+        bundle.remaining(SystemTime::now())?;
+        let cert = bundle.dtls_certificate();
+        crate::dtls::validate_dtls_certificate(&cert)?;
+        self.require_dtls_compat.store(true, Ordering::Release);
+        Ok(cert)
     }
 
     pub fn leaf_sha256_hex(&self) -> String {
@@ -971,12 +997,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RustlsServerStream<S> {
             if fed > 0 || self.eof {
                 return Poll::Ready(Ok(fed));
             }
+            if self.tls_rx_staging.len() >= MAX_TLS_RX_STAGING_BYTES {
+                return Poll::Ready(Err(staging_overflow_error(post_handshake)));
+            }
         }
         if self.eof {
             return Poll::Ready(Ok(0));
         }
+        let max_read = MAX_TLS_RX_STAGING_BYTES.saturating_sub(self.tls_rx_staging.len());
+        if max_read == 0 {
+            return Poll::Ready(Err(staging_overflow_error(post_handshake)));
+        }
         let mut raw = [0u8; 8192];
-        let mut rb = ReadBuf::new(&mut raw);
+        let chunk_cap = max_read.min(raw.len());
+        let mut rb = ReadBuf::new(&mut raw[..chunk_cap]);
         let read_res = std::task::ready!(Pin::new(&mut self.io).poll_read(cx, &mut rb));
         if post_handshake {
             read_res.ctx(ServerTlsError::StreamIo, |e| {
@@ -993,7 +1027,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RustlsServerStream<S> {
             return Poll::Ready(Ok(0));
         }
         self.tls_rx_staging.extend_from_slice(filled);
-        Poll::Ready(self.feed_staged_tls_rx(post_handshake))
+        let fed = self.feed_staged_tls_rx(post_handshake)?;
+        if fed == 0 && self.tls_rx_staging.len() >= MAX_TLS_RX_STAGING_BYTES {
+            return Poll::Ready(Err(staging_overflow_error(post_handshake)));
+        }
+        Poll::Ready(Ok(fed))
     }
 
     fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<ServerTlsResult<()>> {
@@ -1023,6 +1061,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RustlsServerStream<S> {
             }
             return Poll::Ready(Ok(()));
         }
+    }
+}
+
+fn staging_overflow_error(post_handshake: bool) -> ServerTlsError {
+    let err = io::Error::new(
+        io::ErrorKind::InvalidData,
+        "TLS receive staging buffer exceeded limit",
+    );
+    let ctx = yams_diagnostics::ContextError::with_frame(
+        err,
+        frame!("tls.rx_staging", limit = MAX_TLS_RX_STAGING_BYTES)
+            .with_reason(reason!("tls.staging_overflow")),
+    );
+    if post_handshake {
+        ServerTlsError::StreamRejected(ctx)
+    } else {
+        ServerTlsError::HandshakeRejected(ctx)
     }
 }
 
@@ -1061,8 +1116,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RustlsServerStream<S> {
                     }
                     let n = std::task::ready!(self.poll_read_tls_rx(cx, true))
                         .map_err(tls_to_io_err)?;
-                    if n == 0 && self.tls_rx_staging.is_empty() {
-                        return Poll::Ready(Ok(()));
+                    if n == 0 {
+                        if self.tls_rx_staging.is_empty() {
+                            return Poll::Ready(Ok(()));
+                        }
+                        if self.eof {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "unexpected EOF with unconsumed staged TLS bytes",
+                            )));
+                        }
                     }
                 }
                 Err(e) => return Poll::Ready(Err(e)),
@@ -1440,5 +1503,191 @@ mod tests {
             .unwrap_err();
         let inner = yams_diagnostics::find_source::<ServerTlsError>(&err).unwrap();
         assert!(matches!(inner, ServerTlsError::StreamRejected(_)));
+    }
+
+    #[tokio::test]
+    async fn reload_pem_enforces_dtls_compatibility_without_replacing_active_cert() {
+        let dir =
+            std::env::temp_dir().join(format!("yams-tls-dtls-reload-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ec_cert, ec_key, _) =
+            write_test_cert(&dir, -time::Duration::hours(1), time::Duration::days(2));
+        let rsa_cert_path = dir.join("rsa-cert.pem");
+        let rsa_key_path = dir.join("rsa-key.pem");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                rsa_key_path.to_str().unwrap(),
+                "-out",
+                rsa_cert_path.to_str().unwrap(),
+                "-subj",
+                "/CN=localhost",
+                "-days",
+                "1",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("openssl required for RSA-2048 reload test");
+        assert!(status.success());
+
+        // Plain TLS resolver (not bound to DTLS) continues to allow RSA-2048 reload.
+        let tls_only_cert = dir.join("tls-cert.pem");
+        let tls_only_key = dir.join("tls-key.pem");
+        std::fs::copy(&ec_cert, &tls_only_cert).unwrap();
+        std::fs::copy(&ec_key, &tls_only_key).unwrap();
+        let tls_only = ServerTlsConfig::new(CertificateSource::Pem(PemFiles {
+            cert: tls_only_cert.clone(),
+            key: tls_only_key.clone(),
+        }))
+        .prepare()
+        .await
+        .unwrap();
+        std::fs::copy(&rsa_cert_path, &tls_only_cert).unwrap();
+        std::fs::copy(&rsa_key_path, &tls_only_key).unwrap();
+        tls_only.resolver().reload_pem().await.unwrap();
+
+        // DTLS-bound resolver rejects RSA-2048 reload and keeps the active ECDSA cert.
+        let dtls_acceptor = ServerTlsConfig::new(CertificateSource::Pem(PemFiles {
+            cert: ec_cert.clone(),
+            key: ec_key.clone(),
+        }))
+        .prepare()
+        .await
+        .unwrap();
+        let initial_fp = dtls_acceptor.resolver().leaf_sha256_hex();
+        dtls_acceptor
+            .resolver()
+            .require_dtls_compatibility()
+            .unwrap();
+        std::fs::copy(&rsa_cert_path, &ec_cert).unwrap();
+        std::fs::copy(&rsa_key_path, &ec_key).unwrap();
+        let err = dtls_acceptor.resolver().reload_pem().await.unwrap_err();
+        assert!(matches!(err, ServerTlsError::UnsupportedDtlsKey));
+        assert_eq!(dtls_acceptor.resolver().leaf_sha256_hex(), initial_fp);
+
+        // Enabling DTLS compatibility on an already-RSA resolver fails immediately.
+        let err = tls_only
+            .resolver()
+            .require_dtls_compatibility()
+            .err()
+            .unwrap();
+        assert!(matches!(err, ServerTlsError::UnsupportedDtlsKey));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(deprecated)]
+    #[tokio::test]
+    async fn server_stream_breaks_eof_spin_and_caps_rx_staging() {
+        let acceptor = ServerTlsConfig::new(CertificateSource::Ephemeral)
+            .with_handshake_timeout(Duration::from_secs(2))
+            .prepare()
+            .await
+            .unwrap();
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store
+            .add(rustls::pki_types::CertificateDer::from(
+                acceptor.resolver().active.load().leaf_der.clone(),
+            ))
+            .unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+        );
+        let handshake_pair = || async {
+            let mut client_conn = rustls::ClientConnection::new(
+                client_cfg.clone(),
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+            )
+            .unwrap();
+            let (s_io, mut c_io) = duplex(128 * 1024);
+            let stop = CancellationToken::new();
+            let srv_task = tokio::spawn({
+                let a = acceptor.clone();
+                let stop = stop.clone();
+                async move { a.accept(s_io, &stop).await }
+            });
+            let mut client_buf = [0u8; 8192];
+            while client_conn.is_handshaking() {
+                while client_conn.wants_write() {
+                    let mut out = Vec::new();
+                    client_conn.write_tls(&mut out).unwrap();
+                    c_io.write_all(&out).await.unwrap();
+                }
+                if client_conn.wants_read() {
+                    let n = tokio::io::AsyncReadExt::read(&mut c_io, &mut client_buf)
+                        .await
+                        .unwrap();
+                    let mut rd = &client_buf[..n];
+                    client_conn.read_tls(&mut rd).unwrap();
+                    client_conn.process_new_packets().unwrap();
+                }
+            }
+            while client_conn.wants_write() {
+                let mut out = Vec::new();
+                client_conn.write_tls(&mut out).unwrap();
+                c_io.write_all(&out).await.unwrap();
+            }
+            let srv = srv_task.await.unwrap().unwrap();
+            (srv, client_conn, c_io)
+        };
+
+        // 1. EOF with a truncated staged TLS record must terminate promptly without busy-spinning.
+        let (mut srv, _client_conn, _c_io) = handshake_pair().await;
+        srv.tls_rx_staging
+            .extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x10]);
+        srv.eof = true;
+        let mut got = [0u8; 16];
+        let n = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::io::AsyncReadExt::read(&mut srv, &mut got),
+        )
+        .await
+        .expect("read at EOF with truncated record must not busy-spin")
+        .expect("EOF read should complete cleanly once rustls buffers partial bytes");
+        assert_eq!(n, 0);
+        assert!(srv.tls_rx_staging.is_empty());
+
+        // 2. Oversized tls_rx_staging fails explicitly with InvalidData / tls.staging_overflow
+        //    when rustls::read_tls makes zero progress (e.g. after peer close_notify).
+        let (mut srv2, mut client_conn2, _c_io2) = handshake_pair().await;
+        let mut alert = Vec::new();
+        client_conn2.send_close_notify();
+        while client_conn2.wants_write() {
+            client_conn2.write_tls(&mut alert).unwrap();
+        }
+        let mut alert_slice = &alert[..];
+        srv2.conn.read_tls(&mut alert_slice).unwrap();
+        srv2.conn.process_new_packets().unwrap();
+        // Now rustls returns Ok(0) from read_tls(); staging at cap must fail with InvalidData.
+        srv2.tls_rx_staging.resize(MAX_TLS_RX_STAGING_BYTES, 0x17);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let poll_res = srv2.poll_read_tls_rx(&mut cx, true);
+        let Poll::Ready(Err(err)) = poll_res else {
+            panic!("expected staging overflow error, got {poll_res:?}");
+        };
+        let report = yams_diagnostics::DiagnosticReport::capture(&err);
+        assert_eq!(report.code(), "tls.staging_overflow", "{report}");
+        assert_eq!(tls_to_io_err(err).kind(), io::ErrorKind::InvalidData);
+
+        // 3. When eof is set and rustls makes zero progress with non-empty staging,
+        //    `poll_read_tls_rx` returns Ok(0) instead of looping forever.
+        srv2.eof = true;
+        assert!(matches!(
+            srv2.poll_read_tls_rx(&mut cx, true),
+            Poll::Ready(Ok(0))
+        ));
     }
 }

@@ -64,7 +64,7 @@ impl PendingTcpConnections {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, entry| now < entry.expires_at);
+            .retain(|_, entry| now < entry.expires_at && !entry.cancel.is_cancelled());
     }
 
     pub(crate) fn remove(&self, cid: u32) {
@@ -86,7 +86,7 @@ impl PendingTcpConnections {
     ) -> TurnSessionResult<u32> {
         let now = Instant::now();
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, entry| now < entry.expires_at);
+        map.retain(|_, entry| now < entry.expires_at && !entry.cancel.is_cancelled());
         if map.len() >= MAX_PENDING_PER_SERVER {
             return Err(TurnSessionError::InsufficientCapacity);
         }
@@ -124,7 +124,7 @@ impl PendingTcpConnections {
         let Some(entry) = map.get(&cid) else {
             return Err(TurnSessionError::InvalidAllocate);
         };
-        if now >= entry.expires_at {
+        if now >= entry.expires_at || entry.cancel.is_cancelled() {
             map.remove(&cid);
             return Err(TurnSessionError::InvalidAllocate);
         }
@@ -501,5 +501,65 @@ mod tests {
             .unwrap();
         pending.remove(cid2);
         assert!(!peers.lock().unwrap().contains(&p2));
+    }
+
+    #[tokio::test]
+    async fn claim_and_expire_reject_and_evict_cancelled_entries() {
+        let pending = PendingTcpConnections::default();
+        let peers = Arc::new(Mutex::new(HashSet::new()));
+        let control_local: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let client_ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let make_conn = || async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer_addr = listener.local_addr().unwrap();
+            let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+            let stream = TcpStream::connect(peer_addr).await.unwrap();
+            let _srv = accept.await.unwrap();
+            peers.lock().unwrap().insert(peer_addr);
+            let guard = ActivePeerGuard {
+                peers: peers.clone(),
+                peer_addr,
+            };
+            (stream, peer_addr, guard)
+        };
+
+        let (s1, p1, g1) = make_conn().await;
+        let cancel1 = CancellationToken::new();
+        let cid1 = pending
+            .insert(
+                Some("alice".into()),
+                client_ip,
+                control_local,
+                s1,
+                cancel1.clone(),
+                g1,
+            )
+            .unwrap();
+        cancel1.cancel();
+        let err = pending
+            .claim(cid1, Some("alice"), control_local, client_ip)
+            .err()
+            .unwrap();
+        assert!(matches!(err, TurnSessionError::InvalidAllocate));
+        assert!(!peers.lock().unwrap().contains(&p1));
+        assert!(pending.0.lock().unwrap().is_empty());
+
+        let (s2, p2, g2) = make_conn().await;
+        let cancel2 = CancellationToken::new();
+        let _cid2 = pending
+            .insert(
+                Some("alice".into()),
+                client_ip,
+                control_local,
+                s2,
+                cancel2.clone(),
+                g2,
+            )
+            .unwrap();
+        cancel2.cancel();
+        pending.expire(Instant::now());
+        assert!(!peers.lock().unwrap().contains(&p2));
+        assert!(pending.0.lock().unwrap().is_empty());
     }
 }
