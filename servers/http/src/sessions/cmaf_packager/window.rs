@@ -210,7 +210,7 @@ impl CmafWindow {
         };
         let dash_event = DashEvent {
             id: Some(ev.id.to_string()),
-            presentation_time: Some(ts_ms),
+            presentation_time: Some(ns_to_ms_round(ts_ns)),
             duration: ev.duration_ns.map(|ns| ns / 1_000_000),
             content: Some(base64::engine::general_purpose::STANDARD.encode(&ev.message_data)),
         };

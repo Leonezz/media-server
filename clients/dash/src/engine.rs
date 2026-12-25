@@ -466,6 +466,20 @@ impl DashPullEngine {
                 ManifestError::ZeroTimescale,
             ));
         }
+        let mut emitted_count = 0u64;
+        for r in &sidx.references {
+            if r.reference_type {
+                return Err(DashClientError::InvalidManifest(
+                    ManifestError::InvalidSegmentIndex,
+                ));
+            }
+            if r.referenced_size > 0 {
+                emitted_count += 1;
+            }
+        }
+        let mut remaining_budget = self.mpd_remaining_budget;
+        let reserve_n = timeline::consume_expansion_budget(&mut remaining_budget, emitted_count)?;
+        let mut new_entries = Vec::with_capacity(reserve_n);
         let mut cursor = index_range
             .offset
             .checked_add(index_range.length)
@@ -477,15 +491,10 @@ impl DashPullEngine {
         let mut pts_ticks = u128::from(sidx.earliest_presentation_time);
         let role_order = u8::from(role == DashTrackRole::Audio);
         for (idx, r) in sidx.references.iter().enumerate() {
-            if r.reference_type {
-                return Err(DashClientError::InvalidManifest(
-                    ManifestError::InvalidSegmentIndex,
-                ));
-            }
             let length = u64::from(r.referenced_size);
             if length > 0 {
                 let pts_ns = pts_ticks.saturating_mul(1_000_000_000) / timescale;
-                self.pending_segment_base_entries.push(SegmentBaseEntry {
+                new_entries.push(SegmentBaseEntry {
                     pts_ns,
                     role_order,
                     role,
@@ -504,6 +513,8 @@ impl DashPullEngine {
             }
             pts_ticks = pts_ticks.saturating_add(u128::from(r.subsegment_duration));
         }
+        self.mpd_remaining_budget = remaining_budget;
+        self.pending_segment_base_entries.extend(new_entries);
         self.pending_sidx_count = self.pending_sidx_count.saturating_sub(1);
         if self.pending_sidx_count == 0 {
             let mut entries = std::mem::take(&mut self.pending_segment_base_entries);
@@ -784,6 +795,7 @@ impl DashPullEngine {
         }
         self.manifest_url = Some(fetched_url.clone());
         self.static_seen = true;
+        self.mpd_remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
         self.queue.clear();
         self.pending_sidx_count = 0;
         self.pending_segment_base_entries.clear();

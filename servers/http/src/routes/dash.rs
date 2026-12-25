@@ -203,8 +203,24 @@ fn build_mpd(
     let mut period_events = Vec::new();
     for (_, _, snap) in &entries {
         for ev in &snap.events {
-            if !period_events.contains(ev) {
-                period_events.push(ev.clone());
+            let mut aligned = ev.clone();
+            if let Some(pto) = shared_pto {
+                let raw_pt = aligned.presentation_time.unwrap_or(0);
+                if raw_pt < pto {
+                    if let Some(dur) = aligned.duration {
+                        let end = raw_pt.saturating_add(dur);
+                        if end < pto {
+                            continue;
+                        }
+                        aligned.duration = Some(end - pto);
+                    }
+                    aligned.presentation_time = Some(0);
+                } else {
+                    aligned.presentation_time = Some(raw_pt - pto);
+                }
+            }
+            if !period_events.contains(&aligned) {
+                period_events.push(aligned);
             }
         }
     }
@@ -642,5 +658,76 @@ mod tests {
         }
         let xml = mpd.try_to_xml().unwrap();
         assert_eq!(dash_formats::parser::parse_mpd(&xml).unwrap(), mpd);
+    }
+
+    #[test]
+    fn event_stream_presentation_time_aligns_with_nonzero_shared_pto() {
+        use dash_formats::types::DashEvent;
+
+        let mut ended_snap = dummy_snapshot(1_000_000, 5, 10_000, &[2_000, 2_000, 2_000]);
+        ended_snap.events = vec![
+            DashEvent {
+                id: Some("before".to_owned()),
+                presentation_time: Some(5_000),
+                duration: Some(1_000),
+                content: Some("AQID".to_owned()),
+            },
+            DashEvent {
+                id: Some("overlap".to_owned()),
+                presentation_time: Some(9_000),
+                duration: Some(3_000),
+                content: Some("BAUG".to_owned()),
+            },
+            DashEvent {
+                id: Some("inside".to_owned()),
+                presentation_time: Some(12_000),
+                duration: Some(3_000),
+                content: Some("BwgJ".to_owned()),
+            },
+            DashEvent {
+                id: Some("instant_edge".to_owned()),
+                presentation_time: Some(9_999),
+                duration: None,
+                content: Some("Cg==".to_owned()),
+            },
+        ];
+        ended_snap.has_inband_scte35 = true;
+        let mpd = build_mpd(
+            vec![("main".to_owned(), "stream/".to_owned(), ended_snap.clone())],
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            mpd.periods[0].adaptation_sets[0].representations[0]
+                .segment_template
+                .as_ref()
+                .unwrap()
+                .presentation_time_offset,
+            Some(10_000)
+        );
+        let events = &mpd.periods[0].event_streams[0].events;
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].id.as_deref(), Some("overlap"));
+        assert_eq!(events[0].presentation_time, Some(0));
+        assert_eq!(events[0].duration, Some(2_000));
+        assert_eq!(events[1].id.as_deref(), Some("inside"));
+        assert_eq!(events[1].presentation_time, Some(2_000));
+        assert_eq!(events[1].duration, Some(3_000));
+        assert_eq!(events[2].id.as_deref(), Some("instant_edge"));
+        assert_eq!(events[2].presentation_time, Some(0));
+        assert_eq!(events[2].duration, None);
+
+        // Live MPD has no shared_pto and leaves event timestamps untouched.
+        let mut live_snap = ended_snap;
+        live_snap.ended = false;
+        let live_mpd = build_mpd(
+            vec![("main".to_owned(), "stream/".to_owned(), live_snap)],
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            live_mpd.periods[0].event_streams[0].events[2].presentation_time,
+            Some(12_000)
+        );
     }
 }

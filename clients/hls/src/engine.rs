@@ -354,6 +354,26 @@ impl RenditionProgress {
     }
 }
 
+/// Per-segment key metadata resolved from `#EXT-X-KEY` tags in playlist order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SegmentKey {
+    pub(crate) method: KeyMethod,
+    pub(crate) kid: Option<[u8; 16]>,
+    pub(crate) explicit_iv: Option<[u8; 16]>,
+}
+
+impl SegmentKey {
+    pub(crate) fn effective_iv(&self, msn: u64) -> [u8; 16] {
+        self.explicit_iv
+            .unwrap_or_else(|| u128::from(msn).to_be_bytes())
+    }
+}
+
+fn parse_key_kid(uri: Option<&str>) -> Option<[u8; 16]> {
+    let raw = uri?.strip_prefix("urn:mpeg:cenc:kid:")?;
+    mp4_adapter::cenc::parse_kid_uuid(raw).ok()
+}
+
 struct HlsTrackState {
     role: HlsTrackRole,
     demux: HttpFmp4DemuxEngine,
@@ -372,6 +392,7 @@ struct HlsTrackState {
     next_expected_msn: Option<u64>,
     next_expected_part: Option<(u64, u32)>,
     known_segment_part_counts: HashMap<u64, u32>,
+    segment_keys: HashMap<u64, SegmentKey>,
     playback: RenditionProgress,
     missing_segment_attempts: HashMap<u64, u8>,
     missing_part_attempts: HashMap<(u64, u32), u8>,
@@ -410,6 +431,7 @@ impl HlsTrackState {
             next_expected_msn: None,
             next_expected_part: None,
             known_segment_part_counts: HashMap::new(),
+            segment_keys: HashMap::new(),
             playback: RenditionProgress::default(),
             missing_segment_attempts: HashMap::new(),
             missing_part_attempts: HashMap::new(),
@@ -776,6 +798,15 @@ impl HlsPullEngine {
                 PlaylistError::MasterOnAudio,
             ));
         };
+        for key in media
+            .segments
+            .iter()
+            .flat_map(|s| s.keys.iter())
+            .chain(media.trailing_keys.iter())
+        {
+            // Subtitle segments are fetched and parsed as plaintext WebVTT with no decryption path.
+            validate_hls_key(key, false)?;
+        }
         let sc = &mut *self.sidecars;
         sc.subtitle_end_list = media.end_list;
         for seg in &media.segments {
@@ -1157,7 +1188,6 @@ impl HlsPullEngine {
                         PlaylistError::MissingEndList,
                     ));
                 }
-                let mut fallback_iv = None;
                 for key in media
                     .segments
                     .iter()
@@ -1165,12 +1195,6 @@ impl HlsPullEngine {
                     .chain(media.trailing_keys.iter())
                 {
                     validate_hls_key(key, self.has_cenc_keys())?;
-                    if key.method != KeyMethod::None && key.iv.is_some() {
-                        fallback_iv = key.iv;
-                    }
-                }
-                if let Some(track) = self.track_mut(role) {
-                    track.demux.set_fallback_constant_iv(fallback_iv);
                 }
                 if self.is_variant_probe(role) {
                     return self.stage_candidate(role, fetched_url, &media);

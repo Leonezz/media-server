@@ -747,6 +747,69 @@ fn dash_subtitle_scope_period_reset_and_segment_base_static_interleave() {
         ]
     );
 
+    // 2b. <SegmentBase> sidx expansion charges against mpd_remaining_budget.
+    let mut over_single = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    let too_many_refs: Vec<(u32, u32)> = vec![(100, 1000); MAX_MANIFEST_EXPANDED_SEGMENTS + 1];
+    let err = over_single
+        .schedule_segment_base_index(
+            DashTrackRole::Primary,
+            &v_url,
+            range,
+            &mk_sidx(1, &too_many_refs),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DashClientError::ManifestBudgetExceeded {
+                limit: MAX_MANIFEST_EXPANDED_SEGMENTS
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(over_single.pending_segment_base_entries.is_empty());
+
+    let mut over_multi = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    over_multi.pending_sidx_count = 2;
+    over_multi
+        .schedule_segment_base_index(
+            DashTrackRole::Primary,
+            &v_url,
+            range,
+            &mk_sidx(1, &vec![(100, 1000); 2_500]),
+        )
+        .unwrap();
+    let err = over_multi
+        .schedule_segment_base_index(
+            DashTrackRole::Audio,
+            &a_url,
+            range,
+            &mk_sidx(2, &vec![(50, 1000); 2_500]),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DashClientError::ManifestBudgetExceeded {
+                limit: MAX_MANIFEST_EXPANDED_SEGMENTS
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(over_multi.pending_segment_base_entries.len(), 2_500);
+    assert_eq!(
+        over_multi.mpd_remaining_budget,
+        MAX_MANIFEST_EXPANDED_SEGMENTS - 2_500
+    );
+
     // 3. Cross-origin subtitle URL rejected by http_scope.
     let sub_mpd = r#"<MPD type="static" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
       <Period id="p0" start="PT0S">

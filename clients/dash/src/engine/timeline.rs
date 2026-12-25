@@ -374,7 +374,10 @@ fn checked_secs_to_ticks_round(secs: f64, timescale: u64) -> DashClientResult<u6
     Ok(prod as u64)
 }
 
-fn consume_expansion_budget(remaining_budget: &mut usize, count: u64) -> DashClientResult<usize> {
+pub(super) fn consume_expansion_budget(
+    remaining_budget: &mut usize,
+    count: u64,
+) -> DashClientResult<usize> {
     let count_usize =
         usize::try_from(count).map_err(|_| DashClientError::ManifestBudgetExceeded {
             limit: MAX_MANIFEST_EXPANDED_SEGMENTS,

@@ -156,6 +156,28 @@ impl SelectedTrack {
         ))
     }
 
+    fn new_subtitle(
+        moov: &MovieBox,
+        trak: &TrackBox,
+        descriptions: Vec<Option<DecodedTrackConfig>>,
+        read_sample_tables: bool,
+    ) -> Mp4AdapterResult<Self> {
+        let (frag, index) = track_defaults(moov, trak, read_sample_tables);
+        let initial_slot = frag.description_slot(index)?;
+        let count = descriptions.len();
+        Ok(Self::from_entries(
+            moov,
+            trak,
+            frag,
+            initial_slot,
+            descriptions,
+            vec![None; count],
+            vec![None; count],
+            None,
+            None,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn from_entries(
         moov: &MovieBox,
@@ -199,10 +221,6 @@ impl SelectedTrack {
             edit,
             frag,
         }
-    }
-
-    fn is_subtitle(&self) -> bool {
-        matches!(self.description(), DecodedTrackConfig::Subtitle { .. })
     }
 
     fn description(&self) -> &DecodedTrackConfig {
@@ -370,15 +388,16 @@ impl SelectedTrack {
         let slot = self
             .frag
             .description_slot(sample.sample_description_index)?;
+        let desc = self.descriptions[slot].as_ref().ok_or_else(|| {
+            Mp4AdapterError::InvalidSampleTable(format!(
+                "track {} sample_description_index {} references unsupported stsd entry",
+                self.frag.track_id, sample.sample_description_index
+            ))
+        })?;
         if let Some(info) = self.cenc.get(slot).and_then(Option::as_ref)
             && info.is_protected
         {
-            let is_video = matches!(
-                self.descriptions[slot]
-                    .as_ref()
-                    .expect("admitted description"),
-                DecodedTrackConfig::Video { .. }
-            );
+            let is_video = matches!(desc, DecodedTrackConfig::Video { .. });
             let key = self.cenc_keys.get(slot).and_then(Option::as_ref).ok_or(
                 Mp4AdapterError::EncryptedTrack {
                     track_id: self.frag.track_id,
@@ -431,11 +450,14 @@ impl SelectedTrack {
             Mp4AdapterError::InvalidSampleTable("sample DTS exceeds u64 nanoseconds".into())
         })?;
         self.confirm_audio(slot, sample, &raw)?;
-        let mut emit_config = changed && !self.is_subtitle();
-        let frames = match self.descriptions[slot]
-            .as_ref()
-            .expect("admitted description")
-        {
+        let desc = self.descriptions[slot].as_ref().ok_or_else(|| {
+            Mp4AdapterError::InvalidSampleTable(format!(
+                "track {} sample_description_index {} references unsupported stsd entry",
+                self.frag.track_id, sample.sample_description_index
+            ))
+        })?;
+        let mut emit_config = changed && !matches!(desc, DecodedTrackConfig::Subtitle { .. });
+        let frames = match desc {
             DecodedTrackConfig::Video {
                 codec,
                 config,
@@ -768,33 +790,7 @@ impl DemuxTracks {
             "audio",
         )?;
         let subtitle = if config.include_subtitles {
-            moov.tracks
-                .iter()
-                .find(|t| t.mdia.hdlr.handler_type == HandlerType::Other(FourCC::SBTL))
-                .and_then(|trak| {
-                    let lang = {
-                        let l = trak.mdia.mdhd.language;
-                        (l.iter().all(u8::is_ascii_lowercase) && l != *b"und")
-                            .then(|| String::from_utf8(l.to_vec()).ok())
-                            .flatten()
-                    };
-                    let entries: Vec<_> = trak
-                        .mdia
-                        .minf
-                        .stbl
-                        .stsd
-                        .entries
-                        .iter()
-                        .filter_map(|e| {
-                            decode_subtitle_entry(e, lang.clone()).map(|d| (d, None, None))
-                        })
-                        .collect();
-                    (!entries.is_empty()).then_some((trak, entries))
-                })
-                .map(|(trak, entries)| {
-                    SelectedTrack::new(moov, trak, entries, None, read_sample_tables)
-                })
-                .transpose()?
+            select_subtitle_track(moov, read_sample_tables, &mut failures)?
         } else {
             None
         };
@@ -1131,7 +1127,17 @@ impl DemuxTracks {
         }
         let video = self.video.exclude(&restrictions);
         let audio = self.audio.exclude(&restrictions);
-        if video.is_none() && audio.is_none() {
+        let subtitle = self
+            .subtitle
+            .as_ref()
+            .and_then(|t| {
+                let id = t.frag.track_id;
+                restrictions.get(&id).copied().map(|group| (id, group))
+            })
+            .inspect(|_| {
+                self.subtitle = None;
+            });
+        if video.is_none() && audio.is_none() && subtitle.is_none() {
             return Ok(());
         }
         let metadata = build_stream_metadata(
@@ -1152,8 +1158,9 @@ impl DemuxTracks {
             info.sample_rate = metadata.audio_sample_rate;
             info.channels = metadata.audio_channels;
         }
-        for (track_id, grouping_type) in [video, audio].into_iter().flatten() {
-            if self.video.active.is_none() && self.audio.active.is_none() {
+        for (track_id, grouping_type) in [video, audio, subtitle].into_iter().flatten() {
+            if self.video.active.is_none() && self.audio.active.is_none() && self.subtitle.is_none()
+            {
                 return Err(Mp4AdapterError::UnsupportedEssentialGroup {
                     track_id,
                     grouping_type,
@@ -1505,6 +1512,84 @@ impl TrackFailures {
         self.first.get_or_insert(error);
         self.count += 1;
     }
+}
+
+fn decode_subtitle_track(
+    trak: &TrackBox,
+) -> Mp4AdapterResult<Option<Vec<Option<DecodedTrackConfig>>>> {
+    let id = trak.tkhd.track_id;
+    if let Some(grouping_type) = unsupported_essential_group(&trak.mdia.minf.stbl.sgpd) {
+        return Err(Mp4AdapterError::UnsupportedEssentialGroup {
+            track_id: id,
+            grouping_type,
+        });
+    }
+    let stsd = &trak.mdia.minf.stbl.stsd;
+    if stsd.entries.is_empty() {
+        return Err(Mp4AdapterError::InvalidSampleTable(format!(
+            "track {id} has empty stsd"
+        )));
+    }
+    let lang = {
+        let l = trak.mdia.mdhd.language;
+        (l.iter().all(u8::is_ascii_lowercase) && l != *b"und")
+            .then(|| String::from_utf8(l.to_vec()).ok())
+            .flatten()
+    };
+    let mut entries = Vec::with_capacity(stsd.entries.len());
+    let mut supported = false;
+    for entry in &stsd.entries {
+        if !crate::inventory::local_data(trak, entry) {
+            return Err(Mp4AdapterError::NonLocalData {
+                track_id: id,
+                index: entry.data_reference_index(),
+            });
+        }
+        // Preserve 1-based `stsd` slot alignment so later supported entries never shift.
+        let decoded = decode_subtitle_entry(entry, lang.clone());
+        supported |= decoded.is_some();
+        entries.push(decoded);
+    }
+    Ok(supported.then_some(entries))
+}
+
+fn select_subtitle_track(
+    moov: &MovieBox,
+    read_sample_tables: bool,
+    failures: &mut TrackFailures,
+) -> Mp4AdapterResult<Option<SelectedTrack>> {
+    for enabled in [true, false] {
+        for trak in &moov.tracks {
+            if trak.mdia.hdlr.handler_type != HandlerType::Other(FourCC::SBTL)
+                || trak.tkhd.is_enabled() != enabled
+            {
+                continue;
+            }
+            let entries = match decode_subtitle_track(trak).ctx(Mp4AdapterError::DecodeTrack, |e| {
+                frame!(
+                    "mp4.decode_track",
+                    track_id = trak.tkhd.track_id,
+                    handler = "subtitle",
+                    explicit = false
+                )
+                .with_reason(e.diagnostic())
+            }) {
+                Ok(Some(entries)) => entries,
+                Ok(None) => continue,
+                Err(error) => {
+                    failures.record(error);
+                    continue;
+                }
+            };
+            return Ok(Some(SelectedTrack::new_subtitle(
+                moov,
+                trak,
+                entries,
+                read_sample_tables,
+            )?));
+        }
+    }
+    Ok(None)
 }
 
 fn select_track(

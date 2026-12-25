@@ -991,39 +991,16 @@ impl SampleEncryptionBox {
 
     /// Parse per-sample IVs and subsamples given the track's `per_sample_iv_size` (typically from `tenc`).
     pub fn parse_entries(&self, iv_size: u8) -> Mp4FormatResult<Vec<SampleEncryptionEntry>> {
-        if !matches!(iv_size, 0 | 8 | 16) {
-            return Err(Mp4FormatError::InvalidField {
-                box_type: FourCC::SENC,
-                field: "iv_size",
-                reason: format!("invalid per_sample_iv_size {iv_size}, expected 0, 8, or 16"),
-            });
-        }
+        Self::validate_iv_size(iv_size)?;
         let mut reader = ByteReader::from_bytes(self.payload.clone());
         let use_subsamples = self.uses_subsamples();
-        let min_entry_bytes = usize::from(iv_size) + if use_subsamples { 2 } else { 0 };
+        Self::validate_entries_layout(
+            self.sample_count,
+            iv_size,
+            use_subsamples,
+            reader.remaining(),
+        )?;
         let count = self.sample_count as usize;
-        if min_entry_bytes == 0 {
-            if count > 0 {
-                return Err(Mp4FormatError::InvalidField {
-                    box_type: FourCC::SENC,
-                    field: "sample_count",
-                    reason:
-                        "senc entries cannot have 0-byte IV without subsamples when sample_count > 0"
-                            .to_owned(),
-                });
-            }
-        } else {
-            let min_total = count
-                .checked_mul(min_entry_bytes)
-                .ok_or(Mp4FormatError::SizeOverflow("senc entries"))?;
-            if reader.remaining() < min_total {
-                return Err(Mp4FormatError::BoxTruncated {
-                    box_type: FourCC::SENC,
-                    expected: min_total as u64,
-                    actual: reader.remaining() as u64,
-                });
-            }
-        }
         let mut entries = Vec::with_capacity(count.min(1024));
         for _ in 0..self.sample_count {
             let iv = reader.read_bytes(usize::from(iv_size))?;
@@ -1054,6 +1031,50 @@ impl SampleEncryptionBox {
             return Err(WireCodecError::TrailingBytes(reader.remaining()).into());
         }
         Ok(entries)
+    }
+
+    fn validate_iv_size(iv_size: u8) -> Mp4FormatResult<()> {
+        if !matches!(iv_size, 0 | 8 | 16) {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SENC,
+                field: "iv_size",
+                reason: format!("invalid per_sample_iv_size {iv_size}, expected 0, 8, or 16"),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_entries_layout(
+        sample_count: u32,
+        iv_size: u8,
+        use_subsamples: bool,
+        remaining: usize,
+    ) -> Mp4FormatResult<()> {
+        let min_entry_bytes = usize::from(iv_size) + if use_subsamples { 2 } else { 0 };
+        let count = sample_count as usize;
+        if min_entry_bytes == 0 {
+            if count > 0 {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::SENC,
+                    field: "sample_count",
+                    reason:
+                        "senc entries cannot have 0-byte IV without subsamples when sample_count > 0"
+                            .to_owned(),
+                });
+            }
+        } else {
+            let min_total = count
+                .checked_mul(min_entry_bytes)
+                .ok_or(Mp4FormatError::SizeOverflow("senc entries"))?;
+            if remaining < min_total {
+                return Err(Mp4FormatError::BoxTruncated {
+                    box_type: FourCC::SENC,
+                    expected: min_total as u64,
+                    actual: remaining as u64,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1120,13 +1141,7 @@ impl WireInspectWith<u8> for SampleEncryptionBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(c: &mut C, iv_size: u8) -> Result<Self, Self::Error> {
-        if !matches!(iv_size, 0 | 8 | 16) {
-            return Err(Mp4FormatError::InvalidField {
-                box_type: FourCC::SENC,
-                field: "iv_size",
-                reason: format!("invalid per_sample_iv_size {iv_size}, expected 0, 8, or 16"),
-            });
-        }
+        Self::validate_iv_size(iv_size)?;
         let f = &Self::F;
         let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
         if full_header.version != 0 {
@@ -1138,6 +1153,7 @@ impl WireInspectWith<u8> for SampleEncryptionBox {
         let sample_count = c.u32_be(f.sample_count)?;
         let use_subsamples = (full_header.flags & Self::USE_SUBSAMPLE_ENCRYPTION_FLAG) != 0;
         let payload = c.sub_bytes(f.payload, c.remaining(), |sub| {
+            Self::validate_entries_layout(sample_count, iv_size, use_subsamples, sub.remaining())?;
             let mut raw_buf = vec![0u8; sub.remaining()];
             let peeked = sub.peek_up_to(&mut raw_buf);
             let raw = Bytes::copy_from_slice(&raw_buf[..peeked]);
@@ -1387,5 +1403,77 @@ mod tests {
                 .status,
             NodeStatus::Invalid
         );
+    }
+
+    #[test]
+    fn senc_rejects_zero_entry_size_or_truncated_count_before_looping() {
+        // 16-byte crafted `senc` box: 8-byte header + full_header(0) + sample_count(u32::MAX).
+        let crafted = [
+            0, 0, 0, 16, b's', b'e', b'n', b'c', 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+        ];
+        let body = Bytes::copy_from_slice(&crafted[8..]);
+
+        let parsed = SampleEncryptionBox::decode_exact(body.clone()).unwrap();
+        assert!(matches!(
+            parsed.parse_entries(0),
+            Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SENC,
+                field: "sample_count",
+                ..
+            })
+        ));
+        let report_zero = SampleEncryptionBox::inspect_bytes_with(body.clone(), 0);
+        assert!(matches!(
+            report_zero.parsed,
+            Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SENC,
+                field: "sample_count",
+                ..
+            })
+        ));
+        assert!(matches!(
+            SampleEncryptionBox::decode_wire_with(&mut ByteReader::from_bytes(body.clone()), 0),
+            Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SENC,
+                field: "sample_count",
+                ..
+            })
+        ));
+        assert_eq!(
+            report_zero.tree.find_by_path("sample_count").unwrap().value,
+            SyntaxValue::UInt(u64::from(u32::MAX))
+        );
+        assert!(
+            report_zero
+                .tree
+                .find_by_path("payload.entries[0]")
+                .is_none()
+        );
+
+        let report_eight = SampleEncryptionBox::inspect_bytes_with(body.clone(), 8);
+        assert!(matches!(
+            report_eight.parsed,
+            Err(Mp4FormatError::BoxTruncated {
+                box_type: FourCC::SENC,
+                expected,
+                actual: 0,
+            }) if expected == u64::from(u32::MAX) * 8
+        ));
+        assert!(matches!(
+            SampleEncryptionBox::decode_wire_with(&mut ByteReader::from_bytes(body), 8),
+            Err(Mp4FormatError::BoxTruncated {
+                box_type: FourCC::SENC,
+                expected,
+                actual: 0,
+            }) if expected == u64::from(u32::MAX) * 8
+        ));
+        assert!(matches!(
+            parsed.parse_entries(8),
+            Err(Mp4FormatError::BoxTruncated {
+                box_type: FourCC::SENC,
+                expected,
+                actual: 0,
+            }) if expected == u64::from(u32::MAX) * 8
+        ));
     }
 }

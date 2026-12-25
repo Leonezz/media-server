@@ -1160,3 +1160,219 @@ fn subtitle_eviction_multi_cue_wvtt_stpp_escape_emsg_v0_and_live_mux_emsg() {
     // Fragment was rebased to 0ms (single frame starting at 5000ms -> tfdt=0 -> 0+500ms=500ms).
     assert_eq!(ev_ts, 500_000_000);
 }
+
+#[test]
+fn subtitle_stsd_preserves_slot_alignment_and_checks_local_data_and_essential_groups() {
+    use mp4_formats::{
+        boxes::{
+            DataEntryUrlBox, DataInformationBox, DataReferenceBox, MovieBox, SampleEntry,
+            SampleGroupDescriptionBox, SampleGroupDescriptionEntry, TrackFragmentBox,
+            TrackFragmentDecodeTimeBox, TrackFragmentHeaderBox, TrackRunBox, TrunSample,
+            subtitle::WebVttSample,
+        },
+        header::encode_box,
+    };
+
+    let sub_seg = CmafSubtitleSegmenter::new(SubtitleFormat::WebVtt, Some("eng".into())).unwrap();
+    let base_init = sub_seg.init_segment().unwrap();
+    let (ftyp_hdr, rest) = BoxHeader::decode_prefix(base_init.clone()).unwrap();
+    let ftyp_payload_len = ftyp_hdr.payload_size.unwrap() as usize;
+    let ftyp_end = ftyp_hdr.header_size as usize + ftyp_payload_len;
+    let ftyp_bytes = base_init.slice(..ftyp_end);
+    let (moov_hdr, moov_payload) =
+        BoxHeader::decode_prefix(rest.slice(ftyp_payload_len..)).unwrap();
+    let moov_len = moov_hdr.payload_size.unwrap() as usize;
+    let base_moov = MovieBox::decode_exact(moov_payload.slice(..moov_len)).unwrap();
+
+    let encode_init = |moov: &MovieBox| -> Bytes {
+        let m = encode_box(FourCC::MOOV, moov).unwrap();
+        let mut out = Vec::with_capacity(ftyp_bytes.len() + m.len());
+        out.extend_from_slice(&ftyp_bytes);
+        out.extend_from_slice(&m);
+        Bytes::from(out)
+    };
+    let encode_sub_frag = |desc_index: u32, text: &str, sgpd: Vec<SampleGroupDescriptionBox>| {
+        let sample = WebVttSample {
+            cues: vec![mp4_formats::boxes::subtitle::WebVttCueBox {
+                id: None,
+                settings: None,
+                payload: text.to_owned(),
+                cue_time: None,
+            }],
+            empty: false,
+        }
+        .encode_to_bytes()
+        .unwrap();
+        let traf = TrackFragmentBox {
+            tfhd: TrackFragmentHeaderBox {
+                full_header: FullBoxHeader::new(
+                    0,
+                    mp4_formats::boxes::TfhdFlags::DEFAULT_BASE_IS_MOOF,
+                ),
+                track_id: 3,
+                base_data_offset: None,
+                sample_description_index: Some(desc_index),
+                default_sample_duration: None,
+                default_sample_size: None,
+                default_sample_flags: None,
+            },
+            tfdt: Some(TrackFragmentDecodeTimeBox {
+                full_header: FullBoxHeader::new(1, 0),
+                base_media_decode_time: 0,
+            }),
+            truns: vec![TrackRunBox {
+                full_header: FullBoxHeader::new(0, 0),
+                sample_count: 1,
+                data_offset: Some(0),
+                first_sample_flags: None,
+                samples: vec![TrunSample {
+                    duration: Some(1_000),
+                    size: Some(sample.len() as u32),
+                    flags: Some(mp4_formats::boxes::SampleFlags::keyframe()),
+                    composition_time_offset: None,
+                }],
+            }],
+            sdtp: None,
+            sbgp: Vec::new(),
+            sgpd,
+            saiz: Vec::new(),
+            saio: Vec::new(),
+            senc: None,
+        };
+        let mut moof = MovieFragmentBox {
+            mfhd: mp4_formats::boxes::MovieFragmentHeaderBox {
+                full_header: FullBoxHeader::new(0, 0),
+                sequence_number: 1,
+            },
+            trafs: vec![traf],
+            pssh: Vec::new(),
+        };
+        let provisional = encode_box(FourCC::MOOF, &moof).unwrap();
+        moof.trafs[0].truns[0].data_offset = Some((provisional.len() + 8) as i32);
+        let moof_bytes = encode_box(FourCC::MOOF, &moof).unwrap();
+        let mut out = Vec::with_capacity(moof_bytes.len() + 8 + sample.len());
+        out.extend_from_slice(&moof_bytes);
+        out.extend_from_slice(&((8 + sample.len()) as u32).to_be_bytes());
+        out.extend_from_slice(FourCC::MDAT.as_bytes());
+        out.extend_from_slice(&sample);
+        Bytes::from(out)
+    };
+    let sub_cfg = Fmp4StreamDemuxConfig {
+        demux: Mp4DemuxConfig {
+            include_video: false,
+            include_audio: false,
+            include_subtitles: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // 1. Unsupported entry at stsd index 1 followed by wvtt at index 2 must preserve 1-based slots.
+    let mut shifted_moov = base_moov.clone();
+    let wvtt_entry = shifted_moov.tracks[0].mdia.minf.stbl.stsd.entries[0].clone();
+    shifted_moov.tracks[0].mdia.minf.stbl.stsd.entries = vec![
+        SampleEntry::Unknown {
+            format: FourCC::new(*b"tx3g"),
+            data_reference_index: 1,
+            payload: Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0, 1]),
+        },
+        wvtt_entry,
+    ];
+    shifted_moov.mvex.as_mut().unwrap().trexs[0].default_sample_description_index = 2;
+    let shifted_init = encode_init(&shifted_moov);
+
+    let mut ok_demux = Fmp4StreamDemuxEngine::new(sub_cfg.clone());
+    let mut out = Vec::new();
+    ok_demux.push_bytes(&shifted_init, &mut out).unwrap();
+    ok_demux
+        .push_bytes(&encode_sub_frag(2, "Slot 2 caption", Vec::new()), &mut out)
+        .unwrap();
+    assert!(out.iter().any(|f| matches!(
+        f,
+        MediaFrame::Metadata { metadata, .. }
+            if metadata
+                .subtitle
+                .as_ref()
+                .is_some_and(|s| s.payload.as_ref() == b"Slot 2 caption")
+    )));
+
+    let mut bad_idx_demux = Fmp4StreamDemuxEngine::new(sub_cfg.clone());
+    let mut out = Vec::new();
+    bad_idx_demux.push_bytes(&shifted_init, &mut out).unwrap();
+    let err = bad_idx_demux
+        .push_bytes(&encode_sub_frag(1, "Wrong slot", Vec::new()), &mut out)
+        .unwrap_err();
+    assert!(
+        matches!(err, Mp4AdapterError::InvalidSampleTable(_)),
+        "{err:?}"
+    );
+
+    // 2. External dref on subtitle track is rejected with NonLocalData.
+    let mut ext_moov = base_moov.clone();
+    ext_moov.tracks[0].mdia.minf.dinf = Some(DataInformationBox {
+        dref: DataReferenceBox {
+            full_header: FullBoxHeader::new(0, 0),
+            entries: vec![mp4_formats::boxes::DataReferenceEntry::Url(
+                DataEntryUrlBox {
+                    full_header: FullBoxHeader::new(0, 0),
+                    location: "https://example.com/external.vtt".to_owned(),
+                },
+            )],
+        },
+    });
+    let mut ext_demux = Fmp4StreamDemuxEngine::new(sub_cfg.clone());
+    let mut out = Vec::new();
+    let err = ext_demux
+        .push_bytes(&encode_init(&ext_moov), &mut out)
+        .unwrap_err();
+    assert!(
+        matches!(err, Mp4AdapterError::DecodeTrack(_)),
+        "expected wrapped NonLocalData, got {err:?}"
+    );
+    assert!(matches!(
+        yams_diagnostics::find_source::<Mp4AdapterError>(std::error::Error::source(&err).unwrap()),
+        Some(Mp4AdapterError::NonLocalData {
+            track_id: 3,
+            index: 1
+        })
+    ));
+
+    // 3. Unsupported essential sample group in moov is rejected (version 3 marks essential per ISO 14496-12 §8.9.3.1).
+    let essential_sgpd = SampleGroupDescriptionBox {
+        full_header: FullBoxHeader::new(3, 0),
+        grouping_type: FourCC::new(*b"seig"),
+        default_length: Some(0),
+        default_sample_description_index: None,
+        entries: vec![SampleGroupDescriptionEntry {
+            payload: Bytes::new(),
+        }],
+    };
+    let mut grp_moov = base_moov.clone();
+    grp_moov.tracks[0].mdia.minf.stbl.sgpd = vec![essential_sgpd.clone()];
+    let mut grp_demux = Fmp4StreamDemuxEngine::new(sub_cfg.clone());
+    let mut out = Vec::new();
+    let err = grp_demux
+        .push_bytes(&encode_init(&grp_moov), &mut out)
+        .unwrap_err();
+    assert!(matches!(
+        yams_diagnostics::find_source::<Mp4AdapterError>(std::error::Error::source(&err).unwrap()),
+        Some(Mp4AdapterError::UnsupportedEssentialGroup { track_id: 3, .. })
+    ));
+
+    // 4. Unsupported essential sample group in moof/traf rejects the subtitle track.
+    let mut frag_grp_demux = Fmp4StreamDemuxEngine::new(sub_cfg);
+    let mut out = Vec::new();
+    frag_grp_demux
+        .push_bytes(&encode_init(&base_moov), &mut out)
+        .unwrap();
+    let err = frag_grp_demux
+        .push_bytes(
+            &encode_sub_frag(1, "Blocked", vec![essential_sgpd]),
+            &mut out,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Mp4AdapterError::UnsupportedEssentialGroup { track_id: 3, .. }
+    ));
+}

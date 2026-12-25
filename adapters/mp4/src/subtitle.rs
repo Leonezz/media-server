@@ -18,6 +18,9 @@ use mp4_formats::{
     header::{FullBoxHeader, encode_box},
 };
 use webvtt_formats::{WebVttCue, WebVttDocument};
+use wire_codec::{
+    DisplayHint, FieldDescriptor, FieldRole, FieldSpec, PlainTextReader, Semantics, xml::XmlReader,
+};
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
@@ -34,6 +37,102 @@ pub const TTML_NAMESPACE: &str = "http://www.w3.org/ns/ttml";
 pub const TTML_MIME_TYPES: &str = "application/ttml+xml";
 pub const DEFAULT_MAX_SUBTITLE_CUES: usize = 1_024;
 pub const DEFAULT_MAX_SUBTITLE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TTML_XML_DEPTH: usize = 32;
+
+static TTML_XML_FIELD: FieldDescriptor = FieldDescriptor {
+    name: "ttml",
+    rust_name: "ttml",
+    role: FieldRole::Transient,
+    display: DisplayHint::Default,
+    unit: None,
+    key: "mp4.subtitle.ttml",
+    semantics: &Semantics::NONE,
+    owner: None,
+};
+
+fn starts_with_tt_element(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("<tt") else {
+        return false;
+    };
+    rest.starts_with(['>', '/', ' ', '\t', '\r', '\n'])
+}
+
+fn looks_like_ttml_document(text: &str) -> bool {
+    let s = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
+    let after_decl = if let Some(rest) = s.strip_prefix("<?xml") {
+        if !rest.starts_with([' ', '\t', '\r', '\n']) {
+            return false;
+        }
+        let Some(end) = rest.find("?>") else {
+            return true;
+        };
+        rest[end + 2..].trim_start()
+    } else {
+        s
+    };
+    starts_with_tt_element(after_decl)
+}
+
+fn trim_leading_raw_bytes(raw: &[u8]) -> &[u8] {
+    let mut s = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
+    while let Some(&b) = s.first() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn validate_ttml_payload(raw: &[u8]) -> Mp4AdapterResult<Option<String>> {
+    let leading = trim_leading_raw_bytes(raw);
+    let candidate_prefix = leading.starts_with(b"<tt") || leading.starts_with(b"<?xml");
+    let text = match std::str::from_utf8(raw) {
+        Ok(text) => text,
+        Err(err) if candidate_prefix => {
+            return Err(Mp4AdapterError::InvalidFragment(format!(
+                "TTML subtitle payload is not valid UTF-8: {err}"
+            )));
+        }
+        Err(_) => return Ok(None),
+    };
+    if !looks_like_ttml_document(text) {
+        return Ok(None);
+    }
+    let candidate = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
+    let field = FieldSpec::from_static(&TTML_XML_FIELD);
+    let mut cursor = PlainTextReader::new(candidate);
+    let mut xml = XmlReader::new(candidate, MAX_TTML_XML_DEPTH, field, field);
+    let Some(root) = xml
+        .next_child(&mut cursor, field)
+        .map_err(|err| Mp4AdapterError::InvalidFragment(format!("malformed TTML XML: {err}")))?
+    else {
+        return Err(Mp4AdapterError::InvalidFragment(
+            "TTML subtitle document is missing root <tt> element".into(),
+        ));
+    };
+    if root.local_name() != "tt" {
+        return Err(Mp4AdapterError::InvalidFragment(format!(
+            "TTML subtitle root element must be <tt>, got <{}>",
+            root.name
+        )));
+    }
+    if let Some(ns) = xml
+        .element_namespace(&root)
+        .map_err(|err| Mp4AdapterError::InvalidFragment(format!("malformed TTML XML: {err}")))?
+        && ns != TTML_NAMESPACE
+    {
+        return Err(Mp4AdapterError::InvalidFragment(format!(
+            "unexpected TTML root namespace '{ns}'"
+        )));
+    }
+    xml.skip(&mut cursor, &root, field)
+        .map_err(|err| Mp4AdapterError::InvalidFragment(format!("malformed TTML XML: {err}")))?;
+    xml.finish(&mut cursor, field)
+        .map_err(|err| Mp4AdapterError::InvalidFragment(format!("malformed TTML XML: {err}")))?;
+    Ok(Some(candidate.to_owned()))
+}
 
 #[derive(Debug, Clone)]
 struct QueuedCue {
@@ -417,11 +516,9 @@ impl CmafSubtitleSegmenter {
                         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><tt xmlns=\"{TTML_NAMESPACE}\"><body><div/></body></tt>"
                     )
                 } else if overlapping.len() == 1
-                    && String::from_utf8_lossy(&overlapping[0].payload)
-                        .trim_start()
-                        .starts_with("<tt")
+                    && let Some(doc) = validate_ttml_payload(&overlapping[0].payload)?
                 {
-                    String::from_utf8_lossy(&overlapping[0].payload).into_owned()
+                    doc
                 } else {
                     let mut paragraphs = String::new();
                     for cue in &overlapping {
@@ -493,5 +590,75 @@ impl CmafSubtitleSegmenter {
         out.extend_from_slice(&self.styp);
         out.extend_from_slice(&frag);
         Ok(out.freeze())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render_single_ttml(payload: &[u8]) -> Mp4AdapterResult<String> {
+        let mut seg = CmafSubtitleSegmenter::new(SubtitleFormat::TtmlImsc1, None)?;
+        seg.push_sample(
+            0,
+            &TimedSubtitleSample {
+                format: SubtitleFormat::TtmlImsc1,
+                duration_ns: 1_000_000_000,
+                cue_id: None,
+                settings: None,
+                language: None,
+                payload: Bytes::copy_from_slice(payload),
+            },
+        );
+        let bytes = seg.render_cmaf_segment(1, 0, 1_000_000_000)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[test]
+    fn ttml_accepts_valid_xml_decl_and_bom_and_rejects_malformed_injection() {
+        let with_decl = format!(
+            "\u{feff}  <?xml version=\"1.0\" encoding=\"UTF-8\"?><tt xmlns=\"{TTML_NAMESPACE}\"><body><div><p>Hello &amp; world</p></div></body></tt>"
+        );
+        let rendered = render_single_ttml(with_decl.as_bytes()).unwrap();
+        let expected_doc = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><tt xmlns=\"{TTML_NAMESPACE}\"><body><div><p>Hello &amp; world</p></div></body></tt>"
+        );
+        assert!(rendered.contains(&expected_doc), "{rendered}");
+        assert!(!rendered.contains("&lt;?xml"), "{rendered}");
+
+        let bare_tt = b"<tt><body><div><p>Raw ok</p></div></body></tt>";
+        let bare_rendered = render_single_ttml(bare_tt).unwrap();
+        assert!(
+            bare_rendered.contains("<tt><body><div><p>Raw ok</p></div></body></tt>"),
+            "{bare_rendered}"
+        );
+
+        for malformed in [
+            b"<tt><unclosed>".as_slice(),
+            b"<tt xmlns=\"http://www.w3.org/ns/ttml\"/> <evil/>",
+            b"<tt><p>bad & text</p></tt>",
+            b"<tt><!DOCTYPE x></tt>",
+            b"<tt xmlns=\"http://evil.example/ns\"><body/></tt>",
+            b"<?xml version=\"1.0\"",
+            b"<tt\xff\xfe",
+        ] {
+            let err = render_single_ttml(malformed).unwrap_err();
+            assert!(
+                matches!(err, Mp4AdapterError::InvalidFragment(_)),
+                "expected InvalidFragment for {malformed:?}, got {err:?}"
+            );
+        }
+
+        // Non-TTML cue text (including `<ttfoo>` and `<?xml ...?><p>`) is safely escaped in `<p>`.
+        let ttfoo = render_single_ttml(b"<ttfoo>not ttml</ttfoo>").unwrap();
+        assert!(
+            ttfoo.contains("&lt;ttfoo&gt;not ttml&lt;/ttfoo&gt;"),
+            "{ttfoo}"
+        );
+        let xml_p = render_single_ttml(b"<?xml version=\"1.0\"?><p>hi</p>").unwrap();
+        assert!(
+            xml_p.contains("&lt;?xml version=&quot;1.0&quot;?&gt;&lt;p&gt;hi&lt;/p&gt;"),
+            "{xml_p}"
+        );
     }
 }

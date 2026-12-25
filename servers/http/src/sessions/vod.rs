@@ -191,13 +191,14 @@ impl VodArchiveManager {
         Ok(canonical)
     }
 
-    fn reserve_for_stream(&self, stream: &StreamIdentifier, new_total: u64) -> io::Result<u64> {
+    fn reserve_extra_bytes(&self, amount: u64) -> io::Result<()> {
+        if amount == 0 {
+            return Ok(());
+        }
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        let existing = ledger.per_stream.get(stream).copied().unwrap_or(0);
-        let extra = new_total.saturating_sub(existing);
         let projected = ledger
             .total_accounted()
-            .checked_add(extra)
+            .checked_add(amount)
             .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "VOD budget overflow"))?;
         if projected > self.config.max_total_bytes.get() {
             return Err(io::Error::new(
@@ -205,11 +206,43 @@ impl VodArchiveManager {
                 "VOD archive total byte budget exceeded",
             ));
         }
-        ledger.reserved_extra = ledger.reserved_extra.saturating_add(extra);
-        Ok(extra)
+        ledger.reserved_extra = ledger.reserved_extra.saturating_add(amount);
+        Ok(())
+    }
+
+    fn reserve_for_stream_with_held(
+        &self,
+        stream: &StreamIdentifier,
+        new_total: u64,
+        held_reserved: u64,
+    ) -> io::Result<u64> {
+        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let existing = ledger.per_stream.get(stream).copied().unwrap_or(0);
+        let target_extra = new_total.saturating_sub(existing);
+        let additional = target_extra.saturating_sub(held_reserved);
+        let projected = ledger
+            .total_accounted()
+            .checked_add(additional)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "VOD budget overflow"))?;
+        if projected > self.config.max_total_bytes.get() {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "VOD archive total byte budget exceeded",
+            ));
+        }
+        ledger.reserved_extra = ledger.reserved_extra.saturating_add(additional);
+        Ok(additional)
+    }
+
+    #[cfg(test)]
+    fn reserve_for_stream(&self, stream: &StreamIdentifier, new_total: u64) -> io::Result<u64> {
+        self.reserve_for_stream_with_held(stream, new_total, 0)
     }
 
     fn rollback_reservation(&self, extra: u64) {
+        if extra == 0 {
+            return;
+        }
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         ledger.reserved_extra = ledger.reserved_extra.saturating_sub(extra);
     }
@@ -217,14 +250,48 @@ impl VodArchiveManager {
     fn commit_stream_bytes(&self, stream: &StreamIdentifier, reserved_extra: u64, new_total: u64) {
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         ledger.reserved_extra = ledger.reserved_extra.saturating_sub(reserved_extra);
-        let old = ledger
-            .per_stream
-            .insert(stream.clone(), new_total)
-            .unwrap_or(0);
+        let old = if new_total == 0 {
+            ledger.per_stream.remove(stream).unwrap_or(0)
+        } else {
+            ledger
+                .per_stream
+                .insert(stream.clone(), new_total)
+                .unwrap_or(0)
+        };
         ledger.committed_total = ledger
             .committed_total
             .saturating_sub(old)
             .saturating_add(new_total);
+    }
+
+    async fn cleanup_failed_finalize(
+        &self,
+        dir: &Path,
+        stream: &StreamIdentifier,
+        reserved_extra: u64,
+        archive_written: bool,
+        playlist_written: bool,
+    ) {
+        if !archive_written && !playlist_written {
+            self.rollback_reservation(reserved_extra);
+            return;
+        }
+        if playlist_written {
+            remove_if_exists_async(&dir.join(VOD_HLS_PLAYLIST_FILENAME), "vod.cleanup_playlist")
+                .await;
+        }
+        if archive_written {
+            remove_if_exists_async(&dir.join(VOD_ARCHIVE_FILENAME), "vod.cleanup_archive").await;
+        }
+        let actual = stream_disk_bytes(dir).unwrap_or_else(|err| {
+            tracing::warn!(
+                operation = "vod.reconcile_stream_bytes",
+                error_kind = ?err.kind(),
+                "failed to reconcile VOD stream bytes after finalize failure"
+            );
+            0
+        });
+        self.commit_stream_bytes(stream, reserved_extra, actual);
     }
 
     /// Start streaming finished CMAF segments to a temp file inside `<root>/<app>/<stream>/`.
@@ -248,6 +315,7 @@ impl VodArchiveManager {
             file: Some(file),
             metas: Vec::new(),
             body_bytes: 0,
+            reserved_bytes: 0,
         })
     }
 
@@ -288,10 +356,14 @@ impl VodArchiveManager {
             ));
         }
         let dir = self.validate_and_prepare_dir_sync(stream)?;
-        let reserved_extra = self.reserve_for_stream(stream, total)?;
+        let reserved_extra = self.reserve_for_stream_with_held(stream, total, 0)?;
+        let mut archive_written = false;
+        let mut playlist_written = false;
         let result = async {
             write_atomic(&dir, VOD_ARCHIVE_FILENAME, &archive.bytes).await?;
+            archive_written = true;
             write_atomic(&dir, VOD_HLS_PLAYLIST_FILENAME, playlist.as_bytes()).await?;
+            playlist_written = true;
             write_atomic(&dir, VOD_DASH_MPD_FILENAME, mpd.as_bytes()).await?;
             Ok::<(), io::Error>(())
         }
@@ -302,7 +374,14 @@ impl VodArchiveManager {
                 Ok(())
             }
             Err(err) => {
-                self.rollback_reservation(reserved_extra);
+                self.cleanup_failed_finalize(
+                    &dir,
+                    stream,
+                    reserved_extra,
+                    archive_written,
+                    playlist_written,
+                )
+                .await;
                 Err(err)
             }
         }
@@ -318,20 +397,30 @@ pub struct VodRecordingWriter {
     file: Option<tokio::fs::File>,
     metas: Vec<VodSegmentMeta>,
     body_bytes: u64,
+    reserved_bytes: u64,
 }
 
 impl Drop for VodRecordingWriter {
     fn drop(&mut self) {
         self.file.take();
-        if let Some(path) = self.tmp_path.take()
-            && let Err(err) = std::fs::remove_file(&path)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                operation = "vod.cleanup_temp",
-                error_kind = ?err.kind(),
-                "failed to remove temporary VOD recording file"
-            );
+        if let Some(path) = self.tmp_path.take() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => self.manager.rollback_reservation(self.reserved_bytes),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    self.manager.rollback_reservation(self.reserved_bytes);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        operation = "vod.cleanup_temp",
+                        error_kind = ?err.kind(),
+                        "failed to remove temporary VOD recording file"
+                    );
+                }
+            }
+            self.reserved_bytes = 0;
+        } else if self.reserved_bytes > 0 {
+            self.manager.rollback_reservation(self.reserved_bytes);
+            self.reserved_bytes = 0;
         }
     }
 }
@@ -361,6 +450,8 @@ impl VodRecordingWriter {
         }
         let moof = inspect_segment_moof(segment_bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.manager.reserve_extra_bytes(seg_len)?;
+        self.reserved_bytes = self.reserved_bytes.saturating_add(seg_len);
         let file = self
             .file
             .as_mut()
@@ -418,12 +509,16 @@ impl VodRecordingWriter {
             ));
         }
 
-        let reserved_extra = self.manager.reserve_for_stream(&self.stream, total)?;
+        let additional =
+            self.manager
+                .reserve_for_stream_with_held(&self.stream, total, self.reserved_bytes)?;
         let tmp_archive = self.dir.join(format!(
             ".{VOD_ARCHIVE_FILENAME}.tmp-{}",
             Uuid::now_v7().simple()
         ));
         let final_archive = self.dir.join(VOD_ARCHIVE_FILENAME);
+        let mut archive_renamed = false;
+        let mut playlist_written = false;
         let result = async {
             let mut body_file = self
                 .file
@@ -450,7 +545,9 @@ impl VodRecordingWriter {
             drop(body_file);
 
             tokio::fs::rename(&tmp_archive, &final_archive).await?;
+            archive_renamed = true;
             write_atomic(&self.dir, VOD_HLS_PLAYLIST_FILENAME, playlist.as_bytes()).await?;
+            playlist_written = true;
             write_atomic(&self.dir, VOD_DASH_MPD_FILENAME, mpd.as_bytes()).await?;
             Ok::<(), io::Error>(())
         }
@@ -458,24 +555,64 @@ impl VodRecordingWriter {
 
         match result {
             Ok(()) => {
+                let total_reserved = self.reserved_bytes.saturating_add(additional);
                 self.manager
-                    .commit_stream_bytes(&self.stream, reserved_extra, total);
+                    .commit_stream_bytes(&self.stream, total_reserved, total);
+                self.reserved_bytes = 0;
                 Ok(())
             }
             Err(err) => {
-                self.manager.rollback_reservation(reserved_extra);
-                if let Err(rm_err) = tokio::fs::remove_file(&tmp_archive).await
-                    && rm_err.kind() != io::ErrorKind::NotFound
-                {
-                    tracing::warn!(
-                        operation = "vod.cleanup_archive_temp",
-                        error_kind = ?rm_err.kind(),
-                        "failed to remove temporary finalized VOD archive"
-                    );
-                }
+                remove_if_exists_async(&tmp_archive, "vod.cleanup_archive_temp").await;
+                self.manager
+                    .cleanup_failed_finalize(
+                        &self.dir,
+                        &self.stream,
+                        additional,
+                        archive_renamed,
+                        playlist_written,
+                    )
+                    .await;
                 Err(err)
             }
         }
+    }
+}
+
+fn is_vod_temp_file(name: &str) -> bool {
+    name.starts_with(".body.tmp-")
+        || name.starts_with(".archive.cmfv.tmp-")
+        || name.starts_with(".index.m3u8.tmp-")
+        || name.starts_with(".manifest.mpd.tmp-")
+}
+
+fn stream_disk_bytes(dir: &Path) -> io::Result<u64> {
+    let mut stream_bytes = 0u64;
+    for filename in [
+        VOD_ARCHIVE_FILENAME,
+        VOD_HLS_PLAYLIST_FILENAME,
+        VOD_DASH_MPD_FILENAME,
+    ] {
+        match std::fs::metadata(dir.join(filename)) {
+            Ok(meta) if meta.is_file() => {
+                stream_bytes = stream_bytes.saturating_add(meta.len());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(stream_bytes)
+}
+
+async fn remove_if_exists_async(path: &Path, operation: &'static str) {
+    if let Err(rm_err) = tokio::fs::remove_file(path).await
+        && rm_err.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            operation,
+            error_kind = ?rm_err.kind(),
+            "failed to remove VOD file during cleanup"
+        );
     }
 }
 
@@ -515,7 +652,13 @@ fn scan_existing_ledger(canonical_root: &Path) -> io::Result<VodLedger> {
                 if meta.is_file() {
                     let fname = file_entry.file_name();
                     let name = fname.to_string_lossy();
-                    if matches!(
+                    if is_vod_temp_file(name.as_ref()) {
+                        match std::fs::remove_file(file_entry.path()) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                            Err(err) => return Err(err),
+                        }
+                    } else if matches!(
                         name.as_ref(),
                         VOD_ARCHIVE_FILENAME | VOD_HLS_PLAYLIST_FILENAME | VOD_DASH_MPD_FILENAME
                     ) {
@@ -903,6 +1046,152 @@ mod tests {
         let unsafe_sid = StreamIdentifier::new("live".into(), "bad name".into()).unwrap();
         assert!(mgr.begin_recording(&unsafe_sid).await.is_err());
         assert!(!dir.join("live").join("bad name").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_cmaf_init_and_segment() -> (tokio_util::bytes::Bytes, Vec<u8>) {
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            video::{
+                VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig,
+            },
+        };
+        use media_core::MediaFrame;
+        use mp4_adapter::cmaf::{CmafEvent, CmafSegmenter, CmafSegmenterConfig};
+
+        let mut seg = CmafSegmenter::new(CmafSegmenterConfig {
+            expect_audio: false,
+            min_segment_duration_ns: 0,
+            part_target_duration_ns: 1_000_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+        seg.push_frame(&MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(Vp8VideoConfig {
+                width: Some(320),
+                height: Some(180),
+                ..Vp8VideoConfig::default()
+            })),
+            layer_id: None,
+        })
+        .unwrap();
+        let mut events = seg
+            .push_frame(&MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VP8,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::new(0, 0),
+                ),
+                payload: VideoFrameUnit::Vp8 {
+                    frame: crate::vp8_sample(true, (320, 180)),
+                },
+            })
+            .unwrap();
+        events.extend(seg.finish().unwrap());
+        let init = events
+            .iter()
+            .find_map(|e| match e {
+                CmafEvent::Init(i) => Some(i.bytes.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let body = events
+            .into_iter()
+            .find_map(|e| match e {
+                CmafEvent::Segment(s) => Some(s.raw_moof_mdat.to_vec()),
+                _ => None,
+            })
+            .unwrap();
+        (init, body)
+    }
+
+    #[tokio::test]
+    async fn vod_tracks_temp_bytes_cleans_orphans_and_rolls_back_renamed_archive_on_manifest_error()
+    {
+        let (init, seg) = sample_cmaf_init_and_segment();
+        let dir = std::env::temp_dir().join(format!("yams-vod-budget-{}", Uuid::now_v7().simple()));
+        let orphan_dir = dir.join("live").join("orphan");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        let orphan_body = orphan_dir.join(".body.tmp-stale");
+        let orphan_arch = orphan_dir.join(".archive.cmfv.tmp-stale");
+        std::fs::write(&orphan_body, vec![0u8; 256]).unwrap();
+        std::fs::write(&orphan_arch, vec![0u8; 128]).unwrap();
+
+        // Budget allows one active writer segment + finalized archive, NOT two concurrent writers.
+        let max_total = (seg.len() as u64) * 2 - 1;
+        let max_rec = max_total;
+        let cfg = VodArchiveConfig::try_new(
+            dir.clone(),
+            NonZeroU64::new(max_rec).unwrap(),
+            NonZeroU64::new(max_total).unwrap(),
+            true,
+        )
+        .unwrap();
+        let mgr = std::sync::Arc::new(VodArchiveManager::try_new(cfg).unwrap());
+        assert!(!orphan_body.exists());
+        assert!(!orphan_arch.exists());
+        assert_eq!(mgr.used_bytes(), 0);
+
+        // 1. Active .body.tmp-* bytes count against max_total_bytes.
+        let sid_a = StreamIdentifier::new("live".into(), "a".into()).unwrap();
+        let sid_b = StreamIdentifier::new("live".into(), "b".into()).unwrap();
+        let mut wa = mgr.begin_recording(&sid_a).await.unwrap();
+        wa.append_segment(0, 1_000_000_000, true, &seg)
+            .await
+            .unwrap();
+        assert_eq!(mgr.used_bytes(), seg.len() as u64);
+
+        let mut wb = mgr.begin_recording(&sid_b).await.unwrap();
+        let err = wb
+            .append_segment(0, 1_000_000_000, true, &seg)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(mgr.used_bytes(), seg.len() as u64);
+        drop(wb);
+        drop(wa);
+        assert_eq!(mgr.used_bytes(), 0);
+
+        // 2. Finalize failure on manifest.mpd unlinks renamed archive.cmfv & index.m3u8 and resets ledger.
+        let big_cfg = VodArchiveConfig::try_new(
+            dir.clone(),
+            NonZeroU64::new(64 * 1024).unwrap(),
+            NonZeroU64::new(64 * 1024).unwrap(),
+            true,
+        )
+        .unwrap();
+        let big_mgr = std::sync::Arc::new(VodArchiveManager::try_new(big_cfg).unwrap());
+        let sid_fail = StreamIdentifier::new("live".into(), "fail".into()).unwrap();
+        let fail_dir = dir.join("live").join("fail");
+        let mut wf = big_mgr.begin_recording(&sid_fail).await.unwrap();
+        wf.append_segment(0, 1_000_000_000, true, &seg)
+            .await
+            .unwrap();
+        // Force manifest.mpd atomic rename to fail after archive.cmfv and index.m3u8 succeed.
+        std::fs::create_dir_all(fail_dir.join(VOD_DASH_MPD_FILENAME)).unwrap();
+        let err = wf
+            .finalize(&init, Some("avc1.64000a"), "video/mp4", None)
+            .await
+            .unwrap_err();
+        assert!(err.kind() != io::ErrorKind::InvalidData, "{err:?}");
+        assert!(!fail_dir.join(VOD_ARCHIVE_FILENAME).exists());
+        assert!(!fail_dir.join(VOD_HLS_PLAYLIST_FILENAME).exists());
+        assert_eq!(big_mgr.used_bytes(), 0);
+
+        // 3. Finalize succeeds when budget holds only the finalized archive (no double-counting).
+        let sid_ok = StreamIdentifier::new("live".into(), "ok".into()).unwrap();
+        let mut wok = big_mgr.begin_recording(&sid_ok).await.unwrap();
+        wok.append_segment(0, 1_000_000_000, true, &seg)
+            .await
+            .unwrap();
+        wok.finalize(&init, Some("avc1.64000a"), "video/mp4", None)
+            .await
+            .unwrap();
+        let ok_dir = dir.join("live").join("ok");
+        let disk_total = stream_disk_bytes(&ok_dir).unwrap();
+        assert_eq!(big_mgr.used_bytes(), disk_total);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

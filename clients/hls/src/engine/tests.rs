@@ -694,3 +694,99 @@ fn hls_rejects_aes128_even_with_cenc_keys_derives_event_timestamps_and_forwards_
     e3.schedule_playlist_for(HlsTrackRole::Primary, &media_url, with_iv)
         .unwrap();
 }
+
+#[test]
+fn hls_binds_key_kid_and_iv_per_segment_across_rotation_and_rejects_encrypted_subtitles() {
+    let media_url = Url::parse("https://example.com/live/index.m3u8").unwrap();
+    let mut cfg = Fmp4StreamDemuxConfig::default();
+    let kid1 = [0x11u8; 16];
+    let kid2 = [0x22u8; 16];
+    let kid3 = [0x33u8; 16];
+    let iv1 = [0xA1u8; 16];
+    let iv2 = [0xB2u8; 16];
+    let iv3 = [0xC3u8; 16];
+    cfg.demux
+        .cenc_keys
+        .insert(mp4_adapter::cenc::CencKey::new(kid1, [0x01; 16]));
+    cfg.demux
+        .cenc_keys
+        .insert(mp4_adapter::cenc::CencKey::new(kid2, [0x02; 16]));
+    cfg.demux
+        .cenc_keys
+        .insert(mp4_adapter::cenc::CencKey::new(kid3, [0x03; 16]));
+
+    let rotating = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"urn:mpeg:cenc:kid:{}\",IV=0x{}\n\
+#EXTINF:2.0,\nseg_10.m4s\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"urn:mpeg:cenc:kid:{}\",IV=0x{}\n\
+#EXTINF:2.0,\nseg_11.m4s\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"urn:mpeg:cenc:kid:{}\"\n\
+#EXTINF:2.0,\nseg_12.m4s\n\
+#EXT-X-KEY:METHOD=NONE\n\
+#EXTINF:2.0,\nseg_13.m4s\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"urn:mpeg:cenc:kid:{}\",IV=0x{}\n\
+#EXT-X-PART:DURATION=1.0,URI=\"part_14_0.m4s\",INDEPENDENT=YES\n",
+        mp4_adapter::cenc::format_kid_uuid(&kid1),
+        iv1.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        mp4_adapter::cenc::format_kid_uuid(&kid2),
+        iv2.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        mp4_adapter::cenc::format_kid_uuid(&kid2),
+        mp4_adapter::cenc::format_kid_uuid(&kid3),
+        iv3.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+    );
+    let mut eng = HlsPullEngine::new(HlsPullMode::StandardSegments, None, cfg.clone());
+    eng.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &rotating)
+        .unwrap();
+
+    let keys = &eng.primary.segment_keys;
+    let k10 = keys.get(&10).expect("seg 10 key");
+    assert_eq!(k10.kid, Some(kid1));
+    assert_eq!(k10.effective_iv(10), iv1);
+
+    let k11 = keys.get(&11).expect("seg 11 key");
+    assert_eq!(k11.kid, Some(kid2));
+    assert_eq!(k11.effective_iv(11), iv2);
+
+    // Omitted IV derives from the segment's MSN rather than reusing iv2.
+    let k12 = keys.get(&12).expect("seg 12 key");
+    assert_eq!(k12.kid, Some(kid2));
+    assert_eq!(k12.effective_iv(12), 12u128.to_be_bytes());
+
+    // METHOD=NONE clears the active key for seg 13.
+    assert!(!keys.contains_key(&13));
+
+    // Trailing key binds to MSN 14 without clobbering seg 10..12.
+    let k14 = keys.get(&14).expect("trailing msn 14 key");
+    assert_eq!(k14.kid, Some(kid3));
+    assert_eq!(k14.effective_iv(14), iv3);
+
+    // Encrypted subtitle playlists must fail closed even when CENC keys are supplied.
+    let sub_url = Url::parse("https://example.com/live/sub.m3u8").unwrap();
+    for (method, expect_encrypted) in [
+        ("SAMPLE-AES-CTR", true),
+        ("SAMPLE-AES", true),
+        ("AES-128", false),
+    ] {
+        let sub_m3u8 = format!(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-KEY:METHOD={method},URI=\"https://keys.example/sub\"\n\
+#EXTINF:2.0,\nsub_0.vtt\n#EXT-X-ENDLIST\n"
+        );
+        let mut sub_eng = HlsPullEngine::new(HlsPullMode::StandardSegments, None, cfg.clone());
+        let err = sub_eng
+            .schedule_subtitle_playlist(&sub_url, &sub_m3u8)
+            .unwrap_err();
+        if expect_encrypted {
+            assert!(
+                matches!(err, HlsClientError::EncryptedStream { method: ref actual } if actual == method),
+                "unexpected error for {method}: {err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, HlsClientError::UnsupportedKeyMethod { method: ref actual } if actual == method),
+                "unexpected error for {method}: {err:?}"
+            );
+        }
+    }
+}

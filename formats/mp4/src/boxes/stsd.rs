@@ -1957,6 +1957,9 @@ impl SampleEntry {
             for child in children {
                 w.write_slice(&child.encode_to_bytes()?);
             }
+            if let Some(a) = audio {
+                a.encode_srat(&mut w)?;
+            }
         }
         let mut reader = ByteReader::from_bytes(body.freeze());
         let stsd_version = u8::from(
@@ -2726,5 +2729,48 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn encrypted_audio_decrypted_inner_preserves_iso_v1_srat_sample_rate() {
+        for version in [0u8, 1u8] {
+            let esds =
+                EsdsBox::from_aac_audio_specific_config(1, Bytes::from_static(&[0x11, 0x90]), 0);
+            let mut audio = AudioSampleEntryHeader::with_sampling_rate_box(2, 96_000).unwrap();
+            audio.version = u16::from(version);
+            let clear = SampleEntry::Mp4a {
+                audio,
+                esds,
+                btrt: None,
+                chnl: None,
+            };
+            let tenc = crate::boxes::cenc::TrackEncryptionBox {
+                full_header: FullBoxHeader::new(0, 0),
+                default_crypt_byte_block: 0,
+                default_skip_byte_block: 0,
+                default_is_protected: 1,
+                default_per_sample_iv_size: 8,
+                default_kid: [0x11; 16],
+                default_constant_iv: None,
+            };
+            let encrypted = clear
+                .into_encrypted(FourCC::CENC, 0x0001_0000, tenc)
+                .unwrap();
+            let encoded = encrypted.encode_entry_box().unwrap();
+            let (hdr, rest) = crate::header::BoxHeader::decode_prefix(encoded).unwrap();
+            assert_eq!(hdr.box_type, FourCC::ENCA);
+            let decoded = SampleEntry::decode_wire_with(
+                &mut ByteReader::from_bytes(rest),
+                (hdr.box_type, version),
+            )
+            .unwrap();
+            let decrypted = decoded.decrypted_inner().unwrap().unwrap();
+            let SampleEntry::Mp4a { audio, .. } = decrypted else {
+                panic!("expected decrypted mp4a sample entry");
+            };
+            assert_eq!(audio.is_iso_v1(), version == 1);
+            assert!(audio.has_srat);
+            assert_eq!(audio.sample_rate_hz, 96_000);
+        }
     }
 }
