@@ -11,7 +11,7 @@ use analyzer_playback::{
     VideoPlanes,
     dependencies::Point,
     reconstruction::Component,
-    regions::{PictureUse, PictureUses},
+    regions::{PictureUse, PictureUses, ProducerCapture},
 };
 use codec_vp9::{
     config::{VpCodec, VpCodecConfigurationRecord},
@@ -26,7 +26,7 @@ use wire_codec::WireDecodeWith;
 use crate::{
     errors::VideoIssue,
     replay::{
-        Display, Replay, ReplayGoal, Seek,
+        PictureTarget, Replay, ReplayGoal, Seek,
         region::{PointReplay, Selection, Source},
         start,
     },
@@ -139,7 +139,7 @@ impl PictureDecoder for Vp9Decoder {
         if !s
             .frame(id)
             .is_some_and(|f| !f.is_corrupted && !f.is_error_propagated)
-            || Display::resolve(s, id, DecodePurpose::Thumbnail).is_err()
+            || PictureTarget::display(s, id, DecodePurpose::Thumbnail).is_err()
         {
             return false;
         }
@@ -168,13 +168,13 @@ impl PictureDecoder for Vp9Decoder {
             DecodePurpose::Preview(_) => Capture::Samples,
             DecodePurpose::Analysis => Capture::Map,
         };
-        let display =
-            Display::resolve(s, target.id, purpose).map_err(|e| e.at(target.id, "vp9.display"))?;
+        let selected = PictureTarget::display(s, target.id, purpose)
+            .map_err(|e| e.at(target.id, "vp9.display"))?;
         self.advance(
             s,
             target,
             Some(Selection {
-                display,
+                selected,
                 purpose,
                 capture,
             }),
@@ -203,6 +203,7 @@ impl PictureDecoder for Vp9Decoder {
 struct Output {
     frame: Option<DecodedVideoFrame>,
     uses: Vec<PictureUse>,
+    reconstruction: Option<analyzer_playback::BlockMap>,
 }
 
 impl Vp9Decoder {
@@ -216,11 +217,11 @@ impl Vp9Decoder {
     ) -> Result<Output, FrameError> {
         let config = configuration(s, target.id).map_err(|e| e.at(target.id, "vp9.config"))?;
         let capture = selection.map_or(Capture::Off, |s| s.capture);
-        let display = selection.map(|s| s.display);
+        let selected = selection.map(|s| s.selected);
         let seek = Seek {
             session: s,
             target,
-            observe_from: display
+            observe_from: selected
                 .filter(|_| capture != Capture::Off)
                 .map_or(target.id, |d| d.record),
             goal: ReplayGoal::Picture(selection.map_or(DecodePurpose::Analysis, |s| s.purpose)),
@@ -251,7 +252,7 @@ impl Vp9Decoder {
                         ActionKind::Configure(_) => unreachable!("filtered configuration"),
                     };
                     let (unit, raw) = payload(s, a)?;
-                    let observe = display.is_some_and(|d| d.producer == a.id);
+                    let observe = selected.is_some_and(|d| d.producer == a.id);
                     let read = Decoded::decode_with_exact(
                         raw,
                         FrameRequest {
@@ -277,7 +278,7 @@ impl Vp9Decoder {
                     match (a.kind, repeated) {
                         (ActionKind::Reconstruct(picture), None) => {
                             let before = read.before;
-                            if display.is_none() && record.id == target.id {
+                            if selected.is_none() && record.id == target.id {
                                 let mut references = Vec::new();
                                 for (i, slot) in before.iter().enumerate() {
                                     if read.used_slots & (1 << i) != 0 {
@@ -292,8 +293,9 @@ impl Vp9Decoder {
                                     references,
                                 });
                             }
-                            if let (Some(inspection), Some(display)) = (read.inspection, display) {
-                                if picture != display.picture {
+                            if let (Some(inspection), Some(selected)) = (read.inspection, selected)
+                            {
+                                if picture != selected.picture {
                                     return Err(
                                         "Sample producer disagrees with the action index".into()
                                     );
@@ -302,7 +304,7 @@ impl Vp9Decoder {
                                     source: Source {
                                         source_id: s.source_id,
                                         revision: s.revision,
-                                        display,
+                                        selected,
                                     },
                                     unit,
                                     before,
@@ -319,11 +321,16 @@ impl Vp9Decoder {
                             return Err("VP9 reconstruction disagrees with the action index".into());
                         }
                     };
-                    if let Some(d) = display.filter(|d| d.trigger == a.id) {
+                    if observe && selected.is_some_and(|target| target.trigger.is_none()) {
+                        output.reconstruction =
+                            observation.take().map(analyzer_playback::BlockMap::new);
+                        return Ok(actions.peek().is_none());
+                    }
+                    if let Some(d) = selected.filter(|d| d.trigger == Some(a.id)) {
                         if origin != d.picture
                             || (capture != Capture::Off
                                 && !observation.as_ref().is_some_and(|m| {
-                                    m.source.display.picture == origin
+                                    m.source.selected.picture == origin
                                         && Arc::ptr_eq(&m.frame, &read.frame)
                                 }))
                         {
@@ -349,6 +356,35 @@ impl Vp9Decoder {
     }
 }
 
+fn replay_producer(
+    session: &AnalysisSession,
+    picture: PictureId,
+    request: ProducerCapture,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<analyzer_playback::BlockMap, analyzer_playback::PredictionError> {
+    let (record, selected) = crate::replay::region::producer(session, picture)?;
+    let capture = match request {
+        ProducerCapture::Samples => Capture::Samples,
+        ProducerCapture::Point {
+            component,
+            at: (x, y),
+        } => Capture::Point {
+            plane: component as usize,
+            x: x as usize,
+            y: y as usize,
+        },
+    };
+    let selection = Selection {
+        selected,
+        purpose: DecodePurpose::Analysis,
+        capture,
+    };
+    Vp9Decoder::default()
+        .advance(session, record, Some(selection), cancelled, &mut None)?
+        .reconstruction
+        .ok_or_else(|| "Missing VP9 producer observation".into())
+}
+
 impl PointReplay for Map {
     fn source(&self) -> Source {
         self.source
@@ -364,13 +400,13 @@ impl PointReplay for Map {
     fn render_point(
         session: &AnalysisSession,
         target: &MediaFrame,
-        display: Display,
+        selected: PictureTarget,
         component: Component,
         (x, y): Point,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<DecodedVideoFrame, FrameError> {
         let selection = Selection {
-            display,
+            selected,
             purpose: DecodePurpose::Analysis,
             capture: Capture::Point {
                 plane: component as usize,

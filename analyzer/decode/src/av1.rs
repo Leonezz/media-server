@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::{
     errors::VideoIssue,
     replay::{
-        Display, Replay, ReplayGoal, Seek,
+        PictureTarget, Replay, ReplayGoal, Seek,
         region::{PointReplay, Selection, Source},
         start,
     },
@@ -20,7 +20,7 @@ use analyzer_playback::{
     ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError, PlaneLayout, VideoPlanes,
     dependencies::Point,
     reconstruction::Component,
-    regions::{PictureUse, PictureUses},
+    regions::{PictureUse, PictureUses, ProducerCapture},
 };
 use codec_av1::{
     decode::{
@@ -219,7 +219,7 @@ impl PictureDecoder for Av1Decoder {
         {
             return false;
         }
-        let Ok(d) = Display::resolve(s, id, DecodePurpose::Thumbnail) else {
+        let Ok(d) = PictureTarget::display(s, id, DecodePurpose::Thumbnail) else {
             return false;
         };
         s.presentation()
@@ -242,13 +242,13 @@ impl PictureDecoder for Av1Decoder {
             DecodePurpose::Preview(_) => Capture::Samples,
             DecodePurpose::Analysis => Capture::Blocks,
         };
-        let display =
-            Display::resolve(s, target.id, purpose).map_err(|e| e.at(target.id, "av1.display"))?;
+        let selected = PictureTarget::display(s, target.id, purpose)
+            .map_err(|e| e.at(target.id, "av1.display"))?;
         let output = self.advance(
             s,
             target,
             Some(Selection {
-                display,
+                selected,
                 purpose,
                 capture,
             }),
@@ -278,6 +278,7 @@ impl PictureDecoder for Av1Decoder {
 struct Output {
     frame: Option<DecodedVideoFrame>,
     uses: Vec<PictureUse>,
+    reconstruction: Option<analyzer_playback::BlockMap>,
 }
 
 impl Av1Decoder {
@@ -290,11 +291,11 @@ impl Av1Decoder {
         blocked: &mut Option<FrameId>,
     ) -> Result<Output, FrameError> {
         let capture = selection.map_or(Capture::Off, |s| s.capture);
-        let display = selection.map(|s| s.display);
+        let selected = selection.map(|s| s.selected);
         let seek = Seek {
             session: s,
             target,
-            observe_from: display
+            observe_from: selected
                 .filter(|_| capture != Capture::Off)
                 .map_or(target.id, |d| d.record),
             goal: ReplayGoal::Picture(selection.map_or(DecodePurpose::Analysis, |s| s.purpose)),
@@ -317,8 +318,8 @@ impl Av1Decoder {
                     if let ActionKind::Unresolved(reason) = a.kind {
                         return Err(reason.into());
                     }
-                    let observe = display.is_some_and(|d| d.producer == a.id);
-                    let render = display.is_some_and(|d| d.trigger == a.id);
+                    let observe = selected.is_some_and(|d| d.producer == a.id);
+                    let render = selected.is_some_and(|d| d.trigger == Some(a.id));
                     let read = state.read(
                         s,
                         a,
@@ -335,7 +336,7 @@ impl Av1Decoder {
                                 *slot = None;
                             }
                         }
-                        if display.is_none() && record.id == target.id {
+                        if selected.is_none() && record.id == target.id {
                             let mut references = Vec::new();
                             for (i, slot) in before.iter().enumerate() {
                                 if read.used & (1 << i) != 0 {
@@ -350,8 +351,8 @@ impl Av1Decoder {
                                 references,
                             });
                         }
-                        if let (Some(inspection), Some(display)) = (read.inspection, display) {
-                            if picture != display.picture {
+                        if let (Some(inspection), Some(selected)) = (read.inspection, selected) {
+                            if picture != selected.picture {
                                 return Err(
                                     "Sample producer disagrees with the action index".into()
                                 );
@@ -360,7 +361,7 @@ impl Av1Decoder {
                                 source: Source {
                                     source_id: s.source_id,
                                     revision: s.revision,
-                                    display,
+                                    selected,
                                 },
                                 layout: plane_layout(read.color),
                                 grain: None,
@@ -374,11 +375,16 @@ impl Av1Decoder {
                             });
                         }
                     }
-                    if let Some(d) = display.filter(|_| render) {
+                    if observe && selected.is_some_and(|target| target.trigger.is_none()) {
+                        output.reconstruction =
+                            observation.take().map(analyzer_playback::BlockMap::new);
+                        return Ok(actions.peek().is_none());
+                    }
+                    if let Some(d) = selected.filter(|_| render) {
                         if picture != d.picture
                             || (capture != Capture::Off
                                 && !observation.as_ref().is_some_and(|m| {
-                                    m.source.display.picture == picture
+                                    m.source.selected.picture == picture
                                         && Arc::ptr_eq(&m.reference, &read.reference)
                                 }))
                         {
@@ -409,6 +415,35 @@ fn plane_layout(color: Av1ColorConfig) -> PlaneLayout {
     PlaneLayout::from_subsampling(color.mono_chrome, color.subsampling_x, color.subsampling_y)
 }
 
+fn replay_producer(
+    session: &AnalysisSession,
+    picture: PictureId,
+    request: ProducerCapture,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<analyzer_playback::BlockMap, analyzer_playback::PredictionError> {
+    let (record, selected) = crate::replay::region::producer(session, picture)?;
+    let capture = match request {
+        ProducerCapture::Samples => Capture::Samples,
+        ProducerCapture::Point {
+            component,
+            at: (x, y),
+        } => Capture::Point {
+            plane: component as usize,
+            x,
+            y,
+        },
+    };
+    let selection = Selection {
+        selected,
+        purpose: DecodePurpose::Analysis,
+        capture,
+    };
+    Av1Decoder::default()
+        .advance(session, record, Some(selection), cancelled, &mut None)?
+        .reconstruction
+        .ok_or_else(|| "Missing AV1 producer observation".into())
+}
+
 impl PointReplay for Map {
     fn source(&self) -> Source {
         self.source
@@ -424,13 +459,13 @@ impl PointReplay for Map {
     fn render_point(
         session: &AnalysisSession,
         target: &MediaFrame,
-        display: Display,
+        selected: PictureTarget,
         component: Component,
         (x, y): Point,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<DecodedVideoFrame, FrameError> {
         let selection = Selection {
-            display,
+            selected,
             purpose: DecodePurpose::Analysis,
             capture: Capture::Point {
                 plane: component as usize,

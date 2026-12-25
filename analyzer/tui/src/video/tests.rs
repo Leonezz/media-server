@@ -390,3 +390,25 @@ fn independent_colour_plane_switches_the_visible_block_and_slice_before_replay()
         video.key(KeyCode::Char('p'), tab, Some(&picture), true);
     }
 }
+
+#[test]
+fn region_replay_changes_depth_only_when_requested_and_shows_hidden_inputs() {
+    let bytes = include_bytes!("../../../decode/tests/vp9-refs.ivf");
+    let session = Inputs::from_bytes("test.ivf", bytes.as_slice().into(), None).unwrap();
+    let engine = selected(session, FrameId(1));
+    let tab = engine.active_tab();
+    let picture = decode(&engine, analyzer_decode::playback());
+    let mut video = Video::default();
+    video.locate(tab, Some(&picture), 80, 64).unwrap();
+    video.key(KeyCode::Char('r'), tab, Some(&picture), true);
+    collect(&mut video, &engine);
+    let direct = draw(&mut video, &engine, Some(&picture), true, 90, 20);
+    assert!(direct.contains("Trace depth 0"), "{direct}");
+    video.key(KeyCode::Char('d'), tab, Some(&picture), true);
+    collect(&mut video, &engine);
+    let trace = draw(&mut video, &engine, Some(&picture), true, 90, 20);
+    assert!(
+        trace.contains("Trace depth 1") && trace.contains("P1 · 3 · Y (80,66) = 106"),
+        "{trace}"
+    );
+}

@@ -96,3 +96,80 @@ fn selected_transform_matches_full_capture_and_rejects_stale_or_cancelled_replay
         );
     }
 }
+
+#[test]
+fn a_reference_replay_reads_the_hidden_producer_without_requesting_a_display() {
+    use analyzer_core::presentation::PictureId;
+    use analyzer_playback::regions::ProducerCapture;
+    for (data, record, point, hidden) in [
+        (
+            include_bytes!("vp8-altref.ivf").as_slice(),
+            2,
+            (80, 16),
+            PictureId(1),
+        ),
+        (
+            include_bytes!("vp9-refs.ivf").as_slice(),
+            1,
+            (80, 64),
+            PictureId(1),
+        ),
+        (
+            include_bytes!("av1-ref.ivf").as_slice(),
+            1,
+            (81, 66),
+            PictureId(4),
+        ),
+    ] {
+        let session = open(data);
+        let picture = ready(playback().video().decode_frame(&session, FrameId(record)));
+        let map = picture.blocks.as_ref().unwrap().regions().unwrap();
+        let source = map.dependency_source().unwrap();
+        let sample = map.sample(point, Component::Y).unwrap();
+        let input = sample
+            .inputs
+            .iter()
+            .find(|i| i.picture == Some(hidden))
+            .unwrap();
+        let read = input.reads[0];
+        let producer = session.presentation().picture(hidden).unwrap().producer;
+        assert!(
+            session
+                .presentation()
+                .action(producer)
+                .unwrap()
+                .display
+                .is_none()
+        );
+        let mut full = None;
+        for how in [
+            ProducerCapture::Samples,
+            ProducerCapture::Point {
+                component: input.component,
+                at: read.at,
+            },
+        ] {
+            let replay = (source.replay)(&session, hidden, how, &mut || false).unwrap();
+            let regions = replay.regions().unwrap();
+            let identity = regions.dependency_source().unwrap();
+            assert_eq!(identity.picture, hidden);
+            assert_eq!(identity.trigger, None);
+            let sample = regions.sample(read.at, input.component).unwrap();
+            let value = sample
+                .stages
+                .last()
+                .map_or(sample.block.pre_filter[sample.selected], |stage| {
+                    stage.values[sample.selected]
+                });
+            assert_eq!(read.value, value);
+            if let Some(previous) = full {
+                assert_eq!(previous, sample);
+            }
+            full = Some(sample);
+        }
+        assert!(matches!(
+            (source.replay)(&session, hidden, ProducerCapture::Samples, &mut || true),
+            Err(PredictionError::Replay(_))
+        ));
+    }
+}

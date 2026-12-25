@@ -15,7 +15,7 @@ use codec_prores::{Alpha, Chroma, FieldOrder, ProResError, decode::decode_with_f
 
 use crate::{
     errors::VideoIssue,
-    replay::Display,
+    replay::PictureTarget,
     video::{DecodePurpose, PictureDecoder},
 };
 
@@ -60,7 +60,7 @@ fn reconstruct(
         return Err(VideoIssue::Cancelled);
     }
     let picture = if !target.is_corrupted || matches!(purpose, DecodePurpose::Preview(Some(_))) {
-        let display = Display::resolve(session, target.id, purpose)?;
+        let display = PictureTarget::display(session, target.id, purpose)?;
         if display.record != target.id {
             return Err(VideoIssue::Invalid(
                 "ProRes display belongs to another record",

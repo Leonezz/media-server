@@ -161,6 +161,10 @@ impl Video {
     ) -> Option<AppCommand> {
         use KeyCode::*;
         let id = self.inspect(tab, picture)?;
+        if key == Char('d') && self.replay.visible() {
+            self.replay.cycle_depth(tab, picture?);
+            return None;
+        }
         if key == Char('r') {
             self.replay
                 .toggle(tab, picture?, id, self.point?, self.component);

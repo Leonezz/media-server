@@ -27,6 +27,7 @@ pub(super) struct Observation {
     pub revision: u64,
     pub unit: SubUnitId,
     pub picture: PictureId,
+    pub trigger: Option<analyzer_core::presentation::DecodeActionId>,
     pub references: References<PictureId>,
     pub inspection: Inspection,
 }
@@ -116,6 +117,17 @@ fn submode(mode: Direction) -> &'static str {
 }
 
 impl RegionProbe for Observation {
+    fn dependency_source(&self) -> Option<analyzer_playback::regions::RegionSource> {
+        Some(analyzer_playback::regions::RegionSource {
+            source_id: self.source_id,
+            revision: self.revision,
+            picture: self.picture,
+            trigger: self.trigger,
+            bit_depth: 8,
+            replay: super::replay_producer,
+        })
+    }
+
     fn origin(&self, (x, y): Point) -> Option<UnitOrigin> {
         Some(UnitOrigin {
             source_id: self.source_id,

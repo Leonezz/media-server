@@ -8,10 +8,8 @@ use std::sync::{
 
 use analyzer_core::{AnalysisSession, SourceId};
 use analyzer_playback::{
-    DecodeState, PredictionError,
-    dependencies::Point,
-    reconstruction::Component,
-    regions::{EvidenceError, SampleEvidence},
+    DecodeState, PredictionError, dependencies::Point, reconstruction::Component,
+    regions::EvidenceError,
 };
 use analyzer_runtime::decode::{DecodeKey, DecodedPicture};
 use gpui::Context;
@@ -25,9 +23,10 @@ struct Target {
     revision: u64,
     point: Point,
     component: Component,
+    depth: u8,
 }
 
-type Outcome = Result<SampleEvidence, PredictionError>;
+type Outcome = Result<analyzer_runtime::dependencies::RegionTrace, PredictionError>;
 
 struct RegionJob {
     target: Target,
@@ -38,10 +37,11 @@ struct RegionJob {
 
 impl RegionJob {
     fn run(self) -> Outcome {
-        self.picture.replay_region(
+        self.picture.probe_region(
             &self.session,
             self.target.point,
             self.target.component,
+            self.target.depth,
             || self.stop.load(Ordering::Relaxed),
         )
     }
@@ -93,7 +93,7 @@ impl Drop for Selection {
 }
 
 impl EngineStore {
-    fn region_target(&self, point: Point, component: Component) -> Option<Target> {
+    fn region_target(&self, point: Point, component: Component, depth: u8) -> Option<Target> {
         let tab = self.engine.try_active_tab()?;
         let frame = self.frame_for(tab)?;
         let DecodeState::Ready(decoded) = &*frame.picture.state else {
@@ -112,6 +112,11 @@ impl EngineStore {
             revision: tab.session.revision,
             point,
             component,
+            depth: if probe.dependency_source().is_some() {
+                depth
+            } else {
+                0
+            },
         };
         if let Some(prior) = self.region.target
             && prior.source == target.source
@@ -122,20 +127,30 @@ impl EngineStore {
         Some(target)
     }
 
-    pub(crate) fn active_region(&self, point: Point, component: Component) -> Option<&Outcome> {
-        let target = self.region_target(point, component)?;
+    pub(crate) fn active_region(
+        &self,
+        point: Point,
+        component: Component,
+        depth: u8,
+    ) -> Option<&Outcome> {
+        let target = self.region_target(point, component, depth)?;
         self.region
             .result
             .as_ref()
             .filter(|_| self.region.target == Some(target))
     }
 
-    fn region_job(&mut self, lock: Option<Point>, component: Component) -> Option<RegionJob> {
-        let Some(target) = lock.and_then(|p| self.region_target(p, component)) else {
+    fn region_job(
+        &mut self,
+        lock: Option<Point>,
+        component: Component,
+        depth: u8,
+    ) -> Option<RegionJob> {
+        let Some(target) = lock.and_then(|p| self.region_target(p, component, depth)) else {
             self.region.clear();
             return None;
         };
-        if self.region.target != Some(target) {
+        if target.depth == 0 && self.region.target != Some(target) {
             let probe = self
                 .active_decode_state()
                 .and_then(DecodeState::frame)
@@ -164,9 +179,10 @@ impl EngineStore {
         &mut self,
         lock: Option<Point>,
         component: Component,
+        depth: u8,
         cx: &mut Context<Self>,
     ) {
-        let Some(job) = self.region_job(lock, component) else {
+        let Some(job) = self.region_job(lock, component, depth) else {
             return;
         };
         let target = job.target;
@@ -193,12 +209,68 @@ mod tests {
     use analyzer_playback::ChannelView;
     use analyzer_runtime::decode::DecodeMode;
 
-    #[test]
-    fn a_4k_vp8_lock_requests_only_the_missing_component_after_display() {
+    fn display(store: &mut EngineStore, frame_id: FrameId) {
         use super::super::DisplayFrame;
+        use analyzer_runtime::decode::DecodeOutput;
+        let tab = store.active_tab();
+        let key = DecodeKey {
+            session_id: tab.id,
+            frame_id,
+            decode_gen: tab.decode_gen,
+            mode: DecodeMode::Video(store.active_channel_view()),
+            action: tab.decode_action,
+        };
+        let session = tab.session.clone();
+        store.decode.enqueue(key, session, None);
+        let completed = store.decode.next_job(key.session_id).unwrap().run();
+        let Some(DecodeOutput::Video(rendered)) = store.decode.finish(completed) else {
+            panic!("Missing video display");
+        };
+        store
+            .engine
+            .apply_event(analyzer_app::AppEvent::FrameDecoded(rendered.summary()));
+        store.caches.entry(key.session_id).or_default().frame = Some(DisplayFrame::new(rendered));
+    }
+
+    #[test]
+    fn depth_runs_only_on_request_and_cannot_replace_another_lock() {
         use analyzer_app::{AppCommand, PreparedSession};
         use analyzer_core::EntityAnchor;
-        use analyzer_runtime::decode::DecodeOutput;
+        let session = analyzer_inputs::Inputs::from_bytes(
+            "sample.ivf",
+            include_bytes!("../../../../decode/tests/vp9-refs.ivf")
+                .as_slice()
+                .into(),
+            None,
+        )
+        .unwrap();
+        let mut store = EngineStore::new(vec![("vp9".into(), None, PreparedSession::new(session))]);
+        let id = FrameId(1);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(id)));
+        display(&mut store, id);
+        let point = (80, 64);
+        assert!(store.region_job(Some(point), Component::Y, 0).is_none());
+        let job = store.region_job(Some(point), Component::Y, 1).unwrap();
+        let target = job.target;
+        store.region.finish(target, job.run());
+        let result = store
+            .active_region(point, Component::Y, 1)
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        let graph = result.graph.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(graph.nodes[2].value, 106);
+        assert!(store.active_region(point, Component::Y, 2).is_none());
+        assert!(store.region_job(Some(point), Component::Y, 0).is_none());
+        assert!(store.active_region(point, Component::Y, 1).is_none());
+    }
+
+    #[test]
+    fn a_4k_vp8_lock_requests_only_the_missing_component_after_display() {
+        use analyzer_app::{AppCommand, PreparedSession};
+        use analyzer_core::EntityAnchor;
 
         let session = analyzer_inputs::Inputs::from_bytes(
             "sample.ivf",
@@ -215,26 +287,9 @@ mod tests {
             .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(frame_id)));
         let point = (3839, 2159);
         let component = Component::Cr;
-        assert!(store.region_job(Some(point), component).is_none());
+        assert!(store.region_job(Some(point), component, 0).is_none());
 
-        let tab = store.active_tab();
-        let key = DecodeKey {
-            session_id: tab.id,
-            frame_id,
-            decode_gen: tab.decode_gen,
-            mode: DecodeMode::Video(store.active_channel_view()),
-            action: tab.decode_action,
-        };
-        let session = tab.session.clone();
-        store.decode.enqueue(key, session, None);
-        let completed = store.decode.next_job(key.session_id).unwrap().run();
-        let Some(DecodeOutput::Video(rendered)) = store.decode.finish(completed) else {
-            panic!("4K decode produced no video");
-        };
-        store
-            .engine
-            .apply_event(analyzer_app::AppEvent::FrameDecoded(rendered.summary()));
-        store.caches.entry(key.session_id).or_default().frame = Some(DisplayFrame::new(rendered));
+        display(&mut store, frame_id);
         let probe = store
             .active_decode_state()
             .unwrap()
@@ -248,25 +303,26 @@ mod tests {
         assert_eq!(probe.sample(point, component), Err(EvidenceError::Budget));
         assert!(probe.details(point).is_some());
 
-        let job = store.region_job(Some(point), component).unwrap();
-        assert!(store.region_job(Some(point), component).is_none());
+        let job = store.region_job(Some(point), component, 0).unwrap();
+        assert!(store.region_job(Some(point), component, 0).is_none());
         let target = job.target;
         store.region.finish(target, job.run());
         let sample = store
-            .active_region(point, component)
+            .active_region(point, component, 0)
             .unwrap()
             .as_ref()
             .unwrap();
+        let sample = &sample.sample;
         let output = sample
             .stages
             .last()
             .map_or(&sample.block.pre_filter, |stage| &stage.values);
         assert_eq!(output[sample.selected], 245);
-        assert!(store.region_job(Some(point), component).is_none());
-        assert!(store.active_region(point, Component::Cb).is_none());
-        let next = store.region_job(Some(point), Component::Cb).unwrap();
-        assert!(store.active_region(point, component).is_none());
-        assert!(store.region_job(None, component).is_none());
+        assert!(store.region_job(Some(point), component, 0).is_none());
+        assert!(store.active_region(point, Component::Cb, 0).is_none());
+        let next = store.region_job(Some(point), Component::Cb, 0).unwrap();
+        assert!(store.active_region(point, component, 0).is_none());
+        assert!(store.region_job(None, component, 0).is_none());
         assert!(next.stop.load(Ordering::Relaxed));
         assert!(next.run().is_err());
     }
@@ -284,11 +340,13 @@ mod tests {
             source: SourceId::allocate(),
             revision: 4,
             point: (3, 1),
+            depth: 0,
             component: Component::Y,
         };
         let mut view = Selection::default();
         for other in [
             Target { point: (4, 1), ..a },
+            Target { depth: 1, ..a },
             Target {
                 component: Component::Cr,
                 ..a

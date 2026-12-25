@@ -13,6 +13,8 @@ use analyzer_core::{
     AnalysisSession, CodecKind, FrameId, ReferenceError, SourceId, SubUnitId, TrackId,
 };
 
+pub mod regions;
+
 pub type Point = (u32, u32);
 pub const MAX_DEPTH: u8 = 3;
 
@@ -37,6 +39,8 @@ pub enum DependencyError {
     Reference,
     #[error("Missing picture index")]
     MissingPicture(FrameId),
+    #[error("Cannot verify the selected region sample ({reason:?})")]
+    Region { frame: FrameId, reason: Link },
     #[error("Missing owning slice")]
     MissingSlice(SubUnitId),
     #[error("{detail}")]
@@ -78,6 +82,9 @@ impl Diagnostic for DependencyError {
             Self::Damaged(id) => reason!("dependency.damaged", frame_id = id.0),
             Self::Reference(source) => source.diagnostic_or("dependency.reference"),
             Self::MissingPicture(id) => reason!("dependency.picture", frame_id = id.0),
+            Self::Region { frame, .. } => {
+                reason!("dependency.unverified_region", frame_id = frame.0)
+            }
             Self::MissingSlice(id) => reason!("dependency.slice", unit_id = id.0),
             Self::Reconstruction { frame, .. } => {
                 reason!("dependency.reconstruction", frame_id = frame.0)
@@ -201,6 +208,8 @@ pub enum ReadRole {
     /// A deblocking decision can depend on an entire lane or segment.
     Kernel,
     SaoNeighbor,
+    /// AV1 Filter Intra reads the previous group before the residual add.
+    PriorPrediction,
     Center,
 }
 
@@ -506,6 +515,19 @@ pub struct Limits {
     pub probes: usize,
 }
 
+impl Limits {
+    pub fn validate(self) -> DependencyResult<()> {
+        if !matches!(self.side, 1 | 2 | 4)
+            || self.depth > MAX_DEPTH
+            || !(1..=64).contains(&self.probes)
+            || !(1024..=1024 * 1024).contains(&self.bytes)
+        {
+            return Err(DependencyError::InvalidLimits(self));
+        }
+        Ok(())
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -526,7 +548,7 @@ pub struct Root {
 /// Stable node indices are local to this immutable recording snapshot. No
 /// source buffers, decoder pointers, filesystem paths or GOPs are retained.
 #[derive(Clone, Debug, Serialize)]
-pub struct DependencyGraph {
+pub struct DependencyGraph<N = Observation> {
     pub schema: &'static str,
     pub source_id: SourceId,
     pub revision: u64,
@@ -542,7 +564,18 @@ pub struct DependencyGraph {
     /// Single-input replay retains the lock and the chosen chain of inputs.
     pub focused: bool,
     pub roots: Vec<Root>,
-    pub nodes: Vec<Observation>,
+    pub nodes: Vec<N>,
+}
+
+fn source_name(session: &AnalysisSession) -> String {
+    session
+        .name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(160)
+        .collect()
 }
 
 impl DependencyGraph {
@@ -552,13 +585,7 @@ impl DependencyGraph {
         component: Component,
         limits: Limits,
     ) -> DependencyResult<Self> {
-        if !matches!(limits.side, 1 | 2 | 4)
-            || limits.depth > MAX_DEPTH
-            || !(1..=64).contains(&limits.probes)
-            || !(1024..=1024 * 1024).contains(&limits.bytes)
-        {
-            return Err(DependencyError::InvalidLimits(limits));
-        }
+        limits.validate()?;
         let frame = session
             .frame(trace.frame)
             .ok_or(DependencyError::MissingFrame(trace.frame))?;
@@ -610,14 +637,7 @@ impl DependencyGraph {
             schema: "yams.pixel-dependencies.v1",
             source_id: session.source_id,
             revision: session.revision,
-            source_name: session
-                .name
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(160)
-                .collect(),
+            source_name: source_name(session),
             source_bytes: session.source.len(),
             track: frame.track_id,
             codec: frame.codec.clone(),
@@ -632,11 +652,6 @@ impl DependencyGraph {
         };
         graph.json()?;
         Ok(graph)
-    }
-
-    pub fn belongs_to(&self, session: &AnalysisSession) -> bool {
-        self.source_id == session.source_id
-            && (self.revision == session.revision || session.extends_revision(self.revision))
     }
 
     /// Keep the requested sample's verified ancestry and the original lock.
@@ -704,6 +719,29 @@ impl DependencyGraph {
             }
         }
         Ok(graph)
+    }
+}
+
+impl<N: Serialize> DependencyGraph<N> {
+    pub fn belongs_to(&self, session: &AnalysisSession) -> bool {
+        self.source_id == session.source_id
+            && (self.revision == session.revision || session.extends_revision(self.revision))
+    }
+
+    /// A node and all its outgoing frontiers either fit together or leave
+    /// the last exportable graph intact.
+    pub fn try_push(&mut self, node: N) -> DependencyResult<Link> {
+        let index = self.nodes.len();
+        self.nodes.push(node);
+        let checked = self.fits_budget();
+        if !matches!(checked, Ok(true)) {
+            self.nodes.pop();
+        }
+        Ok(if checked? {
+            Link::Node(index)
+        } else {
+            Link::ByteLimit
+        })
     }
 
     fn encode(&self) -> DependencyResult<Vec<u8>> {

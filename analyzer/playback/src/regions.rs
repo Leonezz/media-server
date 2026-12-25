@@ -1,7 +1,10 @@
 //! Optional coding-region evidence. The provider owns the partition tree,
 //! reference storage, coordinate scales and order of reconstruction stages.
 //! Lookups only inspect the retained target. None of them may decode or seek.
-use analyzer_core::presentation::PictureId;
+use analyzer_core::{
+    AnalysisSession, SourceId,
+    presentation::{DecodeActionId, PictureId},
+};
 
 use crate::{
     dependencies::{Point, ReadRole, SampleRead},
@@ -9,7 +12,7 @@ use crate::{
     reconstruction::{Component, ReconstructionBlock},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Displacement {
     /// Signed numerator in native component samples.
     pub delta: [i32; 2],
@@ -96,7 +99,8 @@ pub struct SampleEvidence {
     pub stages: Vec<SampleStage>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EvidenceError {
     #[error("Point outside the picture")]
     OutsidePicture,
@@ -141,7 +145,44 @@ pub type RegionReplay = fn(
     &mut dyn FnMut() -> bool,
 ) -> Result<SampleEvidence, crate::PredictionError>;
 
+/// A producer may be hidden or have multiple display events. Only a map
+/// attached to a displayed picture has a trigger. Source sample positions
+/// are in native component coordinates, without display-only grain.
+#[derive(Clone, Copy)]
+pub struct RegionSource {
+    pub source_id: SourceId,
+    pub revision: u64,
+    pub picture: PictureId,
+    pub trigger: Option<DecodeActionId>,
+    pub bit_depth: u8,
+    pub replay: ProducerReplay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProducerCapture {
+    Samples,
+    Point { component: Component, at: Point },
+}
+
+/// Run only on a worker, on a private decoder timeline. A reference map is
+/// independent of any display or container event for the requested picture.
+pub type ProducerReplay = fn(
+    &AnalysisSession,
+    PictureId,
+    ProducerCapture,
+    &mut dyn FnMut() -> bool,
+) -> Result<crate::BlockMap, crate::PredictionError>;
+
 pub trait RegionProbe: Send + Sync {
+    fn dependency_source(&self) -> Option<RegionSource> {
+        None
+    }
+
+    /// First output sample belonging to a pre-filter component coordinate.
+    fn output_point(&self, _component: Component, at: Point) -> Option<Point> {
+        Some(at)
+    }
+
     /// Physical span of a verified coding decision in the owning unit.
     fn origin(&self, _point: Point) -> Option<crate::prediction::UnitOrigin> {
         None

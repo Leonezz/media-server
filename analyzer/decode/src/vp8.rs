@@ -13,14 +13,14 @@ use analyzer_playback::{
     PredictionError,
     dependencies::Point,
     reconstruction::Component as Channel,
-    regions::{PictureUse, PictureUses, RegionProbe, SampleEvidence},
+    regions::{PictureUse, PictureUses, ProducerCapture, RegionProbe, SampleEvidence},
 };
 use codec_vp8::decode::{CaptureMode, Component, Decoded, Decoder, FrameRequest, Picture};
 use wire_codec::WireDecodeWith;
 
 use crate::{
     errors::VideoIssue,
-    replay::{Display, Replay, ReplayGoal, Seek, start},
+    replay::{PictureTarget, Replay, ReplayGoal, Seek, start},
     video::{DecodePurpose, PictureDecoder},
 };
 
@@ -87,7 +87,7 @@ impl PictureDecoder for Vp8Decoder {
         blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, FrameError> {
         if matches!(purpose, DecodePurpose::Preview(Some(_))) {
-            Display::resolve(session, target.id, purpose)
+            PictureTarget::display(session, target.id, purpose)
                 .map_err(|e| e.at(target.id, "vp8.select"))?;
         }
         let output = self.advance(
@@ -112,12 +112,14 @@ enum Request {
     Display(DecodePurpose),
     References,
     Point(Point),
+    Producer(ProducerCapture),
 }
 
 enum Output {
     None,
     Display(DecodedVideoFrame),
     Usage(PictureUse),
+    Producer(BlockMap),
     Point(Arc<Picture>, Box<Observation>),
 }
 
@@ -151,7 +153,9 @@ impl Vp8Decoder {
             target,
             observe_from: target.id,
             goal: ReplayGoal::Picture(match request {
-                Request::References | Request::Point(..) => DecodePurpose::Analysis,
+                Request::References | Request::Point(..) | Request::Producer(_) => {
+                    DecodePurpose::Analysis
+                }
                 Request::Display(purpose) => purpose,
             }),
         };
@@ -197,6 +201,16 @@ impl Vp8Decoder {
                 CaptureMode::Blocks
             }
             Some(Request::Point((x, y))) if action.display.is_some() => CaptureMode::Point(x, y),
+            Some(Request::Producer(ProducerCapture::Samples)) => CaptureMode::Samples,
+            Some(Request::Producer(ProducerCapture::Point { component, at })) => {
+                let (x, y) = analyzer_playback::PlaneLayout::Yuv420
+                    .sampling(component)
+                    .ok_or("Missing VP8 component")?;
+                CaptureMode::Point(
+                    at.0.checked_mul(1 << x).ok_or("VP8 column overflow")?,
+                    at.1.checked_mul(1 << y).ok_or("VP8 row overflow")?,
+                )
+            }
             _ => CaptureMode::None,
         };
         let bytes = s.source.slice_bytes(unit.byte_range.clone())?;
@@ -229,18 +243,27 @@ impl Vp8Decoder {
                 references,
             }));
         }
-        let (Some(pixels), Some(request), Some(_)) = (decoded.picture, selected, action.display)
-        else {
-            return Ok(Output::None);
-        };
         let observation = decoded.inspection.map(|inspection| Observation {
             source_id: s.source_id,
             revision: s.revision,
             unit: unit.id,
+            trigger: action
+                .display
+                .filter(|_| !matches!(selected, Some(Request::Producer(_))))
+                .map(|_| action.id),
             picture,
             references: decoded.references,
             inspection,
         });
+        if matches!(selected, Some(Request::Producer(_))) {
+            return Ok(Output::Producer(BlockMap::new(
+                observation.ok_or("Missing VP8 producer observation")?,
+            )));
+        }
+        let (Some(pixels), Some(request), Some(_)) = (decoded.picture, selected, action.display)
+        else {
+            return Ok(Output::None);
+        };
         if matches!(request, Request::Point(_)) {
             let point = observation.ok_or("Missing selected VP8 sample")?;
             return Ok(Output::Point(pixels, Box::new(point)));
@@ -279,6 +302,32 @@ fn display(
 
 // A point lookup always uses an isolated, bounded cursor. The preview
 // retains no decoder or task, and a failed replay cannot advance playback.
+fn replay_producer(
+    session: &AnalysisSession,
+    picture: PictureId,
+    request: ProducerCapture,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<BlockMap, PredictionError> {
+    let (record, _) = crate::replay::region::producer(session, picture)?;
+    let output = Vp8Decoder::default().advance(
+        session,
+        record,
+        Request::Producer(request),
+        cancelled,
+        &mut None,
+    )?;
+    match output {
+        Output::Producer(map)
+            if map
+                .native::<Observation>()
+                .is_some_and(|probe| probe.picture == picture) =>
+        {
+            Ok(map)
+        }
+        _ => Err("Missing VP8 producer".into()),
+    }
+}
+
 fn replay_point(
     session: &AnalysisSession,
     frame: FrameId,

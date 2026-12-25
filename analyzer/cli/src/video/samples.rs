@@ -56,32 +56,45 @@ pub(super) fn probe(
     };
     if let Some(region) = blocks.regions() {
         report.data["origin"] = json!(region.origin(point));
-        let sample = match region.sample(point, component) {
-            Ok(sample) => sample,
-            Err(EvidenceError::NotCaptured | EvidenceError::Budget)
-                if region.sample_replay().is_some() =>
-            {
-                let replay = region
-                    .sample_replay()
-                    .ok_or(ProbeError::Unavailable("no single-sample replay"))?;
-                match replay(s, target.record, frame, point, component, &mut || false) {
-                    Err(analyzer_playback::PredictionError::Evidence(error)) => {
-                        report.partial(json!({"code":reason(error)}));
-                        return Ok(());
-                    }
-                    result => result?,
-                }
-            }
-            Err(error) => {
+        let limits = (q.operation == Operation::Trace).then_some(Limits {
+            depth,
+            ..Limits::default()
+        });
+        let result = analyzer_runtime::dependencies::probe_region(
+            s,
+            target.record,
+            frame,
+            analyzer_playback::prediction::TracePoint {
+                visible: point,
+                component,
+            },
+            limits,
+            || false,
+        );
+        let trace = match result {
+            Err(analyzer_playback::PredictionError::Evidence(error)) => {
                 report.partial(json!({"code":reason(error)}));
                 return Ok(());
             }
+            result => result?,
         };
-        if let Some(error) = sample.input_error {
+        if let Some(error) = trace.sample.input_error {
             report.partial(json!({"code":reason(error)}));
         }
-        report.data["native"] = native_sample(&sample, frame.source_bit_depth());
-        if depth > 0 {
+        report.data["native"] = native_sample(&trace.sample, frame.source_bit_depth());
+        if let Some(graph) = trace.graph {
+            let graph = graph?;
+            if graph.nodes.iter().any(|n| {
+                n.issue.is_some()
+                    || n.operations
+                        .iter()
+                        .flat_map(|op| &op.edges)
+                        .any(|edge| edge.link.incomplete() && edge.link != Link::DepthLimit)
+            }) {
+                report.partial(json!({"code":"incomplete_dependencies"}));
+            }
+            report.data["graph"] = serde_json::from_slice(&graph.json()?)?;
+        } else if depth > 0 {
             report.partial(
                 json!({"code":"not_implemented","operation":"recursive_trace","available_depth":0}),
             );

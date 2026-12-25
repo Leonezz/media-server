@@ -12,7 +12,7 @@ fn candidate_slots_are_queryable_without_decoding() {
         let vp9 = report(&["capabilities", "--codec", "vp9"]);
         let probes = &vp9["data"]["codecs"][0]["video"];
         assert_eq!(probes["motion_model"], "picture_slots");
-        assert_eq!(probes["max_trace_depth"], 0);
+        assert_eq!(probes["max_trace_depth"], 3);
     }
     #[cfg(not(feature = "deep-analysis"))]
     assert_eq!(video["frame"], "not_built");
@@ -279,10 +279,13 @@ fn native_pixel_trace_and_cropped_partitions_are_bounded() {
             "1",
             "--require-complete",
         ],
-        5,
+        0,
     );
     assert_eq!(direct["data"]["native"]["stages"][0]["name"], "CDEF");
-    assert_eq!(direct["diagnostics"][0]["available_depth"], 0);
+    assert_eq!(
+        direct["data"]["graph"]["schema"],
+        "yams.region-dependencies.v1"
+    );
 }
 
 #[cfg(feature = "deep-analysis")]
@@ -527,4 +530,38 @@ fn a_sample_above_the_full_recording_limit_is_still_verifiable() {
     let native = &result["data"]["native"];
     assert_eq!(native["pre_filter"], 128);
     assert!(native["stages"].as_array().is_some_and(|s| !s.is_empty()));
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn region_dependencies_use_hidden_producers_and_preserve_native_values() {
+    let trace = report(&[
+        "video",
+        "trace",
+        VP9,
+        "--record",
+        "1",
+        "--xy",
+        "80,64",
+        "--depth",
+        "1",
+        "--require-complete",
+    ]);
+    let graph = &trace["data"]["graph"];
+    let nodes = &graph["nodes"];
+    assert_eq!(nodes[0]["address"]["picture"], 2);
+    assert_eq!(nodes[0]["value"], 88);
+    assert_eq!(nodes[0]["predictor"], 114);
+    assert_eq!(nodes[0]["residual"], -26);
+    for (i, picture, record, at, value) in [(0, 0, 0, [80, 62], 122), (1, 1, 1, [80, 66], 106)] {
+        let edge = &nodes[0]["operations"][i]["edges"][0];
+        let source = &nodes[edge["link"]["node"].as_u64().unwrap() as usize];
+        assert_eq!(source["address"]["picture"], picture);
+        assert_eq!(source["record"], record);
+        assert_eq!(source["address"]["stage"], "reference");
+        assert_eq!(source["address"]["at"], json!(at));
+        assert_eq!(source["value"], value);
+        assert_eq!(edge["value"], value);
+    }
+    assert_eq!(nodes[0]["origin"], trace["data"]["origin"]);
 }

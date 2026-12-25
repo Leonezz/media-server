@@ -43,6 +43,7 @@ struct Target {
     action: Option<DecodeActionId>,
     point: Point,
     component: Component,
+    depth: u8,
 }
 
 impl Target {
@@ -148,10 +149,35 @@ impl Replay {
             action: tab.decode_action,
             point,
             component,
+            depth: 0,
         };
         self.target = Some(target);
         self.visible = true;
         self.result = None;
+        self.pending = Some(Request {
+            target,
+            session: Arc::clone(&tab.session),
+            picture: picture.clone(),
+        });
+    }
+
+    pub(super) fn cycle_depth(&mut self, tab: &SessionState, picture: &DecodedPicture) {
+        let Some(mut target) = self.target.filter(|_| self.visible) else {
+            return;
+        };
+        if !picture
+            .state
+            .frame()
+            .and_then(|f| f.blocks.as_ref())
+            .and_then(|b| b.regions())
+            .is_some_and(|probe| probe.dependency_source().is_some())
+        {
+            return;
+        }
+        self.clear();
+        target.depth = (target.depth + 1) % (analyzer_playback::dependencies::MAX_DEPTH + 1);
+        self.visible = true;
+        self.target = Some(target);
         self.pending = Some(Request {
             target,
             session: Arc::clone(&tab.session),

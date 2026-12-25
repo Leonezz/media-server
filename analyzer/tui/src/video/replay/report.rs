@@ -6,11 +6,11 @@ use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph}
 use analyzer_app::{AppCommand, DecisionLink, SessionState, VideoComparison, project_prediction};
 use analyzer_core::{AnalysisSession, FrameId};
 use analyzer_playback::{
-    DecodeState, PredictionError,
+    DecodeState,
     dependencies::{DependencyError, InputKind, Observation, Stage},
     prediction::{PredictionTrace, UnitOrigin},
     reconstruction::Component,
-    regions::{EvidenceError, SampleEvidence},
+    regions::SampleEvidence,
 };
 
 use super::super::{probe, references::Link};
@@ -58,20 +58,32 @@ pub(super) fn read(request: Request, cancelled: impl Fn() -> bool) -> Outcome {
         ACCENT,
     );
     if let Some(region) = map.regions() {
-        if region.plane_layout() != frame.layout() {
-            return Err("Plane mapping unverified".into());
-        }
-        let sample = match region.sample(point, component) {
-            Ok(sample) => sample,
-            Err(EvidenceError::Budget | EvidenceError::NotCaptured)
-                if region.sample_replay().is_some() =>
-            {
-                picture.replay_region(&session, point, component, cancelled)?
-            }
-            Err(error) => return Err(PredictionError::Unavailable(probe::reason(error))),
-        };
+        let trace = picture.probe_region(&session, point, component, target.depth, cancelled)?;
         report.origin = region.origin(point);
-        report.region(&sample, frame.source_bit_depth());
+        if region.dependency_source().is_some() {
+            report.add(
+                format!("Trace depth {} · d change depth", target.depth),
+                DIM,
+            );
+        }
+        if let Some(graph) = trace.graph {
+            match graph {
+                Ok(graph) => {
+                    let projection = analyzer_app::project_region_dependencies(&graph);
+                    for message in projection.notices {
+                        report.add(message, WARNING);
+                    }
+                    for step in projection.steps {
+                        report.link(
+                            format!("P{} · {} · {}", step.picture.0, step.sample, step.detail),
+                            Link::Picture(step.picture),
+                        );
+                    }
+                }
+                Err(error) => report.add(clean(&error.to_string()), WARNING),
+            }
+        }
+        report.region(&trace.sample, frame.source_bit_depth());
     } else {
         let trace = picture.trace_prediction(
             &session,
