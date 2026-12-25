@@ -9,8 +9,8 @@ use stream_center::{
     events::PublicationKey,
 };
 use stream_relay::{
-    ControlError, DemandCoordinator, DemandError, Direction, JobMonitor, JobPhase, PlanError,
-    RelayHandle, RelayService,
+    ControlError, DemandCoordinator, DemandError, DemandLease, Direction, JobMonitor, JobPhase,
+    PlanError, RelayHandle, RelayService,
 };
 use stream_types::{StreamIdentifier, TrackSelection};
 use tokio::time::Instant;
@@ -28,16 +28,22 @@ pub fn relay_playback(service: &RelayService) -> Playback {
 
 struct Sources(DemandCoordinator);
 
+fn source_lease(lease: DemandLease) -> SourceLease {
+    let tracks = lease.tracks().cloned();
+    let source = SourceLease::new(lease.key().clone(), lease);
+    match tracks {
+        Some(tracks) => source.with_tracks(tracks),
+        None => source,
+    }
+}
+
 impl SourceProvider for Sources {
     fn is_mapped(&self, stream: &StreamIdentifier) -> bool {
         self.0.is_mapped(stream)
     }
 
     fn retain(&self, key: &PublicationKey) -> StreamCenterResult<Option<SourceLease>> {
-        Ok(self
-            .0
-            .retain(key)?
-            .map(|lease| SourceLease::new(key.clone(), lease)))
+        Ok(self.0.retain(key)?.map(source_lease))
     }
 
     fn acquire<'a>(
@@ -53,7 +59,7 @@ impl SourceProvider for Sources {
             let lease = result.ctx(StreamCenterError::Source, |error| {
                 frame!("relay.acquire").with_reason(error.diagnostic())
             })?;
-            Ok(lease.map(|lease| SourceLease::new(lease.key().clone(), lease)))
+            Ok(lease.map(source_lease))
         })
     }
 }

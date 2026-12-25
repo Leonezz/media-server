@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use stream_center::{
     errors::StreamCenterError,
-    events::{PublicationId, PublicationKey},
+    events::{PublicationId, PublicationKey, PublicationTracks},
     stream_center::StreamCenterHandle,
 };
 use stream_types::{StreamIdentifier, TrackSelection};
@@ -127,6 +127,7 @@ impl DemandCoordinator {
             usage.retain(key.id);
             result = Ok(Some(DemandLease {
                 key: key.clone(),
+                tracks: view.tracks.clone(),
                 _interest: Some(Interest {
                     owner: route.demand.clone(),
                     generation: Some(key.id),
@@ -170,6 +171,7 @@ impl Route {
         match center.describe(stream).await {
             Ok(local) => Ok(Some(DemandLease {
                 key: local.key(),
+                tracks: None,
                 _interest: None,
             })),
             Err(StreamCenterError::StreamNotFound(_)) => Ok(None),
@@ -295,6 +297,7 @@ impl Route {
                                         stream_id: stream.clone(),
                                         id,
                                     },
+                                    tracks: Some(observer),
                                     _interest: Some(interest),
                                 });
                             }
@@ -329,10 +332,17 @@ impl Route {
 #[must_use = "keep the lease until the consumer has released this generation"]
 pub struct DemandLease {
     key: PublicationKey,
+    tracks: Option<PublicationTracks>,
     _interest: Option<Interest>,
 }
 
 impl DemandLease {
+    /// A shared consumer can wait for more tracks on this generation only.
+    /// Ordinary local publishers retain their existing admission semantics.
+    pub fn tracks(&self) -> Option<&PublicationTracks> {
+        self.tracks.as_ref()
+    }
+
     pub fn key(&self) -> &PublicationKey {
         &self.key
     }

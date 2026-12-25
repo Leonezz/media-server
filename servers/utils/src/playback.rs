@@ -9,7 +9,9 @@ use std::{
 
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
-    events::{PublicationKey, StreamDescription, SubscribeRequest, Subscription},
+    events::{
+        PublicationKey, PublicationTracks, StreamDescription, SubscribeRequest, Subscription,
+    },
     stream_center::StreamCenterHandle,
     stream_source::PlayProtocol,
 };
@@ -42,6 +44,7 @@ pub trait SourceProvider: Send + Sync {
 #[must_use = "retain the source until the live consumer releases its subscription"]
 pub struct SourceLease {
     key: PublicationKey,
+    tracks: Option<PublicationTracks>,
     owner: Box<dyn Send + Sync>,
 }
 
@@ -49,8 +52,20 @@ impl SourceLease {
     pub fn new(key: PublicationKey, owner: impl Send + Sync + 'static) -> Self {
         Self {
             key,
+            tracks: None,
             owner: Box::new(owner),
         }
+    }
+
+    /// A provider may expose sample readiness for multiple consumers sharing
+    /// its reservation. The observer must belong to this exact publication.
+    pub fn with_tracks(mut self, tracks: PublicationTracks) -> Self {
+        self.tracks = Some(tracks);
+        self
+    }
+
+    pub fn tracks(&self) -> Option<&PublicationTracks> {
+        self.tracks.as_ref()
     }
 
     pub fn key(&self) -> &PublicationKey {

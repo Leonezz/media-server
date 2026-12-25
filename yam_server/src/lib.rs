@@ -375,7 +375,9 @@ impl Application {
             startup.spawn(
                 &mut app.protocols,
                 "MoQ",
-                server.run_until(app.stop_protocols.clone()),
+                server
+                    .with_playback(playback.clone())
+                    .run_until(app.stop_protocols.clone()),
             );
         }
         if let Some(server) = webrtc {
