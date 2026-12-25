@@ -56,8 +56,8 @@ pub use registry::RelayService;
 pub struct JobMonitor {
     /// Changes when the job is recreated or explicitly restarted, not on retries.
     pub revision: Uuid,
-    /// Configured jobs can be stopped but only runtime jobs can be deleted.
-    pub managed: bool,
+    /// Only runtime jobs have a public template ID and can be deleted.
+    pub template: Option<String>,
     pub id: String,
     pub local: StreamIdentifier,
     pub direction: Direction,
@@ -72,18 +72,38 @@ impl JobMonitor {
         self.status.borrow().clone()
     }
 
+    /// Each monitor follows exactly one revision. A terminal snapshot remains
+    /// readable while the registry holds the route for a possible restart.
     pub async fn wait_for(
         &mut self,
         mut ready: impl FnMut(&JobStatus) -> bool,
-    ) -> Result<JobStatus, watch::error::RecvError> {
+    ) -> Result<JobStatus, JobWaitError> {
         loop {
             let status = self.status.borrow_and_update().clone();
             if ready(&status) {
                 return Ok(status);
             }
+            if matches!(status.phase, JobPhase::Stopped | JobPhase::Failed) {
+                return Err(JobWaitError::Terminated(status.phase));
+            }
             self.status.changed().await?;
         }
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum JobWaitError {
+    #[error("relay revision ended in {0:?} before the requested state")]
+    Terminated(JobPhase),
+    #[error("relay status owner closed")]
+    Closed(#[from] watch::error::RecvError),
+}
+
+// Only the registry publishes a terminal phase, after observing the join.
+enum WorkerExit {
+    Stopped,
+    Failed(&'static str),
+    Unconfirmed(Box<RelayError>),
 }
 
 #[derive(thiserror::Error)]
@@ -140,7 +160,7 @@ impl Job {
         };
         JobMonitor {
             revision: self.revision,
-            managed: self.template.is_some(),
+            template: self.template.clone(),
             id: self.id.clone(),
             local: self.transfer.local().clone(),
             direction,
@@ -149,11 +169,7 @@ impl Job {
         }
     }
 
-    async fn run(
-        &self,
-        center: &StreamCenterHandle,
-        stop: &CancellationToken,
-    ) -> Result<(), ServiceError> {
+    async fn run(&self, center: &StreamCenterHandle, stop: &CancellationToken) -> WorkerExit {
         let mut backoff = Backoff::default();
         while !stop.is_cancelled() {
             let mut attempt = Attempt::monitored(&self.status);
@@ -176,11 +192,6 @@ impl Job {
                 Ok(_) => None,
                 Err(error) if error.retryable() => Some(error),
                 Err(error) => {
-                    let code = status_code(&error, "relay.failed");
-                    self.status.send_modify(|s| {
-                        s.last_error = Some(code);
-                        s.phase = JobPhase::Failed;
-                    });
                     log_failure!(
                         ERROR,
                         "relay.run",
@@ -194,11 +205,10 @@ impl Job {
                     return match error {
                         RelayError::Close(_)
                         | RelayError::CloseTimeout(_)
-                        | RelayError::Unconfirmed { .. } => Err(ServiceError::Release {
-                            job_id: self.id.clone(),
-                            source: Box::new(error),
-                        }),
-                        _ => Ok(()),
+                        | RelayError::Unconfirmed { .. } => {
+                            WorkerExit::Unconfirmed(Box::new(error))
+                        }
+                        _ => WorkerExit::Failed(status_code(&error, "relay.failed")),
                     };
                 }
             };
@@ -235,11 +245,7 @@ impl Job {
                 _ = sleep_until(until) => {}
             }
         }
-        self.status.send_modify(|s| {
-            s.phase = JobPhase::Stopped;
-            s.retry_at = None;
-        });
-        Ok(())
+        WorkerExit::Stopped
     }
 }
 
@@ -254,7 +260,7 @@ mod tests {
         let (tx, rx) = watch::channel(JobStatus::default());
         let mut watcher = JobMonitor {
             revision: Uuid::now_v7(),
-            managed: false,
+            template: None,
             id: "camera".into(),
             local: StreamIdentifier::new("live".into(), "camera".into()).unwrap(),
             direction: Direction::Pull,

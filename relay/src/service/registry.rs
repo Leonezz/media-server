@@ -12,8 +12,9 @@ use uuid::Uuid;
 use yams_diagnostics::{Diagnostic, log_failure};
 
 use super::{
-    ControlError, Job, JobMonitor, JobPhase, JobStatus, RelayHandle, ServiceError,
+    ControlError, Job, JobMonitor, JobPhase, JobStatus, RelayHandle, ServiceError, WorkerExit,
     control::{Command, Mutation, Response},
+    status_code,
 };
 use crate::{Activation, RelayPlan, Transfer};
 
@@ -72,8 +73,8 @@ impl Entry {
     }
 }
 
-type Workers = JoinSet<Result<(), ServiceError>>;
-type Exit = Result<(Id, Result<(), ServiceError>), JoinError>;
+type Workers = JoinSet<WorkerExit>;
+type Exit = Result<(Id, WorkerExit), JoinError>;
 
 pub struct RelayService {
     center: StreamCenterHandle,
@@ -272,14 +273,17 @@ impl RelayService {
             .position(|e| e.owns(task))
             .expect("registered relay worker");
         let entry = &mut self.entries[i];
-        let result = match exit {
-            Ok((_, result)) => result,
+        let (failure, result) = match exit {
+            Ok((_, WorkerExit::Stopped)) => (None, Ok(())),
+            Ok((_, WorkerExit::Failed(code))) => (Some(code), Ok(())),
+            Ok((_, WorkerExit::Unconfirmed(source))) => (
+                Some(status_code(&source, "relay.failed")),
+                Err(ServiceError::Release {
+                    job_id: entry.job.id.clone(),
+                    source,
+                }),
+            ),
             Err(source) => {
-                entry.job.status.send_modify(|s| {
-                    s.phase = JobPhase::Failed;
-                    s.last_error = Some("relay.worker_exit");
-                    s.retry_at = None;
-                });
                 let error = ServiceError::Worker {
                     job_id: entry.job.id.clone(),
                     source,
@@ -293,7 +297,7 @@ impl RelayService {
                     job_id = entry.job.id.as_str(),
                     revision = tracing::field::display(entry.job.revision)
                 );
-                Err(error)
+                (Some("relay.worker_exit"), Err(error))
             }
         };
         let next = if result.is_ok() {
@@ -301,9 +305,19 @@ impl RelayService {
         } else {
             State::Unconfirmed
         };
+        let previous = std::mem::replace(&mut entry.state, next);
+        entry.job.status.send_modify(|status| {
+            status.retry_at = None;
+            if let Some(code) = failure {
+                status.last_error = Some(code);
+                status.phase = JobPhase::Failed;
+            } else {
+                status.phase = JobPhase::Stopped;
+            }
+        });
         if let State::Closing {
             delete, replies, ..
-        } = std::mem::replace(&mut entry.state, next)
+        } = previous
         {
             let monitor = entry.job.monitor();
             if delete && result.is_ok() {
@@ -319,5 +333,55 @@ impl RelayService {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Pull, RelayError};
+    use stream_center::{errors::StreamCenterError, stream_center::StreamCenter};
+    use stream_types::StreamIdentifier;
+    use tokio::time::Duration;
+
+    #[tokio::test]
+    async fn unconfirmed_exit_publishes_failure_only_with_restart_quarantined() {
+        let local = StreamIdentifier::new("live".into(), "edge".into()).unwrap();
+        let pull = Pull::try_new("rtmp://localhost/live/input", local).unwrap();
+        let plan = RelayPlan::try_new(vec![("edge".into(), Transfer::Pull(pull))]).unwrap();
+        let mut owner = RelayService::new(StreamCenter::new().handle(), plan);
+        let handle = owner.handle();
+        let monitor = handle.watch("edge").unwrap();
+        let stop = CancellationToken::new();
+        let task = owner
+            .workers
+            .spawn(async {
+                WorkerExit::Unconfirmed(Box::new(RelayError::Close(StreamCenterError::Closed)))
+            })
+            .id();
+        owner.entries[0].state = State::Running {
+            task,
+            stop: stop.clone(),
+        };
+        let exit = owner.workers.join_next_with_id().await.unwrap();
+        assert_ne!(monitor.snapshot().phase, JobPhase::Failed);
+        assert!(matches!(
+            owner.complete(exit),
+            Err(ServiceError::Release { .. })
+        ));
+        assert_eq!(monitor.snapshot().phase, JobPhase::Failed);
+        let (reply, ()) = tokio::join!(
+            handle.start(
+                "edge",
+                monitor.revision,
+                Instant::now() + Duration::from_secs(1)
+            ),
+            async {
+                let command = owner.commands.recv().await.unwrap();
+                owner.apply(command, &stop);
+            }
+        );
+        assert!(matches!(reply, Err(ControlError::Unconfirmed)));
+        assert!(owner.workers.is_empty());
     }
 }
