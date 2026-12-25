@@ -2,11 +2,16 @@
 //! reader, syntax, presentation timeline and preview requirements. There
 //! is no process-wide registration or decoder dependency.
 mod av1;
+mod color;
+pub use color::{av1_signal, h26x_signal, indexed_video_color, prores_signal, vp9_signal};
+pub use prores::{indexed_prores_header, prores_framing};
+pub use vp::Vp9Restart;
 mod demuxed;
 pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};
 mod nal;
+mod prores;
 pub(crate) use nal::NAL_WATCHES;
-pub use nal::{AvcUnit, avc_units, supports_avc_preview_format};
+pub use nal::{AvcUnit, avc_units};
 #[cfg(test)]
 mod tests;
 mod vp;
@@ -33,7 +38,8 @@ type Mount = fn(
     &mut SyntaxTree,
 ) -> Option<String>;
 
-/// A stand-alone NAL and a length-prefixed sample have different grammars.
+/// An elementary unit without a length prefix and an enveloped sample
+/// have different grammars, even with the same underlying codec.
 /// Missing width in a declared sample must not imply a four-byte prefix.
 #[derive(Clone, Copy)]
 pub(crate) enum Framing {
@@ -92,7 +98,8 @@ impl Syntax {
 #[derive(Debug)]
 pub(crate) struct Binding {
     pub codec: CodecKind,
-    pub common: VideoCodecCommon,
+    /// Only codecs carried by the streaming adapters have a common ID.
+    pub common: Option<VideoCodecCommon>,
     install: fn(&mut TrackAnalyzers, CodecId) -> Result<(), RegistrationError>,
     create: fn() -> Box<dyn AccessUnits>,
     limit: fn(&VideoConfig) -> Option<TrackCapabilityReason>,
@@ -101,7 +108,7 @@ pub(crate) struct Binding {
     unit: fn(SubUnitKind) -> Option<UnitProfile>,
     pub roots: &'static [&'static str],
     pub sample: fn(Bytes, Framing, &VideoParameters) -> Trace,
-    pub contextual: fn(&SyntaxNode, &[u8]) -> Option<SubUnitKind>,
+    pub contextual: fn(&SyntaxNode, &SyntaxNode, &[u8]) -> Option<SubUnitKind>,
     pub mount: Option<Mount>,
 }
 
@@ -124,7 +131,7 @@ impl Binding {
         let Some(Encoded::VideoConfig { config, .. }) = config else {
             return None;
         };
-        if VideoCodecCommon::from(config.as_ref()) != self.common {
+        if Some(VideoCodecCommon::from(config.as_ref())) != self.common {
             return Some(TrackCapabilityReason::InvalidDecoderConfig {
                 code: "incompatible_video_config".into(),
             });
@@ -143,7 +150,14 @@ impl Binding {
 pub(crate) struct Bindings(&'static [Binding]);
 impl Default for Bindings {
     fn default() -> Self {
-        static BUILTINS: &[Binding] = &[nal::AVC, nal::HEVC, vp::VP8, vp::VP9, av1::AV1];
+        static BUILTINS: &[Binding] = &[
+            nal::AVC,
+            nal::HEVC,
+            vp::VP8,
+            vp::VP9,
+            av1::AV1,
+            prores::PRORES,
+        ];
         Self(BUILTINS)
     }
 }
@@ -160,7 +174,7 @@ impl Bindings {
             (b.install)(&mut candidate, b.id())?;
             if let Some(prior) = self.0[..index]
                 .iter()
-                .find(|other| other.common == b.common)
+                .find(|other| b.common.is_some() && other.common == b.common)
             {
                 return Err(RegistrationError::DuplicateInput {
                     first: prior.id(),
@@ -176,10 +190,13 @@ impl Bindings {
         self.0.iter().find(|b| b.id() == id)
     }
     pub fn identify(self, common: VideoCodecCommon) -> CodecKind {
-        self.0.iter().find(|b| b.common == common).map_or_else(
-            || CodecKind::Unknown(common.get_codec_name().to_owned()),
-            |b| b.codec.clone(),
-        )
+        self.0
+            .iter()
+            .find(|b| b.common == Some(common))
+            .map_or_else(
+                || CodecKind::Unknown(common.get_codec_name().to_owned()),
+                |b| b.codec.clone(),
+            )
     }
     pub fn from_session(s: &crate::AnalysisSession) -> Self {
         s.builtin()
@@ -199,8 +216,15 @@ impl Bindings {
     pub fn unit(self, kind: SubUnitKind) -> Option<UnitProfile> {
         self.0.iter().find_map(|b| (b.unit)(kind))
     }
-    pub fn contextual(self, node: &SyntaxNode, enclosing: &[u8]) -> Option<SubUnitKind> {
-        self.0.iter().find_map(|b| (b.contextual)(node, enclosing))
+    pub fn contextual(
+        self,
+        root: &SyntaxNode,
+        node: &SyntaxNode,
+        enclosing: &[u8],
+    ) -> Option<SubUnitKind> {
+        self.0
+            .iter()
+            .find_map(|b| (b.contextual)(root, node, enclosing))
     }
 }
 
@@ -237,6 +261,7 @@ pub(crate) struct Outcome {
     pub damaged: bool,
     pub dimensions: Option<(u32, u32)>,
     pub length_size: Option<u8>,
+    pub preview_limit: Option<TrackCapabilityReason>,
 }
 impl Outcome {
     fn new(kind: FrameKind, damaged: bool) -> Self {
@@ -245,6 +270,7 @@ impl Outcome {
             damaged,
             dimensions: None,
             length_size: None,
+            preview_limit: None,
         }
     }
 }

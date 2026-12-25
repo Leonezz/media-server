@@ -697,6 +697,29 @@ mod tests {
     }
 
     #[test]
+    fn fractional_transaction_does_not_select_a_nearby_pending_reply() {
+        let mut writer = crate::chunk::writer::Writer::new();
+        writer.write_call_response(false, 7.25, None, None).unwrap();
+        let wire = writer.take_bytes();
+        let pending = HashMap::from([(7, RtmpS2CCommandsType::CreateStream)]);
+        for capture in [false, true] {
+            let step = Reader::new()
+                .read_s2c_step(&mut wire.clone(), &pending, capture)
+                .unwrap()
+                .unwrap();
+            let (message, raw) = step.completed.unwrap();
+            assert_eq!(raw.is_some(), capture);
+            let RtmpChunkMessageBody::RtmpUserMessage(body) = message.chunk_message_body else {
+                panic!("expected AMF command");
+            };
+            assert!(
+                matches!(*body, RtmpUserMessageBody::S2Command(RtmpS2CCommands::Call(reply))
+                if reply.transaction_id == 7.25)
+            );
+        }
+    }
+
+    #[test]
     fn partial_tcp_reads_and_type3_continuations_preserve_exact_timestamp() {
         let mut reader = Reader::new();
         reader.set_chunk_size(ChunkSize::try_from(4096).unwrap());

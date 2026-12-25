@@ -78,6 +78,12 @@ pub(super) fn render(
         warning = frame.is_corrupted || frame.is_error_propagated;
         if matches!(tab.stage_data, StageDataKind::Video { .. }) {
             match store.comparison_picture(tab) {
+                Some((_, DecodeState::Undecodable { missing_prereq, .. }, Some(surface))) => {
+                    image = Some(surface);
+                    details.push_str(" · ");
+                    details.push_str(&t!("preview_display_only"));
+                    missing_prereq.to_string()
+                }
                 Some((_, DecodeState::Undecodable { missing_prereq, .. }, _)) => {
                     warning = true;
                     missing_prereq.to_string()

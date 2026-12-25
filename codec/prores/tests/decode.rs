@@ -1,0 +1,348 @@
+#![cfg(feature = "decode")]
+use bytes::Bytes;
+use codec_prores::{
+    Alpha, Field, ProResError,
+    decode::{AlphaLayout, AlphaSamples, BlockLayout, Coefficients, ColorPlane, decode},
+};
+use wire_codec::{BitHit, BitPos, SyntaxTree, SyntaxValue, WireDecodeWith, WireInspectWith};
+
+// A default-matrix, one-macroblock 4:2:2 picture. The entropy partitions
+// consist solely of 100000 (DC 0), 1000 (delta 0), and any remaining
+// delta zeros (1). No encoder or decoder is needed to construct it.
+const FLAT: &[u8] = &[
+    0, 0, 0, 50, b'i', b'c', b'p', b'f', 0, 20, 0, 0, b't', b'e', b's', b't', 0, 16, 0, 16, 0x80,
+    0x13, 1, 1, 1, 0, 0, 0, 0x40, 0, 0, 0, 22, 0, 1, 0x30, 0, 12, 0x30, 5, 0, 2, 0, 2, 0x82, 0x30,
+    0x82, 0, 0x82, 0,
+];
+
+fn cover(tree: &SyntaxTree, bits: u64) {
+    assert!(tree.diagnostics.is_empty(), "{tree}");
+    assert_eq!(tree.root().unwrap().span.wire_bits(), bits);
+    for parent in &tree.nodes {
+        let mut pos = parent.span.start;
+        let mut children = tree
+            .nodes
+            .iter()
+            .filter(|c| c.parent == Some(parent.id))
+            .peekable();
+        if children.peek().is_none() {
+            continue;
+        }
+        for ch in children {
+            assert_eq!(ch.span.start, pos);
+            pos = ch.span.end;
+        }
+        assert_eq!(pos, parent.span.end);
+    }
+}
+
+fn check(tree: &SyntaxTree, path: &str, bit: usize, len: u64, value: u64) {
+    let n = tree
+        .find_by_path(path)
+        .unwrap_or_else(|| panic!("{path} {tree}"));
+    assert_eq!(n.value, SyntaxValue::UInt(value));
+    assert_eq!(n.span.start, BitPos::from_total_bits(0, bit));
+    assert_eq!(n.span.wire_bits(), len);
+    assert_eq!(tree.node_at_bit(n.span.start), BitHit::Node(n.id));
+}
+
+#[test]
+fn ramp_and_scan_order_are_in_the_entropy_partition() {
+    // After the four DCs, one zero-length run, level 1 and negative sign.
+    let raw = [0x82, 0x3e, 0, 0, 0];
+    for (field, index) in [(Field::Progressive, 1), (Field::Bottom, 8)] {
+        let ctx = BlockLayout { field, blocks: 4 };
+        let r = Coefficients::inspect_slice_with(&raw, ctx);
+        let v = r.parsed.unwrap();
+        assert_eq!(v, Coefficients::decode_with_exact(&raw[..], ctx).unwrap());
+        assert_eq!(v.blocks[0][index], -1);
+        assert_eq!(v.blocks.iter().flatten().filter(|&&v| v != 0).count(), 1);
+        cover(&r.tree, 40);
+        check(&r.tree, "data.first_dc_coeff.suffix", 1, 5, 0);
+        check(&r.tree, "data.dc_coeff_difference[1].suffix", 7, 3, 0);
+        check(&r.tree, "data.padding_byte[2].zero_byte", 32, 8, 0);
+        for i in 0..2 {
+            let r = Coefficients::inspect_slice_with(&raw[..i], ctx);
+            assert!(r.parsed.is_err());
+            assert!(Coefficients::decode_with_exact(&raw[..i], ctx).is_err());
+            assert!(!r.tree.diagnostics.is_empty());
+        }
+        assert!(Coefficients::decode_with_exact(&[0x82, 0x30, 0, 0, 0, 0][..], ctx).is_err());
+    }
+}
+
+#[test]
+fn lossless_alpha_uses_modulo_and_signed_deltas() {
+    // -1 + 0 (mod 256), single, -3, single.
+    let ctx = AlphaLayout::exact(Alpha::Eight, 2);
+    let raw = [0x80, 0x4b];
+    let r = AlphaSamples::inspect_slice_with(&raw, ctx);
+    let v = r.parsed.unwrap();
+    assert_eq!(v.samples, [255, 252]);
+    assert_eq!(v, AlphaSamples::decode_with_exact(&raw[..], ctx).unwrap());
+    cover(&r.tree, 16);
+    check(&r.tree, "data.entry[0].delta", 1, 8, 0);
+    check(&r.tree, "data.entry[1].abs_minus_one", 11, 3, 2);
+    // A one-sample context cannot silently accept another sample.
+    assert!(
+        AlphaSamples::decode_with_exact(&raw[..], AlphaLayout::exact(Alpha::Eight, 1)).is_err()
+    );
+}
+
+#[test]
+fn reconstructs_cropped_planes_and_cancels_before_publishing() {
+    let mut raw = FLAT.to_vec();
+    raw[17] = 15;
+    raw[19] = 9;
+    let out = decode(Bytes::from(raw), &mut || false).unwrap();
+    assert_eq!(out.bit_depth, 10);
+    assert_eq!(out.y, vec![512; 15 * 9]);
+    assert_eq!(out.cb, vec![512; 8 * 9]);
+    assert_eq!(out.cr, out.cb);
+    assert!(out.alpha.is_none());
+    let mut calls = 0;
+    assert!(matches!(
+        decode(Bytes::from_static(FLAT), &mut || {
+            calls += 1;
+            calls >= 2
+        }),
+        Err(ProResError::Cancelled)
+    ));
+}
+
+fn pack(bits: &str) -> Vec<u8> {
+    let b = bits.bytes().filter(|&v| v != b' ').collect::<Vec<_>>();
+    b.chunks(8)
+        .map(|c| {
+            c.iter()
+                .enumerate()
+                .fold(0u8, |n, (i, &ch)| n | ((ch - b'0') << (7 - i)))
+        })
+        .collect()
+}
+
+#[test]
+fn grayscale_requires_both_chroma_partitions_to_be_absent() {
+    let mut raw = FLAT[..46].to_vec();
+    raw[3] = 46;
+    raw[32] = 18;
+    raw[37] = 8;
+    raw[43] = 0;
+    raw[44] = 0xa2; // +4, repeated
+    let out = decode(Bytes::from(raw.clone()), &mut || false).unwrap();
+    assert_eq!(out.y, vec![515; 256]);
+    assert_eq!(out.cb, vec![512; 128]);
+    assert_eq!(out.cr, out.cb);
+    let s = &out.frame.pictures[0].slices[0];
+    assert_eq!(s.cb.range(), 46..46);
+    assert_eq!(s.cr.range(), 46..46);
+    raw[43] = 1;
+    assert!(decode(Bytes::from(raw), &mut || false).is_err());
+    let mut only_cr = FLAT.to_vec();
+    only_cr[43] = 0;
+    assert!(decode(Bytes::from(only_cr), &mut || false).is_err());
+}
+
+#[test]
+fn chroma_444_visits_columns_before_rows() {
+    let mut raw = FLAT[..44].to_vec();
+    raw[3] = 53;
+    raw[11] = 1;
+    raw[20] = 0xc0;
+    raw[32] = 25;
+    raw[37] = 15;
+    raw[39] = 8;
+    raw[41] = 3;
+    raw[43] = 3;
+    let coeffs = pack("100000 010000 010000 010000");
+    raw.extend(coeffs.repeat(3));
+    let raw = Bytes::from(raw);
+    let out = decode(raw.clone(), &mut || false).unwrap();
+    let at = out.frame.slice_at(9, 2).unwrap();
+    for (plane, index, value) in [
+        (ColorPlane::Y, 1, 2064),
+        (ColorPlane::Cb, 2, 2080),
+        (ColorPlane::Cr, 2, 2080),
+    ] {
+        let trace = at
+            .block(plane, raw.slice(plane.partition(at.slice).range()))
+            .unwrap();
+        assert_eq!(
+            (trace.index, trace.origin, trace.selected),
+            (index, (8, 0), 17)
+        );
+        assert_eq!(trace.samples, [value; 64]);
+        assert_eq!(trace.unclipped, [i64::from(value); 64]);
+        // Each 010000 adds four quantized DC levels.
+        assert_eq!(trace.levels.unwrap()[0], 4 * index as i32);
+        assert!(at.block(plane, raw.clone()).is_err());
+    }
+    assert_eq!(out.bit_depth, 12);
+    let corners = |p: &[u16]| [p[0], p[8], p[128], p[136]];
+    assert_eq!(corners(&out.y), [2048, 2064, 2080, 2096]);
+    assert_eq!(corners(&out.cb), [2048, 2080, 2064, 2096]);
+    assert_eq!(out.cr, out.cb);
+}
+
+#[test]
+fn weaves_both_field_orders_without_losing_an_odd_last_line() {
+    for (mode, top, bottom) in [(0x84, 520, 504), (0x88, 504, 520)] {
+        let mut raw = FLAT.to_vec();
+        raw.extend_from_slice(&FLAT[28..]);
+        raw[3] = 72;
+        raw[19] = 17;
+        raw[20] = mode;
+        for (offset, dc) in [(0, 0xa2), (22, 0x9e)] {
+            raw[39 + offset] = 16;
+            raw[44 + offset] = dc;
+        }
+        let raw = Bytes::from(raw);
+        let out = decode(raw.clone(), &mut || false).unwrap();
+        assert!(out.frame.slice_at(16, 0).is_none());
+        assert!(out.frame.slice_at(15, 17).is_none());
+        for y in [0, 1, 15, 16] {
+            let at = out.frame.slice_at(15, y).unwrap();
+            let is_top = y % 2 == 0;
+            assert_eq!(at.index, usize::from(is_top != (mode == 0x84)));
+            assert_eq!(at.field, if is_top { Field::Top } else { Field::Bottom });
+            let trace = at
+                .block(ColorPlane::Y, raw.slice(at.slice.luma.range()))
+                .unwrap();
+            assert_eq!(trace.origin, (8, y / 16 * 8));
+            assert_eq!(trace.selected, ((y / 2 % 8) * 8 + 7) as usize);
+            assert_eq!(trace.samples, [if is_top { top } else { bottom }; 64]);
+            let chroma = at
+                .block(ColorPlane::Cb, raw.slice(at.slice.cb.range()))
+                .unwrap();
+            assert_eq!(chroma.origin, (0, y / 16 * 8));
+            assert_eq!(chroma.samples, [512; 64]);
+        }
+        for (y, row) in out.y.as_chunks::<16>().0.iter().copied().enumerate() {
+            assert_eq!(row, [if y % 2 == 0 { top } else { bottom }; 16]);
+        }
+        assert_eq!(out.cb, vec![512; 8 * 17]);
+    }
+}
+
+#[test]
+fn alpha_accepts_only_visible_rows_or_a_complete_padded_slice() {
+    let ctx = AlphaLayout::slice(Alpha::Sixteen, 1, 1).unwrap();
+    // Modulo -1 + 0x4000, followed by a 16, 17 or 256-sample run.
+    for (run, n) in [
+        ("0 1111", 16),
+        ("0 0000 00000010000", 17),
+        ("0 0000 00011111111", 256),
+    ] {
+        let bytes = pack(&format!("1 0100000000000000 {run}"));
+        let report = AlphaSamples::inspect_slice_with(&bytes, ctx);
+        let v = AlphaSamples::decode_with_exact(&bytes[..], ctx);
+        if n == 17 {
+            assert!(v.is_err());
+            assert!(report.parsed.is_err());
+            assert!(!report.tree.diagnostics.is_empty());
+            continue;
+        }
+        let raw = v.unwrap();
+        assert_eq!(report.parsed.unwrap(), raw);
+        assert_eq!(raw.samples, [0x3fff; 16]);
+        cover(&report.tree, bytes.len() as u64 * 8);
+    }
+    let wrap = pack("1 00000000 1 0 011 0 1");
+    let a =
+        AlphaSamples::decode_with_exact(&wrap[..], AlphaLayout::exact(Alpha::Eight, 2)).unwrap();
+    assert_eq!(a.samples, [255, 3]);
+}
+
+#[test]
+fn malformed_runs_never_extend_the_current_partition() {
+    use wire_codec::NodeStatus;
+    let layout = BlockLayout {
+        blocks: 2,
+        field: Field::Progressive,
+    };
+    // 2 DCs then 126 skipped ACs. No space remains for the non-zero level.
+    let raw = pack("100000 1000 0000001111111 1 0");
+    let report = Coefficients::inspect_slice_with(&raw, layout);
+    let run = report.tree.find_by_path("data.ac[0].run").unwrap();
+    assert_eq!(run.status, NodeStatus::Invalid);
+    assert_eq!(run.span.start, BitPos::from_total_bits(0, 10));
+    for result in [
+        report.parsed,
+        Coefficients::decode_with_exact(&raw[..], layout),
+    ] {
+        assert!(matches!(
+            result,
+            Err(ProResError::Invalid {
+                field: "run",
+                value: 126
+            })
+        ));
+    }
+    let mut raw = FLAT.to_vec();
+    raw[44..46].fill(0);
+    let err = decode(Bytes::from(raw), &mut || false).unwrap_err();
+    assert!(matches!(err, ProResError::Partition { offset: 44, .. }));
+    assert!(std::error::Error::source(&err).is_some());
+
+    let bits = pack("00000 0 0000 11111111111");
+    let a = AlphaLayout::exact(Alpha::Eight, 8);
+    let r = AlphaSamples::inspect_slice_with(&bits, a);
+    assert!(r.parsed.is_err());
+    assert!(AlphaSamples::decode_with_exact(&bits[..], a).is_err());
+    let bad = r.tree.find_by_path("data.entry[0].long_run").unwrap();
+    assert_eq!(bad.status, NodeStatus::Invalid);
+    assert_eq!(bad.span.start, BitPos::from_total_bits(0, 10));
+}
+
+#[test]
+fn decoded_area_and_input_bounds_precede_plane_allocation() {
+    let mut raw = FLAT.to_vec();
+    raw[16..20].fill(255);
+    assert!(matches!(
+        decode(Bytes::from(raw), &mut || false),
+        Err(ProResError::Limit {
+            resource: "decoded pixels",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode(Bytes::from(FLAT.repeat(2)), &mut || false),
+        Err(ProResError::Wire(
+            wire_codec::WireCodecError::TrailingBytes(50)
+        ))
+    ));
+}
+
+#[test]
+fn segmented_component_lookahead_uses_only_the_last_four_bytes() {
+    let mut input = std::collections::VecDeque::with_capacity(8);
+    let raw = [0x82, 0x3e, 0, 0, 0];
+    input.extend([0; 6]);
+    input.extend(&raw[..2]);
+    input.drain(..6);
+    input.extend(&raw[2..]);
+    assert!(!input.as_slices().1.is_empty());
+    let ctx = BlockLayout {
+        blocks: 4,
+        field: Field::Progressive,
+    };
+    assert_eq!(
+        Coefficients::decode_with_exact(input, ctx).unwrap(),
+        Coefficients::decode_with_exact(&raw[..], ctx).unwrap()
+    );
+    for (n, raw) in [(0, &[0; 5][..]), (32, &[0; 6][..])] {
+        assert!(Coefficients::decode_with_exact(raw, BlockLayout { blocks: n, ..ctx }).is_err());
+    }
+}
+
+#[test]
+fn a_body_only_record_decodes_from_physical_component_offsets() {
+    use codec_prores::{Framing, decode::decode_with_framing};
+    let full = decode(Bytes::from_static(FLAT), &mut || false).unwrap();
+    let raw = Bytes::from_static(&FLAT[8..]);
+    let body = decode_with_framing(raw.clone(), Framing::Body, &mut || false).unwrap();
+    assert_eq!((body.y, body.cb, body.cr), (full.y, full.cb, full.cr));
+    assert_eq!(body.frame.header, full.frame.header);
+    assert_eq!(body.frame.pictures[0].slices[0].offset, 30);
+    assert!(decode(raw, &mut || false).is_err());
+}

@@ -20,7 +20,7 @@ codec-common = { workspace = true }
 stream-center = { workspace = true }
 flv-adapter = { workspace = true }
 observability = { workspace = true }
-server-utils = { workspace = true, features = ["tcp-server"] }
+server-utils = { workspace = true, features = ["tcp-server", "playback"] }
 wire-codec = { workspace = true }
 
 thiserror = { workspace = true }

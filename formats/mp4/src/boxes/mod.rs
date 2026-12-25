@@ -28,7 +28,8 @@ pub use container::{
     UserDataBox,
 };
 pub use dinf::{
-    DataEntryUrlBox, DataEntryUrnBox, DataInformationBox, DataReferenceBox, DataReferenceEntry,
+    DataEntryAliasBox, DataEntryUrlBox, DataEntryUrnBox, DataInformationBox, DataReferenceBox,
+    DataReferenceEntry,
 };
 pub use elst::{EditListBox, EditListEntry};
 pub use fragment::{
@@ -68,7 +69,8 @@ pub use streaming::{
 };
 pub use stsd::{
     AudioSampleEntryHeader, AvcSampleEntryKind, BitRateBox, HevcSampleEntryKind,
-    PixelAspectRatioBox, SampleDescriptionBox, SampleEntry, VisualSampleEntryHeader,
+    PixelAspectRatioBox, ProResSampleEntryKind, QuickTimeImageDescription, SampleDescriptionBox,
+    SampleEntry, VisualSampleEntryHeader,
 };
 pub use tkhd::{TrackHeaderBox, TrackHeaderFlags};
 pub use track_ref::{TrackReferenceBox, TrackReferenceTypeBox};

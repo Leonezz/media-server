@@ -162,10 +162,18 @@ pub enum OutputFormat {
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Push a synthetic, FLV, or MP4/fMP4 media source to RTMP, RTSP, CMAF, WHIP, or MoQ
+    ///
+    /// WHIP auto-detection negotiates tracks from media samples and configuration.
+    /// A new track after negotiation ends the command with webrtc.whip_tracks_changed.
+    /// The command does not replay the input or reconnect.
     Push(PushArgs),
     /// Pull media from HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP, WHEP, or MoQ with assertions and optional file capture
     Pull(PullArgs),
     /// Connect any input source (synthetic, FLV/MP4/stdin, or live pull URL) to one or more output sinks
+    ///
+    /// If an auto-detected WHIP output receives a new track after negotiation,
+    /// webrtc.whip_tracks_changed stops all outputs. Existing recording files
+    /// are preserved. The command does not reconnect.
     Pipe(PipeArgs),
     /// Run a cross-protocol ingest x egress verification matrix against a YAMS server
     Matrix(MatrixArgs),

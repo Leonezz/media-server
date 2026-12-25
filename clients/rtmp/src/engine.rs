@@ -15,7 +15,7 @@ use flv_adapter::FlvDemuxState;
 pub use rtmp_formats::protocol_control::ChunkSize;
 use rtmp_formats::{
     chunk::{self, errors::ChunkMessageError},
-    commands::RtmpS2CCommandsType,
+    commands::{RtmpS2CCommandsType, RtmpStatusCode},
     flow_control::RtmpFlowControl,
 };
 use smallvec::SmallVec;
@@ -23,7 +23,7 @@ use tokio_util::bytes::{Buf, BytesMut};
 use yams_diagnostics::{FailureCount, ResultExt};
 
 use crate::{
-    errors::{RtmpClientError, RtmpClientResult},
+    errors::{RtmpClientError, RtmpClientResult, RtmpEofStage},
     handshake::{
         RtmpClientHandshakeEngine, RtmpClientHandshakePolicy, RtmpNegotiatedHandshakeMode,
     },
@@ -112,6 +112,12 @@ pub enum RtmpClientTimeout {
     WriteStall,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtmpStreamEnd {
+    Status(RtmpStatusCode),
+    StreamEof { stream_id: u32 },
+}
+
 #[derive(Debug)]
 pub enum RtmpClientEvent {
     HandshakeCompleted {
@@ -129,7 +135,7 @@ pub enum RtmpClientEvent {
         tc_url: Option<crate::url::ReconnectTarget>,
     },
     StreamEnded {
-        reason: String,
+        reason: RtmpStreamEnd,
     },
 }
 
@@ -258,10 +264,12 @@ impl RtmpClientEngine {
 
     pub(crate) fn finish_play_input(&self) -> RtmpClientResult<()> {
         if !self.is_playing() {
-            return Err(RtmpClientError::UnexpectedEof("play_negotiation"));
+            return Err(RtmpClientError::UnexpectedEof(
+                RtmpEofStage::PlayNegotiation,
+            ));
         }
         if !self.in_buf.is_empty() || self.chunk_reader.incomplete_bytes() != 0 {
-            return Err(RtmpClientError::UnexpectedEof("partial_message"));
+            return Err(RtmpClientError::UnexpectedEof(RtmpEofStage::PartialMessage));
         }
         Ok(())
     }

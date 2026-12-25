@@ -207,6 +207,10 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 
 推流可选 RTMP、RTSP、WHIP、CMAF 和 MoQ。拉流可选 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HLS、DASH 和 MoQ。`http://` 与 `https://` 地址不做路径或扩展名猜测，必须显式传 `--protocol`（`pipe` 中分别使用 `--in-protocol`、`--out-protocol`）；`rtmp(s)://`、`rtsp(s)://`、`moqt://`、`moq://`、`quic://`、`wt://` 直接由 URL scheme 确定。具体参数以 `./yam_client push --help`、`./yam_client pull --help` 和 `./yam_client pipe --help` 为准。不要把带凭据的地址贴到公开报告中。
 
+普通 WHIP 输出根据实际配置和样本探测轨道。元数据只能提供线索。收到首个样本后，伴随轨道的探测窗口最长为 40 毫秒，按实际投递时间计算。同一文件用 `--pace asap` 和 `--pace realtime` 可能得到不同结果。
+
+如果单轨协商后才收到另一轨道的配置或样本，`push` 和 `pipe` 会报告 `webrtc.whip_tracks_changed`，在关停期限内等待 WHIP DELETE 完成，并以状态码 1 退出。命令不会自动重连或重放输入。`pipe` 同时停止其他输出，丢弃本次暂存的录制文件，保留已有文件。需要持续转推和重新协商时，使用[常驻 Relay](design/12-stream-relay-and-clustering.md)。
+
 <a id="analyzer"></a>
 
 ### 2.9 YAMS Analyzer 文件、直播与诊断报告
@@ -290,7 +294,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./target/release/yams-probe tui --demo --record 8 --view audio
 ```
 
-- 视频面板用 `g` 输入 `pixel:326,325`，按方向键逐点移动，`c` 回到中心，`p` 切换分量。字符预览使用 8 位显示值。按 `r` 请求原始采样和预测过程，再按一次取消或收起。按 `s` 可沿有效来源回到语法树，没有位范围时只定位到编码单元或记录。
+- 视频面板用 `g` 输入 `pixel:326,325`，按方向键逐点移动，`c` 回到中心，`p` 切换分量。字符预览按原始位深映射灰阶，光标处显示原始分量值。按 `r` 请求重建证据和预测过程，再按一次取消或收起。按 `s` 可沿有效来源回到语法树，没有位范围时只定位到编码单元或记录。
 - 用 `Tab` 进入参考图面板，左右换切片，上下选参考项。第一次 `Enter` 选中配对，再按一次跟到参考图。候选列表和实际使用量分别显示，缺少观测时保留未知状态。
 - 音频面板用 `g` 输入 `sample:912,0`，定位到当前记录中通道 0 的第 912 号采样。左右移动，切换通道用上下键。`w` 切换波形和频谱，`+`、`-` 缩放窗口。详情面板用左右键选择来源，`Enter` 追到对应的编码字段。音频记录可能依赖之前的编码数据。
 
@@ -341,7 +345,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 | `query` 对象 | 可查内容 |
 | --- | --- |
-| `tracks`、`records`、`configs`、`units` | 轨道、记录、配置代次和编码单元。`records` 的 `--where` 与 `--select` 共用桌面端字段注册表。动态语法路径有歧义时用 `syntax.unit[N].字段` 限定 |
+| `tracks`、`records`、`configs`、`units` | 轨道、记录、配置代次和编码单元。`records` 的 `--where` 与 `--select` 共用桌面端字段注册表。动态语法路径有歧义时用 `syntax.unit[N].字段` 限定。跨页重组的编码单元用 `source_ranges` 列出各段字节，`range` 为 `null` |
 | `packets`、`transport`、`signaling` | 包与记录的关联、传输及信令元数据。传输事件使用独立编号。查询不输出报文正文 |
 | `pictures`、`displays` | 分别按重建和显示顺序列出，保留隐藏图像和重显示来源。需要轨道提供显示索引，例如 VP9 超帧。H.264 的参考关系可通过 `inspect` 查看 |
 | `gops`、`timing`、`issues` | 视频 GOP、时间轴与诊断事件。时间窗口命中任一成员就返回整组 GOP。到达时钟只使用真实采集时间，记录取最早关联包 |
@@ -385,8 +389,10 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe video trace train-passage.mp4 --record 453 --xy 326,325 --depth 2 --format json
 ```
 
-- `--xy` 是可见亮度平面上的零基坐标。预览和 PNG 为 8 位，`native` 保留解码器的原始分量精度。样片该点的 Y 为 80，预测值为 80，残差为 0。直方图按各自的可见平面计数。
+- `--xy` 是可见亮度平面上的零基坐标。`samples` 给出可见画面的原位深分量值，`native` 提供已捕获的重建证据。`preview` 保留分量的高 8 位，RGB 和 PNG 由原位深样本转换到 8 位。样片该点的 Y 为 80，预测值为 80，残差为 0。直方图按各自的可见平面计数。64 个区间共用相同的高 6 位索引，`native_bin_width` 给出原位深下的区间宽度，`bin_width` 给出 8 位预览下的宽度。
+- `frame.color` 分别给出码流及其解码配置 `coded`、容器 `container` 和实际采用的 `effective`。MP4 的 `nclx` 只补齐缺失或标为未指定的字段，明确声明不一致时 `conflict` 为真。`mapping` 记录 RGB 预览采用的转换，`approximate` 表示当前只能近似显示。
 - `--mode candidates` 读取 AVC / HEVC 的参考列表。用 `--mode used` 检查解码后实际使用的参考，`--direction users` 反查依赖当前图像的使用者。扫描有范围限制，未能验证的部分见 `coverage` 和 `diagnostics`。
+- MP4 和 Matroska 中采用帧场自适应编码的 AVC 轨道，可用 `query pictures` 和 `query displays` 查看重建与显示顺序。分开存放的两场只占一个画面编号。用 `video frame` 选择首场记录、`--picture` 或 `--display`。次场的 `capabilities --record` 通过 `continuation_of` 标出首场，仍能单独检查原始切片。`doctor --decode` 按整幅画面计数，缺少互补场时报告 `missing_prerequisite`。
 - VP8、VP9 和 AV1 可以用 `--picture` 选择重建图像，或用 `--display` 选择显示事件。隐藏图像仍能查引用关系。三者支持输出当前采样点的直接输入，AVC / HEVC 可继续追踪最多三层。查看 `capabilities --codec vp9 --format json` 中的 `motion_model` 和 `max_trace_depth`。
 - 输出文件须使用新路径。遇到同名文件、输入文件或它们的链接时，命令保留已有内容并返回错误。损坏的图像可能仍有可用预览。`video frame --require-complete` 会报告损坏并跳过 PNG 写入，`data.written` 为 `false`，退出码为 5。
 
@@ -415,7 +421,9 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 不带筛选参数时保留原有报告。可用 `--check timing|references|integrity|transport` 选择时间戳、参考关系、数据完整性、传输检查，多个组用逗号分隔。筛选后的报告仅统计所选事件，文件信息和轨道清单仍描述整份输入。`--fail-on` 基于报告内的实际严重程度判断。第一条示例会输出时间戳回退，随后以 3 退出。
 
-`--decode` 额外验证音视频数据，默认按记录顺序检查 32 条，最多 512 条。记录有多幅重建图像时校验解码器给出的图像与索引一致。查看 `coverage.decode` 中的检查数、失败数、不可用数和预算外记录数。可从 `next_record` 开始下一段。解码失败计入已检查和错误数。未覆盖所有请求时，`--require-complete` 使进程以 5 退出，已触发的严重程度门槛优先。新增诊断的 ID 仅在当前报告内有效，用 `--record` 复查。异常同时保留请求记录和实际失败的前置记录。
+`--decode` 额外验证音视频数据，默认按记录顺序检查 32 条，最多 512 条。记录有多幅重建图像时校验解码器给出的图像与索引一致。查看 `coverage.decode` 中的检查数、失败数、不可用数和预算外记录数。可从 `next_record` 开始下一段。解码失败计入已检查和错误数。未覆盖所有请求时，`--require-complete` 使进程以 5 退出，已触发的严重程度门槛优先。新增诊断的 ID 仅在当前报告内有效，用 `--record` 复查。异常中的 `record` 标识请求记录。解码器能定位到具体输入时，`failed_record` 和 `stage` 标识实际失败的记录及阶段，包括预解码依赖和互补场。不可用项的 `reason` 保留能力分类，`cause` 在已知时给出底层原因码。
+
+HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor --decode` 会以 `aac.missing_header` 报告扩展缺失。
 
 #### 先检查切片计划，再导出
 
@@ -442,7 +450,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 - `streams` 按媒体种类和出现顺序并排显示轨道属性。多轨文件可显式指定 `--left-track` 和 `--right-track`。`--left-init` 和 `--right-init` 各自提供初始化分片。
 - `timing` 在同类媒体中按 PTS、DTS 或实际到达时间找最近记录，偏差为右侧减左侧，单位为微秒。等距时取记录号较小者。不会自动平移两份文件的时间原点。超过 `--tolerance` 的行保留偏差并标为未匹配。无时钟的输入可选 `--align record` 按相同全局记录号精确匹配。
 - `fields` 和 `frames` 可显式选两条记录，省略右侧文件表示在同一份输入内比较。也可提供两份输入，仅指定左侧记录，让右侧按时钟匹配。上例的 `slice_type` 从 6 变为 5。字段比较保留各自的位坐标，支持 `--deep` 和 `--changes-only`。每侧最多比较 10,000 个语法节点，可用 `--layer` 和 `--path` 缩小范围。隐藏的文本、原始字节范围或不完整的字段不会被判定为相等。
-- `frames` 比较相同尺寸、平面布局和颜色矩阵下的 8 位预览，`audio` 比较同采样率、同声道布局的原始浮点 PCM。逐平面或逐声道输出变化数、首个差异、最大绝对差、平均绝对差和差值 RMS。画面预览相等不能证明高位深原生像素完全相同。遇到重复时间段时，`compare audio` 可用 `--left-record` 和 `--right-record` 分别指定两边的起始音频包。
+- `frames` 比较相同尺寸、平面布局和颜色矩阵下的 8 位预览，`audio` 比较同采样率、同声道布局的原始浮点 PCM。逐平面或逐声道输出变化数、首个差异、最大绝对差、平均绝对差和差值 RMS。位深相同时，`native_difference` 同时报告原始样本的差异。位深不同时该字段为 `null`，`native_comparison` 为 `bit_depth_mismatch`，此时只有 8 位 `difference` 可比。遇到重复时间段时，`compare audio` 可用 `--left-record` 和 `--right-record` 分别指定两边的起始音频包。
 
 #### 一次索引，多项分析
 
@@ -489,22 +497,39 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 | 输入 | 范围 |
 | --- | --- |
-| [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、fMP4、CMAF、FLV、H.264 / HEVC Annex B、AV1 OBU、IVF、AAC ADTS、MP3、AC-3、PCAP / PCAPNG、RTSP、SDP |
+| [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、含 ProRes 的 MOV、fMP4、CMAF、FLV、H.264 / HEVC Annex B、AV1 OBU、IVF、Matroska / WebM、Ogg Opus、AAC ADTS、MP3、AC-3、E-AC-3、PCAP / PCAPNG、RTSP、SDP |
 | [分片录制](https://github.com/Leonezz/media-server/pull/157) | 可直接打开本地 HLS 或 DASH 点播清单（`.m3u8` / `.mpd`），引用的文件须在清单所在目录或其子目录内。检查不含初始化信息的媒体分片时，同时打开对应的初始化文件，例如 `./yams-probe doctor segment.m4s --init init.mp4` |
 | [直播地址](../analyzer/live/src/capture.rs) | HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP、MoQ。直播抓取与本地文件解析的输入范围不同 |
 | [命令行](../analyzer/cli/src/main.rs) | `info` 查看输入，`capabilities` 检查可用能力，`query` 查询索引，`inspect` 追踪语法，`video` 和 `audio` 查看解码数据，`compare` 比较两侧数据，`run` 批量分析，`doctor` 诊断，`capture` 抓取，`extract` 检查并写出片段。使用 `--help` 查看参数 |
 
 从 `master` 构建的桌面版支持在视频和音频视图中分别选轨。视频单画面下按空格可静音预览，暂停后检查当前画面。没有时间戳的输入按记录顺序每秒预览 10 张画面。在音频视图按空格则可试听选区。
 
+[Matroska / WebM](../analyzer/inputs/src/ingest/matroska.rs) 按轨道和块建立索引，支持 AVC、HEVC、VP8、VP9、AV1、ProRes、AAC、Opus、MP3、AC-3 和 E-AC-3 的原始样本。实际预览还取决于配置、样本和解码器能力。用 `yams-probe info recording.mkv --verbose --format json` 可查看轨道号、CodecID、配置状态和预览限制。字幕、未知编码和带内容变换的轨道保留声明及字节范围，可继续检查其他轨道。隐藏帧和负时间视频帧保留在记录中，按时间播放时跳过。
+
+[Ogg](../analyzer/inputs/src/ingest/ogg.rs) 可以查看页、跨页包、逻辑流和 Opus 头，按 48 kHz 的采样位置裁掉预跳过和尾部填充。链式文件的每一段都建立独立轨道。Vorbis、FLAC 等其他映射只提供包和轨道信息。记录必须从逻辑流起始页开始。校验失败、缺页、续包不完整或包超过 16 MiB 时会报错。缺少结束标记但包完整时可打开，`info --verbose --format json` 中的 `eos_page` 为空。
+
+本地读取和裁剪导出有各自的格式限制。ProRes 和 E-AC-3 轨道可在分析器中查看和解码，暂不支持写回 MP4 裁剪片段或通过服务器转推。
+
 各编码的预览与下钻范围如下。
 
-- [H.264 画面与预测](../analyzer/decode/src/avc.rs)　支持逐行 8 位单色和 4:2:0 画面，可检查多切片、CABAC 和 CAVLC、帧内与帧间预测、残差及去块滤波。锁定像素可追溯到所属切片和已记录的宏块语法。交错画面、高位深或不支持的采样格式仍保留语法和原始字节。
+- [硬件预览](../analyzer/videotoolbox/src/lib.rs)　macOS 桌面端对可定位的 MP4、MOV、Matroska 和 WebM 视频样本尝试 VideoToolbox 硬解和 Metal 转色、缩放。可尝试 AVC、HEVC、AV1、VP9 和常规 ProRes。带透明度的 ProRes 必须取得独立的 Alpha 平面。支持范围取决于设备、码流配置和实际输出平面。播放和缩略图只接收已确认帧号的 BGRA 图像。单张缩略图遇到像素数不超过 640 × 360 的 AVC IDR 或可独立起播的 HEVC 关键帧时，先尝试原生解码以节省硬件初始化时间。批量请求和依赖其他帧的预览继续优先尝试硬解。暂停检查优先用原生解码，只有硬件能出图时会标记“仅显示画面”。遇到不支持的采样、色彩转换或硬件故障时会尝试原生解码。可用 `cargo build -p analyzer-gpui --no-default-features` 构建不含硬解后端的桌面端。
+- [可选的 GStreamer 硬解](../analyzer/gstreamer/src/lib.rs)　Linux 桌面可用 `cargo build -p analyzer-gpui --features linux-desktop,gstreamer-video`，Windows 目标用 `--features gstreamer-video`。构建需 GStreamer 1.20 或更高版本的开发库（含 App 和 Video），运行需对应动态库和硬解插件。用 `gst-inspect-1.0` 查看 Linux 的 `vah264dec`、`vah265dec` 或 Windows 的 `d3d11h264dec`、`d3d11h265dec`。只尝试有完整配置和重放起点的 AVC、HEVC 4:2:0 视频，读取 NV12 或 P010 系统内存并转成 BGRA。每批最多保留八张显示图，要求设备传回每帧的原始时间标记。插件缺失、缺帧、时间标记不唯一或画面格式不符时，整批放弃并尝试原生解码。Linux 和 Windows 默认构建均不引入 GStreamer，macOS 桌面仍直接使用 VideoToolbox。
 
-- [HEVC 画面与滤波](../analyzer/decode/src/hevc.rs)　支持基础层 8、10、12 位 4:2:0，可检查 CTU、CU、预测候选、变换、残差和各滤波阶段的原位深样本。锁定像素可定位到所属切片段和已记录的语法。边界强度描述滤波输入，实际变化由样本对照确认。
+- [色彩和动态范围](../analyzer/playback/src/color.rs)　原生预览、RGB 取样、缩略图和 PNG 共用色彩转换。BT.2020 PQ / HLG 按 1,000 cd/m² 参考峰值映射到 100 cd/m² 的 SDR 预览，超出参考峰值的高光会截断。支持 BT.2020 SDR 和 Display P3 转 sRGB，超出目标色域的颜色会裁剪。恒定亮度 BT.2020、ICtCp 或不完整的 HDR 声明只给出近似预览。分量值、直方图和重建证据保留原始精度。
 
-- [AAC-LC](../analyzer/decode/src/aac.rs) 与 [Opus](../analyzer/decode/src/opus.rs)　桌面端可查看解码后的采样、波形与时频图，选区试听或导出 WAV。Opus 预览支持单声道和立体声。遇到缺口时查看时间戳与提示，区分上下文补齐和原始声音。
+- [H.264 画面与预测](../analyzer/decode/src/avc.rs)　支持 8 至 14 位单色以及各分量等位深的 4:2:0、4:2:2 和 4:4:4 画面，可检查多切片、CABAC 和 CAVLC、帧内与帧间预测、残差及去块滤波。支持 Baseline 和 Extended 中 CAVLC 的 7 种灵活宏块排序（FMO）布局，可按组寻址并解析乱序切片。锁定像素可追溯到所属切片、切片组和已记录的宏块语法。支持允许场编码的序列中的独立帧、按帧或按场混合编码宏块对的 MBAFF 帧，以及互补场。Annex B 中相邻的互补场共用一个显示时间。MP4 和 Matroska 可将两场存放在同一样本或同轨相邻的两个样本中。分开存放时保留两组字节位置、时间戳和切片，按首场时间显示一次。在界面选择次场时仍能查看整幅画面。两场可使用不同的 PPS，`avc3` 的带内更新保留在原样本。更换样本描述、时间线中断、序列不兼容、损坏或文件结束会中断配对。上下场按原始行序交织显示，点选可区分参考场和实际取样行。4:4:4 独立颜色平面分别重建并维护各自的预测和去块信息。选择分量时可查看该平面的切片、宏块、权重和参考取样，默认查看第一平面。缺少配对场、分场长期参考、不能按整帧执行的参考标记和联合编码时分量位深不一致的彩色画面仍保留可解析的语法和原始字节。
+
+- [HEVC 画面与滤波](../analyzer/decode/src/hevc.rs)　支持基础层 8 至 16 位单色以及各分量等位深的 4:2:0、4:2:2 和 4:4:4，支持 4:4:4 跨分量预测，可检查 CTU、CU、预测候选、变换、残差和各滤波阶段的原位深样本。屏幕内容编码（SCC）按当前参数集判断，支持帧内边界滤波开关、切片级整像素运动向量和 4:4:4 自适应颜色变换（ACT）。可分别查看 ACT 逆变换前和加到预测值上的残差，未编码本地系数的分量不显示系数矩阵。调色板编码可查看表项复用、扫描方向和各分量的表项索引或转义值。帧内块复制（IBC）使用当前图像已重建的滤波前样本，可沿块向量查看亮度来源和色度插值输入。锁定像素可定位到所属切片段和已记录的语法。边界强度描述滤波输入，实际变化由样本对照确认。
+
+- [HEVC 多层码流](../codec/hevc/src/slice/sets.rs)　SHVC 和多视角视频可解码内嵌且可独立重建的基础层。MP4 和 Matroska 的配置保留各层原始参数，重建只选择基础层的参数链。其他层保留原始字节和位置，不参与基础层时间线或参考关系。容器的同步标记仍可检查，增强层的随机访问帧不会单独触发基础层跳转。缺少必需的 VPS、基础层由外部提供、需要跨层预测或 POC 重置时不提供重建。混层样本交给原生解码器，不承诺增强层或其他视角的画面。
+
+- [ProRes](../analyzer/decode/src/prores.rs)　支持常规 Proxy、LT、422、HQ、4444 和 4444 XQ，不含 RAW。可查看 10 位 4:2:2、12 位 4:4:4 和独立位深的透明度，按帧或场定位切片与分量块。MOV 保留完整帧，Matroska 按 `V_PRORES` 规定从帧体开始定位。
+
+- [AAC](../analyzer/decode/src/aac.rs) 与 [Opus](../analyzer/decode/src/opus.rs)　桌面端可查看解码后的采样、波形与时频图，选区试听或导出 WAV。显式声明 SBR 的 HE-AAC 从缺少首个扩展头的位置启动时，先用 LC 核心出声，等待有效扩展头，检查视图会保留尚未解析的扩展位。Opus 可解码单声道、立体声和带声道映射的多流音频。
 
 - [MP3](../analyzer/decode/src/mp3.rs) 与 [AC-3](../analyzer/decode/src/ac3.rs)　支持音频解码、单元检查与试听。MP3 解码会回查前序帧借用的字节，AC-3 可将 `dac3` 配置与同步帧对照。
+
+- [E-AC-3](../analyzer/decode/src/ac3/enhanced.rs)　支持 MP4 的 `ec-3` 和 `dec3`、Matroska 的 `A_EAC3` 以及 `.ec3` / `.eac3` 裸流。按同步帧累加实际块数，检查附加子流，解码独立子流 0。依赖子流、其他节目和对象音频不参与 PCM 合成。遇到尚未支持的增强耦合、频谱扩展、自适应混合变换或瞬态处理时，会报告解码限制。
 
 - [VP8 画面](../analyzer/decode/src/vp8.rs)　支持 8 位 4:2:0，MP4 的 vpcC 限 Profile 0。IVF 不可见帧更新参考槽，不生成缩略图。锁定像素可查看分区、运动、量化和分量重建，定位到所属宏块的控制位。整帧样本超出采集预算时仍保留预览和宏块图，并按需重放锁定的分量。超过画面分配或重放上限时可继续查看可用的码流语法。
 

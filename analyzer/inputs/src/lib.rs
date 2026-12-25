@@ -18,7 +18,8 @@ mod video;
 pub use builder::SessionBuilder;
 pub use syntax::{HttpPartKind, targets, units};
 pub use video::{
-    AvcUnit, DemuxedVideo, VideoInput, VideoRecord, avc_units, supports_avc_preview_format,
+    AvcUnit, DemuxedVideo, VideoInput, VideoRecord, Vp9Restart, av1_signal, avc_units, h26x_signal,
+    indexed_prores_header, indexed_video_color, prores_framing, prores_signal, vp9_signal,
 };
 pub mod demo;
 pub use detect::detect_format;
@@ -35,9 +36,12 @@ pub mod model;
 mod resolve;
 pub use index::analyzers;
 pub use index::references::DecoderParameters;
+pub use index::video::record_preview_compatible;
 pub use ingest::SampleFraming;
 pub use ingest::ivf::IvfSession;
+pub use ingest::matroska::{MatroskaSample, MatroskaSession, requires_separate_alpha};
 pub use ingest::mp4::{Movie, MovieInventory};
+pub use ingest::ogg::{OggSession, OggStream};
 pub use model::Inputs;
 
 #[cfg(test)]

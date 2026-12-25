@@ -143,7 +143,7 @@ fn check_cancelled(flag: &AtomicBool) -> Result<(), AudioContextError> {
 struct Stamp {
     id: FrameId,
     us: i64,
-    coarse: bool,
+    resolution_us: u64,
 }
 
 impl Stamp {
@@ -152,7 +152,7 @@ impl Stamp {
         Self {
             id: frame.id,
             us: clock.map_or_else(|| frame.pts_ms.saturating_mul(1000), |t| t.micros()),
-            coarse: clock.is_none_or(|t| t.denominator == 1000),
+            resolution_us: session.timestamp_resolution_us(frame.id).unwrap_or(1000),
         }
     }
 }
@@ -411,12 +411,13 @@ fn decode_window(
         let max_samples = sample_offset(bounds.end, start_us, rate).max(0) as usize;
         let written = pcm.samples.len() / stride;
         let mut offset = sample_offset(stamp.us, start_us, rate);
-        // FLV's integer millisecond timestamps alternate between e.g. 21
-        // and 22 ms for AAC. Snap rounding jitter only, never missing packets.
+        // Adjacent packet timestamps can differ by a whole source tick
+        // after rounding. Only close gaps within the recorded precision.
+        let packet_us = (last_length as u64 * 1_000_000) / u64::from(rate);
+        let tolerance = analyzer_playback::audio_clock_tolerance_us(stamp.resolution_us, packet_us);
         if written > 0
             && last_gap.is_none()
-            && stamp.coarse
-            && offset.abs_diff(written as i64) < u64::from(rate.div_ceil(1000))
+            && offset.abs_diff(written as i64) <= u64::from(rate) * tolerance / 1_000_000
         {
             offset = written as i64;
         }

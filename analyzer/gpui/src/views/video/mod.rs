@@ -137,7 +137,7 @@ fn channels(
     let svc = services.clone();
     let selected = frame.map_or(selected, |f| f.effective_channel(selected));
     let mut choices = vec![(ChannelView::Rgb, "RGB", t!("canvas_rgb"))];
-    if frame.is_some_and(|f| f.matrix == YuvMatrix::Identity) {
+    if frame.is_some_and(|f| f.matrix() == YuvMatrix::Identity) {
         choices.extend([
             (ChannelView::LumaY, "G", "G".into()),
             (ChannelView::ChromaU, "B", "B".into()),
@@ -145,7 +145,7 @@ fn channels(
         ]);
     } else {
         choices.push((ChannelView::LumaY, "Y", t!("canvas_luma")));
-        if !frame.is_some_and(|f| f.layout == PlaneLayout::Monochrome) {
+        if !frame.is_some_and(|f| f.layout() == PlaneLayout::Monochrome) {
             choices.extend([
                 (ChannelView::ChromaU, "Cb", t!("canvas_cb")),
                 (ChannelView::ChromaV, "Cr", t!("canvas_cr")),
@@ -503,6 +503,30 @@ fn render_video_stage(
                 .child(text.clone())
                 .tooltip(move |w, cx| Tooltip::new(text.clone()).build(w, cx)),
         );
+    }
+    if matches!(
+        store.active_decode_state(),
+        Some(DecodeState::Undecodable { .. })
+    ) {
+        // A selected plane can survive a seek into a configuration that
+        // only supports RGB display. Keep the way back to RGB available.
+        if store.active_channel_view() != ChannelView::Rgb {
+            let engine = services.engine.clone();
+            stage = stage.header_right(
+                tool("picture-channel")
+                    .label("RGB")
+                    .tooltip(t!("canvas_channel"))
+                    .on_click(move |_, window, cx| {
+                        engine.update(cx, |store, cx| {
+                            store.refresh_channel_view(ChannelView::Rgb, Some(window), cx)
+                        });
+                    }),
+            );
+        }
+        return stage
+            .with_contributions(contributions)
+            .footer(picture_header(services, meta, frame_id, cx))
+            .into_any_element();
     }
     let hist = services.viewport.clone();
     stage = stage

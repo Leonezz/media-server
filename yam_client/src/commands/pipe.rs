@@ -21,7 +21,7 @@ use crate::{
         },
         validate_timeout,
     },
-    target::{Direction, resolve_protocol},
+    target::{Direction, PreparedTarget},
 };
 
 fn is_url(s: &str) -> bool {
@@ -29,11 +29,20 @@ fn is_url(s: &str) -> bool {
 }
 
 pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<PipelineReport> {
-    enum Output<'a> {
+    enum Output {
         Stats(&'static str),
-        Push(&'a str, crate::target::ProtocolKind),
+        Push(PreparedTarget),
         Recording(FileOutput),
     }
+    let pull_target = is_url(&args.input)
+        .then(|| {
+            PreparedTarget::parse(
+                &args.input,
+                args.in_protocol.map(Into::into),
+                Direction::Pull,
+            )
+        })
+        .transpose()?;
     let outputs = args
         .outputs
         .iter()
@@ -41,10 +50,11 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             Ok(match s.as_str() {
                 "stats" => Output::Stats("stats"),
                 "discard" => Output::Stats("discard"),
-                url if is_url(url) => Output::Push(
+                url if is_url(url) => Output::Push(PreparedTarget::parse(
                     url,
-                    resolve_protocol(url, args.out_protocol, Direction::Push)?,
-                ),
+                    args.out_protocol.map(Into::into),
+                    Direction::Push,
+                )?),
                 path => Output::Recording(FileOutput::plan(Path::new(path), args.out_format)?),
             })
         })
@@ -54,7 +64,8 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
     if let Some(d) = args.duration {
         validate_timeout("duration", d)?;
     }
-    let input = (args.input != "synthetic" && !is_url(&args.input)).then(|| Path::new(&args.input));
+    let input =
+        (args.input != "synthetic" && pull_target.is_none()).then(|| Path::new(&args.input));
     let tap = prepare_outputs(
         input,
         outputs.iter().filter_map(|output| match output {
@@ -69,11 +80,9 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
 
     let source = if args.input == "synthetic" {
         spawn_synthetic_source(args.synthetic.clone(), cancel.clone())?
-    } else if is_url(&args.input) {
-        let protocol = resolve_protocol(&args.input, args.in_protocol, Direction::Pull)?;
+    } else if let Some(target) = pull_target {
         let cfg = ProtocolPullConfig {
-            url: args.input.clone(),
-            protocol,
+            target,
             global: global.clone(),
             rtsp_transport: args.rtsp_transport,
             whep_mode: args.whep_mode,
@@ -122,10 +131,9 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
         .map(|output| match output {
             Output::Stats(kind) => Ok(spawn_stats_sink(kind)),
             Output::Recording(file) => Ok(file.spawn(args.flv_mode, cancel.clone())),
-            Output::Push(url, protocol) => {
+            Output::Push(target) => {
                 let push_cfg = ProtocolPushConfig {
-                    url: url.to_owned(),
-                    protocol,
+                    target,
                     global: global.clone(),
                     rtsp_transport: args.rtsp_transport,
                     ice_policy: args.ice_policy,

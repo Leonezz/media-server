@@ -9,7 +9,12 @@ use crate::{BlockRect, MotionVector};
 
 /// Map one active reference. Each decoder owns its absent-list encoding.
 pub(crate) fn motion_vector(ref_idx: u8, [dx, dy]: [i16; 2]) -> MotionVector {
-    MotionVector { dx, dy, ref_idx }
+    MotionVector {
+        dx,
+        dy,
+        ref_idx,
+        field: None,
+    }
 }
 
 /// Clip the square containing a coded pixel to the displayed viewport. The
@@ -84,7 +89,14 @@ pub trait CodecBlocks {
 }
 impl CodecBlocks for crate::DecodedVideoFrame {
     fn motion_blocks<M: MotionGrid + Debug + Eq + 'static>(&self) -> Option<&M> {
-        Some(&self.blocks.as_ref()?.native::<IndexedGrid<M>>()?.map)
+        Some(
+            &self
+                .blocks
+                .as_ref()?
+                .for_component(analyzer_playback::reconstruction::Component::Y)
+                .native::<IndexedGrid<M>>()?
+                .map,
+        )
     }
 }
 
@@ -97,6 +109,7 @@ pub(crate) fn assert_prediction_grid(map: &dyn MotionGrid, width: u32, height: u
             assert_eq!(
                 map.prediction_at(x, y),
                 Some(PredictionCell {
+                    rows: block.evidence.rows,
                     cell: block.cell,
                     slice_index: block.slice_index,
                     mode: block.mode,
@@ -163,7 +176,7 @@ mod tests {
             let state = crate::playback().video().decode_frame(&session, id);
             let frame = state.frame().unwrap();
             let map = frame.blocks.as_ref().unwrap();
-            assert_eq!((frame.width, frame.height), (width, height));
+            assert_eq!((frame.width(), frame.height()), (width, height));
             assert_eq!(
                 map.picture_geometry(),
                 PictureGeometry {

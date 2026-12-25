@@ -19,6 +19,8 @@ use crate::{
 
 pub(crate) struct Capture {
     pub point: (u32, u32),
+    pub display: (u32, u32),
+    pub rows: analyzer_core::model::SampleRows,
     pub slice: usize,
     /// Physical bits in the owning coded unit, when the decoder can attribute them.
     pub origin: Option<std::ops::Range<u64>>,
@@ -86,12 +88,13 @@ fn matches_cell(unit: &PredictionUnit, block: VideoBlock) -> bool {
             let indexed = block.evidence.intra_mode;
             block.mode == Prediction::Intra && indexed.is_none_or(|m| m == *mode)
         }
+        Decision::Palette { .. } => block.mode == Prediction::Palette,
         Decision::Pcm => matches!(block.mode, Prediction::Pcm | Prediction::Intra),
         Decision::NeighborPrediction {
             kind: MotionMethod::Inter,
             ..
         }
-        | Decision::Amvp(_) => block.mode == Prediction::Inter,
+        | Decision::Amvp { .. } => block.mode == Prediction::Inter,
         Decision::NeighborPrediction {
             kind: MotionMethod::Skip { .. },
             ..
@@ -120,18 +123,22 @@ fn matches_partition(
     if !valid(area.x, area.width) || !valid(area.y, area.height) {
         return false;
     }
-    let crop = map.picture_geometry().crop;
+    let rows = block.evidence.rows;
+    let crop = rows.grid_window(map.picture_geometry().crop);
     let cells = |start: u32, length: u32, offset: u32, extent: u32| {
         (start.max(offset) / 4..(start + length).min(offset + extent).div_ceil(4))
             .map(move |i| (4 * i).saturating_sub(offset))
     };
     cells(area.y, area.height, crop.y, crop.height).all(|y| {
         cells(area.x, area.width, crop.x, crop.width).all(|x| {
-            map.at(x, y).is_some_and(|other| {
-                other.slice_index == block.slice_index
-                    && other.unit == block.unit
-                    && matches_cell(unit, other)
-            })
+            rows.display_row(y)
+                .and_then(|display| map.at(x, display))
+                .is_some_and(|other| {
+                    other.evidence.rows == rows
+                        && other.slice_index == block.slice_index
+                        && other.unit == block.unit
+                        && matches_cell(unit, other)
+                })
         })
     })
 }
@@ -149,16 +156,28 @@ fn consistent(unit: &PredictionUnit) -> bool {
     let weights_match = match unit.weighting {
         Weighting::Default => true,
         Weighting::Implicit(_) => active == [true, true],
+        Weighting::ExplicitPlane { lists, .. } => {
+            lists.map(|w| w.is_some()) == active && active.contains(&true)
+        }
         Weighting::Explicit(weights) => {
             weights.map(|w| w.is_some()) == active && active.contains(&true)
         }
     };
     if !weights_match
         || (!active.contains(&true)
-            && !matches!(unit.decision, Decision::Intra { .. } | Decision::Pcm))
+            && !matches!(
+                unit.decision,
+                Decision::Intra { .. } | Decision::Pcm | Decision::Palette { .. }
+            ))
     {
         return false;
     }
+    // The nominal 8×8 restriction includes the asymmetric partitions
+    // of a 16×16 CU. Their actual prediction rectangles are not square.
+    let nominal_8 = matches!(
+        (unit.rect.width, unit.rect.height),
+        (8, 8) | (4 | 12, 16) | (16, 4 | 12)
+    );
     match &unit.decision {
         Decision::Intra {
             selected,
@@ -166,17 +185,37 @@ fn consistent(unit: &PredictionUnit) -> bool {
             most_probable,
         } => vectors == [None; 2] && selected.is_none_or(|i| most_probable.get(i) == Some(mode)),
         Decision::Pcm => vectors == [None; 2],
+        Decision::Palette {
+            entries,
+            reused,
+            escape,
+            ..
+        } => {
+            vectors == [None; 2]
+                && *entries <= 64
+                && reused <= entries
+                && (*escape || *entries != 0)
+        }
         Decision::Merge {
             candidates,
             selected,
             suppressed_l1,
+            integer_mv,
         } => {
             let Some(chosen) = candidates.get(*selected) else {
                 return false;
             };
             let mut mv = chosen.motion;
+            for (motion, integer) in mv.iter_mut().zip(integer_mv) {
+                if let Some(m) = motion
+                    && *integer
+                {
+                    m.dx &= !3;
+                    m.dy &= !3;
+                }
+            }
             if *suppressed_l1 {
-                if !matches!((unit.rect.width, unit.rect.height), (4, 8) | (8, 4))
+                if (!nominal_8 && !matches!((unit.rect.width, unit.rect.height), (4, 8) | (8, 4)))
                     || mv.contains(&None)
                 {
                     return false;
@@ -185,14 +224,28 @@ fn consistent(unit: &PredictionUnit) -> bool {
             }
             mv == unit.motion
         }
-        Decision::Amvp(lists) => (0..2).all(|i| match (lists[i], vectors[i]) {
-            (None, None) => true,
-            (Some(p), Some(mv)) => p.candidates.get(p.selected).is_some_and(|&(_, v)| {
-                add(v, p.difference) == mv
-                    && (!p.inferred_zero || (i == 1 && active[0] && p.difference == [0, 0]))
-            }),
-            _ => false,
-        }),
+        Decision::Amvp {
+            lists,
+            suppressed_l1,
+        } => {
+            (!*suppressed_l1 || (nominal_8 && active == [true, false] && lists[1].is_some()))
+                && (0..2).all(|i| match (lists[i], vectors[i]) {
+                    (Some(p), None) if *suppressed_l1 && i == 1 => {
+                        p.selected < 2 && (!p.inferred_zero || p.difference == [0, 0])
+                    }
+                    (None, None) => true,
+                    (Some(p), Some(mv)) => p.candidates.get(p.selected).is_some_and(|&(_, v)| {
+                        let expected = if p.integer_mv {
+                            add(v.map(|c| c & !3), p.difference.map(|d| d.wrapping_mul(4)))
+                        } else {
+                            add(v, p.difference)
+                        };
+                        expected == mv
+                            && (!p.inferred_zero || (i == 1 && active[0] && p.difference == [0, 0]))
+                    }),
+                    _ => false,
+                })
+        }
         Decision::NeighborPrediction { kind, lists } => {
             let slots = unit.motion.map(|m| m.map(|v| v.ref_idx));
             match kind {
@@ -256,10 +309,10 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
         session: &AnalysisSession,
         frame: FrameId,
         expected: &DecodedVideoFrame,
-        visible: (u32, u32),
+        point: impl Into<analyzer_playback::prediction::TracePoint>,
         cancelled: impl FnMut() -> bool,
     ) -> Result<PredictionTrace, PredictionError> {
-        let result = self.trace_sample(session, frame, expected, visible, cancelled);
+        let result = self.trace_sample(session, frame, expected, point.into(), cancelled);
         if result.is_err() {
             // No partially verified or cancelled cursor may serve the next probe.
             *self = Self::default();
@@ -272,7 +325,7 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
         session: &AnalysisSession,
         frame: FrameId,
         expected: &DecodedVideoFrame,
-        visible: (u32, u32),
+        point: analyzer_playback::prediction::TracePoint,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<PredictionTrace, PredictionError> {
         let indexed = session.frame(frame).ok_or("Missing selected picture")?;
@@ -282,14 +335,23 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
         if let Some(error) = &expected.block_error {
             return Err(error.clone().into());
         }
+        let visible = point.visible;
         let map = expected
             .blocks
             .as_ref()
+            .map(|m| m.for_component(point.component))
             .filter(|m| m.motion_grid().is_some())
             .ok_or("No verified block map")?;
         let block = map
             .at(visible.0, visible.1)
             .ok_or("Sample outside the visible picture")?;
+        if block
+            .evidence
+            .colour_plane
+            .is_some_and(|c| c != point.component)
+        {
+            return Err("Prediction grid belongs to another component".into());
+        }
         let picture = session
             .picture_references(frame)
             .ok_or("Missing reference index")?;
@@ -297,25 +359,35 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
             .slices
             .get(block.slice_index)
             .ok_or("Missing prediction slice")?;
+        if slice.colour_plane_id != block.evidence.colour_plane.map(|c| c as u8) {
+            return Err("Prediction component disagrees with the indexed slice".into());
+        }
         let crop = map.picture_geometry().crop;
-        let coded = (visible.0 + crop.x, visible.1 + crop.y);
+        let rows = block.evidence.rows;
+        let display = (visible.0 + crop.x, visible.1 + crop.y);
+        let coded = (display.0, rows.grid_row(display.1));
+        if rows.display_row(coded.1) != Some(display.1) {
+            return Err("Selected line disagrees with the decoded grid".into());
+        }
         let mut capture = Capture {
+            display,
+            rows,
             point: coded,
             slice: block.slice_index,
             origin: None,
             unit: None,
             reconstruction: ReconstructionCapture::new(
                 coded,
-                expected.source_bit_depth,
-                expected.layout,
+                expected.source_bit_depth(),
+                expected.layout(),
             ),
-            filters: FilterCapture::new(coded, crop, expected.layout),
+            filters: FilterCapture::new(coded, rows.grid_window(crop), expected.layout()),
             inputs: InputCapture::new(
                 coded,
                 map.picture_geometry(),
                 &slice.lists,
-                expected.source_bit_depth,
-                expected.layout,
+                expected.source_bit_depth(),
+                expected.layout(),
             ),
             duplicate: false,
         };
@@ -370,13 +442,13 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
         }
         for (list, mv) in unit.motion.iter().enumerate() {
             if let Some(mv) = mv
-                && !matches!(slice.lists[list].get(mv.ref_idx as usize), Some(Some(_)))
+                && !matches!(slice.lists[list].get(mv.slot()), Some(Some(_)))
             {
                 return Err("Missing selected reference slot".into());
             }
         }
         let reconstruction = capture.reconstruction.finish();
-        let filters = capture.filters.finish(map, expected, &reconstruction);
+        let filters = capture.filters.finish(map, expected, &reconstruction, rows);
         let inputs = capture
             .inputs
             .finish(&unit, &reconstruction, filters.as_deref().ok());
@@ -389,7 +461,9 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
                 bits,
             });
         if let Some(link) = &origin
-            && link.resolve(session).is_none_or(|s| s.frame_id != frame)
+            && link
+                .resolve(session)
+                .is_none_or(|s| session.presentation().reconstruction_record(s) != frame)
         {
             return Err("Block origin is outside the selected coded unit".into());
         }
@@ -421,6 +495,7 @@ mod tests {
     fn inferred_avc_vectors_require_the_matching_slots_rules_and_weights() {
         use analyzer_playback::prediction::{NeighborPredictor, Weight};
         let zero = Some(MotionVector {
+            field: None,
             dx: 0,
             dy: 0,
             ref_idx: 0,
@@ -530,7 +605,10 @@ mod tests {
             assert_eq!(warm, cold);
             assert!(visits < full, "{visits} vs {full}");
             let mut wrong = picture.clone();
-            wrong.y_plane[0] ^= 1;
+            crate::test_planes::flip_low_bit(
+                &mut wrong,
+                analyzer_playback::reconstruction::Component::Y,
+            );
             assert!(
                 cursor
                     .trace_prediction(&session, id, &wrong, (32, 32), || false)

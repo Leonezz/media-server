@@ -11,7 +11,7 @@ use crate::errors::{WebRtcProtoError, WebRtcProtoResult};
 #[derive(Clone, Copy)]
 pub(super) enum RemoteKind {
     ServerOffer,
-    ClientOffer,
+    ClientOffer(super::SessionRole),
     ServerAnswer,
     ClientAnswer,
 }
@@ -29,7 +29,7 @@ pub(super) struct RemoteTransport {
 impl RemoteTransport {
     pub fn read(sdp: &Sdp, kind: RemoteKind) -> WebRtcProtoResult<Self> {
         let name = match kind {
-            RemoteKind::ClientOffer => "offer",
+            RemoteKind::ClientOffer(_) => "offer",
             RemoteKind::ServerOffer => "server offer",
             RemoteKind::ClientAnswer => "client answer",
             RemoteKind::ServerAnswer => "server answer",
@@ -43,17 +43,17 @@ impl RemoteTransport {
             .ok_or_else(|| missing("ice-pwd"))?
             .0;
         let fingerprint = find_sha256_fingerprint(sdp);
-        if fingerprint.is_none() && !matches!(kind, RemoteKind::ClientOffer) {
+        if fingerprint.is_none() && !matches!(kind, RemoteKind::ClientOffer(_)) {
             return Err(missing("fingerprint"));
         }
         let local_setup = match find_attr::<Setup>(sdp).map(|s| s.0) {
             Some(SetupRole::Passive) => SetupRole::Active,
             Some(SetupRole::Active) => SetupRole::Passive,
             None => match kind {
-                RemoteKind::ClientOffer | RemoteKind::ClientAnswer => SetupRole::Passive,
+                RemoteKind::ClientOffer(_) | RemoteKind::ClientAnswer => SetupRole::Passive,
                 RemoteKind::ServerOffer | RemoteKind::ServerAnswer => SetupRole::Active,
             },
-            Some(SetupRole::Actpass) if matches!(kind, RemoteKind::ClientOffer) => {
+            Some(SetupRole::Actpass) if matches!(kind, RemoteKind::ClientOffer(_)) => {
                 SetupRole::Passive
             }
             Some(SetupRole::Actpass) if matches!(kind, RemoteKind::ServerOffer) => {

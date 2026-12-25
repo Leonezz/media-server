@@ -173,6 +173,25 @@ fn wave_order_preserves_programmes_and_speaker_roles() {
 }
 
 #[test]
+fn pcm_does_not_need_analysis_to_preserve_the_next_window() {
+    let (frames, _) = TONES.as_chunks::<1536>();
+    let mut analysis = Decoder::new();
+    let mut listening = Decoder::new();
+    for frame in &frames[..2] {
+        let expected = analysis.decode(frame).unwrap();
+        let pcm = listening.decode_pcm(frame).unwrap();
+        assert_eq!(pcm.header, expected.frame);
+        assert_eq!(pcm.channels, expected.channels);
+        assert_eq!(pcm.samples, expected.samples);
+    }
+    assert!(listening.decode_pcm(&frames[2][..1535]).is_err());
+    assert_eq!(
+        listening.decode(&frames[2]).unwrap(),
+        analysis.decode(&frames[2]).unwrap()
+    );
+}
+
+#[test]
 fn multichannel_pcm_matches_independent_decode_and_one_frame_restores_history() {
     let mut decoder = Decoder::new();
     let mut samples = Vec::new();

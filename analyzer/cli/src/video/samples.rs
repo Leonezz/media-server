@@ -7,7 +7,7 @@ use analyzer_playback::{
 };
 use serde_json::{Value, json};
 
-use super::{Operation, Plane, Request, Target, decode::vector};
+use super::{Operation, Request, Target, decode::vector};
 use crate::{ProbeError, output::Report};
 
 pub(super) fn probe(
@@ -19,24 +19,28 @@ pub(super) fn probe(
 ) -> Result<(), ProbeError> {
     let point = q.xy.ok_or(ProbeError::Usage("expected --xy"))?;
     let plane = q.component.unwrap_or_default();
-    let component = match plane {
-        Plane::Y => Component::Y,
-        Plane::Cb => Component::Cb,
-        Plane::Cr => Component::Cr,
-    };
-    let component_xy = frame
-        .layout
-        .point(component, point)
-        .ok_or(ProbeError::Unavailable("picture has no such component"))?;
-    let preview = frame
+    let component = Component::from(plane);
+    let pixel = frame
         .probe_pixel(point.0, point.1)
         .ok_or(ProbeError::Usage("point is outside picture"))?;
+    let component_xy = frame
+        .component_point(component, point)
+        .ok_or(ProbeError::Unavailable("picture has no such component"))?;
     report.selection["component"] = json!(plane);
-    report.data["preview"] = json!({"bit_depth":8,"component_xy":component_xy,
-        "value":frame.component_at(component,point.0,point.1),
-        "rgb":[preview.r,preview.g,preview.b],"y":preview.luma_y,
-        "cb":(!frame.u_plane.is_empty()).then_some(preview.chroma_u),
-        "cr":(!frame.v_plane.is_empty()).then_some(preview.chroma_v)});
+    let color = frame.layout() != analyzer_playback::PlaneLayout::Monochrome;
+    let codes = |depth: u8| {
+        let shift = frame.source_bit_depth() - depth;
+        let values = [pixel.luma_y, pixel.chroma_u, pixel.chroma_v].map(|v| v >> shift);
+        json!({"bit_depth":depth,"component_xy":component_xy,"value":values[component as usize],
+            "y":values[0],"cb":color.then_some(values[1]),"cr":color.then_some(values[2])})
+    };
+    report.data["samples"] = codes(frame.source_bit_depth());
+    report.data["preview"] = codes(8);
+    report.data["preview"]["rgb"] = json!([pixel.r, pixel.g, pixel.b]);
+    if let Some(alpha) = pixel.alpha {
+        report.data["samples"]["alpha"] = json!({"bit_depth":alpha.bit_depth,"value":alpha.value});
+        report.data["preview"]["alpha"] = alpha.to_u8().into();
+    }
     let depth = q.depth.unwrap_or_default();
     if q.operation == Operation::Trace {
         report.selection["depth"] = depth.into();
@@ -70,7 +74,7 @@ pub(super) fn probe(
         if let Some(error) = sample.input_error {
             report.partial(json!({"code":reason(error)}));
         }
-        report.data["native"] = native_sample(&sample, frame.source_bit_depth);
+        report.data["native"] = native_sample(&sample, frame.source_bit_depth());
         if depth > 0 {
             report.partial(
                 json!({"code":"not_implemented","operation":"recursive_trace","available_depth":0}),
@@ -79,9 +83,20 @@ pub(super) fn probe(
         return Ok(());
     }
     let playback = analyzer_decode::playback();
-    let trace = playback
-        .video()
-        .trace_prediction(s, target.record, frame, point, || false)?;
+    let trace = playback.video().trace_prediction(
+        s,
+        target.record,
+        frame,
+        analyzer_playback::prediction::TracePoint {
+            visible: point,
+            component,
+        },
+        || false,
+    )?;
+    if let Some(c) = trace.block.evidence.colour_plane {
+        report.data["colour_plane_id"] = (c as u8).into();
+        report.data["unit_id"] = json!(trace.slice);
+    }
     if q.operation == Operation::Trace {
         let graph = analyzer_runtime::dependencies::trace_dependencies(
             playback,
@@ -147,7 +162,7 @@ fn native_sample(sample: &SampleEvidence, depth: u8) -> Value {
             })
         })
         .collect();
-    json!({"bit_depth":depth, "rect":block.rect,"selected":index,"fields":sample.fields,
+    json!({"bit_depth":depth, "rows":sample.rows, "rect":block.rect,"selected":index,"fields":sample.fields,
         "predictor":block.predictor.get(index),"residual":block.residual.get(index),
         "pre_filter":block.pre_filter.get(index),"stages":stages,"inputs":inputs,
         "resampling":sample.resampling.as_ref().map(|v|json!({"first_stage":v.first_stage,

@@ -1,3 +1,7 @@
+use std::collections::HashMap;
+
+use tokio_util::either::Either;
+
 use super::{
     ChunkMessageResult, RtmpChunkMessageBody, RtmpMessageType, RtmpUserMessageBody, Writer, csid,
 };
@@ -6,11 +10,27 @@ use crate::commands::{
     CreateStreamCommandRequest, CreateStreamCommandResponse, DeleteStreamCommand,
     EnhancedRtmpCapabilities, OnStatusCommand, PauseCommand, Play2Command, PlayCommand,
     PublishCommand, ReceiveAudioCommand, ReceiveVideoCommand, RtmpC2SCommands, RtmpS2CCommands,
-    SeekCommand,
+    RtmpStatusCode, RtmpStatusLevel, SeekCommand,
     consts::s2c_command_names::{self, ON_STATUS},
 };
-use std::collections::HashMap;
-use tokio_util::either::Either;
+
+fn status_fields(
+    level: RtmpStatusLevel,
+    code: RtmpStatusCode,
+    description: &str,
+    encoding: amf_formats::Version,
+    mut fields: HashMap<String, amf_formats::Value>,
+) -> HashMap<String, amf_formats::Value> {
+    // Extensions may supply e.g. tcUrl, but cannot override the response.
+    for (key, value) in [
+        ("level", level.as_str()),
+        ("code", code.as_str()),
+        ("description", description),
+    ] {
+        fields.insert(key.into(), amf_formats::string(value, encoding));
+    }
+    fields
+}
 
 impl Writer {
     pub fn write_connect_request(
@@ -32,8 +52,8 @@ impl Writer {
         fmsver: &str,
         capabilities: f64,
         enhanced: EnhancedRtmpCapabilities,
-        code: &str,
-        level: &str,
+        level: RtmpStatusLevel,
+        code: RtmpStatusCode,
         description: &str,
         encoding: amf_formats::Version,
     ) -> ChunkMessageResult<()> {
@@ -45,13 +65,7 @@ impl Writer {
         );
 
         enhanced.insert_into(&mut properties, encoding);
-        let mut information = HashMap::new();
-        information.insert("level".into(), amf_formats::string(level, encoding));
-        information.insert("code".into(), amf_formats::string(code, encoding));
-        information.insert(
-            "description".into(),
-            amf_formats::string(description, encoding),
-        );
+        let mut information = status_fields(level, code, description, encoding, HashMap::new());
         information.insert(
             "objectEncoding".into(),
             amf_formats::number(encoding as u8, encoding),
@@ -93,6 +107,21 @@ impl Writer {
                 response,
             })),
             amf_formats::Version::Amf0,
+        )
+    }
+
+    /// Send a code-only RPC error, as used by releaseStream and FCPublish.
+    pub fn write_call_error(
+        &mut self,
+        transaction_id: f64,
+        code: RtmpStatusCode,
+    ) -> ChunkMessageResult<()> {
+        let value = amf_formats::string(code.as_str(), amf_formats::Version::Amf0);
+        self.write_call_response(
+            false,
+            transaction_id,
+            None,
+            Some([("code".into(), value)].into()),
         )
     }
 
@@ -193,22 +222,19 @@ impl Writer {
 
     pub fn write_on_status_response(
         &mut self,
-        level: &str,
-        code: &str,
+        level: RtmpStatusLevel,
+        code: RtmpStatusCode,
         description: &str,
         encoding: amf_formats::Version,
         additional: Option<HashMap<String, amf_formats::Value>>,
     ) -> ChunkMessageResult<()> {
-        let mut info_object = HashMap::new();
-        info_object.insert("level".into(), amf_formats::string(level, encoding));
-        info_object.insert("code".into(), amf_formats::string(code, encoding));
-        info_object.insert(
-            "description".into(),
-            amf_formats::string(description, encoding),
+        let info_object = status_fields(
+            level,
+            code,
+            description,
+            encoding,
+            additional.unwrap_or_default(),
         );
-        if let Some(additional) = additional {
-            info_object.extend(additional);
-        }
         self.write_command(
             RtmpUserMessageBody::S2Command(RtmpS2CCommands::OnStatus(OnStatusCommand {
                 command_name: ON_STATUS.into(),

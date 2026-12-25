@@ -29,12 +29,21 @@ pub(crate) async fn serve(
     Whep(mut authorization): Whep,
     req: Request,
 ) -> HttpServerResult<Response> {
+    let follow_tracks = match single_header(
+        req.headers(),
+        header::HeaderName::from_static("yams-follow-tracks"),
+    )? {
+        Some("1") => true,
+        None => false,
+        _ => return Err(StatusCode::BAD_REQUEST.into()),
+    };
     let offer_sdp = read_offer(req).await?;
     let stream_key = authorization.payload().stream.to_string();
     let disclosure = ice_disclosure(&ctx, &authorization);
     let proof = ctx.auth.bind_whep_resource(&mut authorization);
     let req = WhepPlayRequest {
         authorization,
+        follow_tracks,
         offer_sdp,
     };
     let mut handoff = ctx

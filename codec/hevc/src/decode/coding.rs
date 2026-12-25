@@ -4,8 +4,11 @@ use wire_codec::{BitOrder, BitSpan};
 
 use super::{
     Cabac, DecodeError, Frame, Mode, Origin, Rect, Result, Sao, SaoMerge, Syntax,
+    intra::ChromaModes,
     trace::{Decision, Prediction, Residual},
+    transform::ComponentBlock,
 };
+use crate::params::HevcChromaFormatIdc::{self, Chroma420, Chroma422, Chroma444};
 use crate::slice::{SliceType, parameters::Pcm};
 
 #[derive(Default)]
@@ -27,15 +30,19 @@ impl Qp {
 
 #[derive(Clone, Copy)]
 struct Tree {
-    chroma_mode: Option<u8>,
-    chroma_cbf: [bool; 2],
+    chroma_mode: Option<ChromaModes>,
+    // Cb then Cr, with a bottom transform for 4:2:2 leaves.
+    chroma_cbf: [[bool; 2]; 2],
     force_split: bool,
     max_depth: u8,
     depth: u8,
     bypass: bool,
 }
 
-pub(super) fn chroma_qp(q: i32) -> i32 {
+pub(super) fn chroma_qp(q: i32, format: HevcChromaFormatIdc) -> i32 {
+    if format != Chroma420 {
+        return q.min(51);
+    }
     match q {
         ..30 => q,
         30..=43 => [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37][(q - 30) as usize],
@@ -75,7 +82,7 @@ impl Frame<'_, '_> {
         let mut edge = false;
         let mut class = 0;
         let limit = (1usize << (self.image.bit_depth.min(10) - 5)) - 1;
-        for plane in 0..3 {
+        for plane in 0..self.image.component_count() {
             let chroma = usize::from(plane != 0);
             if !self.coding.sao[chroma] {
                 continue;
@@ -202,7 +209,7 @@ impl Frame<'_, '_> {
         }
         self.map.fill(rect, |cell| {
             cell.qp = self.qp.value;
-            cell.ready = 7;
+            cell.ready = (1 << self.image.component_count()) - 1;
         });
         Ok(())
     }
@@ -227,6 +234,15 @@ impl Frame<'_, '_> {
             cell.bypass = bypass;
         });
         let intra = intra_slice || (!skip && c.pred_mode_flag(0)?);
+        if intra
+            && log <= self.sps.max_tb_log2
+            && self.sps.screen.palette.is_some()
+            && c.palette_mode_flag(0)?
+        {
+            return c.group(Syntax::F.palette_coding, 0, |c| {
+                self.palette(c, rect, bypass)
+            });
+        }
         let (chroma_mode, force_split, max_depth) = if intra {
             let split = log == self.sps.min_cb_log2 && !c.part_mode(0)?;
             if !split
@@ -238,7 +254,7 @@ impl Frame<'_, '_> {
             }
             let mode = self.intra_modes(c, rect, split)?;
             (
-                Some(mode),
+                mode,
                 split,
                 self.sps.max_transform_hierarchy_depth_intra + u8::from(split),
             )
@@ -264,7 +280,7 @@ impl Frame<'_, '_> {
             rect,
             Tree {
                 chroma_mode,
-                chroma_cbf: [true; 2],
+                chroma_cbf: [[self.image.has_chroma(), false]; 2],
                 force_split,
                 max_depth,
                 depth: 0,
@@ -277,10 +293,10 @@ impl Frame<'_, '_> {
         let f = Syntax::F;
         c.zero_alignment(f.pcm_alignment_zero_bit)?;
         let mut i = 0;
-        for plane in 0..3 {
+        for plane in 0..self.image.component_count() {
             let depth = pcm.depths[usize::from(plane != 0)];
             let shift = self.image.bit_depth - depth;
-            let block = rect.component(plane);
+            let block = self.image.grid(plane).component(rect);
             let stride = self.image.stride(plane);
             let field = if plane == 0 {
                 f.pcm_sample_luma
@@ -327,9 +343,28 @@ impl Frame<'_, '_> {
         } else {
             false
         };
-        if log > 2 {
-            let [cb, cr] = tree.chroma_cbf;
-            tree.chroma_cbf = [cb && c.cbf_cb(depth)?, cr && c.cbf_cr(depth)?];
+        let format = self.image.chroma_format;
+        if log > 2 || format == Chroma444 {
+            let paired = format == Chroma422 && (!split || log == 3);
+            for (i, flags) in tree.chroma_cbf.iter_mut().enumerate() {
+                if !flags[0] {
+                    continue;
+                }
+                let flag = |c: &mut Cabac<'_>| {
+                    if i == 0 {
+                        c.cbf_cb(depth)
+                    } else {
+                        c.cbf_cr(depth)
+                    }
+                };
+                if paired {
+                    for (j, value) in flags.iter_mut().enumerate() {
+                        *value = c.group(Syntax::F.chroma_cbf, 2 * i + j, flag)?;
+                    }
+                } else {
+                    flags[0] = flag(c)?;
+                }
+            }
         }
         if split {
             if log <= self.sps.min_tb_log2 {
@@ -343,8 +378,12 @@ impl Frame<'_, '_> {
             }
             return Ok(());
         }
-        let chroma = tree.chroma_cbf.contains(&true);
-        let inferred = tree.chroma_mode.is_none() && depth == 0 && !chroma;
+        let chroma = tree.chroma_cbf.iter().flatten().any(|&v| v);
+        let mode = match self.map.cell(rect.x, rect.y).mode {
+            Mode::Intra(m) => Some(m),
+            _ => None,
+        };
+        let inferred = mode.is_none() && depth == 0 && !chroma;
         let luma = inferred || c.cbf_luma(usize::from(depth == 0))?;
         self.map.fill(rect, |cell| {
             cell.tu_log2 = log;
@@ -352,27 +391,80 @@ impl Frame<'_, '_> {
         });
         let index = (rect.y / 4) * (self.image.width / 4) + rect.x / 4;
         c.group(Syntax::F.transform_unit, index, |c| {
+            // §7.3.8.10. ACT is decided before either QP syntax. For N×N
+            // intra it requires derived chroma modes in all four partitions.
+            let act = (luma || chroma)
+                && self.pps.screen.act.is_some()
+                && tree.chroma_mode.is_none_or(|m| m.all_derived)
+                && c.tu_residual_act_flag(0)?;
             if luma || chroma {
                 self.delta_qp(c, chroma && !tree.bypass)?;
             }
-            let mode = match self.map.cell(rect.x, rect.y).mode {
-                Mode::Intra(m) => Some(m),
-                _ => None,
+            let block = ComponentBlock {
+                rect,
+                plane: 0,
+                mode,
+                bypass: tree.bypass,
             };
-            self.component(c, rect, 0, mode, luma, tree.bypass)?;
-            // Four 4×4 luma transforms share one 4×4 transform per chroma
-            // component. It is carried only by the bottom-right child.
-            if log > 2 || (rect.x & 4 != 0 && rect.y & 4 != 0) {
-                let area = Rect::square((rect.x & !7) / 2, (rect.y & !7) / 2, (n / 2).max(4));
-                for (i, cbf) in tree.chroma_cbf.into_iter().enumerate() {
-                    self.component(c, area, i + 1, tree.chroma_mode, cbf, tree.bypass)?;
-                }
+            // Cross-component prediction tests the current PU only.
+            let cross = self.pps.cross_component_prediction_enabled_flag
+                && luma
+                && mode == tree.chroma_mode.map(|m| m.at(rect));
+            if act || cross {
+                let flags = [luma, tree.chroma_cbf[0][0], tree.chroma_cbf[1][0]];
+                return self.joint_components(c, block, flags, act, cross);
+            }
+            self.component(c, block, luma)?;
+            if self.image.has_chroma() {
+                self.chroma_transforms(c, rect, tree)?;
             }
             Ok(())
         })
     }
 
-    fn delta_qp(&mut self, c: &mut Cabac<'_>, chroma: bool) -> Result<()> {
+    fn chroma_transforms(&mut self, c: &mut Cabac<'_>, rect: Rect, tree: Tree) -> Result<()> {
+        // On subsampled grids four 4×4 luma transforms share the chroma
+        // transform(s) of their 8×8 parent, coded at the bottom-right child.
+        let grid = self.image.grid(1);
+        let parent = if rect.width == 4 && grid.x != 0 {
+            if rect.x & 4 == 0 || rect.y & 4 == 0 {
+                return Ok(());
+            }
+            Rect::square(rect.x - 4, rect.y - 4, 8)
+        } else {
+            rect
+        };
+        let area = grid.component(parent);
+        let mode = tree.chroma_mode.map(|m| m.at(parent));
+        for (i, flags) in tree.chroma_cbf.into_iter().enumerate() {
+            let component = ComponentBlock {
+                rect: area,
+                plane: i + 1,
+                mode,
+                bypass: tree.bypass,
+            };
+            if area.width == area.height {
+                self.component(c, component, flags[0])?;
+            } else {
+                for (j, cbf) in flags.into_iter().enumerate() {
+                    let block = Rect::square(area.x, area.y + j * area.width, area.width);
+                    c.group(Syntax::F.chroma_block, 2 * i + j, |c| {
+                        self.component(
+                            c,
+                            ComponentBlock {
+                                rect: block,
+                                ..component
+                            },
+                            cbf,
+                        )
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn delta_qp(&mut self, c: &mut Cabac<'_>, chroma: bool) -> Result<()> {
         let f = Syntax::F;
         if self.pps.cu_qp_delta_depth.is_some() && !self.qp.delta_read {
             self.qp.delta_read = true;

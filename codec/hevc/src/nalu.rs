@@ -409,6 +409,18 @@ impl HevcNaluHeader {
         }
     }
 
+    pub const fn is_base_vcl(self) -> bool {
+        self.layer_id.get() == 0 && self.nal_unit_type.is_vcl()
+    }
+
+    /// Read a NAL header without consuming or copying the following EBSP.
+    pub fn from_prefix(nal: &[u8]) -> HevcCodecResult<Self> {
+        Self::from_bytes(
+            *nal.first_chunk()
+                .ok_or(HevcCodecError::TruncatedNalHeader)?,
+        )
+    }
+
     pub fn from_bytes(bytes: [u8; 2]) -> HevcCodecResult<Self> {
         let word = u16::from_be_bytes(bytes);
         if (word & 0x8000) != 0 {
@@ -506,6 +518,46 @@ impl WireEncode for HevcNaluHeader {
     }
 }
 
+/// Header facts for one access unit. Parametric and auxiliary NALs keep
+/// their original order. Only the first layer-zero VCL can identify the
+/// base picture, irrespective of where another layer places its IRAP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HevcAccessUnitHeaders {
+    base: Option<HevcNaluType>,
+    layered: bool,
+}
+
+impl HevcAccessUnitHeaders {
+    pub fn from_nalus(units: &[HevcNalUnit]) -> Self {
+        let mut headers = Self::default();
+        for unit in units {
+            headers.observe(unit.header);
+        }
+        headers
+    }
+
+    pub fn observe(&mut self, header: HevcNaluHeader) {
+        self.layered |= header.layer_id != HevcLayerId::BASE;
+        if header.is_base_vcl() {
+            self.base.get_or_insert(header.nal_unit_type);
+        }
+    }
+
+    pub fn base_vcl(self) -> Option<HevcNaluType> {
+        self.base
+    }
+
+    pub fn is_layered(self) -> bool {
+        self.layered
+    }
+
+    /// A whole-sample sync hint cannot identify the random-access layer.
+    pub fn is_random_access(self, declared_sync: bool) -> bool {
+        self.base
+            .is_some_and(|kind| kind.is_random_access() || (!self.layered && declared_sync))
+    }
+}
+
 /// Zero-copy ITU-T H.265 NAL unit (`2`-byte header + EBSP body [`Bytes`]).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "hevc_nalu", spec = media_standards::H265_V10, syntax = "7.3.1.1", semantics = "7.4.2.1")]
@@ -558,6 +610,11 @@ impl WireInspectWith<&HevcParameterSets> for HevcNalUnit {
             // The header has already been consumed. Trace just the known RBSP
             // prefix, leaving the full EBSP (including any tail) accessible.
             let tree = match header.nal_unit_type {
+                // Higher layers can use a different parameter-set syntax and
+                // ID space. Keep the raw range without a layer-zero parse.
+                ty if ty.is_parameter_set() && header.layer_id != HevcLayerId::BASE => {
+                    return Ok(Self { header, payload });
+                }
                 HevcNaluType::VpsNut => {
                     inspect_rbsp(HevcVps::F.vps_rbsp, &payload, |b| HevcVps::decode_rbsp(b)).tree
                 }

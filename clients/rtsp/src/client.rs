@@ -150,12 +150,25 @@ impl<T: WireTap> RtspClient<T> {
         self,
         raw_url: &str,
         frames_rx: &mut mpsc::Receiver<MediaFrame>,
-        mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
+        control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtspClientResult<RtspSessionReport> {
         let target = RtspTargetUrl::parse(raw_url)?;
+        self.push_target(target, frames_rx, control_rx, None).await
+    }
+
+    /// Publish using an already parsed presentation URL and its scoped credentials.
+    /// Optional bounded feedback coalesces PLI/FIR requests. RTSP has no RID,
+    /// so requests always target the default video track.
+    pub async fn push_target(
+        self,
+        target: RtspTargetUrl,
+        frames_rx: &mut mpsc::Receiver<MediaFrame>,
+        mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
+        keyframe_requests: Option<mpsc::Sender<Option<String>>>,
+    ) -> RtspClientResult<RtspSessionReport> {
         self.validate_target(&target)?;
 
-        let publication = self
+        let mut publication = self
             .config
             .session
             .setup(
@@ -163,6 +176,7 @@ impl<T: WireTap> RtspClient<T> {
                 Publication::probe(frames_rx, self.config.publish_probe_timeout),
             )
             .await?;
+        publication.keyframe_requests = keyframe_requests;
         self.run_session(target, publication, control_rx).await
     }
 

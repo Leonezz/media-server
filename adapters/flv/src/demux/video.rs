@@ -157,7 +157,7 @@ impl FlvDemuxState {
                 })?;
                 let frame_type = if info.packet_type == VideoPacketType::SequenceEnd {
                     FrameType::SequenceEnd
-                } else if info.is_key_frame() || nalus.is_random_access() {
+                } else if nalus.is_random_access_with_hint(info.is_key_frame()) {
                     FrameType::KeyFrame
                 } else {
                     FrameType::CodedFrames

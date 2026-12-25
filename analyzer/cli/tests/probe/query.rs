@@ -1,6 +1,166 @@
 use super::*;
 
 #[test]
+fn units_report_only_the_source_bytes_of_a_split_ogg_packet() {
+    // OpusHead, OpusTags, then one 258-byte packet split 255 + 3.
+    // Fixed page checksums include the zero padding below.
+    let mut bytes = b"OggS\0\x02\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x02b\x85\x5c\x01\x13OpusHead\x01\x028\x01\x80\xbb\0\0\0\0\0".to_vec();
+    bytes.extend(b"OggS\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\xd1\xb67D\x01\x11OpusTags\x01\0\0\0v\0\0\0\0");
+    bytes.extend(b"OggS\0\0\xff\xff\xff\xff\xff\xff\xff\xff\x01\0\0\0\x02\0\0\0\xff\xfd\xbe\x9f\x01\xff\xf8\xff\xfe");
+    bytes.resize(375, 0);
+    bytes.extend(b"OggS\0\x05\xc0\x03\0\0\0\0\0\0\x01\0\0\0\x03\0\0\0DA\xa9\x9c\x01\x03\0\0\0");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("split.ogg");
+    std::fs::write(&path, bytes).unwrap();
+    let units = report(&["query", "units", path.to_str().unwrap()]);
+    let rows = &units["data"]["rows"];
+    assert_eq!(rows[0]["range"], json!(28..47));
+    assert!(rows[2]["range"].is_null());
+    assert_eq!(rows[2]["source_ranges"], json!([120..375, 403..406]));
+}
+
+#[test]
+fn info_exposes_opaque_ogg_packets_and_their_logical_stream() {
+    // One logical stream, one page (BOS and EOS), one Vorbis signature.
+    let raw = [
+        b"OggS\0\x06".as_slice(),
+        &[0; 8],
+        &37u32.to_le_bytes(),
+        &[0; 4],
+        b"\xc4\xf7\x78\x8c\x01\x07\x01vorbis",
+    ]
+    .concat();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("capture");
+    std::fs::write(&path, raw).unwrap();
+    let info = report(&["info", path.to_str().unwrap(), "--verbose"]);
+    assert_eq!(info["data"]["summary"]["format"], "Ogg");
+    let row = &info["data"]["tracks"][0];
+    assert_eq!(row["records"], 1);
+    assert_eq!(row["ogg"]["serial"], 37);
+    assert_eq!(row["ogg"]["link"], 0);
+    assert_eq!(row["ogg"]["codec"], "Vorbis");
+    assert_eq!(row["ogg"]["bos_page"], 0);
+    assert_eq!(row["ogg"]["eos_page"], 0);
+    assert_eq!(row["capabilities"]["indexed"], true);
+    assert_eq!(row["capabilities"]["preview_compatible"], false);
+}
+
+#[test]
+fn info_exposes_matroska_track_identity_without_a_codec_provider() {
+    // A single UTF-8 subtitle in a Block carried by track number 7, UID 42.
+    let bytes = [
+        b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff".as_slice(),
+        b"\x16\x54\xae\x6b\x99\xae\x97\xd7\x81\x07\x73\xc5\x81\x2a\x83\x81\x11\x86\x8bS_TEXT/UTF8",
+        b"\x1f\x43\xb6\x75\xff\xe7\x81\0\xa3\x86\x87\0\0\x80Hi",
+    ]
+    .concat();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("captured");
+    std::fs::write(&path, bytes).unwrap();
+    let info = report(&["info", path.to_str().unwrap(), "--verbose"]);
+    assert_eq!(info["data"]["summary"]["format"], "Matroska");
+    let row = &info["data"]["tracks"][0];
+    assert_eq!(row["records"], 1);
+    assert_eq!(row["source_track_id"], 7);
+    assert_eq!(row["matroska"]["uid"], 42);
+    assert_eq!(row["matroska"]["codec_id"], "S_TEXT/UTF8");
+    assert_eq!(row["matroska"]["track_entry_packet"], 3);
+    assert_eq!(row["capabilities"]["indexed"], true);
+    assert_eq!(row["capabilities"]["preview_compatible"], false);
+    assert_eq!(row["capabilities"]["reason"]["kind"], "no_preview_decoder");
+}
+
+#[test]
+fn discovery_checks_the_parameter_sets_used_by_each_avc_slice() {
+    // Header prefixes from the H.264 FM2_SVA_C and SVA_Base_B streams.
+    // Deliberately enable CABAC in the first PPS. FMO alone is valid,
+    // but CABAC with FMO is outside the supported profiles.
+    let grouped = [
+        0, 0, 0, 1, 0x67, 0x42, 0xa0, 0x15, 0xa4, 0xd1, 0x0c, 0x16, 0x26, 0x20, 0, 0, 0, 1, 0x68,
+        0xe7, 0x0c, 0x85, 0x45, 0x94, 0xa3, 0x88, 0, 0, 0, 1, 0x65, 0x88, 0x83, 0x06, 0x62, 0x0e,
+        0x22,
+    ];
+    let simple = [
+        0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x15, 0x95, 0x98, 0x2c, 0x4e, 0x40, 0, 0, 0, 1, 0x68, 0xce,
+        0x38, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x80, 0x41, 0x98, 0xd2, 0x2f,
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("switch.264");
+    std::fs::write(&input, [grouped.as_slice(), simple.as_slice()].concat()).unwrap();
+    let file = input.to_str().unwrap();
+    let first = report(&["capabilities", file, "--record", "2"]);
+    let second = report(&["capabilities", file, "--record", "5"]);
+    for field in ["decode", "deep_syntax"] {
+        if cfg!(feature = "deep-analysis") {
+            assert_eq!(first["data"]["tracks"][0][field], "available");
+            assert_eq!(first["data"]["record"][field], "unsupported_configuration");
+            assert_eq!(second["data"]["record"][field], "available");
+        } else {
+            assert_eq!(first["data"]["record"][field], "not_built");
+            assert_eq!(second["data"]["record"][field], "not_built");
+        }
+    }
+    #[cfg(feature = "deep-analysis")]
+    {
+        let session = analyzer_inputs::Inputs::open_file(file).unwrap();
+        let mut cursor = analyzer_decode::playback().video();
+        assert!(!cursor.supports_thumbnail(&session, analyzer_core::FrameId(2)));
+        assert!(cursor.supports_thumbnail(&session, analyzer_core::FrameId(5)));
+        let doctor = report(&["doctor", file, "--decode", "--record", "2"]);
+        let decode = &doctor["coverage"]["decode"];
+        assert_eq!(decode["unavailable"], 1);
+        assert_eq!(decode["failed"], 0);
+        assert_eq!(
+            decode["exceptions"][0]["reason"],
+            "unsupported_configuration"
+        );
+    }
+}
+
+#[test]
+fn hevc_discovery_uses_the_selected_vps_even_on_a_mixed_track() {
+    let base = include_bytes!("../../../decode/tests/pq-hevc.h265").as_slice();
+    let mut external = base.to_vec();
+    assert_eq!(&external[..7], &[0, 0, 0, 1, 0x40, 1, 0x0c]);
+    external[6] &= !8; // vps_base_layer_internal_flag
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("switch.h265");
+    let file = input.to_str().unwrap();
+    for (a, b, valid, unsupported) in [
+        (base, external.as_slice(), "3", "7"),
+        (external.as_slice(), base, "7", "3"),
+    ] {
+        std::fs::write(&input, [a, b].concat()).unwrap();
+        let info = report(&["info", file, "--verbose"]);
+        assert_eq!(
+            info["data"]["tracks"][0]["capabilities"]["preview_compatible"],
+            false
+        );
+        let active = report(&["capabilities", file, "--record", valid]);
+        let missing = report(&["capabilities", file, "--record", unsupported]);
+        if cfg!(feature = "deep-analysis") {
+            assert_eq!(
+                active["data"]["tracks"][0]["decode"],
+                "unsupported_configuration"
+            );
+            assert_eq!(active["data"]["record"]["decode"], "available");
+            assert_eq!(
+                missing["data"]["record"]["decode"],
+                "unsupported_configuration"
+            );
+            let doctor = report(&["doctor", file, "--decode", "--record", valid]);
+            assert_eq!(doctor["coverage"]["decode"]["checked"], 1);
+            assert_eq!(doctor["coverage"]["decode"]["failed"], 0);
+            report(&["video", "frame", file, "--record", valid]);
+        } else {
+            assert_eq!(active["data"]["record"]["decode"], "not_built");
+            assert_eq!(missing["data"]["record"]["decode"], "not_built");
+        }
+    }
+}
+
+#[test]
 fn discovery_matches_the_installed_registries_and_source_inventory() {
     let build = report(&["capabilities"]);
     let data = &build["data"];

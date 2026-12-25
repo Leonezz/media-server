@@ -227,7 +227,12 @@ fn picture(
         tip.push_str(&t!("scan_lists", frame = user.0, source = target.0));
         match edge.coverage {
             Some(area) => {
-                tip.push_str(&t!("scan_usage", samples = area.used, total = area.total));
+                tip.push_str(&t!(
+                    "scan_usage",
+                    samples = area.used,
+                    total = area.total,
+                    unit = super::references::sample_unit(area)
+                ));
                 if area.used == 0 {
                     (t!("ref_unused_zero").into(), colors::text_secondary())
                 } else if user == id {

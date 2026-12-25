@@ -12,13 +12,6 @@ pub struct Watch<'a> {
     pub observer: &'a mut dyn Observer,
 }
 
-impl Watch<'_> {
-    pub(super) fn component(&self, c: usize) -> (usize, usize) {
-        let shift = usize::from(c != 0);
-        (self.point.0 >> shift, self.point.1 >> shift)
-    }
-}
-
 pub trait Observer {
     fn prediction(&mut self, unit: Prediction);
     fn residual(&mut self, block: Residual<'_>);
@@ -63,7 +56,9 @@ pub struct Candidate {
 pub struct Predictor {
     pub candidates: [(CandidateSource, [i16; 2]); 2],
     pub selected: usize,
+    /// Raw difference is in whole samples if integer_mv, otherwise quarter samples.
     pub mvd: [i32; 2],
+    pub integer_mv: bool,
     pub inferred_zero: bool,
 }
 
@@ -83,6 +78,12 @@ pub struct Temporal {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
     Pcm,
+    Palette {
+        entries: u8,
+        reused: u8,
+        escape: bool,
+        transpose: bool,
+    },
     Intra {
         mode: u8,
         most_probable: [u8; 3],
@@ -92,8 +93,12 @@ pub enum Decision {
         selected: usize,
         candidates: Vec<Candidate>,
         suppressed_l1: bool,
+        integer_mv: [bool; 2],
     },
-    Amvp([Option<Predictor>; 2]),
+    Amvp {
+        lists: [Option<Predictor>; 2],
+        suppressed_l1: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -122,30 +127,63 @@ pub enum TransformKind {
     Bypass,
 }
 
-pub struct Transform<'a> {
+/// Only materialized at an observed sample. Joint transforms cannot
+/// report their final residual until all three planes have been decoded.
+pub struct Transform {
     pub kind: TransformKind,
     pub qp: Option<i32>,
     pub scan: Scan,
-    pub scan_to_raster: &'a [u16],
-    pub levels: &'a [i32],
-    pub dequantized: Option<&'a [i32]>,
-    pub before_modification: Option<&'a [i32]>,
-    pub predictor: &'a [u16],
-    pub residual: &'a [i32],
+    pub scan_to_raster: &'static [u16],
+    pub levels: Vec<i32>,
+    pub dequantized: Option<Vec<i32>>,
+    pub before_modification: Option<Vec<i32>>,
+}
+
+pub enum ResidualInput {
+    Transform(Transform),
+    /// A nonzero share of the same TU's luma residual. A chroma
+    /// transform contributes only if its own coded block flag was set.
+    CrossComponent {
+        scale: i8,
+        transform: Option<Transform>,
+    },
+    /// Residual in the coded colour space after RDPCM and any
+    /// cross-component prediction, before the inverse colour transform.
+    AdaptiveColour {
+        transform: Option<Transform>,
+        scale: Option<i8>,
+        before: Vec<i32>,
+        bypass: bool,
+    },
+}
+
+/// Evidence for each direct palette sample in displayed component order.
+/// An escape is raw when bypassed and quantized otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteSample {
+    Entry { index: u8, predictor: Option<u8> },
+    Escape { value: u16, qp: Option<u8> },
 }
 
 pub enum Residual<'a> {
     Pcm(Rect),
+    Palette {
+        c: usize,
+        rect: Rect,
+        samples: Vec<PaletteSample>,
+    },
     Skip(Rect),
     NoTree(Rect),
     Uncoded {
         c: usize,
         rect: Rect,
     },
-    Coded {
+    Applied {
         c: usize,
         rect: Rect,
-        transform: Transform<'a>,
+        input: ResidualInput,
+        predictor: &'a [u16],
+        residual: &'a [i32],
     },
 }
 
@@ -174,6 +212,7 @@ pub enum Inputs<'a> {
         list: usize,
         motion: Motion,
         frame: u32,
+        before_filter: bool,
         image: &'a Image,
         phase: [u8; 2],
         interpolated: i32,

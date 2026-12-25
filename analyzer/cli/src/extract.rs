@@ -137,8 +137,19 @@ impl Request {
         let first = matched
             .next()
             .ok_or(ProbeError::Unavailable("no matching timed media records"))?;
-        let (last, count) = matched.fold((first, 1), |(_, count), f| (f, count + 1));
-        Ok((first.id.0 as usize, last.id.0 as usize, Some(count)))
+        // A display may end on a later sample without its own PTS occurrence.
+        // Account for interleaved tracks, but count only the original matches.
+        let physical_end = |f: &analyzer_core::MediaFrame| {
+            if clock == Clock::Pts {
+                s.picture_continuation(f.id).unwrap_or(f.id)
+            } else {
+                f.id
+            }
+        };
+        let (last, count) = matched.fold((physical_end(first), 1), |(end, count), f| {
+            (end.max(physical_end(f)), count + 1)
+        });
+        Ok((first.id.0 as usize, last.0 as usize, Some(count)))
     }
 
     pub fn run(

@@ -1,7 +1,7 @@
 //! WHIP/WHEP HTTP negotiation, authorization, and media identifiers.
 use super::{
     http::{extract_header, send_http_request, send_http_request_with_headers},
-    peer::SAMPLE_OFFER,
+    peer::{WHEP_OFFER, WHIP_OFFER},
     services,
 };
 use ice_formats::IceServerConfig;
@@ -35,7 +35,7 @@ pub(super) async fn negotiation() {
         "POST",
         "/webrtc/v1/whip/live/e2e",
         Some("application/sdp"),
-        SAMPLE_OFFER,
+        WHIP_OFFER,
     )
     .await;
     assert_eq!(status, 201);
@@ -46,13 +46,24 @@ pub(super) async fn negotiation() {
     let location = extract_header(&headers, "location").expect("Location header present");
     assert!(location.starts_with("/webrtc/v1/resource/"));
 
+    // A publishing offer cannot receive the WHEP answer.
+    let (status, _, _) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whep/live/e2e",
+        Some("application/sdp"),
+        WHIP_OFFER,
+    )
+    .await;
+    assert_eq!(status, 400);
+
     // 3. WHEP play on the published stream
     let (status, _headers, whep_answer) = send_http_request(
         http_port,
         "POST",
         "/webrtc/v1/whep/live/e2e",
         Some("application/sdp"),
-        SAMPLE_OFFER,
+        &WHEP_OFFER,
     )
     .await;
     assert_eq!(status, 201);
@@ -230,7 +241,7 @@ pub(super) async fn authorization() {
         "/webrtc/v1/whip/live/p1",
         Some("application/sdp"),
         &[],
-        SAMPLE_OFFER,
+        WHIP_OFFER,
     )
     .await;
     assert_eq!(code, 401);
@@ -246,7 +257,7 @@ pub(super) async fn authorization() {
         "/webrtc/v1/whip/live/p1",
         Some("application/sdp"),
         &[("Authorization", "Bearer secret-readonly")],
-        SAMPLE_OFFER,
+        WHIP_OFFER,
     )
     .await;
     assert_eq!(code, 403);
@@ -258,7 +269,7 @@ pub(super) async fn authorization() {
         "/webrtc/v1/whip/live/p1",
         Some("application/sdp"),
         &[("Authorization", "Bearer secret-ok")],
-        SAMPLE_OFFER,
+        WHIP_OFFER,
     )
     .await;
     assert_eq!(code, 201);
@@ -274,7 +285,7 @@ pub(super) async fn authorization() {
         "/webrtc/v1/whip/live/p1",
         Some("application/sdp"),
         &[("Authorization", "Bearer secret-ok")],
-        SAMPLE_OFFER,
+        WHIP_OFFER,
     )
     .await;
     assert_eq!(code, 409);
@@ -286,7 +297,7 @@ pub(super) async fn authorization() {
         "/webrtc/v1/whep/live/p1",
         Some("application/sdp"),
         &[("Authorization", "Bearer secret-ok")],
-        SAMPLE_OFFER,
+        &WHEP_OFFER,
     )
     .await;
     assert_eq!(code, 201);
@@ -435,7 +446,7 @@ a=msid:- mic-solo\r\n";
         "POST",
         "/webrtc/v1/whip/live/plain_cam",
         Some("application/sdp"),
-        SAMPLE_OFFER,
+        WHIP_OFFER,
     )
     .await;
     assert_eq!(code, 201);
@@ -508,7 +519,7 @@ async fn public_whep_control_is_bound_to_the_issued_resource_and_ends_with_it() 
             sdp,
         )
     };
-    let (first, proof, etag, _) = open(SAMPLE_OFFER).await;
+    let (first, proof, etag, _) = open(&WHEP_OFFER).await;
     let (second, other, version, offer) = open("").await;
     assert_ne!(first, second);
     assert!(proof != other);

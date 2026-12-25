@@ -27,7 +27,7 @@ use crate::{
         RtmpClientEngine, RtmpClientEngineConfig, RtmpClientEvent, RtmpClientMode, RtmpClientPhase,
         RtmpClientTimeout,
     },
-    errors::{RtmpClientError, RtmpClientResult},
+    errors::{RtmpClientError, RtmpClientResult, RtmpEofStage},
     handshake::RtmpNegotiatedHandshakeMode,
     url::RtmpTargetUrl,
 };
@@ -433,9 +433,9 @@ impl<T: WireTap> RtmpClient<T> {
                     let n = read_res?;
                     if n == 0 {
                         if !engine.is_publishing() {
-                            return Err(RtmpClientError::UnexpectedEof("publish_negotiation"));
+                            return Err(RtmpClientError::UnexpectedEof(RtmpEofStage::PublishNegotiation));
                         }
-                        return Err(RtmpClientError::UnexpectedEof("publishing"));
+                        return Err(RtmpClientError::UnexpectedEof(RtmpEofStage::Publishing));
                     }
                     let now = Instant::now();
                     engine.feed_inbound(now, &rx_scratch[..n]);
@@ -636,7 +636,10 @@ mod tests {
         controls: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtmpClientResult<RtmpSessionReport> {
         use amf_formats::Version;
-        use rtmp_formats::chunk::writer::Writer;
+        use rtmp_formats::{
+            chunk::writer::Writer,
+            commands::{RtmpStatusCode, RtmpStatusLevel},
+        };
         use tokio_util::bytes::Bytes;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -658,8 +661,8 @@ mod tests {
                     "test",
                     31.0,
                     Default::default(),
-                    "NetConnection.Connect.Success",
-                    "status",
+                    RtmpStatusLevel::Status,
+                    RtmpStatusCode::ConnectSuccess,
                     "ok",
                     Version::Amf0,
                 )
@@ -669,8 +672,8 @@ mod tests {
                 .unwrap();
             writer
                 .write_on_status_response(
-                    "status",
-                    "NetStream.Play.Start",
+                    RtmpStatusLevel::Status,
+                    RtmpStatusCode::PlayStart,
                     "ok",
                     Version::Amf0,
                     None,
@@ -746,7 +749,7 @@ mod tests {
                 assert!(
                     matches!(
                         result,
-                        Err(RtmpClientError::UnexpectedEof("partial_message"))
+                        Err(RtmpClientError::UnexpectedEof(RtmpEofStage::PartialMessage))
                     ),
                     "{result:?}"
                 );

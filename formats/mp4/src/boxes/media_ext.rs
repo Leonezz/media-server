@@ -13,6 +13,13 @@ use crate::{
 /// Color description variant inside `ColourInformationBox` (`colr`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColourType {
+    /// QuickTime labels have no range bit. Absence is distinct from
+    /// an explicit limited-range declaration in an nclx box.
+    Nclc {
+        colour_primaries: u16,
+        transfer_characteristics: u16,
+        matrix_coefficients: u16,
+    },
     Nclx {
         colour_primaries: u16,
         transfer_characteristics: u16,
@@ -32,19 +39,23 @@ pub enum ColourType {
 #[wire(name = "colr", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.5")]
 #[wire_transient(
     colour_type,
-    doc = "Four-character colour profile type (`nclx`, `rICC`, or `prof`) selecting the following payload syntax."
+    reference(spec = media_standards::QTFF, role = syntax),
+    doc = "Four-character colour type selecting a coded description (`nclx` or QuickTime `nclc`) or an ICC profile (`rICC` or `prof`)."
 )]
 #[wire_transient(
     colour_primaries,
-    doc = "Chromaticity coordinates code for `nclx` colour information."
+    reference(spec = media_standards::QTFF, role = syntax),
+    doc = "Chromaticity coordinates code for `nclx` or `nclc` colour information."
 )]
 #[wire_transient(
     transfer_characteristics,
-    doc = "Opto-electronic transfer function code for `nclx` colour information."
+    reference(spec = media_standards::QTFF, role = syntax),
+    doc = "Opto-electronic transfer function code for `nclx` or `nclc` colour information."
 )]
 #[wire_transient(
     matrix_coefficients,
-    doc = "Matrix coefficients code used to derive luma and chroma signals for `nclx` colour information."
+    reference(spec = media_standards::QTFF, role = syntax),
+    doc = "Matrix coefficients code used to derive luma and chroma signals for `nclx` or `nclc` colour information."
 )]
 #[wire_scope(
     nclx_flags,
@@ -78,10 +89,19 @@ impl WireInspect for ColourInformationBox {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let cc = FourCC::from_be_u32(c.u32_be(f.colour_type)?);
-        let colour_type = if cc == FourCC::NCLX {
+        let colour_type = if matches!(cc, FourCC::NCLX | FourCC::NCLC) {
             let colour_primaries = c.u16_be(f.colour_primaries)?;
             let transfer_characteristics = c.u16_be(f.transfer_characteristics)?;
             let matrix_coefficients = c.u16_be(f.matrix_coefficients)?;
+            if cc == FourCC::NCLC {
+                return Ok(Self {
+                    colour_type: ColourType::Nclc {
+                        colour_primaries,
+                        transfer_characteristics,
+                        matrix_coefficients,
+                    },
+                });
+            }
             let full_range_flag =
                 c.msb_fields::<1, _, _, Mp4FormatError, _>(f.nclx_flags, |b| {
                     let flag = b.bit(f.full_range_flag)?;
@@ -133,6 +153,16 @@ impl WireEncode for ColourInformationBox {
                 writer.write_u16_be(*transfer_characteristics);
                 writer.write_u16_be(*matrix_coefficients);
                 writer.write_u8(if *full_range_flag { 0x80 } else { 0x00 });
+            }
+            ColourType::Nclc {
+                colour_primaries,
+                transfer_characteristics,
+                matrix_coefficients,
+            } => {
+                writer.write_slice(FourCC::NCLC.as_bytes());
+                writer.write_u16_be(*colour_primaries);
+                writer.write_u16_be(*transfer_characteristics);
+                writer.write_u16_be(*matrix_coefficients);
             }
             ColourType::RestrictedIcc(icc) => {
                 writer.write_slice(FourCC::RICC.as_bytes());

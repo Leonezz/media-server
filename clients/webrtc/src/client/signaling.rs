@@ -188,6 +188,13 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         offer: Option<(SessionRole, &str)>,
     ) -> WebRtcClientResult<Created<B, T>> {
         let mut headers = vec![("Accept".to_owned(), MIME_APPLICATION_SDP.to_owned())];
+        if self.config.follow_whep_tracks
+            && self.config.want_audio
+            && self.config.want_video
+            && !matches!(offer, Some((SessionRole::WhipPublish, _)))
+        {
+            headers.push(("Yams-Follow-Tracks".to_owned(), "1".to_owned()));
+        }
         let body = match offer {
             Some((_, sdp)) => {
                 headers.push(("Content-Type".to_owned(), MIME_APPLICATION_SDP.to_owned()));

@@ -1,5 +1,5 @@
 use observability::ObservabilityHub;
-use server_utils::{auth::AdmissionService, tcp::serve_tcp};
+use server_utils::{auth::AdmissionService, playback::Playback, tcp::serve_tcp};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio_util::sync::CancellationToken;
 use yams_diagnostics::log_failure;
@@ -18,6 +18,7 @@ pub struct RtmpServer {
     center: StreamCenterHandle,
     obs_hub: ObservabilityHub,
     auth: AdmissionService,
+    playback: Playback,
 }
 
 impl RtmpServer {
@@ -33,7 +34,13 @@ impl RtmpServer {
             center,
             obs_hub: ObservabilityHub::noop(),
             auth,
+            playback: Playback::default(),
         }
+    }
+
+    pub fn with_playback(mut self, playback: Playback) -> Self {
+        self.playback = playback;
+        self
     }
 
     pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
@@ -60,6 +67,7 @@ impl RtmpServer {
                 self.config.clone(),
                 self.auth.clone(),
             )
+            .with_playback(self.playback.clone())
             .with_observability(peer_addr, session_obs);
             async move {
                 let close_reason = tokio::select! {

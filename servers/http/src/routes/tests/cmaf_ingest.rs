@@ -187,6 +187,8 @@ async fn httpfmp4_and_cmaf_ingest_auth_methods_and_conflict() {
     let app = HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
+        relays: None,
+        playback: Default::default(),
         stream_center: handle.clone(),
         signaling: None,
         observability: ObservabilityHub::noop(),
@@ -222,6 +224,8 @@ async fn httpfmp4_and_cmaf_ingest_auth_methods_and_conflict() {
     let dev_app = HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
+        relays: None,
+        playback: Default::default(),
         stream_center: handle.clone(),
         signaling: None,
         observability: ObservabilityHub::noop(),
@@ -295,6 +299,8 @@ async fn cmaf_ingest_rejects_reinit_moov_and_observability_respects_noop_and_dom
     let app = HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
+        relays: None,
+        playback: Default::default(),
         stream_center: handle.clone(),
         signaling: None,
         observability: hub.clone(),
