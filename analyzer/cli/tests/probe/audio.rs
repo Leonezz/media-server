@@ -230,3 +230,46 @@ fn overlapping_audio_clocks_require_a_start_record_for_export_and_comparison() {
     assert_eq!(diff["selection"]["right_record"], 11);
     assert_eq!(diff["data"]["rows"][0]["difference"]["changed"], 0);
 }
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn enhanced_audio_reports_the_decoded_programme_on_each_pcm_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("primary.eac3");
+    let out = dir.path().join("primary.wav");
+    let file = analyzer_inputs::Inputs::open_file("../decode/tests/audio.mp4").unwrap();
+    let frame = file
+        .frames
+        .iter()
+        .find(|f| {
+            f.codec == analyzer_inputs::codecs::EAC3 && f.kind == analyzer_inputs::FrameKind::Audio
+        })
+        .unwrap();
+    let sample = file.sample_bytes(frame, 4096).unwrap();
+    // Add the same mono service as independent substream 1. Only the
+    // substream identifier and its CRC-16 change. Clock and PCM stay mono.
+    assert_eq!(sample.len(), 256);
+    let mut second = sample.to_vec();
+    second[2] = 0x08;
+    second[254..].copy_from_slice(&[0x70, 0x80]);
+    std::fs::write(&input, [sample.as_ref(), &second].concat().repeat(3)).unwrap();
+    let path = input.to_str().unwrap();
+    let output = out.to_str().unwrap();
+    let primary = json!({"independent_substream":0,"other_substreams":"excluded"});
+    for op in ["frame", "waveform", "spectrogram"] {
+        let r = report(&["audio", op, path, "--record", "0", "--limit", "1"]);
+        assert_eq!(r["data"]["pcm_scope"], primary);
+    }
+    let r = report(&[
+        "audio", "wav", path, "--record", "0", "--from", "0s", "--to", "0.032s", "-o", output,
+    ]);
+    assert_eq!(r["data"]["pcm_scope"], primary);
+    assert_eq!(r["data"]["samples_per_channel"], 1536);
+    assert_eq!(std::fs::read(out).unwrap().len(), 58 + 1536 * 4);
+    let r = report(&[
+        "compare", "audio", path, path, "--from", "0s", "--to", "0.032s",
+    ]);
+    assert_eq!(r["data"]["left_pcm_scope"], primary);
+    assert_eq!(r["data"]["right_pcm_scope"], primary);
+    assert_eq!(r["data"]["rows"][0]["difference"]["changed"], 0);
+}

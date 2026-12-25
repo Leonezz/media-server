@@ -163,6 +163,14 @@ impl DtlsSession {
         self.drain_output()
     }
 
+    pub(crate) fn close_notify(&mut self) -> WebRtcProtoResult<Vec<Vec<u8>>> {
+        self.dtls.close().ctx(WebRtcProtoError::Dtls, |_| {
+            frame!("dtls.close", server = self.is_server).with_reason(reason!("dtls.close_notify"))
+        })?;
+        self.closed = true;
+        Ok(self.drain_output()?.outgoing_packets)
+    }
+
     fn drain_output(&mut self) -> WebRtcProtoResult<DtlsPollResult> {
         let mut result = DtlsPollResult::default();
         loop {

@@ -48,6 +48,8 @@ pub struct Picture {
     /// RASL needs the preceding GOP. A skipped RASL has no decode start.
     pub decode_start: Option<u32>,
     pub poc: i64,
+    /// VUI of the SPS used by this picture's first slice.
+    pub video_signal: Option<codec_h26x::VideoSignal>,
     pub temporal_id: u8,
     /// Reference status within this temporal sub-layer. A higher temporal
     /// sub-layer can still reference a sub-layer non-reference picture.
@@ -230,7 +232,30 @@ impl PictureTracker {
             }
         }
         let (rps, mut next) = buffer.resolve(&first, poc, modulus, &header.rps)?;
-        let mut slices = vec![dpb::lists(header, &rps)?];
+        // §8.3.4. The pre-filter version is a local list entry. It
+        // never becomes an extra persistent RPS or DPB entry.
+        let current = first.pps.screen.current.then_some(id);
+        let mut collocated = None;
+        let mut resolve = |segment: &SliceSegment, slice: &crate::slice::IndependentSlice| {
+            let refs = dpb::lists(slice, &rps, current)?;
+            // §7.4.7.1. Temporal prediction must use one other picture
+            // across all independent segments, even after list edits.
+            if let Some((list, index)) = segment.coding.as_ref().and_then(|c| c.collocated) {
+                let target = refs
+                    .lists
+                    .get(list)
+                    .and_then(|v| v.get(index))
+                    .ok_or_else(|| invalid("invalid HEVC collocated reference index"))?;
+                if let Some(target) = *target
+                    && (current == Some(target)
+                        || collocated.replace(target).is_some_and(|old| old != target))
+                {
+                    return Err(invalid("invalid HEVC collocated picture"));
+                }
+            }
+            Ok(refs)
+        };
+        let mut slices = vec![resolve(&first, header)?];
         let mut addresses = HashSet::new();
         for segment in segments {
             let segment = segment?;
@@ -238,7 +263,7 @@ impl PictureTracker {
                 return Err(invalid("inconsistent HEVC segments in one access unit"));
             }
             slices.push(if let Some(slice) = &segment.independent {
-                dpb::lists(slice, &rps)?
+                resolve(&segment, slice)?
             } else {
                 let mut inherited = slices.last().expect("first segment").clone();
                 inherited.dependent = true;
@@ -274,6 +299,7 @@ impl PictureTracker {
             self.dpb = next;
         }
         Ok(Picture {
+            video_signal: sps.vui.video_signal,
             pps_id: first.pps_id,
             decode_start: if ty.is_rasl() {
                 seq.previous_irap
@@ -409,6 +435,52 @@ mod tests {
             s.temporal_id = tid;
             assert_eq!(push(&mut t, id, s).poc, poc);
         }
+    }
+
+    #[test]
+    fn current_picture_occupies_the_last_default_l0_slot_but_respects_edits() {
+        let mut header = segment(TrailR, 4, &[(-2, true), (2, true)])
+            .independent
+            .unwrap();
+        header.slice_type = SliceType::B;
+        header.active_refs = [2, 2];
+        let rps = [(2, 7), (6, 8)].map(|(poc, id)| Reference {
+            target: ReferenceTarget::ShortTerm(poc),
+            used: true,
+            id: Some(id),
+        });
+        let (a, b, current) = (Some(7), Some(8), Some(9));
+        let lists = dpb::lists(&header, &rps, current).unwrap();
+        assert_eq!(lists.lists, [vec![a, current], vec![b, a]]);
+        header.modifications = [vec![1, 0], vec![2, 0]];
+        assert_eq!(
+            dpb::lists(&header, &rps, current).unwrap().lists,
+            [vec![b, a], vec![current, b]]
+        );
+        header.modifications[0][1] = 3;
+        assert!(dpb::lists(&header, &rps, current).is_err());
+    }
+
+    #[test]
+    fn current_picture_never_supplies_temporal_motion_or_exceeds_the_dpb() {
+        let mut first = segment(IdrNLp, 0, &[]);
+        Arc::make_mut(&mut first.sps).screen.current = true;
+        Arc::make_mut(&mut first.pps).screen.current = true;
+        let h = first.independent.as_mut().unwrap();
+        h.slice_type = SliceType::P;
+        h.active_refs = [1, 0];
+        assert!(first.pps.two_versions(&first.sps));
+        let mut t = PictureTracker::default();
+        let pic = push(&mut t, 0, first.clone());
+        assert_eq!(pic.slices[0].lists[0], [Some(0)]);
+        assert!(pic.rps.is_empty());
+        let mut invalid = first.clone();
+        invalid.coding.as_mut().unwrap().collocated = Some((0, 0));
+        assert!(t.push(1, [Ok(invalid)]).is_err());
+        Arc::make_mut(&mut first.sps).max_dec_pic_buffering = 1;
+        assert!(t.push(1, [Ok(first.clone())]).is_err());
+        Arc::make_mut(&mut first.sps).max_dec_pic_buffering = 2;
+        assert_eq!(push(&mut t, 1, first).slices[0].lists[0], [Some(1)]);
     }
 
     #[test]

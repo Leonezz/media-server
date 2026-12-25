@@ -16,15 +16,13 @@ use tokio_util::bytes::Bytes;
 use uuid::Uuid;
 use yams_diagnostics::{ContextError, frame, reason};
 
+use server_utils::playback::{LiveSubscription, Playback};
 use server_utils::{
     auth::{AuthProtocol, AuthorizedRequest, Grant, PlayIntent},
     params::FlvMode,
 };
 use stream_center::{
-    events::{SubscribeRequest, Subscription},
-    gop::MediaFrame,
-    stream_center::StreamCenterHandle,
-    stream_source::PlayProtocol,
+    gop::MediaFrame, stream_center::StreamCenterHandle, stream_source::PlayProtocol,
 };
 use stream_types::EndpointInfo;
 
@@ -52,6 +50,7 @@ pub struct HttpFlvSessionConfig {
 pub struct HttpFlvSession {
     config: HttpFlvSessionConfig,
     center: StreamCenterHandle,
+    playback: Playback,
     request: AuthorizedRequest<PlayIntent>,
     session_id: String,
     obs: HttpFlvSessionObs,
@@ -66,6 +65,7 @@ impl HttpFlvSession {
         Self {
             config,
             center,
+            playback: Playback::default(),
             request,
             session_id: Uuid::now_v7().to_string(),
             obs: HttpFlvSessionObs::default(),
@@ -74,6 +74,11 @@ impl HttpFlvSession {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub fn with_playback(mut self, playback: Playback) -> Self {
+        self.playback = playback;
+        self
     }
 
     pub fn with_observability(
@@ -106,12 +111,15 @@ impl HttpFlvSession {
             self.obs.close("forbidden");
             return Err(HttpFlvSessionError::Forbidden);
         }
-        let options = intent.options;
-        let mut request =
-            SubscribeRequest::current(PlayProtocol::HTTPFLV, intent.stream, options.clone());
-        request.endpoint = EndpointInfo::new(Some(self.session_id), meta.peer_addr);
-        request.attributes = attributes;
-        let mut subscription = match expiry.run_control(self.center.subscribe(request)).await {
+        let options = intent.options.clone();
+        let subscribe = self.playback.subscribe(
+            &self.center,
+            PlayProtocol::HTTPFLV,
+            intent,
+            EndpointInfo::new(Some(self.session_id), meta.peer_addr),
+            attributes,
+        );
+        let mut subscription = match expiry.run_control(subscribe).await {
             BoundedControl::GrantExpired => {
                 self.obs.close("grant_expired");
                 return Err(HttpFlvSessionError::Forbidden);
@@ -234,7 +242,7 @@ pub struct HttpFlvBodyStream {
     expiry: crate::sessions::GrantDeadline,
     flush_due: Option<Pin<Box<tokio::time::Sleep>>>,
     engine: FlvStreamMuxEngine,
-    subscription: Option<Subscription>,
+    subscription: Option<LiveSubscription>,
     pending: VecDeque<MediaFrame>,
     obs: HttpFlvSessionObs,
 }

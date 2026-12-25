@@ -24,6 +24,8 @@ pub const AV1_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Av1"
 pub const AV1: CodecKind = CodecKind::known(AV1_ID, "AV1");
 pub const VP9_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Vp9");
 pub const VP9: CodecKind = CodecKind::known(VP9_ID, "VP9");
+pub const PRORES_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("ProRes");
+pub const PRORES: CodecKind = CodecKind::known(PRORES_ID, "ProRes");
 pub const VP8_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Vp8");
 pub const VP8: CodecKind = CodecKind::known(VP8_ID, "VP8");
 pub const AAC_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Aac");
@@ -35,6 +37,8 @@ pub const MP3_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Mp3"
 pub const MP3: CodecKind = CodecKind::known(MP3_ID, "MP3");
 pub const AC3_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Ac3");
 pub const AC3: CodecKind = CodecKind::known(AC3_ID, "AC-3");
+pub const EAC3_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Eac3");
+pub const EAC3: CodecKind = CodecKind::known(EAC3_ID, "E-AC-3");
 
 pub(crate) fn aac_profile() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
@@ -66,13 +70,42 @@ pub(crate) fn aac_core_coder() -> TrackCapabilityReason {
 pub(crate) fn avc_format() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_avc_format"),
-        "H.264 preview requires progressive 8-bit monochrome or 4:2:0",
+        "Native H.264 analysis requires 8–14 bits per sample with matching depths for jointly coded components",
+    ))
+}
+const HEVC_BASE_LAYER: Key = Key::literal("unsupported_hevc_base_layer");
+const HEVC_FORMAT: Key = Key::literal("unsupported_hevc_format");
+
+pub(crate) fn hevc_provisional(reason: Option<&TrackCapabilityReason>) -> bool {
+    match reason {
+        None => true,
+        Some(TrackCapabilityReason::PreviewLimit(limit)) => {
+            matches!(limit.kind(), HEVC_BASE_LAYER | HEVC_FORMAT)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn hevc_limit(
+    base: bool,
+    sps: Option<&codec_hevc::params::HevcSps>,
+) -> Option<TrackCapabilityReason> {
+    if !base {
+        return Some(hevc_base_layer());
+    }
+    (!sps?.supports_reconstruction_format()).then(hevc_format)
+}
+
+pub(crate) fn hevc_base_layer() -> TrackCapabilityReason {
+    TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
+        HEVC_BASE_LAYER,
+        "HEVC preview requires a base layer in this stream",
     ))
 }
 pub(crate) fn hevc_format() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
-        Key::literal("unsupported_hevc_format"),
-        "HEVC preview requires 4:2:0 with 8, 10 or 12 bits per component",
+        HEVC_FORMAT,
+        "Native HEVC analysis requires 8–16 bits with a common depth and no separate colour planes",
     ))
 }
 pub(crate) fn opus_mapping(family: u8) -> TrackCapabilityReason {
@@ -126,6 +159,10 @@ mod tests {
                 serde_json::json!({"kind":"unsupported_opus_mapping","family":42}),
             ),
             (
+                hevc_base_layer(),
+                serde_json::json!({"kind":"unsupported_hevc_base_layer"}),
+            ),
+            (
                 hevc_format(),
                 serde_json::json!({"kind":"unsupported_hevc_format"}),
             ),
@@ -143,6 +180,7 @@ mod tests {
             (AVC, "H264"),
             (HEVC, "Hevc"),
             (AV1, "Av1"),
+            (PRORES, "ProRes"),
             (VP8, "Vp8"),
             (VP9, "Vp9"),
             (AAC, "Aac"),

@@ -11,19 +11,22 @@ decoder references, timestamps, the H.264 syntax tree, audio and an MP4 export.
 
 ## Crate boundaries
 
-The imports column lists direct Cargo dependencies within `analyzer/`, omitting the
-common `analyzer-` prefix.
+The imports column lists direct production dependencies within `analyzer/`,
+omitting the common `analyzer-` prefix. Platform and feature gates apply.
 
 | Crate | Imports | Responsibility and entry point |
 | --- | --- | --- |
 | [`analyzer-core`](core/src/lib.rs) | — | Publish immutable sessions, index records and byte ranges, evaluate queries and navigate across layers. |
 | [`analyzer-inputs`](inputs/src/lib.rs) | `core` | Assemble recording readers, track analyzers, inspectors, diagnostic rules and clip writers. |
 | [`analyzer-live`](live/src/capture.rs) | `core`, `inputs` | Own protocol clients and the capture inbox. Join transport events to media and publish snapshots on demand. |
-| [`analyzer-playback`](playback/src/lib.rs) | `core` | Define optional decoder interfaces, decoded media and probe results. |
+| [`analyzer-playback`](playback/src/lib.rs) | `core` | Define decoder and display interfaces, decoded media and probe results. |
+| [`analyzer-display-source`](display-source/src/lib.rs) | `core`, `inputs`, `playback` | Resolve a display request to an indexed sample and a bounded replay in decode order. |
+| [`analyzer-videotoolbox`](videotoolbox/src/lib.rs) | `core`, `display-source`, `playback` on macOS | Own the VideoToolbox session, verify picture identity and convert surfaces with Metal. |
+| [`analyzer-gstreamer`](gstreamer/src/lib.rs) | `core`, `display-source`, `playback` with `hardware` | Run a hardware decoder pipeline for one batch and match its outputs to indexed pictures. |
 | [`analyzer-decode`](decode/src/lib.rs) | `core`, `inputs`, `playback` | Supply video and audio decoders and their sample probes. |
 | [`analyzer-app`](app/src/engine.rs) | `core`, `playback` | Own the headless workspace, per-tab interaction state and projections. Express work as effects. |
 | [`analyzer-runtime`](runtime/src/lib.rs) | `app`, `core`, `playback` | Prepare sessions, poll captures, run decode, audio window and thumbnail jobs, and write exports with caller-supplied services. |
-| [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `inputs`, `live`, `playback`, `runtime` | Bind the workspace to GPUI, schedule work and render views. |
+| [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `inputs`, `live`, `playback`, `runtime`, optionally `videotoolbox` or `gstreamer` | Install playback providers, schedule work and render the workspace in GPUI. |
 | [`analyzer-cli`](cli/src/main.rs) | `core`, `inputs`, `live`, optionally `app`, `playback`, `decode`, `runtime` and `tui` | Discover registered capabilities, query indexed entities, diagnose, inspect and extract recordings. Follow live revisions, run plans and translate selections to CLI requests. |
 | [`analyzer-tui`](tui/src/lib.rs) | `app`, `core`, `inputs`, `live`, `playback`, `runtime` | Bind the workspace to a terminal and own its input, background jobs and screen lifetime. |
 
@@ -127,6 +130,13 @@ to one track. An input can reconstruct a hidden picture, trigger a redisplay or
 contain several pictures. [Picture flow](app/src/projection/picture_flow.rs)
 keeps the trigger and the original coded units separately addressable.
 
+For AVC in MP4 and Matroska, [pair complementary fields](inputs/src/index/video/fields.rs)
+on the same track before publishing a complete picture. The first sample owns
+the display. Both retain their physical timing and byte ranges. A query into
+either field budgets replay through the last record of the action. The
+[presentation timeline](app/src/projection/presentation.rs) combines adjacent
+or overlapping field intervals when both durations are known.
+
 Install providers and [view contributors](gpui/src/presenters/registry.rs) at the
 host boundary. Duplicate identities fail registration. An additional codec using
 existing views requires no branches in shared queries, selection, scheduling or
@@ -188,6 +198,24 @@ flowchart TD
    re-encoding. The wire cursor traces a signed 24-bit field. The frame index adds
    the signed millisecond offset to DTS so the tree, presentation lanes and time
    lookup agree even when PTS precedes DTS.
+   The [Matroska reader](inputs/src/ingest/matroska.rs) inventories elements and
+   tracks before indexing blocks. Each packet in a lace has its own source
+   range and configuration. A block's signed PTS may precede zero and supplies
+   no DTS. The [block clock](inputs/src/ingest/matroska/time.rs) uses audio
+   sample counts to locate successive packets and carries fractional
+   nanoseconds across boundaries. BlockDuration supplies the end of the block.
+   A packet with no known clock can use a share of the declared duration.
+   Visibility flags affect presentation only. Opus priming and end padding
+   constrain playback windows while the decoder retains its packet history.
+   The [Ogg reader](inputs/src/ingest/ogg.rs) checks each physical page
+   before routing fragments by serial number. One stream owns the unfinished
+   packet, header phase and granule clock. A chain starts a new track.
+   Inspection and playback gather only that packet's original byte ranges,
+   even when other streams occupy intervening pages.
+   MP4 and Matroska preserve ProRes and E-AC-3 as file track descriptions.
+   The [MP4 writer](inputs/src/export/mp4.rs) checks whether it can reproduce
+   each selected entry before writing a clip. These local descriptions do not
+   extend the server transport registry.
 2. **Publish.** [`SessionBuilder`](inputs/src/builder.rs) consumes a recording with `finish` or
    publishes successive live revisions with `snapshot_appended`. [`StreamDoctor`](inputs/src/doctor.rs)
    checks frames and packets. The builder links issues to the related entities and builds or
@@ -214,6 +242,19 @@ flowchart TD
   links samples, configurations, decode actions, pictures and display events. A display
   can reuse an earlier picture. Its trigger locates the bytes that requested display,
   and its picture leads back to the record that produced the image.
+  For [AVC field pairs](inputs/src/index/video/fields.rs) in two container
+  samples, the first record starts reconstruction and supplies the display
+  time. The second retains its own byte ranges, clock and any in-band
+  configuration action. The AVC tracker checks the SPS at each slice. Use
+  `reconstruction_record` for a slice and `continuation_of` for a record
+  that solely completes an earlier picture. Reference scans count the pair
+  once. A hidden reconstruction still has its own dependencies.
+  For HEVC, the [picture index](inputs/src/index/references.rs) selects the PPS
+  at the first base-layer slice. The [track summary](inputs/src/index/video.rs)
+  and native reconstruction use that same snapshot. An externally supplied
+  base layer limits preview even if a later picture is self-contained.
+  Enhancement-only samples keep their physical records and contribute no
+  base-layer presentation.
 - **Packet links.** `MediaFrame.packet_ids` covers fragmentation. In the reverse direction,
   `PacketRecord::all_frame_ids()` yields `frame_id` and `extra_frame_ids` to cover aggregation.
   Use [`frame_spans`](core/src/index.rs) for original byte ranges. A single enclosing range
@@ -394,6 +435,15 @@ CU edges into one path. Probes always use the original block map.
 Motion providers [clip the coded grid](decode/src/blocks.rs) to the visible picture.
 When zoomed in, a dashed box marks the queried 4×4 luma cell. Prediction and transform
 blocks can span several cells.
+
+For AVC frame and field pairs, the decoder owns the mapping from a physical
+sample to its macroblock. A field cell spans alternate lines inside its visible
+bounds. The prediction and transform matrices retain contiguous rows in that
+field. Source reads, dependency addresses and displayed coordinates use the
+interleaved picture. Chroma subsampling happens on the coding grid before
+interleaving. The display keeps this mapping even when no analysis is captured.
+Motion evidence retains each coded field index and vector alongside the picture
+slot and field parity needed for projection and reference counts.
 
 The [motion grid](playback/src/lib.rs) exposes slice ownership, prediction
 and filter evidence when available. Other [region probes](playback/src/regions.rs)
@@ -727,7 +777,7 @@ The export retains neither the source buffer nor any decoder surfaces.
 | Lifetime | Producer and contract | Consumer |
 | --- | --- | --- |
 | Immutable snapshot | Codec crates parse syntax and track picture state. Core indexes frame IDs, slice IDs, reference slots and source spans. | Timeline, syntax tree, hex view, candidate graph and CLI. |
-| Selected picture and optional reference | Decode owns preview planes and compact backend maps. Runtime runs work off the UI thread. App projects shared values and summaries without importing decoder libraries. | Picture, Blocks, QP, probe, reference coverage and paired viewer. |
+| Selected picture and optional reference | Decode owns packed visible planes at the coded bit depth and compact backend maps. Runtime runs work off the UI thread. App projects shared values and summaries without importing decoder libraries. | Picture, Blocks, QP, probe, reference coverage and paired viewer. |
 | Requested GOPs | Runtime aggregates a bounded replay into per-picture status, sparse reference measurements and a reverse index. | Decode and display timeline, direct users, listed candidates and overlap estimates. |
 | Locked prediction unit | Decode replays the picture, copying the decision and inputs for one selected luma position. App resolves the owning slice and final references. | Prediction trace and paired viewer. |
 | Locked reconstruction | Decode copies the selected component blocks, scan positions, inverse stages and native samples during the prediction replay. App projects independent sample and coefficient cursors. | Reconstruction inspector. |
@@ -749,6 +799,64 @@ subtract the reference crop origin for display. Preserve fractional and out-of-v
 positions. Distinguish coded padding from boundary extension. Show interpolation
 support only when the decoder exposes it. Keep native-depth samples and signed
 residuals separate from 8-bit previews and overlay textures.
+
+[ProRes](decode/src/prores.rs) pictures carry their own headers. MOV stores
+a complete frame while Matroska stores the body following the size and
+signature. Resolve slice offsets against the stored representation. For a
+field picture, map each source row to its display parity before matching a
+pixel or checking a reconstructed block. Keep the alpha plane at its own
+depth. Only the display conversion scales it to eight bits.
+
+The decoder preserves the active coded colour description. The input reader
+exposes the colour declaration for the exact sample description. Playback
+resolves missing fields and owns range expansion, gamut conversion and HDR
+mapping for the SDR preview. Probes and thumbnails use the same conversion.
+Keep conflicting declarations visible and flag unsupported transforms as
+approximate. Never feed display-mapped RGB into sample or filter analysis.
+
+**Display backends.** The [desktop host](gpui/src/main.rs) installs a
+[`DisplayBackend`](playback/src/display.rs) factory for playback and thumbnails.
+Each consumer owns its cursor. The [shared planner](display-source/src/lib.rs)
+checks the source revision, track, active description and replay limits before
+submission. A backend returns a bounded BGRA image for the requested record
+or declines. The runtime can then use native reconstruction. Only native
+reconstruction supplies planes, sample probes and block evidence.
+
+Charge each coded sample against the 16 MiB sample limit and the 64 MiB
+replay budget before gathering fragments. Prefetch spends the remaining
+budget. Share a contiguous source range directly. Never materialize an
+entire capture to read one sample. A device failure delays retries for that
+configuration for five seconds. Cancellation leaves other attempts eligible.
+
+For thumbnails, both paths sample at up to twice the final width and
+height, within the display budget. The runtime applies the same triangle
+filter to both images. A change from a single keyframe to a batch must
+keep the sampling grid and filtering consistent.
+
+For MP4 and Matroska display, resolve the signal at the indexed picture
+even when the platform reports different colour tags. Use the active ISO
+sample entry or Matroska codec record. A VP9 keyframe can initialize
+its own WebM replay without turning a derived vpcC into a source record.
+Matroska uses the signed presentation timestamp and has no implied DTS.
+
+On macOS, `hardware-video` enables VideoToolbox by default.
+The backend accepts 8- or 10-bit bi-planar images for AVC, HEVC,
+AV1 and VP9. For ProRes, match the FourCC and picture header. Request
+10-bit 4:2:2 or 16-bit 4:4:4 surfaces and require a separate full-range
+alpha plane when signalled. Complete body-only records in CoreMedia's
+buffer. Hold all Core Video texture views until Metal completes the
+conversion. Only a copy of the resulting image crosses the worker boundary.
+Discard the resume point on failure.
+
+On Linux and Windows, `gstreamer-video` selects an explicit VA or D3D11
+[decoder](gstreamer/src/pipeline.rs) for AVC or HEVC. Associate each NV12 or
+P010 output with the original timestamp in its [reference metadata](gstreamer/src/output.rs).
+The decoder can rewrite presentation timestamps during reordering. Drain and
+verify the entire batch before publishing any image. A missing, duplicate or
+unknown timestamp invalidates the batch. Wait for both an empty, ended
+AppSink and bus EOS. A bus error takes precedence over missing output.
+Report the requested record and, when known, the sample that actually
+failed. Plugin messages and source paths stay out of diagnostics.
 
 **Provenance.** Distinguish parsed fields with byte or bit spans, codec-derived
 state, decoder observations and computed measurements. A derived value can link
@@ -1035,6 +1143,19 @@ Decode in source order within the same track, source generation, configuration
 and continuous run. Reset history on a boundary, cancellation or failure.
 Warm-up output is private to the decoder. An unsatisfied dependency is reported
 at the affected record. Never insert synthetic samples into measured data.
+
+The [audio request](playback/src/traits.rs) distinguishes listening, verification
+and analysis. Verification requires all signalled extensions even when the
+decoder can render the core for listening. Only analysis requests keep
+AC-3 and E-AC-3 block and spectrum snapshots. Sample-clock continuity uses
+the source tick and caps rounding tolerance below half a packet.
+
+[E-AC-3](inputs/src/audio/eac3.rs) keeps an access unit's physical syncframes
+together. Count blocks in the primary independent service once. Additional
+services and dependent substreams are addressable for inspection but do not
+extend the clock or add channels to the primary PCM. The MP4 reader checks
+the signalled configuration and flags partial six-block samples. The raw
+reader can change block count without resetting decoder overlap.
 
 A field that needs decoder history expands in place. The worker restores
 prerequisites on a private cursor and returns a page for the requested unit.

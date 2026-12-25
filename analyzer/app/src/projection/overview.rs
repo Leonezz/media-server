@@ -291,28 +291,34 @@ impl SessionState {
                 let records = session.track_frames(track.id);
                 let indexed_samples = session.indexed_samples(track.id);
                 let (declared_samples, status, status_reason) =
-                    if let Some(info) = &track.container_info {
-                        let status = if !info.capabilities.indexed {
-                            Some(if info.capabilities.syntax_inspectable {
+                    if let Some(capabilities) = session.track_capabilities(track.id) {
+                        let status = if !capabilities.indexed {
+                            Some(if capabilities.syntax_inspectable {
                                 t!("overview_track_syntax_only").into_owned()
                             } else {
                                 t!("overview_track_not_indexed").into_owned()
                             })
-                        } else if !self.playback.can_preview(track) {
+                        } else if !self.playback.can_preview(session, track.id) {
                             Some(t!("overview_track_no_preview").into_owned())
                         } else {
                             None
                         };
-                        let status_reason = info
-                            .capabilities
+                        let status_reason = capabilities
                             .reason
                             .as_ref()
                             .map(format_track_capability_reason);
-                        (info.declared_sample_count, status, status_reason)
+                        (
+                            track
+                                .container_info
+                                .as_ref()
+                                .and_then(|info| info.declared_sample_count),
+                            status,
+                            status_reason,
+                        )
                     } else {
                         let status = (indexed_samples > 0
                             && view != AnalysisView::Bitstream
-                            && !self.playback.can_preview(track))
+                            && !self.playback.can_preview(session, track.id))
                         .then(|| t!("overview_track_no_preview").into_owned());
                         (None, status, None)
                     };
@@ -328,7 +334,7 @@ impl SessionState {
                 } else {
                     AppCommand::OpenInView {
                         view: AnalysisView::Bitstream,
-                        anchor: if track.container_info.is_some() {
+                        anchor: if session.track_capabilities(track.id).is_some() {
                             EntityAnchor::TrackConfig(track.id)
                         } else {
                             records
@@ -605,6 +611,7 @@ mod tests {
         use analyzer_playback::{AudioProvider, Playback};
 
         static MP3_ONLY: &[AudioProvider] = &[AudioProvider {
+            independent_substream: None,
             codec: codecs::MP3_ID,
             inspect_unit: None,
             create: || panic!("projecting a track must not construct a decoder"),
@@ -646,7 +653,7 @@ mod tests {
                 .preview_compatible
         );
         assert!(
-            !tab.session.tracks[2]
+            tab.session.tracks[2]
                 .container_info
                 .as_ref()
                 .unwrap()
@@ -977,7 +984,7 @@ mod tests {
             for (key, value) in [
                 ("Sample entry", "vp09"),
                 ("Demuxing", "Supported"),
-                ("Preview", "Unavailable"),
+                ("Native preview", "Unavailable"),
                 ("Capability", expected),
             ] {
                 assert!(rows.iter().any(|row| row.key == key && row.value == value));
@@ -1009,7 +1016,7 @@ mod tests {
         assert_track_status(&indexed, "Indexed · No preview decoder for VP9");
         let row = &indexed.overview().tracks[0];
         assert_eq!(row.indexed_samples, 1);
-        assert_eq!(row.status.as_deref(), Some("Preview unavailable"));
+        assert_eq!(row.status.as_deref(), Some("Native preview unavailable"));
         assert_eq!(
             row.status_reason.as_deref(),
             Some("No preview decoder for VP9")

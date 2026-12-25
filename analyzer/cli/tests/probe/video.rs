@@ -111,6 +111,76 @@ fn references_use_measured_coverage_and_keep_hidden_pictures() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn the_pixel_report_distinguishes_container_colour_from_coded_samples() {
+    let input = "../decode/tests/nclx-hevc.mp4";
+    let data = &report(&["video", "pixel", input, "--record", "1", "--xy", "32,0"])["data"];
+    let color = &data["frame"]["color"];
+    assert!(color["coded"]["transfer"].is_null() || color["coded"]["transfer"] == 2);
+    assert_eq!(color["container"]["transfer"], 16);
+    assert_eq!(color["effective"]["primaries"], 9);
+    assert_eq!(color["mapping"], "bt2020_pq");
+    assert_eq!(color["conflict"], false);
+    assert_eq!(data["samples"]["y"], 509);
+    assert_eq!(data["preview"]["rgb"], json!([131, 131, 131]));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preview.png");
+    report(&[
+        "video",
+        "frame",
+        input,
+        "--record",
+        "1",
+        "-o",
+        path.to_str().unwrap(),
+    ]);
+    let png = image::open(path).unwrap().to_rgba8();
+    assert_eq!(data["preview"]["rgb"], json!(&png.get_pixel(32, 0).0[..3]));
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn native_pixel_histogram_and_png_share_the_same_visible_picture() {
+    let input = "../decode/tests/vp9-10.ivf";
+    let data = &report(&[
+        "video",
+        "pixel",
+        input,
+        "--record",
+        "0",
+        "--xy",
+        "0,0",
+        "--component",
+        "cb",
+    ])["data"];
+    let samples = &data["samples"];
+    assert_eq!(samples["bit_depth"], 10);
+    assert_eq!(samples["value"], 891);
+    assert_eq!(samples["y"], 302);
+    assert_eq!(samples["cb"], 891);
+    assert_eq!(samples["cr"], 655);
+    assert_eq!(data["preview"]["bit_depth"], 8);
+    assert_eq!(data["preview"]["value"], 222);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.png");
+    report(&[
+        "video",
+        "frame",
+        input,
+        "--record",
+        "0",
+        "-o",
+        path.to_str().unwrap(),
+    ]);
+    let png = image::open(path).unwrap().to_rgba8();
+    assert_eq!(data["preview"]["rgb"], json!(&png.get_pixel(0, 0).0[..3]));
+    let bins = &report(&["video", "histogram", input, "--record", "0"])["data"];
+    assert_eq!(bins["bin_width"], 4);
+    assert_eq!(bins["native_bin_width"], 16);
+    assert_eq!(bins["y"].as_array().unwrap().len(), 64);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn displayed_png_pixels_and_histograms_match_and_writes_do_not_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("frame.png");
@@ -244,4 +314,196 @@ fn strict_video_reports_damage_before_publishing_a_png() {
         preview["data"]["png_bytes"],
         std::fs::metadata(path).unwrap().len()
     );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn fmo_capabilities_match_decode_and_explicit_group_membership() {
+    let path = "../../codec/h264/tests/fixtures/fmo-6.264";
+    let capabilities = report(&["capabilities", path, "--record", "2"]);
+    for key in ["decode", "deep_syntax"] {
+        assert_eq!(capabilities["data"]["record"][key], "available");
+    }
+    let doctor = report(&[
+        "doctor",
+        path,
+        "--record",
+        "2",
+        "--decode",
+        "--require-complete",
+    ]);
+    let decode = &doctor["coverage"]["decode"];
+    assert_eq!(decode["checked"], 1);
+    assert_eq!(decode["failed"], 0);
+    assert_eq!(decode["unavailable"], 0);
+    let expected = [0, 0, 1, 2, 0, 2, 2, 2, 2, 0, 2, 1, 0, 0, 1, 2];
+    for operation in ["blocks", "motion"] {
+        let result = report(&["video", operation, path, "--record", "2", "--limit", "1000"]);
+        let rows = result["data"]["rows"].as_array().unwrap();
+        let mut counts = [0; 16];
+        for row in rows {
+            let address = row["address"].as_u64().unwrap() as usize;
+            assert_eq!(row["slice_group"], expected[address]);
+            assert!(row["tile"].is_null());
+            counts[address] += 1;
+        }
+        assert_eq!(counts, [if operation == "blocks" { 1 } else { 16 }; 16]);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn mbaff_rows_cover_every_line_once_and_report_native_chroma_addresses() {
+    let path = "../../codec/h264/tests/fixtures/mbaff-direct-temporal.264";
+    for (operation, n) in [("blocks", 36), ("motion", 576)] {
+        let result = report(&[
+            "video", operation, path, "--record", "4", "--limit", "10000",
+        ]);
+        let rows = result["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), n);
+        let mut covered = vec![0; 96 * 96];
+        for row in rows {
+            let rect = &row["rect"];
+            let axis = |key: &str| rect[key].as_u64().unwrap() as usize;
+            let step = match row["sample_rows"].as_str().unwrap() {
+                "frame" => 1,
+                "top_field" => {
+                    assert_eq!(axis("y") % 2, 0);
+                    2
+                }
+                "bottom_field" => {
+                    assert_eq!(axis("y") % 2, 1);
+                    2
+                }
+                _ => panic!("unknown sampling grid"),
+            };
+            for y in (axis("y")..axis("y") + axis("height")).step_by(step) {
+                for x in axis("x")..axis("x") + axis("width") {
+                    covered[y * 96 + x] += 1;
+                }
+            }
+        }
+        assert!(covered.into_iter().all(|c| c == 1));
+    }
+    for (point, plane_row) in [("34,6", 2), ("34,7", 3)] {
+        let data = &report(&[
+            "video",
+            "pixel",
+            path,
+            "--record",
+            "4",
+            "--xy",
+            point,
+            "--component",
+            "cb",
+        ])["data"];
+        assert_eq!(data["samples"]["component_xy"], json!([17, plane_row]));
+        assert_eq!(data["native"]["address"]["at"], json!([17, plane_row]));
+        assert_eq!(data["samples"]["value"], data["native"]["value"]);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn independent_colour_plane_selects_the_same_unit_across_video_operations() {
+    let path = "../../codec/h264/tests/fixtures/separate-rows.264";
+    let mut units = Vec::new();
+    for (id, component) in ["y", "cb", "cr"].into_iter().enumerate() {
+        let query = |operation| {
+            report(&[
+                "video",
+                operation,
+                path,
+                "--record",
+                "4",
+                "--xy",
+                "24,37",
+                "--component",
+                component,
+            ])
+        };
+        let pixel = query("pixel");
+        let data = &pixel["data"];
+        assert_eq!(data["samples"]["value"], data["native"]["value"]);
+        assert_eq!(data["colour_plane_id"], id);
+        let unit = data["unit_id"].as_u64().unwrap();
+        assert!(!units.contains(&unit));
+        units.push(unit);
+        for operation in ["blocks", "motion"] {
+            let result = query(operation);
+            assert_eq!(result["selection"]["component"], component);
+            let row = &result["data"]["rows"][0];
+            assert_eq!(row["unit_id"], unit);
+            assert_eq!(row["colour_plane_id"], id);
+        }
+        let trace = query("trace");
+        assert_eq!(trace["data"]["unit_id"], unit);
+        assert_eq!(
+            trace["data"]["graph"]["nodes"][0]["value"],
+            data["samples"]["value"]
+        );
+    }
+}
+
+#[test]
+fn split_fields_list_each_picture_once_and_identify_its_continuation() {
+    let path = "../decode/tests/paff-samples.mp4";
+    for entity in ["pictures", "displays"] {
+        let r = report(&["query", entity, path]);
+        let rows = r["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[2]["picture"], 2);
+    }
+    let caps = report(&["capabilities", path, "--record", "2"]);
+    let record = &caps["data"]["record"];
+    assert_eq!(record["continuation_of"], 1);
+    assert_eq!(record["decode"], "not_applicable");
+    #[cfg(feature = "deep-analysis")]
+    assert_eq!(record["deep_syntax"], "available");
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn split_fields_verify_each_picture_once_and_preserve_slice_usage() {
+    let mixed = "../decode/tests/paff-samples.mkv";
+    let displays = report(&["query", "displays", mixed]);
+    assert_eq!(displays["data"]["rows"].as_array().unwrap().len(), 4);
+    let path = "../decode/tests/paff-samples.mp4";
+    let r = report(&[
+        "doctor",
+        path,
+        "--decode",
+        "--require-complete",
+        "--fail-on",
+        "error",
+    ]);
+    let status = &r["coverage"]["decode"];
+    assert_eq!(status["checked"], 7);
+    assert_eq!(status["failed"], 0);
+    assert_eq!(status["unavailable"], 0);
+    let users = report(&[
+        "video",
+        "refs",
+        path,
+        "--picture",
+        "0",
+        "--mode",
+        "used",
+        "--direction",
+        "users",
+        "--require-complete",
+    ]);
+    assert_eq!(users["coverage"]["scan"]["count"], 7);
+    let rows = users["data"]["rows"].as_array().unwrap();
+    assert!(rows.iter().all(|r| r["record"] != 1 && r["reference"] == 1));
+    assert!(
+        rows.iter()
+            .any(|r| r["record"] == 5 && r["coverage"]["used"] == 3456)
+    );
+    let by_record = report(&["video", "refs", path, "--record", "5", "--mode", "used"]);
+    for (flag, id) in [("--picture", "2"), ("--display", "2")] {
+        let input = report(&["video", "refs", path, flag, id, "--mode", "used"]);
+        assert_eq!(input["data"], by_record["data"]);
+    }
+    probe(&["video", "frame", path, "--record", "2"], 4);
 }

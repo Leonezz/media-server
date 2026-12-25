@@ -352,6 +352,23 @@ pub(super) fn build(
             });
         }
     }
+    for pending in decoded.pending_sbr {
+        let speakers = pending
+            .channels
+            .map(|ch| core.label(usize::from(ch)))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        regions.push(AudioRegion {
+            label: format!("SBR · {speakers}"),
+            samples: 0..n,
+            sources: origins(pending.bits)?,
+            fields: vec![
+                ("Header", "Awaiting first header".into()),
+                ("Output", "Core bands only".into()),
+            ],
+            series: Vec::new(),
+        });
+    }
     // Each QMF time slot spans 32 core samples. A variable-resolution
     // grid can extend beyond the end of the current output block.
     let slot = 32 * n / config.samples_per_frame();

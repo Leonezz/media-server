@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use amf_formats::AmfComplexObject;
+use num::ToPrimitive;
 use tokio_util::either::Either;
 use wire_codec::WireSchema;
 
@@ -9,7 +10,16 @@ use crate::chunk::errors::ChunkMessageError;
 pub mod consts;
 pub mod errors;
 pub mod reader;
+mod status;
 pub mod writer;
+
+pub use status::{RtmpStatusCode, RtmpStatusLevel};
+
+/// Only exact, in-range AMF numbers identify a pending integer transaction.
+/// The original number remains available on the decoded RPC.
+pub fn transaction_key(id: f64) -> Option<u64> {
+    id.to_u64().filter(|&key| key as f64 == id)
+}
 
 /// The [audio|video]FourCcInfoMap properties are designed to enable setting capability flags
 /// for each supported codec in the context of E-RTMP streaming.
@@ -367,7 +377,7 @@ pub struct CallCommandRequest {
     pub optional_arguments: Option<Either<amf_formats::Value, HashMap<String, amf_formats::Value>>>,
 }
 
-#[derive(Debug, WireSchema)]
+#[derive(WireSchema)]
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.2")]
 pub struct CallCommandResponse {
     /// AMF string response command name (typically "_result", "_error", or a server-invoked callback name).
@@ -415,7 +425,7 @@ pub struct CreateStreamCommandResponse {
     pub stream_id: f64,
 }
 
-#[derive(Debug, WireSchema)]
+#[derive(WireSchema)]
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2")]
 pub struct OnStatusCommand {
     /// AMF string command name for asynchronous server status notifications ("onStatus").

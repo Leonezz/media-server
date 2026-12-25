@@ -11,6 +11,7 @@ crate-type = ["lib"]
 
 [features]
 default = ["tcp-server"]
+playback = ["dep:stream-center"]
 tcp-server = ["tokio/net", "tokio/rt", "tokio/macros", "dep:tokio-util", "dep:tracing", "dep:libc"]
 
 [dependencies]
@@ -20,6 +21,7 @@ base64 = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
 stream-types = { workspace = true }
+stream-center = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 url = { workspace = true }
 percent-encoding = { workspace = true }

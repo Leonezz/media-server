@@ -18,7 +18,7 @@ pub(super) fn run(s: &AnalysisSession, target: Target, q: &Request) -> Result<Re
             Direction::Inputs=>q.page.collect(refs.slices.iter().enumerate().flat_map(|(slice_index,slice)| {
                 slice.lists.iter().enumerate().flat_map(move |(list,slots)| {
                     slots.iter().enumerate().map(move |(slot,reference)|
-                        json!({"record":id,"slice":slice_index,"unit_id":slice.sub_unit_id,
+                        json!({"record":id,"slice":slice_index,"unit_id":slice.sub_unit_id,"colour_plane_id":slice.colour_plane_id,
                             "list":list,"slot":slot,"reference":reference,"missing":reference.is_none()}))
                 })
             })),
@@ -67,7 +67,9 @@ fn used(
     let selected = scan
         .frame(id)
         .ok_or(ProbeError::Unavailable("no reference scan for this record"))?;
-    let data = if let Some(p) = picture {
+    // A multi-record AVC picture has a presentation ID, but its measured
+    // reference evidence lives in the same slice lists as frame-coded AVC.
+    let data = if let Some(p) = picture.filter(|_| s.picture_references(id).is_none()) {
         let edge = |user: analyzer_core::presentation::PictureId,
                     input: analyzer_core::presentation::PictureId| {
             let record = |id| {

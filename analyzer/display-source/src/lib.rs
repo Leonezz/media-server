@@ -1,0 +1,385 @@
+//! Select an exact display and its bounded decode-order replay from an index.
+//! Shared limits apply to attempts with the same configuration. Each backend owns
+//! its device, compressed-buffer lifetime and output verification.
+use analyzer_core::{
+    AnalysisSession, FrameId, FrameKind, MediaFrame, PictureDetails, PictureReferences,
+    SampleBinding, SourceId, TrackId, presentation::ActionKind,
+};
+use analyzer_inputs::{DecoderParameters, codecs};
+use analyzer_playback::MAX_ANALYSIS_RECORDS;
+use bytes::Bytes;
+
+mod description;
+mod h26x;
+mod limits;
+pub use description::{Description, RequiredOutput};
+pub use h26x::{H26x420, H26xProfile, prefer_native_cold_still};
+
+use limits::MAX_SAMPLE;
+pub use limits::{MAX_REPLAY_BYTES, REPLAY_TIMEOUT, ReplayCooldown};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Reuse identity for one indexed source, track, configuration and output.
+pub struct Configuration {
+    source: SourceId,
+    revision: u64,
+    track: TrackId,
+    binding: SampleBinding,
+    derived_at: Option<FrameId>,
+    format: [u8; 4],
+    output: RequiredOutput,
+}
+
+/// An intact display with a validated description. Plan the replay before submission.
+pub struct Request<'a> {
+    session: &'a AnalysisSession,
+    key: Configuration,
+    description: Description,
+    anchor: FrameId,
+    color: analyzer_playback::ColorConversion,
+    prores: Option<description::ProRes>,
+    target: FrameId,
+}
+
+/// Shared coded bytes, with an optional reconstructed envelope. Times are
+/// signed nanoseconds. A container without a decode clock supplies no DTS.
+#[non_exhaustive]
+pub struct Sample {
+    pub id: FrameId,
+    pub bytes: Bytes,
+    pub prefix: Option<[u8; 8]>,
+    pub pts: i64,
+    pub dts: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+/// A backend may reuse this position after it has submitted the full replay.
+pub struct Position {
+    key: Configuration,
+    start: FrameId,
+    last: FrameId,
+}
+
+#[non_exhaustive]
+pub struct Replay {
+    pub position: Position,
+    pub resume: bool,
+    pub samples: Vec<Sample>,
+    remaining_records: usize,
+    remaining_bytes: usize,
+}
+
+// The reference index covers the entire track. A decoder started later
+// only has pictures in this replay. It cannot use the current picture
+// either (HEVC screen content block copy needs native pre-filter pixels).
+fn references_available(picture: &PictureReferences, start: FrameId, id: FrameId) -> bool {
+    picture
+        .slots()
+        .all(|slot| slot.is_some_and(|r| (start..id).contains(&r)))
+}
+
+fn intact(frame: &MediaFrame) -> bool {
+    !frame.is_corrupted
+        && !frame.is_error_propagated
+        && matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+}
+
+/// Bound both individual dimensions and the total output allocation.
+pub fn valid_size(width: i32, height: i32) -> bool {
+    (1..=8192).contains(&width) && (1..=8192).contains(&height) && width * height <= 8192 * 4320
+}
+
+impl<'a> Request<'a> {
+    pub fn track(&self) -> TrackId {
+        self.key.track
+    }
+
+    pub fn key(&self) -> Configuration {
+        self.key
+    }
+
+    pub fn format(&self) -> [u8; 4] {
+        self.key.format
+    }
+
+    pub fn required_output(&self) -> RequiredOutput {
+        self.key.output
+    }
+
+    pub fn description(&self) -> &Description {
+        &self.description
+    }
+
+    pub fn anchor(&self) -> FrameId {
+        self.anchor
+    }
+
+    pub fn color(&self) -> analyzer_playback::ColorConversion {
+        self.color
+    }
+
+    fn resolve_color(
+        session: &AnalysisSession,
+        target: FrameId,
+        format: [u8; 4],
+        prores: Option<description::ProRes>,
+    ) -> Option<analyzer_playback::ColorConversion> {
+        use analyzer_playback::{ColorConversion, DefaultMatrix, DisplayMapping};
+        let default = match &format {
+            b"avc1" | b"avc3" | b"hvc1" | b"hev1" => DefaultMatrix::Bt709,
+            _ if prores.is_some() => DefaultMatrix::Bt709,
+            _ => DefaultMatrix::Bt601,
+        };
+        // A device can substitute the container's transfer function even
+        // when the coded SPS names a different one. Resolve by record here.
+        let coded = prores
+            .map(|p| p.color)
+            .or_else(|| analyzer_inputs::indexed_video_color(session, target));
+        let coded = match (&format, coded) {
+            (b"vp09", None) => return None,
+            (_, signal) => signal.unwrap_or_default(),
+        };
+        let color = ColorConversion::new(coded, default)
+            .with_container(analyzer_inputs::ingest::video_color(session, target));
+        // Neither backend can reproduce an approximate transform. Decline
+        // before starting the device or marking the configuration as failed.
+        (color.mapping() != DisplayMapping::Approximate).then_some(color)
+    }
+
+    pub fn new(session: &'a AnalysisSession, target: FrameId) -> Option<Self> {
+        let frame = session.frame(target)?;
+        if !intact(frame)
+            || frame.payload_range.len() > MAX_SAMPLE
+            || session.presentation().has_display(target) == Some(false)
+        {
+            return None;
+        }
+        let binding = session.sample_binding(frame);
+        let anchor = match frame.codec.id()? {
+            codecs::AVC_ID => session.nearest_keyframe_before(target)?,
+            codecs::HEVC_ID => {
+                let PictureDetails::ReferenceSet { decode_start, .. } =
+                    session.picture_references(target)?.details
+                else {
+                    return None;
+                };
+                decode_start?
+            }
+            codecs::AV1_ID | codecs::VP9_ID | codecs::PRORES_ID => {
+                // Multiple internal actions are fine, multiple outputs are not.
+                let index = session.presentation();
+                let mut displays = index.displays_for_record(target);
+                if displays.next()?.target.is_err() || displays.next().is_some() {
+                    return None;
+                }
+                if frame.codec == codecs::PRORES {
+                    (frame.kind == FrameKind::VideoKey).then_some(target)?
+                } else {
+                    session.nearest_restart_before(target)?
+                }
+            }
+            _ => return None,
+        };
+        let (format, description) = Description::resolve(session, frame, binding, anchor)?;
+        let prores = if frame.codec == codecs::PRORES {
+            Some(description.prores(session, frame, format)?)
+        } else {
+            None
+        };
+        let key = Configuration {
+            derived_at: description.derived(),
+            source: session.source_id,
+            revision: session.revision,
+            track: frame.track_id,
+            binding,
+            format,
+            output: prores.map_or(RequiredOutput::Native, |p| p.output),
+        };
+        Some(Self {
+            session,
+            key,
+            description,
+            anchor,
+            color: Self::resolve_color(session, target, format, prores)?,
+            prores,
+            target,
+        })
+    }
+
+    /// Extend a cold replay by a bounded number of pictures for backends
+    /// that must drain delayed outputs. Never prefetch beyond a new random
+    /// access point, a change in binding or the original replay budgets.
+    pub fn batch(
+        &self,
+        following: usize,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Option<Vec<Sample>> {
+        let Replay {
+            mut samples,
+            mut position,
+            remaining_records,
+            mut remaining_bytes,
+            ..
+        } = self.plan(None, cancelled)?;
+        let ids = self.session.track_frames(self.key.track);
+        let next = ids.partition_point(|&id| id <= self.target);
+        // A skipped leading picture consumed a record but no input bytes.
+        let count = following.min(remaining_records);
+        let end = next.saturating_add(count).min(ids.len());
+        for &id in ids.range(next..end) {
+            if cancelled() {
+                return None;
+            }
+            let Some(request) = Self::new(self.session, id) else {
+                break;
+            };
+            if request.key != self.key || request.anchor != self.anchor {
+                break;
+            }
+            let Some(replay) = request.plan_with_budget(Some(position), remaining_bytes, cancelled)
+            else {
+                break;
+            };
+            if !replay.resume || replay.samples.len() != 1 {
+                break;
+            }
+            remaining_bytes = replay.remaining_bytes;
+            position = replay.position;
+            samples.extend(replay.samples);
+        }
+        (!cancelled()).then_some(samples)
+    }
+
+    /// Check the complete replay before submitting its first sample. An
+    /// interrupted or incompatible range cannot partially advance a warm cursor.
+    pub fn plan(
+        &self,
+        current: Option<Position>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Option<Replay> {
+        self.plan_with_budget(current, MAX_REPLAY_BYTES, cancelled)
+    }
+
+    // Charge a cross-chunk sample before materializing it, even during prefetch.
+    fn plan_with_budget(
+        &self,
+        current: Option<Position>,
+        mut remaining: usize,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Option<Replay> {
+        let session = self.session;
+        let ids = session.track_frames(self.key.track);
+        let end = ids.partition_point(|&id| id <= self.target);
+        // Crossing a random access point in a continuous run does not
+        // require a new hardware session. A jump over one is cheaper cold.
+        let resume = current.filter(|p| {
+            p.key == self.key
+                && p.last < self.target
+                && p.start <= self.anchor
+                && (p.last >= self.anchor
+                    || ids.get(ids.partition_point(|&id| id <= p.last)) == Some(&self.anchor))
+        });
+        let (first, start) = if let Some(p) = resume {
+            (ids.partition_point(|&id| id <= p.last), p.start)
+        } else {
+            (ids.partition_point(|&id| id < self.anchor), self.anchor)
+        };
+        let count = end.checked_sub(first)?;
+        if !(1..=MAX_ANALYSIS_RECORDS).contains(&count)
+            || (self.prores.is_some() && count != 1)
+            || (resume.is_none() && ids.get(first) != Some(&self.anchor))
+        {
+            return None;
+        }
+        let mut samples = Vec::with_capacity(count);
+        for &id in ids.range(first..end) {
+            if cancelled() {
+                return None;
+            }
+            let frame = session.frame(id)?;
+            if session.sample_binding(frame) != self.key.binding {
+                return None;
+            }
+            let (pts, dts) = self.description.timestamps(session, id)?;
+            match &self.key.format {
+                b"avc1" | b"avc3" => {
+                    // One sample describes one coded picture at its timestamp.
+                    // Independent fields need two submissions and weaving.
+                    let picture = session.picture_references(id)?;
+                    // Each independent plane needs its own prediction state.
+                    if picture.field_pair()
+                        || !references_available(picture, start, id)
+                        || picture.slices.iter().any(|s| s.colour_plane_id.is_some())
+                    {
+                        return None;
+                    }
+                }
+                b"hvc1" | b"hev1" => {
+                    // We submit the original sample intact. A layered output
+                    // cannot be associated with the base view by timestamp.
+                    if !session.hevc_single_layer_sample(id) {
+                        return None;
+                    }
+                    let picture = session.picture_references(id)?;
+                    let PictureDetails::ReferenceSet { decode_start, .. } = picture.details else {
+                        return None;
+                    };
+                    // A cold CRA skips leading RASLs that require an earlier GOP.
+                    if id != self.target
+                        && (picture.skipped_rasl() || decode_start.is_some_and(|key| key < start))
+                    {
+                        continue;
+                    }
+                    if picture.skipped_rasl()
+                        || decode_start.is_none()
+                        || !references_available(picture, start, id)
+                    {
+                        return None;
+                    }
+                }
+                _ => {
+                    if session
+                        .presentation()
+                        .actions_for_record(id)
+                        .any(|a| matches!(a.kind, ActionKind::Unresolved(_)))
+                    {
+                        return None;
+                    }
+                }
+            }
+            let prefix = self.prores.and_then(|p| p.prefix);
+            let len = frame
+                .payload_range
+                .len()
+                .checked_add(prefix.as_ref().map_or(0, |p| p.len()))?;
+            if !intact(frame) || frame.payload_range.is_empty() || len > MAX_SAMPLE {
+                return None;
+            }
+            remaining = remaining.checked_sub(len)?;
+            samples.push(Sample {
+                id,
+                bytes: session
+                    .source
+                    .slice_bytes(frame.payload_range.clone())
+                    .ok()?,
+                prefix,
+                pts,
+                dts,
+            });
+        }
+        if samples.last()?.id != self.target {
+            return None;
+        }
+        Some(Replay {
+            position: Position {
+                key: self.key,
+                start,
+                last: self.target,
+            },
+            resume: resume.is_some(),
+            samples,
+            remaining_records: MAX_ANALYSIS_RECORDS - count,
+            remaining_bytes: remaining,
+        })
+    }
+}

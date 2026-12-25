@@ -10,13 +10,13 @@ pub const DEFAULT_RTSPS_PORT: u16 = 322;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct RtspTargetUrl {
-    pub is_tls: bool,
-    pub host: String,
-    pub port: u16,
+    pub(crate) is_tls: bool,
+    pub(crate) host: String,
+    pub(crate) port: u16,
     /// Sanitized presentation URL (with userinfo stripped) sent in RTSP request lines.
-    pub request_uri: Url,
+    pub(crate) request_uri: Url,
     /// Optional `(username, password)` extracted from URL userinfo (`rtsp://user:pass@host/...`).
-    pub url_credentials: Option<(String, String)>,
+    pub(crate) url_credentials: Option<(String, String)>,
 }
 
 impl std::fmt::Debug for RtspTargetUrl {
@@ -29,6 +29,19 @@ impl std::fmt::Debug for RtspTargetUrl {
 }
 
 impl RtspTargetUrl {
+    pub fn is_tls(&self) -> bool {
+        self.is_tls
+    }
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+    pub fn request_uri(&self) -> &Url {
+        &self.request_uri
+    }
+
     pub fn parse(raw: &str) -> RtspClientResult<Self> {
         let parsed = Url::parse(raw)?;
         let is_tls = match parsed.scheme() {
@@ -52,6 +65,11 @@ impl RtspTargetUrl {
             DEFAULT_RTSP_PORT
         };
         let port = parsed.port().unwrap_or(default_port);
+        if port == 0 || parsed.fragment().is_some() {
+            return Err(RtspClientError::InvalidUrl(
+                "invalid RTSP port or fragment".into(),
+            ));
+        }
 
         let url_credentials = if !parsed.username().is_empty() || parsed.password().is_some() {
             let user = percent_decode(parsed.username());
@@ -62,8 +80,12 @@ impl RtspTargetUrl {
         };
 
         let mut request_uri = parsed;
-        let _ = request_uri.set_username("");
-        let _ = request_uri.set_password(None);
+        request_uri
+            .set_username("")
+            .map_err(|()| RtspClientError::InvalidUrl("invalid authority".into()))?;
+        request_uri
+            .set_password(None)
+            .map_err(|()| RtspClientError::InvalidUrl("invalid authority".into()))?;
 
         Ok(Self {
             is_tls,
@@ -181,7 +203,13 @@ mod tests {
     fn parse_rtsp_and_rtsps_urls_and_strip_userinfo() {
         let plain =
             RtspTargetUrl::parse("rtsp://alice:p%40ss@127.0.0.1:8554/live/cam1?token=xyz").unwrap();
-        assert!(!plain.is_tls);
+        assert!(!plain.is_tls());
+        for invalid in ["rtsp://host:0/live/cam", "rtsp://host/live/cam#private"] {
+            assert!(matches!(
+                RtspTargetUrl::parse(invalid),
+                Err(RtspClientError::InvalidUrl(_))
+            ));
+        }
         for secret in ["alice", "p@ss", "xyz"] {
             assert!(!format!("{plain:?}").contains(secret));
         }
@@ -190,14 +218,14 @@ mod tests {
         let error = RtspTargetUrl::parse("rtsp://PRIVATE:user@[invalid").unwrap_err();
         assert!(yams_diagnostics::find_source::<url::ParseError>(&error).is_some());
         assert!(!format!("{error} {error:?}").contains("PRIVATE"));
-        assert_eq!(plain.host, "127.0.0.1");
-        assert_eq!(plain.port, 8554);
+        assert_eq!(plain.host(), "127.0.0.1");
+        assert_eq!(plain.port(), 8554);
         assert_eq!(
             plain.url_credentials,
             Some(("alice".to_owned(), "p@ss".to_owned()))
         );
         assert_eq!(
-            plain.request_uri.as_str(),
+            plain.request_uri().as_str(),
             "rtsp://127.0.0.1:8554/live/cam1?token=xyz"
         );
 

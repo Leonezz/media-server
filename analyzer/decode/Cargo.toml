@@ -22,6 +22,7 @@ codec-opus = { workspace = true, features = ["decode"] }
 codec-mp3 = { workspace = true, features = ["decode"] }
 codec-ac3 = { workspace = true, features = ["decode"] }
 
+codec-h26x.workspace = true
 codec-h264 = { workspace = true, features = ["decode"] }
 
 codec-hevc = { workspace = true, features = ["decode"] }
@@ -29,3 +30,4 @@ codec-hevc = { workspace = true, features = ["decode"] }
 codec-av1 = { workspace = true, features = ["decode"] }
 codec-vp8 = { workspace = true, features = ["decode"] }
 codec-vp9 = { workspace = true, features = ["decode"] }
+codec-prores = { workspace = true, features = ["decode"] }

@@ -136,6 +136,18 @@ pub enum ManagementAction {
     MoqEndpoint,
     Overview,
     SystemCpu,
+    ListRelays,
+    ReadRelay(String),
+    /// Admission before reading the bounded creation body.
+    CreateRelay,
+    /// Second decision for the verified subject and the concrete template.
+    InstantiateRelay {
+        id: String,
+        template: String,
+    },
+    StartRelay(String),
+    StopRelay(String),
+    DeleteRelay(String),
     ListStreams,
     ReadStream(StreamIdentifier),
     ListSessions,

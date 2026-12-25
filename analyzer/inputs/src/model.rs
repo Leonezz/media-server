@@ -63,10 +63,6 @@ impl Inputs {
         )
     }
 }
-/// Shared with the HEVC reconstruction path, which reads the active SPS independently.
-pub fn supports_hevc_preview_format(chroma_idc: u8, luma_depth: u8, chroma_depth: u8) -> bool {
-    chroma_idc == 1 && luma_depth == chroma_depth && matches!(luma_depth, 8 | 10 | 12)
-}
 
 /// Use the same checked configuration as the optional decoder. Indexing
 /// compressed samples and resolving their syntax never installs a decoder.

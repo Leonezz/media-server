@@ -3,6 +3,7 @@
 pub mod context;
 pub mod decode;
 pub mod dependencies;
+mod display;
 pub mod files;
 pub mod reference_scan;
 pub mod thumbnails;

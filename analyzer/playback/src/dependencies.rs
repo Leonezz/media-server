@@ -6,7 +6,7 @@ use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame, reason, with_contex
 
 use crate::{
     model::{BlockRect, PictureGeometry},
-    prediction::{Decision, PredictionTrace, Weighting},
+    prediction::{PredictionTrace, Weighting},
     reconstruction::Component,
 };
 use analyzer_core::{
@@ -138,6 +138,8 @@ pub enum InputKind {
         list: usize,
         slot: usize,
         frame: FrameId,
+        /// A same-picture block copy reads reconstructed samples before filtering.
+        before_filter: bool,
         geometry: PictureGeometry,
         motion_qpel: [i16; 2],
         phase: [u8; 2],
@@ -334,14 +336,22 @@ impl Observation {
                 None => DependencyError::MissingPicture(trace.frame),
             }
         })?;
+        let source = picture
+            .slices
+            .get(trace.block.slice_index)
+            .filter(|s| s.sub_unit_id == trace.slice)
+            .ok_or(DependencyError::MissingSlice(trace.slice))?;
         let slice = session
             .sub_unit(trace.slice)
-            .filter(|s| s.frame_id == trace.frame)
+            .filter(|s| session.presentation().reconstruction_record(s) == trace.frame)
             .ok_or(DependencyError::MissingSlice(trace.slice))?;
         let c = component as usize;
         let layout = trace.reconstruction.layout;
-        let at = layout
+        let local = layout
             .point(component, trace.coded)
+            .ok_or(DependencyError::OutsidePicture(trace.coded))?;
+        let at = trace
+            .component_sample(component)
             .ok_or(DependencyError::OutsidePicture(trace.coded))?;
         let reconstruction = |detail| DependencyError::Reconstruction {
             frame: trace.frame,
@@ -351,8 +361,8 @@ impl Observation {
             .as_ref()
             .map_err(|&e| reconstruction(e))?;
         let (dx, dy) = (
-            at.0.wrapping_sub(block.rect.x),
-            at.1.wrapping_sub(block.rect.y),
+            local.0.wrapping_sub(block.rect.x),
+            local.1.wrapping_sub(block.rect.y),
         );
         if dx >= block.rect.width || dy >= block.rect.height {
             return Err(reconstruction(
@@ -366,6 +376,10 @@ impl Observation {
         let mut operations = Vec::new();
         for group in &plane.groups {
             let input_stage = match group.kind {
+                InputKind::Inter {
+                    before_filter: true,
+                    ..
+                } => Stage::PreFilter,
                 InputKind::Inter { .. } => Stage::Output,
                 InputKind::Intra { .. } => Stage::PreFilter,
                 InputKind::Deblock { order, after, .. } => {
@@ -428,7 +442,7 @@ impl Observation {
             };
             let region = &trace.filters.as_ref().map_err(|&e| filters(e))?.planes[c];
             let i = region
-                .index_at(at)
+                .index_at(local)
                 .ok_or_else(|| filters("Missing verified native sample"))?;
             value = if stage == Stage::Output {
                 region.output()[i]
@@ -436,7 +450,7 @@ impl Observation {
                 region.deblocked[i]
             };
         }
-        let pcm = matches!(trace.unit.decision, Decision::Pcm);
+        let predicted = block.source.has_predictor();
         Ok(Self {
             depth,
             address: Address {
@@ -444,7 +458,7 @@ impl Observation {
                 at,
                 stage,
             },
-            poc: picture.poc,
+            poc: source.field.as_ref().map_or(picture.poc, |f| f.poc),
             slice: trace.slice,
             origin: trace.origin.clone(),
             slice_bytes: slice.byte_range.clone(),
@@ -456,8 +470,8 @@ impl Observation {
                 .iter()
                 .any(Option::is_some)
                 .then_some(trace.unit.weighting),
-            predictor: (!pcm).then(|| block.predictor[index]),
-            residual: (!pcm).then(|| block.residual[index]),
+            predictor: predicted.then(|| block.predictor[index]),
+            residual: predicted.then(|| block.residual[index]),
             pre_filter,
             value,
             operations,

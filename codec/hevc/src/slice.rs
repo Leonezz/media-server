@@ -3,95 +3,31 @@
 
 pub(crate) mod parameters;
 mod references;
+mod screen;
+mod sets;
 
 pub(crate) use parameters::{SlicePps, SliceSps};
 pub use references::{LongTermPic, ShortTermPic, SliceRps};
+#[cfg(feature = "decode")]
+pub(crate) use sets::reconstruction_limit;
+pub use sets::{BaseLayer, DecoderParameterSets, HevcParameterSets};
 
 use std::sync::Arc;
 
-use tokio_util::bytes::Bytes;
 use wire_codec::{
-    BitCursor, FieldSpec, InspectLabel, RbspBitReader, SyntaxTree, SyntaxValue, WireCodecError,
-    WireCodecResult, WireDecode, WireEncode, WireSchema,
+    BitCursor, FieldSpec, InspectLabel, SyntaxTree, SyntaxValue, WireCodecError, WireCodecResult,
+    WireSchema,
     inspect::{OwnedRbspBitReader, TracedBitSource},
     inspect_rbsp,
 };
 
 use crate::{
     errors::{HevcCodecError, HevcCodecResult},
-    hvcc::{HevcDecoderConfigurationRecord, HevcParameterSetArray, HevcTemporalLayerCount},
-    nalu::{HevcLayerId, HevcNalUnit, HevcNaluHeader, HevcNaluType},
-    params::{HevcChromaFormatIdc, HevcPps, HevcPpsId, HevcSps, HevcVps},
-    ptl::HevcProfileIdc,
+    nalu::{HevcLayerId, HevcNaluHeader, HevcNaluType},
+    params::{HevcChromaFormatIdc, HevcPpsId},
 };
 
-/// Copy-on-write snapshot of the base-layer parameter sets at a NAL boundary.
-/// ID ranges are validated by the parameter set readers. No allocation is needed
-/// for an empty context, and replacing one table shares all other tables.
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub struct HevcParameterSets {
-    vps: SetTable<HevcVps, 16>,
-    sps: SetTable<SliceSps, 16>,
-    pps: SetTable<SlicePps, 64>,
-}
-
-// Sharing individual sets keeps an in-band update from duplicating the RPS
-// tables of every other SPS in the same snapshot.
-type SetTable<T, const N: usize> = Option<Arc<[Option<StoredSet<T>>; N]>>;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct StoredSet<T> {
-    parsed: Arc<T>,
-    // Keep the EBSP, including decoding tools not retained by the header parser.
-    nalu: HevcNalUnit,
-}
-
-fn update<T: Clone, const N: usize>(
-    table: &mut SetTable<T, N>,
-    id: u8,
-    value: T,
-    nalu: &HevcNalUnit,
-) -> bool {
-    let table = table.get_or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
-    let i = usize::from(id);
-    if table[i].as_ref().is_some_and(|old| old.nalu == *nalu) {
-        return false;
-    }
-    Arc::make_mut(table)[i] = Some(StoredSet {
-        parsed: Arc::new(value),
-        nalu: HevcNalUnit::new(nalu.header, Bytes::copy_from_slice(&nalu.payload)),
-    });
-    true
-}
-
-/// Original base-layer NALs selected by one slice's PPS. Some captures
-/// contain only an SPS and PPS. Do not manufacture a missing VPS.
-pub struct DecoderParameterSets<'a> {
-    pub vps: Option<&'a HevcNalUnit>,
-    pub sps: &'a HevcNalUnit,
-    pub pps: &'a HevcNalUnit,
-    pub sequence: &'a crate::params::HevcSps,
-    pub poc_lsb_bits: u32,
-}
-
 impl HevcParameterSets {
-    pub fn decoder_parameters(&self, pps_id: u8) -> Option<DecoderParameterSets<'_>> {
-        let pps = self.pps.as_ref()?.get(usize::from(pps_id))?.as_ref()?;
-        let sps = self.sps.as_ref()?[usize::from(pps.parsed.pps.sps_id.get())].as_ref()?;
-        let sequence = &sps.parsed.sps;
-        let vps = self
-            .vps
-            .as_ref()
-            .and_then(|table| table[usize::from(sequence.vps_id.get())].as_ref());
-        Some(DecoderParameterSets {
-            vps: vps.map(|v| &v.nalu),
-            sps: &sps.nalu,
-            pps: &pps.nalu,
-            sequence,
-            poc_lsb_bits: sps.parsed.poc_lsb_bits,
-        })
-    }
-
     /// Parse one complete base-layer VCL NAL (including its two-byte header,
     /// without framing). Only the segment header is read, never the CABAC data.
     pub fn parse_slice(&self, nal: &[u8]) -> HevcCodecResult<SliceSegment> {
@@ -115,151 +51,6 @@ impl HevcParameterSets {
         validate_header_escape(&body[..header_end])?;
         Ok((parsed, HevcNaluHeader::LEN + header_end))
     }
-
-    pub fn from_hvcc(record: &HevcDecoderConfigurationRecord) -> Self {
-        let mut sets = Self::default();
-        sets.update_from_hvcc(record);
-        sets
-    }
-
-    /// Apply the supplied parameter sets by ID, retaining absent IDs for
-    /// incremental updates. Use `from_hvcc` for a complete replacement.
-    pub fn update_from_hvcc(&mut self, record: &HevcDecoderConfigurationRecord) {
-        for array in &record.arrays {
-            if array.nal_unit_type.is_parameter_set() {
-                for raw in &array.nalus {
-                    if raw
-                        .first()
-                        .is_some_and(|v| HevcNaluType::from_header_byte(*v) == array.nal_unit_type)
-                    {
-                        self.observe_bytes(raw.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) fn sequences(&self) -> impl Iterator<Item = &SliceSps> {
-        self.sps
-            .iter()
-            .flat_map(|table| table.iter().flatten().map(|set| set.parsed.as_ref()))
-    }
-
-    /// Observe a complete NAL (including its two-byte header, without framing).
-    /// Returns true only when the encoded parameter set changes this snapshot.
-    pub fn observe_bytes(&mut self, raw: Bytes) -> bool {
-        HevcNalUnit::decode_exact(raw).is_ok_and(|nalu| self.observe(&nalu))
-    }
-
-    /// Update only the base-layer entries we parsed. Keep SEI, extension
-    /// arrays, original array ordering, framing and non-base-layer NALs.
-    pub fn decoder_record(
-        &self,
-        base: &HevcDecoderConfigurationRecord,
-    ) -> HevcCodecResult<Option<HevcDecoderConfigurationRecord>> {
-        fn merge<T, const N: usize>(
-            record: &mut HevcDecoderConfigurationRecord,
-            kind: HevcNaluType,
-            table: &SetTable<T, N>,
-            id: impl Fn(&HevcNalUnit) -> HevcCodecResult<u8>,
-        ) -> HevcCodecResult<()> {
-            let Some(table) = table else { return Ok(()) };
-            let mut seen = [false; N];
-            for array in record.arrays.iter_mut().filter(|a| a.nal_unit_type == kind) {
-                for bytes in &mut array.nalus {
-                    let unit = HevcNalUnit::decode_exact(bytes.clone())?;
-                    if unit.header.layer_id != HevcLayerId::BASE {
-                        continue;
-                    }
-                    let i = usize::from(id(&unit)?);
-                    if let Some(replacement) = &table[i] {
-                        *bytes = replacement.nalu.encode_to_bytes()?;
-                        seen[i] = true;
-                    }
-                }
-            }
-            for (i, entry) in table.iter().enumerate() {
-                if let Some(entry) = entry
-                    && !seen[i]
-                {
-                    let bytes = entry.nalu.encode_to_bytes()?;
-                    if let Some(array) = record.arrays.iter_mut().find(|a| a.nal_unit_type == kind)
-                    {
-                        array.nalus.push(bytes);
-                    } else {
-                        record.arrays.push(HevcParameterSetArray {
-                            array_completeness: false,
-                            nal_unit_type: kind,
-                            nalus: vec![bytes],
-                        });
-                    }
-                }
-            }
-            Ok(())
-        }
-        // A new PPS (or SPS) may precede its dependency in an earlier AU.
-        // Keep that update pending without publishing an invalid hvcC.
-        if self
-            .pps
-            .iter()
-            .flat_map(|t| t.iter().flatten())
-            .any(|p| self.decoder_parameters(p.parsed.pps.pps_id.get()).is_none())
-            || self.vps.as_ref().is_some_and(|v| {
-                self.sequences()
-                    .any(|s| v[usize::from(s.sps.vps_id.get())].is_none())
-            })
-        {
-            return Ok(None);
-        }
-        let mut record = base.clone();
-        merge(&mut record, HevcNaluType::VpsNut, &self.vps, |n| {
-            HevcVps::from_nalu(n).map(|p| p.vps_id.get())
-        })?;
-        merge(&mut record, HevcNaluType::SpsNut, &self.sps, |n| {
-            HevcSps::from_nalu(n).map(|p| p.sps_id.get())
-        })?;
-        merge(&mut record, HevcNaluType::PpsNut, &self.pps, |n| {
-            HevcPps::from_nalu(n).map(|p| p.pps_id.get())
-        })?;
-        let Some(pps) = record.first_nalu_of_type(HevcNaluType::PpsNut)? else {
-            return Ok(None);
-        };
-        let pps = HevcPps::from_nalu(&pps)?;
-        let Some(s) = self
-            .sps
-            .as_ref()
-            .and_then(|sets| sets[usize::from(pps.sps_id.get())].as_ref())
-        else {
-            return Ok(None);
-        };
-        let s = &s.parsed.sps;
-        record.profile_tier_level = s.profile_tier_level;
-        record.chroma_format = s.chroma_format_idc;
-        record.bit_depth_luma = s.bit_depth_luma;
-        record.bit_depth_chroma = s.bit_depth_chroma;
-        record.num_temporal_layers =
-            HevcTemporalLayerCount::from_3bits(s.max_sub_layers_minus1.get() + 1);
-        record.temporal_id_nested = s.temporal_id_nesting_flag;
-        record.validate_layout()?;
-        Ok(Some(record))
-    }
-
-    pub fn observe(&mut self, nalu: &HevcNalUnit) -> bool {
-        if nalu.header.layer_id != HevcLayerId::BASE
-            || nalu.payload.len() > usize::from(u16::MAX) - 2
-        {
-            return false;
-        }
-        match nalu.header.nal_unit_type {
-            HevcNaluType::VpsNut => HevcVps::from_nalu(nalu)
-                .is_ok_and(|v| update(&mut self.vps, v.vps_id.get(), v, nalu)),
-            HevcNaluType::SpsNut => SliceSps::decode_rbsp(&mut RbspBitReader::new(&nalu.payload))
-                .is_ok_and(|s| update(&mut self.sps, s.sps.sps_id.get(), s, nalu)),
-            HevcNaluType::PpsNut => SlicePps::decode_rbsp(&mut RbspBitReader::new(&nalu.payload))
-                .is_ok_and(|p| update(&mut self.pps, p.pps.pps_id.get(), p, nalu)),
-            _ => false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
@@ -271,6 +62,7 @@ pub enum SliceType {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SliceSegment {
+    pub base_layer: BaseLayer,
     pub nal_type: HevcNaluType,
     pub temporal_id: u8,
     pub pps_id: u8,
@@ -319,6 +111,8 @@ pub(crate) struct SliceCoding {
     pub collocated: Option<(usize, usize)>,
     pub weights: Option<Weights>,
     pub max_merge: u8,
+    pub integer_mv: bool,
+    pub act_offsets: [i8; 3],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -365,6 +159,18 @@ pub struct IndependentSlice {
 #[wire_transient(
     slice_reserved_flag,
     doc = "Reserved single-bit flag carried in the PPS-configured extra slice header bits."
+)]
+#[wire_transient(
+    discardable_flag,
+    syntax = "Annex F.7.3.6.1",
+    semantics = "Annex F.7.4.7.1",
+    doc = "Indicates that the picture can be discarded without affecting decoding of other pictures."
+)]
+#[wire_transient(
+    cross_layer_bla_flag,
+    syntax = "Annex F.7.3.6.1",
+    semantics = "Annex F.7.4.7.1",
+    doc = "Indicates cross-layer broken-link access associated with an IDR picture."
 )]
 #[wire_transient(
     slice_type,
@@ -535,6 +341,30 @@ pub struct IndependentSlice {
     doc = "Five minus the maximum number of merging MVP candidates for this inter slice (0..=4, yielding 5..=1 candidates)."
 )]
 #[wire_transient(
+    use_integer_mv_flag,
+    syntax = "7.3.6.1",
+    semantics = "7.4.7.1",
+    doc = "Selects integer-sample motion vector resolution for the slice instead of quarter-sample resolution."
+)]
+#[wire_transient(
+    slice_act_y_qp_offset,
+    syntax = "7.3.6.1",
+    semantics = "7.4.7.1",
+    doc = "Slice adjustment to the luma quantization parameter offset for adaptive colour transform."
+)]
+#[wire_transient(
+    slice_act_cb_qp_offset,
+    syntax = "7.3.6.1",
+    semantics = "7.4.7.1",
+    doc = "Slice adjustment to the Cb quantization parameter offset for adaptive colour transform."
+)]
+#[wire_transient(
+    slice_act_cr_qp_offset,
+    syntax = "7.3.6.1",
+    semantics = "7.4.7.1",
+    doc = "Slice adjustment to the Cr quantization parameter offset for adaptive colour transform."
+)]
+#[wire_transient(
     slice_qp_delta,
     doc = "Signed delta added to 26 + init_qp_minus26 to derive the initial luma QP (slice_qp_y) for this slice."
 )]
@@ -665,34 +495,30 @@ fn decode_header<C: BitCursor>(
         b.bit(f.no_output_of_prior_pics_flag)?;
     }
     let id = b.try_map_ue(f.slice_pic_parameter_set_id, HevcPpsId::try_from_u64)?;
-    let Some(pps) = sets
-        .pps
-        .as_ref()
-        .and_then(|t| t[usize::from(id.get())].as_ref())
-        .map(|set| &set.parsed)
-    else {
+    let Some(pps) = sets.picture(id) else {
         b.computed(f.missing_parameter_set, || {
             (SyntaxValue::Text(format!("PPS {}", id.get()).into()), None)
         });
         return Ok(None);
     };
-    let sps = sets
-        .sps
-        .as_ref()
-        .and_then(|t| t[usize::from(pps.pps.sps_id.get())].as_ref())
-        .map(|set| &set.parsed);
+    let sps = sets.sequence(pps.pps.sps_id);
     let missing_sps = || {
         (
             SyntaxValue::Text(format!("SPS {}", pps.pps.sps_id.get()).into()),
             None,
         )
     };
+    if let Some(sps) = sps {
+        pps.screen.check(&sps.sps, &sps.screen)?;
+    }
+    let base_layer = sps.map_or(BaseLayer::SingleLayer, |s| sets.base_layer(s, pps));
     let finish = |b: &mut C, sps: &Arc<SliceSps>, address, independent, coding| {
         let entry_sizes = finish_header(b, sps, pps)?;
         if temporal_id > sps.sps.max_sub_layers_minus1.get() || (ty.is_irap() && temporal_id != 0) {
             return Err(WireCodecError::InvalidData("invalid HEVC slice temporal ID").into());
         }
         Ok(Some(SliceSegment {
+            base_layer,
             nal_type: ty,
             temporal_id,
             pps_id: id.get(),
@@ -728,12 +554,32 @@ fn decode_header<C: BitCursor>(
     }
     for i in 0..u32::from(pps.pps.num_extra_slice_header_bits.get()) {
         b.scope_indexed(f.extra_slice_header_bit, i, |r| {
-            r.bit(f.slice_reserved_flag)
+            // Annex F assigns the first two extra bits in a multilayer stream.
+            match (base_layer, i) {
+                (BaseLayer::SingleLayer, _) => r.bit(f.slice_reserved_flag),
+                (_, 0) => r.try_map_bit(f.discardable_flag, |discardable| {
+                    if discardable && matches!(ty.as_u8(), 1 | 3 | 5 | 7 | 9) {
+                        return Err(WireCodecError::InvalidData(
+                            "discardable HEVC reference picture",
+                        ));
+                    }
+                    Ok(discardable)
+                }),
+                (_, 1) => r.try_map_bit(f.cross_layer_bla_flag, |bla| {
+                    if bla && !ty.is_idr() {
+                        return Err(WireCodecError::InvalidData(
+                            "cross-layer BLA outside HEVC IDR",
+                        ));
+                    }
+                    Ok(bla)
+                }),
+                _ => r.bit(f.slice_reserved_flag),
+            }
         })?;
     }
     let slice_type = b.try_map_ue(f.slice_type, |v| match v {
-        0 if !ty.is_irap() => Ok(SliceType::B),
-        1 if !ty.is_irap() => Ok(SliceType::P),
+        0 if !ty.is_irap() || pps.screen.current => Ok(SliceType::B),
+        1 if !ty.is_irap() || pps.screen.current => Ok(SliceType::P),
         2 => Ok(SliceType::I),
         0 | 1 => Err(WireCodecError::InvalidData(
             "HEVC IRAP requires intra slices",
@@ -756,19 +602,6 @@ fn decode_header<C: BitCursor>(
     } else {
         b.u16_bits(f.slice_pic_order_cnt_lsb, sps.poc_lsb_bits)?
     };
-    // Screen-content streams may signal more fields via SPS extensions. Do not
-    // let unparsed extensions shift the quantizer and CABAC boundary.
-    if sps.sps_scc_extension_flag
-        || matches!(
-            sps.sps.profile_tier_level.general_profile_idc,
-            HevcProfileIdc::ScreenContentCoding | HevcProfileIdc::HighThroughputScreenContentCoding
-        )
-    {
-        return Err(WireCodecError::InvalidData(
-            "HEVC screen content slice extensions are unsupported",
-        )
-        .into());
-    }
     let (rps, temporal_mvp) = if ty.is_idr() {
         (SliceRps::default(), false)
     } else {
@@ -842,7 +675,7 @@ fn prediction(
 ) -> HevcCodecResult<()> {
     let f = SliceHeader::F;
     let bi = slice.slice_type == SliceType::B;
-    let total_curr = slice.rps.num_pic_total_curr();
+    let total_curr = slice.rps.num_pic_total_curr() + u32::from(pps.screen.current);
     if total_curr == 0 {
         return Err(
             WireCodecError::InvalidData("HEVC inter slice has no current references").into(),
@@ -913,6 +746,11 @@ fn prediction(
         coding.weights = Some(b.scope(f.pred_weight_table, |c| weights(c, sps, lists))?);
     }
     coding.max_merge = 5 - ue(b, f.five_minus_max_num_merge_cand, 4)? as u8;
+    coding.integer_mv = match sps.screen.motion {
+        screen::MotionResolution::Quarter => false,
+        screen::MotionResolution::Integer => true,
+        screen::MotionResolution::Slice => b.bit(f.use_integer_mv_flag)?,
+    };
     Ok(())
 }
 
@@ -1032,6 +870,24 @@ fn quantization_and_filters(
         };
         *value = (offset + delta) as i8;
     }
+    if let Some(act) = &pps.screen.act {
+        for (i, field) in [
+            f.slice_act_y_qp_offset,
+            f.slice_act_cb_qp_offset,
+            f.slice_act_cr_qp_offset,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = i64::from(act.offsets[i]);
+            let delta = if act.slice_offsets {
+                se(b, field, (-12 - base).max(-12), (12 - base).min(12))?
+            } else {
+                0
+            };
+            coding.act_offsets[i] = (base + delta) as i8;
+        }
+    }
     coding.chroma_qp_enabled =
         pps.chroma_qp_offset_list_enabled_flag && b.bit(f.cu_chroma_qp_offset_enabled_flag)?;
     let mut limits = [pps.pps_beta_offset_div2, pps.pps_tc_offset_div2];
@@ -1118,19 +974,22 @@ fn finish_header(
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
+    use tokio_util::bytes::Bytes;
 
     use wire_codec::{
-        BitPos, BitWrite, MsbBitWriter, NodeStatus, WireEncode, WireInspect, WireInspectWith,
+        BitPos, BitWrite, MsbBitWriter, NodeStatus, WireDecode, WireEncode, WireInspect,
+        WireInspectWith,
     };
 
     use super::*;
     use crate::{
-        hvcc::HvccNaluStream,
-        params::{HevcExtraSliceHeaderBits, HevcPps, HevcSps, HevcSpsId},
-        ptl::{HevcProfileTierLevel, HevcSubLayerCountMinus1},
+        hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream},
+        nalu::HevcNalUnit,
+        params::{HevcExtraSliceHeaderBits, HevcPps, HevcSps, HevcSpsId, HevcVps},
+        ptl::{HevcProfileIdc, HevcProfileTierLevel, HevcSubLayerCountMinus1},
     };
 
-    fn config() -> HevcDecoderConfigurationRecord {
+    pub(super) fn config() -> HevcDecoderConfigurationRecord {
         let sps = HevcSps::minimal_main(
             NonZeroU32::new(640).unwrap(),
             NonZeroU32::new(360).unwrap(),
@@ -1143,35 +1002,6 @@ mod tests {
             &sps,
         )
         .unwrap()
-    }
-
-    #[test]
-    fn broken_first_entry_is_distinct_from_absence_and_does_not_replace_a_snapshot() {
-        let mut base = config();
-        let original = base.clone();
-        let sets = HevcParameterSets::from_hvcc(&base);
-        assert!(
-            base.first_nalu_of_type(HevcNaluType::PrefixSeiNut)
-                .unwrap()
-                .is_none()
-        );
-        let pps = base
-            .arrays
-            .iter_mut()
-            .find(|a| a.nal_unit_type == HevcNaluType::PpsNut)
-            .unwrap();
-        pps.nalus
-            .insert(0, Bytes::from_static(b"\x44\0PRIVATE_NAL"));
-        assert!(!format!("{base:?}").contains("PRIVATE_NAL"));
-        assert!(matches!(
-            base.first_nalu_of_type(HevcNaluType::PpsNut),
-            Err(HevcCodecError::InvalidTemporalIdPlus1(0))
-        ));
-        assert!(matches!(
-            sets.decoder_record(&base),
-            Err(HevcCodecError::InvalidTemporalIdPlus1(0))
-        ));
-        assert_eq!(sets.decoder_record(&original).unwrap().unwrap(), original);
     }
 
     #[test]
@@ -1216,7 +1046,7 @@ mod tests {
         assert_eq!(idr.sps.max_dec_pic_buffering, 2);
         assert!(Arc::ptr_eq(
             &idr.sps,
-            &sets.sps.as_ref().unwrap()[0].as_ref().unwrap().parsed
+            sets.sequence(HevcSpsId::try_new(0).unwrap()).unwrap()
         ));
         assert_eq!(
             idr.independent.unwrap(),
@@ -1310,8 +1140,8 @@ mod tests {
         assert_ne!(sets.decoder_parameters(0).unwrap().pps, active.pps);
         assert!(newer.decoder_parameters(u8::MAX).is_none());
         assert!(Arc::ptr_eq(
-            sets.sps.as_ref().unwrap(),
-            newer.sps.as_ref().unwrap()
+            sets.sequence(HevcSpsId::try_new(0).unwrap()).unwrap(),
+            newer.sequence(HevcSpsId::try_new(0).unwrap()).unwrap()
         ));
         assert!(!newer.observe_bytes(updated.slice(..2)));
         assert!(!newer.observe_bytes(Bytes::from_static(&[0x44, 9, 0xc0]))); // another layer
@@ -1407,27 +1237,16 @@ mod tests {
         }
     }
 
-    // Override the parsed test context without constructing a new bitstream.
-    fn override_first<T: Clone, const N: usize>(table: &mut SetTable<T, N>, parsed: T) {
-        Arc::make_mut(table.as_mut().unwrap())[0]
-            .as_mut()
-            .unwrap()
-            .parsed = Arc::new(parsed);
-    }
-
     #[test]
     fn typed_slice_and_inspection_keep_both_list_edits_and_unused_references() {
         let mut sets = HevcParameterSets::from_hvcc(&config());
         let mut sps = sets.sequences().next().unwrap().clone();
         sps.max_dec_pic_buffering = 5;
-        override_first(&mut sets.sps, sps);
-        override_first(
-            &mut sets.pps,
-            SlicePps {
-                lists_modification_present_flag: true,
-                ..Default::default()
-            },
-        );
+        sets.override_sequence(sps);
+        sets.override_picture(SlicePps {
+            lists_modification_present_flag: true,
+            ..Default::default()
+        });
         let sample = |l1| {
             let mut w = MsbBitWriter::new();
             w.write_bits(3, 0b111).unwrap(); // first segment, PPS 0, B
@@ -1551,16 +1370,20 @@ mod tests {
     }
 
     #[test]
-    fn scc_extension_is_detected_even_with_unspecified_profile() {
+    fn disabled_screen_tools_do_not_shift_slice_data_or_override_the_sample_format() {
         let nal = &[2, 2, 0x35, 0x56, 0xa2, 0xee];
-        assert!(separate_colour_planes(false).parse_slice(nal).is_ok());
-        let err = separate_colour_planes(true).parse_slice(nal).unwrap_err();
-        assert!(err.to_string().contains("screen content"));
+        let original = separate_colour_planes(false).slice_and_data(nal).unwrap();
+        let sets = separate_colour_planes(true);
+        let scc = sets.slice_and_data(nal).unwrap();
+        assert_eq!(original.1, scc.1);
+        assert_eq!(original.0.independent, scc.0.independent);
+        assert!(!sets.decoder_parameters(2).unwrap().supports_reconstruction);
     }
 
     #[test]
     fn non_first_slice_uses_uncropped_ctb_geometry_and_the_referenced_sps() {
         let sets = separate_colour_planes(false);
+        assert!(!sets.decoder_parameters(2).unwrap().supports_reconstruction);
         let inspect = |data: &[u8]| HevcNalUnit::inspect_slice_with(data, &sets).tree;
         let segment = sets.parse_slice(&[2, 2, 0x35, 0x56, 0xa2, 0xee]).unwrap();
         assert_eq!(
@@ -1769,7 +1592,7 @@ mod tests {
             slice_segment_header_extension_present_flag: true,
             ..Default::default()
         };
-        override_first(&mut sets.pps, pps);
+        sets.override_picture(pps);
         let mut w = MsbBitWriter::new();
         w.write_bits(6, 0b101011).unwrap(); // first IDR, PPS 0, I
         for v in [-4, 2, -1] {

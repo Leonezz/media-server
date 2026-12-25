@@ -30,6 +30,9 @@ use server_utils::auth::{AuthorizedRequest, PlayIntent, PublishIntent, ResourceI
 pub enum WebRtcSignalingError {
     #[error("signaling service unavailable")]
     Unavailable,
+    #[context]
+    #[error("media source unavailable")]
+    SourceUnavailable,
     #[error("signaling mutation outcome unknown")]
     OutcomeUnknown,
     #[error("resource access forbidden")]
@@ -57,6 +60,7 @@ impl yams_diagnostics::Diagnostic for WebRtcSignalingError {
         use yams_diagnostics::reason;
         Some(match self {
             Self::Unavailable => reason!("signaling.unavailable"),
+            Self::SourceUnavailable(error) => error.diagnostic_or("signaling.source_unavailable"),
             Self::OutcomeUnknown => reason!("signaling.outcome_unknown"),
             Self::Forbidden => reason!("signaling.forbidden"),
             Self::BadRequest(_) => reason!("signaling.bad_request"),
@@ -86,6 +90,9 @@ pub struct WhipPublishResponse {
 #[derive(Clone)]
 pub struct WhepPlayRequest {
     pub authorization: AuthorizedRequest<PlayIntent>,
+    /// End a partial session when an unannounced, requested track appears.
+    /// A fresh offer still requires full authorization and negotiation.
+    pub follow_tracks: bool,
     /// `Some(offer)` for standard client-offer WHEP; `None` for empty-POST server-offer WHEP.
     pub offer_sdp: Option<String>,
 }

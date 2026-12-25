@@ -130,7 +130,7 @@ fn explicit_denial_wins_and_empty_rule_sets_fail() {
     };
     assert!(Rules::all_of(vec![]).is_err());
     let rules = Rules::any_of(vec![
-        Arc::new(super::admission::LocalDevelopment),
+        Arc::new(super::admission::LocalDevelopment::default()),
         Arc::new(RequireIdentity),
     ])
     .unwrap();
@@ -310,8 +310,15 @@ fn missing_all_of_branch_preserves_alternatives_and_backend_failures() {
         subject: &Subject::Anonymous,
     };
     let miss = || Arc::new(PublicPlayback(vec![]));
-    let first = Rules::all_of(vec![miss(), Arc::new(super::admission::LocalDevelopment)]).unwrap();
-    let second = Rules::all_of(vec![Arc::new(super::admission::LocalDevelopment)]).unwrap();
+    let first = Rules::all_of(vec![
+        miss(),
+        Arc::new(super::admission::LocalDevelopment::default()),
+    ])
+    .unwrap();
+    let second = Rules::all_of(vec![
+        Arc::new(super::admission::LocalDevelopment::default()),
+    ])
+    .unwrap();
     let rules = Rules::any_of(vec![Arc::new(first), Arc::new(second)]).unwrap();
     assert!(matches!(rules.evaluate(input), Ok(Decision::Allow(_))));
     let failed = Rules::all_of(vec![miss(), Arc::new(Outage)]).unwrap();

@@ -428,7 +428,7 @@ a=rtpmap:96 VP8/90000\r\n"
 #[test]
 fn whep_patch_only_keeps_accepted_mux_tracks_and_video_feedback() {
     use crate::negotiate::{
-        WhepClientAnswerParams, WhepOfferParams, generate_whep_offer,
+        ServerDescriptionParams, WhepClientAnswerParams, generate_whep_offer,
         negotiate_whep_server_offer_as_client,
     };
     use rtp_session::mux::RtpFeedbackEvent;
@@ -437,7 +437,7 @@ fn whep_patch_only_keeps_accepted_mux_tracks_and_video_feedback() {
     let client = ServerCertificate::generate().unwrap();
     for want_video in [false, true] {
         let ice = IceAgent::new(now, IceAgentConfig::default());
-        let offer = generate_whep_offer(WhepOfferParams {
+        let offer = generate_whep_offer(ServerDescriptionParams {
             local_ufrag: ice.local_ufrag(),
             local_pwd: ice.local_pwd(),
             cert_fingerprint: &cert.sha256_fingerprint,
@@ -524,7 +524,7 @@ fn whep_patch_only_keeps_accepted_mux_tracks_and_video_feedback() {
 #[test]
 fn rtcp_parse_failure_is_separate_from_srtp_auth_failure_and_feedback_honors_rtcp_rsize() {
     use crate::negotiate::{
-        WhepClientAnswerParams, WhepOfferParams, generate_whep_offer,
+        ServerDescriptionParams, WhepClientAnswerParams, generate_whep_offer,
         negotiate_whep_server_offer_as_client,
     };
     use rtp_formats::rtcp::{
@@ -538,7 +538,7 @@ fn rtcp_parse_failure_is_separate_from_srtp_auth_failure_and_feedback_honors_rtc
         let cert = ServerCertificate::generate().unwrap();
         let client = ServerCertificate::generate().unwrap();
         let mut ice = IceAgent::new(now, IceAgentConfig::default());
-        let offer = generate_whep_offer(WhepOfferParams {
+        let offer = generate_whep_offer(ServerDescriptionParams {
             local_ufrag: ice.local_ufrag(),
             local_pwd: ice.local_pwd(),
             cert_fingerprint: &cert.sha256_fingerprint,

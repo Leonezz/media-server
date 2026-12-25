@@ -176,24 +176,34 @@ impl Spectrum {
         channels: &mut [Self],
         full_band: usize,
         cpl: &mut Coupling,
+        plan: Option<&super::plan::BlockPlan>,
     ) -> Result<(), Ac3Error> {
         let f = Syntax::F;
         let (full, lfe) = channels.split_at_mut(full_band);
         if cpl.active {
             let coupled = &mut cpl.spectrum;
             let needed = cpl.newly_active || cpl.start != coupled.start || cpl.end != coupled.end;
-            coupled.strategy = strategy(b, block, f.cplexpstr, 2, needed)?;
+            coupled.strategy = match plan {
+                Some(p) => checked_strategy(block, f.cplexpstr, p.coupling_exponents, needed)?,
+                None => strategy(b, block, f.cplexpstr, 2, needed)?,
+            };
             coupled.start = cpl.start;
             coupled.end = cpl.end;
         }
         for (idx, spectrum) in full.iter_mut().enumerate() {
             let required = block == 0 || (cpl.includes(idx) && spectrum.end != cpl.start);
-            spectrum.strategy = b.scope_indexed(f.strategy, idx as u32, |b| {
-                strategy(b, block, f.chexpstr, 2, required)
-            })?;
+            spectrum.strategy = match plan {
+                Some(p) => checked_strategy(block, f.chexpstr, p.exponents[idx], required)?,
+                None => b.scope_indexed(f.strategy, idx as u32, |b| {
+                    strategy(b, block, f.chexpstr, 2, required)
+                })?,
+            };
         }
         if let Some(lfe) = lfe.first_mut() {
-            lfe.strategy = strategy(b, block, f.lfeexpstr, 1, block == 0)?;
+            lfe.strategy = match plan {
+                Some(p) => checked_strategy(block, f.lfeexpstr, p.lfe, block == 0)?,
+                None => strategy(b, block, f.lfeexpstr, 1, block == 0)?,
+            };
             lfe.end = 7;
         }
         for (idx, spectrum) in full.iter_mut().enumerate() {
@@ -286,7 +296,7 @@ impl Spectrum {
     }
 }
 
-fn strategy(
+pub(super) fn strategy(
     b: &mut impl BitCursor,
     block: u8,
     field: FieldSpec,
@@ -294,12 +304,16 @@ fn strategy(
     required: bool,
 ) -> Result<u8, Ac3Error> {
     b.try_map_bits(field, bits, |v| {
-        if v == 0 && required {
-            Err(invalid(block, field, 0))
-        } else {
-            Ok(v as u8)
-        }
+        checked_strategy(block, field, v as u8, required)
     })
+}
+
+fn checked_strategy(block: u8, field: FieldSpec, v: u8, required: bool) -> Result<u8, Ac3Error> {
+    if v == 0 && required {
+        Err(invalid(block, field, 0))
+    } else {
+        Ok(v)
+    }
 }
 
 /// A deterministic noise stream per sync frame makes random access
@@ -308,10 +322,10 @@ fn strategy(
 pub(super) struct Dither(u32);
 
 impl Dither {
-    pub fn new(crc1: u16) -> Self {
+    pub fn new(seed: u16) -> Self {
         // Vary the start of the sequence with the coded signal. This keeps
         // the noise from repeating at the frame rate on changing content.
-        Self(0xa3c0_0000 | u32::from(crc1))
+        Self(0xa3c0_0000 | u32::from(seed))
     }
 
     pub fn value(&mut self, exponent: u8) -> f32 {

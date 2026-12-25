@@ -680,6 +680,14 @@ pub struct HevcSps {
 }
 
 impl HevcSps {
+    /// Sample formats accepted by native reconstruction. This checks only
+    /// the grid and precision, not coding tools or reference availability.
+    pub fn supports_reconstruction_format(&self) -> bool {
+        !self.separate_colour_plane_flag
+            && (self.chroma_format_idc == HevcChromaFormatIdc::Monochrome
+                || self.bit_depth_chroma == self.bit_depth_luma)
+    }
+
     pub const fn minimal_main(
         pic_width_in_luma_samples: NonZeroU32,
         pic_height_in_luma_samples: NonZeroU32,

@@ -11,7 +11,7 @@ mod vlc;
 
 use wire_codec::{BitCursor, SyntaxValue, WireSchema};
 
-use super::{DecodeError::Invalid, Result};
+use super::{DecodeError::Invalid, Precision, Result};
 use crate::slice::SliceType;
 
 #[derive(WireSchema)]
@@ -115,6 +115,12 @@ use crate::slice::SliceType;
 #[wire_scope(
     mb_skip_flag,
     doc = "Syntax group for the CABAC flag indicating whether the current P or B macroblock is skipped."
+)]
+#[wire_scope(
+    mb_field_decoding_flag,
+    syntax = "7.3.4",
+    semantics = "7.4.4",
+    doc = "Selects field decoding for a macroblock pair in an MBAFF frame when set, or frame decoding when clear."
 )]
 #[wire_scope(
     mb_type,
@@ -295,7 +301,7 @@ fn limited_ue(c: &mut impl BitCursor, max: u8, name: &'static str) -> Result<u8>
     })
 }
 
-/// Only the dependent block categories of frame-coded 4:2:0 and monochrome.
+/// Frame-coded block categories including common-mode 4:4:4.
 /// Discriminants are ctxBlockCat in tables 9-34 and 9-40.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Category {
@@ -305,6 +311,14 @@ pub(super) enum Category {
     ChromaDc,
     ChromaAc,
     Luma8,
+    CbDc,
+    CbAc,
+    Cb4,
+    Cb8,
+    CrDc,
+    CrAc,
+    Cr4,
+    Cr8,
 }
 
 /// Spatial context is derived at the point where the transform block is visited.
@@ -313,16 +327,31 @@ pub(super) struct Neighbours {
     pub left: Option<u8>,
     pub top: Option<u8>,
     pub intra: bool,
+    pub field: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Entropy {
     arithmetic: Option<cabac::Engine>,
     previous_delta: bool,
+    precision: Precision,
 }
 
 impl Entropy {
-    pub fn cabac(c: &mut impl BitCursor, qp: u8, init: Option<u8>) -> Result<Self> {
+    pub fn cavlc(precision: Precision) -> Self {
+        Self {
+            precision,
+            ..Self::default()
+        }
+    }
+
+    pub fn cabac(
+        c: &mut impl BitCursor,
+        qp: u8,
+        init: Option<u8>,
+        precision: Precision,
+        common_444: bool,
+    ) -> Result<Self> {
         while !c.is_byte_aligned() {
             if !c.bit(Syntax::F.cabac_alignment_one_bit)? {
                 return Err(c.field_error(
@@ -332,7 +361,8 @@ impl Entropy {
             }
         }
         Ok(Self {
-            arithmetic: Some(cabac::Engine::start(c, qp, init)?),
+            arithmetic: Some(cabac::Engine::start(c, qp, init, common_444)?),
+            precision,
             previous_delta: false,
         })
     }
@@ -354,6 +384,15 @@ impl Entropy {
         })
     }
 
+    pub fn field_flag(&mut self, c: &mut impl BitCursor, inc: usize) -> Result<bool> {
+        c.scope(Syntax::F.mb_field_decoding_flag, |c| {
+            match &mut self.arithmetic {
+                Some(a) => a.flag(c, 70 + inc),
+                None => Ok(c.bit(Syntax::F.code_bit)?),
+            }
+        })
+    }
+
     pub fn end_flag(&mut self, c: &mut impl BitCursor) -> Result<bool> {
         let engine = self
             .arithmetic
@@ -366,23 +405,33 @@ impl Entropy {
         })
     }
 
-    pub fn mb_type(&mut self, c: &mut impl BitCursor, kind: SliceType, inc: usize) -> Result<u8> {
+    /// Return the original code and its Intra macroblock type, if present.
+    pub fn mb_type(
+        &mut self,
+        c: &mut impl BitCursor,
+        kind: SliceType,
+        inc: usize,
+        chroma_pattern: bool,
+    ) -> Result<(u8, Option<u8>)> {
         c.scope(Syntax::F.mb_type, |c| {
+            let offset = match kind {
+                SliceType::I => 0,
+                SliceType::P => 5,
+                SliceType::B => 23,
+                _ => return Err(Invalid("slice type")),
+            };
             let code = match &mut self.arithmetic {
                 Some(a) => a.mb_type(c, kind, inc)?,
-                None => limited_ue(
-                    c,
-                    match kind {
-                        SliceType::I => 25,
-                        SliceType::P => 30,
-                        SliceType::B => 48,
-                        _ => return Err(Invalid("slice type")),
-                    },
-                    "mb_type",
-                )?,
+                None => limited_ue(c, offset + 25, "mb_type")?,
             };
             value(c, code);
-            Ok(code)
+            let intra = code.checked_sub(offset);
+            // §7.4.5: CodedBlockPatternChroma must be zero in 4:0:0
+            // and common 4:4:4, including implicit I_16x16 patterns.
+            if !chroma_pattern && matches!(intra, Some(5..=12 | 17..=24)) {
+                return Err(Invalid("I16 chroma pattern"));
+            }
+            Ok((code, intra))
         })
     }
 
@@ -512,10 +561,14 @@ impl Entropy {
 
     pub fn delta(&mut self, c: &mut impl BitCursor) -> Result<i8> {
         c.scope(Syntax::F.mb_qp_delta, |c| {
+            let half = 26 + self.precision.qp_offset() / 2;
             let delta = match &mut self.arithmetic {
                 Some(a) => {
-                    let code =
-                        a.unary(c, [60 + usize::from(self.previous_delta), 62, 63], 53)? as i8;
+                    let code = a.unary(
+                        c,
+                        [60 + usize::from(self.previous_delta), 62, 63],
+                        (2 * half + 1) as u8,
+                    )? as i8;
                     if code & 1 != 0 {
                         (code + 1) / 2
                     } else {
@@ -526,7 +579,7 @@ impl Entropy {
                     i8::try_from(v).map_err(|_| Invalid("mb_qp_delta"))
                 })?,
             };
-            if !(-26..=25).contains(&delta) {
+            if !(-half..half).contains(&delta) {
                 return Err(Invalid("mb_qp_delta"));
             }
             self.previous_delta = delta != 0;
@@ -545,8 +598,8 @@ impl Entropy {
     ) -> Result<u8> {
         c.scope_indexed(Syntax::F.residual_block, index, |c| {
             match &mut self.arithmetic {
-                Some(a) => a.residual(c, cat, neighbours, levels),
-                None => cavlc::residual(c, cat, neighbours, levels),
+                Some(a) => a.residual(c, cat, neighbours, levels, self.precision),
+                None => cavlc::residual(c, cat, neighbours, levels, self.precision),
             }
         })
     }
@@ -568,12 +621,47 @@ mod tests {
             left: None,
             top: None,
             intra: true,
+            field: false,
         };
         assert_eq!(
             Entropy::default().residual(c, 4, Category::Luma4, n, &mut levels)?,
             1
         );
         Ok(levels)
+    }
+
+    #[test]
+    fn mb_delta_limits_follow_qp_bd_offset_in_plain_and_traced_reads() {
+        // se(v) codes for -33, -32, 31 and 32.
+        for (bytes, expected) in [
+            ([0x02, 0x18], None),
+            ([0x02, 0x08], Some(-32)),
+            ([0x07, 0xc0], Some(31)),
+            ([0x02, 0x00], None),
+        ] {
+            let make = || Entropy::cavlc(Precision { extra_bits: 2 });
+            let mut plain = OwnedRbspBitReader::new(&bytes);
+            let result = make().delta(&mut plain);
+            let report = inspect_rbsp(Syntax::SCHEMA.root, &bytes, |c| make().delta(c));
+            match expected {
+                Some(delta) => {
+                    assert_eq!(result.unwrap(), delta);
+                    assert_eq!(report.parsed.unwrap(), delta);
+                    let code = report.tree.find_by_path("mb_qp_delta.code_num").unwrap();
+                    assert_eq!(code.value, SyntaxValue::Int(i64::from(delta)));
+                    assert_eq!(code.span.effective_bits, plain.logical_bits_read());
+                }
+                None => {
+                    assert!(matches!(result, Err(Invalid("mb_qp_delta"))));
+                    assert!(matches!(report.parsed, Err(Invalid("mb_qp_delta"))));
+                }
+            }
+            let mut low = OwnedRbspBitReader::new(&bytes);
+            assert!(matches!(
+                Entropy::default().delta(&mut low),
+                Err(Invalid("mb_qp_delta"))
+            ));
+        }
     }
 
     #[test]
@@ -603,14 +691,100 @@ mod tests {
     }
 
     #[test]
+    fn common_pattern_rejects_an_implicit_i16_chroma_group_at_mb_type() {
+        // I_16x16_0_1_0 is mb_type 5 in an I slice. ue(5) = 00110.
+        let bytes = [0b0011_0111];
+        let mut plain = OwnedRbspBitReader::new(&bytes);
+        assert!(matches!(
+            Entropy::default().mb_type(&mut plain, SliceType::I, 0, false),
+            Err(Invalid("I16 chroma pattern"))
+        ));
+        let report = inspect_rbsp(Syntax::SCHEMA.root, &bytes, |c| {
+            Entropy::default().mb_type(c, SliceType::I, 0, false)
+        });
+        assert!(matches!(report.parsed, Err(Invalid("I16 chroma pattern"))));
+        let node = report.tree.find_by_path("mb_type").unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span.effective_bits, 5);
+        assert_eq!(plain.logical_bits_read(), 5);
+        let mut valid = OwnedRbspBitReader::new(&bytes);
+        assert_eq!(
+            Entropy::default()
+                .mb_type(&mut valid, SliceType::I, 0, true)
+                .unwrap(),
+            (5, Some(5))
+        );
+    }
+
+    #[test]
+    fn chroma_dc_422_uses_its_own_token_and_total_zeros_tables() {
+        fn read(c: &mut impl BitCursor) -> Result<[i32; 8]> {
+            let mut levels = [0; 8];
+            let n = Neighbours {
+                left: None,
+                top: None,
+                intra: true,
+                field: false,
+            };
+            assert_eq!(
+                Entropy::default().residual(c, 17, Category::ChromaDc, n, &mut levels)?,
+                1
+            );
+            Ok(levels)
+        }
+        // nC = -2. Token 01, negative sign, total_zeros = 7 (00000).
+        let bytes = [0b0110_0000, 0xa5];
+        let mut plain = OwnedRbspBitReader::new(&bytes);
+        let levels = read(&mut plain).unwrap();
+        assert_eq!(levels, [0, 0, 0, 0, 0, 0, 0, -1]);
+        assert_eq!(plain.logical_bits_read(), 8);
+        assert_eq!(plain.read_bits(8).unwrap(), 0xa5);
+        let report = inspect_rbsp(Syntax::SCHEMA.root, &bytes, |c| read(c));
+        assert_eq!(report.parsed.unwrap(), levels);
+        for (field, start, len) in [
+            ("coeff_token", 0, 2),
+            ("trailing_ones_sign_flag", 2, 1),
+            ("total_zeros", 3, 5),
+        ] {
+            let node = report
+                .tree
+                .find_by_path(&format!("residual_block[17].{field}"))
+                .unwrap();
+            assert_eq!(node.span.start.to_wire_bits(), start);
+            assert_eq!(node.span.effective_bits, len);
+        }
+        // Start the symbol a bit late to cut the final zero run short.
+        let short = [0b0011_0000];
+        let mut plain = OwnedRbspBitReader::new(&short);
+        plain.read_bits(1).unwrap();
+        assert!(matches!(
+            read(&mut plain),
+            Err(super::super::DecodeError::Wire(_))
+        ));
+        let report = inspect_rbsp(Syntax::SCHEMA.root, &short, |c| {
+            c.bit(Syntax::F.code_bit)?;
+            read(c)
+        });
+        assert!(matches!(
+            report.parsed,
+            Err(super::super::DecodeError::Wire(_))
+        ));
+        let node = report
+            .tree
+            .find_by_path("residual_block[17].total_zeros")
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Truncated);
+    }
+
+    #[test]
     fn arithmetic_start_and_terminal_share_the_ninth_bit() {
         let mut c = OwnedRbspBitReader::new(&[0xfe, 0x80]);
-        let mut reader = Entropy::cabac(&mut c, 26, None).unwrap();
+        let mut reader = Entropy::cabac(&mut c, 26, None, Precision::default(), false).unwrap();
         assert!(reader.end_flag(&mut c).unwrap());
         assert_eq!(c.logical_bits_read(), 9);
         assert_eq!(c.read_bits(7).unwrap(), 0);
         let report = inspect_rbsp(Syntax::SCHEMA.root, &[0xff, 0], |c| {
-            Entropy::cabac(c, 26, None)
+            Entropy::cabac(c, 26, None, Precision::default(), false)
         });
         assert!(matches!(report.parsed, Err(Invalid("codIOffset"))));
         assert_eq!(
@@ -618,7 +792,7 @@ mod tests {
             NodeStatus::Invalid
         );
         let report = inspect_rbsp(Syntax::SCHEMA.root, &[0xff], |c| {
-            Entropy::cabac(c, 26, None)
+            Entropy::cabac(c, 26, None, Precision::default(), false)
         });
         assert!(matches!(
             report.parsed,

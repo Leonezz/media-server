@@ -491,7 +491,7 @@ fn process_decoded_flv_tag(
                         id: frame_id,
                         kind: frame_kind,
                         framing: video::Framing::Sample(
-                            binding.and_then(|b| config.nalu_length_size(b.common)),
+                            binding.and_then(|b| config.nalu_length_size(b.common?)),
                         ),
                         truncated: false,
                         units: &mut draft.sub_units,
@@ -501,8 +501,10 @@ fn process_decoded_flv_tag(
                 frame_kind = result.kind;
                 frame_corrupted = result.damaged;
                 if is_seq_hdr && !frame_corrupted && binding.is_some() {
-                    if let (Some(width), Some(binding)) = (result.length_size, binding) {
-                        config.set_nalu_length_size(binding.common, width);
+                    if let (Some(width), Some(common)) =
+                        (result.length_size, binding.and_then(|b| b.common))
+                    {
+                        config.set_nalu_length_size(common, width);
                     }
                     let track = &mut draft.tracks[track_id.0 as usize];
                     if let Some((w, h)) = result.dimensions {

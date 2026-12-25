@@ -78,8 +78,11 @@ pub struct Resampling {
     pub reads: Vec<SampleRead>,
 }
 
+pub use analyzer_core::model::SampleRows;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SampleEvidence {
+    pub rows: SampleRows,
     pub resampling: Option<Resampling>,
     /// Additional measurements for this component and sample only.
     pub fields: Vec<(&'static str, String)>,
@@ -148,6 +151,11 @@ pub trait RegionProbe: Send + Sync {
     /// Map a cropped luma position into the pre-filter picture.
     fn coded_luma(&self, point: Point) -> Point {
         point
+    }
+    /// With interleaved fields a contiguous region is only one displayed
+    /// row high. Neighbouring rows can belong to different partitions.
+    fn interleaved_fields(&self) -> bool {
+        false
     }
     fn layout(&self, point: Point) -> Option<RegionLayout>;
     /// Allocation-free traversal for a sampled motion field.

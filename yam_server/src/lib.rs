@@ -7,6 +7,7 @@ use http_server::{
 use observability::ObservabilityHub;
 use rtsp_server::server::RtspServer;
 use stream_center::stream_center::StreamCenter;
+use stream_relay::{RelayListener, RelayService};
 use tokio::{
     net::TcpListener,
     signal,
@@ -20,6 +21,8 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
 pub mod cli;
 pub mod config;
 pub mod errors;
+mod relay;
+pub use relay::relay_playback;
 
 use config::AppConfig;
 use errors::{AppError, AppResult};
@@ -216,15 +219,28 @@ impl Application {
         )
         .await?;
 
+        for listener in [&rtmp_listener, &rtsp_listener, &http_listener]
+            .into_iter()
+            .flatten()
+        {
+            config.check_relay_listener(RelayListener::Tcp(
+                listener
+                    .local_addr()
+                    .map_err(|error| AppError::service("TCP", "local_address", error))?,
+            ))?;
+        }
         let moq = if let Some(cfg) = config.moq() {
             let startup = CancellationToken::new();
-            Some(
-                moq_server::server::MoqServer::new(cfg.clone(), tx.clone(), auth.clone())
-                    .with_observability(obs_hub.clone())
-                    .prepare(&startup)
-                    .await
-                    .map_err(|error| AppError::service("MoQ", "prepare", error))?,
-            )
+            let server = moq_server::server::MoqServer::new(cfg.clone(), tx.clone(), auth.clone())
+                .with_observability(obs_hub.clone())
+                .prepare(&startup)
+                .await
+                .map_err(|error| AppError::service("MoQ", "prepare", error))?;
+            config.check_relay_listener(RelayListener::Moq(SocketAddr::new(
+                cfg.address,
+                server.bound_port(),
+            )))?;
+            Some(server)
         } else {
             None
         };
@@ -280,7 +296,7 @@ impl Application {
         withdraw(&mut starting);
         let (discovery, endpoints) = watch::channel(starting);
         let mut startup = Startup::default();
-        let http_server = http_listener
+        let mut http_server = http_listener
             .map(|listener| {
                 HttpServer::try_new(
                     listener,
@@ -304,6 +320,32 @@ impl Application {
             stream_center.run_until(stop.cancelled()).await
         });
 
+        let relay_count = config.relays.len();
+        let relay = (relay_count > 0).then(|| RelayService::new(tx.clone(), config.relays));
+        let playback = relay.as_ref().map(relay_playback).unwrap_or_default();
+        if let Some(service) = relay {
+            http_server = http_server.map(|server| {
+                server
+                    .with_relay_management(std::sync::Arc::new(relay::Management(service.handle())))
+            });
+            let stop = app.stop_protocols.clone();
+            let mut ready = app.discovery.subscribe();
+            startup.spawn(&mut app.protocols, "Relay", async move {
+                // Delay external side effects until all listeners and the center
+                // have acknowledged startup and discovery is published.
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(()),
+                    result = ready.changed() => {
+                        if result.is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+                service.run_until(stop).await
+            });
+        }
+
         if let Some(listener) = rtmp_listener {
             let server = rtmp_server::server::RtmpServer::new(
                 listener,
@@ -311,6 +353,7 @@ impl Application {
                 tx.clone(),
                 auth.clone(),
             )
+            .with_playback(playback.clone())
             .with_observability(obs_hub.clone());
             startup.spawn(
                 &mut app.protocols,
@@ -319,8 +362,9 @@ impl Application {
             );
         }
         if let Some(listener) = rtsp_listener {
-            let server =
-                RtspServer::new(listener, tx, auth.clone()).with_observability(obs_hub.clone());
+            let server = RtspServer::new(listener, tx, auth.clone())
+                .with_playback(playback.clone())
+                .with_observability(obs_hub.clone());
             startup.spawn(
                 &mut app.protocols,
                 "RTSP",
@@ -331,19 +375,24 @@ impl Application {
             startup.spawn(
                 &mut app.protocols,
                 "MoQ",
-                server.run_until(app.stop_protocols.clone()),
+                server
+                    .with_playback(playback.clone())
+                    .run_until(app.stop_protocols.clone()),
             );
         }
         if let Some(server) = webrtc {
             startup.spawn(
                 &mut app.protocols,
                 "WebRTC",
-                server.run_until(app.stop_protocols.clone()),
+                server
+                    .with_playback(playback.clone())
+                    .run_until(app.stop_protocols.clone()),
             );
         }
         if let Some(server) = http_server {
             let mut server = server
                 .with_cmaf_packager_config(config.cmaf_packager)
+                .with_playback(playback)
                 .with_httpfmp4_config(config.httpfmp4_config)
                 .with_protocols_watch(endpoints)
                 .with_observability(obs_hub);
@@ -372,6 +421,7 @@ impl Application {
             ]
             .into_iter()
             .filter_map(|(name, port)| port.map(|port| format!("{name} {port}")))
+            .chain((relay_count > 0).then(|| format!("relay jobs {relay_count}")))
             .collect::<Vec<_>>()
             .join(", ")
         };
@@ -452,7 +502,7 @@ fn announce_ready(mut output: impl io::Write, endpoints: &str) {
 fn record_shutdown_error(result: &mut AppResult<()>, stage: &'static str, error: AppError) {
     if result.is_ok() {
         *result = Err(error);
-    } else {
+    } else if !error.already_reported() {
         log_failure!(
             WARN,
             "server.shutdown",
@@ -565,6 +615,60 @@ mod tests {
             ));
         }
     }
+    #[tokio::test]
+    async fn relay_rechecks_adopted_ports_and_releases_the_listener_on_rejection() {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let jobs = format!(
+            r#"[{{"id":"self","direction":"pull","app":"live","stream":"copy","url":"rtmp://{addr}/live/in"}}]"#
+        );
+        let config = AppConfig::load_with_env(Default::default(), |key| match key {
+            "YAM_ACCESS_MODE" => Some("local-development".into()),
+            "YAM_RELAY_JOBS" => Some(jobs.clone().into()),
+            "YAM_RTMP_PORT" => Some("0".into()),
+            "YAM_HTTP_ENABLE" | "YAM_RTSP_ENABLE" => Some("false".into()),
+            _ => None,
+        })
+        .unwrap()
+        .with_tcp_listener(config::TcpEndpoint::Rtmp, listener)
+        .unwrap();
+        let result = Application::start(config, ObservabilityHub::noop()).await;
+        assert!(
+            matches!(result, Err(AppError::InvalidConfig { ref field, origin: "environment", .. }) if field == "relay.jobs")
+        );
+        TcpListener::bind(addr).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_only_host_cancels_stalled_http_before_shutting_down_the_center() {
+        let upstream = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let jobs = format!(
+            r#"[{{"id":"input","direction":"pull","app":"live","stream":"copy","url":"http://{addr}/live.flv"}}]"#
+        );
+        let config = AppConfig::load_with_env(Default::default(), |key| match key {
+            "YAM_ACCESS_MODE" => Some("local-development".into()),
+            "YAM_RELAY_JOBS" => Some(jobs.clone().into()),
+            "YAM_RTMP_ENABLE" | "YAM_HTTP_ENABLE" | "YAM_RTSP_ENABLE" => Some("false".into()),
+            _ => None,
+        })
+        .unwrap();
+        let app = Application::start(config, ObservabilityHub::noop())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(3), async {
+            let (mut connection, _) = upstream.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(connection.read_buf(&mut request).await.unwrap() > 0);
+            }
+            app.run_until(async { Ok(()) }).await.unwrap();
+            assert_eq!(connection.read(&mut [0; 1]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn dropping_application_withdraws_discovery() {
         let app = Application::start(local_config(), ObservabilityHub::noop())
@@ -754,6 +858,37 @@ mod tests {
     }
 
     #[test]
+    fn relay_failure_is_preserved_without_reporting_it_again_at_shutdown() {
+        use stream_center::errors::StreamCenterError;
+        let relay_failure = || {
+            AppError::service(
+                "Relay",
+                "run",
+                stream_relay::ServiceError::Release {
+                    job_id: "ingress".into(),
+                    source: Box::new(stream_relay::RelayError::Close(StreamCenterError::Closed)),
+                },
+            )
+        };
+        let (logs, _guard) = capture_shutdown_logs();
+        let mut result = Ok(());
+        record_shutdown_error(&mut result, "protocols", relay_failure());
+        record_shutdown_error(&mut result, "protocols", relay_failure());
+        let error = result.unwrap_err();
+        assert!(error.already_reported());
+        assert!(yams_diagnostics::find_source::<StreamCenterError>(&error).is_some());
+        assert!(logs.contents().is_empty());
+        assert!(
+            !AppError::service(
+                "Relay",
+                "start",
+                io::Error::from(io::ErrorKind::PermissionDenied)
+            )
+            .already_reported()
+        );
+    }
+
+    #[test]
     fn readiness_is_best_effort_after_discovery_is_published() {
         let (logs, _guard) = capture_shutdown_logs();
         let mut bytes = Vec::new();
@@ -886,6 +1021,235 @@ mod tests {
             conn.read_to_string(&mut response).await.unwrap();
             response
         }).await.expect("request did not complete")
+    }
+
+    #[tokio::test]
+    async fn manual_relay_requires_opt_in_and_checks_the_revision_before_cleanup() {
+        async fn call(
+            port: u16,
+            method: &str,
+            path: &str,
+            body: &str,
+            revision: Option<&str>,
+            status: u16,
+        ) -> serde_json::Value {
+            let mut conn = TcpStream::connect((LOCAL, port)).await.unwrap();
+            let condition = revision
+                .map(|v| format!("If-Match: \"{v}\"\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "{method} /rest/v1/relays{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n{condition}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            conn.write_all(req.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            conn.read_to_string(&mut response).await.unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{response}"
+            );
+            assert!(!response.contains("sensitive") && !response.contains("127.0.0.1"));
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            if body.is_empty() {
+                return serde_json::Value::Null;
+            }
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("cache-control: no-store")
+            );
+            serde_json::from_str(body).unwrap()
+        }
+
+        let upstream = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let jobs = ["camera", "alternate"].map(|template| serde_json::json!({
+            "id": template, "activation":"manual", "direction":"pull", "app":"live", "stream":"out",
+            "url":format!("http://{}/sensitive/{template}?token=sensitive",upstream.local_addr().unwrap())
+        }));
+        let jobs = serde_json::Value::Array(jobs.into());
+        let new = r#"{"id":"demo","template":"camera"}"#;
+        for enabled in [false, true] {
+            let cfg = AppConfig::load_with_env(Default::default(), |k| match k {
+                "YAM_ACCESS_MODE" => Some("local-development".into()),
+                "YAM_ACCESS_LOCAL_RELAY_CONTROL" if enabled => Some("true".into()),
+                "YAM_HTTP_PORT" => Some("0".into()),
+                "YAM_RTMP_ENABLE" | "YAM_RTSP_ENABLE" => Some("false".into()),
+                "YAM_RELAY_JOBS" => Some(jobs.to_string().into()),
+                _ => None,
+            })
+            .unwrap();
+            let app = Application::start(cfg, ObservabilityHub::noop())
+                .await
+                .unwrap();
+            let port = app.discovery.borrow().http.port;
+            timeout(Duration::from_secs(10), async {
+                assert_eq!(
+                    call(port, "GET", "", "", None, 200).await,
+                    serde_json::json!([])
+                );
+                if !enabled {
+                    call(port, "POST", "", new, None, 403).await;
+                    return;
+                }
+                call(
+                    port,
+                    "POST",
+                    "",
+                    r#"{"id":"bad","template":"camera","url":"http://sensitive"}"#,
+                    None,
+                    400,
+                )
+                .await;
+                call(
+                    port,
+                    "POST",
+                    "",
+                    r#"{"id":"bad","template":"absent"}"#,
+                    None,
+                    404,
+                )
+                .await;
+                call(port, "POST", "", &"x".repeat(513), None, 413).await;
+                assert!(
+                    timeout(Duration::from_millis(50), upstream.accept())
+                        .await
+                        .is_err()
+                );
+                let created = call(port, "POST", "", new, None, 200).await;
+                assert_eq!(created["managed"], true);
+                assert_eq!(created["template"], "camera");
+                let original = created["revision"].as_str().unwrap();
+                let (mut peer, _) = upstream.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    assert!(peer.read_buf(&mut header).await.unwrap() > 0);
+                }
+                assert_eq!(
+                    call(port, "POST", "", new, None, 200).await["revision"],
+                    original
+                );
+                // The two routes share all public media fields. A controller
+                // that lost its POST reply must be able to reconcile by GET.
+                call(
+                    port,
+                    "POST",
+                    "",
+                    r#"{"id":"demo","template":"alternate"}"#,
+                    None,
+                    409,
+                )
+                .await;
+                let found = call(port, "GET", "/demo", "", None, 200).await;
+                assert_eq!(found["revision"], original);
+                assert_eq!(found["template"], "camera");
+                assert_eq!(
+                    call(port, "GET", "", "", None, 200).await[0]["template"],
+                    "camera"
+                );
+                call(port, "POST", "/demo/stop", "", None, 428).await;
+                call(port, "DELETE", "/demo", "", Some("not-a-revision"), 400).await;
+                let stopped = call(port, "POST", "/demo/stop", "", Some(original), 200).await;
+                assert_eq!(stopped["phase"], "stopped");
+                assert_eq!(
+                    peer.read_u8().await.unwrap_err().kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                );
+                let restarted = call(port, "POST", "/demo/start", "", Some(original), 200).await;
+                assert_eq!(restarted["template"], "camera");
+                let current = restarted["revision"].as_str().unwrap();
+                assert_ne!(original, current);
+                call(port, "DELETE", "/demo", "", Some(original), 412).await;
+                call(port, "DELETE", "/demo", "", Some(current), 204).await;
+                call(port, "DELETE", "/demo", "", Some(current), 404).await;
+                assert_eq!(
+                    call(port, "GET", "", "", None, 200).await,
+                    serde_json::json!([])
+                );
+            })
+            .await
+            .unwrap();
+            app.run_until(async { Ok(()) }).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_status_is_live_and_redacted_even_without_telemetry() {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let jobs = serde_json::json!([
+            {"id":"camera","direction":"pull","app":"live","stream":"camera",
+             "url":format!("http://{addr}/private-input?token=private-key")},
+            {"id":"distribution","direction":"push","app":"live","stream":"camera",
+             "url":"rtmp://127.0.0.1:1/live/private-output?token=private-push-key"}
+        ]);
+        let config = AppConfig::load_with_env(Default::default(), |key| match key {
+            "YAM_ACCESS_MODE" => Some("local-development".into()),
+            "YAM_RELAY_JOBS" => Some(jobs.to_string().into()),
+            "YAM_HTTP_PORT" => Some("0".into()),
+            "YAM_RTMP_ENABLE" | "YAM_RTSP_ENABLE" => Some("false".into()),
+            _ => None,
+        })
+        .unwrap();
+        let app = Application::start(config, ObservabilityHub::noop())
+            .await
+            .unwrap();
+        let port = app.discovery.borrow().http.port;
+        let get = || async {
+            let text = request(port, "GET /rest/v1/relays").await;
+            assert!(text.starts_with("HTTP/1.1 200"));
+            assert!(
+                text.to_ascii_lowercase()
+                    .contains("cache-control: no-store")
+            );
+            for private in ["private", "token=", "127.0.0.1", "http://", "rtmp://"] {
+                assert!(
+                    !text.contains(private),
+                    "sensitive data in management response"
+                );
+            }
+            let (_, body) = text.split_once("\r\n\r\n").unwrap();
+            serde_json::from_str::<Vec<serde_json::Value>>(body).unwrap()
+        };
+        timeout(Duration::from_secs(4), async {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                assert!(connection.read_buf(&mut buf).await.unwrap() > 0);
+            }
+            let initial = get().await;
+            assert_eq!(initial.len(), 2);
+            assert_eq!(initial[0]["id"], "camera");
+            assert_eq!(initial[0]["managed"], false);
+            assert_eq!(initial[0].get("template"), Some(&serde_json::Value::Null));
+            assert_eq!(initial[0]["direction"], "pull");
+            assert_eq!(initial[0]["protocol"], "httpflv");
+            assert_eq!(initial[0]["phase"], "connecting");
+            assert_eq!(initial[0]["attempts"], 1);
+            assert!(initial[0]["session_id"].is_string());
+            assert!(initial[0]["publication_id"].is_null());
+            assert_eq!(initial[1]["direction"], "push");
+            assert_eq!(initial[1]["phase"], "waiting");
+            assert_eq!(initial[1]["attempts"], 0);
+            connection
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            loop {
+                let current = get().await;
+                if current[0]["phase"] == "failed" {
+                    assert_eq!(current[0]["session_id"], initial[0]["session_id"]);
+                    assert_eq!(current[0]["last_error"], "http.status");
+                    assert_eq!(current[0]["retries"], 0);
+                    assert!(current[0]["retry_in_ms"].is_null());
+                    assert_eq!(current[1]["attempts"], 0);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            app.run_until(async { Ok(()) }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

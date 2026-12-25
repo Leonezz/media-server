@@ -1,6 +1,6 @@
 [package]
 name = "codec-ac3"
-description = "AC-3 sync frames and ISO BMFF dac3 records (ETSI TS 102 366)"
+description = "AC-3 and Enhanced AC-3 sync frames and ISO BMFF dac3/dec3 records (ETSI TS 102 366)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

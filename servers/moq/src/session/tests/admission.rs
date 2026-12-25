@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Debug)]
-struct RequireNativeToken;
+pub(super) struct RequireNativeToken;
 
 impl Authenticator for RequireNativeToken {
     fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
@@ -46,7 +46,7 @@ fn register(alias: u64) -> AuthToken {
     }
 }
 
-async fn rejected(session: &mut Session, message: Message, code: RequestErrorCode) {
+pub(super) async fn rejected(session: &mut Session, message: Message, code: RequestErrorCode) {
     let (reply, actions) = session.request(message).await;
     let Message::RequestError(err) = reply else {
         panic!("unexpected response {reply:?}")

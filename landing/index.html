@@ -628,6 +628,11 @@
           <summary><strong data-en="Do I need to run YAMS Server?">必须先启动 YAMS Server 吗？</strong><i></i></summary>
           <p data-en="No. Client can test an existing stream and Analyzer can inspect local files. To use the hosted Studio console, run YAMS Server on the same computer as your browser.">不需要。Client 可以直接测试已有直播源，Analyzer 可以检查本地文件。如需使用在线 Studio 控制台，请在浏览器所在的电脑上运行 YAMS Server。</p>
         </details>
+        <details id="matrix-results">
+          <summary><strong data-en="How do I read an RTMP to HTTP-FLV and RTSP test report?">RTMP 推流后，怎样看 HTTP-FLV 和 RTSP 的测试结果？</strong><i></i></summary>
+          <p><a href="#client" data-en="Run the two-protocol matrix">运行两种拉流协议的测试</a><span data-en=" with the sample server. Look for two passed cases and zero failures. Check the audio and video frame counts, time to first media frame and cleanup status for each output.">，使用示例服务配置。先核对报告中是否有两项通过、零项失败。再分别查看两条拉流路径的音视频帧数、首个媒体帧耗时和清理状态。</span></p>
+          <p data-en="If only RTSP fails, compare its first frame and codecs with the HTTP-FLV result for the same input. If both pass but the player shows a blank picture, check the video frame count and the player’s codec support. Receiving audio alone can produce a first-frame time.">如果只有 RTSP 失败，先用同一推流的 HTTP-FLV 结果对照首帧和编码。如果两项都通过但播放器黑屏，检查视频帧数和播放器支持的编码。只收到音频也可能有首个媒体帧耗时。</p>
+        </details>
         <details>
           <summary><strong data-en="What can Analyzer open?">Analyzer 能打开什么？</strong><i></i></summary>
           <p data-en="Open MP4, fMP4, CMAF, FLV, IVF, H.264 or HEVC Annex B, AV1 OBU, AAC ADTS, MP3, AC-3 and local HLS or DASH recordings. For a media-only fragment, open the matching initialization file with it. Live capture supports RTMP, RTSP, HTTP-FLV, HTTP-fMP4, HLS, DASH and MoQ.">本地可以打开 MP4、fMP4、CMAF、FLV、IVF、H.264 或 HEVC 的 Annex B 码流、AV1 OBU、AAC ADTS、MP3、AC-3，以及 HLS 和 DASH 点播录制。单独检查媒体分片时，请同时打开对应的初始化文件。直播抓取支持 RTMP、RTSP、HTTP-FLV、HTTP-fMP4、HLS、DASH 和 MoQ。</p>

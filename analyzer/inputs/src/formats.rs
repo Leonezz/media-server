@@ -54,6 +54,30 @@ pub const AV1_OBU: InputFormat = InputFormat::new(
         ..FormatProfile::new("AV1 OBU", "AV1")
     },
 );
+pub const OGG: InputFormat = InputFormat::new(
+    "Ogg",
+    &FormatProfile {
+        layout: RecordLayout::Frames,
+        boundary: RecordBoundary::Fragment,
+        extension: Some("ogg"),
+        clocks: Clocks::Presentation,
+        container_fields: &["serial_number", "sequence_number", "checksum_valid"],
+        presentation_fields: &["granule_position"],
+        ..FormatProfile::new("Ogg", "Ogg")
+    },
+);
+pub const MATROSKA: InputFormat = InputFormat::new(
+    "Matroska",
+    &FormatProfile {
+        layout: RecordLayout::Frames,
+        boundary: RecordBoundary::AccessUnit,
+        extension: Some("mkv"),
+        clocks: Clocks::Presentation,
+        container_fields: &["track_number", "track_type", "codec_id"],
+        presentation_fields: &["timestamp"],
+        ..FormatProfile::new("Matroska / WebM", "MKV")
+    },
+);
 pub const IVF: InputFormat = InputFormat::new(
     "Ivf",
     &FormatProfile {
@@ -90,6 +114,15 @@ pub const AC3: InputFormat = InputFormat::new(
         extension: Some("ac3"),
         clocks: Clocks::Presentation,
         ..FormatProfile::new("AC-3", "AC-3")
+    },
+);
+pub const EAC3: InputFormat = InputFormat::new(
+    "Eac3",
+    &FormatProfile {
+        layout: RecordLayout::Elementary,
+        extension: Some("eac3"),
+        clocks: Clocks::Presentation,
+        ..FormatProfile::new("Enhanced AC-3", "E-AC-3")
     },
 );
 pub const PCAP: InputFormat = InputFormat::new(

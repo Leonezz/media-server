@@ -794,7 +794,7 @@ impl MoqIngestEngine {
                             layer_id: None,
                         });
                     }
-                    let is_key = marked_key || unit.is_random_access();
+                    let is_key = unit.is_random_access_with_hint(marked_key);
                     out.push(MediaFrame::Video {
                         frame_info: VideoFrameInfo::new(
                             codec,

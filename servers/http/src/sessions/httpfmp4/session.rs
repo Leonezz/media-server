@@ -19,11 +19,9 @@ use mp4_adapter::live::{
 };
 use observability::ObservabilityHub;
 use server_utils::auth::{AuthProtocol, AuthorizedRequest, Grant, PlayIntent};
+use server_utils::playback::{LiveSubscription, Playback};
 use stream_center::{
-    errors::StreamCenterError,
-    events::{SubscribeRequest, Subscription},
-    gop::MediaFrame,
-    stream_center::StreamCenterHandle,
+    errors::StreamCenterError, gop::MediaFrame, stream_center::StreamCenterHandle,
     stream_source::PlayProtocol,
 };
 use stream_types::EndpointInfo;
@@ -124,6 +122,7 @@ impl HttpFmp4SessionConfig {
 pub struct HttpFmp4Session {
     config: HttpFmp4SessionConfig,
     center: StreamCenterHandle,
+    playback: Playback,
     request: AuthorizedRequest<PlayIntent>,
     session_id: String,
     obs: HttpFmp4SessionObs,
@@ -138,6 +137,7 @@ impl HttpFmp4Session {
         Self {
             config,
             center,
+            playback: Playback::default(),
             request,
             session_id: Uuid::now_v7().to_string(),
             obs: HttpFmp4SessionObs::default(),
@@ -146,6 +146,11 @@ impl HttpFmp4Session {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub fn with_playback(mut self, playback: Playback) -> Self {
+        self.playback = playback;
+        self
     }
 
     pub fn with_observability(
@@ -178,13 +183,15 @@ impl HttpFmp4Session {
             return Err(HttpFmp4SessionError::Forbidden);
         }
 
-        let options = intent.options;
-        let mut request =
-            SubscribeRequest::current(PlayProtocol::HTTPFMP4, intent.stream, options.clone());
-        request.endpoint = EndpointInfo::new(Some(self.session_id), meta.peer_addr);
-        request.attributes = attributes;
-
-        let mut subscription = match expiry.run_control(self.center.subscribe(request)).await {
+        let options = intent.options.clone();
+        let subscribe = self.playback.subscribe(
+            &self.center,
+            PlayProtocol::HTTPFMP4,
+            intent,
+            EndpointInfo::new(Some(self.session_id), meta.peer_addr),
+            attributes,
+        );
+        let mut subscription = match expiry.run_control(subscribe).await {
             BoundedControl::GrantExpired => {
                 self.obs.close("grant_expired");
                 return Err(HttpFmp4SessionError::Forbidden);
@@ -290,7 +297,7 @@ pub struct HttpFmp4BodyStream {
     flush_due: Option<Pin<Box<tokio::time::Sleep>>>,
     first_buffered_at: Option<tokio::time::Instant>,
     engine: Fmp4StreamMuxEngine,
-    subscription: Option<Subscription>,
+    subscription: Option<LiveSubscription>,
     pending: VecDeque<MediaFrame>,
     obs: HttpFmp4SessionObs,
 }

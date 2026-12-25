@@ -5,8 +5,8 @@ use analyzer_core::{
     SliceReferences, SnapshotVec, SubUnitId, TrackId, TransportId, WireLayout, WireRecord,
 };
 use analyzer_playback::model::{
-    CoefficientSample, IntraDirection, LoopFilters, LumaResidual, Prediction, SampleAdaptiveOffset,
-    VideoBlock,
+    CoefficientSample, ComponentResidual, IntraDirection, LoopFilters, Prediction,
+    SampleAdaptiveOffset, VideoBlock,
 };
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
@@ -441,7 +441,7 @@ fn project_track_config_stage(
             hint: t!("stage_missing_track"),
         };
     };
-    if track.container_info.is_none()
+    if session.track_capabilities(track.id).is_none()
         && let Some(&cfg) = session.track_configs(track_id).first()
     {
         return project_frame_stage(session, cfg);
@@ -495,14 +495,16 @@ fn project_track_config_stage(
                 value: count.to_string(),
             });
         }
-        let mut capability = if info.capabilities.indexed {
+    }
+    if let Some(caps) = session.track_capabilities(track.id) {
+        let mut capability = if caps.indexed {
             t!("overview_track_indexed").into_owned()
-        } else if info.capabilities.syntax_inspectable {
+        } else if caps.syntax_inspectable {
             t!("overview_track_syntax_only").into_owned()
         } else {
             t!("overview_track_not_indexed").into_owned()
         };
-        if let Some(reason) = &info.capabilities.reason {
+        if let Some(reason) = &caps.reason {
             capability.push_str(" · ");
             capability.push_str(&super::overview::format_track_capability_reason(reason));
         }
@@ -511,8 +513,11 @@ fn project_track_config_stage(
             value: capability,
         });
         for (label, supported) in [
-            (t!("stage_track_demux"), info.capabilities.demux_supported),
-            (t!("stage_track_preview"), playback.can_preview(track)),
+            (t!("stage_track_demux"), caps.demux_supported),
+            (
+                t!("stage_track_preview"),
+                playback.can_preview(session, track.id),
+            ),
         ] {
             rows.push(SummaryRow {
                 key: label.into_owned(),
@@ -722,16 +727,22 @@ pub fn project_video_block(
     let (summary, tooltip) = describe(block);
     let motion = std::array::from_fn(|list| {
         let mv = block.motion[list]?;
-        let frame = (*slice.lists[list].get(usize::from(mv.ref_idx))?)?;
+        let frame = (*slice.lists[list].get(mv.slot())?)?;
         Some(MotionTarget {
             frame,
             label: format!(
                 "L{list}[{}] ({:+}, {:+}) px",
-                mv.ref_idx,
-                f32::from(mv.dx) / 4.,
-                f32::from(mv.dy) / 4.
+                mv.slot(),
+                mv.display_pixels()[0],
+                mv.display_pixels()[1]
             ),
-            tooltip: t!("block_open", list = list, dx = mv.dx, dy = mv.dy).into_owned(),
+            tooltip: t!(
+                "block_open",
+                list = list,
+                dx = mv.display_delta()[0],
+                dy = mv.display_delta()[1]
+            )
+            .into_owned(),
         })
     });
     Some(VideoBlockProbe {
@@ -775,12 +786,12 @@ fn describe_coefficients(
         }
     };
     match sample.luma {
-        Some(LumaResidual::Uncoded) => label.push_str(&t!("block_no_y")),
-        Some(LumaResidual::Nonzero4x4 { nonzero }) => {
+        Some(ComponentResidual::Uncoded) => label.push_str(&t!("block_no_y")),
+        Some(ComponentResidual::Nonzero4x4 { nonzero }) => {
             label.push_str(&t!("block_nonzero", count = nonzero));
             tooltip.push_str(&t!("block_luma_count", count = nonzero));
         }
-        Some(LumaResidual::Coded8x8 { coded: present }) => {
+        Some(ComponentResidual::Coded8x8 { coded: present }) => {
             label.push_str(&if present {
                 t!("block_y_coeffs")
             } else {
@@ -788,7 +799,7 @@ fn describe_coefficients(
             });
             tooltip.push_str(&t!("block_missing_count", transform = coded(present)));
         }
-        Some(LumaResidual::GroupedDc {
+        Some(ComponentResidual::GroupedDc {
             ac_nonzero,
             dc_coded,
         }) => {
@@ -804,7 +815,10 @@ fn describe_coefficients(
         }
         None => tooltip.push_str(&t!("block_unknown_y")),
     }
-    if let Some(mode) = sample.chroma_intra_mode
+    let Some(chroma) = sample.chroma else {
+        return;
+    };
+    if let Some(mode) = chroma.intra_mode
         && let Some(name) = modes.get(usize::from(mode)).copied().map(direction)
     {
         tooltip.push_str(&t!(
@@ -814,14 +828,34 @@ fn describe_coefficients(
         ));
     }
     for (i, plane) in ["Cb", "Cr"].iter().enumerate() {
-        tooltip.push_str(&t!(
-            "block_chroma_ac",
-            component = plane,
-            qp = sample.chroma_qp[i],
-            coefficients = sample.chroma_ac[i]
-        ));
-        if let Some(dc) = sample.chroma_dc {
-            tooltip.push_str(&format!(" · {grid} DC {}", coded(dc[i])));
+        let qp = chroma.qp[i];
+        match chroma.residual[i] {
+            ComponentResidual::GroupedDc {
+                ac_nonzero,
+                dc_coded,
+            } => {
+                tooltip.push_str(&t!(
+                    "block_chroma_ac",
+                    component = plane,
+                    qp = qp,
+                    coefficients = ac_nonzero
+                ));
+                tooltip.push_str(&format!(" · {grid} DC {}", coded(dc_coded)));
+            }
+            ComponentResidual::Coded8x8 { coded: present } => {
+                tooltip.push_str(&format!("\n{plane} · QP {qp} · 8×8 · {}", coded(present)));
+            }
+            ComponentResidual::Nonzero4x4 { nonzero } => {
+                tooltip.push_str(&t!(
+                    "block_chroma_nonzero",
+                    component = plane,
+                    qp = qp,
+                    count = nonzero
+                ));
+            }
+            ComponentResidual::Uncoded => {
+                tooltip.push_str(&format!("\n{plane} · QP {qp} · {}", coded(false)));
+            }
         }
     }
 }
@@ -874,7 +908,13 @@ pub(super) fn describe_sao(sao: SampleAdaptiveOffset) -> String {
 }
 
 pub fn block_title(block: &VideoBlock) -> String {
-    format!("{} #{}", block.evidence.grid_label, block.address)
+    use analyzer_core::model::SampleRows;
+    let name = format!("{} #{}", block.evidence.grid_label, block.address);
+    match block.evidence.rows {
+        SampleRows::Frame => name,
+        SampleRows::TopField => format!("{name} · {}", t!("block_top_field")),
+        SampleRows::BottomField => format!("{name} · {}", t!("block_bottom_field")),
+    }
 }
 
 fn describe(block: VideoBlock) -> (String, String) {
@@ -894,6 +934,7 @@ fn describe(block: VideoBlock) -> (String, String) {
         Prediction::Skip => t!("block_skip"),
         Prediction::Direct => t!("block_direct"),
         Prediction::Pcm => "PCM".into(),
+        Prediction::Palette => t!("mv_palette"),
     };
     let evidence = block.evidence;
     let mut label = format!("{} · ", block_title(&block));
@@ -914,6 +955,12 @@ fn describe(block: VideoBlock) -> (String, String) {
     } else {
         origin
     };
+    if let Some(plane) = evidence.colour_plane {
+        tooltip = format!("colour_plane_id {} · {tooltip}", plane as usize);
+    }
+    if let Some(group) = evidence.slice_group {
+        tooltip = t!("block_slice_group", group = group, details = tooltip).into_owned();
+    }
     if let Some(entropy) = evidence.entropy {
         tooltip = format!("{entropy} · {tooltip}");
     }
@@ -932,9 +979,11 @@ fn describe(block: VideoBlock) -> (String, String) {
         label.push_str(&format!(" · QP {}", block.qp_y));
         if let Some(pattern) = evidence.pattern {
             label.push_str(&format!(" · CBP {:#04x}", pattern.raw));
-            tooltip.push_str(
-                &t!("block_pattern", luma = pattern.luma : {:04b}, chroma = pattern.chroma),
-            );
+            if let Some(chroma) = pattern.chroma {
+                tooltip.push_str(&t!("block_pattern", luma=pattern.luma : {:04b},chroma=chroma));
+            } else {
+                tooltip.push_str(&t!("block_single_pattern",mask=pattern.luma : {:04b}));
+            }
         }
         if let Some(n) = evidence.transform_size {
             label.push_str(&format!(" · Y {n}×{n}"));
@@ -986,6 +1035,14 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             hint: t!("stage_select_frame"),
         };
     };
+    // Keep the selection and byte inspector on the physical sample. A
+    // continuation shares the video stage of the picture it completes.
+    let frame = session
+        .presentation()
+        .continuation_of(frame)
+        .and_then(|owner| session.frame(owner))
+        .unwrap_or(frame);
+    let frame_id = frame.id;
     let track = session.track(frame.track_id);
 
     match frame.kind {
@@ -1363,7 +1420,7 @@ mod block_tests {
         CodedGroups {
             raw,
             luma: raw & 15,
-            chroma: raw >> 4,
+            chroma: Some(raw >> 4),
         }
     }
 
@@ -1427,7 +1484,7 @@ mod block_tests {
 
     #[test]
     fn avc_probe_keeps_direction_counts_and_dc_scope_distinct() {
-        let probe = |intra_mode, luma: Option<LumaResidual>| {
+        let probe = |intra_mode, luma: Option<ComponentResidual>| {
             let cabac = luma.is_some();
             use IntraDirection::*;
             sample(BlockEvidence {
@@ -1435,7 +1492,7 @@ mod block_tests {
                 entropy: Some(if cabac { "CABAC" } else { "CAVLC" }),
                 pattern: cabac.then_some(pattern(0x2f)),
                 transform_size: luma.map(|v| {
-                    if matches!(v, LumaResidual::Coded8x8 { .. }) {
+                    if matches!(v, ComponentResidual::Coded8x8 { .. }) {
                         8
                     } else {
                         4
@@ -1460,17 +1517,27 @@ mod block_tests {
                 sample: Some(CoefficientSample {
                     intra_mode,
                     luma,
-                    chroma_intra_mode: cabac.then_some(2),
-                    chroma_qp: [19, 20],
-                    chroma_ac: [2, 0],
-                    chroma_dc: cabac.then_some([false, true]),
+                    chroma: cabac.then_some(analyzer_playback::model::ChromaSample {
+                        intra_mode: Some(2),
+                        qp: [19, 20],
+                        residual: [
+                            ComponentResidual::GroupedDc {
+                                ac_nonzero: 2,
+                                dc_coded: false,
+                            },
+                            ComponentResidual::GroupedDc {
+                                ac_nonzero: 0,
+                                dc_coded: true,
+                            },
+                        ],
+                    }),
                 }),
                 ..Default::default()
             })
         };
         let (label, tooltip) = describe(probe(
             Some(2),
-            Some(LumaResidual::Nonzero4x4 { nonzero: 3 }),
+            Some(ComponentResidual::Nonzero4x4 { nonzero: 3 }),
         ));
         assert!(label.contains("Intra DC"));
         assert!(label.contains("Y nonzero 3"));
@@ -1478,14 +1545,16 @@ mod block_tests {
         assert!(tooltip.contains("Chroma prediction · Vertical (2)"));
         assert!(tooltip.contains("Cb · QP 19 · 4×4 nonzero AC 2 · MB DC uncoded"));
         assert!(tooltip.contains("Cr · QP 20 · 4×4 nonzero AC 0 · MB DC coded"));
-        let (label, tooltip) =
-            describe(probe(Some(8), Some(LumaResidual::Coded8x8 { coded: true })));
+        let (label, tooltip) = describe(probe(
+            Some(8),
+            Some(ComponentResidual::Coded8x8 { coded: true }),
+        ));
         assert!(label.contains("Intra Horizontal up"));
         assert!(label.ends_with("Y 8×8 · Y coeffs"));
         assert!(tooltip.contains("Y 8×8 · coded · Count unavailable"));
         let (label, _) = describe(probe(
             None,
-            Some(LumaResidual::GroupedDc {
+            Some(ComponentResidual::GroupedDc {
                 ac_nonzero: 0,
                 dc_coded: true,
             }),
@@ -1496,6 +1565,41 @@ mod block_tests {
         assert!(!label.contains("coeffs"));
         assert!(!tooltip.contains("MB DC"));
         assert!(!tooltip.contains("prediction"));
+    }
+
+    #[test]
+    fn shared_avc_pattern_has_independent_full_resolution_component_counts() {
+        let mut block = sample(BlockEvidence {
+            grid_label: "MB",
+            pattern: Some(CodedGroups {
+                raw: 5,
+                luma: 5,
+                chroma: None,
+            }),
+            sample: Some(CoefficientSample {
+                intra_mode: None,
+                luma: Some(ComponentResidual::Coded8x8 { coded: false }),
+                chroma: Some(analyzer_playback::model::ChromaSample {
+                    intra_mode: None,
+                    qp: [16, 17],
+                    residual: [
+                        ComponentResidual::Coded8x8 { coded: true },
+                        ComponentResidual::Coded8x8 { coded: false },
+                    ],
+                }),
+            }),
+            ..Default::default()
+        });
+        let (_, tooltip) = describe(block);
+        assert!(tooltip.contains("Coded block pattern · 0101"));
+        assert!(tooltip.contains("Cb · QP 16 · 8×8 · coded"));
+        assert!(tooltip.contains("Cr · QP 17 · 8×8 · uncoded"));
+        assert!(!tooltip.contains("Chroma 0"));
+        assert!(!tooltip.contains("AC"));
+        block.evidence.sample.as_mut().unwrap().chroma = None;
+        let (_, tooltip) = describe(block);
+        assert!(!tooltip.contains("Cb"));
+        assert!(!tooltip.contains("Cr"));
     }
 
     #[test]
@@ -1570,12 +1674,14 @@ mod block_tests {
             ..Default::default()
         });
         let mv = MotionVector {
+            field: None,
             dx: 3,
             dy: -4,
             ref_idx: 1,
         };
         block.motion = [Some(mv), Some(mv)];
         let picture = PictureReferences {
+            color: None,
             dpb: Default::default(),
             poc: 2,
             details: PictureDetails::FrameNumber {
@@ -1584,8 +1690,10 @@ mod block_tests {
             },
             is_reference: false,
             slices: vec![SliceReferences {
+                field: None,
                 sub_unit_id: SubUnitId(20),
                 slice_type: SliceKind::B,
+                colour_plane_id: None,
                 dependent: false,
                 lists: [vec![None, Some(FrameId(7))], vec![Some(FrameId(5))]],
             }],

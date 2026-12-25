@@ -29,7 +29,7 @@ async fn expect_unsupported(session: &mut Session, request: Message) {
     assert!(!session.engine.is_closed());
 }
 
-fn audio(codec: AudioCodecCommon) -> MediaFrame {
+pub(super) fn audio(codec: AudioCodecCommon) -> MediaFrame {
     MediaFrame::Audio {
         frame_info: AudioFrameInfo::new(
             codec,

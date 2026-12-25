@@ -4,7 +4,9 @@ use analyzer_playback::{
     dependencies::{Point, ReadRole},
     model::BlockRect,
     reconstruction::{Component, ResidualSource},
-    regions::{Displacement, EvidenceError, RegionDetails, RegionProbe, SampleEvidence},
+    regions::{
+        Displacement, EvidenceError, RegionDetails, RegionProbe, SampleEvidence, SampleRows,
+    },
 };
 use gpui::Div;
 
@@ -16,21 +18,35 @@ use crate::{
     widgets::inspector::{facts, group, note, value},
 };
 
-pub(super) fn controls(services: &AppServices, video: &VideoViewport) -> Div {
+fn has_references(session: &AnalysisSession, id: FrameId) -> bool {
+    crate::playback()
+        .video_probes(session, id)
+        .is_some_and(analyzer_playback::VideoProbes::supports_references)
+}
+
+pub(super) fn controls(
+    services: &AppServices,
+    video: &VideoViewport,
+    session: &AnalysisSession,
+    id: FrameId,
+) -> Div {
     let viewport = services.viewport.clone();
-    let selected = match video.blocks {
-        BlockOverlay::Grid | BlockOverlay::Motion => video.blocks,
-        _ => BlockOverlay::Off,
-    };
+    let mut choices = vec![
+        (t!("video_picture"), BlockOverlay::Off),
+        (t!("video_blocks"), BlockOverlay::Grid),
+    ];
+    if has_references(session, id) {
+        choices.push((t!("video_motion"), BlockOverlay::Motion));
+    }
+    let selected = choices
+        .iter()
+        .find(|(_, v)| *v == video.blocks)
+        .map_or(BlockOverlay::Off, |(_, v)| *v);
     segmented(
         "region-overlays",
         t!("video_layers"),
         selected,
-        &[
-            (t!("video_picture"), BlockOverlay::Off),
-            (t!("video_blocks"), BlockOverlay::Grid),
-            (t!("video_motion"), BlockOverlay::Motion),
-        ],
+        &choices,
         move |mode, _, cx| update_video(&viewport, cx, |v| v.blocks = mode),
     )
 }
@@ -159,8 +175,7 @@ pub(super) fn hidden(services: &AppServices, id: FrameId, cx: &App) -> Option<Di
     let tab = store.active_tab();
     let session = &tab.session;
     let record = session.frame(id)?;
-    crate::playback().video_provider(record.codec.id()?)?;
-    if record.is_corrupted || record.is_error_propagated {
+    if !has_references(session, id) || record.is_corrupted || record.is_error_propagated {
         return None;
     }
     let graph = session.presentation();
@@ -305,10 +320,11 @@ pub(super) fn inspect(
                 }),
         );
     }
-    panel = panel
-        .child(block)
-        .child(references_panel(services, id, &details, panel_layout, cx));
+    panel = panel.child(block);
     let store = services.engine.read(cx);
+    if has_references(&store.active_tab().session, id) {
+        panel = panel.child(references_panel(services, id, &details, panel_layout, cx));
+    }
     let Some(DecodeState::Ready(frame)) = store.active_decode_state() else {
         return panel;
     };
@@ -319,7 +335,7 @@ pub(super) fn inspect(
     let coded = probe.coded_luma((point.0 + crop.x, point.1 + crop.y));
     let viewport = services.viewport.clone();
     let layout = probe.plane_layout();
-    if layout != frame.layout {
+    if layout != frame.layout() {
         return panel.child(note(t!("region_unverified")));
     }
     if !layout.components().contains(&video.region_component) {
@@ -338,7 +354,12 @@ pub(super) fn inspect(
         .child(heading(t!("region_samples")))
         .child(value(
             t!("region_coded"),
-            format!("{}, {} · {} bit", coded.0, coded.1, frame.source_bit_depth),
+            format!(
+                "{}, {} · {} bit",
+                coded.0,
+                coded.1,
+                frame.source_bit_depth()
+            ),
         ))
         .child(segmented(
             "region-component",
@@ -423,6 +444,7 @@ fn visible_sample(
     crop: BlockRect,
     layout: PlaneLayout,
     component: Component,
+    rows: SampleRows,
     columns: Option<&[std::ops::Range<u32>]>,
     index: usize,
 ) -> Option<Point> {
@@ -441,7 +463,7 @@ fn visible_sample(
         rect.x.checked_add(col as u32)?
     };
     let y = rect.y.checked_add((index / stride) as u32)?;
-    layout.visible_luma(component, crop, (x, y))
+    layout.visible_luma(component, crop, (x, rows.display_row(y)?))
 }
 
 fn reading(read: &analyzer_playback::dependencies::SampleRead) -> Div {
@@ -490,8 +512,8 @@ fn samples(
     trace: SampleEvidence,
     panel_layout: InspectorLayout,
 ) -> Div {
-    let depth = frame.source_bit_depth;
-    let layout = frame.layout;
+    let depth = frame.source_bit_depth();
+    let layout = frame.layout();
     let block = &trace.block;
     let rect = block.rect;
     let i = trace.selected;
@@ -552,6 +574,7 @@ fn samples(
             move |zoom, _, cx| update_video(&viewport, cx, |v| v.region_zoom = zoom),
         ));
     }
+    let rows = trace.rows;
     let selected_coefficient = video.region_coefficient;
     // A matrix may share its caption with a scalar or another prediction input.
     // Identify the rendered cells independently of translated labels.
@@ -615,9 +638,15 @@ fn samples(
                             v.region_coefficient = index;
                             return;
                         }
-                        if let Some(at) =
-                            visible_sample(rect, crop, layout, component, columns.as_deref(), index)
-                        {
+                        if let Some(at) = visible_sample(
+                            rect,
+                            crop,
+                            layout,
+                            component,
+                            rows,
+                            columns.as_deref(),
+                            index,
+                        ) {
                             v.locked = Some(at);
                             v.region_input_page = 0;
                         }
@@ -776,8 +805,15 @@ fn samples(
                 )),
         );
     }
+    if let ResidualSource::CrossComponent { scale, .. } = &block.source {
+        panel = panel.child(note(t!("recon_cross_component", scale = *scale)));
+    }
     match &block.source {
-        ResidualSource::Coded(tx) => {
+        ResidualSource::Coded(tx)
+        | ResidualSource::CrossComponent {
+            transform: Some(tx),
+            ..
+        } => {
             let mut tx_grid = matrices().child(grid(
                 t!("region_coefficients").into_owned(),
                 tx.levels.clone(),
@@ -863,6 +899,33 @@ mod tests {
             width: 4,
             height: 4,
         };
+        for (rows, y) in [(SampleRows::TopField, 6), (SampleRows::BottomField, 7)] {
+            assert_eq!(
+                visible_sample(
+                    rect,
+                    crop,
+                    PlaneLayout::Yuv422,
+                    Component::Cb,
+                    rows,
+                    None,
+                    13
+                ),
+                Some((10, y))
+            );
+            let crop = BlockRect { height: 7, ..crop };
+            assert_eq!(
+                visible_sample(
+                    rect,
+                    crop,
+                    PlaneLayout::Yuv422,
+                    Component::Cb,
+                    rows,
+                    None,
+                    13
+                ),
+                (y == 6).then_some((10, 6))
+            );
+        }
         let spans = [6..8, 8..9, 9..11, 11..11];
         assert_eq!(
             visible_sample(
@@ -870,6 +933,7 @@ mod tests {
                 crop,
                 PlaneLayout::Yuv420,
                 Component::Y,
+                SampleRows::Frame,
                 Some(&spans),
                 6
             ),
@@ -881,6 +945,7 @@ mod tests {
                 crop,
                 PlaneLayout::Yuv420,
                 Component::Y,
+                SampleRows::Frame,
                 Some(&spans),
                 7
             ),
@@ -892,6 +957,7 @@ mod tests {
                 crop,
                 PlaneLayout::Yuv420,
                 Component::Y,
+                SampleRows::Frame,
                 Some(&spans),
                 16
             ),
@@ -903,15 +969,39 @@ mod tests {
             ..rect
         };
         assert_eq!(
-            visible_sample(out, crop, PlaneLayout::Yuv420, Component::Y, None, 9),
+            visible_sample(
+                out,
+                crop,
+                PlaneLayout::Yuv420,
+                Component::Y,
+                SampleRows::Frame,
+                None,
+                9
+            ),
             Some((10, 1))
         );
         assert_eq!(
-            visible_sample(rect, crop, PlaneLayout::Yuv420, Component::Cb, None, 5),
+            visible_sample(
+                rect,
+                crop,
+                PlaneLayout::Yuv420,
+                Component::Cb,
+                SampleRows::Frame,
+                None,
+                5
+            ),
             Some((10, 2))
         );
         assert_eq!(
-            visible_sample(rect, crop, PlaneLayout::Yuv420, Component::Cr, None, 6),
+            visible_sample(
+                rect,
+                crop,
+                PlaneLayout::Yuv420,
+                Component::Cr,
+                SampleRows::Frame,
+                None,
+                6
+            ),
             None
         );
     }

@@ -86,9 +86,13 @@ impl SessionIndex {
                     recovered_key,
                     configuration,
                 } = index.analyzers.observe(record, presentation)?;
+                let time = draft.frame_times.get(&frame.id);
+                if metadata.suppress_output {
+                    presentation.suppress_output(frame.id);
+                }
                 let dts_us = metadata.decode_us.unwrap_or_else(|| {
                     if frame.kind == FrameKind::Audio
-                        && let Some(time) = draft.frame_times.get(&frame.id)
+                        && let Some(time) = time
                     {
                         return time.micros();
                     }
@@ -98,7 +102,7 @@ impl SessionIndex {
                     recovered_key,
                     decode_us: format.has_dts().then_some(dts_us),
                     clock_period: record.epoch,
-                    presentation: format.has_pts(draft.frame_times.get(&frame.id)),
+                    presentation: format.has_pts(time),
                     configuration,
                     fragmented: fragmented(format, frame),
                 })
@@ -174,10 +178,16 @@ impl crate::SessionQueries for SessionIndex {
         })
     }
     fn sample_fragments(&self, id: FrameId) -> Option<&[std::ops::Range<usize>]> {
+        if let Some(parts) = self.container_configs.ogg.fragments(id) {
+            return Some(parts);
+        }
         match &self.container_configs.pcap.audio(id)?.backing {
             crate::ByteBacking::Reassembled { source_ranges, .. } => Some(source_ranges),
             _ => None,
         }
+    }
+    fn frame_fragments(&self, id: FrameId) -> Option<&[std::ops::Range<usize>]> {
+        self.container_configs.ogg.fragments(id)
     }
     fn fragmented(&self, frame: &crate::MediaFrame) -> bool {
         fragmented(self.format, frame)
@@ -201,6 +211,18 @@ impl crate::SessionQueries for SessionIndex {
 }
 
 impl crate::ContainerProjection for SessionIndex {
+    fn track_capabilities(&self, id: crate::TrackId) -> Option<&crate::TrackCapabilities> {
+        self.container_configs
+            .matroska
+            .capabilities(id)
+            .or_else(|| self.container_configs.ogg.capabilities(id))
+            .or_else(|| {
+                self.container_configs
+                    .annex_b
+                    .as_deref()
+                    .filter(|_| id.0 == 0)
+            })
+    }
     fn is_video_metadata(&self, id: FrameId) -> bool {
         self.container_configs.video_metadata.contains(&id)
     }
@@ -214,11 +236,29 @@ impl crate::ContainerProjection for SessionIndex {
         Some(self.container_configs.mp4.frames.get(&id)?.init)
     }
     fn audible_samples(&self, id: FrameId, output_rate: u32) -> Option<std::ops::Range<usize>> {
+        if let Some(span) = self.container_configs.ogg.audible.get(&id) {
+            return span.at(output_rate);
+        }
         self.container_configs
             .mp4
             .audible_samples_at(id, output_rate)
+            .or_else(|| {
+                self.container_configs
+                    .matroska
+                    .sample(id)?
+                    .audible?
+                    .at(output_rate)
+            })
+    }
+    fn timestamp_resolution_ns(&self, frame: &crate::MediaFrame) -> Option<u64> {
+        self.container_configs
+            .matroska
+            .timestamp_resolution_ns(frame)
     }
     fn duration_us(&self, id: FrameId) -> Option<u64> {
+        if let Some(sample) = self.container_configs.matroska.sample(id) {
+            return sample.duration_ns.map(|ns| ns / 1000);
+        }
         self.container_configs.mp4.frames.get(&id)?.duration_us()
     }
     fn enclosing_packet(

@@ -22,6 +22,9 @@ use tokio_util::bytes::Bytes;
 use wire_codec::{SyntaxTree, WireDecode, WireFrame, WireInspect, WireInspectWith};
 
 mod demuxed;
+pub(crate) mod eac3;
+pub(crate) mod elementary;
+pub(crate) mod recorded;
 pub use demuxed::{DemuxedAudio, DemuxedRecord};
 
 use crate::{
@@ -38,10 +41,10 @@ pub fn effective_audio_config(
 ) -> Option<&AudioConfig> {
     use crate::{Movie, index::BuiltinSession};
     let containers = &session.builtin()?.container_configs;
-    if !containers.negotiated.is_empty()
+    if !containers.audio_configs.is_empty()
         && let Some(frame) = session.frame(id)
         && let Some(header) = session.sample_binding(frame).configuration
-        && let Some(config) = containers.negotiated.get(&header)
+        && let Some(config) = containers.audio_configs.get(&header)
     {
         return Some(&config.config);
     }
@@ -49,7 +52,7 @@ pub fn effective_audio_config(
         return Some(config);
     }
     if let Some(run) = containers.elementary.at(id) {
-        return Some(&run.info.config);
+        return run.info.config.media();
     }
     if let Some(packet) = containers.pcap.audio(id) {
         return Some(&packet.info.config);
@@ -61,12 +64,34 @@ pub fn effective_audio_config(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct NegotiatedAudio {
+pub(crate) struct IndexedAudioConfig {
     pub config: AudioConfig,
     pub duration_us: Option<u64>,
 }
 
 pub(crate) type Trace = (SyntaxTree, Option<String>);
+
+fn index_unit(
+    draft: &mut crate::ingest::IngestDraft,
+    frame_id: crate::FrameId,
+    range: std::ops::Range<usize>,
+    syntax: Option<&'static Syntax>,
+) -> Vec<crate::SubUnitId> {
+    use crate::{SubUnit, SubUnitId};
+    let Some(syntax) = syntax.filter(|_| !range.is_empty()) else {
+        return Vec::new();
+    };
+    let id = SubUnitId(draft.sub_units.len() as u32);
+    draft.sub_units.push(SubUnit {
+        id,
+        frame_id,
+        kind: syntax.kind,
+        label: syntax.label.to_owned(),
+        byte_range: range,
+        inspect_target: syntax.target,
+    });
+    vec![id]
+}
 
 pub(crate) struct Syntax {
     pub kind: SubUnitKind,
@@ -77,7 +102,7 @@ pub(crate) struct Syntax {
     watches: &'static [&'static str],
     pub trace: fn(Bytes, PacketLayout) -> Trace,
     /// Fields in this syntax that need decoder context for a complete read.
-    contextual: Option<fn(&wire_codec::SyntaxNode) -> bool>,
+    contextual: Option<fn(&wire_codec::SyntaxNode, &wire_codec::SyntaxNode) -> bool>,
 }
 
 impl Syntax {
@@ -86,6 +111,8 @@ impl Syntax {
             scope: SyntaxScope::Codec,
             role: if self.configuration {
                 RecordRole::Configuration
+            } else if self.target == targets::OPUS_TAGS {
+                RecordRole::Data
             } else {
                 RecordRole::Audio
             },
@@ -99,6 +126,8 @@ impl Syntax {
             badge: self.badge,
             role: if self.configuration {
                 UnitRole::Configuration
+            } else if self.target == targets::OPUS_TAGS {
+                UnitRole::Metadata
             } else {
                 UnitRole::Audio
             },
@@ -131,7 +160,7 @@ pub(crate) const ADTS: Syntax = Syntax {
     badge: "ADTS",
     configuration: false,
     watches: &["sampling_frequency_index", "aac_frame_length"],
-    contextual: Some(AdtsFrame::is_contextual),
+    contextual: Some(|_, node| AdtsFrame::is_contextual(node)),
     trace: trace::<AdtsFrame>,
 };
 const RAW_DATA_BLOCK: Syntax = Syntax {
@@ -141,8 +170,18 @@ const RAW_DATA_BLOCK: Syntax = Syntax {
     badge: "AAC",
     configuration: false,
     watches: &["id_syn_ele", "element_instance_tag"],
-    contextual: Some(RawDataBlockUnit::is_contextual),
+    contextual: Some(|_, node| RawDataBlockUnit::is_contextual(node)),
     trace: trace::<RawDataBlockUnit>,
+};
+const OPUS_TAGS: Syntax = Syntax {
+    kind: units::OPUS_TAGS,
+    target: targets::OPUS_TAGS,
+    label: "OpusTags",
+    badge: "OpusTags",
+    configuration: false,
+    watches: &["vendor", "user_comment_list_length"],
+    contextual: None,
+    trace: trace::<codec_opus::tags::OpusTagsPacket>,
 };
 const OPUS_HEAD: Syntax = Syntax {
     kind: units::OPUS_HEAD,
@@ -171,7 +210,7 @@ const OPUS_PACKET: Syntax = Syntax {
     badge: "Opus",
     configuration: false,
     watches: &["config", "c"],
-    contextual: Some(OpusAccessUnit::is_contextual),
+    contextual: Some(|_, node| OpusAccessUnit::is_contextual(node)),
     trace: |bytes, layout| {
         let report = OpusAccessUnit::inspect_bytes_with(bytes, layout.streams);
         (report.tree, report.parsed.err().map(|e| e.to_string()))
@@ -188,7 +227,7 @@ const MPEG_FRAME: Syntax = Syntax {
         "sampling_frequency_index",
         "main_data_begin",
     ],
-    contextual: Some(|node| node.desc == Mp3Frame::F.main_data.descriptor()),
+    contextual: Some(|_, node| node.desc == Mp3Frame::F.main_data.descriptor()),
     trace: trace::<Mp3Frame>,
 };
 const DAC3: Syntax = Syntax {
@@ -208,15 +247,18 @@ const SYNCFRAME: Syntax = Syntax {
     badge: "AC-3",
     configuration: false,
     watches: &["fscod", "frmsizecod", "acmod", "lfeon"],
-    contextual: Some(|node| node.desc == Ac3Frame::F.body.descriptor()),
+    contextual: Some(|root, node| {
+        root.desc == Ac3Frame::SCHEMA.root.descriptor()
+            && node.desc == Ac3Frame::F.body.descriptor()
+    }),
     trace: trace::<Ac3Frame>,
 };
 
 /// The checked frame supplies its own clock. Do not infer it from the
 /// transport timescale or from a declaration on a different track.
 #[derive(Debug, Clone)]
-pub(crate) struct FrameInfo {
-    pub config: AudioConfig,
+pub(crate) struct FrameInfo<C = AudioConfig> {
+    pub config: C,
     pub rate: u32,
     pub samples: u32,
     pub channels: u8,
@@ -231,8 +273,17 @@ pub(crate) enum FrameError {
     Opus(#[from] codec_opus::errors::OpusCodecError),
     #[error("Invalid Layer III frame")]
     Mp3(#[from] codec_mp3::Mp3Error),
-    #[error("Invalid AC-3 syncframe")]
+    #[error("Invalid AC-3 or E-AC-3 access unit")]
     Ac3(#[from] codec_ac3::Ac3Error),
+}
+
+impl FrameError {
+    /// Recoverable failures stay with their indexed record. Only include
+    /// fields explicitly selected by the codec, never the raw error text.
+    pub(crate) fn report(&self) -> yams_diagnostics::DiagnosticReport {
+        use yams_diagnostics::{Diagnostic, DiagnosticReport};
+        DiagnosticReport::capture(self).with_fallback(self.diagnostic_or("audio.frame"))
+    }
 }
 
 impl yams_diagnostics::Diagnostic for FrameError {
@@ -255,13 +306,13 @@ pub(crate) struct Framing {
 
 /// The header can still locate the next access unit after a checksum failure.
 /// Only a verified frame can establish decoder state.
-pub(crate) struct ParsedFrame {
-    pub info: FrameInfo,
+pub(crate) struct ParsedFrame<C = AudioConfig> {
+    pub info: FrameInfo<C>,
     pub checksum: Result<(), FrameError>,
 }
 
-impl ParsedFrame {
-    pub fn verified(self) -> Result<FrameInfo, FrameError> {
+impl<C> ParsedFrame<C> {
+    pub fn verified(self) -> Result<FrameInfo<C>, FrameError> {
         self.checksum?;
         Ok(self.info)
     }
@@ -387,7 +438,7 @@ pub(crate) struct Binding {
     pub framing: Option<Framing>,
     /// Whether the first selected sample can be decoded without earlier bytes.
     pub independent: Option<fn(Bytes) -> Result<bool, FrameError>>,
-    demuxed: demuxed::Project,
+    demuxed: Option<demuxed::Project>,
     pub install: fn(&mut TrackAnalyzers, &Binding),
     limit: fn(&AudioConfig) -> Option<TrackCapabilityReason>,
 }
@@ -450,10 +501,11 @@ fn fixed(providers: &mut TrackAnalyzers, binding: &Binding) {
 }
 
 pub(crate) static BUILTINS: &[Binding] = &[
+    eac3::BINDING,
     Binding {
         codec: AAC,
         independent: None,
-        demuxed: demuxed::aac,
+        demuxed: Some(demuxed::aac),
         common: &[AudioCodecCommon::AAC],
         sample: Some(&RAW_DATA_BLOCK),
         packet_layout: |c| {
@@ -493,7 +545,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
     Binding {
         codec: OPUS,
         independent: None,
-        demuxed: demuxed::opus,
+        demuxed: Some(demuxed::opus),
         common: &[AudioCodecCommon::OPUS],
         packet_layout: opus_layout,
         sample: Some(&OPUS_PACKET),
@@ -536,7 +588,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         mp4_config: None,
         flv: None,
         install: fixed,
-        demuxed: demuxed::fixed,
+        demuxed: Some(demuxed::fixed),
         limit: |_| None,
         framing: Some(Framing {
             length: |bytes| Ok(Mp3Frame::peek_frame_len(bytes)?),
@@ -570,7 +622,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         mp4_config: Some(&DAC3),
         flv: None,
         install: fixed,
-        demuxed: demuxed::fixed,
+        demuxed: Some(demuxed::fixed),
         limit: |_| None,
         framing: Some(Framing {
             length: |bytes| Ok(Ac3Frame::peek_frame_len(bytes)?),
@@ -613,16 +665,21 @@ pub(crate) fn identify(codec: AudioCodecCommon) -> CodecKind {
 }
 
 fn syntaxes() -> impl Iterator<Item = &'static Syntax> {
-    std::iter::once(&ADTS).chain(BUILTINS.iter().flat_map(|b| {
-        [b.sample, b.mp4_config, b.flv.as_ref().map(|flv| flv.header)]
-            .into_iter()
-            .flatten()
-    }))
+    [&ADTS, &OPUS_TAGS]
+        .into_iter()
+        .chain(BUILTINS.iter().flat_map(|b| {
+            [b.sample, b.mp4_config, b.flv.as_ref().map(|flv| flv.header)]
+                .into_iter()
+                .flatten()
+        }))
 }
 
-pub(crate) fn contextual_unit(node: &wire_codec::SyntaxNode) -> Option<SubUnitKind> {
+pub(crate) fn contextual_unit(
+    root: &wire_codec::SyntaxNode,
+    node: &wire_codec::SyntaxNode,
+) -> Option<SubUnitKind> {
     syntaxes()
-        .find(|syntax| syntax.contextual.is_some_and(|matches| matches(node)))
+        .find(|syntax| syntax.contextual.is_some_and(|matches| matches(root, node)))
         .map(|syntax| syntax.kind)
 }
 

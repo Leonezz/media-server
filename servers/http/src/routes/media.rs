@@ -575,6 +575,12 @@ pub(crate) async fn management(
         "/rest/v1/system/cpu" => SystemCpu,
         "/debug/pprof/profile" => CpuProfile,
         "/metrics" => Metrics,
+        "/rest/v1/relays"
+        | "/rest/v1/relays/{id}"
+        | "/rest/v1/relays/{id}/start"
+        | "/rest/v1/relays/{id}/stop" => {
+            super::relays::action(&parts.method, route, parts.uri.path())?
+        }
         "/rest/v1/streams" => ListStreams,
         "/rest/v1/streams/{app}/{stream}" => ReadStream(stream_target(&parts, "")?),
         "/rest/v1/sessions" => ListSessions,
@@ -593,9 +599,19 @@ pub(crate) async fn management(
     let live = action == LiveEvents;
     let authorized = admit(&parts, &ctx, AuthProtocol::Management, action).await?;
     let grant = authorized.grant();
+    let relay_write = route.starts_with("/rest/v1/relays")
+        && matches!(parts.method, Method::POST | Method::DELETE);
+    if route.starts_with("/rest/v1/relays") {
+        parts.extensions.insert(authorized.clone());
+    }
     parts.extensions.insert(grant.access_scope());
     parts.headers.remove(header::AUTHORIZATION);
     let req = axum::extract::Request::from_parts(parts, body);
+    // The write handler inherits the grant deadline and distinguishes
+    // pre-dispatch expiry from a lost acknowledgement after submission.
+    if relay_write {
+        return Ok(next.run(req).await);
+    }
     let response = tokio::select! {
         biased;
         _=grant.expired()=>return Err(StatusCode::FORBIDDEN.into()),

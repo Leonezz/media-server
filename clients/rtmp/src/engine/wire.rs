@@ -13,7 +13,7 @@ use rtmp_formats::{
 };
 use tokio_util::bytes::Bytes;
 
-use super::{ChunkUnits, RtmpClientEngine, RtmpClientEvent, RtmpClientPhase};
+use super::{ChunkUnits, RtmpClientEngine, RtmpClientEvent, RtmpClientPhase, RtmpStreamEnd};
 use crate::errors::RtmpClientResult;
 
 impl RtmpClientEngine {
@@ -139,7 +139,7 @@ impl RtmpClientEngine {
                 if self.phase == (RtmpClientPhase::Playing { stream_id }) =>
             {
                 self.events.push_back(RtmpClientEvent::StreamEnded {
-                    reason: format!("StreamEOF(stream_id={stream_id})"),
+                    reason: RtmpStreamEnd::StreamEof { stream_id },
                 });
             }
             _ => {}

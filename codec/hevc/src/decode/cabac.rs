@@ -1,5 +1,5 @@
 //! H.265 §9.3. The arithmetic registers belong to one substream. Only the
-//! probabilities and Rice state are copied at WPP and segment boundaries.
+//! probabilities, Rice state and palette predictor cross substream boundaries.
 //!
 //! An arithmetic bin may be decided without consuming any additional input.
 //! The preload owns the first nine bits. Thereafter, each decoded bin or
@@ -115,10 +115,11 @@ macro_rules! contexts {
         $(#[wire_transient($name)])*
         struct Decision;
 
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Debug, PartialEq, Eq)]
         pub(in crate::decode) struct Models {
             $(pub(super) $name: [Probability; $n],)*
             pub(in crate::decode) rice: [u8; 4],
+            pub(in crate::decode) palette: Vec<[u16; 3]>,
         }
 
         impl Models {
@@ -131,6 +132,7 @@ macro_rules! contexts {
                 Self {
                     $($name: $values[t].map(|v| Probability::init(v, qp)),)*
                     rice: [0; 4],
+                    palette: Vec::new(),
                 }
             }
         }
@@ -162,12 +164,138 @@ use tables::{LPS_RANGE, NEXT_LPS};
     doc = "SAO parameters and coding quadtree for one coding tree unit, indexed by picture raster-scan CTU address."
 )]
 #[wire_scope(
+    palette_coding,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Palette entries, index runs and escape samples of a palette-coded block."
+)]
+#[wire_scope(
+    predictor,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "One decision about reusing entries from the palette predictor."
+)]
+#[wire_scope(
+    palette_component,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "New palette values transmitted for one colour component."
+)]
+#[wire_scope(
+    palette_entry,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Value of one new palette entry for the current component."
+)]
+#[wire_scope(
+    palette_index,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "One explicitly coded index in the sequence used by palette runs."
+)]
+#[wire_scope(
+    palette_run,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Coding mode and extent of a run of palette indices in scan order."
+)]
+#[wire_scope(
+    palette_escape,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "One component sample coded separately at an escape index."
+)]
+#[wire_transient(
+    palette_predictor_run,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Selects the next predictor entry to reuse, with a code of one ending predictor reuse."
+)]
+#[wire_transient(
+    num_signalled_palette_entries,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Number of explicitly transmitted entries appended after the reused entries."
+)]
+#[wire_transient(
+    new_palette_entries,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Sample value for one component of a newly transmitted palette entry."
+)]
+#[wire_transient(
+    palette_escape_val_present_flag,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Enables a special palette index for samples represented by escape values."
+)]
+#[wire_transient(
+    num_palette_indices_minus1,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Number of explicitly coded palette indices minus one."
+)]
+#[wire_transient(
+    palette_idx_idc,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Index code used to derive a palette or escape index after excluding any predicted index."
+)]
+#[wire_transient(
+    copy_above_indices_for_final_run_flag,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Selects copying from the preceding line for the final run instead of using an explicit index."
+)]
+#[wire_transient(
+    palette_run_prefix,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Prefix determining the range of the coded palette run length."
+)]
+#[wire_transient(
+    palette_run_suffix,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Additional bits refining the run length selected by the prefix."
+)]
+#[wire_transient(
+    palette_escape_val,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Value or quantized level of a component sample represented by the escape index."
+)]
+#[wire_scope(
     coding_unit,
     doc = "Prediction and transform syntax for one leaf coding unit, indexed by its top-left 4x4 luma grid position."
 )]
 #[wire_scope(
     prediction_unit,
     doc = "Intra luma mode selection or inter merge/AMVP motion parameters for one partition, indexed within the coding unit."
+)]
+#[wire_scope(
+    intra_chroma,
+    syntax = "7.3.8.5",
+    semantics = "7.4.9.5",
+    doc = "Intra prediction mode syntax for a chroma prediction block."
+)]
+#[wire_scope(
+    chroma_block,
+    syntax = "7.3.8.10",
+    semantics = "7.4.9.10",
+    doc = "Residual coding syntax for one chroma transform block."
+)]
+#[wire_scope(
+    chroma_cbf,
+    syntax = "7.3.8.8",
+    semantics = "7.4.9.8",
+    doc = "Coded block flag indicating the presence of chroma transform coefficients."
+)]
+#[wire_scope(
+    cross_comp_pred,
+    syntax = "7.3.8.12",
+    semantics = "7.4.9.12",
+    doc = "Scale and sign information used to predict chroma residuals from luma residuals."
 )]
 #[wire_scope(
     transform_unit,
@@ -428,6 +556,15 @@ impl<'a> Cabac<'a> {
         result
     }
 
+    // Both copy flags share the probability, but retain their own wire fields.
+    pub fn final_copy(&mut self) -> Result<bool> {
+        self.arithmetic.decision(
+            self.reader,
+            &mut self.models.copy_above_palette_indices_flag[0],
+            Syntax::F.copy_above_indices_for_final_run_flag,
+        )
+    }
+
     pub fn sao_up(&mut self) -> Result<bool> {
         self.arithmetic.decision(
             self.reader,
@@ -471,6 +608,26 @@ impl<'a> Cabac<'a> {
     pub fn cbf_cr(&mut self, inc: usize) -> Result<bool> {
         self.arithmetic
             .decision(self.reader, &mut self.models.cbf_cb[inc], Syntax::F.cbf_cr)
+    }
+
+    /// §7.3.8.12, equations 7-79 and 7-80. The scale precedes the
+    /// corresponding chroma residual even when its coded block flag is zero.
+    pub fn cross_component_scale(&mut self, chroma: usize) -> Result<i8> {
+        self.group(Syntax::F.cross_comp_pred, chroma, |c| {
+            let mut magnitude = 0;
+            while magnitude < 4 && c.log2_res_scale_abs_plus1(4 * chroma + magnitude)? {
+                magnitude += 1;
+            }
+            if magnitude == 0 {
+                return Ok(0);
+            }
+            let scale = 1 << (magnitude - 1);
+            Ok(if c.res_scale_sign_flag(chroma)? {
+                -scale
+            } else {
+                scale
+            })
+        })
     }
 
     /// Bypass bins are the quotient in a fixed-range division (§9.3.4.3.4).

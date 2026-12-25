@@ -31,8 +31,8 @@ struct AccessUnit {
 impl AccessUnit {
     fn history<'a>(&'a self, decoder: &'a Decoder) -> sbr::History<'a> {
         match self.blocks.last() {
-            Some((_, raw)) => sbr::History::Parsed(&raw.sbr),
-            None => sbr::History::Rendered(&decoder.sbr),
+            Some((_, raw)) => sbr::History::Parsed(&raw.sbr, decoder.sbr_startup),
+            None => sbr::History::Rendered(&decoder.sbr, decoder.sbr_startup),
         }
     }
 

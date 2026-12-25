@@ -124,7 +124,8 @@ impl Parts {
         if !skip {
             let lists = if b { 2 } else { 1 };
             for list in 0..lists {
-                let active = inter.header.active_refs[list];
+                let active = inter.header.active_refs[list]
+                    << u8::from(mb.field_coded && mb.field_picture.is_none());
                 for mut part in parts
                     .iter()
                     .filter(|p| p.uses(list) && p.sub.unwrap_or(0) == 0)
@@ -154,6 +155,7 @@ impl Parts {
                     for pos in part.cells() {
                         mb.cells[pos].motion[list] = Some(Motion {
                             index,
+                            field_target: None,
                             index_coded,
                             vector: [0; 2],
                             difference: None,

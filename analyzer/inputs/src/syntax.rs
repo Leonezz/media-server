@@ -17,6 +17,9 @@ pub mod targets {
     pub const FLV_PREVIOUS_TAG_SIZE: InspectTarget = InspectTarget::named("FlvPreviousTagSize");
     pub const FLV_TAG: InspectTarget = InspectTarget::named("FlvTag");
     pub const ANNEX_B: InspectTarget = InspectTarget::named("AnnexB");
+    pub const OGG_PAGE: InspectTarget = InspectTarget::named("OggPage");
+    pub const MATROSKA_RECORD: InspectTarget = InspectTarget::named("MatroskaRecord");
+    pub const MATROSKA_SAMPLE: InspectTarget = InspectTarget::named("MatroskaSample");
     pub const IVF_HEADER: InspectTarget = InspectTarget::named("IvfHeader");
     pub const IVF_FRAME: InspectTarget = InspectTarget::named("IvfFrame");
     pub const H264_NALU: InspectTarget = InspectTarget::named("H264Nalu");
@@ -28,6 +31,8 @@ pub mod targets {
     pub const AV1_CONFIG: InspectTarget = InspectTarget::named("Av1Config");
     pub const AV1_OBU: InspectTarget = InspectTarget::named("Av1Obu");
     pub const AV1_SEQUENCE_HEADER: InspectTarget = InspectTarget::named("Av1SequenceHeader");
+    pub const PRORES_FRAME: InspectTarget = InspectTarget::named("ProResFrame");
+    pub const PRORES_BODY: InspectTarget = InspectTarget::named("ProResBody");
     pub const VP8_FRAME: InspectTarget = InspectTarget::named("Vp8Frame");
     pub const VP9_FRAME_HEADER: InspectTarget = InspectTarget::named("Vp9FrameHeader");
     pub const VP9_SUPERFRAME_INDEX: InspectTarget = InspectTarget::named("Vp9SuperframeIndex");
@@ -35,9 +40,12 @@ pub mod targets {
         InspectTarget::named("AacAudioSpecificConfig");
     pub const AAC_RAW_DATA_BLOCK: InspectTarget = InspectTarget::named("AacRawDataBlock");
     pub const MP3_FRAME: InspectTarget = InspectTarget::named("Mp3Frame");
+    pub const EAC3_PACKET: InspectTarget = InspectTarget::named("Eac3Packet");
+    pub const EC3_SPECIFIC_BOX: InspectTarget = InspectTarget::named("Ec3SpecificBox");
     pub const AC3_FRAME: InspectTarget = InspectTarget::named("Ac3Syncframe");
     pub const AC3_SPECIFIC_BOX: InspectTarget = InspectTarget::named("Ac3SpecificBox");
     pub const AAC_ADTS_FRAME: InspectTarget = InspectTarget::named("AacAdtsFrame");
+    pub const OPUS_TAGS: InspectTarget = InspectTarget::named("OpusTags");
     pub const OPUS_HEAD: InspectTarget = InspectTarget::named("OpusHead");
     pub const OPUS_SPECIFIC_BOX: InspectTarget = InspectTarget::named("OpusSpecificBox");
     pub const VP_CODEC_CONFIG: InspectTarget = InspectTarget::named("VpCodecConfig");
@@ -64,14 +72,18 @@ pub mod units {
     pub const HEVC_NALU: Key = Key::literal("HevcNalu");
     pub const AV1_OBU: Key = Key::literal("Av1Obu");
     pub const AV1_SEQUENCE_HEADER: SubUnitKind = SubUnitKind::named("Av1SequenceHeader");
+    pub const PRORES_FRAME: SubUnitKind = SubUnitKind::named("ProResFrame");
     pub const VP8_FRAME: SubUnitKind = SubUnitKind::named("Vp8Frame");
     pub const VP9_FRAME: SubUnitKind = SubUnitKind::named("Vp9Frame");
     pub const VP9_SUPERFRAME_INDEX: SubUnitKind = SubUnitKind::named("Vp9SuperframeIndex");
     pub const AAC_RAW_DATA_BLOCK: SubUnitKind = SubUnitKind::named("AacRawDataBlock");
     pub const MP3_FRAME: SubUnitKind = SubUnitKind::named("Mp3Frame");
+    pub const EAC3_PACKET: SubUnitKind = SubUnitKind::named("Eac3Packet");
+    pub const EC3_SPECIFIC_BOX: SubUnitKind = SubUnitKind::named("Ec3SpecificBox");
     pub const AC3_FRAME: SubUnitKind = SubUnitKind::named("Ac3Syncframe");
     pub const AC3_SPECIFIC_BOX: SubUnitKind = SubUnitKind::named("Ac3SpecificBox");
     pub const AAC_ADTS_FRAME: SubUnitKind = SubUnitKind::named("AacAdtsFrame");
+    pub const OPUS_TAGS: SubUnitKind = SubUnitKind::named("OpusTags");
     pub const OPUS_HEAD: SubUnitKind = SubUnitKind::named("OpusHead");
     pub const OPUS_SPECIFIC_BOX: SubUnitKind = SubUnitKind::named("OpusSpecificBox");
     pub const VP_CODEC_CONFIG: SubUnitKind = SubUnitKind::named("VpCodecConfig");
@@ -109,6 +121,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::ID3V2
         | crate::targets::ID3V1
         | crate::targets::ISOBMFF_BOX
+        | crate::targets::OGG_PAGE
+        | crate::targets::MATROSKA_RECORD
+        | crate::targets::MATROSKA_SAMPLE
         | crate::targets::MP4_SAMPLE
         | crate::targets::FLV_HEADER
         | crate::targets::FLV_PREVIOUS_TAG_SIZE
@@ -134,9 +149,10 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::STUN_MESSAGE
         | crate::targets::TURN_CHANNEL_DATA
         | crate::targets::RTCP_COMPOUND => RecordRole::Signaling,
-        crate::targets::ANNEX_B | crate::targets::IVF_FRAME | crate::targets::MP4_SAMPLE => {
-            RecordRole::Video
-        }
+        crate::targets::ANNEX_B
+        | crate::targets::IVF_FRAME
+        | crate::targets::MP4_SAMPLE
+        | crate::targets::MATROSKA_SAMPLE => RecordRole::Video,
         _ => RecordRole::Data,
     };
     let watches: &'static [&'static str] = match target {
@@ -165,6 +181,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         target,
         crate::targets::FLV_TAG
             | crate::targets::MP4_SAMPLE
+            | crate::targets::MATROSKA_SAMPLE
             | crate::targets::ANNEX_B
             | crate::targets::IVF_FRAME
     );
@@ -175,6 +192,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::ANNEX_B => "Annex B",
         crate::targets::IVF_HEADER => "IVF-HDR",
         crate::targets::IVF_FRAME => "IVF",
+        crate::targets::OGG_PAGE => "Ogg",
         crate::targets::RTP_PACKET | crate::targets::RTP_H264_PACKET => "RTP",
         crate::targets::RTCP_COMPOUND => "RTCP",
         crate::targets::STUN_MESSAGE => "STUN",
@@ -183,7 +201,8 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::RTSP_INTERLEAVED => "RTSP-$",
         crate::targets::SDP_SESSION => "SDP",
         crate::targets::ISOBMFF_BOX => "BMFF",
-        crate::targets::MP4_SAMPLE => "Sample",
+        crate::targets::MATROSKA_RECORD => "EBML",
+        crate::targets::MATROSKA_SAMPLE | crate::targets::MP4_SAMPLE => "Sample",
         crate::targets::HLS_PLAYLIST => "HLS",
         crate::targets::DASH_MPD => "DASH",
         targets::HTTP_REQUEST
@@ -216,6 +235,8 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
             "mp3_frame",
             "ac3_syncframe",
             "ac3_specific_box",
+            "ec3_specific_box",
+            "eac3_packet",
         ],
     }
 }

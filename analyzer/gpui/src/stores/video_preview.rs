@@ -130,7 +130,9 @@ impl VideoPreview {
         if Target::current(store).is_none() {
             return Some(t!("video_play_single"));
         }
-        if !matches!(store.active_decode_state(), Some(DecodeState::Ready(_))) {
+        if !store.active_display_only()
+            && !matches!(store.active_decode_state(), Some(DecodeState::Ready(_)))
+        {
             return Some(t!("video_play_wait"));
         }
         None

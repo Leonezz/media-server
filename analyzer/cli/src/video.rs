@@ -36,7 +36,7 @@ pub enum Operation {
     Pixel,
     /// Follow verified prediction inputs at --xy.
     Trace,
-    /// Measure the 64-bin histograms of the visible preview planes.
+    /// Measure 64 bins per visible plane at the source and preview scales.
     Histogram,
 }
 
@@ -98,7 +98,7 @@ pub struct Request {
     /// Visible luma coordinates for blocks, motion, pixel or trace.
     #[arg(long,value_parser=point,value_name="X,Y")]
     pub xy: Option<(u32, u32)>,
-    /// Native component for pixel or trace (default y).
+    /// Native component for pixel, trace or an independent block/motion grid (default y).
     #[arg(long, value_enum)]
     pub component: Option<Plane>,
     /// Additional dependency levels for trace (0 to 3).
@@ -163,6 +163,11 @@ impl Target {
             (id, None, picture)
         };
         let f = selection::record(s, id.0, track)?;
+        if graph.continuation_of(f).is_some() {
+            return Err(ProbeError::Unavailable(
+                "this record continues a picture, select its first record or --picture",
+            ));
+        }
         if s.track(f.track_id)
             .is_none_or(|t| t.kind != TrackKind::Video)
             || !matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
@@ -193,6 +198,17 @@ impl Target {
     }
 }
 
+#[cfg(feature = "deep-analysis")]
+impl From<Plane> for analyzer_playback::reconstruction::Component {
+    fn from(plane: Plane) -> Self {
+        match plane {
+            Plane::Y => Self::Y,
+            Plane::Cb => Self::Cb,
+            Plane::Cr => Self::Cr,
+        }
+    }
+}
+
 impl Request {
     pub fn validate(&self) -> Result<(), ProbeError> {
         use Operation::*;
@@ -212,7 +228,7 @@ impl Request {
         if self.xy.is_some() && !matches!(op, Pixel | Trace | Motion | Blocks)
             || self.output.is_some() && op != Frame
             || self.depth.is_some() && op != Trace
-            || self.component.is_some() && !matches!(op, Pixel | Trace)
+            || self.component.is_some() && !matches!(op, Pixel | Trace | Blocks | Motion)
             || (self.mode.is_some() || self.direction.is_some()) && op != Refs
             || (self.page.cursor != 0 || self.page.limit != 100)
                 && !matches!(op, Blocks | Motion | Refs)
@@ -247,6 +263,15 @@ impl Request {
             self.time,
             self.clock.unwrap_or_default(),
         )?;
+        #[cfg(feature = "deep-analysis")]
+        if matches!(self.operation, Operation::Motion | Operation::Refs)
+            && analyzer_decode::playback().video_probes(s, target.record)
+                == Some(analyzer_playback::VideoProbes::Intra)
+        {
+            return Err(ProbeError::Unavailable(
+                "independently coded pictures have no motion or reference pictures",
+            ));
+        }
         if self.operation == Operation::Refs {
             return references::run(s, target, self);
         }
