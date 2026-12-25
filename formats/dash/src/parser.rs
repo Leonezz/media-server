@@ -12,8 +12,8 @@ use crate::{
     mpd::{MPD_NAMESPACE, Mpd},
     types::{
         AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, ContentType, IsoDuration,
-        Latency, MpdType, Period, Representation, SegmentTemplate, SegmentTimelineEntry,
-        ServiceDescription, ServiceScope, UtcTiming, register_service_id,
+        Latency, MpdType, PatternScope, Period, Representation, SegmentTemplate,
+        SegmentTimelineEntry, ServiceDescription, ServiceScope, UtcTiming, register_service_id,
     },
 };
 
@@ -237,10 +237,7 @@ fn decode_service_description_cursor<'a, C: TextCursor<'a>>(
             "id" => {
                 id = Some(
                     c.try_map_uint_str(f.id, attr.raw, |_| {
-                        let value = attr
-                            .value
-                            .parse::<u32>()
-                            .map_err(|e| DashFormatError::number("ServiceDescription@id", e))?;
+                        let value = parse_number(attr, "ServiceDescription@id")?;
                         register_service_id(service_ids, value)?;
                         Ok::<_, DashFormatError>((u64::from(value), value))
                     })
@@ -382,7 +379,7 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
     let mut start = None;
     let mut duration = None;
     let mut base_url = None;
-    let mut segment_template = None;
+    let mut level = TemplateLevel::default();
     let mut service_descriptions = Vec::new();
     let mut adaptation_sets = Vec::new();
     let mut unknown_attr_idx = 0u32;
@@ -411,15 +408,7 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
                 Some("BaseURL") => {
                     base_url = Some(read_base_url_cursor(c, xml, child, f.base_url)?);
                 }
-                Some("SegmentTemplate") => {
-                    segment_template = Some(xml.element(
-                        c,
-                        f.segment_template,
-                        None,
-                        child,
-                        decode_segment_template_cursor,
-                    )?);
-                }
+                Some("SegmentTemplate") => level.read(c, xml, child, f.segment_template)?,
                 Some("ServiceDescription") => service_descriptions.push(xml.element(
                     c,
                     f.service_descriptions,
@@ -433,7 +422,7 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
                         f.adaptation_sets,
                         Some(aset_idx),
                         child,
-                        decode_adaptation_set_cursor,
+                        |c, xml, tag| decode_adaptation_set_cursor(c, xml, tag, level.child()),
                     )?;
                     aset_idx += 1;
                     adaptation_sets.push(aset);
@@ -452,20 +441,23 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
         start,
         duration,
         base_url,
-        segment_template,
+        segment_template: level.template,
         service_descriptions,
         adaptation_sets,
     };
     period.validate_template_timing().inspect_err(|error| {
         if let DashFormatError::InvalidAttribute {
-            name: "SegmentTemplate@duration",
+            name,
             byte_offset: Some(offset),
             ..
         } = error
         {
-            c.inspect_with_tracer(|tracer| {
-                tracer.invalidate_field_at(SegmentTemplate::F.duration, *offset, error)
-            });
+            let field = match *name {
+                "SegmentTemplate@duration" => SegmentTemplate::F.duration,
+                "SegmentTemplate@endSubNumber" => SegmentTemplate::F.end_sub_number,
+                _ => return,
+            };
+            c.inspect_with_tracer(|tracer| tracer.invalidate_field_at(field, *offset, error));
         }
     })?;
     Ok(period)
@@ -587,6 +579,7 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     xml: &mut XmlReader<'a>,
     tag: StartTag<'a>,
+    mut level: TemplateLevel<'_>,
 ) -> DashFormatResult<AdaptationSet> {
     let f = &AdaptationSet::F;
     let mut id = None;
@@ -600,7 +593,6 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
     let mut start_with_sap = None;
     let mut lang = None;
     let mut base_url = None;
-    let mut segment_template = None;
     let mut representations = Vec::new();
     let mut unknown_attr_idx = 0u32;
     let mut unknown_elem_idx = 0u32;
@@ -635,10 +627,7 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
             "startWithSAP" => {
                 start_with_sap = Some(
                     c.try_map_uint_str(f.start_with_sap, attr.raw, |_| {
-                        let value = attr
-                            .value
-                            .parse::<u8>()
-                            .map_err(|e| DashFormatError::number("startWithSAP", e))?;
+                        let value = parse_number(attr, "startWithSAP")?;
                         crate::types::validate_start_with_sap(value)?;
                         Ok::<_, DashFormatError>((u64::from(value), value))
                     })
@@ -659,15 +648,7 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
                 Some("BaseURL") => {
                     base_url = Some(read_base_url_cursor(c, xml, child, f.base_url)?);
                 }
-                Some("SegmentTemplate") => {
-                    segment_template = Some(xml.element(
-                        c,
-                        f.segment_template,
-                        None,
-                        child,
-                        decode_segment_template_cursor,
-                    )?);
-                }
+                Some("SegmentTemplate") => level.read(c, xml, child, f.segment_template)?,
                 Some("AudioChannelConfiguration") => {
                     audio_channel_configurations.push(xml.element(
                         c,
@@ -678,13 +659,10 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
                     )?);
                 }
                 Some("Representation") => {
-                    let rep = xml.element(
-                        c,
-                        f.representations,
-                        Some(rep_idx),
-                        child,
-                        decode_representation_cursor,
-                    )?;
+                    let rep =
+                        xml.element(c, f.representations, Some(rep_idx), child, |c, xml, tag| {
+                            decode_representation_cursor(c, xml, tag, level.child())
+                        })?;
                     rep_idx += 1;
                     representations.push(rep);
                 }
@@ -709,7 +687,7 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
         start_with_sap,
         lang,
         base_url,
-        segment_template,
+        segment_template: level.template,
         representations,
     })
 }
@@ -718,6 +696,7 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     xml: &mut XmlReader<'a>,
     tag: StartTag<'a>,
+    mut level: TemplateLevel<'_>,
 ) -> DashFormatResult<Representation> {
     let f = &Representation::F;
     let mut id = None;
@@ -730,7 +709,6 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
     let mut audio_sampling_rate = None;
     let mut audio_channel_configurations = Vec::new();
     let mut base_url = None;
-    let mut segment_template = None;
     let mut unknown_attr_idx = 0u32;
     let mut unknown_elem_idx = 0u32;
 
@@ -787,15 +765,7 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
                 Some("BaseURL") => {
                     base_url = Some(read_base_url_cursor(c, xml, child, f.base_url)?);
                 }
-                Some("SegmentTemplate") => {
-                    segment_template = Some(xml.element(
-                        c,
-                        f.segment_template,
-                        None,
-                        child,
-                        decode_segment_template_cursor,
-                    )?);
-                }
+                Some("SegmentTemplate") => level.read(c, xml, child, f.segment_template)?,
                 _ => {
                     let child_span = xml.skip(c, &child, f.unknown_element)?;
                     c.record_str_indexed(f.unknown_element, unknown_elem_idx, child_span);
@@ -822,14 +792,59 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
         audio_sampling_rate,
         audio_channel_configurations,
         base_url,
-        segment_template,
+        segment_template: level.template,
     })
+}
+
+// The MPD schema puts the single SegmentTemplate before any lower levels.
+// Once a child inherits this scope, later declarations would change the
+// meaning of an S@p that was already checked.
+#[derive(Default)]
+struct TemplateLevel<'a> {
+    template: Option<SegmentTemplate>,
+    patterns: PatternScope<'a>,
+    has_children: bool,
+}
+
+impl TemplateLevel<'_> {
+    fn child(&mut self) -> TemplateLevel<'_> {
+        self.has_children = true;
+        TemplateLevel {
+            patterns: self.patterns.child(),
+            ..Default::default()
+        }
+    }
+
+    fn read<'a, C: TextCursor<'a>>(
+        &mut self,
+        c: &mut C,
+        xml: &mut XmlReader<'a>,
+        tag: StartTag<'a>,
+        field: FieldSpec,
+    ) -> DashFormatResult<()> {
+        if self.template.is_some() || self.has_children {
+            let byte_offset = c.byte_offset_of(tag.name);
+            return c.try_map_str(field, tag.name, |_| {
+                Err(DashFormatError::InvalidAttribute {
+                    name: "SegmentTemplate",
+                    detail: "expected at most one SegmentTemplate before descendant levels",
+                    byte_offset,
+                })
+            });
+        }
+        let template = xml.element(c, field, None, tag, |c, xml, tag| {
+            decode_segment_template_cursor(c, xml, tag, &mut self.patterns)
+        })?;
+        self.template = Some(template);
+        Ok(())
+    }
 }
 
 fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     xml: &mut XmlReader<'a>,
     tag: StartTag<'a>,
+    patterns: &mut PatternScope<'_>,
 ) -> DashFormatResult<SegmentTemplate> {
     let f = &SegmentTemplate::F;
     let mut template = SegmentTemplate::default();
@@ -841,11 +856,7 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
             "timescale" => {
                 template.timescale = c
                     .try_map_uint_str(f.timescale, attr.raw, |_| {
-                        let v = attr
-                            .value
-                            .parse::<u32>()
-                            .map(u64::from)
-                            .map_err(|e| DashFormatError::number("timescale", e))?;
+                        let v = u64::from(parse_number::<u32>(attr, "timescale")?);
                         if v == 0 {
                             return Err(DashFormatError::number(
                                 "timescale",
@@ -865,10 +876,7 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
             "k" => {
                 template.k = Some(
                     c.try_map_uint_str(f.k, attr.raw, |_| {
-                        let value = attr
-                            .value
-                            .parse::<u64>()
-                            .map_err(|e| DashFormatError::number("SegmentTemplate@k", e))?;
+                        let value = parse_number(attr, "SegmentTemplate@k")?;
                         if value == 0 {
                             return Err(DashFormatError::number(
                                 "SegmentTemplate@k",
@@ -946,6 +954,7 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                     xml,
                     child,
                     &mut template,
+                    patterns,
                     &mut unknown_elem_idx,
                 )?;
             } else {
@@ -964,6 +973,7 @@ fn decode_segment_timeline_cursor<'a, C: TextCursor<'a>>(
     xml: &mut XmlReader<'a>,
     tag: StartTag<'a>,
     template: &mut SegmentTemplate,
+    patterns: &mut PatternScope<'_>,
     unknown: &mut u32,
 ) -> DashFormatResult<()> {
     let f = &SegmentTemplate::F;
@@ -991,6 +1001,7 @@ fn decode_segment_timeline_cursor<'a, C: TextCursor<'a>>(
                                 sc,
                                 xml,
                                 tag,
+                                patterns,
                                 &mut template.offsets.timeline,
                             )
                         },
@@ -998,12 +1009,22 @@ fn decode_segment_timeline_cursor<'a, C: TextCursor<'a>>(
                     template.timeline.push(entry);
                 }
                 Some("Pattern") => {
+                    if !template.timeline.is_empty() {
+                        let byte_offset = c.byte_offset_of(child.name);
+                        return c.try_map_str(f.patterns, child.name, |_| {
+                            Err(DashFormatError::InvalidAttribute {
+                                name: "Pattern",
+                                detail: "Pattern declarations must precede S entries",
+                                byte_offset,
+                            })
+                        });
+                    }
                     template.patterns.push(xml.element(
                         c,
                         f.patterns,
                         Some(template.patterns.len() as u32),
                         child,
-                        decode_pattern_cursor,
+                        |c, xml, tag| decode_pattern_cursor(c, xml, tag, patterns),
                     )?);
                 }
                 _ => {
@@ -1026,6 +1047,7 @@ fn decode_timeline_entry_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     xml: &mut XmlReader<'a>,
     tag: StartTag<'a>,
+    patterns: &PatternScope<'_>,
     first_extension: &mut Option<usize>,
 ) -> DashFormatResult<SegmentTimelineEntry> {
     let f = &SegmentTimelineEntry::F;
@@ -1044,10 +1066,7 @@ fn decode_timeline_entry_cursor<'a, C: TextCursor<'a>>(
             "r" => {
                 entry.r = Some(
                     c.try_map_int_str(f.r, attr.raw, |_| {
-                        let value = attr
-                            .value
-                            .parse::<i64>()
-                            .map_err(|e| DashFormatError::number("S@r", e))?;
+                        let value = parse_number(attr, "S@r")?;
                         Ok::<_, DashFormatError>((value, value))
                     })
                     .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
@@ -1062,7 +1081,7 @@ fn decode_timeline_entry_cursor<'a, C: TextCursor<'a>>(
 
     xml.skip(c, &tag, SegmentTemplate::F.unknown_element)?;
     entry
-        .validate()
+        .validate(patterns)
         .map_err(|error| pin_timing_error(c, &tag, error))?;
     if first_extension.is_none()
         && let Some(name) = entry.non_sequential_attribute()
@@ -1110,6 +1129,7 @@ fn decode_pattern_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     xml: &mut XmlReader<'a>,
     tag: StartTag<'a>,
+    patterns: &mut PatternScope<'_>,
 ) -> DashFormatResult<crate::types::SegmentPattern> {
     use crate::types::SegmentPattern;
 
@@ -1119,7 +1139,14 @@ fn decode_pattern_cursor<'a, C: TextCursor<'a>>(
     let mut unknown = 0;
     for attr in &tag.attrs {
         if attr.name == "id" {
-            id = Some(parse_uint_cursor(c, f.id, attr, "Pattern@id")?);
+            id = Some(
+                c.try_map_uint_str(f.id, attr.raw, |_| {
+                    let value = parse_number(attr, "Pattern@id")?;
+                    patterns.register(value)?;
+                    Ok::<_, DashFormatError>((value, value))
+                })
+                .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
+            );
         } else {
             c.record_str_indexed(f.unknown_attribute, unknown, attr.raw);
             unknown += 1;
@@ -1300,6 +1327,22 @@ fn parse_audio_sampling_rate_cursor<'a, C: TextCursor<'a>>(
     .map_err(|e: DashFormatError| e.at_byte(c.byte_offset_of(attr.raw)))
 }
 
+// XML Schema whiteSpace=collapse applies after reference expansion. Any
+// internal whitespace is invalid in a scalar number, even after collapsing.
+// Keep attr.raw intact for the cursor and for root-relative diagnostics.
+fn parse_number<N: std::str::FromStr>(
+    attr: &Attribute<'_>,
+    context: &'static str,
+) -> DashFormatResult<N>
+where
+    N::Err: Into<NumberError>,
+{
+    attr.value
+        .trim_matches([' ', '\t', '\r', '\n'])
+        .parse::<N>()
+        .map_err(|e| DashFormatError::number(context, e))
+}
+
 // Keep the arithmetic domain wide while respecting xs:unsignedInt on the wire.
 fn parse_unsigned_int_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
@@ -1321,10 +1364,7 @@ where
     N: Copy + Into<u64> + InspectLabel + std::str::FromStr<Err = std::num::ParseIntError>,
 {
     c.try_map_uint_str(field, attr.raw, |_| {
-        let value = attr
-            .value
-            .parse::<N>()
-            .map_err(|e| DashFormatError::number(context, e))?;
+        let value = parse_number::<N>(attr, context)?;
         Ok::<_, DashFormatError>((value.into(), value))
     })
     .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))
@@ -1337,10 +1377,7 @@ fn parse_f64_cursor<'a, C: TextCursor<'a>>(
     context: &'static str,
 ) -> DashFormatResult<f64> {
     c.try_map_float_str(field, attr.raw, |_| {
-        let val = attr
-            .value
-            .parse::<f64>()
-            .map_err(|e| DashFormatError::number(context, e))?;
+        let val = parse_number::<f64>(attr, context)?;
         if !val.is_finite() || val < 0.0 {
             return Err(DashFormatError::number(context, NumberError::NonNegative));
         }

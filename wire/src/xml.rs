@@ -5,10 +5,10 @@
 use std::{borrow::Cow, collections::HashSet, fmt};
 
 use quick_xml::{
-    NsReader,
+    NsReader, XmlVersion,
     errors::IllFormedError,
     events::{BytesStart, Event},
-    name::{QName, ResolveResult},
+    name::{NamespaceResolver, QName, ResolveResult},
 };
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame, reason, with_context};
@@ -66,7 +66,7 @@ pub struct Attribute<'a> {
     pub name: &'a str,
     /// Exact unquoted slice in the original document, including entity references.
     pub raw: &'a str,
-    /// Value for semantic parsing. Borrowed when no references need expansion.
+    /// XML 1.0 normalized value. Borrowed when no normalization is needed.
     pub value: Cow<'a, str>,
 }
 
@@ -92,10 +92,27 @@ pub fn unescape(raw: &str) -> Result<Cow<'_, str>> {
 }
 
 pub fn write_escaped(out: &mut impl fmt::Write, text: &str) -> fmt::Result {
+    out.write_str(&escaped(text)?)
+}
+
+fn escaped(text: &str) -> std::result::Result<Cow<'_, str>, fmt::Error> {
     if !text.chars().all(is_valid_xml_char) {
         return Err(fmt::Error);
     }
-    out.write_str(&quick_xml::escape::escape(text))
+    Ok(quick_xml::escape::escape(text))
+}
+
+/// Literal tabs and line breaks in attributes become spaces under XML 1.0
+/// §3.3.3. Character references preserve the original code points.
+pub fn write_escaped_attribute(out: &mut impl fmt::Write, text: &str) -> fmt::Result {
+    let escaped = escaped(text)?;
+    let mut start = 0;
+    for (pos, whitespace) in escaped.match_indices(['\t', '\n', '\r']) {
+        out.write_str(&escaped[start..pos])?;
+        write!(out, "&#x{:X};", whitespace.as_bytes()[0])?;
+        start = pos + 1;
+    }
+    out.write_str(&escaped[start..])
 }
 
 pub const fn is_valid_xml_char(ch: char) -> bool {
@@ -153,10 +170,25 @@ fn source_slice<'a>(raw: &'a str, bytes: &[u8]) -> Result<&'a str> {
         .ok_or_else(|| invalid("token outside its source range"))
 }
 
-fn start_tag<'a>(event: BytesStart<'_>, raw: &'a str, self_closing: bool) -> Result<StartTag<'a>> {
+fn start_tag<'a>(
+    event: BytesStart<'_>,
+    raw: &'a str,
+    self_closing: bool,
+    resolver: &NamespaceResolver,
+) -> Result<StartTag<'a>> {
     let name = source_slice(raw, event.name().as_ref())?;
     if !is_valid_xml_name(name) {
         return Err(invalid("invalid element name"));
+    }
+    // NsReader has already installed declarations from this very tag. Check
+    // the prefix before committing the event, including in skipped subtrees.
+    if let Some(prefix) = event.name().prefix()
+        && matches!(
+            resolver.resolve_prefix(Some(prefix), true),
+            ResolveResult::Unknown(_)
+        )
+    {
+        return Err(invalid("unbound element prefix"));
     }
     let mut attrs = Vec::new();
     let mut seen = HashSet::new();
@@ -179,10 +211,21 @@ fn start_tag<'a>(event: BytesStart<'_>, raw: &'a str, self_closing: bool) -> Res
         if value.contains('<') {
             return Err(invalid("unescaped '<' in attribute"));
         }
+        let normalized = match attr.normalized_value(XmlVersion::Implicit1_0) {
+            Ok(Cow::Borrowed(_)) => Cow::Borrowed(value),
+            Ok(Cow::Owned(text)) => {
+                if !text.chars().all(is_valid_xml_char) {
+                    return Err(invalid("illegal XML 1.0 character"));
+                }
+                Cow::Owned(text)
+            }
+            Err(quick_xml::Error::Escape(e)) => return Err(e.into()),
+            Err(e) => return Err(e).at(XmlError::Read),
+        };
         attrs.push(Attribute {
             name,
             raw: value,
-            value: unescape(value)?,
+            value: normalized,
         });
     }
     Ok(StartTag {
@@ -323,7 +366,7 @@ impl<'a> XmlReader<'a> {
                         max: self.max_depth,
                     });
                 }
-                let tag = start_tag(tag, raw, empty)
+                let tag = start_tag(tag, raw, empty, self.reader.resolver())
                     .ctx(XmlError::StartTag, |e| token().with_reason(e.diagnostic()))?;
                 self.depth += usize::from(!empty);
                 Token::Start(tag)
@@ -509,6 +552,26 @@ mod tests {
     }
 
     #[test]
+    fn attribute_normalization_keeps_references_distinct_from_literal_whitespace() {
+        let raw = "左\t\r\n\r\n中&#x9;&#xD;&#xA;&amp;右";
+        let input = format!("<root a='{raw}'/>");
+        let field = XmlTest::F.token;
+        let mut xml = XmlReader::new(&input, 1, field, field);
+        let mut cursor = PlainTextReader::new(&input);
+        let root = xml.next_child(&mut cursor, field).unwrap().unwrap();
+        assert_eq!(root.attrs[0].raw, raw);
+        assert_eq!(root.attrs[0].value, "左   中\t\r\n&右");
+        let mut attribute = String::new();
+        write_escaped_attribute(&mut attribute, &root.attrs[0].value).unwrap();
+        assert_eq!(attribute, "左   中&#x9;&#xD;&#xA;&amp;右");
+        assert!(write_escaped_attribute(&mut attribute, "ok\t\u{1}").is_err());
+        assert_eq!(attribute, "左   中&#x9;&#xD;&#xA;&amp;右");
+        let mut text = String::new();
+        write_escaped(&mut text, &root.attrs[0].value).unwrap();
+        assert_eq!(text, "左   中\t\r\n&amp;右");
+    }
+
+    #[test]
     fn element_namespace_follows_the_current_tag_and_nested_rebindings() {
         let input = r#"<root xmlns="urn:a&amp;b" xmlns:p="urn:outer"><p:x xmlns:p="urn:inner"><x xmlns=""/></p:x><p:x/><x/><unbound:x/></root>"#;
         let field = XmlTest::F.token;
@@ -535,11 +598,15 @@ mod tests {
                 Some(expected)
             );
         }
-        let bad = xml.next_child(&mut cursor, field).unwrap().unwrap();
-        assert!(matches!(
-            xml.element_namespace(&bad),
-            Err(XmlError::Invalid("unbound element prefix"))
-        ));
+        let Err(err) = xml.next_child(&mut cursor, field) else {
+            panic!("unbound prefix must fail before committing the tag");
+        };
+        assert_eq!(xml.remaining(), "<unbound:x/></root>");
+        let report = yams_diagnostics::DiagnosticReport::capture(&err);
+        assert!(report.to_string().contains(&format!(
+            "byte_offset={}",
+            input.find("<unbound:x/>").unwrap()
+        )));
     }
 
     #[test]

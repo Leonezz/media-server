@@ -2,14 +2,15 @@
 
 use std::{collections::BTreeSet, fmt::Write};
 
-use wire_codec::xml::{is_valid_xml_char, write_escaped};
+use wire_codec::xml::{is_valid_xml_char, write_escaped, write_escaped_attribute};
 
 use crate::{
     errors::{DashFormatError, DashFormatResult, NumberError},
     mpd::{MPD_NAMESPACE, Mpd},
     types::{
-        AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, Period, Representation,
-        SegmentTemplate, ServiceDescription, UtcTiming, format_decimal, register_service_id,
+        AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, PatternScope, Period,
+        Representation, SegmentTemplate, ServiceDescription, UtcTiming, format_decimal,
+        register_service_id,
     },
 };
 
@@ -42,7 +43,10 @@ fn check_unsigned_int(context: &'static str, value: u64) -> DashFormatResult<()>
     Ok(())
 }
 
-fn validate_segment_template(tpl: &SegmentTemplate) -> DashFormatResult<()> {
+fn validate_segment_template(
+    tpl: &SegmentTemplate,
+    patterns: &mut PatternScope<'_>,
+) -> DashFormatResult<()> {
     check_unsigned_int("SegmentTemplate@timescale", tpl.timescale)?;
     if tpl.k == Some(0) {
         return Err(DashFormatError::number(
@@ -58,6 +62,7 @@ fn validate_segment_template(tpl: &SegmentTemplate) -> DashFormatResult<()> {
         });
     }
     for pattern in &tpl.patterns {
+        patterns.register(pattern.id)?;
         if pattern.runs.is_empty() {
             return Err(DashFormatError::InvalidAttribute {
                 name: "Pattern",
@@ -70,7 +75,7 @@ fn validate_segment_template(tpl: &SegmentTemplate) -> DashFormatResult<()> {
         }
     }
     for entry in &tpl.timeline {
-        entry.validate()?;
+        entry.validate(patterns)?;
     }
     if let Some(duration) = tpl.duration {
         check_unsigned_int("SegmentTemplate@duration", duration)?;
@@ -180,8 +185,9 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
         if let Some(ref base) = period.base_url {
             check_xml_str("Period/BaseURL", base)?;
         }
+        let mut period_patterns = PatternScope::default();
         if let Some(ref tpl) = period.segment_template {
-            validate_segment_template(tpl)?;
+            validate_segment_template(tpl, &mut period_patterns)?;
         }
         for aset in &period.adaptation_sets {
             if let Some(sap) = aset.start_with_sap {
@@ -204,8 +210,9 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
             if let Some(ref base) = aset.base_url {
                 check_xml_str("AdaptationSet/BaseURL", base)?;
             }
+            let mut adaptation_patterns = period_patterns.child();
             if let Some(ref tpl) = aset.segment_template {
-                validate_segment_template(tpl)?;
+                validate_segment_template(tpl, &mut adaptation_patterns)?;
             }
             for rep in &aset.representations {
                 check_xml_str("Representation@id", &rep.id)?;
@@ -223,7 +230,7 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
                     check_xml_str("Representation/BaseURL", base)?;
                 }
                 if let Some(ref tpl) = rep.segment_template {
-                    validate_segment_template(tpl)?;
+                    validate_segment_template(tpl, &mut adaptation_patterns.child())?;
                 }
             }
         }
@@ -245,7 +252,7 @@ pub(crate) fn write_mpd<W: Write>(out: &mut W, mpd: &Mpd) -> std::fmt::Result {
         "<MPD xmlns=\"{MPD_NAMESPACE}\" type=\"{}\" profiles=\"",
         mpd.mpd_type.as_str()
     )?;
-    write_escaped(out, &mpd.profiles)?;
+    write_escaped_attribute(out, &mpd.profiles)?;
     write!(out, "\" minBufferTime=\"{}\"", mpd.min_buffer_time)?;
 
     if let Some(dur) = mpd.media_presentation_duration {
@@ -253,12 +260,12 @@ pub(crate) fn write_mpd<W: Write>(out: &mut W, mpd: &Mpd) -> std::fmt::Result {
     }
     if let Some(ref ast) = mpd.availability_start_time {
         out.write_str(" availabilityStartTime=\"")?;
-        write_escaped(out, ast)?;
+        write_escaped_attribute(out, ast)?;
         out.write_char('"')?;
     }
     if let Some(ref pt) = mpd.publish_time {
         out.write_str(" publishTime=\"")?;
-        write_escaped(out, pt)?;
+        write_escaped_attribute(out, pt)?;
         out.write_char('"')?;
     }
     if let Some(mup) = mpd.minimum_update_period {
@@ -328,11 +335,11 @@ fn write_service_description<W: Write>(
 
 fn write_utc_timing<W: Write>(out: &mut W, utc: &UtcTiming) -> std::fmt::Result {
     out.write_str("  <UTCTiming schemeIdUri=\"")?;
-    write_escaped(out, &utc.scheme_id_uri)?;
+    write_escaped_attribute(out, &utc.scheme_id_uri)?;
     out.write_char('"')?;
     if let Some(ref v) = utc.value {
         out.write_str(" value=\"")?;
-        write_escaped(out, v)?;
+        write_escaped_attribute(out, v)?;
         out.write_char('"')?;
     }
     out.write_str("/>\n")
@@ -342,7 +349,7 @@ fn write_period<W: Write>(out: &mut W, period: &Period) -> std::fmt::Result {
     out.write_str("  <Period")?;
     if let Some(ref id) = period.id {
         out.write_str(" id=\"")?;
-        write_escaped(out, id)?;
+        write_escaped_attribute(out, id)?;
         out.write_char('"')?;
     }
     if let Some(start) = period.start {
@@ -374,7 +381,7 @@ fn write_rates<W: Write>(
 ) -> std::fmt::Result {
     if let Some(fps) = frame_rate {
         out.write_str(" frameRate=\"")?;
-        write_escaped(out, fps)?;
+        write_escaped_attribute(out, fps)?;
         out.write_char('"')?;
     }
     if let Some(sr) = sampling_rate {
@@ -390,16 +397,16 @@ fn write_descriptor<W: Write>(
     id: Option<&str>,
 ) -> std::fmt::Result {
     out.write_str(" schemeIdUri=\"")?;
-    write_escaped(out, scheme_id_uri)?;
+    write_escaped_attribute(out, scheme_id_uri)?;
     out.write_char('"')?;
     if let Some(value) = value {
         out.write_str(" value=\"")?;
-        write_escaped(out, value)?;
+        write_escaped_attribute(out, value)?;
         out.write_char('"')?;
     }
     if let Some(id) = id {
         out.write_str(" id=\"")?;
-        write_escaped(out, id)?;
+        write_escaped_attribute(out, id)?;
         out.write_char('"')?;
     }
     out.write_str("/>\n")
@@ -429,17 +436,17 @@ fn write_adaptation_set<W: Write>(out: &mut W, aset: &AdaptationSet) -> std::fmt
     }
     if let Some(ref ct) = aset.content_type {
         out.write_str(" contentType=\"")?;
-        write_escaped(out, ct.as_str())?;
+        write_escaped_attribute(out, ct.as_str())?;
         out.write_char('"')?;
     }
     if let Some(ref mime) = aset.mime_type {
         out.write_str(" mimeType=\"")?;
-        write_escaped(out, mime)?;
+        write_escaped_attribute(out, mime)?;
         out.write_char('"')?;
     }
     if let Some(ref codecs) = aset.codecs {
         out.write_str(" codecs=\"")?;
-        write_escaped(out, codecs)?;
+        write_escaped_attribute(out, codecs)?;
         out.write_char('"')?;
     }
     write_rates(out, aset.frame_rate.as_deref(), aset.audio_sampling_rate)?;
@@ -451,7 +458,7 @@ fn write_adaptation_set<W: Write>(out: &mut W, aset: &AdaptationSet) -> std::fmt
     }
     if let Some(ref lang) = aset.lang {
         out.write_str(" lang=\"")?;
-        write_escaped(out, lang)?;
+        write_escaped_attribute(out, lang)?;
         out.write_char('"')?;
     }
     out.write_str(">\n")?;
@@ -470,16 +477,16 @@ fn write_adaptation_set<W: Write>(out: &mut W, aset: &AdaptationSet) -> std::fmt
 
 fn write_representation<W: Write>(out: &mut W, rep: &Representation) -> std::fmt::Result {
     out.write_str("      <Representation id=\"")?;
-    write_escaped(out, &rep.id)?;
+    write_escaped_attribute(out, &rep.id)?;
     write!(out, "\" bandwidth=\"{}\"", rep.bandwidth)?;
     if let Some(ref codecs) = rep.codecs {
         out.write_str(" codecs=\"")?;
-        write_escaped(out, codecs)?;
+        write_escaped_attribute(out, codecs)?;
         out.write_char('"')?;
     }
     if let Some(ref mime) = rep.mime_type {
         out.write_str(" mimeType=\"")?;
-        write_escaped(out, mime)?;
+        write_escaped_attribute(out, mime)?;
         out.write_char('"')?;
     }
     if let Some(w) = rep.width {
@@ -533,12 +540,12 @@ fn write_segment_template<W: Write>(
     }
     if let Some(ref init) = tpl.initialization {
         out.write_str(" initialization=\"")?;
-        write_escaped(out, init)?;
+        write_escaped_attribute(out, init)?;
         out.write_char('"')?;
     }
     if let Some(ref media) = tpl.media {
         out.write_str(" media=\"")?;
-        write_escaped(out, media)?;
+        write_escaped_attribute(out, media)?;
         out.write_char('"')?;
     }
     if let Some(pto) = tpl.presentation_time_offset {

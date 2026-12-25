@@ -1,6 +1,6 @@
 //! Strongly-typed ISO/IEC 23009-1 MPEG-DASH & LL-DASH MPD data structures.
 
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeSet, fmt, str::FromStr};
 
 use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema};
 
@@ -424,10 +424,7 @@ pub struct ServiceDescription {
     pub latencies: Vec<Latency>,
 }
 
-pub(crate) fn register_service_id(
-    ids: &mut std::collections::BTreeSet<u32>,
-    id: u32,
-) -> DashFormatResult<()> {
+pub(crate) fn register_service_id(ids: &mut BTreeSet<u32>, id: u32) -> DashFormatResult<()> {
     if !ids.insert(id) {
         return Err(DashFormatError::InvalidAttribute {
             name: "ServiceDescription@id",
@@ -519,6 +516,52 @@ pub struct SegmentPattern {
     pub id: u64,
     /// Ordered duration runs (P).
     pub runs: Vec<SegmentPatternRun>,
+}
+
+/// Pattern identifiers are unique within a single timeline (§5.3.9.6.5.2).
+/// An S@p must have exactly one match across that timeline and its ancestors
+/// (§5.3.9.6.3). Borrow parent sets so siblings never share local definitions.
+#[derive(Default)]
+pub(crate) struct PatternScope<'a> {
+    parent: Option<&'a PatternScope<'a>>,
+    ids: BTreeSet<u64>,
+}
+
+impl PatternScope<'_> {
+    pub(crate) fn child(&self) -> PatternScope<'_> {
+        PatternScope {
+            parent: Some(self),
+            ids: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn register(&mut self, id: u64) -> DashFormatResult<()> {
+        if !self.ids.insert(id) {
+            return Err(DashFormatError::InvalidAttribute {
+                name: "Pattern@id",
+                detail: "pattern identifiers must be unique within a SegmentTimeline",
+                byte_offset: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_reference(&self, reference: u32) -> DashFormatResult<()> {
+        let id = u64::from(reference);
+        let count = std::iter::successors(Some(self), |scope| scope.parent)
+            .filter(|scope| scope.ids.contains(&id))
+            .count();
+        let detail = match count {
+            1 => return Ok(()),
+            0 => "no matching pattern in this SegmentTimeline or its ancestors",
+            _ => "ambiguous pattern reference across SegmentTimeline levels",
+        };
+        Err(DashFormatError::InvalidAttribute {
+            name: "S@p",
+            detail,
+            byte_offset: None,
+        })
+    }
 }
 
 /// A finite run of segments or segment sequences in a duration pattern.
@@ -619,7 +662,7 @@ pub struct SegmentTimelineEntry {
 }
 
 impl SegmentTimelineEntry {
-    pub(crate) fn validate(&self) -> DashFormatResult<()> {
+    pub(crate) fn validate(&self, patterns: &PatternScope<'_>) -> DashFormatResult<()> {
         if self.p.is_some() && self.d.is_some() {
             return Err(DashFormatError::InvalidAttribute {
                 name: "S@p",
@@ -639,6 +682,9 @@ impl SegmentTimelineEntry {
                 element: "S",
                 name: "d",
             });
+        }
+        if let Some(reference) = self.p {
+            patterns.validate_reference(reference)?;
         }
         validate_sequence_size(self.k, self.d, "S@k")
     }
@@ -764,7 +810,7 @@ pub struct SegmentTemplate {
     #[wire(rename = "endNumber", semantics = "5.3.9.2.2", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@endNumber"))]
     pub end_number: Option<u64>,
     /// Sub-number of the final partial segment in the last sequence (@endSubNumber).
-    #[wire(rename = "endSubNumber", semantics = "5.3.9.7.2", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@endSubNumber"))]
+    #[wire(rename = "endSubNumber", semantics = "5.3.9.7.2", constraint = "5.3.9.2.2", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@endSubNumber"))]
     pub end_sub_number: Option<u64>,
     /// Segment number of the first Media Segment in the Period (@startNumber).
     #[wire(semantics = "5.3.9.2.2", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@startNumber"), note = "Defaults to 1 when omitted.")]
@@ -1315,32 +1361,51 @@ pub(crate) fn validate_start_with_sap(value: u8) -> DashFormatResult<()> {
 }
 
 impl Period {
-    /// ISO/IEC 23009-1 §5.3.9.2.1 applies to the effective template, including
-    /// a duration and a timeline supplied at different inheritance levels.
+    /// Check the effective template at each leaf (§§5.3.9.2.1–2). A higher
+    /// level can supply endSubNumber while a lower one supplies k, or vice versa.
     pub(crate) fn validate_template_timing(&self) -> DashFormatResult<()> {
         fn check(levels: [Option<&SegmentTemplate>; 3]) -> DashFormatResult<()> {
             let mut duration = None;
+            let mut end_sub_number = None;
+            let mut has_k = false;
             let mut has_timeline = false;
             for level in levels.into_iter().flatten() {
                 if level.duration.is_some() {
                     duration = Some(level);
                 }
-                has_timeline |= !level.timeline.is_empty();
-                if has_timeline && let Some(template) = duration {
-                    return Err(DashFormatError::InvalidAttribute {
-                        name: "SegmentTemplate@duration",
-                        detail: "duration and SegmentTimeline are mutually exclusive, including inherited values",
-                        byte_offset: template.offsets.duration,
-                    });
+                if level.end_sub_number.is_some() {
+                    end_sub_number = Some(level);
                 }
+                has_k |= level.k.is_some();
+                has_timeline |= !level.timeline.is_empty();
+            }
+            if let Some(template) = end_sub_number
+                && (!has_k || has_timeline)
+            {
+                return Err(DashFormatError::InvalidAttribute {
+                    name: "SegmentTemplate@endSubNumber",
+                    detail: "endSubNumber requires an explicit k and no SegmentTimeline",
+                    byte_offset: template.offsets.end_sub_number,
+                });
+            }
+            if has_timeline && let Some(template) = duration {
+                return Err(DashFormatError::InvalidAttribute {
+                    name: "SegmentTemplate@duration",
+                    detail: "duration and SegmentTimeline are mutually exclusive, including inherited values",
+                    byte_offset: template.offsets.duration,
+                });
             }
             Ok(())
         }
         let period = self.segment_template.as_ref();
-        check([period, None, None])?;
+        if self.adaptation_sets.is_empty() {
+            return check([period, None, None]);
+        }
         for set in &self.adaptation_sets {
             let adaptation = set.segment_template.as_ref();
-            check([period, adaptation, None])?;
+            if set.representations.is_empty() {
+                check([period, adaptation, None])?;
+            }
             for representation in &set.representations {
                 check([period, adaptation, representation.segment_template.as_ref()])?;
             }
