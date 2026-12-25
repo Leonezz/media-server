@@ -311,7 +311,7 @@ impl RtspClientEngine {
         self.phase
     }
 
-    /// Waiting for sink capacity suspends only the peer-inactivity watchdog.
+    /// Waiting for sink capacity suspends peer inactivity and media expansion.
     /// RTCP, session keepalive and pending writes still have real deadlines.
     pub(crate) fn pause_read_idle(&mut self) {
         self.read_idle_since = None;
@@ -473,7 +473,7 @@ impl RtspClientEngine {
         };
 
         for track in &self.tracks {
-            consider(track.deadline());
+            consider(track.deadline(self.read_idle_since.is_some()));
         }
         if let Some(ka) = self.keepalive_deadline {
             consider(ka);

@@ -350,8 +350,13 @@ where
     }
 
     async fn finish_recording(&mut self) -> RtspServerResult<()> {
-        let frames = self.engine.finish_recording();
-        self.publish_ingress(frames).await
+        loop {
+            let (frames, finished) = self.engine.finish_recording();
+            self.publish_ingress(frames).await?;
+            if finished {
+                return Ok(());
+            }
+        }
     }
 
     async fn publish_ingress(&mut self, frames: Vec<MediaFrame>) -> RtspServerResult<()> {

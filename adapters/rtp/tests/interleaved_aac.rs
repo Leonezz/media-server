@@ -264,6 +264,186 @@ fn loss_advances_on_the_rtp_watchdog_and_media_displacement() {
 }
 
 #[test]
+fn a_lost_packet_does_not_turn_the_negotiated_early_window_into_more_loss() {
+    // Only AU 4 is early, so the signalled window is exactly large enough.
+    // Use the variable sizes of eight consecutive 48 kHz AAC-LC samples.
+    let sizes = [757u16, 657, 621, 325, 727, 733, 749, 724];
+    let now = Instant::now();
+    for lost in [false, true] {
+        for eof in [false, true] {
+            let mut ingest = configured_receiver(
+                "1190",
+                "constantDuration=1024;maxDisplacement=3072;de-interleaveBufferSize=727",
+            );
+            let mut got = Vec::new();
+            for (seq, id) in [0u8, 4, 1, 2, 3, 5, 6, 7].into_iter().enumerate() {
+                if lost && id == 1 {
+                    continue;
+                }
+                let size = sizes[usize::from(id)];
+                let mut payload = vec![0, 16];
+                payload.extend_from_slice(&(size << 3).to_be_bytes());
+                payload.resize(4 + usize::from(size), id);
+                let packet = rtp(100 + seq as u16, u32::from(id) * 1024, true, &payload);
+                got.extend(audio(ingest.push_rtp(now, packet).unwrap()));
+            }
+            if !eof {
+                got.extend(audio(
+                    ingest
+                        .poll_watchdog(now + Duration::from_millis(100))
+                        .unwrap(),
+                ));
+            }
+            got.extend(audio(ingest.finish()));
+            let expected: Vec<_> = (0u8..8).filter(|&id| !lost || id != 1).collect();
+            assert_eq!(got.iter().map(|f| f.0).collect::<Vec<_>>(), expected);
+            for (id, ts, packet_ts, pts) in got {
+                assert_eq!(ts, u32::from(id) * 1024);
+                assert_eq!(packet_ts, ts);
+                assert_eq!(pts, u64::from(ts) * 1_000_000_000 / 48_000);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_transport_batch_size_does_not_change_aggregate_delivery() {
+    // A mono AAC-LC silence AU. Even a 200-AU packet fits in 1214 bytes.
+    let packet = |seq: u16| {
+        let (first, n) = if seq == 0 {
+            (0, 1u16)
+        } else {
+            (1 + (u32::from(seq) - 1) * 200, 200)
+        };
+        let mut payload = (16 * n).to_be_bytes().to_vec();
+        payload.extend_from_slice(&[0, 32].repeat(usize::from(n)));
+        payload.extend_from_slice(&[1, 0x18, 0x20, 7].repeat(usize::from(n)));
+        rtp(seq, first * 1024, true, &payload)
+    };
+    let now = Instant::now();
+    for window in ["", ";maxDisplacement=1024;de-interleaveBufferSize=8"] {
+        let sdp = Sdp::parse(&format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n\
+             m=audio 5004 RTP/AVP 98\r\na=rtpmap:98 mpeg4-generic/44100/1\r\n\
+             a=fmtp:98 streamtype=5;profile-level-id=1;mode=AAC-hbr;config=1208;\
+             sizeLength=13;indexLength=3;indexDeltaLength=3;constantDuration=1024{window}\r\n"
+        ))
+        .unwrap();
+        for reordered in [false, true] {
+            let mut ingest = ingest_spec(
+                RtpTrackSpec::select(&sdp.media_description[0])
+                    .unwrap()
+                    .unwrap(),
+            );
+            let mut order: Vec<_> = (1..=42).collect();
+            if reordered {
+                order.rotate_left(1);
+            }
+            let mut got = audio(ingest.push_rtp(now, packet(0)).unwrap());
+            for seq in order {
+                got.extend(audio(ingest.push_rtp(now, packet(seq)).unwrap()));
+            }
+            if reordered {
+                assert_eq!(ingest.poll_timeout(), Some(now));
+                assert_eq!(got.len(), 8201);
+                let mut pending = Vec::new();
+                ingest.visit_pending_packet_timestamps(|ts| pending.push(ts));
+                assert_eq!(pending, [8201 * 1024]);
+                got.extend(audio(ingest.poll_watchdog(now).unwrap()));
+            }
+            assert!(ingest.poll_timeout().is_none());
+            got.extend(audio(ingest.finish()));
+            assert_eq!(got.len(), 8401);
+            for (i, (_, ts, _, _)) in got.into_iter().enumerate() {
+                assert_eq!(ts, i as u32 * 1024);
+            }
+        }
+
+        // A permanent hole can also leave the entire aggregate burst for
+        // EOF. The first finish must not flush the codec ahead of its tail.
+        let mut ingest = ingest_spec(
+            RtpTrackSpec::select(&sdp.media_description[0])
+                .unwrap()
+                .unwrap(),
+        );
+        let mut got = audio(ingest.push_rtp(now, packet(0)).unwrap());
+        for seq in 2..=43 {
+            assert!(audio(ingest.push_rtp(now, packet(seq)).unwrap()).is_empty());
+        }
+        let first = ingest.finish();
+        assert!(first.more);
+        got.extend(audio(first));
+        let tail = ingest.finish();
+        assert!(!tail.more);
+        got.extend(audio(tail));
+        assert_eq!(got.len(), 8401);
+        for (n, (_, ts, _, _)) in [0].into_iter().chain(201..=8600).zip(got) {
+            assert_eq!(ts, n * 1024);
+        }
+        assert!(ingest.finish().frames.is_empty());
+    }
+}
+
+#[test]
+fn a_full_early_window_can_release_before_the_next_ordered_packet() {
+    let mut ingest =
+        receiver("constantDuration=960;maxDisplacement=7864320;de-interleaveBufferSize=8192");
+    let now = Instant::now();
+    let mut got = Vec::new();
+    let mut send = |seq: u16, first: u32, n: u16| {
+        let mut payload = (16 * n).to_be_bytes().to_vec();
+        payload.extend_from_slice(&[0, 8].repeat(usize::from(n)));
+        payload.extend((first..first + u32::from(n)).map(|i| i as u8));
+        got.extend(audio(
+            ingest
+                .push_rtp(now, rtp(seq, first * 960, true, &payload))
+                .unwrap(),
+        ));
+    };
+    send(0, 0, 1);
+    for i in 0..=20u16 {
+        send(
+            i + 1,
+            2 + u32::from(i) * 400,
+            if i == 20 { 192 } else { 400 },
+        );
+    }
+    // The transport releases both together. AU 1 unlocks all 8192 early AUs.
+    send(23, 8194, 1);
+    send(22, 1, 1);
+    assert_eq!(ingest.poll_timeout(), Some(now));
+    got.extend(audio(ingest.finish()));
+    assert_eq!(got.len(), 8195);
+    for (i, (id, ts, _, _)) in got.into_iter().enumerate() {
+        assert_eq!(id, i as u8);
+        assert_eq!(ts, i as u32 * 960);
+    }
+}
+
+#[test]
+fn an_old_loss_cannot_mask_a_later_window_overrun() {
+    let mut ingest =
+        receiver("constantDuration=960;maxDisplacement=2880;de-interleaveBufferSize=1");
+    let now = Instant::now();
+    let packet = |seq, id: u8| rtp(seq, u32::from(id) * 960, true, &[0, 16, 0, 8, id]);
+    let mut got = Vec::new();
+    for (seq, id) in [(0, 0), (1, 4), (3, 2), (4, 3), (5, 5), (6, 6)] {
+        got.extend(ids(ingest.push_rtp(now, packet(seq, id)).unwrap()));
+    }
+    got.extend(ids(ingest.mark_abandoned(now, &[2]).unwrap()));
+    assert_eq!(got, [0, 2, 3, 4, 5, 6]);
+    assert!(ids(ingest.push_rtp(now, packet(7, 8)).unwrap()).is_empty());
+    let out = ingest.push_rtp(now, packet(8, 9)).unwrap();
+    assert!(out.frames.is_empty());
+    assert!(matches!(
+        find_source::<RtpMpeg4Error>(&out.rejected_packets[0].1),
+        Some(RtpMpeg4Error::RtpError(RtpError::ReorderCapacity))
+    ));
+    assert_eq!(ids(ingest.push_rtp(now, packet(9, 7)).unwrap()), [7, 8]);
+    assert!(ingest.finish().frames.is_empty());
+}
+
+#[test]
 fn eof_releases_complete_aus_behind_both_transport_and_media_gaps_once() {
     let mut ingest = receiver(INTERLEAVED);
     let now = Instant::now();

@@ -327,6 +327,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let mut datagram = PendingWrite::default();
         let write_timeout = config.engine.write_timeout;
         let mut tcp_eof = false;
+        let mut udp_drained = false;
         let mut ingest_finished = false;
         let reason = loop {
             if config.session.cancellation.is_cancelled() {
@@ -335,7 +336,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             self.drain_events(media, tap).await?;
             let reading = self.pending.is_none();
             if reading && tcp_eof && !ingest_finished {
-                if let Some((index, is_rtcp, n)) = self.udp.try_receive(&mut udp_scratch)? {
+                if !udp_drained
+                    && let Some((index, is_rtcp, n)) = self.udp.try_receive(&mut udp_scratch)?
+                {
                     self.engine.handle_udp_datagram(
                         now_std(),
                         index,
@@ -346,8 +349,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 } else {
                     // Feed complete tail AUs through the same event and
                     // backpressure path before closing the delivery driver.
-                    self.engine.finish_ingest(now_std(), tap);
-                    ingest_finished = true;
+                    udp_drained = true;
+                    ingest_finished = self.engine.finish_ingest(now_std(), tap);
                 }
                 continue;
             }
