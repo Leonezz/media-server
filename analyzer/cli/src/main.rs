@@ -274,7 +274,9 @@ impl ProbeError {
             | Self::Capture(
                 LiveCaptureError::CertificatePinsUnsupported
                 | LiveCaptureError::HeaderTooLarge { .. }
-                | LiveCaptureError::InvalidCertificatePin { .. },
+                | LiveCaptureError::IceServersUnsupported
+                | LiveCaptureError::InvalidCertificatePin { .. }
+                | LiveCaptureError::InvalidIceServer(_),
             )
             | Self::Analyze(
                 AnalyzerError::InvalidRange(_)

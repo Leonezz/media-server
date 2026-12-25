@@ -32,6 +32,9 @@ srt-client.workspace = true
 srt-proto.workspace = true
 rist-client.workspace = true
 rist-proto.workspace = true
+webrtc-client = { workspace = true, default-features = false }
+webrtc-proto.workspace = true
+rtp-formats.workspace = true
 media-core.workspace = true
 mp4-adapter.workspace = true
 mp4-formats.workspace = true
@@ -50,3 +53,11 @@ tempfile.workspace = true
 client-utils = { workspace = true, features = ["test-support"] }
 analyzer-decode.workspace = true
 moq-proto.workspace = true
+codec-h264.workspace = true
+http-server.workspace = true
+observability.workspace = true
+server-utils.workspace = true
+stream-center = { workspace = true, features = ["test-support"] }
+stream-types.workspace = true
+webrtc-server.workspace = true
+webrtc-signaling = { workspace = true, features = ["test-support"] }

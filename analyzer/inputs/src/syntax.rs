@@ -59,6 +59,7 @@ pub mod targets {
     pub const RTSP_RESPONSE: InspectTarget = InspectTarget::named("RtspResponse");
     pub const RTSP_INTERLEAVED: InspectTarget = InspectTarget::named("RtspInterleaved");
     pub const SDP_SESSION: InspectTarget = InspectTarget::named("SdpSession");
+    pub const TRICKLE_ICE_SDPFRAG: InspectTarget = InspectTarget::named("TrickleIceSdpFrag");
     pub const ISOBMFF_BOX: InspectTarget = InspectTarget::named("IsobmffBox");
     pub const MP4_SAMPLE: InspectTarget = InspectTarget::named("Mp4Sample");
     pub const MPEGTS_PACKET: InspectTarget = InspectTarget::named("MpegTsPacket");
@@ -156,6 +157,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::RTSP_REQUEST
         | crate::targets::RTSP_RESPONSE
         | crate::targets::SDP_SESSION
+        | crate::targets::TRICKLE_ICE_SDPFRAG
         | InspectTarget::RawBytes => SyntaxScope::Container,
         _ => SyntaxScope::Codec,
     };
@@ -166,6 +168,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::RTSP_REQUEST
         | crate::targets::RTSP_RESPONSE
         | crate::targets::SDP_SESSION
+        | crate::targets::TRICKLE_ICE_SDPFRAG
         | crate::targets::HLS_PLAYLIST
         | crate::targets::DASH_MPD
         | crate::targets::STUN_MESSAGE
@@ -203,6 +206,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::RTSP_REQUEST
         | crate::targets::RTSP_RESPONSE
         | crate::targets::SDP_SESSION
+        | crate::targets::TRICKLE_ICE_SDPFRAG
         | crate::targets::HLS_PLAYLIST
         | crate::targets::DASH_MPD => PayloadKind::TextUtf8,
         targets::HTTP_REQUEST | targets::HTTP_RESPONSE => PayloadKind::TextUtf8,
@@ -231,6 +235,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::RTSP_REQUEST | crate::targets::RTSP_RESPONSE => "RTSP",
         crate::targets::RTSP_INTERLEAVED => "RTSP-$",
         crate::targets::SDP_SESSION => "SDP",
+        crate::targets::TRICKLE_ICE_SDPFRAG => "ICE-frag",
         crate::targets::ISOBMFF_BOX => "BMFF",
         crate::targets::MATROSKA_RECORD => "EBML",
         crate::targets::MATROSKA_SAMPLE | crate::targets::MP4_SAMPLE => "Sample",

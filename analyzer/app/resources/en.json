@@ -416,6 +416,8 @@
   "capture_failed": "Cannot receive data. Check the live URL and server status.",
   "capture_fragment": "Missing moof. Open a regular MP4 locally or use an fMP4 stream.",
   "capture_host": "Cannot resolve hostname",
+  "capture_ice_invalid": "Invalid ICE server URI",
+  "capture_ice_unsupported": "Only WHEP capture accepts ICE servers",
   "capture_indexing": "Could not index the capture. Earlier records remain available.",
   "capture_init": "Missing moov. Open an HLS or DASH manifest, or select the local initialization segment and media fragments together.",
   "capture_limit": "Capture limit reached",

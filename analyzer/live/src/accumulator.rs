@@ -29,6 +29,43 @@ use media_core::MediaFrame as StreamMediaFrame;
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use yams_diagnostics::{ContextError, Diagnostic, FailureCount, frame, log_failure};
 
+fn summarize_rtcp(direction: TapDir, payload: &[u8]) -> String {
+    use rtp_formats::rtcp::{
+        RtcpPacket,
+        compound_packet::{RtcpCompoundPacket, RtcpValidationMode},
+        feedback::RtcpFeedbackPacket,
+    };
+    let dir = match direction {
+        TapDir::Tx => "Tx",
+        TapDir::Rx => "Rx",
+    };
+    let Ok(compound) =
+        RtcpCompoundPacket::decode_exact_with_mode(payload, RtcpValidationMode::ReducedSize)
+    else {
+        return format!("RTCP {dir} Compound ({}B)", payload.len());
+    };
+    let mut labels = Vec::with_capacity(compound.packets().len());
+    for pkt in compound.packets() {
+        let label = match pkt {
+            RtcpPacket::SenderReport(_) => "SR",
+            RtcpPacket::ReceiverReport(_) => "RR",
+            RtcpPacket::SourceDescription(_) => "SDES",
+            RtcpPacket::Bye(_) => "BYE",
+            RtcpPacket::App(_) => "APP",
+            RtcpPacket::TransportFeedback(fb) | RtcpPacket::PayloadFeedback(fb) => match fb {
+                RtcpFeedbackPacket::Nack(_) => "NACK",
+                RtcpFeedbackPacket::Twcc(_) => "TWCC",
+                RtcpFeedbackPacket::Pli(_) => "PLI",
+                RtcpFeedbackPacket::Fir(_) => "FIR",
+                RtcpFeedbackPacket::Remb(_) => "REMB",
+                RtcpFeedbackPacket::Unknown { .. } => "FB",
+            },
+        };
+        labels.push(label);
+    }
+    format!("RTCP {dir} [{}] ({}B)", labels.join("+"), payload.len())
+}
+
 /// The sink and the wire tap can publish in either order. Session-local IDs refer to
 /// different address spaces, and one packet can be shared by several media frames.
 #[derive(Default)]
@@ -1003,21 +1040,23 @@ impl LiveSessionAccumulator {
                         seq,
                         marker,
                         ssrc,
+                        is_rtx,
                         ..
                     } => (
                         format!("RTP({ssrc:08x})"),
                         Some(seq as u32),
                         analyzer_inputs::targets::RTP_PACKET,
                         format!(
-                            "RTP PT={payload_type} seq={seq}{}",
-                            if marker { " [M]" } else { "" }
+                            "RTP PT={payload_type} seq={seq}{}{}",
+                            if marker { " [M]" } else { "" },
+                            if is_rtx { " [RTX]" } else { "" }
                         ),
                     ),
                     TapTransportKind::Rtcp { .. } => (
                         "RTCP".to_owned(),
                         None,
                         analyzer_inputs::targets::RTCP_COMPOUND,
-                        format!("RTCP Compound ({}B)", payload.len()),
+                        summarize_rtcp(direction, &payload),
                     ),
                     TapTransportKind::RtmpChunk {
                         msg_type_id,
@@ -1126,6 +1165,26 @@ impl LiveSessionAccumulator {
                 pending.source = source;
                 self.resolve_frame(frame_seq);
             }
+            TapEvent::Qos(TapQosEvent::RtxRecovered {
+                media_ssrc,
+                rtx_seq,
+                recovered_seq,
+            }) => {
+                let index = self.draft.transport.len();
+                self.draft.transport.push(TransportEvent {
+                    id: TransportId(index as u32),
+                    index,
+                    timestamp_us: ts_us,
+                    direction: "Rx".to_owned(),
+                    protocol: "RTX".to_owned(),
+                    summary: format!(
+                        "RTX recovered ssrc={media_ssrc:08x} seq={recovered_seq} via rtx_seq={rtx_seq}"
+                    ),
+                    byte_range: 0..0,
+                    inspect_target: InspectTarget::RawBytes,
+                    wire: None,
+                });
+            }
             TapEvent::Qos(_) => {}
         }
     }
@@ -1201,10 +1260,21 @@ impl LiveSessionAccumulator {
                 format!("ICE check {local_cand} <-> {remote_cand}"),
                 None,
             ),
-            TapHandshakeEvent::DtlsEstablished { srtp_profile, .. } => (
+            TapHandshakeEvent::DtlsEstablished {
+                protocol_version,
+                srtp_profile,
+                peer_fingerprint,
+                peer_cert_len,
+                ..
+            } => (
                 "DTLS".to_owned(),
                 "HANDSHAKE".to_owned(),
-                format!("DTLS-SRTP ({srtp_profile})"),
+                match peer_cert_len {
+                    Some(len) => format!(
+                        "{protocol_version} ({srtp_profile}) fp={peer_fingerprint} cert={len}B"
+                    ),
+                    None => format!("{protocol_version} ({srtp_profile}) fp={peer_fingerprint}"),
+                },
                 None,
             ),
             TapHandshakeEvent::QuicEstablished {
@@ -1764,12 +1834,18 @@ impl LiveSessionAccumulator {
                 sdp_text,
             } => {
                 let b = Bytes::copy_from_slice(sdp_text.as_bytes());
+                let is_frag = kind.contains("sdpfrag") || kind.contains("ice-restart");
+                let target = if is_frag {
+                    analyzer_inputs::targets::TRICKLE_ICE_SDPFRAG
+                } else {
+                    analyzer_inputs::targets::SDP_SESSION
+                };
                 (
-                    "SDP".to_owned(),
+                    if is_frag { "ICE-FRAG" } else { "SDP" }.to_owned(),
                     format!("{direction:?}"),
                     format!("SDP ({kind})"),
                     Some(b),
-                    analyzer_inputs::targets::SDP_SESSION,
+                    target,
                     SignalingEvidence::Metadata,
                 )
             }

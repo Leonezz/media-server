@@ -136,8 +136,10 @@ pub enum TapHandshakeEvent {
         nominated: bool,
     },
     DtlsEstablished {
+        protocol_version: &'static str,
         srtp_profile: String,
         peer_fingerprint: String,
+        peer_cert_len: Option<usize>,
         srtp_keying_material: Option<Vec<u8>>,
     },
     QuicEstablished {
@@ -549,6 +551,7 @@ impl TapEvent {
                     srtp_profile,
                     peer_fingerprint,
                     srtp_keying_material,
+                    ..
                 } => {
                     srtp_profile.len()
                         + peer_fingerprint.len()
@@ -614,8 +617,10 @@ impl WireTap for BoundedTap {
 #[test]
 fn bounded_capture_preserves_prefix_and_gates_key_material() {
     let event = TapEvent::Handshake(TapHandshakeEvent::DtlsEstablished {
+        protocol_version: "DTLS 1.2",
         srtp_profile: "profile".into(),
         peer_fingerprint: "peer".into(),
+        peer_cert_len: None,
         srtp_keying_material: Some(vec![1, 2, 3]),
     });
     let (mut tap, mut rx) =

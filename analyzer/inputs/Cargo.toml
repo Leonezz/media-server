@@ -58,3 +58,4 @@ stun-formats.workspace = true
 turn-formats.workspace = true
 srt-formats.workspace = true
 rist-formats.workspace = true
+webrtc-formats.workspace = true

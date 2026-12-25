@@ -65,6 +65,11 @@ pub enum LiveCaptureError {
     CertificatePinsUnsupported,
     #[error("Certificate pin #{index} must contain exactly 64 hexadecimal digits")]
     InvalidCertificatePin { index: usize },
+    #[error("ICE servers are supported only for WHEP capture")]
+    IceServersUnsupported,
+    #[context]
+    #[error("ICE server URI is invalid")]
+    InvalidIceServer,
     #[context]
     #[error("capture control queue full")]
     ControlFull,
@@ -78,13 +83,13 @@ pub enum LiveCaptureError {
     #[error("timed out waiting for capture to stop")]
     StopTimeout,
     #[error(
-        "HTTP/HTTPS URLs require an explicit protocol (HTTP-FLV, HTTP-fMP4, HTTP-TS, HLS, DASH, or MoQ for HTTPS)"
+        "HTTP/HTTPS URLs require an explicit protocol (HTTP-FLV, HTTP-fMP4, HTTP-TS, HLS, DASH, WHEP, or MoQ for HTTPS)"
     )]
     ProtocolRequired,
     #[error("{} does not match the URL scheme", .protocol.label())]
     ProtocolSchemeMismatch { protocol: LiveProtocol },
     #[error(
-        "unsupported protocol scheme (supported: HTTP-FLV, HTTP-fMP4, HTTP-TS, HLS, DASH, RTMP, RTSP, MoQ, SRT, RIST)"
+        "unsupported protocol scheme (supported: HTTP-FLV, HTTP-fMP4, HTTP-TS, HLS, DASH, WHEP, RTMP, RTSP, MoQ, SRT, RIST)"
     )]
     UnsupportedScheme,
     #[error("{}", .0.issue())]
@@ -104,6 +109,8 @@ impl Diagnostic for LiveCaptureError {
             Self::InvalidCertificatePin { index } => {
                 reason!("capture.invalid_certificate_pin", index = *index)
             }
+            Self::IceServersUnsupported => reason!("capture.ice_unsupported"),
+            Self::InvalidIceServer(source) => source.diagnostic_or("capture.invalid_ice_server"),
             Self::ControlFull(_) => reason!("capture.control_full"),
             Self::ControlClosed(_) => reason!("capture.control_closed"),
             Self::Indexing(error) => error.diagnostic_or("capture.indexing"),
@@ -178,6 +185,9 @@ pub enum CaptureFailure {
     #[context]
     #[error("RIST capture failed")]
     Rist,
+    #[context]
+    #[error("WHEP capture failed")]
+    Whep,
 }
 
 impl Diagnostic for CaptureFailure {
@@ -207,7 +217,8 @@ impl Diagnostic for CaptureFailure {
             | Self::Rtsp(source)
             | Self::Moq(source)
             | Self::Srt(source)
-            | Self::Rist(source) => source.diagnostic_or("capture.pull"),
+            | Self::Rist(source)
+            | Self::Whep(source) => source.diagnostic_or("capture.pull"),
         })
     }
 }
@@ -250,12 +261,16 @@ impl CaptureFailure {
             | "client.timeout"
             | "rtmp.read_idle"
             | "rtmp.write_stall"
-            | "rtsp.write_stall" => Issue::Timeout,
+            | "rtsp.write_stall"
+            | "webrtc.timeout"
+            | "webrtc.ice_timeout" => Issue::Timeout,
             "io.connection_refused" => Issue::Refused,
             "http.auth_challenge" | "rtsp.authentication" => Issue::Authentication,
-            "client.tls" | "client.system_roots_empty" | "moq.tls" | "moq.quic_config" => {
-                Issue::Tls
-            }
+            "client.tls"
+            | "client.system_roots_empty"
+            | "moq.tls"
+            | "moq.quic_config"
+            | "webrtc.dtls" => Issue::Tls,
             "moq.transport" | "moq.peer_transport" => reason
                 .fields()
                 .iter()

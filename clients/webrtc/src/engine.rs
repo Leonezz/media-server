@@ -438,8 +438,10 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 );
             }
             TransportEvent::Established {
+                protocol_version,
                 profile,
                 peer_fingerprint,
+                peer_cert_len,
                 keying_material,
             } => {
                 if T::ENABLED {
@@ -448,8 +450,10 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     self.tap.on_event(
                         now,
                         TapEvent::Handshake(TapHandshakeEvent::DtlsEstablished {
+                            protocol_version,
                             srtp_profile: srtp_profile_name(profile).to_owned(),
                             peer_fingerprint: peer_fingerprint.to_owned(),
+                            peer_cert_len,
                             srtp_keying_material,
                         }),
                     );

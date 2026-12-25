@@ -416,6 +416,8 @@
   "capture_failed": "接收失败，请检查直播地址和服务器状态",
   "capture_fragment": "缺少 moof，请在本地打开普通 MP4 或使用 fMP4 流",
   "capture_host": "无法解析主机名",
+  "capture_ice_invalid": "ICE 服务器地址无效",
+  "capture_ice_unsupported": "仅 WHEP 采集支持指定 ICE 服务器",
   "capture_indexing": "直播索引失败，已保留此前的记录。",
   "capture_init": "缺少 moov，请打开 HLS/DASH 清单或同时选择本地初始化段与媒体分片",
   "capture_limit": "已达采集上限",

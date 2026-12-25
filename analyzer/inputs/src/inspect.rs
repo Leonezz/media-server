@@ -227,6 +227,9 @@ fn inspect_builtin(
         crate::targets::RTSP_REQUEST => inspect_text_bytes::<RtspRequest>(&slice),
         crate::targets::RTSP_RESPONSE => inspect_text_bytes::<RtspResponse>(&slice),
         crate::targets::SDP_SESSION => inspect_text_bytes::<Sdp>(&slice),
+        crate::targets::TRICKLE_ICE_SDPFRAG => {
+            inspect_text_bytes::<webrtc_formats::sdp_extension::rfc8840::TrickleIceSdpFrag>(&slice)
+        }
         crate::targets::ISOBMFF_BOX => mp4::inspect_box(session, &backing, &slice),
         crate::targets::OGG_PAGE => {
             from_report(&slice, ogg_formats::Page::inspect_bytes(slice.clone()))

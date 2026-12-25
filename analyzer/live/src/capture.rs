@@ -203,6 +203,8 @@ pub struct CaptureOptions {
     /// Explicit SHA-256 leaf certificate pins for this MoQ connection only.
     /// Empty uses the normal system trust roots.
     pub moq_cert_sha256: Vec<String>,
+    /// Optional STUN/TURN server URIs for WHEP capture only.
+    pub ice_servers: Vec<String>,
 }
 
 enum Input {
@@ -287,6 +289,7 @@ impl Input {
                     TapHandshakeEvent::TlsEstablished { peer_certs_der, .. } => {
                         peer_certs_der.iter().map(|c| c.len()).sum()
                     }
+                    TapHandshakeEvent::DtlsEstablished { .. } => 0,
                     _ => 0,
                 },
                 1,
@@ -467,7 +470,7 @@ impl WireTap for CaptureWriter {
     fn on_event(&mut self, now: Instant, event: TapEvent) {
         // In a reconstructed FLV, the core's container index establishes exact
         // tag/frame links. Other clients need the separate correlation events.
-        if matches!(&event, TapEvent::Qos(qos) if self.0.format == analyzer_inputs::formats::FLV || !matches!(qos, TapQosEvent::FrameLineage { .. }))
+        if matches!(&event, TapEvent::Qos(qos) if self.0.format == analyzer_inputs::formats::FLV || !matches!(qos, TapQosEvent::FrameLineage { .. } | TapQosEvent::RtxRecovered { .. }))
         {
             return;
         }
@@ -741,6 +744,7 @@ impl LiveCaptureHandle {
             return Err(LiveCaptureError::MissingHost);
         }
         let moq_verification = drivers::moq_verification(protocol, options.moq_cert_sha256)?;
+        let ice_servers = drivers::ice_servers(protocol, options.ice_servers)?;
         let display_name = redact_url_for_debug(&parsed_url);
         let start = (driver.prepare)(url, parsed_url)?;
         let accumulator = LiveSessionAccumulator::new(display_name.clone(), format);
@@ -772,6 +776,7 @@ impl LiveCaptureHandle {
         let worker = rt.spawn(start(Pull {
             strip: options.strip_transport,
             moq_verification,
+            ice_servers,
             feed: feed.clone(),
             control_rx,
         }));
@@ -1549,7 +1554,8 @@ mod tests {
                     analyzer_inputs::protocols::HTTP_FMP4,
                     analyzer_inputs::protocols::HTTP_TS,
                     analyzer_inputs::protocols::HLS,
-                    analyzer_inputs::protocols::DASH
+                    analyzer_inputs::protocols::DASH,
+                    analyzer_inputs::protocols::WHEP
                 ]
             }
         );
@@ -1564,7 +1570,8 @@ mod tests {
                     analyzer_inputs::protocols::HTTP_FMP4,
                     analyzer_inputs::protocols::HTTP_TS,
                     analyzer_inputs::protocols::HLS,
-                    analyzer_inputs::protocols::DASH
+                    analyzer_inputs::protocols::DASH,
+                    analyzer_inputs::protocols::WHEP
                 ]
             }
         );
@@ -1596,7 +1603,24 @@ mod tests {
                     analyzer_inputs::protocols::HTTP_FMP4,
                     analyzer_inputs::protocols::HTTP_TS,
                     analyzer_inputs::protocols::HLS,
-                    analyzer_inputs::protocols::DASH
+                    analyzer_inputs::protocols::DASH,
+                    analyzer_inputs::protocols::WHEP
+                ]
+            }
+        );
+        assert_eq!(
+            resolve_url_for_ui(
+                "http://example.org/whep/live",
+                Some(analyzer_inputs::protocols::WHEP)
+            ),
+            LiveUrlResolution::Ready {
+                protocol: analyzer_inputs::protocols::WHEP,
+                http_choices: vec![
+                    analyzer_inputs::protocols::HTTP_FLV,
+                    analyzer_inputs::protocols::HTTP_FMP4,
+                    analyzer_inputs::protocols::HLS,
+                    analyzer_inputs::protocols::DASH,
+                    analyzer_inputs::protocols::WHEP
                 ]
             }
         );
@@ -1609,6 +1633,7 @@ mod tests {
                     analyzer_inputs::protocols::HTTP_TS,
                     analyzer_inputs::protocols::HLS,
                     analyzer_inputs::protocols::DASH,
+                    analyzer_inputs::protocols::WHEP,
                     analyzer_inputs::protocols::MOQ
                 ]
             }
@@ -1626,6 +1651,7 @@ mod tests {
                     analyzer_inputs::protocols::HTTP_TS,
                     analyzer_inputs::protocols::HLS,
                     analyzer_inputs::protocols::DASH,
+                    analyzer_inputs::protocols::WHEP,
                     analyzer_inputs::protocols::MOQ
                 ]
             }
