@@ -60,12 +60,11 @@ enum ActiveRtspRole {
         selected_layer: Option<String>,
         description: AuthorizedRequest<DescribeIntent>,
         source: Option<SourceLease>,
-        multicast: Option<MulticastMemberLease>,
+        multicast: Vec<MulticastMemberLease>,
     },
     Playing(LiveSubscription),
-    /// Holds the group lease alive for RAII member release on TEARDOWN or drop.
-    #[allow(dead_code)]
-    PlayingMulticast(MulticastMemberLease),
+    /// Holds group leases alive for RAII member release and watches upstream close.
+    PlayingMulticast(Vec<MulticastMemberLease>),
 }
 
 // A control deadline or server shutdown can interrupt TEARDOWN or rollback
@@ -481,8 +480,26 @@ async fn poll_role_channel(
             Some(ctrl) => RolePollOutcome::PublisherControl(ctrl),
             None => RolePollOutcome::PublicationEnded,
         },
+        ActiveRtspRole::PlayingMulticast(leases) if !leases.is_empty() => {
+            wait_any_multicast_closed(leases).await;
+            RolePollOutcome::PlayBatch(0)
+        }
         _ => std::future::pending().await,
     })
+}
+
+async fn wait_any_multicast_closed(leases: &mut [MulticastMemberLease]) {
+    std::future::poll_fn(|cx| {
+        for lease in leases.iter_mut() {
+            let fut = lease.wait_closed();
+            tokio::pin!(fut);
+            if fut.poll(cx).is_ready() {
+                return std::task::Poll::Ready(());
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await;
 }
 
 async fn sleep_until_opt(deadline: Option<Instant>) {

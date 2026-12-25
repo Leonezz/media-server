@@ -33,8 +33,18 @@ mod tests {
 
     struct TestGb35114Verifier;
     impl Gb35114Verifier for TestGb35114Verifier {
-        fn verify_auth(&self, _device_id: &str, auth: &SipAuthHeader) -> bool {
-            auth.signature.as_deref() == Some("valid-sm2-sig")
+        fn verify_auth(
+            &self,
+            _device_id: &str,
+            method: &str,
+            _body: &str,
+            issued_nonce: &str,
+            auth: &SipAuthHeader,
+        ) -> bool {
+            method == "REGISTER"
+                && !issued_nonce.is_empty()
+                && auth.nonce.as_deref() == Some(issued_nonce)
+                && auth.signature.as_deref() == Some("valid-sm2-sig")
         }
     }
 
@@ -115,6 +125,7 @@ mod tests {
             // INVITE -> 200 OK -> ACK -> StartMedia -> BYE
             let (dlg, inv) = srv
                 .start_live_invite(
+                    now,
                     &dev_id,
                     &ch_id,
                     "127.0.0.1",
@@ -171,24 +182,193 @@ mod tests {
         .unwrap();
         let bad = SipAuthHeader::parse(&bad_hdr).unwrap();
         assert!(
-            mgr.verify(now, "REGISTER", "34020000001320000001", "right", &bad)
+            mgr.verify(now, "REGISTER", "", "34020000001320000001", "right", &bad)
                 .is_err()
         );
 
-        let gb_ok =
-            SipAuthHeader::parse("Capability algorithm=SM2, signature=\"valid-sm2-sig\"").unwrap();
+        // Replay protection: valid qop=auth succeeds at nc=00000001, rejects duplicate nc, accepts nc=00000002.
+        let ok1 = SipAuthHeader::parse(
+            &build_digest_authorization(
+                &ch,
+                "34020000001320000001",
+                "right",
+                "REGISTER",
+                "sip:3402000000",
+                "00000001",
+                "abc",
+            )
+            .unwrap(),
+        )
+        .unwrap();
         assert!(
-            mgr.verify(now, "REGISTER", "34020000001320000001", "right", &gb_ok)
+            mgr.verify(now, "REGISTER", "", "34020000001320000001", "right", &ok1)
                 .is_ok()
         );
+        assert!(
+            mgr.verify(now, "REGISTER", "", "34020000001320000001", "right", &ok1)
+                .is_err()
+        );
 
-        let gb_bad = SipAuthHeader::parse("Capability algorithm=SM2, signature=\"bad\"").unwrap();
+        // Expired nonce returns NonceExpired so server sends stale=true.
+        let expired_now = now + Duration::from_secs(11);
         assert!(matches!(
-            mgr.verify(now, "REGISTER", "34020000001320000001", "right", &gb_bad),
+            mgr.verify(
+                expired_now,
+                "REGISTER",
+                "",
+                "34020000001320000001",
+                "right",
+                &ok1
+            ),
+            Err(SipProtoError::NonceExpired)
+        ));
+
+        let gb_ch = SipAuthHeader::parse(&mgr.issue_challenge(now, false)).unwrap();
+        let gb_nonce = gb_ch.nonce.as_deref().unwrap();
+        let gb_ok = SipAuthHeader::parse(&format!(
+            "Capability algorithm=SM2, nonce=\"{gb_nonce}\", signature=\"valid-sm2-sig\""
+        ))
+        .unwrap();
+        assert!(
+            mgr.verify(now, "REGISTER", "", "34020000001320000001", "right", &gb_ok)
+                .is_ok()
+        );
+        // Single-use GB 35114 nonce replay must be rejected.
+        assert!(matches!(
+            mgr.verify(now, "REGISTER", "", "34020000001320000001", "right", &gb_ok),
+            Err(SipProtoError::AuthFailed { .. })
+        ));
+
+        let gb_ch2 = SipAuthHeader::parse(&mgr.issue_challenge(now, false)).unwrap();
+        let gb_bad = SipAuthHeader::parse(&format!(
+            "Capability algorithm=SM2, nonce=\"{}\", signature=\"bad\"",
+            gb_ch2.nonce.as_deref().unwrap()
+        ))
+        .unwrap();
+        assert!(matches!(
+            mgr.verify(
+                now,
+                "REGISTER",
+                "",
+                "34020000001320000001",
+                "right",
+                &gb_bad
+            ),
             Err(SipProtoError::Gb35114Rejected)
         ));
 
         // Suppress unused warning on SipMessage/SipMethod in test module scope.
         let _ = (SipMessage::response(200, "OK"), SipMethod::Register);
+    }
+
+    #[test]
+    fn rejects_spoofed_keepalive_catalog_bye_and_caps_ssrc_to_10_digits() {
+        let now = Instant::now();
+        let srv_id = GbDeviceId::try_new("34020000002000000001").unwrap();
+        let dev_id = GbDeviceId::try_new("34020000001180000001").unwrap();
+        let ch_id = GbDeviceId::try_new("34020000001320000001").unwrap();
+        let mut srv_cfg =
+            Gb28181ServerEngineConfig::new(srv_id.clone(), "3402000000", "127.0.0.1", 5060);
+        srv_cfg.invite_timeout = Duration::from_secs(5);
+        let mut srv = Gb28181ServerEngine::new(srv_cfg);
+        let mut dev = Gb28181DeviceEngine::new(Gb28181DeviceConfig {
+            device_id: dev_id.clone(),
+            channel_id: ch_id.clone(),
+            password: String::new(),
+            server_id: srv_id,
+            server_domain: "3402000000".to_owned(),
+            local_host: "127.0.0.1".to_owned(),
+            local_port: 5061,
+            transport: "UDP".to_owned(),
+            expires_secs: 3600,
+            keepalive_interval: Duration::from_secs(30),
+            manufacturer: "YAMS".to_owned(),
+            model: "Cam".to_owned(),
+        });
+        let real_peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
+        let evil_peer: SocketAddr = "127.0.0.1:6666".parse().unwrap();
+
+        // Register device.
+        let reg = dev.build_register(None, None).unwrap();
+        srv.handle_message(now, real_peer, "UDP", reg).unwrap();
+        assert_eq!(srv.device(&dev_id).unwrap().contact_addr, real_peer);
+
+        // Spoofed keepalive from evil_peer must not mutate contact_addr or emit Keepalive.
+        let ka = dev.build_keepalive().unwrap();
+        let evs = srv.handle_message(now, evil_peer, "UDP", ka).unwrap();
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, Gb28181ServerEvent::Keepalive { .. }))
+        );
+        assert_eq!(srv.device(&dev_id).unwrap().contact_addr, real_peer);
+
+        // Unregistered catalog response must not emit CatalogUpdated.
+        let cat_msg = SipMessage::request(
+            SipMethod::Message,
+            sip_formats::SipUri::parse("sip:34020000002000000001@127.0.0.1:5060").unwrap(),
+        )
+        .with_header("Via", "SIP/2.0/UDP 127.0.0.1:6666;branch=z9hG4bK-x")
+        .with_header("From", "<sip:34020000009990000001@3402000000>;tag=1")
+        .with_header("To", "<sip:34020000002000000001@3402000000>")
+        .with_header("Call-ID", "c-unreg")
+        .with_header("CSeq", "1 MESSAGE")
+        .with_body(
+            "Application/MANSCDP+xml",
+            "<Response><CmdType>Catalog</CmdType><SN>1</SN><DeviceID>34020000009990000001</DeviceID><SumNum>0</SumNum><DeviceList Num=\"0\"></DeviceList></Response>",
+        );
+        let cat_evs = srv.handle_message(now, evil_peer, "UDP", cat_msg).unwrap();
+        assert!(
+            !cat_evs
+                .iter()
+                .any(|e| matches!(e, Gb28181ServerEvent::CatalogUpdated { .. }))
+        );
+
+        // Start invite, test spoofed BYE rejection, TcpActive passive handshake, and invite timeout.
+        let (dlg, inv) = srv
+            .start_live_invite(
+                now,
+                &dev_id,
+                &ch_id,
+                "127.0.0.1",
+                9,
+                GbMediaTransport::TcpActive,
+            )
+            .unwrap();
+        assert_eq!(dlg.ssrc.len(), 10);
+        let spoof_bye = SipMessage::request(
+            SipMethod::Bye,
+            sip_formats::SipUri::parse("sip:34020000002000000001@127.0.0.1:5060").unwrap(),
+        )
+        .with_header("Via", "SIP/2.0/UDP 127.0.0.1:6666;branch=z9hG4bK-b")
+        .with_header("From", "<sip:34020000001320000001@3402000000>;tag=wrong")
+        .with_header(
+            "To",
+            format!("<sip:34020000002000000001@3402000000>;tag={}", dlg.from_tag),
+        )
+        .with_header("Call-ID", dlg.call_id.clone())
+        .with_header("CSeq", "99 BYE");
+        let bye_evs = srv
+            .handle_message(now, evil_peer, "UDP", spoof_bye)
+            .unwrap();
+        assert!(
+            !bye_evs
+                .iter()
+                .any(|e| matches!(e, Gb28181ServerEvent::MediaDialogClosed { .. }))
+        );
+        assert!(srv.dialog(&dlg.call_id).is_some());
+
+        // Verify TcpActive device requests BindPassiveListener and completes with passive port.
+        let dev_evs = dev.handle_message(inv.message).unwrap();
+        assert!(matches!(
+            dev_evs[0],
+            Gb28181DeviceEvent::BindPassiveListener { .. }
+        ));
+        let ok_msg = dev.complete_passive_invite(&dlg.call_id, 41_234).unwrap();
+        assert!(ok_msg.body.contains("a=setup:passive"));
+        assert!(ok_msg.body.contains("m=video 41234 TCP/RTP/AVP 96"));
+
+        // Unestablished invite times out in poll_timeouts.
+        let closed = srv.poll_timeouts(now + Duration::from_secs(6));
+        assert!(closed.iter().any(|e| matches!(e, Gb28181ServerEvent::MediaDialogClosed { call_id, .. } if call_id == &dlg.call_id)));
     }
 }

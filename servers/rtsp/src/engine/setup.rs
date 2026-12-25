@@ -228,6 +228,16 @@ impl RtspServerEngine {
             ));
         }
 
+        // Forbid mixing unicast and multicast SETUP within one RTSP session.
+        if self
+            .tracks
+            .iter()
+            .any(|t| t.shared_multicast != is_multicast)
+        {
+            return Err(RtspServerError::SetupRejected(
+                RtspStatus::MethodNotValidInThisState,
+            ));
+        }
         let media_is_savp = is_record && media_sdp.media_line.protocol.is_savp();
         if media_is_savp && !profile.is_savp() {
             return Err(RtspServerError::SetupRejected(
@@ -274,35 +284,14 @@ impl<'a> RtspSetupPlan<'a> {
         &self.control_uri
     }
 
-    /// Collect all multicast-eligible audio/video track specs from the active presentation SDP.
-    pub(crate) fn multicast_track_specs(
-        &self,
-    ) -> RtspServerResult<Vec<crate::multicast::MulticastTrackSpec>> {
-        let Some(presentation) = &self.engine.presentation else {
-            return Err(RtspServerError::SetupRejected(RtspStatus::NotAcceptable));
-        };
-        let mut out = Vec::new();
-        for media in &presentation.sdp.media_description {
-            if !matches!(
-                media.media_line.media_type,
-                SDPMediaType::Audio | SDPMediaType::Video
-            ) {
-                continue;
-            }
-            let Some(control) = extract_media_control(media) else {
-                continue;
-            };
-            let Some(spec) = RtpTrackSpec::select(media)? else {
-                continue;
-            };
-            out.push(crate::multicast::MulticastTrackSpec {
-                control_uri: control.url_to_str().to_owned(),
-                media_type: media.media_line.media_type.clone(),
-                rtpmap: spec.map,
-                fmtp: spec.fmtp,
-            });
+    /// Build the single multicast track spec corresponding to this `SETUP` request.
+    pub(crate) fn multicast_track_spec(&self) -> crate::multicast::MulticastTrackSpec {
+        crate::multicast::MulticastTrackSpec {
+            control_uri: self.control_uri.clone(),
+            media_type: self.media_sdp.media_line.media_type.clone(),
+            rtpmap: self.rtpmap.clone(),
+            fmtp: self.fmtp.clone(),
         }
-        Ok(out)
     }
 
     /// Stage a multicast `SETUP` response backed by the shared [`crate::multicast::MulticastBroadcaster`].
@@ -323,7 +312,7 @@ impl<'a> RtspSetupPlan<'a> {
         server_transport.client_port = None;
         server_transport.interleaved = None;
 
-        let track = RtspTrackState::new(
+        let track = RtspTrackState::new_multicast(
             &self,
             &server_transport,
             self.engine.anchor.reanchor_at(now),

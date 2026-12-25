@@ -49,6 +49,8 @@ pub enum RtspServerError {
     InvalidMediaDescription(String),
     #[error("invalid transport: {0}")]
     InvalidTransport(String),
+    #[error("RTSP multicast policy denied: {0}")]
+    MulticastPolicyDenied(&'static str),
     #[error("rtp packetize failed: {0}")]
     RtpPacketizeFailed(#[from] RtpError),
     #[error("RTSP control lookahead exceeded {limit_bytes} bytes")]
@@ -100,6 +102,9 @@ impl RtspServerError {
             Self::RtpAdapter(e) => e.diagnostic_or("rtsp.rtp_adapter"),
             Self::InvalidRequest(_) => reason!("rtsp.invalid_request"),
             Self::InvalidTransport(_) => reason!("rtsp.invalid_transport"),
+            Self::MulticastPolicyDenied(detail) => {
+                reason!("rtsp.multicast_denied", detail = *detail)
+            }
             Self::RtpPacketizeFailed(e) => e.diagnostic_or("rtsp.packetize"),
             Self::PipelineLimit { limit_bytes } => {
                 reason!("rtsp.pipeline_limit", limit_bytes = *limit_bytes)

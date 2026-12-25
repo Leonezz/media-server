@@ -19,6 +19,8 @@ use crate::{
 };
 
 pub const MAX_REGISTERED_DEVICES: usize = 1024;
+pub const MAX_CATALOG_ITEMS: usize = 512;
+pub const DEFAULT_INVITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct Gb28181ServerEngineConfig {
@@ -31,6 +33,7 @@ pub struct Gb28181ServerEngineConfig {
     pub digest_algorithm: DigestAlgorithm,
     pub nonce_ttl: Duration,
     pub keepalive_timeout: Duration,
+    pub invite_timeout: Duration,
     pub gb35114_verifier: Option<Arc<dyn Gb35114Verifier>>,
 }
 
@@ -68,6 +71,7 @@ impl Gb28181ServerEngineConfig {
             digest_algorithm: DigestAlgorithm::Md5,
             nonce_ttl: Duration::from_secs(60),
             keepalive_timeout: Duration::from_secs(60),
+            invite_timeout: DEFAULT_INVITE_TIMEOUT,
             gb35114_verifier: None,
         }
     }
@@ -96,6 +100,7 @@ pub struct ActiveInviteDialog {
     pub invite_cseq: u32,
     pub ssrc: String,
     pub media_transport: GbMediaTransport,
+    pub created_at: Instant,
     pub established: bool,
     pub remote_sdp: Option<Gb28181Sdp>,
 }
@@ -246,11 +251,16 @@ impl Gb28181ServerEngine {
                     })]);
                 }
                 Some(auth) => {
-                    if let Err(err) =
-                        self.digest
-                            .verify(now, "REGISTER", device_id.as_str(), password, &auth)
-                    {
-                        let challenge = self.digest.issue_challenge(now, false);
+                    if let Err(err) = self.digest.verify(
+                        now,
+                        "REGISTER",
+                        &msg.body,
+                        device_id.as_str(),
+                        password,
+                        &auth,
+                    ) {
+                        let stale = matches!(err, SipProtoError::NonceExpired);
+                        let challenge = self.digest.issue_challenge(now, stale);
                         let status = if matches!(err, SipProtoError::Gb35114Rejected) {
                             403
                         } else {
@@ -288,6 +298,21 @@ impl Gb28181ServerEngine {
 
         if expires_secs == 0 {
             self.devices.remove(&device_id);
+            let stale_calls: Vec<String> = self
+                .dialogs
+                .iter()
+                .filter(|(_, d)| d.device_id == device_id)
+                .map(|(cid, _)| cid.clone())
+                .collect();
+            for cid in stale_calls {
+                if let Some(dlg) = self.dialogs.remove(&cid) {
+                    events.push(Gb28181ServerEvent::MediaDialogClosed {
+                        call_id: dlg.call_id,
+                        device_id: dlg.device_id,
+                        channel_id: dlg.channel_id,
+                    });
+                }
+            }
             events.push(Gb28181ServerEvent::DeviceUnregistered { device_id });
             return Ok(events);
         }
@@ -297,18 +322,7 @@ impl Gb28181ServerEngine {
                 limit: MAX_REGISTERED_DEVICES,
             });
         }
-        let contact_addr = msg
-            .contact()?
-            .and_then(|c| {
-                c.uri
-                    .host
-                    .parse()
-                    .ok()
-                    .map(|ip| SocketAddr::new(ip, c.uri.port.unwrap_or(peer.port())))
-            })
-            .unwrap_or(peer);
-        // Prefer actual observed transport socket address for NAT safety on loopback/LAN.
-        let _ = contact_addr;
+        // Always bind to observed transport socket address for NAT safety.
         self.devices.insert(
             device_id.clone(),
             RegisteredDevice {
@@ -329,6 +343,17 @@ impl Gb28181ServerEngine {
         Ok(events)
     }
 
+    fn is_registered_peer(
+        &self,
+        device_id: &GbDeviceId,
+        peer: SocketAddr,
+        transport: &str,
+    ) -> bool {
+        self.devices.get(device_id).is_some_and(|dev| {
+            dev.contact_addr == peer && dev.transport.eq_ignore_ascii_case(transport)
+        })
+    }
+
     fn handle_manscdp_message(
         &mut self,
         now: Instant,
@@ -337,39 +362,50 @@ impl Gb28181ServerEngine {
         msg: &SipMessage,
     ) -> SipProtoResult<Vec<Gb28181ServerEvent>> {
         let parsed = ManscdpMessage::parse(&msg.body)?;
-        let mut events = vec![Gb28181ServerEvent::Send(OutboundSipMessage {
-            peer,
-            transport: transport.to_owned(),
-            message: reply_to(msg, 200, "OK"),
-        })];
+        let reject = |status: u16, reason: &str| {
+            Ok(vec![Gb28181ServerEvent::Send(OutboundSipMessage {
+                peer,
+                transport: transport.to_owned(),
+                message: reply_to(msg, status, reason),
+            })])
+        };
+        let mut events = Vec::with_capacity(2);
         match parsed {
             ManscdpMessage::KeepaliveNotify { device_id, .. } => {
-                if let Ok(id) = GbDeviceId::try_new(&device_id) {
-                    if let Some(dev) = self.devices.get_mut(&id) {
-                        dev.last_keepalive = now;
-                        dev.contact_addr = peer;
-                        dev.transport = transport.to_ascii_uppercase();
-                    }
-                    events.push(Gb28181ServerEvent::Keepalive { device_id: id });
+                let Ok(id) = GbDeviceId::try_new(&device_id) else {
+                    return reject(403, "Forbidden");
+                };
+                if !self.is_registered_peer(&id, peer, transport) {
+                    return reject(403, "Forbidden");
                 }
+                // Never overwrite contact_addr/transport from Keepalive; migration requires re-REGISTER.
+                if let Some(dev) = self.devices.get_mut(&id) {
+                    dev.last_keepalive = now;
+                }
+                events.push(Gb28181ServerEvent::Keepalive { device_id: id });
             }
             ManscdpMessage::CatalogResponse {
                 sn,
                 device_id,
-                items,
+                mut items,
                 ..
             } => {
-                if let Ok(id) = GbDeviceId::try_new(&device_id) {
-                    if let Some(dev) = self.devices.get_mut(&id) {
-                        dev.catalog = items.clone();
-                        dev.last_keepalive = now;
-                    }
-                    events.push(Gb28181ServerEvent::CatalogUpdated {
-                        device_id: id,
-                        sn,
-                        items,
-                    });
+                let Ok(id) = GbDeviceId::try_new(&device_id) else {
+                    return reject(403, "Forbidden");
+                };
+                if !self.is_registered_peer(&id, peer, transport) {
+                    return reject(403, "Forbidden");
                 }
+                items.truncate(MAX_CATALOG_ITEMS);
+                if let Some(dev) = self.devices.get_mut(&id) {
+                    dev.catalog = items.clone();
+                    dev.last_keepalive = now;
+                }
+                events.push(Gb28181ServerEvent::CatalogUpdated {
+                    device_id: id,
+                    sn,
+                    items,
+                });
             }
             ManscdpMessage::DeviceInfoResponse {
                 sn,
@@ -379,31 +415,47 @@ impl Gb28181ServerEngine {
                 firmware,
                 ..
             } => {
-                if let Ok(id) = GbDeviceId::try_new(&device_id) {
-                    events.push(Gb28181ServerEvent::DeviceInfoUpdated {
-                        device_id: id,
-                        sn,
-                        manufacturer,
-                        model,
-                        firmware,
-                    });
+                let Ok(id) = GbDeviceId::try_new(&device_id) else {
+                    return reject(403, "Forbidden");
+                };
+                if !self.is_registered_peer(&id, peer, transport) {
+                    return reject(403, "Forbidden");
                 }
+                events.push(Gb28181ServerEvent::DeviceInfoUpdated {
+                    device_id: id,
+                    sn,
+                    manufacturer,
+                    model,
+                    firmware,
+                });
             }
             ManscdpMessage::BroadcastResponse {
                 sn,
                 device_id,
                 result,
             } => {
-                if let Ok(id) = GbDeviceId::try_new(&device_id) {
-                    events.push(Gb28181ServerEvent::BroadcastAck {
-                        device_id: id,
-                        sn,
-                        result,
-                    });
+                let Ok(id) = GbDeviceId::try_new(&device_id) else {
+                    return reject(403, "Forbidden");
+                };
+                if !self.is_registered_peer(&id, peer, transport) {
+                    return reject(403, "Forbidden");
                 }
+                events.push(Gb28181ServerEvent::BroadcastAck {
+                    device_id: id,
+                    sn,
+                    result,
+                });
             }
-            _ => {}
+            _ => return reject(403, "Forbidden"),
         }
+        events.insert(
+            0,
+            Gb28181ServerEvent::Send(OutboundSipMessage {
+                peer,
+                transport: transport.to_owned(),
+                message: reply_to(msg, 200, "OK"),
+            }),
+        );
         Ok(events)
     }
 
@@ -413,27 +465,61 @@ impl Gb28181ServerEngine {
         transport: &str,
         msg: &SipMessage,
     ) -> SipProtoResult<Vec<Gb28181ServerEvent>> {
-        let mut events = vec![Gb28181ServerEvent::Send(OutboundSipMessage {
-            peer,
-            transport: transport.to_owned(),
-            message: reply_to(msg, 200, "OK"),
-        })];
-        if let Some(call_id) = msg.call_id()
-            && let Some(dialog) = self.dialogs.remove(call_id)
-        {
-            events.push(Gb28181ServerEvent::MediaDialogClosed {
+        let Some(call_id) = msg.call_id() else {
+            return Ok(vec![Gb28181ServerEvent::Send(OutboundSipMessage {
+                peer,
+                transport: transport.to_owned(),
+                message: reply_to(msg, 481, "Call/Transaction Does Not Exist"),
+            })]);
+        };
+        let Some(existing) = self.dialogs.get(call_id) else {
+            return Ok(vec![Gb28181ServerEvent::Send(OutboundSipMessage {
+                peer,
+                transport: transport.to_owned(),
+                message: reply_to(msg, 481, "Call/Transaction Does Not Exist"),
+            })]);
+        };
+        let peer_ok =
+            existing.peer_addr == peer && existing.transport.eq_ignore_ascii_case(transport);
+        let to_tag_ok = msg
+            .to_addr()
+            .ok()
+            .and_then(|a| a.tag)
+            .is_some_and(|t| t == existing.from_tag);
+        let from_tag_ok = match &existing.to_tag {
+            Some(expected) => msg
+                .from_addr()
+                .ok()
+                .and_then(|a| a.tag)
+                .is_some_and(|t| t == *expected),
+            None => true,
+        };
+        if !peer_ok || !to_tag_ok || !from_tag_ok {
+            return Ok(vec![Gb28181ServerEvent::Send(OutboundSipMessage {
+                peer,
+                transport: transport.to_owned(),
+                message: reply_to(msg, 403, "Forbidden"),
+            })]);
+        }
+        let dialog = self.dialogs.remove(call_id).expect("checked dialog exists");
+        Ok(vec![
+            Gb28181ServerEvent::Send(OutboundSipMessage {
+                peer,
+                transport: transport.to_owned(),
+                message: reply_to(msg, 200, "OK"),
+            }),
+            Gb28181ServerEvent::MediaDialogClosed {
                 call_id: dialog.call_id,
                 device_id: dialog.device_id,
                 channel_id: dialog.channel_id,
-            });
-        }
-        Ok(events)
+            },
+        ])
     }
 
     fn handle_response(
         &mut self,
-        _peer: SocketAddr,
-        _transport: &str,
+        peer: SocketAddr,
+        transport: &str,
         status_code: u16,
         msg: &SipMessage,
     ) -> SipProtoResult<Vec<Gb28181ServerEvent>> {
@@ -450,6 +536,19 @@ impl Gb28181ServerEngine {
         let Some(dialog) = self.dialogs.get_mut(call_id) else {
             return Ok(Vec::new());
         };
+        let from_tag_matches = msg
+            .from_addr()
+            .ok()
+            .and_then(|a| a.tag)
+            .is_some_and(|t| t == dialog.from_tag);
+        if dialog.peer_addr != peer
+            || !dialog.transport.eq_ignore_ascii_case(transport)
+            || !from_tag_matches
+        {
+            return Err(SipProtoError::AuthFailed {
+                reason: "INVITE response peer or tag mismatch",
+            });
+        }
         if !(200..300).contains(&status_code) {
             let closed = self.dialogs.remove(call_id).unwrap();
             return Ok(vec![Gb28181ServerEvent::MediaDialogClosed {
@@ -460,6 +559,29 @@ impl Gb28181ServerEngine {
         }
         let to_addr = msg.to_addr()?;
         let remote_sdp = Gb28181Sdp::parse(&msg.body)?;
+        // Validate remote SDP IP matches dialog peer IP and SSRC format is valid 10-digit decimal.
+        let remote_ip: std::net::IpAddr =
+            remote_sdp
+                .connection_ip
+                .parse()
+                .map_err(|_| SipProtoError::InvalidState {
+                    action: "invalid remote SDP c= IP",
+                })?;
+        if remote_ip != dialog.peer_addr.ip() {
+            return Err(SipProtoError::InvalidState {
+                action: "remote SDP c= IP does not match registered peer",
+            });
+        }
+        if let Some(remote_ssrc) = remote_sdp.ssrc_u32()? {
+            dialog.ssrc = format!("{remote_ssrc:010}");
+        }
+        if dialog.media_transport == GbMediaTransport::TcpActive
+            && (remote_sdp.transport != GbMediaTransport::TcpPassive || remote_sdp.media_port == 0)
+        {
+            return Err(SipProtoError::InvalidState {
+                action: "TcpActive INVITE requires passive 200 OK SDP with non-zero port",
+            });
+        }
         dialog.to_tag = to_addr.tag.clone();
         dialog.remote_sdp = Some(remote_sdp.clone());
         dialog.established = true;
@@ -524,7 +646,7 @@ impl Gb28181ServerEngine {
 
     fn alloc_live_ssrc(&mut self) -> String {
         let seq = self.next_ssrc_seq;
-        self.next_ssrc_seq = (self.next_ssrc_seq + 1) % 100_000;
+        self.next_ssrc_seq = (self.next_ssrc_seq + 1) % 10_000;
         let center_tail = &self.cfg.server_id.as_str()[3..8];
         format!("0{center_tail}{seq:04}")
     }
@@ -630,6 +752,7 @@ impl Gb28181ServerEngine {
 
     pub fn start_live_invite(
         &mut self,
+        now: Instant,
         device_id: &GbDeviceId,
         channel_id: &GbDeviceId,
         media_ip: &str,
@@ -702,6 +825,7 @@ impl Gb28181ServerEngine {
             invite_cseq: cseq,
             ssrc,
             media_transport,
+            created_at: now,
             established: false,
             remote_sdp: None,
         };
@@ -760,6 +884,7 @@ impl Gb28181ServerEngine {
 
     pub fn poll_timeouts(&mut self, now: Instant) -> Vec<Gb28181ServerEvent> {
         let timeout = self.cfg.keepalive_timeout;
+        let invite_timeout = self.cfg.invite_timeout;
         let expired: Vec<GbDeviceId> = self
             .devices
             .iter()
@@ -785,6 +910,23 @@ impl Gb28181ServerEngine {
                 }
             }
             events.push(Gb28181ServerEvent::DeviceExpired { device_id: id });
+        }
+        let timed_out_invites: Vec<String> = self
+            .dialogs
+            .iter()
+            .filter(|(_, dlg)| {
+                !dlg.established && now.duration_since(dlg.created_at) >= invite_timeout
+            })
+            .map(|(cid, _)| cid.clone())
+            .collect();
+        for cid in timed_out_invites {
+            if let Some(dlg) = self.dialogs.remove(&cid) {
+                events.push(Gb28181ServerEvent::MediaDialogClosed {
+                    call_id: dlg.call_id,
+                    device_id: dlg.device_id,
+                    channel_id: dlg.channel_id,
+                });
+            }
         }
         events
     }

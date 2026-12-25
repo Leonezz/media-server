@@ -267,6 +267,11 @@ impl RtpDtmfSequencer {
         }
     }
 
+    #[inline]
+    pub const fn clock_rate(&self) -> u32 {
+        self.clock_rate
+    }
+
     pub fn push(&mut self, pkt: &RtpTrivialPacket) -> RtpResult<Option<DtmfToneEvent>> {
         let payload = DtmfEventPayload::decode_exact(pkt.payload.clone())?;
         let ts = pkt.header.timestamp;

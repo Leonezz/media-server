@@ -87,14 +87,14 @@ impl RtspServer {
         let listener = self.listener;
         self.auth.check_listener(listener.local_addr()?.ip())?;
         if self.multicast.is_some() && self.auth.is_local_development() {
-            return Err(RtspServerError::IoError(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
+            return Err(RtspServerError::MulticastPolicyDenied(
                 "local-development mode forbids RTSP multicast output",
-            )));
+            ));
         }
-        let multicast_registry = self
-            .multicast
-            .map(|cfg| MulticastRegistry::new(cfg, self.center.clone(), shutdown.clone()));
+        let multicast_registry = self.multicast.map(|cfg| {
+            MulticastRegistry::new(cfg, self.center.clone(), shutdown.clone())
+                .with_observability(self.obs_hub.clone())
+        });
         let tls = self.tls;
         let tls_failures = std::sync::Arc::new(std::sync::Mutex::new(FailureCount::default()));
         serve_tcp(listener, shutdown, |tcp_stream, addr, shutdown| {

@@ -8,6 +8,7 @@ use rtp_formats::{
         opus::{OPUS_RTP_CLOCK_RATE, RtpOpusFmtp, RtpOpusSequencer},
         red::unwrap_red_packet,
         sample_audio::{RtpSampleAudioSequencer, SampleAudioKind},
+        telephone_event::RtpDtmfSequencer,
     },
     header::decode_transport_wide_cc,
     packet::{
@@ -48,6 +49,7 @@ pub(super) struct WhipIngress {
         Box<dyn RtpBufferedSequencer + Send>,
         rtp_adapter::RtpMediaClock,
     )>,
+    dtmf: Option<(u8, RtpDtmfSequencer)>,
     rejected_audio: FailureCount,
     session_media_epoch: Option<Instant>,
     initial_remb_sent: bool,
@@ -140,9 +142,17 @@ impl WhipIngress {
             let mut audio_codec = RtpAudioCodec::Opus;
             let mut audio_clock_rate = 48_000u64;
             let mut audio_channels = codec_common::audio::ChannelLayout::Stereo;
+            let mut dtmf = None;
             if let Some(a) = &negotiated.audio {
                 audio_codec = a.codec;
                 audio_clock_rate = u64::from(a.clock_rate);
+                let negotiated_ch = a.channels.unwrap_or(match a.codec {
+                    RtpAudioCodec::Opus => 2,
+                    _ => 1,
+                });
+                dtmf = a
+                    .telephone_event
+                    .map(|te| (te.payload_type, RtpDtmfSequencer::new(te.clock_rate)));
                 let cfg = match a.codec {
                     RtpAudioCodec::Opus => AudioConfig::Opus(
                         a.fmtp
@@ -154,7 +164,7 @@ impl WhipIngress {
                         codec_common::audio::G711Config::try_new(
                             codec_common::audio::G711Law::MuLaw,
                             a.clock_rate,
-                            1,
+                            negotiated_ch,
                         )
                         .unwrap_or_else(|_| codec_common::audio::G711Config::pcmu()),
                     ),
@@ -162,7 +172,7 @@ impl WhipIngress {
                         codec_common::audio::G711Config::try_new(
                             codec_common::audio::G711Law::ALaw,
                             a.clock_rate,
-                            1,
+                            negotiated_ch,
                         )
                         .unwrap_or_else(|_| codec_common::audio::G711Config::pcma()),
                     ),
@@ -201,6 +211,7 @@ impl WhipIngress {
                 audio_clock_rate,
                 audio_channels,
                 audio: None,
+                dtmf,
                 rejected_audio: FailureCount::default(),
                 session_media_epoch: None,
                 initial_remb_sent: false,
@@ -227,6 +238,7 @@ impl WhipIngress {
             audio_clock_rate: 48_000,
             audio_channels: codec_common::audio::ChannelLayout::Stereo,
             audio: None,
+            dtmf: None,
             rejected_audio: FailureCount::default(),
             session_media_epoch: None,
             initial_remb_sent: false,
@@ -281,8 +293,44 @@ impl WhipIngress {
             (clock, ready)
         };
         for item in ready {
-            if let Some(frame) = clock.frame(item, self.audio_clock_rate) {
+            if let Some(frame) =
+                clock.frame_with_channels(item, self.audio_clock_rate, self.audio_channels)
+            {
                 events.push_back(WebRtcPeerEvent::IngressMediaFrame(frame));
+            }
+        }
+    }
+
+    fn receive_dtmf(
+        &mut self,
+        now: Instant,
+        packet: RtpTrivialPacket,
+        events: &mut VecDeque<WebRtcPeerEvent>,
+    ) {
+        let Some((_, seq)) = self.dtmf.as_mut() else {
+            return;
+        };
+        match seq.push(&packet) {
+            Ok(Some(ev)) => {
+                let ts_ns = self.session_media_epoch.map_or(0, |epoch| {
+                    now.saturating_duration_since(epoch).as_nanos() as u64
+                });
+                events.push_back(WebRtcPeerEvent::IngressMediaFrame(
+                    rtp_adapter::engine::RtpIngestTrackEngine::dtmf_event_to_frame(ev, ts_ns),
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(count) = self.rejected_audio.record() {
+                    log_failure!(
+                        DEBUG,
+                        "whip.dtmf",
+                        &error,
+                        error.diagnostic_or("rtp.dtmf"),
+                        "WHIP rejected invalid RFC 4733 DTMF packet",
+                        count = count
+                    );
+                }
             }
         }
     }
@@ -738,7 +786,19 @@ impl WebRtcPeerEngine {
         let is_video = self.negotiated.video.as_ref().is_some_and(|v| {
             v.payload_type == pt && header_mid.as_deref().is_none_or(|m| m == v.mid)
         });
+        let is_dtmf = !is_video
+            && self
+                .ingress
+                .dtmf
+                .as_ref()
+                .is_some_and(|(dtmf_pt, _)| *dtmf_pt == pt)
+            && self
+                .negotiated
+                .audio
+                .as_ref()
+                .is_some_and(|a| header_mid.as_deref().is_none_or(|m| m == a.mid));
         let is_audio = !is_video
+            && !is_dtmf
             && self.negotiated.audio.as_ref().is_some_and(|a| {
                 a.payload_type == pt && header_mid.as_deref().is_none_or(|m| m == a.mid)
             });
@@ -789,6 +849,8 @@ impl WebRtcPeerEngine {
                 let _ = self.maybe_send_layer_nack(now, layer_idx);
             }
             self.push_layer_rtp_packet(now, layer_idx, pkt);
+        } else if is_dtmf {
+            self.ingress.receive_dtmf(now, pkt, &mut self.events);
         } else if is_audio
             && let Some(local_a_ssrc) = self.negotiated.audio.as_ref().map(|a| a.ssrc)
         {
@@ -916,6 +978,7 @@ mod tests {
             fec_failures: FailureCount::default(),
             twcc_receiver: TwccReceiver::with_epoch(now),
             audio: None,
+            dtmf: None,
             audio_codec: RtpAudioCodec::Opus,
             audio_clock_rate: 48_000,
             audio_channels: codec_common::audio::ChannelLayout::Stereo,

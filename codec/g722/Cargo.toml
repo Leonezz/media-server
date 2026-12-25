@@ -14,4 +14,4 @@ decode = []
 bytes = { workspace = true }
 thiserror = { workspace = true }
 wire-codec = { workspace = true }
-yams-diagnostics = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }

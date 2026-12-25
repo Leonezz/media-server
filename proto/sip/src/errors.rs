@@ -8,6 +8,8 @@ pub enum SipProtoError {
     Format(#[from] sip_formats::SipFormatError),
     #[error("authentication failed: {reason}")]
     AuthFailed { reason: &'static str },
+    #[error("digest nonce expired")]
+    NonceExpired,
     #[error("GB 35114 signature verification unavailable or rejected")]
     Gb35114Rejected,
     #[error("unknown registered device")]
@@ -25,6 +27,7 @@ impl Diagnostic for SipProtoError {
         Some(match *self {
             Self::Format(ref e) => return e.diagnostic(),
             Self::AuthFailed { reason: r } => reason!("sip.auth_failed", detail = r),
+            Self::NonceExpired => reason!("sip.nonce_expired"),
             Self::Gb35114Rejected => reason!("sip.gb35114_rejected"),
             Self::UnknownDevice => reason!("sip.unknown_device"),
             Self::UnknownDialog => reason!("sip.unknown_dialog"),

@@ -1,7 +1,8 @@
 use thiserror::Error;
 use wire_codec::WireCodecError;
-use yams_diagnostics::{Diagnostic, Reason, reason};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum G722Error {
     #[error("wire error: {0}")]

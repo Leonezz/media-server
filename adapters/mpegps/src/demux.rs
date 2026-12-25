@@ -9,8 +9,8 @@ use codec_aac::{
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{
-        AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, G711Config, G711Law,
-        SampleFormat, SampleRate,
+        AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, G711Config, SampleFormat,
+        SampleRate,
     },
     video::{
         H264VideoConfig, HevcVideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo,
@@ -84,6 +84,7 @@ pub struct MpegPsDemuxer {
     emitted_audio_cfg: Option<AudioStreamKind>,
     emitted_aac_asc: Option<Vec<u8>>,
     last_audio_ts_ns: u64,
+    resynced_bytes: usize,
 }
 
 impl Default for MpegPsDemuxer {
@@ -109,6 +110,7 @@ impl MpegPsDemuxer {
             emitted_audio_cfg: None,
             emitted_aac_asc: None,
             last_audio_ts_ns: 0,
+            resynced_bytes: 0,
         }
     }
 
@@ -116,6 +118,7 @@ impl MpegPsDemuxer {
     pub fn reset_partial(&mut self) {
         self.buf.clear();
         self.pending_video = PendingVideoAu::default();
+        self.resynced_bytes = 0;
     }
 
     /// Append bytes and decode all complete PS records currently available.
@@ -128,15 +131,15 @@ impl MpegPsDemuxer {
         }
         self.buf.extend_from_slice(data);
         let mut out = Vec::new();
-        let mut resynced = 0usize;
 
         while self.buf.len() >= 4 {
             if !self.buf.starts_with(&START_CODE_PREFIX) {
                 let next = find_start_code(&self.buf[1..]).map(|idx| idx + 1);
                 let drop_len = next.unwrap_or_else(|| self.buf.len().saturating_sub(2));
-                resynced = resynced.saturating_add(drop_len);
-                if resynced > MAX_RESYNC_BYTES {
+                self.resynced_bytes = self.resynced_bytes.saturating_add(drop_len);
+                if self.resynced_bytes > MAX_RESYNC_BYTES {
                     self.buf.clear();
+                    self.resynced_bytes = 0;
                     return Err(MpegPsAdapterError::ResyncLimitExceeded {
                         limit: MAX_RESYNC_BYTES,
                     });
@@ -154,14 +157,16 @@ impl MpegPsDemuxer {
                     Ok(rec) => {
                         let consumed = self.buf.len() - reader.remaining();
                         let _ = self.buf.split_to(consumed);
+                        self.resynced_bytes = 0;
                         rec
                     }
                     Err(err) => {
                         // Skip the bad start-code prefix so corrupted records do not stall resync.
                         let _ = self.buf.split_to(3);
-                        resynced = resynced.saturating_add(3);
-                        if resynced > MAX_RESYNC_BYTES {
+                        self.resynced_bytes = self.resynced_bytes.saturating_add(3);
+                        if self.resynced_bytes > MAX_RESYNC_BYTES {
                             self.buf.clear();
+                            self.resynced_bytes = 0;
                             return Err(MpegPsAdapterError::Format(err));
                         }
                         continue;
@@ -288,12 +293,11 @@ impl MpegPsDemuxer {
         match kind {
             AudioStreamKind::AacAdts => self.emit_aac_adts(payload, base_ts_ns, out)?,
             AudioStreamKind::G711A | AudioStreamKind::G711U => {
-                let (law, codec_id) = if kind == AudioStreamKind::G711A {
-                    (G711Law::ALaw, AudioCodecCommon::G711ALawLogarithmicPCM)
+                let codec_id = if kind == AudioStreamKind::G711A {
+                    AudioCodecCommon::G711ALawLogarithmicPCM
                 } else {
-                    (G711Law::MuLaw, AudioCodecCommon::G711MULawLogarithmicPCM)
+                    AudioCodecCommon::G711MULawLogarithmicPCM
                 };
-                let _ = law;
                 if self.emitted_audio_cfg != Some(kind) {
                     let g711_cfg = if kind == AudioStreamKind::G711A {
                         G711Config::pcma()
@@ -308,7 +312,7 @@ impl MpegPsDemuxer {
                     codec_id,
                     FrameType::KeyFrame,
                     SampleRate::Hz8000,
-                    SampleFormat::U8,
+                    SampleFormat::S16,
                     ChannelLayout::Mono,
                     base_ts_ns,
                 );
@@ -332,13 +336,19 @@ impl MpegPsDemuxer {
         while offset + 7 <= payload.len() {
             let slice = &payload[offset..];
             if !AdtsHeader::has_syncword(slice) {
-                break;
+                return Err(MpegPsAdapterError::CorruptAdts {
+                    offset,
+                    reason: "missing ADTS syncword",
+                });
             }
             let hdr = AdtsHeader::parse(slice)?;
             let frame_len = hdr.aac_frame_length;
             let hdr_len = hdr.payload_offset();
             if frame_len < hdr_len || offset + frame_len > payload.len() {
-                break;
+                return Err(MpegPsAdapterError::CorruptAdts {
+                    offset,
+                    reason: "ADTS frame length out of bounds",
+                });
             }
             let raw = &slice[hdr_len..frame_len];
             let asc_bytes = hdr.audio_specific_config_with_pce(raw)?;
@@ -365,7 +375,7 @@ impl MpegPsDemuxer {
                 AudioCodecCommon::AAC,
                 FrameType::KeyFrame,
                 sample_rate,
-                SampleFormat::F32,
+                SampleFormat::S16,
                 channels,
                 ts_ns,
             );
@@ -375,6 +385,12 @@ impl MpegPsDemuxer {
             });
             offset += frame_len;
             frame_index = frame_index.saturating_add(1);
+        }
+        if offset != payload.len() {
+            return Err(MpegPsAdapterError::CorruptAdts {
+                offset,
+                reason: "truncated trailing ADTS header",
+            });
         }
         Ok(())
     }
@@ -599,5 +615,61 @@ fn can_decode_record(buf: &[u8]) -> bool {
             buf.len() >= 6 + len
         }
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resync_limit_persists_across_multiple_push_calls() {
+        let mut demux = MpegPsDemuxer::new();
+        let chunk = vec![0xAAu8; 32 * 1024 + 1024];
+        assert!(demux.push(&chunk).unwrap().is_empty());
+        let err = demux.push(&chunk).unwrap_err();
+        assert!(matches!(
+            err,
+            MpegPsAdapterError::ResyncLimitExceeded { .. }
+        ));
+    }
+
+    #[test]
+    fn corrupt_adts_payload_returns_error() {
+        let mut demux = MpegPsDemuxer::new();
+        let mut out = Vec::new();
+        let err = demux
+            .emit_aac_adts(
+                &[0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07],
+                0,
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(matches!(err, MpegPsAdapterError::CorruptAdts { .. }));
+    }
+
+    #[test]
+    fn g711_demux_emits_s16_sample_format() {
+        let mut demux = MpegPsDemuxer::new();
+        demux.stream_types.insert(0xC0, stream_type::G711A);
+        let mut out = Vec::new();
+        demux
+            .handle_audio_pes(
+                0xC0,
+                Some(Timestamp33::new_masked(0)),
+                None,
+                &[0xD5; 160],
+                &mut out,
+            )
+            .unwrap();
+        let audio = out
+            .iter()
+            .find_map(|f| match f {
+                MediaFrame::Audio { frame_info, .. } => Some(frame_info),
+                _ => None,
+            })
+            .expect("G.711 audio frame");
+        assert_eq!(audio.format.sample_format, SampleFormat::S16);
+        assert_eq!(audio.format.channels, ChannelLayout::Mono);
     }
 }

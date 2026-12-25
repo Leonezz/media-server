@@ -628,24 +628,25 @@ pub fn spawn_protocol_pull_source(
                 })
             }
             Endpoint::Onvif(url) => {
+                let tls = build_tls_config(&cfg.global)?;
                 let mut onvif_cfg = onvif_client::OnvifClientConfig::new(url);
                 onvif_cfg.connect_timeout = cfg.global.connect_timeout;
+                onvif_cfg.tls = tls.clone();
                 if let Some(basic) = &cfg.global.basic
                     && let Some((u, p)) = basic.split_once(':')
                 {
                     onvif_cfg.username = Some(u.to_owned());
                     onvif_cfg.password = Some(p.to_owned());
                 }
-                let mut onvif = onvif_client::OnvifClient::try_new(onvif_cfg)
-                    .map_err(|e| ClientError::InvalidArgument(format!("ONVIF init failed: {e}")))?;
-                let rtsp_url = onvif.resolve_rtsp_uri(None).await.map_err(|e| {
-                    ClientError::InvalidArgument(format!("ONVIF resolve failed: {e}"))
-                })?;
+                let mut onvif =
+                    onvif_client::OnvifClient::<DefaultHttpBackend>::try_new(onvif_cfg)?
+                        .with_tap(tap.clone());
+                let rtsp_url = onvif.resolve_rtsp_uri(None).await?;
                 let target = rtsp_client::url::RtspTargetUrl::parse(rtsp_url.as_str())?;
                 let mut client_cfg = RtspClientConfig {
                     session,
                     connect_timeout: cfg.global.connect_timeout,
-                    tls: build_tls_config(&cfg.global)?,
+                    tls,
                     ..Default::default()
                 };
                 client_cfg.engine.transport = map_rtsp_transport(cfg.rtsp_transport);

@@ -13,7 +13,8 @@ use sdp_formats::session::{SDPMediaType, Sdp};
 use server_utils::{
     auth::{
         AuthCredential, AuthError, AuthProtocol, AuthorizedRequest, DescribeIntent, Intent,
-        PlayIntent, PublishIntent, RequestMeta, RtspRequestLine, authorize_rtsp,
+        PlayIntent, PlayMulticastIntent, PublishIntent, RequestMeta, RtspRequestLine,
+        authorize_rtsp,
     },
     params::{self, ParamError},
     playback::LiveSubscription,
@@ -339,7 +340,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             selected_layer: media_description.selected_layer,
             description,
             source,
-            multicast: None,
+            multicast: Vec::new(),
         };
         Ok(response)
     }
@@ -418,13 +419,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 description.payload().stream.clone(),
                 description.payload().options.clone(),
             )?;
-            let specs = plan.multicast_track_specs()?;
-            let has_audio = specs
-                .iter()
-                .any(|s| matches!(s.media_type, SDPMediaType::Audio));
-            let has_video = specs
-                .iter()
-                .any(|s| matches!(s.media_type, SDPMediaType::Video));
+            let spec = plan.multicast_track_spec();
+            let has_audio = matches!(spec.media_type, SDPMediaType::Audio);
+            let has_video = matches!(spec.media_type, SDPMediaType::Video);
             let effective = description
                 .payload()
                 .options
@@ -435,18 +432,19 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 selected_layer: selected_layer.clone(),
                 tracks: effective.tracks(),
             };
-            let lease = match multicast.as_ref() {
-                Some(existing) if existing.matches(&key) => existing,
-                _ => {
-                    let acquired = registry.join_or_create(
-                        key,
-                        &specs,
-                        negotiation.as_ref().clone(),
-                        effective.options(),
-                    )?;
-                    multicast.insert(acquired)
-                }
+            let lease_idx = if let Some(idx) = multicast.iter().position(|l| l.matches(&key)) {
+                idx
+            } else {
+                let acquired = registry.join_or_create(
+                    key,
+                    &[spec],
+                    negotiation.as_ref().clone(),
+                    effective.options(),
+                )?;
+                multicast.push(acquired);
+                multicast.len() - 1
             };
+            let lease = &multicast[lease_idx];
             let Some(assign) = lease.assignment(plan.control_uri()) else {
                 return Err(RtspServerError::SetupRejected(RtspStatus::NotFound));
             };
@@ -552,16 +550,36 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 RtspStatus::MethodNotValidInThisState,
             ));
         }
-        if let Some(mut lease) = multicast.take() {
-            let auth_mcast = description.authorize_multicast_play(stream, effective.options())?;
-            if auth_mcast.grant().is_expired() || description.grant().is_expired() {
-                return Err(AuthError::forbidden("expired grant").into());
+        if !multicast.is_empty() {
+            let mut leases = std::mem::take(multicast);
+            let negotiation = negotiation.clone();
+            let description = description.clone();
+            let play = self
+                .check_auth(
+                    request,
+                    PlayMulticastIntent {
+                        stream,
+                        options: effective.options(),
+                    },
+                )
+                .await?;
+            let (_, _, grant) = play.into_parts();
+            if grant.is_expired()
+                || description.grant().is_expired()
+                || grant.subject != description.grant().subject
+            {
+                return Err(AuthError::forbidden("invalid RTSP multicast grant").into());
             }
-            self.expires_at = auth_mcast.grant().expires_at;
+            self.expires_at = match (self.expires_at, grant.expires_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             self.obs
                 .on_stream_bound(&negotiation.publication_key().stream_id);
-            lease.activate();
-            self.role = ActiveRtspRole::PlayingMulticast(lease);
+            for lease in &mut leases {
+                lease.activate();
+            }
+            self.role = ActiveRtspRole::PlayingMulticast(leases);
             self.engine
                 .mark_playing(effective.options().tracks().video());
             return Ok(rtsp_server_simple_response(RtspStatus::OK));

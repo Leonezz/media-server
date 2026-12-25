@@ -79,6 +79,7 @@ pub struct ContainerConfigs {
     pub(crate) ivf: ivf::IvfRecords,
     pub(crate) mp4: mp4::Mp4Records,
     pub(crate) mpegts: mpegts::MpegTsRecords,
+    pub(crate) mpegps: imbl::HashMap<FrameId, Vec<std::ops::Range<usize>>>,
     pub(crate) pcap: pcap::PcapRecords,
 }
 

@@ -13,8 +13,8 @@ use super::{
     AccessPolicy, Action, Approval, AuthCredential, AuthError, AuthFuture, AuthProtocol,
     AuthRequest, AuthUnavailable, Authenticator, AuthorizedRequest, Decision, DescribeIntent,
     Grant, Identity, Intent, ManagementAction, MoqOperation, MoqTarget, PlayIntent,
-    PlayMulticastIntent, PolicyInput, PublicPlayback, RequestMeta, ResourceAction, ResourceIntent,
-    RtspRequestLine, Subject, policy::earliest,
+    PlayMulticastIntent, PolicyInput, PublicPlayback, PublishIntent, RequestMeta, ResourceAction,
+    ResourceIntent, RtspRequestLine, Subject, policy::earliest,
 };
 
 #[derive(Debug)]
@@ -276,6 +276,40 @@ impl AdmissionService {
                 expires_at: request.grant.expires_at,
             },
         )
+    }
+
+    /// Evaluate admission policy for a GB/T 28181 device already authenticated via SIP Digest or GB 35114.
+    pub fn authorize_gb28181_publish(
+        &self,
+        meta: RequestMeta,
+        payload: PublishIntent,
+        device_id: &str,
+        expires_at: Option<Instant>,
+    ) -> Result<AuthorizedRequest<PublishIntent>, AuthError> {
+        if meta.protocol != AuthProtocol::Gb28181 {
+            return Err(AuthError::forbidden(
+                "GB/T 28181 publish requires Gb28181 protocol",
+            ));
+        }
+        if device_id.is_empty() {
+            return Err(AuthError::unauthorized(
+                "missing GB/T 28181 device identity",
+            ));
+        }
+        let identity = Identity {
+            subject: Subject::Authenticated {
+                issuer: Arc::from("gb28181"),
+                id: Arc::from(device_id),
+            },
+            expires_at,
+        };
+        let grant = Self::evaluate(self.policy.as_ref(), &meta, payload.action(), identity)?;
+        Ok(AuthorizedRequest {
+            meta,
+            payload,
+            grant,
+            policy: self.policy.clone(),
+        })
     }
 }
 

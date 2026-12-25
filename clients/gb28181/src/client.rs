@@ -16,7 +16,7 @@ use sip_formats::{
 use sip_proto::{ActiveDeviceMedia, Gb28181DeviceConfig, Gb28181DeviceEngine, Gb28181DeviceEvent};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
@@ -108,6 +108,7 @@ impl Gb28181TargetUrl {
 pub struct Gb28181ClientConfig {
     pub server_addr: SocketAddr,
     pub device: Gb28181DeviceConfig,
+    pub connect_timeout: Duration,
     pub register_timeout: Duration,
     pub use_tcp_sip: bool,
     pub ptz_tx: Option<mpsc::Sender<GbPtzCommand>>,
@@ -135,6 +136,7 @@ impl Gb28181ClientConfig {
                 manufacturer: "YAMS".to_owned(),
                 model: "GB28181-Client".to_owned(),
             },
+            connect_timeout: Duration::from_secs(5),
             register_timeout: Duration::from_secs(5),
             use_tcp_sip: target.use_tcp_sip,
             ptz_tx: None,
@@ -210,8 +212,13 @@ impl Gb28181DeviceClient {
         frames: mpsc::Receiver<MediaFrame>,
         cancel: CancellationToken,
     ) -> Gb28181ClientResult<Gb28181PushReport> {
+        let connect_timeout = self.cfg.connect_timeout;
+        let register_timeout = self.cfg.register_timeout;
         let mut transport = if self.cfg.use_tcp_sip {
-            let stream = TcpStream::connect(self.cfg.server_addr).await?;
+            let stream =
+                tokio::time::timeout(connect_timeout, TcpStream::connect(self.cfg.server_addr))
+                    .await
+                    .map_err(|_| Gb28181ClientError::RegisterTimeout)??;
             let local = stream.local_addr()?;
             self.cfg.device.local_host = local.ip().to_string();
             self.cfg.device.local_port = local.port();
@@ -223,35 +230,52 @@ impl Gb28181DeviceClient {
         } else {
             let bind_ip = if self.cfg.server_addr.is_ipv6() {
                 IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-            } else {
+            } else if self.cfg.server_addr.ip().is_loopback() {
                 IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
             };
             let sock = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
             let local = sock.local_addr()?;
-            self.cfg.device.local_host = local.ip().to_string();
+            let advertised_ip = if local.ip().is_unspecified() {
+                // Determine outbound interface IP without transmitting any packet.
+                let probe = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+                probe.connect(self.cfg.server_addr).await?;
+                probe.local_addr()?.ip()
+            } else {
+                local.ip()
+            };
+            self.cfg.device.local_host = advertised_ip.to_string();
             self.cfg.device.local_port = local.port();
             self.cfg.device.transport = "UDP".to_owned();
             SipTransport::Udp(sock, self.cfg.server_addr)
         };
 
+        let local_media_ip: IpAddr = self
+            .cfg
+            .device
+            .local_host
+            .parse()
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let ptz_tx = self.cfg.ptz_tx.take();
         let keepalive_interval = self.cfg.device.keepalive_interval;
         let server_addr = self.cfg.server_addr;
         let mut engine = Gb28181DeviceEngine::new(self.cfg.device);
         let reg = engine.build_register(None, None)?;
         transport.send(&reg).await?;
+        let register_deadline = tokio::time::Instant::now() + register_timeout;
 
         let mut scratch = vec![0u8; 16 * 1024];
         let mut keepalive_tick = tokio::time::interval(keepalive_interval);
         keepalive_tick.tick().await;
+        let mut pending_passive_listener: Option<(String, TcpListener)> = None;
         let mut media_task: Option<(
             String,
             CancellationToken,
-            tokio::task::JoinHandle<Gb28181PushReport>,
+            tokio::task::JoinHandle<Gb28181ClientResult<Gb28181PushReport>>,
         )> = None;
         let mut report = Gb28181PushReport::default();
         let mut frames_opt = Some(frames);
-        let mut eof_sent = false;
         let mut cached_configs = Vec::<MediaFrame>::new();
 
         loop {
@@ -260,7 +284,7 @@ impl Gb28181DeviceClient {
                 _ = cancel.cancelled() => {
                     if let Some((_, stop, handle)) = media_task.take() {
                         stop.cancel();
-                        if let Ok(r) = handle.await {
+                        if let Ok(Ok(r)) = handle.await {
                             report = r;
                         }
                     }
@@ -268,6 +292,9 @@ impl Gb28181DeviceClient {
                         let _ = transport.send(&bye).await;
                     }
                     break;
+                }
+                _ = tokio::time::sleep_until(register_deadline), if !engine.is_registered() => {
+                    return Err(Gb28181ClientError::RegisterTimeout);
                 }
                 _ = keepalive_tick.tick(), if engine.is_registered() => {
                     let ka = engine.build_keepalive()?;
@@ -288,18 +315,37 @@ impl Gb28181DeviceClient {
                                     let _ = tx.try_send(ptz);
                                 }
                             }
+                            Gb28181DeviceEvent::BindPassiveListener { call_id } => {
+                                let listener = TcpListener::bind(SocketAddr::new(local_media_ip, 0)).await?;
+                                let port = listener.local_addr()?.port();
+                                let ok_msg = engine.complete_passive_invite(&call_id, port)?;
+                                pending_passive_listener = Some((call_id, listener));
+                                transport.send(&ok_msg).await?;
+                            }
                             Gb28181DeviceEvent::StartMedia(media) => {
                                 if let Some((_, stop, handle)) = media_task.take() {
                                     stop.cancel();
                                     let _ = handle.await;
                                 }
+                                let passive_listener = pending_passive_listener
+                                    .take()
+                                    .filter(|(cid, _)| cid == &media.call_id)
+                                    .map(|(_, l)| l);
                                 if let Some(rx) = frames_opt.take() {
                                     let stop = cancel.child_token();
                                     let stop_clone = stop.clone();
                                     let cfgs = cached_configs.clone();
                                     let call_id = media.call_id.clone();
                                     let handle = tokio::spawn(async move {
-                                        stream_ps_rtp(media, cfgs, rx, stop_clone).await
+                                        stream_ps_rtp(
+                                            media,
+                                            passive_listener,
+                                            connect_timeout,
+                                            cfgs,
+                                            rx,
+                                            stop_clone,
+                                        )
+                                        .await
                                     });
                                     media_task = Some((call_id, stop, handle));
                                 }
@@ -307,8 +353,8 @@ impl Gb28181DeviceClient {
                             Gb28181DeviceEvent::StopMedia { .. } => {
                                 if let Some((_, stop, handle)) = media_task.take() {
                                     stop.cancel();
-                                    if let Ok(r) = handle.await {
-                                        report = r;
+                                    if let Ok(res) = handle.await {
+                                        report = res?;
                                     }
                                 }
                                 return Ok(report);
@@ -325,10 +371,7 @@ impl Gb28181DeviceClient {
                 } => match frame {
                     Some(f) if f.is_sequence_header() => cached_configs.push(f),
                     Some(_) => {}
-                    None => {
-                        eof_sent = true;
-                        break;
-                    }
+                    None => break,
                 },
                 res = async {
                     match media_task.as_mut() {
@@ -336,40 +379,43 @@ impl Gb28181DeviceClient {
                         None => std::future::pending().await,
                     }
                 } => {
-                    if let Ok(r) = res {
-                        report = r;
+                    match res {
+                        Ok(Ok(r)) => report = r,
+                        Ok(Err(err)) => {
+                            if let Some(bye) = engine.build_bye(&server_addr.ip().to_string(), server_addr.port())? {
+                                let _ = transport.send(&bye).await;
+                            }
+                            return Err(err);
+                        }
+                        Err(join_err) => {
+                            return Err(Gb28181ClientError::Io(std::io::Error::other(join_err)));
+                        }
                     }
                     if let Some(bye) = engine.build_bye(&server_addr.ip().to_string(), server_addr.port())? {
                         let _ = transport.send(&bye).await;
                     }
-                    eof_sent = true;
                     break;
                 }
             }
         }
-        let _ = eof_sent;
         Ok(report)
     }
 }
 
+const MEDIA_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn stream_ps_rtp(
     media: ActiveDeviceMedia,
+    passive_listener: Option<TcpListener>,
+    connect_timeout: Duration,
     cached_configs: Vec<MediaFrame>,
     mut rx: mpsc::Receiver<MediaFrame>,
     stop: CancellationToken,
-) -> Gb28181PushReport {
-    let dest: SocketAddr = match media.remote_ip.parse() {
-        Ok(ip) => SocketAddr::new(ip, media.remote_port),
-        Err(_) => return Gb28181PushReport::default(),
-    };
+) -> Gb28181ClientResult<Gb28181PushReport> {
     let mut muxer = MpegPsMuxer::new();
-    let mut pktzr =
-        match PsRtpPacketizer::try_new(96, media.ssrc_u32, 1, DEFAULT_MAX_RTP_PAYLOAD_LEN) {
-            Ok(p) => p,
-            Err(_) => return Gb28181PushReport::default(),
-        };
+    let mut pktzr = PsRtpPacketizer::try_new(96, media.ssrc_u32, 1, DEFAULT_MAX_RTP_PAYLOAD_LEN)?;
     for cfg in &cached_configs {
-        let _ = muxer.mux_frame(cfg);
+        muxer.mux_frame(cfg)?;
     }
 
     enum MediaTx {
@@ -379,19 +425,50 @@ async fn stream_ps_rtp(
 
     let mut tx = match media.transport {
         GbMediaTransport::Udp => {
+            let ip: IpAddr = media
+                .remote_ip
+                .parse()
+                .map_err(|_| Gb28181ClientError::InvalidTarget("invalid remote media IP"))?;
+            let dest = SocketAddr::new(ip, media.remote_port);
             let bind_ip = if dest.is_ipv6() {
                 IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
             } else {
                 IpAddr::V4(Ipv4Addr::UNSPECIFIED)
             };
-            let Ok(sock) = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await else {
-                return Gb28181PushReport::default();
-            };
+            let sock = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
             MediaTx::Udp(sock, dest)
         }
-        GbMediaTransport::TcpPassive | GbMediaTransport::TcpActive => {
-            let Ok(stream) = TcpStream::connect(dest).await else {
-                return Gb28181PushReport::default();
+        GbMediaTransport::TcpActive => {
+            let ip: IpAddr = media
+                .remote_ip
+                .parse()
+                .map_err(|_| Gb28181ClientError::InvalidTarget("invalid remote media IP"))?;
+            let dest = SocketAddr::new(ip, media.remote_port);
+            let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(dest))
+                .await
+                .map_err(|_| {
+                    Gb28181ClientError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "GB28181 TCP media connect timed out",
+                    ))
+                })??;
+            MediaTx::Tcp(stream)
+        }
+        GbMediaTransport::TcpPassive => {
+            let listener = passive_listener.ok_or(Gb28181ClientError::InvalidTarget(
+                "missing passive TCP listener for TcpActive offer",
+            ))?;
+            let (stream, _) = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(Gb28181PushReport::default()),
+                res = tokio::time::timeout(MEDIA_ACCEPT_TIMEOUT, listener.accept()) => {
+                    res.map_err(|_| {
+                        Gb28181ClientError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "GB28181 passive TCP media accept timed out",
+                        ))
+                    })??
+                }
             };
             MediaTx::Tcp(stream)
         }
@@ -405,30 +482,24 @@ async fn stream_ps_rtp(
             maybe = rx.recv() => {
                 let Some(frame) = maybe else { break; };
                 let rtp_ts = ns_to_ps_ticks(frame.get_presentation_timestamp_ns(), 0).get() as u32;
-                let Ok(pack) = muxer.mux_frame(&frame) else { continue; };
+                let pack = muxer.mux_frame(&frame)?;
                 if pack.is_empty() {
                     continue;
                 }
-                let Ok(packets) = pktzr.packetize(&pack, rtp_ts) else { continue; };
+                let packets = pktzr.packetize(&pack, rtp_ts)?;
                 for pkt in packets {
                     match &mut tx {
                         MediaTx::Udp(sock, target) => {
-                            if let Ok(raw) = pkt.encode_to_bytes()
-                                && sock.send_to(&raw, *target).await.is_ok()
-                            {
-                                report.packets_sent += 1;
-                                report.bytes_sent += raw.len() as u64;
-                            }
+                            let raw = pkt.encode_to_bytes()?;
+                            sock.send_to(&raw, *target).await?;
+                            report.packets_sent += 1;
+                            report.bytes_sent += raw.len() as u64;
                         }
                         MediaTx::Tcp(stream) => {
-                            if let Ok(framed) = Rfc4571Framer::encode_rtp_packet(&pkt) {
-                                if stream.write_all(&framed).await.is_ok() {
-                                    report.packets_sent += 1;
-                                    report.bytes_sent += framed.len() as u64;
-                                } else {
-                                    return report;
-                                }
-                            }
+                            let framed = Rfc4571Framer::encode_rtp_packet(&pkt)?;
+                            stream.write_all(&framed).await?;
+                            report.packets_sent += 1;
+                            report.bytes_sent += framed.len() as u64;
                         }
                     }
                 }
@@ -436,5 +507,5 @@ async fn stream_ps_rtp(
             }
         }
     }
-    report
+    Ok(report)
 }

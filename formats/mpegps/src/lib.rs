@@ -415,6 +415,7 @@ pub struct PsStreamBound {
 #[wire_transient(marker_2)]
 #[wire_transient(marker_3)]
 #[wire_transient(reserved_byte)]
+#[wire_transient(reserved_bits)]
 pub struct PsSystemHeader {
     pub header_length: u16,
     pub rate_bound: u32,
@@ -491,7 +492,12 @@ impl WireInspect for PsSystemHeader {
                     })?;
                     Ok((al, vl, b.u8_bits(f.video_bound, 5)?))
                 })?;
-            let packet_rate_restriction_flag = sub.u8(f.reserved_byte)? & 0x80 != 0;
+            let packet_rate_restriction_flag =
+                sub.msb_fields::<1, _, _, MpegPsFormatError, _>(f.reserved_byte, |b| {
+                    let flag = b.bit(f.packet_rate_restriction_flag)?;
+                    let _ = b.u8_bits(f.reserved_bits, 7)?;
+                    Ok(flag)
+                })?;
             let mut stream_bounds = Vec::new();
             let mut idx = 0u32;
             while sub.remaining() >= 3 {
@@ -1032,13 +1038,17 @@ pub enum PsRecord {
 }
 
 #[derive(WireSchema)]
-#[wire(name = "ps_program_end")]
+#[wire(name = "ps_record")]
+#[wire_scope(pack_header)]
+#[wire_scope(system_header)]
+#[wire_scope(program_stream_map)]
+#[wire_scope(pes)]
 #[wire_transient(program_end_code)]
-struct PsProgramEndMarker;
+struct PsRecordSchema;
 
 impl WireInspect for PsRecord {
     type Error = MpegPsFormatError;
-    const SCHEMA: &'static StructSchema = &PsPackHeader::SCHEMA;
+    const SCHEMA: &'static StructSchema = &PsRecordSchema::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> MpegPsFormatResult<Self> {
         let mut peek = [0u8; 4];
@@ -1057,15 +1067,21 @@ impl WireInspect for PsRecord {
         }
         match peek[3] {
             stream_id::PROGRAM_END => {
-                let _ = c.bytes(PsProgramEndMarker::F.program_end_code, 4)?;
+                let _ = c.bytes(PsRecordSchema::F.program_end_code, 4)?;
                 Ok(Self::ProgramEnd)
             }
-            stream_id::PACK_HEADER => Ok(Self::PackHeader(PsPackHeader::decode_wire(c)?)),
-            stream_id::SYSTEM_HEADER => Ok(Self::SystemHeader(PsSystemHeader::decode_wire(c)?)),
-            stream_id::PROGRAM_STREAM_MAP => {
-                Ok(Self::ProgramStreamMap(ProgramStreamMap::decode_wire(c)?))
-            }
-            id if id >= stream_id::PRIVATE_STREAM_1 => Ok(Self::Pes(PsPesPacket::decode_wire(c)?)),
+            stream_id::PACK_HEADER => c.scope(PsRecordSchema::F.pack_header, |sc| {
+                Ok(Self::PackHeader(PsPackHeader::decode_wire(sc)?))
+            }),
+            stream_id::SYSTEM_HEADER => c.scope(PsRecordSchema::F.system_header, |sc| {
+                Ok(Self::SystemHeader(PsSystemHeader::decode_wire(sc)?))
+            }),
+            stream_id::PROGRAM_STREAM_MAP => c.scope(PsRecordSchema::F.program_stream_map, |sc| {
+                Ok(Self::ProgramStreamMap(ProgramStreamMap::decode_wire(sc)?))
+            }),
+            id if id >= stream_id::PRIVATE_STREAM_1 => c.scope(PsRecordSchema::F.pes, |sc| {
+                Ok(Self::Pes(PsPesPacket::decode_wire(sc)?))
+            }),
             other => Err(MpegPsFormatError::UnexpectedStreamId { stream_id: other }),
         }
     }
@@ -1199,5 +1215,35 @@ mod tests {
         let mut plain = ByteReader::from_bytes(Bytes::copy_from_slice(&raw[..6]));
         assert!(PsPackHeader::decode_wire(&mut plain).is_err());
         assert_eq!(plain.remaining(), rest.len());
+    }
+
+    #[test]
+    fn ps_record_schema_and_system_header_bitfields() {
+        assert_eq!(PsRecord::SCHEMA.name(), "ps_record");
+        let sys = PsSystemHeader {
+            header_length: 6,
+            rate_bound: 50_000,
+            audio_bound: 1,
+            fixed_flag: false,
+            csps_flag: true,
+            system_audio_lock_flag: true,
+            system_video_lock_flag: true,
+            video_bound: 1,
+            packet_rate_restriction_flag: true,
+            stream_bounds: Vec::new(),
+        };
+        let bytes = sys.encode_to_bytes().unwrap();
+        let report = PsRecord::inspect_bytes(bytes);
+        assert!(matches!(report.parsed, Ok(PsRecord::SystemHeader(_))));
+        let flag = report
+            .tree
+            .find_by_path("system_header.body.reserved_byte.packet_rate_restriction_flag")
+            .expect("packet_rate_restriction_flag bit node");
+        assert_eq!(flag.span.wire_bits(), 1);
+        let reserved = report
+            .tree
+            .find_by_path("system_header.body.reserved_byte.reserved_bits")
+            .expect("reserved_bits node");
+        assert_eq!(reserved.span.wire_bits(), 7);
     }
 }

@@ -43,16 +43,25 @@ pub enum Gb28181DeviceEvent {
     Send(SipMessage),
     Registered,
     PtzReceived(GbPtzCommand),
+    /// Server offered `TCP/RTP/AVP` `a=setup:active`; driver must bind a passive TCP listener
+    /// and call [`Gb28181DeviceEngine::complete_passive_invite`] with the bound port.
+    BindPassiveListener {
+        call_id: String,
+    },
     StartMedia(ActiveDeviceMedia),
-    StopMedia { call_id: String },
+    StopMedia {
+        call_id: String,
+    },
 }
 
 pub struct Gb28181DeviceEngine {
     cfg: Gb28181DeviceConfig,
     cseq: u32,
     sn: u32,
+    digest_nc: u32,
     registered: bool,
     pending_media: Option<ActiveDeviceMedia>,
+    pending_passive_invite: Option<SipMessage>,
     active_call_id: Option<String>,
     active_to_tag: String,
     active_from_hdr: String,
@@ -65,8 +74,10 @@ impl Gb28181DeviceEngine {
             cfg,
             cseq: 1,
             sn: 1,
+            digest_nc: 0,
             registered: false,
             pending_media: None,
+            pending_passive_invite: None,
             active_call_id: None,
             active_to_tag: "dev-tag-1".to_owned(),
             active_from_hdr: String::new(),
@@ -222,6 +233,15 @@ impl Gb28181DeviceEngine {
                     if *status_code == 401
                         && let Some(challenge) = msg.www_authenticate()?
                     {
+                        self.digest_nc = self.digest_nc.wrapping_add(1).max(1);
+                        let nc = format!("{:08x}", self.digest_nc);
+                        let mut cnonce_bytes = [0u8; 8];
+                        rand::RngCore::fill_bytes(&mut rand::rng(), &mut cnonce_bytes);
+                        let mut cnonce = String::with_capacity(16);
+                        for b in cnonce_bytes {
+                            use std::fmt::Write;
+                            let _ = write!(&mut cnonce, "{b:02x}");
+                        }
                         let uri = format!("sip:{}@{}", self.cfg.server_id, self.cfg.server_domain);
                         let auth = build_digest_authorization(
                             &challenge,
@@ -229,8 +249,8 @@ impl Gb28181DeviceEngine {
                             &self.cfg.password,
                             "REGISTER",
                             &uri,
-                            "00000001",
-                            "yams-cnonce",
+                            &nc,
+                            &cnonce,
                         )?;
                         let reg = self.build_register(Some(auth), None)?;
                         return Ok(vec![Gb28181DeviceEvent::Send(reg)]);
@@ -350,14 +370,6 @@ impl Gb28181DeviceEngine {
             GbMediaTransport::TcpActive => GbMediaTransport::TcpPassive,
             GbMediaTransport::Udp => GbMediaTransport::Udp,
         };
-        let answer = Gb28181Sdp::new_live(
-            self.cfg.channel_id.as_str(),
-            &self.cfg.local_host,
-            0,
-            answer_transport,
-            ssrc_str.clone(),
-            true,
-        );
         self.active_call_id = Some(call_id.to_owned());
         self.active_from_hdr = msg.header("From").unwrap_or_default().to_owned();
         let to_base = msg.header("To").unwrap_or_default();
@@ -370,10 +382,24 @@ impl Gb28181DeviceEngine {
             call_id: call_id.to_owned(),
             remote_ip: offer.connection_ip,
             remote_port: offer.media_port,
-            transport: offer.transport,
+            transport: answer_transport,
             ssrc_u32,
-            ssrc_str,
+            ssrc_str: ssrc_str.clone(),
         });
+        if offer.transport == GbMediaTransport::TcpActive {
+            self.pending_passive_invite = Some(msg.clone());
+            return Ok(vec![Gb28181DeviceEvent::BindPassiveListener {
+                call_id: call_id.to_owned(),
+            }]);
+        }
+        let answer = Gb28181Sdp::new_live(
+            self.cfg.channel_id.as_str(),
+            &self.cfg.local_host,
+            0,
+            answer_transport,
+            ssrc_str,
+            true,
+        );
         let ok = device_reply(msg, 200, "OK", &self.active_to_tag)
             .with_header(
                 "Contact",
@@ -384,6 +410,46 @@ impl Gb28181DeviceEngine {
             )
             .with_body("Application/SDP", answer.to_wire_string());
         Ok(vec![Gb28181DeviceEvent::Send(ok)])
+    }
+
+    /// Complete a pending `TcpActive` offer once the device has bound its passive TCP listener.
+    pub fn complete_passive_invite(
+        &mut self,
+        call_id: &str,
+        local_media_port: u16,
+    ) -> SipProtoResult<SipMessage> {
+        let req = self
+            .pending_passive_invite
+            .take()
+            .filter(|m| m.call_id() == Some(call_id))
+            .ok_or(SipProtoError::InvalidState {
+                action: "no matching pending TcpActive INVITE",
+            })?;
+        let ssrc_str = self
+            .pending_media
+            .as_ref()
+            .filter(|m| m.call_id == call_id)
+            .map(|m| m.ssrc_str.clone())
+            .ok_or(SipProtoError::InvalidState {
+                action: "no pending passive media state",
+            })?;
+        let answer = Gb28181Sdp::new_live(
+            self.cfg.channel_id.as_str(),
+            &self.cfg.local_host,
+            local_media_port,
+            GbMediaTransport::TcpPassive,
+            ssrc_str,
+            true,
+        );
+        Ok(device_reply(&req, 200, "OK", &self.active_to_tag)
+            .with_header(
+                "Contact",
+                format!(
+                    "<sip:{}@{}:{}>",
+                    self.cfg.channel_id, self.cfg.local_host, self.cfg.local_port
+                ),
+            )
+            .with_body("Application/SDP", answer.to_wire_string()))
     }
 }
 

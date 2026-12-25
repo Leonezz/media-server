@@ -365,6 +365,7 @@ async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
 async fn gb28181_udp_and_tcp_ps_rtp_ingest_ptz_reconnect_and_multi_protocol_playback() {
     run_gb28181_scenario(GbMediaTransport::Udp, false).await;
     run_gb28181_scenario(GbMediaTransport::TcpPassive, true).await;
+    run_gb28181_scenario(GbMediaTransport::TcpActive, true).await;
 }
 
 #[tokio::test]
@@ -423,31 +424,44 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
         ),
     ] {
         let rtsp_url = format!("rtsp://127.0.0.1:{rtsp_port}/voip/{name}");
-        let (ptx, mut prx) = mpsc::channel(16);
+        let (ptx, mut prx) = mpsc::channel(32);
         let push_url = rtsp_url.clone();
         let push_task = tokio::spawn(async move {
             if let Err(e) = RtspClient::default().push(&push_url, &mut prx, None).await {
                 eprintln!("VoIP RTSP push error for {name}: {e}");
             }
         });
-        ptx.send(MediaFrame::audio_config(0, cfg).unwrap())
-            .await
-            .unwrap();
-        for i in 0..20u64 {
-            ptx.send(MediaFrame::Audio {
-                frame_info: AudioFrameInfo::new(
-                    codec_id,
-                    FrameType::CodedFrames,
-                    sample_rate,
-                    SampleFormat::U8,
-                    ChannelLayout::Mono,
-                    i * 20_000_000,
-                ),
-                payload: Bytes::from(payload_bytes.clone()),
-            })
-            .await
-            .unwrap();
-        }
+        let feed_stop = CancellationToken::new();
+        let feed_stop_c = feed_stop.clone();
+        let feed_tx = ptx.clone();
+        let feed_bytes = Bytes::from(payload_bytes);
+        let feed_task = tokio::spawn(async move {
+            let _ = feed_tx
+                .send(MediaFrame::audio_config(0, cfg).unwrap())
+                .await;
+            let mut i = 0u64;
+            while !feed_stop_c.is_cancelled() {
+                if feed_tx
+                    .send(MediaFrame::Audio {
+                        frame_info: AudioFrameInfo::new(
+                            codec_id,
+                            FrameType::CodedFrames,
+                            sample_rate,
+                            SampleFormat::S16,
+                            ChannelLayout::Mono,
+                            i * 20_000_000,
+                        ),
+                        payload: feed_bytes.clone(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                i += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
         tokio::time::sleep(Duration::from_millis(150)).await;
 
         let (mut rsink, mut rrx) = frame_channel(16);
@@ -457,50 +471,206 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
                 eprintln!("VoIP RTSP pull error for {name}: {e}");
             }
         });
-        let got_rtsp = tokio::time::timeout(Duration::from_secs(4), async {
-            loop {
+        let rtsp_pts = tokio::time::timeout(Duration::from_secs(4), async {
+            let mut pts = Vec::new();
+            while pts.len() < 12 {
                 match rrx.recv().await {
                     Ok(seq_frame) => {
                         if let MediaFrame::Audio { frame_info, .. } = seq_frame.frame {
                             assert_eq!(frame_info.codec_id, codec_id);
-                            return true;
+                            pts.push(frame_info.timestamp_nano);
                         }
                     }
-                    Err(_) => return false,
+                    Err(_) => break,
                 }
             }
+            pts
         })
         .await
         .unwrap();
-        assert!(got_rtsp, "RTSP pull failed for {name}");
+        assert!(
+            rtsp_pts.len() >= 10,
+            "RTSP pull expected >= 10 frames for {name}, got {}",
+            rtsp_pts.len()
+        );
+        for w in rtsp_pts.windows(2) {
+            assert_eq!(
+                w[1].saturating_sub(w[0]),
+                20_000_000,
+                "RTSP {name} PTS step must be strictly 20 ms, got {rtsp_pts:?}"
+            );
+        }
         rpull.abort();
 
-        let (wsink, mut wrx) = mpsc::channel(16);
+        let (wsink, mut wrx) = mpsc::channel(32);
         let wurl = format!("http://127.0.0.1:{http_port}/webrtc/v1/whep/voip/{name}");
         let wpull = tokio::spawn(async move {
             if let Err(e) = WebRtcClient::default().pull(&wurl, wsink, None).await {
                 eprintln!("VoIP WHEP pull error for {name}: {e}");
             }
         });
-        let got_whep = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
+        let whep_pts = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut pts = Vec::new();
+            while pts.len() < 12 {
                 match wrx.recv().await {
                     Some(MediaFrame::Audio { frame_info, .. }) => {
                         assert_eq!(frame_info.codec_id, codec_id);
-                        return true;
+                        pts.push(frame_info.timestamp_nano);
                     }
                     Some(_) => {}
-                    None => return false,
+                    None => break,
                 }
             }
+            pts
         })
         .await
         .unwrap();
-        assert!(got_whep, "WHEP pull failed for {name}");
+        assert!(
+            whep_pts.len() >= 10,
+            "WHEP pull expected >= 10 frames for {name}, got {}",
+            whep_pts.len()
+        );
+        for w in whep_pts.windows(2) {
+            assert_eq!(
+                w[1].saturating_sub(w[0]),
+                20_000_000,
+                "WHEP {name} PTS step must be strictly 20 ms, got {whep_pts:?}"
+            );
+        }
         wpull.abort();
+        feed_stop.cancel();
+        let _ = feed_task.await;
         drop(ptx);
         let _ = tokio::time::timeout(Duration::from_secs(2), push_task).await;
     }
+
+    // Verify RFC 4733 telephone-event DTMF flows end-to-end across WebRTC WHIP -> StreamCenter -> WHEP.
+    let (whip_tx, whip_rx) = mpsc::channel(32);
+    let whip_url = format!("http://127.0.0.1:{http_port}/webrtc/v1/whip/voip/dtmf");
+    let whip_task = tokio::spawn(async move {
+        if let Err(e) = WebRtcClient::default().push(&whip_url, whip_rx, None).await {
+            eprintln!("DTMF WHIP push error: {e}");
+        }
+    });
+    whip_tx
+        .send(MediaFrame::audio_config(0, AudioConfig::G711(G711Config::pcmu())).unwrap())
+        .await
+        .unwrap();
+    for i in 0..5u64 {
+        whip_tx
+            .send(MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::G711MULawLogarithmicPCM,
+                    FrameType::CodedFrames,
+                    SampleRate::Hz8000,
+                    SampleFormat::S16,
+                    ChannelLayout::Mono,
+                    i * 20_000_000,
+                ),
+                payload: Bytes::from(vec![0xFFu8; 160]),
+            })
+            .await
+            .unwrap();
+    }
+    let mut sub_dtmf = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Ok(sub) = tx
+                .subscribe(stream_center::events::SubscribeRequest::current(
+                    stream_center::stream_source::PlayProtocol::WebRTC,
+                    StreamIdentifier::new("voip".to_owned(), "dtmf".to_owned()).unwrap(),
+                    stream_types::PlaybackOptions::default(),
+                ))
+                .await
+            {
+                break sub;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("DTMF WHIP stream should publish");
+    // Keep sending live audio until the server receives the first SRTP audio frame (DTLS ready),
+    // then emit RFC 4733 DTMF digit 5 metadata and assert it arrives via StreamCenter.
+    let dtmf_feed_stop = CancellationToken::new();
+    let dtmf_feed_stop_c = dtmf_feed_stop.clone();
+    let dtmf_audio_tx = whip_tx.clone();
+    let dtmf_feed = tokio::spawn(async move {
+        let mut i = 5u64;
+        while !dtmf_feed_stop_c.is_cancelled() {
+            if dtmf_audio_tx
+                .send(MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::G711MULawLogarithmicPCM,
+                        FrameType::CodedFrames,
+                        SampleRate::Hz8000,
+                        SampleFormat::S16,
+                        ChannelLayout::Mono,
+                        i * 20_000_000,
+                    ),
+                    payload: Bytes::from(vec![0xFFu8; 160]),
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+            i += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match sub_dtmf.recv().await {
+                Ok(Some(MediaFrame::Audio { .. })) => break,
+                Ok(Some(_)) => {}
+                other => panic!("unexpected DTMF audio wait result: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("first WHIP audio frame must arrive before sending DTMF");
+    whip_tx
+        .send(MediaFrame::Metadata {
+            timestamp_nano: 300_000_000,
+            metadata: Box::new(stream_center::metadata::StreamMetadata {
+                dtmf: Some(stream_center::metadata::DtmfEventInfo {
+                    event: DtmfDigit::D5.code(),
+                    volume_dbm0: 10,
+                    duration_ticks: 1600,
+                    clock_rate: 8_000,
+                    end: true,
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    let got_dtmf = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match sub_dtmf.recv().await {
+                Ok(Some(MediaFrame::Metadata { metadata, .. }))
+                    if metadata
+                        .dtmf
+                        .is_some_and(|d| d.event == DtmfDigit::D5.code() && d.end) =>
+                {
+                    return true;
+                }
+                Ok(Some(_)) => {}
+                _ => return false,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        got_dtmf,
+        "expected end-to-end DTMF digit 5 metadata on WHIP ingest"
+    );
+    dtmf_feed_stop.cancel();
+    let _ = dtmf_feed.await;
+    sub_dtmf.close().await.unwrap();
+    drop(whip_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), whip_task).await;
 
     // Verify RFC 4733 telephone-event packetization & edge-triggered DTMF metadata emission.
     let mut pktzr = RtpDtmfPacketizer::new(0x1234_5678, 101.try_into().unwrap(), 1);
@@ -847,7 +1017,33 @@ async fn onvif_ws_discovery_soap_ws_security_ssrf_guard_ptz_and_rtsp_pull() {
     let mut cfg = OnvifClientConfig::new(Url::parse(&soap_url).unwrap());
     cfg.username = Some("admin".to_owned());
     cfg.password = Some("pass123".to_owned());
-    let mut client = OnvifClient::try_new(cfg).unwrap();
+    let mut client = OnvifClient::<DefaultHttpBackend>::try_new(cfg).unwrap();
+
+    // Verify get_profiles() propagates CrossOriginRejected from GetServices instead of swallowing it.
+    let evil_svc_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let evil_svc_port = evil_svc_listener.local_addr().unwrap().port();
+    let evil_svc_url = format!("http://127.0.0.1:{evil_svc_port}/onvif/device_service");
+    let evil_svc_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = evil_svc_listener.accept().await {
+            let mut req_buf = vec![0u8; 4096];
+            let _ = stream.read(&mut req_buf).await;
+            let soap = r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tds="http://www.onvif.org/ver10/device/wsdl"><s:Body><tds:GetServicesResponse><tds:Service><tds:Namespace>http://www.onvif.org/ver20/media/wsdl</tds:Namespace><tds:XAddr>http://192.0.2.55:80/onvif/media2</tds:XAddr></tds:Service></tds:GetServicesResponse></s:Body></s:Envelope>"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{soap}",
+                soap.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let mut evil_cfg = OnvifClientConfig::new(Url::parse(&evil_svc_url).unwrap());
+    evil_cfg.username = Some("admin".to_owned());
+    evil_cfg.password = Some("pass123".to_owned());
+    let mut evil_client = OnvifClient::<DefaultHttpBackend>::try_new(evil_cfg).unwrap();
+    assert!(matches!(
+        evil_client.get_profiles().await,
+        Err(OnvifClientError::CrossOriginRejected { .. })
+    ));
+    let _ = evil_svc_task.await;
 
     let info = client.get_device_information().await.unwrap();
     assert_eq!(info.manufacturer, "YAMS");

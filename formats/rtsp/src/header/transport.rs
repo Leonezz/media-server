@@ -668,6 +668,14 @@ impl TransportHeader {
                 "transport destination is not a multicast address",
             ));
         }
+        if let std::net::IpAddr::V4(v4) = ip {
+            let octets = v4.octets();
+            if octets[0] == 224 && octets[1] == 0 && octets[2] == 0 {
+                return Err(RtspMessageError::InvalidRtspMessageFormat(
+                    "link-local multicast range 224.0.0.0/24 is not allowed",
+                ));
+            }
+        }
         Ok(Some(ip))
     }
 
@@ -678,9 +686,9 @@ impl TransportHeader {
                 "missing multicast port pair",
             ));
         };
-        if rtp == 0 || !rtp.is_multiple_of(2) || rtcp != rtp.saturating_add(1) {
+        if rtp < 1024 || !rtp.is_multiple_of(2) || rtcp != rtp.saturating_add(1) {
             return Err(RtspMessageError::InvalidRtspMessageFormat(
-                "multicast port pair must be non-zero even/odd",
+                "multicast port pair must be even/odd and >= 1024",
             ));
         }
         Ok((rtp, rtcp))
@@ -778,5 +786,25 @@ mod tests {
             .map(|r| r.citation())
             .collect();
         assert_eq!(ssrc_cites, ["RFC 3550 §5.1", "RFC 7826 §18.54"]);
+    }
+
+    #[test]
+    fn multicast_validation_rejects_link_local_and_privileged_ports() {
+        let link_local: TransportHeader =
+            "RTP/AVP;multicast;destination=224.0.0.251;port=20000-20001"
+                .parse()
+                .unwrap();
+        assert!(link_local.multicast_destination_ip().is_err());
+
+        let low_port: TransportHeader = "RTP/AVP;multicast;destination=239.255.1.1;port=500-501"
+            .parse()
+            .unwrap();
+        assert!(low_port.multicast_destination_ip().is_ok());
+        assert!(low_port.validate_multicast_ports().is_err());
+
+        let valid: TransportHeader = "RTP/AVP;multicast;destination=239.255.1.1;port=20000-20001"
+            .parse()
+            .unwrap();
+        assert_eq!(valid.validate_multicast_ports().unwrap(), (20_000, 20_001));
     }
 }

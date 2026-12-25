@@ -284,7 +284,10 @@ impl LocalDescription<'_> {
                     payload_type: track.payload_type,
                     encoding_name: audio_codec.as_sdp_name().to_owned(),
                     clock_rate: u64::from(track.clock_rate),
-                    encoding_params: audio_codec.rtp_channels().map(u64::from),
+                    encoding_params: track
+                        .channels
+                        .or_else(|| audio_codec.rtp_channels())
+                        .map(u64::from),
                 }));
                 let fmtp_params = match (audio_codec, track.fmtp.as_deref()) {
                     (_, Some(params)) if !params.trim().is_empty() => Some(params.to_owned()),
@@ -302,6 +305,21 @@ impl LocalDescription<'_> {
                 if extensions.transport_wide_cc.is_some() {
                     attrs.push(RtcpFb::transport_cc(track.payload_type).into_attr());
                 }
+                if let Some(te) = track.telephone_event {
+                    attrs.push(SDPAttribute::RtpMap(RtpMap {
+                        payload_type: te.payload_type,
+                        encoding_name: iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT
+                            .to_owned(),
+                        clock_rate: u64::from(te.clock_rate),
+                        encoding_params: None,
+                    }));
+                    attrs.push(SDPAttribute::Fmtp(FormatParameters {
+                        fmt: te.payload_type,
+                        params:
+                            rtp_formats::codec::telephone_event::TelephoneEventFmtp::DEFAULT_DTMF
+                                .to_owned(),
+                    }));
+                }
 
                 SDPMediaType::Audio
             }
@@ -316,6 +334,11 @@ impl LocalDescription<'_> {
         let mut section = active_section(media_type, track.payload_type);
         if let Some(rtx) = track.rtx {
             section = section.media_format(rtx.payload_type.to_string());
+        }
+        if matches!(codec, RtpCodec::Audio(_))
+            && let Some(te) = track.telephone_event
+        {
+            section = section.media_format(te.payload_type.to_string());
         }
         attrs.into_iter().fold(section, SdpMediaBuilder::attribute)
     }

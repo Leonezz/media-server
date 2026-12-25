@@ -7,6 +7,7 @@
 #[cfg(feature = "codecs")]
 mod codec {
     use tokio_util::bytes::Bytes;
+    use utils::random::{random_u16, random_u32};
 
     use crate::{
         errors::RtpError,
@@ -57,6 +58,7 @@ mod codec {
         mtu: usize,
         clock_rate: u64,
         packets: FramePackets,
+        pending_offset_ticks: u32,
         first_packet: bool,
     }
 
@@ -84,46 +86,57 @@ mod codec {
                 kind,
                 channels,
                 header: RtpHeaderBuilder::new(payload_type)
+                    .sequence_number(random_u16())
+                    .timestamp(random_u32())
                     .ssrc(ssrc)
                     .marker(false)
                     .build(),
                 mtu,
                 clock_rate,
                 packets: FramePackets::default(),
+                pending_offset_ticks: 0,
                 first_packet: true,
             })
         }
 
-        fn split_frame(&mut self, data: Bytes) -> Result<(), RtpError> {
+        fn split_frames(&mut self, frames: Vec<Bytes>) -> Result<(), RtpError> {
             let frame_bytes = self.kind.frame_bytes(self.channels);
-            if data.is_empty() || !data.len().is_multiple_of(frame_bytes) {
-                return Err(RtpError::payload_field(
-                    "sample_audio.bytes",
-                    data.len(),
-                    frame_bytes,
-                    usize::MAX,
-                ));
+            for data in &frames {
+                if data.is_empty() || !data.len().is_multiple_of(frame_bytes) {
+                    return Err(RtpError::payload_field(
+                        "sample_audio.bytes",
+                        data.len(),
+                        frame_bytes,
+                        usize::MAX,
+                    ));
+                }
             }
             let max_payload = (self.mtu.saturating_sub(12) / frame_bytes) * frame_bytes;
             let base_ts = self.packets.timestamp(&self.header, self.clock_rate);
-            let mut offset = 0usize;
             let mut seq = self.header.sequence_number;
-            let mut out = Vec::with_capacity(data.len().div_ceil(max_payload));
-            while offset < data.len() {
-                let end = (offset + max_payload).min(data.len());
-                let chunk = data.slice(offset..end);
-                let ticks = (offset / frame_bytes) as u32;
-                let mut hdr = self.header.clone();
-                hdr.sequence_number = seq;
-                hdr.timestamp = base_ts.wrapping_add(ticks);
-                // RFC 3551 §4.1: marker bit signals start of a talkspurt.
-                hdr.marker = self.first_packet;
-                self.first_packet = false;
-                out.push(RtpTrivialPacket::new(hdr, chunk));
-                seq = seq.wrapping_add(1);
-                offset = end;
+            let mut sample_offset_ticks = self.pending_offset_ticks;
+            let mut out = Vec::new();
+            for data in frames {
+                let mut offset = 0usize;
+                while offset < data.len() {
+                    let end = (offset + max_payload).min(data.len());
+                    let chunk = data.slice(offset..end);
+                    let chunk_ticks = (offset / frame_bytes) as u32;
+                    let mut hdr = self.header.clone();
+                    hdr.sequence_number = seq;
+                    hdr.timestamp =
+                        base_ts.wrapping_add(sample_offset_ticks.wrapping_add(chunk_ticks));
+                    // RFC 3551 §4.1: marker bit signals start of a talkspurt.
+                    hdr.marker = self.first_packet;
+                    self.first_packet = false;
+                    out.push(RtpTrivialPacket::new(hdr, chunk));
+                    seq = seq.wrapping_add(1);
+                    offset = end;
+                }
+                sample_offset_ticks =
+                    sample_offset_ticks.wrapping_add((data.len() / frame_bytes) as u32);
             }
-            self.header.timestamp = base_ts;
+            self.pending_offset_ticks = sample_offset_ticks;
             self.packets.commit(&mut self.header, out);
             Ok(())
         }
@@ -167,14 +180,17 @@ mod codec {
                     });
                 }
             };
-            for f in frames {
-                self.split_frame(f)?;
-            }
-            Ok(())
+            self.split_frames(frames)
         }
 
         fn build(&mut self) -> Result<Vec<RtpTrivialPacket>, RtpError> {
+            self.pending_offset_ticks = 0;
             Ok(self.packets.build())
+        }
+
+        fn discard_unbuilt(&mut self) {
+            self.pending_offset_ticks = 0;
+            let _ = self.packets.build();
         }
     }
 
@@ -228,3 +244,123 @@ mod codec {
 
 #[cfg(feature = "codecs")]
 pub use codec::{RtpSampleAudioPacketizer, RtpSampleAudioSequencer, SampleAudioKind};
+
+#[cfg(all(test, feature = "codecs"))]
+mod tests {
+    use super::*;
+    use crate::packet::packetizer::{
+        RtpPacketizerAudioItem, RtpPacketizerItem, RtpTrivialPacketPacketizer,
+    };
+    use tokio_util::bytes::Bytes;
+
+    #[test]
+    fn sample_audio_packetizer_advances_timestamp_linearly_and_randomizes_origin() {
+        for (kind, pt) in [
+            (SampleAudioKind::Pcmu, 0),
+            (SampleAudioKind::Pcma, 8),
+            (SampleAudioKind::G722, 9),
+        ] {
+            let mut p = RtpSampleAudioPacketizer::try_new(
+                kind,
+                1,
+                1400,
+                0x1234_5678,
+                pt.try_into().unwrap(),
+                8_000,
+            )
+            .unwrap();
+            let initial_ts = p.rtp_header().timestamp;
+            let initial_seq = p.rtp_header().sequence_number;
+            let mut timestamps = Vec::new();
+            let mut seqs = Vec::new();
+
+            for i in 0..12u64 {
+                p.set_frame_timestamp_ns(i * 20_000_000);
+                let payload = Bytes::from(vec![0xD5u8; 160]);
+                let item = match kind {
+                    SampleAudioKind::Pcmu => {
+                        RtpPacketizerItem::Audio(RtpPacketizerAudioItem::Pcmu(vec![payload]))
+                    }
+                    SampleAudioKind::Pcma => {
+                        RtpPacketizerItem::Audio(RtpPacketizerAudioItem::Pcma(vec![payload]))
+                    }
+                    SampleAudioKind::G722 => {
+                        RtpPacketizerItem::Audio(RtpPacketizerAudioItem::G722(vec![payload]))
+                    }
+                };
+                p.packetize(item).unwrap();
+                let pkts = p.build().unwrap();
+                assert_eq!(pkts.len(), 1);
+                timestamps.push(pkts[0].header.timestamp);
+                seqs.push(pkts[0].header.sequence_number);
+            }
+
+            assert_eq!(timestamps[0], initial_ts);
+            assert_eq!(seqs[0], initial_seq);
+            for w in timestamps.windows(2) {
+                assert_eq!(
+                    w[1].wrapping_sub(w[0]),
+                    160,
+                    "{kind:?} expected linear +160 tick step, got {timestamps:?}"
+                );
+            }
+            for w in seqs.windows(2) {
+                assert_eq!(w[1].wrapping_sub(w[0]), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn sample_audio_packetizer_advances_across_multiple_frames_and_chunks() {
+        let mut p = RtpSampleAudioPacketizer::try_new(
+            SampleAudioKind::Pcma,
+            1,
+            172, // 12-byte header + 160-byte payload per packet
+            0xCAFE_BABE,
+            8.try_into().unwrap(),
+            8_000,
+        )
+        .unwrap();
+        let initial_ts = p.rtp_header().timestamp;
+        p.set_frame_timestamp_ns(0);
+        p.packetize(RtpPacketizerItem::Audio(RtpPacketizerAudioItem::Pcma(
+            vec![Bytes::from(vec![0xAA; 320]), Bytes::from(vec![0xBB; 160])],
+        )))
+        .unwrap();
+        let pkts = p.build().unwrap();
+        assert_eq!(pkts.len(), 3);
+        assert_eq!(pkts[0].header.timestamp, initial_ts);
+        assert_eq!(pkts[1].header.timestamp, initial_ts.wrapping_add(160));
+        assert_eq!(pkts[2].header.timestamp, initial_ts.wrapping_add(320));
+        assert!(pkts[0].header.marker);
+        assert!(!pkts[1].header.marker);
+        assert!(!pkts[2].header.marker);
+    }
+
+    #[test]
+    fn sample_audio_packetizer_rejects_invalid_second_frame_atomically() {
+        let mut p = RtpSampleAudioPacketizer::try_new(
+            SampleAudioKind::Pcmu,
+            2,
+            1400,
+            1,
+            0.try_into().unwrap(),
+            8_000,
+        )
+        .unwrap();
+        let before = p.rtp_header().clone();
+        p.set_frame_timestamp_ns(0);
+        assert!(
+            p.packetize(RtpPacketizerItem::Audio(RtpPacketizerAudioItem::Pcmu(
+                vec![
+                    Bytes::from(vec![0; 160]),
+                    Bytes::from(vec![0; 3]), // unaligned for 2 channels
+                ]
+            )))
+            .is_err()
+        );
+        assert!(p.build().unwrap().is_empty());
+        assert_eq!(p.rtp_header().sequence_number, before.sequence_number);
+        assert_eq!(p.rtp_header().timestamp, before.timestamp);
+    }
+}

@@ -182,6 +182,29 @@ impl RtpIngestTrackEngine {
         self
     }
 
+    /// Configured secondary RFC 4733 `telephone-event` payload type, if any.
+    #[inline]
+    pub fn telephone_event_pt(&self) -> Option<u8> {
+        self.dtmf.as_ref().map(|(pt, _)| *pt)
+    }
+
+    /// Convert a deduplicated RFC 4733 tone event into a `MediaFrame::Metadata` item.
+    pub fn dtmf_event_to_frame(event: DtmfToneEvent, timestamp_nano: u64) -> MediaFrame {
+        MediaFrame::Metadata {
+            timestamp_nano,
+            metadata: Box::new(media_core::StreamMetadata {
+                dtmf: Some(media_core::DtmfEventInfo {
+                    event: event.event,
+                    volume_dbm0: event.volume_dbm0,
+                    duration_ticks: u32::from(event.duration_ticks),
+                    clock_rate: event.clock_rate,
+                    end: event.end,
+                }),
+                ..Default::default()
+            }),
+        }
+    }
+
     pub fn with_layer_id(mut self, layer_id: Option<String>) -> Self {
         self.layer_id = layer_id.clone();
         if let Some(cfg) = self.pending_initial_config.take() {
@@ -294,7 +317,11 @@ impl RtpIngestTrackEngine {
                 .checked_add(cfg.max_gap_wait)
                 .map(|until| (previous, until));
             next.timestamp_offset_ns = self.latest_pts_ns.max(self.timestamp_offset_ns);
-            // A source switch resets decoding state, not this track's log budget.
+            // A source switch resets decoding state, not this track's log budget or DTMF hook.
+            next.dtmf = self
+                .dtmf
+                .take()
+                .map(|(pt, seq)| (pt, RtpDtmfSequencer::new(seq.clock_rate())));
             next.rejected = std::mem::take(&mut self.rejected);
             next.rejected_config = std::mem::take(&mut self.rejected_config);
             next.invalid_time = std::mem::take(&mut self.invalid_time);
@@ -729,6 +756,15 @@ impl RtpEgressTrackEngine {
     #[inline]
     pub fn clock_rate(&self) -> u64 {
         self.clock_rate
+    }
+
+    /// Reserves the next RTP sequence number on this track's SSRC so interleaved
+    /// payload types (e.g. RFC 4733 `telephone-event` DTMF) share one sequence space.
+    #[inline]
+    pub fn alloc_sequence(&mut self) -> u16 {
+        let seq = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        seq
     }
 
     /// Cache out-of-band `MediaFrame::VideoConfig` sequence headers (`SPS`/`PPS`/`VPS`/AV1 `SequenceHeader`)

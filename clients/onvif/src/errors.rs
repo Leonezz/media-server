@@ -35,7 +35,7 @@ impl Diagnostic for OnvifClientError {
         Some(match *self {
             Self::Io(ref e) => return e.diagnostic(),
             Self::Format(ref e) => return e.diagnostic(),
-            Self::Http(_) => reason!("onvif.http"),
+            Self::Http(ref e) => e.reason(),
             Self::Rtsp(ref e) => return e.diagnostic(),
             Self::MulticastDisabled => reason!("onvif.multicast_disabled"),
             Self::CrossOriginRejected { detail } => reason!("onvif.ssrf_rejected", detail),

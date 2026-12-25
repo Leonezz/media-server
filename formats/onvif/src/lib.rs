@@ -86,4 +86,43 @@ mod tests {
             Err(OnvifFormatError::SoapFault { ref code, .. }) if code == "s:Sender"
         ));
     }
+
+    #[test]
+    fn ws_discovery_inspect_tree_spans_and_error_node() {
+        let doc = ProbeMatchesDocument {
+            relates_to: Some("urn:uuid:abc-123".to_owned()),
+            matches: vec![ProbeMatch {
+                endpoint_address: "urn:uuid:dev-1".to_owned(),
+                types: vec!["dn:NetworkVideoTransmitter".to_owned()],
+                scopes: vec!["onvif://www.onvif.org/Profile/T".to_owned()],
+                xaddrs: vec!["http://127.0.0.1:8000/onvif/device_service".to_owned()],
+            }],
+        };
+        let xml = doc.to_xml("urn:uuid:resp-1").unwrap();
+        let report = ProbeMatchesDocument::inspect_text(&xml);
+        assert!(report.parsed.is_ok());
+        assert!(!report.tree.nodes.is_empty());
+        let root_id = report.tree.root().expect("root node").id;
+        let root_children: Vec<_> = report
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.parent == Some(root_id))
+            .collect();
+        assert!(!root_children.is_empty());
+        for child in &root_children {
+            assert!(child.span.end.byte as usize <= xml.len());
+            assert!(child.span.start.byte <= child.span.end.byte);
+        }
+        assert!(matches!(
+            report.tree.node_at_bit(wire_codec::BitPos::from_byte(
+                root_children[0].span.start.byte as usize
+            )),
+            wire_codec::BitHit::Node(_)
+        ));
+
+        let bad_xml = "<Envelope><Body></Wrong></Envelope>";
+        let bad_report = ProbeMatchesDocument::inspect_text(bad_xml);
+        assert!(bad_report.parsed.is_err());
+    }
 }

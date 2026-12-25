@@ -2,12 +2,13 @@
 //! with constant-time comparison, nonce expiry, and optional GB 35114 verifier hook.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use md5::Md5;
+use rand::RngCore;
 use sha2::{Digest as _, Sha256};
 use sip_formats::SipAuthHeader;
 
@@ -127,17 +128,32 @@ pub fn compute_digest_response(p: DigestParams<'_>) -> SipProtoResult<String> {
 
 /// Optional GB 35114 asymmetric challenge-response verifier hook (SM2/ECDSA).
 pub trait Gb35114Verifier: Send + Sync {
-    fn verify_auth(&self, device_id: &str, auth: &SipAuthHeader) -> bool;
+    fn verify_auth(
+        &self,
+        device_id: &str,
+        method: &str,
+        body: &str,
+        issued_nonce: &str,
+        auth: &SipAuthHeader,
+    ) -> bool;
 }
 
-/// Server-side Digest nonce tracker with expiration and bounded capacity.
+#[derive(Debug, Clone, Copy)]
+struct NonceEntry {
+    issued_at: Instant,
+    expires_at: Instant,
+    last_nc: u32,
+    used: bool,
+}
+
+/// Server-side Digest nonce tracker with CSPRNG nonces, replay protection, expiration, and bounded eviction.
 #[derive(Clone)]
 pub struct DigestChallengeManager {
     realm: String,
     algorithm: DigestAlgorithm,
     nonce_ttl: Duration,
-    nonces: HashMap<String, Instant>,
-    seq: u64,
+    nonces: HashMap<String, NonceEntry>,
+    order: VecDeque<String>,
     gb35114_verifier: Option<Arc<dyn Gb35114Verifier>>,
 }
 
@@ -162,7 +178,7 @@ impl DigestChallengeManager {
             algorithm,
             nonce_ttl,
             nonces: HashMap::new(),
-            seq: 0,
+            order: VecDeque::new(),
             gb35114_verifier: None,
         }
     }
@@ -178,14 +194,26 @@ impl DigestChallengeManager {
 
     pub fn issue_challenge(&mut self, now: Instant, stale: bool) -> String {
         self.evict_expired(now);
-        if self.nonces.len() >= Self::MAX_ACTIVE_NONCES {
-            self.nonces.clear();
+        while self.nonces.len() >= Self::MAX_ACTIVE_NONCES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.nonces.remove(&oldest);
+            } else {
+                break;
+            }
         }
-        self.seq = self.seq.wrapping_add(1);
-        let nonce = self
-            .algorithm
-            .hash_hex(&format!("{}:{}:{:?}", self.realm, self.seq, now));
-        self.nonces.insert(nonce.clone(), now + self.nonce_ttl);
+        let mut raw_nonce = [0u8; 16];
+        rand::rng().fill_bytes(&mut raw_nonce);
+        let nonce = hex_lower(&raw_nonce);
+        self.order.push_back(nonce.clone());
+        self.nonces.insert(
+            nonce.clone(),
+            NonceEntry {
+                issued_at: now,
+                expires_at: now + self.nonce_ttl,
+                last_nc: 0,
+                used: false,
+            },
+        );
         let stale_str = if stale { ", stale=true" } else { "" };
         format!(
             "Digest realm=\"{}\", nonce=\"{nonce}\", qop=\"auth\", algorithm={}{stale_str}",
@@ -198,13 +226,40 @@ impl DigestChallengeManager {
         &mut self,
         now: Instant,
         method: &str,
+        body: &str,
         expected_username: &str,
         password: &str,
         auth: &SipAuthHeader,
     ) -> SipProtoResult<()> {
+        let nonce = auth.nonce.as_deref().ok_or(SipProtoError::AuthFailed {
+            reason: "missing nonce",
+        })?;
+        // Look up before evicting so expired nonces return NonceExpired (RFC 3261 §22.4 stale=true).
+        let Some(entry_copy) = self.nonces.get(nonce).copied() else {
+            self.evict_expired(now);
+            return Err(SipProtoError::AuthFailed {
+                reason: "unknown nonce",
+            });
+        };
+        if now >= entry_copy.expires_at || now < entry_copy.issued_at {
+            self.nonces.remove(nonce);
+            self.evict_expired(now);
+            return Err(SipProtoError::NonceExpired);
+        }
+        self.evict_expired(now);
+
         if auth.is_gb35114() {
+            if entry_copy.used {
+                return Err(SipProtoError::Gb35114Rejected);
+            }
             return match &self.gb35114_verifier {
-                Some(v) if v.verify_auth(expected_username, auth) => Ok(()),
+                Some(v) if v.verify_auth(expected_username, method, body, nonce, auth) => {
+                    if let Some(e) = self.nonces.get_mut(nonce) {
+                        e.used = true;
+                    }
+                    self.nonces.remove(nonce);
+                    Ok(())
+                }
                 _ => Err(SipProtoError::Gb35114Rejected),
             };
         }
@@ -219,32 +274,52 @@ impl DigestChallengeManager {
         let realm = auth.realm.as_deref().ok_or(SipProtoError::AuthFailed {
             reason: "missing realm",
         })?;
-        let nonce = auth.nonce.as_deref().ok_or(SipProtoError::AuthFailed {
-            reason: "missing nonce",
-        })?;
         let uri = auth.uri.as_deref().ok_or(SipProtoError::AuthFailed {
             reason: "missing uri",
         })?;
         let response = auth.response.as_deref().ok_or(SipProtoError::AuthFailed {
             reason: "missing response",
         })?;
-        if username != expected_username || realm != self.realm {
+        if username != expected_username || realm != self.realm || uri.is_empty() {
             return Err(SipProtoError::AuthFailed {
-                reason: "username or realm mismatch",
+                reason: "username, realm, or uri mismatch",
             });
         }
-        self.evict_expired(now);
-        let Some(&deadline) = self.nonces.get(nonce) else {
-            return Err(SipProtoError::AuthFailed {
-                reason: "unknown or expired nonce",
-            });
+        let parsed_nc = match auth.qop.as_deref() {
+            Some("auth") => {
+                let nc_str = auth.nc.as_deref().ok_or(SipProtoError::AuthFailed {
+                    reason: "qop=auth requires nc",
+                })?;
+                if nc_str.len() != 8 || !nc_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(SipProtoError::AuthFailed {
+                        reason: "invalid nc syntax",
+                    });
+                }
+                let nc_val =
+                    u32::from_str_radix(nc_str, 16).map_err(|_| SipProtoError::AuthFailed {
+                        reason: "invalid nc value",
+                    })?;
+                if nc_val == 0 || nc_val <= entry_copy.last_nc {
+                    return Err(SipProtoError::AuthFailed {
+                        reason: "replayed nonce count",
+                    });
+                }
+                Some(nc_val)
+            }
+            None => {
+                if entry_copy.used {
+                    return Err(SipProtoError::AuthFailed {
+                        reason: "replayed single-use nonce",
+                    });
+                }
+                None
+            }
+            Some(_) => {
+                return Err(SipProtoError::AuthFailed {
+                    reason: "unsupported qop value",
+                });
+            }
         };
-        if now >= deadline {
-            self.nonces.remove(nonce);
-            return Err(SipProtoError::AuthFailed {
-                reason: "expired nonce",
-            });
-        }
         let algorithm = DigestAlgorithm::parse(auth.algorithm.as_deref())?;
         let expected = compute_digest_response(DigestParams {
             algorithm,
@@ -266,11 +341,27 @@ impl DigestChallengeManager {
                 reason: "digest mismatch",
             });
         }
+        match parsed_nc {
+            Some(nc_val) => {
+                if let Some(e) = self.nonces.get_mut(nonce) {
+                    e.last_nc = nc_val;
+                }
+            }
+            None => {
+                self.nonces.remove(nonce);
+            }
+        }
         Ok(())
     }
 
     fn evict_expired(&mut self, now: Instant) {
-        self.nonces.retain(|_, &mut deadline| now < deadline);
+        self.nonces.retain(|_, entry| now < entry.expires_at);
+        while let Some(front) = self.order.front() {
+            if self.nonces.contains_key(front) {
+                break;
+            }
+            self.order.pop_front();
+        }
     }
 }
 

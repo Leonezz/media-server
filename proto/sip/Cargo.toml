@@ -12,6 +12,7 @@ crate-type = ["lib"]
 
 [dependencies]
 md-5 = { workspace = true }
+rand = { workspace = true }
 sha2 = { workspace = true }
 sip-formats = { workspace = true }
 thiserror = { workspace = true }

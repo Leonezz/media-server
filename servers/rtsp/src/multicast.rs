@@ -10,13 +10,11 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     num::NonZeroU16,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
+use observability::ObservabilityHub;
 use rtp_adapter::{RtpEgressTrackEngine, sdp::RtpTrackSpec};
 use rtp_session::{clock::ClockAnchor, track_engine::RtpTrackEngine};
 use sdp_formats::{
@@ -31,11 +29,11 @@ use stream_center::{
     stream_source::PlayProtocol,
 };
 use stream_types::{EffectiveTracks, EndpointInfo, PlaybackOptions};
-use tokio::{net::UdpSocket, sync::Notify, task::JoinSet};
+use tokio::{net::UdpSocket, sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use utils::random::{random_u32, uniform_random_f64};
 use wire_codec::WireEncode;
-use yams_diagnostics::{Diagnostic, log_failure, reason};
+use yams_diagnostics::{Diagnostic, log_failure};
 
 use crate::errors::{RtspServerError, RtspServerResult};
 
@@ -68,7 +66,7 @@ impl RtspMulticastConfig {
                 "multicast base_group must be a non-link-local multicast IPv4 address".into(),
             ));
         }
-        let end_group = u32::from(base_group)
+        let _ = u32::from(base_group)
             .checked_add(u32::from(group_count.get() - 1))
             .map(Ipv4Addr::from)
             .filter(Ipv4Addr::is_multicast)
@@ -77,13 +75,12 @@ impl RtspMulticastConfig {
                     "multicast group pool overflows 239.255.255.255".into(),
                 )
             })?;
-        let _ = end_group;
         if base_port < 1024 || !base_port.is_multiple_of(2) {
             return Err(RtspServerError::InvalidTransport(
                 "multicast base_port must be even and >= 1024".into(),
             ));
         }
-        let total_ports = u32::from(group_count.get()) * 4;
+        let total_ports = u32::from(group_count.get()) * 2;
         if u32::from(base_port) + total_ports > 65_535 {
             return Err(RtspServerError::InvalidTransport(
                 "multicast port pool overflows u16".into(),
@@ -169,11 +166,11 @@ pub(crate) struct MulticastTrackAssignment {
     pub(crate) ssrc: u32,
 }
 
-struct GroupCounters {
-    leases: AtomicUsize,
-    active_members: AtomicUsize,
-    changed: Notify,
-    closed: AtomicBool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GroupState {
+    leases: usize,
+    active_members: usize,
+    closed: bool,
 }
 
 struct GroupEntry {
@@ -181,7 +178,7 @@ struct GroupEntry {
     group_ip: Ipv4Addr,
     ttl: u8,
     assignments: Vec<MulticastTrackAssignment>,
-    counters: Arc<GroupCounters>,
+    state_tx: watch::Sender<GroupState>,
 }
 
 struct RegistryInner {
@@ -195,6 +192,7 @@ struct RegistryInner {
 pub(crate) struct MulticastRegistry {
     inner: Arc<Mutex<RegistryInner>>,
     center: StreamCenterHandle,
+    obs: ObservabilityHub,
     shutdown: CancellationToken,
 }
 
@@ -223,8 +221,14 @@ impl MulticastRegistry {
                 broadcasters: JoinSet::new(),
             })),
             center,
+            obs: ObservabilityHub::noop(),
             shutdown,
         }
+    }
+
+    pub(crate) fn with_observability(mut self, obs: ObservabilityHub) -> Self {
+        self.obs = obs;
+        self
     }
 
     pub(crate) fn join_or_create(
@@ -234,25 +238,28 @@ impl MulticastRegistry {
         negotiation: NegotiationSnapshot,
         options: PlaybackOptions,
     ) -> RtspServerResult<MulticastMemberLease> {
-        if tracks.is_empty() || tracks.len() > 2 {
+        if tracks.len() != 1 {
             return Err(RtspServerError::InvalidTransport(
-                "multicast supports 1 or 2 media tracks".into(),
+                "multicast group must scope exactly 1 SETUP track".into(),
             ));
         }
 
-        let (config, slot, group_ip, assignments, counters, should_spawn) = {
+        let (config, slot, group_ip, assignments, state_tx, state_rx, should_spawn) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            while inner.broadcasters.try_join_next().is_some() {}
             if let Some(existing) = inner.groups.get(&key)
-                && !existing.counters.closed.load(Ordering::Acquire)
+                && !existing.state_tx.borrow().closed
             {
-                existing.counters.leases.fetch_add(1, Ordering::AcqRel);
+                existing.state_tx.send_modify(|s| s.leases += 1);
+                let state_rx = existing.state_tx.subscribe();
                 return Ok(MulticastMemberLease {
                     registry: self.clone(),
                     key,
                     group_ip: existing.group_ip,
                     ttl: existing.ttl,
                     assignments: existing.assignments.clone(),
-                    counters: Arc::clone(&existing.counters),
+                    state_tx: existing.state_tx.clone(),
+                    state_rx,
                     activated: false,
                 });
             }
@@ -264,25 +271,20 @@ impl MulticastRegistry {
                 ));
             };
             let group_ip = Ipv4Addr::from(u32::from(config.base_group) + u32::from(slot));
-            let base_port = config.base_port + slot * 4;
+            let rtp_port = config.base_port + slot * 2;
             let assignments: Vec<MulticastTrackAssignment> = tracks
                 .iter()
-                .enumerate()
-                .map(|(i, spec)| {
-                    let rtp_port = base_port + (i as u16) * 2;
-                    MulticastTrackAssignment {
-                        control_uri: spec.control_uri.clone(),
-                        rtp_port,
-                        rtcp_port: rtp_port + 1,
-                        ssrc: random_u32(),
-                    }
+                .map(|spec| MulticastTrackAssignment {
+                    control_uri: spec.control_uri.clone(),
+                    rtp_port,
+                    rtcp_port: rtp_port + 1,
+                    ssrc: random_u32(),
                 })
                 .collect();
-            let counters = Arc::new(GroupCounters {
-                leases: AtomicUsize::new(1),
-                active_members: AtomicUsize::new(0),
-                changed: Notify::new(),
-                closed: AtomicBool::new(false),
+            let (state_tx, state_rx) = watch::channel(GroupState {
+                leases: 1,
+                active_members: 0,
+                closed: false,
             });
             inner.groups.insert(
                 key.clone(),
@@ -291,24 +293,32 @@ impl MulticastRegistry {
                     group_ip,
                     ttl: config.ttl,
                     assignments: assignments.clone(),
-                    counters: Arc::clone(&counters),
+                    state_tx: state_tx.clone(),
                 },
             );
-            (config, slot, group_ip, assignments, counters, true)
+            (
+                config,
+                slot,
+                group_ip,
+                assignments,
+                state_tx,
+                state_rx,
+                true,
+            )
         };
 
         if should_spawn {
             let sockets = match bind_multicast_track_sockets(&config, group_ip, &assignments) {
                 Ok(s) => s,
                 Err(error) => {
-                    self.release_group(&key, slot, &counters);
+                    self.release_group(&key, slot, &state_tx);
                     return Err(error);
                 }
             };
             let prepared_tracks = match prepare_broadcaster_tracks(tracks, &assignments, sockets) {
                 Ok(t) => t,
                 Err(error) => {
-                    self.release_group(&key, slot, &counters);
+                    self.release_group(&key, slot, &state_tx);
                     return Err(error);
                 }
             };
@@ -318,8 +328,10 @@ impl MulticastRegistry {
                 slot,
                 group_ip,
                 interface: config.interface,
-                counters: Arc::clone(&counters),
+                state_tx: state_tx.clone(),
+                state_rx: state_tx.subscribe(),
                 center: self.center.clone(),
+                obs: self.obs.clone(),
                 negotiation,
                 options,
                 tracks: prepared_tracks,
@@ -335,14 +347,16 @@ impl MulticastRegistry {
             group_ip,
             ttl: config.ttl,
             assignments,
-            counters,
+            state_tx,
+            state_rx,
             activated: false,
         })
     }
 
-    fn release_group(&self, key: &MulticastKey, slot: u16, counters: &GroupCounters) {
-        counters.closed.store(true, Ordering::Release);
+    fn release_group(&self, key: &MulticastKey, slot: u16, state_tx: &watch::Sender<GroupState>) {
+        state_tx.send_modify(|s| s.closed = true);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.broadcasters.try_join_next().is_some() {}
         if inner
             .groups
             .get(key)
@@ -385,7 +399,8 @@ pub(crate) struct MulticastMemberLease {
     group_ip: Ipv4Addr,
     ttl: u8,
     assignments: Vec<MulticastTrackAssignment>,
-    counters: Arc<GroupCounters>,
+    state_tx: watch::Sender<GroupState>,
+    state_rx: watch::Receiver<GroupState>,
     activated: bool,
 }
 
@@ -418,28 +433,38 @@ impl MulticastMemberLease {
     pub(crate) fn activate(&mut self) {
         if !self.activated {
             self.activated = true;
-            self.counters.active_members.fetch_add(1, Ordering::AcqRel);
-            self.counters.changed.notify_waiters();
+            self.state_tx.send_modify(|s| s.active_members += 1);
         }
     }
 
     pub(crate) fn matches(&self, key: &MulticastKey) -> bool {
         &self.key == key
     }
+
+    pub(crate) async fn wait_closed(&mut self) {
+        loop {
+            if self.state_rx.borrow_and_update().closed {
+                return;
+            }
+            if self.state_rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 impl Drop for MulticastMemberLease {
     fn drop(&mut self) {
-        if self.activated {
-            self.counters.active_members.fetch_sub(1, Ordering::AcqRel);
-        }
-        let prev = self.counters.leases.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            self.counters.closed.store(true, Ordering::Release);
-            self.counters.changed.notify_waiters();
-        } else {
-            self.counters.changed.notify_waiters();
-        }
+        let activated = self.activated;
+        self.state_tx.send_modify(|s| {
+            if activated {
+                s.active_members = s.active_members.saturating_sub(1);
+            }
+            s.leases = s.leases.saturating_sub(1);
+            if s.leases == 0 {
+                s.closed = true;
+            }
+        });
         let _ = &self.registry;
     }
 }
@@ -518,12 +543,6 @@ fn prepare_broadcaster_tracks(
             uniform_random_f64(0.5, 1.5),
         )
         .with_codec(spec.rtpmap.payload_type, spec.rtpmap.encoding_name.clone());
-        let group_ip = sock
-            .rtcp_sock
-            .local_addr()
-            .ok()
-            .map(|_| Ipv4Addr::UNSPECIFIED);
-        let _ = group_ip;
         out.push(BroadcasterTrack {
             media_type: spec.media_type.clone(),
             rtp_dest: SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), assign.rtp_port),
@@ -548,8 +567,10 @@ struct MulticastBroadcaster {
     slot: u16,
     group_ip: Ipv4Addr,
     interface: Ipv4Addr,
-    counters: Arc<GroupCounters>,
+    state_tx: watch::Sender<GroupState>,
+    state_rx: watch::Receiver<GroupState>,
     center: StreamCenterHandle,
+    obs: ObservabilityHub,
     negotiation: NegotiationSnapshot,
     options: PlaybackOptions,
     tracks: Vec<BroadcasterTrack>,
@@ -558,22 +579,52 @@ struct MulticastBroadcaster {
 
 impl MulticastBroadcaster {
     async fn run(mut self) {
+        let events = self.obs.events();
         for track in &mut self.tracks {
             track.rtp_dest.set_ip(self.group_ip.into());
             track.rtcp_dest.set_ip(self.group_ip.into());
         }
+        if events.enabled() {
+            observability::obs_event!(
+                events,
+                Info,
+                "rtsp.multicast",
+                "rtsp.multicast.created",
+                slot = self.slot
+            );
+        }
 
-        // Wait until at least one session commits PLAY or all leases drop.
+        // Wait until at least one session commits PLAY, all leases drop, or setup-to-play expires.
+        let activation_deadline = tokio::time::Instant::now() + crate::engine::SESSION_TIMEOUT;
         loop {
-            if self.counters.leases.load(Ordering::Acquire) == 0 || self.shutdown.is_cancelled() {
+            let state = *self.state_rx.borrow_and_update();
+            if state.leases == 0 || state.closed || self.shutdown.is_cancelled() {
                 self.finish(None).await;
                 return;
             }
-            if self.counters.active_members.load(Ordering::Acquire) > 0 {
+            if state.active_members > 0 {
                 break;
             }
             tokio::select! {
-                _ = self.counters.changed.notified() => {}
+                res = self.state_rx.changed() => {
+                    if res.is_err() {
+                        self.finish(None).await;
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep_until(activation_deadline) => {
+                    if events.enabled() {
+                        observability::obs_event!(
+                            events,
+                            Warn,
+                            "rtsp.multicast",
+                            "rtsp.multicast.activation_timeout",
+                            slot = self.slot
+                        );
+                    }
+                    self.finish(None).await;
+                    return;
+                }
                 _ = self.shutdown.cancelled() => {
                     self.finish(None).await;
                     return;
@@ -617,22 +668,27 @@ impl MulticastBroadcaster {
         };
 
         let mut next_rtcp = tokio::time::Instant::now()
-            + scaled_rtcp_interval(self.counters.active_members.load(Ordering::Acquire));
+            + scaled_rtcp_interval(self.state_rx.borrow().active_members);
         let mut rtcp_buf = [0u8; 2048];
         let mut waiting_keyframe = video;
 
         loop {
-            if self.counters.leases.load(Ordering::Acquire) == 0 || self.shutdown.is_cancelled() {
+            let state = *self.state_rx.borrow_and_update();
+            if state.leases == 0 || state.closed || self.shutdown.is_cancelled() {
                 break;
             }
             tokio::select! {
                 biased;
                 _ = self.shutdown.cancelled() => break,
-                _ = self.counters.changed.notified() => {
-                    if self.counters.leases.load(Ordering::Acquire) == 0 {
+                changed = self.state_rx.changed() => {
+                    if changed.is_err() {
                         break;
                     }
-                    let interval = scaled_rtcp_interval(self.counters.active_members.load(Ordering::Acquire));
+                    let cur = *self.state_rx.borrow_and_update();
+                    if cur.leases == 0 || cur.closed {
+                        break;
+                    }
+                    let interval = scaled_rtcp_interval(cur.active_members);
                     next_rtcp = next_rtcp.min(tokio::time::Instant::now() + interval);
                 }
                 _ = tokio::time::sleep_until(next_rtcp) => {
@@ -644,7 +700,7 @@ impl MulticastBroadcaster {
                             let _ = track.sockets.rtcp_sock.send_to(&bytes, track.rtcp_dest).await;
                         }
                     }
-                    let members = self.counters.active_members.load(Ordering::Acquire);
+                    let members = self.state_rx.borrow().active_members;
                     next_rtcp = tokio::time::Instant::now() + scaled_rtcp_interval(members);
                 }
                 res = recv_any_rtcp(&self.tracks, &mut rtcp_buf) => {
@@ -767,13 +823,23 @@ impl MulticastBroadcaster {
                 WARN,
                 "rtsp.multicast.close",
                 &error,
-                reason!("rtsp.multicast_close"),
+                error.reason(),
                 "RTSP multicast subscription close failed",
                 slot = self.slot
             );
         }
+        let events = self.obs.events();
+        if events.enabled() {
+            observability::obs_event!(
+                events,
+                Info,
+                "rtsp.multicast",
+                "rtsp.multicast.closed",
+                slot = self.slot
+            );
+        }
         self.registry
-            .release_group(&self.key, self.slot, &self.counters);
+            .release_group(&self.key, self.slot, &self.state_tx);
     }
 }
 
@@ -902,5 +968,58 @@ mod tests {
 
         rx1.leave_multicast_v4(group, Ipv4Addr::LOCALHOST).unwrap();
         rx2.leave_multicast_v4(group, Ipv4Addr::LOCALHOST).unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_based_lease_never_loses_close_or_activate_notification() {
+        let (tx, rx) = watch::channel(GroupState {
+            leases: 1,
+            active_members: 0,
+            closed: false,
+        });
+        let mut center = stream_center::stream_center::StreamCenter::new();
+        let center_handle = center.handle();
+        let center_stop = CancellationToken::new();
+        let center_stop_task = center_stop.clone();
+        let center_task =
+            tokio::spawn(async move { center.run_until(center_stop_task.cancelled()).await });
+        let publication = center_handle
+            .publish(stream_center::events::PublishRequest::new(
+                stream_center::stream_source::PublishProtocol::RTMP,
+                stream_types::StreamIdentifier::new("live".to_owned(), "w".to_owned()).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let registry = MulticastRegistry::new(
+            RtspMulticastConfig::loopback_test(Ipv4Addr::new(239, 255, 45, 1), 27_000),
+            center_handle,
+            CancellationToken::new(),
+        );
+        let key = MulticastKey {
+            publication: publication.key().clone(),
+            selected_layer: None,
+            tracks: EffectiveTracks::Video,
+        };
+        let mut lease = MulticastMemberLease {
+            registry,
+            key,
+            group_ip: Ipv4Addr::new(239, 255, 45, 1),
+            ttl: 1,
+            assignments: Vec::new(),
+            state_tx: tx.clone(),
+            state_rx: rx,
+            activated: false,
+        };
+        lease.activate();
+        assert_eq!(tx.borrow().active_members, 1);
+
+        // Close BEFORE wait_closed() is polled — must resolve immediately without lost wakeup.
+        tx.send_modify(|s| s.closed = true);
+        tokio::time::timeout(Duration::from_secs(1), lease.wait_closed())
+            .await
+            .expect("wait_closed must not miss prior state update");
+        publication.close().await.unwrap();
+        center_stop.cancel();
+        center_task.await.unwrap().unwrap();
     }
 }

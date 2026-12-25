@@ -16,7 +16,7 @@ use super::{
     build_local_candidates,
     codec::{
         match_audio_codec, match_audio_red, match_first_video_in_media, match_flexfec,
-        match_red_ulpfec, match_rtx_for_pt, match_video_codec, rtp_payloads,
+        match_red_ulpfec, match_rtx_for_pt, match_telephone_event, match_video_codec, rtp_payloads,
         unsupported_whip_audio,
     },
     media::{LocalDescription, build_rejected_media, direction, has_rtcp_rsize},
@@ -186,11 +186,13 @@ impl Answerer<'_> {
                 mid: mid.to_owned(),
                 payload_type: pt,
                 clock_rate: codec.clock_rate(),
+                channels: None,
                 ssrc,
                 remote_ssrc,
                 codec,
                 fmtp,
                 rtx,
+                telephone_event: None,
                 msids: self.msids(media, mid, remote_ssrc, cname),
                 rids,
                 simulcast,
@@ -213,7 +215,8 @@ impl Answerer<'_> {
             Self::WhepServer(config) => config.preferred_audio_codec,
             Self::WhipServer | Self::WhepClient => None,
         };
-        let Some((pt, codec, clock_rate, fmtp)) = match_audio_codec(media, payloads, preferred)
+        let Some((pt, codec, clock_rate, channels, fmtp)) =
+            match_audio_codec(media, payloads, preferred)
         else {
             return Ok(None);
         };
@@ -221,6 +224,7 @@ impl Answerer<'_> {
         let ssrc =
             super::alloc_distinct_ssrc(used_ssrcs, rand::rng().random_range(100_000..u32::MAX));
         used_ssrcs.push(ssrc);
+        let telephone_event = match_telephone_event(payloads, pt);
         let audio_fec = if codec == RtpAudioCodec::Opus {
             match_audio_red(payloads, pt)?.map(|red_pt| NegotiatedAudioFec { red_pt })
         } else {
@@ -231,11 +235,13 @@ impl Answerer<'_> {
                 mid: mid.to_owned(),
                 payload_type: pt,
                 clock_rate,
+                channels,
                 ssrc,
                 remote_ssrc,
                 codec,
                 fmtp,
                 rtx: None,
+                telephone_event,
                 msids: self.msids(media, mid, remote_ssrc, cname),
                 rids: Vec::new(),
                 simulcast: None,

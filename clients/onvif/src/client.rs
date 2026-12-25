@@ -1,5 +1,5 @@
-//! ONVIF SOAP 1.2 HTTP client with WS-Security `UsernameToken`, same-origin SSRF checks,
-//! Profile T -> Profile S fallback, PTZ control, and RTSP media pull delegation.
+//! ONVIF SOAP 1.2 HTTP client with WS-Security `UsernameToken`, same-origin SSRF/downgrade checks,
+//! atomic service validation, Profile T -> Profile S fallback, PTZ control, and RTSP media pull delegation.
 
 use std::{
     fmt,
@@ -10,9 +10,11 @@ use std::{
 use bytes::Bytes;
 use client_utils::{
     http::{
-        HttpClient, HttpClientConfig, HttpClientConnection, HttpMethod, native::NativeHttp1Backend,
+        DefaultHttpBackend, HttpClient, HttpClientBackend, HttpClientConfig, HttpClientConnection,
+        HttpMethod,
     },
-    tap::NoopTap,
+    tap::{NoopTap, WireTap},
+    tls::ClientTlsConfig,
 };
 use onvif_formats::{
     DeviceInformation, MediaProfile, MediaProfileVersion, OnvifFormatError, OnvifService,
@@ -37,9 +39,14 @@ pub struct OnvifClientConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     pub connect_timeout: Duration,
+    pub tls: ClientTlsConfig,
     /// Explicitly allow `GetServices` XAddrs / `GetStreamUri` RTSP URLs pointing at a different host.
     /// Defaults to `false` to prevent SSRF and cross-origin credential leakage.
+    /// Even when `true`, WS-Security credentials are never forwarded to a different origin.
     pub allow_cross_host: bool,
+    /// Explicitly allow `https://` ONVIF devices to return plaintext `rtsp://` media URLs.
+    /// Defaults to `false` to prevent silent transport downgrade.
+    pub allow_media_downgrade: bool,
 }
 
 impl fmt::Debug for OnvifClientConfig {
@@ -53,6 +60,7 @@ impl fmt::Debug for OnvifClientConfig {
             )
             .field("connect_timeout", &self.connect_timeout)
             .field("allow_cross_host", &self.allow_cross_host)
+            .field("allow_media_downgrade", &self.allow_media_downgrade)
             .finish()
     }
 }
@@ -64,21 +72,24 @@ impl OnvifClientConfig {
             username: None,
             password: None,
             connect_timeout: Duration::from_secs(5),
+            tls: ClientTlsConfig::default(),
             allow_cross_host: false,
+            allow_media_downgrade: false,
         }
     }
 }
 
 #[derive(Clone)]
-pub struct OnvifClient {
+pub struct OnvifClient<B: HttpClientBackend = DefaultHttpBackend, T: WireTap = NoopTap> {
     cfg: OnvifClientConfig,
-    http: HttpClient<NativeHttp1Backend>,
+    http: HttpClient<B>,
+    tap: Arc<Mutex<T>>,
     media_t_url: Option<Url>,
     media_s_url: Option<Url>,
     ptz_url: Option<Url>,
 }
 
-impl OnvifClient {
+impl<B: HttpClientBackend> OnvifClient<B, NoopTap> {
     pub fn try_new(mut cfg: OnvifClientConfig) -> OnvifClientResult<Self> {
         if !matches!(cfg.device_url.scheme(), "http" | "https" | "onvif") {
             return Err(OnvifClientError::InvalidUrl(
@@ -104,16 +115,31 @@ impl OnvifClient {
         let http_cfg = HttpClientConfig {
             connect_timeout: cfg.connect_timeout,
             max_redirects: 0, // Refuse redirects to prevent SSRF / credential forwarding.
+            tls: cfg.tls.clone(),
             ..Default::default()
         };
         let http = HttpClient::new(http_cfg, &cfg.device_url)?;
         Ok(Self {
             cfg,
             http,
+            tap: Arc::new(Mutex::new(NoopTap)),
             media_t_url: None,
             media_s_url: None,
             ptz_url: None,
         })
+    }
+}
+
+impl<B: HttpClientBackend, T: WireTap> OnvifClient<B, T> {
+    pub fn with_tap<U: WireTap>(self, tap: U) -> OnvifClient<B, U> {
+        OnvifClient {
+            cfg: self.cfg,
+            http: self.http,
+            tap: Arc::new(Mutex::new(tap)),
+            media_t_url: self.media_t_url,
+            media_s_url: self.media_s_url,
+            ptz_url: self.ptz_url,
+        }
     }
 
     pub fn validate_target_url(
@@ -123,20 +149,60 @@ impl OnvifClient {
     ) -> OnvifClientResult<Url> {
         let url =
             Url::parse(candidate).map_err(|_| OnvifClientError::InvalidUrl("malformed URL"))?;
+        if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+            return Err(OnvifClientError::CrossOriginRejected {
+                detail: "URL userinfo and fragments are forbidden",
+            });
+        }
         if !allowed_schemes.contains(&url.scheme()) {
             return Err(OnvifClientError::CrossOriginRejected {
                 detail: "unexpected URL scheme",
             });
         }
-        if !self.cfg.allow_cross_host && url.host_str() != self.cfg.device_url.host_str() {
-            return Err(OnvifClientError::CrossOriginRejected {
-                detail: "host mismatch with configured ONVIF device",
-            });
+        let is_soap_target =
+            allowed_schemes.contains(&"http") || allowed_schemes.contains(&"https");
+        if self.cfg.device_url.scheme() == "https" {
+            if is_soap_target && url.scheme() != "https" {
+                return Err(OnvifClientError::CrossOriginRejected {
+                    detail: "HTTPS device cannot downgrade SOAP endpoint to HTTP",
+                });
+            }
+            if allowed_schemes.contains(&"rtsps")
+                && url.scheme() != "rtsps"
+                && !self.cfg.allow_media_downgrade
+            {
+                return Err(OnvifClientError::CrossOriginRejected {
+                    detail: "HTTPS device cannot downgrade media endpoint to plaintext RTSP",
+                });
+            }
+        }
+        if !self.cfg.allow_cross_host {
+            if url.host_str() != self.cfg.device_url.host_str() {
+                return Err(OnvifClientError::CrossOriginRejected {
+                    detail: "host mismatch with configured ONVIF device",
+                });
+            }
+            if is_soap_target
+                && url.port_or_known_default() != self.cfg.device_url.port_or_known_default()
+            {
+                return Err(OnvifClientError::CrossOriginRejected {
+                    detail: "SOAP port mismatch with configured ONVIF device",
+                });
+            }
         }
         Ok(url)
     }
 
-    fn make_security_token(&self) -> Option<UsernameToken> {
+    fn is_same_origin(&self, endpoint: &Url) -> bool {
+        endpoint.scheme() == self.cfg.device_url.scheme()
+            && endpoint.host_str() == self.cfg.device_url.host_str()
+            && endpoint.port_or_known_default() == self.cfg.device_url.port_or_known_default()
+    }
+
+    fn make_security_token(&self, endpoint: &Url) -> Option<UsernameToken> {
+        if !self.is_same_origin(endpoint) {
+            return None;
+        }
         let (Some(user), Some(pass)) = (&self.cfg.username, &self.cfg.password) else {
             return None;
         };
@@ -155,7 +221,7 @@ impl OnvifClient {
         endpoint: &Url,
         body_xml: &str,
     ) -> OnvifClientResult<SoapResponseBody> {
-        let token = self.make_security_token();
+        let token = self.make_security_token(endpoint);
         let payload = build_soap_request(token.as_ref(), body_xml)?;
         let headers = vec![
             (
@@ -164,7 +230,6 @@ impl OnvifClient {
             ),
             ("Connection".to_owned(), "close".to_owned()),
         ];
-        let tap = Arc::new(Mutex::new(NoopTap));
         let (_, head, mut conn) = self
             .http
             .execute_with_tap(
@@ -172,7 +237,7 @@ impl OnvifClient {
                 HttpMethod::Post,
                 headers,
                 Bytes::from(payload),
-                tap,
+                Arc::clone(&self.tap),
             )
             .await?;
         let raw = conn.collect_body(MAX_SOAP_RESPONSE_BYTES).await?;
@@ -209,31 +274,54 @@ impl OnvifClient {
             SoapResponseBody::Services(svcs) => svcs,
             _ => return Err(OnvifClientError::UnexpectedResponse),
         };
+        // Validate every entry atomically before committing any endpoint URL to self.
+        let mut next_media_t = None;
+        let mut next_media_s = None;
+        let mut next_ptz = None;
         for svc in &services {
             let validated = self.validate_target_url(&svc.xaddr, &["http", "https"])?;
             if svc.namespace == MEDIA_VER20_NS {
-                self.media_t_url = Some(validated);
+                next_media_t = Some(validated);
             } else if svc.namespace == MEDIA_VER10_NS {
-                self.media_s_url = Some(validated);
+                next_media_s = Some(validated);
             } else if svc.namespace == PTZ_NS {
-                self.ptz_url = Some(validated);
+                next_ptz = Some(validated);
             }
+        }
+        if let Some(url) = next_media_t {
+            self.media_t_url = Some(url);
+        }
+        if let Some(url) = next_media_s {
+            self.media_s_url = Some(url);
+        }
+        if let Some(url) = next_ptz {
+            self.ptz_url = Some(url);
         }
         Ok(services)
     }
 
-    /// Queries Media Profile T (`tr2`) first and automatically falls back to Profile S (`trt`).
+    /// Queries Media Profile T (`tr2`) first and automatically falls back to Profile S (`trt`)
+    /// only when `GetServices` or Profile T reports an unsupported-action/namespace SOAP Fault
+    /// (or returns an empty profile list). Auth, SSRF, HTTP, and timeout errors propagate immediately.
     pub async fn get_profiles(&mut self) -> OnvifClientResult<Vec<MediaProfile>> {
         if self.media_t_url.is_none() && self.media_s_url.is_none() {
-            let _ = self.get_services().await;
+            match self.get_services().await {
+                Ok(_) => {}
+                Err(err) if is_unsupported_soap_action(&err) => {}
+                Err(err) => return Err(err),
+            }
         }
-        if let Some(url) = self.media_t_url.clone()
-            && let Ok(SoapResponseBody::Profiles(ps)) = self
+        if let Some(url) = self.media_t_url.clone() {
+            match self
                 .call_soap(&url, body_get_profiles(MediaProfileVersion::ProfileT))
                 .await
-            && !ps.is_empty()
-        {
-            return Ok(ps);
+            {
+                Ok(SoapResponseBody::Profiles(ps)) if !ps.is_empty() => return Ok(ps),
+                Ok(SoapResponseBody::Profiles(_)) => {}
+                Err(err) if is_unsupported_soap_action(&err) => {}
+                Err(err) => return Err(err),
+                _ => return Err(OnvifClientError::UnexpectedResponse),
+            }
         }
         let s_url = self
             .media_s_url
@@ -321,8 +409,23 @@ impl OnvifClient {
 
     pub fn build_rtsp_client(&self, mut cfg: RtspClientConfig) -> RtspClient {
         cfg.connect_timeout = self.cfg.connect_timeout;
+        cfg.tls = self.cfg.tls.clone();
         RtspClient::new(cfg)
     }
+}
+
+fn is_unsupported_soap_action(err: &OnvifClientError) -> bool {
+    matches!(
+        err,
+        OnvifClientError::Format(OnvifFormatError::SoapFault { subcode, .. })
+            if subcode.as_deref().is_some_and(|s| {
+                let lower = s.to_ascii_lowercase();
+                lower.contains("actionnotsupported")
+                    || lower.contains("unknownaction")
+                    || lower.contains("notimplemented")
+                    || lower.contains("notsupported")
+            })
+    )
 }
 
 fn format_iso_utc(epoch_secs: u64) -> String {
@@ -344,4 +447,83 @@ fn format_iso_utc(epoch_secs: u64) -> String {
         (sod % 3600) / 60,
         sod % 60
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_target_url_blocks_downgrade_userinfo_fragment_and_port_mismatch() {
+        let mut cfg = OnvifClientConfig::new(
+            Url::parse("https://cam.local:8443/onvif/device_service").unwrap(),
+        );
+        let client = OnvifClient::<DefaultHttpBackend>::try_new(cfg.clone()).unwrap();
+
+        assert!(
+            client
+                .validate_target_url("https://cam.local:8443/onvif/media2", &["http", "https"])
+                .is_ok()
+        );
+        assert!(
+            client
+                .validate_target_url("http://cam.local:8443/onvif/media2", &["http", "https"])
+                .is_err()
+        );
+        assert!(
+            client
+                .validate_target_url("https://cam.local:9999/onvif/media2", &["http", "https"])
+                .is_err()
+        );
+        assert!(
+            client
+                .validate_target_url(
+                    "https://user:pass@cam.local:8443/onvif/media2",
+                    &["http", "https"]
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .validate_target_url(
+                    "https://cam.local:8443/onvif/media2#frag",
+                    &["http", "https"]
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .validate_target_url("rtsp://cam.local:554/stream", &["rtsp", "rtsps"])
+                .is_err()
+        );
+        assert!(
+            client
+                .validate_target_url("rtsps://cam.local:322/stream", &["rtsp", "rtsps"])
+                .is_ok()
+        );
+
+        cfg.allow_media_downgrade = true;
+        let downgraded = OnvifClient::<DefaultHttpBackend>::try_new(cfg.clone()).unwrap();
+        assert!(
+            downgraded
+                .validate_target_url("rtsp://cam.local:554/stream", &["rtsp", "rtsps"])
+                .is_ok()
+        );
+
+        // Cross-origin credentials must never be forwarded even with allow_cross_host = true.
+        cfg.allow_cross_host = true;
+        cfg.username = Some("admin".to_owned());
+        cfg.password = Some("secret".to_owned());
+        let cross = OnvifClient::<DefaultHttpBackend>::try_new(cfg).unwrap();
+        assert!(
+            cross
+                .make_security_token(&Url::parse("https://other.local:8443/onvif/media2").unwrap())
+                .is_none()
+        );
+        assert!(
+            cross
+                .make_security_token(&Url::parse("https://cam.local:8443/onvif/media2").unwrap())
+                .is_some()
+        );
+    }
 }

@@ -297,9 +297,7 @@ impl PreparedTarget {
                 Endpoint::Moq(MoqTargetUrl::parse(raw)?)
             }
             ProtocolKind::Gb28181 => {
-                Endpoint::Gb28181(gb28181_client::Gb28181TargetUrl::parse(raw).map_err(|e| {
-                    ClientError::InvalidArgument(format!("invalid GB/T 28181 target: {e}"))
-                })?)
+                Endpoint::Gb28181(gb28181_client::Gb28181TargetUrl::parse(raw)?)
             }
             ProtocolKind::Onvif => Endpoint::Onvif(url),
         };

@@ -32,6 +32,8 @@ pub enum MpegPsAdapterError {
     InvalidRfc4571Length { len: usize, max: usize },
     #[error("invalid RTP max payload length {len}")]
     InvalidMaxPayloadLen { len: usize },
+    #[error("corrupt ADTS frame at offset {offset}: {reason}")]
+    CorruptAdts { offset: usize, reason: &'static str },
 }
 
 impl Diagnostic for MpegPsAdapterError {
@@ -53,6 +55,9 @@ impl Diagnostic for MpegPsAdapterError {
             Self::MissingConfig { codec } => reason!("mpegps.missing_config", codec),
             Self::InvalidRfc4571Length { len, max } => reason!("mpegps.rfc4571_len", len, max),
             Self::InvalidMaxPayloadLen { len } => reason!("mpegps.max_payload_len", len),
+            Self::CorruptAdts { offset, reason: r } => {
+                reason!("mpegps.corrupt_adts", offset, detail = r)
+            }
         })
     }
 }

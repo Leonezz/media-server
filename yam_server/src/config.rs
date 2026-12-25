@@ -577,9 +577,12 @@ impl TryFrom<RawAppConfig> for AppConfig {
                 },
             },
             rtsp_multicast: raw.rtsp_multicast()?,
-            gb28181_server: Service {
-                enable: raw.get("gb28181_server.enable", false)?,
-                config: raw.gb28181(any)?,
+            gb28181_server: {
+                let enable = raw.get("gb28181_server.enable", false)?;
+                Service {
+                    enable,
+                    config: raw.gb28181(any, enable)?,
+                }
             },
             webrtc_server: Service {
                 enable: raw.get("webrtc_server.enable", false)?,
@@ -931,7 +934,7 @@ impl RawAppConfig {
         Ok(Some(cfg))
     }
 
-    fn gb28181(&self, address: IpAddr) -> AppResult<Gb28181ServerConfig> {
+    fn gb28181(&self, address: IpAddr, enabled: bool) -> AppResult<Gb28181ServerConfig> {
         let mut cfg = Gb28181ServerConfig::default();
         cfg.address = self.get("gb28181_server.address", address)?;
         cfg.sip_port = self.get("gb28181_server.port", cfg.sip_port)?;
@@ -967,14 +970,16 @@ impl RawAppConfig {
                 }
             };
         }
-        cfg.validate().map_err(|error| {
-            self.invalid_value(
-                "gb28181_server",
-                "invalid GB/T 28181 server configuration",
-                error,
-                reason!("gb28181.config"),
-            )
-        })?;
+        if enabled {
+            cfg.validate().map_err(|error| {
+                self.invalid_value(
+                    "gb28181_server",
+                    "invalid GB/T 28181 server configuration",
+                    error,
+                    reason!("gb28181.config"),
+                )
+            })?;
+        }
         Ok(cfg)
     }
 

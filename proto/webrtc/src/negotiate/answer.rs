@@ -226,7 +226,7 @@ impl Answer {
             None
         };
         let audio = if let Some(audio) = audio
-            && let Some((pt, codec, clock_rate, fmtp)) =
+            && let Some((pt, codec, clock_rate, channels, fmtp)) =
                 match_audio_codec(audio.media, &audio.payloads, None)
             && (receiving || (audio.offered.codec == codec && audio.offered.payload_type == pt))
         {
@@ -246,6 +246,8 @@ impl Answer {
             track.codec = codec;
             track.payload_type = pt;
             track.clock_rate = clock_rate;
+            track.channels = channels;
+            track.telephone_event = super::codec::match_telephone_event(&payloads, pt);
             track.fmtp = fmtp;
             audio_fec = if codec == RtpAudioCodec::Opus {
                 match offered_audio_fec {

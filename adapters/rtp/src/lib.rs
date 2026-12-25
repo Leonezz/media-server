@@ -218,13 +218,17 @@ impl RtpMediaClock {
     }
 
     pub fn frame(&mut self, value: RtpBufferItem, clock_rate: u64) -> Option<MediaFrame> {
+        self.frame_with_channels(value, clock_rate, ChannelLayout::Stereo)
+    }
+
+    pub fn frame_with_channels(
+        &mut self,
+        value: RtpBufferItem,
+        clock_rate: u64,
+        channels: ChannelLayout,
+    ) -> Option<MediaFrame> {
         let pts = self.presentation_ns(value.rtp_timestamp(), clock_rate)?;
-        Some(frame_from_rtp(
-            value,
-            pts,
-            clock_rate,
-            ChannelLayout::Stereo,
-        ))
+        Some(frame_from_rtp(value, pts, clock_rate, channels))
     }
 }
 

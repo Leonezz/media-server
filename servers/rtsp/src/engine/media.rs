@@ -96,6 +96,7 @@ pub(super) struct RtspTrackState {
     control_uri: String,
     pub(super) media_type: SDPMediaType,
     pub(super) interleaved: Option<(u8, u8)>,
+    pub(super) shared_multicast: bool,
     pub(super) rtp_engine: RtpTrackEngine,
     pub(super) srtp: Option<SrtpContextPair>,
     drops: rtp_session::errors::PacketDrops,
@@ -118,6 +119,41 @@ impl RtspTrackState {
         local_ssrc: u32,
         initial_rtcp_jitter: f64,
     ) -> RtspServerResult<Self> {
+        Self::new_inner(
+            plan,
+            server_transport,
+            anchor,
+            local_ssrc,
+            initial_rtcp_jitter,
+            false,
+        )
+    }
+
+    pub(super) fn new_multicast(
+        plan: &RtspSetupPlan<'_>,
+        server_transport: &TransportHeader,
+        anchor: ClockAnchor,
+        local_ssrc: u32,
+        initial_rtcp_jitter: f64,
+    ) -> RtspServerResult<Self> {
+        Self::new_inner(
+            plan,
+            server_transport,
+            anchor,
+            local_ssrc,
+            initial_rtcp_jitter,
+            true,
+        )
+    }
+
+    fn new_inner(
+        plan: &RtspSetupPlan<'_>,
+        server_transport: &TransportHeader,
+        anchor: ClockAnchor,
+        local_ssrc: u32,
+        initial_rtcp_jitter: f64,
+        shared_multicast: bool,
+    ) -> RtspServerResult<Self> {
         let now = anchor.mono;
         let fmtp = &plan.fmtp;
         let (srtp, mtu) = match plan.srtp {
@@ -133,13 +169,20 @@ impl RtspTrackState {
             None => (None, DEFAULT_RTSP_RTP_MTU),
         };
         let pipeline = if plan.is_record {
-            TrackCodecPipeline::Record(Box::new(RtpIngestTrackEngine::from_sdp(
+            let mut ingest = RtpIngestTrackEngine::from_sdp(
                 plan.media_sdp.media_line.media_type.clone(),
                 &plan.rtpmap,
                 fmtp.as_ref(),
                 DEFAULT_INGEST_REORDER_CAP,
                 DEFAULT_INGEST_MAX_GAP_WAIT,
-            )?))
+            )?;
+            if let Some((te_pt, te_rate)) =
+                rtp_adapter::sdp::RtpTrackSpec::find_telephone_event(&plan.media_sdp)
+                && te_pt != plan.rtpmap.payload_type
+            {
+                ingest = ingest.with_telephone_event_pt(te_pt, te_rate);
+            }
+            TrackCodecPipeline::Record(Box::new(ingest))
         } else {
             TrackCodecPipeline::Play(RtpEgressTrackEngine::from_sdp(
                 local_ssrc,
@@ -192,6 +235,7 @@ impl RtspTrackState {
             } else {
                 None
             },
+            shared_multicast,
             rtp_engine,
             srtp,
             drops: Default::default(),
@@ -260,7 +304,7 @@ impl RtspServerEngine {
         };
 
         for track in &self.tracks {
-            if !track.report_pending {
+            if !track.shared_multicast && !track.report_pending {
                 consider(track.rtp_engine.poll_timeout());
             }
             if let TrackCodecPipeline::Record(ref ingest) = track.pipeline
@@ -287,12 +331,14 @@ impl RtspServerEngine {
         let mut flushed_frames = Vec::new();
 
         for idx in 0..self.tracks.len() {
-            if !self.tracks[idx].report_pending && self.tracks[idx].pli_pending {
-                self.queue_pli(idx, now, rtcp_jitter_factor)?;
-            } else if !self.tracks[idx].report_pending
-                && now >= self.tracks[idx].rtp_engine.poll_timeout()
-            {
-                self.enqueue_report(idx, now, rtcp_jitter_factor, Vec::new())?;
+            if !self.tracks[idx].shared_multicast {
+                if !self.tracks[idx].report_pending && self.tracks[idx].pli_pending {
+                    self.queue_pli(idx, now, rtcp_jitter_factor)?;
+                } else if !self.tracks[idx].report_pending
+                    && now >= self.tracks[idx].rtp_engine.poll_timeout()
+                {
+                    self.enqueue_report(idx, now, rtcp_jitter_factor, Vec::new())?;
+                }
             }
 
             let (inband_updated, mut frames) = match self.tracks[idx].pipeline {
@@ -600,9 +646,18 @@ impl RtspServerEngine {
             if out.inband_config_updated {
                 track.track_obs.on_inband_config_updated();
             }
-            if !out.frames.is_empty() {
+            let dtmf_events = out.dtmf_events;
+            let mut frames = out
+                .frames
+                .into_iter()
+                .map(|item| item.frame)
+                .collect::<Vec<_>>();
+            for ev in dtmf_events {
+                frames.push(RtpIngestTrackEngine::dtmf_event_to_frame(ev, 0));
+            }
+            if !frames.is_empty() {
                 self.events
-                    .push_back(RtspEngineEvent::IngressMediaFrames(out.into_media_frames()));
+                    .push_back(RtspEngineEvent::IngressMediaFrames(frames));
             }
         }
         track.sync_obs(now, false);

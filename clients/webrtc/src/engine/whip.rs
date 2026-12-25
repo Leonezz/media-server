@@ -115,6 +115,37 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 audio.begin_frame(frame)?;
                 (None, audio.has_pending())
             }
+            MediaFrame::Metadata {
+                timestamp_nano,
+                metadata,
+            } if metadata.dtmf.is_some() => {
+                let dtmf = metadata.dtmf.unwrap();
+                let (Some(dtmf_pktzr), Some(audio)) = (tx.audio_dtmf.as_mut(), tx.audio.as_mut())
+                else {
+                    return Ok(());
+                };
+                let start_ts =
+                    (*timestamp_nano as u128 * u128::from(dtmf.clock_rate) / 1_000_000_000) as u32;
+                let total = dtmf.duration_ticks.min(u32::from(u16::MAX)) as u16;
+                let step = (dtmf.clock_rate / 50).max(1).min(u32::from(u16::MAX)) as u16;
+                let mut packets = dtmf_pktzr.packetize_tone(
+                    start_ts,
+                    dtmf.event,
+                    dtmf.volume_dbm0.min(63),
+                    total.max(step),
+                    step,
+                )?;
+                // RFC 4733 §2.5 / SRTP: DTMF shares the audio SSRC sequence space.
+                for packet in &mut packets {
+                    packet.header.sequence_number = audio.alloc_sequence();
+                }
+                let wall_now = self.clock_anchor.wall_at(now);
+                for mut packet in packets {
+                    self.attach_rtp_header_extensions(&mut packet, wall_now, None, false)?;
+                    let _ = self.send_rtp_packet(now, &packet, true, false)?;
+                }
+                return Ok(());
+            }
             _ => return Ok(()),
         };
         if !has_pending {

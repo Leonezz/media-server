@@ -160,13 +160,15 @@ pub(super) fn match_video_codec(
         })
 }
 
+pub(super) type MatchedAudioCodec = (u8, RtpAudioCodec, u32, Option<u8>, Option<String>);
+
 pub(super) fn match_audio_codec(
     media: &SDPMediaDescription,
     payloads: &[RtpPayload<'_>],
     preferred: Option<AudioCodecCommon>,
-) -> Option<(u8, RtpAudioCodec, u32, Option<String>)> {
+) -> Option<MatchedAudioCodec> {
     let preferred = preferred.and_then(|c| RtpAudioCodec::try_from(c).ok());
-    let mut candidates: Vec<(u8, RtpAudioCodec, u32, Option<String>)> = Vec::new();
+    let mut candidates: Vec<MatchedAudioCodec> = Vec::new();
     for candidate in payloads {
         let map = candidate.map;
         let Ok(codec) = map.encoding_name.parse::<RtpAudioCodec>() else {
@@ -188,6 +190,7 @@ pub(super) fn match_audio_codec(
                 map.payload_type,
                 codec,
                 map.clock_rate as u32,
+                map.encoding_params.and_then(|n| u8::try_from(n).ok()),
                 candidate.fmtp.map(|f| f.params.clone()),
             ));
         }
@@ -204,12 +207,47 @@ pub(super) fn match_audio_codec(
             9 => RtpAudioCodec::G722,
             _ => continue,
         };
-        candidates.push((pt, codec, codec.default_clock_rate(), None));
+        candidates.push((
+            pt,
+            codec,
+            codec.default_clock_rate(),
+            codec.rtp_channels(),
+            None,
+        ));
     }
     candidates
         .into_iter()
-        .filter(|(_, codec, _, _)| preferred.is_none_or(|wanted| wanted == *codec))
-        .min_by_key(|(_, codec, _, _)| AUDIO_CODECS.iter().position(|c| c == codec))
+        .filter(|(_, codec, _, _, _)| preferred.is_none_or(|wanted| wanted == *codec))
+        .min_by_key(|(_, codec, _, _, _)| AUDIO_CODECS.iter().position(|c| c == codec))
+}
+
+pub(super) fn match_telephone_event(
+    payloads: &[RtpPayload<'_>],
+    primary_pt: u8,
+) -> Option<super::NegotiatedTelephoneEvent> {
+    payloads.iter().find_map(|candidate| {
+        let map = candidate.map;
+        if map.payload_type == primary_pt
+            || !map
+                .encoding_name
+                .eq_ignore_ascii_case(iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT)
+        {
+            return None;
+        }
+        if map.payload_type > 127 || map.clock_rate == 0 || map.clock_rate > u64::from(u32::MAX) {
+            return None;
+        }
+        if let Some(fmtp) = candidate.fmtp
+            && <rtp_formats::codec::telephone_event::TelephoneEventFmtp as wire_codec::TextInspect>::parse_text(&fmtp.params)
+                .is_err()
+        {
+            return None;
+        }
+        Some(super::NegotiatedTelephoneEvent {
+            payload_type: map.payload_type,
+            clock_rate: map.clock_rate as u32,
+        })
+    })
 }
 
 pub(super) fn match_rtx_for_pt(

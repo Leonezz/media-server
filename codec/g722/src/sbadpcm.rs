@@ -236,7 +236,10 @@ fn inv_quant_upper(ih: u8, deth: i32) -> i32 {
     (QQ2[(ih & 0x03) as usize] * deth) >> 12
 }
 
-/// Stateful ITU-T G.722 SB-ADPCM encoder (`16 kHz` PCM pairs -> `8 kHz` codewords).
+/// Stateful ITU-T G.722 Mode 1 (64 kbps) SB-ADPCM encoder (`16 kHz` PCM pairs -> `8 kHz` codewords).
+///
+/// Only ITU-T G.722 Mode 1 (64 kbps, 8 bits/sample-pair: 6-bit lower band + 2-bit upper band)
+/// is implemented, matching RFC 3551 §4.5.2.
 #[derive(Debug, Clone)]
 pub struct G722Encoder {
     tx_qmf: [i32; 24],

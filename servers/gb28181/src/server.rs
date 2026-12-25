@@ -1,9 +1,10 @@
 //! Async driver for [`sip_proto::Gb28181ServerEngine`] managing UDP/TCP SIP sockets,
-//! media PS-RTP receivers (UDP and RFC 4571 TCP), typed control commands, and RAII cleanup.
+//! media PS-RTP receivers (UDP, RFC 4571 `TcpPassive`, and `TcpActive`), observability probes,
+//! typed control commands, and RAII cleanup.
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -34,7 +35,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use wire_codec::{TextInspect, WireDecode};
-use yams_diagnostics::{Diagnostic, log_failure, reason};
+use yams_diagnostics::{Diagnostic, FailureCount, log_failure, reason};
 
 use crate::{
     config::Gb28181ServerConfig,
@@ -43,6 +44,13 @@ use crate::{
 
 const CONTROL_CHANNEL_CAPACITY: usize = 64;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_TCP_SIP_CONNECTIONS: usize = 128;
+const TCP_SIP_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const TCP_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MEDIA_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MEDIA_EXIT_CHANNEL_CAPACITY: usize = 128;
+const MAX_AUTO_INVITES_PER_CATALOG: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct LiveInviteInfo {
@@ -90,13 +98,24 @@ pub struct Gb28181ControlHandle {
 }
 
 impl Gb28181ControlHandle {
+    async fn call<T>(
+        &self,
+        cmd: ControlCommand,
+        rx: oneshot::Receiver<T>,
+    ) -> Gb28181ServerResult<T> {
+        tokio::time::timeout(COMMAND_TIMEOUT, self.tx.send(cmd))
+            .await
+            .map_err(|_| Gb28181ServerError::Timeout)?
+            .map_err(|_| Gb28181ServerError::ControlClosed)?;
+        tokio::time::timeout(COMMAND_TIMEOUT, rx)
+            .await
+            .map_err(|_| Gb28181ServerError::Timeout)?
+            .map_err(|_| Gb28181ServerError::ControlClosed)
+    }
+
     pub async fn list_devices(&self) -> Gb28181ServerResult<Vec<RegisteredDevice>> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(ControlCommand::ListDevices(reply))
-            .await
-            .map_err(|_| Gb28181ServerError::ControlClosed)?;
-        rx.await.map_err(|_| Gb28181ServerError::ControlClosed)
+        self.call(ControlCommand::ListDevices(reply), rx).await
     }
 
     pub async fn query_catalog(
@@ -104,14 +123,8 @@ impl Gb28181ControlHandle {
         device_id: GbDeviceId,
     ) -> Gb28181ServerResult<Vec<CatalogItem>> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(ControlCommand::QueryCatalog { device_id, reply })
-            .await
-            .map_err(|_| Gb28181ServerError::ControlClosed)?;
-        tokio::time::timeout(COMMAND_TIMEOUT, rx)
-            .await
-            .map_err(|_| Gb28181ServerError::Timeout)?
-            .map_err(|_| Gb28181ServerError::ControlClosed)?
+        self.call(ControlCommand::QueryCatalog { device_id, reply }, rx)
+            .await?
     }
 
     pub async fn invite_live(
@@ -121,28 +134,22 @@ impl Gb28181ControlHandle {
         transport: Option<GbMediaTransport>,
     ) -> Gb28181ServerResult<LiveInviteInfo> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(ControlCommand::InviteLive {
+        self.call(
+            ControlCommand::InviteLive {
                 device_id,
                 channel_id,
                 transport,
                 reply,
-            })
-            .await
-            .map_err(|_| Gb28181ServerError::ControlClosed)?;
-        tokio::time::timeout(COMMAND_TIMEOUT, rx)
-            .await
-            .map_err(|_| Gb28181ServerError::Timeout)?
-            .map_err(|_| Gb28181ServerError::ControlClosed)?
+            },
+            rx,
+        )
+        .await?
     }
 
     pub async fn stop_live(&self, call_id: String) -> Gb28181ServerResult<()> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(ControlCommand::StopLive { call_id, reply })
-            .await
-            .map_err(|_| Gb28181ServerError::ControlClosed)?;
-        rx.await.map_err(|_| Gb28181ServerError::ControlClosed)?
+        self.call(ControlCommand::StopLive { call_id, reply }, rx)
+            .await?
     }
 
     pub async fn send_ptz(
@@ -152,16 +159,16 @@ impl Gb28181ControlHandle {
         command: GbPtzCommand,
     ) -> Gb28181ServerResult<()> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(ControlCommand::SendPtz {
+        self.call(
+            ControlCommand::SendPtz {
                 device_id,
                 channel_id,
                 command,
                 reply,
-            })
-            .await
-            .map_err(|_| Gb28181ServerError::ControlClosed)?;
-        rx.await.map_err(|_| Gb28181ServerError::ControlClosed)?
+            },
+            rx,
+        )
+        .await?
     }
 
     pub async fn notify_broadcast(
@@ -171,16 +178,16 @@ impl Gb28181ControlHandle {
         target_id: GbDeviceId,
     ) -> Gb28181ServerResult<()> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(ControlCommand::NotifyBroadcast {
+        self.call(
+            ControlCommand::NotifyBroadcast {
                 device_id,
                 source_id,
                 target_id,
                 reply,
-            })
-            .await
-            .map_err(|_| Gb28181ServerError::ControlClosed)?;
-        rx.await.map_err(|_| Gb28181ServerError::ControlClosed)?
+            },
+            rx,
+        )
+        .await?
     }
 }
 
@@ -249,13 +256,29 @@ async fn bind_sip_pair(ip: IpAddr, port: u16) -> Gb28181ServerResult<(TcpListene
     )))
 }
 
+#[derive(Debug, Clone)]
+struct MediaEstablished {
+    remote_ip: IpAddr,
+    remote_port: u16,
+    expected_ssrc: u32,
+}
+
 struct MediaTaskEntry {
+    generation: u64,
     stream_id: StreamIdentifier,
     stop: CancellationToken,
+    established_tx: Option<oneshot::Sender<MediaEstablished>>,
     handle: tokio::task::JoinHandle<()>,
 }
 
 type TcpPeerMap = Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<String>>>>;
+type CatalogWaiterMap = HashMap<
+    (GbDeviceId, u32),
+    (
+        Instant,
+        oneshot::Sender<Gb28181ServerResult<Vec<CatalogItem>>>,
+    ),
+>;
 
 pub struct PreparedGb28181Server {
     cfg: Gb28181ServerConfig,
@@ -298,70 +321,142 @@ impl PreparedGb28181Server {
         let mut engine = Gb28181ServerEngine::new(engine_cfg);
         let tcp_peers: TcpPeerMap = Arc::new(Mutex::new(HashMap::new()));
         let (tcp_in_tx, mut tcp_in_rx) = mpsc::channel::<(SocketAddr, SipMessage)>(128);
+        let (media_exit_tx, mut media_exit_rx) =
+            mpsc::channel::<(String, u64)>(MEDIA_EXIT_CHANNEL_CAPACITY);
         let mut media_tasks: HashMap<String, MediaTaskEntry> = HashMap::new();
         let mut stream_calls: HashMap<StreamIdentifier, String> = HashMap::new();
-        let mut catalog_waiters: HashMap<
-            (GbDeviceId, u32),
-            oneshot::Sender<Gb28181ServerResult<Vec<CatalogItem>>>,
-        > = HashMap::new();
+        let mut catalog_waiters: CatalogWaiterMap = HashMap::new();
+        let mut next_generation = 1u64;
+        let mut udp_parse_failures = FailureCount::default();
+        let mut sip_handle_failures = FailureCount::default();
+        let mut sip_send_failures = FailureCount::default();
 
         let mut udp_buf = vec![0u8; 64 * 1024];
         let mut timeout_tick = tokio::time::interval(Duration::from_secs(1));
         timeout_tick.tick().await;
-        let _obs = &self.obs;
+        let events_sink = self.obs.events();
 
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
-                _ = timeout_tick.tick() => {
-                    let expired = engine.poll_timeouts(Instant::now());
-                    for ev in expired {
-                        if let Gb28181ServerEvent::MediaDialogClosed { call_id, .. } = ev {
-                            stop_media_task(&call_id, &mut media_tasks, &mut stream_calls).await;
+                Some((call_id, generation)) = media_exit_rx.recv() => {
+                    if media_tasks.get(&call_id).is_some_and(|e| e.generation == generation) {
+                        if let Ok(bye) = engine.stop_live_bye(&call_id) {
+                            send_sip_logged(&self.udp_socket, &tcp_peers, &bye, &mut sip_send_failures).await;
                         }
+                        stop_media_task(&call_id, &mut media_tasks, &mut stream_calls).await;
+                    }
+                }
+                _ = timeout_tick.tick() => {
+                    let now = Instant::now();
+                    let expired = engine.poll_timeouts(now);
+                    for ev in expired {
+                        match ev {
+                            Gb28181ServerEvent::MediaDialogClosed { call_id, .. } => {
+                                stop_media_task(&call_id, &mut media_tasks, &mut stream_calls).await;
+                            }
+                            Gb28181ServerEvent::DeviceExpired { device_id } => {
+                                if events_sink.enabled() {
+                                    observability::obs_event!(events_sink, Info, "gb28181", "gb28181.device_expired");
+                                }
+                                tracing::info!(%device_id, "GB/T 28181 device registration expired");
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Evict timed-out catalog waiters so entries cannot accumulate.
+                    let timed_out_keys: Vec<(GbDeviceId, u32)> = catalog_waiters
+                        .iter()
+                        .filter(|(_, (deadline, _))| now >= *deadline)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for key in timed_out_keys {
+                        if let Some((_, waiter)) = catalog_waiters.remove(&key) {
+                            let _ = waiter.send(Err(Gb28181ServerError::Timeout));
+                        }
+                    }
+                    // Reap any finished media tasks even if the exit channel saturated.
+                    let finished: Vec<String> = media_tasks
+                        .iter()
+                        .filter(|(_, entry)| entry.handle.is_finished())
+                        .map(|(cid, _)| cid.clone())
+                        .collect();
+                    for call_id in finished {
+                        if let Ok(bye) = engine.stop_live_bye(&call_id) {
+                            send_sip_logged(&self.udp_socket, &tcp_peers, &bye, &mut sip_send_failures).await;
+                        }
+                        stop_media_task(&call_id, &mut media_tasks, &mut stream_calls).await;
                     }
                 }
                 accept = self.tcp_listener.accept() => {
-                    if let Ok((stream, peer)) = accept {
-                        let (out_tx, out_rx) = mpsc::channel::<String>(32);
-                        tcp_peers.lock().await.insert(peer, out_tx);
-                        let in_tx = tcp_in_tx.clone();
-                        let peers = Arc::clone(&tcp_peers);
-                        let stop = shutdown.child_token();
-                        tokio::spawn(async move {
-                            run_tcp_sip_conn(stream, peer, in_tx, out_rx, stop).await;
-                            peers.lock().await.remove(&peer);
-                        });
+                    match accept {
+                        Ok((stream, peer)) => {
+                            let mut peers = tcp_peers.lock().await;
+                            if peers.len() >= MAX_TCP_SIP_CONNECTIONS {
+                                tracing::warn!(%peer, limit = MAX_TCP_SIP_CONNECTIONS, "dropped TCP SIP connection at limit");
+                                drop(stream);
+                            } else {
+                                let (out_tx, out_rx) = mpsc::channel::<String>(32);
+                                peers.insert(peer, out_tx);
+                                drop(peers);
+                                let in_tx = tcp_in_tx.clone();
+                                let peers = Arc::clone(&tcp_peers);
+                                let stop = shutdown.child_token();
+                                tokio::spawn(async move {
+                                    run_tcp_sip_conn(stream, peer, in_tx, out_rx, stop).await;
+                                    peers.lock().await.remove(&peer);
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(count) = sip_send_failures.record() {
+                                log_failure!(WARN, "gb28181.tcp.accept", &error, reason!("gb28181.tcp_accept"), "TCP SIP accept failed", count = count);
+                            }
+                        }
                     }
                 }
                 udp = self.udp_socket.recv_from(&mut udp_buf) => {
-                    if let Ok((len, peer)) = udp {
-                        match std::str::from_utf8(&udp_buf[..len]).map_err(|_| sip_formats::SipFormatError::InvalidUtf8)
-                            .and_then(SipMessage::parse_text)
-                        {
-                            Ok(msg) => {
-                                self.process_sip(
-                                    &mut engine,
-                                    peer,
-                                    "UDP",
-                                    msg,
-                                    media_ip,
-                                    &tcp_peers,
-                                    &mut media_tasks,
-                                    &mut stream_calls,
-                                    &mut catalog_waiters,
-                                    &shutdown,
-                                ).await;
+                    match udp {
+                        Ok((len, peer)) => {
+                            match std::str::from_utf8(&udp_buf[..len]).map_err(|_| sip_formats::SipFormatError::InvalidUtf8)
+                                .and_then(SipMessage::parse_text)
+                            {
+                                Ok(msg) => {
+                                    self.process_sip(
+                                        &mut engine,
+                                        peer,
+                                        "UDP",
+                                        msg,
+                                        media_ip,
+                                        &tcp_peers,
+                                        &mut media_tasks,
+                                        &mut stream_calls,
+                                        &mut catalog_waiters,
+                                        &media_exit_tx,
+                                        &mut next_generation,
+                                        &mut sip_handle_failures,
+                                        &mut sip_send_failures,
+                                        &shutdown,
+                                    ).await;
+                                }
+                                Err(error) => {
+                                    if let Some(count) = udp_parse_failures.record() {
+                                        log_failure!(
+                                            DEBUG,
+                                            "gb28181.udp.parse",
+                                            &error,
+                                            error.diagnostic_or("sip.parse"),
+                                            "dropped malformed GB/T 28181 UDP SIP datagram",
+                                            count = count
+                                        );
+                                    }
+                                }
                             }
-                            Err(error) => {
-                                log_failure!(
-                                    DEBUG,
-                                    "gb28181.udp.parse",
-                                    &error,
-                                    error.diagnostic_or("sip.parse"),
-                                    "dropped malformed GB/T 28181 UDP SIP datagram"
-                                );
+                        }
+                        Err(error) => {
+                            if let Some(count) = udp_parse_failures.record() {
+                                log_failure!(WARN, "gb28181.udp.recv", &error, reason!("gb28181.udp_recv"), "UDP SIP recv failed", count = count);
                             }
                         }
                     }
@@ -377,6 +472,10 @@ impl PreparedGb28181Server {
                         &mut media_tasks,
                         &mut stream_calls,
                         &mut catalog_waiters,
+                        &media_exit_tx,
+                        &mut next_generation,
+                        &mut sip_handle_failures,
+                        &mut sip_send_failures,
                         &shutdown,
                     ).await;
                 }
@@ -389,6 +488,9 @@ impl PreparedGb28181Server {
                         &mut media_tasks,
                         &mut stream_calls,
                         &mut catalog_waiters,
+                        &media_exit_tx,
+                        &mut next_generation,
+                        &mut sip_send_failures,
                         &shutdown,
                     ).await;
                 }
@@ -399,7 +501,7 @@ impl PreparedGb28181Server {
         let active_ids: Vec<String> = media_tasks.keys().cloned().collect();
         for call_id in active_ids {
             if let Ok(bye) = engine.stop_live_bye(&call_id) {
-                let _ = send_sip(&self.udp_socket, &tcp_peers, &bye).await;
+                send_sip_logged(&self.udp_socket, &tcp_peers, &bye, &mut sip_send_failures).await;
             }
             stop_media_task(&call_id, &mut media_tasks, &mut stream_calls).await;
         }
@@ -417,35 +519,65 @@ impl PreparedGb28181Server {
         tcp_peers: &TcpPeerMap,
         media_tasks: &mut HashMap<String, MediaTaskEntry>,
         stream_calls: &mut HashMap<StreamIdentifier, String>,
-        catalog_waiters: &mut HashMap<
-            (GbDeviceId, u32),
-            oneshot::Sender<Gb28181ServerResult<Vec<CatalogItem>>>,
-        >,
+        catalog_waiters: &mut CatalogWaiterMap,
+        media_exit_tx: &mpsc::Sender<(String, u64)>,
+        next_generation: &mut u64,
+        sip_handle_failures: &mut FailureCount,
+        sip_send_failures: &mut FailureCount,
         shutdown: &CancellationToken,
     ) {
+        let events_sink = self.obs.events();
         let events = match engine.handle_message(Instant::now(), peer, transport, msg) {
             Ok(ev) => ev,
             Err(error) => {
-                log_failure!(
-                    WARN,
-                    "gb28181.sip.handle",
-                    &error,
-                    error.diagnostic_or("sip.handle"),
-                    "rejected GB/T 28181 SIP message"
-                );
+                if let Some(count) = sip_handle_failures.record() {
+                    log_failure!(
+                        WARN,
+                        "gb28181.sip.handle",
+                        &error,
+                        error.diagnostic_or("sip.handle"),
+                        "rejected GB/T 28181 SIP message",
+                        count = count
+                    );
+                }
                 return;
             }
         };
         for ev in events {
             match ev {
                 Gb28181ServerEvent::Send(out) => {
-                    let _ = send_sip(&self.udp_socket, tcp_peers, &out).await;
+                    send_sip_logged(&self.udp_socket, tcp_peers, &out, sip_send_failures).await;
                 }
                 Gb28181ServerEvent::DeviceRegistered { device_id, .. } => {
-                    if self.cfg.auto_invite_channels
-                        && let Ok((_, query)) = engine.build_catalog_query(&device_id)
-                    {
-                        let _ = send_sip(&self.udp_socket, tcp_peers, &query).await;
+                    if events_sink.enabled() {
+                        observability::obs_event!(
+                            events_sink,
+                            Info,
+                            "gb28181",
+                            "gb28181.device_registered"
+                        );
+                    }
+                    if self.cfg.auto_invite_channels {
+                        match engine.build_catalog_query(&device_id) {
+                            Ok((_, query)) => {
+                                send_sip_logged(
+                                    &self.udp_socket,
+                                    tcp_peers,
+                                    &query,
+                                    sip_send_failures,
+                                )
+                                .await;
+                            }
+                            Err(error) => {
+                                log_failure!(
+                                    WARN,
+                                    "gb28181.catalog_query",
+                                    &error,
+                                    error.diagnostic_or("sip.catalog_query"),
+                                    "failed to build catalog query"
+                                );
+                            }
+                        }
                     }
                 }
                 Gb28181ServerEvent::CatalogUpdated {
@@ -453,15 +585,25 @@ impl PreparedGb28181Server {
                     sn,
                     items,
                 } => {
-                    if let Some(waiter) = catalog_waiters.remove(&(device_id.clone(), sn)) {
+                    if let Some((_, waiter)) = catalog_waiters.remove(&(device_id.clone(), sn)) {
                         let _ = waiter.send(Ok(items.clone()));
                     }
                     if self.cfg.auto_invite_channels {
+                        let mut invited = 0usize;
                         for item in items {
+                            if invited >= MAX_AUTO_INVITES_PER_CATALOG {
+                                tracing::warn!(
+                                    %device_id,
+                                    limit = MAX_AUTO_INVITES_PER_CATALOG,
+                                    "capped auto-invite channels for single catalog response"
+                                );
+                                break;
+                            }
                             if item.status.eq_ignore_ascii_case("ON")
                                 && let Ok(ch_id) = GbDeviceId::try_new(&item.device_id)
                             {
-                                let _ = self
+                                invited += 1;
+                                if let Err(error) = self
                                     .launch_invite(
                                         engine,
                                         &device_id,
@@ -471,26 +613,87 @@ impl PreparedGb28181Server {
                                         tcp_peers,
                                         media_tasks,
                                         stream_calls,
+                                        media_exit_tx,
+                                        next_generation,
+                                        sip_send_failures,
                                         shutdown,
                                     )
-                                    .await;
+                                    .await
+                                {
+                                    log_failure!(
+                                        WARN,
+                                        "gb28181.auto_invite",
+                                        &error,
+                                        error.diagnostic_or("gb28181.auto_invite"),
+                                        "GB/T 28181 auto-invite failed"
+                                    );
+                                }
                             }
                         }
                     }
                 }
+                Gb28181ServerEvent::MediaDialogEstablished {
+                    call_id,
+                    ssrc,
+                    remote_sdp,
+                    ..
+                } => {
+                    if events_sink.enabled() {
+                        observability::obs_event!(
+                            events_sink,
+                            Info,
+                            "gb28181",
+                            "gb28181.dialog_established"
+                        );
+                    }
+                    if let Ok(remote_ip) = remote_sdp.connection_ip.parse::<IpAddr>()
+                        && let Some(entry) = media_tasks.get_mut(&call_id)
+                        && let Some(tx) = entry.established_tx.take()
+                    {
+                        let expected_ssrc = ssrc.parse::<u32>().unwrap_or(0);
+                        let _ = tx.send(MediaEstablished {
+                            remote_ip,
+                            remote_port: remote_sdp.media_port,
+                            expected_ssrc,
+                        });
+                    }
+                }
                 Gb28181ServerEvent::MediaDialogClosed { call_id, .. } => {
+                    if events_sink.enabled() {
+                        observability::obs_event!(
+                            events_sink,
+                            Info,
+                            "gb28181",
+                            "gb28181.dialog_closed"
+                        );
+                    }
                     stop_media_task(&call_id, media_tasks, stream_calls).await;
                 }
                 Gb28181ServerEvent::DeviceExpired { device_id } => {
+                    if events_sink.enabled() {
+                        observability::obs_event!(
+                            events_sink,
+                            Info,
+                            "gb28181",
+                            "gb28181.device_expired"
+                        );
+                    }
                     tracing::info!(%device_id, "GB/T 28181 device registration expired");
                 }
                 Gb28181ServerEvent::DeviceUnregistered { device_id } => {
+                    if events_sink.enabled() {
+                        observability::obs_event!(
+                            events_sink,
+                            Info,
+                            "gb28181",
+                            "gb28181.device_unregistered"
+                        );
+                    }
                     tracing::info!(%device_id, "GB/T 28181 device unregistered");
                 }
                 Gb28181ServerEvent::Keepalive { .. }
                 | Gb28181ServerEvent::DeviceInfoUpdated { .. }
-                | Gb28181ServerEvent::BroadcastAck { .. }
-                | Gb28181ServerEvent::MediaDialogEstablished { .. } => {}
+                | Gb28181ServerEvent::BroadcastAck { .. } => {}
             }
         }
     }
@@ -504,10 +707,10 @@ impl PreparedGb28181Server {
         tcp_peers: &TcpPeerMap,
         media_tasks: &mut HashMap<String, MediaTaskEntry>,
         stream_calls: &mut HashMap<StreamIdentifier, String>,
-        catalog_waiters: &mut HashMap<
-            (GbDeviceId, u32),
-            oneshot::Sender<Gb28181ServerResult<Vec<CatalogItem>>>,
-        >,
+        catalog_waiters: &mut CatalogWaiterMap,
+        media_exit_tx: &mpsc::Sender<(String, u64)>,
+        next_generation: &mut u64,
+        sip_send_failures: &mut FailureCount,
         shutdown: &CancellationToken,
     ) {
         match cmd {
@@ -520,7 +723,8 @@ impl PreparedGb28181Server {
                         if let Err(err) = send_sip(&self.udp_socket, tcp_peers, &out).await {
                             let _ = reply.send(Err(err));
                         } else {
-                            catalog_waiters.insert((device_id, sn), reply);
+                            catalog_waiters
+                                .insert((device_id, sn), (Instant::now() + COMMAND_TIMEOUT, reply));
                         }
                     }
                     Err(err) => {
@@ -544,6 +748,9 @@ impl PreparedGb28181Server {
                         tcp_peers,
                         media_tasks,
                         stream_calls,
+                        media_exit_tx,
+                        next_generation,
+                        sip_send_failures,
                         shutdown,
                     )
                     .await;
@@ -551,7 +758,7 @@ impl PreparedGb28181Server {
             }
             ControlCommand::StopLive { call_id, reply } => {
                 if let Ok(bye) = engine.stop_live_bye(&call_id) {
-                    let _ = send_sip(&self.udp_socket, tcp_peers, &bye).await;
+                    send_sip_logged(&self.udp_socket, tcp_peers, &bye, sip_send_failures).await;
                 }
                 stop_media_task(&call_id, media_tasks, stream_calls).await;
                 let _ = reply.send(Ok(()));
@@ -594,6 +801,9 @@ impl PreparedGb28181Server {
         tcp_peers: &TcpPeerMap,
         media_tasks: &mut HashMap<String, MediaTaskEntry>,
         stream_calls: &mut HashMap<StreamIdentifier, String>,
+        media_exit_tx: &mpsc::Sender<(String, u64)>,
+        next_generation: &mut u64,
+        sip_send_failures: &mut FailureCount,
         shutdown: &CancellationToken,
     ) -> Gb28181ServerResult<LiveInviteInfo> {
         let dev = engine
@@ -602,44 +812,54 @@ impl PreparedGb28181Server {
             .clone();
         let stream_name = format!("{device_id}_{channel_id}");
         let stream_id = StreamIdentifier::new(self.cfg.app_name.clone(), stream_name)?;
-        let auth_req = authorize(
-            &self.auth,
-            RequestMeta::new(AuthProtocol::Gb28181, Some(dev.contact_addr), None),
-            PublishIntent {
-                stream: stream_id.clone(),
-            },
-            &AuthCredential::None,
-        )
-        .await?;
+        let meta = RequestMeta::new(AuthProtocol::Gb28181, Some(dev.contact_addr), None);
+        let intent = PublishIntent {
+            stream: stream_id.clone(),
+        };
+        let auth_req = if let Some(ref cred) = self.cfg.publish_credential {
+            authorize(&self.auth, meta, intent, cred).await?
+        } else if self.cfg.shared_password.is_some() || self.cfg.gb35114_verifier.is_some() {
+            self.auth.authorize_gb28181_publish(
+                meta,
+                intent,
+                device_id.as_str(),
+                Some(tokio::time::Instant::from_std(dev.expires_at)),
+            )?
+        } else {
+            authorize(&self.auth, meta, intent, &AuthCredential::None).await?
+        };
+        let grant_expires_at = auth_req.grant().expires_at;
 
         // Replace any previous active generation for the same stream cleanly.
         if let Some(old_call_id) = stream_calls.remove(&stream_id) {
             if let Ok(bye) = engine.stop_live_bye(&old_call_id) {
-                let _ = send_sip(&self.udp_socket, tcp_peers, &bye).await;
+                send_sip_logged(&self.udp_socket, tcp_peers, &bye, sip_send_failures).await;
             }
             stop_media_task(&old_call_id, media_tasks, stream_calls).await;
         }
 
-        // Bind media socket before sending INVITE so zero early packets are lost.
-        let bind_ip = if media_ip.is_ipv6() {
-            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-        } else {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        };
+        // Bind media socket on the server's configured interface IP before sending INVITE.
+        let bind_ip = self.bound_addr.ip();
+        let (established_tx, established_rx) = oneshot::channel();
         let (media_port, receiver) = match media_transport {
             GbMediaTransport::Udp => {
                 let sock = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
                 let port = sock.local_addr()?.port();
                 (port, MediaReceiver::Udp(sock))
             }
-            GbMediaTransport::TcpPassive | GbMediaTransport::TcpActive => {
+            GbMediaTransport::TcpPassive => {
                 let listener = TcpListener::bind(SocketAddr::new(bind_ip, 0)).await?;
                 let port = listener.local_addr()?.port();
                 (port, MediaReceiver::TcpPassive(listener))
             }
+            GbMediaTransport::TcpActive => {
+                // RFC 4145: port 9 discard placeholder when offering a=setup:active.
+                (9, MediaReceiver::TcpActive)
+            }
         };
 
         let (dialog, inv) = engine.start_live_invite(
+            Instant::now(),
             device_id,
             channel_id,
             &media_ip.to_string(),
@@ -652,30 +872,46 @@ impl PreparedGb28181Server {
         pub_req.endpoint = EndpointInfo::new(Some(dialog.call_id.clone()), Some(dev.contact_addr));
         let publication = self.center.publish(pub_req).await?;
 
+        let generation = *next_generation;
+        *next_generation = next_generation.wrapping_add(1).max(1);
         let stop = shutdown.child_token();
         let stop_clone = stop.clone();
         let call_id_log = dialog.call_id.clone();
+        let exit_tx = media_exit_tx.clone();
+        let peer_ip = dev.contact_addr.ip();
         let handle = tokio::spawn(async move {
             run_media_receiver(
                 receiver,
+                peer_ip,
                 expected_ssrc,
+                established_rx,
+                grant_expires_at,
                 publication,
-                call_id_log,
+                call_id_log.clone(),
                 stop_clone,
             )
             .await;
+            let _ = exit_tx.try_send((call_id_log, generation));
         });
 
         media_tasks.insert(
             dialog.call_id.clone(),
             MediaTaskEntry {
+                generation,
                 stream_id: stream_id.clone(),
                 stop,
+                established_tx: Some(established_tx),
                 handle,
             },
         );
         stream_calls.insert(stream_id.clone(), dialog.call_id.clone());
-        send_sip(&self.udp_socket, tcp_peers, &inv).await?;
+        if let Err(err) = send_sip(&self.udp_socket, tcp_peers, &inv).await {
+            if let Ok(bye) = engine.stop_live_bye(&dialog.call_id) {
+                let _ = send_sip(&self.udp_socket, tcp_peers, &bye).await;
+            }
+            stop_media_task(&dialog.call_id, media_tasks, stream_calls).await;
+            return Err(err);
+        }
 
         Ok(LiveInviteInfo {
             call_id: dialog.call_id,
@@ -690,31 +926,66 @@ impl PreparedGb28181Server {
 enum MediaReceiver {
     Udp(UdpSocket),
     TcpPassive(TcpListener),
+    TcpActive,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_media_receiver(
     receiver: MediaReceiver,
-    expected_ssrc: u32,
+    expected_peer_ip: IpAddr,
+    mut expected_ssrc: u32,
+    mut established_rx: oneshot::Receiver<MediaEstablished>,
+    grant_expires_at: Option<tokio::time::Instant>,
     publication: stream_center::events::Publication,
     call_id: String,
     stop: CancellationToken,
 ) {
     let mut depkt = PsRtpDepacketizer::new();
+    let mut peer_ip_filter = expected_peer_ip;
+    let grant_sleep = async {
+        match grant_expires_at {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(grant_sleep);
+
     match receiver {
         MediaReceiver::Udp(sock) => {
             let mut buf = vec![0u8; 64 * 1024];
+            let mut established_done = false;
             loop {
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => break,
-                    recv = sock.recv_from(&mut buf) => match recv {
-                        Ok((len, _)) => {
+                    _ = &mut grant_sleep => {
+                        tracing::info!(call_id = %call_id, "GB/T 28181 publish grant expired");
+                        break;
+                    }
+                    res = &mut established_rx, if !established_done => {
+                        established_done = true;
+                        if let Ok(info) = res {
+                            peer_ip_filter = info.remote_ip;
+                            if info.expected_ssrc != 0 {
+                                expected_ssrc = info.expected_ssrc;
+                            }
+                        }
+                    }
+                    recv = tokio::time::timeout(MEDIA_READ_IDLE_TIMEOUT, sock.recv_from(&mut buf)) => match recv {
+                        Ok(Ok((len, from))) => {
+                            if from.ip() != peer_ip_filter {
+                                continue;
+                            }
                             if !forward_rtp_packet(&buf[..len], expected_ssrc, &mut depkt, &publication).await {
                                 break;
                             }
                         }
-                        Err(error) => {
+                        Ok(Err(error)) => {
                             log_failure!(WARN, "gb28181.media.udp", &error, reason!("gb28181.media_udp"), "UDP PS-RTP recv failed", call_id = call_id.as_str());
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::info!(call_id = %call_id, "GB/T 28181 UDP media read-idle timeout");
                             break;
                         }
                     }
@@ -722,45 +993,95 @@ async fn run_media_receiver(
             }
         }
         MediaReceiver::TcpPassive(listener) => {
-            let accept = tokio::select! {
+            let accepted = tokio::select! {
                 biased;
                 _ = stop.cancelled() => None,
-                res = listener.accept() => res.ok(),
+                _ = &mut grant_sleep => None,
+                res = tokio::time::timeout(TCP_ACCEPT_TIMEOUT, listener.accept()) => match res {
+                    Ok(Ok((stream, addr))) => Some((stream, addr)),
+                    Ok(Err(error)) => {
+                        log_failure!(WARN, "gb28181.media.tcp_accept", &error, reason!("gb28181.media_tcp"), "TCP passive media accept failed", call_id = call_id.as_str());
+                        None
+                    }
+                    Err(_) => {
+                        tracing::info!(call_id = %call_id, "GB/T 28181 TCP passive accept timed out");
+                        None
+                    }
+                }
             };
-            if let Some((mut stream, _)) = accept {
-                let mut framer = Rfc4571Framer::new();
-                let mut buf = vec![0u8; 64 * 1024];
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = stop.cancelled() => break,
-                        res = stream.read(&mut buf) => match res {
-                            Ok(0) => break,
-                            Ok(len) => match framer.push(&buf[..len]) {
-                                Ok(packets) => {
-                                    let mut keep = true;
-                                    for pkt in packets {
-                                        if !forward_rtp_packet(&pkt, expected_ssrc, &mut depkt, &publication).await {
-                                            keep = false;
-                                            break;
-                                        }
-                                    }
-                                    if !keep {
-                                        break;
-                                    }
-                                }
-                                Err(error) => {
-                                    log_failure!(WARN, "gb28181.media.tcp", &error, error.diagnostic_or("gb28181.rfc4571"), "invalid RFC 4571 stream", call_id = call_id.as_str());
-                                    break;
-                                }
-                            },
-                            Err(_) => break,
+            if let Some((stream, addr)) = accepted {
+                if let Ok(info) = established_rx.try_recv() {
+                    peer_ip_filter = info.remote_ip;
+                    if info.expected_ssrc != 0 {
+                        expected_ssrc = info.expected_ssrc;
+                    }
+                }
+                if addr.ip() == peer_ip_filter {
+                    drive_tcp_media_stream(
+                        stream,
+                        expected_ssrc,
+                        &mut depkt,
+                        &publication,
+                        &call_id,
+                        &stop,
+                        grant_sleep,
+                    )
+                    .await;
+                } else {
+                    tracing::warn!(call_id = %call_id, %addr, expected = %peer_ip_filter, "rejected TCP media peer IP mismatch");
+                }
+            }
+        }
+        MediaReceiver::TcpActive => {
+            let target = tokio::select! {
+                biased;
+                _ = stop.cancelled() => None,
+                _ = &mut grant_sleep => None,
+                res = tokio::time::timeout(TCP_CONNECT_TIMEOUT, established_rx) => match res {
+                    Ok(Ok(info)) => Some(info),
+                    _ => None,
+                }
+            };
+            if let Some(info) = target
+                && info.remote_ip == peer_ip_filter
+                && info.remote_port > 0
+            {
+                if info.expected_ssrc != 0 {
+                    expected_ssrc = info.expected_ssrc;
+                }
+                let addr = SocketAddr::new(info.remote_ip, info.remote_port);
+                let connected = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => None,
+                    _ = &mut grant_sleep => None,
+                    res = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr)) => match res {
+                        Ok(Ok(stream)) => Some(stream),
+                        Ok(Err(error)) => {
+                            log_failure!(WARN, "gb28181.media.tcp_connect", &error, reason!("gb28181.media_tcp"), "TCP active media connect failed", call_id = call_id.as_str());
+                            None
+                        }
+                        Err(_) => {
+                            tracing::info!(call_id = %call_id, "GB/T 28181 TCP active connect timed out");
+                            None
                         }
                     }
+                };
+                if let Some(stream) = connected {
+                    drive_tcp_media_stream(
+                        stream,
+                        expected_ssrc,
+                        &mut depkt,
+                        &publication,
+                        &call_id,
+                        &stop,
+                        grant_sleep,
+                    )
+                    .await;
                 }
             }
         }
     }
+
     if let Ok(tail) = depkt.flush_eof() {
         for frame in tail {
             if publication.send(frame).await.is_err() {
@@ -777,6 +1098,58 @@ async fn run_media_receiver(
             "failed closing GB/T 28181 publication",
             call_id = call_id.as_str()
         );
+    }
+}
+
+async fn drive_tcp_media_stream(
+    mut stream: TcpStream,
+    expected_ssrc: u32,
+    depkt: &mut PsRtpDepacketizer,
+    publication: &stream_center::events::Publication,
+    call_id: &str,
+    stop: &CancellationToken,
+    mut grant_sleep: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+) {
+    let mut framer = Rfc4571Framer::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            _ = &mut grant_sleep => {
+                tracing::info!(call_id, "GB/T 28181 publish grant expired");
+                break;
+            }
+            res = tokio::time::timeout(MEDIA_READ_IDLE_TIMEOUT, stream.read(&mut buf)) => match res {
+                Ok(Ok(0)) => break,
+                Ok(Ok(len)) => match framer.push(&buf[..len]) {
+                    Ok(packets) => {
+                        let mut keep = true;
+                        for pkt in packets {
+                            if !forward_rtp_packet(&pkt, expected_ssrc, depkt, publication).await {
+                                keep = false;
+                                break;
+                            }
+                        }
+                        if !keep {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        log_failure!(WARN, "gb28181.media.tcp", &error, error.diagnostic_or("gb28181.rfc4571"), "invalid RFC 4571 stream", call_id = call_id);
+                        break;
+                    }
+                },
+                Ok(Err(error)) => {
+                    log_failure!(WARN, "gb28181.media.tcp_read", &error, reason!("gb28181.media_tcp"), "TCP PS-RTP read failed", call_id = call_id);
+                    break;
+                }
+                Err(_) => {
+                    tracing::info!(call_id, "GB/T 28181 TCP media read-idle timeout");
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -817,6 +1190,26 @@ async fn stop_media_task(
     }
 }
 
+async fn send_sip_logged(
+    udp: &UdpSocket,
+    tcp_peers: &TcpPeerMap,
+    out: &OutboundSipMessage,
+    failures: &mut FailureCount,
+) {
+    if let Err(error) = send_sip(udp, tcp_peers, out).await
+        && let Some(count) = failures.record()
+    {
+        log_failure!(
+            WARN,
+            "gb28181.sip.send",
+            &error,
+            error.diagnostic_or("sip.send"),
+            "failed sending GB/T 28181 SIP message",
+            count = count
+        );
+    }
+}
+
 async fn send_sip(
     udp: &UdpSocket,
     tcp_peers: &TcpPeerMap,
@@ -824,13 +1217,18 @@ async fn send_sip(
 ) -> Gb28181ServerResult<()> {
     let raw = out.message.to_wire_string();
     if out.transport.eq_ignore_ascii_case("TCP") {
-        let sender = tcp_peers.lock().await.get(&out.peer).cloned();
-        if let Some(tx) = sender {
-            tx.send(raw)
-                .await
-                .map_err(|_| Gb28181ServerError::ControlClosed)?;
-            return Ok(());
+        let mut peers = tcp_peers.lock().await;
+        if let Some(tx) = peers.get(&out.peer) {
+            match tx.try_send(raw) {
+                Ok(()) => return Ok(()),
+                Err(_) => {
+                    // Drop slow or disconnected TCP peer so the main loop never deadlocks.
+                    peers.remove(&out.peer);
+                    return Err(Gb28181ServerError::ControlClosed);
+                }
+            }
         }
+        return Err(Gb28181ServerError::ControlClosed);
     }
     udp.send_to(raw.as_bytes(), out.peer).await?;
     Ok(())
@@ -849,15 +1247,18 @@ async fn run_tcp_sip_conn(
         tokio::select! {
             biased;
             _ = stop.cancelled() => break,
-            Some(outbound) = out_rx.recv() => {
+            outbound = out_rx.recv() => {
+                let Some(outbound) = outbound else { break; };
                 if stream.write_all(outbound.as_bytes()).await.is_err() {
                     break;
                 }
-                let _ = stream.flush().await;
+                if stream.flush().await.is_err() {
+                    break;
+                }
             }
-            res = stream.read(&mut scratch) => match res {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
+            res = tokio::time::timeout(TCP_SIP_READ_IDLE_TIMEOUT, stream.read(&mut scratch)) => match res {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => {
                     read_buf.extend_from_slice(&scratch[..n]);
                     loop {
                         match extract_sip_frame(&read_buf) {

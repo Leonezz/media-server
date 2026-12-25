@@ -429,6 +429,34 @@ impl RtpTrackSpec {
         Ok(out)
     }
 
+    /// Locate a validated RFC 4733 `telephone-event` payload type inside an audio `m=` section.
+    pub fn find_telephone_event(media: &SDPMediaDescription) -> Option<(u8, u32)> {
+        if media.media_line.media_type != SDPMediaType::Audio {
+            return None;
+        }
+        let payloads = media.rtp_payloads().ok()?;
+        payloads.into_iter().find_map(|candidate| {
+            let map = candidate.map;
+            if !map
+                .encoding_name
+                .eq_ignore_ascii_case(iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT)
+            {
+                return None;
+            }
+            if map.payload_type > 127 || map.clock_rate == 0 || map.clock_rate > u64::from(u32::MAX)
+            {
+                return None;
+            }
+            if let Some(fmtp) = candidate.fmtp
+                && <rtp_formats::codec::telephone_event::TelephoneEventFmtp as TextInspect>::parse_text(&fmtp.params)
+                    .is_err()
+            {
+                return None;
+            }
+            Some((map.payload_type, map.clock_rate as u32))
+        })
+    }
+
     pub(crate) fn validate(
         kind: Option<&SDPMediaType>,
         map: &RtpMap,

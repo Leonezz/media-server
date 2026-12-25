@@ -380,8 +380,7 @@ pub fn spawn_protocol_push_sink(
                 let client_cfg = gb28181_client::Gb28181ClientConfig::from_target(&target, password);
                 let report = gb28181_client::Gb28181DeviceClient::new(client_cfg)
                     .run(frame_rx, cancel)
-                    .await
-                    .map_err(|e| ClientError::InvalidArgument(format!("GB/T 28181 push failed: {e}")))?;
+                    .await?;
                 Ok(SinkReport {
                     kind: "gb28181-push".into(),
                     target: Some(cfg.target.display),
