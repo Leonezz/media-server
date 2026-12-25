@@ -97,7 +97,7 @@ fn video(
 }
 
 fn audio(cursor: &mut impl AudioDecoder, s: &AnalysisSession, id: FrameId) -> Outcome {
-    match cursor.decode_request(s, id, AudioPurpose::Pcm, &mut || false) {
+    match cursor.decode_request(s, id, AudioPurpose::Verify, &mut || false) {
         Ok(pcm) if !pcm.gaps.is_empty() || pcm.samples.is_empty() => Outcome::Failed {
             code: "DECODE_AUDIO_GAP",
             stage: "pcm",

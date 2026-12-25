@@ -53,7 +53,7 @@ fn start(
         let Some(prior) = access.prior(history.len() + 1)? else {
             break;
         };
-        let frame = read(&prior)?;
+        let frame = read(&prior).map_err(|e| e.preroll(prior.frame, "mp3.preroll"))?;
         if frame.config() != target.config() {
             break;
         }
@@ -61,14 +61,15 @@ fn start(
         if history.len() < warm {
             needed = needed.max(usize::from(frame.side_info.main_data_begin));
         }
-        history.push(frame);
+        history.push((prior.frame, frame));
     }
-    for (i, frame) in history.iter().enumerate().rev() {
+    for (i, (record, frame)) in history.iter().enumerate().rev() {
         check(cancelled)?;
+        let failed = |e| AudioIssue::from(e).preroll(record, "mp3.preroll");
         if i >= warm {
-            decoder.prime(frame)?;
+            decoder.prime(frame).map_err(failed)?;
         } else {
-            decoder.decode(frame)?;
+            decoder.decode(frame).map_err(failed)?;
         }
     }
     Ok(decoder)

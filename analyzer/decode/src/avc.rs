@@ -168,11 +168,12 @@ impl Native {
             return Ok(slices);
         };
         for record in records {
-            for unit in analyzer_inputs::avc_units(session, record.id)? {
+            let failed = |e| VideoIssue::from(e).in_record(record.id);
+            for unit in analyzer_inputs::avc_units(session, record.id).map_err(failed)? {
                 if cancelled() {
                     return Err(VideoIssue::Cancelled);
                 }
-                let unit = unit?;
+                let unit = unit.map_err(failed)?;
                 let kind = NALUType::from_header_byte(*unit.bytes.first().ok_or("Empty AVC NAL")?);
                 if !kind.is_vcl() {
                     continue;
@@ -203,7 +204,15 @@ impl Native {
         let slices: Vec<_> = coded.iter().map(slice).collect();
         let picture = self
             .decoder
-            .decode(frame.id.0, &slices, request, cancelled)?;
+            .decode(frame.id.0, &slices, request, cancelled)
+            .map_err(|error| {
+                let record = error.slice_index().and_then(|i| coded.get(i as usize));
+                let issue = VideoIssue::from(error);
+                match record {
+                    Some(unit) if unit.frame_id != frame.id => issue.in_record(unit.frame_id),
+                    _ => issue,
+                }
+            })?;
         Ok(Some(picture))
     }
 }

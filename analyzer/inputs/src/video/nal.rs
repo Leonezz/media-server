@@ -21,6 +21,7 @@ use wire_codec::{WireDecode, WireInspect, WireInspectWith};
 /// An AVC NAL with exactly the parameter sets in force at its start.
 /// A reconstructed NAL has no contiguous indexed unit to navigate to.
 pub struct AvcUnit<'a> {
+    pub frame_id: crate::FrameId,
     pub unit: Option<SubUnitId>,
     pub bytes: Bytes,
     pub parameters: &'a codec_h264::slice::AvcParameterSets,
@@ -84,6 +85,7 @@ pub fn avc_units(
         .map(|unit| (unit.unit, unit.before, unit.backing.bytes(session)));
     Ok(indexed.chain(assembled).map(move |(unit, start, bytes)| {
         Ok(AvcUnit {
+            frame_id: frame.id,
             unit,
             bytes: bytes?,
             parameters: session.video_parameters(Some(frame.id), start).avc(),

@@ -62,6 +62,12 @@ pub enum DecodeError {
     MultiplePictures,
     #[error("AVC picture decode cancelled")]
     Cancelled,
+    #[error("AVC complementary field, slice {slice}")]
+    ComplementaryField {
+        slice: u32,
+        #[source]
+        source: Box<DecodeError>,
+    },
     #[error("AVC slice {slice}, macroblock {address}")]
     Macroblock {
         slice: u32,
@@ -69,6 +75,31 @@ pub enum DecodeError {
         #[source]
         source: Box<DecodeError>,
     },
+}
+
+impl DecodeError {
+    /// The index in the submitted slice list, including both fields of a pair.
+    pub fn slice_index(&self) -> Option<u32> {
+        match self {
+            Self::Macroblock { slice, .. } | Self::ComplementaryField { slice, .. } => Some(*slice),
+            _ => None,
+        }
+    }
+
+    // A complementary field may come from another physical access unit.
+    // Macroblock failures already carry the global slice index.
+    fn in_field(self, index: usize, split: Option<usize>) -> Self {
+        if split.is_none_or(|first| index < first)
+            || self.slice_index().is_some()
+            || matches!(self, Self::Cancelled)
+        {
+            return self;
+        }
+        Self::ComplementaryField {
+            slice: index as u32,
+            source: Box::new(self),
+        }
+    }
 }
 
 /// The adapter can reject an oversized access unit while collecting its
@@ -323,15 +354,16 @@ impl Decoder {
                 cancel,
             };
             let info = if let Some(selected) = inspect.as_mut().filter(|s| s.index == index) {
-                data.read(selected.cursor)?
+                data.read(selected.cursor)
             } else {
-                data.read(&mut plain)?
-            };
+                data.read(&mut plain)
+            }
+            .map_err(|e| e.in_field(index, split))?;
             let body = &slices[index].nal[1..];
             if let Some(pos) = invalid_escape(body)
                 && !(info.cabac && pos + 1 == body.len() && body[pos] == 3)
             {
-                return Err(Invalid("emulation prevention sequence"));
+                return Err(Invalid("emulation prevention sequence").in_field(index, split));
             }
             infos.push(info);
         }

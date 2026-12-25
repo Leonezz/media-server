@@ -16,7 +16,7 @@ pub(super) fn decode(
 ) -> Result<DecodedAudioChunk, AudioIssue> {
     let bytes = access.bounded_bytes(Eac3Packet::MAX_BYTES)?;
     let (packet, channels, samples, blocks) = match purpose {
-        AudioPurpose::Pcm => {
+        AudioPurpose::Pcm | AudioPurpose::Verify => {
             let pcm = decoder.decode_eac3_primary_pcm(&bytes)?;
             (pcm.header, pcm.channels, pcm.samples, None)
         }

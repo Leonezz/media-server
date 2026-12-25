@@ -2650,6 +2650,49 @@ fn split_fields_preserve_matroska_blocks() {
 }
 
 #[test]
+fn a_damaged_second_field_reports_the_physical_slice_and_macroblock() {
+    use analyzer_inputs::Inputs;
+    use codec_h264::decode::DecodeError;
+    use yams_diagnostics::Diagnostic;
+
+    for p in [13, 21] {
+        let mut bytes = include_bytes!("paff-pps.mp4").to_vec();
+        // Damage CABAC data inside the second field's VCL NAL. Preserve
+        // the sample table, PPS and both slice headers.
+        bytes[882 + p] ^= 0xff;
+        let session = Inputs::from_bytes("fields.mp4", bytes.into(), None).unwrap();
+        let DecodeState::Undecodable {
+            missing_prereq: error,
+            ..
+        } = analyzer_decode::playback()
+            .video()
+            .decode_frame(&session, FrameId(1))
+        else {
+            panic!("the second field must fail")
+        };
+        let source = find_source::<DecodeError>(&error).unwrap();
+        assert_eq!(source.slice_index(), Some(1));
+        assert_eq!(error.frame_id(), FrameId(3));
+        assert_eq!(error.stage(), "picture.decode");
+        let reason = error.diagnostic().unwrap();
+        assert_eq!(reason.code(), "avc.syntax");
+        let has = |key: &str, value: u64| {
+            reason
+                .fields()
+                .iter()
+                .any(|f| f.key == key && f.value == value.into())
+        };
+        assert!(has("slice", 1));
+        if p == 21 {
+            assert!(matches!(source, DecodeError::Macroblock { address: 2, .. }));
+            assert!(has("address", 2));
+        } else {
+            assert!(matches!(source, DecodeError::ComplementaryField { .. }));
+        }
+    }
+}
+
+#[test]
 fn split_fields_keep_the_pps_update_on_its_physical_sample() {
     use analyzer_core::presentation::{ActionKind, ConfigurationCause};
     use analyzer_inputs::Inputs;

@@ -60,7 +60,7 @@ impl Format {
             Self::Standard => {
                 let bytes = access.bytes()?;
                 let (frame, channels, samples, blocks) = match purpose {
-                    AudioPurpose::Pcm => {
+                    AudioPurpose::Pcm | AudioPurpose::Verify => {
                         let pcm = decoder.decode_pcm(&bytes)?;
                         (pcm.header, pcm.channels, pcm.samples, None)
                     }

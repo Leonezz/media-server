@@ -870,6 +870,21 @@ fn packet_boundaries_preserve_pcm_reservoir_provenance_and_deep_syntax() {
 }
 
 #[test]
+fn mp3_seek_reports_the_unreadable_reservoir_frame() {
+    let mut session = open(MOVIE);
+    let ids = track(&session, 1);
+    let prior = ids[5];
+    session.frames[prior.0 as usize].payload_range.end = session.source.len() + 1;
+    let Err(DecodeError::DecoderFailed(error)) = playback().audio().decode_audio(&session, ids[6])
+    else {
+        panic!("the reservoir requires the unreadable packet")
+    };
+    assert_eq!(error.frame_id(), prior);
+    assert_eq!(error.stage(), "mp3.preroll");
+    assert!(yams_diagnostics::find_source::<analyzer_core::AnalyzerError>(&error).is_some());
+}
+
+#[test]
 fn cancelled_warmup_and_damaged_samples_never_reuse_output() {
     let s = open(MOVIE);
     for source_id in [1, 2] {

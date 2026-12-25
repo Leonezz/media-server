@@ -36,6 +36,8 @@ pub trait VideoDecoder {
 pub enum AudioPurpose {
     /// No probe allocation for the timeline, listening or context windows.
     Pcm,
+    /// Require the complete coded signal, without allocating analysis evidence.
+    Verify,
     /// Retain evidence for this single selected access unit.
     Analysis,
 }

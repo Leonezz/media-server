@@ -229,7 +229,7 @@ fn feed(
             )?;
             (samples, layout, Some(probe))
         }
-        (AudioPurpose::Pcm, sample) => {
+        (AudioPurpose::Pcm | AudioPurpose::Verify, sample) => {
             let pcm = sample.pcm(decoder).ctx(AudioIssue::AacBackend, context)?;
             (
                 pcm,
@@ -286,7 +286,7 @@ fn prime(
         if depth < 2 || (extension && depth < EXTENSION_HISTORY) {
             continue;
         }
-        let sample = Sample::read(&prior)?;
+        let sample = Sample::read(&prior).map_err(|e| e.preroll(prior.frame, "aac.preroll"))?;
         decoder.set_frame_index(ordinal(access.session, prior.frame));
         match sample.pcm(&mut decoder) {
             Ok(_)
@@ -322,7 +322,7 @@ fn prime(
     for distance in (1..=depth).rev() {
         check(stop)?;
         let prior = access.prior(distance)?.ok_or(AudioIssue::InvalidUnit)?;
-        let sample = Sample::read(&prior)?;
+        let sample = Sample::read(&prior).map_err(|e| e.preroll(prior.frame, "aac.preroll"))?;
         decoder.set_frame_index(ordinal(access.session, prior.frame));
         if sample.pcm(&mut decoder).is_err() {
             decoder.reset();
@@ -364,6 +364,12 @@ impl AudioDecoder for AacDecoder {
         if cancelled() {
             return Err(DecodeError::Cancelled);
         }
+        // A cold join may render the core for listening. Verification must
+        // see the missing extension header even on a reused playback cursor.
+        stream.decoder = stream.decoder.with_sbr_startup(match purpose {
+            AudioPurpose::Verify => SbrStartup::RequireHeader,
+            AudioPurpose::Pcm | AudioPurpose::Analysis => SbrStartup::UseCore,
+        });
         // A failed decode must never publish the previous output or reuse a
         // partially updated decoder on the next selection.
         let output = feed(&mut stream.decoder, &access, purpose)
@@ -562,7 +568,30 @@ mod tests {
             tag(i as u32 * 43, 1, &bytes[frame.payload_range.clone()]);
         }
         let session = analyzer_inputs::Inputs::from_bytes("he.flv", flv.into(), None).unwrap();
+        let mut cursor = AacDecoder::default();
+        let verify = |cursor: &mut AacDecoder, id| {
+            cursor.decode_request(&session, FrameId(id), AudioPurpose::Verify, &mut || false)
+        };
+        let Err(DecodeError::DecoderFailed(error)) = verify(&mut cursor, 1) else {
+            panic!("a core-only rendition does not verify SBR")
+        };
+        assert_eq!(error.frame_id(), FrameId(1));
+        assert_eq!(error.diagnostic().unwrap().code(), "aac.missing_header");
+        assert!(matches!(
+            yams_diagnostics::find_source(&error),
+            Some(codec_aac::decode::DecodeError::MissingHeader { .. })
+        ));
+        let fallback = cursor
+            .decode_request(&session, FrameId(1), AudioPurpose::Pcm, &mut || false)
+            .unwrap();
+        assert!(fallback.probe.is_none());
+        assert_eq!(
+            verify(&mut cursor, 2).unwrap().samples,
+            decode(&session, FrameId(2)).samples
+        );
+        assert!(verify(&mut cursor, 3).unwrap().probe.is_none());
         let first = decode(&session, FrameId(1));
+        assert_eq!(fallback.samples, first.samples);
         assert_eq!((first.sample_rate, first.samples.len()), (48_000, 4096));
         let probe = first.probe.unwrap();
         let pending = probe
