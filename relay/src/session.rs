@@ -190,8 +190,6 @@ pub(crate) struct Attempt {
     pub(crate) samples: u64,
     pub(crate) deadline: Instant,
     first_sample: Option<Instant>,
-    audio_sample: bool,
-    video_key: bool,
     next_update: Instant,
     status: Option<watch::Sender<JobStatus>>,
 }
@@ -204,8 +202,6 @@ impl Attempt {
             samples: 0,
             deadline: Instant::now() + MEDIA_IDLE,
             first_sample: None,
-            audio_sample: false,
-            video_key: false,
             next_update: Instant::now(),
             status: None,
         }
@@ -216,6 +212,7 @@ impl Attempt {
             s.phase = JobPhase::Waiting;
             s.session_id = None;
             s.publication = None;
+            s.claiming = false;
             s.samples = 0;
             s.playable_since = None;
             s.audio_sample = false;
@@ -240,10 +237,19 @@ impl Attempt {
         }
     }
 
+    pub(crate) fn claiming(&self) {
+        if let Some(status) = &self.status {
+            status.send_modify(|s| s.claiming = true);
+        }
+    }
+
     pub(crate) fn bound(&mut self, id: PublicationId) {
         self.publication = Some(id);
         if let Some(status) = &self.status {
-            status.send_modify(|s| s.publication = Some(id));
+            status.send_modify(|s| {
+                s.claiming = false;
+                s.publication = Some(id);
+            });
         }
     }
 
@@ -261,13 +267,14 @@ impl Attempt {
         matches!(frame, MediaFrame::Audio { .. } | MediaFrame::Video { .. })
     }
 
-    pub(crate) fn accepted_pull_sample(&mut self, audio: bool, video_key: bool) {
-        if (audio && !self.audio_sample) || (video_key && !self.video_key) {
-            self.audio_sample |= audio;
-            self.video_key |= video_key;
-            self.next_update = Instant::now();
+    pub(crate) fn confirm_tracks(&self, audio: bool, video_key: bool) {
+        if let Some(status) = &self.status {
+            status.send_modify(|s| {
+                s.audio_sample |= audio;
+                s.video_key |= video_key;
+                s.playable_since.get_or_insert_with(Instant::now);
+            });
         }
-        self.accepted();
     }
 
     pub(crate) fn accepted(&mut self) {
@@ -280,11 +287,6 @@ impl Attempt {
         {
             status.send_modify(|s| {
                 s.phase = JobPhase::Delivering;
-                s.audio_sample = self.audio_sample;
-                s.video_key = self.video_key;
-                if s.audio_sample || s.video_key {
-                    s.playable_since.get_or_insert(now);
-                }
                 s.samples = self.samples;
                 s.last_error = None;
             });

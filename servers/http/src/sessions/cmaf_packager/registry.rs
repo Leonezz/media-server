@@ -170,6 +170,27 @@ impl PackagerRegistry {
         })
     }
 
+    pub(super) fn covers(
+        &self,
+        intent: &PlayIntent,
+        publication: &PublicationKey,
+        layers: &[String],
+    ) -> bool {
+        let mut key = PackagerKey::from(intent);
+        let present = |key: &PackagerKey| {
+            self.active.get(key).is_some_and(|entry| {
+                &entry.publication == publication && !entry.handle.is_closed_or_failed()
+            })
+        };
+        if layers.is_empty() {
+            return present(&key);
+        }
+        layers.iter().all(|rid| {
+            key.layer = Some(rid.clone());
+            present(&key)
+        })
+    }
+
     /// Only unqualified video manifests expand into fixed layers. An additional
     /// auto-layer window never hides retained fixed layers from that publication.
     pub(super) fn retained_layers(
@@ -177,6 +198,7 @@ impl PackagerRegistry {
         stream: &StreamIdentifier,
         tracks: TrackSelection,
         layer: Option<&str>,
+        expand: bool,
     ) -> Option<(PublicationKey, Vec<String>)> {
         let mut candidates = self
             .active
@@ -184,13 +206,13 @@ impl PackagerRegistry {
             .filter(|entry| {
                 &entry.key.stream == stream
                     && entry.key.tracks == tracks
-                    && layer.is_none_or(|rid| entry.key.layer.as_deref() == Some(rid))
+                    && (expand || entry.key.layer.as_deref() == layer)
                     && !entry.handle.is_closed_or_failed()
             })
             .peekable();
         let publication = candidates.peek()?.publication.clone();
         let mut layers = Vec::new();
-        if layer.is_none() && tracks.video() {
+        if expand {
             layers.extend(candidates.filter_map(|entry| entry.key.layer.clone()));
             layers.sort_unstable();
         }
@@ -214,19 +236,29 @@ impl PackagerRegistry {
         }
     }
 
-    fn evict_reclaimable(&mut self) -> Option<Arc<ManagedPackager>> {
+    /// A new generation also supersedes any active slots of this stream.
+    /// This check never evicts; commit rechecks capacity under the write lock.
+    pub(super) fn can_start_generation(&self, stream: &StreamIdentifier, limit: usize) -> bool {
+        self.instances.len() < limit
+            || self.active.keys().any(|key| &key.stream == stream)
+            || self.reclaimable().is_some()
+    }
+
+    fn reclaimable(&self) -> Option<&Arc<ManagedPackager>> {
         // Reclaim superseded windows before the least recently accessed EOS window.
-        let victim = self
-            .instances
+        self.instances
             .values()
             .filter_map(|m| {
                 let superseded = !self.active.get(&m.key).is_some_and(|a| Arc::ptr_eq(a, m));
                 (superseded || m.handle.is_ended() || m.handle.is_closed_or_failed())
                     .then(|| (m, (superseded, m.handle.last_accessed_age())))
             })
-            .max_by_key(|(_, rank)| *rank)?
-            .0
-            .clone();
+            .max_by_key(|(_, rank)| *rank)
+            .map(|(entry, _)| entry)
+    }
+
+    fn evict_reclaimable(&mut self) -> Option<Arc<ManagedPackager>> {
+        let victim = self.reclaimable()?.clone();
         self.remove_finished_instance(&victim.key, &victim.handle);
         Some(victim)
     }

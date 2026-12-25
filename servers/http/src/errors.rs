@@ -190,7 +190,9 @@ pub(crate) fn signaling_status(error: &WebRtcSignalingError) -> StatusCode {
         WebRtcSignalingError::Conflict(_) => StatusCode::CONFLICT,
         WebRtcSignalingError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
         WebRtcSignalingError::PreconditionRequired(_) => StatusCode::PRECONDITION_REQUIRED,
-        WebRtcSignalingError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        WebRtcSignalingError::Unavailable | WebRtcSignalingError::SourceUnavailable(_) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         WebRtcSignalingError::OutcomeUnknown => StatusCode::SERVICE_UNAVAILABLE,
         WebRtcSignalingError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -445,6 +447,10 @@ mod tests {
             (
                 WebRtcSignalingError::InvalidDescription as fn(_) -> _,
                 StatusCode::BAD_REQUEST,
+            ),
+            (
+                WebRtcSignalingError::SourceUnavailable as fn(_) -> _,
+                StatusCode::SERVICE_UNAVAILABLE,
             ),
             (
                 WebRtcSignalingError::Internal as fn(_) -> _,
