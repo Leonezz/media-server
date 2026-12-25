@@ -57,17 +57,6 @@ pub(super) fn read_nul_utf8<C: ByteCursor>(
     Ok(s)
 }
 
-fn check_reserved_zero(box_type: FourCC, value: u64) -> Mp4FormatResult<()> {
-    if value != 0 {
-        return Err(Mp4FormatError::InvalidField {
-            box_type,
-            field: "reserved",
-            reason: format!("expected zero, got {value}"),
-        });
-    }
-    Ok(())
-}
-
 fn check_tfra_index(field: &'static str, value: u32) -> Mp4FormatResult<u32> {
     if value == 0 {
         return Err(Mp4FormatError::InvalidField {
@@ -193,7 +182,8 @@ impl WireInspect for SegmentIndexReference {
 #[wire(name = "sidx", spec = media_standards::ISO_14496_12_2026, syntax = "8.14.3.2", semantics = "8.14.3.3", constraint = "8.14.3.1")]
 #[wire_transient(
     reserved,
-    doc = "16-bit reserved field before reference_count (written as 0)."
+    constraint = "4.2.4",
+    doc = "16 bits before reference_count. Readers accept any value and writers emit zero."
 )]
 #[wire_transient(
     reference_count,
@@ -250,9 +240,7 @@ impl WireInspect for SegmentIndexBox {
                 c.u64_be(f.first_offset)?,
             )
         };
-        c.try_map_u16_be(f.reserved, |v| {
-            check_reserved_zero(FourCC::SIDX, u64::from(v))
-        })?;
+        c.u16_be(f.reserved)?;
         let count = usize::from(c.try_map_u16_be(f.reference_count, Self::check_reference_count)?);
         let expected = count
             .checked_mul(12)
@@ -779,7 +767,8 @@ impl WireInspectWith<TfraDecodeCtx> for TrackFragmentRandomAccessEntry {
 )]
 #[wire_transient(
     reserved,
-    doc = "26 reserved upper bits (bits 31..6) of length_sizes (written as 0)."
+    constraint = "4.2.4",
+    doc = "Upper 26 bits of length_sizes. Readers accept any value and writers emit zero."
 )]
 #[wire_transient(
     number_of_entry,
@@ -805,14 +794,23 @@ impl WireInspect for TrackFragmentRandomAccessBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_with_track_check(c, |_| Ok(()))
+    }
+}
+
+impl TrackFragmentRandomAccessBox {
+    fn decode_with_track_check<C: ByteCursor>(
+        c: &mut C,
+        check_track: impl FnOnce(u32) -> Mp4FormatResult<()>,
+    ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         let full_header = c.scope(f.full_header, |c| {
             FullBoxHeader::decode_v0_v1(c, FourCC::TFRA)
         })?;
-        let track_id = c.u32_be(f.track_id)?;
+        let track_id = c.try_map_u32_be(f.track_id, |id| check_track(id).map(|()| id))?;
         let (length_size_of_traf_num, length_size_of_trun_num, length_size_of_sample_num) =
             c.msb_fields::<4, _, _, Mp4FormatError, _>(f.length_sizes, |b| {
-                b.try_map_bits(f.reserved, 26, |v| check_reserved_zero(FourCC::TFRA, v))?;
+                b.u32_bits(f.reserved, 26)?;
                 let traf = b.u8_bits(f.length_size_of_traf_num, 2)?;
                 let trun = b.u8_bits(f.length_size_of_trun_num, 2)?;
                 let sample = b.u8_bits(f.length_size_of_sample_num, 2)?;
@@ -1024,10 +1022,12 @@ impl MovieFragmentRandomAccessBox {
             let t = hdr.box_type;
             if t == FourCC::TFRA {
                 let idx = tfras.len() as u32;
-                let parsed =
-                    sub.scope_indexed(f.tfras, idx, TrackFragmentRandomAccessBox::decode_wire)?;
+                let parsed = sub.scope_indexed(f.tfras, idx, |sc| {
+                    TrackFragmentRandomAccessBox::decode_with_track_check(sc, |id| {
+                        Self::record_track(&mut seen, id)
+                    })
+                })?;
                 finish_exact_sub(sub)?;
-                Self::record_track(&mut seen, parsed.track_id)?;
                 tfras.push(parsed);
             } else if t == FourCC::MFRO {
                 let parsed = sub.scope(f.mfro, |c| {
@@ -1174,6 +1174,27 @@ impl WireInspect for LevelAssignment {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_after(c, None)
+    }
+}
+
+impl LevelAssignment {
+    fn check_transition(previous: Option<u8>, current: u8) -> Mp4FormatResult<()> {
+        // Only types 2 and 3 may precede a change of assignment mechanism.
+        if let Some(previous) = previous
+            && !matches!(previous, 2 | 3)
+            && previous != current
+        {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::LEVA,
+                field: "assignment_type",
+                reason: format!("expected type {previous} after the track prefix, got {current}"),
+            });
+        }
+        Ok(())
+    }
+
+    fn decode_after<C: ByteCursor>(c: &mut C, previous: Option<u8>) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         let track_id = c.u32_be(f.track_id)?;
         let (padding_flag, assignment_type) =
@@ -1190,6 +1211,7 @@ impl WireInspect for LevelAssignment {
                             ),
                         });
                     }
+                    Self::check_transition(previous, v)?;
                     Ok(v)
                 })?;
                 Ok((padding_flag, assignment_type))
@@ -1245,25 +1267,6 @@ impl LevelAssignmentBox {
         }
         Ok(count)
     }
-
-    fn check_assignments(levels: &[LevelAssignment]) -> Mp4FormatResult<()> {
-        // After the optional prefix of track fractions and independent tracks,
-        // every remaining level must use the same assignment mechanism.
-        let mut suffix = levels
-            .iter()
-            .map(|level| level.kind.assignment_type())
-            .skip_while(|kind| matches!(kind, 2 | 3));
-        if let Some(first) = suffix.next()
-            && suffix.any(|kind| kind != first)
-        {
-            return Err(Mp4FormatError::InvalidField {
-                box_type: FourCC::LEVA,
-                field: "assignment_type",
-                reason: "mixed assignment mechanisms after the track prefix".to_owned(),
-            });
-        }
-        Ok(())
-    }
 }
 
 impl WireInspect for LevelAssignmentBox {
@@ -1275,10 +1278,14 @@ impl WireInspect for LevelAssignmentBox {
         let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::LEVA))?;
         let level_count = usize::from(c.try_map_u8(f.level_count, Self::check_level_count)?);
         let mut levels = Vec::with_capacity(level_count);
+        let mut previous = None;
         for idx in 0..level_count {
-            levels.push(c.scope_indexed(f.levels, idx as u32, LevelAssignment::decode_wire)?);
+            let level = c.scope_indexed(f.levels, idx as u32, |sc| {
+                LevelAssignment::decode_after(sc, previous)
+            })?;
+            previous = Some(level.kind.assignment_type());
+            levels.push(level);
         }
-        Self::check_assignments(&levels)?;
         Ok(Self {
             full_header,
             levels,
@@ -1299,6 +1306,7 @@ impl WireEncode for LevelAssignmentBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let mut previous = None;
         for level in &self.levels {
             let at = level.kind.assignment_type();
             if matches!(level.kind, LevelAssignmentKind::Other(_)) || at > 4 {
@@ -1308,11 +1316,12 @@ impl WireEncode for LevelAssignmentBox {
                     reason: format!("unsupported leva assignment_type {at} (expected 0..=4)"),
                 });
             }
+            LevelAssignment::check_transition(previous, at)?;
+            previous = Some(at);
         }
         let count = u8::try_from(self.levels.len())
             .map_err(|_| Mp4FormatError::SizeOverflow("leva level count"))?;
         Self::check_level_count(count)?;
-        Self::check_assignments(&self.levels)?;
         self.full_header.encode_v0(writer, FourCC::LEVA)?;
         writer.write_u8(count);
         for level in &self.levels {
@@ -1424,17 +1433,113 @@ impl WireEncode for TrackExtensionPropertiesBox {
 mod tests {
     use super::*;
     use bytes::BytesMut;
-    use wire_codec::NodeStatus;
+    use wire_codec::{BitHit, BitPos, BitSpan, NodeStatus, SyntaxTree};
+
+    fn check_index<T>(raw: &[u8], box_type: FourCC) -> (T, SyntaxTree)
+    where
+        T: WireDecode<Error = Mp4FormatError>
+            + WireInspect<Error = Mp4FormatError>
+            + PartialEq
+            + std::fmt::Debug,
+    {
+        let input = Bytes::from([raw, b"tail"].concat());
+        let (parsed, suffix) = T::decode_prefix(input.clone()).unwrap();
+        let (report, rest) = T::inspect_prefix(input);
+        assert_eq!(suffix.as_ref(), b"tail");
+        assert_eq!(rest, suffix);
+        assert_eq!(report.parsed.unwrap(), parsed);
+        assert_eq!(T::decode_exact(raw).unwrap(), parsed);
+        assert_eq!(T::inspect_slice(raw).parsed.unwrap(), parsed);
+        assert!(report.tree.diagnostics.is_empty());
+        assert_eq!(report.tree.root().unwrap().span.byte_range(), 0..raw.len());
+
+        // Reserved values may vary only within a layout the reader understands.
+        let mut unknown = raw.to_vec();
+        unknown[0] = 2;
+        let mut plain = ByteReader::from_slice(&unknown);
+        let (unsupported, suffix) = T::inspect_prefix(Bytes::copy_from_slice(&unknown));
+        for result in [T::decode(&mut plain), unsupported.parsed] {
+            assert!(matches!(result, Err(Mp4FormatError::UnsupportedVersion {
+                box_type: actual, version: 2
+            }) if actual == box_type));
+        }
+        assert_eq!(plain.read_remaining_bytes(), suffix);
+        assert_eq!(suffix.as_ref(), &unknown[1..]);
+        let version = unsupported
+            .tree
+            .find_by_path("full_header.version")
+            .unwrap();
+        assert_eq!(version.status, NodeStatus::Invalid);
+        assert_eq!(version.span.byte_range(), 0..1);
+        (parsed, report.tree)
+    }
 
     #[test]
-    fn sidx_rejects_reserved_fields_and_rolls_back_bad_references() {
+    fn sidx_reads_reserved_values_and_writes_zero_in_both_versions() {
+        for (version, offset) in [(0, 20), (1, 28)] {
+            let mut raw = vec![version, 0, 0, 0, 0, 0, 0, 1, 0, 0, 3, 232];
+            raw.resize(offset, 0);
+            raw.extend_from_slice(b"\xa5\x81\0\x01\0\0\0\x10\0\0\x03\xe8\x90\0\0\0");
+            let (index, tree) = check_index::<SegmentIndexBox>(&raw, FourCC::SIDX);
+            assert_eq!(index.references[0].referenced_size, 16);
+            let node = tree.find_by_path("reserved").unwrap();
+            assert_eq!(node.status, NodeStatus::Ok);
+            assert_eq!(node.value, SyntaxValue::UInt(0xa581));
+            assert_eq!(node.span, BitSpan::from_byte_range(offset, offset + 2));
+            assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+            assert_eq!(
+                tree.find_by_path("reference_count").unwrap().span.start,
+                node.span.end
+            );
+            raw[offset..offset + 2].fill(0);
+            let encoded = index.encode_to_bytes().unwrap();
+            assert_eq!(encoded.as_ref(), raw);
+            assert_eq!(SegmentIndexBox::decode_exact(encoded).unwrap(), index);
+        }
+    }
+
+    #[test]
+    fn tfra_reads_reserved_bits_without_changing_index_widths_in_both_versions() {
+        for (version, offset) in [(0, 24), (1, 32)] {
+            // 26 set bits followed by width codes 0, 1 and 2.
+            let mut raw = vec![
+                version, 0, 0, 0, 0, 0, 0, 7, 0xff, 0xff, 0xff, 0xc6, 0, 0, 0, 1,
+            ];
+            raw.resize(offset, 0);
+            raw.extend_from_slice(b"\x01\x01\x23\x01\x02\x03");
+            let (index, tree) = check_index::<TrackFragmentRandomAccessBox>(&raw, FourCC::TFRA);
+            assert_eq!(index.entries[0].traf_number, 1);
+            assert_eq!(index.entries[0].trun_number, 0x123);
+            assert_eq!(index.entries[0].sample_number, 0x10203);
+            let node = tree.find_by_path("length_sizes.reserved").unwrap();
+            assert_eq!(node.status, NodeStatus::Ok);
+            assert_eq!(node.value, SyntaxValue::UInt((1 << 26) - 1));
+            assert_eq!(node.span.start, BitPos::new(8, 0));
+            assert_eq!(node.span.end, BitPos::new(11, 2));
+            assert_eq!(node.span.effective_bits, 26);
+            assert_eq!(tree.node_at_bit(BitPos::new(11, 1)), BitHit::Node(node.id));
+            let width = tree
+                .find_by_path("length_sizes.length_size_of_traf_num")
+                .unwrap();
+            assert_eq!(tree.node_at_bit(node.span.end), BitHit::Node(width.id));
+            raw[8..12].copy_from_slice(&6u32.to_be_bytes());
+            let encoded = index.encode_to_bytes().unwrap();
+            assert_eq!(encoded.as_ref(), raw);
+            assert_eq!(
+                TrackFragmentRandomAccessBox::decode_exact(encoded).unwrap(),
+                index
+            );
+        }
+    }
+
+    #[test]
+    fn sidx_rejects_invalid_counts_and_rolls_back_bad_references() {
         let mut raw = [
             0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 3, 232, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 16,
             0, 0, 3, 232, 0x90, 0, 0, 0,
         ];
         let mut index = SegmentIndexBox::decode_exact(&raw[..]).unwrap();
         for (offset, value, path, field) in [
-            (20, 1, "reserved", "reserved"),
             (23, 0, "reference_count", "reference_count"),
             (32, 0xf0, "references[0].word2.sap_type", "sap_type"),
         ] {
@@ -1581,11 +1686,42 @@ mod tests {
         tfra.entries.clear();
         let entry = encode_box(FourCC::TFRA, &tfra).unwrap();
         let mfro = b"\0\0\0\x10mfro\0\0\0\0\0\0\0\x48";
-        let bytes = [entry.as_ref(), entry.as_ref(), mfro].concat();
-        assert!(matches!(
-            MovieFragmentRandomAccessBox::decode_exact(&bytes[..]),
-            Err(Mp4FormatError::InvalidField { field: "tfras", .. })
-        ));
+        let bytes = Bytes::from([entry.as_ref(), entry.as_ref(), mfro].concat());
+        let mut plain = ByteReader::new(bytes.clone());
+        let (report, suffix) = MovieFragmentRandomAccessBox::inspect_prefix(bytes.clone());
+        for result in [
+            report.parsed,
+            MovieFragmentRandomAccessBox::decode(&mut plain),
+            MovieFragmentRandomAccessBox::decode_exact(bytes.clone()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::MFRA,
+                    field: "tfras",
+                    ..
+                })
+            ));
+        }
+        assert_eq!(suffix.as_ref(), mfro);
+        assert_eq!(plain.read_remaining_bytes(), suffix);
+        let tree = report.tree;
+        let first = tree
+            .find_by_path("child_box[0].box_payload.tfras[0].track_id")
+            .unwrap();
+        assert_eq!(first.status, NodeStatus::Ok);
+        assert_eq!(first.span.byte_range(), 12..16);
+        let node = tree
+            .find_by_path("child_box[1].box_payload.tfras[1].track_id")
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.value, SyntaxValue::UInt(1));
+        assert_eq!(node.span, BitSpan::from_byte_range(36, 40));
+        assert_eq!(&bytes[node.span.byte_range()], &1u32.to_be_bytes());
+        assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert_eq!(tree.diagnostics[0].node_id, node.id);
+        assert_eq!(tree.diagnostics[0].span, node.span);
         let index = MovieFragmentRandomAccessBox {
             tfras: vec![tfra.clone(), tfra],
             mfro: MovieFragmentRandomAccessOffsetBox::default(),
@@ -1597,11 +1733,39 @@ mod tests {
     }
 
     #[test]
+    fn leva_accepts_a_track_prefix_then_consistent_groups_and_validates_before_writing() {
+        let raw = b"\0\0\0\0\x04\0\0\0\x01\x02\0\0\0\x02\x03\
+                    \0\0\0\x03\0roll\0\0\0\x04\0roll";
+        let mut parsed = LevelAssignmentBox::decode_exact(raw.as_slice()).unwrap();
+        let report = LevelAssignmentBox::inspect_slice(raw);
+        assert_eq!(report.parsed.unwrap(), parsed);
+        assert!(report.tree.diagnostics.is_empty());
+        assert_eq!(parsed.encode_to_bytes().unwrap().as_ref(), raw);
+
+        parsed.levels[3].kind = LevelAssignmentKind::SubTrack { sub_track_id: 4 };
+        let mut output = BytesMut::from(&b"prefix"[..]);
+        assert!(matches!(
+            parsed.encode(&mut ByteWriter::new(&mut output)),
+            Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::LEVA,
+                field: "assignment_type",
+                ..
+            })
+        ));
+        assert_eq!(output.as_ref(), b"prefix");
+    }
+
+    #[test]
     fn leva_track_prefix_cannot_follow_a_group_assignment() {
         let mut raw = [
             0, 0, 0, 0, 2, 0, 0, 0, 1, 0, b'r', b'o', b'l', b'l', 0, 0, 0, 2, 2,
         ];
+        let input = Bytes::from([&raw[..], b"tail"].concat());
+        let mut plain = ByteReader::new(input.clone());
+        let (report, suffix) = LevelAssignmentBox::inspect_prefix(input);
         for result in [
+            report.parsed,
+            LevelAssignmentBox::decode(&mut plain),
             LevelAssignmentBox::decode_exact(&raw[..]),
             LevelAssignmentBox::inspect_slice(&raw).parsed,
         ] {
@@ -1613,6 +1777,31 @@ mod tests {
                 })
             ));
         }
+        assert_eq!(suffix.as_ref(), b"tail");
+        assert_eq!(plain.read_remaining_bytes(), suffix);
+        let tree = report.tree;
+        let first = tree.find_by_path("levels[0].grouping_type").unwrap();
+        assert_eq!(first.status, NodeStatus::Ok);
+        assert_eq!(first.span.byte_range(), 10..14);
+        let padding = tree
+            .find_by_path("levels[1].flags_byte.padding_flag")
+            .unwrap();
+        assert_eq!(
+            tree.node_at_bit(BitPos::new(18, 0)),
+            BitHit::Node(padding.id)
+        );
+        let node = tree
+            .find_by_path("levels[1].flags_byte.assignment_type")
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.value, SyntaxValue::UInt(2));
+        assert_eq!(node.span.start, BitPos::new(18, 1));
+        assert_eq!(node.span.end, BitPos::new(19, 0));
+        assert_eq!(node.span.effective_bits, 7);
+        assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert_eq!(tree.diagnostics[0].node_id, node.id);
+        assert_eq!(tree.diagnostics[0].span, node.span);
         raw[4] = 1;
         assert!(matches!(
             LevelAssignmentBox::decode_exact(&raw[..14]),

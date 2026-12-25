@@ -7,9 +7,10 @@ use wire_codec::{
 };
 
 use crate::{
+    boxes::FreeSpaceBox,
     errors::Mp4FormatError,
     fourcc::FourCC,
-    header::{decode_child_boxes, encode_box},
+    header::{decode_child_boxes_checked, encode_box},
 };
 
 /// Single reference child inside `TrackReferenceBox` (`tref`), e.g. `cdsc`, `sync`, `dpnd`, `subt`.
@@ -97,15 +98,18 @@ impl WireEncode for TrackReferenceTypeBox {
 #[wire(name = "tref", spec = media_standards::ISO_14496_12_2026, syntax = "8.3.3.2")]
 #[wire_scope(
     child_box,
-    doc = "Indexed track reference child box entry within tref."
+    doc = "Physical child index within tref, including free space boxes."
 )]
 #[wire_scope(
     box_header,
-    doc = "Header of the current track reference child box, whose box_type names the reference relation."
+    doc = "Header naming the reference relation or a free space box."
 )]
+#[wire_scope(box_payload, doc = "Bounded payload bytes of the current child box.")]
 #[wire_scope(
-    box_payload,
-    doc = "Bounded payload bytes of the current track reference child box."
+    free_space,
+    syntax = "8.1.2.2",
+    semantics = "8.1.2.3",
+    doc = "Ignored free or skip box, excluded from reference indexing."
 )]
 pub struct TrackReferenceBox {
     /// Indexed parsed track reference boxes linking this track to other track IDs.
@@ -113,16 +117,20 @@ pub struct TrackReferenceBox {
 }
 
 impl TrackReferenceBox {
-    fn validate_types(&self) -> Result<(), Mp4FormatError> {
-        let mut seen = HashSet::new();
-        for entry in &self.references {
-            if !seen.insert(entry.reference_type) {
-                return Err(Mp4FormatError::InvalidField {
-                    box_type: FourCC::TREF,
-                    field: "references",
-                    reason: format!("repeated reference type {}", entry.reference_type),
-                });
-            }
+    fn is_free_space(box_type: FourCC) -> bool {
+        matches!(box_type, FourCC::FREE | FourCC::SKIP)
+    }
+
+    fn record_type(
+        seen: &mut HashSet<FourCC>,
+        reference_type: FourCC,
+    ) -> Result<(), Mp4FormatError> {
+        if !seen.insert(reference_type) {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::TREF,
+                field: "references",
+                reason: format!("repeated reference type {reference_type}"),
+            });
         }
         Ok(())
     }
@@ -135,17 +143,33 @@ impl WireInspect for TrackReferenceBox {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let mut references = Vec::new();
-        decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
-            let idx = references.len() as u32;
-            let entry = sub.scope_indexed(f.references, idx, |sc| {
-                TrackReferenceTypeBox::decode_wire_with(sc, hdr.box_type)
-            })?;
-            references.push(entry);
-            Ok(())
-        })?;
-        let result = Self { references };
-        result.validate_types()?;
-        Ok(result)
+        let mut seen = HashSet::new();
+        decode_child_boxes_checked(
+            c,
+            f.child_box,
+            f.box_header,
+            f.box_payload,
+            0,
+            |t| {
+                if !Self::is_free_space(t) {
+                    Self::record_type(&mut seen, t)?;
+                }
+                Ok(())
+            },
+            |hdr, sub, _| {
+                if Self::is_free_space(hdr.box_type) {
+                    sub.scope(f.free_space, FreeSpaceBox::decode_wire)?;
+                } else {
+                    let idx = references.len() as u32;
+                    let entry = sub.scope_indexed(f.references, idx, |sc| {
+                        TrackReferenceTypeBox::decode_wire_with(sc, hdr.box_type)
+                    })?;
+                    references.push(entry);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Self { references })
     }
 }
 
@@ -162,7 +186,10 @@ impl WireEncode for TrackReferenceBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.validate_types()?;
+        let mut seen = HashSet::new();
+        for entry in &self.references {
+            Self::record_type(&mut seen, entry.reference_type)?;
+        }
         writer.transaction(|w| {
             for r in &self.references {
                 w.write_slice(&encode_box(r.reference_type, r)?);
@@ -175,9 +202,171 @@ impl WireEncode for TrackReferenceBox {
 #[cfg(test)]
 mod tests {
     use bytes::{Bytes, BytesMut};
-    use wire_codec::{BitHit, NodeStatus, SyntaxValue};
+    use wire_codec::{BitHit, BitPos, BitSpan, NodeStatus, SyntaxValue};
 
     use super::*;
+
+    #[test]
+    fn tref_keeps_free_space_on_the_wire_only_and_indexes_real_references() {
+        let raw = Bytes::from_static(
+            b"\0\0\0\x0cthmb\0\0\0\x02\0\0\0\x0cfree\0\0\0\0\
+              \0\0\0\x08free\0\0\0\x01skip\0\0\0\0\0\0\0\x13abc\
+              \0\0\0\x09skip\xff\0\0\0\x0csync\0\0\0\x03",
+        );
+        for input in [raw.slice(..24), raw] {
+            let (report, suffix) = TrackReferenceBox::inspect_prefix(input.clone());
+            let parsed = report.parsed.unwrap();
+            assert!(suffix.is_empty());
+            let exact = TrackReferenceBox::inspect_bytes(input.clone())
+                .parsed
+                .unwrap();
+            assert_eq!(
+                exact,
+                TrackReferenceBox::decode_exact(input.clone()).unwrap()
+            );
+            assert_eq!(parsed, exact);
+            for split in 1..input.len() {
+                let (a, b) = input.split_at(split);
+                let mut split_input = std::collections::VecDeque::from([b, a].concat());
+                split_input.rotate_right(split);
+                assert_eq!(split_input.as_slices(), (a, b));
+                assert_eq!(
+                    TrackReferenceBox::decode_exact(split_input).unwrap(),
+                    parsed
+                );
+            }
+            let tree = report.tree;
+            assert!(tree.diagnostics.is_empty());
+            assert_eq!(parsed.references[0].reference_type, FourCC::new(*b"thmb"));
+            assert_eq!(parsed.references[0].track_ids, [2]);
+            assert_eq!(tree.root().unwrap().span.byte_range(), 0..input.len());
+            for group in tree.nodes.iter().filter(|n| n.value == SyntaxValue::Group) {
+                let mut pos = group.span.start;
+                for child in tree.nodes.iter().filter(|n| n.parent == Some(group.id)) {
+                    assert_eq!(child.span.start, pos, "{}", tree.node_path(child.id));
+                    pos = child.span.end;
+                }
+                assert_eq!(pos, group.span.end, "{}", tree.node_path(group.id));
+            }
+            for (idx, kind, range) in [
+                (1, FourCC::FREE, 20..24),
+                (2, FourCC::FREE, 32..32),
+                (3, FourCC::SKIP, 48..51),
+                (4, FourCC::SKIP, 59..60),
+            ] {
+                if range.end > input.len() {
+                    break;
+                }
+                let tag = tree
+                    .find_by_path(&format!("child_box[{idx}].box_header.box_type"))
+                    .unwrap();
+                assert_eq!(tag.value, SyntaxValue::UInt(kind.to_be_u32().into()));
+                assert_eq!(&input[tag.span.byte_range()], kind.as_bytes());
+                let data = tree
+                    .find_by_path(&format!("child_box[{idx}].box_payload.free_space.data"))
+                    .unwrap();
+                assert_eq!(data.span.byte_range(), range);
+                assert_eq!(
+                    data.value,
+                    SyntaxValue::BytesRange {
+                        start: range.start as u32,
+                        len: range.len() as u32,
+                    }
+                );
+                for byte in range {
+                    assert_eq!(
+                        tree.node_at_bit(BitPos::from_byte(byte)),
+                        BitHit::Node(data.id)
+                    );
+                }
+            }
+            if input.len() == 24 {
+                assert_eq!(parsed.references.len(), 1);
+                assert_eq!(parsed.encode_to_bytes().unwrap(), input.slice(..12));
+            } else {
+                assert_eq!(parsed.references.len(), 2);
+                assert_eq!(parsed.references[1].reference_type, FourCC::SYNC);
+                assert_eq!(parsed.references[1].track_ids, [3]);
+                let size = tree
+                    .find_by_path("child_box[3].box_header.largesize")
+                    .unwrap();
+                assert_eq!(size.value, SyntaxValue::UInt(19));
+                assert_eq!(size.span.byte_range(), 40..48);
+                let id = tree
+                    .find_by_path("child_box[5].box_payload.references[1].track_ids[0]")
+                    .unwrap();
+                assert_eq!(id.span.byte_range(), 68..72);
+                assert_eq!(tree.node_at_bit(id.span.start), BitHit::Node(id.id));
+            }
+        }
+    }
+
+    #[test]
+    fn tref_repeated_type_marks_the_second_header_before_the_payload() {
+        for second in [
+            b"\0\0\0\x0ccdsc".as_slice(),
+            b"\0\0\0\x01cdsc\0\0\0\0\0\0\0\x14",
+        ] {
+            let tail = b"\0\0\0\x02\0\0\0\x0csync\0\0\0\x03";
+            let raw = Bytes::from([b"\0\0\0\x0ccdsc\0\0\0\x01", second, tail].concat());
+            let mut plain = ByteReader::new(raw.clone());
+            let (report, suffix) = TrackReferenceBox::inspect_prefix(raw.clone());
+            for result in [report.parsed, TrackReferenceBox::decode(&mut plain)] {
+                assert!(matches!(
+                    result,
+                    Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::TREF,
+                        field: "references",
+                        ..
+                    })
+                ));
+            }
+            let tree = report.tree;
+            let first = tree
+                .find_by_path("child_box[0].box_header.box_type")
+                .unwrap();
+            assert_eq!(first.status, NodeStatus::Ok);
+            let node = tree
+                .find_by_path("child_box[1].box_header.box_type")
+                .unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(
+                node.value,
+                SyntaxValue::UInt(FourCC::CDSC.to_be_u32().into())
+            );
+            assert_eq!(node.span, BitSpan::from_byte_range(16, 20));
+            assert_eq!(&raw[node.span.byte_range()], b"cdsc");
+            assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+            assert_eq!(tree.diagnostics.len(), 1);
+            assert_eq!(tree.diagnostics[0].node_id, node.id);
+            assert_eq!(tree.diagnostics[0].span, node.span);
+            assert_eq!(suffix.as_ref(), tail);
+            assert_eq!(plain.read_remaining_bytes(), suffix);
+        }
+    }
+
+    #[test]
+    fn tref_padding_still_requires_a_complete_bounded_child() {
+        let input =
+            Bytes::from_static(b"\0\0\0\x0cthmb\0\0\0\x02\0\0\0\x01skip\0\0\0\0\0\0\0\x13ab");
+        let mut plain = ByteReader::new(input.clone());
+        let (report, suffix) = TrackReferenceBox::inspect_prefix(input);
+        for result in [report.parsed, TrackReferenceBox::decode(&mut plain)] {
+            assert!(matches!(
+                result,
+                Err(Mp4FormatError::BoxTruncated {
+                    box_type: FourCC::SKIP,
+                    expected: 3,
+                    actual: 2,
+                })
+            ));
+        }
+        assert_eq!(suffix.as_ref(), b"ab");
+        assert_eq!(plain.read_remaining_bytes(), suffix);
+        let first = report.tree.find_by_path("child_box[0]").unwrap();
+        assert_eq!(first.status, NodeStatus::Ok);
+        assert_eq!(first.span.byte_range(), 0..12);
+    }
 
     #[test]
     fn tref_marks_the_repeated_id_in_its_bounded_child() {
@@ -246,6 +435,16 @@ mod tests {
         assert_eq!(id.value, SyntaxValue::UInt(1));
         assert_eq!(id.span.byte_range(), 20..24);
         let mut out = BytesMut::from(&b"prefix"[..]);
+        parsed.references[1].reference_type = FourCC::CDSC;
+        assert!(matches!(
+            parsed.encode(&mut ByteWriter::new(&mut out)),
+            Err(Mp4FormatError::InvalidField {
+                field: "references",
+                ..
+            })
+        ));
+        assert_eq!(out.as_ref(), b"prefix");
+        parsed.references[1].reference_type = FourCC::SYNC;
         parsed.references[1].track_ids.push(1);
         assert!(matches!(
             parsed.encode(&mut ByteWriter::new(&mut out)),

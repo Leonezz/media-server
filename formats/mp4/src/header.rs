@@ -413,7 +413,7 @@ pub(crate) fn decode_child_boxes_at<C, ScBox, ScHdr, ScPayload, F>(
     header_scope: ScHdr,
     payload_scope: ScPayload,
     base: usize,
-    mut on_child: F,
+    on_child: F,
 ) -> Mp4FormatResult<()>
 where
     C: ByteCursor,
@@ -422,11 +422,38 @@ where
     ScPayload: ScopeTarget,
     F: FnMut(BoxHeader, &mut C::Sub, std::ops::Range<usize>) -> Mp4FormatResult<()>,
 {
+    decode_child_boxes_checked(
+        c,
+        box_scope,
+        header_scope,
+        payload_scope,
+        base,
+        |_| Ok(()),
+        on_child,
+    )
+}
+
+/// Validate sibling types while the header scope still owns the type field.
+/// The header can include a large size or UUID after that field.
+pub(crate) fn decode_child_boxes_checked<C: ByteCursor>(
+    c: &mut C,
+    box_scope: impl ScopeTarget,
+    header_scope: impl ScopeTarget,
+    payload_scope: impl ScopeTarget,
+    base: usize,
+    mut check_type: impl FnMut(FourCC) -> Mp4FormatResult<()>,
+    mut on_child: impl FnMut(BoxHeader, &mut C::Sub, std::ops::Range<usize>) -> Mp4FormatResult<()>,
+) -> Mp4FormatResult<()> {
     let initial = c.remaining();
     let mut idx = 0u32;
     while c.has_remaining() {
         c.scope_indexed(box_scope, idx, |bc| {
-            let header = bc.scope(header_scope, BoxHeader::decode_child)?;
+            let header = bc.scope(header_scope, |hc| {
+                let header = BoxHeader::decode_child(hc)?;
+                check_type(header.box_type)
+                    .map_err(|e| hc.field_error(BoxHeader::F.box_type, e))?;
+                Ok::<_, Mp4FormatError>(header)
+            })?;
             bc.label_scope(|| Cow::Owned(header.box_type.to_string()));
             let payload_len = header.child_payload_len()?;
             if bc.remaining() < payload_len {

@@ -25,6 +25,16 @@ fn check_data_entry(box_type: FourCC, flags: u32, has_location: bool) -> Mp4Form
     Ok(())
 }
 
+fn read_data_entry_header<C: ByteCursor>(
+    c: &mut C,
+    box_type: FourCC,
+) -> Mp4FormatResult<FullBoxHeader> {
+    let header = FullBoxHeader::decode_v0(c, box_type)?;
+    check_data_entry(box_type, header.flags, c.has_remaining())
+        .map_err(|e| c.field_error(FullBoxHeader::F.flags, e))?;
+    Ok(header)
+}
+
 /// `DataEntryUrlBox` (`url ` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "url ", spec = media_standards::ISO_14496_12_2026, syntax = "8.7.2.2")]
@@ -54,8 +64,7 @@ impl WireInspect for DataEntryUrlBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::URL_))?;
-        check_data_entry(FourCC::URL_, full_header.flags, c.has_remaining())?;
+        let full_header = c.scope(f.full_header, |c| read_data_entry_header(c, FourCC::URL_))?;
         let location = if full_header.flags & SELF_CONTAINED_FLAG != 0 {
             String::new()
         } else {
@@ -108,7 +117,7 @@ impl WireEncode for DataEntryUrlBox {
 pub struct DataEntryUrnBox {
     /// Version 0 header. Self-contained references use a URL entry instead.
     pub full_header: FullBoxHeader,
-    /// NUL-terminated UTF-8 URN name identifying external media data, omitted when the payload is empty (self-contained).
+    /// Required NUL-terminated UTF-8 URN name identifying external media data.
     pub name: String,
     /// Optional NUL-terminated UTF-8 location URL following the NUL-terminated name.
     pub location: String,
@@ -120,8 +129,7 @@ impl WireInspect for DataEntryUrnBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::URN_))?;
-        check_data_entry(FourCC::URN_, full_header.flags, c.has_remaining())?;
+        let full_header = c.scope(f.full_header, |c| read_data_entry_header(c, FourCC::URN_))?;
         let name = read_nul_utf8(c, f.name, FourCC::URN_, "name")?;
         let location = if c.has_remaining() {
             read_nul_utf8(c, f.location, FourCC::URN_, "location")?
@@ -406,7 +414,7 @@ impl WireEncode for DataInformationBox {
 #[cfg(test)]
 mod tests {
     use bytes::BytesMut;
-    use wire_codec::{BitHit, NodeStatus};
+    use wire_codec::{BitHit, BitSpan, NodeStatus, SyntaxValue};
 
     use super::*;
 
@@ -457,8 +465,42 @@ mod tests {
 
     #[test]
     fn a_self_contained_reference_has_no_url_string_and_cannot_be_a_urn() {
-        let url = b"\0\0\0\x01\0";
-        let urn = b"\0\0\0\x01urn:test\0";
+        fn check_flags<T>(raw: &'static [u8], expected: FourCC)
+        where
+            T: WireInspect<Error = Mp4FormatError> + WireDecode<Error = Mp4FormatError>,
+        {
+            let mut plain = ByteReader::from_slice(raw);
+            let (report, suffix) = T::inspect_prefix(Bytes::from_static(raw));
+            for result in [
+                report.parsed,
+                T::decode(&mut plain),
+                T::decode_exact(raw),
+                T::inspect_slice(raw).parsed,
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(Mp4FormatError::InvalidField { box_type, field: "flags", .. })
+                        if box_type == expected
+                ));
+            }
+            assert_eq!(suffix.as_ref(), &raw[4..]);
+            assert_eq!(plain.read_remaining_bytes(), suffix);
+            let tree = report.tree;
+            let version = tree.find_by_path("full_header.version").unwrap();
+            assert_eq!(version.status, NodeStatus::Ok);
+            assert_eq!(version.span.byte_range(), 0..1);
+            let flags = tree.find_by_path("full_header.flags").unwrap();
+            assert_eq!(flags.status, NodeStatus::Invalid);
+            assert_eq!(flags.value, SyntaxValue::UInt(1));
+            assert_eq!(flags.span, BitSpan::from_byte_range(1, 4));
+            assert_eq!(tree.node_at_bit(flags.span.start), BitHit::Node(flags.id));
+            assert_eq!(tree.diagnostics.len(), 1);
+            assert_eq!(tree.diagnostics[0].node_id, flags.id);
+            assert_eq!(tree.diagnostics[0].span, flags.span);
+        }
+
+        check_flags::<DataEntryUrlBox>(b"\0\0\0\x01\0", FourCC::URL_);
+        check_flags::<DataEntryUrnBox>(b"\0\0\0\x01urn:test\0", FourCC::URN_);
         let mut dref = DataReferenceBox::self_contained();
         dref.entries.push(DataReferenceEntry::Url(DataEntryUrlBox {
             full_header: FullBoxHeader::new(0, 1),
@@ -466,10 +508,6 @@ mod tests {
         }));
         let mut bytes = BytesMut::from(&b"prefix"[..]);
         for error in [
-            DataEntryUrlBox::decode_exact(&url[..]).unwrap_err(),
-            DataEntryUrlBox::inspect_slice(url).parsed.unwrap_err(),
-            DataEntryUrnBox::decode_exact(&urn[..]).unwrap_err(),
-            DataEntryUrnBox::inspect_slice(urn).parsed.unwrap_err(),
             DataEntryUrnBox {
                 full_header: FullBoxHeader::new(0, 1),
                 name: "urn:test".to_owned(),
