@@ -1,5 +1,7 @@
 use observability::ObservabilityHub;
-use server_utils::{auth::AdmissionService, playback::Playback, tcp::serve_tcp, tls::ServerTlsAcceptor};
+use server_utils::{
+    auth::AdmissionService, playback::Playback, tcp::serve_tcp, tls::ServerTlsAcceptor,
+};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;

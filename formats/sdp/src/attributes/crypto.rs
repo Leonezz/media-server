@@ -17,17 +17,35 @@ impl fmt::Display for RedactedKey {
 
 impl InspectLabel for RedactedKey {}
 
-/// RFC 4568 `a=crypto:<tag> <crypto-suite> inline:<base64-key-salt>`.
+/// SDES crypto attribute carrying a tag, cryptographic suite, and inline master key material.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sdp_crypto")]
-#[wire_transient(ws1)]
-#[wire_transient(ws2)]
-#[wire_transient(key_method)]
-#[wire_transient(colon)]
-#[wire_transient(inline_key_b64)]
+#[wire(name = "sdp_crypto", spec = media_standards::RFC4568, syntax = "9.1")]
+#[wire_transient(
+    ws1,
+    doc = "Single ASCII space separating the crypto tag from the crypto suite."
+)]
+#[wire_transient(
+    ws2,
+    doc = "Single ASCII space separating the crypto suite from the key parameter."
+)]
+#[wire_transient(
+    key_method,
+    doc = "Key derivation or transport method token preceding the colon in a key parameter."
+)]
+#[wire_transient(
+    colon,
+    doc = "Colon delimiter separating the key method token from the key info value."
+)]
+#[wire_transient(
+    inline_key_b64,
+    doc = "Base64-encoded inline SRTP master key and salt material."
+)]
 pub struct SdpCryptoAttribute {
+    /// Positive decimal identifier matching offered and answered crypto attributes within a media stream.
     pub tag: u32,
+    /// Cryptographic suite name identifying the SRTP encryption and authentication algorithms.
     pub suite: String,
+    /// Decoded inline SRTP master key and master salt bytes.
     #[wire(skip)]
     pub key_salt: Vec<u8>,
 }

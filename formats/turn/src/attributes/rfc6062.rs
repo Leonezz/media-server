@@ -9,10 +9,15 @@ use wire_codec::{ByteCursor, StructSchema, WireInspect, WireSchema};
 
 pub const ATTR_CONNECTION_ID: u16 = 0x002A;
 
-/// `CONNECTION-ID` (0x002A, RFC 6062 Section 6.2.1).
+/// TURN `CONNECTION-ID` attribute (0x002A) identifying a peer TCP data connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "turn_connection_id")]
+#[wire(
+    name = "turn_connection_id",
+    spec = media_standards::RFC6062,
+    syntax = "6.2.1"
+)]
 pub struct ConnectionId {
+    /// 32-bit unsigned identifier assigned by the server to a peer TCP connection.
     pub id: u32,
 }
 

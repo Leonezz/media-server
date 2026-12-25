@@ -418,7 +418,7 @@ async fn send_tls_rtsp_request(stream: &mut RustlsClientStream<TcpStream>, raw: 
 
 fn test_rtmp_session_cfg() -> rtmp_server::config::RtmpSessionConfig {
     rtmp_server::config::RtmpSessionConfig {
-        chunk_size: 4096,
+        chunk_size: rtmp_server::config::ChunkSize::try_from(4096).unwrap(),
         write_timeout_ms: 10_000,
         read_timeout_ms: 10_000,
     }

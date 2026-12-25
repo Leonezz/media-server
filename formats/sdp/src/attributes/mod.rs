@@ -56,6 +56,8 @@ where
 )]
 #[wire_scope(
     crypto,
+    spec = media_standards::RFC4568,
+    syntax = "9.1",
     doc = "Structured SDES security description parsed from a crypto attribute value."
 )]
 #[wire_transient(

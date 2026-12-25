@@ -516,8 +516,9 @@ impl Application {
             let management = std::sync::Arc::new(relay::Management(service.handle()));
             http_server =
                 http_server.map(|server| server.with_relay_management(management.clone()));
-            https_server = https_server
-                .map(|(server, h3_resolver)| (server.with_relay_management(management), h3_resolver));
+            https_server = https_server.map(|(server, h3_resolver)| {
+                (server.with_relay_management(management), h3_resolver)
+            });
             let stop = app.stop_protocols.clone();
             let mut ready = app.discovery.subscribe();
             startup.spawn(&mut app.protocols, "Relay", async move {

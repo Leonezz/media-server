@@ -120,7 +120,6 @@ percent-encoding = "2"
 chrono = "0.4.45"
 time = { version = "0.3.55", features = ["formatting", "local-offset", "macros", "parsing"] }
 axum = "0.8.9"
-scopeguard = "1.2.0"
 rand = "0.9.5"
 rand_core = "0.9.5"
 socket2 = "0.6.1"

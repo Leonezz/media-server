@@ -1,5 +1,7 @@
 use observability::ObservabilityHub;
-use server_utils::{auth::AdmissionService, playback::Playback, tcp::serve_tcp, tls::ServerTlsAcceptor};
+use server_utils::{
+    auth::AdmissionService, playback::Playback, tcp::serve_tcp, tls::ServerTlsAcceptor,
+};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
@@ -110,11 +112,8 @@ impl RtmpServer {
                         }
                     },
                     None => {
-                        let session_obs = RtmpSessionObs::register(
-                            &obs_hub,
-                            peer_addr,
-                            config.chunk_size.get(),
-                        );
+                        let session_obs =
+                            RtmpSessionObs::register(&obs_hub, peer_addr, config.chunk_size.get());
                         let session = RtmpSession::new(tcp_stream, center, config, auth)
                             .with_playback(playback)
                             .with_observability(peer_addr, session_obs);

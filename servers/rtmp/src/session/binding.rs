@@ -313,7 +313,8 @@ impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> RtmpSessio
             grant.attributes.clone(),
         );
         match Self::drive_external(
-            &mut self.io,
+            &mut self.reader,
+            &mut self.writer,
             &mut self.engine,
             &mut self.obs,
             grant.expires_at,

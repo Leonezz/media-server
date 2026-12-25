@@ -16,7 +16,6 @@ tokio-util = { workspace = true, features = ["rt"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
-scopeguard = { workspace = true }
 
 stun_server_core = { package = "stun-server", path = "../servers/stun" }
 stun-formats = { workspace = true }
