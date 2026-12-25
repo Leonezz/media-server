@@ -290,6 +290,11 @@ fn alpha_differences_are_measured_in_their_own_units_and_intra_has_no_motion() {
     }
     std::fs::write(&path, file).unwrap();
     let path = path.to_str().unwrap();
+    let doctor = report(&["doctor", path, "--decode", "--require-complete"]);
+    let decode = &doctor["coverage"]["decode"];
+    assert_eq!(decode["checked"], 4);
+    assert_eq!(decode["failed"], 0);
+    assert_eq!(decode["unavailable"], 0);
     let compare = |left, right| {
         let r = report(&[
             "compare",

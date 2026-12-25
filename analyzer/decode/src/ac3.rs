@@ -332,33 +332,36 @@ impl AudioDecoder for Ac3Decoder {
         purpose: AudioPurpose,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> DecodeResult<DecodedAudioChunk> {
-        let (codec, stage) = match self.kind {
-            Format::Standard => (AC3_ID, "ac3.decode"),
-            Format::Enhanced => (EAC3_ID, "eac3.decode"),
+        let (codec, stage, preroll) = match self.kind {
+            Format::Standard => (AC3_ID, "ac3.decode", "ac3.preroll"),
+            Format::Enhanced => (EAC3_ID, "eac3.decode", "eac3.preroll"),
         };
         let previous = self.active.take();
         let record = session.frame(id).ok_or(DecodeError::FrameNotFound(id.0))?;
-        let run = || -> Result<_, AudioIssue> {
-            check(cancelled)?;
-            let access = Access::new(session, record, codec)?;
-            let mut decoder = match previous {
-                Some((position, decoder)) if access.follows(position) => decoder,
-                _ => {
-                    let mut fresh = decoder();
-                    // Only the previous overlap tail crosses a syncframe boundary.
-                    if let Some(prior) = access.prior(1)? {
-                        self.kind.decode(&mut fresh, &prior, AudioPurpose::Pcm)?;
-                    }
-                    fresh
+        let failed = |issue: AudioIssue| issue.at(record, stage);
+        check(cancelled).map_err(failed)?;
+        let access = Access::new(session, record, codec).map_err(failed)?;
+        let mut decoder = match previous {
+            Some((position, decoder)) if access.follows(position) => decoder,
+            _ => {
+                let mut fresh = decoder();
+                // Only the previous overlap tail crosses a syncframe boundary.
+                if let Some(prior) = access.prior(1).map_err(failed)? {
+                    self.kind
+                        .decode(&mut fresh, &prior, AudioPurpose::Pcm)
+                        .map_err(|issue| issue.at(prior.frame, preroll))?;
                 }
-            };
-            check(cancelled)?;
-            let output = self.kind.decode(&mut decoder, &access, purpose)?;
-            check(cancelled)?;
-            self.active = Some((access.position, decoder));
-            Ok(output)
+                fresh
+            }
         };
-        run().map_err(|issue| issue.at(record, stage))
+        check(cancelled).map_err(failed)?;
+        let output = self
+            .kind
+            .decode(&mut decoder, &access, purpose)
+            .map_err(failed)?;
+        check(cancelled).map_err(failed)?;
+        self.active = Some((access.position, decoder));
+        Ok(output)
     }
 }
 

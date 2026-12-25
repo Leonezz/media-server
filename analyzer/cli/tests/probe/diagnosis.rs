@@ -123,6 +123,46 @@ fn doctor_checks_full_picture_records_and_preserves_real_decode_failure_location
     probe(&["doctor", "--demo", "--record", "1", "--decode"], 4);
 }
 
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn doctor_retains_the_preroll_record_for_invalid_and_unsupported_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.ec3");
+    // CRC-valid independent mono syncframes. The first has a reserved
+    // snroffststr, the second enables transient processing on channel 0.
+    for (strategy, transient, crc, status, reason, cause) in [
+        (0xc0, 0, 0xd68cu16, "failed", "ac3.invalid_field", None),
+        (
+            0x20,
+            2,
+            0x120f,
+            "unavailable",
+            "unsupported_configuration",
+            Some("eac3.unsupported_tool"),
+        ),
+    ] {
+        let mut frame = [0u8; 64];
+        frame[..8].copy_from_slice(&[0x0b, 0x77, 0, 0x1f, 0x32, 0x87, 0xc0, strategy]);
+        frame[10] = transient;
+        frame[62..].copy_from_slice(&crc.to_be_bytes());
+        std::fs::write(&path, frame.repeat(2)).unwrap();
+        let r = report(&[
+            "doctor",
+            path.to_str().unwrap(),
+            "--decode",
+            "--record",
+            "1",
+        ]);
+        let e = &r["coverage"]["decode"]["exceptions"][0];
+        assert_eq!(e["record"], 1);
+        assert_eq!(e["failed_record"], 0);
+        assert_eq!(e["stage"], "eac3.preroll");
+        assert_eq!(e["status"], status);
+        assert_eq!(e["reason"], reason);
+        assert_eq!(e["cause"], json!(cause));
+    }
+}
+
 #[test]
 fn extract_preview_predicts_the_tracks_and_bytes_of_the_written_clip() {
     let dir = tempfile::tempdir().unwrap();

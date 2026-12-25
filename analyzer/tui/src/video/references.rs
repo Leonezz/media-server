@@ -275,7 +275,8 @@ impl References {
                             "Enter select".into()
                         };
                         if let Some(mv) = probe.cell.and_then(|c| slot.motion(c)) {
-                            action += &format!(" · MV ({},{})/4", mv.dx, mv.dy);
+                            let [dx, dy] = mv.display_delta();
+                            action += &format!(" · MV ({dx},{dy})/4");
                         }
                     }
                     (format!("{prefix} #{}  {here}  {fraction}", target.0), false)

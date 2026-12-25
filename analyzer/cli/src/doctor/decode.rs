@@ -5,7 +5,7 @@ use analyzer_core::{
     MediaFrame, SnapshotVec, presentation::ActionKind,
 };
 use analyzer_playback::{
-    AudioDecoder, AudioPurpose, DecodeError, DecodeState, FrameError, VideoCursor,
+    AudioDecoder, AudioPurpose, DecodeError, DecodeState, FrameError, VideoCursor, VideoProbes,
 };
 use serde_json::json;
 use yams_diagnostics::Diagnostic;
@@ -19,7 +19,7 @@ use crate::{
 
 enum Outcome {
     Ready,
-    Unavailable(Availability),
+    Unavailable(Availability, Option<FrameError>),
     Failed {
         code: &'static str,
         stage: &'static str,
@@ -28,12 +28,12 @@ enum Outcome {
     },
 }
 
-fn failure(error: &FrameError) -> Outcome {
+fn failure(error: FrameError) -> Outcome {
     if error.is_replay_limit() {
-        return Outcome::Unavailable(Availability::BudgetExceeded);
+        return Outcome::Unavailable(Availability::BudgetExceeded, Some(error));
     }
     if error.unavailable_codec().is_some() {
-        return Outcome::Unavailable(Availability::NotImplemented);
+        return Outcome::Unavailable(Availability::NotImplemented, Some(error));
     }
     Outcome::Failed {
         code: "DECODE_FAILED",
@@ -43,12 +43,19 @@ fn failure(error: &FrameError) -> Outcome {
     }
 }
 
-fn video(cursor: &mut VideoCursor, s: &AnalysisSession, f: &MediaFrame) -> Outcome {
+fn video(
+    cursor: &mut VideoCursor,
+    s: &AnalysisSession,
+    f: &MediaFrame,
+    probes: Option<VideoProbes>,
+) -> Outcome {
     let graph = s.presentation();
     let has_picture = graph
         .actions_for_record(f.id)
         .any(|a| matches!(a.kind, ActionKind::Reconstruct(_)));
-    if has_picture && s.picture_references(f.id).is_none() {
+    // Only region decoders expose slot usage for hidden reconstructions.
+    // An intra-only picture has no references to verify.
+    if has_picture && probes == Some(VideoProbes::Regions) {
         match cursor.scan_pictures(s, f.id, || false) {
             Some(Ok(uses))
                 if analyzer_runtime::reference_scan::verified_picture_uses(s, f.id, &uses) =>
@@ -70,9 +77,11 @@ fn video(cursor: &mut VideoCursor, s: &AnalysisSession, f: &MediaFrame) -> Outco
                     return Outcome::Ready;
                 }
             }
-            Some(Err(error)) => return failure(&error),
-            Some(Ok(_)) => return Outcome::Unavailable(Availability::UnverifiedReconstruction),
-            None => return Outcome::Unavailable(Availability::NotImplemented),
+            Some(Err(error)) => return failure(error),
+            Some(Ok(_)) => {
+                return Outcome::Unavailable(Availability::UnverifiedReconstruction, None);
+            }
+            None => return Outcome::Unavailable(Availability::NotImplemented, None),
         }
     }
     match cursor.decode_cancellable(s, f.id, || false) {
@@ -83,7 +92,7 @@ fn video(cursor: &mut VideoCursor, s: &AnalysisSession, f: &MediaFrame) -> Outco
             at: reason.frame_id(),
             reason: reason.diagnostic_or("decode.damaged").code(),
         },
-        DecodeState::Undecodable { missing_prereq, .. } => failure(&missing_prereq),
+        DecodeState::Undecodable { missing_prereq, .. } => failure(missing_prereq),
     }
 }
 
@@ -96,13 +105,13 @@ fn audio(cursor: &mut impl AudioDecoder, s: &AnalysisSession, id: FrameId) -> Ou
             reason: "missing_samples",
         },
         Ok(_) => Outcome::Ready,
-        Err(DecodeError::DecoderFailed(error)) => failure(&error),
-        Err(DecodeError::UnsupportedTrack(_)) => {
-            Outcome::Unavailable(Availability::UnsupportedConfiguration)
+        Err(DecodeError::DecoderFailed(error)) => failure(error),
+        Err(DecodeError::UnsupportedTrack(error)) => {
+            Outcome::Unavailable(Availability::UnsupportedConfiguration, Some(error))
         }
-        Err(DecodeError::Cancelled) => Outcome::Unavailable(Availability::Cancelled),
+        Err(DecodeError::Cancelled) => Outcome::Unavailable(Availability::Cancelled, None),
         Err(DecodeError::FrameNotFound(_)) => {
-            Outcome::Unavailable(Availability::MissingPrerequisite)
+            Outcome::Unavailable(Availability::MissingPrerequisite, None)
         }
     }
 }
@@ -133,17 +142,23 @@ pub(super) fn check(
         }
         let support = decode_status(s, f);
         let outcome = if support != Availability::Available {
-            Outcome::Unavailable(support)
+            Outcome::Unavailable(support, None)
         } else if f.kind == FrameKind::Audio {
             audio(&mut audio_cursor, s, f.id)
         } else {
-            video(&mut video_cursor, s, f)
+            video(&mut video_cursor, s, f, playback.video_probes(s, f.id))
         };
         match outcome {
             Outcome::Ready => out.checked += 1,
-            Outcome::Unavailable(reason) => {
+            Outcome::Unavailable(reason, source) => {
                 out.unavailable += 1;
-                out.exceptions.push(json!({"record":f.id,"track":f.track_id,"status":"unavailable","reason":reason}));
+                let mut event = json!({"record":f.id,"track":f.track_id,"status":"unavailable","reason":reason});
+                if let Some(error) = source {
+                    event["failed_record"] = json!(error.frame_id());
+                    event["stage"] = json!(error.stage());
+                    event["cause"] = json!(error.diagnostic_or("decode.unavailable").code());
+                }
+                out.exceptions.push(event);
             }
             Outcome::Failed {
                 code,
