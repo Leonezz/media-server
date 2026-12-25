@@ -149,7 +149,10 @@ fn sample_connect_request(app: &str, tc_url: &str) -> ConnectCommandRequest {
         app: app.to_owned(),
         flash_version: "FMLE/3.0".to_owned(),
         tc_url: tc_url.to_owned(),
-        four_cc_list: Some(vec!["hvc1".to_owned(), "av01".to_owned()]),
+        enhanced: rtmp_formats::commands::EnhancedRtmpCapabilities {
+            four_cc_list: Some(vec!["hvc1".to_owned(), "av01".to_owned()]),
+            ..Default::default()
+        },
         ..Default::default()
     })
 }
@@ -372,6 +375,43 @@ fn unnegotiated_ac3_is_a_playback_rejection_without_a_media_chunk() {
 }
 
 #[test]
+fn connect_result_advertises_local_ingest_capabilities_only_to_enhanced_peers() {
+    let now = Instant::now();
+    for enhanced in [false, true] {
+        let mut engine = RtmpSessionEngine::new(test_config(), now);
+        let mut connect = sample_connect_request("live", "rtmp://host/live");
+        connect.command_object.enhanced.four_cc_list = enhanced.then(|| vec!["test".into()]);
+        let mut outbound = drive_simple_handshake(&mut engine, now);
+        let mut client = Writer::new();
+        client.write_connect_request(connect).unwrap();
+        engine.feed_inbound(now, &client.take_bytes());
+        assert!(matches!(
+            engine.step(now, 0, &[0; 1528], &[0; 1528]).unwrap(),
+            Some(RtmpEngineEvent::Connected(..))
+        ));
+        outbound.extend_from_slice(&engine.take_outbound(now));
+        let response = decode_all_s2c(&mut Reader::new(), outbound)
+            .into_iter()
+            .find_map(|chunk| {
+                let RtmpChunkMessageBody::RtmpUserMessage(body) = chunk.chunk_message_body else {
+                    return None;
+                };
+                let RtmpUserMessageBody::S2Command(RtmpS2CCommands::Connect(response)) = *body
+                else {
+                    return None;
+                };
+                Some(response.into_enhanced())
+            })
+            .expect("server must answer connect");
+        assert_eq!(response.advertised(), enhanced);
+        assert_eq!(response.supports_nano_offsets(), enhanced);
+        assert_eq!(response.accepts_audio("mp4a"), enhanced);
+        assert_eq!(response.accepts_video("avc1"), enhanced);
+        assert!(!response.accepts_video("test"));
+    }
+}
+
+#[test]
 fn fractional_aac_egress_requires_modex_nano_and_fourcc_support() {
     use rtmp_formats::commands::{CapsExInfo, caps_ex_mask};
 
@@ -390,8 +430,8 @@ fn fractional_aac_egress_requires_modex_nano_and_fourcc_support() {
     ] {
         let mut engine = RtmpSessionEngine::new(test_config(), now);
         let mut connect = sample_connect_request("live", "rtmp://host/live");
-        connect.command_object.caps_ex_info = Some(CapsExInfo::from(caps));
-        connect.command_object.four_cc_list = fourcc.then(|| vec!["mp4a".into()]);
+        connect.command_object.enhanced.caps_ex_info = Some(CapsExInfo::from(caps));
+        connect.command_object.enhanced.four_cc_list = fourcc.then(|| vec!["mp4a".into()]);
         engine
             .handle_c2s_command(RtmpC2SCommands::Connect(connect), &test_media_header(0))
             .unwrap();
@@ -771,7 +811,7 @@ fn connect_and_target_credentials_are_scoped_and_never_projected() {
         "rtmp://host/live?token=PRIVATE-ignored",
     );
     connect.command_object.flash_version = "PRIVATE-flash".into();
-    connect.command_object.four_cc_list = Some(vec![
+    connect.command_object.enhanced.four_cc_list = Some(vec![
         "PRIVATE-codec".into(),
         "av01".into(),
         "hev1".into(),

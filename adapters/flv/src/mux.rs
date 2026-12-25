@@ -8,12 +8,12 @@ use flv_formats::tag::{
     FLVTag,
     audio_tag_header::{AudioTagHeader, LegacyAudioTagHeader, SoundFormat},
     enhanced::{
-        ex_audio::ex_audio_header::{AudioFourCC, ExAudioTagHeader},
+        ex_audio::ex_audio_header::ExAudioTagHeader,
         ex_video::ex_video_header::{ExVideoTagHeader, VideoFourCC, VideoPacketType},
     },
     flv_tag_body::{FLVTagBody, FLVTagBodyWithFilter},
     flv_tag_header::{FLVTagHeader, FLVTagType},
-    on_meta_data::AudioCodecId,
+    on_meta_data::{AudioCodecId, VideoCodecId},
     video_tag_header::{AVCPacketType, CodecID, LegacyVideoTagHeader, VideoTagHeader},
 };
 use media_core::MediaFrame;
@@ -31,8 +31,8 @@ use crate::{
 #[derive(Clone, Copy, Debug)]
 pub struct FlvMuxOptions {
     emit_mod_ex: bool,
-    aac_fourcc: bool,
-    avc_fourcc: bool,
+    pub(super) aac_fourcc: bool,
+    pub(super) avc_fourcc: bool,
     enhanced: bool,
     mp3_fourcc: bool,
     ac3: bool,
@@ -55,8 +55,10 @@ impl FlvMuxOptions {
     pub const fn negotiated(emit_mod_ex: bool, mp3_fourcc: bool, ac3: bool) -> Self {
         Self {
             emit_mod_ex,
-            aac_fourcc: true,
-            avc_fourcc: true,
+            // Select one signaling mode for the whole track, including its
+            // metadata, sequence header and samples on integer milliseconds.
+            aac_fourcc: emit_mod_ex,
+            avc_fourcc: emit_mod_ex,
             enhanced: true,
             mp3_fourcc,
             ac3,
@@ -102,11 +104,13 @@ pub struct FlvMuxState {
     video: Option<(VideoCodecCommon, Option<u8>)>,
     awaiting_config: bool,
     inband_audio: Option<AudioConfig>,
+    // Per output, shared by all tracks. RTMP messages retain their own epoch.
+    flv_origin_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
 enum OutputClock {
-    Flv,
+    Flv { origin_ms: u64 },
     Rtmp,
 }
 
@@ -114,9 +118,23 @@ impl OutputClock {
     fn wire_ms(self, dts_ns: u64) -> FlvAdapterResult<u32> {
         let ms = dts_ns / 1_000_000;
         match self {
-            Self::Flv => i32::try_from(ms)
-                .map(|ms| ms as u32)
-                .map_err(|source| FlvAdapterError::TimestampOutOfRange { dts_ns, source }),
+            Self::Flv { origin_ms } => {
+                // A late track can interleave behind another, but cannot
+                // move the origin of media already written to this output.
+                let relative =
+                    ms.checked_sub(origin_ms)
+                        .ok_or(FlvAdapterError::BeforeFlvOrigin {
+                            timestamp_ms: ms as i64,
+                            origin_ms: origin_ms as i64,
+                        })?;
+                i32::try_from(relative)
+                    .map(|ms| ms as u32)
+                    .map_err(|source| FlvAdapterError::TimestampOutOfRange {
+                        dts_ns,
+                        origin_ms,
+                        source,
+                    })
+            }
             // RTMP §4 specifies unsigned 32-bit milliseconds with rollover.
             Self::Rtmp => Ok(ms as u32),
         }
@@ -131,7 +149,26 @@ impl FlvMuxState {
         frame: &MediaFrame,
         options: FlvMuxOptions,
     ) -> FlvAdapterResult<Option<FLVTag>> {
-        self.mux_with_clock(frame, options, OutputClock::Flv)
+        // Replay may inject untimed sequence headers and metadata at zero,
+        // even after the stream has started. A zero *sample* is timed.
+        let bootstrap = frame.get_decode_timestamp_ns() == 0
+            && !matches!(frame, MediaFrame::Audio { .. } | MediaFrame::Video { .. });
+        let origin_ms = if bootstrap {
+            0
+        } else {
+            // Keep the original sub-millisecond offset and leave room for
+            // the first video's signed composition time when PTS precedes DTS.
+            self.flv_origin_ms.unwrap_or_else(|| {
+                frame
+                    .get_decode_timestamp_ms()
+                    .min(frame.get_presentation_timestamp_ms())
+            })
+        };
+        let tag = self.mux_with_clock(frame, options, OutputClock::Flv { origin_ms })?;
+        if tag.is_some() && !bootstrap {
+            self.flv_origin_ms = Some(origin_ms);
+        }
+        Ok(tag)
     }
 
     /// Package the body for an RTMP message. Its header uses a wrapping
@@ -224,7 +261,15 @@ pub fn media_frame_to_flv_tag_with_options(
     nalu_size_length: u8,
     options: FlvMuxOptions,
 ) -> FlvAdapterResult<FLVTag> {
-    encode_frame(frame, nalu_size_length, options, None, OutputClock::Flv).map(|(tag, _)| tag)
+    // Standalone tags already use the caller's file coordinates.
+    encode_frame(
+        frame,
+        nalu_size_length,
+        options,
+        None,
+        OutputClock::Flv { origin_ms: 0 },
+    )
+    .map(|(tag, _)| tag)
 }
 
 // The new width is returned by the exact record serialized into the tag.
@@ -313,6 +358,21 @@ fn encode_frame(
                 });
             }
             let header = video_header(frame_info, mod_ex, options)?;
+            if let OutputClock::Flv { origin_ms } = clock
+                && matches!(
+                    frame_info.codec_id,
+                    VideoCodecCommon::AVC | VideoCodecCommon::HEVC
+                )
+                && frame_info.timestamp.pts_ms() < origin_ms
+            {
+                let cts_ms =
+                    frame_info.timestamp.pts_ms() as i64 - frame_info.timestamp.dts_ms() as i64;
+                return Err(FlvAdapterError::PresentationTimeOutOfRange {
+                    track_id: 0,
+                    dts_ns: dts_ns - origin_ms * 1_000_000,
+                    offset_ns: cts_ms * 1_000_000,
+                });
+            }
             let bytes = payload.bytes_cnt(nalu_size_length as usize);
             if bytes > MAX_TAG_DATA_BYTES {
                 return Err(FlvAdapterError::TagTooLarge {
@@ -370,18 +430,10 @@ fn audio_header(
     options: FlvMuxOptions,
 ) -> FlvAdapterResult<AudioTagHeader> {
     options.check_audio(info.codec_id)?;
-    // Legacy AAC/AVC headers cannot carry the negotiated ModEx fraction.
-    if info.codec_id == AudioCodecCommon::AAC && options.aac_fourcc && mod_ex.is_some() {
-        return Ok(AudioTagHeader::Enhanced(ExAudioTagHeader::single_track(
-            info.frame_type.try_into()?,
-            AudioFourCC::AAC,
-            mod_ex,
-        )));
-    }
     match metadata::audio_id(
         info.codec_id,
         Some(info.format.sample_rate.as_hz()),
-        options.mp3_fourcc,
+        options,
     )? {
         AudioCodecId::Legacy(sound_format) => {
             let mut header = LegacyAudioTagHeader::try_from(info)?;
@@ -406,7 +458,7 @@ fn video_header(
         return Err(FlvAdapterError::CompositionTimeOutOfRange { cts_ms });
     }
     let cts_ms = cts_ms as i32;
-    if info.codec_id == VideoCodecCommon::AVC && (mod_ex.is_none() || !options.avc_fourcc) {
+    let VideoCodecId::FourCC(fourcc) = metadata::video_id(info.codec_id, options)? else {
         return Ok(VideoTagHeader::Legacy(LegacyVideoTagHeader {
             codec_id: CodecID::AVC,
             frame_type: info.frame_type.into(),
@@ -418,8 +470,7 @@ fn video_header(
             }),
             composition_time: Some(cts_ms),
         }));
-    }
-    let fourcc = info.codec_id.try_into()?;
+    };
     let (packet_type, composition_time) = match info.frame_type {
         FrameType::SequenceStart => (VideoPacketType::SequenceStart, None),
         FrameType::SequenceEnd => (VideoPacketType::SequenceEnd, None),

@@ -201,20 +201,64 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn recording_and_replay_preserve_each_au_from_a_negative_start() {
+    fn decode(wire: &[u8]) -> Vec<MediaFrame> {
         use client_utils::tap::NoopTap;
         use httpflv_client::engine::FlvStreamDemuxEngine;
+        let mut demux = FlvStreamDemuxEngine::default();
+        let mut out = Vec::new();
+        demux
+            .push_bytes(wire, std::time::Instant::now(), &mut NoopTap, &mut out)
+            .unwrap();
+        demux.finish_eof().unwrap();
+        out.into_iter().map(|item| item.frame).collect()
+    }
 
-        let decode = |wire: &[u8]| {
-            let mut demux = FlvStreamDemuxEngine::default();
-            let mut out = Vec::new();
-            demux
-                .push_bytes(wire, std::time::Instant::now(), &mut NoopTap, &mut out)
-                .unwrap();
-            demux.finish_eof().unwrap();
-            out.into_iter().map(|item| item.frame).collect::<Vec<_>>()
+    #[test]
+    fn recording_a_wrapping_rtmp_epoch_keeps_bootstrap_headers_and_modex() {
+        use flv_adapter::FlvDemuxState;
+        use flv_formats::tag::flv_tag_header::FLVTagType;
+        use tokio_util::bytes::Bytes;
+        let mut source = FlvDemuxState::default();
+        let mut frames = vec![MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Box::default(),
+        }];
+        for (ms, data) in [
+            (0, b"\xaf\0\x11\x90".as_slice()),
+            (0xffff_fffe, b"\x97\x02\x07\xa1\x20\x01mp4a\x01"),
+            (1, b"\xaf\x01\x02"),
+        ] {
+            frames.extend(
+                source
+                    .demux_body(FLVTagType::Audio, ms, Bytes::from_static(data))
+                    .unwrap(),
+            );
+        }
+        let mut bytes = Vec::new();
+        let report = write_flv(
+            &mut bytes,
+            frames,
+            FlvOutputMode::EnhancedModex,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(report.frames_consumed, 2);
+        let replay = decode(&bytes);
+        let [
+            MediaFrame::Metadata { .. },
+            MediaFrame::AudioConfig { .. },
+            first,
+            second,
+        ] = replay.as_slice()
+        else {
+            panic!("missing bootstrap or media")
         };
+        assert_eq!(first.get_decode_timestamp_ns(), 500_000);
+        assert_eq!(second.get_decode_timestamp_ns(), 3_000_000);
+    }
+
+    #[test]
+    fn recording_and_replay_preserve_each_au_from_a_negative_start() {
         let mut file = b"FLV\x01\x04\0\0\0\x09\0\0\0\0".to_vec();
         // Two 1152-sample, 48 kHz MP3 frames in a single tag at -2 ms.
         file.extend_from_slice(b"\x08\0\x03\xc1\xff\xff\xfe\xff\0\0\0\x2f");
@@ -361,7 +405,9 @@ mod tests {
             assert!(report.contains(fact), "{report}");
         }
         let mut invalid = valid.clone();
-        invalid.set_decode_timestamp_ns((i32::MAX as u64 + 1) * 1_000_000);
+        invalid.set_decode_timestamp_ns(
+            valid.get_decode_timestamp_ns() + (i32::MAX as u64 + 1) * 1_000_000,
+        );
         let error = write(vec![
             narrow.clone(),
             oversize.clone(),
@@ -403,7 +449,9 @@ mod tests {
         std::fs::write(&path, b"original").unwrap();
         let [narrow, oversize, valid] = avc_recording_frames();
         let mut invalid = valid.clone();
-        invalid.set_decode_timestamp_ns((i32::MAX as u64 + 1) * 1_000_000);
+        invalid.set_decode_timestamp_ns(
+            valid.get_decode_timestamp_ns() + (i32::MAX as u64 + 1) * 1_000_000,
+        );
         for frames in [vec![narrow.clone(), oversize], vec![narrow, valid, invalid]] {
             let sink = spawn_flv_file_sink(
                 path.clone(),

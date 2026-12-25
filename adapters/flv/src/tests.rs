@@ -65,7 +65,8 @@ fn signed_flv_and_unsigned_rtmp_preserve_their_origins_and_offsets() {
         assert_eq!(frame.get_decode_timestamp_ns(), base + 3_000_000);
         assert_eq!(frame.get_presentation_timestamp_ns(), base + 1_000_000);
     }
-    let remuxed = media_frame_to_flv_tag(&file_video[0], 4).unwrap();
+    let remuxed =
+        media_frame_to_flv_tag_with_options(&file_video[0], 4, FlvMuxOptions::STANDARD).unwrap();
     assert_eq!(remuxed.tag_header.timestamp, 3);
     assert_eq!(
         &remuxed.body_with_filter.encode_to_bytes().unwrap()[2..5],
@@ -77,6 +78,168 @@ fn signed_flv_and_unsigned_rtmp_preserve_their_origins_and_offsets() {
     let replay = wire_round_trip(&mut FlvDemuxState::default(), &enhanced);
     assert_eq!(replay.get_decode_timestamp_ns(), 3_500_000);
     assert_eq!(replay.get_presentation_timestamp_ns(), 1_500_000);
+}
+
+fn output_ms(state: &mut FlvMuxState, frame: &MediaFrame, options: FlvMuxOptions) -> u32 {
+    state
+        .mux(frame, options)
+        .unwrap()
+        .unwrap()
+        .tag_header
+        .timestamp
+}
+
+#[test]
+fn flv_delivery_rebases_one_shared_epoch_across_wrap_and_late_tracks() {
+    let options = FlvMuxOptions::enhanced(true);
+    let mut input = FlvDemuxState::default();
+    let mut output = FlvMuxState::default();
+    let mut replay = FlvDemuxState::default();
+    let mut decode = |kind, ms, bytes: &'static [u8]| {
+        input
+            .demux_body(kind, ms, Bytes::from_static(bytes))
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let metadata = MediaFrame::Metadata {
+        timestamp_nano: 0,
+        metadata: Box::default(),
+    };
+    let video_config = decode(
+        FLVTagType::Video,
+        0,
+        b"\x17\0\0\0\0\x01\x42\0\x1e\xff\xe0\0",
+    );
+    let audio_config = decode(FLVTagType::Audio, 0, b"\xaf\0\x11\x90");
+    let audio = decode(
+        FLVTagType::Audio,
+        0xffff_fffe,
+        b"\x97\x02\x07\xa1\x20\x01mp4a\x01",
+    );
+    let next = decode(FLVTagType::Audio, 5, b"\xaf\x01\x02");
+    let video = decode(
+        FLVTagType::Video,
+        1,
+        b"\x27\x01\xff\xff\xfe\0\0\0\x02\x41\x80",
+    );
+    for (frame, dts, pts) in [
+        (&metadata, 0, 0),
+        (&video_config, 0, 0),
+        (&audio_config, 0, 0),
+        (&audio, 500_000, 500_000),
+        (&next, 7_000_000, 7_000_000),
+        (&video, 3_000_000, 1_000_000),
+    ] {
+        let tag = output.mux(frame, options).unwrap().unwrap();
+        assert_eq!(tag.tag_header.timestamp, (dts / 1_000_000) as u32);
+        let wire = tag.encode_to_bytes().unwrap();
+        let frames =
+            flv_tag_to_media_frames(FLVTag::decode_exact(wire).unwrap(), &mut replay).unwrap();
+        assert_eq!(frames[0].get_decode_timestamp_ns(), dts);
+        assert_eq!(frames[0].get_presentation_timestamp_ns(), pts);
+    }
+    let mut early = audio.clone();
+    early.set_decode_timestamp_ns(audio.get_decode_timestamp_ns() - 1_000_000);
+    assert!(matches!(
+        output.mux(&early, options),
+        Err(FlvAdapterError::BeforeFlvOrigin { .. })
+    ));
+    assert_eq!(output_ms(&mut output, &next, options), 7);
+    assert_eq!(output_ms(&mut FlvMuxState::default(), &next, options), 0);
+    let rtmp = output.mux_rtmp(&next, options).unwrap().unwrap();
+    assert_eq!(rtmp.tag_header.timestamp, 5);
+}
+
+#[test]
+fn first_committed_tag_establishes_the_file_epoch_and_zero_samples_count() {
+    let options = FlvMuxOptions::STANDARD;
+    let mut input = FlvDemuxState::default();
+    let mut output = FlvMuxState::default();
+    let frame = input
+        .demux_body(
+            FLVTagType::Video,
+            10,
+            Bytes::from_static(b"\x27\x01\0\0\0\0\0\0\x02\x41\x80"),
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(matches!(
+        output.mux(&frame, options),
+        Err(FlvAdapterError::MissingNaluLength(_))
+    ));
+    let mut config = input
+        .demux_body(FLVTagType::Audio, 90, Bytes::from_static(b"\xaf\0\x11\x90"))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut sample = input
+        .demux_body(FLVTagType::Audio, 100, Bytes::from_static(b"\xaf\x01\x01"))
+        .unwrap()
+        .pop()
+        .unwrap();
+    // The failed 10 ms sample cannot anchor the following high-epoch
+    // configuration, and a later untimed header cannot reset it.
+    let epoch = u64::from(u32::MAX) - 1;
+    config.set_decode_timestamp_ms(epoch);
+    sample.set_decode_timestamp_ms(epoch + 10);
+    assert_eq!(output_ms(&mut output, &config, options), 0);
+    assert_eq!(output_ms(&mut output, &sample, options), 10);
+    config.set_decode_timestamp_ns(0);
+    assert_eq!(output_ms(&mut output, &config, options), 0);
+    assert_eq!(output_ms(&mut output, &sample, options), 10);
+    let mut zero = FlvMuxState::default();
+    sample.set_decode_timestamp_ns(0);
+    assert_eq!(output_ms(&mut zero, &sample, options), 0);
+    sample.set_decode_timestamp_ns(5_000_000);
+    assert_eq!(output_ms(&mut zero, &sample, options), 5);
+    sample.set_decode_timestamp_ns((i32::MAX as u64 + 1) * 1_000_000);
+    assert!(matches!(
+        zero.mux(&sample, options),
+        Err(FlvAdapterError::TimestampOutOfRange { .. })
+    ));
+}
+
+#[test]
+fn initial_negative_cts_keeps_room_for_presentation_and_later_underflow_is_rejected() {
+    let options = FlvMuxOptions::STANDARD;
+    let mut input = FlvDemuxState::default();
+    let mut first_video = FlvMuxState::default();
+    let sequence = input
+        .demux_body(
+            FLVTagType::Video,
+            0,
+            Bytes::from_static(b"\x17\0\0\0\0\x01\x42\0\x1e\xff\xe0\0"),
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut frame = input
+        .demux_body(
+            FLVTagType::Video,
+            100,
+            Bytes::from_static(b"\x27\x01\xff\xff\xec\0\0\0\x02\x41\x80"),
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+    first_video.mux(&sequence, options).unwrap();
+    let tag = first_video.mux(&frame, options).unwrap().unwrap();
+    let decoded = flv_tag_to_media_frames(tag, &mut FlvDemuxState::default()).unwrap();
+    assert_eq!(decoded[0].get_decode_timestamp_ms(), 20);
+    assert_eq!(decoded[0].get_presentation_timestamp_ms(), 0);
+    frame.set_presentation_timestamp_ms(79);
+    assert!(matches!(
+        first_video.mux(&frame, options),
+        Err(FlvAdapterError::PresentationTimeOutOfRange {
+            track_id: 0,
+            dts_ns: 20_000_000,
+            offset_ns: -21_000_000,
+        })
+    ));
+    frame.set_presentation_timestamp_ms(81);
+    assert_eq!(output_ms(&mut first_video, &frame, options), 20);
 }
 
 #[test]
@@ -105,9 +268,9 @@ fn invalid_clock_steps_leave_the_last_valid_reference_intact() {
     assert!(matches!(
         flv_tag_to_media_frames(tag(max + 1), &mut file),
         Err(FlvAdapterError::BeforeFlvOrigin {
-            timestamp_ms: i32::MIN,
+            timestamp_ms,
             origin_ms: 0
-        })
+        }) if timestamp_ms == i64::from(i32::MIN)
     ));
     assert_eq!(
         flv_tag_to_media_frames(tag(8), &mut file).unwrap()[0].get_decode_timestamp_ms(),
@@ -888,9 +1051,9 @@ fn signed_avc_composition_round_trips_with_declared_width() {
             mux.mux(&frame, FlvMuxOptions::enhanced(true)),
             Err(FlvAdapterError::MissingNaluLength(VideoCodecCommon::AVC))
         ));
-        mux.mux(&cfg, FlvMuxOptions::enhanced(true)).unwrap();
+        mux.mux(&cfg, FlvMuxOptions::STANDARD).unwrap();
         assert_eq!(
-            mux.mux(&frame, FlvMuxOptions::enhanced(true))
+            mux.mux(&frame, FlvMuxOptions::STANDARD)
                 .unwrap()
                 .unwrap()
                 .body_with_filter

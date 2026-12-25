@@ -3,9 +3,10 @@ use super::{
 };
 use crate::commands::{
     CallCommandRequest, CallCommandResponse, ConnectCommandRequest, ConnectCommandResponse,
-    CreateStreamCommandRequest, CreateStreamCommandResponse, DeleteStreamCommand, OnStatusCommand,
-    PauseCommand, Play2Command, PlayCommand, PublishCommand, ReceiveAudioCommand,
-    ReceiveVideoCommand, RtmpC2SCommands, RtmpS2CCommands, SeekCommand,
+    CreateStreamCommandRequest, CreateStreamCommandResponse, DeleteStreamCommand,
+    EnhancedRtmpCapabilities, OnStatusCommand, PauseCommand, Play2Command, PlayCommand,
+    PublishCommand, ReceiveAudioCommand, ReceiveVideoCommand, RtmpC2SCommands, RtmpS2CCommands,
+    SeekCommand,
     consts::s2c_command_names::{self, ON_STATUS},
 };
 use std::collections::HashMap;
@@ -30,6 +31,7 @@ impl Writer {
         transaction_id: f64,
         fmsver: &str,
         capabilities: f64,
+        enhanced: EnhancedRtmpCapabilities,
         code: &str,
         level: &str,
         description: &str,
@@ -42,6 +44,7 @@ impl Writer {
             amf_formats::number(capabilities, encoding),
         );
 
+        enhanced.insert_into(&mut properties, encoding);
         let mut information = HashMap::new();
         information.insert("level".into(), amf_formats::string(level, encoding));
         information.insert("code".into(), amf_formats::string(code, encoding));

@@ -281,6 +281,11 @@ mod tests {
     #[test]
     fn failed_tag_retains_its_adapter_reason_timestamp_and_pending_prefix() {
         let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig::default()).unwrap();
+        assert!(
+            engine
+                .write_flv_tag(&make_vp8_video_frame(0, true))
+                .unwrap()
+        );
         let prefix = engine.buf.clone();
         let timestamp = i32::MAX as u64 + 1;
         let error = engine
@@ -336,17 +341,26 @@ mod tests {
         );
         assert!(engine.pending_len() > 13);
 
-        // First coded video frame forces immediate TTFF flush even when < 4096 bytes!
+        // The first frame after a zero bootstrap header can have an
+        // arbitrary RTMP epoch and must still flush immediately.
+        let epoch = u64::from(u32::MAX) - 1;
         let first_chunk = engine
-            .push_frame(make_vp8_video_frame(33, true), &mut obs, t0)
+            .push_frame(make_vp8_video_frame(epoch, true), &mut obs, t0)
             .unwrap()
             .expect("first coded video frame must flush immediately");
         assert_eq!(&first_chunk[..3], b"FLV");
+        use flv_formats::tag::FLVTag;
+        use wire_codec::WireDecode;
+        let (config, rest) = FLVTag::decode_prefix(&first_chunk[13..]).unwrap();
+        assert_eq!(config.tag_header.timestamp, 0);
+        let (first, rest) = FLVTag::decode_prefix(&rest[4..]).unwrap();
+        assert_eq!(first.tag_header.timestamp, 0);
+        assert_eq!(rest.len(), 4);
 
-        // Second small video frame stays buffered until chunk_size or trailing flush
+        // The next frame crosses RTMP rollover without resetting the output.
         assert!(
             engine
-                .push_frame(make_vp8_video_frame(66, false), &mut obs, t0)
+                .push_frame(make_vp8_video_frame(epoch + 33, false), &mut obs, t0)
                 .unwrap()
                 .is_none()
         );
@@ -354,7 +368,9 @@ mod tests {
         let trailing = engine
             .flush_trailing(&obs, t0)
             .expect("trailing bytes flushed");
-        assert!(!trailing.is_empty());
+        let (second, rest) = FLVTag::decode_prefix(trailing).unwrap();
+        assert_eq!(second.tag_header.timestamp, 33);
+        assert_eq!(rest.len(), 4);
         assert_eq!(engine.pending_len(), 0);
     }
 
@@ -443,7 +459,8 @@ mod tests {
             let (mut silent, mut noop) = mux_with_observer(&ObservabilityHub::noop());
             let config = AudioConfig::from_inband_frame(codec, payload.clone()).unwrap();
             let format = config.audio_format().unwrap();
-            let config = MediaFrame::audio_config(0, config).unwrap();
+            // This configuration emits no tag and cannot pin the origin.
+            let config = MediaFrame::audio_config(100_000_000, config).unwrap();
             assert!(
                 engine
                     .push_frame(config.clone(), &mut obs, now)
