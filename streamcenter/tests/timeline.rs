@@ -126,7 +126,7 @@ fn a_one_track_burst_releases_only_its_oldest_prefix_after_the_sync_window() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn publication_observers_see_only_applied_tracks_and_never_follow_a_replacement() {
     let (center, id) = center();
     let arrival = center.publication_arrival(&id).unwrap();
@@ -139,21 +139,56 @@ async fn publication_observers_see_only_applied_tracks_and_never_follow_a_replac
         .await
         .unwrap()
         .unwrap();
-    let mut observer = publisher.observe_codecs();
+    let observer = publisher.observe_tracks();
     publisher.try_send(config(320)).unwrap();
-    publisher.try_send(video(1, 320, true)).unwrap();
-    {
-        let video = observer.wait_for(|c| c.video.is_some());
-        tokio::pin!(video);
-        assert!(futures::poll!(&mut video).is_pending());
-        assert_eq!(
-            timeout(Duration::from_secs(1), video)
+    publisher.try_send(opus(ChannelLayout::Stereo)).unwrap();
+    let headers = observer
+        .wait_for(|t| t.codecs.audio.is_some())
+        .await
+        .unwrap();
+    assert_eq!(headers.codecs.video, Some(VideoCodecCommon::VP8));
+    assert_eq!((headers.video_key, headers.audio_sample), (None, None));
+
+    for (width, revision) in [(320, 1), (640, 2)] {
+        if revision > 1 {
+            publisher.try_send(config(width)).unwrap();
+            let changed = observer.wait_for(|t| t.video_key.is_none()).await.unwrap();
+            assert_eq!(changed.audio_sample, Some(TrackRevision(2)));
+        }
+        publisher
+            .try_send(video(revision * 1000, width as u16, true))
+            .unwrap();
+        let sample = observer.wait_for(|s| s.video_key.is_some());
+        tokio::pin!(sample);
+        // The keyframe is still buffered in the one-track mix queue.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(futures::poll!(&mut sample).is_pending());
+        let applied = timeout(Duration::from_secs(1), sample)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(applied.video_key, Some(TrackRevision(revision)));
+        if revision == 1 {
+            publisher.try_send(audio(1020)).unwrap();
+            let audio_ready = observer
+                .wait_for(|s| s.audio_sample.is_some())
                 .await
-                .unwrap()
-                .unwrap()
-                .video,
-            Some(VideoCodecCommon::VP8)
-        );
+                .unwrap();
+            assert_eq!(audio_ready.audio_sample, Some(TrackRevision(1)));
+            // Repeating an identical config does not reset readiness.
+            publisher.try_send(config(width)).unwrap();
+            publisher.try_send(opus(ChannelLayout::Mono)).unwrap();
+            let changed = observer
+                .wait_for(|s| s.audio_sample.is_none())
+                .await
+                .unwrap();
+            assert_eq!(changed.video_key, Some(TrackRevision(1)));
+            publisher.try_send(audio(1040)).unwrap();
+            observer
+                .wait_for(|s| s.audio_sample == Some(TrackRevision(2)))
+                .await
+                .unwrap();
+        }
     }
     let desc = center.describe(&id).await.unwrap();
     assert_eq!(desc.key(), *publisher.key());
@@ -165,13 +200,10 @@ async fn publication_observers_see_only_applied_tracks_and_never_follow_a_replac
         .unwrap();
     replacement.send(opus(ChannelLayout::Stereo)).await.unwrap();
     assert!(
-        timeout(
-            Duration::from_secs(1),
-            observer.wait_for(|c| c.audio.is_some())
-        )
-        .await
-        .unwrap()
-        .is_none()
+        timeout(Duration::from_secs(1), observer.wait_for(|_| true))
+            .await
+            .unwrap()
+            .is_none()
     );
     replacement.close().await.unwrap();
 }

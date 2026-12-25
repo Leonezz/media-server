@@ -21,7 +21,7 @@ mod simulcast;
 mod turn;
 
 use http::{extract_header, extract_resource_id_from_tap, send_http_request, wait_for_session};
-use peer::SAMPLE_OFFER;
+use peer::{WHEP_OFFER, WHIP_OFFER};
 
 #[test]
 fn test_example_config_parses_webrtc_section() {
@@ -69,7 +69,7 @@ async fn test_observability_endpoints_and_topology_e2e() {
         "POST",
         "/webrtc/v1/whip/live/obs_e2e",
         Some("application/sdp"),
-        SAMPLE_OFFER,
+        WHIP_OFFER,
     )
     .await;
     assert_eq!(code, 201);
@@ -81,7 +81,7 @@ async fn test_observability_endpoints_and_topology_e2e() {
         "POST",
         "/webrtc/v1/whep/live/obs_e2e",
         Some("application/sdp"),
-        SAMPLE_OFFER,
+        &WHEP_OFFER,
     )
     .await;
     assert_eq!(code, 201);
