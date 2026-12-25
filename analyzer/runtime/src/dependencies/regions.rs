@@ -45,22 +45,45 @@ pub fn probe_region(
     if probe.plane_layout() != frame.layout() {
         return Err(EvidenceError::Unverified.into());
     }
-    if cancelled() {
-        return Err("Sample request cancelled".into());
+    let source = probe.dependency_source();
+    if let Some(display) = source {
+        let target = session.frame(id).ok_or(EvidenceError::Unverified)?;
+        if target.is_corrupted
+            || target.is_error_propagated
+            || frame.block_error.is_some()
+            || !display.matches_display(session, target, frame)
+        {
+            return Err(EvidenceError::Unverified.into());
+        }
+    }
+    // One cancellation observed inside a producer replay also cancels the
+    // enclosing graph. Never publish that probe as a failed reference.
+    let interrupted = std::cell::Cell::new(false);
+    let mut stop = || {
+        interrupted.set(interrupted.get() || cancelled());
+        interrupted.get()
+    };
+    if stop() {
+        return Err(PredictionError::Cancelled);
     }
     let sample = match probe.sample(visible, component) {
         Ok(evidence) => evidence,
         Err(error @ (EvidenceError::NotCaptured | EvidenceError::Budget)) => {
             let replay = probe.sample_replay().ok_or(error)?;
-            replay(session, id, frame, visible, component, &mut &cancelled)?
+            replay(session, id, frame, visible, component, &mut stop)?
         }
         Err(error) => return Err(error.into()),
     };
+    if source.is_some()
+        && sample.output_value() != frame.component_at(component, visible.0, visible.1)
+    {
+        return Err(EvidenceError::Unverified.into());
+    }
     let graph = limits
-        .filter(|_| probe.dependency_source().is_some())
-        .map(|limits| trace_region(session, id, frame, point, &sample, limits, &cancelled));
-    if cancelled() {
-        return Err("Sample request cancelled".into());
+        .filter(|_| source.is_some())
+        .map(|limits| trace_region(session, id, frame, point, &sample, limits, stop));
+    if stop() {
+        return Err(PredictionError::Cancelled);
     }
     Ok(RegionTrace { sample, graph })
 }
@@ -421,6 +444,62 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_is_distinct_from_missing_sample_evidence() {
+        let id = FrameId(1);
+        let (session, frame) = display(VP9, id);
+        for cancel_at in [0, 1, 3] {
+            let calls = Cell::new(0);
+            let response = probe_region(
+                &session,
+                id,
+                &frame,
+                (80, 64).into(),
+                Some(Limits {
+                    depth: 1,
+                    ..Limits::default()
+                }),
+                || {
+                    let call = calls.get();
+                    calls.set(call + 1);
+                    call == cancel_at
+                },
+            );
+            assert!(
+                matches!(response, Err(PredictionError::Cancelled)),
+                "cancel at {cancel_at}"
+            );
+        }
+    }
+
+    #[test]
+    fn retained_samples_cannot_cross_sources_or_display_actions_without_a_graph() {
+        let id = FrameId(1);
+        let (session, mut frame) = display(VP9, id);
+        let (other, _) = display(VP9, id);
+        let point = (80, 64).into();
+        assert!(probe_region(&session, id, &frame, point, None, || false).is_ok());
+        for (source, record) in [(&other, id), (&session, FrameId(2))] {
+            assert!(matches!(
+                probe_region(source, record, &frame, point, None, || false),
+                Err(PredictionError::Evidence(EvidenceError::Unverified))
+            ));
+        }
+        // Keep the map and action but substitute different native planes.
+        let (_, next) = display(VP9, FrameId(2));
+        let at = (0..frame.height())
+            .flat_map(|y| (0..frame.width()).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                frame.component_at(Component::Y, x, y) != next.component_at(Component::Y, x, y)
+            })
+            .unwrap();
+        frame.planes = next.planes;
+        assert!(matches!(
+            probe_region(&session, id, &frame, at.into(), None, || false),
+            Err(PredictionError::Evidence(EvidenceError::Unverified))
+        ));
+    }
+
+    #[test]
     fn stops_before_unbudgeted_replay_and_only_publishes_verifiable_edges() {
         let id = FrameId(1);
         let (s, frame) = display(VP9, id);
@@ -470,7 +549,7 @@ mod tests {
         let (other, _) = display(VP9, id);
         assert!(matches!(
             trace_region(&other, id, &frame, point, &sample, limits, || false),
-            Err(DependencyError::Region { .. })
+            Err(DependencyError::RevisionMismatch)
         ));
         let count = Cell::new(0);
         assert!(matches!(

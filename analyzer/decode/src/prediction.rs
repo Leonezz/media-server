@@ -422,7 +422,7 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
             }
         }
         if cancelled() {
-            return Err("Prediction replay cancelled".into());
+            return Err(PredictionError::Cancelled);
         }
         let unit = capture
             .unit

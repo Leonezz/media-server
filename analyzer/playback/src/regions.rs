@@ -125,6 +125,15 @@ pub struct PictureUse {
 pub type PictureUses = Result<Vec<PictureUse>, crate::FrameError>;
 
 impl SampleEvidence {
+    /// Value at the output of this observation, including any change of
+    /// grid at super-resolution and display-only processing when present.
+    pub fn output_value(&self) -> Option<u16> {
+        match self.stages.iter().enumerate().next_back() {
+            Some((i, stage)) => stage.values.get(self.stage_grid(i).1).copied(),
+            None => self.block.pre_filter.get(self.selected).copied(),
+        }
+    }
+
     pub fn stage_grid(&self, stage: usize) -> (BlockRect, usize) {
         match &self.resampling {
             Some(r) if stage >= r.first_stage => (r.rect, r.selected),
@@ -156,6 +165,35 @@ pub struct RegionSource {
     pub trigger: Option<DecodeActionId>,
     pub bit_depth: u8,
     pub replay: ProducerReplay,
+}
+
+impl RegionSource {
+    pub(crate) fn belongs_to(self, session: &AnalysisSession) -> bool {
+        self.source_id == session.source_id
+            && (self.revision == session.revision || session.extends_revision(self.revision))
+    }
+
+    /// A retained sample must belong to this display even when the caller
+    /// does not request any dependency nodes. Redisplays reuse a producer
+    /// but have their own trigger and timestamp.
+    pub fn matches_display(
+        self,
+        session: &AnalysisSession,
+        target: &analyzer_core::MediaFrame,
+        frame: &crate::DecodedVideoFrame,
+    ) -> bool {
+        let index = session.presentation();
+        self.belongs_to(session)
+            && self.bit_depth == frame.source_bit_depth()
+            && target.pts_ms == frame.pts_ms
+            && self
+                .trigger
+                .and_then(|trigger| index.action(trigger))
+                .filter(|a| a.record == target.id)
+                .and_then(|a| a.display)
+                .and_then(|d| index.display(d))
+                .is_some_and(|d| d.target == Ok(self.picture))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -113,8 +113,7 @@ impl RegionNode {
         let index = session.presentation();
         let picture = index.picture(address.picture).ok_or(Link::MissingIndex)?;
         let action = index.action(picture.producer).ok_or(Link::MissingIndex)?;
-        if source.source_id != session.source_id
-            || (source.revision != session.revision && !session.extends_revision(source.revision))
+        if !source.belongs_to(session)
             || source.picture != address.picture
             || source.trigger.is_some() != (address.stage == Boundary::Display)
             || action.kind != ActionKind::Reconstruct(address.picture)
@@ -138,13 +137,7 @@ impl RegionNode {
                     Some(s) => coordinate(s.rect, s.selected).ok_or(Link::OutsideCrop)?,
                     None => coded,
                 };
-                let value = match sample.stages.iter().enumerate().next_back() {
-                    Some((j, stage)) => *stage
-                        .values
-                        .get(sample.stage_grid(j).1)
-                        .ok_or(Link::NoFilters)?,
-                    None => pre_filter,
-                };
+                let value = sample.output_value().ok_or(Link::NoFilters)?;
                 (output, value)
             }
         };
@@ -225,18 +218,7 @@ impl RegionGraph {
         let source = probe
             .dependency_source()
             .ok_or(DependencyError::MissingPicture(id))?;
-        let index = session.presentation();
-        let displayed = source
-            .trigger
-            .and_then(|t| index.action(t))
-            .filter(|a| a.record == id)
-            .and_then(|a| a.display)
-            .and_then(|d| index.display(d))
-            .and_then(|d| d.target.ok());
-        if displayed != Some(source.picture)
-            || source.bit_depth != frame.source_bit_depth()
-            || frame.pts_ms != target.pts_ms
-            || probe.plane_layout() != frame.layout()
+        if !source.matches_display(session, target, frame) || probe.plane_layout() != frame.layout()
         {
             return Err(DependencyError::RevisionMismatch);
         }

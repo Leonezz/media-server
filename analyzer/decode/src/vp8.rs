@@ -391,7 +391,7 @@ fn replay_point(
         let mut rows = plane.as_slice();
         for (index, row) in pixels.visible(c).enumerate() {
             if index.is_multiple_of(32) && cancelled() {
-                return Err("VP8 sample replay cancelled".into());
+                return Err(PredictionError::Cancelled);
             }
             rows = rows
                 .strip_prefix(row)
@@ -401,11 +401,9 @@ fn replay_point(
             return Err("Unexpected VP8 preview plane length".into());
         }
     }
-    let evidence = sample
-        .sample(point, component)
-        .map_err(|_| "Invalid VP8 sample reconstruction")?;
+    let evidence = sample.sample(point, component)?;
     if cancelled() {
-        return Err("VP8 sample replay cancelled".into());
+        return Err(PredictionError::Cancelled);
     }
     Ok(evidence)
 }
