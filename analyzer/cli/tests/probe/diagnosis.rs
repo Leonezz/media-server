@@ -336,3 +336,202 @@ fn split_fields_report_a_clip_ending_after_the_first_field_as_incomplete() {
     assert_eq!(decode["exceptions"][0]["record"], 13);
     assert_eq!(decode["exceptions"][0]["reason"], "missing_prerequisite");
 }
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn picture_hash_evidence_belongs_to_the_base_layer_and_does_not_imply_a_failed_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("layered.h265");
+    let png = dir.path().join("strict.png");
+    let path = source.to_str().unwrap();
+    let original = include_bytes!("../../../../codec/hevc/tests/fixtures/layered-spatial.h265");
+    for layer in [1u8, 0] {
+        let mut bytes = original.to_vec();
+        let offset = bytes
+            .windows(5)
+            .position(|n| n == [0x50, (layer << 3) | 1, 132, 49, 0])
+            .unwrap();
+        bytes[offset + 5] ^= 1;
+        std::fs::write(&source, bytes).unwrap();
+        let doc = json_status(
+            &[
+                "doctor",
+                path,
+                "--decode",
+                "--require-complete",
+                "--fail-on",
+                "error",
+            ],
+            if layer == 0 { 3 } else { 0 },
+        );
+        let coverage = &doc["coverage"]["decode"];
+        assert_eq!(coverage["checked"], 3);
+        let results = coverage["picture_hashes"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["record"], 3);
+        assert_eq!(results[0]["method"], "md5");
+        assert_eq!(
+            results[0]["components"],
+            json!({"Y":layer == 1,"Cb":true,"Cr":true})
+        );
+        assert!(results[1..].iter().all(|r| r["status"] == "verified"));
+        if layer == 1 {
+            assert_eq!(results[0]["status"], "verified");
+            assert_eq!(coverage["failed"], 0);
+            continue;
+        }
+        assert_eq!(results[0]["status"], "mismatch");
+        assert_eq!(coverage["failed"], 1);
+        assert_eq!(doc["diagnostics"][0]["code"], "PICTURE_HASH_MISMATCH");
+        let args = [
+            "video",
+            "frame",
+            path,
+            "--record",
+            "3",
+            "-o",
+            png.to_str().unwrap(),
+        ];
+        let strict = json_status(&[&args[..], &["--require-complete"]].concat(), 5);
+        assert_eq!(
+            strict["data"]["frame"]["picture_hash"]["status"],
+            "mismatch"
+        );
+        assert_eq!(strict["diagnostics"][0]["code"], "picture_hash_mismatch");
+        assert_eq!(strict["data"]["written"], false);
+        assert!(!png.exists());
+        let preview = report(&args);
+        assert_eq!(preview["data"]["written"], true);
+        assert_eq!(preview["status"], "partial");
+        assert!(image::open(&png).is_ok());
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+fn write_first_suffix(path: &std::path::Path, messages: &[u8]) {
+    let original = include_bytes!("../../../../codec/hevc/tests/fixtures/slices.h265");
+    // After the second slice of the first picture and before the next VCL.
+    let end = original
+        .windows(6)
+        .position(|b| b == [0, 0, 0, 1, 2, 1])
+        .unwrap();
+    let data = [
+        &original[..end],
+        &[0, 0, 1, 0x50, 1],
+        messages,
+        &[0x80],
+        &original[end..],
+    ]
+    .concat();
+    std::fs::write(path, data).unwrap();
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn suffix_inspection_limits_do_not_invent_a_picture_hash_or_block_strict_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("many.h265");
+    let path = source.to_str().unwrap();
+    let mut message = vec![5, 16];
+    message.extend([0x41; 16]);
+    write_first_suffix(&source, &message.repeat(4097));
+    let doc = report(&[
+        "doctor",
+        path,
+        "--decode",
+        "--fail-on",
+        "error",
+        "--require-complete",
+    ]);
+    assert_eq!(doc["coverage"]["decode"]["failed"], 0);
+    assert!(doc["coverage"]["decode"].get("picture_hashes").is_none());
+    let png = dir.path().join("output.png");
+    let result = report(&[
+        "video",
+        "frame",
+        path,
+        "--record",
+        "3",
+        "--require-complete",
+        "-o",
+        png.to_str().unwrap(),
+    ]);
+    assert!(result["data"]["frame"].get("picture_hash").is_none());
+    assert_eq!(result["data"]["written"], true);
+    assert_eq!(image::image_dimensions(&png).unwrap(), (126, 110));
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn unrelated_suffix_truncation_is_unverified_even_after_a_valid_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("incomplete.h265");
+    let path = source.to_str().unwrap();
+    for prefix in [&[][..], &[132, 7, 1, 0x48, 0x2b, 0x2d, 0x92, 0xb8, 0x1f]] {
+        write_first_suffix(&source, &[prefix, &[5, 16, 0x41]].concat());
+        let args = [
+            "doctor",
+            path,
+            "--record",
+            "3",
+            "--decode",
+            "--fail-on",
+            "error",
+        ];
+        let doc = report(&args);
+        let decode = &doc["coverage"]["decode"];
+        assert_eq!(decode["failed"], 0);
+        assert_eq!(decode["unavailable"], 1);
+        assert_eq!(decode["exceptions"][0]["reason"], "unverified_picture_hash");
+        assert_eq!(decode["picture_hashes"][0]["status"], "incomplete");
+        assert_eq!(decode["picture_hashes"][0]["cause"], "wire.unexpected_eof");
+        assert_eq!(doc["diagnostics"], json!([]));
+        json_status(&[&args[..], &["--require-complete"]].concat(), 5);
+        let preview = report(&["video", "frame", path, "--record", "3"]);
+        assert_eq!(
+            preview["data"]["frame"]["picture_hash"]["status"],
+            "incomplete"
+        );
+        assert_eq!(preview["diagnostics"][0]["code"], "picture_hash_incomplete");
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn reserved_hash_methods_are_unavailable_and_bad_lengths_are_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("suffix.h265");
+    let original = include_bytes!("../../../../codec/hevc/tests/fixtures/layered-spatial.h265");
+    for (method, expected, exit) in [(99, "unsupported", 5), (1, "invalid", 3)] {
+        let mut bytes = original.to_vec();
+        let offset = bytes
+            .windows(5)
+            .position(|n| n == [0x50, 1, 132, 49, 0])
+            .unwrap();
+        bytes[offset + 4] = method;
+        std::fs::write(&source, bytes).unwrap();
+        let doc = json_status(
+            &[
+                "doctor",
+                source.to_str().unwrap(),
+                "--decode",
+                "--record",
+                "3",
+                "--require-complete",
+                "--fail-on",
+                "error",
+            ],
+            exit,
+        );
+        let evidence = &doc["coverage"]["decode"]["picture_hashes"][0];
+        assert_eq!(evidence["status"], expected);
+        if method == 99 {
+            assert_eq!(evidence["hash_type"], 99);
+            assert_eq!(doc["coverage"]["complete"], false);
+            assert_eq!(doc["diagnostics"], json!([]));
+        } else {
+            assert_eq!(evidence["cause"], "wire.invalid_data");
+            assert_eq!(doc["diagnostics"][0]["code"], "PICTURE_HASH_INVALID");
+        }
+    }
+}

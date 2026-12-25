@@ -549,6 +549,16 @@ impl<B: AsRef<[u8]>> RbspBitCursor for InspectBitReader<OwnedRbspBitReader<B>> {
     }
 }
 
+/// Run the same streaming, byte-bounded RBSP grammar without recording
+/// nodes, diagnostics, labels or an escape table.
+pub fn decode_rbsp<'a, T, E>(
+    ebsp: &'a [u8],
+    f: impl FnOnce(&mut InspectBitReader<OwnedRbspBitReader<&'a [u8]>>) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut reader = InspectBitReader::new_silent(OwnedRbspBitReader::new(ebsp), 0);
+    f(&mut reader)
+}
+
 /// Entry-point helper to inspect standalone RBSP bitstreams directly against a `ScopeSpec` root.
 pub fn inspect_rbsp<T, E, F>(root_scope: ScopeSpec, ebsp: &[u8], f: F) -> InspectReport<T, E>
 where

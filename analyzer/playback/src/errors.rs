@@ -40,6 +40,19 @@ impl FrameError {
     }
 }
 
+// Compare what can be observed on a decoded frame, independent of which
+// replay allocated the cause.
+impl PartialEq for FrameError {
+    fn eq(&self, other: &Self) -> bool {
+        self.frame == other.frame
+            && self.stage == other.stage
+            && self.summary == other.summary
+            && self.source.context().reason() == other.source.context().reason()
+    }
+}
+
+impl Eq for FrameError {}
+
 impl Diagnostic for FrameError {
     fn diagnostic(&self) -> Option<Reason> {
         self.source.diagnostic()
@@ -48,15 +61,9 @@ impl Diagnostic for FrameError {
 
 /// An optional inspection may fail on an earlier reference. Preserve that
 /// frame and its typed cause when the preview is cached or probed again.
-#[derive(Debug, Clone, Error)]
-#[error("Frame #{} · {stage} · {summary}", .frame.0)]
-pub struct BlockError {
-    frame: FrameId,
-    stage: &'static str,
-    summary: &'static str,
-    #[source]
-    source: Arc<ContextError>,
-}
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+#[error(transparent)]
+pub struct BlockError(Arc<FrameError>);
 
 impl BlockError {
     #[track_caller]
@@ -68,41 +75,28 @@ impl BlockError {
     ) -> Self {
         let context =
             frame!("decode.blocks", frame_id = frame.0, stage).with_reason(source.diagnostic());
-        Self {
+        Self(Arc::new(FrameError::new(
             frame,
             stage,
-            summary,
-            source: Arc::new(ContextError::with_frame(source, context)),
-        }
+            summary.into(),
+            ContextError::with_frame(source, context),
+        )))
     }
 
     pub fn frame_id(&self) -> FrameId {
-        self.frame
+        self.0.frame_id()
     }
 
     pub fn stage(&self) -> &'static str {
-        self.stage
+        self.0.stage()
     }
 }
 
 impl Diagnostic for BlockError {
     fn diagnostic(&self) -> Option<Reason> {
-        self.source.diagnostic()
+        self.0.diagnostic()
     }
 }
-
-// Compare what can be observed on a decoded frame, independent of which
-// replay allocated the cause.
-impl PartialEq for BlockError {
-    fn eq(&self, other: &Self) -> bool {
-        self.frame == other.frame
-            && self.stage == other.stage
-            && self.summary == other.summary
-            && self.source.context().reason() == other.source.context().reason()
-    }
-}
-
-impl Eq for BlockError {}
 
 #[derive(Debug, Error)]
 pub enum PredictionError {
@@ -148,3 +142,34 @@ impl Diagnostic for DecodeError {
 }
 
 pub type DecodeResult<T> = Result<T, DecodeError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PlaneError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    #[test]
+    fn optional_inspections_retain_the_same_frame_context_across_replays() {
+        let error = |depth| {
+            BlockError::new(
+                FrameId(37),
+                "probe",
+                "Invalid sample depth",
+                PlaneError::Depth(depth),
+            )
+        };
+        let first = error(2);
+        assert_eq!(first, error(2));
+        assert_ne!(first, error(4));
+        assert_eq!(first.frame_id(), FrameId(37));
+        assert_eq!(first.stage(), "probe");
+        assert!(matches!(
+            find_source::<PlaneError>(&first),
+            Some(PlaneError::Depth(2))
+        ));
+        let report = DiagnosticReport::capture(&first);
+        assert_eq!(report.code(), "video.plane_depth");
+        assert_eq!(report.frames()[0].operation(), "decode.blocks");
+    }
+}

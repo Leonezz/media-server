@@ -59,6 +59,8 @@ struct DecodeCoverage {
     budget_exceeded: usize,
     next_record: Option<analyzer_core::FrameId>,
     exceptions: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    picture_hashes: Vec<Value>,
 }
 
 impl DecodeCoverage {
@@ -180,6 +182,9 @@ impl Evaluation<'_> {
                 d.checked,d.selected,d.failed,d.unavailable,d.budget_exceeded,d.complete()).expect("writing a String");
             if let Some(id) = d.next_record {
                 writeln!(output, "Resume from record #{}", id.0).expect("writing a String");
+            }
+            for hash in &d.picture_hashes {
+                writeln!(output, "  Picture hash  {hash}").expect("writing a String");
             }
             for event in &d.exceptions {
                 if verbose || event["status"] != "failed" {

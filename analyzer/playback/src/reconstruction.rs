@@ -15,6 +15,14 @@ pub enum Component {
 
 impl Component {
     pub const ALL: [Self; 3] = [Self::Y, Self::Cb, Self::Cr];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Y => "Y",
+            Self::Cb => "Cb",
+            Self::Cr => "Cr",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

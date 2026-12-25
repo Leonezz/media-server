@@ -290,6 +290,17 @@ impl Video {
             frame.render_widget(Line::styled("Empty picture", WARNING), area);
             return;
         };
+        if area.height >= 3
+            && let Some(check) = &image.picture_hash
+        {
+            let style = if check.is_verified() { DIM } else { WARNING };
+            frame.render_widget(
+                Line::styled(analyzer_app::picture_hash_label(check), style),
+                area,
+            );
+            area.y += 1;
+            area.height -= 1;
+        }
         if area.height >= 3 {
             let meta = format!(
                 "{}×{} · {} · {} bit · {} · {}{}",

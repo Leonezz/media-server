@@ -3,6 +3,7 @@
 //! record walk serve previews, sample probes and Wire Inspect pages.
 
 mod blocks;
+mod hash;
 mod inputs;
 mod reconstruct;
 
@@ -136,7 +137,7 @@ impl crate::video::PictureDecoder for HevcDecoder {
                     if !picture.output {
                         return Err("HEVC picture is marked for reference use only".into());
                     }
-                    result = Some(preview(session, frame, picture, stop)?);
+                    result = Some(preview(session, frame, picture, purpose, stop)?);
                 }
                 Ok(true)
             },

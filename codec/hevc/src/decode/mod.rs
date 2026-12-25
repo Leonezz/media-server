@@ -7,6 +7,7 @@ mod cabac;
 mod coding;
 mod filter;
 mod frame;
+mod hash;
 mod inter;
 mod interpolation;
 mod intra;
@@ -43,6 +44,8 @@ pub enum DecodeError {
     Unsupported(&'static str),
     #[error("invalid HEVC {0}")]
     Invalid(&'static str),
+    #[error("decoded picture hash has {actual} components, expected {expected}")]
+    HashComponents { expected: usize, actual: usize },
     #[error("Missing CTU at raster address {0} (incomplete picture)")]
     MissingCtu(u32),
     #[error("HEVC picture missing reference in segment {segment}, L{list}[{index}]")]
@@ -72,6 +75,9 @@ impl Diagnostic for DecodeError {
             Self::Data(ref source) => return source.diagnostic(),
             Self::Unsupported(_) => reason!("hevc.unsupported"),
             Self::Invalid(_) => reason!("hevc.invalid_data"),
+            Self::HashComponents { expected, actual } => {
+                reason!("hevc.hash_components", expected, actual)
+            }
             Self::MissingCtu(address) => reason!("hevc.missing_ctu", address),
             Self::MissingReference {
                 segment,

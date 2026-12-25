@@ -271,6 +271,7 @@ fn display(
         planes,
         blocks: observation.map(BlockMap::new),
         block_error: None,
+        picture_hash: None,
         color: ColorConversion::new(Default::default(), DefaultMatrix::Bt601),
         pts_ms: record.pts_ms,
         label: format!("{} (VP8)", record.summary),

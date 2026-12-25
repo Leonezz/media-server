@@ -1,7 +1,7 @@
 //! H.265 Annex D, base-layer prefix SEI. The shared H.26x reader enforces
 //! message boundaries, traces opaque tails and retains original EBSP offsets.
 
-use codec_h26x::SeiReader;
+use codec_h26x::{SeiReader, SeiRemainder};
 use wire_codec::{
     BitCursor, FieldSpec, RbspBitCursor, SyntaxTree, WireCodecError, WireCodecResult, WireSchema,
 };
@@ -274,7 +274,8 @@ pub(crate) fn inspect(ebsp: &[u8], sets: &HevcParameterSets) -> SyntaxTree {
     codec_h26x::inspect_sei_with(
         ebsp,
         &[(129, "active_parameter_sets"), (136, "time_code")],
-        |b, kind| {
+        |b, message| {
+            let kind = message.kind;
             match kind {
                 0 => {
                     // Discard any earlier selection before reading a new message.
@@ -282,10 +283,10 @@ pub(crate) fn inspect(ebsp: &[u8], sets: &HevcParameterSets) -> SyntaxTree {
                     poc_bits = None;
                     let id = ue(b, f.bp_seq_parameter_set_id, 15)? as u8;
                     let Some(sps) = sets.sequences().find(|s| s.sps.sps_id.get() == id) else {
-                        return Ok(false);
+                        return Ok(SeiRemainder::Opaque);
                     };
                     let Some(hrd) = sps.vui.hrd else {
-                        return Ok(false);
+                        return Ok(SeiRemainder::Opaque);
                     };
                     let schedules = u64::from(hrd.cpb_count)
                         * (u64::from(hrd.nal_hrd_parameters_present_flag)
@@ -302,7 +303,7 @@ pub(crate) fn inspect(ebsp: &[u8], sets: &HevcParameterSets) -> SyntaxTree {
                 }
                 1 => {
                     let Some(layout) = timing else {
-                        return Ok(false);
+                        return Ok(SeiRemainder::Opaque);
                     };
                     pic_timing(b, layout, &mut unit_budget)?;
                 }
@@ -326,9 +327,9 @@ pub(crate) fn inspect(ebsp: &[u8], sets: &HevcParameterSets) -> SyntaxTree {
                     }
                 }
                 136 => time_code(b)?,
-                _ => return Ok(false),
+                _ => return Ok(SeiRemainder::Opaque),
             }
-            Ok(true)
+            Ok(SeiRemainder::Extension)
         },
     )
 }

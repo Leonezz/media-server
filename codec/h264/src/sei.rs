@@ -1,7 +1,7 @@
 //! AVC-specific supplemental enhancement information (H.264 Annex D).
 //! Payload boundaries and emulation prevention are handled by codec-h26x.
 
-use codec_h26x::SeiReader;
+use codec_h26x::{SeiReader, SeiRemainder};
 use wire_codec::{BitCursor, FieldSpec, SyntaxTree, WireCodecError, WireCodecResult, WireSchema};
 
 use crate::{slice::AvcParameterSets, sps::Sps, vui::hrd_parameters::HrdParameters};
@@ -171,7 +171,8 @@ pub(crate) fn inspect(ebsp: &[u8], sets: Option<&AvcParameterSets>) -> SyntaxTre
     // A buffering period narrows the context for subsequent messages within
     // this NAL. Never leak that choice into a different random-access lookup.
     let mut timing = sets.and_then(Timing::common);
-    codec_h26x::inspect_sei_with(ebsp, &[], |b, kind| {
+    codec_h26x::inspect_sei_with(ebsp, &[], |b, message| {
+        let kind = message.kind;
         match kind {
             0 => {
                 timing = None;
@@ -185,21 +186,21 @@ pub(crate) fn inspect(ebsp: &[u8], sets: Option<&AvcParameterSets>) -> SyntaxTre
                 let Some(sps) = sets
                     .and_then(|sets| sets.sequences().find(|sps| sps.seq_parameter_set_id == id))
                 else {
-                    return Ok(false);
+                    return Ok(SeiRemainder::Opaque);
                 };
                 buffering_period(b, sps)?;
                 timing = Timing::from_sps(sps);
             }
             1 => {
                 let Some(layout) = timing else {
-                    return Ok(false);
+                    return Ok(SeiRemainder::Opaque);
                 };
                 pic_timing(b, layout)?;
             }
             6 => recovery_point(b)?,
-            _ => return Ok(false),
+            _ => return Ok(SeiRemainder::Opaque),
         }
-        Ok(true)
+        Ok(SeiRemainder::Extension)
     })
 }
 

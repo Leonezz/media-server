@@ -5,7 +5,8 @@ use analyzer_core::{
     MediaFrame, SnapshotVec, presentation::ActionKind,
 };
 use analyzer_playback::{
-    AudioDecoder, AudioPurpose, DecodeError, DecodeState, FrameError, VideoCursor, VideoProbes,
+    AudioDecoder, AudioPurpose, DecodeError, DecodeState, FrameError, PictureHashCheck,
+    VideoCursor, VideoProbes,
 };
 use serde_json::json;
 use yams_diagnostics::Diagnostic;
@@ -17,11 +18,70 @@ use crate::{
     selection::Clock,
 };
 
+enum Failure {
+    Decode,
+    Damaged,
+    AudioGap,
+    HashMismatch,
+    HashInvalid,
+}
+
+impl Failure {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Decode => "DECODE_FAILED",
+            Self::Damaged => "DECODE_DAMAGED",
+            Self::AudioGap => "DECODE_AUDIO_GAP",
+            Self::HashMismatch => "PICTURE_HASH_MISMATCH",
+            Self::HashInvalid => "PICTURE_HASH_INVALID",
+        }
+    }
+
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Decode | Self::Damaged | Self::AudioGap => "Incomplete decode",
+            Self::HashMismatch => "Decoded picture hash mismatch",
+            Self::HashInvalid => "Invalid decoded picture hash declaration",
+        }
+    }
+}
+
+fn verification(check: PictureHashCheck, f: &MediaFrame, out: &mut DecodeCoverage) -> Outcome {
+    let mut event = crate::video::decode::picture_hash(&check);
+    event["record"] = json!(f.id);
+    event["track"] = json!(f.track_id);
+    out.picture_hashes.push(event);
+    match check {
+        PictureHashCheck::Compared { .. } if check.is_verified() => Outcome::Ready,
+        PictureHashCheck::Compared { .. } => Outcome::Failed {
+            kind: Failure::HashMismatch,
+            stage: "picture_hash",
+            at: f.id,
+            reason: "picture_hash.mismatch",
+        },
+        PictureHashCheck::Invalid(error) => Outcome::Failed {
+            kind: Failure::HashInvalid,
+            stage: error.stage(),
+            at: error.frame_id(),
+            reason: error.diagnostic_or("picture_hash.invalid").code(),
+        },
+        PictureHashCheck::Incomplete(error) => {
+            Outcome::Unavailable(Availability::UnverifiedPictureHash, Some(*error))
+        }
+        PictureHashCheck::Limit(error) => {
+            Outcome::Unavailable(Availability::BudgetExceeded, Some(*error))
+        }
+        PictureHashCheck::Unsupported { .. } => {
+            Outcome::Unavailable(Availability::UnverifiedPictureHash, None)
+        }
+    }
+}
+
 enum Outcome {
     Ready,
     Unavailable(Availability, Option<FrameError>),
     Failed {
-        code: &'static str,
+        kind: Failure,
         stage: &'static str,
         at: FrameId,
         reason: &'static str,
@@ -36,7 +96,7 @@ fn failure(error: FrameError) -> Outcome {
         return Outcome::Unavailable(Availability::NotImplemented, Some(error));
     }
     Outcome::Failed {
-        code: "DECODE_FAILED",
+        kind: Failure::Decode,
         stage: error.stage(),
         at: error.frame_id(),
         reason: error.diagnostic_or("decode.failed").code(),
@@ -48,6 +108,7 @@ fn video(
     s: &AnalysisSession,
     f: &MediaFrame,
     probes: Option<VideoProbes>,
+    out: &mut DecodeCoverage,
 ) -> Outcome {
     let graph = s.presentation();
     let has_picture = graph
@@ -62,7 +123,7 @@ fn video(
             {
                 if f.is_corrupted || f.is_error_propagated {
                     return Outcome::Failed {
-                        code: "DECODE_DAMAGED",
+                        kind: Failure::Damaged,
                         stage: "picture",
                         at: f.id,
                         reason: "corrupted",
@@ -85,9 +146,12 @@ fn video(
         }
     }
     match cursor.decode_cancellable(s, f.id, || false) {
-        DecodeState::Ready(_) => Outcome::Ready,
+        DecodeState::Ready(frame) => match frame.picture_hash {
+            Some(check) => verification(check, f, out),
+            None => Outcome::Ready,
+        },
         DecodeState::CorruptedBestEffort { reason, .. } => Outcome::Failed {
-            code: "DECODE_DAMAGED",
+            kind: Failure::Damaged,
             stage: reason.stage(),
             at: reason.frame_id(),
             reason: reason.diagnostic_or("decode.damaged").code(),
@@ -99,7 +163,7 @@ fn video(
 fn audio(cursor: &mut impl AudioDecoder, s: &AnalysisSession, id: FrameId) -> Outcome {
     match cursor.decode_request(s, id, AudioPurpose::Verify, &mut || false) {
         Ok(pcm) if !pcm.gaps.is_empty() || pcm.samples.is_empty() => Outcome::Failed {
-            code: "DECODE_AUDIO_GAP",
+            kind: Failure::AudioGap,
             stage: "pcm",
             at: id,
             reason: "missing_samples",
@@ -146,7 +210,13 @@ pub(super) fn check(
         } else if f.kind == FrameKind::Audio {
             audio(&mut audio_cursor, s, f.id)
         } else {
-            video(&mut video_cursor, s, f, playback.video_probes(s, f.id))
+            video(
+                &mut video_cursor,
+                s,
+                f,
+                playback.video_probes(s, f.id),
+                &mut out,
+            )
         };
         match outcome {
             Outcome::Ready => out.checked += 1,
@@ -161,7 +231,7 @@ pub(super) fn check(
                 out.exceptions.push(event);
             }
             Outcome::Failed {
-                code,
+                kind,
                 stage,
                 at,
                 reason,
@@ -179,9 +249,9 @@ pub(super) fn check(
                 );
                 diagnostics.push(DiagnosticIssue {
                     id,
-                    code: code.into(),
+                    code: kind.code().into(),
                     severity: DiagnosticSeverity::Error,
-                    title: format!("Incomplete decode of record #{}", f.id.0),
+                    title: format!("{} of record #{}", kind.title(), f.id.0),
                     detail: format!("Record #{} at {stage} ({reason})", at.0),
                     frame_id: Some(f.id),
                     packet_id: f.packet_ids.first().copied(),

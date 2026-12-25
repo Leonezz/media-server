@@ -3,10 +3,11 @@ use analyzer_core::{
     model::{BlockRect, MotionVector, SampleRows},
 };
 use analyzer_playback::{
-    BlockMap, ChannelView, DecodeState, DecodedVideoFrame, regions::Displacement,
+    BlockMap, ChannelView, DecodeState, DecodedVideoFrame, PictureHashCheck, regions::Displacement,
 };
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use serde_json::{Value, json};
+use yams_diagnostics::Diagnostic;
 
 use super::{Operation, Request, Target};
 use crate::{InputArgs, ProbeError, output::Report};
@@ -32,6 +33,37 @@ pub(crate) fn decode(
     }
 }
 
+pub(crate) fn picture_hash(check: &PictureHashCheck) -> Value {
+    match check {
+        PictureHashCheck::Compared { method, .. } => {
+            let components = check
+                .components()
+                .map(|(c, ok)| (c.label().to_owned(), Value::Bool(ok)))
+                .collect::<serde_json::Map<_, _>>();
+            let status = if check.is_verified() {
+                "verified"
+            } else {
+                "mismatch"
+            };
+            json!({"method":method,"status":status,"components":components})
+        }
+        PictureHashCheck::Unsupported { hash_type } => {
+            json!({"status":"unsupported","hash_type":hash_type})
+        }
+        PictureHashCheck::Invalid(error) => {
+            json!({"status":"invalid","stage":error.stage(),"cause":error.diagnostic_or("picture_hash.invalid").code()})
+        }
+        PictureHashCheck::Incomplete(error) | PictureHashCheck::Limit(error) => {
+            let status = if matches!(check, PictureHashCheck::Limit(_)) {
+                "budget_exceeded"
+            } else {
+                "incomplete"
+            };
+            json!({"status":status,"stage":error.stage(),"cause":error.diagnostic_or("picture_hash.incomplete").code()})
+        }
+    }
+}
+
 pub(super) fn run(
     s: &AnalysisSession,
     target: Target,
@@ -50,13 +82,31 @@ pub(super) fn run(
         Operation::Refs => unreachable!("handled by reference index"),
     };
     let mut report = target.report(s, command);
-    let info = json!({"width":frame.width(),"height":frame.height(),"source_bit_depth":frame.source_bit_depth(),
+    let mut info = json!({"width":frame.width(),"height":frame.height(),"source_bit_depth":frame.source_bit_depth(),
         "preview_bit_depth":8,"layout":frame.layout(),"matrix":format!("{:?}",frame.matrix()),
         "color":{"coded":frame.color.coded(),"container":frame.color.container(),
             "effective":frame.color.effective(),"conflict":frame.color.conflicting(),"mapping":frame.color.mapping()},
         "pts_us":s.frame(target.record).and_then(|f|crate::selection::Clock::Pts.read(s,f)),
         "geometry":frame.blocks.as_ref().map(|b|b.picture_geometry())});
-    let allow_write = damage.is_none() || !strict;
+    if let Some(check) = &frame.picture_hash {
+        info["picture_hash"] = picture_hash(check);
+        if !check.is_verified() {
+            let code = match check {
+                PictureHashCheck::Compared { .. } => "picture_hash_mismatch",
+                PictureHashCheck::Unsupported { .. } => "picture_hash_unsupported",
+                PictureHashCheck::Invalid(_) => "picture_hash_invalid",
+                PictureHashCheck::Incomplete(_) => "picture_hash_incomplete",
+                PictureHashCheck::Limit(_) => "picture_hash_budget_exceeded",
+            };
+            report.partial(json!({"code":code,"record":target.record}));
+        }
+    }
+    let allow_write = !strict
+        || (damage.is_none()
+            && frame
+                .picture_hash
+                .as_ref()
+                .is_none_or(PictureHashCheck::is_verified));
     if let Some(reason) = damage {
         if !matches!(q.operation, Operation::Frame | Operation::Histogram) {
             return Err(reason.into());
