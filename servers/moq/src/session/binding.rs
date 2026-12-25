@@ -439,10 +439,10 @@ impl SessionBindings {
                             .center(err, "moq.dispatch_pending")
                     })?;
                 check_track(egress)?;
-                if need == SourceNeed::Live {
-                    egress
-                        .retain_source(&self.playback)
-                        .map_err(|err| Rejection::subscription(err, "moq.retain_source"))?;
+                if need == SourceNeed::Live
+                    && let Prepared::Existing(source) = resource
+                {
+                    egress.attach_source(source);
                 }
                 restrict_expiry(&mut egress.grant, &grant);
                 return Ok(egress);

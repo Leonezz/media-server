@@ -37,21 +37,32 @@ const MAX_DESCRIBE_RETRIES: usize = 4;
 pub(crate) enum SelectedPublication {
     Local(PublicationKey),
     Leased(Arc<SourceLease>),
+    /// Existing workers hold their own leases. A late miss can rebuild only
+    /// this live generation, never a retained or newly dialed publication.
+    ReuseLive(PublicationKey),
     Retained(PublicationKey),
 }
 
 impl SelectedPublication {
     fn key(&self) -> &PublicationKey {
         match self {
-            Self::Local(key) | Self::Retained(key) => key,
+            Self::Local(key) | Self::Retained(key) | Self::ReuseLive(key) => key,
             Self::Leased(source) => source.key(),
         }
     }
 
-    fn for_worker(&self) -> CmafPackagerResult<Option<Arc<SourceLease>>> {
+    fn for_worker(
+        &self,
+        manager: &CmafPackagerManager,
+        playback: &Playback,
+    ) -> CmafPackagerResult<Option<Arc<SourceLease>>> {
         match self {
             Self::Local(_) => Ok(None),
             Self::Leased(source) => Ok(Some(source.clone())),
+            Self::ReuseLive(key) => {
+                manager.check_start_capacity(&key.stream_id, Some(key))?;
+                Ok(playback.retain(key)?.map(Arc::new))
+            }
             Self::Retained(_) => Err(CmafPackagerError::NotFound),
         }
     }
@@ -162,32 +173,56 @@ impl CmafPackagerManager {
         self.registry().count()
     }
 
-    pub(crate) fn covers(
+    pub(crate) fn select_live(
         &self,
         intent: &PlayIntent,
         key: &PublicationKey,
         layers: &[String],
-    ) -> bool {
-        self.registry().covers(intent, key, layers)
+        playback: &Playback,
+    ) -> Result<SelectedPublication, StreamCenterError> {
+        {
+            let registry = self.registry();
+            let covered = registry.covered_windows(intent, key, layers);
+            if covered == layers.len().max(1)
+                || !registry.can_start_generation(
+                    &intent.stream,
+                    Some(key),
+                    self.config().max_packagers(),
+                )
+            {
+                // A full registry can still serve the available subset. No
+                // live interest is taken until a missing layer can start.
+                if covered == 0 {
+                    return Err(StreamCenterError::Busy);
+                }
+                return Ok(SelectedPublication::ReuseLive(key.clone()));
+            }
+        }
+        // Never call a provider under the registry lock. Commit checks the
+        // slot again after authorization and any intervening describe.
+        Ok(match playback.retain(key)? {
+            Some(source) => SelectedPublication::Leased(Arc::new(source)),
+            None => SelectedPublication::Local(key.clone()),
+        })
     }
 
     pub(crate) fn resolve_retained_manifest_layers(
         &self,
         intent: &PlayIntent,
+        expected: Option<&PublicationKey>,
         expand: bool,
     ) -> Option<(PublicationKey, Vec<String>)> {
-        self.registry().retained_layers(
-            &intent.stream,
-            intent.options.tracks(),
-            intent.options.preferred_layer(),
-            expand,
-        )
+        self.registry().retained_layers(intent, expected, expand)
     }
 
-    pub(crate) fn check_cold_capacity(&self, stream: &StreamIdentifier) -> CmafPackagerResult<()> {
+    pub(crate) fn check_start_capacity(
+        &self,
+        stream: &StreamIdentifier,
+        current: Option<&PublicationKey>,
+    ) -> CmafPackagerResult<()> {
         if !self
             .registry()
-            .can_start_generation(stream, self.config().max_packagers())
+            .can_start_generation(stream, current, self.config().max_packagers())
         {
             return Err(StreamCenterError::Busy.into());
         }
@@ -370,7 +405,7 @@ impl CmafPackagerManager {
             // Every new layer of this manifest uses the same reservation.
             // A concurrent winner never inherits the loser's lease.
             let source = match selection {
-                Some(selection) => selection.for_worker()?,
+                Some(selection) => selection.for_worker(self, playback)?,
                 None => None,
             };
             // No await between committing a slot and assigning its worker. Shutdown

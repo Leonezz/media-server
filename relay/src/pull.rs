@@ -80,7 +80,7 @@ impl Pull {
                 owner.acquire(center.publish(request)),
             )
             .await??;
-            attempt.bound(publication.id());
+            attempt.bound(publication.id(), Some(publication.observe_tracks()));
             let supports_feedback = matches!(
                 self.remote,
                 Source::Rtsp(_) | Source::Whep(..) | Source::Moq(_)
@@ -151,13 +151,6 @@ impl Pull {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FirstSample {
-    Missing,
-    Queued,
-    Confirmed,
-}
-
 async fn forward(
     first: SequencedMediaFrame,
     frames: &mut Receiver<SequencedMediaFrame>,
@@ -167,39 +160,16 @@ async fn forward(
     mut supports_feedback: bool,
 ) -> Result<(), RelayError> {
     let mut next = Some(first);
-    let mut codecs = publication.observe_codecs();
-    let mut first_audio = FirstSample::Missing;
-    let mut first_key = FirstSample::Missing;
     while let Some(item) = next {
         let sample = Attempt::sample(&item.frame);
-        let audio = item.frame.is_audio();
-        let key = item.frame.is_video_key_frame();
         media_by(attempt.deadline, "ingress", publication.send(item.frame)).await??;
         if sample {
             attempt.accepted();
-            if audio && first_audio == FirstSample::Missing {
-                first_audio = FirstSample::Queued;
-            }
-            if key && first_key == FirstSample::Missing {
-                first_key = FirstSample::Queued;
-            }
         }
         let next_frame = async {
             loop {
-                // Keep driving the sender and feedback while the center
-                // applies the first samples. No watch reads in steady state.
-                let audio = first_audio == FirstSample::Queued;
-                let video = first_key == FirstSample::Queued;
                 tokio::select! {
                     item = frames.next() => break Ok::<_, StreamCenterError>(item),
-                    observed = codecs.wait_for(|c| (audio && c.audio.is_some()) || (video && c.video.is_some())), if audio || video => {
-                        let observed = observed.ok_or(StreamCenterError::Closed)?;
-                        let confirmed_audio = audio && observed.audio.is_some();
-                        let confirmed_key = video && observed.video.is_some();
-                        if confirmed_audio { first_audio = FirstSample::Confirmed; }
-                        if confirmed_key { first_key = FirstSample::Confirmed; }
-                        attempt.confirm_tracks(confirmed_audio, confirmed_key);
-                    }
                     control = publication.recv_control(), if supports_feedback => {
                         match control {
                             Some(StreamControl::RequestKeyFrame | StreamControl::RequestLayerKeyFrame { .. }) => {

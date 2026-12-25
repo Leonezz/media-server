@@ -360,18 +360,24 @@ impl SessionFactory<'_> {
         }
         let stream_id = intent.stream;
 
-        let options = intent.options;
         let sdp = req.offer_sdp.as_deref().map(Sdp::parse).transpose()?;
         let offer = sdp
             .as_ref()
             .map(|sdp| PreparedClientOffer::prepare(sdp, SessionRole::WhepPlay))
             .transpose()?;
-        if let Some(offer) = &offer {
-            offer.check_playback(
-                options.tracks().video(),
-                options.tracks().audio() && options.preferred_layer().is_none(),
-            )?;
-        }
+        let options = if let Some(offer) = &offer {
+            let caps = offer.playback_capabilities()?;
+            intent
+                .options
+                .negotiate(caps.audio, caps.video)
+                .map_err(|_| WebRtcProtoError::NoCompatibleWhepTracks {
+                    video: caps.video,
+                    audio: caps.audio,
+                })?
+                .options()
+        } else {
+            intent.options
+        };
         let (desc, source) = tokio::select! {
             biased;
             _ = grant.expired() => return Err(WebRtcServerError::Forbidden),

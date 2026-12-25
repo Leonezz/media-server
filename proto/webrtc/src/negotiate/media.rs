@@ -48,10 +48,6 @@ pub(super) fn direction(sdp: &Sdp, media: &SDPMediaDescription) -> MediaDirectio
         .unwrap_or_default()
 }
 
-pub(super) fn is_inactive(sdp: &Sdp, media: &SDPMediaDescription) -> bool {
-    matches!(direction(sdp, media), MediaDirection::Inactive)
-}
-
 pub(super) fn has_rtcp_rsize(media: &SDPMediaDescription) -> bool {
     media
         .attributes

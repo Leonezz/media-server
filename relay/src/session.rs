@@ -5,7 +5,7 @@ use futures::future::BoxFuture;
 use media_core::MediaFrame;
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
-    events::PublicationId,
+    events::{PublicationId, PublicationTracks},
 };
 use stream_types::EndpointInfo;
 use tokio::{
@@ -214,9 +214,7 @@ impl Attempt {
             s.publication = None;
             s.claiming = false;
             s.samples = 0;
-            s.playable_since = None;
-            s.audio_sample = false;
-            s.video_key = false;
+            s.tracks = None;
             s.retry_at = None;
         });
         Self {
@@ -243,12 +241,13 @@ impl Attempt {
         }
     }
 
-    pub(crate) fn bound(&mut self, id: PublicationId) {
+    pub(crate) fn bound(&mut self, id: PublicationId, tracks: Option<PublicationTracks>) {
         self.publication = Some(id);
         if let Some(status) = &self.status {
             status.send_modify(|s| {
                 s.claiming = false;
                 s.publication = Some(id);
+                s.tracks = tracks;
             });
         }
     }
@@ -265,16 +264,6 @@ impl Attempt {
 
     pub(crate) fn sample(frame: &MediaFrame) -> bool {
         matches!(frame, MediaFrame::Audio { .. } | MediaFrame::Video { .. })
-    }
-
-    pub(crate) fn confirm_tracks(&self, audio: bool, video_key: bool) {
-        if let Some(status) = &self.status {
-            status.send_modify(|s| {
-                s.audio_sample |= audio;
-                s.video_key |= video_key;
-                s.playable_since.get_or_insert_with(Instant::now);
-            });
-        }
     }
 
     pub(crate) fn accepted(&mut self) {

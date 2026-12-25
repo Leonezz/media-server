@@ -30,6 +30,9 @@ mod udp;
 use udp::UdpTracks;
 
 const TCP_READ_SCRATCH_LEN: usize = 16 * 1024;
+// FIN also means a client finished sending a pipeline and is awaiting replies.
+// Allow local lookups to finish, but bound all remaining source waits together.
+const HALF_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 const UDP_READ_SCRATCH_LEN: usize = 65536;
 const EGRESS_BATCH_CAP: usize = 1;
 
@@ -103,6 +106,7 @@ pub struct RtspSession<IO = TcpStream> {
     obs: RtspSessionObs,
     auth: AdmissionService,
     expires_at: Option<tokio::time::Instant>,
+    read_eof_deadline: Option<Instant>,
     control_failures: control::ControlFailures,
     keyframe_failures: FailureCount,
 }
@@ -134,6 +138,7 @@ where
             obs,
             auth,
             expires_at: None,
+            read_eof_deadline: None,
             control_failures: Default::default(),
             keyframe_failures: Default::default(),
         }
@@ -188,13 +193,8 @@ where
         let mut tcp_scratch = vec![0u8; TCP_READ_SCRATCH_LEN];
         let mut udp_scratch = vec![0u8; UDP_READ_SCRATCH_LEN];
         let mut egress_batch = Vec::with_capacity(EGRESS_BATCH_CAP);
-        match self
-            .event_loop(&mut tcp_scratch, &mut udp_scratch, &mut egress_batch)
+        self.event_loop(&mut tcp_scratch, &mut udp_scratch, &mut egress_batch)
             .await
-        {
-            Err(RtspServerError::GracefulExit) => Ok(()),
-            result => result,
-        }
     }
 
     async fn event_loop(
@@ -228,6 +228,16 @@ where
                 write_deadline = None;
             }
             let input = self.engine.partial_input();
+            if self.read_eof_deadline.is_some() && !resume_input {
+                if input.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated RTSP frame",
+                    )
+                    .into());
+                }
+                break;
+            }
             if input != partial_frame {
                 partial_frame = input;
                 frame_deadline = input.map(|_| now + std::time::Duration::from_secs(10));

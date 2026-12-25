@@ -49,7 +49,7 @@ pub(super) async fn select_publication(
         }
     };
     let select = async {
-        let miss = match ctx
+        let (miss, observed) = match ctx
             .playback
             .inspect(&ctx.stream_center, &intent.stream, layer)
             .await
@@ -57,35 +57,32 @@ pub(super) async fn select_publication(
             Ok(desc) => {
                 let key = desc.key();
                 let layers = layers_for(desc);
-                if ctx.cmaf_packager.covers(intent, &key, &layers) {
-                    return Ok((SelectedPublication::Retained(key), layers));
-                }
-                // Pin before expanding variants. Retirement may win between the
-                // describe and retain, but no worker has been committed yet.
-                match ctx.playback.retain(&key) {
-                    Ok(Some(source)) => {
-                        return Ok((SelectedPublication::Leased(Arc::new(source)), layers));
-                    }
-                    Ok(None) => return Ok((SelectedPublication::Local(key), layers)),
-                    Err(error @ StreamCenterError::PublicationChanged) => error,
+                match ctx
+                    .cmaf_packager
+                    .select_live(intent, &key, &layers, &ctx.playback)
+                {
+                    Ok(selection) => return Ok((selection, layers)),
+                    Err(error @ StreamCenterError::PublicationChanged) => (error, Some(key)),
                     Err(error) => return Err(error.into()),
                 }
             }
-            Err(error @ StreamCenterError::StreamNotFound(_)) => error,
+            Err(error @ StreamCenterError::StreamNotFound(_)) => (error, None),
             Err(error) => return Err(error.into()),
         };
 
-        // Retained EOS windows and exact assets never need a fresh source.
-        if let Some((key, layers)) = ctx
-            .cmaf_packager
-            .resolve_retained_manifest_layers(intent, expand)
+        // Once a live generation was observed, an older EOS window cannot
+        // stand in for it, even if the observed generation is now retiring.
+        if let Some((key, layers)) =
+            ctx.cmaf_packager
+                .resolve_retained_manifest_layers(intent, observed.as_ref(), expand)
         {
             return Ok((SelectedPublication::Retained(key), layers));
         }
         if !ctx.playback.is_mapped(&intent.stream) {
             return Err(miss.into());
         }
-        ctx.cmaf_packager.check_cold_capacity(&intent.stream)?;
+        ctx.cmaf_packager
+            .check_start_capacity(&intent.stream, None)?;
         let source = ctx
             .playback
             .acquire(&intent.stream, tracks)

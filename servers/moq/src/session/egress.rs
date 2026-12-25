@@ -1,6 +1,6 @@
 //! One StreamCenter subscription feeds the cache and every active track alias.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use moq_adapter::{
     codec_bridge::supports_audio_codec,
@@ -106,7 +106,7 @@ impl SubscriberTrack {
 pub(super) struct Egress {
     pub(super) grant: Grant,
     pub(super) subscription: Subscription,
-    source: Option<SourceLease>,
+    source: Option<Arc<SourceLease>>,
     packager: MoqEgressEngine,
     video_progress: VideoProgress,
     unsupported_audio: bool,
@@ -122,7 +122,7 @@ impl Egress {
         subscription: Subscription,
         moqt: &mut MoqtSessionEngine,
         grant: Grant,
-        source: Option<SourceLease>,
+        source: Option<Arc<SourceLease>>,
     ) -> StreamCenterResult<Self> {
         let mut out = Self {
             grant,
@@ -181,11 +181,22 @@ impl Egress {
 
     // FETCH may have bound the connection first, or the last live alias
     // may have been cancelled. Such a session can never choose a new source.
-    pub(super) fn retain_source(&mut self, playback: &Playback) -> StreamCenterResult<()> {
+    pub(super) fn live_source(
+        &self,
+        playback: &Playback,
+    ) -> StreamCenterResult<Option<Arc<SourceLease>>> {
         if !self.ended && self.source.is_none() && !self.has_live_alias() {
-            self.source = playback.retain(self.subscription.publication())?;
+            return Ok(playback
+                .retain(self.subscription.publication())?
+                .map(Arc::new));
         }
-        Ok(())
+        Ok(self.source.clone())
+    }
+
+    pub(super) fn attach_source(&mut self, source: Option<Arc<SourceLease>>) {
+        if !self.ended && self.source.is_none() {
+            self.source = source;
+        }
     }
 
     fn has_live_alias(&self) -> bool {

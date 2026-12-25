@@ -171,7 +171,7 @@ fn test_negotiate_whip_and_whep_answer_bundle_and_tcp_candidates() {
 
     let full_ans = negotiate_sdp(NegotiateParams {
         role: SessionRole::WhepPlay,
-        offer_sdp: SAMPLE_OFFER,
+        offer_sdp: &SAMPLE_OFFER.replace("a=sendonly", "a=recvonly"),
         local_ufrag: "srvUfrag",
         local_pwd: "srvPassword1234567890123",
         cert_fingerprint: fp,

@@ -40,6 +40,8 @@ use services_owner::ServiceTasks;
 mod demand;
 #[path = "common/live.rs"]
 mod live;
+#[path = "common/http.rs"]
+mod loopback;
 #[path = "relay_sessions/negotiation.rs"]
 mod negotiation;
 #[path = "relay_sessions/runtime.rs"]
