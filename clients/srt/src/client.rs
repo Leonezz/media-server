@@ -1,6 +1,7 @@
 //! SRT v1.5 pull and push client with `WireTap` redaction and MPEG-TS lineage.
 
 use std::{
+    collections::VecDeque,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -22,14 +23,16 @@ use srt_formats::{
     RedactedWrappedKeys, SeqNumber, SrtControlCif, SrtPacket,
 };
 use srt_proto::{
-    SRT_MAX_LIVE_PAYLOAD, SrtAction, SrtEstablishedInfo, SrtMode, SrtSessionConfig,
-    SrtSessionEngine, SrtState, SrtTargetUrl, SynCookieGenerator,
+    SRT_MAX_LIVE_PAYLOAD, SrtAction, SrtEstablishedInfo, SrtMode, SrtProtoError, SrtSessionConfig,
+    SrtSessionEngine, SrtState, SrtTargetUrl, SynCookieGenerator, csprng_initial_seq,
+    csprng_socket_id,
 };
 use tokio::{
     net::{UdpSocket, lookup_host},
     sync::mpsc,
 };
 use wire_codec::{ByteWriter, WireDecode, WireEncode};
+use yams_diagnostics::{DiagnosticReport, FailureCount};
 
 use crate::errors::{SrtClientError, SrtClientResult};
 
@@ -72,10 +75,18 @@ fn unix_secs() -> u64 {
         .as_secs()
 }
 
-fn random_u32_nonzero() -> u32 {
-    use std::hash::{BuildHasher, RandomState};
-    let val = (RandomState::new().hash_one(std::time::Instant::now()) as u32) & 0x7FFF_FFFF;
-    if val == 0 { 1 } else { val }
+fn is_recoverable_packet_error(err: &SrtProtoError) -> bool {
+    matches!(
+        err,
+        SrtProtoError::Unsecure
+            | SrtProtoError::BadSecret
+            | SrtProtoError::Crypto(_)
+            | SrtProtoError::Format(_)
+            | SrtProtoError::Wire(_)
+            | SrtProtoError::InvalidHandshake(_)
+            | SrtProtoError::BufferFull { .. }
+            | SrtProtoError::PayloadTooLarge { .. }
+    )
 }
 
 async fn resolve_target(host: &str, port: u16) -> SrtClientResult<SocketAddr> {
@@ -97,26 +108,29 @@ fn scrub_packet_for_tap(pkt: &SrtPacket, wants_keylog: bool) -> SrtPacket {
     let SrtPacket::Control(ctrl) = pkt else {
         return pkt.clone();
     };
-    let SrtControlCif::Handshake(hs) = &ctrl.cif else {
-        return pkt.clone();
-    };
-    let mut hs_clone = (**hs).clone();
-    for ext in &mut hs_clone.extensions {
-        match ext {
-            HsExtension::KmReq(KmPayload::Message(km))
-            | HsExtension::KmRsp(KmPayload::Message(km)) => {
-                km.salt = RedactedSalt([0u8; KM_SALT_LEN]);
-                km.wrapped_keys =
-                    RedactedWrappedKeys(Bytes::from(vec![0u8; km.wrapped_keys.0.len()]));
-            }
-            HsExtension::StreamId(_) => {
-                *ext = HsExtension::StreamId(RedactedStreamId("<redacted>".to_owned()));
-            }
-            _ => {}
+    let scrub_km = |km: &mut KmPayload| {
+        if let KmPayload::Message(msg) = km {
+            msg.salt = RedactedSalt([0u8; KM_SALT_LEN]);
+            msg.wrapped_keys =
+                RedactedWrappedKeys(Bytes::from(vec![0u8; msg.wrapped_keys.0.len()]));
         }
-    }
+    };
     let mut ctrl_clone = ctrl.clone();
-    ctrl_clone.cif = SrtControlCif::Handshake(Box::new(hs_clone));
+    match &mut ctrl_clone.cif {
+        SrtControlCif::Handshake(hs) => {
+            for ext in &mut hs.extensions {
+                match ext {
+                    HsExtension::KmReq(km) | HsExtension::KmRsp(km) => scrub_km(km),
+                    HsExtension::StreamId(_) => {
+                        *ext = HsExtension::StreamId(RedactedStreamId("<redacted>".to_owned()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        SrtControlCif::KmReq(km) | SrtControlCif::KmRsp(km) => scrub_km(km),
+        _ => return pkt.clone(),
+    }
     SrtPacket::Control(ctrl_clone)
 }
 
@@ -186,8 +200,8 @@ async fn establish_session<T: WireTap>(
     SrtEstablishedInfo,
 )> {
     let resolved = resolve_target(&target.host, target.port).await?;
-    let local_socket_id = random_u32_nonzero();
-    let initial_seq = SeqNumber::from_masked(random_u32_nonzero());
+    let local_socket_id = csprng_socket_id()?;
+    let initial_seq = csprng_initial_seq()?;
     let now = Instant::now();
 
     let (socket, peer_addr, mut engine) = match target.mode {
@@ -266,7 +280,15 @@ async fn establish_session<T: WireTap>(
                                     local_addr.ip(),
                                     0,
                                 );
-                                let _ = send_packet(&socket, peer, &rej, tap, tap_seq).await;
+                                if let Err(err) =
+                                    send_packet(&socket, peer, &rej, tap, tap_seq).await
+                                {
+                                    tracing::debug!(
+                                        operation = "srt_client.send_rejection",
+                                        code = err.reason_code_fallback(),
+                                        "failed to send SRT rejection packet"
+                                    );
+                                }
                                 return Err(SrtClientError::Rejected { reason });
                             }
                         }
@@ -435,16 +457,41 @@ impl<T: WireTap> SrtClient<T> {
         let mut delivery = DeliveryDriver::new(sink, session.delivery, false)?;
         let mut demux = MpegTsTapDemuxEngine::new(self.config.demux);
         let mut batch: Vec<SequencedMediaFrame> = Vec::with_capacity(16);
+        let mut pending_items: VecDeque<SequencedMediaFrame> = VecDeque::new();
         let mut video_announced = false;
         let mut buf = vec![0u8; 2048];
-        let mut deliveries = Vec::new();
+        let mut deliveries = VecDeque::new();
         let mut closed_clean = false;
+        let mut deferred_err: Option<SrtClientError> = None;
+        let mut packet_failures = FailureCount::default();
+        const MAX_BACKPRESSURE_DELIVERIES: usize = 64;
 
         let read_body = async {
             while !closed_clean {
+                // Offer any ready items without blocking before waiting on I/O or sink progress.
+                while let Some(front) = pending_items.front() {
+                    if !delivery.can_accept(front) {
+                        break;
+                    }
+                    let item = pending_items.pop_front().expect("checked front");
+                    delivery.offer(item)?;
+                }
+                if pending_items.is_empty()
+                    && let Some(err) = deferred_err.take()
+                {
+                    return Err(err);
+                }
+                let backpressured = !pending_items.is_empty();
+                let accept_udp = !backpressured || deliveries.len() < MAX_BACKPRESSURE_DELIVERIES;
                 let deadline = tokio::time::Instant::from_std(engine.next_deadline(Instant::now()));
+
                 tokio::select! {
-                    r = socket.recv_from(&mut buf) => {
+                    prog = delivery.progress(), if backpressured => {
+                        if prog? == DeliveryProgress::ConsumerClosed {
+                            return Ok(());
+                        }
+                    }
+                    r = socket.recv_from(&mut buf), if accept_udp => {
                         let (n, from) = r?;
                         if from != peer_addr {
                             continue;
@@ -454,13 +501,33 @@ impl<T: WireTap> SrtClient<T> {
                             continue;
                         };
                         emit_srt_tap(&mut self.tap, &mut tap_seq, now, TapDir::Rx, &pkt);
-                        for act in engine.on_packet(pkt, now)? {
-                            match act {
-                                SrtAction::SendPacket(p) => send_packet(&socket, peer_addr, &p, &mut self.tap, &mut tap_seq).await?,
-                                SrtAction::DeliverPayload(b) => deliveries.push(b),
-                                SrtAction::Closed(_) => closed_clean = true,
-                                SrtAction::Established(_) => {}
+                        match engine.on_packet(pkt, now) {
+                            Ok(acts) => {
+                                for act in acts {
+                                    match act {
+                                        SrtAction::SendPacket(p) => send_packet(&socket, peer_addr, &p, &mut self.tap, &mut tap_seq).await?,
+                                        SrtAction::DeliverPayload(b) => deliveries.push_back(b),
+                                        SrtAction::Closed(_) => closed_clean = true,
+                                        SrtAction::Established(_) => {}
+                                    }
+                                }
                             }
+                            Err(err) if is_recoverable_packet_error(&err) => {
+                                if let Some(count) = packet_failures.record()
+                                    && tracing::enabled!(tracing::Level::WARN)
+                                {
+                                    let report = DiagnosticReport::capture(&err);
+                                    tracing::warn!(
+                                        operation = "srt_client.on_packet",
+                                        count,
+                                        code = report.code(),
+                                        truncated = report.truncated(),
+                                        error = %report,
+                                        "dropped invalid SRT pull packet"
+                                    );
+                                }
+                            }
+                            Err(e) => return Err(SrtClientError::Proto(e)),
                         }
                     }
                     _ = tokio::time::sleep_until(deadline) => {
@@ -469,13 +536,13 @@ impl<T: WireTap> SrtClient<T> {
                                 for act in acts {
                                     match act {
                                         SrtAction::SendPacket(p) => send_packet(&socket, peer_addr, &p, &mut self.tap, &mut tap_seq).await?,
-                                        SrtAction::DeliverPayload(b) => deliveries.push(b),
+                                        SrtAction::DeliverPayload(b) => deliveries.push_back(b),
                                         SrtAction::Closed(_) => closed_clean = true,
                                         SrtAction::Established(_) => {}
                                     }
                                 }
                             }
-                            Err(srt_proto::SrtProtoError::Timeout) => {
+                            Err(SrtProtoError::Timeout) => {
                                 closed_clean = true;
                             }
                             Err(e) => return Err(SrtClientError::Proto(e)),
@@ -483,36 +550,54 @@ impl<T: WireTap> SrtClient<T> {
                     }
                 }
 
-                for payload in deliveries.drain(..) {
-                    let decoded = demux
-                        .push_bytes_with_sequencer(
-                            &payload,
-                            Instant::now(),
-                            &mut tap_seq,
-                            &mut self.tap,
-                            &mut batch,
-                        )
-                        .map_err(SrtClientError::from);
-                    if !video_announced && let Some(info) = demux.stream_info() {
-                        video_announced = true;
-                        delivery.set_video_track(info.video_codec.is_some());
-                    }
-                    let offered = async {
-                        for item in batch.drain(..) {
-                            while !delivery.can_accept(&item) {
-                                if delivery.progress().await? == DeliveryProgress::ConsumerClosed {
-                                    return Ok(false);
-                                }
-                            }
-                            delivery.offer(item)?;
+                // Demux pending payloads only when we aren't already stalled on sink capacity.
+                if pending_items.is_empty() {
+                    while let Some(payload) = deliveries.pop_front() {
+                        let decoded = demux
+                            .push_bytes_with_sequencer(
+                                &payload,
+                                Instant::now(),
+                                &mut tap_seq,
+                                &mut self.tap,
+                                &mut batch,
+                            )
+                            .map_err(SrtClientError::from);
+                        if !video_announced && let Some(info) = demux.stream_info() {
+                            video_announced = true;
+                            delivery.set_video_track(info.video_codec.is_some());
                         }
-                        Ok(true)
+                        if let Err(err) = decoded {
+                            deferred_err = Some(err);
+                        }
+                        for item in batch.drain(..) {
+                            if pending_items.is_empty() && delivery.can_accept(&item) {
+                                delivery.offer(item)?;
+                            } else {
+                                pending_items.push_back(item);
+                            }
+                        }
+                        if deferred_err.is_some() {
+                            if pending_items.is_empty() {
+                                return Err(deferred_err.take().expect("checked some"));
+                            }
+                            break;
+                        }
+                        if !pending_items.is_empty() {
+                            break;
+                        }
                     }
-                    .await;
-                    if !settle_delivery("srt.prefix", decoded, offered)? {
+                }
+            }
+            while let Some(item) = pending_items.pop_front() {
+                while !delivery.can_accept(&item) {
+                    if delivery.progress().await? == DeliveryProgress::ConsumerClosed {
                         return Ok(());
                     }
                 }
+                delivery.offer(item)?;
+            }
+            if let Some(err) = deferred_err.take() {
+                return Err(err);
             }
             Ok::<(), SrtClientError>(())
         };
@@ -520,8 +605,15 @@ impl<T: WireTap> SrtClient<T> {
         let upstream = session.until_stopped(&mut control_rx, read_body).await;
         if engine.state() != SrtState::Closed {
             for act in engine.close(Instant::now()) {
-                if let SrtAction::SendPacket(p) = act {
-                    let _ = send_packet(&socket, peer_addr, &p, &mut self.tap, &mut tap_seq).await;
+                if let SrtAction::SendPacket(p) = act
+                    && let Err(err) =
+                        send_packet(&socket, peer_addr, &p, &mut self.tap, &mut tap_seq).await
+                {
+                    tracing::debug!(
+                        operation = "srt_client.close_send",
+                        code = err.reason_code_fallback(),
+                        "failed to send SRT shutdown packet"
+                    );
                 }
             }
         }
@@ -630,21 +722,38 @@ impl SrtPushSession {
                     else {
                         continue;
                     };
-                    for act in self.engine.on_packet(pkt, Instant::now())? {
-                        match act {
-                            SrtAction::SendPacket(p) => {
-                                send_packet(
-                                    &self.socket,
-                                    self.peer_addr,
-                                    &p,
-                                    &mut self.tap,
-                                    &mut self.tap_seq,
-                                )
-                                .await?;
+                    match self.engine.on_packet(pkt, Instant::now()) {
+                        Ok(acts) => {
+                            for act in acts {
+                                match act {
+                                    SrtAction::SendPacket(p) => {
+                                        send_packet(
+                                            &self.socket,
+                                            self.peer_addr,
+                                            &p,
+                                            &mut self.tap,
+                                            &mut self.tap_seq,
+                                        )
+                                        .await?;
+                                    }
+                                    SrtAction::Closed(_) => return Err(SrtClientError::Closed),
+                                    _ => {}
+                                }
                             }
-                            SrtAction::Closed(_) => return Err(SrtClientError::Closed),
-                            _ => {}
                         }
+                        Err(err) if is_recoverable_packet_error(&err) => {
+                            if tracing::enabled!(tracing::Level::WARN) {
+                                let report = DiagnosticReport::capture(&err);
+                                tracing::warn!(
+                                    operation = "srt_client.push_on_packet",
+                                    code = report.code(),
+                                    truncated = report.truncated(),
+                                    error = %report,
+                                    "dropped invalid SRT push control packet"
+                                );
+                            }
+                        }
+                        Err(err) => return Err(SrtClientError::Proto(err)),
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -682,14 +791,31 @@ impl SrtPushSession {
                     let Ok(pkt) = SrtPacket::decode_exact(Bytes::copy_from_slice(&self.recv_buf[..n])) else {
                         continue;
                     };
-                    for act in self.engine.on_packet(pkt, Instant::now())? {
-                        match act {
-                            SrtAction::SendPacket(p) => {
-                                send_packet(&self.socket, self.peer_addr, &p, &mut self.tap, &mut self.tap_seq).await?;
+                    match self.engine.on_packet(pkt, Instant::now()) {
+                        Ok(acts) => {
+                            for act in acts {
+                                match act {
+                                    SrtAction::SendPacket(p) => {
+                                        send_packet(&self.socket, self.peer_addr, &p, &mut self.tap, &mut self.tap_seq).await?;
+                                    }
+                                    SrtAction::Closed(_) => return Ok(()),
+                                    _ => {}
+                                }
                             }
-                            SrtAction::Closed(_) => return Ok(()),
-                            _ => {}
                         }
+                        Err(err) if is_recoverable_packet_error(&err) => {
+                            if tracing::enabled!(tracing::Level::WARN) {
+                                let report = DiagnosticReport::capture(&err);
+                                tracing::warn!(
+                                    operation = "srt_client.pump_on_packet",
+                                    code = report.code(),
+                                    truncated = report.truncated(),
+                                    error = %report,
+                                    "dropped invalid SRT packet while draining send buffer"
+                                );
+                            }
+                        }
+                        Err(err) => return Err(SrtClientError::Proto(err)),
                     }
                 }
                 _ = tokio::time::sleep_until(sleep_to) => {
@@ -705,19 +831,77 @@ impl SrtPushSession {
     }
 
     pub async fn finish(mut self) -> SrtClientResult<()> {
-        let _ = self.pump_until_acked(Duration::from_millis(500)).await;
+        if let Err(err) = self.pump_until_acked(Duration::from_millis(500)).await
+            && tracing::enabled!(tracing::Level::DEBUG)
+        {
+            let report = DiagnosticReport::capture(&err);
+            tracing::debug!(
+                operation = "srt_client.finish_drain",
+                code = report.code(),
+                error = %report,
+                "SRT push drain ended with error"
+            );
+        }
         for act in self.engine.close(Instant::now()) {
-            if let SrtAction::SendPacket(p) = act {
-                let _ = send_packet(
+            if let SrtAction::SendPacket(p) = act
+                && let Err(err) = send_packet(
                     &self.socket,
                     self.peer_addr,
                     &p,
                     &mut self.tap,
                     &mut self.tap_seq,
                 )
-                .await;
+                .await
+            {
+                tracing::debug!(
+                    operation = "srt_client.finish_close",
+                    code = err.reason_code_fallback(),
+                    "failed to send SRT shutdown packet"
+                );
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use srt_formats::{
+        ControlPacketHeader, ControlType, KM_SIGNATURE, KeySpec, KmAuth, KmCipher, KmKeyLen,
+        KmMessage, SrtControlPacket,
+    };
+
+    #[test]
+    fn scrub_packet_for_tap_redacts_runtime_kmreq_and_kmrsp() {
+        let km = KmMessage {
+            sign: KM_SIGNATURE,
+            key_spec: KeySpec::Odd,
+            keki: 0,
+            cipher: KmCipher::AesCtr,
+            auth: KmAuth::None,
+            key_len: KmKeyLen::Aes128,
+            salt: RedactedSalt([0xAB; KM_SALT_LEN]),
+            wrapped_keys: RedactedWrappedKeys(Bytes::from(vec![0xCD; 24])),
+        };
+        for (subtype, cif) in [
+            (3u16, SrtControlCif::KmReq(KmPayload::Message(km.clone()))),
+            (4u16, SrtControlCif::KmRsp(KmPayload::Message(km))),
+        ] {
+            let pkt = SrtPacket::Control(SrtControlPacket {
+                header: ControlPacketHeader {
+                    control_type: ControlType::UserDefined,
+                    subtype,
+                    type_specific_info: 0,
+                    timestamp_us: 1,
+                    dst_socket_id: 2,
+                },
+                cif,
+            });
+            let scrubbed = scrub_packet_for_tap(&pkt, false);
+            let encoded = encode_packet(&scrubbed).unwrap();
+            assert!(!encoded.windows(4).any(|w| w == [0xAB; 4]));
+            assert!(!encoded.windows(4).any(|w| w == [0xCD; 4]));
+        }
     }
 }

@@ -19,6 +19,7 @@ client-utils = { workspace = true, default-features = false, features = ["media-
 media-core = { workspace = true }
 mpegts-adapter = { workspace = true }
 mpegts-client = { workspace = true, default-features = false }
+ring = { workspace = true }
 rist-formats = { workspace = true }
 rist-proto = { workspace = true }
 rtp-formats = { workspace = true }

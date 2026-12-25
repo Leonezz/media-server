@@ -6,10 +6,12 @@ pub mod url;
 
 pub use engine::{
     MP2T_PAYLOAD_TYPE, RistAction, RistNackMode, RistSessionConfig, RistSessionEngine,
+    rtp_timestamp_90khz,
 };
 pub use errors::{RistProtoError, RistProtoResult};
 pub use url::{
     DEFAULT_RIST_BUFFER_MS, DEFAULT_RIST_VIRT_DST_PORT, RistProfile, RistRole, RistTargetUrl,
+    normalize_rist_url,
 };
 
 #[cfg(test)]
@@ -248,5 +250,152 @@ mod tests {
             .unwrap();
         assert_eq!(acts.len(), 2);
         assert_eq!(tx.rexmit_packets, 2);
+    }
+
+    #[test]
+    fn rtcp_nack_ssrc_filter_bounded_oom_guard_pt_check_and_wrap_merge() {
+        use bytes::BytesMut;
+        use rist_formats::{MAX_RIST_NACK_RANGES, RistRangeNack, RistSeqRange, original_ssrc};
+        use rtp_formats::header::{PayloadType, RtpHeaderBuilder};
+        use wire_codec::{ByteWriter, WireEncode};
+
+        let t0 = Instant::now();
+        let mut tx = RistSessionEngine::new(
+            RistSessionConfig::new(RistProfile::Simple, 0x2222_0000),
+            0,
+            t0,
+        );
+        for i in 0..300u16 {
+            let _ = tx
+                .send_ts_payload(Bytes::from_static(b"pkt"), u32::from(i) * 1800, t0)
+                .unwrap();
+        }
+
+        // Mismatched media_ssrc must retransmit 0 packets.
+        let mut bad_ssrc = BytesMut::new();
+        RistRangeNack {
+            sender_ssrc: 0x9999_0000,
+            media_ssrc: 0xDEAD_BEE0,
+            ranges: vec![RistSeqRange {
+                start: 0,
+                additional: 10,
+            }],
+        }
+        .encode(&mut ByteWriter::new(&mut bad_ssrc))
+        .unwrap();
+        assert!(
+            tx.on_rtcp_datagram(bad_ssrc.freeze(), t0)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Huge overlapping ranges (256 * 65536 = 16M seqs if materialized!) must cap at 256 unique.
+        let mut huge = BytesMut::new();
+        RistRangeNack {
+            sender_ssrc: 0x9999_0000,
+            media_ssrc: original_ssrc(0x2222_0000),
+            ranges: vec![
+                RistSeqRange {
+                    start: 0,
+                    additional: u16::MAX,
+                };
+                MAX_RIST_NACK_RANGES
+            ],
+        }
+        .encode(&mut ByteWriter::new(&mut huge))
+        .unwrap();
+        let acts = tx.on_rtcp_datagram(huge.freeze(), t0).unwrap();
+        assert_eq!(acts.len(), 256);
+        assert_eq!(tx.rexmit_packets, 256);
+
+        // Non-MP2T payload type is rejected.
+        let mut rx = RistSessionEngine::new(
+            RistSessionConfig::new(RistProfile::Simple, 0x3333_0000),
+            0,
+            t0,
+        );
+        let bad_pt_pkt = RtpTrivialPacket::new(
+            RtpHeaderBuilder::new(PayloadType::try_from(96).unwrap())
+                .sequence_number(1)
+                .ssrc(0x1000_0000)
+                .build(),
+            Bytes::from_static(b"x"),
+        );
+        let mut rbuf = BytesMut::new();
+        bad_pt_pkt.encode(&mut ByteWriter::new(&mut rbuf)).unwrap();
+        assert!(rx.on_rtp_datagram(rbuf.freeze(), t0).is_err());
+
+        // Idle next_deadline skips 25ms NACK timer when no gaps exist.
+        assert!(rx.next_deadline(t0) >= t0 + Duration::from_millis(200));
+
+        // Wraparound across 65535 -> 0 merges into one contiguous Range NACK.
+        let mut rx_wrap = RistSessionEngine::new(
+            RistSessionConfig::new(RistProfile::Simple, 0x3333_0000),
+            65533,
+            t0,
+        );
+        let make_rtp = |seq: u16, ssrc: u32| -> Bytes {
+            let p = RtpTrivialPacket::new(
+                RtpHeaderBuilder::new(PayloadType::try_from(MP2T_PAYLOAD_TYPE).unwrap())
+                    .sequence_number(seq)
+                    .ssrc(ssrc)
+                    .build(),
+                Bytes::from_static(b"ts"),
+            );
+            let mut b = BytesMut::new();
+            p.encode(&mut ByteWriter::new(&mut b)).unwrap();
+            b.freeze()
+        };
+        let _ = rx_wrap
+            .on_rtp_datagram(make_rtp(65533, 0x1000_0000), t0)
+            .unwrap();
+        let wrap_acts = rx_wrap
+            .on_rtp_datagram(make_rtp(2, 0x1000_0000), t0)
+            .unwrap();
+        let nack_raw = wrap_acts
+            .into_iter()
+            .find_map(|a| match a {
+                RistAction::SendRtcp(b) => Some(b),
+                _ => None,
+            })
+            .expect("expected wraparound Range NACK");
+        // Verify merged range is start=65534, additional=3 (covering 65534, 65535, 0, 1).
+        let compound =
+            rtp_formats::rtcp::compound_packet::RtcpCompoundPacket::decode_exact_with_mode(
+                nack_raw,
+                rtp_formats::rtcp::compound_packet::RtcpValidationMode::ReducedSize,
+            )
+            .unwrap();
+        let app = compound
+            .packets()
+            .iter()
+            .find_map(|p| match p {
+                rtp_formats::rtcp::RtcpPacket::App(a) => Some(a),
+                _ => None,
+            })
+            .expect("expected APP packet");
+        assert_eq!(app.payload.len(), 8); // 4B media_ssrc + 1x 4B range
+        assert_eq!(u16::from_be_bytes([app.payload[4], app.payload[5]]), 65534);
+        assert_eq!(u16::from_be_bytes([app.payload[6], app.payload[7]]), 3);
+
+        // SSRC switch resets loss detector & sequencer cleanly.
+        let ssrc2_acts = rx_wrap
+            .on_rtp_datagram(make_rtp(10, 0x2000_0000), t0)
+            .unwrap();
+        assert!(
+            ssrc2_acts
+                .iter()
+                .any(|a| matches!(a, RistAction::DeliverTs(_)))
+        );
+
+        // rtp_timestamp_90khz uses exact i128 conversion without overflow.
+        assert_eq!(rtp_timestamp_90khz(1_000_000_000, 100), 90_100);
+        assert_eq!(
+            rtp_timestamp_90khz(-1_000_000_000, 100),
+            100u32.wrapping_sub(90_000)
+        );
+
+        // Unsupported multi-link weight parameter rejected explicitly.
+        assert!(RistTargetUrl::parse("rist://127.0.0.1:1968?weight=5").is_err());
     }
 }

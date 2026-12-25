@@ -50,15 +50,45 @@ impl fmt::Debug for SrtTargetUrl {
     }
 }
 
+/// Normalize SRT listener shorthand (`srt://:port`) and percent-encode any literal `#`
+/// inside the `streamid=` query value (including multiple `#` characters).
+pub fn normalize_srt_url(raw: &str) -> String {
+    let with_host = if let Some(rest) = raw.strip_prefix("srt://:") {
+        format!("srt://0.0.0.0:{rest}")
+    } else {
+        raw.to_owned()
+    };
+    let Some(q_start) = with_host.find('?') else {
+        return with_host;
+    };
+    let (prefix, query) = with_host.split_at(q_start + 1);
+    let mut out = String::with_capacity(with_host.len() + 8);
+    out.push_str(prefix);
+    let mut first = true;
+    for part in query.split('&') {
+        if !first {
+            out.push('&');
+        }
+        first = false;
+        if let Some(val) = part.strip_prefix("streamid=") {
+            out.push_str("streamid=");
+            for ch in val.chars() {
+                if ch == '#' {
+                    out.push_str("%23");
+                } else {
+                    out.push(ch);
+                }
+            }
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
+}
+
 impl SrtTargetUrl {
     pub fn parse(raw: &str) -> SrtProtoResult<Self> {
-        // Support `srt://:9000?...` listener shorthand and preserve literal `#!::` inside `streamid=...`.
-        let with_host = if let Some(rest) = raw.strip_prefix("srt://:") {
-            format!("srt://0.0.0.0:{rest}")
-        } else {
-            raw.to_owned()
-        };
-        let normalized = with_host.replace("streamid=#!::", "streamid=%23!::");
+        let normalized = normalize_srt_url(raw);
         let url =
             Url::parse(&normalized).map_err(|_| SrtProtoError::InvalidUrl("malformed URL"))?;
         if url.scheme() != "srt" {
@@ -77,7 +107,9 @@ impl SrtTargetUrl {
         let mut passphrase = None;
         let mut key_len = KmKeyLen::Aes128;
         let mut latency_ms = DEFAULT_SRT_LATENCY_MS;
+        let mut seen_latency = false;
         let mut timeout = Duration::from_millis(DEFAULT_SRT_TIMEOUT_MS);
+        let mut seen_timeout = false;
         let mut tlpktdrop = true;
         let mut seen = HashSet::new();
 
@@ -112,11 +144,19 @@ impl SrtTargetUrl {
                     key_len = KmKeyLen::from_bytes(bytes)?;
                 }
                 "latency" | "rcvlatency" | "peerlatency" => {
+                    if seen_latency {
+                        return Err(SrtProtoError::InvalidUrl("conflicting latency parameters"));
+                    }
+                    seen_latency = true;
                     latency_ms = v
                         .parse()
                         .map_err(|_| SrtProtoError::InvalidUrl("invalid latency"))?;
                 }
                 "timeout" | "connect_timeout" => {
+                    if seen_timeout {
+                        return Err(SrtProtoError::InvalidUrl("conflicting timeout parameters"));
+                    }
+                    seen_timeout = true;
                     let ms: u64 = v
                         .parse()
                         .map_err(|_| SrtProtoError::InvalidUrl("invalid timeout"))?;

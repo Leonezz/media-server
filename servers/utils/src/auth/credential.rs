@@ -19,6 +19,33 @@ pub enum AuthCredential {
 pub struct InvalidCredential;
 
 impl AuthCredential {
+    /// Build a typed HTTP Basic credential directly without round-tripping an Authorization header.
+    pub fn basic(username: &str, password: &str) -> Result<Self, InvalidCredential> {
+        if username.is_empty()
+            || username.contains(':')
+            || username.chars().any(char::is_control)
+            || password.chars().any(char::is_control)
+        {
+            return Err(InvalidCredential);
+        }
+        let encoded = STANDARD.encode(format!("{username}:{password}"));
+        Ok(Self::RawAuthorization(format!("Basic {encoded}")))
+    }
+
+    /// Build a typed Bearer credential directly after validating token syntax.
+    pub fn bearer(token: &str) -> Result<Self, InvalidCredential> {
+        let body = token.trim_end_matches('=');
+        if body.is_empty()
+            || token.contains(char::is_control)
+            || !body
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-._~+/".contains(&c))
+        {
+            return Err(InvalidCredential);
+        }
+        Ok(Self::Bearer(token.to_owned()))
+    }
+
     pub fn from_authorization_header(value: &str) -> Result<Self, InvalidCredential> {
         let (scheme, data) = value
             .trim_matches(' ')

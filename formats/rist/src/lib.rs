@@ -54,6 +54,10 @@ mod tests {
             checksum: Some(0x1234),
             key: Some(0xDEAD_BEEF),
             sequence_number: Some(99),
+            vsf_type: None,
+            vsf_subtype: None,
+            src_port: None,
+            dst_port: None,
             payload: Bytes::from_static(&[1, 2, 3, 4]),
         };
         let mut buf = BytesMut::new();
@@ -85,14 +89,39 @@ mod tests {
             checksum: None,
             key: None,
             sequence_number: None,
-            payload: Bytes::from_static(&[
-                0x00, 0x00, 0x00, 0x00, 0x13, 0x88, 0x07, 0xB0, 0x80, 0x21,
-            ]),
+            vsf_type: Some(0),
+            vsf_subtype: Some(0),
+            src_port: Some(5000),
+            dst_port: Some(1968),
+            payload: Bytes::from_static(&[0x80, 0x21]),
         };
         assert!(!vsf_red.is_keepalive());
         let (src, dst, body) = vsf_red.split_reduced_overhead().unwrap();
         assert_eq!((src, dst), (5000, 1968));
         assert_eq!(body.as_ref(), &[0x80, 0x21]);
+        let mut vsf_buf = BytesMut::new();
+        vsf_red.encode(&mut ByteWriter::new(&mut vsf_buf)).unwrap();
+        let vsf_bytes = vsf_buf.freeze();
+        let vsf_rep = GrePacket::inspect_bytes(vsf_bytes);
+        assert_eq!(vsf_rep.parsed.unwrap(), vsf_red);
+        assert_eq!(
+            vsf_rep
+                .tree
+                .find_by_path("reduced_overhead.src_port")
+                .unwrap()
+                .span
+                .byte_range(),
+            8..10
+        );
+        assert_eq!(
+            vsf_rep
+                .tree
+                .find_by_path("payload")
+                .unwrap()
+                .span
+                .byte_range(),
+            12..14
+        );
 
         let legacy_ka = GrePacket::keepalive(Bytes::from_static(DEFAULT_KEEPALIVE_BODY));
         assert_eq!(legacy_ka.protocol_type, 0x88B5);
@@ -107,7 +136,11 @@ mod tests {
             checksum: None,
             key: None,
             sequence_number: None,
-            payload: Bytes::from_static(&[0x00, 0x00, 0x80, 0x00, 0x02, 0x00]),
+            vsf_type: Some(0),
+            vsf_subtype: Some(0x8000),
+            src_port: None,
+            dst_port: None,
+            payload: Bytes::from_static(&[0x02, 0x00]),
         };
         assert!(vsf_ka.is_keepalive());
         assert!(vsf_ka.split_reduced_overhead().is_none());
@@ -151,6 +184,75 @@ mod tests {
                 .span
                 .byte_range(),
             16..18
+        );
+    }
+
+    #[test]
+    fn rist_range_nack_honors_rtcp_padding_and_gre_ports() {
+        // V=2, P=1, subtype=0, PT=204, len_words=5 (20B body: 12B header fields + 4B range + 4B padding)
+        let padded = Bytes::from_static(&[
+            0xA0, 204, 0x00, 0x05, // common header + length_words = 5
+            0x11, 0x22, 0x33, 0x44, // sender_ssrc
+            b'R', b'I', b'S', b'T', // name
+            0x55, 0x66, 0x77, 0x88, // media_ssrc
+            0x00, 0x10, 0x00, 0x02, // range start=16, additional=2
+            0x00, 0x00, 0x00, 0x04, // 4 bytes padding
+        ]);
+        let rep = RistRangeNack::inspect_bytes(padded);
+        let parsed = rep.parsed.unwrap();
+        assert_eq!(parsed.ranges.len(), 1);
+        assert_eq!(parsed.ranges[0].start, 16);
+        assert_eq!(parsed.ranges[0].additional, 2);
+        assert_eq!(
+            rep.tree
+                .find_by_path("body.padding_bytes")
+                .unwrap()
+                .span
+                .byte_range(),
+            20..23
+        );
+        assert_eq!(
+            rep.tree
+                .find_by_path("body.padding_len")
+                .unwrap()
+                .span
+                .byte_range(),
+            23..24
+        );
+
+        // Invalid padding length (0 or > body) must be rejected.
+        let bad_pad = Bytes::from_static(&[
+            0xA0, 204, 0x00, 0x04, 0x11, 0x22, 0x33, 0x44, b'R', b'I', b'S', b'T', 0x55, 0x66,
+            0x77, 0x88, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        assert!(matches!(
+            RistRangeNack::decode_exact(bad_pad),
+            Err(RistFormatError::InvalidRtcpApp(_))
+        ));
+
+        // 0x88B6 reduced-overhead GRE records src_port/dst_port directly and payload starts at RTP.
+        let gre = GrePacket::reduced_overhead(5000, 1968, &[0x80, 0x21, 0x00, 0x01]);
+        let mut buf = BytesMut::new();
+        gre.encode(&mut ByteWriter::new(&mut buf)).unwrap();
+        let gre_rep = GrePacket::inspect_bytes(buf.freeze());
+        assert_eq!(gre_rep.parsed.unwrap(), gre);
+        assert_eq!(
+            gre_rep
+                .tree
+                .find_by_path("reduced_overhead.src_port")
+                .unwrap()
+                .span
+                .byte_range(),
+            4..6
+        );
+        assert_eq!(
+            gre_rep
+                .tree
+                .find_by_path("payload")
+                .unwrap()
+                .span
+                .byte_range(),
+            8..12
         );
     }
 }

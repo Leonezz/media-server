@@ -36,6 +36,29 @@ fn scrub_bytes(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Generate a cryptographically random non-zero 32-bit SRT socket ID.
+pub fn csprng_socket_id() -> SrtProtoResult<u32> {
+    let rng = ring::rand::SystemRandom::new();
+    let mut buf = [0u8; 4];
+    loop {
+        ring::rand::SecureRandom::fill(&rng, &mut buf)
+            .map_err(|_| SrtProtoError::Crypto("failed to generate socket ID"))?;
+        let val = u32::from_be_bytes(buf);
+        if val != 0 {
+            return Ok(val);
+        }
+    }
+}
+
+/// Generate a cryptographically random 31-bit initial SRT packet sequence number.
+pub fn csprng_initial_seq() -> SrtProtoResult<SeqNumber> {
+    let rng = ring::rand::SystemRandom::new();
+    let mut buf = [0u8; 4];
+    ring::rand::SecureRandom::fill(&rng, &mut buf)
+        .map_err(|_| SrtProtoError::Crypto("failed to generate initial sequence number"))?;
+    Ok(SeqNumber::from_masked(u32::from_be_bytes(buf)))
+}
+
 /// Validated SRT passphrase (10..=79 UTF-8 bytes) with redacted `Debug` and scrub-on-drop.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Passphrase(Vec<u8>);
@@ -394,6 +417,103 @@ impl HaicryptContext {
             odd_sek,
             active_key,
         })
+    }
+
+    /// Install a post-handshake `KMREQ` key refresh into only the target Even/Odd SEK slot,
+    /// leaving the other slot intact so in-flight packets continue decrypting.
+    pub fn apply_km_refresh(
+        &mut self,
+        km: &KmMessage,
+        passphrase: &Passphrase,
+    ) -> SrtProtoResult<()> {
+        if km.cipher != self.cipher || km.key_len != self.key_len || km.auth != self.auth {
+            return Err(SrtProtoError::Crypto(
+                "KM refresh cipher or key length mismatch",
+            ));
+        }
+        if km.salt.0 != self.salt {
+            return Err(SrtProtoError::Crypto("KM refresh salt mismatch"));
+        }
+        let mut kek = derive_kek(passphrase, &km.salt.0, km.key_len);
+        let unwrapped = aes_kw_unwrap(&kek, &km.wrapped_keys.0);
+        scrub_bytes(&mut kek);
+        let mut raw = unwrapped?;
+        let kl = km.key_len.as_bytes();
+        match km.key_spec {
+            KeySpec::Even => {
+                if raw.len() != kl {
+                    scrub_bytes(&mut raw);
+                    return Err(SrtProtoError::Crypto("unexpected even SEK length"));
+                }
+                if let Some(mut old) = self.even_sek.replace(raw) {
+                    scrub_bytes(&mut old);
+                }
+                Ok(())
+            }
+            KeySpec::Odd => {
+                if raw.len() != kl {
+                    scrub_bytes(&mut raw);
+                    return Err(SrtProtoError::Crypto("unexpected odd SEK length"));
+                }
+                if let Some(mut old) = self.odd_sek.replace(raw) {
+                    scrub_bytes(&mut old);
+                }
+                Ok(())
+            }
+            KeySpec::InvalidOrBoth => {
+                if raw.len() != kl * 2 {
+                    scrub_bytes(&mut raw);
+                    return Err(SrtProtoError::Crypto("unexpected dual SEK length"));
+                }
+                let odd = raw.split_off(kl);
+                if let Some(mut old) = self.even_sek.replace(raw) {
+                    scrub_bytes(&mut old);
+                }
+                if let Some(mut old) = self.odd_sek.replace(odd) {
+                    scrub_bytes(&mut old);
+                }
+                Ok(())
+            }
+            KeySpec::Unencrypted => {
+                scrub_bytes(&mut raw);
+                Err(SrtProtoError::Crypto("KM key_spec cannot be unencrypted"))
+            }
+        }
+    }
+
+    pub fn cipher(&self) -> KmCipher {
+        self.cipher
+    }
+
+    pub fn auth(&self) -> KmAuth {
+        self.auth
+    }
+
+    /// Generate a fresh SEK for the inactive slot (Even <-> Odd) without discarding the active slot.
+    pub fn rotate_inactive_key(&mut self) -> SrtProtoResult<()> {
+        let mut sek = vec![0u8; self.key_len.as_bytes()];
+        let rng = ring::rand::SystemRandom::new();
+        ring::rand::SecureRandom::fill(&rng, &mut sek)
+            .map_err(|_| SrtProtoError::Crypto("failed to generate rotated SEK"))?;
+        match self.active_key {
+            KeySpec::Even => {
+                if let Some(mut old) = self.odd_sek.replace(sek) {
+                    scrub_bytes(&mut old);
+                }
+                self.active_key = KeySpec::Odd;
+            }
+            KeySpec::Odd => {
+                if let Some(mut old) = self.even_sek.replace(sek) {
+                    scrub_bytes(&mut old);
+                }
+                self.active_key = KeySpec::Even;
+            }
+            _ => {
+                scrub_bytes(&mut sek);
+                return Err(SrtProtoError::Crypto("invalid active key slot"));
+            }
+        }
+        Ok(())
     }
 
     fn key_for(&self, key_spec: KeySpec) -> SrtProtoResult<&[u8]> {

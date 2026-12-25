@@ -55,7 +55,7 @@ impl SrtControlPacket {
     pub fn decode_wire<C: ByteCursor>(cursor: &mut C) -> SrtFormatResult<Self> {
         let header = cursor.scope(Self::F.header, ControlPacketHeader::decode_wire)?;
         let cif = cursor.scope(Self::F.cif, |c| {
-            SrtControlCif::decode_for(header.control_type, c)
+            SrtControlCif::decode_for(header.control_type, header.subtype, c)
         })?;
         Ok(Self { header, cif })
     }

@@ -1,6 +1,7 @@
 //! Pure Sans-I/O SRT v1.5 session state machine (`Caller`, `Listener`, `Rendezvous`).
 
 use std::{
+    collections::BTreeMap,
     net::IpAddr,
     time::{Duration, Instant},
 };
@@ -12,7 +13,6 @@ use srt_formats::{
     KmPayload, MsgNumber, NakCif, PacketPosition, SRT_MAGIC_CODE, SeqNumber, SrtControlCif,
     SrtControlPacket, SrtDataPacket, SrtPacket, SrtRejectReason, hs_ext_flags, srt_flags,
 };
-use wire_codec::{WireDecode, WireEncode};
 
 use crate::{
     crypto::{HaicryptContext, Passphrase},
@@ -29,9 +29,13 @@ pub const SRT_MAX_LIVE_PAYLOAD: usize = 1316; // 7 * 188-byte TS packets
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1000);
 const FULL_ACK_INTERVAL: Duration = Duration::from_millis(10);
-const NAK_INTERVAL: Duration = Duration::from_millis(25);
+const DEFAULT_NAK_INTERVAL: Duration = Duration::from_millis(25);
 const HS_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_millis(5000);
+const MAX_REXMIT_PER_NAK: usize = 64;
+const MAX_INFLIGHT_ACKS: usize = 64;
+const DEFAULT_RTT_US: u32 = 100_000;
+const DEFAULT_RTT_VAR_US: u32 = 50_000;
 
 #[derive(Debug, Clone)]
 pub struct SrtSessionConfig {
@@ -116,6 +120,9 @@ pub struct SrtSessionEngine {
     remote_stream_id: Option<String>,
     crypto: Option<HaicryptContext>,
     km_initiated_by_peer: bool,
+    peer_km_confirmed: bool,
+    rdv_responded: bool,
+    rdv_is_initiator: bool,
     send_buf: SendBuffer,
     recv_buf: TsbpdReceiver,
     base_instant: Instant,
@@ -127,6 +134,10 @@ pub struct SrtSessionEngine {
     hs_attempts: u32,
     unacked_recv_packets: u32,
     last_acked_seq: SeqNumber,
+    inflight_acks: BTreeMap<u32, Instant>,
+    rtt_us: u32,
+    rtt_var_us: u32,
+    has_rtt_sample: bool,
 }
 
 impl SrtSessionEngine {
@@ -145,6 +156,9 @@ impl SrtSessionEngine {
             remote_stream_id: None,
             crypto: None,
             km_initiated_by_peer: false,
+            peer_km_confirmed: false,
+            rdv_responded: false,
+            rdv_is_initiator: false,
             send_buf: SendBuffer::new(cap),
             recv_buf: TsbpdReceiver::new(cap, latency, cfg.tlpktdrop, initial_seq),
             base_instant: now,
@@ -156,8 +170,43 @@ impl SrtSessionEngine {
             hs_attempts: 0,
             unacked_recv_packets: 0,
             last_acked_seq: initial_seq,
+            inflight_acks: BTreeMap::new(),
+            rtt_us: DEFAULT_RTT_US,
+            rtt_var_us: DEFAULT_RTT_VAR_US,
+            has_rtt_sample: false,
             cfg,
         }
+    }
+
+    pub fn rtt_us(&self) -> u32 {
+        self.rtt_us
+    }
+
+    pub fn rtt_var_us(&self) -> u32 {
+        self.rtt_var_us
+    }
+
+    fn nak_interval(&self) -> Duration {
+        if !self.has_rtt_sample {
+            return DEFAULT_NAK_INTERVAL;
+        }
+        let us = u64::from(self.rtt_us).saturating_add(4 * u64::from(self.rtt_var_us));
+        Duration::from_micros(us.clamp(20_000, 500_000))
+    }
+
+    fn rexmit_cooldown(&self) -> Duration {
+        if !self.has_rtt_sample {
+            return Duration::from_millis(10);
+        }
+        Duration::from_micros(u64::from(self.rtt_us / 2).clamp(10_000, 200_000))
+    }
+
+    fn has_unacked_recv(&self) -> bool {
+        self.unacked_recv_packets > 0 || self.recv_buf.next_ack_seq() != self.last_acked_seq
+    }
+
+    fn tlpktdrop_max_age(&self) -> Duration {
+        Duration::from_millis(u64::from(self.negotiated_latency_ms).max(40))
     }
 
     pub fn state(&self) -> SrtState {
@@ -186,6 +235,18 @@ impl SrtSessionEngine {
 
     pub fn send_buffer_len(&self) -> usize {
         self.send_buf.len()
+    }
+
+    pub fn send_buffer_free(&self) -> usize {
+        self.send_buf.capacity().saturating_sub(self.send_buf.len())
+    }
+
+    pub fn next_send_seq(&self) -> SeqNumber {
+        self.next_send_seq
+    }
+
+    pub fn next_msg_num(&self) -> MsgNumber {
+        self.next_msg_num
     }
 
     pub fn dropped_too_late(&self) -> u64 {
@@ -488,10 +549,19 @@ impl SrtSessionEngine {
         if self.state != SrtState::Connected {
             return Err(SrtProtoError::Closed);
         }
+        if payload.len() > SRT_MAX_LIVE_PAYLOAD {
+            return Err(SrtProtoError::PayloadTooLarge {
+                len: payload.len(),
+                limit: SRT_MAX_LIVE_PAYLOAD,
+            });
+        }
+        if self.send_buf.len() >= self.send_buf.capacity() {
+            return Err(SrtProtoError::BufferFull {
+                capacity: self.send_buf.capacity(),
+            });
+        }
         let seq = self.next_send_seq;
-        self.next_send_seq = seq.next();
         let msg = self.next_msg_num;
-        self.next_msg_num = msg.next_nonzero();
         let ts_us = self.timestamp_us(now);
 
         let base_hdr = DataPacketHeader {
@@ -506,7 +576,10 @@ impl SrtSessionEngine {
         };
         let (enc_flag, wire_payload) = match &self.crypto {
             Some(ctx) => {
-                let aad = base_hdr.encode_to_array();
+                // Preserve active KK bits in HaiCrypt AES-GCM AAD (`libsrt` v1.5.3+).
+                let aad = base_hdr
+                    .with_encryption_and_rexmit(ctx.active_key(), false)
+                    .encode_to_array();
                 ctx.encrypt(seq, &aad, &payload)?
             }
             None => (KeySpec::Unencrypted, payload),
@@ -517,9 +590,12 @@ impl SrtSessionEngine {
             msg,
             timestamp_us: ts_us,
             sent_at: now,
+            last_rexmit_at: None,
             encryption: enc_flag,
             payload: wire_payload.clone(),
         })?;
+        self.next_send_seq = seq.next();
+        self.next_msg_num = msg.next_nonzero();
         self.last_send_at = now;
         Ok(vec![SrtAction::SendPacket(SrtPacket::Data(
             SrtDataPacket {
@@ -529,12 +605,52 @@ impl SrtSessionEngine {
         ))])
     }
 
+    /// Initiate a post-handshake HaiCrypt key refresh (`KMREQ`) rotating the inactive Even/Odd slot.
+    pub fn initiate_key_refresh(&mut self, now: Instant) -> SrtProtoResult<Vec<SrtAction>> {
+        if self.state != SrtState::Connected {
+            return Err(SrtProtoError::Closed);
+        }
+        let (Some(pass), Some(ctx)) = (&self.cfg.passphrase, self.crypto.as_mut()) else {
+            return Err(SrtProtoError::Crypto("encryption not active"));
+        };
+        ctx.rotate_inactive_key()?;
+        let km = ctx.build_km_message(pass)?;
+        self.last_send_at = now;
+        Ok(vec![SrtAction::SendPacket(SrtPacket::Control(
+            SrtControlPacket {
+                header: ControlPacketHeader {
+                    control_type: ControlType::UserDefined,
+                    subtype: 3,
+                    type_specific_info: 0,
+                    timestamp_us: self.timestamp_us(now),
+                    dst_socket_id: self.peer_socket_id,
+                },
+                cif: SrtControlCif::KmReq(KmPayload::Message(km)),
+            },
+        ))])
+    }
+
     /// Feed one decoded inbound SRT packet into the engine.
     pub fn on_packet(&mut self, pkt: SrtPacket, now: Instant) -> SrtProtoResult<Vec<SrtAction>> {
         if self.state == SrtState::Closed {
             return Ok(Vec::new());
         }
-        self.last_recv_at = now;
+        let dst_id = pkt.dst_socket_id();
+        let allow_zero_dst = self.state != SrtState::Connected
+            && matches!(
+                pkt,
+                SrtPacket::Control(ref c)
+                    if matches!(
+                        c.cif,
+                        SrtControlCif::Handshake(ref hs)
+                            if matches!(hs.handshake_type, HandshakeType::WaveAHand | HandshakeType::Induction)
+                                || (self.cfg.mode == SrtMode::Rendezvous
+                                    && hs.handshake_type == HandshakeType::Conclusion)
+                    )
+            );
+        if dst_id != self.cfg.local_socket_id && !(allow_zero_dst && dst_id == 0) {
+            return Ok(Vec::new());
+        }
         match pkt {
             SrtPacket::Control(ctrl) => self.on_control(ctrl, now),
             SrtPacket::Data(data) => self.on_data(data, now),
@@ -546,12 +662,17 @@ impl SrtSessionEngine {
         ctrl: SrtControlPacket,
         now: Instant,
     ) -> SrtProtoResult<Vec<SrtAction>> {
-        let subtype = ctrl.header.subtype;
-        let control_type = ctrl.header.control_type;
+        if !matches!(ctrl.cif, SrtControlCif::Handshake(_)) && self.state != SrtState::Connected {
+            return Ok(Vec::new());
+        }
         match ctrl.cif {
             SrtControlCif::Handshake(hs) => self.on_handshake(*hs, now),
-            SrtControlCif::KeepAlive => Ok(Vec::new()),
+            SrtControlCif::KeepAlive => {
+                self.last_recv_at = now;
+                Ok(Vec::new())
+            }
             SrtControlCif::Ack(ack) => {
+                self.last_recv_at = now;
                 self.send_buf.acknowledge(ack.last_ack_seq);
                 if !ack.is_light() && ctrl.header.type_specific_info != 0 {
                     self.last_send_at = now;
@@ -564,10 +685,33 @@ impl SrtSessionEngine {
                 }
                 Ok(Vec::new())
             }
-            SrtControlCif::AckAck => Ok(Vec::new()),
+            SrtControlCif::AckAck => {
+                self.last_recv_at = now;
+                let ack_id = ctrl.header.type_specific_info;
+                if let Some(sent_at) = self.inflight_acks.remove(&ack_id) {
+                    let sample_us = now
+                        .saturating_duration_since(sent_at)
+                        .as_micros()
+                        .min(10_000_000) as u32;
+                    if !self.has_rtt_sample {
+                        self.rtt_us = sample_us;
+                        self.rtt_var_us = sample_us / 2;
+                        self.has_rtt_sample = true;
+                    } else {
+                        let diff = self.rtt_us.abs_diff(sample_us);
+                        self.rtt_var_us =
+                            (self.rtt_var_us.saturating_mul(3).saturating_add(diff)) / 4;
+                        self.rtt_us = (self.rtt_us.saturating_mul(7).saturating_add(sample_us)) / 8;
+                    }
+                    self.inflight_acks.retain(|&id, _| id > ack_id);
+                }
+                Ok(Vec::new())
+            }
             SrtControlCif::Nak(nak) => {
+                self.last_recv_at = now;
+                let cooldown = self.rexmit_cooldown();
                 let mut actions = Vec::new();
-                for entry in nak.entries {
+                'entries: for entry in nak.entries {
                     let (start, end) = match entry {
                         srt_formats::NakEntry::Single(s) => (s, s),
                         srt_formats::NakEntry::Range { start, end } => (start, end),
@@ -578,22 +722,33 @@ impl SrtSessionEngine {
                     }
                     let mut seq = start;
                     loop {
-                        if let Some(bp) = self.send_buf.lookup(seq) {
-                            let hdr = DataPacketHeader {
-                                seq_number: bp.seq,
-                                position: PacketPosition::Solo,
-                                in_order: false,
-                                encryption: bp.encryption,
-                                retransmitted: true,
-                                msg_number: bp.msg,
-                                timestamp_us: bp.timestamp_us,
-                                dst_socket_id: self.peer_socket_id,
-                            };
-                            actions.push(SrtAction::SendPacket(SrtPacket::Data(SrtDataPacket {
-                                header: hdr,
-                                payload: bp.payload.clone(),
-                            })));
-                            self.last_send_at = now;
+                        if actions.len() >= MAX_REXMIT_PER_NAK {
+                            break 'entries;
+                        }
+                        if let Some(bp) = self.send_buf.lookup_mut(seq) {
+                            let eligible = bp
+                                .last_rexmit_at
+                                .is_none_or(|prev| now.saturating_duration_since(prev) >= cooldown);
+                            if eligible {
+                                bp.last_rexmit_at = Some(now);
+                                let hdr = DataPacketHeader {
+                                    seq_number: bp.seq,
+                                    position: PacketPosition::Solo,
+                                    in_order: false,
+                                    encryption: bp.encryption,
+                                    retransmitted: true,
+                                    msg_number: bp.msg,
+                                    timestamp_us: bp.timestamp_us,
+                                    dst_socket_id: self.peer_socket_id,
+                                };
+                                actions.push(SrtAction::SendPacket(SrtPacket::Data(
+                                    SrtDataPacket {
+                                        header: hdr,
+                                        payload: bp.payload.clone(),
+                                    },
+                                )));
+                                self.last_send_at = now;
+                            }
                         }
                         if seq == end {
                             break;
@@ -604,49 +759,30 @@ impl SrtSessionEngine {
                 Ok(actions)
             }
             SrtControlCif::DropReq(dr) => {
+                self.last_recv_at = now;
                 self.recv_buf.apply_drop_req(dr.first_seq, dr.last_seq);
                 Ok(Vec::new())
             }
             SrtControlCif::Shutdown => {
+                self.last_recv_at = now;
                 self.state = SrtState::Closed;
                 Ok(vec![SrtAction::Closed(None)])
             }
-            SrtControlCif::Raw(raw) if control_type == ControlType::UserDefined && subtype == 3 => {
-                // Post-handshake SRT_CMD_KMREQ (key refresh).
-                let km = KmPayload::decode_exact(raw.clone())?;
-                let reply_payload = match km {
-                    KmPayload::Message(msg) => {
-                        let Some(pass) = &self.cfg.passphrase else {
-                            let mut err_buf = bytes::BytesMut::with_capacity(4);
-                            let _ = KmPayload::Error(KmErrorCode::NoSecret)
-                                .encode(&mut wire_codec::ByteWriter::new(&mut err_buf));
-                            return Ok(vec![SrtAction::SendPacket(SrtPacket::Control(
-                                SrtControlPacket {
-                                    header: ControlPacketHeader {
-                                        control_type: ControlType::UserDefined,
-                                        subtype: 4,
-                                        type_specific_info: 0,
-                                        timestamp_us: self.timestamp_us(now),
-                                        dst_socket_id: self.peer_socket_id,
-                                    },
-                                    cif: SrtControlCif::Raw(err_buf.freeze()),
-                                },
-                            ))]);
-                        };
-                        match HaicryptContext::from_km_message(&msg, pass) {
-                            Ok(ctx) => {
-                                self.crypto = Some(ctx);
-                                raw
+            SrtControlCif::KmReq(km) => {
+                self.last_recv_at = now;
+                let reply_cif = match km {
+                    KmPayload::Message(msg) => match (&self.cfg.passphrase, self.crypto.as_mut()) {
+                        (None, _) => KmPayload::Error(KmErrorCode::NoSecret),
+                        (Some(pass), Some(ctx)) => match ctx.apply_km_refresh(&msg, pass) {
+                            Ok(()) => KmPayload::Message(msg),
+                            Err(SrtProtoError::BadSecret) => {
+                                KmPayload::Error(KmErrorCode::BadSecret)
                             }
-                            Err(_) => {
-                                let mut err_buf = bytes::BytesMut::with_capacity(4);
-                                let _ = KmPayload::Error(KmErrorCode::BadSecret)
-                                    .encode(&mut wire_codec::ByteWriter::new(&mut err_buf));
-                                err_buf.freeze()
-                            }
-                        }
-                    }
-                    KmPayload::Error(_) => raw,
+                            Err(_) => KmPayload::Error(KmErrorCode::BadCryptoMode),
+                        },
+                        (Some(_), None) => KmPayload::Error(KmErrorCode::BadCryptoMode),
+                    },
+                    KmPayload::Error(code) => KmPayload::Error(code),
                 };
                 self.last_send_at = now;
                 Ok(vec![SrtAction::SendPacket(SrtPacket::Control(
@@ -658,17 +794,167 @@ impl SrtSessionEngine {
                             timestamp_us: self.timestamp_us(now),
                             dst_socket_id: self.peer_socket_id,
                         },
-                        cif: SrtControlCif::Raw(reply_payload),
+                        cif: SrtControlCif::KmRsp(reply_cif),
                     },
                 ))])
             }
+            SrtControlCif::KmRsp(km) => {
+                self.last_recv_at = now;
+                if matches!(km, KmPayload::Error(_)) {
+                    return Err(SrtProtoError::Crypto("peer rejected KM refresh"));
+                }
+                Ok(Vec::new())
+            }
             SrtControlCif::PeerError(_)
             | SrtControlCif::CongestionWarning
-            | SrtControlCif::Raw(_) => Ok(Vec::new()),
+            | SrtControlCif::Raw(_) => {
+                self.last_recv_at = now;
+                Ok(Vec::new())
+            }
         }
     }
 
+    fn verify_peer_km_rsp(&mut self, hs: &HandshakeCif) -> SrtProtoResult<()> {
+        let Some(pass) = self.cfg.passphrase.clone() else {
+            if self.cfg.require_encryption {
+                self.crypto = None;
+                self.state = SrtState::Closed;
+                return Err(SrtProtoError::Unsecure);
+            }
+            return Ok(());
+        };
+        let Some(KmPayload::Message(km)) = hs.km_rsp() else {
+            if matches!(hs.km_rsp(), Some(KmPayload::Error(_))) {
+                self.crypto = None;
+                self.state = SrtState::Closed;
+                return Err(SrtProtoError::BadSecret);
+            }
+            self.crypto = None;
+            self.state = SrtState::Closed;
+            return Err(SrtProtoError::Unsecure);
+        };
+        if km.cipher != self.cfg.cipher || km.key_len != self.cfg.key_len {
+            self.crypto = None;
+            self.state = SrtState::Closed;
+            return Err(SrtProtoError::Unsecure);
+        }
+        let ctx = HaicryptContext::from_km_message(km, &pass).inspect_err(|_| {
+            self.crypto = None;
+            self.state = SrtState::Closed;
+        })?;
+        self.crypto = Some(ctx);
+        self.peer_km_confirmed = true;
+        Ok(())
+    }
+
+    fn respond_to_rdv_conclusion(
+        &mut self,
+        hs: &HandshakeCif,
+        now: Instant,
+    ) -> SrtProtoResult<Vec<SrtAction>> {
+        if hs.srt_socket_id == self.cfg.local_socket_id {
+            let rej = Self::build_rejection(
+                self.cfg.local_socket_id,
+                hs.srt_socket_id,
+                SrtRejectReason::RdvCookie,
+                self.cfg.local_ip,
+                self.timestamp_us(now),
+            );
+            self.state = SrtState::Closed;
+            return Ok(vec![
+                SrtAction::SendPacket(rej),
+                SrtAction::Closed(Some(SrtRejectReason::RdvCookie)),
+            ]);
+        }
+        self.peer_socket_id = hs.srt_socket_id;
+        let peer_seq = SeqNumber::from_masked(hs.initial_packet_seq);
+        self.recv_buf = TsbpdReceiver::new(
+            self.cfg.flow_window_pkts.max(64) as usize,
+            Duration::from_millis(u64::from(self.cfg.latency_ms)),
+            self.cfg.tlpktdrop,
+            peer_seq,
+        );
+        self.last_acked_seq = peer_seq;
+        if let Some(req) = hs.hs_req() {
+            self.negotiated_latency_ms = self
+                .cfg
+                .latency_ms
+                .max(req.recv_tsbpd_delay_ms)
+                .max(req.send_tsbpd_delay_ms);
+            self.recv_buf
+                .set_latency(Duration::from_millis(u64::from(self.negotiated_latency_ms)));
+        }
+        match hs.km_req() {
+            Some(KmPayload::Message(km)) => {
+                let Some(pass) = &self.cfg.passphrase else {
+                    let rej = Self::build_rejection(
+                        self.cfg.local_socket_id,
+                        hs.srt_socket_id,
+                        SrtRejectReason::BadSecret,
+                        self.cfg.local_ip,
+                        self.timestamp_us(now),
+                    );
+                    self.state = SrtState::Closed;
+                    return Ok(vec![
+                        SrtAction::SendPacket(rej),
+                        SrtAction::Closed(Some(SrtRejectReason::BadSecret)),
+                    ]);
+                };
+                match HaicryptContext::from_km_message(km, pass) {
+                    Ok(ctx) => {
+                        self.crypto = Some(ctx);
+                        self.km_initiated_by_peer = true;
+                        self.peer_km_confirmed = true;
+                    }
+                    Err(SrtProtoError::BadSecret) => {
+                        let rej = Self::build_rejection(
+                            self.cfg.local_socket_id,
+                            hs.srt_socket_id,
+                            SrtRejectReason::BadSecret,
+                            self.cfg.local_ip,
+                            self.timestamp_us(now),
+                        );
+                        self.state = SrtState::Closed;
+                        return Ok(vec![
+                            SrtAction::SendPacket(rej),
+                            SrtAction::Closed(Some(SrtRejectReason::BadSecret)),
+                        ]);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Some(KmPayload::Error(_)) => {
+                self.state = SrtState::Closed;
+                return Err(SrtProtoError::BadSecret);
+            }
+            None => {
+                if self.cfg.passphrase.is_some() || self.cfg.require_encryption {
+                    let rej = Self::build_rejection(
+                        self.cfg.local_socket_id,
+                        hs.srt_socket_id,
+                        SrtRejectReason::Unsecure,
+                        self.cfg.local_ip,
+                        self.timestamp_us(now),
+                    );
+                    self.state = SrtState::Closed;
+                    return Ok(vec![
+                        SrtAction::SendPacket(rej),
+                        SrtAction::Closed(Some(SrtRejectReason::Unsecure)),
+                    ]);
+                }
+            }
+        }
+        let rsp = self.build_conclusion_packet(HandshakeType::Conclusion, false, now)?;
+        self.rdv_responded = true;
+        self.rdv_is_initiator = false;
+        self.state = SrtState::ConclusionSent;
+        self.last_hs_sent_at = now;
+        self.last_send_at = now;
+        Ok(vec![SrtAction::SendPacket(rsp)])
+    }
+
     fn on_handshake(&mut self, hs: HandshakeCif, now: Instant) -> SrtProtoResult<Vec<SrtAction>> {
+        self.last_recv_at = now;
         if let HandshakeType::Rejection(reason) = hs.handshake_type {
             self.state = SrtState::Closed;
             return Ok(vec![SrtAction::Closed(Some(reason))]);
@@ -685,7 +971,10 @@ impl SrtSessionEngine {
                 self.last_send_at = now;
                 Ok(vec![SrtAction::SendPacket(concl)])
             }
-            SrtState::ConclusionSent if hs.handshake_type == HandshakeType::Conclusion => {
+            SrtState::ConclusionSent
+                if hs.handshake_type == HandshakeType::Conclusion
+                    && self.cfg.mode == SrtMode::Caller =>
+            {
                 self.peer_socket_id = hs.srt_socket_id;
                 let peer_seq = SeqNumber::from_masked(hs.initial_packet_seq);
                 self.recv_buf = TsbpdReceiver::new(
@@ -703,23 +992,7 @@ impl SrtSessionEngine {
                     self.recv_buf
                         .set_latency(Duration::from_millis(u64::from(self.negotiated_latency_ms)));
                 }
-                if let Some(km_ext) = hs.km_req().or_else(|| hs.km_rsp()) {
-                    match km_ext {
-                        KmPayload::Error(_) => {
-                            self.state = SrtState::Closed;
-                            return Err(SrtProtoError::BadSecret);
-                        }
-                        KmPayload::Message(km) => {
-                            if let Some(ref pass) = self.cfg.passphrase {
-                                self.crypto = Some(HaicryptContext::from_km_message(km, pass)?);
-                            }
-                        }
-                    }
-                }
-                if self.cfg.require_encryption && self.crypto.is_none() {
-                    self.state = SrtState::Closed;
-                    return Err(SrtProtoError::Unsecure);
-                }
+                self.verify_peer_km_rsp(&hs)?;
                 self.state = SrtState::Connected;
                 Ok(vec![SrtAction::Established(SrtEstablishedInfo {
                     peer_socket_id: self.peer_socket_id,
@@ -729,16 +1002,99 @@ impl SrtSessionEngine {
                 })])
             }
             SrtState::WaveAHandSent if hs.handshake_type == HandshakeType::WaveAHand => {
-                // Rendezvous tie-breaker: higher socket ID sends Conclusion first.
+                if hs.srt_socket_id == self.cfg.local_socket_id {
+                    let rej = Self::build_rejection(
+                        self.cfg.local_socket_id,
+                        hs.srt_socket_id,
+                        SrtRejectReason::RdvCookie,
+                        self.cfg.local_ip,
+                        self.timestamp_us(now),
+                    );
+                    self.state = SrtState::Closed;
+                    return Ok(vec![
+                        SrtAction::SendPacket(rej),
+                        SrtAction::Closed(Some(SrtRejectReason::RdvCookie)),
+                    ]);
+                }
                 self.peer_socket_id = hs.srt_socket_id;
-                let is_initiator = self.cfg.local_socket_id >= hs.srt_socket_id;
-                let concl =
-                    self.build_conclusion_packet(HandshakeType::Conclusion, is_initiator, now)?;
-                self.state = SrtState::ConclusionSent;
-                self.last_hs_sent_at = now;
-                Ok(vec![SrtAction::SendPacket(concl)])
+                if self.cfg.local_socket_id > hs.srt_socket_id {
+                    self.rdv_is_initiator = true;
+                    let concl =
+                        self.build_conclusion_packet(HandshakeType::Conclusion, true, now)?;
+                    self.state = SrtState::ConclusionSent;
+                    self.last_hs_sent_at = now;
+                    self.last_send_at = now;
+                    Ok(vec![SrtAction::SendPacket(concl)])
+                } else {
+                    // Responder waits for Initiator's Conclusion(HSREQ + KMREQ).
+                    self.rdv_is_initiator = false;
+                    Ok(Vec::new())
+                }
             }
-            SrtState::ConclusionSent if hs.handshake_type == HandshakeType::Agreement => {
+            SrtState::WaveAHandSent
+                if hs.handshake_type == HandshakeType::Conclusion
+                    && self.cfg.mode == SrtMode::Rendezvous =>
+            {
+                if hs.srt_socket_id < self.cfg.local_socket_id {
+                    return Ok(Vec::new());
+                }
+                self.respond_to_rdv_conclusion(&hs, now)
+            }
+            SrtState::ConclusionSent
+                if hs.handshake_type == HandshakeType::Conclusion
+                    && self.cfg.mode == SrtMode::Rendezvous =>
+            {
+                if self.rdv_is_initiator {
+                    self.peer_socket_id = hs.srt_socket_id;
+                    let peer_seq = SeqNumber::from_masked(hs.initial_packet_seq);
+                    self.recv_buf = TsbpdReceiver::new(
+                        self.cfg.flow_window_pkts.max(64) as usize,
+                        Duration::from_millis(u64::from(self.negotiated_latency_ms)),
+                        self.cfg.tlpktdrop,
+                        peer_seq,
+                    );
+                    self.last_acked_seq = peer_seq;
+                    if let Some(rsp) = hs.hs_rsp() {
+                        self.negotiated_latency_ms = self
+                            .negotiated_latency_ms
+                            .max(rsp.recv_tsbpd_delay_ms)
+                            .max(rsp.send_tsbpd_delay_ms);
+                        self.recv_buf.set_latency(Duration::from_millis(u64::from(
+                            self.negotiated_latency_ms,
+                        )));
+                    }
+                    self.verify_peer_km_rsp(&hs)?;
+                    let agreement = self.make_control(
+                        ControlType::Handshake,
+                        0,
+                        now,
+                        SrtControlCif::Handshake(Box::new(self.build_base_hs(
+                            HandshakeType::Agreement,
+                            5,
+                            0,
+                            0,
+                        ))),
+                    );
+                    self.state = SrtState::Connected;
+                    self.last_send_at = now;
+                    Ok(vec![
+                        SrtAction::SendPacket(agreement),
+                        SrtAction::Established(SrtEstablishedInfo {
+                            peer_socket_id: self.peer_socket_id,
+                            negotiated_latency_ms: self.negotiated_latency_ms,
+                            encrypted: self.crypto.is_some(),
+                            stream_id: self.remote_stream_id.clone(),
+                        }),
+                    ])
+                } else {
+                    self.respond_to_rdv_conclusion(&hs, now)
+                }
+            }
+            SrtState::ConclusionSent
+                if hs.handshake_type == HandshakeType::Agreement
+                    && self.cfg.mode == SrtMode::Rendezvous
+                    && self.rdv_responded =>
+            {
                 self.state = SrtState::Connected;
                 Ok(vec![SrtAction::Established(SrtEstablishedInfo {
                     peer_socket_id: self.peer_socket_id,
@@ -752,8 +1108,23 @@ impl SrtSessionEngine {
     }
 
     fn on_data(&mut self, data: SrtDataPacket, now: Instant) -> SrtProtoResult<Vec<SrtAction>> {
+        let mut newly_established = None;
         if self.state != SrtState::Connected {
-            return Ok(Vec::new());
+            if self.cfg.mode == SrtMode::Rendezvous
+                && self.state == SrtState::ConclusionSent
+                && self.rdv_responded
+                && data.header.dst_socket_id == self.cfg.local_socket_id
+            {
+                // Implicitly complete Rendezvous Responder on first valid Data packet.
+                newly_established = Some(SrtEstablishedInfo {
+                    peer_socket_id: self.peer_socket_id,
+                    negotiated_latency_ms: self.negotiated_latency_ms,
+                    encrypted: self.crypto.is_some(),
+                    stream_id: self.remote_stream_id.clone(),
+                });
+            } else {
+                return Ok(Vec::new());
+            }
         }
         let plain = match data.header.encryption {
             KeySpec::Unencrypted => {
@@ -764,18 +1135,24 @@ impl SrtSessionEngine {
             }
             key_spec => {
                 let ctx = self.crypto.as_ref().ok_or(SrtProtoError::BadSecret)?;
+                // Preserve KK bits in HaiCrypt AES-GCM AAD; clear only retransmitted bit.
                 let aad = data
                     .header
-                    .with_encryption_and_rexmit(KeySpec::Unencrypted, false)
+                    .with_encryption_and_rexmit(key_spec, false)
                     .encode_to_array();
                 ctx.decrypt(key_spec, data.header.seq_number, &aad, &data.payload)?
             }
         };
 
+        self.last_recv_at = now;
         let mut actions = Vec::new();
+        if let Some(info) = newly_established {
+            self.state = SrtState::Connected;
+            actions.push(SrtAction::Established(info));
+        }
         let immediate_naks =
             self.recv_buf
-                .insert(data.header.seq_number, data.header.timestamp_us, plain, now);
+                .insert(data.header.seq_number, data.header.timestamp_us, plain, now)?;
         if !immediate_naks.is_empty() {
             actions.push(SrtAction::SendPacket(self.make_control(
                 ControlType::Nak,
@@ -844,7 +1221,8 @@ impl SrtSessionEngine {
                         SrtState::InductionSent => self.build_induction_packet(now),
                         SrtState::WaveAHandSent => self.build_waveahand_packet(now),
                         SrtState::ConclusionSent => {
-                            self.build_conclusion_packet(HandshakeType::Conclusion, true, now)?
+                            let is_req = self.cfg.mode == SrtMode::Caller || self.rdv_is_initiator;
+                            self.build_conclusion_packet(HandshakeType::Conclusion, is_req, now)?
                         }
                         _ => unreachable!(),
                     };
@@ -857,26 +1235,33 @@ impl SrtSessionEngine {
                     actions.push(SrtAction::DeliverPayload(payload));
                 }
 
-                // Periodic full ACK.
-                if now.saturating_duration_since(self.last_full_ack_at) >= FULL_ACK_INTERVAL {
+                // Periodic full ACK only when unacked receive progress exists.
+                if self.has_unacked_recv()
+                    && now.saturating_duration_since(self.last_full_ack_at) >= FULL_ACK_INTERVAL
+                {
                     let ack_seq = self.recv_buf.next_ack_seq();
                     if ack_seq != self.last_acked_seq {
                         self.last_acked_seq = ack_seq;
                         self.unacked_recv_packets = 0;
                         let ack_id = self.ack_seq_no;
                         self.ack_seq_no = self.ack_seq_no.wrapping_add(1).max(1);
+                        if self.inflight_acks.len() >= MAX_INFLIGHT_ACKS {
+                            self.inflight_acks.pop_first();
+                        }
+                        self.inflight_acks.insert(ack_id, now);
                         actions.push(SrtAction::SendPacket(self.make_control(
                             ControlType::Ack,
                             ack_id,
                             now,
                             SrtControlCif::Ack(AckCif {
                                 last_ack_seq: ack_seq,
-                                rtt_us: Some(1_000),
-                                rtt_var_us: Some(500),
+                                rtt_us: Some(self.rtt_us),
+                                rtt_var_us: Some(self.rtt_var_us),
                                 avail_buf_pkts: Some(self.recv_buf.available_buffer_packets()),
                                 pkt_recv_rate_pps: Some(0),
                                 est_link_cap_pps: Some(0),
                                 recv_rate_bps: Some(0),
+                                extra_words: Vec::new(),
                             }),
                         )));
                         self.last_send_at = now;
@@ -884,11 +1269,12 @@ impl SrtSessionEngine {
                     self.last_full_ack_at = now;
                 }
 
-                // Periodic NAK.
+                // Periodic NAK driven by measured RTT.
+                let nak_interval = self.nak_interval();
                 if self.recv_buf.has_missing()
-                    && now.saturating_duration_since(self.last_nak_at) >= NAK_INTERVAL
+                    && now.saturating_duration_since(self.last_nak_at) >= nak_interval
                 {
-                    let entries = self.recv_buf.poll_periodic_naks(now, NAK_INTERVAL);
+                    let entries = self.recv_buf.poll_periodic_naks(now, nak_interval);
                     if !entries.is_empty() {
                         actions.push(SrtAction::SendPacket(self.make_control(
                             ControlType::Nak,
@@ -903,8 +1289,7 @@ impl SrtSessionEngine {
 
                 // Sender too-late packet drop (`DROPREQ`).
                 if self.cfg.tlpktdrop {
-                    let max_age =
-                        Duration::from_millis(u64::from(self.negotiated_latency_ms).max(40));
+                    let max_age = self.tlpktdrop_max_age();
                     if let Some((first_seq, last_seq)) = self.send_buf.expire_too_late(now, max_age)
                     {
                         actions.push(SrtAction::SendPacket(self.make_control(
@@ -944,11 +1329,17 @@ impl SrtSessionEngine {
                 (self.last_hs_sent_at + HS_RETRY_INTERVAL).min(idle)
             }
             SrtState::Connected => {
-                let mut d = idle
-                    .min(self.last_send_at + KEEPALIVE_INTERVAL)
-                    .min(self.last_full_ack_at + FULL_ACK_INTERVAL);
+                let mut d = idle.min(self.last_send_at + KEEPALIVE_INTERVAL);
+                if self.has_unacked_recv() {
+                    d = d.min(self.last_full_ack_at + FULL_ACK_INTERVAL);
+                }
                 if self.recv_buf.has_missing() {
-                    d = d.min(self.last_nak_at + NAK_INTERVAL);
+                    d = d.min(self.last_nak_at + self.nak_interval());
+                }
+                if self.cfg.tlpktdrop
+                    && let Some(oldest) = self.send_buf.oldest_sent_at()
+                {
+                    d = d.min((oldest + self.tlpktdrop_max_age()).max(now));
                 }
                 if let Some(tsbpd) = self.recv_buf.next_delivery_deadline() {
                     d = d.min(tsbpd.max(now));

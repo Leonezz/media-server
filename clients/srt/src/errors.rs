@@ -38,13 +38,21 @@ pub enum SrtClientError {
 
     #[error("SRT session closed")]
     Closed,
-
-    #[context]
-    #[error("SRT client operation failed")]
-    Context,
 }
 
 pub type SrtClientResult<T> = Result<T, SrtClientError>;
+
+impl SrtClientError {
+    pub fn reason_code_fallback(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "srt_client.io",
+            Self::InvalidTarget(_) => "srt_client.invalid_target",
+            Self::Rejected { .. } => "srt_client.rejected",
+            Self::Closed => "srt_client.closed",
+            _ => "srt_client.error",
+        }
+    }
+}
 
 impl Diagnostic for SrtClientError {
     fn diagnostic(&self) -> Option<Reason> {
@@ -59,7 +67,6 @@ impl Diagnostic for SrtClientError {
             Self::InvalidTarget(detail) => reason!("srt_client.invalid_target", detail),
             Self::Rejected { reason: r } => reason!("srt_client.rejected", code = r.to_wire()),
             Self::Closed => reason!("srt_client.closed"),
-            Self::Context(ref ctx) => return ctx.diagnostic(),
         })
     }
 }

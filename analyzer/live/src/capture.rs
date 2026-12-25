@@ -59,16 +59,10 @@ pub enum LiveUrlResolution {
 
 fn normalize_url_for_parse(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("srt://:") {
-        format!("srt://0.0.0.0:{rest}").replace("streamid=#!::", "streamid=%23!::")
-    } else if trimmed.starts_with("srt://") {
-        trimmed.replace("streamid=#!::", "streamid=%23!::")
-    } else if let Some(rest) = trimmed.strip_prefix("rist://@:") {
-        format!("rist://0.0.0.0:{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("rist://@") {
-        format!("rist://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("rist://:") {
-        format!("rist://0.0.0.0:{rest}")
+    if trimmed.starts_with("srt://") {
+        srt_proto::normalize_srt_url(trimmed)
+    } else if trimmed.starts_with("rist://") {
+        rist_proto::normalize_rist_url(trimmed).1
     } else {
         trimmed.to_owned()
     }

@@ -1,4 +1,6 @@
-//! TSBPD (Timestamp-Based Packet Delivery) receiver buffer with wrap handling, NAK, and TLPKTDROP.
+//! TSBPD (Timestamp-Based Packet Delivery) receiver buffer with monotonic `u64` extended
+//! sequence numbers, coalesced `DROPREQ` tombstones, byte budgets, SRT §4.6 drift tracing,
+//! and hard future delivery caps.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -6,7 +8,19 @@ use std::{
 };
 
 use bytes::Bytes;
-use srt_formats::{MAX_NAK_ENTRIES, NakEntry, SeqNumber};
+use srt_formats::{MAX_NAK_ENTRIES, NakEntry, SEQ_HALF, SEQ_MASK, SeqNumber};
+
+use crate::errors::{SrtProtoError, SrtProtoResult};
+
+const MAX_REORDER_DELAY: Duration = Duration::from_millis(500);
+const MAX_DRIFT_OFFSET_US: i64 = 250_000;
+const DRIFT_SAMPLE_CLAMP_US: i64 = 50_000;
+const DRIFT_STEP_CLAMP_US: i64 = 5_000;
+const DRIFT_MIN_SAMPLES: u32 = 1000;
+const DRIFT_MIN_WINDOW: Duration = Duration::from_secs(1);
+const DEFAULT_MAX_BYTES_MIN: usize = 64 * 1024;
+const DEFAULT_MAX_BYTES_MAX: usize = 32 * 1024 * 1024;
+const DEFAULT_BYTES_PER_PKT: usize = 1500;
 
 #[derive(Debug, Clone)]
 struct RecvEntry {
@@ -19,23 +33,37 @@ struct MissingState {
     last_nak_at: Option<Instant>,
 }
 
+#[derive(Debug)]
+struct TsAnchor {
+    base_wall: Instant,
+    last_raw_ts: u32,
+    last_rel_us: i64,
+    drift_offset_us: i64,
+    drift_window_start: Instant,
+    drift_sum_us: i64,
+    drift_count: u32,
+}
+
 /// Ordered TSBPD receive jitter buffer.
 ///
-/// Keyed by signed offset relative to `next_deliver_seq` so 31-bit sequence wraparound
-/// preserves strict delivery order without special-casing wrap boundaries.
+/// Keyed by monotonic `u64` extended sequence number so advancing `next_deliver_ext`
+/// never requires an `O(W)` rebuild of `packets` or `missing`.
 #[derive(Debug)]
 pub struct TsbpdReceiver {
     capacity: usize,
+    max_buffered_bytes: usize,
+    buffered_bytes: usize,
     latency: Duration,
     tlpktdrop: bool,
     initialized: bool,
+    next_deliver_ext: u64,
     next_deliver_seq: SeqNumber,
-    highest_seq: SeqNumber,
-    base_time: Option<(Instant, u64)>,
-    last_raw_ts: u32,
-    ts_wrap_count: u64,
-    packets: BTreeMap<i32, RecvEntry>,
-    missing: BTreeMap<i32, MissingState>,
+    highest_ext: Option<u64>,
+    ts_anchor: Option<TsAnchor>,
+    packets: BTreeMap<u64, RecvEntry>,
+    missing: BTreeMap<u64, MissingState>,
+    /// Disjoint coalesced inclusive `[start_ext, end_ext]` ranges skipped by `DROPREQ`.
+    dropped_ranges: BTreeMap<u64, u64>,
     pub dropped_too_late: u64,
     pub received_packets: u64,
     pub duplicate_packets: u64,
@@ -48,22 +76,33 @@ impl TsbpdReceiver {
         tlpktdrop: bool,
         initial_seq: SeqNumber,
     ) -> Self {
+        let cap = capacity.max(32);
+        let max_buffered_bytes = cap
+            .saturating_mul(DEFAULT_BYTES_PER_PKT)
+            .clamp(DEFAULT_MAX_BYTES_MIN, DEFAULT_MAX_BYTES_MAX);
         Self {
-            capacity: capacity.max(32),
+            capacity: cap,
+            max_buffered_bytes,
+            buffered_bytes: 0,
             latency,
             tlpktdrop,
             initialized: false,
+            next_deliver_ext: 0,
             next_deliver_seq: initial_seq,
-            highest_seq: initial_seq.prev(),
-            base_time: None,
-            last_raw_ts: 0,
-            ts_wrap_count: 0,
+            highest_ext: None,
+            ts_anchor: None,
             packets: BTreeMap::new(),
             missing: BTreeMap::new(),
+            dropped_ranges: BTreeMap::new(),
             dropped_too_late: 0,
             received_packets: 0,
             duplicate_packets: 0,
         }
+    }
+
+    pub fn with_max_buffered_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_buffered_bytes = max_bytes.max(1);
+        self
     }
 
     pub fn set_latency(&mut self, latency: Duration) {
@@ -74,56 +113,208 @@ impl TsbpdReceiver {
         self.latency
     }
 
-    pub fn next_ack_seq(&self) -> SeqNumber {
-        let mut cursor = self.next_deliver_seq;
-        while self
-            .packets
-            .contains_key(&cursor.diff(self.next_deliver_seq))
-        {
-            cursor = cursor.next();
+    pub fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes
+    }
+
+    pub fn buffered_packets(&self) -> usize {
+        self.packets.len()
+    }
+
+    pub fn next_deliver_seq(&self) -> SeqNumber {
+        self.next_deliver_seq
+    }
+
+    #[inline]
+    fn ext_to_seq(&self, ext: u64) -> SeqNumber {
+        let delta = ext.wrapping_sub(self.next_deliver_ext);
+        self.next_deliver_seq
+            .wrapping_add((delta & u64::from(SEQ_MASK)) as u32)
+    }
+
+    fn tombstone_end_covering(&self, ext: u64) -> Option<u64> {
+        self.dropped_ranges
+            .range(..=ext)
+            .next_back()
+            .and_then(|(_, &end)| (ext <= end).then_some(end))
+    }
+
+    fn is_dropped(&self, ext: u64) -> bool {
+        self.tombstone_end_covering(ext).is_some()
+    }
+
+    fn insert_tombstone(&mut self, mut start: u64, mut end: u64) {
+        if start > end {
+            return;
         }
-        cursor
+        // Merge with an interval starting at or before `start` that overlaps or touches `start`.
+        if let Some((&prev_s, &prev_e)) = self.dropped_ranges.range(..=start).next_back()
+            && prev_e.saturating_add(1) >= start
+        {
+            start = prev_s;
+            end = end.max(prev_e);
+            self.dropped_ranges.remove(&prev_s);
+        }
+        // Absorb any subsequent intervals overlapping or touching `end`.
+        let mut to_remove = Vec::new();
+        for (&ns, &ne) in self.dropped_ranges.range(start..=end.saturating_add(1)) {
+            end = end.max(ne);
+            to_remove.push(ns);
+        }
+        for k in to_remove {
+            self.dropped_ranges.remove(&k);
+        }
+        self.dropped_ranges.insert(start, end);
+    }
+
+    fn count_tombstoned_in(&self, start: u64, end_exclusive: u64) -> u64 {
+        if start >= end_exclusive {
+            return 0;
+        }
+        let mut total = 0u64;
+        if let Some((&_ps, &pe)) = self.dropped_ranges.range(..start).next_back()
+            && pe >= start
+        {
+            let hi = pe.min(end_exclusive - 1);
+            total = total.saturating_add(hi - start + 1);
+        }
+        for (&s, &e) in self.dropped_ranges.range(start..end_exclusive) {
+            let hi = e.min(end_exclusive - 1);
+            total = total.saturating_add(hi - s + 1);
+        }
+        total
+    }
+
+    fn prune_below(&mut self, new_next: u64) {
+        if new_next <= self.next_deliver_ext {
+            return;
+        }
+        let delta = new_next - self.next_deliver_ext;
+        self.next_deliver_seq = self
+            .next_deliver_seq
+            .wrapping_add((delta & u64::from(SEQ_MASK)) as u32);
+        self.next_deliver_ext = new_next;
+
+        // Evict buffered packets strictly below `new_next`.
+        while let Some((&k, _)) = self.packets.first_key_value() {
+            if k < new_next {
+                let (_, entry) = self.packets.pop_first().expect("checked first");
+                self.buffered_bytes = self.buffered_bytes.saturating_sub(entry.payload.len());
+            } else {
+                break;
+            }
+        }
+        // Evict missing entries strictly below `new_next`.
+        while let Some((&k, _)) = self.missing.first_key_value() {
+            if k < new_next {
+                self.missing.pop_first();
+            } else {
+                break;
+            }
+        }
+        // Trim or drop tombstone intervals strictly below `new_next`.
+        while let Some((&s, &e)) = self.dropped_ranges.first_key_value() {
+            if e < new_next {
+                self.dropped_ranges.pop_first();
+            } else if s < new_next {
+                self.dropped_ranges.pop_first();
+                self.dropped_ranges.insert(new_next, e);
+                break;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn skip_leading_tombstones(&mut self) {
+        while let Some(end) = self.tombstone_end_covering(self.next_deliver_ext) {
+            self.prune_below(end.saturating_add(1));
+        }
+    }
+
+    pub fn next_ack_seq(&self) -> SeqNumber {
+        let mut cursor = self.next_deliver_ext;
+        loop {
+            if let Some(end) = self.tombstone_end_covering(cursor) {
+                cursor = end.saturating_add(1);
+                continue;
+            }
+            if self.packets.contains_key(&cursor) {
+                cursor = cursor.saturating_add(1);
+                continue;
+            }
+            break;
+        }
+        self.ext_to_seq(cursor)
     }
 
     pub fn available_buffer_packets(&self) -> u32 {
         self.capacity.saturating_sub(self.packets.len()) as u32
     }
 
-    fn unwrap_ts_us(&mut self, raw_ts: u32) -> u64 {
-        if self.base_time.is_some() {
-            // Detect 32-bit unsigned microsecond wrap (~71.5 min).
-            let delta = raw_ts.wrapping_sub(self.last_raw_ts) as i32;
-            if delta > 0 && raw_ts < self.last_raw_ts {
-                self.ts_wrap_count += 1;
-            } else if delta < 0 && raw_ts > self.last_raw_ts {
-                // Slightly out-of-order packet from just before wrap.
-                return (self.ts_wrap_count.saturating_sub(1) << 32) | u64::from(raw_ts);
+    fn compute_delivery_at(&mut self, raw_ts_us: u32, now: Instant) -> Instant {
+        let anchor = self.ts_anchor.get_or_insert(TsAnchor {
+            base_wall: now,
+            last_raw_ts: raw_ts_us,
+            last_rel_us: 0,
+            drift_offset_us: 0,
+            drift_window_start: now,
+            drift_sum_us: 0,
+            drift_count: 0,
+        });
+        let step = raw_ts_us.wrapping_sub(anchor.last_raw_ts) as i32 as i64;
+        let rel_us = anchor.last_rel_us.saturating_add(step);
+        if step >= 0 {
+            anchor.last_raw_ts = raw_ts_us;
+            anchor.last_rel_us = rel_us;
+            let actual_elapsed_us = now
+                .saturating_duration_since(anchor.base_wall)
+                .as_micros()
+                .min(i64::MAX as u128) as i64;
+            let drift_sample = actual_elapsed_us
+                .saturating_sub(rel_us)
+                .saturating_sub(anchor.drift_offset_us);
+            anchor.drift_sum_us = anchor
+                .drift_sum_us
+                .saturating_add(drift_sample.clamp(-DRIFT_SAMPLE_CLAMP_US, DRIFT_SAMPLE_CLAMP_US));
+            anchor.drift_count = anchor.drift_count.saturating_add(1);
+            if anchor.drift_count >= DRIFT_MIN_SAMPLES
+                && now.saturating_duration_since(anchor.drift_window_start) >= DRIFT_MIN_WINDOW
+            {
+                let avg = anchor.drift_sum_us / i64::from(anchor.drift_count);
+                let step_adj = avg.clamp(-DRIFT_STEP_CLAMP_US, DRIFT_STEP_CLAMP_US);
+                anchor.drift_offset_us = anchor
+                    .drift_offset_us
+                    .saturating_add(step_adj)
+                    .clamp(-MAX_DRIFT_OFFSET_US, MAX_DRIFT_OFFSET_US);
+                anchor.drift_sum_us = 0;
+                anchor.drift_count = 0;
+                anchor.drift_window_start = now;
             }
         }
-        self.last_raw_ts = raw_ts;
-        (self.ts_wrap_count << 32) | u64::from(raw_ts)
+        let target_rel_us = rel_us.saturating_add(anchor.drift_offset_us);
+        let raw_delivery = if target_rel_us >= 0 {
+            anchor.base_wall + Duration::from_micros(target_rel_us as u64) + self.latency
+        } else {
+            let back = Duration::from_micros(target_rel_us.unsigned_abs());
+            anchor
+                .base_wall
+                .checked_sub(back)
+                .unwrap_or(anchor.base_wall)
+                + self.latency
+        };
+        let max_delivery = now
+            + self
+                .latency
+                .saturating_mul(2)
+                .saturating_add(MAX_REORDER_DELAY);
+        raw_delivery.min(max_delivery)
     }
 
-    /// Rebase relative keys whenever `next_deliver_seq` moves forward by `advance`.
-    fn advance_base(&mut self, advance: i32) {
-        if advance <= 0 {
-            return;
-        }
-        self.next_deliver_seq = self.next_deliver_seq.wrapping_add(advance as u32);
-        let old_packets = std::mem::take(&mut self.packets);
-        for (k, v) in old_packets {
-            let nk = k - advance;
-            if nk >= 0 {
-                self.packets.insert(nk, v);
-            }
-        }
-        let old_missing = std::mem::take(&mut self.missing);
-        for (k, v) in old_missing {
-            let nk = k - advance;
-            if nk >= 0 {
-                self.missing.insert(nk, v);
-            }
-        }
+    fn count_evicted_unacked(&self, start: u64, end_exclusive: u64) -> u64 {
+        let total = end_exclusive.saturating_sub(start);
+        let tombstoned = self.count_tombstoned_in(start, end_exclusive);
+        total.saturating_sub(tombstoned)
     }
 
     /// Insert one incoming data packet and return immediate NAK entries if a new gap opened.
@@ -133,66 +324,99 @@ impl TsbpdReceiver {
         raw_ts_us: u32,
         payload: Bytes,
         now: Instant,
-    ) -> Vec<NakEntry> {
+    ) -> SrtProtoResult<Vec<NakEntry>> {
         self.received_packets += 1;
         if !self.initialized {
             self.initialized = true;
-            // Anchor on first received packet if caller's initial_seq differed (e.g. mid-stream).
             if seq.is_before(self.next_deliver_seq)
                 || seq.diff(self.next_deliver_seq) > self.capacity as i32
             {
                 self.next_deliver_seq = seq;
+                self.next_deliver_ext = 0;
             }
-            self.highest_seq = self.next_deliver_seq.prev();
+            self.highest_ext = None;
         }
 
         let offset = seq.diff(self.next_deliver_seq);
         if offset < 0 {
             self.duplicate_packets += 1;
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        if offset as usize >= self.capacity {
-            // Avoid unbounded map growth under adversarial jumps.
-            return Vec::new();
-        }
-        if self.packets.contains_key(&offset) {
+        if offset > SEQ_HALF / 2 {
+            // Ignore implausible wraparound jump.
             self.duplicate_packets += 1;
-            return Vec::new();
+            return Ok(Vec::new());
+        }
+        let ext = self.next_deliver_ext + offset as u64;
+        if self.is_dropped(ext) || self.packets.contains_key(&ext) {
+            self.duplicate_packets += 1;
+            return Ok(Vec::new());
         }
 
-        let unwrapped = self.unwrap_ts_us(raw_ts_us);
-        let (base_wall, base_ts) = *self.base_time.get_or_insert((now, unwrapped));
-        let delivery_at = if unwrapped >= base_ts {
-            base_wall + Duration::from_micros(unwrapped - base_ts) + self.latency
-        } else {
-            let delta = Duration::from_micros(base_ts - unwrapped);
-            base_wall.checked_sub(delta).unwrap_or(base_wall) + self.latency
-        };
+        if payload.len() > self.max_buffered_bytes {
+            return Err(SrtProtoError::BufferFull {
+                capacity: self.capacity,
+            });
+        }
 
+        if offset as usize >= self.capacity {
+            if !self.tlpktdrop {
+                return Err(SrtProtoError::BufferFull {
+                    capacity: self.capacity,
+                });
+            }
+            let target_next = ext - (self.capacity as u64 - 1);
+            let dropped = self.count_evicted_unacked(self.next_deliver_ext, target_next);
+            self.dropped_too_late = self.dropped_too_late.saturating_add(dropped);
+            self.prune_below(target_next);
+        }
+
+        while self.buffered_bytes.saturating_add(payload.len()) > self.max_buffered_bytes {
+            if !self.tlpktdrop {
+                return Err(SrtProtoError::BufferFull {
+                    capacity: self.capacity,
+                });
+            }
+            let Some((&oldest_ext, _)) = self.packets.first_key_value() else {
+                break;
+            };
+            let new_next = oldest_ext.saturating_add(1);
+            let dropped = self.count_evicted_unacked(self.next_deliver_ext, new_next);
+            self.dropped_too_late = self.dropped_too_late.saturating_add(dropped);
+            self.prune_below(new_next);
+        }
+
+        let delivery_at = self.compute_delivery_at(raw_ts_us, now);
+        self.buffered_bytes = self.buffered_bytes.saturating_add(payload.len());
         self.packets.insert(
-            offset,
+            ext,
             RecvEntry {
                 delivery_at,
                 payload,
             },
         );
-        self.missing.remove(&offset);
+        self.missing.remove(&ext);
 
         let mut immediate_naks = Vec::new();
-        if seq.is_after(self.highest_seq) {
+        if self.highest_ext.is_none_or(|h| ext > h) {
+            let start_gap = self
+                .highest_ext
+                .map_or(self.next_deliver_ext, |h| h.saturating_add(1))
+                .max(self.next_deliver_ext);
             let mut gap_start = None;
             let mut gap_end = None;
-            let mut cursor = self.highest_seq.next();
-            while cursor != seq {
-                let g_off = cursor.diff(self.next_deliver_seq);
-                if g_off >= 0 && !self.packets.contains_key(&g_off) {
-                    self.missing.entry(g_off).or_insert(MissingState {
+            for g in (start_gap..ext).take(self.capacity) {
+                if self.packets.contains_key(&g) || self.is_dropped(g) {
+                    continue;
+                }
+                let seq_g = self.ext_to_seq(g);
+                if self.missing.len() < self.capacity {
+                    self.missing.entry(g).or_insert(MissingState {
                         last_nak_at: Some(now),
                     });
-                    gap_start.get_or_insert(cursor);
-                    gap_end = Some(cursor);
                 }
-                cursor = cursor.next();
+                gap_start.get_or_insert(seq_g);
+                gap_end = Some(seq_g);
             }
             if let (Some(s), Some(e)) = (gap_start, gap_end) {
                 if s == e {
@@ -201,51 +425,82 @@ impl TsbpdReceiver {
                     immediate_naks.push(NakEntry::Range { start: s, end: e });
                 }
             }
-            self.highest_seq = seq;
+            self.highest_ext = Some(ext);
         }
-        immediate_naks
+        Ok(immediate_naks)
     }
 
     /// Handle an incoming `DROPREQ` range `[first, last]` from the sender.
+    /// Supports ranges beyond `capacity` (up to `SEQ_HALF / 2`) using coalesced tombstones.
     pub fn apply_drop_req(&mut self, first: SeqNumber, last: SeqNumber) {
         if last.is_before(self.next_deliver_seq) {
             return;
         }
         let end_off = last.diff(self.next_deliver_seq);
-        if end_off < 0 || end_off as usize > self.capacity {
+        if !(0..=SEQ_HALF / 2).contains(&end_off) {
             return;
         }
         let start_off = first.diff(self.next_deliver_seq).max(0);
-        for off in start_off..=end_off {
-            if self.missing.remove(&off).is_some() {
-                self.dropped_too_late += 1;
+        if start_off > end_off {
+            return;
+        }
+        let start_ext = self.next_deliver_ext + start_off as u64;
+        let end_ext = self.next_deliver_ext + end_off as u64;
+
+        let mut removed_missing = Vec::new();
+        for (&k, _) in self.missing.range(start_ext..=end_ext) {
+            removed_missing.push(k);
+        }
+        for k in removed_missing {
+            self.missing.remove(&k);
+            self.dropped_too_late = self.dropped_too_late.saturating_add(1);
+        }
+
+        let mut removed_packets = Vec::new();
+        for (&k, _) in self.packets.range(start_ext..=end_ext) {
+            removed_packets.push(k);
+        }
+        for k in removed_packets {
+            if let Some(entry) = self.packets.remove(&k) {
+                self.buffered_bytes = self.buffered_bytes.saturating_sub(entry.payload.len());
+                self.dropped_too_late = self.dropped_too_late.saturating_add(1);
             }
         }
-        if start_off == 0 {
-            self.advance_base(end_off + 1);
+
+        if start_ext == self.next_deliver_ext {
+            self.prune_below(end_ext.saturating_add(1));
+            self.skip_leading_tombstones();
+            if self.highest_ext.is_none_or(|h| h < end_ext) {
+                self.highest_ext = Some(end_ext);
+            }
+        } else {
+            self.insert_tombstone(start_ext, end_ext);
         }
     }
 
     /// Drain all in-order packets whose TSBPD deadline has passed at `now`.
-    /// When `tlpktdrop` is enabled, skip missing gaps once the next received packet is due.
+    /// Skips `DROPREQ` tombstones and, when `tlpktdrop` is enabled, missing gaps once due.
     pub fn poll_deliver(&mut self, now: Instant) -> VecDeque<Bytes> {
         let mut out = VecDeque::new();
         loop {
-            if let Some(entry) = self.packets.get(&0) {
+            self.skip_leading_tombstones();
+            if let Some(entry) = self.packets.get(&self.next_deliver_ext) {
                 if now >= entry.delivery_at {
-                    let entry = self.packets.remove(&0).expect("present");
+                    let (_, entry) = self.packets.pop_first().expect("present");
+                    self.buffered_bytes = self.buffered_bytes.saturating_sub(entry.payload.len());
                     out.push_back(entry.payload);
-                    self.advance_base(1);
+                    self.prune_below(self.next_deliver_ext.saturating_add(1));
                     continue;
                 }
                 break;
             }
             if self.tlpktdrop
-                && let Some((&next_off, next_entry)) = self.packets.first_key_value()
+                && let Some((&next_ext, next_entry)) = self.packets.first_key_value()
                 && now >= next_entry.delivery_at
             {
-                self.dropped_too_late += next_off as u64;
-                self.advance_base(next_off);
+                let dropped = self.count_evicted_unacked(self.next_deliver_ext, next_ext);
+                self.dropped_too_late = self.dropped_too_late.saturating_add(dropped);
+                self.prune_below(next_ext);
                 continue;
             }
             break;
@@ -256,13 +511,19 @@ impl TsbpdReceiver {
     /// Collect missing sequences eligible for periodic NAK re-report.
     pub fn poll_periodic_naks(&mut self, now: Instant, min_interval: Duration) -> Vec<NakEntry> {
         let mut due = Vec::new();
-        for (&off, state) in &mut self.missing {
+        let next_ext = self.next_deliver_ext;
+        let next_seq = self.next_deliver_seq;
+        for (&ext, state) in &mut self.missing {
+            if ext < next_ext {
+                continue;
+            }
             let ready = state
                 .last_nak_at
                 .is_none_or(|prev| now.saturating_duration_since(prev) >= min_interval);
             if ready {
                 state.last_nak_at = Some(now);
-                due.push(self.next_deliver_seq.wrapping_add(off as u32));
+                let delta = ext - next_ext;
+                due.push(next_seq.wrapping_add((delta & u64::from(SEQ_MASK)) as u32));
             }
         }
         compact_nak_entries(&due)

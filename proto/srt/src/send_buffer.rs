@@ -16,6 +16,7 @@ pub struct BufferedPacket {
     pub msg: MsgNumber,
     pub timestamp_us: u32,
     pub sent_at: Instant,
+    pub last_rexmit_at: Option<Instant>,
     pub encryption: KeySpec,
     /// Wire-ready payload bytes (already encrypted when HaiCrypt is active).
     pub payload: Bytes,
@@ -81,6 +82,20 @@ impl SendBuffer {
         }
         let idx = offset as usize;
         self.queue.get(idx).filter(|p| p.seq == seq)
+    }
+
+    pub fn lookup_mut(&mut self, seq: SeqNumber) -> Option<&mut BufferedPacket> {
+        let first = self.queue.front()?.seq;
+        let offset = seq.diff(first);
+        if offset < 0 {
+            return None;
+        }
+        let idx = offset as usize;
+        self.queue.get_mut(idx).filter(|p| p.seq == seq)
+    }
+
+    pub fn oldest_sent_at(&self) -> Option<Instant> {
+        self.queue.front().map(|p| p.sent_at)
     }
 
     /// Drop packets older than `max_age` (too-late packet drop) and return `(first_seq, last_seq)`.

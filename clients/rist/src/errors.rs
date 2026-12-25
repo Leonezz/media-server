@@ -38,10 +38,6 @@ pub enum RistClientError {
 
     #[error("RIST session closed")]
     Closed,
-
-    #[context]
-    #[error("RIST client operation failed")]
-    Context,
 }
 
 pub type RistClientResult<T> = Result<T, RistClientError>;
@@ -59,7 +55,6 @@ impl Diagnostic for RistClientError {
             Self::Io(ref e) => reason!("rist_client.io", os_error = e.raw_os_error().unwrap_or(0)),
             Self::InvalidTarget(detail) => reason!("rist_client.invalid_target", detail),
             Self::Closed => reason!("rist_client.closed"),
-            Self::Context(ref ctx) => return ctx.diagnostic(),
         })
     }
 }

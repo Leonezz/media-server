@@ -268,8 +268,11 @@ fn validate(local: &StreamIdentifier, raw: &str) -> Result<Url, RelayError> {
         return Err(RelayError::InvalidEndpoint);
     }
     let normalized;
-    let to_parse = if raw.starts_with("srt://") && raw.contains("streamid=#!::") {
-        normalized = raw.replace("streamid=#!::", "streamid=%23!::");
+    let to_parse = if raw.starts_with("srt://") {
+        normalized = srt_proto::normalize_srt_url(raw);
+        normalized.as_str()
+    } else if raw.starts_with("rist://") {
+        normalized = rist_proto::normalize_rist_url(raw).1;
         normalized.as_str()
     } else {
         raw
@@ -328,8 +331,20 @@ impl Pull {
                 }
                 Source::Moq(MoqEndpoint::parse(remote, options)?)
             }
-            Protocol::Srt => Source::Srt(srt_proto::SrtTargetUrl::parse(remote)?),
-            Protocol::Rist => Source::Rist(rist_proto::RistTargetUrl::parse(remote)?),
+            Protocol::Srt => {
+                let target = srt_proto::SrtTargetUrl::parse(remote)?;
+                if target.mode == srt_proto::SrtMode::Listener {
+                    return Err(RelayError::InvalidOptions);
+                }
+                Source::Srt(target)
+            }
+            Protocol::Rist => {
+                let target = rist_proto::RistTargetUrl::parse(remote)?;
+                if target.role == rist_proto::RistRole::Listener {
+                    return Err(RelayError::InvalidOptions);
+                }
+                Source::Rist(target)
+            }
             Protocol::Cmaf | Protocol::Whip => return Err(RelayError::UnsupportedProtocol),
         };
         Ok(Self { remote, local })
@@ -401,8 +416,20 @@ impl Push {
             Protocol::MoqQuic | Protocol::MoqWt => {
                 Destination::Moq(MoqEndpoint::parse(remote, options)?)
             }
-            Protocol::Srt => Destination::Srt(srt_proto::SrtTargetUrl::parse(remote)?),
-            Protocol::Rist => Destination::Rist(rist_proto::RistTargetUrl::parse(remote)?),
+            Protocol::Srt => {
+                let target = srt_proto::SrtTargetUrl::parse(remote)?;
+                if target.mode == srt_proto::SrtMode::Listener {
+                    return Err(RelayError::InvalidOptions);
+                }
+                Destination::Srt(target)
+            }
+            Protocol::Rist => {
+                let target = rist_proto::RistTargetUrl::parse(remote)?;
+                if target.role == rist_proto::RistRole::Listener {
+                    return Err(RelayError::InvalidOptions);
+                }
+                Destination::Rist(target)
+            }
             Protocol::HttpFlv
             | Protocol::HttpFmp4
             | Protocol::Hls
@@ -598,5 +625,24 @@ mod tests {
             (pull.protocol(), push.protocol()),
             (Protocol::Rist, Protocol::Rist)
         );
+    }
+
+    #[test]
+    fn srt_and_rist_listener_modes_are_rejected_in_relay() {
+        for bad in [
+            "srt://0.0.0.0:9000?mode=listener&streamid=#!::r=live/test,m=publish",
+            "srt://127.0.0.1:9000?mode=listener",
+            "rist://@0.0.0.0:9002?profile=main",
+            "rist://127.0.0.1:9002?mode=listener&profile=simple",
+        ] {
+            assert!(
+                matches!(Pull::try_new(bad, id()), Err(RelayError::InvalidOptions)),
+                "Pull must reject listener URL: {bad}"
+            );
+            assert!(
+                matches!(Push::try_new(id(), bad), Err(RelayError::InvalidOptions)),
+                "Push must reject listener URL: {bad}"
+            );
+        }
     }
 }

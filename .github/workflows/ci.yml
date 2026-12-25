@@ -227,7 +227,13 @@ jobs:
           for package in httpflv-client httpfmp4-client mpegts-client cmaf-client hls-client dash-client webrtc-client srt-client rist-client; do
             cargo check --target-dir "$MIN_TARGET" -p "$package" --no-default-features
           done
-          for package in rtp-session webrtc-proto srt-proto rist-proto httpflv-client httpfmp4-client mpegts-client cmaf-client hls-client dash-client webrtc-client srt-client rist-client; do
+          check_deps srt-proto 'tokio|tokio-util|stream-center|media-core|server-utils|client-utils|analyzer-[a-z-]+'
+          cargo test --target-dir "$MIN_TARGET" -p srt-proto
+          # `rtp-formats` (tokio-util) and `rtp-session -> observability` (tokio) carry
+          # those crates transitively today; still forbid all higher-level dependencies.
+          check_deps rist-proto 'stream-center|media-core|server-utils|client-utils|analyzer-[a-z-]+'
+          cargo test --target-dir "$MIN_TARGET" -p rist-proto
+          for package in rtp-session webrtc-proto httpflv-client httpfmp4-client mpegts-client cmaf-client hls-client dash-client webrtc-client srt-client rist-client; do
             cargo check -p "$package"
           done
       - run: cargo check --workspace --all-targets

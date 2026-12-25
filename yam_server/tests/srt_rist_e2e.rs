@@ -30,7 +30,7 @@ use codec_common::{
 use media_core::MediaFrame;
 use mpegts_adapter::{MpegTsMuxConfig, MpegTsMuxer};
 use observability::ObservabilityHub;
-use rist_client::{RistClientConfig, RistPushSession};
+use rist_client::{RistClient, RistClientConfig, RistPushSession};
 use rist_proto::{RistProfile, RistTargetUrl};
 use rist_server::{PreparedRistServer, RistServerConfig, RistServerMode};
 use server_utils::auth::{
@@ -517,7 +517,7 @@ async fn srt_real_libsrt_push_and_pull_interop() {
             "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=request&latency=120{enc_q}"
         );
 
-        let ts_data = mux_sample_ts(20);
+        let ts_data = mux_sample_ts(120);
         let mut child = Command::new(bin)
             .args(["-q", "-a:no", "-c:1316", "file://con", &push_uri])
             .stdin(Stdio::piped())
@@ -527,13 +527,11 @@ async fn srt_real_libsrt_push_and_pull_interop() {
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let feed_task = tokio::spawn(async move {
-            for _ in 0..16 {
-                for chunk in ts_data.chunks(7 * 188) {
-                    if stdin.write_all(chunk).await.is_err() {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(12)).await;
+            for chunk in ts_data.chunks(7 * 188) {
+                if stdin.write_all(chunk).await.is_err() {
+                    return;
                 }
+                tokio::time::sleep(Duration::from_millis(12)).await;
             }
         });
 
@@ -990,8 +988,24 @@ async fn analyzer_live_captures_srt_and_rist_and_inspects_wire_trees() {
     let gre_pkt = session
         .packets
         .iter()
-        .find(|p| p.inspect_target == analyzer_inputs::targets::RIST_GRE)
-        .unwrap();
+        .find(|p| {
+            p.inspect_target == analyzer_inputs::targets::RIST_GRE
+                && analyzer_inputs::inspect::inspect_target_bytes(
+                    &session,
+                    p.inspect_target,
+                    "gre",
+                    analyzer_core::ByteBacking::StreamSlice {
+                        outer_range: p.byte_range.clone(),
+                        layer_range: p.byte_range.clone(),
+                    },
+                    None,
+                )
+                .is_ok_and(|v| {
+                    v.tree.find_by_path("reduced_overhead.src_port").is_some()
+                        || v.tree.find_by_path("vsf_header.vsf_type").is_some()
+                })
+        })
+        .expect("expected captured reduced-overhead RIST GRE packet");
     let view = analyzer_inputs::inspect::inspect_target_bytes(
         &session,
         gre_pkt.inspect_target,
@@ -1004,9 +1018,332 @@ async fn analyzer_live_captures_srt_and_rist_and_inspects_wire_trees() {
     )
     .unwrap();
     assert!(!view.tree.nodes.is_empty());
+    let src_port_node = view
+        .tree
+        .find_by_path("reduced_overhead.src_port")
+        .or_else(|| view.tree.find_by_path("vsf_header.vsf_type"))
+        .expect("expected parsed GRE port or VSF subheader node with no gap");
+    assert_eq!(src_port_node.span.byte_range().start, 4);
 
     feed2.abort();
     stop2.cancel();
     let _ = rist_task.await;
     let _ = c2_task.await;
+}
+
+#[tokio::test]
+async fn srt_rejects_resource_conflict_backlog_bidirectional_and_survives_spoofed_packet() {
+    let mut center = StreamCenter::new();
+    let stop = CancellationToken::new();
+    let c_stop = stop.clone();
+    let handle = center.handle();
+    let c_task = tokio::spawn(async move { center.run_until(c_stop.cancelled()).await });
+
+    let srv = PreparedSrtServer::bind(
+        SrtServerConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            max_sessions: 1,
+            latency_ms: 60,
+            idle_timeout: Duration::from_secs(3),
+            ..Default::default()
+        },
+        handle.clone(),
+        AdmissionService::local_development(),
+        None,
+    )
+    .await
+    .unwrap();
+    let port = srv.bound_port();
+    let srv_task = tokio::spawn(srv.run_until(stop.clone()));
+
+    // 1. Requesting a missing stream rejects with Resource BEFORE Conclusion success.
+    let missing_pull = SrtTargetUrl::parse(&format!(
+        "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/missing,m=request&timeout=1500"
+    ))
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let mut sink = TokioMpscMediaSink::new(tx);
+    let err = SrtClient::default()
+        .pull_target(missing_pull, &mut sink, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            srt_client::SrtClientError::Rejected {
+                reason: srt_formats::SrtRejectReason::Resource
+            }
+        ),
+        "expected Resource rejection for missing stream, got {err:?}"
+    );
+
+    // 2. Bidirectional streamid mode is rejected.
+    let bidi = SrtTargetUrl::parse(&format!(
+        "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/bidi,m=bidirectional&timeout=1500"
+    ))
+    .unwrap();
+    let err = SrtPushSession::connect(bidi, SrtClientConfig::default())
+        .await
+        .err()
+        .expect("expected rejection for bidirectional mode");
+    assert!(matches!(err, srt_client::SrtClientError::Rejected { .. }));
+
+    // 3. Partial credential u=alice without s= is rejected.
+    let partial_auth = SrtTargetUrl::parse(&format!(
+        "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/partial,m=publish,u=alice&timeout=1500"
+    ))
+    .unwrap();
+    let err = SrtPushSession::connect(partial_auth, SrtClientConfig::default())
+        .await
+        .err()
+        .expect("expected rejection for partial credential");
+    assert!(matches!(err, srt_client::SrtClientError::Rejected { .. }));
+
+    // 4. First publisher occupies max_sessions=1; second caller gets Backlog.
+    let pub_url = SrtTargetUrl::parse(&format!(
+        "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/one,m=publish&latency=60&timeout=2000"
+    ))
+    .unwrap();
+    let mut push1 = SrtPushSession::connect(pub_url.clone(), SrtClientConfig::default())
+        .await
+        .unwrap();
+    let frames = sample_frames(6);
+    push1.send_frame(&frames[0]).await.unwrap();
+
+    let push2_err = SrtPushSession::connect(pub_url, SrtClientConfig::default())
+        .await
+        .err()
+        .expect("expected Backlog rejection for 2nd session when max_sessions=1");
+    assert!(
+        matches!(
+            push2_err,
+            srt_client::SrtClientError::Rejected {
+                reason: srt_formats::SrtRejectReason::Backlog
+            }
+        ),
+        "expected Backlog rejection, got {push2_err:?}"
+    );
+
+    // 5. Spoofed UDP packet from a different source port must not kill push1.
+    let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let garbage = [0x00u8; 32];
+    attacker
+        .send_to(
+            &garbage,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for f in &frames[1..] {
+        push1.send_frame(f).await.unwrap();
+    }
+    push1
+        .pump_until_acked(Duration::from_millis(300))
+        .await
+        .unwrap();
+    push1.finish().await.unwrap();
+
+    // 6. Resource conflict on publish (while stream already published) returns Resource.
+    let srv2 = PreparedSrtServer::bind(
+        SrtServerConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            max_sessions: 4,
+            latency_ms: 60,
+            ..Default::default()
+        },
+        handle.clone(),
+        AdmissionService::local_development(),
+        None,
+    )
+    .await
+    .unwrap();
+    let port2 = srv2.bound_port();
+    let srv2_task = tokio::spawn(srv2.run_until(stop.clone()));
+    let conflict_url = SrtTargetUrl::parse(&format!(
+        "srt://127.0.0.1:{port2}?mode=caller&streamid=#!::r=live/dup,m=publish&latency=60&timeout=1500"
+    ))
+    .unwrap();
+    let first = SrtPushSession::connect(conflict_url.clone(), SrtClientConfig::default())
+        .await
+        .unwrap();
+    let dup_err = SrtPushSession::connect(conflict_url, SrtClientConfig::default())
+        .await
+        .err()
+        .expect("expected Resource rejection on duplicate publish");
+    assert!(
+        matches!(
+            dup_err,
+            srt_client::SrtClientError::Rejected {
+                reason: srt_formats::SrtRejectReason::Resource
+            }
+        ),
+        "expected Resource rejection, got {dup_err:?}"
+    );
+    first.finish().await.unwrap();
+
+    stop.cancel();
+    let _ = srv_task.await;
+    let _ = srv2_task.await;
+    let _ = c_task.await;
+}
+
+#[tokio::test]
+async fn rist_ingest_conflict_does_not_crash_server_and_egress_handles_multiple_peers() {
+    let mut center = StreamCenter::new();
+    let stop = CancellationToken::new();
+    let c_stop = stop.clone();
+    let handle = center.handle();
+    let c_task = tokio::spawn(async move { center.run_until(c_stop.cancelled()).await });
+
+    // Ingest server: 2nd peer pushing same app/stream must NOT crash PreparedRistServer!
+    let srv = PreparedRistServer::bind(
+        RistServerConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            profile: RistProfile::Main,
+            mode: RistServerMode::Ingest,
+            app: "live".into(),
+            stream: "rist_conflict".into(),
+            max_sessions: 4,
+            idle_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+        handle.clone(),
+        AdmissionService::local_development(),
+        None,
+    )
+    .await
+    .unwrap();
+    let ingest_addr = srv.local_addr();
+    let srv_task = tokio::spawn(srv.run_until(stop.clone()));
+
+    let target = RistTargetUrl::parse(&format!(
+        "rist://{ingest_addr}/live/rist_conflict?profile=1"
+    ))
+    .unwrap();
+    let mut p1 = RistPushSession::connect(target.clone(), RistClientConfig::default())
+        .await
+        .unwrap();
+    let mut p2 = RistPushSession::connect(target, RistClientConfig::default())
+        .await
+        .unwrap();
+    let frames = sample_frames(6);
+    p1.send_frame(&frames[0]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Conflicting 2nd sender hits center.publish conflict.
+    p2.send_frame(&frames[0]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !srv_task.is_finished(),
+        "RIST ingest server must not crash on single-session stream conflict"
+    );
+    for f in &frames[1..] {
+        p1.send_frame(f).await.unwrap();
+    }
+    p1.finish().await.unwrap();
+    p2.finish().await.unwrap();
+
+    // Egress server: garbage packet does not allocate; 2 concurrent peers both connect and receive.
+    let egress = PreparedRistServer::bind(
+        RistServerConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            profile: RistProfile::Main,
+            mode: RistServerMode::Egress,
+            app: "live".into(),
+            stream: "rist_multi".into(),
+            max_sessions: 2,
+            idle_timeout: Duration::from_secs(3),
+            ..Default::default()
+        },
+        handle.clone(),
+        AdmissionService::local_development(),
+        None,
+    )
+    .await
+    .unwrap();
+    let egress_addr = egress.local_addr();
+    let egress_task = tokio::spawn(egress.run_until(stop.clone()));
+
+    let bad_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    bad_udp
+        .send_to(b"not-a-gre-packet", egress_addr)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let pub_handle = handle
+        .publish(stream_center::events::PublishRequest::new(
+            stream_center::stream_source::PublishProtocol::RIST,
+            StreamIdentifier::new("live".into(), "rist_multi".into()).unwrap(),
+        ))
+        .await
+        .unwrap();
+    let f_vec = sample_frames(20);
+    let feed = tokio::spawn(async move {
+        for _ in 0..8 {
+            for f in &f_vec {
+                let _ = pub_handle.send(f.clone()).await;
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+        }
+        let _ = pub_handle.close().await;
+    });
+
+    let c1_stop = CancellationToken::new();
+    let c2_stop = CancellationToken::new();
+    let (ctrl1_tx, mut ctrl1_rx) = tokio::sync::mpsc::channel(4);
+    let (ctrl2_tx, mut ctrl2_rx) = tokio::sync::mpsc::channel(4);
+    let url = format!("rist://{egress_addr}?profile=1");
+    let u1 = url.clone();
+    let (tx1, _rx1) = mpsc::channel(128);
+    let (tx2, _rx2) = mpsc::channel(128);
+    let t1 = tokio::spawn(async move {
+        let mut s = TokioMpscMediaSink::new(tx1);
+        RistClient::default()
+            .pull(&u1, &mut s, Some(&mut ctrl1_rx))
+            .await
+    });
+    let t2 = tokio::spawn(async move {
+        let mut s = TokioMpscMediaSink::new(tx2);
+        RistClient::default()
+            .pull(&url, &mut s, Some(&mut ctrl2_rx))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let _ = ctrl1_tx.send(client_utils::sink::ClientControl::Stop).await;
+    let _ = ctrl2_tx.send(client_utils::sink::ClientControl::Stop).await;
+    c1_stop.cancel();
+    c2_stop.cancel();
+    let r1 = t1.await.unwrap().unwrap();
+    let r2 = t2.await.unwrap().unwrap();
+    assert!(r1.packets_received > 0 && r2.packets_received > 0);
+
+    // RistPushSession Listener mode enforces connect timeout cleanly.
+    let listener_url = RistTargetUrl::parse("rist://@127.0.0.1:0?profile=1").unwrap();
+    let cfg = RistClientConfig {
+        read_idle_timeout: Duration::from_millis(150),
+        ..Default::default()
+    };
+    let res = timeout(
+        Duration::from_secs(2),
+        RistPushSession::connect(listener_url, cfg),
+    )
+    .await
+    .expect("listener connect must time out instead of hanging");
+    assert!(matches!(
+        res,
+        Err(rist_client::RistClientError::Proto(
+            rist_proto::RistProtoError::Timeout
+        ))
+    ));
+
+    feed.abort();
+    stop.cancel();
+    let _ = srv_task.await;
+    let _ = egress_task.await;
+    let _ = c_task.await;
 }

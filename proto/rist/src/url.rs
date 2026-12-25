@@ -56,21 +56,22 @@ impl fmt::Debug for RistTargetUrl {
     }
 }
 
+/// Normalize RIST listener shorthand (`rist://@:`, `rist://@`, `rist://:`) for `Url::parse`.
+pub fn normalize_rist_url(raw: &str) -> (RistRole, String) {
+    if let Some(rest) = raw.strip_prefix("rist://@:") {
+        (RistRole::Listener, format!("rist://0.0.0.0:{rest}"))
+    } else if let Some(rest) = raw.strip_prefix("rist://@") {
+        (RistRole::Listener, format!("rist://{rest}"))
+    } else if let Some(rest) = raw.strip_prefix("rist://:") {
+        (RistRole::Listener, format!("rist://0.0.0.0:{rest}"))
+    } else {
+        (RistRole::Caller, raw.to_owned())
+    }
+}
+
 impl RistTargetUrl {
     pub fn parse(raw: &str) -> RistProtoResult<Self> {
-        let mut role = RistRole::Caller;
-        let normalized = if let Some(rest) = raw.strip_prefix("rist://@:") {
-            role = RistRole::Listener;
-            format!("rist://0.0.0.0:{rest}")
-        } else if let Some(rest) = raw.strip_prefix("rist://@") {
-            role = RistRole::Listener;
-            format!("rist://{rest}")
-        } else if let Some(rest) = raw.strip_prefix("rist://:") {
-            role = RistRole::Listener;
-            format!("rist://0.0.0.0:{rest}")
-        } else {
-            raw.to_owned()
-        };
+        let (mut role, normalized) = normalize_rist_url(raw);
 
         let url =
             Url::parse(&normalized).map_err(|_| RistProtoError::InvalidUrl("malformed URL"))?;
@@ -100,7 +101,7 @@ impl RistTargetUrl {
         let mut rtt_max_ms = None;
         let mut cname = None;
         let mut virt_dst_port = DEFAULT_RIST_VIRT_DST_PORT;
-        let mut weight = None;
+        let weight = None;
         let mut seen_virt_port = false;
         let mut seen = HashSet::new();
 
@@ -161,10 +162,9 @@ impl RistTargetUrl {
                     seen_virt_port = true;
                 }
                 "weight" => {
-                    weight = Some(
-                        v.parse()
-                            .map_err(|_| RistProtoError::InvalidUrl("invalid weight"))?,
-                    );
+                    return Err(RistProtoError::InvalidUrl(
+                        "multi-link weight parameter is not supported",
+                    ));
                 }
                 "aes-type" => {
                     let t: u32 = v

@@ -1,17 +1,16 @@
-//! SRT UDP listener dispatcher with stateless HMAC-SHA256 SYN-cookie validation and async admission.
+//! SRT UDP listener dispatcher with stateless HMAC-SHA256 SYN-cookie validation,
+//! bounded handshake/session semaphores, CSPRNG socket IDs, peer-address binding,
+//! offloaded PBKDF2 derivation, and async admission.
 
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex, PoisonError},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use mpegts_adapter::{MpegTsMuxConfig, MpegTsMuxer};
 use observability::ObservabilityHub;
 use server_utils::auth::{
     AdmissionService, AuthCredential, AuthProtocol, PlayIntent, PublishIntent, RequestMeta,
@@ -21,27 +20,47 @@ use srt_formats::{
     HandshakeCif, HandshakeType, SeqNumber, SrtControlCif, SrtPacket, SrtRejectReason, SrtStreamId,
     SrtStreamMode,
 };
-use srt_proto::{SrtSessionConfig, SrtSessionEngine, SynCookieGenerator};
-use stream_center::stream_center::StreamCenterHandle;
-use stream_types::{PlaybackOptions, StreamIdentifier};
+use srt_proto::{SrtSessionConfig, SrtSessionEngine, SynCookieGenerator, csprng_socket_id};
+use stream_center::{
+    events::{PublishRequest, SubscribeRequest},
+    stream_center::StreamCenterHandle,
+    stream_source::{PlayProtocol, PublishProtocol},
+};
+use stream_types::{EndpointInfo, PlaybackOptions, StreamIdentifier};
 use tokio::{
     net::UdpSocket,
-    sync::{Mutex, mpsc},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wire_codec::WireDecode;
+use yams_diagnostics::{DiagnosticReport, FailureCount};
 
 use crate::{
     config::SrtServerConfig,
     errors::SrtServerResult,
     obs::{record_handshake, record_queue_drop},
-    session::{SessionMode, run_session, send_srt_packet},
+    session::{PreparedMediaResource, run_session, send_srt_packet},
 };
 
 const SESSION_CHANNEL_CAPACITY: usize = 2048;
+const MAX_PENDING_PER_IP: usize = 8;
 
-type SessionMap = Arc<Mutex<HashMap<u32, mpsc::Sender<(Instant, SrtPacket)>>>>;
+type SessionEntry = (SocketAddr, mpsc::Sender<(Instant, SrtPacket)>);
+
+#[derive(Default)]
+struct SessionRegistry {
+    sessions: HashMap<u32, SessionEntry>,
+    reserved_ids: HashSet<u32>,
+    pending: HashSet<(SocketAddr, u32)>,
+    pending_by_ip: HashMap<IpAddr, usize>,
+}
+
+type SharedRegistry = Arc<Mutex<SessionRegistry>>;
+
+fn lock_registry(reg: &SharedRegistry) -> std::sync::MutexGuard<'_, SessionRegistry> {
+    reg.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn unix_secs() -> u64 {
     SystemTime::now()
@@ -50,15 +69,64 @@ fn unix_secs() -> u64 {
         .as_secs()
 }
 
-fn build_credential(sid: &SrtStreamId) -> AuthCredential {
+pub(crate) fn build_credential(sid: &SrtStreamId) -> Result<AuthCredential, SrtRejectReason> {
     match (&sid.username, &sid.session_id) {
-        (Some(u), Some(s)) => {
-            let encoded = STANDARD.encode(format!("{u}:{s}"));
-            AuthCredential::from_authorization_header(&format!("Basic {encoded}"))
-                .unwrap_or(AuthCredential::None)
+        (Some(u), Some(s)) => AuthCredential::basic(u, s).map_err(|_| SrtRejectReason::BadSecret),
+        (Some(_), None) => Err(SrtRejectReason::BadSecret),
+        (None, Some(s)) => AuthCredential::bearer(s).map_err(|_| SrtRejectReason::BadSecret),
+        (None, None) => Ok(AuthCredential::None),
+    }
+}
+
+fn allocate_socket_id(reg: &mut SessionRegistry, listener_socket_id: u32) -> Option<u32> {
+    for _ in 0..32 {
+        let Ok(candidate) = csprng_socket_id() else {
+            return None;
+        };
+        if candidate != listener_socket_id
+            && !reg.sessions.contains_key(&candidate)
+            && reg.reserved_ids.insert(candidate)
+        {
+            return Some(candidate);
         }
-        (None, Some(s)) => AuthCredential::Bearer(s.clone()),
-        _ => AuthCredential::None,
+    }
+    None
+}
+
+struct PendingGuard {
+    registry: SharedRegistry,
+    key: (SocketAddr, u32),
+    local_socket_id: u32,
+    ip: IpAddr,
+    active: bool,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut reg = lock_registry(&self.registry);
+        reg.pending.remove(&self.key);
+        reg.reserved_ids.remove(&self.local_socket_id);
+        if let Some(count) = reg.pending_by_ip.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                reg.pending_by_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+
+struct SessionDropGuard {
+    id: u32,
+    registry: SharedRegistry,
+}
+
+impl Drop for SessionDropGuard {
+    fn drop(&mut self) {
+        let mut reg = lock_registry(&self.registry);
+        reg.sessions.remove(&self.id);
     }
 }
 
@@ -103,11 +171,16 @@ impl PreparedSrtServer {
 
     pub async fn run_until(self, cancel: CancellationToken) -> SrtServerResult<()> {
         let cookies = SynCookieGenerator::random();
-        let next_socket_id = Arc::new(AtomicU32::new(1000));
-        let sessions: SessionMap = Arc::new(Mutex::new(HashMap::new()));
-        let pending: Arc<Mutex<HashSet<(SocketAddr, u32)>>> = Arc::new(Mutex::new(HashSet::new()));
+        let listener_socket_id = csprng_socket_id().unwrap_or(1);
+        let registry: SharedRegistry = Arc::new(Mutex::new(SessionRegistry::default()));
+        let session_sem = Arc::new(Semaphore::new(self.config.max_sessions));
+        let max_inflight_hs = self.config.max_sessions.clamp(16, 128);
+        let handshake_sem = Arc::new(Semaphore::new(max_inflight_hs));
         let mut join_set = tokio::task::JoinSet::new();
         let mut buf = vec![0u8; 2048];
+        let mut recv_failures = FailureCount::default();
+        let mut send_failures = FailureCount::default();
+        let mut peer_mismatch_drops = FailureCount::default();
 
         tracing::info!(
             operation = "srt.server_listen",
@@ -126,7 +199,14 @@ impl PreparedSrtServer {
                     let (n, peer_addr) = match recv {
                         Ok(pair) => pair,
                         Err(err) => {
-                            tracing::debug!(operation = "srt.recv", kind = ?err.kind(), "UDP recv error");
+                            if let Some(count) = recv_failures.record() {
+                                tracing::debug!(
+                                    operation = "srt.recv",
+                                    count,
+                                    kind = ?err.kind(),
+                                    "UDP recv error"
+                                );
+                            }
                             continue;
                         }
                     };
@@ -137,8 +217,18 @@ impl PreparedSrtServer {
                     };
                     let dst_id = pkt.dst_socket_id();
                     if dst_id != 0 {
-                        let sender_opt = sessions.lock().await.get(&dst_id).cloned();
-                        if let Some(tx) = sender_opt {
+                        let entry = lock_registry(&registry).sessions.get(&dst_id).cloned();
+                        if let Some((bound_peer, tx)) = entry {
+                            if peer_addr != bound_peer {
+                                if let Some(count) = peer_mismatch_drops.record() {
+                                    tracing::debug!(
+                                        operation = "srt.peer_mismatch",
+                                        count,
+                                        "dropped SRT packet from unbound peer address"
+                                    );
+                                }
+                                continue;
+                            }
                             if tx.try_send((now, pkt)).is_err() {
                                 record_queue_drop();
                             }
@@ -146,7 +236,7 @@ impl PreparedSrtServer {
                         }
                     }
 
-                    // Handshake path for dst_socket_id == 0 or unknown socket ID.
+                    // Handshake path for dst_socket_id == 0 or listener_socket_id.
                     let SrtPacket::Control(ctrl) = pkt else {
                         continue;
                     };
@@ -156,61 +246,133 @@ impl PreparedSrtServer {
                     match hs.handshake_type {
                         HandshakeType::Induction => {
                             let cookie = cookies.generate(peer_addr, unix_secs());
-                            let listener_id = next_socket_id.fetch_add(1, Ordering::Relaxed).max(1);
                             let rsp = SrtSessionEngine::build_induction_response(
                                 self.local_addr.ip(),
-                                listener_id,
+                                listener_socket_id,
                                 cookie,
                                 hs.srt_socket_id,
                                 hs.initial_packet_seq,
                                 0,
                             );
-                            if let Err(err) = send_srt_packet(&self.socket, peer_addr, &rsp).await {
-                                tracing::debug!(operation = "srt.induction_rsp", kind = ?err.kind());
-                            } else {
-                                record_handshake("induction");
+                            match send_srt_packet(&self.socket, peer_addr, &rsp).await {
+                                Ok(()) => record_handshake("induction"),
+                                Err(err) => {
+                                    if let Some(count) = send_failures.record() {
+                                        tracing::debug!(
+                                            operation = "srt.induction_rsp",
+                                            count,
+                                            kind = ?err.kind(),
+                                            "failed to send SRT induction response"
+                                        );
+                                    }
+                                }
                             }
                         }
                         HandshakeType::Conclusion => {
                             if !cookies.verify(peer_addr, hs.syn_cookie, unix_secs()) {
                                 record_handshake("bad_cookie");
                                 let rej = SrtSessionEngine::build_rejection(
-                                    0,
+                                    listener_socket_id,
                                     hs.srt_socket_id,
                                     SrtRejectReason::Rogue,
                                     self.local_addr.ip(),
                                     0,
                                 );
-                                let _ = send_srt_packet(&self.socket, peer_addr, &rej).await;
+                                if let Err(err) =
+                                    send_srt_packet(&self.socket, peer_addr, &rej).await
+                                    && let Some(count) = send_failures.record()
+                                {
+                                    tracing::debug!(
+                                        operation = "srt.reject_bad_cookie",
+                                        count,
+                                        kind = ?err.kind(),
+                                        "failed to send bad-cookie rejection"
+                                    );
+                                }
                                 continue;
                             }
-                            let active_count = sessions.lock().await.len();
-                            if active_count >= self.config.max_sessions {
+                            let Ok(session_permit) = session_sem.clone().try_acquire_owned()
+                            else {
                                 record_handshake("backlog");
                                 let rej = SrtSessionEngine::build_rejection(
-                                    0,
+                                    listener_socket_id,
                                     hs.srt_socket_id,
                                     SrtRejectReason::Backlog,
                                     self.local_addr.ip(),
                                     0,
                                 );
-                                let _ = send_srt_packet(&self.socket, peer_addr, &rej).await;
+                                if let Err(err) =
+                                    send_srt_packet(&self.socket, peer_addr, &rej).await
+                                    && let Some(count) = send_failures.record()
+                                {
+                                    tracing::debug!(
+                                        operation = "srt.reject_backlog",
+                                        count,
+                                        kind = ?err.kind(),
+                                        "failed to send backlog rejection"
+                                    );
+                                }
                                 continue;
-                            }
+                            };
+                            let Ok(hs_permit) = handshake_sem.clone().try_acquire_owned() else {
+                                record_handshake("backlog");
+                                let rej = SrtSessionEngine::build_rejection(
+                                    listener_socket_id,
+                                    hs.srt_socket_id,
+                                    SrtRejectReason::Backlog,
+                                    self.local_addr.ip(),
+                                    0,
+                                );
+                                if let Err(err) =
+                                    send_srt_packet(&self.socket, peer_addr, &rej).await
+                                    && let Some(count) = send_failures.record()
+                                {
+                                    tracing::debug!(
+                                        operation = "srt.reject_hs_backlog",
+                                        count,
+                                        kind = ?err.kind(),
+                                        "failed to send handshake-backlog rejection"
+                                    );
+                                }
+                                continue;
+                            };
                             let key = (peer_addr, hs.srt_socket_id);
-                            if !pending.lock().await.insert(key) {
+                            let local_socket_id = {
+                                let mut reg = lock_registry(&registry);
+                                let ip_pending =
+                                    reg.pending_by_ip.get(&peer_addr.ip()).copied().unwrap_or(0);
+                                if ip_pending >= MAX_PENDING_PER_IP || reg.pending.contains(&key) {
+                                    None
+                                } else if let Some(sid) =
+                                    allocate_socket_id(&mut reg, listener_socket_id)
+                                {
+                                    reg.pending.insert(key);
+                                    *reg.pending_by_ip.entry(peer_addr.ip()).or_insert(0) += 1;
+                                    Some(sid)
+                                } else {
+                                    None
+                                }
+                            };
+                            let Some(local_socket_id) = local_socket_id else {
+                                drop(hs_permit);
+                                drop(session_permit);
                                 continue;
-                            }
+                            };
                             let socket = self.socket.clone();
                             let local_ip = self.local_addr.ip();
                             let config = self.config.clone();
                             let center = self.center.clone();
                             let admission = self.admission.clone();
                             let obs_hub = self.obs_hub.clone();
-                            let sessions = sessions.clone();
-                            let pending = pending.clone();
+                            let registry = registry.clone();
                             let cancel = cancel.clone();
-                            let local_socket_id = next_socket_id.fetch_add(1, Ordering::Relaxed).max(1);
+                            let pending_guard = PendingGuard {
+                                registry: registry.clone(),
+                                key,
+                                local_socket_id,
+                                ip: peer_addr.ip(),
+                                active: true,
+                            };
                             join_set.spawn(async move {
                                 let res = handle_conclusion(
                                     socket.clone(),
@@ -222,14 +384,14 @@ impl PreparedSrtServer {
                                     center,
                                     admission,
                                     obs_hub,
-                                    sessions,
-                                    pending.clone(),
-                                    key,
+                                    registry,
+                                    pending_guard,
+                                    session_permit,
+                                    hs_permit,
                                     cancel,
                                     now,
                                 )
                                 .await;
-                                pending.lock().await.remove(&key);
                                 if let Err(reason) = res {
                                     record_handshake("rejected");
                                     let rej = SrtSessionEngine::build_rejection(
@@ -239,7 +401,14 @@ impl PreparedSrtServer {
                                         local_ip,
                                         0,
                                     );
-                                    let _ = send_srt_packet(&socket, peer_addr, &rej).await;
+                                    if let Err(err) = send_srt_packet(&socket, peer_addr, &rej).await
+                                    {
+                                        tracing::debug!(
+                                            operation = "srt.reject_conclusion",
+                                            kind = ?err.kind(),
+                                            "failed to send SRT rejection"
+                                        );
+                                    }
                                 }
                             });
                         }
@@ -257,7 +426,7 @@ impl PreparedSrtServer {
 #[allow(clippy::too_many_arguments)]
 async fn handle_conclusion(
     socket: Arc<UdpSocket>,
-    local_ip: std::net::IpAddr,
+    local_ip: IpAddr,
     peer_addr: SocketAddr,
     local_socket_id: u32,
     hs: HandshakeCif,
@@ -265,9 +434,10 @@ async fn handle_conclusion(
     center: StreamCenterHandle,
     admission: AdmissionService,
     obs_hub: Option<ObservabilityHub>,
-    sessions: SessionMap,
-    pending: Arc<Mutex<HashSet<(SocketAddr, u32)>>>,
-    pending_key: (SocketAddr, u32),
+    registry: SharedRegistry,
+    mut pending_guard: PendingGuard,
+    session_permit: OwnedSemaphorePermit,
+    hs_permit: OwnedSemaphorePermit,
     cancel: CancellationToken,
     now: Instant,
 ) -> Result<(), SrtRejectReason> {
@@ -289,11 +459,12 @@ async fn handle_conclusion(
     let (app, stream) = sid.split_app_stream().map_err(|_| SrtRejectReason::Peer)?;
     let stream_id = StreamIdentifier::new(app.to_owned(), stream.to_owned())
         .map_err(|_| SrtRejectReason::Peer)?;
-    let credential = build_credential(&sid);
+    let credential = build_credential(&sid)?;
     let session_id = Uuid::now_v7().to_string();
     let meta = RequestMeta::new(AuthProtocol::Srt, Some(peer_addr), Some(session_id.clone()));
 
-    let mode = match sid.mode {
+    // Acquire StreamCenter resource BEFORE running accept_conclusion / emitting Conclusion success.
+    let (resource, stream_key) = match sid.mode {
         SrtStreamMode::Publish => {
             let auth = authorize(
                 &admission,
@@ -304,9 +475,32 @@ async fn handle_conclusion(
             .await
             .map_err(|_| SrtRejectReason::Peer)?;
             let (_, intent, grant) = auth.into_parts();
-            SessionMode::Publish { intent, grant }
+            let stream_key = intent.stream.to_string();
+            let mut req = PublishRequest::new(PublishProtocol::SRT, intent.stream);
+            req.endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_addr));
+            let publication = match center.publish(req).await {
+                Ok(p) => p,
+                Err(err) => {
+                    if tracing::enabled!(tracing::Level::WARN) {
+                        let report = DiagnosticReport::capture(&err);
+                        tracing::warn!(
+                            operation = "srt.publish_register",
+                            session_id,
+                            code = report.code(),
+                            truncated = report.truncated(),
+                            error = %report,
+                            "failed to register SRT publication before Conclusion"
+                        );
+                    }
+                    return Err(SrtRejectReason::Resource);
+                }
+            };
+            (
+                PreparedMediaResource::Publish { publication, grant },
+                stream_key,
+            )
         }
-        SrtStreamMode::Request | SrtStreamMode::Bidirectional => {
+        SrtStreamMode::Request => {
             let auth = authorize(
                 &admission,
                 meta,
@@ -319,8 +513,62 @@ async fn handle_conclusion(
             .await
             .map_err(|_| SrtRejectReason::Peer)?;
             let (_, intent, grant) = auth.into_parts();
-            SessionMode::Play { intent, grant }
+            let stream_key = intent.stream.to_string();
+            let mut req =
+                SubscribeRequest::current(PlayProtocol::SRT, intent.stream, intent.options);
+            req.endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_addr));
+            let subscription = match center.subscribe(req).await {
+                Ok(s) => s,
+                Err(err) => {
+                    if tracing::enabled!(tracing::Level::WARN) {
+                        let report = DiagnosticReport::capture(&err);
+                        tracing::warn!(
+                            operation = "srt.subscribe",
+                            session_id,
+                            code = report.code(),
+                            truncated = report.truncated(),
+                            error = %report,
+                            "failed to subscribe for SRT playback before Conclusion"
+                        );
+                    }
+                    return Err(SrtRejectReason::Resource);
+                }
+            };
+            let muxer = match MpegTsMuxer::new(MpegTsMuxConfig::default()) {
+                Ok(m) => m,
+                Err(err) => {
+                    if tracing::enabled!(tracing::Level::ERROR) {
+                        let report = DiagnosticReport::capture(&err);
+                        tracing::error!(
+                            operation = "srt.mux_init",
+                            session_id,
+                            code = report.code(),
+                            truncated = report.truncated(),
+                            error = %report,
+                            "failed to initialize MPEG-TS muxer"
+                        );
+                    }
+                    if let Err(close_err) = subscription.close().await {
+                        tracing::debug!(
+                            operation = "srt.subscription_close",
+                            session_id,
+                            code = close_err.reason().code(),
+                            "failed to close subscription after mux init error"
+                        );
+                    }
+                    return Err(SrtRejectReason::System);
+                }
+            };
+            (
+                PreparedMediaResource::Play {
+                    subscription: Box::new(subscription),
+                    muxer: Box::new(muxer),
+                    grant,
+                },
+                stream_key,
+            )
         }
+        SrtStreamMode::Bidirectional => return Err(SrtRejectReason::Peer),
     };
 
     let mut engine_cfg = SrtSessionConfig::listener(local_socket_id, local_ip, peer_addr.ip());
@@ -330,48 +578,104 @@ async fn handle_conclusion(
     engine_cfg.latency_ms = config.latency_ms;
     engine_cfg.idle_timeout = config.idle_timeout;
     engine_cfg.tlpktdrop = config.tlpktdrop;
-    let mut engine = SrtSessionEngine::new(
-        engine_cfg,
-        SeqNumber::from_masked(hs.initial_packet_seq),
-        now,
-    );
-    let initial_actions = engine.accept_conclusion(&hs, now)?;
+    let initial_seq = SeqNumber::from_masked(hs.initial_packet_seq);
+
+    // Offload PBKDF2 / RFC 3394 unwrap inside accept_conclusion to blocking pool under hs_permit.
+    let accept_res = tokio::task::spawn_blocking(move || {
+        let mut engine = SrtSessionEngine::new(engine_cfg, initial_seq, now);
+        match engine.accept_conclusion(&hs, now) {
+            Ok(actions) => Ok((engine, actions)),
+            Err(reason) => Err(reason),
+        }
+    })
+    .await
+    .map_err(|_| SrtRejectReason::System)?;
+
+    let (engine, initial_actions) = match accept_res {
+        Ok(pair) => pair,
+        Err(reason) => {
+            resource.close(&session_id).await;
+            return Err(reason);
+        }
+    };
     record_handshake("established");
 
     let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
-    sessions.lock().await.insert(local_socket_id, tx);
-    pending.lock().await.remove(&pending_key);
-
-    struct SessionDropGuard {
-        id: u32,
-        sessions: SessionMap,
-    }
-    impl Drop for SessionDropGuard {
-        fn drop(&mut self) {
-            if let Ok(mut map) = self.sessions.try_lock() {
-                map.remove(&self.id);
+    {
+        let mut reg = lock_registry(&registry);
+        reg.pending.remove(&pending_guard.key);
+        reg.reserved_ids.remove(&local_socket_id);
+        if let Some(count) = reg.pending_by_ip.get_mut(&pending_guard.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                reg.pending_by_ip.remove(&pending_guard.ip);
             }
         }
+        pending_guard.active = false;
+        reg.sessions.insert(local_socket_id, (peer_addr, tx));
     }
-    let _guard = SessionDropGuard {
+    drop(hs_permit);
+
+    let _session_guard = SessionDropGuard {
         id: local_socket_id,
-        sessions: sessions.clone(),
+        registry: registry.clone(),
     };
+    let _session_permit = session_permit;
 
     run_session(
         socket,
         peer_addr,
         session_id,
+        stream_key,
         engine,
         initial_actions,
         rx,
-        center,
         obs_hub,
-        mode,
+        resource,
         cancel,
     )
     .await;
 
-    sessions.lock().await.remove(&local_socket_id);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_credential_fails_closed_on_partial_or_invalid_credentials() {
+        let mk = |u: Option<&str>, s: Option<&str>| SrtStreamId {
+            resource: "live/cam".to_owned(),
+            mode: SrtStreamMode::Publish,
+            username: u.map(str::to_owned),
+            session_id: s.map(str::to_owned),
+            host: None,
+        };
+        assert_eq!(build_credential(&mk(None, None)), Ok(AuthCredential::None));
+        assert!(matches!(
+            build_credential(&mk(Some("alice"), Some("secret123"))),
+            Ok(AuthCredential::RawAuthorization(_))
+        ));
+        assert!(matches!(
+            build_credential(&mk(None, Some("SECRET_TOK"))),
+            Ok(AuthCredential::Bearer(_))
+        ));
+        assert_eq!(
+            build_credential(&mk(Some("alice"), None)),
+            Err(SrtRejectReason::BadSecret)
+        );
+        assert_eq!(
+            build_credential(&mk(Some("al:ice"), Some("secret"))),
+            Err(SrtRejectReason::BadSecret)
+        );
+        assert_eq!(
+            build_credential(&mk(Some("alice\n"), Some("secret"))),
+            Err(SrtRejectReason::BadSecret)
+        );
+        assert_eq!(
+            build_credential(&mk(None, Some("bad token"))),
+            Err(SrtRejectReason::BadSecret)
+        );
+    }
 }

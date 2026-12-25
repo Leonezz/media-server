@@ -27,10 +27,6 @@ pub enum SrtServerError {
 
     #[error("invalid SRT server config: {0}")]
     InvalidConfig(&'static str),
-
-    #[context]
-    #[error("SRT server operation failed")]
-    Context,
 }
 
 pub type SrtServerResult<T> = Result<T, SrtServerError>;
@@ -45,7 +41,6 @@ impl Diagnostic for SrtServerError {
             Self::MpegTs(ref e) => return e.diagnostic(),
             Self::Center(ref e) => return e.diagnostic(),
             Self::InvalidConfig(detail) => reason!("srt.invalid_config", detail),
-            Self::Context(ref ctx) => return ctx.diagnostic(),
         })
     }
 }

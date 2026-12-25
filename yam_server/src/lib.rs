@@ -476,6 +476,8 @@ impl Application {
                     info.webrtc_udp.enabled.then_some(info.webrtc_udp.port),
                 ),
                 ("MoQ UDP", info.moq.enabled.then_some(info.moq.port)),
+                ("SRT UDP", info.srt.enabled.then_some(info.srt.port)),
+                ("RIST UDP", info.rist.enabled.then_some(info.rist.port)),
             ]
             .into_iter()
             .filter_map(|(name, port)| port.map(|port| format!("{name} {port}")))

@@ -9,7 +9,9 @@ pub mod packet;
 pub mod seq;
 pub mod streamid;
 
-pub use control::{AckCif, DropReqCif, MAX_NAK_ENTRIES, NakCif, NakEntry, SrtControlCif};
+pub use control::{
+    AckCif, DropReqCif, MAX_ACK_EXTRA_WORDS, MAX_NAK_ENTRIES, NakCif, NakEntry, SrtControlCif,
+};
 pub use errors::{SrtFormatError, SrtFormatResult};
 pub use handshake::{
     HS_BASE_CIF_LEN, HandshakeCif, HandshakeType, HsExtension, HsV5Capabilities, MAX_HS_EXTENSIONS,
@@ -198,6 +200,18 @@ mod tests {
             SrtStreamId::parse("#!::r=a/b,t=file"),
             Err(SrtFormatError::UnsupportedStreamIdType)
         ));
+        assert!(matches!(
+            SrtStreamId::parse("#!::r=a/b,u="),
+            Err(SrtFormatError::InvalidStreamId(_))
+        ));
+        assert!(matches!(
+            SrtStreamId::parse("#!::r=a/b,s="),
+            Err(SrtFormatError::InvalidStreamId(_))
+        ));
+        assert!(matches!(
+            SrtStreamId::parse("#!::r=a/b,h="),
+            Err(SrtFormatError::InvalidStreamId(_))
+        ));
         let plain = SrtStreamId::parse("/live/cam").unwrap();
         assert_eq!(plain.mode, SrtStreamMode::Request);
         assert_eq!(plain.split_app_stream().unwrap(), ("live", "cam"));
@@ -220,6 +234,7 @@ mod tests {
             pkt_recv_rate_pps: Some(500),
             est_link_cap_pps: Some(10_000),
             recv_rate_bps: Some(1_250_000),
+            extra_words: Vec::new(),
         };
         let mut buf = BytesMut::new();
         full.encode(&mut ByteWriter::new(&mut buf)).unwrap();
@@ -276,5 +291,168 @@ mod tests {
         assert_eq!(b.get(), 0);
         assert!(a.is_before(b));
         assert_eq!(b.diff(a), 1);
+    }
+
+    #[test]
+    fn ack_variants_nak_dropreq_validation_and_km_control_redaction() {
+        // 16B Small ACK
+        let small = AckCif::small(SeqNumber::new(7).unwrap(), 5000, 800, 1024);
+        let mut buf = BytesMut::new();
+        small.encode(&mut ByteWriter::new(&mut buf)).unwrap();
+        let small_bytes = buf.freeze();
+        assert_eq!(small_bytes.len(), 16);
+        let rep = AckCif::inspect_bytes(small_bytes);
+        assert_eq!(rep.parsed.unwrap(), small);
+        assert_eq!(
+            rep.tree
+                .find_by_path("last_ack_bits.last_ack_seq")
+                .unwrap()
+                .span
+                .start
+                .to_wire_bits(),
+            1
+        );
+
+        // 24B Full ACK (no recv_rate_bps)
+        let ack24 = AckCif {
+            last_ack_seq: SeqNumber::new(8).unwrap(),
+            rtt_us: Some(1000),
+            rtt_var_us: Some(200),
+            avail_buf_pkts: Some(500),
+            pkt_recv_rate_pps: Some(100),
+            est_link_cap_pps: Some(2000),
+            recv_rate_bps: None,
+            extra_words: Vec::new(),
+        };
+        let mut buf = BytesMut::new();
+        ack24.encode(&mut ByteWriter::new(&mut buf)).unwrap();
+        assert_eq!(buf.len(), 24);
+        assert_eq!(AckCif::decode_exact(buf.freeze()).unwrap(), ack24);
+
+        // 32B Extended ACK
+        let ack32 = AckCif {
+            recv_rate_bps: Some(100_000),
+            extra_words: vec![0x1122_3344],
+            ..ack24
+        };
+        let mut buf = BytesMut::new();
+        ack32.encode(&mut ByteWriter::new(&mut buf)).unwrap();
+        assert_eq!(buf.len(), 32);
+        let rep = AckCif::inspect_bytes(buf.freeze());
+        assert_eq!(rep.parsed.unwrap(), ack32);
+        assert_eq!(
+            rep.tree
+                .find_by_path("extra_word[0]")
+                .unwrap()
+                .span
+                .byte_range(),
+            28..32
+        );
+
+        // Reject invalid 20B ACK and MSB=1 ACK seq.
+        assert!(AckCif::decode_exact(Bytes::from(vec![0u8; 20])).is_err());
+        let mut bad_ack = vec![0x80, 0, 0, 1];
+        bad_ack.extend_from_slice(&[0u8; 12]);
+        assert!(AckCif::decode_exact(Bytes::from(bad_ack)).is_err());
+
+        // NAK rejects second word with MSB=1 and reversed range.
+        let bad_nak_msb = Bytes::from_static(&[0x80, 0, 0, 10, 0x80, 0, 0, 12]);
+        assert!(matches!(
+            NakCif::decode_exact(bad_nak_msb),
+            Err(SrtFormatError::InvalidControl(_))
+        ));
+        let bad_nak_dir = Bytes::from_static(&[0x80, 0, 0, 20, 0x00, 0, 0, 10]);
+        assert!(matches!(
+            NakCif::decode_exact(bad_nak_dir),
+            Err(SrtFormatError::InvalidControl(_))
+        ));
+
+        // DROPREQ rejects MSB=1 and reversed range.
+        assert!(
+            DropReqCif::decode_exact(Bytes::from_static(&[0x80, 0, 0, 1, 0, 0, 0, 2])).is_err()
+        );
+        assert!(DropReqCif::decode_exact(Bytes::from_static(&[0, 0, 0, 10, 0, 0, 0, 5])).is_err());
+
+        // Post-handshake KMREQ/KMRSP control packet decodes as typed KmReq/KmRsp with redaction.
+        let km_msg = KmMessage {
+            sign: KM_SIGNATURE,
+            key_spec: KeySpec::Odd,
+            keki: 0,
+            cipher: KmCipher::AesCtr,
+            auth: KmAuth::None,
+            key_len: KmKeyLen::Aes128,
+            salt: RedactedSalt([0xCD; 16]),
+            wrapped_keys: RedactedWrappedKeys(Bytes::from(vec![0xEF; 24])),
+        };
+        for (subtype, is_req) in [(3u16, true), (4u16, false)] {
+            let pkt = SrtPacket::Control(SrtControlPacket {
+                header: ControlPacketHeader {
+                    control_type: ControlType::UserDefined,
+                    subtype,
+                    type_specific_info: 0,
+                    timestamp_us: 42,
+                    dst_socket_id: 9,
+                },
+                cif: if is_req {
+                    SrtControlCif::KmReq(KmPayload::Message(km_msg.clone()))
+                } else {
+                    SrtControlCif::KmRsp(KmPayload::Message(km_msg.clone()))
+                },
+            });
+            let mut buf = BytesMut::new();
+            pkt.encode(&mut ByteWriter::new(&mut buf)).unwrap();
+            let rep = SrtPacket::inspect_bytes(buf.freeze());
+            assert_eq!(rep.parsed.unwrap(), pkt);
+            let dbg = format!("{:?}", rep.tree);
+            assert!(!dbg.contains("cdcd"));
+            assert!(!dbg.contains("efef"));
+        }
+
+        // Duplicate extension block and trailing non-extension bytes rejected in HandshakeCif.
+        let dup_hs = HandshakeCif {
+            version: 5,
+            encryption_field: 0,
+            extension_field: hs_ext_flags::HSREQ,
+            initial_packet_seq: 1,
+            max_transmission_unit: 1500,
+            max_flow_window_size: 8192,
+            handshake_type: HandshakeType::Conclusion,
+            srt_socket_id: 1,
+            syn_cookie: 2,
+            peer_ip_raw: encode_hs_peer_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            extensions: vec![
+                HsExtension::HsReq(HsV5Capabilities {
+                    srt_version: 0x0001_0500,
+                    srt_flags: srt_flags::DEFAULT_LIVE,
+                    recv_tsbpd_delay_ms: 120,
+                    send_tsbpd_delay_ms: 120,
+                }),
+                HsExtension::HsReq(HsV5Capabilities {
+                    srt_version: 0x0001_0500,
+                    srt_flags: srt_flags::DEFAULT_LIVE,
+                    recv_tsbpd_delay_ms: 120,
+                    send_tsbpd_delay_ms: 120,
+                }),
+            ],
+        };
+        let mut buf = BytesMut::new();
+        dup_hs.encode(&mut ByteWriter::new(&mut buf)).unwrap();
+        assert!(matches!(
+            HandshakeCif::decode_exact(buf.freeze()),
+            Err(SrtFormatError::InvalidExtension {
+                detail: "duplicate extension block",
+                ..
+            })
+        ));
+
+        let mut trailing_ind = vec![0u8; HS_BASE_CIF_LEN + 4];
+        trailing_ind[3] = 5; // version 5
+        trailing_ind[6] = 0x4A;
+        trailing_ind[7] = 0x17; // induction magic
+        trailing_ind[27] = 1; // HandshakeType::Induction
+        assert!(matches!(
+            HandshakeCif::decode_exact(Bytes::from(trailing_ind)),
+            Err(SrtFormatError::InvalidHandshake(_))
+        ));
     }
 }

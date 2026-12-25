@@ -1,10 +1,14 @@
 //! Pure Sans-I/O RIST session engine reusing `rtp-session` (`LossDetector`, `PacketHistory`, `RtpTrivialSequencer`).
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 use bytes::{Bytes, BytesMut};
 use rist_formats::{
-    GrePacket, RistRangeNack, RistSeqRange, is_retransmitted_ssrc, original_ssrc, retransmit_ssrc,
+    GrePacket, MAX_RIST_NACK_RANGES, RistRangeNack, RistSeqRange, is_retransmitted_ssrc,
+    original_ssrc, retransmit_ssrc,
 };
 use rtp_formats::{
     header::{PayloadType, RtpHeaderBuilder},
@@ -34,6 +38,54 @@ const DEFAULT_NACK_INTERVAL: Duration = Duration::from_millis(25);
 const DEFAULT_RTCP_INTERVAL: Duration = Duration::from_millis(200);
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1000);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REXMIT_PER_RTCP: usize = 256;
+
+/// Convert a signed nanosecond PTS/DTS into a wrapping 90 kHz RTP timestamp using `i128` arithmetic.
+pub fn rtp_timestamp_90khz(pts_ns: i128, start_offset: u32) -> u32 {
+    let ticks = pts_ns.saturating_mul(90_000).div_euclid(1_000_000_000);
+    start_offset.wrapping_add(ticks as i64 as u32)
+}
+
+/// Order unique RTP sequence numbers along the contiguous arc modulo `2^16`
+/// (starting immediately after the largest wrap-aware gap) and merge into at most
+/// `MAX_RIST_NACK_RANGES` [`RistSeqRange`] items.
+fn build_wrap_merged_ranges(seqs: impl IntoIterator<Item = u16>) -> Vec<RistSeqRange> {
+    let mut unique: Vec<u16> = seqs.into_iter().collect();
+    if unique.is_empty() {
+        return Vec::new();
+    }
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.len() > 1 {
+        let mut best_idx = 0usize;
+        let mut max_gap = 0u16;
+        for i in 0..unique.len() {
+            let next = unique[(i + 1) % unique.len()];
+            let gap = next.wrapping_sub(unique[i]);
+            if gap > max_gap {
+                max_gap = gap;
+                best_idx = (i + 1) % unique.len();
+            }
+        }
+        unique.rotate_left(best_idx);
+    }
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i < unique.len() && ranges.len() < MAX_RIST_NACK_RANGES {
+        let start = unique[i];
+        let mut additional = 0u16;
+        while i + 1 < unique.len()
+            && unique[i + 1] == start.wrapping_add(additional.saturating_add(1))
+            && additional < u16::MAX
+        {
+            additional += 1;
+            i += 1;
+        }
+        ranges.push(RistSeqRange { start, additional });
+        i += 1;
+    }
+    ranges
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RistNackMode {
@@ -236,12 +288,25 @@ impl RistSessionEngine {
         now: Instant,
     ) -> RistProtoResult<Vec<RistAction>> {
         let mut pkt = RtpTrivialPacket::decode_exact(bytes)?;
+        if pkt.header.payload_type() != MP2T_PAYLOAD_TYPE {
+            return Err(RistProtoError::InvalidPacket(
+                "expected RTP payload type 33 (MP2T)",
+            ));
+        }
         self.last_recv_at = now;
         self.received_packets += 1;
 
         let raw_ssrc = pkt.header.ssrc;
         let is_rexmit = is_retransmitted_ssrc(raw_ssrc);
         let base_ssrc = original_ssrc(raw_ssrc);
+        if let Some(prev_ssrc) = self.media_ssrc
+            && prev_ssrc != base_ssrc
+        {
+            let max_age = Duration::from_millis(u64::from(self.cfg.buffer_ms).max(40));
+            self.loss_detector = LossDetector::new(512).with_max_age(max_age);
+            self.sequencer = RtpTrivialSequencer::new_realtime(512);
+            self.gap_watchdog = SequencerGapWatchdog::new(max_age);
+        }
         self.media_ssrc = Some(base_ssrc);
         let seq = pkt.header.sequence_number;
 
@@ -275,19 +340,28 @@ impl RistSessionEngine {
         bytes: Bytes,
         now: Instant,
     ) -> RistProtoResult<Vec<RistAction>> {
-        self.last_recv_at = now;
         if bytes.len() < 4 {
             return Err(RistProtoError::InvalidPacket(
                 "RTCP packet shorter than 4 bytes",
             ));
         }
-        // Parse compound RTCP (accepting both strict RFC 3550 SR/RR+SDES+APP/NACK and RR+APP/NACK).
+        let expected_ssrc = original_ssrc(self.cfg.sender_ssrc);
+        let mut seen = HashSet::new();
         let mut missing_seqs = Vec::new();
+        let mut push_seq = |seq: u16| -> bool {
+            if seen.insert(seq) {
+                missing_seqs.push(seq);
+            }
+            missing_seqs.len() >= MAX_REXMIT_PER_RTCP
+        };
+
+        // Parse compound RTCP (accepting both strict RFC 3550 SR/RR+SDES+APP/NACK and RR+APP/NACK).
         if let Ok(compound) = RtcpCompoundPacket::decode_exact_with_mode(
             bytes.clone(),
             RtcpValidationMode::ReducedSize,
         ) {
-            for p in compound.packets() {
+            self.last_recv_at = now;
+            'packets: for p in compound.packets() {
                 match p {
                     RtcpPacket::App(app)
                         if app.name == rist_formats::RIST_APP_NAME
@@ -295,34 +369,62 @@ impl RistSessionEngine {
                             && app.payload.len() >= 4
                             && app.payload.len().is_multiple_of(4) =>
                     {
+                        let media_ssrc = u32::from_be_bytes([
+                            app.payload[0],
+                            app.payload[1],
+                            app.payload[2],
+                            app.payload[3],
+                        ]);
+                        if media_ssrc != expected_ssrc {
+                            continue;
+                        }
                         for chunk in app.payload[4..].as_chunks::<4>().0 {
                             let range = RistSeqRange {
                                 start: u16::from_be_bytes([chunk[0], chunk[1]]),
                                 additional: u16::from_be_bytes([chunk[2], chunk[3]]),
                             };
-                            missing_seqs.extend(range.iter_seqs());
+                            for seq in range.iter_seqs() {
+                                if push_seq(seq) {
+                                    break 'packets;
+                                }
+                            }
                         }
                     }
                     RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(nack))
                     | RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Nack(nack)) => {
+                        if nack.media_ssrc != expected_ssrc {
+                            continue;
+                        }
                         for entry in &nack.entries {
-                            missing_seqs.extend(entry.lost_sequence_numbers());
+                            for seq in entry.lost_sequence_numbers() {
+                                if push_seq(seq) {
+                                    break 'packets;
+                                }
+                            }
                         }
                     }
                     _ => {}
                 }
             }
-        } else if bytes[1] == rist_formats::RTCP_PT_APP
-            && let Ok(app) = RistRangeNack::decode_exact(bytes)
-        {
-            for r in app.ranges {
-                missing_seqs.extend(r.iter_seqs());
+        } else if bytes[1] == rist_formats::RTCP_PT_APP {
+            let app = RistRangeNack::decode_exact(bytes)?;
+            self.last_recv_at = now;
+            if app.media_ssrc == expected_ssrc {
+                'ranges: for r in app.ranges {
+                    for seq in r.iter_seqs() {
+                        if push_seq(seq) {
+                            break 'ranges;
+                        }
+                    }
+                }
             }
+        } else {
+            return Err(RistProtoError::InvalidPacket("malformed RTCP datagram"));
         }
 
         // Retransmit matched packets using odd SSRC (`retransmit_ssrc`).
         let mut actions = Vec::new();
-        for seq in missing_seqs.into_iter().take(256) {
+        for seq in missing_seqs {
             if let Some(orig) = self.history.get(seq) {
                 let mut rex = orig.clone();
                 rex.header.ssrc = retransmit_ssrc(orig.header.ssrc);
@@ -365,26 +467,9 @@ impl RistSessionEngine {
         self.encode_rr_sdes(&mut writer)?;
         match self.cfg.nack_mode {
             RistNackMode::RangeApp => {
-                let mut seqs: Vec<u16> = entries
-                    .iter()
-                    .flat_map(|e| e.lost_sequence_numbers())
-                    .collect();
-                seqs.sort_unstable();
-                let mut ranges = Vec::new();
-                let mut i = 0usize;
-                while i < seqs.len() {
-                    let start = seqs[i];
-                    let mut additional = 0u16;
-                    while i + 1 < seqs.len()
-                        && seqs[i + 1] == start.wrapping_add(additional.saturating_add(1))
-                        && additional < u16::MAX
-                    {
-                        additional += 1;
-                        i += 1;
-                    }
-                    ranges.push(RistSeqRange { start, additional });
-                    i += 1;
-                }
+                let ranges = build_wrap_merged_ranges(
+                    entries.iter().flat_map(|e| e.lost_sequence_numbers()),
+                );
                 let pkt = RistRangeNack {
                     sender_ssrc: self.cfg.sender_ssrc,
                     media_ssrc,
@@ -454,16 +539,19 @@ impl RistSessionEngine {
         Ok(actions)
     }
 
-    pub fn next_deadline(&self, _now: Instant) -> Instant {
+    pub fn next_deadline(&self, now: Instant) -> Instant {
         let idle = self.last_recv_at + self.cfg.idle_timeout;
-        let nack = self.last_nack_at + DEFAULT_NACK_INTERVAL;
         let rtcp = self.last_rtcp_at + DEFAULT_RTCP_INTERVAL;
-        if self.cfg.profile == RistProfile::Main {
-            idle.min(nack)
-                .min(rtcp)
-                .min(self.last_keepalive_at + DEFAULT_KEEPALIVE_INTERVAL)
-        } else {
-            idle.min(nack).min(rtcp)
+        let mut d = idle.min(rtcp);
+        if self.media_ssrc.is_some() && self.loss_detector.missing_count() > 0 {
+            d = d.min(self.last_nack_at + DEFAULT_NACK_INTERVAL);
         }
+        if let Some(gap_due) = self.gap_watchdog.next_timeout() {
+            d = d.min(gap_due.max(now));
+        }
+        if self.cfg.profile == RistProfile::Main {
+            d = d.min(self.last_keepalive_at + DEFAULT_KEEPALIVE_INTERVAL);
+        }
+        d
     }
 }

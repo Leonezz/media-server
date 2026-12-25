@@ -511,6 +511,7 @@ impl HandshakeCif {
             && extension_field != SRT_MAGIC_CODE
             && !matches!(handshake_type, HandshakeType::Induction)
         {
+            let mut seen_types = std::collections::HashSet::new();
             let mut idx = 0u32;
             while cursor.remaining() > 0 {
                 if idx as usize >= MAX_HS_EXTENSIONS {
@@ -521,9 +522,20 @@ impl HandshakeCif {
                 }
                 let ext =
                     cursor.scope_indexed(Self::F.extensions, idx, HsExtension::decode_wire)?;
+                let ext_type = ext.ext_type();
+                if !seen_types.insert(ext_type) {
+                    return Err(SrtFormatError::InvalidExtension {
+                        ext_type,
+                        detail: "duplicate extension block",
+                    });
+                }
                 extensions.push(ext);
                 idx += 1;
             }
+        } else if cursor.remaining() != 0 {
+            return Err(SrtFormatError::InvalidHandshake(
+                "unexpected trailing bytes after base handshake CIF",
+            ));
         }
         Ok(Self {
             version,

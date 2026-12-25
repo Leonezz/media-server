@@ -38,15 +38,14 @@ pub enum SrtProtoError {
     #[error("SRT send buffer full (capacity {capacity})")]
     BufferFull { capacity: usize },
 
+    #[error("SRT payload length {len} exceeds limit {limit}")]
+    PayloadTooLarge { len: usize, limit: usize },
+
     #[error("SRT session closed")]
     Closed,
 
     #[error("SRT session timed out")]
     Timeout,
-
-    #[context]
-    #[error("SRT operation failed")]
-    Context,
 }
 
 pub type SrtProtoResult<T> = Result<T, SrtProtoError>;
@@ -65,9 +64,9 @@ impl Diagnostic for SrtProtoError {
             Self::Unsecure => reason!("srt.unsecure"),
             Self::Rejected { reason: r } => reason!("srt.rejected", code = r.to_wire()),
             Self::BufferFull { capacity } => reason!("srt.buffer_full", capacity),
+            Self::PayloadTooLarge { len, limit } => reason!("srt.payload_too_large", len, limit),
             Self::Closed => reason!("srt.closed"),
             Self::Timeout => reason!("srt.timeout"),
-            Self::Context(ref ctx) => return ctx.diagnostic(),
         })
     }
 }

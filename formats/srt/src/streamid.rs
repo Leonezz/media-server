@@ -91,19 +91,22 @@ impl SrtStreamId {
                         };
                     }
                     "u" => {
-                        if !v.is_empty() {
-                            username = Some(v.to_owned());
+                        if v.is_empty() {
+                            return Err(SrtFormatError::InvalidStreamId("empty username"));
                         }
+                        username = Some(v.to_owned());
                     }
                     "s" => {
-                        if !v.is_empty() {
-                            session_id = Some(v.to_owned());
+                        if v.is_empty() {
+                            return Err(SrtFormatError::InvalidStreamId("empty session_id"));
                         }
+                        session_id = Some(v.to_owned());
                     }
                     "h" => {
-                        if !v.is_empty() {
-                            host = Some(v.to_owned());
+                        if v.is_empty() {
+                            return Err(SrtFormatError::InvalidStreamId("empty host"));
                         }
+                        host = Some(v.to_owned());
                     }
                     "t" if v != "stream" => {
                         return Err(SrtFormatError::UnsupportedStreamIdType);

@@ -248,16 +248,10 @@ impl PreparedTarget {
         explicit: Option<ProtocolKind>,
         direction: Direction,
     ) -> ClientResult<Self> {
-        let normalized = if let Some(rest) = raw.strip_prefix("srt://:") {
-            format!("srt://0.0.0.0:{rest}").replace("streamid=#!::", "streamid=%23!::")
-        } else if raw.starts_with("srt://") {
-            raw.replace("streamid=#!::", "streamid=%23!::")
-        } else if let Some(rest) = raw.strip_prefix("rist://@:") {
-            format!("rist://0.0.0.0:{rest}")
-        } else if let Some(rest) = raw.strip_prefix("rist://@") {
-            format!("rist://{rest}")
-        } else if let Some(rest) = raw.strip_prefix("rist://:") {
-            format!("rist://0.0.0.0:{rest}")
+        let normalized = if raw.starts_with("srt://") {
+            srt_proto::normalize_srt_url(raw)
+        } else if raw.starts_with("rist://") {
+            rist_proto::normalize_rist_url(raw).1
         } else {
             raw.to_owned()
         };

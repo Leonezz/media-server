@@ -51,6 +51,7 @@ impl Introspectable for SrtSessionNode {
 pub struct SrtSessionObs {
     node: Option<Arc<SrtSessionNode>>,
     _guard: Option<NodeGuard<SrtSessionNode>>,
+    dropped_too_late: std::sync::atomic::AtomicU64,
     role: &'static str,
     encrypted: &'static str,
 }
@@ -96,6 +97,7 @@ impl SrtSessionObs {
         Self {
             node,
             _guard,
+            dropped_too_late: std::sync::atomic::AtomicU64::new(0),
             role,
             encrypted: enc_label,
         }
@@ -123,14 +125,14 @@ impl SrtSessionObs {
     }
 
     pub fn record_dropped_too_late(&self, total: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let prev = self.dropped_too_late.swap(total, Relaxed);
+        if total > prev {
+            observability::counter!("yams_srt_packets_dropped_total", "reason" => "tlpktdrop")
+                .increment(total - prev);
+        }
         if let Some(node) = &self.node {
-            let prev = node
-                .dropped_too_late
-                .swap(total, std::sync::atomic::Ordering::Relaxed);
-            if total > prev {
-                observability::counter!("yams_srt_packets_dropped_total", "reason" => "tlpktdrop")
-                    .increment(total - prev);
-            }
+            node.dropped_too_late.store(total, Relaxed);
         }
     }
 }

@@ -19,10 +19,6 @@ pub enum RistServerError {
 
     #[error("invalid RIST server config: {0}")]
     InvalidConfig(&'static str),
-
-    #[context]
-    #[error("RIST server operation failed")]
-    Context,
 }
 
 pub type RistServerResult<T> = Result<T, RistServerError>;
@@ -35,7 +31,6 @@ impl Diagnostic for RistServerError {
             Self::MpegTs(ref e) => return e.diagnostic(),
             Self::Center(ref e) => return e.diagnostic(),
             Self::InvalidConfig(detail) => reason!("rist.invalid_config", detail),
-            Self::Context(ref ctx) => return ctx.diagnostic(),
         })
     }
 }

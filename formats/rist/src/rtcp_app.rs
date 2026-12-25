@@ -43,6 +43,8 @@ impl RistSeqRange {
 #[wire_transient(payload_type)]
 #[wire_transient(length_words, unit = "words")]
 #[wire_transient(name, fourcc)]
+#[wire_transient(padding_bytes)]
+#[wire_transient(padding_len, unit = "bytes")]
 pub struct RistRangeNack {
     #[wire(hex)]
     pub sender_ssrc: u32,
@@ -53,7 +55,7 @@ pub struct RistRangeNack {
 
 impl RistRangeNack {
     pub fn decode_wire<C: ByteCursor>(cursor: &mut C) -> RistFormatResult<Self> {
-        cursor.msb_fields::<2, _, _, _, _>(Self::F.common_header, |bc| {
+        let has_padding = cursor.msb_fields::<2, _, _, _, _>(Self::F.common_header, |bc| {
             bc.try_map_bits(Self::F.version, 2, |raw| {
                 if raw != 2 {
                     Err(RistFormatError::InvalidRtcpApp("expected RTCP version 2"))
@@ -61,7 +63,7 @@ impl RistRangeNack {
                     Ok(2u8)
                 }
             })?;
-            let _p = bc.bit(Self::F.padding)?;
+            let p = bc.bit(Self::F.padding)?;
             bc.try_map_bits(Self::F.subtype, 5, |raw| {
                 if raw != 0 {
                     Err(RistFormatError::InvalidRtcpApp(
@@ -78,7 +80,7 @@ impl RistRangeNack {
                     Ok(RTCP_PT_APP)
                 }
             })?;
-            Ok::<_, RistFormatError>(())
+            Ok::<_, RistFormatError>(p)
         })?;
         let length_words = cursor.try_map_u16_be(Self::F.length_words, |lw| {
             if usize::from(lw) * 4 < 12 {
@@ -100,17 +102,50 @@ impl RistRangeNack {
                 }
             })?;
             let media_ssrc = sub.u32_be(Self::F.media_ssrc)?;
-            let mut ranges = Vec::new();
-            let mut idx = 0u32;
-            while sub.remaining() > 0 {
-                if idx as usize >= MAX_RIST_NACK_RANGES {
-                    return Err(RistFormatError::TooManyRanges {
-                        count: idx as usize + 1,
-                        limit: MAX_RIST_NACK_RANGES,
-                    });
+            let padding_len = if has_padding {
+                let rem = sub.remaining();
+                if rem == 0 {
+                    return Err(RistFormatError::InvalidRtcpApp(
+                        "padding bit set with empty payload",
+                    ));
                 }
-                ranges.push(sub.scope_indexed(Self::F.ranges, idx, RistSeqRange::decode_wire)?);
-                idx += 1;
+                let mut tail = [0u8; 1];
+                sub.peek_tail(&mut tail);
+                let pad = usize::from(tail[0]);
+                if pad == 0 || pad > rem || !pad.is_multiple_of(4) {
+                    return Err(RistFormatError::InvalidRtcpApp(
+                        "invalid RTCP padding length",
+                    ));
+                }
+                pad
+            } else {
+                0
+            };
+            let range_count = (sub.remaining() - padding_len) / 4;
+            if range_count > MAX_RIST_NACK_RANGES {
+                return Err(RistFormatError::TooManyRanges {
+                    count: range_count,
+                    limit: MAX_RIST_NACK_RANGES,
+                });
+            }
+            let mut ranges = Vec::with_capacity(range_count);
+            for idx in 0..range_count {
+                ranges.push(sub.scope_indexed(
+                    Self::F.ranges,
+                    idx as u32,
+                    RistSeqRange::decode_wire,
+                )?);
+            }
+            if padding_len > 0 {
+                if padding_len > 1 {
+                    let _ = sub.bytes(Self::F.padding_bytes, padding_len - 1)?;
+                }
+                let _ = sub.u8(Self::F.padding_len)?;
+            }
+            if sub.remaining() != 0 {
+                return Err(RistFormatError::InvalidRtcpApp(
+                    "unconsumed trailing bytes in RIST APP packet",
+                ));
             }
             Ok(Self {
                 sender_ssrc,

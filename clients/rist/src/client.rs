@@ -1,6 +1,7 @@
 //! RIST (VSF TR-06-1 Simple / TR-06-2 Main GRE) pull and push client with `WireTap` lineage.
 
 use std::{
+    collections::VecDeque,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant},
 };
@@ -19,7 +20,8 @@ use mpegts_adapter::{MpegTsDemuxConfig, MpegTsMuxConfig, MpegTsMuxer, MpegTsStre
 use mpegts_client::MpegTsTapDemuxEngine;
 use rist_formats::GrePacket;
 use rist_proto::{
-    RistAction, RistProfile, RistRole, RistSessionConfig, RistSessionEngine, RistTargetUrl,
+    RistAction, RistProfile, RistProtoError, RistRole, RistSessionConfig, RistSessionEngine,
+    RistTargetUrl, rtp_timestamp_90khz,
 };
 use rtp_formats::{
     packet::RtpTrivialPacket,
@@ -30,10 +32,30 @@ use tokio::{
     sync::mpsc,
 };
 use wire_codec::{ByteWriter, WireDecode, WireEncode};
+use yams_diagnostics::{DiagnosticReport, FailureCount};
 
 use crate::errors::{RistClientError, RistClientResult};
 
 const MAX_TS_CHUNK: usize = 7 * 188;
+const MAX_BACKPRESSURE_CHUNKS: usize = 64;
+
+fn random_u32() -> RistClientResult<u32> {
+    let mut buf = [0u8; 4];
+    let rng = ring::rand::SystemRandom::new();
+    ring::rand::SecureRandom::fill(&rng, &mut buf)
+        .map_err(|_| RistClientError::Proto(RistProtoError::InvalidPacket("CSPRNG failure")))?;
+    Ok(u32::from_be_bytes(buf))
+}
+
+fn frame_pts_ns(frame: &MediaFrame) -> Option<i128> {
+    match frame {
+        MediaFrame::Video { frame_info, .. } => Some(i128::from(frame_info.timestamp.pts())),
+        MediaFrame::Audio { frame_info, .. } => Some(i128::from(frame_info.timestamp_nano)),
+        MediaFrame::VideoConfig { .. }
+        | MediaFrame::AudioConfig { .. }
+        | MediaFrame::Metadata { .. } => None,
+    }
+}
 
 #[derive(Clone)]
 pub struct RistClientConfig {
@@ -326,32 +348,79 @@ impl<T: WireTap> RistClient<T> {
         let mut delivery = DeliveryDriver::new(sink, session.delivery, false)?;
         let mut demux = MpegTsTapDemuxEngine::new(self.config.demux);
         let mut batch: Vec<SequencedMediaFrame> = Vec::with_capacity(16);
+        let mut pending_items: VecDeque<SequencedMediaFrame> = VecDeque::new();
         let mut video_announced = false;
         let mut buf_rtp = vec![0u8; 2048];
         let mut buf_rtcp = vec![0u8; 2048];
-        let mut ts_chunks = Vec::new();
+        let mut ts_chunks = VecDeque::new();
         let mut closed = false;
+        let mut deferred_err: Option<RistClientError> = None;
+        let mut pkt_failures = FailureCount::default();
+        let mut send_failures = FailureCount::default();
 
         let read_body = async {
             while !closed {
+                while let Some(front) = pending_items.front() {
+                    if !delivery.can_accept(front) {
+                        break;
+                    }
+                    let item = pending_items.pop_front().expect("checked front");
+                    delivery.offer(item)?;
+                }
+                if pending_items.is_empty()
+                    && let Some(err) = deferred_err.take()
+                {
+                    return Err(err);
+                }
+                let backpressured = !pending_items.is_empty();
+                let accept_udp = !backpressured || ts_chunks.len() < MAX_BACKPRESSURE_CHUNKS;
                 let deadline = tokio::time::Instant::from_std(engine.next_deadline(Instant::now()));
                 let acts = tokio::select! {
-                    r = rtp_or_gre.recv_from(&mut buf_rtp) => {
+                    prog = delivery.progress(), if backpressured => {
+                        if prog? == DeliveryProgress::ConsumerClosed {
+                            return Ok(());
+                        }
+                        Vec::new()
+                    }
+                    r = rtp_or_gre.recv_from(&mut buf_rtp), if accept_udp => {
                         let (n, from) = r?;
+                        if let Some(expected) = peer_rtp
+                            && from != expected
+                        {
+                            continue;
+                        }
                         peer_rtp.get_or_insert(from);
                         if target.profile == RistProfile::Simple && peer_rtcp.is_none() {
                             peer_rtcp = Some(SocketAddr::new(from.ip(), from.port().saturating_add(1)));
                         }
                         let now = Instant::now();
                         let raw = Bytes::copy_from_slice(&buf_rtp[..n]);
-                        match target.profile {
+                        let res = match target.profile {
                             RistProfile::Main => {
                                 emit_gre_tap(&mut self.tap, &mut tap_seq, now, TapDir::Rx, raw.clone());
-                                engine.on_gre_datagram(raw, now).unwrap_or_default()
+                                engine.on_gre_datagram(raw, now)
                             }
                             RistProfile::Simple => {
                                 emit_rtp_tap(&mut self.tap, &mut tap_seq, now, TapDir::Rx, local_addr, from, raw.clone());
-                                engine.on_rtp_datagram(raw, now).unwrap_or_default()
+                                engine.on_rtp_datagram(raw, now)
+                            }
+                        };
+                        match res {
+                            Ok(a) => a,
+                            Err(err) => {
+                                if let Some(count) = pkt_failures.record()
+                                    && tracing::enabled!(tracing::Level::DEBUG)
+                                {
+                                    let report = DiagnosticReport::capture(&err);
+                                    tracing::debug!(
+                                        operation = "rist_client.rx_packet",
+                                        count,
+                                        code = report.code(),
+                                        error = %report,
+                                        "dropped invalid RIST pull packet"
+                                    );
+                                }
+                                Vec::new()
                             }
                         }
                     }
@@ -360,15 +429,43 @@ impl<T: WireTap> RistClient<T> {
                             Some(s) => s.recv_from(&mut buf_rtcp).await,
                             None => std::future::pending().await,
                         }
-                    } => {
+                    }, if accept_udp => {
                         let (n, from) = r?;
-                        peer_rtcp = Some(from);
+                        if let Some(expected_rtp) = peer_rtp
+                            && from.ip() != expected_rtp.ip()
+                        {
+                            continue;
+                        }
+                        if let Some(locked) = peer_rtcp {
+                            if from != locked {
+                                continue;
+                            }
+                        } else {
+                            peer_rtcp = Some(from);
+                        }
                         let now = Instant::now();
                         let raw = Bytes::copy_from_slice(&buf_rtcp[..n]);
                         if let Some(rl) = rtcp_local {
                             emit_rtcp_tap(&mut self.tap, &mut tap_seq, now, TapDir::Rx, rl, from, raw.clone());
                         }
-                        engine.on_rtcp_datagram(raw, now).unwrap_or_default()
+                        match engine.on_rtcp_datagram(raw, now) {
+                            Ok(a) => a,
+                            Err(err) => {
+                                if let Some(count) = pkt_failures.record()
+                                    && tracing::enabled!(tracing::Level::DEBUG)
+                                {
+                                    let report = DiagnosticReport::capture(&err);
+                                    tracing::debug!(
+                                        operation = "rist_client.rx_rtcp",
+                                        count,
+                                        code = report.code(),
+                                        error = %report,
+                                        "dropped invalid RIST RTCP packet"
+                                    );
+                                }
+                                Vec::new()
+                            }
+                        }
                     }
                     _ = tokio::time::sleep_until(deadline) => {
                         engine.poll(Instant::now())?
@@ -379,81 +476,133 @@ impl<T: WireTap> RistClient<T> {
                     match act {
                         RistAction::SendGre(b) => {
                             if let Some(peer) = peer_rtp {
-                                let _ = rtp_or_gre.send_to(&b, peer).await;
-                                emit_gre_tap(
-                                    &mut self.tap,
-                                    &mut tap_seq,
-                                    Instant::now(),
-                                    TapDir::Tx,
-                                    b,
-                                );
-                            }
-                        }
-                        RistAction::SendRtp(b) => {
-                            if let Some(peer) = peer_rtp {
-                                let _ = rtp_or_gre.send_to(&b, peer).await;
-                                emit_rtp_tap(
-                                    &mut self.tap,
-                                    &mut tap_seq,
-                                    Instant::now(),
-                                    TapDir::Tx,
-                                    local_addr,
-                                    peer,
-                                    b,
-                                );
-                            }
-                        }
-                        RistAction::SendRtcp(b) => {
-                            if let (Some(sock), Some(peer)) = (&rtcp, peer_rtcp) {
-                                let _ = sock.send_to(&b, peer).await;
-                                if let Some(rl) = rtcp_local {
-                                    emit_rtcp_tap(
+                                match rtp_or_gre.send_to(&b, peer).await {
+                                    Ok(_) => emit_gre_tap(
                                         &mut self.tap,
                                         &mut tap_seq,
                                         Instant::now(),
                                         TapDir::Tx,
-                                        rl,
-                                        peer,
                                         b,
-                                    );
+                                    ),
+                                    Err(err) => {
+                                        if let Some(count) = send_failures.record() {
+                                            tracing::debug!(
+                                                operation = "rist_client.send_gre",
+                                                count,
+                                                kind = ?err.kind(),
+                                                "failed to send RIST GRE packet"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
-                        RistAction::DeliverTs(ts) => ts_chunks.push(ts),
+                        RistAction::SendRtp(b) => {
+                            if let Some(peer) = peer_rtp {
+                                match rtp_or_gre.send_to(&b, peer).await {
+                                    Ok(_) => emit_rtp_tap(
+                                        &mut self.tap,
+                                        &mut tap_seq,
+                                        Instant::now(),
+                                        TapDir::Tx,
+                                        local_addr,
+                                        peer,
+                                        b,
+                                    ),
+                                    Err(err) => {
+                                        if let Some(count) = send_failures.record() {
+                                            tracing::debug!(
+                                                operation = "rist_client.send_rtp",
+                                                count,
+                                                kind = ?err.kind(),
+                                                "failed to send RIST RTP packet"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        RistAction::SendRtcp(b) => {
+                            if let (Some(sock), Some(peer)) = (&rtcp, peer_rtcp) {
+                                match sock.send_to(&b, peer).await {
+                                    Ok(_) => {
+                                        if let Some(rl) = rtcp_local {
+                                            emit_rtcp_tap(
+                                                &mut self.tap,
+                                                &mut tap_seq,
+                                                Instant::now(),
+                                                TapDir::Tx,
+                                                rl,
+                                                peer,
+                                                b,
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if let Some(count) = send_failures.record() {
+                                            tracing::debug!(
+                                                operation = "rist_client.send_rtcp",
+                                                count,
+                                                kind = ?err.kind(),
+                                                "failed to send RIST RTCP packet"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        RistAction::DeliverTs(ts) => ts_chunks.push_back(ts),
                         RistAction::Closed => closed = true,
                     }
                 }
 
-                for chunk in ts_chunks.drain(..) {
-                    let decoded = demux
-                        .push_bytes_with_sequencer(
-                            &chunk,
-                            Instant::now(),
-                            &mut tap_seq,
-                            &mut self.tap,
-                            &mut batch,
-                        )
-                        .map_err(RistClientError::from);
-                    if !video_announced && let Some(info) = demux.stream_info() {
-                        video_announced = true;
-                        delivery.set_video_track(info.video_codec.is_some());
-                    }
-                    let offered = async {
-                        for item in batch.drain(..) {
-                            while !delivery.can_accept(&item) {
-                                if delivery.progress().await? == DeliveryProgress::ConsumerClosed {
-                                    return Ok(false);
-                                }
-                            }
-                            delivery.offer(item)?;
+                if pending_items.is_empty() {
+                    while let Some(chunk) = ts_chunks.pop_front() {
+                        let decoded = demux
+                            .push_bytes_with_sequencer(
+                                &chunk,
+                                Instant::now(),
+                                &mut tap_seq,
+                                &mut self.tap,
+                                &mut batch,
+                            )
+                            .map_err(RistClientError::from);
+                        if !video_announced && let Some(info) = demux.stream_info() {
+                            video_announced = true;
+                            delivery.set_video_track(info.video_codec.is_some());
                         }
-                        Ok(true)
+                        if let Err(err) = decoded {
+                            deferred_err = Some(err);
+                        }
+                        for item in batch.drain(..) {
+                            if pending_items.is_empty() && delivery.can_accept(&item) {
+                                delivery.offer(item)?;
+                            } else {
+                                pending_items.push_back(item);
+                            }
+                        }
+                        if deferred_err.is_some() {
+                            if pending_items.is_empty() {
+                                return Err(deferred_err.take().expect("checked some"));
+                            }
+                            break;
+                        }
+                        if !pending_items.is_empty() {
+                            break;
+                        }
                     }
-                    .await;
-                    if !settle_delivery("rist.prefix", decoded, offered)? {
+                }
+            }
+            while let Some(item) = pending_items.pop_front() {
+                while !delivery.can_accept(&item) {
+                    if delivery.progress().await? == DeliveryProgress::ConsumerClosed {
                         return Ok(());
                     }
                 }
+                delivery.offer(item)?;
+            }
+            if let Some(err) = deferred_err.take() {
+                return Err(err);
             }
             Ok::<(), RistClientError>(())
         };
@@ -494,7 +643,9 @@ pub struct RistPushSession {
     muxer: MpegTsMuxer,
     ts_buf: BytesMut,
     recv_buf: Vec<u8>,
-    rtp_origin: Instant,
+    rtp_ts_offset: u32,
+    last_rtp_ts: u32,
+    pkt_failures: FailureCount,
 }
 
 impl RistPushSession {
@@ -507,6 +658,7 @@ impl RistPushSession {
             IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
         };
+        let connect_timeout = config.read_idle_timeout;
         let (rtp_or_gre, rtcp, peer_rtp, peer_rtcp) = match (target.profile, target.role) {
             (RistProfile::Main, RistRole::Caller) => {
                 let s = UdpSocket::bind(SocketAddr::new(unspec, 0)).await?;
@@ -520,13 +672,17 @@ impl RistPushSession {
             (RistProfile::Main, RistRole::Listener) => {
                 let s = UdpSocket::bind(resolved).await?;
                 let mut buf = vec![0u8; 2048];
-                let (_, peer) = s.recv_from(&mut buf).await?;
+                let (_, peer) = tokio::time::timeout(connect_timeout, s.recv_from(&mut buf))
+                    .await
+                    .map_err(|_| RistClientError::Proto(RistProtoError::Timeout))??;
                 (s, None, peer, None)
             }
             (RistProfile::Simple, RistRole::Listener) => {
                 let (rtp, rtcp) = bind_simple_pair(resolved.ip(), resolved.port()).await?;
                 let mut buf = vec![0u8; 2048];
-                let (_, prtcp) = rtcp.recv_from(&mut buf).await?;
+                let (_, prtcp) = tokio::time::timeout(connect_timeout, rtcp.recv_from(&mut buf))
+                    .await
+                    .map_err(|_| RistClientError::Proto(RistProtoError::Timeout))??;
                 let prtp = SocketAddr::new(prtcp.ip(), prtcp.port().saturating_sub(1));
                 (rtp, Some(rtcp), prtp, Some(prtcp))
             }
@@ -536,7 +692,9 @@ impl RistPushSession {
         cfg.virt_dst_port = target.virt_dst_port;
         cfg.buffer_ms = target.buffer_ms;
         cfg.idle_timeout = config.read_idle_timeout;
-        let engine = RistSessionEngine::new(cfg, 1, Instant::now());
+        let initial_seq = (random_u32()? & 0xFFFF) as u16;
+        let rtp_ts_offset = random_u32()?;
+        let engine = RistSessionEngine::new(cfg, initial_seq, Instant::now());
         let muxer = MpegTsMuxer::new(config.mux)?;
         Ok(Self {
             rtp_or_gre,
@@ -548,7 +706,9 @@ impl RistPushSession {
             muxer,
             ts_buf: BytesMut::with_capacity(4096),
             recv_buf: vec![0u8; 2048],
-            rtp_origin: Instant::now(),
+            rtp_ts_offset,
+            last_rtp_ts: rtp_ts_offset,
+            pkt_failures: FailureCount::default(),
         })
     }
 
@@ -583,13 +743,16 @@ impl RistPushSession {
 
     pub async fn send_frame(&mut self, frame: &MediaFrame) -> RistClientResult<()> {
         self.drain_incoming().await?;
+        if let Some(pts_ns) = frame_pts_ns(frame) {
+            self.last_rtp_ts = rtp_timestamp_90khz(pts_ns, self.rtp_ts_offset);
+        }
+        self.ts_buf.clear();
         self.muxer.push_frame(frame, &mut self.ts_buf)?;
-        let rtp_ts = (self.rtp_origin.elapsed().as_micros() as u64 * 90 / 1000) as u32;
         let now = Instant::now();
         while !self.ts_buf.is_empty() {
             let take = self.ts_buf.len().min(MAX_TS_CHUNK);
             let chunk = self.ts_buf.split_to(take).freeze();
-            let acts = self.engine.send_ts_payload(chunk, rtp_ts, now)?;
+            let acts = self.engine.send_ts_payload(chunk, self.last_rtp_ts, now)?;
             self.exec_send(acts).await?;
         }
         Ok(())
@@ -598,11 +761,28 @@ impl RistPushSession {
     pub async fn drain_incoming(&mut self) -> RistClientResult<()> {
         for _ in 0..64 {
             match self.rtp_or_gre.try_recv_from(&mut self.recv_buf) {
-                Ok((n, _)) => {
+                Ok((n, from)) => {
+                    if from != self.peer_rtp {
+                        continue;
+                    }
                     if self.engine.profile() == RistProfile::Main {
                         let b = Bytes::copy_from_slice(&self.recv_buf[..n]);
-                        if let Ok(acts) = self.engine.on_gre_datagram(b, Instant::now()) {
-                            self.exec_send(acts).await?;
+                        match self.engine.on_gre_datagram(b, Instant::now()) {
+                            Ok(acts) => self.exec_send(acts).await?,
+                            Err(err) => {
+                                if let Some(count) = self.pkt_failures.record()
+                                    && tracing::enabled!(tracing::Level::DEBUG)
+                                {
+                                    let report = DiagnosticReport::capture(&err);
+                                    tracing::debug!(
+                                        operation = "rist_client.push_rx_gre",
+                                        count,
+                                        code = report.code(),
+                                        error = %report,
+                                        "dropped invalid RIST GRE packet"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -614,10 +794,33 @@ impl RistPushSession {
             for _ in 0..64 {
                 match rtcp.try_recv_from(&mut self.recv_buf) {
                     Ok((n, from)) => {
-                        self.peer_rtcp = Some(from);
+                        if from.ip() != self.peer_rtp.ip() {
+                            continue;
+                        }
+                        if let Some(locked) = self.peer_rtcp {
+                            if from != locked {
+                                continue;
+                            }
+                        } else {
+                            self.peer_rtcp = Some(from);
+                        }
                         let b = Bytes::copy_from_slice(&self.recv_buf[..n]);
-                        if let Ok(acts) = self.engine.on_rtcp_datagram(b, Instant::now()) {
-                            self.exec_send(acts).await?;
+                        match self.engine.on_rtcp_datagram(b, Instant::now()) {
+                            Ok(acts) => self.exec_send(acts).await?,
+                            Err(err) => {
+                                if let Some(count) = self.pkt_failures.record()
+                                    && tracing::enabled!(tracing::Level::DEBUG)
+                                {
+                                    let report = DiagnosticReport::capture(&err);
+                                    tracing::debug!(
+                                        operation = "rist_client.push_rx_rtcp",
+                                        count,
+                                        code = report.code(),
+                                        error = %report,
+                                        "dropped invalid RIST RTCP packet"
+                                    );
+                                }
+                            }
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -625,20 +828,44 @@ impl RistPushSession {
                 }
             }
         }
+        let now = Instant::now();
+        if now >= self.engine.next_deadline(now) {
+            let acts = self.engine.poll(now)?;
+            self.exec_send(acts).await?;
+        }
         Ok(())
     }
 
     pub async fn pump(&mut self, duration: Duration) -> RistClientResult<()> {
-        let deadline = tokio::time::Instant::now() + duration;
+        let end = tokio::time::Instant::now() + duration;
         let mut rtcp_buf = vec![0u8; 2048];
-        while tokio::time::Instant::now() < deadline {
+        while tokio::time::Instant::now() < end {
+            let sleep_to =
+                tokio::time::Instant::from_std(self.engine.next_deadline(Instant::now())).min(end);
             tokio::select! {
                 r = self.rtp_or_gre.recv_from(&mut self.recv_buf) => {
-                    let (n, _) = r?;
+                    let (n, from) = r?;
+                    if from != self.peer_rtp {
+                        continue;
+                    }
                     if self.engine.profile() == RistProfile::Main {
                         let b = Bytes::copy_from_slice(&self.recv_buf[..n]);
-                        if let Ok(acts) = self.engine.on_gre_datagram(b, Instant::now()) {
-                            self.exec_send(acts).await?;
+                        match self.engine.on_gre_datagram(b, Instant::now()) {
+                            Ok(acts) => self.exec_send(acts).await?,
+                            Err(err) => {
+                                if let Some(count) = self.pkt_failures.record()
+                                    && tracing::enabled!(tracing::Level::DEBUG)
+                                {
+                                    let report = DiagnosticReport::capture(&err);
+                                    tracing::debug!(
+                                        operation = "rist_client.pump_rx_gre",
+                                        count,
+                                        code = report.code(),
+                                        error = %report,
+                                        "dropped invalid RIST GRE packet"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -649,13 +876,39 @@ impl RistPushSession {
                     }
                 } => {
                     let (n, from) = r?;
-                    self.peer_rtcp = Some(from);
+                    if from.ip() != self.peer_rtp.ip() {
+                        continue;
+                    }
+                    if let Some(locked) = self.peer_rtcp {
+                        if from != locked {
+                            continue;
+                        }
+                    } else {
+                        self.peer_rtcp = Some(from);
+                    }
                     let b = Bytes::copy_from_slice(&rtcp_buf[..n]);
-                    if let Ok(acts) = self.engine.on_rtcp_datagram(b, Instant::now()) {
-                        self.exec_send(acts).await?;
+                    match self.engine.on_rtcp_datagram(b, Instant::now()) {
+                        Ok(acts) => self.exec_send(acts).await?,
+                        Err(err) => {
+                            if let Some(count) = self.pkt_failures.record()
+                                && tracing::enabled!(tracing::Level::DEBUG)
+                            {
+                                let report = DiagnosticReport::capture(&err);
+                                tracing::debug!(
+                                    operation = "rist_client.pump_rx_rtcp",
+                                    count,
+                                    code = report.code(),
+                                    error = %report,
+                                    "dropped invalid RIST RTCP packet"
+                                );
+                            }
+                        }
                     }
                 }
-                _ = tokio::time::sleep_until(deadline) => break,
+                _ = tokio::time::sleep_until(sleep_to) => {
+                    let acts = self.engine.poll(Instant::now())?;
+                    self.exec_send(acts).await?;
+                }
             }
         }
         Ok(())

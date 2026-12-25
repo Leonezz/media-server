@@ -48,6 +48,8 @@ impl Introspectable for RistSessionNode {
 pub struct RistSessionObs {
     node: Option<Arc<RistSessionNode>>,
     _guard: Option<NodeGuard<RistSessionNode>>,
+    packets_rexmit: std::sync::atomic::AtomicU64,
+    packets_repaired: std::sync::atomic::AtomicU64,
     profile: &'static str,
     role: &'static str,
 }
@@ -90,6 +92,8 @@ impl RistSessionObs {
         Self {
             node,
             _guard,
+            packets_rexmit: std::sync::atomic::AtomicU64::new(0),
+            packets_repaired: std::sync::atomic::AtomicU64::new(0),
             profile,
             role,
         }
@@ -114,18 +118,20 @@ impl RistSessionObs {
     }
 
     pub fn sync_engine_counters(&self, rexmit: u64, repaired: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let prev_r = self.packets_rexmit.swap(rexmit, Relaxed);
+        if rexmit > prev_r {
+            observability::counter!("yams_rist_packets_rexmit_total", "profile" => self.profile)
+                .increment(rexmit - prev_r);
+        }
+        let prev_p = self.packets_repaired.swap(repaired, Relaxed);
+        if repaired > prev_p {
+            observability::counter!("yams_rist_packets_repaired_total", "profile" => self.profile)
+                .increment(repaired - prev_p);
+        }
         if let Some(n) = &self.node {
-            use std::sync::atomic::Ordering::Relaxed;
-            let prev_r = n.packets_rexmit.swap(rexmit, Relaxed);
-            if rexmit > prev_r {
-                observability::counter!("yams_rist_packets_rexmit_total", "profile" => self.profile)
-                    .increment(rexmit - prev_r);
-            }
-            let prev_p = n.packets_repaired.swap(repaired, Relaxed);
-            if repaired > prev_p {
-                observability::counter!("yams_rist_packets_repaired_total", "profile" => self.profile)
-                    .increment(repaired - prev_p);
-            }
+            n.packets_rexmit.store(rexmit, Relaxed);
+            n.packets_repaired.store(repaired, Relaxed);
         }
     }
 }

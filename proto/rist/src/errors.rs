@@ -29,10 +29,6 @@ pub enum RistProtoError {
 
     #[error("RIST session closed")]
     Closed,
-
-    #[context]
-    #[error("RIST operation failed")]
-    Context,
 }
 
 pub type RistProtoResult<T> = Result<T, RistProtoError>;
@@ -48,7 +44,6 @@ impl Diagnostic for RistProtoError {
             Self::InvalidPacket(detail) => reason!("rist.invalid_packet", detail),
             Self::Timeout => reason!("rist.timeout"),
             Self::Closed => reason!("rist.closed"),
-            Self::Context(ref ctx) => return ctx.diagnostic(),
         })
     }
 }

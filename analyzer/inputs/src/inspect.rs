@@ -342,14 +342,17 @@ fn inspect_srt_packet(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
         let parent = node.id;
         let shift = node.span.start.byte;
         let (child, err) = trace(Mp2tPayload::inspect_bytes(data.payload.clone()));
-        let _ = tree.try_graft(
+        if let Err(graft_err) = tree.try_graft(
             parent,
             wire_codec::Graft::Selected {
                 tree: &child,
                 roots: &[wire_codec::NodeId(0)],
                 byte_shift: shift,
             },
-        );
+        ) {
+            tree.output_budget_exhausted = true;
+            return (slice.clone(), tree, Some(graft_err.to_string()));
+        }
         return (slice.clone(), tree, err);
     }
     let err = report.parsed.err().map(|e| e.to_string());
@@ -363,10 +366,13 @@ fn inspect_rist_gre(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
     };
     let mut tree = report.tree;
     if let Some((_src, _dst, inner)) = gre.split_reduced_overhead()
-        && let Some(node) = tree.nodes.iter().find(|n| n.name() == "payload")
+        && let Some(node) = tree.nodes.iter().find(|n| {
+            n.parent == Some(wire_codec::NodeId(0))
+                && n.desc == rist_formats::GrePacket::F.payload.descriptor()
+        })
     {
         let parent = node.id;
-        let shift = node.span.start.byte + (gre.payload.len() - inner.len()) as u32;
+        let shift = node.span.start.byte;
         let (child, err) = if inner.len() >= 2 && matches!(inner[1], 200..=207) {
             trace(RtcpCompoundPacket::inspect_bytes_with(
                 inner,
@@ -376,14 +382,17 @@ fn inspect_rist_gre(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
             let (_, rtp_tree, rtp_err) = inspect_rtp_packet(&inner);
             (rtp_tree, rtp_err)
         };
-        let _ = tree.try_graft(
+        if let Err(graft_err) = tree.try_graft(
             parent,
             wire_codec::Graft::Selected {
                 tree: &child,
                 roots: &[wire_codec::NodeId(0)],
                 byte_shift: shift,
             },
-        );
+        ) {
+            tree.output_budget_exhausted = true;
+            return (slice.clone(), tree, Some(graft_err.to_string()));
+        }
         return (slice.clone(), tree, err);
     }
     let err = report.parsed.err().map(|e| e.to_string());
