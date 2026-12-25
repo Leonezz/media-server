@@ -541,7 +541,7 @@ impl Admission {
                     Ok(Phase::Selected(Some(source)))
                 }
                 Binding::Register(source) => Ok(Phase::Bound(
-                    self.bind(center, current, grant, source).await,
+                    self.bind(center, current, grant, source, &playback).await,
                 )),
             }
         };
@@ -565,6 +565,7 @@ impl Admission {
         current: Option<PublicationKey>,
         grant: &Grant,
         source: Option<Arc<SourceLease>>,
+        playback: &Playback,
     ) -> RequestResult<Prepared> {
         let endpoint = EndpointInfo::new(self.meta.session_id.clone(), self.meta.peer_addr);
         if matches!(self.scope, TokenScope::Publish(_)) {
@@ -589,8 +590,8 @@ impl Admission {
         };
         request.endpoint = endpoint;
         request.attributes = grant.attributes.clone();
-        let subscription = center
-            .subscribe(request)
+        let subscription = playback
+            .register(&center, request)
             .await
             .map_err(|err| Rejection::subscription(err, "moq.subscribe"))?;
         Ok(Prepared::Subscribed(Box::new(subscription), source))

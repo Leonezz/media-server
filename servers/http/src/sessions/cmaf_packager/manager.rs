@@ -39,14 +39,14 @@ pub(crate) enum SelectedPublication {
     Leased(Arc<SourceLease>),
     /// Existing workers hold their own leases. A late miss can rebuild only
     /// this live generation, never a retained or newly dialed publication.
-    ReuseLive(PublicationKey, Playback),
+    ReuseLive(PublicationKey),
     Retained(PublicationKey),
 }
 
 impl SelectedPublication {
     fn key(&self) -> &PublicationKey {
         match self {
-            Self::Local(key) | Self::Retained(key) | Self::ReuseLive(key, _) => key,
+            Self::Local(key) | Self::Retained(key) | Self::ReuseLive(key) => key,
             Self::Leased(source) => source.key(),
         }
     }
@@ -54,11 +54,12 @@ impl SelectedPublication {
     fn for_worker(
         &self,
         manager: &CmafPackagerManager,
+        playback: &Playback,
     ) -> CmafPackagerResult<Option<Arc<SourceLease>>> {
         match self {
             Self::Local(_) => Ok(None),
             Self::Leased(source) => Ok(Some(source.clone())),
-            Self::ReuseLive(key, playback) => {
+            Self::ReuseLive(key) => {
                 manager.check_start_capacity(&key.stream_id, Some(key))?;
                 Ok(playback.retain(key)?.map(Arc::new))
             }
@@ -194,10 +195,7 @@ impl CmafPackagerManager {
                 if covered == 0 {
                     return Err(StreamCenterError::Busy);
                 }
-                return Ok(SelectedPublication::ReuseLive(
-                    key.clone(),
-                    playback.clone(),
-                ));
+                return Ok(SelectedPublication::ReuseLive(key.clone()));
             }
         }
         // Never call a provider under the registry lock. Commit checks the
@@ -324,7 +322,7 @@ impl CmafPackagerManager {
         center: &StreamCenterHandle,
         obs_hub: &ObservabilityHub,
     ) -> CmafPackagerResult<Arc<CmafPackagerHandle>> {
-        self.get_or_start_for_publication(request, None, center, obs_hub)
+        self.get_or_start_for_publication(request, None, center, &Playback::default(), obs_hub)
             .await
             .map(|window| window.handle)
     }
@@ -337,6 +335,7 @@ impl CmafPackagerManager {
         request: &AuthorizedRequest<PlayIntent>,
         selection: Option<&SelectedPublication>,
         center: &StreamCenterHandle,
+        playback: &Playback,
         obs_hub: &ObservabilityHub,
     ) -> CmafPackagerResult<ResolvedWindow> {
         self.check_access(request)?;
@@ -361,7 +360,7 @@ impl CmafPackagerManager {
             };
 
             let desc = match expiry
-                .run_control(center.describe_layer(&intent.stream, layer))
+                .run_control(playback.inspect(center, &intent.stream, layer))
                 .await
             {
                 crate::sessions::BoundedControl::GrantExpired => {
@@ -406,7 +405,7 @@ impl CmafPackagerManager {
             // Every new layer of this manifest uses the same reservation.
             // A concurrent winner never inherits the loser's lease.
             let source = match selection {
-                Some(selection) => selection.for_worker(self)?,
+                Some(selection) => selection.for_worker(self, playback)?,
                 None => None,
             };
             // No await between committing a slot and assigning its worker. Shutdown
@@ -436,6 +435,7 @@ impl CmafPackagerManager {
                     center.clone(),
                     obs_hub.clone(),
                     self.inner.registry.clone(),
+                    playback.clone(),
                     source,
                 ));
                 (entry, evicted)
@@ -682,6 +682,7 @@ mod tests {
             _center.handle(),
             ObservabilityHub::noop(),
             registry,
+            Playback::default(),
             None,
         )
         .await;

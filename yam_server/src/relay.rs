@@ -3,7 +3,7 @@
 use http_server::config::{
     RelayCommand, RelayJobInfo, RelayManagement, RelayRejection, RelayRejectionKind, RelayReply,
 };
-use server_utils::playback::{Playback, SourceLease, SourceProvider, SourceReply};
+use server_utils::playback::{Playback, Registration, SourceLease, SourceProvider, SourceReply};
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
     events::PublicationKey,
@@ -38,6 +38,12 @@ fn source_lease(lease: DemandLease) -> SourceLease {
 }
 
 impl SourceProvider for Sources {
+    fn registration(&self, stream: &StreamIdentifier) -> Option<Registration<'_>> {
+        self.0
+            .registration(stream)
+            .map(|slot| Box::pin(slot) as Registration<'_>)
+    }
+
     fn is_mapped(&self, stream: &StreamIdentifier) -> bool {
         self.0.is_mapped(stream)
     }

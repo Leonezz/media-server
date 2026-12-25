@@ -9,7 +9,7 @@ use stream_center::{
 };
 use stream_types::{StreamIdentifier, TrackSelection};
 use tokio::{
-    sync::{Mutex, Semaphore, watch},
+    sync::{Mutex, Semaphore, SemaphorePermit, watch},
     time::{Instant, error::Elapsed, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -19,7 +19,11 @@ use super::{Job, JobPhase, JobStatus, WorkerExit};
 
 const OPEN: Duration = Duration::from_secs(5);
 const WAITERS: usize = 256;
-// Allow the other RTP track to arrive before finalizing a dual-track SDP.
+// One ready notification can wake all waiters. Leave room in the source's
+// normal command queue for controls, discovery and other local consumers.
+const REGISTRATIONS: usize = 16;
+// RTP may deliver the first audio and video packets separately. Give Auto
+// one bounded discovery window per publication before fixing an SDP.
 const DISCOVERY: Duration = Duration::from_millis(150);
 
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +89,23 @@ impl DemandCoordinator {
 
     pub fn is_empty(&self) -> bool {
         self.routes.is_empty()
+    }
+
+    /// Pace one center command for a mapped stream. Does not start a worker
+    /// or count as a viewer. The caller's original deadline covers queueing.
+    pub fn registration<'a>(
+        &'a self,
+        stream: &StreamIdentifier,
+    ) -> Option<impl Future<Output = Result<SemaphorePermit<'a>, StreamCenterError>> + Send + use<'a>>
+    {
+        let demand = &self.routes.get(stream)?.demand;
+        Some(async move {
+            let _pending = demand
+                .waiters
+                .try_acquire()
+                .map_err(|_| StreamCenterError::Busy)?;
+            demand.registration().await
+        })
     }
 
     pub fn is_mapped(&self, stream: &StreamIdentifier) -> bool {
@@ -168,6 +189,9 @@ impl Route {
         center: &StreamCenterHandle,
         stream: &StreamIdentifier,
     ) -> Result<Option<DemandLease>, DemandError> {
+        // acquire already holds the caller's waiter permit. Only charge the
+        // center command here, including probes during backoff and failure.
+        let _slot = self.demand.registration().await?;
         match center.describe(stream).await {
             Ok(local) => Ok(Some(DemandLease {
                 key: local.key(),
@@ -375,6 +399,7 @@ pub(super) struct Demand {
     probe: Mutex<()>,
     listener: Mutex<()>,
     waiters: Semaphore,
+    registrations: Semaphore,
 }
 
 struct Interest {
@@ -440,7 +465,15 @@ impl Demand {
             probe: Mutex::new(()),
             listener: Mutex::new(()),
             waiters: Semaphore::new(WAITERS),
+            registrations: Semaphore::new(REGISTRATIONS),
         }
+    }
+
+    async fn registration(&self) -> Result<SemaphorePermit<'_>, StreamCenterError> {
+        self.registrations
+            .acquire()
+            .await
+            .map_err(|_| StreamCenterError::Closed)
     }
 
     pub(super) fn subscribe(&self) -> watch::Receiver<Usage> {
@@ -574,6 +607,84 @@ mod tests {
             routes: Arc::new(HashMap::from([(stream.clone(), route)])),
         };
         (coordinator, tx, demand, stream)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_probe_shares_registration_slots_but_charges_a_waiter_only_once() {
+        use stream_center::{events::PublishRequest, stream_source::PublishProtocol};
+        let (mut coordinator, status, demand, stream) = setup();
+        let mut center = StreamCenter::new();
+        coordinator.center = center.handle();
+        let stop = CancellationToken::new();
+        let stopped = stop.clone();
+        let worker = tokio::spawn(async move { center.run_until(stopped.cancelled()).await });
+        let local = coordinator
+            .center
+            .publish(PublishRequest::new(PublishProtocol::RTMP, stream.clone()))
+            .await
+            .unwrap();
+        status.send_modify(|s| {
+            s.phase = JobPhase::Dormant;
+            s.claiming = false;
+        });
+        let mut slots = Vec::new();
+        for _ in 0..REGISTRATIONS {
+            slots.push(coordinator.registration(&stream).unwrap().await.unwrap());
+        }
+        let others = demand
+            .waiters
+            .try_acquire_many((WAITERS - 1) as u32)
+            .unwrap();
+        let probe = || coordinator.acquire(&stream, TrackSelection::Auto);
+        assert!(timeout(Duration::from_millis(50), probe()).await.is_err());
+        assert_eq!(demand.waiters.available_permits(), 1);
+        let mut pending = Box::pin(probe());
+        assert!(poll!(&mut pending).is_pending());
+        assert_eq!(demand.waiters.available_permits(), 0);
+        assert_eq!(demand.usage.borrow().count(), 0);
+        drop(slots.pop().unwrap());
+        let lease = pending.await.unwrap().unwrap();
+        assert_eq!(lease.key(), local.key());
+        assert_eq!(demand.waiters.available_permits(), 1);
+        assert_eq!(demand.registrations.available_permits(), 1);
+        assert_eq!(demand.usage.borrow().count(), 0);
+        drop((lease, slots, others));
+        local.close().await.unwrap();
+        stop.cancel();
+        worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn registration_uses_the_waiter_budget_without_creating_live_demand() {
+        let (coordinator, _status, demand, stream) = setup();
+        let other = StreamIdentifier::new("live".into(), "elsewhere".into()).unwrap();
+        assert!(coordinator.registration(&other).is_none());
+        let mut active = Vec::new();
+        for _ in 0..REGISTRATIONS {
+            active.push(coordinator.registration(&stream).unwrap().await.unwrap());
+        }
+        let mut queued = Box::pin(coordinator.registration(&stream).unwrap());
+        assert!(poll!(&mut queued).is_pending());
+        assert_eq!(demand.waiters.available_permits(), WAITERS - 1);
+        let rest = demand
+            .waiters
+            .try_acquire_many((WAITERS - 1) as u32)
+            .unwrap();
+        assert!(matches!(
+            coordinator.registration(&stream).unwrap().await,
+            Err(StreamCenterError::Busy)
+        ));
+        drop(queued);
+        assert_eq!(demand.waiters.available_permits(), 1);
+        let mut next = Box::pin(coordinator.registration(&stream).unwrap());
+        assert!(poll!(&mut next).is_pending());
+        drop(active.pop());
+        let permit = next.await.unwrap();
+        assert_eq!(demand.usage.borrow().count(), 0);
+        assert!(demand.usage.borrow().idle_at.is_none());
+        drop((permit, active, rest));
+        assert_eq!(demand.registrations.available_permits(), REGISTRATIONS);
+        assert_eq!(demand.waiters.available_permits(), WAITERS);
     }
 
     #[tokio::test]

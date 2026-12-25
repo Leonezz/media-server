@@ -18,13 +18,22 @@ use stream_center::{
 use stream_types::{
     EndpointInfo, PlaybackOptions, PublicAttributes, StreamIdentifier, TrackSelection,
 };
+use tokio::sync::SemaphorePermit;
 
 use crate::auth::PlayIntent;
 
 pub type SourceReply<'a> =
     Pin<Box<dyn Future<Output = StreamCenterResult<Option<SourceLease>>> + Send + 'a>>;
+pub type Registration<'a> =
+    Pin<Box<dyn Future<Output = StreamCenterResult<SemaphorePermit<'a>>> + Send + 'a>>;
 
 pub trait SourceProvider: Send + Sync {
+    /// Only for center commands. Waiting for a source or delivering media
+    /// must not occupy a registration slot.
+    fn registration(&self, _stream: &StreamIdentifier) -> Option<Registration<'_>> {
+        None
+    }
+
     /// Read-only routing check for admission before a possible cold start.
     /// Providers with a limited set of names must report unmapped streams.
     fn is_mapped(&self, _stream: &StreamIdentifier) -> bool {
@@ -97,6 +106,42 @@ impl Playback {
         Self(Some(Arc::new(provider)))
     }
 
+    async fn registration(
+        &self,
+        stream: &StreamIdentifier,
+    ) -> StreamCenterResult<Option<SemaphorePermit<'_>>> {
+        match self
+            .0
+            .as_ref()
+            .and_then(|provider| provider.registration(stream))
+        {
+            Some(slot) => slot.await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Inspect the current generation without acquiring a live source.
+    pub async fn inspect(
+        &self,
+        center: &StreamCenterHandle,
+        stream: &StreamIdentifier,
+        layer: Option<&str>,
+    ) -> StreamCenterResult<StreamDescription> {
+        let _slot = self.registration(stream).await?;
+        center.describe_layer(stream, layer).await
+    }
+
+    /// Submit a single prepared request, without changing its generation,
+    /// retrying a side effect, or holding the permit during delivery.
+    pub async fn register(
+        &self,
+        center: &StreamCenterHandle,
+        request: SubscribeRequest,
+    ) -> StreamCenterResult<Subscription> {
+        let _slot = self.registration(request.stream_id()).await?;
+        center.subscribe(request).await
+    }
+
     pub fn is_mapped(&self, stream: &StreamIdentifier) -> bool {
         self.0
             .as_ref()
@@ -151,8 +196,8 @@ impl Playback {
             options.tracks()
         };
         let lease = self.acquire(stream, required).await?;
-        let desc = center
-            .describe_layer(stream, options.preferred_layer())
+        let desc = self
+            .inspect(center, stream, options.preferred_layer())
             .await?;
         if lease
             .as_ref()
@@ -184,7 +229,7 @@ impl Playback {
         };
         request.endpoint = endpoint;
         request.attributes = attributes;
-        let subscription = center.subscribe(request).await?;
+        let subscription = self.register(center, request).await?;
         LiveSubscription::try_new(subscription, lease)
     }
 }

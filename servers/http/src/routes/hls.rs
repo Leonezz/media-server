@@ -108,6 +108,7 @@ pub(crate) async fn serve(
                             &request,
                             Some(&selection),
                             &ctx.stream_center,
+                            &ctx.playback,
                             &ctx.observability,
                         )
                         .await?

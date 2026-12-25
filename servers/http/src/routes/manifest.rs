@@ -50,8 +50,8 @@ pub(super) async fn select_publication(
     };
     let select = async {
         let (miss, observed) = match ctx
-            .stream_center
-            .describe_layer(&intent.stream, layer)
+            .playback
+            .inspect(&ctx.stream_center, &intent.stream, layer)
             .await
         {
             Ok(desc) => {
@@ -89,8 +89,8 @@ pub(super) async fn select_publication(
             .await?
             .ok_or(miss)?;
         let desc = ctx
-            .stream_center
-            .describe_layer(&intent.stream, layer)
+            .playback
+            .inspect(&ctx.stream_center, &intent.stream, layer)
             .await?;
         if desc.snapshot.publication_id != source.key().id {
             return Err(StreamCenterError::PublicationChanged.into());
@@ -129,6 +129,7 @@ where
                     &authorized,
                     Some(publication),
                     &ctx.stream_center,
+                    &ctx.playback,
                     &ctx.observability,
                 )
                 .await?

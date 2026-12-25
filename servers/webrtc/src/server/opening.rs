@@ -486,7 +486,7 @@ impl SessionFactory<'_> {
         let subscription = tokio::select! {
             biased;
             _ = grant.expired() => return Err(WebRtcServerError::Forbidden),
-            result = self.server.center.subscribe(request) => result?,
+            result = self.server.playback.register(&self.server.center, request) => result?,
         };
         let subscription = LiveSubscription::try_new(subscription, source)?;
 
