@@ -266,7 +266,9 @@ fn live_ts_hls_capture_and_local_m3u8_ts_recording() {
     let mut mux = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
     let seg0 = mux_segment_with(&mut mux, 0);
     let seg1 = mux_segment_with(&mut mux, 1_000_000_000);
-    let m3u8 = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nseg0.ts\n#EXTINF:1.0,\nseg1.ts\n#EXT-X-ENDLIST\n";
+    let seg2 = mux_segment_with(&mut mux, 2_000_000_000);
+    let total_ts_packets = (seg0.len() + seg1.len() + seg2.len()) / TS_PACKET_LEN;
+    let m3u8 = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nseg0.ts\n#EXTINF:1.0,\nseg1.ts\n#EXTINF:1.0,\nseg2.ts\n#EXT-X-ENDLIST\n";
 
     // 1. Live HLS capture over HTTP
     let base = spawn_http_server(vec![
@@ -278,6 +280,7 @@ fn live_ts_hls_capture_and_local_m3u8_ts_recording() {
         ),
         ("/seg0.ts".to_owned(), "video/mp2t", seg0.clone(), false),
         ("/seg1.ts".to_owned(), "video/mp2t", seg1.clone(), false),
+        ("/seg2.ts".to_owned(), "video/mp2t", seg2.clone(), false),
     ]);
     let handle = LiveCaptureHandle::start_with_options(
         format!("{base}/index.m3u8"),
@@ -291,6 +294,11 @@ fn live_ts_hls_capture_and_local_m3u8_ts_recording() {
     wait_until_terminal(&handle);
     let live = handle.snapshot().unwrap();
     assert_eq!(live.format, formats::MPEG_TS);
+    assert_eq!(
+        live.packets.len(),
+        total_ts_packets,
+        "all 3 TS-HLS segments must be indexed in live capture"
+    );
     assert!(
         live.signaling
             .iter()
@@ -301,14 +309,55 @@ fn live_ts_hls_capture_and_local_m3u8_ts_recording() {
             .iter()
             .any(|s| s.inspect_target == targets::MPEGTS_PAT)
     );
-    assert!(live.frames.iter().any(|f| f.kind == FrameKind::VideoKey));
+    let live_video_dts: Vec<i64> = live
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::VideoKey)
+        .map(|f| {
+            assert!(
+                !f.byte_range.is_empty() && !f.payload_range.is_empty(),
+                "video frame must have valid wire byte ranges: {:?}",
+                f
+            );
+            assert!(
+                !live
+                    .source
+                    .slice_bytes(f.payload_range.clone())
+                    .unwrap()
+                    .is_empty()
+            );
+            f.dts_ms
+        })
+        .collect();
     assert!(
-        live.frames.iter().any(|f| f.kind == FrameKind::Audio),
-        "frames: {:?}",
-        live.frames
-            .iter()
-            .map(|f| (&f.kind, &f.codec, &f.summary, f.packet_ids.len()))
-            .collect::<Vec<_>>()
+        live_video_dts.contains(&0)
+            && live_video_dts
+                .iter()
+                .any(|&dts| (1000..2000).contains(&dts))
+            && live_video_dts.iter().any(|&dts| dts >= 2000),
+        "expected video keyframes across all 3 segments, got dts_ms={live_video_dts:?}"
+    );
+    let live_audio_dts: Vec<i64> = live
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::Audio)
+        .map(|f| {
+            assert!(
+                !f.byte_range.is_empty() && !f.payload_range.is_empty(),
+                "audio frame must have valid wire byte ranges: {:?}",
+                f
+            );
+            assert_eq!(live.sample_bytes(f, 4096).unwrap().as_ref(), AAC_RDB);
+            f.dts_ms
+        })
+        .collect();
+    assert!(
+        live_audio_dts.contains(&0)
+            && live_audio_dts
+                .iter()
+                .any(|&dts| (1000..2000).contains(&dts))
+            && live_audio_dts.iter().any(|&dts| dts >= 2000),
+        "expected audio frames across all 3 segments, got dts_ms={live_audio_dts:?}"
     );
 
     // 2. Local .m3u8 + .ts directory recording
@@ -317,21 +366,93 @@ fn live_ts_hls_capture_and_local_m3u8_ts_recording() {
     std::fs::write(&m3u8_path, m3u8).unwrap();
     std::fs::write(dir.path().join("seg0.ts"), &seg0).unwrap();
     std::fs::write(dir.path().join("seg1.ts"), &seg1).unwrap();
+    std::fs::write(dir.path().join("seg2.ts"), &seg2).unwrap();
     let rec = open_recording(&m3u8_path).unwrap();
     assert_eq!(rec.format, formats::MPEG_TS);
-    assert_eq!(rec.source.input_files().count(), 3);
+    assert_eq!(rec.source.input_files().count(), 4);
     assert!(
         rec.signaling
             .iter()
             .any(|s| s.inspect_target == targets::HLS_PLAYLIST)
     );
-    assert!(rec.frames.iter().any(|f| f.kind == FrameKind::VideoKey));
+    assert!(
+        rec.frames
+            .iter()
+            .any(|f| f.kind == FrameKind::VideoKey && f.dts_ms >= 1000)
+    );
+    assert!(
+        rec.frames
+            .iter()
+            .any(|f| f.kind == FrameKind::VideoKey && f.dts_ms >= 2000)
+    );
     let audio = rec
         .frames
         .iter()
         .find(|f| f.kind == FrameKind::Audio)
         .expect("audio frame");
     assert_eq!(rec.sample_bytes(audio, 4096).unwrap().as_ref(), AAC_RDB);
+}
+
+#[test]
+fn live_ts_unknown_video_codec_does_not_default_to_avc() {
+    let mut acc = crate::accumulator::LiveSessionAccumulator::new("live.ts", formats::MPEG_TS);
+    let now = std::time::Instant::now();
+    let mut tap_seq = client_utils::tap::TapSequencer::new();
+    let uid = tap_seq.next_unit_id();
+    let fseq = tap_seq.next_frame_seq();
+    let ts_pkt = Bytes::from(vec![0x47u8; TS_PACKET_LEN]);
+    acc.push_tap_event(
+        now,
+        client_utils::tap::TapEvent::TransportUnit {
+            id: uid,
+            direction: client_utils::tap::TapDir::Rx,
+            kind: client_utils::tap::TapTransportKind::MpegTsPacket {
+                pid: 0x0100,
+                continuity_counter: 0,
+                payload_unit_start: true,
+                has_adaptation: false,
+                has_payload: true,
+                discontinuity: false,
+                stream_offset: 0,
+            },
+            payload: ts_pkt,
+        },
+    );
+    acc.push_tap_event(
+        now,
+        client_utils::tap::TapEvent::Qos(client_utils::tap::TapQosEvent::FrameLineage {
+            frame_seq: fseq,
+            source: None,
+            units: std::iter::once(uid).collect(),
+            missing_fragments: 0,
+            is_keyframe: true,
+        }),
+    );
+    acc.push_media_frame(client_utils::sink::SequencedMediaFrame {
+        frame_seq: fseq,
+        received_at: now,
+        frame: MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(0),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(&[0x10, 0x00, 0x00]),
+            },
+        },
+    });
+    let snap = acc.snapshot().unwrap();
+    let video_track = snap
+        .tracks
+        .iter()
+        .find(|t| t.kind == analyzer_inputs::TrackKind::Video)
+        .expect("video track");
+    assert!(
+        matches!(video_track.codec, analyzer_inputs::CodecKind::Unknown(_)),
+        "expected Unknown codec for VP8 in TS accumulator, got {:?}",
+        video_track.codec
+    );
 }
 
 #[test]

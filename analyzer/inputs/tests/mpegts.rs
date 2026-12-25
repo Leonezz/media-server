@@ -472,3 +472,335 @@ fn p1_6_p2_3_p2_5_p3_1_ts204_multipacket_psi_config_link_and_opus_scope() {
     assert!(matches!(err, analyzer_inputs::AnalyzerError::Container(_)));
     assert!(std::error::Error::source(&err).is_some());
 }
+
+#[test]
+fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoch() {
+    use analyzer_inputs::{
+        DemuxedAudio, FrameId, PacketId, PacketRecord, TrackId, TrackKind,
+        ingest::{IngestDraft, mpegts::index_delivered_ts_frame},
+        units,
+    };
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
+        video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+    };
+    use codec_h264::nalu::NalUnit;
+    use media_core::MediaFrame;
+    use mpegts_formats::{
+        OpusAudioHeader, PatProgram, PatSection, Pid, PmtSection, PmtStream, stream_type,
+    };
+    use wire_codec::WireEncode;
+
+    let push_raw_pkt = |draft: &mut IngestDraft, buf: &mut Vec<u8>, bytes: &[u8]| -> PacketId {
+        let start = buf.len();
+        buf.extend_from_slice(bytes);
+        let id = PacketId(draft.packets.len() as u32);
+        draft.packets.push(PacketRecord {
+            id,
+            index: draft.packets.len(),
+            arrival_us: 0,
+            protocol: "MPEG-TS".to_owned(),
+            seq: Some(0),
+            byte_range: start..buf.len(),
+            frame_id: None,
+            extra_frame_ids: Vec::new(),
+            inspect_target: targets::MPEGTS_PACKET,
+            summary: String::new(),
+        });
+        id
+    };
+
+    // 1. Read errors propagate explicitly from `index_delivered_ts_frame`.
+    let mut err_draft = IngestDraft::default();
+    let mut err_buf = Vec::new();
+    let pkt0 = push_raw_pkt(&mut err_draft, &mut err_buf, &[0x47u8; TS_PACKET_LEN]);
+    err_draft.tracks.push(analyzer_inputs::MediaTrack {
+        id: TrackId(0),
+        kind: TrackKind::Audio,
+        codec: analyzer_inputs::codecs::AAC,
+        label: "A".to_owned(),
+        timescale: 90_000,
+        decoder_config: None,
+        width: None,
+        height: None,
+        sample_rate: None,
+        channels: None,
+        source_track_id: None,
+        init_packet: None,
+        container_info: None,
+    });
+    let mut audio_state = DemuxedAudio::default();
+    let mut audio_cursor = None;
+    let res = index_delivered_ts_frame(
+        &mut err_draft,
+        FrameId(0),
+        MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::AAC,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                0,
+            ),
+            payload: Bytes::from_static(&[1, 2, 3]),
+        },
+        vec![pkt0],
+        |_| Err(analyzer_inputs::AnalyzerError::InvalidMagic("disk")),
+        &mut audio_state,
+        TrackId(0),
+        0,
+        0,
+        None,
+        None,
+        &mut audio_cursor,
+    );
+    assert!(matches!(
+        res,
+        Err(analyzer_inputs::AnalyzerError::InvalidMagic("disk"))
+    ));
+
+    // 2. Extended PES header spanning 2 TS packets never leaks header bytes into payload_range.
+    let mut pes_hdr = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 200];
+    pes_hdr.extend_from_slice(&[0x21, 0x00, 0x01, 0x00, 0x01]);
+    pes_hdr.resize(9 + 200, 0xFF);
+    let idr_annexb = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x10];
+    let mut pes_stream = pes_hdr.clone();
+    pes_stream.extend_from_slice(&idr_annexb);
+    let mut cc = 0u8;
+    let pkts = mpegts_formats::packetize_bytes(
+        Pid::new(0x0100).unwrap(),
+        &mut cc,
+        true,
+        None,
+        &pes_stream,
+    )
+    .unwrap();
+    assert_eq!(pkts.len(), 2);
+
+    let mut vid_draft = IngestDraft::default();
+    let mut vid_buf = Vec::new();
+    let vid_pkt_ids: Vec<_> = pkts
+        .iter()
+        .map(|p| push_raw_pkt(&mut vid_draft, &mut vid_buf, p))
+        .collect();
+    vid_draft.tracks.push(analyzer_inputs::MediaTrack {
+        id: TrackId(0),
+        kind: TrackKind::Video,
+        codec: analyzer_inputs::codecs::AVC,
+        label: "V".to_owned(),
+        timescale: 90_000,
+        decoder_config: None,
+        width: None,
+        height: None,
+        sample_rate: None,
+        channels: None,
+        source_track_id: None,
+        init_packet: None,
+        container_info: None,
+    });
+    let mut audio_state = DemuxedAudio::default();
+    let mut audio_cursor = None;
+    let idr_nal = NalUnit::decode_exact(Bytes::copy_from_slice(&idr_annexb[4..])).unwrap();
+    let vid_bytes = Bytes::from(vid_buf);
+    index_delivered_ts_frame(
+        &mut vid_draft,
+        FrameId(0),
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(0),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![idr_nal],
+            },
+        },
+        vid_pkt_ids,
+        |r| Ok(vid_bytes.slice(r)),
+        &mut audio_state,
+        TrackId(0),
+        0,
+        0,
+        None,
+        None,
+        &mut audio_cursor,
+    )
+    .unwrap();
+    assert_eq!(
+        &vid_bytes[vid_draft.frames[0].payload_range.clone()],
+        &idr_annexb
+    );
+
+    // 3. Opus delivered TS frame emits MPEGTS_OPUS_HEADER child unit.
+    let opus_au = [0xFCu8, 0x01, 0x02, 0x03];
+    let opus_hdr = OpusAudioHeader::simple(opus_au.len());
+    let mut opus_hdr_buf = BytesMut::new();
+    opus_hdr
+        .encode(&mut ByteWriter::new(&mut opus_hdr_buf))
+        .unwrap();
+    let mut opus_pes = BytesMut::new();
+    mpegts_formats::PesHeader::with_timestamps(
+        0xBD,
+        opus_hdr_buf.len() + opus_au.len(),
+        Some(mpegts_formats::Timestamp33::new_masked(90_000)),
+        None,
+        true,
+    )
+    .unwrap()
+    .encode(&mut ByteWriter::new(&mut opus_pes))
+    .unwrap();
+    opus_pes.extend_from_slice(&opus_hdr_buf);
+    opus_pes.extend_from_slice(&opus_au);
+    let mut opus_cc = 0u8;
+    let opus_pkts = mpegts_formats::packetize_bytes(
+        Pid::new(0x0101).unwrap(),
+        &mut opus_cc,
+        true,
+        None,
+        &opus_pes,
+    )
+    .unwrap();
+    let mut opus_draft = IngestDraft::default();
+    let mut opus_buf = Vec::new();
+    let opus_pkt_ids: Vec<_> = opus_pkts
+        .iter()
+        .map(|p| push_raw_pkt(&mut opus_draft, &mut opus_buf, p))
+        .collect();
+    opus_draft.tracks.push(analyzer_inputs::MediaTrack {
+        id: TrackId(0),
+        kind: TrackKind::Audio,
+        codec: analyzer_inputs::codecs::OPUS,
+        label: "Opus".to_owned(),
+        timescale: 90_000,
+        decoder_config: None,
+        width: None,
+        height: None,
+        sample_rate: Some(48_000),
+        channels: Some(2),
+        source_track_id: None,
+        init_packet: None,
+        container_info: None,
+    });
+    let opus_bytes = Bytes::from(opus_buf);
+    index_delivered_ts_frame(
+        &mut opus_draft,
+        FrameId(0),
+        MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                0,
+            ),
+            payload: Bytes::copy_from_slice(&opus_au),
+        },
+        opus_pkt_ids,
+        |r| Ok(opus_bytes.slice(r)),
+        &mut audio_state,
+        TrackId(0),
+        0,
+        0,
+        None,
+        None,
+        &mut audio_cursor,
+    )
+    .unwrap();
+    let opus_sub = opus_draft
+        .sub_units
+        .iter()
+        .find(|u| u.kind == units::MPEGTS_OPUS_HEADER)
+        .expect("MPEGTS_OPUS_HEADER subunit must be emitted");
+    assert_eq!(
+        &opus_bytes[opus_sub.byte_range.clone()],
+        opus_hdr_buf.as_ref()
+    );
+
+    // 4. Consecutive non-packet discontinuities (incomplete bounded PES overwritten by PUSI)
+    //    increment `epoch` monotonically (0 -> 1 -> 2), never clamping at 1.
+    let pat = PatSection::new(
+        1,
+        0,
+        vec![PatProgram {
+            program_number: 1,
+            pid: Pid::new(0x1000).unwrap(),
+        }],
+    )
+    .unwrap();
+    let pmt = PmtSection::new(
+        1,
+        0,
+        Pid::new(0x0100).unwrap(),
+        vec![],
+        vec![PmtStream {
+            stream_type: stream_type::AVC,
+            elementary_pid: Pid::new(0x0100).unwrap(),
+            descriptors: vec![],
+        }],
+    )
+    .unwrap();
+    let mut stream = BytesMut::new();
+    let mut pat_raw = BytesMut::new();
+    pat.encode(&mut ByteWriter::new(&mut pat_raw)).unwrap();
+    let mut pat_sec = vec![0x00];
+    pat_sec.extend_from_slice(&pat_raw);
+    let mut pat_cc = 0u8;
+    for p in mpegts_formats::packetize_bytes(Pid::PAT, &mut pat_cc, true, None, &pat_sec).unwrap() {
+        stream.extend_from_slice(&p);
+    }
+    let mut pmt_raw = BytesMut::new();
+    pmt.encode(&mut ByteWriter::new(&mut pmt_raw)).unwrap();
+    let mut pmt_sec = vec![0x00];
+    pmt_sec.extend_from_slice(&pmt_raw);
+    let mut pmt_cc = 0u8;
+    for p in mpegts_formats::packetize_bytes(
+        Pid::new(0x1000).unwrap(),
+        &mut pmt_cc,
+        true,
+        None,
+        &pmt_sec,
+    )
+    .unwrap()
+    {
+        stream.extend_from_slice(&p);
+    }
+    let mut vcc = 0u8;
+    let push_vid_pes =
+        |out: &mut BytesMut, cc: &mut u8, declared_len: u16, pts_raw: u64, body: &[u8]| {
+            let pts = mpegts_formats::Timestamp33::new_masked(pts_raw);
+            let mut hdr =
+                mpegts_formats::PesHeader::with_timestamps(0xE0, 0, Some(pts), None, true).unwrap();
+            hdr.pes_packet_length = declared_len;
+            let mut pes = BytesMut::new();
+            hdr.encode(&mut ByteWriter::new(&mut pes)).unwrap();
+            pes.extend_from_slice(body);
+            for p in
+                mpegts_formats::packetize_bytes(Pid::new(0x0100).unwrap(), cc, true, None, &pes)
+                    .unwrap()
+            {
+                out.extend_from_slice(&p);
+            }
+        };
+    let idr = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x10];
+    push_vid_pes(&mut stream, &mut vcc, 0, 90_000, &idr); // emitted at epoch 0
+    push_vid_pes(&mut stream, &mut vcc, 500, 93_600, &idr); // truncated bounded PES
+    push_vid_pes(&mut stream, &mut vcc, 0, 97_200, &idr); // overwrites -> emitted at epoch 1
+    push_vid_pes(&mut stream, &mut vcc, 500, 99_000, &idr); // second truncated bounded PES
+    push_vid_pes(&mut stream, &mut vcc, 0, 100_800, &idr); // overwrites -> emitted at epoch 2
+
+    let ep_session = Inputs::from_bytes("epochs.ts", stream.freeze(), None).unwrap();
+    let epochs: Vec<u64> = ep_session
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::VideoKey)
+        .filter_map(|f| ep_session.sample_binding(f).discontinuity)
+        .collect();
+    assert_eq!(
+        epochs,
+        vec![0, 1, 2],
+        "consecutive non-packet discontinuities must increment epoch monotonically (0 -> 1 -> 2)"
+    );
+}

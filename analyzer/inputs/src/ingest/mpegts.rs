@@ -2,7 +2,10 @@
 //! Every NAL unit and elementary audio frame resolves back to its original TS packet slices
 //! without duplicating transport bytes in the source buffer.
 
-use std::{collections::HashMap, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 use codec_common::{
     FrameType,
@@ -16,8 +19,8 @@ use mpegts_adapter::{
     sub_slices_in_payload,
 };
 use mpegts_formats::{
-    M2TS_PACKET_LEN, M2tsPacket, OPUS_CONTROL_SYNCWORD, PesHeader, TS_204_PACKET_LEN,
-    TS_PACKET_LEN, Ts204Packet, TsPacket, TsPacketStride,
+    M2TS_PACKET_LEN, M2tsPacket, OPUS_CONTROL_SYNCWORD, OpusAudioHeader, PesHeader,
+    TS_204_PACKET_LEN, TS_PACKET_LEN, Ts204Packet, TsPacket, TsPacketStride,
 };
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::WireDecode;
@@ -449,6 +452,7 @@ pub(crate) fn ingest_observed(
     let mut latest_audio_cfg: HashMap<TrackId, FrameId> = HashMap::new();
     let mut audio_state = DemuxedAudio::default();
     let mut epoch = 0u64;
+    let mut pid_disc_pending: HashSet<u16> = HashSet::new();
     let mut last_frame_dts_us = 0i64;
     let read = |r: Range<usize>| source.slice_bytes(r);
     let mut fatal: Option<AnalyzerError> = None;
@@ -460,7 +464,8 @@ pub(crate) fn ingest_observed(
         match ev {
             DemuxTraceEvent::Packet(dp) => {
                 if dp.discontinuity {
-                    epoch += 1;
+                    epoch = epoch.saturating_add(1);
+                    pid_disc_pending.insert(dp.packet.pid.get());
                 }
                 let start = dp.stream_offset as usize;
                 let len = dp.stride.packet_len();
@@ -513,8 +518,11 @@ pub(crate) fn ingest_observed(
                     .filter_map(|seq| pkt_map.get(seq).copied())
                     .collect();
 
-                if df.after_discontinuity && !df.is_synthesized_config {
-                    epoch = epoch.max(1);
+                if !df.is_synthesized_config {
+                    let saw_pkt_disc = pid_disc_pending.remove(&df.pid.get());
+                    if df.after_discontinuity && !saw_pkt_disc {
+                        epoch = epoch.saturating_add(1);
+                    }
                 }
 
                 let mut sub_ids = Vec::new();
@@ -903,15 +911,17 @@ where
     let mut pkt_map: HashMap<u64, PacketId> = HashMap::new();
     let mut payload_slices: Vec<PacketSliceRef> = Vec::new();
     let mut pes_header_ref: Option<PacketSliceRef> = None;
+    let mut pes_hdr_buf = BytesMut::new();
+    let mut pes_hdr_slices: Vec<PacketSliceRef> = Vec::new();
+    let mut assembling_pes_hdr = false;
+    const MAX_PES_HEADER_BYTES: usize = 9 + u8::MAX as usize;
 
     for &pkt_id in &packet_ids {
         let Some(pkt) = draft.packets.get(pkt_id.0 as usize) else {
             continue;
         };
         let pkt_range = pkt.byte_range.clone();
-        let Ok(raw) = read(pkt_range.clone()) else {
-            continue;
-        };
+        let raw = read(pkt_range.clone())?;
         let (ts, shift) = if raw.len() == M2TS_PACKET_LEN {
             match M2tsPacket::decode_exact(raw) {
                 Ok(m) => (m.packet, 4usize),
@@ -937,26 +947,52 @@ where
         pkt_origins.insert(seq, (pkt_range.start, shift));
         pkt_map.insert(seq, pkt_id);
 
-        let mut base = ts.payload_offset();
-        if ts.payload_unit_start_indicator
-            && base < TS_PACKET_LEN
-            && let Ok((_pes, rem)) = PesHeader::decode_prefix(ts.payload.clone())
-        {
-            let hdr_len = (ts.payload.len() - rem.len()).min(TS_PACKET_LEN - base);
-            if pes_header_ref.is_none() {
-                pes_header_ref = Some(PacketSliceRef {
-                    packet_seq: seq,
-                    byte_range: base..base + hdr_len,
-                });
-            }
-            base += hdr_len;
+        let base = ts.payload_offset();
+        let payload_len = ts.payload.len();
+        if payload_len == 0 {
+            continue;
         }
-        if base < TS_PACKET_LEN {
-            payload_slices.push(PacketSliceRef {
+        if ts.payload_unit_start_indicator {
+            pes_hdr_buf.clear();
+            pes_hdr_slices.clear();
+            assembling_pes_hdr = true;
+        }
+        if assembling_pes_hdr {
+            pes_hdr_buf.extend_from_slice(&ts.payload);
+            pes_hdr_slices.push(PacketSliceRef {
                 packet_seq: seq,
-                byte_range: base..TS_PACKET_LEN,
+                byte_range: base..(base + payload_len),
             });
+            match PesHeader::decode_prefix(pes_hdr_buf.clone().freeze()) {
+                Ok((_pes, rem)) => {
+                    let consumed = pes_hdr_buf.len() - rem.len();
+                    let hdr_slices = sub_slices_in_payload(&pes_hdr_slices, 0..consumed);
+                    if pes_header_ref.is_none() {
+                        pes_header_ref = hdr_slices.first().cloned();
+                    }
+                    let tail_slices =
+                        sub_slices_in_payload(&pes_hdr_slices, consumed..pes_hdr_buf.len());
+                    payload_slices.extend(tail_slices);
+                    pes_hdr_buf.clear();
+                    pes_hdr_slices.clear();
+                    assembling_pes_hdr = false;
+                }
+                Err(e) if e.is_truncated() && pes_hdr_buf.len() < MAX_PES_HEADER_BYTES => {
+                    // Wait for the continuation packet(s) before exposing any PES body bytes.
+                    continue;
+                }
+                Err(_) => {
+                    pes_hdr_buf.clear();
+                    pes_hdr_slices.clear();
+                    assembling_pes_hdr = false;
+                }
+            }
+            continue;
         }
+        payload_slices.push(PacketSliceRef {
+            packet_seq: seq,
+            byte_range: base..(base + payload_len),
+        });
     }
 
     let mut sub_ids = Vec::new();
@@ -1162,8 +1198,12 @@ where
                 0
             };
             let all_ranges = abs_ranges(&pkt_origins, &payload_slices);
-            let pes_payload = read_ranges(&all_ranges, &read).unwrap_or_default();
-            let elem_slices = if !payload.is_empty()
+            let pes_payload = if all_ranges.is_empty() {
+                Bytes::new()
+            } else {
+                read_ranges(&all_ranges, &read)?
+            };
+            let (elem_slices, matched_opus_hdr) = if !payload.is_empty()
                 && search_offset < pes_payload.len()
                 && let Some(rel) = find_subslice(&pes_payload[search_offset..], &payload)
             {
@@ -1172,7 +1212,13 @@ where
                 if let Some(last) = matched.last() {
                     *audio_cursor = Some((PacketId(last.packet_seq as u32), last.byte_range.end));
                 }
-                matched
+                let opus_hdr = (rec.codec == crate::codecs::OPUS)
+                    .then(|| {
+                        find_opus_header_start(&pes_payload, search_offset, start, payload.len())
+                    })
+                    .flatten()
+                    .map(|hdr_start| sub_slices_in_payload(&payload_slices, hdr_start..start));
+                (matched, opus_hdr)
             } else if !payload.is_empty()
                 && let Some(pos) = find_subslice(&pes_payload, &payload)
             {
@@ -1180,10 +1226,30 @@ where
                 if let Some(last) = matched.last() {
                     *audio_cursor = Some((PacketId(last.packet_seq as u32), last.byte_range.end));
                 }
-                matched
+                let opus_hdr = (rec.codec == crate::codecs::OPUS)
+                    .then(|| find_opus_header_start(&pes_payload, 0, pos, payload.len()))
+                    .flatten()
+                    .map(|hdr_start| sub_slices_in_payload(&payload_slices, hdr_start..pos));
+                (matched, opus_hdr)
             } else {
-                payload_slices
+                (payload_slices, None)
             };
+            if let Some(hdr_slices) = matched_opus_hdr {
+                let hdr_ranges = abs_ranges(&pkt_origins, &hdr_slices);
+                let hdr_len: usize = hdr_ranges.iter().map(Range::len).sum();
+                if hdr_len > 0 {
+                    let id = SubUnitId(draft.sub_units.len() as u32);
+                    draft.sub_units.push(SubUnit {
+                        id,
+                        frame_id,
+                        kind: crate::units::MPEGTS_OPUS_HEADER,
+                        label: format!("Opus TS Header ({hdr_len}B)"),
+                        byte_range: span_of(&hdr_ranges),
+                        inspect_target: crate::targets::MPEGTS_OPUS_HEADER,
+                    });
+                    sub_ids.push(id);
+                }
+            }
             let elem_ranges = abs_ranges(&pkt_origins, &elem_slices);
             let payload_range = span_of(&elem_ranges);
             if elem_ranges.len() > 1 {
@@ -1248,6 +1314,32 @@ where
 
     link_packets(draft, frame_id, packet_ids);
     Ok(kind)
+}
+
+fn find_opus_header_start(
+    pes_payload: &[u8],
+    hint: usize,
+    au_start: usize,
+    au_len: usize,
+) -> Option<usize> {
+    let matches_at = |pos: usize| -> bool {
+        if pos + 2 > au_start {
+            return false;
+        }
+        if (u16::from_be_bytes([pes_payload[pos], pes_payload[pos + 1]]) >> 5)
+            != OPUS_CONTROL_SYNCWORD
+        {
+            return false;
+        }
+        let mut reader = wire_codec::ByteReader::from_slice(&pes_payload[pos..au_start]);
+        OpusAudioHeader::decode(&mut reader)
+            .is_ok_and(|hdr| reader.remaining() == 0 && hdr.au_size == au_len)
+    };
+    if hint < au_start && matches_at(hint) {
+        return Some(hint);
+    }
+    let lower = au_start.saturating_sub(270);
+    (lower..au_start).rev().find(|&pos| matches_at(pos))
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

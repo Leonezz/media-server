@@ -53,7 +53,7 @@ documents! {
     (DOVI_RPU_HEADER_3_5, Other("dovi_tool"), ReferenceImplementation, "dolby_vision/src/rpu/rpu_data_header.rs", "3.5.0", "Dolby Vision RPU data header",
         Some("https://github.com/quietvoid/dovi_tool/blob/9c1340cf026e2aabe6df20520d86622f9d791c64/dolby_vision/src/rpu/rpu_data_header.rs")),
     (ETSI_EN_300_421_V112, Etsi, Specification, "ETSI EN 300 421", "V1.1.2", "Digital Video Broadcasting (DVB); Framing structure, channel coding and modulation for 11/12 GHz satellite services",
-        Some("https://www.etsi.org/deliver/etsi_i_ets/300400_300499/300421/01_60/ets_300421e01p.pdf")),
+        Some("https://www.etsi.org/deliver/etsi_en/300400_300499/300421/01.01.02_60/en_300421v010102p.pdf")),
     (SMPTE_RDD_36_2015, Other("SMPTE"), Specification, "SMPTE RDD 36", "2015", "Apple ProRes Bitstream Syntax and Decoding Process",
         Some("https://pub.smpte.org/doc/rdd36/20151026-pub/rdd36-2015.pdf")),
     (ISO_11172_3_1993, IsoIec, Specification, "ISO/IEC 11172-3", "1993", "Coding of moving pictures and associated audio for digital storage media at up to about 1,5 Mbit/s — Part 3: Audio",

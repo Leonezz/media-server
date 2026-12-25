@@ -622,20 +622,18 @@ impl LiveSessionAccumulator {
         let media = self.ts_media.remove(&seq).expect("checked");
         let track_id = match &media {
             StreamMediaFrame::VideoConfig { config, .. } => {
-                let codec = if codec_common::video::VideoCodecCommon::from(config.as_ref())
-                    == codec_common::video::VideoCodecCommon::HEVC
-                {
-                    analyzer_inputs::codecs::HEVC
-                } else {
-                    analyzer_inputs::codecs::AVC
+                let codec = match codec_common::video::VideoCodecCommon::from(config.as_ref()) {
+                    codec_common::video::VideoCodecCommon::AVC => analyzer_inputs::codecs::AVC,
+                    codec_common::video::VideoCodecCommon::HEVC => analyzer_inputs::codecs::HEVC,
+                    other => CodecKind::Unknown(format!("{other:?}")),
                 };
                 self.video_track(&codec, None)
             }
             StreamMediaFrame::Video { frame_info, .. } => {
-                let codec = if frame_info.codec_id == codec_common::video::VideoCodecCommon::HEVC {
-                    analyzer_inputs::codecs::HEVC
-                } else {
-                    analyzer_inputs::codecs::AVC
+                let codec = match frame_info.codec_id {
+                    codec_common::video::VideoCodecCommon::AVC => analyzer_inputs::codecs::AVC,
+                    codec_common::video::VideoCodecCommon::HEVC => analyzer_inputs::codecs::HEVC,
+                    other => CodecKind::Unknown(format!("{other:?}")),
                 };
                 self.video_track(&codec, None)
             }

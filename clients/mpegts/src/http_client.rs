@@ -130,6 +130,26 @@ impl<B: HttpClientBackend, T: WireTap> HttpTsClient<B, T> {
         sink: &mut S,
         mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> MpegTsClientResult<HttpTsPullReport> {
+        let session = &self.config.session;
+        let mut demux_cfg = self.config.demux;
+        if matches!(session.delivery, DeliveryPolicy::Ordered { .. }) {
+            demux_cfg.cc_policy = CcDiscontinuityPolicy::Fail;
+            demux_cfg.strict_eof = true;
+        }
+        if self.config.read_idle_timeout.is_zero() {
+            return Err(MpegTsClientError::InvalidConfig(
+                "read_idle_timeout must be non-zero",
+            ));
+        }
+        if let Err(err) = demux_cfg.validate() {
+            return Err(match err {
+                mpegts_adapter::MpegTsAdapterError::InvalidConfig(msg) => {
+                    MpegTsClientError::InvalidConfig(msg)
+                }
+                other => other.into(),
+            });
+        }
+
         let mut headers = Vec::with_capacity(self.config.extra_headers.len() + 1);
         headers.push((
             "Accept".to_owned(),
@@ -139,7 +159,6 @@ impl<B: HttpClientBackend, T: WireTap> HttpTsClient<B, T> {
 
         let http_client = HttpClient::<B>::new(self.config.http.clone(), url)?;
         let mut shared_tap = Arc::new(Mutex::new(self.tap));
-        let session = &self.config.session;
         let (final_url, response_head, mut conn) = session
             .setup(
                 &mut control_rx,
@@ -160,22 +179,6 @@ impl<B: HttpClientBackend, T: WireTap> HttpTsClient<B, T> {
             shared_tap.on_http_media(0..usize::MAX);
         }
 
-        let mut demux_cfg = self.config.demux;
-        if matches!(session.delivery, DeliveryPolicy::Ordered { .. }) {
-            demux_cfg.cc_policy = CcDiscontinuityPolicy::Fail;
-            demux_cfg.strict_eof = true;
-        }
-        if self.config.read_idle_timeout.is_zero()
-            || demux_cfg.program_number == Some(0)
-            || demux_cfg.max_pes_bytes == 0
-            || demux_cfg.max_pes_packets == 0
-            || demux_cfg.max_psi_section_bytes == 0
-            || demux_cfg.max_total_buffered_bytes == 0
-        {
-            return Err(MpegTsClientError::InvalidConfig(
-                "read_idle_timeout and demux budgets must be non-zero, and program_number cannot be 0",
-            ));
-        }
         let mut demux = MpegTsTapDemuxEngine::new(demux_cfg);
         let mut delivery = DeliveryDriver::new(sink, session.delivery, true)?;
         let mut batch = Vec::with_capacity(32);

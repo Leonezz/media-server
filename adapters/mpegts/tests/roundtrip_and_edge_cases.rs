@@ -1121,3 +1121,636 @@ fn p2_1_multi_parameter_set_h264_and_ts204_demux() {
     assert_eq!(avcc_cfg.sequence_parameter_sets.len(), 2);
     assert_eq!(avcc_cfg.picture_parameter_sets.len(), 2);
 }
+
+fn encode_video_pes_packets(
+    pid: u16,
+    cc: &mut u8,
+    pts_raw: u64,
+    dts_raw: Option<u64>,
+    body: &[u8],
+) -> Vec<u8> {
+    use mpegts_formats::{PesHeader, Pid, Timestamp33};
+
+    let pts = Timestamp33::new_masked(pts_raw);
+    let dts = dts_raw.map(Timestamp33::new_masked);
+    let mut hdr = PesHeader::with_timestamps(0xE0, 0, Some(pts), dts, true).unwrap();
+    hdr.pes_packet_length = 0;
+    let mut pes = BytesMut::new();
+    hdr.encode(&mut ByteWriter::new(&mut pes)).unwrap();
+    pes.extend_from_slice(body);
+    let mut out = Vec::new();
+    for pkt in
+        mpegts_formats::packetize_bytes(Pid::new(pid).unwrap(), cc, true, None, &pes).unwrap()
+    {
+        out.extend_from_slice(&pkt);
+    }
+    out
+}
+
+fn encode_audio_pes_packets(pid: u16, cc: &mut u8, pts_raw: u64, body: &[u8]) -> Vec<u8> {
+    use mpegts_formats::{PesHeader, Pid, Timestamp33};
+
+    let pts = Timestamp33::new_masked(pts_raw);
+    let hdr = PesHeader::with_timestamps(0xC0, body.len(), Some(pts), None, true).unwrap();
+    let mut pes = BytesMut::new();
+    hdr.encode(&mut ByteWriter::new(&mut pes)).unwrap();
+    pes.extend_from_slice(body);
+    let mut out = Vec::new();
+    for pkt in
+        mpegts_formats::packetize_bytes(Pid::new(pid).unwrap(), cc, true, None, &pes).unwrap()
+    {
+        out.extend_from_slice(&pkt);
+    }
+    out
+}
+
+const TEST_AAC_RDB: &[u8] = &[0x21, 0x1A, 0x45, 0x67, 0x89, 0xAB];
+
+#[test]
+fn issue_440_unified_av_clock_preroll_bframe_lead_and_out_of_range() {
+    use mpegts_adapter::TsClockUnwrapper;
+    use mpegts_formats::{Pid, PmtStream, Timestamp33, stream_type};
+
+    // 1. Direct clock contract: paired HLS rendition where video starts before audio (unanchored vs anchored).
+    let mut unanchored_audio = TsClockUnwrapper::new();
+    let _ = unanchored_audio.unwrap_abs_ticks(Timestamp33::new_masked(90_000));
+    // Re-test with B-frame decode lead after audio already anchored origin=90_000:
+    let (dts_abs, pts_abs, dts_ns, pts_ns) = unanchored_audio
+        .unwrap_pts_dts(
+            Timestamp33::new_masked(93_600),
+            Some(Timestamp33::new_masked(86_400)),
+        )
+        .unwrap();
+    assert_eq!((dts_abs, pts_abs), (86_400, 93_600));
+    assert_eq!(dts_ns, 0);
+    assert_eq!(pts_ns, 40_000_000);
+    let (_, _, dts_ns1, pts_ns1) = unanchored_audio
+        .unwrap_pts_dts(
+            Timestamp33::new_masked(90_000),
+            Some(Timestamp33::new_masked(88_200)),
+        )
+        .unwrap();
+    assert_eq!((dts_ns1, pts_ns1), (0, 0));
+    let (_, _, dts_ns2, pts_ns2) = unanchored_audio
+        .unwrap_pts_dts(
+            Timestamp33::new_masked(95_400),
+            Some(Timestamp33::new_masked(91_800)),
+        )
+        .unwrap();
+    assert_eq!((dts_ns2, pts_ns2), (20_000_000, 60_000_000));
+
+    // Bounded pre-origin video frame (pts < origin - 1ms, >= -2s) is skipped (`Ok(None)`).
+    let mut paired_video = TsClockUnwrapper::new();
+    paired_video.set_origin_ticks(90_000);
+    assert_eq!(
+        paired_video
+            .unwrap_pts_dts_opt(
+                Timestamp33::new_masked(85_000),
+                Some(Timestamp33::new_masked(81_400))
+            )
+            .unwrap(),
+        None
+    );
+
+    // > 2 s jump before origin must still fail with TimestampOutOfRange.
+    let mut oob = TsClockUnwrapper::new();
+    oob.set_origin_ticks(900_000);
+    assert!(matches!(
+        oob.unwrap_pts_dts_opt(
+            Timestamp33::new_masked(900_000),
+            Some(Timestamp33::new_masked(719_999))
+        ),
+        Err(MpegTsAdapterError::TimestampOutOfRange)
+    ));
+    assert!(matches!(
+        oob.unwrap_pts_dts_opt(
+            Timestamp33::new_masked(700_000),
+            Some(Timestamp33::new_masked(690_000))
+        ),
+        Err(MpegTsAdapterError::TimestampOutOfRange)
+    ));
+
+    // 2. Audio-first TS stream where video starts with B-frame negative decode lead.
+    let mut ts = encode_pat(0x1000, 0);
+    ts.extend_from_slice(&encode_pmt(
+        0x1000,
+        vec![
+            PmtStream {
+                stream_type: stream_type::AVC,
+                elementary_pid: Pid::new(0x0100).unwrap(),
+                descriptors: vec![],
+            },
+            PmtStream {
+                stream_type: stream_type::AAC_ADTS,
+                elementary_pid: Pid::new(0x0101).unwrap(),
+                descriptors: vec![],
+            },
+        ],
+        0,
+    ));
+    let mut acc = 0u8;
+    let asc = codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig::parse(&[
+        0x12, 0x10,
+    ])
+    .unwrap();
+    let adts_hdr = codec_aac::adts::AdtsHeader::from_asc(&asc, TEST_AAC_RDB.len()).unwrap();
+    let mut adts_frame = adts_hdr.to_bytes().unwrap().to_vec();
+    adts_frame.extend_from_slice(TEST_AAC_RDB);
+    ts.extend_from_slice(&encode_audio_pes_packets(
+        0x0101,
+        &mut acc,
+        90_000,
+        &adts_frame,
+    ));
+    let mut vcc = 0u8;
+    let mut vbody = Vec::new();
+    for nal in [H264_SPS_A, H264_PPS, H264_IDR] {
+        vbody.extend_from_slice(&[0, 0, 0, 1]);
+        vbody.extend_from_slice(nal);
+    }
+    ts.extend_from_slice(&encode_video_pes_packets(
+        0x0100,
+        &mut vcc,
+        90_000,
+        Some(86_400),
+        &vbody,
+    ));
+    let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+    let mut frames = Vec::new();
+    demux.push_bytes(&ts, &mut frames).unwrap();
+    demux.finish_eof(&mut frames).unwrap();
+    let video = frames
+        .iter()
+        .find_map(|f| match f {
+            MediaFrame::Video { frame_info, .. } => Some(frame_info.timestamp),
+            _ => None,
+        })
+        .expect("video frame must not fail with TimestampOutOfRange");
+    assert_eq!((video.dts(), video.pts()), (0, 0));
+
+    // 3. Paired HLS renditions where video starts before audio (video has not emitted yet, audio set origin).
+    let mut audio_demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+    let mut video_demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+    let mut a_ts = encode_pat(0x1000, 0);
+    a_ts.extend_from_slice(&encode_pmt(
+        0x1000,
+        vec![PmtStream {
+            stream_type: stream_type::AAC_ADTS,
+            elementary_pid: Pid::new(0x0101).unwrap(),
+            descriptors: vec![],
+        }],
+        0,
+    ));
+    let mut acc2 = 0u8;
+    a_ts.extend_from_slice(&encode_audio_pes_packets(
+        0x0101,
+        &mut acc2,
+        90_000,
+        &adts_frame,
+    ));
+    let mut a_frames = Vec::new();
+    audio_demux.push_bytes(&a_ts, &mut a_frames).unwrap();
+    audio_demux.finish_eof(&mut a_frames).unwrap();
+    video_demux.pair_timelines(&mut audio_demux);
+
+    let mut v_ts = encode_pat(0x1000, 0);
+    v_ts.extend_from_slice(&encode_pmt(
+        0x1000,
+        vec![PmtStream {
+            stream_type: stream_type::AVC,
+            elementary_pid: Pid::new(0x0100).unwrap(),
+            descriptors: vec![],
+        }],
+        0,
+    ));
+    let mut vcc2 = 0u8;
+    // First video frame is bounded preroll (pts=85_000 < 90_000) -> skipped while SPS/PPS cached;
+    // second video frame has B-frame lead (dts=88_200, pts=91_800) -> emitted cleanly.
+    v_ts.extend_from_slice(&encode_video_pes_packets(
+        0x0100,
+        &mut vcc2,
+        85_000,
+        Some(81_400),
+        &vbody,
+    ));
+    v_ts.extend_from_slice(&encode_video_pes_packets(
+        0x0100,
+        &mut vcc2,
+        91_800,
+        Some(88_200),
+        &[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x10],
+    ));
+    let mut v_frames = Vec::new();
+    video_demux.push_bytes(&v_ts, &mut v_frames).unwrap();
+    video_demux.finish_eof(&mut v_frames).unwrap();
+    assert!(
+        v_frames
+            .iter()
+            .any(|f| matches!(f, MediaFrame::VideoConfig { .. }))
+    );
+    let emitted_v: Vec<_> = v_frames
+        .iter()
+        .filter_map(|f| match f {
+            MediaFrame::Video { frame_info, .. } => {
+                Some((frame_info.timestamp.dts(), frame_info.timestamp.pts()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(emitted_v, vec![(0, 20_000_000)]);
+}
+
+#[test]
+fn issue_440_dynamic_pat_pmt_shared_pid_and_same_pid_codec_switch() {
+    use mpegts_formats::{PatProgram, PatSection, Pid, PmtSection, PmtStream, stream_type};
+
+    let encode_pat_section = |programs: Vec<PatProgram>, cc: &mut u8| -> Vec<u8> {
+        let pat = PatSection::new(1, 0, programs).unwrap();
+        let mut raw = BytesMut::new();
+        pat.encode(&mut ByteWriter::new(&mut raw)).unwrap();
+        let mut sec = vec![0x00];
+        sec.extend_from_slice(&raw);
+        let mut out = Vec::new();
+        for p in mpegts_formats::packetize_bytes(Pid::PAT, cc, true, None, &sec).unwrap() {
+            out.extend_from_slice(&p);
+        }
+        out
+    };
+    let encode_pmt_for =
+        |prog: u16, pmt_pid: u16, streams: Vec<PmtStream>, cc: &mut u8| -> Vec<u8> {
+            let pmt = PmtSection::new(prog, 0, Pid::new(0x0100).unwrap(), vec![], streams).unwrap();
+            let mut raw = BytesMut::new();
+            pmt.encode(&mut ByteWriter::new(&mut raw)).unwrap();
+            let mut sec = vec![0x00];
+            sec.extend_from_slice(&raw);
+            let mut out = Vec::new();
+            for p in
+                mpegts_formats::packetize_bytes(Pid::new(pmt_pid).unwrap(), cc, true, None, &sec)
+                    .unwrap()
+            {
+                out.extend_from_slice(&p);
+            }
+            out
+        };
+
+    let mut pat_cc = 0u8;
+    let mut pmt_cc = 0u8;
+    let mut vcc = 0u8;
+    let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
+        program_number: Some(1),
+        ..Default::default()
+    });
+    let mut frames = Vec::new();
+
+    // Start with program 1 on PMT 0x1000 carrying H.264 on PID 0x0100.
+    let mut s = encode_pat_section(
+        vec![PatProgram {
+            program_number: 1,
+            pid: Pid::new(0x1000).unwrap(),
+        }],
+        &mut pat_cc,
+    );
+    s.extend_from_slice(&encode_pmt_for(
+        1,
+        0x1000,
+        vec![PmtStream {
+            stream_type: stream_type::AVC,
+            elementary_pid: Pid::new(0x0100).unwrap(),
+            descriptors: vec![],
+        }],
+        &mut pmt_cc,
+    ));
+    let mut vbody = Vec::new();
+    for nal in [H264_SPS_A, H264_PPS, H264_IDR] {
+        vbody.extend_from_slice(&[0, 0, 0, 1]);
+        vbody.extend_from_slice(nal);
+    }
+    s.extend_from_slice(&encode_video_pes_packets(
+        0x0100, &mut vcc, 90_000, None, &vbody,
+    ));
+    demux.push_bytes(&s, &mut frames).unwrap();
+    assert_eq!(
+        demux.stream_info().unwrap().video_codec,
+        Some(VideoCodecCommon::AVC)
+    );
+
+    // 1. Two programs sharing PMT PID 0x1000: PMT for program 2 must NOT overwrite program 1 state.
+    let foreign_pmt = encode_pmt_for(
+        2,
+        0x1000,
+        vec![PmtStream {
+            stream_type: stream_type::HEVC,
+            elementary_pid: Pid::new(0x0200).unwrap(),
+            descriptors: vec![],
+        }],
+        &mut pmt_cc,
+    );
+    demux.push_bytes(&foreign_pmt, &mut frames).unwrap();
+    let info = demux.stream_info().unwrap();
+    assert_eq!(info.program_number, 1);
+    assert_eq!(info.video_pid, Some(Pid::new(0x0100).unwrap()));
+    assert_eq!(info.video_codec, Some(VideoCodecCommon::AVC));
+
+    // 2. PAT switches program 1's pmt_pid to 0x1001: old PID 0x0100 state must be cleared.
+    frames.clear();
+    let switch_pat = encode_pat_section(
+        vec![PatProgram {
+            program_number: 1,
+            pid: Pid::new(0x1001).unwrap(),
+        }],
+        &mut pat_cc,
+    );
+    demux.push_bytes(&switch_pat, &mut frames).unwrap();
+    assert!(demux.stream_info().is_none());
+    let stale_vid = encode_video_pes_packets(0x0100, &mut vcc, 93_600, None, &vbody);
+    demux.push_bytes(&stale_vid, &mut frames).unwrap();
+    assert!(
+        frames.is_empty(),
+        "old ES PID must be inactive after PAT switches pmt_pid"
+    );
+
+    // 3. New PMT on 0x1001 registers H.264 on PID 0x0100, then same-PID codec change to AAC clears old state.
+    let mut pmt2_cc = 0u8;
+    let pmt_h264 = encode_pmt_for(
+        1,
+        0x1001,
+        vec![PmtStream {
+            stream_type: stream_type::AVC,
+            elementary_pid: Pid::new(0x0100).unwrap(),
+            descriptors: vec![],
+        }],
+        &mut pmt2_cc,
+    );
+    demux.push_bytes(&pmt_h264, &mut frames).unwrap();
+    assert_eq!(
+        demux.stream_info().unwrap().video_codec,
+        Some(VideoCodecCommon::AVC)
+    );
+    let mut vcc_new = 0u8;
+    let vid_again = encode_video_pes_packets(0x0100, &mut vcc_new, 97_200, None, &vbody);
+    demux.push_bytes(&vid_again, &mut frames).unwrap();
+    let pmt_aac_same_pid = encode_pmt_for(
+        1,
+        0x1001,
+        vec![PmtStream {
+            stream_type: stream_type::AAC_ADTS,
+            elementary_pid: Pid::new(0x0100).unwrap(),
+            descriptors: vec![],
+        }],
+        &mut pmt2_cc,
+    );
+    demux.push_bytes(&pmt_aac_same_pid, &mut frames).unwrap();
+    assert_eq!(demux.stream_info().unwrap().video_codec, None);
+    assert_eq!(
+        demux.stream_info().unwrap().audio_codec,
+        Some(AudioCodecCommon::AAC)
+    );
+    let asc = codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig::parse(&[
+        0x12, 0x10,
+    ])
+    .unwrap();
+    let adts_hdr = codec_aac::adts::AdtsHeader::from_asc(&asc, TEST_AAC_RDB.len()).unwrap();
+    let mut adts_frame = adts_hdr.to_bytes().unwrap().to_vec();
+    adts_frame.extend_from_slice(TEST_AAC_RDB);
+    let mut acc_same = 0u8;
+    let aac_on_same_pid = encode_audio_pes_packets(0x0100, &mut acc_same, 100_800, &adts_frame);
+    frames.clear();
+    demux.push_bytes(&aac_on_same_pid, &mut frames).unwrap();
+    assert!(
+        frames.iter().any(|f| matches!(f, MediaFrame::Audio { .. })),
+        "same-PID codec switch to AAC must clear old CC/PES state and decode cleanly"
+    );
+
+    // 4. PAT removes program 1: stream_info cleared and PID 0x0100 stops producing frames.
+    let drop_pat = encode_pat_section(
+        vec![PatProgram {
+            program_number: 2,
+            pid: Pid::new(0x1002).unwrap(),
+        }],
+        &mut pat_cc,
+    );
+    demux.push_bytes(&drop_pat, &mut frames).unwrap();
+    assert!(demux.stream_info().is_none());
+    frames.clear();
+    let after_drop = encode_audio_pes_packets(0x0100, &mut acc_same, 104_400, &adts_frame);
+    demux.push_bytes(&after_drop, &mut frames).unwrap();
+    assert!(frames.is_empty());
+}
+
+#[test]
+fn issue_440_mpts_isolation_adts_resync_opus_ctx_and_strict_psi_pusi() {
+    use mpegts_formats::{Pid, PmtStream, stream_type};
+
+    // 1. MPTS isolation: TEI=1 and scrambling on untracked PIDs do not abort strict demux.
+    let mut s = encode_pat(0x1000, 0);
+    s.extend_from_slice(&encode_pmt(
+        0x1000,
+        vec![PmtStream {
+            stream_type: stream_type::AAC_ADTS,
+            elementary_pid: Pid::new(0x0101).unwrap(),
+            descriptors: vec![],
+        }],
+        0,
+    ));
+    let mut bad_tei = vec![0xFFu8; TS_PACKET_LEN];
+    bad_tei[0] = 0x47;
+    bad_tei[1] = 0x82; // TEI=1, PID=0x0299 (untracked)
+    bad_tei[2] = 0x99;
+    bad_tei[3] = 0x10;
+    s.extend_from_slice(&bad_tei);
+    let mut bad_scr = vec![0xFFu8; TS_PACKET_LEN];
+    bad_scr[0] = 0x47;
+    bad_scr[1] = 0x02; // PID=0x0298 (untracked)
+    bad_scr[2] = 0x98;
+    bad_scr[3] = 0x90; // scrambling=10, payload only
+    s.extend_from_slice(&bad_scr);
+
+    // 2. Corrupt ADTS syncword before valid ADTS frame resyncs instead of aborting.
+    let asc = codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig::parse(&[
+        0x12, 0x10,
+    ])
+    .unwrap();
+    let adts_hdr = codec_aac::adts::AdtsHeader::from_asc(&asc, TEST_AAC_RDB.len()).unwrap();
+    let mut valid_adts = adts_hdr.to_bytes().unwrap().to_vec();
+    valid_adts.extend_from_slice(TEST_AAC_RDB);
+    // False ADTS header with valid-looking syncword and small frame_len=7, invalid profile/sampling_idx 15.
+    let mut audio_payload = vec![0xFF, 0xF1, 0x3C, 0x80, 0x00, 0xE0, 0xFC];
+    audio_payload.extend_from_slice(&valid_adts);
+    let mut acc = 0u8;
+    s.extend_from_slice(&encode_audio_pes_packets(
+        0x0101,
+        &mut acc,
+        90_000,
+        &audio_payload,
+    ));
+
+    let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
+        cc_policy: CcDiscontinuityPolicy::Fail,
+        strict_eof: true,
+        ..Default::default()
+    });
+    let mut frames = Vec::new();
+    demux.push_bytes(&s, &mut frames).unwrap();
+    demux.finish_eof(&mut frames).unwrap();
+    assert!(frames.iter().any(|f| matches!(f, MediaFrame::Audio { .. })));
+
+    // 3. Invalid Opus control header preserves source error with context.
+    let mut opus_stream = encode_pat(0x1000, 0);
+    opus_stream.extend_from_slice(&encode_pmt(
+        0x1000,
+        vec![PmtStream {
+            stream_type: stream_type::PES_PRIVATE_DATA,
+            elementary_pid: Pid::new(0x0102).unwrap(),
+            descriptors: vec![mpegts_formats::TsDescriptor::registration(*b"Opus")],
+        }],
+        0,
+    ));
+    let mut occ = 0u8;
+    let bad_opus = [0x00u8, 0x00, 0x01, 0x02, 0x03];
+    let mut opus_pes = BytesMut::new();
+    mpegts_formats::PesHeader::with_timestamps(
+        0xBD,
+        bad_opus.len(),
+        Some(mpegts_formats::Timestamp33::new_masked(90_000)),
+        None,
+        true,
+    )
+    .unwrap()
+    .encode(&mut ByteWriter::new(&mut opus_pes))
+    .unwrap();
+    opus_pes.extend_from_slice(&bad_opus);
+    for p in
+        mpegts_formats::packetize_bytes(Pid::new(0x0102).unwrap(), &mut occ, true, None, &opus_pes)
+            .unwrap()
+    {
+        opus_stream.extend_from_slice(&p);
+    }
+    let mut odemux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+    let err = odemux
+        .push_bytes(&opus_stream, &mut Vec::new())
+        .unwrap_err();
+    assert!(matches!(err, MpegTsAdapterError::DecodeAudioAccessUnit(_)));
+    assert!(std::error::Error::source(&err).is_some());
+
+    // 4. strict_eof fails when a new PUSI interrupts an incomplete PSI section.
+    let mut psi_stream = encode_pat(0x1000, 0);
+    let mut pmt_p1 = vec![0xFFu8; TS_PACKET_LEN];
+    pmt_p1[0] = 0x47;
+    pmt_p1[1] = 0x50; // PUSI=1, PID=0x1000
+    pmt_p1[2] = 0x00;
+    pmt_p1[3] = 0x10; // CC=0
+    pmt_p1[4] = 0x00; // pointer=0
+    pmt_p1[5] = 0x02; // table_id=PMT
+    pmt_p1[6] = 0xB1; // section_length=0x120 (exceeds 1 packet!)
+    pmt_p1[7] = 0x20;
+    let mut pmt_p2 = vec![0xFFu8; TS_PACKET_LEN];
+    pmt_p2[0] = 0x47;
+    pmt_p2[1] = 0x50; // PUSI=1 interrupts incomplete PMT!
+    pmt_p2[2] = 0x00;
+    pmt_p2[3] = 0x11; // CC=1
+    pmt_p2[4] = 0x00; // pointer=0
+    pmt_p2[5] = 0x02;
+    pmt_p2[6] = 0xB0;
+    pmt_p2[7] = 0x10;
+    psi_stream.extend_from_slice(&pmt_p1);
+    psi_stream.extend_from_slice(&pmt_p2);
+    let mut pdemux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
+        strict_eof: true,
+        ..Default::default()
+    });
+    let err = pdemux.push_bytes(&psi_stream, &mut Vec::new()).unwrap_err();
+    assert!(matches!(
+        err,
+        MpegTsAdapterError::TruncatedAtEof { pid: 0x1000, .. }
+    ));
+}
+
+#[test]
+fn issue_440_multi_sps_id_uses_active_slice_dimensions() {
+    use mpegts_formats::{Pid, PmtStream, stream_type};
+
+    let sps0_nal = NalUnit::decode_exact(Bytes::from_static(H264_SPS_A)).unwrap();
+    let pps0_nal = NalUnit::decode_exact(Bytes::from_static(H264_PPS)).unwrap();
+    let sps0 = Sps::try_from(&sps0_nal).unwrap();
+    let (w0, h0) = (
+        sps0.get_video_width() as u32,
+        sps0.get_video_height() as u32,
+    );
+
+    let mut sps1 = sps0.clone();
+    sps1.seq_parameter_set_id = 1;
+    sps1.pic_width_in_mbs_minus1 = sps0.pic_width_in_mbs_minus1 + 2;
+    let (w1, h1) = (
+        sps1.get_video_width() as u32,
+        sps1.get_video_height() as u32,
+    );
+    assert_ne!(w0, w1);
+    let sps1_nal = sps1.try_to_nalu().unwrap();
+
+    let mut pps1 = Pps::try_from((ChromaFormatIdc::Chroma420, &pps0_nal)).unwrap();
+    pps1.pic_parameter_set_id = 1;
+    pps1.seq_parameter_set_id = 1;
+    let pps1_nal = pps1.try_to_nalu().unwrap();
+
+    // Build an IDR slice header referencing pps_id=1 (first_mb=0 ue(1), slice_type=7 ue(0001000), pps_id=1 ue(010)).
+    let idr_pps1 = {
+        use wire_codec::BitWrite;
+        let mut bw = wire_codec::MsbBitWriter::new();
+        bw.write_ue(0).unwrap();
+        bw.write_ue(7).unwrap();
+        bw.write_ue(1).unwrap();
+        bw.write_bits(8, 0).unwrap();
+        let body = bw.into_bytes();
+        let mut raw = vec![0x65u8];
+        raw.extend_from_slice(&body);
+        raw
+    };
+
+    let mut s = encode_pat(0x1000, 0);
+    s.extend_from_slice(&encode_pmt(
+        0x1000,
+        vec![PmtStream {
+            stream_type: stream_type::AVC,
+            elementary_pid: Pid::new(0x0100).unwrap(),
+            descriptors: vec![],
+        }],
+        0,
+    ));
+    let mut vcc = 0u8;
+    let mut pes1 = Vec::new();
+    for nal in [
+        H264_SPS_A,
+        H264_PPS,
+        &sps1_nal.encode_to_bytes().unwrap(),
+        &pps1_nal.encode_to_bytes().unwrap(),
+        &idr_pps1,
+    ] {
+        pes1.extend_from_slice(&[0, 0, 0, 1]);
+        pes1.extend_from_slice(nal);
+    }
+    s.extend_from_slice(&encode_video_pes_packets(
+        0x0100, &mut vcc, 90_000, None, &pes1,
+    ));
+
+    // Second PES switches back to PPS 0 -> SPS 0.
+    let mut pes2 = Vec::new();
+    pes2.extend_from_slice(&[0, 0, 0, 1]);
+    pes2.extend_from_slice(H264_IDR);
+    s.extend_from_slice(&encode_video_pes_packets(
+        0x0100, &mut vcc, 93_600, None, &pes2,
+    ));
+
+    let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+    let mut frames = Vec::new();
+    demux.push_bytes(&s, &mut frames).unwrap();
+    demux.finish_eof(&mut frames).unwrap();
+
+    let dims: Vec<(u32, u32)> = frames
+        .iter()
+        .filter_map(|f| match f {
+            MediaFrame::VideoConfig { config, .. } => config.dimensions(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dims, vec![(w1, h1), (w0, h0)]);
+}

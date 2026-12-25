@@ -423,3 +423,70 @@ async fn p1_2_p1_4_p2_4_rtp_lineage_timeout_strict_http_eof_and_config_validatio
     assert_eq!(ts_units, total_ts_packets - 1);
     assert!(lineages >= 1);
 }
+
+#[tokio::test]
+async fn http_ts_invalid_config_rejects_before_sending_request() {
+    use mpegts_client::MpegTsClientError;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = accepts.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((_sock, _)) = listener.accept().await {
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let url = Url::parse(&format!("http://{addr}/live.ts")).unwrap();
+    let mut bad_configs = vec![
+        HttpTsClientConfig {
+            read_idle_timeout: Duration::ZERO,
+            ..Default::default()
+        },
+        {
+            let mut c = HttpTsClientConfig::default();
+            c.demux.program_number = Some(0);
+            c
+        },
+        {
+            let mut c = HttpTsClientConfig::default();
+            c.demux.max_pes_bytes = 0;
+            c
+        },
+        {
+            let mut c = HttpTsClientConfig::default();
+            c.demux.max_pes_packets = 0;
+            c
+        },
+        {
+            let mut c = HttpTsClientConfig::default();
+            c.demux.max_psi_section_bytes = 0;
+            c
+        },
+        {
+            let mut c = HttpTsClientConfig::default();
+            c.demux.max_total_buffered_bytes = 0;
+            c
+        },
+    ];
+    for cfg in bad_configs.drain(..) {
+        let (mut sink, _rx) = frame_channel(8);
+        let err = HttpTsClient::<NativeHttp1Backend>::new(cfg)
+            .pull_into_sink(&url, &mut sink)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MpegTsClientError::InvalidConfig(_)));
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        0,
+        "invalid HttpTsClient config must reject before opening any HTTP connection"
+    );
+    server.abort();
+}
