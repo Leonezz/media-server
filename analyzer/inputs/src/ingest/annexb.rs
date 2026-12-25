@@ -107,8 +107,8 @@ pub(super) fn ingest_annexb_observed(
         }
         let frame_id = FrameId(draft.frames.len() as u32);
         let id = SubUnitId(draft.sub_units.len() as u32);
-        let (mut unit, kind) =
-            super::index_nalu(id, frame_id, nalu_range.start, nalu_bytes, is_hevc);
+        let mut sample = super::NaluSample::default();
+        let (mut unit, kind) = sample.index(id, frame_id, nalu_range.start, nalu_bytes, is_hevc);
         let picture = matches!(kind, FrameKind::VideoKey | FrameKind::VideoDelta);
         let starts_picture = picture && placement != NalPlacement::SamePicture;
         if starts_picture && kind == FrameKind::VideoKey {
@@ -132,12 +132,13 @@ pub(super) fn ingest_annexb_observed(
                 gop_index,
                 sub_units: vec![id],
                 packet_ids: vec![packet_id],
-                is_corrupted: is_hevc && nalu_bytes.len() < 2,
+                is_corrupted: sample.damaged,
                 is_error_propagated: false,
                 summary: summary.clone(),
             });
         } else {
             let frame = draft.frames.last_mut().expect("prefix or previous slice");
+            frame.is_corrupted |= sample.damaged;
             unit.frame_id = frame.id;
             frame.byte_range.end = full_range.end;
             frame.payload_range.end = nalu_range.end;
@@ -872,6 +873,21 @@ mod tests {
             && f.duration_ms.is_none()
             && f.dts_ms == 0
             && upper.picture_references(f.id).is_none()));
+    }
+
+    #[test]
+    fn invalid_nal_headers_mark_their_record_without_losing_the_wire_unit() {
+        for (format, bad) in [
+            (crate::formats::HEVC_ANNEX_B, &[0x46, 0x00, 0x50][..]),
+            (crate::formats::HEVC_ANNEX_B, &[0xc6, 0x01, 0x50]),
+            (crate::formats::AVC_ANNEX_B, &[0x89, 0xf0]),
+        ] {
+            let session = stream(format, &[bad]);
+            let frame = &session.frames[0];
+            assert!(frame.is_corrupted, "{bad:x?}");
+            let unit = session.sub_unit(frame.sub_units[0]).unwrap();
+            assert_eq!(session.source.slice(unit.byte_range.clone()).unwrap(), bad);
+        }
     }
 
     #[test]

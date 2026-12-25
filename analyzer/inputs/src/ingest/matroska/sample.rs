@@ -42,7 +42,16 @@ pub(super) struct State {
 // A transformed track is inspectable, but the stored bytes cannot be
 // passed verbatim to this codec. Keep the original CodecID on Track.
 fn codec(track: &Track, prores: Option<ProResSampleEntryKind>) -> CodecKind {
-    let opaque = || CodecKind::Unknown(track.codec_id.clone());
+    // This short label is copied into each indexed frame and its summary.
+    // The document retains the complete CodecID, including long private IDs.
+    let opaque = || {
+        let label = if track.codec_id.len() <= 64 {
+            track.codec_id.as_str()
+        } else {
+            "Unknown"
+        };
+        CodecKind::Unknown(label.into())
+    };
     if track.content_encodings.is_some() {
         return opaque();
     }
@@ -206,7 +215,7 @@ struct Unit {
     duration_ns: Option<u64>,
     audible: Option<recorded::Audible>,
     limit: Option<TrackCapabilityReason>,
-    diagnosis: Option<&'static str>,
+    diagnosis: Option<String>,
 }
 
 fn frame_id(draft: &IngestDraft) -> Result<FrameId> {
@@ -424,7 +433,7 @@ impl State {
             }
             if let Some(error) = &audio.error {
                 unit.damaged = true;
-                unit.diagnosis = Some(error.diagnostic_or("audio.record").code());
+                unit.diagnosis = Some(error.report().to_string());
             }
             unit.audible = audio.clock.and_then(recorded::Audible::full);
             let track = &mut draft.tracks[self.id.0 as usize];
@@ -449,9 +458,9 @@ impl State {
             unit.kind.short_badge(),
             range.len()
         );
-        if let Some(code) = unit.diagnosis {
+        if let Some(detail) = unit.diagnosis {
             summary.push_str(" · ");
-            summary.push_str(code);
+            summary.push_str(&detail);
         }
         MediaFrame {
             id,

@@ -211,6 +211,30 @@ fn wrapped_tracks_and_block_additions_have_separate_data_ranges() {
 }
 
 #[test]
+fn unsupported_document_type_is_invalid_at_its_exact_wire_field() {
+    let raw = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84abcd";
+    let limit = SizeLimit::default();
+    for cut in 0..=raw.len() {
+        assert!(matches!(
+            Record::decode_with_exact(split_at(raw, cut), limit),
+            Err(MatroskaError::DocType)
+        ));
+    }
+    let report = Record::inspect_bytes_with(Bytes::from_static(raw), limit);
+    assert!(matches!(report.parsed, Err(MatroskaError::DocType)));
+    let node = report
+        .tree
+        .find_by_path("body.child[0].value.doc_type")
+        .unwrap();
+    assert_eq!(node.status, NodeStatus::Invalid);
+    assert_eq!(node.span.byte_range(), 8..12);
+    assert_eq!(
+        report.tree.node_at_bit(node.span.start),
+        BitHit::Node(node.id)
+    );
+}
+
+#[test]
 fn oversized_fields_fail_before_unbounded_child_storage() {
     let mut raw = vec![0x15, 0x49, 0xa9, 0x66, 0x60, 0x02];
     for _ in 0..4097 {

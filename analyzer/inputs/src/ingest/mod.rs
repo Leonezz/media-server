@@ -3,7 +3,8 @@ use crate::ingest::flv::FlvSession;
 
 use codec_h26x::{LengthPrefixedNalu, length_prefixed_nalus};
 use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_header::NaluHeader,
+    nalu_type::NALUType,
 };
 use codec_hevc::nalu::{HevcAccessUnitHeaders, HevcLayerId, HevcNaluHeader, HevcNaluType};
 use tokio_util::bytes::Bytes;
@@ -225,17 +226,7 @@ fn avc_nalu_label(ty: NALUType, len: usize) -> String {
     format!("H.264 {name} (type {}, {len}B)", u8::from(ty))
 }
 
-/// Project a codec NAL onto the shared Annex B / length-prefixed media index.
-pub(crate) fn index_nalu(
-    id: SubUnitId,
-    frame_id: FrameId,
-    start: usize,
-    bytes: &[u8],
-    is_hevc: bool,
-) -> (SubUnit, FrameKind) {
-    NaluSample::default().index(id, frame_id, start, bytes, is_hevc)
-}
-
+/// Common damage and layer accounting for elementary and length-prefixed NALs.
 #[derive(Default)]
 pub(crate) struct NaluSample {
     pub damaged: bool,
@@ -243,7 +234,7 @@ pub(crate) struct NaluSample {
 }
 
 impl NaluSample {
-    fn index(
+    pub(crate) fn index(
         &mut self,
         id: SubUnitId,
         frame_id: FrameId,
@@ -291,7 +282,13 @@ impl NaluSample {
                 frame_kind,
             )
         } else {
-            let ty = NALUType::from_header_byte(first);
+            let ty = match NaluHeader::try_from(first) {
+                Ok(header) => header.nal_unit_type,
+                Err(_) => {
+                    self.damaged = true;
+                    NALUType::from_header_byte(first)
+                }
+            };
             let nal_type = u8::from(ty);
             let target = match ty {
                 NALUType::SPS => crate::targets::H264_SPS,

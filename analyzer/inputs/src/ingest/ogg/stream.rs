@@ -3,7 +3,6 @@
 use codec_common::audio::AudioConfig;
 use codec_opus::head::OPUS_HEAD_MAGIC;
 use ogg_formats::Page;
-use yams_diagnostics::Diagnostic;
 
 use crate::{
     AnalyzerResult, ByteSource, CodecKind, FrameId, FrameKind, FrameTime, MediaFrame, MediaTrack,
@@ -289,7 +288,7 @@ fn append(
     let issue = record.and_then(|r| r.error);
     if let Some(error) = issue.as_ref() {
         summary.push_str(" · ");
-        summary.push_str(error.diagnostic_or("ogg.packet").code());
+        summary.push_str(&error.report().to_string());
     }
     draft.frames.push(MediaFrame {
         id,

@@ -5,7 +5,7 @@ use crate::codecs::avc_format;
 use crate::{
     codecs,
     index::video::NalVideo,
-    ingest::{extract_avcc_ps_subunits, index_nalu, split_length_prefixed_sub_units},
+    ingest::{NaluSample, extract_avcc_ps_subunits, split_length_prefixed_sub_units},
     targets as t, units as u,
 };
 use codec_h264::{
@@ -280,10 +280,11 @@ fn index_sample(packet: Packet<'_>, hevc: bool) -> Outcome {
     match packet.framing {
         Framing::Unit if !packet.bytes.is_empty() => {
             let child = SubUnitId(packet.units.len() as u32);
-            let (unit, kind) = index_nalu(child, packet.id, packet.start, &packet.bytes, hevc);
+            let mut sample = NaluSample::default();
+            let (unit, kind) = sample.index(child, packet.id, packet.start, &packet.bytes, hevc);
             packet.units.push(unit);
             packet.children.push(child);
-            Outcome::new(kind, false)
+            Outcome::new(kind, sample.damaged)
         }
         Framing::Sample(Some(width)) => {
             let sample = split_length_prefixed_sub_units(

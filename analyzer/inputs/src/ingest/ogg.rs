@@ -60,6 +60,7 @@ impl Diagnostic for Fault {
     }
 }
 
+#[track_caller]
 fn at<T, E: std::error::Error + Diagnostic + Send + Sync + 'static>(
     result: Result<T, E>,
     offset: usize,

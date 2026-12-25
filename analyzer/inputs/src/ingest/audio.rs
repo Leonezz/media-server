@@ -392,7 +392,7 @@ pub(super) fn read(
             Err(error) => format!(
                 "{} #{index} · {} at byte {pos}",
                 syntax.label,
-                error.diagnostic_or("audio.frame").code()
+                error.report()
             ),
         };
         stream.draft.container_configs.project = Some(|configs, id| {

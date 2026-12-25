@@ -214,11 +214,7 @@ pub(super) fn fixed(
         }
         Err(error) => {
             record.damaged = true;
-            record.summary = format!(
-                "Live {} · {}",
-                record.codec.short_name(),
-                error.diagnostic_or("audio.frame").code()
-            );
+            record.summary = format!("Live {} · {}", record.codec.short_name(), error.report());
         }
     }
 }

@@ -45,6 +45,27 @@ fn open(data: &[&[u8]]) -> crate::AnalyzerResult<crate::AnalysisSession> {
 }
 
 #[test]
+fn unrepresentable_duration_reports_the_info_record() {
+    let duration = element(b"\x44\x89", &1e308f64.to_be_bytes());
+    let info = element(b"\x15\x49\xa9\x66", &duration);
+    let e = open(&[&info]).err().unwrap();
+    assert!(matches!(
+        yams_diagnostics::find_source(&e),
+        Some(super::Fault::Timestamp)
+    ));
+    let report = yams_diagnostics::DiagnosticReport::capture(&e);
+    assert_eq!(report.code(), "matroska.timestamp");
+    let context = &report.frames()[0];
+    assert!(
+        context
+            .fields()
+            .iter()
+            .any(|f| f.key == "offset" && f.value == (WEBM.len() + SEGMENT.len()).into())
+    );
+    assert!(context.location().file().ends_with("catalog.rs"));
+}
+
+#[test]
 fn recognises_the_document_without_stealing_explicit_raw_obu_inputs() {
     for path in [
         None,
@@ -107,6 +128,21 @@ fn an_opus_lace_keeps_delay_private_range_and_individual_units() {
     );
     assert_eq!(s.source.slice(p.byte_range.clone()).unwrap(), b);
     assert_eq!(s.nearest_decode_time(0), None);
+}
+
+#[test]
+fn private_codec_id_is_stored_on_the_track_without_expanding_every_frame() {
+    let id = "X".repeat(4096);
+    let metadata = tracks(&entry(1, 17, id.as_bytes(), &[]));
+    let data = block(b"\x81\0\0\x80x");
+    let s = open(&[&metadata, CLUSTER, b"\xe7\x80", &data, &data]).unwrap();
+    assert_eq!(s.matroska_track(s.tracks[0].id).unwrap().codec_id, id);
+    assert_eq!(s.frames.len(), 2);
+    for frame in s.frames.iter() {
+        assert_eq!(frame.codec, s.tracks[0].codec);
+        assert_eq!(frame.codec.short_name(), "Unknown");
+        assert!(frame.summary.len() < 64);
+    }
 }
 
 #[test]
@@ -575,6 +611,10 @@ fn enhanced_ac3_blocks_supply_the_primary_clock_and_isolate_a_bad_crc() {
     assert_eq!(s.frames.len(), 3);
     for (i, f) in s.frames.iter().enumerate() {
         assert_eq!(f.is_corrupted, i == 1);
+        if i == 1 {
+            assert!(f.summary.contains("ac3.crc part="), "{}", f.summary);
+            assert!(f.summary.contains("residue="));
+        }
         if i != 1 {
             assert_eq!(f.kind, FrameKind::Audio);
             let unit = s.sub_units_of(f.id)[0];

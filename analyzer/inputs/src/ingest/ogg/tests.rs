@@ -229,6 +229,38 @@ fn chained_links_reset_skip_clock_and_configuration_even_when_serials_repeat() {
 }
 
 #[test]
+fn a_sequence_gap_keeps_the_logical_stream_and_the_physical_page() {
+    let first = init(42);
+    let offset = first.len();
+    let e = open([first, single(42, 3, 4, 960, OPUS)].concat())
+        .err()
+        .unwrap();
+    assert!(matches!(
+        yams_diagnostics::find_source(&e),
+        Some(Fault::Sequence {
+            expected: 2,
+            actual: 3
+        })
+    ));
+    let report = yams_diagnostics::DiagnosticReport::capture(&e);
+    assert_eq!(report.code(), "ogg.sequence");
+    let frame = &report.frames()[0];
+    assert!(
+        frame
+            .fields()
+            .iter()
+            .any(|f| f.key == "offset" && f.value == offset.into())
+    );
+    assert!(
+        frame
+            .fields()
+            .iter()
+            .any(|f| f.key == "serial" && f.value == 42u32.into())
+    );
+    assert!(frame.location().file().ends_with("stream.rs"));
+}
+
+#[test]
 fn checksum_sequence_continuation_and_granule_errors_never_publish_damaged_packets() {
     let mut bad = single(42, 2, 4, 960, OPUS);
     bad[28] ^= 1;

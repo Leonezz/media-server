@@ -277,6 +277,15 @@ pub(crate) enum FrameError {
     Ac3(#[from] codec_ac3::Ac3Error),
 }
 
+impl FrameError {
+    /// Recoverable failures stay with their indexed record. Only include
+    /// fields explicitly selected by the codec, never the raw error text.
+    pub(crate) fn report(&self) -> yams_diagnostics::DiagnosticReport {
+        use yams_diagnostics::{Diagnostic, DiagnosticReport};
+        DiagnosticReport::capture(self).with_fallback(self.diagnostic_or("audio.frame"))
+    }
+}
+
 impl yams_diagnostics::Diagnostic for FrameError {
     fn diagnostic(&self) -> Option<yams_diagnostics::Reason> {
         match self {

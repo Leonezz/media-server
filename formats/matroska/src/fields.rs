@@ -176,6 +176,16 @@ pub(super) fn string(
     id: u32,
     ascii: bool,
 ) -> Result<String> {
+    map_string(c, field, id, ascii, |s| Ok(s.to_owned()))
+}
+
+pub(super) fn map_string<C: ByteCursor, T: wire_codec::InspectLabel>(
+    c: &mut C,
+    field: FieldSpec,
+    id: u32,
+    ascii: bool,
+    map: impl FnOnce(&str) -> Result<T>,
+) -> Result<T> {
     let len = c.remaining();
     if len > 4096 {
         return Err(Error::Limit {
@@ -183,14 +193,21 @@ pub(super) fn string(
             limit: 4096,
         });
     }
+    let mut text = None;
     let value = c.try_map_bytes(field, len, |bytes| {
         let raw = std::str::from_utf8(&bytes).map_err(WireCodecError::InvalidUtf8)?;
         let v = raw.trim_end_matches('\0');
         if v.contains('\0') || (ascii && !v.bytes().all(|b| (0x20..=0x7e).contains(&b))) {
             return Err(Error::Invalid { id });
         }
-        Ok(v.to_owned())
+        let parsed = map(v)?;
+        if C::TRACING {
+            text = Some(v.to_owned());
+        }
+        Ok(parsed)
     })?;
-    c.annotate_field(field, || (SyntaxValue::Text(value.clone().into()), None));
+    if let Some(text) = text {
+        c.annotate_field(field, || (SyntaxValue::Text(text.into()), None));
+    }
     Ok(value)
 }

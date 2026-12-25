@@ -68,7 +68,7 @@ pub(super) fn scan(
             Value::Segment => "Segment".into(),
             Value::Info(i) => {
                 let s = format!("Info · {} ns", i.timestamp_scale);
-                info = Some(i);
+                info = Some((offset, i));
                 s
             }
             Value::Tracks => "Tracks".into(),
@@ -131,12 +131,14 @@ pub(super) fn scan(
     let document = records
         .document
         .expect("a complete reader requires an EBML header");
-    let scale = info.as_ref().map_or(1_000_000, |i| i.timestamp_scale);
+    let scale = info.as_ref().map_or(1_000_000, |(_, i)| i.timestamp_scale);
     records.timestamp_scale = scale;
-    if let Some(ticks) = info.and_then(|i| i.duration) {
+    if let Some((offset, info)) = info
+        && let Some(ticks) = info.duration
+    {
         let ms = (ticks * scale as f64 / 1_000_000.).round();
         if ms >= i64::MAX as f64 {
-            return at(Err(Fault::Timestamp), 0);
+            return at(Err(Fault::Timestamp), offset);
         }
         records.duration_ms = Some(ms as i64);
     }

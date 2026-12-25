@@ -10,6 +10,8 @@ pub enum DocType {
     WebM,
 }
 
+impl wire_codec::InspectLabel for DocType {}
+
 /// The only document-level parameter needed for reading subsequent records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeLimit(pub(crate) u8);
@@ -66,11 +68,11 @@ pub(super) fn document(c: &mut impl ByteCursor) -> Result<Document> {
         0x4282 => once(
             &mut kind,
             id,
-            match string(v, f.doc_type, id, true)?.as_str() {
-                "matroska" => DocType::Matroska,
-                "webm" => DocType::WebM,
-                _ => return Err(Error::DocType),
-            },
+            map_string(v, f.doc_type, id, true, |s| match s {
+                "matroska" => Ok(DocType::Matroska),
+                "webm" => Ok(DocType::WebM),
+                _ => Err(Error::DocType),
+            })?,
         ),
         0x4287 => once(
             &mut version,
