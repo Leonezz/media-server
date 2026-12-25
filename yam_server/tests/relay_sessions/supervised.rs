@@ -441,6 +441,7 @@ async fn temporary_rtmp_play_capacity_recovers_after_the_last_slot_is_released()
     )
     .unwrap();
     let mut origin = Node {
+        playback: Playback::default(),
         center: center.handle(),
         tasks: ServiceTasks::new(center),
     };

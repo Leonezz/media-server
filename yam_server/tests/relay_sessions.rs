@@ -10,7 +10,7 @@ use http_server::server::HttpServer;
 use moq_server::{config::MoqServerConfig, server::MoqServer};
 use rtmp_server::{config::RtmpSessionConfig, server::RtmpServer};
 use rtsp_server::server::RtspServer;
-use server_utils::auth::AdmissionService;
+use server_utils::{auth::AdmissionService, playback::Playback};
 use stream_center::{
     errors::StreamCenterError,
     events::{Publication, PublishRequest, StreamDescription, SubscribeRequest},
@@ -54,6 +54,7 @@ fn stream(key: &str) -> StreamIdentifier {
 }
 
 struct Node {
+    playback: Playback,
     center: StreamCenterHandle,
     tasks: ServiceTasks,
 }
@@ -62,6 +63,7 @@ impl Node {
     fn new() -> Self {
         let center = StreamCenter::new();
         Self {
+            playback: Playback::default(),
             center: center.handle(),
             tasks: ServiceTasks::new(center),
         }
@@ -133,7 +135,8 @@ impl Node {
                     },
                     center,
                     auth,
-                );
+                )
+                .with_playback(self.playback.clone());
                 self.tasks.start(|stop| server.run_until(stop));
             }
             "rtsp" => {
@@ -174,7 +177,8 @@ impl Node {
                     .unwrap();
                 let server = HttpServer::try_new(listener, center, None, auth)
                     .unwrap()
-                    .with_cmaf_packager_config(config);
+                    .with_cmaf_packager_config(config)
+                    .with_playback(self.playback.clone());
                 self.tasks.start(|stop| server.run_until(stop));
                 let path = match scheme {
                     "http" => format!("live_stream/v1/live/{name}.flv"),

@@ -15,6 +15,7 @@ pub(crate) async fn serve_pull(
 ) -> HttpServerResult<Response> {
     let shutdown = shutdown.map(|Extension(stop)| stop);
     let session = HttpFmp4Session::new(ctx.httpfmp4_config, ctx.stream_center, request)
+        .with_playback(ctx.playback)
         .with_observability(&ctx.observability, shutdown.as_ref());
     let session_id = session.session_id().to_owned();
     let mut body = session.into_body_stream().await?;

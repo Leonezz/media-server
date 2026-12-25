@@ -5,9 +5,10 @@ use server_utils::auth::{
     AuthCredential, AuthError, AuthProtocol, Grant, PlayIntent, PublishIntent, RequestMeta,
     authorize,
 };
+use server_utils::playback::LiveSubscription;
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
-    events::{Publication, PublishError, PublishRequest, SubscribeRequest, Subscription},
+    events::{Publication, PublishError, PublishRequest},
     gop::MediaFrame,
     stream_source::{PlayProtocol, PublishProtocol},
 };
@@ -27,7 +28,7 @@ use crate::{
 pub(super) enum ActiveStreamRole {
     Idle,
     Publishing(Publication),
-    Playing(Subscription),
+    Playing(LiveSubscription),
 }
 
 impl ActiveStreamRole {
@@ -54,6 +55,7 @@ pub(super) fn reject_subscription(
         StreamCenterError::StreamNotFound(_) => return engine.reject_play_not_found(now),
         StreamCenterError::Busy
         | StreamCenterError::Closed
+        | StreamCenterError::Source(_)
         | StreamCenterError::SourceFailed
         | StreamCenterError::PublicationChanged
         | StreamCenterError::NegotiationStale => PlayRejection::Busy,
@@ -299,14 +301,25 @@ impl RtmpSession {
         };
         let (meta, intent, grant) = authorized.into_parts();
         self.teardown_active_role().await?;
-        let mut request =
-            SubscribeRequest::current(PlayProtocol::RTMP, intent.stream, intent.options);
-        request.endpoint = EndpointInfo::new(meta.session_id, meta.peer_addr);
-        request.attributes = grant.attributes.clone();
-        let center = self.center.clone();
-        match self
-            .external("subscribe", center.subscribe(request))
-            .await?
+        if grant.is_expired() {
+            return Err(AuthError::forbidden("expired grant").into());
+        }
+        let subscribe = self.playback.subscribe(
+            &self.center,
+            PlayProtocol::RTMP,
+            intent,
+            EndpointInfo::new(meta.session_id, meta.peer_addr),
+            grant.attributes.clone(),
+        );
+        match Self::drive_external(
+            &mut self.io,
+            &mut self.engine,
+            &mut self.obs,
+            grant.expires_at,
+            "subscribe",
+            subscribe,
+        )
+        .await?
         {
             Ok(subscription) => {
                 if grant.is_expired() {

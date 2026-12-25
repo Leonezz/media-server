@@ -94,10 +94,27 @@ fn cmaf_router(
     auth: AdmissionService,
     observability: ObservabilityHub,
 ) -> Router {
+    playback_router(
+        handle,
+        cmaf_packager,
+        auth,
+        observability,
+        Default::default(),
+    )
+}
+
+fn playback_router(
+    handle: &StreamCenterHandle,
+    cmaf_packager: CmafPackagerManager,
+    auth: AdmissionService,
+    observability: ObservabilityHub,
+    playback: server_utils::playback::Playback,
+) -> Router {
     HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        playback,
         stream_center: handle.clone(),
         signaling: None,
         observability,
@@ -118,6 +135,7 @@ pub(super) fn router(
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        playback: Default::default(),
         stream_center: center.handle(),
         signaling: Some(bus),
         observability: ObservabilityHub::noop(),
@@ -418,6 +436,7 @@ async fn unavailable_optional_ice_authorization_omits_secrets_and_keeps_the_offe
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        playback: Default::default(),
         stream_center: StreamCenter::new().handle(),
         signaling: Some(bus),
         observability: ObservabilityHub::noop(),
@@ -1315,6 +1334,7 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
         protocols_info,
         moq_cert_hashes_getter: Some(Arc::new(|| vec!["ab".repeat(32)])),
         relays: None,
+        playback: Default::default(),
         stream_center: StreamCenter::new().handle(),
         signaling: None,
         observability: ObservabilityHub::noop(),
@@ -1349,5 +1369,61 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
             serde_json::json!({"enabled": false, "port": 0, "webtransport_path": "", "cert_sha256_hashes": []})
         };
         assert_eq!(json, expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_authorized_playback_can_acquire_a_source_and_expiry_cancels_the_wait() {
+    use server_utils::playback::{Playback, SourceProvider, SourceReply};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Waiting(Arc<AtomicUsize>);
+    impl SourceProvider for Waiting {
+        fn acquire<'a>(
+            &'a self,
+            stream: &'a StreamIdentifier,
+            tracks: TrackSelection,
+        ) -> SourceReply<'a> {
+            assert_eq!(stream.stream_name(), "cam");
+            assert_eq!(tracks, TrackSelection::VideoOnly);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        }
+    }
+    let center = StreamCenter::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = |auth| {
+        playback_router(
+            &center.handle(),
+            Default::default(),
+            auth,
+            ObservabilityHub::noop(),
+            Playback::new(Waiting(calls.clone())),
+        )
+    };
+    let policy = Arc::new(Policy::default());
+    let denied = app(AdmissionService::new(policy.clone(), policy));
+    let approved = app(AdmissionService::new(
+        Arc::new(ShortGrant),
+        Arc::new(ShortGrant),
+    ));
+    for uri in [
+        "/live_stream/v1/live/cam.flv?tracks=video",
+        "/fmp4/v1/live/cam.mp4?tracks=video",
+    ] {
+        let req = || request(Method::GET, uri, Body::empty());
+        let before = calls.load(Ordering::SeqCst);
+        assert_eq!(
+            denied.clone().oneshot(req()).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            approved.clone().oneshot(req()).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+        assert!(start.elapsed() < std::time::Duration::from_millis(100));
     }
 }

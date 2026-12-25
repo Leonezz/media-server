@@ -22,6 +22,7 @@ pub mod cli;
 pub mod config;
 pub mod errors;
 mod relay;
+pub use relay::relay_playback;
 
 use config::AppConfig;
 use errors::{AppError, AppResult};
@@ -320,8 +321,9 @@ impl Application {
         });
 
         let relay_count = config.relays.len();
-        if relay_count > 0 {
-            let service = RelayService::new(tx.clone(), config.relays);
+        let relay = (relay_count > 0).then(|| RelayService::new(tx.clone(), config.relays));
+        let playback = relay.as_ref().map(relay_playback).unwrap_or_default();
+        if let Some(service) = relay {
             http_server = http_server.map(|server| {
                 server
                     .with_relay_management(std::sync::Arc::new(relay::Management(service.handle())))
@@ -351,6 +353,7 @@ impl Application {
                 tx.clone(),
                 auth.clone(),
             )
+            .with_playback(playback.clone())
             .with_observability(obs_hub.clone());
             startup.spawn(
                 &mut app.protocols,
@@ -384,6 +387,7 @@ impl Application {
         if let Some(server) = http_server {
             let mut server = server
                 .with_cmaf_packager_config(config.cmaf_packager)
+                .with_playback(playback)
                 .with_httpfmp4_config(config.httpfmp4_config)
                 .with_protocols_watch(endpoints)
                 .with_observability(obs_hub);

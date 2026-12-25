@@ -4,10 +4,10 @@ use stream_relay::{
     Activation, ControlError, DemandError, JobPhase, RelayPlan, RelayService, Transfer,
 };
 use stream_types::TrackSelection;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{task::JoinSet, time::Instant};
 
 use super::*;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) fn service(edge: &Node, url: &str, idle_ms: u64) -> RelayService {
     let pull = Pull::try_new(url, stream("out")).unwrap();
@@ -392,4 +392,185 @@ async fn cancelling_one_waiter_keeps_the_other_alive_and_shutdown_releases_both(
     .unwrap();
     result.unwrap();
     edge.tasks.shutdown().await;
+}
+
+impl Node {
+    pub(super) fn on_demand(&mut self, url: &str) -> stream_relay::JobMonitor {
+        let service = service(self, url, 100);
+        let monitor = service.watch("source").unwrap();
+        self.playback = yam_server::relay_playback(&service);
+        self.tasks.start(|stop| service.run_until(stop));
+        monitor
+    }
+}
+
+#[tokio::test]
+async fn repeated_local_subscriptions_do_not_keep_a_stalled_pull_alive() {
+    use server_utils::auth::PlayIntent;
+
+    let mut edge = Node::new();
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let monitor = edge.on_demand(&format!(
+        "http://{}/input.flv",
+        upstream.local_addr().unwrap()
+    ));
+    let id = stream("out");
+    let subscribe = || {
+        edge.playback.subscribe(
+            &edge.center,
+            PlayProtocol::HTTPFLV,
+            PlayIntent {
+                stream: id.clone(),
+                options: Default::default(),
+            },
+            Default::default(),
+            Default::default(),
+        )
+    };
+    timeout(LIMIT, async {
+        let first = subscribe();
+        tokio::pin!(first);
+        let (_stalled, _) = tokio::select! {
+            _ = &mut first => panic!("no publication yet"),
+            incoming = upstream.accept() => incoming.unwrap(),
+        };
+        let local = edge.publish("out").await;
+        let first = first.await.unwrap();
+        assert_eq!(first.publication(), local.key());
+        assert_eq!(monitor.demand(), Some(0));
+        // Keep the first viewer and add a new one more often than the 100ms idle limit.
+        for _ in 0..10 {
+            sleep(Duration::from_millis(25)).await;
+            let extra = subscribe().await.unwrap();
+            assert_eq!(extra.publication(), local.key());
+            assert_eq!(monitor.demand(), Some(0));
+            extra.close().await.unwrap();
+        }
+        assert_eq!(monitor.snapshot().phase, JobPhase::Dormant);
+        assert_eq!(monitor.snapshot().attempts, 1);
+        assert_eq!(edge.center.describe(&id).await.unwrap().subscriber_count, 1);
+        first.close().await.unwrap();
+        local.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+    edge.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_flv_can_play_a_local_publisher_after_a_terminal_upstream_denial() {
+    use httpflv_client::errors::HttpFlvClientError;
+    let mut edge = Node::new();
+    let viewer = Node::new();
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upstream_url = format!("http://{}/input.flv", upstream.local_addr().unwrap());
+    let monitor = edge.on_demand(&upstream_url);
+    let pull = Pull::try_new(&edge.serve("http", "out").await, stream("out")).unwrap();
+    let deny = async {
+        let (mut conn, _) = upstream.accept().await.unwrap();
+        let mut request = [0; 1024];
+        assert!(conn.read(&mut request).await.unwrap() > 0);
+        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let (first, ()) = timeout(LIMIT, async {
+        tokio::join!(
+            Box::pin(pull.run(&viewer.center, CancellationToken::new())),
+            deny
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        first,
+        Err(RelayError::HttpFlv(
+            HttpFlvClientError::UnexpectedHttpStatus { status: 503 }
+        ))
+    ));
+    assert_eq!(monitor.snapshot().phase, JobPhase::Failed);
+    let local = edge.publish("out").await;
+    let stop = CancellationToken::new();
+    super::supervised::feed_until(&local, async {
+        let (played, ()) = tokio::join!(Box::pin(pull.run(&viewer.center, stop.clone())), async {
+            viewer.verify_media().await;
+            assert_eq!(monitor.demand(), Some(0));
+            assert_eq!(monitor.snapshot().attempts, 1);
+            assert_eq!(monitor.snapshot().phase, JobPhase::Failed);
+            stop.cancel();
+        });
+        assert_eq!(played.unwrap().end, SessionEnd::Stopped);
+    })
+    .await;
+    local.close().await.unwrap();
+    tokio::join!(edge.tasks.shutdown(), viewer.tasks.shutdown());
+}
+
+#[tokio::test]
+async fn rtmp_flv_and_fmp4_share_one_upstream_until_the_last_body_drops() {
+    let mut origin = Node::new();
+    let mut edge = Node::new();
+    let (a, b, c) = (Node::new(), Node::new(), Node::new());
+    let url = origin.serve("rtmp", "in").await;
+    let mut monitor = edge.on_demand(&url);
+    let rtmp = Pull::try_new(&edge.serve("rtmp", "out").await, stream("out")).unwrap();
+    let flv = Pull::try_new(&edge.serve("http", "out").await, stream("out")).unwrap();
+    let fmp4 = Pull::try_with_options(
+        &edge.serve("httpfmp4", "out").await,
+        stream("out"),
+        EndpointOptions {
+            protocol: Some(Protocol::HttpFmp4),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let publisher = origin.publish("in").await;
+    let first = CancellationToken::new();
+    let rest = CancellationToken::new();
+    assert_eq!(monitor.snapshot().attempts, 0);
+    super::supervised::feed_until(&publisher, async {
+        let check = async {
+            tokio::join!(a.verify_media(), b.verify_media(), c.verify_media());
+            assert_eq!(monitor.demand(), Some(3));
+            assert_eq!(monitor.snapshot().attempts, 1);
+            assert_eq!(origin.ready("in").await.subscriber_count, 1);
+            let generation = edge.ready("out").await;
+            assert_eq!(generation.subscriber_count, 3);
+            first.cancel();
+            while monitor.demand() != Some(2) {
+                sleep(Duration::from_millis(5)).await;
+            }
+            sleep(Duration::from_millis(150)).await;
+            assert_eq!(edge.ready("out").await.key(), generation.key());
+            tokio::join!(b.verify_media(), c.verify_media());
+            rest.cancel();
+            monitor
+                .wait_for(|s| s.phase == JobPhase::Dormant)
+                .await
+                .unwrap();
+            assert_eq!(monitor.demand(), Some(0));
+            assert!(matches!(
+                edge.center.describe(&stream("out")).await,
+                Err(StreamCenterError::StreamNotFound(_))
+            ));
+        };
+        let (rtmp, flv, fmp4, ()) = tokio::join!(
+            Box::pin(rtmp.run(&a.center, first.clone())),
+            Box::pin(flv.run(&b.center, rest.clone())),
+            Box::pin(fmp4.run(&c.center, rest.clone())),
+            check,
+        );
+        for result in [rtmp, flv, fmp4] {
+            assert_eq!(result.unwrap().end, SessionEnd::Stopped);
+        }
+    })
+    .await;
+    publisher.close().await.unwrap();
+    tokio::join!(
+        origin.tasks.shutdown(),
+        edge.tasks.shutdown(),
+        a.tasks.shutdown(),
+        b.tasks.shutdown(),
+        c.tasks.shutdown()
+    );
 }

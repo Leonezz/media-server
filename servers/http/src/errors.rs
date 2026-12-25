@@ -76,7 +76,11 @@ fn flv_status(value: &HttpFlvSessionError) -> StatusCode {
         HttpFlvSessionError::Forbidden => StatusCode::FORBIDDEN,
         Center(StreamCenterError::StreamNotFound(_)) => StatusCode::NOT_FOUND,
         Center(
-            StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
+            StreamCenterError::Busy
+            | StreamCenterError::Closed
+            | StreamCenterError::Delivery(_)
+            | StreamCenterError::Source(_)
+            | StreamCenterError::PublicationChanged,
         )
         | HttpFlvSessionError::ControlTimeout(_)
         | HttpFlvSessionError::LookaheadOverflow(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -107,7 +111,11 @@ fn fmp4_status(value: &HttpFmp4SessionError) -> StatusCode {
         E::Forbidden => StatusCode::FORBIDDEN,
         E::StreamCenterError(StreamCenterError::StreamNotFound(_)) => StatusCode::NOT_FOUND,
         E::StreamCenterError(
-            StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
+            StreamCenterError::Busy
+            | StreamCenterError::Closed
+            | StreamCenterError::Delivery(_)
+            | StreamCenterError::Source(_)
+            | StreamCenterError::PublicationChanged,
         )
         | E::ControlTimeout(_)
         | E::LookaheadOverflow(_)
