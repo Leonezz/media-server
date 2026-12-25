@@ -313,7 +313,26 @@ impl ByteCursor for InspectByteReader {
     }
 
     fn uleb128_bounded(&mut self, field: FieldSpec, max_bytes: usize) -> WireCodecResult<u64> {
-        self.read_uleb128(field, max_bytes)
+        self.try_map_uleb128_bounded(field, max_bytes, Ok)
+    }
+
+    fn try_map_uleb128_bounded<T, E, F>(
+        &mut self,
+        field: FieldSpec,
+        max_bytes: usize,
+        map: F,
+    ) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u64) -> Result<T, E>,
+    {
+        self.read_mapped_varint(
+            field,
+            BitCoding::Leb128,
+            |r| r.read_uleb128_bounded(max_bytes),
+            map,
+        )
     }
 
     fn quic_varint(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
@@ -330,7 +349,7 @@ impl ByteCursor for InspectByteReader {
         E: From<WireCodecError> + fmt::Display,
         F: FnOnce(u64) -> Result<T, E>,
     {
-        self.read_mapped_varint(field, BitCoding::Vi64, |r| r.peek_vi64(), map)
+        self.read_mapped_varint(field, BitCoding::Vi64, |r| r.read_vi64(), map)
     }
 
     fn try_map_quic_varint<T, E, F>(&mut self, field: FieldSpec, map: F) -> Result<T, E>
@@ -339,7 +358,7 @@ impl ByteCursor for InspectByteReader {
         E: From<WireCodecError> + fmt::Display,
         F: FnOnce(u64) -> Result<T, E>,
     {
-        self.read_mapped_varint(field, BitCoding::QuicVarInt, |r| r.peek_quic_varint(), map)
+        self.read_mapped_varint(field, BitCoding::QuicVarInt, |r| r.read_quic_varint(), map)
     }
 
     fn array<const N: usize>(&mut self, field: FieldSpec) -> WireCodecResult<[u8; N]> {

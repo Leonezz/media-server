@@ -84,6 +84,21 @@ pub trait ByteCursor {
     fn quic_varint(&mut self, field: FieldSpec) -> WireCodecResult<u64>;
     fn vi64(&mut self, field: FieldSpec) -> WireCodecResult<u64>;
 
+    /// Keep the encoded value and field span when a narrower domain rejects it.
+    fn try_map_uleb128_bounded<T, E, F>(
+        &mut self,
+        field: FieldSpec,
+        max_bytes: usize,
+        map: F,
+    ) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u64) -> Result<T, E>,
+    {
+        map(self.uleb128_bounded(field, max_bytes)?)
+    }
+
     fn try_map_vi64<T, E, F>(&mut self, field: FieldSpec, map: F) -> Result<T, E>
     where
         T: InspectLabel,
@@ -395,6 +410,115 @@ mod tests {
     #[wire_transient(other)]
     #[wire_scope(group)]
     struct Packet;
+
+    #[test]
+    fn mapped_uleb128_keeps_the_raw_code_and_matches_plain_progress_at_each_boundary() {
+        use crate::{BitCoding, BitHit, BitPos, NodeStatus, SyntaxValue};
+
+        fn parse(c: &mut impl ByteCursor) -> WireCodecResult<u8> {
+            c.u8(Packet::F.byte)?;
+            c.try_map_uleb128_bounded(Packet::F.other, 2, |raw| {
+                u8::try_from(raw).map_err(|_| WireCodecError::InvalidData("expected a byte"))
+            })
+        }
+
+        for (data, expected, status, raw) in [
+            (
+                &[1, 0x81, 1, 9][..],
+                3,
+                NodeStatus::Ok,
+                SyntaxValue::UInt(129),
+            ),
+            (
+                &[1, 0x80, 2, 9][..],
+                3,
+                NodeStatus::Invalid,
+                SyntaxValue::UInt(256),
+            ),
+            (
+                &[1, 0x80, 0x80, 9][..],
+                3,
+                NodeStatus::Invalid,
+                SyntaxValue::Incomplete,
+            ),
+            (
+                &[1, 0x81][..],
+                2,
+                NodeStatus::Truncated,
+                SyntaxValue::Incomplete,
+            ),
+            (&[1][..], 1, NodeStatus::Truncated, SyntaxValue::Incomplete),
+        ] {
+            let mut traced =
+                InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::copy_from_slice(data));
+            let parsed = parse(&mut traced);
+            let (report, tail) = traced.finish_prefix(parsed);
+            assert_eq!(tail.as_ref(), &data[expected..]);
+            for split in 0..=data.len() {
+                let mut plain = ByteReader::new(crate::tests::split_buffer(data, split));
+                let result = parse(&mut plain);
+                assert_eq!(plain.remaining(), tail.len());
+                match (&result, &report.parsed) {
+                    (Ok(129), Ok(129)) => assert_eq!(status, NodeStatus::Ok),
+                    (Err(a), Err(b)) => {
+                        assert_eq!(std::mem::discriminant(a), std::mem::discriminant(b))
+                    }
+                    _ => panic!("cursor disagreement on {data:?} at {split}"),
+                }
+            }
+            let node = report.tree.find_by_path("other").unwrap();
+            assert_eq!(node.status, status);
+            assert_eq!(node.value, raw);
+            assert_eq!(node.coding, BitCoding::Leb128);
+            assert_eq!(node.span.byte_range(), 1..expected);
+            if expected > 1 {
+                assert_eq!(
+                    report.tree.node_at_bit(BitPos::from_byte(1)),
+                    BitHit::Node(node.id)
+                );
+            }
+            assert_eq!(
+                report
+                    .tree
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.node_id == node.id && d.span == node.span),
+                status != NodeStatus::Ok
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_length_prefixed_integers_report_uncommitted_bytes() {
+        use crate::NodeStatus;
+
+        // Both prefixes require eight bytes or more. Unlike ULEB128, they
+        // leave the entire attempted value in the caller's remainder.
+        for data in [&[0xff, 0x12][..], &[0xff, 0x12, 0x34, 0x56][..]] {
+            for quic in [false, true] {
+                fn parse(c: &mut impl ByteCursor, quic: bool) -> WireCodecResult<u64> {
+                    if quic {
+                        c.quic_varint(Packet::F.other)
+                    } else {
+                        c.vi64(Packet::F.other)
+                    }
+                }
+                let mut plain = ByteReader::new(crate::tests::split_buffer(data, 1));
+                let mut traced =
+                    InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::copy_from_slice(data));
+                let parsed = parse(&mut traced, quic);
+                let (report, tail) = traced.finish_prefix(parsed);
+                assert_eq!(tail.as_ref(), data);
+                for result in [parse(&mut plain, quic), report.parsed] {
+                    assert!(matches!(result, Err(WireCodecError::UnexpectedEof { .. })));
+                }
+                assert_eq!(plain.remaining(), data.len());
+                let node = report.tree.find_by_path("other").unwrap();
+                assert_eq!(node.status, NodeStatus::Truncated);
+                assert_eq!(node.span.byte_range(), 0..data.len());
+            }
+        }
+    }
 
     #[test]
     fn mapped_bytes_preserve_the_attempted_span_and_commit_only_complete_input() {

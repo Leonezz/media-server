@@ -570,8 +570,9 @@ impl Av1Obu {
         let f = &Self::F;
         let header = c.scope(f.header, Av1ObuHeader::decode_wire)?;
         let size = if header.has_size_field {
-            let raw = c.uleb128_bounded(f.obu_size, 8)?;
-            u32::try_from(raw).map_err(|_| Av1CodecError::InvalidObuSizeOverflow(raw))? as usize
+            c.try_map_uleb128_bounded(f.obu_size, 8, |raw| {
+                u32::try_from(raw).map_err(|_| Av1CodecError::InvalidObuSizeOverflow(raw))
+            })? as usize
         } else {
             c.remaining()
         };
