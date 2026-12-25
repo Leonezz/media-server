@@ -13,6 +13,9 @@ use super::delivery::Protocol;
 #[derive(Clone, Copy)]
 enum Endpoint {
     Management,
+    RelayCollection,
+    RelayItem,
+    RelayOperation,
     Playback,
     Ingest,
     Signaling,
@@ -26,6 +29,15 @@ impl Endpoint {
             Some(_) => Self::Playback,
             None if path.starts_with("/webrtc/v1/resource/") => Self::Resource,
             None if path.starts_with("/webrtc/") => Self::Signaling,
+            None if path == "/rest/v1/relays" => Self::RelayCollection,
+            None if path == "/rest/v1/relays/{id}" => Self::RelayItem,
+            None if matches!(
+                path,
+                "/rest/v1/relays/{id}/start" | "/rest/v1/relays/{id}/stop"
+            ) =>
+            {
+                Self::RelayOperation
+            }
             None => Self::Management,
         }
     }
@@ -33,6 +45,9 @@ impl Endpoint {
     fn methods(self) -> &'static str {
         match self {
             Self::Management | Self::Playback => "GET, OPTIONS",
+            Self::RelayCollection => "GET, POST, OPTIONS",
+            Self::RelayItem => "GET, DELETE, OPTIONS",
+            Self::RelayOperation => "POST, OPTIONS",
             Self::Ingest => "POST, PUT, OPTIONS",
             Self::Signaling => "POST, OPTIONS",
             Self::Resource => "PATCH, DELETE, OPTIONS",
@@ -41,6 +56,10 @@ impl Endpoint {
 
     fn headers(self) -> (&'static str, &'static str) {
         match self {
+            Self::RelayCollection | Self::RelayItem | Self::RelayOperation => (
+                "Content-Type, Authorization, If-Match",
+                "ETag, WWW-Authenticate",
+            ),
             Self::Management => (
                 "Content-Type, Authorization, Last-Event-ID",
                 "WWW-Authenticate",

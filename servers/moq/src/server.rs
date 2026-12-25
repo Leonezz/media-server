@@ -8,7 +8,7 @@ use std::{
 
 use observability::ObservabilityHub;
 use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, ServerConfig};
-use server_utils::auth::AdmissionService;
+use server_utils::{auth::AdmissionService, playback::Playback};
 use socket2::{Domain, Protocol, Socket, Type};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet, time};
@@ -90,6 +90,7 @@ pub struct MoqServer {
     center: StreamCenterHandle,
     obs_hub: ObservabilityHub,
     auth: AdmissionService,
+    playback: Playback,
 }
 
 pub struct PreparedMoqServer {
@@ -109,6 +110,7 @@ impl MoqServer {
             config,
             center,
             obs_hub: ObservabilityHub::noop(),
+            playback: Playback::default(),
             auth,
         }
     }
@@ -154,6 +156,11 @@ impl MoqServer {
 }
 
 impl PreparedMoqServer {
+    pub fn with_playback(mut self, playback: Playback) -> Self {
+        self.server.playback = playback;
+        self
+    }
+
     pub fn bound_port(&self) -> u16 {
         self.sockets.port
     }
@@ -337,6 +344,7 @@ impl PreparedMoqServer {
                             ep_tx.clone(),
                             self.server.center.clone(),
                             self.server.auth.clone(),
+                            self.server.playback.clone(),
                             self.server.obs_hub.clone(),
                         );
                         let task = tasks.spawn(task.run());

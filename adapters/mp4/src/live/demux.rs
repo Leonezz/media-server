@@ -260,15 +260,15 @@ impl Fmp4StreamDemuxEngine {
     /// Validate that the stream ended cleanly on a complete top-level box and fragment boundary.
     pub fn finish_eof(&self) -> Mp4AdapterResult<()> {
         if !self.buf.is_empty() {
-            return Err(Mp4AdapterError::InvalidFragment(format!(
-                "truncated trailing MP4 box ({} unparsed bytes)",
-                self.buf.len()
-            )));
+            return Err(Mp4AdapterError::TruncatedBox {
+                offset: self.bytes_consumed,
+                buffered: self.buf.len(),
+            });
         }
         if self.pending_moof.is_some() {
-            return Err(Mp4AdapterError::InvalidFragment(
-                "unexpected EOF waiting for fragment mdat".into(),
-            ));
+            return Err(Mp4AdapterError::TruncatedFragment {
+                offset: self.bytes_consumed,
+            });
         }
         if self.file_info.is_none() {
             return Err(Mp4AdapterError::MissingMoov);

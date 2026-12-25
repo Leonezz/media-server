@@ -44,6 +44,7 @@ impl Observation {
             ProbeError::Mismatch => EvidenceError::Unverified,
         })?;
         let dc = sample.second_order.map(|group| DcGroup {
+            columns: 4,
             scan_to_raster: scan(0),
             levels: signed(group.levels),
             hadamard: signed(group.dc),
@@ -111,6 +112,7 @@ impl Observation {
             })
             .collect();
         Ok(SampleEvidence {
+            rows: analyzer_playback::regions::SampleRows::Frame,
             fields: Vec::new(),
             resampling: None,
             input_error: None,

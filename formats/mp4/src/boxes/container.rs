@@ -8,7 +8,9 @@ use crate::{
     boxes::HandlerBox,
     errors::Mp4FormatError,
     fourcc::FourCC,
-    header::{FullBoxHeader, RawBox, decode_child_boxes, encode_box, finish_exact_sub},
+    header::{
+        FullBoxHeader, RawBox, decode_atom_list, decode_child_boxes, encode_box, finish_exact_sub,
+    },
 };
 
 /// `FreeSpaceBox` (`free` / `skip`).
@@ -204,7 +206,11 @@ impl WireEncode for ProgressiveDownloadInfoBox {
     box_payload,
     doc = "Bounded payload bytes of the current child box within udta."
 )]
+#[wire_transient(terminator, direct_only, spec = media_standards::QTFF, doc = "Optional four-byte zero marking the end of the QuickTime user data atom list.")]
 pub struct UserDataBox {
+    /// A QuickTime list can include one final 32-bit zero size.
+    #[wire(skip)]
+    pub terminated: bool,
     /// Raw payload bytes of each child box preserved in encounter order.
     pub children: Vec<RawBox>,
 }
@@ -216,15 +222,25 @@ impl WireInspect for UserDataBox {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let mut children = Vec::new();
-        decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
-            let payload = sub.remaining_bytes(f.children);
-            children.push(RawBox {
-                header: hdr,
-                payload,
-            });
-            Ok(())
-        })?;
-        Ok(Self { children })
+        let terminated = decode_atom_list(
+            c,
+            f.child_box,
+            f.box_header,
+            f.box_payload,
+            Some((FourCC::UDTA, f.terminator)),
+            |hdr, sub| {
+                let payload = sub.remaining_bytes(f.children);
+                children.push(RawBox {
+                    header: hdr,
+                    payload,
+                });
+                Ok(())
+            },
+        )?;
+        Ok(Self {
+            children,
+            terminated,
+        })
     }
 }
 
@@ -245,13 +261,17 @@ impl WireEncode for UserDataBox {
             for raw in &self.children {
                 writer.write_slice(&raw.encode_to_bytes()?);
             }
+            if self.terminated {
+                writer.write_u32_be(0);
+            }
             Ok(())
         })
     }
 }
 
-/// `MetaBox` (`meta` FullBox payload).
-#[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
+/// ISO `meta` FullBox or QuickTime metadata atom.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(reference(spec = media_standards::QTFF, role = syntax))]
 #[wire(name = "meta", spec = media_standards::ISO_14496_12_2026, syntax = "8.11.1.2", constraint = "8.11.1.1")]
 #[wire_scope(
     child_box,
@@ -263,12 +283,22 @@ impl WireEncode for UserDataBox {
     doc = "Bounded payload bytes of the current child box within meta."
 )]
 pub struct MetaBox {
-    /// Version and flags before the metadata handler and child boxes. The version is 0.
-    pub full_header: FullBoxHeader,
-    /// Metadata format handler, required in the absence of both 'pitm' and 'grpl'.
+    /// ISO version and flags, absent when a QuickTime handler starts at the first payload byte.
+    pub full_header: Option<FullBoxHeader>,
+    /// QuickTime starts with the handler. ISO permits omission for primary items or entity groups.
     pub hdlr: Option<HandlerBox>,
     /// Raw payload bytes of all remaining child boxes in encounter order.
     pub children: Vec<RawBox>,
+}
+
+impl Default for MetaBox {
+    fn default() -> Self {
+        Self {
+            full_header: Some(FullBoxHeader::default()),
+            hdlr: None,
+            children: Vec::new(),
+        }
+    }
 }
 
 impl MetaBox {
@@ -276,22 +306,24 @@ impl MetaBox {
         if self.hdlr.is_some() {
             return Ok(());
         }
-        let mut can_omit = false;
-        for child in &self.children {
-            match child.header.box_type.as_bytes() {
-                b"pitm" | b"grpl" => can_omit = true,
-                // A caller can supply the handler as a raw child when encoding.
-                b"hdlr" => return HandlerBox::decode_exact(child.payload.clone()).map(drop),
-                _ => {}
+        if self.full_header.is_some() {
+            let mut can_omit = false;
+            for child in &self.children {
+                match child.header.box_type.as_bytes() {
+                    b"pitm" | b"grpl" => can_omit = true,
+                    // A caller can supply the handler as a raw child when encoding.
+                    b"hdlr" => return HandlerBox::decode_exact(child.payload.clone()).map(drop),
+                    _ => {}
+                }
+            }
+            if can_omit {
+                return Ok(());
             }
         }
-        if !can_omit {
-            return Err(Mp4FormatError::MissingRequiredBox {
-                parent: FourCC::META,
-                child: FourCC::HDLR,
-            });
-        }
-        Ok(())
+        Err(Mp4FormatError::MissingRequiredBox {
+            parent: FourCC::META,
+            child: FourCC::HDLR,
+        })
     }
 }
 
@@ -301,7 +333,13 @@ impl WireInspect for MetaBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::META))?;
+        let mut start = [0; 8];
+        let full_header =
+            if c.peek_up_to(&mut start) == start.len() && start[4..] == *FourCC::HDLR.as_bytes() {
+                None
+            } else {
+                Some(c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::META))?)
+            };
         let mut hdlr = None;
         let mut children = Vec::new();
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
@@ -342,7 +380,9 @@ impl WireEncode for MetaBox {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         writer.transaction(|writer| {
-            self.full_header.encode_v0(writer, FourCC::META)?;
+            if let Some(full_header) = self.full_header {
+                full_header.encode_v0(writer, FourCC::META)?;
+            }
             self.validate_handler()?;
             if let Some(hdlr) = &self.hdlr {
                 writer.write_slice(&encode_box(FourCC::HDLR, hdlr)?);
@@ -434,6 +474,22 @@ mod tests {
             assert_eq!(MetaBox::inspect_slice(raw).parsed.unwrap(), meta);
             assert!(meta.hdlr.is_none());
             assert_eq!(meta.encode_to_bytes().unwrap().as_ref(), raw);
+
+            // A QuickTime metadata atom has no version word. Its first child
+            // must identify the handler even when an ISO item or group exists.
+            let quicktime = MetaBox {
+                full_header: None,
+                ..meta
+            };
+            let mut output = BytesMut::from(&b"prefix"[..]);
+            assert!(matches!(
+                quicktime.encode(&mut ByteWriter::new(&mut output)),
+                Err(Mp4FormatError::MissingRequiredBox {
+                    parent: FourCC::META,
+                    child: FourCC::HDLR,
+                })
+            ));
+            assert_eq!(output.as_ref(), b"prefix");
         }
     }
 

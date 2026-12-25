@@ -3,9 +3,11 @@ use wire_codec::{BitCursor, WireSchema};
 use super::{
     CouplingInfo,
     block::{invalid, update},
+    enhanced::unsupported_if_set,
+    plan::BlockPlan,
     spectrum::{Dither, Spectrum},
 };
-use crate::Ac3Error;
+use crate::{Ac3Error, Eac3Feature};
 
 /// AC-3 audio block channel coupling strategy, band structure, coupling coordinates, and phase flags.
 #[derive(WireSchema)]
@@ -27,6 +29,20 @@ use crate::Ac3Error;
     doc = "Coupling in use flag enabling high-frequency channel coupling.",
     constraint = "6.4.2",
     note = "When 1, at least two full-bandwidth channels must have chincpl set."
+)]
+#[wire_transient(
+    ecplinu,
+    direct_only,
+    syntax = "Annex E.1.2.4",
+    semantics = "Annex E.1.3.3.14",
+    doc = "Selects enhanced coupling in place of standard coupling for this block."
+)]
+#[wire_transient(
+    cplbndstrce,
+    direct_only,
+    syntax = "Annex E.1.2.4",
+    semantics = "Annex E.1.3.3.15",
+    doc = "Signals an explicit coupling band structure for grouping adjacent coupling sub-bands."
 )]
 #[wire_scope(
     participant,
@@ -114,6 +130,7 @@ pub(super) struct Coupling {
     pub spectrum: Spectrum,
     participants: [bool; 5],
     band_ends: Vec<u16>,
+    merge: [bool; 18],
     phase_signalled: bool,
     inverted: [bool; 18],
     scales: [[f32; 18]; 5],
@@ -129,6 +146,11 @@ impl Coupling {
             spectrum: Spectrum::new(),
             participants: [false; 5],
             band_ends: Vec::with_capacity(18),
+            // Table E.1.12, indexed by the absolute subband number.
+            merge: [
+                false, false, false, false, false, false, false, false, true, false, true, true,
+                false, true, true, true, true, true,
+            ],
             phase_signalled: false,
             inverted: [false; 18],
             scales: [[0.; 18]; 5],
@@ -153,15 +175,26 @@ impl Coupling {
         block: u8,
         full_band: usize,
         stereo: bool,
+        plan: Option<&BlockPlan>,
     ) -> Result<(), Ac3Error> {
         let f = Syntax::F;
         let was_active = self.active;
         let previous = self.participants;
         let old_count = self.band_ends.len();
-        if update(b, block, f.cplstre, block == 0)? {
-            self.active = b.bit(f.cplinu)?;
+        let changed = match plan {
+            Some(s) => s.update_coupling,
+            None => update(b, block, f.cplstre, block == 0)?,
+        };
+        if changed {
+            self.active = match plan {
+                Some(s) => s.coupled,
+                None => b.bit(f.cplinu)?,
+            };
             if self.active {
-                self.read_bands(b, block, full_band, stereo)?;
+                if plan.is_some() {
+                    unsupported_if_set(b, f.ecplinu, Eac3Feature::EnhancedCoupling)?;
+                }
+                self.read_bands(b, block, full_band, stereo, plan.is_some())?;
             }
         }
         self.newly_active = self.active && !was_active;
@@ -176,12 +209,14 @@ impl Coupling {
                 continue;
             }
             b.scope_indexed(f.coordinates, ch as u32, |b| {
-                if update(
-                    b,
-                    block,
-                    f.cplcoe,
-                    !was_coupled || old_count < self.band_ends.len(),
-                )? {
+                if (plan.is_some() && !was_coupled)
+                    || update(
+                        b,
+                        block,
+                        f.cplcoe,
+                        !was_coupled || old_count < self.band_ends.len(),
+                    )?
+                {
                     refreshed = true;
                     let master = b.u8_bits(f.mstrcplco, 2)?;
                     for (band, scale) in self.scales[ch][..self.band_ends.len()]
@@ -221,10 +256,12 @@ impl Coupling {
         block: u8,
         full_band: usize,
         stereo: bool,
+        enhanced: bool,
     ) -> Result<(), Ac3Error> {
         let f = Syntax::F;
         for (ch, participates) in self.participants[..full_band].iter_mut().enumerate() {
-            *participates = b.scope_indexed(f.participant, ch as u32, |b| b.bit(f.chincpl))?;
+            *participates = (enhanced && stereo)
+                || b.scope_indexed(f.participant, ch as u32, |b| b.bit(f.chincpl))?;
         }
         let count = self.participants.iter().filter(|&&v| v).count();
         if count < 2 {
@@ -242,9 +279,13 @@ impl Coupling {
         self.start = 37 + 12 * usize::from(begin);
         self.end = 37 + 12 * usize::from(end + 3);
         self.band_ends.clear();
+        let signalled = !enhanced || b.bit(f.cplbndstrce)?;
         for index in 1..u32::from(end + 3 - begin) {
-            let merge = b.scope_indexed(f.subband, index, |b| b.bit(f.cplbndstrc))?;
-            if !merge {
+            let merge = &mut self.merge[usize::from(begin) + index as usize];
+            if signalled {
+                *merge = b.scope_indexed(f.subband, index, |b| b.bit(f.cplbndstrc))?;
+            }
+            if !*merge {
                 self.band_ends.push(self.start as u16 + 12 * index as u16);
             }
         }

@@ -66,6 +66,30 @@ pub(super) fn declared_duration(session: &AnalysisSession, frame: &MediaFrame) -
     frame.duration_ms.filter(|&ms| ms > 0)?.checked_mul(1000)
 }
 
+/// A picture may span two samples. Preserve both source durations and
+/// combine only the portion covered continuously from the display PTS.
+fn display_duration(
+    session: &AnalysisSession,
+    frame: &MediaFrame,
+    start: FrameTime,
+    first_us: i64,
+) -> Option<i64> {
+    if first_us <= 0 || frame.kind == FrameKind::Audio {
+        return None;
+    }
+    let last = session.picture_continuation(frame.id)?;
+    let next = session.frame(last)?;
+    let second = session.frame_time(last)?;
+    let offset = second
+        .checked_micros()?
+        .checked_sub(start.checked_micros()?)?;
+    if start.domain != second.domain || !(0..=first_us).contains(&offset) {
+        return None;
+    }
+    let end = offset.checked_add(declared_duration(session, next)?)?;
+    Some(first_us.max(end))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PresentationPoint {
     pub at: i64,
@@ -210,10 +234,10 @@ impl PresentationIndex {
         self.tracks.values()
     }
 
-    /// Record and clock views share one timing measurement. The frame
-    /// projection calls this only for media with a real timestamp.
+    /// The frame projection calls this only for media with a real timestamp.
     pub(super) fn push(
         &mut self,
+        session: &AnalysisSession,
         frame: &MediaFrame,
         time: FrameTime,
         duration_us: Option<i64>,
@@ -222,6 +246,7 @@ impl PresentationIndex {
             at: time.micros(),
             id: frame.id,
             duration: duration_us
+                .map(|us| display_duration(session, frame, time, us).unwrap_or(us))
                 .and_then(|us| u32::try_from(us).ok())
                 .unwrap_or(0),
         };
@@ -387,6 +412,32 @@ impl SessionState {
 mod tests {
     use super::*;
     use analyzer_inputs::demo;
+
+    #[test]
+    fn split_fields_share_the_display_interval_without_retiming_either_sample() {
+        let data = include_bytes!("../../../decode/tests/paff-samples.mp4");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("fields.mp4", data.as_slice().into(), None)
+                .unwrap();
+        let model = super::super::build_timeline_model(&session);
+        let first = session.frame(FrameId(1)).unwrap();
+        let lane = model.presentation.track(first.track_id).unwrap();
+        assert_eq!(model.frame_items[1].duration_us, Some(20_000));
+        assert_eq!(model.frame_items[2].duration_us, Some(20_000));
+        assert_eq!(lane.points().len(), 7);
+        assert_eq!(lane.covering(25_000).unwrap().id, first.id);
+        assert_eq!(lane.covering(40_000).unwrap().id, FrameId(3));
+        assert_eq!(lane.extent(), 0..280_000);
+        assert_eq!(lane.covering(279_999).unwrap().id, FrameId(13));
+        assert_eq!(lane.covering(280_000), None);
+        let time = session.frame_time(first.id).unwrap();
+        // A shorter first field leaves a real gap. Overlap counts only once.
+        assert_eq!(display_duration(&session, first, time, 15_000), None);
+        assert_eq!(
+            display_duration(&session, first, time, 25_000),
+            Some(40_000)
+        );
+    }
 
     #[test]
     fn video_preview_keeps_display_order_and_can_resume_an_unclocked_sequence() {

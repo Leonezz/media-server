@@ -162,18 +162,21 @@ impl AudioSpecificConfig {
         }
     }
 
-    pub(crate) fn signals_ps(&self) -> bool {
-        self.ps_present_flag == 1
-            || self
+    pub(crate) fn signals_ps(&self) -> Option<bool> {
+        match self.ps_present_flag {
+            1 => Some(true),
+            0 => Some(false),
+            _ => self
                 .sync_extension_audio_object_type5
                 .as_ref()
-                .is_some_and(|ext| ext.ps_present_flag == Some(true))
+                .and_then(|ext| ext.ps_present_flag),
+        }
     }
 
     /// Channel count after explicitly signalled parametric stereo.
     pub fn output_channels(&self) -> Option<u8> {
         let core = self.core_channels()?;
-        if self.signals_ps() {
+        if self.signals_ps() == Some(true) {
             return (core == 1 && self.sbr_frequency().is_some()).then_some(2);
         }
         Some(core)

@@ -75,20 +75,36 @@ fn lens(frame: &DecodedVideoFrame, pixel: PixelSample, side: f32) -> impl IntoEl
 fn picture_format(frame: &DecodedVideoFrame) -> String {
     format!(
         "{} × {} · {} · {} bit",
-        frame.width,
-        frame.height,
-        frame.layout.label(),
-        frame.source_bit_depth
+        frame.width(),
+        frame.height(),
+        frame.layout().label(),
+        frame.source_bit_depth()
     )
 }
 
 fn color_conversion(frame: &DecodedVideoFrame) -> String {
-    if frame.matrix.full_range() {
-        t!("pixel_rgb_full", matrix = frame.matrix.label())
+    let matrix = frame.matrix();
+    let mut text = if matrix.full_range() {
+        t!("pixel_rgb_full", matrix = matrix.label())
     } else {
-        t!("pixel_rgb", matrix = frame.matrix.label())
+        t!("pixel_rgb", matrix = matrix.label())
     }
-    .into_owned()
+    .into_owned();
+    let mapping = frame.color.mapping();
+    match mapping {
+        analyzer_playback::DisplayMapping::Matrix => {}
+        analyzer_playback::DisplayMapping::Approximate => {
+            text.push_str(&t!("pixel_rgb_approximate"))
+        }
+        _ => {
+            text.push_str(" · ");
+            text.push_str(mapping.label());
+        }
+    }
+    if frame.color.conflicting() {
+        text.push_str(&t!("pixel_rgb_conflict"));
+    }
+    text
 }
 
 fn sample_readout(frame: &DecodedVideoFrame, pixel: PixelSample, layout: InspectorLayout) -> Div {
@@ -105,7 +121,7 @@ fn sample_readout(frame: &DecodedVideoFrame, pixel: PixelSample, layout: Inspect
         .gap_y_1()
         .children(
             frame
-                .layout
+                .layout()
                 .components()
                 .iter()
                 .zip(values)
@@ -121,7 +137,17 @@ fn sample_readout(frame: &DecodedVideoFrame, pixel: PixelSample, layout: Inspect
                             }),
                         )
                 }),
-        );
+        )
+        .when_some(pixel.alpha, |row, a| {
+            let value = format!("{} ({}b)", a.value, a.bit_depth);
+            row.child(
+                readout("A", format!("A {value}"))
+                    .flex()
+                    .flex_col()
+                    .child(note("A"))
+                    .child(headline(value)),
+            )
+        });
     let color = readout("probe-rgb", format!("RGB ≈ #{swatch:06X}"))
         .flex()
         .items_center()
@@ -151,10 +177,10 @@ fn sample_readout(frame: &DecodedVideoFrame, pixel: PixelSample, layout: Inspect
                 .child(note(format!("RGB ≈ {}, {}, {}", pixel.r, pixel.g, pixel.b)))
                 .child(note(format!(
                     "{} × {} · {} · {} bit",
-                    frame.width,
-                    frame.height,
-                    frame.layout.label(),
-                    frame.source_bit_depth
+                    frame.width(),
+                    frame.height(),
+                    frame.layout().label(),
+                    frame.source_bit_depth()
                 ))),
         );
     } else {
@@ -174,15 +200,15 @@ pub(crate) fn color_details(
     let mut fields = vec![
         (
             t!("stage_resolution"),
-            format!("{} × {}", frame.width, frame.height),
+            format!("{} × {}", frame.width(), frame.height()),
         ),
         (
             "RGB ≈".into(),
             format!("{}, {}, {}", pixel.r, pixel.g, pixel.b),
         ),
     ];
-    if frame.matrix != YuvMatrix::Identity
-        && let Some((u, v)) = frame.layout.point(Component::Cb, (x, y))
+    if frame.matrix() != YuvMatrix::Identity
+        && let Some((u, v)) = frame.component_point(Component::Cb, (x, y))
     {
         fields.push((t!("inspector_chroma_pos"), format!("({u}, {v})")));
     }
@@ -190,7 +216,11 @@ pub(crate) fn color_details(
         group().child(disclosure(
             "color-sampling",
             t!("inspector_color"),
-            format!("{} · {} bit", frame.layout.label(), frame.source_bit_depth),
+            format!(
+                "{} · {} bit",
+                frame.layout().label(),
+                frame.source_bit_depth()
+            ),
             stack()
                 .child(facts(layout, fields))
                 .child(note(color_conversion(frame))),
@@ -300,8 +330,8 @@ pub(crate) fn measurements(services: &AppServices, layout: InspectorLayout, cx: 
                 t!("pixel_current")
             }))
     };
-    if sampled.is_some() && frame.source_bit_depth != 8 {
-        let depth = t!("pixel_depth", depth = frame.source_bit_depth).into_owned();
+    if sampled.is_some() && frame.source_bit_depth() != 8 {
+        let depth = t!("pixel_depth", depth = frame.source_bit_depth()).into_owned();
         probe = probe.child(readout("pixel-depth", depth.clone()).child(note(depth)));
     }
     div().w_full().flex_none().flex().flex_col().child(probe)
@@ -322,7 +352,7 @@ impl StageContributor for BlockEvidenceContributor {
         _: &mut Window,
         cx: &mut App,
     ) -> Vec<StageSlotContribution> {
-        let StageDataKind::Video { .. } = ctx.stage else {
+        let StageDataKind::Video { frame_id, .. } = ctx.stage else {
             return Vec::new();
         };
         let services = ctx.services;
@@ -343,7 +373,8 @@ impl StageContributor for BlockEvidenceContributor {
             )
             .into_any_element()
         } else if frame.blocks.as_ref().is_some_and(|m| m.regions().is_some()) {
-            regions::controls(services, &vp.video).into_any_element()
+            regions::controls(services, &vp.video, &store.active_tab().session, *frame_id)
+                .into_any_element()
         } else if let Some(reason) = frame.block_error.as_ref() {
             let reason = reason.to_string();
             readout("video-blocks-unavailable", reason.clone())
@@ -426,6 +457,7 @@ impl StageContributor for BlockEvidenceContributor {
         let view = store
             .active_prediction()
             .filter(|v| Some(v.point) == video.locked);
+        let map = map.for_component(store.prediction_component((x, y)));
         let block = map.at(x, y);
         let overlay = if block.is_some() {
             video.blocks
@@ -454,7 +486,7 @@ impl StageContributor for BlockEvidenceContributor {
                 trace,
                 layout,
                 can_act,
-                depth: frame.source_bit_depth,
+                depth: frame.source_bit_depth(),
                 crop: map.picture_geometry().crop,
             };
             content = content.child(detail.render(overlay, visible_slice));
@@ -616,17 +648,22 @@ mod tests {
 
     #[test]
     fn lens_matches_visible_rgb_and_leaves_missing_neighbors_empty() {
+        let values = [[2u8, 5, 8, 11], [3, 6, 9, 12], [1, 4, 7, 10]];
         let frame = DecodedVideoFrame {
             blocks: None,
             block_error: None,
-            source_bit_depth: 8,
-            layout: PlaneLayout::Yuv444,
-            matrix: YuvMatrix::Identity,
-            width: 2,
-            height: 2,
-            y_plane: vec![2, 5, 8, 11],
-            u_plane: vec![3, 6, 9, 12],
-            v_plane: vec![1, 4, 7, 10],
+            color: analyzer_playback::ColorConversion::new(
+                analyzer_core::VideoColor::new(1, 13, 0, true),
+                analyzer_playback::DefaultMatrix::Bt601,
+            ),
+            planes: analyzer_playback::VideoPlanes::try_from_rows(
+                (2, 2),
+                PlaneLayout::Yuv444,
+                8,
+                |c| values[c as usize].chunks(2),
+                || false,
+            )
+            .unwrap(),
             pts_ms: 0,
             label: String::new(),
         };

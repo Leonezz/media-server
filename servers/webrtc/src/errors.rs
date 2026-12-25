@@ -29,6 +29,8 @@ pub enum WebRtcServerError {
     #[context]
     #[error("invalid RTP format parameters")]
     MediaParameters,
+    #[error("the requested source tracks have not been announced yet")]
+    TracksPending,
     #[error("sdp negotiation error: {0}")]
     Negotiation(String),
     #[error("WHEP cannot deliver the requested {0:?} audio track")]
@@ -52,6 +54,7 @@ impl Diagnostic for WebRtcServerError {
             Self::RtpFormat(error) => error.diagnostic_or("webrtc.rtp_format"),
             Self::RtpSession(error) => error.diagnostic_or("webrtc.rtp_session"),
             Self::MediaParameters(_) => reason!("webrtc.rtp_parameters"),
+            Self::TracksPending => reason!("webrtc.tracks_pending"),
             Self::Negotiation(_) => reason!("webrtc.negotiation"),
             Self::UnsupportedWhepAudio(codec) => reason!(
                 "webrtc.unsupported_whep_audio",
@@ -79,6 +82,11 @@ pub(crate) fn check_whep_audio(codec: AudioCodecCommon) -> WebRtcServerResult<()
 pub(crate) fn signaling_error(err: StreamCenterError) -> WebRtcSignalingError {
     match err {
         StreamCenterError::Closed | StreamCenterError::Busy => WebRtcSignalingError::Unavailable,
+        source @ StreamCenterError::Source(_) => {
+            let frame = frame!("webrtc.stream").with_reason(source.reason());
+            ContextError::with_frame(source, frame)
+                .into_variant(WebRtcSignalingError::SourceUnavailable)
+        }
         StreamCenterError::DuplicateStream(_) => {
             WebRtcSignalingError::Conflict("stream is already publishing".into())
         }
@@ -100,5 +108,27 @@ pub(crate) fn signaling_error(err: StreamCenterError) -> WebRtcSignalingError {
             let frame = frame!("webrtc.stream").with_reason(other.reason());
             ContextError::with_frame(other, frame).into_variant(WebRtcSignalingError::Internal)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yams_diagnostics::{DiagnosticReport, ResultExt, find_source};
+
+    #[test]
+    fn source_unavailable_preserves_the_private_cause_and_safe_reason() {
+        let cause = std::io::Error::other("private-origin");
+        let source = Err::<(), _>(cause)
+            .ctx(StreamCenterError::Source, |_| {
+                frame!("relay.acquire").with_reason(reason!("relay.demand_busy"))
+            })
+            .unwrap_err();
+        let error = signaling_error(source);
+        assert!(matches!(error, WebRtcSignalingError::SourceUnavailable(_)));
+        assert!(find_source::<std::io::Error>(&error).is_some());
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "relay.demand_busy");
+        assert!(!format!("{report} {error:?} {error}").contains("private-origin"));
     }
 }

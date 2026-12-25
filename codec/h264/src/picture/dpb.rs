@@ -1,4 +1,4 @@
-//! Frame-mode H.264 §§8.2.4–8.2.5. Retain reference metadata only. A list
+//! H.264 §§8.2.4–8.2.5. Retain reference metadata only. A list
 //! describes available prediction pictures for a slice. Block-level choices
 //! would require decoding the slice data.
 
@@ -8,7 +8,7 @@ use crate::{
     sps::Sps,
 };
 
-use super::{invalid, max_frame_num};
+use super::{FieldLists, Parity, SliceReferences, invalid, max_frame_num};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
@@ -39,6 +39,65 @@ fn pic_num(frame_num: u16, current: u16, max: u32) -> i64 {
     } else {
         i64::from(frame_num)
     }
+}
+
+// Each ordered list has a short-term prefix and a long-term suffix.
+// Field parity changes only the subsequent expansion and list editing.
+#[derive(Default)]
+struct Initial {
+    lists: [Vec<Option<u32>>; 2],
+    short_count: usize,
+    swap: bool,
+}
+
+fn edit_list<T: Copy + Eq>(
+    list: &mut [Option<T>],
+    edits: &[RefModification],
+    mut pred: u64,
+    max: u64,
+    mut resolve: impl FnMut(bool, u64) -> H264CodecResult<Option<T>>,
+) -> H264CodecResult<()> {
+    use RefModification::{Add, LongTerm, Subtract};
+    for (i, &edit) in edits.iter().enumerate() {
+        let target = match edit {
+            LongTerm(index) => resolve(true, index)?,
+            Add(diff) | Subtract(diff) => {
+                if !(1..=max).contains(&diff) {
+                    return Err(invalid("invalid H.264 picture number difference"));
+                }
+                pred = if matches!(edit, Add(_)) {
+                    (pred + diff) % max
+                } else {
+                    (pred + max - diff) % max
+                };
+                resolve(false, pred)?
+            }
+        };
+        // Preserve the selected prefix even when an edit repeats its ID.
+        let tail = &mut list[i..];
+        let end = target
+            .and_then(|id| tail.iter().position(|&v| v == Some(id)))
+            .unwrap_or(tail.len() - 1);
+        tail[..=end].rotate_right(1);
+        tail[0] = target;
+    }
+    Ok(())
+}
+
+fn list_count(h: &SliceHeader) -> usize {
+    match h.slice_type {
+        SliceType::I | SliceType::SI => 0,
+        SliceType::B => 2,
+        _ => 1,
+    }
+}
+
+fn active(h: &SliceHeader, list: usize, max: usize) -> H264CodecResult<usize> {
+    let count = usize::from(h.active_refs[list]);
+    if !(1..=max).contains(&count) || h.modifications[list].len() > count {
+        return Err(invalid("invalid H.264 reference list length"));
+    }
+    Ok(count)
 }
 
 impl Dpb {
@@ -80,15 +139,10 @@ impl Dpb {
         Ok(())
     }
 
-    pub(super) fn lists(
-        &self,
-        header: &SliceHeader,
-        sps: &Sps,
-        poc: i64,
-    ) -> H264CodecResult<[Vec<Option<u32>>; 2]> {
+    fn initial(&self, header: &SliceHeader, sps: &Sps, poc: i64) -> H264CodecResult<Initial> {
         let mut lists = [Vec::new(), Vec::new()];
         let bi = match header.slice_type {
-            SliceType::I | SliceType::SI => return Ok(lists),
+            SliceType::I | SliceType::SI => return Ok(Initial::default()),
             SliceType::P | SliceType::SP => false,
             SliceType::B => true,
         };
@@ -131,74 +185,135 @@ impl Dpb {
         lists[0].extend(past.clone().chain(future.clone()).chain(tail.clone()));
         if bi {
             lists[1].extend(future.chain(past).chain(tail));
-            // §8.2.4.2.3 swaps before the lists are trimmed to active lengths.
-            // Compare the order of slots, since distinct inferred entries
-            // both appear as None in the public lists.
-            if lists[1].len() > 1 && (split == 0 || split == short.len()) {
-                lists[1].swap(0, 1);
-            }
         }
 
-        for (i, list) in lists.iter_mut().enumerate().take(if bi { 2 } else { 1 }) {
-            let count = usize::from(header.active_refs[i]);
-            if !(1..=16).contains(&count) || header.modifications[i].len() > count {
-                return Err(invalid("invalid H.264 frame reference list length"));
-            }
+        Ok(Initial {
+            lists,
+            short_count: short.len(),
+            swap: bi && (split == 0 || split == short.len()),
+        })
+    }
+
+    fn lookup(&self, slot: Slot) -> H264CodecResult<Option<u32>> {
+        match self.refs.iter().find(|r| r.slot == slot) {
+            Some(Reference { id: None, .. }) => Err(invalid(
+                "H.264 list modification selects a non-existing frame",
+            )),
+            entry => Ok(entry.and_then(|r| r.id)),
+        }
+    }
+
+    pub(super) fn lists(
+        &self,
+        header: &SliceHeader,
+        sps: &Sps,
+        poc: i64,
+    ) -> H264CodecResult<[Vec<Option<u32>>; 2]> {
+        let Initial {
+            mut lists, swap, ..
+        } = self.initial(header, sps, poc)?;
+        if swap && lists[1].len() > 1 {
+            lists[1].swap(0, 1)
+        }
+        let max = u64::from(max_frame_num(sps)?);
+        for (i, list) in lists.iter_mut().enumerate().take(list_count(header)) {
+            let count = active(header, i, 16)?;
             list.resize(count, None);
-            self.modify(list, &header.modifications[i], header.frame_num, max)?;
+            edit_list(
+                list,
+                &header.modifications[i],
+                u64::from(header.frame_num),
+                max,
+                |long, n| {
+                    self.lookup(if long {
+                        Slot::Long(n)
+                    } else {
+                        Slot::Short(n as u16)
+                    })
+                },
+            )?;
         }
         Ok(lists)
     }
 
-    fn modify(
+    /// §8.2.4.2.5. Alternate fields of matching and opposite parity
+    /// independently within each reference class. The current frame
+    /// can contribute its previously decoded field only.
+    pub(super) fn field_lists(
         &self,
-        list: &mut [Option<u32>],
-        edits: &[RefModification],
-        current: u16,
-        max: u32,
-    ) -> H264CodecResult<()> {
-        use RefModification::{Add, LongTerm, Subtract};
-        // picNumLXPred is independent per list. The predictor stays in the
-        // unwrapped frame_num domain, as do the DPB lookup keys.
-        let mut pred = u64::from(current);
-        let max = u64::from(max);
-        for (i, &edit) in edits.iter().enumerate() {
-            let slot = match edit {
-                LongTerm(index) => Slot::Long(index),
-                Add(diff) | Subtract(diff) => {
-                    if !(1..=max).contains(&diff) {
-                        return Err(invalid("invalid H.264 picture number difference"));
+        h: &SliceHeader,
+        sps: &Sps,
+        poc: i64,
+        current: Parity,
+        unpaired: Option<u32>,
+    ) -> H264CodecResult<SliceReferences> {
+        let initial = self.initial(h, sps, poc)?;
+        let mut lists: [Vec<_>; 2] = Default::default();
+        let mut targets: [Vec<_>; 2] = Default::default();
+        let max = u64::from(max_frame_num(sps)?) * 2;
+        for (i, frames) in initial.lists.iter().enumerate().take(list_count(h)) {
+            let count = active(h, i, 32)?;
+            let mut list = Vec::with_capacity(frames.len() * 2);
+            let (short, long) = frames.split_at(initial.short_count);
+            for part in [short, long] {
+                let same = part
+                    .iter()
+                    .copied()
+                    .filter(|&id| unpaired.is_none() || id != unpaired);
+                let mut other = part.iter().copied();
+                for id in same {
+                    list.push(id.map(|v| (v, current)));
+                    if let Some(id) = other.next() {
+                        list.push(id.map(|v| (v, current.other())))
                     }
-                    pred = match edit {
-                        Add(_) => (pred + diff) % max,
-                        _ => (pred + max - diff) % max,
+                }
+                list.extend(other.map(|id| id.map(|v| (v, current.other()))));
+            }
+            if i == 1 && initial.swap && list.len() > 1 {
+                list.swap(0, 1)
+            }
+            list.resize(count, None);
+            edit_list(
+                &mut list,
+                &h.modifications[i],
+                2 * u64::from(h.frame_num) + 1,
+                max,
+                |long, n| {
+                    let slot = if long {
+                        Slot::Long(n / 2)
+                    } else {
+                        Slot::Short((n / 2) as u16)
                     };
-                    Slot::Short(pred as u16)
-                }
-            };
-            // Search the entire DPB, including pictures dropped when trimming
-            // the initial list. Only remove a duplicate in the unmodified tail:
-            // the prefix may legitimately select the same picture repeatedly.
-            let target = match self.refs.iter().find(|r| r.slot == slot) {
-                Some(Reference { id: None, .. }) => {
-                    return Err(invalid(
-                        "H.264 list modification selects a non-existing frame",
-                    ));
-                }
-                entry => entry.and_then(|r| r.id),
-            };
-            let tail = &mut list[i..];
-            let end = target
-                .and_then(|id| tail.iter().position(|&v| v == Some(id)))
-                .unwrap_or(tail.len() - 1);
-            tail[..=end].rotate_right(1);
-            tail[0] = target;
+                    let parity = if n & 1 == 1 { current } else { current.other() };
+                    Ok(self
+                        .lookup(slot)?
+                        .filter(|&id| parity != current || Some(id) != unpaired)
+                        .map(|id| (id, parity)))
+                },
+            )?;
+            for entry in list {
+                lists[i].push(entry.map(|(id, _)| id));
+                targets[i].push(entry.map(|(_, target)| target));
+            }
         }
+        Ok(SliceReferences {
+            colour_plane_id: h.colour_plane_id,
+            slice_type: h.slice_type,
+            lists,
+            field: Some(FieldLists { current, targets }),
+        })
+    }
+
+    pub(super) fn finish_pair(&mut self, id: u32, poc: i64) -> H264CodecResult<()> {
+        let first = self
+            .refs
+            .iter_mut()
+            .find(|r| r.id == Some(id))
+            .ok_or_else(|| invalid("unpaired H.264 field reference"))?;
+        first.poc = Some(poc);
         Ok(())
     }
 
-    /// Called once after all slices have used the same preceding DPB.
-    /// The picture tracker discards its entire state on a marking error.
     pub(super) fn mark(
         &mut self,
         header: &SliceHeader,

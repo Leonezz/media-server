@@ -1,12 +1,13 @@
 //! Optional block probes are observations returned by a decoder.
 pub use analyzer_core::model::{
-    BlockRect, MotionVector, PictureGeometry, Prediction, PredictionCell,
+    BlockRect, FieldReference, MotionVector, PictureGeometry, Prediction, PredictionCell,
+    SampleRows,
 };
 
-/// Luma information with the granularity retained by the entropy decoder.
+/// One component at the granularity retained by the entropy decoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LumaResidual {
-    /// An inter macroblock without coded luma or a transform size.
+pub enum ComponentResidual {
+    /// An inter macroblock without a coded group or a transform size.
     Uncoded,
     Nonzero4x4 {
         nonzero: u8,
@@ -21,18 +22,22 @@ pub enum LumaResidual {
     },
 }
 
-/// Coefficient observations at a selected sample. Chroma pairs are
-/// ordered Cb, Cr. Each chroma 4×4 covers 8×8 visible or cropped luma samples.
+/// Coefficient observations at a selected sample. Each component uses its own grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoefficientSample {
     /// Direction of the selected prediction when retained.
     pub intra_mode: Option<u8>,
-    pub luma: Option<LumaResidual>,
-    pub chroma_intra_mode: Option<u8>,
-    pub chroma_qp: [u8; 2],
-    pub chroma_ac: [u8; 2],
-    /// Coded DC groups for the entire macroblock, unavailable for CAVLC.
-    pub chroma_dc: Option<[bool; 2]>,
+    pub luma: Option<ComponentResidual>,
+    pub chroma: Option<ChromaSample>,
+}
+
+/// Cb and Cr in coded order. A shared prediction mode is already
+/// recorded on the parent sample and has no separate chroma syntax.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChromaSample {
+    pub intra_mode: Option<u8>,
+    pub qp: [i8; 2],
+    pub residual: [ComponentResidual; 2],
 }
 
 /// Boundary strengths on the coded 4×4 grid. A zero also covers absent edges.
@@ -109,7 +114,8 @@ impl IntraModes {
 pub struct CodedGroups {
     pub raw: u8,
     pub luma: u8,
-    pub chroma: u8,
+    /// Absent for a single plane or one shared pattern across all planes.
+    pub chroma: Option<u8>,
 }
 
 /// Sparse observations at one queried location. A motion provider need not
@@ -117,10 +123,14 @@ pub struct CodedGroups {
 /// None is distinct from a known zero, disabled filter or uncoded residual.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlockEvidence {
+    pub rows: SampleRows,
     pub grid_label: &'static str,
     pub unit_label: Option<&'static str>,
     pub entropy: Option<&'static str>,
     pub tile: Option<u32>,
+    pub slice_group: Option<u8>,
+    /// Present only when the component owns its own block and motion grid.
+    pub colour_plane: Option<crate::reconstruction::Component>,
     pub transform_size: Option<u8>,
     pub pattern: Option<CodedGroups>,
     pub modes: IntraModes,

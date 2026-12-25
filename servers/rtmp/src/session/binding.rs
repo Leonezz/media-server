@@ -2,11 +2,13 @@
 use std::time::Instant;
 
 use server_utils::auth::{
-    AuthCredential, AuthProtocol, Grant, PlayIntent, PublishIntent, RequestMeta, authorize,
+    AuthCredential, AuthError, AuthProtocol, Grant, PlayIntent, PublishIntent, RequestMeta,
+    authorize,
 };
+use server_utils::playback::LiveSubscription;
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
-    events::{Publication, PublishError, PublishRequest, SubscribeRequest, Subscription},
+    events::{Publication, PublishError, PublishRequest},
     gop::MediaFrame,
     stream_source::{PlayProtocol, PublishProtocol},
 };
@@ -16,7 +18,9 @@ use yams_diagnostics::log_failure;
 
 use super::{EGRESS_BATCH_CAP, RtmpSession};
 use crate::{
-    engine::{RtmpEngineEvent, RtmpPublishReply, RtmpSessionEngine},
+    engine::{
+        PlayRejection, PublishRejection, RtmpEngineEvent, RtmpPublishReply, RtmpSessionEngine,
+    },
     errors::RtmpServerResult,
 };
 
@@ -24,7 +28,7 @@ use crate::{
 pub(super) enum ActiveStreamRole {
     Idle,
     Publishing(Publication),
-    Playing(Subscription),
+    Playing(LiveSubscription),
 }
 
 impl ActiveStreamRole {
@@ -49,9 +53,13 @@ pub(super) fn reject_subscription(
     let now = Instant::now();
     let reason = match error {
         StreamCenterError::StreamNotFound(_) => return engine.reject_play_not_found(now),
-        StreamCenterError::Busy => "stream service is busy",
-        StreamCenterError::Closed => "stream service is unavailable",
-        _ => "could not subscribe to stream",
+        StreamCenterError::Busy
+        | StreamCenterError::Closed
+        | StreamCenterError::Source(_)
+        | StreamCenterError::SourceFailed
+        | StreamCenterError::PublicationChanged
+        | StreamCenterError::NegotiationStale => PlayRejection::Busy,
+        _ => PlayRejection::Rejected,
     };
     engine.reject_play(now, reason)
 }
@@ -221,8 +229,12 @@ impl RtmpSession {
         let authorized = match self.admit(intent, credential).await? {
             Ok(request) => request,
             Err(error) => {
+                let rejection = match error {
+                    AuthError::Unavailable { .. } => PublishRejection::Busy,
+                    _ => PublishRejection::Rejected,
+                };
                 self.engine
-                    .reject_publish(Instant::now(), &reply, &error.to_string())?;
+                    .reject_publish(Instant::now(), &reply, rejection)?;
                 return Err(error.into());
             }
         };
@@ -254,9 +266,9 @@ impl RtmpSession {
             }
             Err(err) => {
                 let reason = match err {
-                    StreamCenterError::DuplicateStream(_) => "stream already published",
-                    StreamCenterError::Busy => "stream service is busy",
-                    _ => "could not publish stream",
+                    StreamCenterError::DuplicateStream(_) => PublishRejection::NameInUse,
+                    StreamCenterError::Busy | StreamCenterError::Closed => PublishRejection::Busy,
+                    _ => PublishRejection::Rejected,
                 };
                 self.engine.reject_publish(Instant::now(), &reply, reason)?;
                 if matches!(reply, RtmpPublishReply::Call { .. }) {
@@ -279,21 +291,35 @@ impl RtmpSession {
         let authorized = match self.admit(intent, credential).await? {
             Ok(request) => request,
             Err(error) => {
-                self.engine
-                    .reject_play(Instant::now(), &error.to_string())?;
+                let rejection = match error {
+                    AuthError::Unavailable { .. } => PlayRejection::Busy,
+                    _ => PlayRejection::Rejected,
+                };
+                self.engine.reject_play(Instant::now(), rejection)?;
                 return Err(error.into());
             }
         };
         let (meta, intent, grant) = authorized.into_parts();
         self.teardown_active_role().await?;
-        let mut request =
-            SubscribeRequest::current(PlayProtocol::RTMP, intent.stream, intent.options);
-        request.endpoint = EndpointInfo::new(meta.session_id, meta.peer_addr);
-        request.attributes = grant.attributes.clone();
-        let center = self.center.clone();
-        match self
-            .external("subscribe", center.subscribe(request))
-            .await?
+        if grant.is_expired() {
+            return Err(AuthError::forbidden("expired grant").into());
+        }
+        let subscribe = self.playback.subscribe(
+            &self.center,
+            PlayProtocol::RTMP,
+            intent,
+            EndpointInfo::new(meta.session_id, meta.peer_addr),
+            grant.attributes.clone(),
+        );
+        match Self::drive_external(
+            &mut self.io,
+            &mut self.engine,
+            &mut self.obs,
+            grant.expires_at,
+            "subscribe",
+            subscribe,
+        )
+        .await?
         {
             Ok(subscription) => {
                 if grant.is_expired() {

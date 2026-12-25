@@ -41,6 +41,8 @@ test('Analyzer is a section of each landing page with local media and downloads 
     const analyzer = project.targetProduct.find(p => p.name === 'YAMS Analyzer');
     assert.equal(analyzer.url, canonical + '#analyzer');
     assert.equal(analyzer.downloadUrl, canonical + '#download-analyzer');
+    assert.equal(analyzer.video.uploadDate, '2026-12-21T19:18:24Z');
+    assert.equal(analyzer.video.thumbnailUrl, origin + 'media/analyzer/' + lang + '/share.jpg');
     assert.equal(analyzer.video.contentUrl,
       origin + 'media/analyzer/' + lang + '/promo.mp4');
     const links = nodes.filter(n => n.tag === 'a' && n.href).map(n => new URL(n.href, url).href);

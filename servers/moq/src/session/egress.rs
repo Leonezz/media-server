@@ -1,6 +1,6 @@
 //! One StreamCenter subscription feeds the cache and every active track alias.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use moq_adapter::{
     codec_bridge::supports_audio_codec,
@@ -20,6 +20,7 @@ use moq_formats::{
 use moq_proto::moqt_engine::MoqtSessionEngine;
 use observability::VideoProgress;
 use server_utils::auth::Grant;
+use server_utils::playback::{Playback, SourceLease};
 use stream_center::{
     errors::StreamCenterResult,
     events::{Subscription, TryRecvError},
@@ -30,6 +31,25 @@ use yams_diagnostics::{FailureCount, log_failure, reason};
 
 use super::UNSUPPORTED_AUDIO;
 use crate::obs::{MoqSessionObs, MoqTrackSnapshot};
+
+/// Closed ranges read only the local generation. An open-ended subscription
+/// can keep it live even when it has an explicit starting location.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceNeed {
+    Local,
+    Live,
+}
+
+impl SourceNeed {
+    pub(super) fn for_subscribe(request: &SubscribeRequest) -> Self {
+        match request.filter() {
+            SubscriptionFilter::AbsoluteRange { .. } => Self::Local,
+            SubscriptionFilter::AbsoluteStart { .. }
+            | SubscriptionFilter::NextGroupStart
+            | SubscriptionFilter::LatestObject => Self::Live,
+        }
+    }
+}
 
 // Catalog subscribers can still discover and select a playable video track.
 fn needs_audio(kind: MoqStandardTrackKind, has_video: bool) -> bool {
@@ -44,6 +64,7 @@ struct SubscriberTrack {
     request_id: RequestId,
     kind: MoqStandardTrackKind,
     range: SubscriptionRange,
+    need: SourceNeed,
     alias: TrackAlias,
     order: GroupOrder,
     groups: u64,
@@ -85,6 +106,7 @@ impl SubscriberTrack {
 pub(super) struct Egress {
     pub(super) grant: Grant,
     pub(super) subscription: Subscription,
+    source: Option<Arc<SourceLease>>,
     packager: MoqEgressEngine,
     video_progress: VideoProgress,
     unsupported_audio: bool,
@@ -100,9 +122,11 @@ impl Egress {
         subscription: Subscription,
         moqt: &mut MoqtSessionEngine,
         grant: Grant,
+        source: Option<Arc<SourceLease>>,
     ) -> StreamCenterResult<Self> {
         let mut out = Self {
             grant,
+            source,
             unsupported_audio: subscription
                 .snapshot()
                 .audio
@@ -133,6 +157,7 @@ impl Egress {
 
     pub(super) fn mark_ended(&mut self, moqt: &mut MoqtSessionEngine) {
         self.ended = true;
+        self.source = None;
         moqt.set_evict_stale_video_groups(false);
         for track in self.tracks.iter_mut().filter(|track| track.objects == 0) {
             for object in self.packager.final_cached_group(track.kind) {
@@ -154,6 +179,32 @@ impl Egress {
             })
     }
 
+    // FETCH may have bound the connection first, or the last live alias
+    // may have been cancelled. Such a session can never choose a new source.
+    pub(super) fn live_source(
+        &self,
+        playback: &Playback,
+    ) -> StreamCenterResult<Option<Arc<SourceLease>>> {
+        if !self.ended && self.source.is_none() && !self.has_live_alias() {
+            return Ok(playback
+                .retain(self.subscription.publication())?
+                .map(Arc::new));
+        }
+        Ok(self.source.clone())
+    }
+
+    pub(super) fn attach_source(&mut self, source: Option<Arc<SourceLease>>) {
+        if !self.ended && self.source.is_none() {
+            self.source = source;
+        }
+    }
+
+    fn has_live_alias(&self) -> bool {
+        self.tracks
+            .iter()
+            .any(|track| track.need == SourceNeed::Live)
+    }
+
     pub(super) fn subscribe(
         &mut self,
         moqt: &mut MoqtSessionEngine,
@@ -167,6 +218,7 @@ impl Egress {
             request_id: request.request_id,
             kind,
             range: SubscriptionRange::new(request.filter(), self.packager.largest_location(kind)),
+            need: SourceNeed::for_subscribe(&request),
             alias,
             order: request.group_order(),
             groups: 0,
@@ -195,7 +247,14 @@ impl Egress {
     }
 
     pub(super) fn cancel(&mut self, request_id: RequestId) {
-        self.tracks.retain(|t| t.request_id != request_id);
+        self.retain_tracks(|t| t.request_id != request_id);
+    }
+
+    fn retain_tracks(&mut self, keep: impl FnMut(&SubscriberTrack) -> bool) {
+        self.tracks.retain(keep);
+        if !self.has_live_alias() {
+            self.source = None;
+        }
     }
 
     pub(super) fn request_keyframe(&mut self) {
@@ -308,8 +367,9 @@ impl Egress {
             return Vec::new();
         }
         self.unsupported_audio = true;
-        self.tracks.retain(|track| {
-            if !needs_audio(track.kind, self.has_video) {
+        let has_video = self.has_video;
+        self.retain_tracks(|track| {
+            if !needs_audio(track.kind, has_video) {
                 return true;
             }
             log_failure!(

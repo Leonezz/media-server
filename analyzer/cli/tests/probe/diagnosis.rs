@@ -123,6 +123,46 @@ fn doctor_checks_full_picture_records_and_preserves_real_decode_failure_location
     probe(&["doctor", "--demo", "--record", "1", "--decode"], 4);
 }
 
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn doctor_retains_the_preroll_record_for_invalid_and_unsupported_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.ec3");
+    // CRC-valid independent mono syncframes. The first has a reserved
+    // snroffststr, the second enables transient processing on channel 0.
+    for (strategy, transient, crc, status, reason, cause) in [
+        (0xc0, 0, 0xd68cu16, "failed", "ac3.invalid_field", None),
+        (
+            0x20,
+            2,
+            0x120f,
+            "unavailable",
+            "unsupported_configuration",
+            Some("eac3.unsupported_tool"),
+        ),
+    ] {
+        let mut frame = [0u8; 64];
+        frame[..8].copy_from_slice(&[0x0b, 0x77, 0, 0x1f, 0x32, 0x87, 0xc0, strategy]);
+        frame[10] = transient;
+        frame[62..].copy_from_slice(&crc.to_be_bytes());
+        std::fs::write(&path, frame.repeat(2)).unwrap();
+        let r = report(&[
+            "doctor",
+            path.to_str().unwrap(),
+            "--decode",
+            "--record",
+            "1",
+        ]);
+        let e = &r["coverage"]["decode"]["exceptions"][0];
+        assert_eq!(e["record"], 1);
+        assert_eq!(e["failed_record"], 0);
+        assert_eq!(e["stage"], "eac3.preroll");
+        assert_eq!(e["status"], status);
+        assert_eq!(e["reason"], reason);
+        assert_eq!(e["cause"], json!(cause));
+    }
+}
+
 #[test]
 fn extract_preview_predicts_the_tracks_and_bytes_of_the_written_clip() {
     let dir = tempfile::tempdir().unwrap();
@@ -244,4 +284,55 @@ fn extract_time_bounds_and_damaged_record_policy_are_explicit() {
         &["extract", TRAIN, "--dry-run", "--start", "9", "--end", "1"],
         2,
     );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn pts_clips_include_the_last_displayed_pictures_continuation() {
+    let dir = tempfile::tempdir().unwrap();
+    for (end, pictures) in [("40ms", 1), ("280ms", 7)] {
+        let output = dir.path().join(format!("clip-{end}.mp4"));
+        let path = output.to_str().unwrap();
+        let clip = report(&[
+            "extract",
+            "../decode/tests/paff-samples.mp4",
+            "--from",
+            "0ms",
+            "--to",
+            end,
+            "--require-complete",
+            "--output",
+            path,
+        ]);
+        assert_eq!(clip["data"]["matched_timed_records"], pictures);
+        assert_eq!(clip["data"]["output"]["tracks"][0]["records"], pictures * 2);
+        let checked = report(&["doctor", path, "--decode", "--require-complete"]);
+        assert_eq!(checked["coverage"]["decode"]["checked"], pictures);
+        assert_eq!(checked["coverage"]["decode"]["failed"], 0);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn split_fields_report_a_clip_ending_after_the_first_field_as_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("partial.mp4");
+    let path = output.to_str().unwrap();
+    let clip = report(&[
+        "extract",
+        "../decode/tests/paff-samples.mp4",
+        "--start",
+        "1",
+        "--end",
+        "13",
+        "--output",
+        path,
+    ]);
+    assert_eq!(clip["data"]["output"]["tracks"][0]["records"], 13);
+    let checked = json_status(&["doctor", path, "--decode", "--require-complete"], 5);
+    let decode = &checked["coverage"]["decode"];
+    assert_eq!(decode["checked"], 6);
+    assert_eq!(decode["unavailable"], 1);
+    assert_eq!(decode["exceptions"][0]["record"], 13);
+    assert_eq!(decode["exceptions"][0]["reason"], "missing_prerequisite");
 }

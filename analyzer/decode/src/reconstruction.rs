@@ -3,8 +3,7 @@
 
 use analyzer_core::model::BlockRect;
 use analyzer_playback::reconstruction::{
-    Component, DcGroup, Reconstruction, ReconstructionBlock, ResidualSource, Transform,
-    TransformKind,
+    Component, DcGroup, Reconstruction, ReconstructionBlock, ResidualSource, TransformKind,
 };
 
 use crate::prediction::rect;
@@ -66,12 +65,11 @@ impl ReconstructionCapture {
         });
     }
 
-    pub fn coded(
+    pub fn applied(
         &mut self,
         c: usize,
         rect: BlockRect,
-        transform: Transform,
-        dc: Option<DcGroup>,
+        source: ResidualSource,
         predictor: Vec<u16>,
         residual: Vec<i32>,
     ) {
@@ -79,8 +77,8 @@ impl ReconstructionCapture {
             c,
             ReconstructionBlock {
                 rect,
-                source: ResidualSource::Coded(Box::new(transform)),
-                dc,
+                source,
+                dc: None,
                 predictor,
                 residual,
                 pre_filter: Vec::new(),
@@ -88,7 +86,13 @@ impl ReconstructionCapture {
         );
     }
 
-    fn direct(&mut self, c: usize, rect: BlockRect, source: ResidualSource, dc: Option<DcGroup>) {
+    pub(crate) fn direct(
+        &mut self,
+        c: usize,
+        rect: BlockRect,
+        source: ResidualSource,
+        dc: Option<DcGroup>,
+    ) {
         self.record(
             c,
             ReconstructionBlock {
@@ -140,32 +144,51 @@ impl ReconstructionCapture {
         }
     }
 
-    pub fn finish(self) -> Box<Reconstruction> {
+    pub fn finish(mut self) -> Box<Reconstruction> {
         Box::new(Reconstruction {
             layout: self.layout,
             bit_depth: self.depth,
-            planes: self.planes.map(|plane| {
-                let block = plane.ok_or("Decoder did not expose this reconstruction block")??;
-                verify(&block, self.depth)?;
+            planes: Component::ALL.map(|component| {
+                let block = self.planes[component as usize]
+                    .take()
+                    .ok_or("Decoder did not expose this reconstruction block")??;
+                let sampling = self.layout.sampling(component).ok_or("Absent component")?;
+                verify(&block, self.depth, sampling)?;
                 Ok(block)
             }),
         })
     }
 }
 
-fn verify(block: &ReconstructionBlock, depth: u8) -> Result<(), &'static str> {
+fn verify(block: &ReconstructionBlock, depth: u8, sampling: (u8, u8)) -> Result<(), &'static str> {
     let n = block.rect.width as usize;
-    let len = n * n;
+    let height = block.rect.height as usize;
+    let len = n.saturating_mul(height);
+    // 4:2:2 coding units are twice as tall as they are wide in the
+    // chroma planes. Individual transforms remain square.
+    let direct = matches!(
+        block.source,
+        ResidualSource::Pcm
+            | ResidualSource::Palette(_)
+            | ResidualSource::Skip
+            | ResidualSource::NoTransformTree
+            | ResidualSource::Uncoded
+    );
     let max = (1i64 << depth) - 1;
     let in_range = |v: &u16| i64::from(*v) <= max;
     if !matches!(n, 4 | 8 | 16 | 32 | 64)
-        || block.rect.height != block.rect.width
+        || !(height == n || (direct && sampling == (1, 0) && height == 2 * n && height <= 64))
         || block.pre_filter.len() != len
         || !block.pre_filter.iter().all(in_range)
     {
         return Err("Incomplete or out-of-range pre-filter samples");
     }
-    if block.source == ResidualSource::Pcm {
+    if let ResidualSource::Palette(samples) = &block.source
+        && samples.len() != len
+    {
+        return Err("Missing palette decisions for pre-filter samples");
+    }
+    if !block.source.has_predictor() {
         return Ok(());
     }
     if block.predictor.len() != len
@@ -178,7 +201,27 @@ fn verify(block: &ReconstructionBlock, depth: u8) -> Result<(), &'static str> {
     {
         return Err("Prediction plus residual disagrees with pre-filter samples");
     }
-    if let ResidualSource::Coded(t) = &block.source {
+    if let ResidualSource::AdaptiveColour {
+        before,
+        transform,
+        bypass,
+        ..
+    } = &block.source
+        && (before.len() != len
+            || transform
+                .as_ref()
+                .is_some_and(|t| (t.kind == TransformKind::TransquantBypass) != *bypass))
+    {
+        return Err("Incomplete adaptive colour transform inputs");
+    }
+    if let ResidualSource::Coded(t)
+    | ResidualSource::AdaptiveColour {
+        transform: Some(t), ..
+    }
+    | ResidualSource::CrossComponent {
+        transform: Some(t), ..
+    } = &block.source
+    {
         let bypass = t.kind == TransformKind::TransquantBypass;
         if t.levels.len() != len
             || t.dequantized.as_ref().is_some_and(|v| v.len() != len)
@@ -218,12 +261,15 @@ fn verify(block: &ReconstructionBlock, depth: u8) -> Result<(), &'static str> {
                 && dc.dequantized.get(dc.selected) == input
         };
         if n != 4
-            || !matches!(size, 4 | 16)
+            || !matches!(
+                (sampling, dc.columns, size),
+                ((1, 1), 2, 4) | ((1, 0), 2, 8) | ((0, 0), 4, 16)
+            )
             || !valid_scan(&dc.scan_to_raster, size, false)
             || dc.selected >= size
             || !routed
         {
-            return Err("Inconsistent AVC DC group");
+            return Err("Inconsistent DC group");
         }
     }
     Ok(())
@@ -243,7 +289,7 @@ fn valid_scan(scan: &[u16], len: usize, separate_dc: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_playback::reconstruction::Scan;
+    use analyzer_playback::reconstruction::{Scan, Transform};
 
     fn transform() -> Transform {
         Transform {
@@ -297,11 +343,10 @@ mod tests {
         let mut residual = vec![24; 16];
         residual[15] = 32;
         for c in 0..3 {
-            capture.coded(
+            capture.applied(
                 c,
                 rect(0, 0, 4, 4),
-                transform(),
-                None,
+                ResidualSource::Coded(Box::new(transform())),
                 vec![998; 16],
                 residual.clone(),
             );
@@ -329,7 +374,13 @@ mod tests {
                 1 => t.scan_to_raster[4] = 16,
                 _ => t.dequantized = None,
             }
-            capture.coded(c, rect(0, 0, 4, 4), t, None, vec![128; 16], vec![1; 16]);
+            capture.applied(
+                c,
+                rect(0, 0, 4, 4),
+                ResidualSource::Coded(Box::new(t)),
+                vec![128; 16],
+                vec![1; 16],
+            );
             capture.pre_filter(c, &[129u8; 16], 4);
         }
         assert!(capture.finish().planes.iter().all(Result::is_err));

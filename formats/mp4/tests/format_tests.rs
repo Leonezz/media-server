@@ -2102,6 +2102,7 @@ fn box_type_catalog_and_iso_core_boxes_roundtrip() {
         payload: Bytes::from_static(b"eng\0"),
     };
     let udta = UserDataBox {
+        terminated: false,
         children: vec![custom_raw.clone()],
     };
     assert_eq!(
@@ -2111,7 +2112,7 @@ fn box_type_catalog_and_iso_core_boxes_roundtrip() {
         udta
     );
     let meta = MetaBox {
-        full_header: FullBoxHeader::new(0, 0),
+        full_header: Some(FullBoxHeader::new(0, 0)),
         hdlr: Some(HandlerBox {
             full_header: FullBoxHeader::new(0, 0),
             handler_type: HandlerType::Meta,

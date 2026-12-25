@@ -386,10 +386,11 @@ impl SelectedTrack {
                 }
                 // A sync flag is a container claim. Inter pictures and
                 // show-existing instructions cannot become restart points.
-                let is_key = unit.is_random_access()
-                    || (sample.is_sync
+                let is_key = unit.is_random_access_with_hint(
+                    sample.is_sync
                         && flags_explicit
-                        && matches!(codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC));
+                        && matches!(codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC),
+                );
                 let frame_type = if is_key {
                     FrameType::KeyFrame
                 } else {

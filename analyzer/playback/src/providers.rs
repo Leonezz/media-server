@@ -1,5 +1,6 @@
 //! A checked, immutable selection of linked backends. Each job obtains its own
 //! cursors. A source declaration alone never makes a backend available.
+use crate::display::{DisplayBackend, DisplayCursor};
 use crate::prediction::PredictionTrace;
 use analyzer_core::{AnalysisSession, CodecId, ExpansionError, FrameId, InspectView};
 use yams_diagnostics::{ContextError, Diagnostic, Reason, frame, reason};
@@ -52,7 +53,7 @@ pub trait VideoBackend: Send {
         _s: &AnalysisSession,
         _id: FrameId,
         _expected: &DecodedVideoFrame,
-        _point: (u32, u32),
+        _point: crate::prediction::TracePoint,
         _cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<PredictionTrace, PredictionError> {
         Err("This decoder does not expose prediction probes".into())
@@ -112,19 +113,33 @@ pub fn read_unit_page(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoProbes {
     PreviewOnly,
+    /// Independently coded regions and samples with no reference pictures.
+    Intra,
     /// List-indexed motion cells and recursive sample dependencies.
     MotionGrid,
     /// Native coding regions, direct sample reads and picture slot usage.
     Regions,
 }
 
+impl VideoProbes {
+    pub fn supports_references(self) -> bool {
+        matches!(self, Self::MotionGrid | Self::Regions)
+    }
+}
+
 pub struct VideoProvider {
     pub probes: VideoProbes,
     pub inspect_unit: Option<UnitInspector>,
+    /// Reject only configurations known to be unsupported from indexed
+    /// headers. Missing or damaged input still needs a real decode diagnostic.
+    pub accepts_configuration: Option<fn(&AnalysisSession, &analyzer_core::MediaFrame) -> bool>,
     pub codec: CodecId,
     pub create: fn() -> Box<dyn VideoBackend>,
 }
 pub struct AudioProvider {
+    /// Set when this decoder renders just one independent programme. Other
+    /// indexed substreams remain available to the bitstream inspector.
+    pub independent_substream: Option<u8>,
     pub inspect_unit: Option<UnitInspector>,
     pub codec: CodecId,
     pub create: fn() -> Box<dyn AudioDecoder + Send>,
@@ -138,6 +153,7 @@ pub struct DuplicateProvider(pub CodecId);
 pub struct Playback {
     videos: &'static [VideoProvider],
     audios: &'static [AudioProvider],
+    display: Option<fn() -> Box<dyn DisplayBackend>>,
 }
 
 impl Playback {
@@ -154,7 +170,22 @@ impl Playback {
                 return Err(DuplicateProvider(id));
             }
         }
-        Ok(Self { videos, audios })
+        Ok(Self {
+            videos,
+            audios,
+            display: None,
+        })
+    }
+
+    /// The host may supply an independent renderer. It cannot register a
+    /// reconstruction backend or change the evidence available to an inspector.
+    pub fn with_display(mut self, create: fn() -> Box<dyn DisplayBackend>) -> Self {
+        self.display = Some(create);
+        self
+    }
+
+    pub fn display(self) -> DisplayCursor {
+        DisplayCursor::new(self.display)
     }
 
     /// Whether the host supplied any reconstruction backends at all.
@@ -162,7 +193,8 @@ impl Playback {
         self.videos.is_empty() && self.audios.is_empty()
     }
 
-    /// A picture can only be reused with the immutable set that produced it.
+    /// Only reconstruction providers participate in native picture reuse.
+    /// Display surfaces never enter the reconstruction cache.
     pub fn same_set(self, other: Self) -> bool {
         std::ptr::eq(self.videos, other.videos) && std::ptr::eq(self.audios, other.audios)
     }
@@ -179,13 +211,16 @@ impl Playback {
             backend: None,
         }
     }
-    /// Both the input's active descriptions and this host's installed
-    /// providers constrain preview. Neither condition guarantees a good frame.
-    pub fn can_preview(self, track: &analyzer_core::MediaTrack) -> bool {
-        if track
-            .container_info
-            .as_ref()
-            .is_some_and(|info| !info.capabilities.indexed || !info.capabilities.preview_compatible)
+    /// Native preview requires compatible active descriptions and an installed
+    /// reconstruction provider. An optional display renderer is checked per
+    /// record and cannot confer a track-wide capability.
+    pub fn can_preview(self, session: &AnalysisSession, id: analyzer_core::TrackId) -> bool {
+        let Some(track) = session.track(id) else {
+            return false;
+        };
+        if session
+            .track_capabilities(id)
+            .is_some_and(|c| !c.indexed || !c.preview_compatible)
         {
             return false;
         }
@@ -201,6 +236,13 @@ impl Playback {
     pub fn video_provider(self, codec: CodecId) -> Option<&'static VideoProvider> {
         self.videos.iter().find(|p| p.codec == codec)
     }
+    /// Probe families describe a decoder, even when the selected picture
+    /// happens to contain no inter prediction.
+    pub fn video_probes(self, session: &AnalysisSession, id: FrameId) -> Option<VideoProbes> {
+        let codec = session.frame(id)?.codec.id()?;
+        Some(self.video_provider(codec)?.probes)
+    }
+
     pub fn unit_inspector(
         self,
         s: &AnalysisSession,
@@ -381,8 +423,10 @@ impl VideoCursor {
     }
 
     pub fn supports_thumbnail(&mut self, s: &AnalysisSession, id: FrameId) -> bool {
-        self.select(s, id)
-            .is_some_and(|b| b.supports_thumbnail(s, id))
+        s.presentation().has_display(id) != Some(false)
+            && self
+                .select(s, id)
+                .is_some_and(|b| b.supports_thumbnail(s, id))
     }
     pub fn decode_thumbnail(
         &mut self,
@@ -397,12 +441,12 @@ impl VideoCursor {
         s: &AnalysisSession,
         id: FrameId,
         expected: &DecodedVideoFrame,
-        point: (u32, u32),
+        point: impl Into<crate::prediction::TracePoint>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<PredictionTrace, PredictionError> {
         self.select(s, id)
             .ok_or("No decoder for this prediction")?
-            .trace_prediction(s, id, expected, point, &mut cancelled)
+            .trace_prediction(s, id, expected, point.into(), &mut cancelled)
     }
 }
 impl VideoDecoder for VideoCursor {
@@ -477,10 +521,12 @@ mod tests {
     const VIDEO: VideoProvider = VideoProvider {
         probes: VideoProbes::PreviewOnly,
         inspect_unit: None,
+        accepts_configuration: None,
         codec: CODEC,
         create: || panic!("factory must not run at registration"),
     };
     const AUDIO: AudioProvider = AudioProvider {
+        independent_substream: None,
         inspect_unit: None,
         codec: CODEC,
         create: || panic!("factory must not run at registration"),

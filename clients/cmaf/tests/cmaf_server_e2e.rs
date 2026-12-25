@@ -719,3 +719,99 @@ async fn e2e_cmaf_early_2xx_and_completion_hyper() {
     )
     .await;
 }
+
+async fn finish_committed_prefix<B: HttpClientBackend>(
+    response: &[u8],
+) -> (CmafClientError, usize) {
+    use tokio::io::AsyncWriteExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = Url::parse(&format!("http://{addr}/cmaf/v1/live/change")).unwrap();
+    let client = CmafClient::<B>::new(CmafClientConfig {
+        mux: mp4_adapter::live::Fmp4StreamMuxConfig {
+            max_pending_frames: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let frames = sample_frames();
+    let (tx, mut rx) = mpsc::channel(4);
+    // Commit video, then introduce the audio configuration with the input
+    // still open. The receiver must observe the terminating chunk first.
+    for i in [0, 2, 4, 1] {
+        tx.send(frames[i].clone()).await.unwrap();
+    }
+    let mut task = Box::pin(client.push(&url, &mut rx, None));
+    let peer = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (_, mut body) = read_http_head(&mut socket).await;
+        let mut total = 0;
+        while let Some(count) = read_one_http_chunk(&mut socket, &mut body).await {
+            total += count;
+        }
+        assert!(total > 0);
+        (socket, total)
+    };
+    let (mut socket, total) = tokio::select! {
+        result = &mut task => panic!("returned before final response: {result:?}"),
+        socket = peer => socket,
+    };
+    socket.write_all(response).await.unwrap();
+    (task.await.unwrap_err(), total)
+}
+
+async fn reconfiguration_finishes_the_committed_prefix<B: HttpClientBackend>() {
+    use mp4_adapter::errors::Mp4AdapterError;
+    use yams_diagnostics::{Diagnostic, DiagnosticReport};
+
+    let (accepted, _) =
+        finish_committed_prefix::<B>(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await;
+    assert!(matches!(
+        accepted,
+        CmafClientError::Mp4Adapter(Mp4AdapterError::AudioConfigurationChanged)
+    ));
+
+    for status in [403, 503] {
+        let response =
+            format!("HTTP/1.1 {status} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let (error, received) = finish_committed_prefix::<B>(response.as_bytes()).await;
+        assert!(matches!(
+            &error,
+            CmafClientError::FinishAfterChange {
+                change: Mp4AdapterError::AudioConfigurationChanged,
+                ..
+            }
+        ));
+        assert!(matches!(
+            error.upload_failure(),
+            CmafClientError::UnexpectedHttpStatus { status: actual } if *actual == status
+        ));
+        let report =
+            DiagnosticReport::capture(&error).with_fallback(error.diagnostic_or("client.cmaf"));
+        assert_eq!(report.code(), "http.status");
+        let text = report.to_string();
+        assert!(text.contains(&format!("status={status}")), "{text}");
+        assert!(
+            text.contains("trigger=mp4.audio_configuration_changed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("cmaf.finish") && text.contains(&format!("bytes_sent={received} ")),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn new_track_drains_and_awaits_the_ingest_response() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        reconfiguration_finishes_the_committed_prefix::<NativeHttp1Backend>().await;
+        #[cfg(feature = "hyper-client")]
+        reconfiguration_finishes_the_committed_prefix::<
+            client_utils::http::hyper_backend::HyperHttpBackend,
+        >()
+        .await;
+    })
+    .await
+    .unwrap();
+}

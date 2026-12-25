@@ -191,7 +191,7 @@ fn start_stream(
             Ok(None) | Err(AudioIssue::History(_)) => break,
             Err(error) => return Err(error),
         };
-        let bytes = packet(&prior)?;
+        let bytes = packet(&prior).map_err(|e| e.preroll(prior.frame, "opus.preroll"))?;
         let Ok(n) = OpusAccessUnit::samples_48k(&bytes, layout.head.channel_mapping.stream_count())
         else {
             break;
@@ -210,7 +210,8 @@ fn start_stream(
     for distance in (1..=depth).rev() {
         check(cancelled)?;
         let prior = access.prior(distance)?.ok_or(AudioIssue::InvalidUnit)?;
-        match decoder.decode_with(packet(&prior)?, DecodeMode::History, cancelled) {
+        let bytes = packet(&prior).map_err(|e| e.preroll(prior.frame, "opus.preroll"))?;
+        match decoder.decode_with(bytes, DecodeMode::History, cancelled) {
             Ok(_) => {}
             Err(OpusError::Cancelled) => return Err(AudioIssue::Cancelled),
             // A malformed predecessor ends this run. Framed DTX is handled
@@ -243,7 +244,7 @@ fn feed(
             .with_reason(error.diagnostic())
     };
     let mode = match purpose {
-        AudioPurpose::Pcm => DecodeMode::Pcm,
+        AudioPurpose::Pcm | AudioPurpose::Verify => DecodeMode::Pcm,
         AudioPurpose::Analysis => DecodeMode::Analysis {
             frames_per_stream: MAX_FRAME_DETAILS
                 / usize::from(decoder.head().channel_mapping.stream_count().get()),
@@ -304,11 +305,14 @@ impl AudioDecoder for OpusDecoder {
             .ok_or(DecodeError::FrameNotFound(frame_id.0))?;
         if !matches!(
             session.format,
-            analyzer_inputs::formats::FLV | analyzer_inputs::formats::MP4
+            analyzer_inputs::formats::FLV
+                | analyzer_inputs::formats::MP4
+                | analyzer_inputs::formats::MATROSKA
+                | analyzer_inputs::formats::OGG
         ) && session.origin != SessionOrigin::LiveTransport
         {
             return Err(AudioIssue::Unsupported(
-                "Opus requires MP4, Enhanced FLV or a demuxed live packet",
+                "Opus requires a demuxed recording or live packet",
             )
             .at(frame, "opus.input"));
         }
@@ -358,6 +362,7 @@ pub(super) fn inspect_unit(
         session,
         unit,
         OPUS_ID,
+        audio::MAX_PACKET_BYTES,
         focus,
         cancelled,
         |access, bytes, stop| {

@@ -87,11 +87,10 @@ fn role(role: ReadRole) -> String {
 
 fn weight(weighting: Option<Weighting>, list: usize, component: Component) -> String {
     match weighting {
-        Some(Weighting::Explicit(lists)) => {
-            let Some(weights) = lists[list] else {
+        Some(mode @ (Weighting::Explicit(_) | Weighting::ExplicitPlane { .. })) => {
+            let Some(w) = mode.explicit_weight(list, component) else {
                 return String::new();
             };
-            let w = weights[component as usize];
             t!("dep_weight", weight = w.weight, denominator = w.log2_denom, offset = w.offset : {:+}).into_owned()
         }
         Some(Weighting::Implicit(weights)) => {
@@ -110,6 +109,7 @@ fn group(graph: &DependencyGraph, node: usize, operation: usize) -> DependencyGr
             list,
             slot,
             frame,
+            before_filter,
             phase: [fx, fy],
             denominator,
             interpolated,
@@ -139,7 +139,11 @@ fn group(graph: &DependencyGraph, node: usize, operation: usize) -> DependencyGr
             let weight = weight(current.weighting, list, graph.component);
 
             (
-                format!("L{list}[{slot}] → #{}", frame.0),
+                if before_filter {
+                    format!("L{list}[{slot}] · {}", t!("dep_block_copy"))
+                } else {
+                    format!("L{list}[{slot}] → #{}", frame.0)
+                },
                 t!(
                     "dep_interpolation",
                     stage = phase,

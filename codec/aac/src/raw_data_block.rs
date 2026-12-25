@@ -28,7 +28,7 @@ pub struct LcConfig {
     routing: Routing,
     samples_per_frame: usize,
     output_rate: Option<u32>,
-    ps: bool,
+    ps: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -101,7 +101,7 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
             output_rate,
             ps,
         };
-        if ps && (!sbr || !config.has_mono_core()) {
+        if config.has_ps() && (!sbr || !config.has_mono_core()) {
             return Err(LcConfigError::Profile);
         }
         Ok(config)
@@ -167,7 +167,12 @@ impl LcConfig {
     }
 
     pub const fn has_ps(self) -> bool {
-        self.ps
+        matches!(self.ps, Some(true))
+    }
+
+    #[cfg(feature = "decode")]
+    pub(crate) fn allows_ps(&self) -> bool {
+        self.ps != Some(false) && self.has_mono_core()
     }
 
     pub const fn output_sample_rate(self) -> u32 {
@@ -178,7 +183,7 @@ impl LcConfig {
     }
 
     pub const fn output_channels(self) -> usize {
-        if self.ps { 2 } else { self.channels() }
+        if self.has_ps() { 2 } else { self.channels() }
     }
 
     pub const fn output_samples_per_frame(self) -> usize {

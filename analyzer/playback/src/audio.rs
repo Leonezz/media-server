@@ -4,6 +4,16 @@ use std::{ops::Range, sync::Arc};
 
 use analyzer_core::FrameId;
 
+/// Adjacent timestamps may be rounded in opposite directions by half a
+/// source tick. Allow for the final microsecond conversion, but never join
+/// across a whole missing packet, even with a very coarse source clock.
+pub fn audio_clock_tolerance_us(tick_us: u64, packet_us: u64) -> u64 {
+    tick_us
+        .max(1)
+        .saturating_add(1)
+        .min(packet_us.saturating_sub(1) / 2)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Speaker {
     Mono,

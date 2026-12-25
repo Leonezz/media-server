@@ -92,8 +92,7 @@ impl StreamCenterEvent {
     }
 
     fn bounded(&self) -> bool {
-        let valid_id =
-            |id: &StreamIdentifier| id.app().len() <= 1024 && id.stream_name().len() <= 1024;
+        let valid_id = StreamCenterHandle::accepts_identifier;
         let valid_text = |id: &Option<String>| id.as_ref().is_none_or(|s| s.len() <= 256);
         match self {
             Self::Publish { request, .. } => {
@@ -139,6 +138,7 @@ impl StreamCenterEvent {
 pub(crate) enum Dispatch {
     Registry {
         tx: mpsc::Sender<CenterCommand>,
+        arrivals: super::arrivals::Arrivals,
         ordinary: Arc<Semaphore>,
         replies: Arc<Semaphore>,
         command_bytes: Arc<Semaphore>,
@@ -149,6 +149,14 @@ pub(crate) enum Dispatch {
 }
 
 impl Dispatch {
+    pub(super) fn published(&self, id: &StreamIdentifier) {
+        match self {
+            Self::Registry { arrivals, .. } => arrivals.published(id),
+            #[cfg(feature = "test-support")]
+            Self::Proxy(_) => {}
+        }
+    }
+
     fn submit(&self, event: StreamCenterEvent) -> StreamCenterResult<()> {
         if !event.bounded() {
             return Err(StreamCenterError::RequestTooLarge);
@@ -230,6 +238,11 @@ pub(crate) fn request<T: Send + 'static, F: FnOnce(Reply<T>) -> StreamCenterEven
 pub struct StreamCenterHandle(pub(super) Arc<Dispatch>);
 
 impl StreamCenterHandle {
+    /// Validate the local command's identity budget before opening upstream I/O.
+    pub fn accepts_identifier(id: &StreamIdentifier) -> bool {
+        id.app().len() <= 1024 && id.stream_name().len() <= 1024
+    }
+
     #[tracing::instrument(
         target = "yams.span",
         name = "stream.publish",
@@ -269,6 +282,71 @@ impl StreamCenterHandle {
         );
         subscription.publication_trace.link_current();
         Ok(subscription)
+    }
+
+    /// Wait without polling or retaining a command/reply permit while offline.
+    /// Only a current-name subscription can follow a future publication.
+    /// Cancellation interrupts idle waiting, never an already submitted claim.
+    /// Return a committed subscription even if the caller must close it immediately.
+    pub async fn subscribe_when_published(
+        &self,
+        request: SubscribeRequest,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> StreamCenterResult<Option<Subscription>> {
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
+        let crate::events::SubscribeCondition::Current(id, _) = &request.condition else {
+            return self.subscribe(request).await.map(Some);
+        };
+        if !Self::accepts_identifier(id) {
+            return Err(StreamCenterError::RequestTooLarge);
+        }
+        let (tx, arrivals) = match self.0.as_ref() {
+            Dispatch::Registry { tx, arrivals, .. } => (tx, arrivals),
+            #[cfg(feature = "test-support")]
+            Dispatch::Proxy(_) => return self.subscribe(request).await.map(Some),
+        };
+        let mut interest = arrivals.listen(id)?;
+        loop {
+            match self.subscribe(request.clone()).await {
+                Err(StreamCenterError::StreamNotFound(_)) => {}
+                // A terminating source may drop a queued Subscribe. Its reply
+                // channel closed, but the registry can still publish a successor.
+                Err(StreamCenterError::Closed) if !tx.is_closed() => {}
+                result => return result.map(Some),
+            }
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(None),
+                _ = tx.closed() => return Err(StreamCenterError::Closed),
+                changed = interest.wake.changed() => changed.map_err(|_| StreamCenterError::Closed)?,
+            }
+        }
+    }
+
+    /// Arm a one-shot, per-name wakeup synchronously, before checking the
+    /// current publication. A wakeup is not a claim: recheck the identity.
+    /// Dropping the future returns the listener slot, even before first poll.
+    pub fn publication_arrival<'a>(
+        &'a self,
+        id: &'a StreamIdentifier,
+    ) -> StreamCenterResult<impl Future<Output = StreamCenterResult<()>> + Send + 'a> {
+        if !Self::accepts_identifier(id) {
+            return Err(StreamCenterError::RequestTooLarge);
+        }
+        let (tx, arrivals) = match self.0.as_ref() {
+            Dispatch::Registry { tx, arrivals, .. } => (tx, arrivals),
+            #[cfg(feature = "test-support")]
+            Dispatch::Proxy(_) => return Err(StreamCenterError::Closed),
+        };
+        let mut interest = arrivals.listen(id)?;
+        Ok(async move {
+            tokio::select! {
+                _ = tx.closed() => Err(StreamCenterError::Closed),
+                changed = interest.wake.changed() => changed.map_err(|_| StreamCenterError::Closed),
+            }
+        })
     }
 
     pub async fn describe(

@@ -224,6 +224,47 @@ mod tests {
     }
 
     #[test]
+    fn fmo_explicit_group_indices_are_checked_at_the_signalled_bit_position() {
+        // JM 19: three groups and sixteen map units. Entry 2 spans
+        // PPS payload bits [25,27) and is coded as 01.
+        let mut bytes = [0xc6, 0x70, 0x80, 0x31, 0x54, 0x48, 0x32, 0x43, 0xc8];
+        let path = "slice_group.map_unit[2].slice_group_id";
+        let report = Pps::inspect_slice_with(&bytes, ChromaFormatIdc::Chroma420);
+        let pps = report.parsed.unwrap();
+        assert_eq!(pps.try_to_nalu().unwrap().body.as_ref(), bytes);
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(
+            node.span.start.to_wire_bits()..node.span.end.to_wire_bits(),
+            25..27
+        );
+        assert_eq!(node.value, UInt(1));
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        for (i, expected) in [0, 0, 1, 2, 0, 2, 2, 2, 2, 0, 2, 1, 0, 0, 1, 2]
+            .iter()
+            .enumerate()
+        {
+            let id = report
+                .tree
+                .find_by_path(&format!("slice_group.map_unit[{i}].slice_group_id"))
+                .unwrap();
+            assert_eq!(id.span.start.to_wire_bits(), 21 + 2 * i as u64);
+            assert_eq!(id.span.effective_bits, 2);
+            assert_eq!(id.value, UInt(*expected));
+        }
+        bytes[3] |= 0x40;
+        let mut reader = RbspBitReader::new(&bytes);
+        let plain = Pps::decode_rbsp(ChromaFormatIdc::Chroma420, &mut reader).unwrap_err();
+        assert!(reader.has_bits(45) && !reader.has_bits(46));
+        let report = Pps::inspect_slice_with(&bytes, ChromaFormatIdc::Chroma420);
+        let traced = report.parsed.unwrap_err();
+        assert_eq!(plain.diagnostic(), traced.diagnostic());
+        failed_field(&report.tree, path, 25..27, Invalid, UInt(3));
+    }
+
+    #[test]
     fn oversized_ue_keeps_the_canonical_field_and_readable_prefix() {
         // IDs 0, two clear flags, one group, then ue(256) and two unread bits.
         let (error, tree) = pps_failure(&[0xc8, 0x04, 0x06], 2);

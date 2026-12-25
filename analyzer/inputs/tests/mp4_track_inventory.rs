@@ -107,6 +107,16 @@ fn private_audio_entry() -> SampleEntry {
     }
 }
 
+fn opaque_entry() -> SampleEntry {
+    let mut payload = vec![0; 28];
+    payload[7] = 1;
+    SampleEntry::Unknown {
+        format: FourCC::new(*b"xaud"),
+        data_reference_index: 1,
+        payload: Bytes::from(payload),
+    }
+}
+
 fn eac3_entry() -> SampleEntry {
     let mut payload = vec![0u8; 6];
     payload.extend_from_slice(&1u16.to_be_bytes());
@@ -254,8 +264,8 @@ fn build_mp4(moov: &MovieBox, mdat_payload: &[u8]) -> Bytes {
 fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     let v0 = len_prefixed_idr();
     let private_audio = [0x12u8, 0x34, 0x56, 0x78];
-    let eac3 = [0x0Bu8, 0x77, 0x00, 0x00];
-    let payload = [v0.as_slice(), &private_audio, &eac3].concat();
+    let opaque = [0x0Bu8, 0x77, 0x00, 0x00];
+    let payload = [v0.as_slice(), &private_audio, &opaque].concat();
 
     let moov_at = |v_off: u64, m_off: u64, a_off: u64| MovieBox {
         mvhd: MovieHeaderBox {
@@ -291,11 +301,11 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
             make_track(
                 TrackHeaderBox::default_audio(3, 1000),
                 HandlerType::Audio,
-                "E-AC-3",
+                "xaud",
                 *b"fra",
                 48_000,
                 1536,
-                single_stbl(eac3_entry(), vec![eac3.len() as u32], 1536, a_off),
+                single_stbl(opaque_entry(), vec![opaque.len() as u32], 1536, a_off),
             ),
         ],
         mvex: None,
@@ -352,15 +362,15 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
         })
     );
 
-    // Track 3: E-AC-3 unknown sample entry
+    // Track 3: xaud unknown sample entry
     let t2 = &session.tracks[2];
     assert_eq!(t2.source_track_id, Some(3));
     assert_eq!(t2.kind, TrackKind::Audio);
-    assert_eq!(t2.codec, CodecKind::Unknown("E-AC-3".to_owned()));
+    assert_eq!(t2.codec, CodecKind::Unknown("xaud".to_owned()));
     assert_eq!(t2.channels, None);
     let i2 = t2.container_info.as_ref().unwrap();
     assert_eq!(i2.handler_fourcc, "soun");
-    assert_eq!(i2.sample_entry_fourcc.as_deref(), Some("ec-3"));
+    assert_eq!(i2.sample_entry_fourcc.as_deref(), Some("xaud"));
     assert_eq!(i2.esds_object_type_indication, None);
     assert_eq!(i2.language.as_deref(), Some("fra"));
     assert_eq!(i2.declared_sample_count, Some(1));
@@ -370,7 +380,7 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     assert_eq!(
         i2.capabilities.reason,
         Some(TrackCapabilityReason::UnsupportedSampleEntry {
-            fourcc: "ec-3".to_owned()
+            fourcc: "xaud".to_owned()
         })
     );
 
@@ -393,14 +403,14 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
         .expect("object_type_indication in stsd syntax tree");
     assert_eq!(oti_node.value, SyntaxValue::UInt(0xC0));
 
-    let stack_eac3 = session.resolve_lineage(EntityAnchor::TrackConfig(TrackId(2)));
-    let node_eac3 = stack_eac3.active_node().unwrap();
-    assert_eq!(node_eac3.frame_id, None);
-    assert_eq!(node_eac3.badge, "STSD");
-    let view_eac3 = inspect_lineage_node(&session, node_eac3).unwrap();
-    assert_eq!(view_eac3.error_message, None);
-    assert!(view_eac3.tree.nodes.iter().any(|n| n.name() == "box_type"
-        && n.value == SyntaxValue::UInt(u64::from(u32::from_be_bytes(*b"ec-3")))));
+    let stack_opaque = session.resolve_lineage(EntityAnchor::TrackConfig(TrackId(2)));
+    let node_opaque = stack_opaque.active_node().unwrap();
+    assert_eq!(node_opaque.frame_id, None);
+    assert_eq!(node_opaque.badge, "STSD");
+    let view_opaque = inspect_lineage_node(&session, node_opaque).unwrap();
+    assert_eq!(view_opaque.error_message, None);
+    assert!(view_opaque.tree.nodes.iter().any(|n| n.name() == "box_type"
+        && n.value == SyntaxValue::UInt(u64::from(u32::from_be_bytes(*b"xaud")))));
 
     // JSON & Markdown exports keep the complete track inventory.
     let json = export_doctor_json(&session).unwrap();
@@ -414,14 +424,14 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
         0xC0
     );
     assert_eq!(jtracks[2]["source_track_id"], 3);
-    assert_eq!(jtracks[2]["container_info"]["sample_entry_fourcc"], "ec-3");
+    assert_eq!(jtracks[2]["container_info"]["sample_entry_fourcc"], "xaud");
     let md = export_doctor_markdown(&session);
     assert!(
         md.contains("`--track 1` mp4a (OTI 0xC0) · Track 2 · moov #1"),
         "{md}"
     );
     assert!(md.contains("oti=0xC0"), "{md}");
-    assert!(md.contains("entry=ec-3"), "{md}");
+    assert!(md.contains("entry=xaud"), "{md}");
 }
 
 #[test]
@@ -875,51 +885,55 @@ fn essential_groups_preserve_inventory_and_block_only_the_affected_initializatio
         boxes::{MovieFragmentBox, SampleGroupDescriptionBox},
         header::parse_child_boxes,
     };
-    let audio = audio_fragment(aac_entry(2, &[0x11, 0x90]));
-    for location in [FourCC::MOOV, FourCC::MOOF] {
-        let mut wire = Vec::new();
-        for mut child in parse_child_boxes(Bytes::copy_from_slice(&audio)).unwrap() {
-            if child.header.box_type == location {
-                let mut group = SampleGroupDescriptionBox::decode_exact(
-                    &b"\x03\0\0\0esgh\0\0\0\x08\0\0\0\x01\0\0\0\x01\0\0\0\x01stsd"[..],
-                )
-                .unwrap();
-                if location == FourCC::MOOV {
-                    let mut movie = MovieBox::decode_exact(child.payload).unwrap();
-                    movie.tracks[0].mdia.minf.stbl.sgpd.push(group);
-                    child.payload = movie.encode_to_bytes().unwrap();
-                } else {
-                    group.default_sample_description_index = Some(0x10001);
-                    let extra = encode_box(FourCC::SGPD, &group).unwrap().len() as i32;
-                    let mut moof = MovieFragmentBox::decode_exact(child.payload).unwrap();
-                    let traf = &mut moof.trafs[0];
-                    traf.sgpd.push(group);
-                    *traf.truns[0].data_offset.as_mut().unwrap() += extra;
-                    child.payload = moof.encode_to_bytes().unwrap();
+    for entry in [aac_entry(2, &[0x11, 0x90]), eac3_entry()] {
+        let audio = audio_fragment(entry);
+        for location in [FourCC::MOOV, FourCC::MOOF] {
+            let mut wire = Vec::new();
+            for mut child in parse_child_boxes(Bytes::copy_from_slice(&audio)).unwrap() {
+                if child.header.box_type == location {
+                    let mut group = SampleGroupDescriptionBox::decode_exact(
+                        &b"\x03\0\0\0esgh\0\0\0\x08\0\0\0\x01\0\0\0\x01\0\0\0\x01stsd"[..],
+                    )
+                    .unwrap();
+                    if location == FourCC::MOOV {
+                        let mut movie = MovieBox::decode_exact(child.payload).unwrap();
+                        movie.tracks[0].mdia.minf.stbl.sgpd.push(group);
+                        child.payload = movie.encode_to_bytes().unwrap();
+                    } else {
+                        group.default_sample_description_index = Some(0x10001);
+                        let extra = encode_box(FourCC::SGPD, &group).unwrap().len() as i32;
+                        let mut moof = MovieFragmentBox::decode_exact(child.payload).unwrap();
+                        let traf = &mut moof.trafs[0];
+                        traf.sgpd.push(group);
+                        *traf.truns[0].data_offset.as_mut().unwrap() += extra;
+                        child.payload = moof.encode_to_bytes().unwrap();
+                    }
                 }
+                wire.extend(child.encode_to_bytes().unwrap());
             }
-            wire.extend(child.encode_to_bytes().unwrap());
+            wire.extend_from_slice(&audio);
+            let session =
+                analyzer_inputs::Inputs::from_bytes("essential.mp4", wire.into(), None).unwrap();
+            assert_eq!(session.tracks.len(), 2);
+            let blocked = session.tracks[0].container_info.as_ref().unwrap();
+            assert_eq!(blocked.declared_sample_count, Some(1));
+            assert!(blocked.stsd_byte_range.is_some() && blocked.capabilities.syntax_inspectable);
+            assert!(
+                !blocked.capabilities.demux_supported && !blocked.capabilities.preview_compatible
+            );
+            assert_eq!(
+                blocked.capabilities.reason,
+                Some(TrackCapabilityReason::UnsupportedEssentialGroup {
+                    grouping_type: "esgh".into(),
+                })
+            );
+            assert_eq!(session.indexed_samples(TrackId(0)), 0);
+            assert_eq!(session.indexed_samples(TrackId(1)), 1);
+            assert_eq!(
+                session.tracks[0].source_track_id,
+                session.tracks[1].source_track_id
+            );
         }
-        wire.extend_from_slice(&audio);
-        let session =
-            analyzer_inputs::Inputs::from_bytes("essential.mp4", wire.into(), None).unwrap();
-        assert_eq!(session.tracks.len(), 2);
-        let blocked = session.tracks[0].container_info.as_ref().unwrap();
-        assert_eq!(blocked.declared_sample_count, Some(1));
-        assert!(blocked.stsd_byte_range.is_some() && blocked.capabilities.syntax_inspectable);
-        assert!(!blocked.capabilities.demux_supported && !blocked.capabilities.preview_compatible);
-        assert_eq!(
-            blocked.capabilities.reason,
-            Some(TrackCapabilityReason::UnsupportedEssentialGroup {
-                grouping_type: "esgh".into(),
-            })
-        );
-        assert_eq!(session.indexed_samples(TrackId(0)), 0);
-        assert_eq!(session.indexed_samples(TrackId(1)), 1);
-        assert_eq!(
-            session.tracks[0].source_track_id,
-            session.tracks[1].source_track_id
-        );
     }
 }
 
@@ -959,7 +973,7 @@ fn orphan_moof_does_not_borrow_a_later_initialization() {
 #[test]
 fn unsupported_initializations_do_not_discard_earlier_or_later_samples() {
     let aac = audio_fragment(aac_entry(2, &[0x11, 0x90]));
-    let eac3 = audio_fragment(eac3_entry());
+    let opaque = audio_fragment(opaque_entry());
     for order in [
         &[true, false][..],
         &[false, true],
@@ -968,7 +982,7 @@ fn unsupported_initializations_do_not_discard_earlier_or_later_samples() {
     ] {
         let bytes = order
             .iter()
-            .flat_map(|&supported| if supported { &aac } else { &eac3 })
+            .flat_map(|&supported| if supported { &aac } else { &opaque })
             .copied()
             .collect::<Vec<_>>();
         let session =
@@ -1041,11 +1055,13 @@ fn unsupported_initializations_do_not_discard_earlier_or_later_samples() {
 
 #[test]
 fn external_or_invalid_data_references_never_claim_coincident_local_bytes() {
-    use mp4_formats::boxes::{DataEntryUrlBox, DataInformationBox, DataReferenceEntry};
+    use mp4_formats::boxes::{
+        DataEntryAliasBox, DataEntryUrlBox, DataInformationBox, DataReferenceEntry,
+    };
 
     // The local mdat deliberately contains bytes at both declared offsets.
     let payload = [0x21, 0x10, 0x04, 0x60];
-    for index in [0, 2, 3] {
+    for index in [0, 2, 3, 4, 5] {
         let mut entry = aac_entry(2, &[0x11, 0x90]);
         let SampleEntry::Mp4a { audio, .. } = &mut entry else {
             unreachable!()
@@ -1058,6 +1074,14 @@ fn external_or_invalid_data_references_never_claim_coincident_local_bytes() {
                 full_header: FullBoxHeader::new(0, 0),
                 location: "other.m4a".into(),
             }));
+        for flags in [0, 1] {
+            refs.dref
+                .entries
+                .push(DataReferenceEntry::Alias(DataEntryAliasBox {
+                    full_header: FullBoxHeader::new(0, flags),
+                    record: Bytes::from_static(b"external"),
+                }));
+        }
         let mut movie = MovieBox {
             mvhd: MovieHeaderBox::default(),
             tracks: vec![
@@ -1327,9 +1351,16 @@ fn unknown_handler_audio_only_unsupported_and_fragmented_init_preserve_tracks() 
     assert!(!init_a.capabilities.indexed);
     assert_eq!(
         init_a.capabilities.reason,
-        Some(TrackCapabilityReason::UnsupportedSampleEntry {
-            fourcc: "ec-3".to_owned()
-        })
+        Some(TrackCapabilityReason::NoMediaFragmentsYet)
+    );
+    assert!(init_a.capabilities.demux_supported);
+    assert_eq!(init_session.tracks[1].codec, analyzer_inputs::codecs::EAC3);
+    assert_eq!(
+        (
+            init_session.tracks[1].sample_rate,
+            init_session.tracks[1].channels
+        ),
+        (Some(48000), Some(6))
     );
 }
 
@@ -1530,5 +1561,374 @@ fn many_free_boxes_before_a_track_preserve_its_inspectable_byte_ranges() {
     assert_eq!(
         view.raw_bytes,
         encode_box(FourCC::STSD, &trak.mdia.minf.stbl.stsd).unwrap()
+    );
+}
+
+#[test]
+fn hevc_preview_follows_the_slice_pps_instead_of_the_first_array_entry() {
+    use analyzer_inputs::{DecoderParameters, Inputs};
+    use codec_hevc::{
+        hvcc::HevcDecoderConfigurationRecord,
+        params::{HevcPps, HevcPpsId, HevcSps, HevcSpsId, HevcVps, HevcVpsId},
+    };
+    use mp4_formats::boxes::HevcSampleEntryKind;
+
+    let movie = Inputs::from_bytes(
+        "single.mp4",
+        include_bytes!("../../decode/tests/nclx-hevc.mp4")
+            .as_slice()
+            .into(),
+        None,
+    )
+    .unwrap();
+    let config = movie
+        .source
+        .slice_bytes(movie.frames[0].payload_range.clone())
+        .unwrap();
+    let payload = movie
+        .source
+        .slice(movie.frames[1].payload_range.clone())
+        .unwrap();
+    for internal in [false, true] {
+        // The IDR selects PPS 0. Put an unrelated chain with the opposite
+        // base-layer declaration in front of each array.
+        let mut cfg = HevcDecoderConfigurationRecord::decode_exact(config.clone()).unwrap();
+        if !internal {
+            let mut vps = cfg.arrays[0].nalus[0].to_vec();
+            vps[2] &= !8;
+            cfg.arrays[0].nalus[0] = vps.into();
+        }
+        let vps = HevcVps {
+            vps_id: HevcVpsId::try_new(1).unwrap(),
+            base_layer_internal_flag: !internal,
+            ..Default::default()
+        };
+        let side = NonZeroU32::new(64).unwrap();
+        let sps = HevcSps {
+            vps_id: vps.vps_id,
+            sps_id: HevcSpsId::try_new(1).unwrap(),
+            ..HevcSps::minimal_main(side, side, Default::default())
+        };
+        let pps = HevcPps {
+            pps_id: HevcPpsId::try_new(1).unwrap(),
+            sps_id: sps.sps_id,
+            ..Default::default()
+        };
+        for (array, extra) in
+            cfg.arrays
+                .iter_mut()
+                .zip([vps.to_nalu(), sps.to_nalu(), pps.to_nalu()])
+        {
+            array.nalus.insert(0, extra.encode_to_bytes().unwrap());
+        }
+        let entry = SampleEntry::Hevc {
+            kind: HevcSampleEntryKind::Hvc1,
+            visual: VisualSampleEntryHeader::new(64, 64),
+            hvcc: cfg.encode_to_bytes().unwrap(),
+            pasp: None,
+            btrt: None,
+            visual_ext: Default::default(),
+        };
+        let mut moov = MovieBox {
+            mvhd: MovieHeaderBox {
+                next_track_id: 2,
+                ..Default::default()
+            },
+            tracks: vec![make_track(
+                TrackHeaderBox::default_video(1, 64, 64, 40),
+                HandlerType::Video,
+                "HEVC",
+                *b"und",
+                1000,
+                40,
+                single_stbl(entry, vec![payload.len() as u32], 40, 0),
+            )],
+            mvex: None,
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
+        };
+        let offset = build_mp4(&moov, payload).len() - payload.len();
+        moov.tracks[0].mdia.minf.stbl.stco.offsets[0] = offset as u64;
+        let session = Inputs::from_bytes("chains.mp4", build_mp4(&moov, payload), None).unwrap();
+        let track = &session.tracks[0];
+        let id = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        assert_eq!(
+            session
+                .hevc_decoder_parameters(id)
+                .unwrap()
+                .base_layer
+                .present(),
+            internal
+        );
+        let caps = session.track_capabilities(track.id).unwrap();
+        assert_eq!(caps, &track.container_info.as_ref().unwrap().capabilities);
+        assert!(caps.indexed && caps.syntax_inspectable);
+        assert_eq!(caps.preview_compatible, internal, "{caps:?}");
+        assert_eq!(caps.reason.is_none(), internal);
+
+        let mut upper = payload.to_vec();
+        // Four-byte size, then the second NAL header byte carries layer id 1.
+        upper[5] |= 8;
+        let s = Inputs::from_bytes("upper.mp4", build_mp4(&moov, &upper), None).unwrap();
+        let caps = s.track_capabilities(track.id).unwrap();
+        assert!(caps.demux_supported && caps.syntax_inspectable);
+        assert!(!caps.indexed && !caps.preview_compatible);
+        assert!(
+            matches!(&caps.reason, Some(TrackCapabilityReason::PreviewLimit(limit))
+            if limit.kind().as_str() == "unsupported_hevc_base_layer")
+        );
+    }
+}
+
+#[test]
+fn prores_uses_frame_headers_without_synthesizing_a_configuration_or_hiding_a_damaged_picture() {
+    use mp4_formats::boxes::{ColourInformationBox, ColourType, ProResSampleEntryKind};
+    let sample: &[u8] = &[
+        0, 0, 0, 50, b'i', b'c', b'p', b'f', 0, 20, 0, 0, b't', b'e', b's', b't', 0, 16, 0, 16,
+        0x80, 0x13, 1, 1, 1, 0, 0, 0, 0x40, 0, 0, 0, 22, 0, 1, 0x30, 0, 12, 0x30, 5, 0, 2, 0, 2,
+        0x82, 0x30, 0x82, 0, 0x82, 0,
+    ];
+    let entry = SampleEntry::ProRes {
+        kind: ProResSampleEntryKind::Apcn,
+        visual: VisualSampleEntryHeader::new(16, 16),
+        quicktime: Default::default(),
+        pasp: None,
+        btrt: None,
+        visual_ext: VisualSampleExtensions {
+            colr: Some(ColourInformationBox {
+                colour_type: ColourType::Nclc {
+                    colour_primaries: 9,
+                    transfer_characteristics: 16,
+                    matrix_coefficients: 9,
+                },
+            }),
+            ..Default::default()
+        },
+    };
+    let create = |entry, handler| {
+        let payload = [sample, &sample[..20], sample].concat();
+        let mut movie = MovieBox {
+            mvhd: MovieHeaderBox {
+                next_track_id: 2,
+                ..Default::default()
+            },
+            tracks: vec![make_track(
+                TrackHeaderBox::default_video(1, 16, 16, 120),
+                handler,
+                "ProRes",
+                *b"und",
+                1000,
+                120,
+                single_stbl(entry, vec![50, 20, 50], 40, 0),
+            )],
+            mvex: None,
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
+        };
+        let start = build_mp4(&movie, &payload).len() - payload.len();
+        movie.tracks[0].mdia.minf.stbl.stco.offsets[0] = start as u64;
+        analyzer_inputs::Inputs::from_bytes("movie.mov", build_mp4(&movie, &payload), None).unwrap()
+    };
+    let s = create(entry.clone(), HandlerType::Video);
+    let t = &s.tracks[0];
+    assert_eq!(t.codec.short_name(), "ProRes");
+    assert_eq!(s.frames.len(), 3);
+    let caps = s.track_capabilities(t.id).unwrap();
+    assert!(
+        caps.demux_supported && caps.indexed && caps.syntax_inspectable && caps.preview_compatible,
+        "{caps:?}"
+    );
+    assert!(t.decoder_config.is_none());
+    for i in [0, 2] {
+        let f = &s.frames[i];
+        assert_eq!(f.kind, FrameKind::VideoKey);
+        assert!(!f.is_corrupted);
+        assert_eq!(f.pts_ms, (i * 40) as i64);
+        assert_eq!(s.source.slice(f.payload_range.clone()).unwrap(), sample);
+        let desc = s.mp4_description(f.id).unwrap();
+        assert_eq!(desc.status, Mp4DescriptionStatus::Supported);
+        assert!(desc.record.is_none());
+        assert_eq!(desc.color.unwrap().transfer, Some(16));
+        assert_eq!(desc.color.unwrap().full_range, None);
+        assert_eq!(s.sub_units_of(f.id).len(), 1);
+        assert_eq!(s.presentation().displays_for_record(f.id).count(), 1);
+        let u = s.sub_units_of(f.id)[0];
+        let stack = s.resolve_lineage(EntityAnchor::SubUnit(u.id));
+        let v = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert!(v.error_message.is_none(), "{:?}", v.error_message);
+        assert_eq!(
+            v.tree
+                .find_by_path("body.header.horizontal_size")
+                .unwrap()
+                .span
+                .byte_range(),
+            16..18
+        );
+    }
+    assert!(s.frames[1].is_corrupted);
+    assert_eq!(
+        s.presentation().displays_for_record(s.frames[1].id).count(),
+        0
+    );
+    let wrong = create(entry.clone(), HandlerType::Audio);
+    assert!(wrong.frames.iter().all(|f| f.kind == FrameKind::Unit));
+    let mut foreign = entry;
+    let SampleEntry::ProRes { visual, .. } = &mut foreign else {
+        unreachable!()
+    };
+    visual.data_reference_index = 2;
+    let remote = create(foreign, HandlerType::Video);
+    assert_eq!(
+        remote.mp4_descriptions(TrackId(0))[0].status,
+        Mp4DescriptionStatus::NonLocal
+    );
+    assert!(remote.frames.is_empty());
+}
+
+#[test]
+fn returning_from_an_external_eac3_sample_starts_a_fresh_generation() {
+    use mp4_formats::{
+        boxes::{DataEntryUrlBox, DataInformationBox, DataReferenceEntry},
+        header::parse_child_boxes,
+    };
+    // The moov follows mdat. Keep the original local chunk offsets and
+    // move just the second chunk to an external data reference.
+    let mut out = Vec::new();
+    let bytes = Bytes::from_static(include_bytes!("../../decode/tests/audio.mp4"));
+    for mut child in parse_child_boxes(bytes).unwrap() {
+        if child.header.box_type == FourCC::MOOV {
+            let mut movie = MovieBox::decode_exact(child.payload).unwrap();
+            let minf = &mut movie.tracks[2].mdia.minf;
+            let mut refs = DataInformationBox::self_contained();
+            refs.dref
+                .entries
+                .push(DataReferenceEntry::Url(DataEntryUrlBox {
+                    full_header: FullBoxHeader::new(0, 0),
+                    location: "external.m4a".into(),
+                }));
+            minf.dinf = Some(refs);
+            let stbl = &mut minf.stbl;
+            let mut entry = stbl.stsd.entries[0].clone();
+            let SampleEntry::Eac3 { audio, .. } = &mut entry else {
+                panic!("expected ec-3")
+            };
+            audio.data_reference_index = 2;
+            stbl.stsd.entries.push(entry);
+            stbl.stsc.entries = [(1, 1), (2, 2), (3, 1)]
+                .map(|(chunk, slot)| StscEntry {
+                    first_chunk: NonZeroU32::new(chunk).unwrap(),
+                    samples_per_chunk: 1,
+                    sample_description_index: NonZeroU32::new(slot).unwrap(),
+                })
+                .into();
+            child.payload = movie.encode_to_bytes().unwrap();
+        }
+        out.extend(child.encode_to_bytes().unwrap());
+    }
+    let s = analyzer_inputs::Inputs::from_bytes("gap.mp4", out.into(), None).unwrap();
+    let track = TrackId(2);
+    assert_eq!(
+        s.mp4_descriptions(track)[1].status,
+        Mp4DescriptionStatus::NonLocal
+    );
+    let samples: Vec<_> = s
+        .track_frames(track)
+        .iter()
+        .filter(|&&id| s.frame(id).unwrap().kind == FrameKind::Audio)
+        .map(|&id| s.mp4_record(id).unwrap())
+        .collect();
+    assert_eq!(samples.len(), 12);
+    assert_ne!(samples[0].source.generation, samples[1].source.generation);
+    assert_ne!(samples[0].config, samples[1].config);
+    let restarted = samples[1].config.unwrap();
+    assert_eq!(s.frame(restarted).unwrap().kind, FrameKind::Config);
+    assert!(samples[1..].iter().all(|r| r.config == Some(restarted)));
+}
+
+#[test]
+fn enhanced_ac3_configures_from_dec3_and_checks_each_real_sample_in_place() {
+    use analyzer_inputs::Inputs;
+    const FILE: &[u8] = include_bytes!("../../decode/tests/audio.mp4");
+    let open = |bytes| Inputs::from_bytes("audio.mp4", bytes, None).unwrap();
+    let s = open(Bytes::from_static(FILE));
+    let id = TrackId(2);
+    let t = s.track(id).unwrap();
+    let desc = &s.mp4_descriptions(id)[0];
+    assert_eq!(desc.status, Mp4DescriptionStatus::Supported);
+    assert_eq!((t.sample_rate, t.channels), (Some(48000), Some(1)));
+    assert!(s.track_capabilities(id).unwrap().preview_compatible);
+    let items: Vec<_> = s
+        .track_frames(id)
+        .iter()
+        .map(|&id| s.frame(id).unwrap())
+        .collect();
+    assert_eq!(items.len(), 14);
+    let config = items[0];
+    assert_eq!(config.kind, FrameKind::Config);
+    let record = desc.record.clone().unwrap();
+    assert_eq!(config.byte_range, record);
+    assert_eq!(&FILE[record.start - 4..record.start], b"dec3");
+    let mut invalid = FILE.to_vec();
+    invalid[record.start + 2] |= 0xc0; // reserved fscod = 3
+    let invalid = open(invalid.into());
+    assert_eq!(
+        invalid.mp4_descriptions(id)[0].status,
+        Mp4DescriptionStatus::Invalid
+    );
+    let diag = invalid
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "MP4_INVALID_DESCRIPTION")
+        .unwrap();
+    assert!(diag.detail.contains("fscod"), "{}", diag.detail);
+    assert!(!diag.detail.contains("mp4.unsupported_codec"));
+    let mut rate = FILE.to_vec();
+    rate[record.start + 2] |= 0x40; // 44.1 kHz dec3 vs 48 kHz sample entry
+    let rate = open(rate.into());
+    let diag = rate
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "MP4_INVALID_DESCRIPTION")
+        .unwrap();
+    assert!(
+        diag.detail.contains("44100") && diag.detail.contains("48000"),
+        "{}",
+        diag.detail
+    );
+    for f in &items[1..] {
+        assert_eq!(f.kind, FrameKind::Audio);
+        assert!(!f.is_corrupted);
+        let r = s.mp4_record(f.id).unwrap();
+        assert_eq!(r.config, Some(config.id));
+        assert_eq!(r.audible_samples, Some(0..1536));
+        assert_eq!(s.sub_units_of(f.id)[0].byte_range, f.byte_range);
+        let stack = s.resolve_lineage(EntityAnchor::Frame(f.id));
+        let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.error_message, None);
+        assert!(view.tree.nodes.iter().any(|n| n.name() == "bsid"));
+    }
+    let mut corrupt = FILE.to_vec();
+    corrupt[items[1].byte_range.end - 1] ^= 1;
+    let broken = open(corrupt.into());
+    assert!(broken.frame(items[1].id).unwrap().is_corrupted);
+    assert!(!broken.frame(items[2].id).unwrap().is_corrupted);
+    // Change the declared centre-only programme to stereo while retaining
+    // valid sync frames. No other audio track may inherit that description.
+    let mut mismatch = FILE.to_vec();
+    mismatch[record.start + 3] ^= 6;
+    let wrong = open(mismatch.into());
+    assert!(wrong.frame(items[1].id).unwrap().is_corrupted);
+    assert!(
+        wrong
+            .track_frames(TrackId(1))
+            .iter()
+            .all(|&id| !wrong.frame(id).unwrap().is_corrupted)
     );
 }

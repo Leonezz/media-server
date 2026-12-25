@@ -158,6 +158,7 @@ fn method(trace: &PredictionTrace) -> Cow<'static, str> {
     let skip = trace.block.mode == Prediction::Skip;
     match &trace.unit.decision {
         Decision::Pcm => "PCM".into(),
+        Decision::Palette { .. } => t!("mv_palette"),
         Decision::Intra { .. } => t!("mv_intra"),
         Decision::NeighborPrediction { kind, .. } => match kind {
             MotionMethod::Inter => t!("mv_inter"),
@@ -167,7 +168,7 @@ fn method(trace: &PredictionTrace) -> Cow<'static, str> {
             MotionMethod::TemporalDirect if skip => t!("mv_skip_time"),
             MotionMethod::TemporalDirect => t!("mv_direct_time"),
         },
-        Decision::Amvp(_) => "AMVP".into(),
+        Decision::Amvp { .. } => "AMVP".into(),
         Decision::Merge { .. } if skip => t!("mv_skip_merge"),
         Decision::Merge { .. } => t!("mv_merge"),
     }
@@ -180,7 +181,7 @@ fn selected_motion(picture: &PictureReferences, trace: &PredictionTrace) -> Opti
         let slot = ReferenceSlot {
             slice: trace.block.slice_index,
             list,
-            index: usize::from(mv.ref_idx),
+            index: mv.slot(),
         };
         let target = slot.target(picture)?;
         result
@@ -189,8 +190,8 @@ fn selected_motion(picture: &PictureReferences, trace: &PredictionTrace) -> Opti
                 format!(
                     "{} → ({:+}, {:+}) px",
                     vector([mv.dx, mv.dy]),
-                    f32::from(mv.dx) / 4.,
-                    f32::from(mv.dy) / 4.
+                    mv.display_pixels()[0],
+                    mv.display_pixels()[1]
                 ),
             )
             .link = Some(DecisionLink::Pair(slot, target));
@@ -201,6 +202,26 @@ fn selected_motion(picture: &PictureReferences, trace: &PredictionTrace) -> Opti
 fn decision_groups(trace: &PredictionTrace) -> Vec<DecisionGroup> {
     let mut groups = Vec::new();
     match &trace.unit.decision {
+        Decision::Palette {
+            entries,
+            reused,
+            escape,
+            transpose,
+        } => {
+            let mut g = DecisionGroup::new(t!("mv_palette"));
+            g.row(t!("palette_entries"), entries.to_string());
+            g.row(t!("palette_reused"), reused.to_string());
+            let state = |enabled| {
+                if enabled {
+                    t!("filter_enabled")
+                } else {
+                    t!("overview_track_disabled")
+                }
+            };
+            g.row(t!("palette_escape"), state(*escape));
+            g.row(t!("palette_transpose"), state(*transpose));
+            groups.push(g);
+        }
         Decision::Pcm => {
             let mut g = DecisionGroup::new(t!("mv_pcm"));
             g.row(t!("video_prediction"), t!("mv_bypass"));
@@ -235,6 +256,7 @@ fn decision_groups(trace: &PredictionTrace) -> Vec<DecisionGroup> {
             selected,
             candidates,
             suppressed_l1,
+            integer_mv,
         } => {
             let mut g = DecisionGroup::new(t!("mv_candidates"));
             for (i, c) in candidates.iter().enumerate() {
@@ -247,12 +269,23 @@ fn decision_groups(trace: &PredictionTrace) -> Vec<DecisionGroup> {
                 g.row(format!("[{i}] {}", origin(c.origin)), vectors.join(" · "))
                     .selected = *selected == i;
             }
+            for (list, &integer) in integer_mv.iter().enumerate() {
+                if integer && trace.unit.motion[list].is_some() {
+                    g.row(
+                        format!("L{list} · {}", t!("mv_constraint")),
+                        t!("mv_integer_merge"),
+                    );
+                }
+            }
             if *suppressed_l1 {
                 g.row(t!("mv_constraint"), t!("mv_no_l1"));
             }
             groups.push(g);
         }
-        Decision::Amvp(lists) => {
+        Decision::Amvp {
+            lists,
+            suppressed_l1,
+        } => {
             for (list, p) in lists.iter().enumerate() {
                 let Some(p) = p else { continue };
                 let mut g = DecisionGroup::new(t!("mv_predictors", list = list).into_owned());
@@ -265,7 +298,15 @@ fn decision_groups(trace: &PredictionTrace) -> Vec<DecisionGroup> {
                 } else {
                     "".into()
                 };
-                g.row("MVD", format!("({x}, {y}){suffix}"));
+                let label = if p.integer_mv {
+                    t!("mv_integer_mvd")
+                } else {
+                    "MVD".into()
+                };
+                g.row(label, format!("({x}, {y}){suffix}"));
+                if list == 1 && *suppressed_l1 {
+                    g.row(t!("mv_constraint"), t!("mv_no_l1"));
+                }
                 groups.push(g);
             }
         }
@@ -315,13 +356,15 @@ fn collocated_group(picture: &PictureReferences, trace: &PredictionTrace) -> Opt
 fn weights(weighting: Weighting) -> Option<DecisionGroup> {
     match weighting {
         Weighting::Default => None,
-        Weighting::Explicit(lists) => {
+        Weighting::Explicit(_) | Weighting::ExplicitPlane { .. } => {
             let mut g = DecisionGroup::new(t!("mv_explicit"));
-            for (list, planes) in lists.into_iter().enumerate() {
-                let Some(planes) = planes else { continue };
-                for (plane, w) in ["Y", "Cb", "Cr"].into_iter().zip(planes) {
+            for list in 0..2 {
+                for plane in analyzer_playback::reconstruction::Component::ALL {
+                    let Some(w) = weighting.explicit_weight(list, plane) else {
+                        continue;
+                    };
                     g.row(
-                        format!("L{list} · {plane}"),
+                        format!("L{list} · {plane:?}"),
                         t!("mv_weight", weight = w.weight, denominator = w.log2_denom, offset = w.offset : {:+}).into_owned(),
                     );
                 }
@@ -382,4 +425,31 @@ pub fn project_prediction(
         motion: (!motion.rows.is_empty()).then_some(motion),
         groups,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::weights;
+    use analyzer_playback::{
+        prediction::{Weight, Weighting},
+        reconstruction::Component,
+    };
+    #[test]
+    fn independent_weight_appears_only_on_the_plane_and_list_actually_used() {
+        let w = Weight {
+            weight: 5,
+            offset: -2,
+            log2_denom: 2,
+        };
+        let weighting = Weighting::ExplicitPlane {
+            component: Component::Cr,
+            lists: [None, Some(w)],
+        };
+        let group = weights(weighting).unwrap();
+        assert_eq!(group.rows.len(), 1);
+        assert_eq!(group.rows[0].label, "L1 · Cr");
+        assert_eq!(weighting.explicit_weight(1, Component::Cr), Some(w));
+        assert_eq!(weighting.explicit_weight(0, Component::Cr), None);
+        assert_eq!(weighting.explicit_weight(1, Component::Y), None);
+    }
 }

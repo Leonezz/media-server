@@ -4,7 +4,7 @@ use std::{collections::VecDeque, future::pending};
 use client_utils::{http::HttpClientBackend, sink::ClientControl, tap::WireTap};
 use tokio::{sync::mpsc, time};
 use webrtc_formats::sdp_extension::rfc8445::Candidate;
-use yams_diagnostics::{Diagnostic, log_failure, reason};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use super::{
     WebRtcClient, WebRtcControl,
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     engine::WebRtcClientEngine,
-    errors::{WebRtcClientError, WebRtcClientResult},
+    errors::{WebRtcClientError, WebRtcClientResult, WebRtcTimeout},
 };
 
 const MAX_QUEUED_CONTROLS: usize = 32;
@@ -66,7 +66,7 @@ impl<C: Into<WebRtcControl> + Send> Inbox<C> {
                 biased;
                 // Register any Location already available before observing Stop.
                 result = &mut operation => return result.map(Some),
-                _ = &mut timeout => return Err(WebRtcClientError::Timeout("signaling")),
+                _ = &mut timeout => return Err(WebRtcClientError::Timeout(WebRtcTimeout::Signaling)),
                 command = self.receive() => {
                     if command == WebRtcControl::Client(ClientControl::Stop) {
                         return Ok(None);
@@ -174,12 +174,21 @@ impl Request {
             Some(Self::Layer(rid)) => {
                 time::timeout(timeout, client.select_whep_layer(resource, rid.as_deref()))
                     .await
-                    .map_err(|_| WebRtcClientError::Timeout("layer selection"))??;
+                    .ctx(WebRtcTimeout::LayerSelection, |_| {
+                        frame!("whep.select_layer", timeout_ms = timeout.as_millis() as u64)
+                            .with_reason(reason!("client.timeout", phase = "layer_selection"))
+                    })??;
             }
             Some(Self::Restart(body)) => {
                 return time::timeout(timeout, client.exchange_ice_restart_http(resource, body))
                     .await
-                    .map_err(|_| WebRtcClientError::Timeout("ICE restart"))?
+                    .ctx(WebRtcTimeout::IceRestart, |_| {
+                        frame!(
+                            "webrtc.ice_restart",
+                            timeout_ms = timeout.as_millis() as u64
+                        )
+                        .with_reason(reason!("client.timeout", phase = "ice_restart"))
+                    })?
                     .map(Some);
             }
             Some(Self::Trickle(body)) => {

@@ -1,7 +1,7 @@
 //! Manual ICE and DTLS setup for tests that must control individual SRTP packets.
 use tokio::time::Duration;
 
-pub(super) const SAMPLE_OFFER: &str = "\
+pub(super) const WHIP_OFFER: &str = "\
 v=0\r\n\
 o=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n\
 s=-\r\n\
@@ -29,6 +29,9 @@ a=sendonly\r\n\
 a=rtcp-mux\r\n\
 a=rtpmap:111 opus/48000/2\r\n";
 
+pub(super) static WHEP_OFFER: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| WHIP_OFFER.replace("a=sendonly", "a=recvonly"));
+
 pub(super) fn parse_answer_ice_and_port(answer_sdp: &str) -> (String, String, u16) {
     let mut ufrag = None;
     let mut pwd = None;
@@ -53,8 +56,8 @@ pub(super) fn parse_answer_ice_and_port(answer_sdp: &str) -> (String, String, u1
     )
 }
 
-pub(super) fn offer_with_fingerprint(fingerprint: &str) -> String {
-    SAMPLE_OFFER.replace(
+pub(super) fn offer_with_fingerprint(offer: &str, fingerprint: &str) -> String {
+    offer.replace(
         "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99",
         fingerprint,
     )

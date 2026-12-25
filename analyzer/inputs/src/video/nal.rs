@@ -1,11 +1,11 @@
 //! AVC and HEVC share length-delimited access units but retain distinct
 //! parameter-set contexts and independent decoder requirements.
 use super::*;
-use crate::codecs::{avc_format, hevc_format};
+use crate::codecs::avc_format;
 use crate::{
     codecs,
     index::video::NalVideo,
-    ingest::{extract_avcc_ps_subunits, index_nalu, split_length_prefixed_sub_units},
+    ingest::{NaluSample, extract_avcc_ps_subunits, split_length_prefixed_sub_units},
     targets as t, units as u,
 };
 use codec_h264::{
@@ -21,6 +21,7 @@ use wire_codec::{WireDecode, WireInspect, WireInspectWith};
 /// An AVC NAL with exactly the parameter sets in force at its start.
 /// A reconstructed NAL has no contiguous indexed unit to navigate to.
 pub struct AvcUnit<'a> {
+    pub frame_id: crate::FrameId,
     pub unit: Option<SubUnitId>,
     pub bytes: Bytes,
     pub parameters: &'a codec_h264::slice::AvcParameterSets,
@@ -84,6 +85,7 @@ pub fn avc_units(
         .map(|unit| (unit.unit, unit.before, unit.backing.bytes(session)));
     Ok(indexed.chain(assembled).map(move |(unit, start, bytes)| {
         Ok(AvcUnit {
+            frame_id: frame.id,
             unit,
             bytes: bytes?,
             parameters: session.video_parameters(Some(frame.id), start).avc(),
@@ -100,7 +102,7 @@ pub(crate) const NAL_WATCHES: &[&str] = &[
 ];
 pub(super) const AVC: Binding = Binding {
     codec: codecs::AVC,
-    common: VideoCodecCommon::AVC,
+    common: Some(VideoCodecCommon::AVC),
     install: install::<NalVideo>,
     create: create::<Avc>,
     limit: avc_limit,
@@ -167,7 +169,7 @@ pub(super) const AVC: Binding = Binding {
             (width.unwrap_or(0), p.avc()),
         )),
     },
-    contextual: |node, bytes| {
+    contextual: |_, node, bytes| {
         if node.desc != NalUnit::F.body.descriptor() {
             return None;
         }
@@ -186,7 +188,7 @@ pub(super) const AVC: Binding = Binding {
 };
 pub(super) const HEVC: Binding = Binding {
     codec: codecs::HEVC,
-    common: VideoCodecCommon::HEVC,
+    common: Some(VideoCodecCommon::HEVC),
     install: install::<NalVideo>,
     create: create::<Hevc>,
     limit: hevc_limit,
@@ -236,7 +238,7 @@ pub(super) const HEVC: Binding = Binding {
             (width.unwrap_or(0), p.hevc()),
         )),
     },
-    contextual: |node, bytes| {
+    contextual: |_, node, bytes| {
         if node.desc != HevcNalUnit::F.payload.descriptor() {
             return None;
         }
@@ -255,15 +257,7 @@ pub(super) const HEVC: Binding = Binding {
 /// A lossless stream can use a High 4:4:4 Predictive profile with 4:2:0
 /// samples. Use the actual format for both track and picture eligibility.
 pub fn supports_avc_preview_format(sps: &Sps) -> bool {
-    use codec_h264::sps::chroma_format_idc::ChromaFormatIdc;
-
-    sps.frame_mbs_only()
-        && sps.get_bit_depth_luma_minus8().unwrap_or(0) == 0
-        && sps.get_bit_depth_chroma_minus8().unwrap_or(0) == 0
-        && !matches!(
-            sps.get_chroma_format_idc(),
-            Some(ChromaFormatIdc::Chroma422 | ChromaFormatIdc::Chroma444)
-        )
+    sps.supports_reconstruction()
 }
 
 fn avc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
@@ -276,37 +270,47 @@ fn hevc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
     let VideoConfig::Hevc(hevc) = c else {
         return None;
     };
-    let sps = hevc.sps.as_ref()?;
-    (!crate::model::supports_hevc_preview_format(
-        sps.chroma_format_idc.as_u8(),
-        sps.bit_depth_luma.get(),
-        sps.bit_depth_chroma.get(),
-    ))
-    .then(hevc_format)
+    let base = hevc
+        .vps
+        .as_ref()
+        .is_none_or(|v| codec_hevc::slice::BaseLayer::from_vps(v).present());
+    codecs::hevc_limit(base, hevc.sps.as_ref())
 }
 fn index_sample(packet: Packet<'_>, hevc: bool) -> Outcome {
-    let mut damaged = false;
     match packet.framing {
         Framing::Unit if !packet.bytes.is_empty() => {
             let child = SubUnitId(packet.units.len() as u32);
-            let (unit, kind) = index_nalu(child, packet.id, packet.start, &packet.bytes, hevc);
+            let mut sample = NaluSample::default();
+            let (unit, kind) = sample.index(child, packet.id, packet.start, &packet.bytes, hevc);
             packet.units.push(unit);
             packet.children.push(child);
-            return Outcome::new(kind, false);
+            Outcome::new(kind, sample.damaged)
         }
-        Framing::Sample(Some(width)) => split_length_prefixed_sub_units(
-            packet.start,
-            &packet.bytes,
-            width,
-            hevc,
-            packet.id,
-            packet.units,
-            packet.children,
-            &mut damaged,
-        ),
-        Framing::Unit | Framing::Sample(None) => damaged = true,
+        Framing::Sample(Some(width)) => {
+            let sample = split_length_prefixed_sub_units(
+                packet.start,
+                &packet.bytes,
+                width,
+                hevc,
+                packet.id,
+                packet.units,
+                packet.children,
+            );
+            // The source retains its container flags. Only a layer-zero
+            // picture may participate in the reconstructed video timeline.
+            let kind = if !sample.hevc.is_layered() {
+                packet.kind
+            } else if sample.hevc.base_vcl().is_none() {
+                FrameKind::Unit
+            } else if sample.hevc.is_random_access(false) {
+                FrameKind::VideoKey
+            } else {
+                FrameKind::VideoDelta
+            };
+            Outcome::new(kind, sample.damaged)
+        }
+        Framing::Unit | Framing::Sample(None) => Outcome::new(packet.kind, true),
     }
-    Outcome::new(packet.kind, damaged)
 }
 #[derive(Debug, Default)]
 struct Avc;
@@ -330,6 +334,7 @@ impl AccessUnits for Avc {
                 result.dimensions = cfg
                     .primary_sps()
                     .map(|sps| (sps.get_video_width() as u32, sps.get_video_height() as u32));
+                result.preview_limit = avc_limit(&VideoConfig::from(cfg));
             }
             Err(_) => result.damaged = true,
         }
@@ -346,7 +351,15 @@ impl AccessUnits for Hevc {
         packet.append(u::HEVC_DECODER_CONFIG, t::HEVC_HVCC_CONFIG, "hvcC");
         let mut result = Outcome::new(packet.kind, false);
         match HevcDecoderConfigurationRecord::decode_exact(packet.bytes) {
-            Ok(cfg) => result.length_size = Some(cfg.length_size.byte_len()),
+            Ok(cfg) => {
+                result.length_size = Some(cfg.length_size.byte_len());
+                result.preview_limit = match VideoConfig::try_from(cfg) {
+                    Ok(config) => hevc_limit(&config),
+                    Err(_) => Some(TrackCapabilityReason::InvalidDecoderConfig {
+                        code: "invalid_hvcc".into(),
+                    }),
+                };
+            }
             Err(_) => result.damaged = true,
         }
         result

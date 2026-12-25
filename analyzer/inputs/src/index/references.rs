@@ -20,6 +20,17 @@ use imbl::HashMap;
 use std::sync::Arc;
 use yams_diagnostics::Diagnostic;
 
+fn hevc_header(source: &ByteSource, unit: &SubUnit) -> Option<HevcNaluHeader> {
+    let range = &unit.byte_range;
+    if range.len() < HevcNaluHeader::LEN || range.end > source.len() {
+        return None;
+    }
+    let bytes = source
+        .slice_bytes(range.start..range.start + HevcNaluHeader::LEN)
+        .ok()?;
+    HevcNaluHeader::from_bytes([bytes[0], bytes[1]]).ok()
+}
+
 fn marking(value: codec_h264::slice::RefMarking) -> RefMarking {
     use codec_h264::slice::{Mmco as Op, RefMarking as Mark};
     match value {
@@ -88,6 +99,7 @@ impl ReferenceIndex {
     pub(super) fn observe(
         &mut self,
         frame: &MediaFrame,
+        continuation: Option<&MediaFrame>,
         units: &SnapshotVec<SubUnit>,
         source: &ByteSource,
         parameters: Option<&ParameterTimeline>,
@@ -102,6 +114,7 @@ impl ReferenceIndex {
         for unit in frame
             .sub_units
             .iter()
+            .chain(continuation.into_iter().flat_map(|next| &next.sub_units))
             .filter_map(|id| units.get(id.0 as usize))
         {
             let vcl = match unit.kind {
@@ -137,11 +150,7 @@ impl ReferenceIndex {
                     };
                     // Enhancement-layer slices and end markers do not advance
                     // the base-layer DPB. Leave malformed headers to the parser.
-                    let range = &unit.byte_range;
-                    if range.len() >= HevcNaluHeader::LEN
-                        && let Ok(bytes) =
-                            source.slice_bytes(range.start..range.start + HevcNaluHeader::LEN)
-                        && let Ok(header) = HevcNaluHeader::from_bytes([bytes[0], bytes[1]])
+                    if let Some(header) = hevc_header(source, unit)
                         && header.layer_id != HevcLayerId::BASE
                     {
                         continue;
@@ -170,6 +179,11 @@ impl ReferenceIndex {
                 // Each frame is indexed once in decoding order. Multiple slots
                 // and slices can name the same picture, so only append it once.
                 for &candidate in picture.slots().flatten() {
+                    // A second field can read its already reconstructed first
+                    // field. Keep that list slot, without a frame-level cycle.
+                    if candidate == frame.id {
+                        continue;
+                    }
                     let dependents = self.dependents.entry(candidate).or_default();
                     if dependents.last() != Some(&frame.id) {
                         dependents.push(frame.id);
@@ -295,12 +309,15 @@ impl Tracker {
                         SliceReferences {
                             sub_unit_id,
                             slice_type,
+                            colour_plane_id: s.colour_plane_id,
                             dependent: false,
+                            field: field_references(&s, picture.prediction_fields),
                             lists: frame_lists(s.lists),
                         }
                     })
                     .collect();
                 Ok(PictureReferences {
+                    color: picture.video_signal.map(crate::h26x_signal),
                     poc: picture.poc,
                     dpb: DpbTransition::capture(
                         previous,
@@ -345,7 +362,9 @@ impl Tracker {
                         SliceReferences {
                             sub_unit_id,
                             slice_type,
+                            colour_plane_id: None,
                             dependent: s.dependent,
+                            field: None,
                             lists: frame_lists(s.lists),
                         }
                     })
@@ -366,6 +385,7 @@ impl Tracker {
                     })
                     .collect();
                 Ok(PictureReferences {
+                    color: picture.video_signal.map(crate::h26x_signal),
                     poc: picture.poc,
                     dpb: DpbTransition::capture(
                         previous,
@@ -402,8 +422,40 @@ impl Tracker {
     }
 }
 
+fn field_references(
+    slice: &avc::SliceReferences,
+    pocs: [i64; 2],
+) -> Option<Box<crate::FieldReferences>> {
+    use crate::model::SampleRows;
+    let field = slice.field()?;
+    let rows = |p| match p {
+        avc::Parity::Top => SampleRows::TopField,
+        avc::Parity::Bottom => SampleRows::BottomField,
+    };
+    let targets = std::array::from_fn(|list| {
+        (0..slice.lists[list].len())
+            .map(|index| slice.target_field(list, index).map(rows))
+            .collect()
+    });
+    Some(Box::new(crate::FieldReferences {
+        rows: rows(field),
+        poc: pocs[field as usize],
+        targets,
+    }))
+}
+
 fn frame_lists(lists: [Vec<Option<u32>>; 2]) -> [Vec<Option<FrameId>>; 2] {
     lists.map(|list| list.into_iter().map(|id| id.map(FrameId)).collect())
+}
+
+pub(super) fn selected_hevc<'a>(
+    picture: &PictureReferences,
+    sets: impl FnOnce(SubUnitId) -> Option<&'a codec_hevc::slice::HevcParameterSets>,
+) -> Option<codec_hevc::slice::DecoderParameterSets<'a>> {
+    let PictureDetails::ReferenceSet { pps_id, .. } = picture.details else {
+        return None;
+    };
+    sets(picture.slices.first()?.sub_unit_id)?.decoder_parameters(pps_id)
 }
 
 pub trait DecoderParameters {
@@ -412,12 +464,14 @@ pub trait DecoderParameters {
     fn avc_parameter_sets(&self, unit: SubUnitId) -> Option<&codec_h264::slice::AvcParameterSets>;
     fn hevc_parameter_sets(&self, unit: SubUnitId)
     -> Option<&codec_hevc::slice::HevcParameterSets>;
-    fn has_multiple_avc_pictures(&self, id: FrameId) -> bool;
     fn avc_decoder_parameters(&self, id: FrameId) -> Option<&codec_h264::slice::AvcParameterSets>;
     fn hevc_decoder_parameters(
         &self,
         id: FrameId,
     ) -> Option<codec_hevc::slice::DecoderParameterSets<'_>>;
+    /// Whether a decoder can submit the original configuration and complete
+    /// sample without having to distinguish output layers.
+    fn hevc_single_layer_sample(&self, id: FrameId) -> bool;
 }
 
 impl DecoderParameters for AnalysisSession {
@@ -454,38 +508,6 @@ impl DecoderParameters for AnalysisSession {
         }
     }
 
-    /// A successful picture index has already verified every slice identity.
-    /// If the DPB could not be reconstructed, compare only parseable VCL
-    /// headers against the parameter sets active at each NAL. An unsupported
-    /// slice alone does not establish that a second picture is present.
-    fn has_multiple_avc_pictures(&self, id: FrameId) -> bool {
-        if self.picture_references(id).is_some() {
-            return false;
-        }
-        let Some(frame) = self.frame(id) else {
-            return false;
-        };
-        let mut slices = frame.sub_units.iter().filter_map(|&unit| {
-            let unit = self.sub_unit(unit)?;
-            let SubUnitKind::Tagged {
-                schema: crate::units::H264_NALU,
-                code: nal_type,
-            } = unit.kind
-            else {
-                return None;
-            };
-            if !NALUType::from_header_byte(nal_type).is_vcl() {
-                return None;
-            }
-            let params = self.video_parameters(Some(id), unit.byte_range.start);
-            let nal = self.source.slice(unit.byte_range.clone()).ok()?;
-            params.avc().parse_slice(nal).ok().map(|(slice, _)| slice)
-        });
-        slices
-            .next()
-            .is_some_and(|first| slices.any(|next| !first.same_picture(&next)))
-    }
-
     /// Use the parameter snapshot visible at the first coded slice, including
     /// any SPS/PPS preceding it inside the same access unit.
     fn avc_decoder_parameters(&self, id: FrameId) -> Option<&codec_h264::slice::AvcParameterSets> {
@@ -509,12 +531,22 @@ impl DecoderParameters for AnalysisSession {
         &self,
         id: FrameId,
     ) -> Option<codec_hevc::slice::DecoderParameterSets<'_>> {
-        let picture = self.picture_references(id)?;
-        let PictureDetails::ReferenceSet { pps_id, .. } = picture.details else {
-            return None;
+        selected_hevc(self.picture_references(id)?, |unit| {
+            self.hevc_parameter_sets(unit)
+        })
+    }
+
+    fn hevc_single_layer_sample(&self, id: FrameId) -> bool {
+        let Some(frame) = self.frame(id) else {
+            return false;
         };
-        self.hevc_parameter_sets(picture.slices.first()?.sub_unit_id)?
-            .decoder_parameters(pps_id)
+        self.hevc_decoder_parameters(id)
+            .is_some_and(|p| p.single_layer_configuration)
+            && frame.sub_units.iter().all(|&unit| {
+                self.sub_unit(unit)
+                    .and_then(|u| hevc_header(&self.source, u))
+                    .is_some_and(|h| h.layer_id == HevcLayerId::BASE)
+            })
     }
 }
 #[cfg(test)]
@@ -568,7 +600,7 @@ mod tests {
             .parameters(frame.track_id);
         let observe = |units: &SnapshotVec<SubUnit>| {
             let mut index = ReferenceIndex::default();
-            index.observe(&frame, units, &session.source, parameters);
+            index.observe(&frame, None, units, &session.source, parameters);
             assert!(!index.tracks.contains_key(&frame.track_id));
             assert!(index.picture(frame.id).is_none());
             index

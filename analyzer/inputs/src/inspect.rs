@@ -1,5 +1,5 @@
-use crate::index::parameters::ParameterQuery;
 use crate::ingest::flv::FlvSession;
+use crate::{MatroskaSession, SampleFraming, index::parameters::ParameterQuery};
 mod framing;
 mod http;
 pub use analyzer_core::inspect::*;
@@ -67,19 +67,34 @@ impl Inspector for crate::index::SessionIndex {
     }
     fn contextual_unit(
         &self,
+        root: &wire_codec::SyntaxNode,
         node: &wire_codec::SyntaxNode,
         enclosing: &[u8],
     ) -> Option<crate::SubUnitKind> {
-        if let Some(kind) = crate::audio::contextual_unit(node) {
+        if let Some(kind) = crate::audio::contextual_unit(root, node) {
             return Some(kind);
         }
-        self.container_configs.video.contextual(node, enclosing)
+        self.container_configs
+            .video
+            .contextual(root, node, enclosing)
     }
     fn unit(&self, kind: crate::SubUnitKind) -> UnitProfile {
         crate::syntax::unit(self.container_configs.video, kind)
     }
     fn packet_role(&self, session: &AnalysisSession, p: &crate::PacketRecord) -> RecordRole {
         use crate::Movie;
+        if matches!(
+            p.inspect_target,
+            crate::targets::MATROSKA_RECORD | crate::targets::OGG_PAGE
+        ) && let Some(frame) = p.frame_id.and_then(|id| session.frame(id))
+        {
+            return match frame.kind {
+                FrameKind::Config => RecordRole::Configuration,
+                FrameKind::Audio => RecordRole::Audio,
+                FrameKind::VideoKey | FrameKind::VideoDelta => RecordRole::Video,
+                _ => RecordRole::Data,
+            };
+        }
         if matches!(
             session.mp4_box_type(p.id).as_ref(),
             Some(b"ftyp" | b"styp" | b"moov")
@@ -206,6 +221,39 @@ fn inspect_builtin(
         crate::targets::RTSP_RESPONSE => inspect_text_bytes::<RtspResponse>(&slice),
         crate::targets::SDP_SESSION => inspect_text_bytes::<Sdp>(&slice),
         crate::targets::ISOBMFF_BOX => mp4::inspect_box(session, &backing, &slice),
+        crate::targets::OGG_PAGE => {
+            from_report(&slice, ogg_formats::Page::inspect_bytes(slice.clone()))
+        }
+        crate::targets::MATROSKA_RECORD => {
+            let limit = if matches!(&backing, ByteBacking::StreamSlice{layer_range,..} if layer_range.start==0)
+            {
+                matroska_formats::SizeLimit::default()
+            } else {
+                session
+                    .matroska_document()
+                    .map(|d| d.size_limit)
+                    .unwrap_or_default()
+            };
+            from_report(
+                &slice,
+                matroska_formats::Record::inspect_bytes_with(slice.clone(), limit),
+            )
+        }
+        crate::targets::MATROSKA_SAMPLE => {
+            if let Some(f) = media
+                && let Some(binding) = bindings.get(&f.codec)
+            {
+                let width = session.sample_nalu_length_size(f.id);
+                let (tree, error) = (binding.sample)(
+                    slice.clone(),
+                    crate::ingest::matroska::video_framing(&f.codec, &slice, width),
+                    parameters,
+                );
+                (slice.clone(), tree, error)
+            } else {
+                from_report(&slice, Raw::inspect_bytes(slice.clone()))
+            }
+        }
         crate::targets::MP4_SAMPLE => mp4::inspect_sample(session, frame, &slice, parameters),
         crate::targets::HLS_PLAYLIST => inspect_text_bytes::<HlsPlaylist>(&slice),
         crate::targets::DASH_MPD => inspect_text_bytes::<Mpd>(&slice),
@@ -410,7 +458,7 @@ fn inspect_flv_payload(
             } else {
                 (binding.sample)(
                     body,
-                    Framing::Sample(config.nalu_length_size(binding.common)),
+                    Framing::Sample(config.nalu_length_size(binding.common?)),
                     parameters,
                 )
             }

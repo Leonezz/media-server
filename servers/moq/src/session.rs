@@ -14,7 +14,7 @@ use std::{
 
 use observability::ObservabilityHub;
 use quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent};
-use server_utils::auth::AdmissionService;
+use server_utils::{auth::AdmissionService, playback::Playback};
 use stream_center::{
     control::StreamControl, errors::StreamCenterResult, gop::MediaFrame,
     stream_center::StreamCenterHandle,
@@ -76,6 +76,7 @@ impl MoqSessionTask {
         ep_tx: mpsc::Sender<EndpointFeedback>,
         center: StreamCenterHandle,
         auth: AdmissionService,
+        playback: Playback,
         obs_hub: ObservabilityHub,
     ) -> Self {
         Self {
@@ -88,7 +89,7 @@ impl MoqSessionTask {
             control,
             ep_tx,
             obs_hub,
-            bindings: SessionBindings::new(peer_addr, center, auth),
+            bindings: SessionBindings::new(peer_addr, center, auth, playback),
             admissions: binding::Admissions::default(),
             drain_until: None,
         }
@@ -147,7 +148,7 @@ impl MoqSessionTask {
                 }
             };
 
-            let (ingest, egress) = self.bindings.receivers();
+            let (mut ingest, egress) = self.bindings.receivers();
             tokio::select! {
                 _ = async { time::sleep_until(expiry.unwrap()).await }, if expiry.is_some() => {
                     break "grant_expired";
@@ -204,9 +205,13 @@ impl MoqSessionTask {
                         }
                     }
                 }
-                maybe_ctrl = recv_ingest_control(ingest) => {
+                maybe_ctrl = recv_ingest_control(ingest.as_deref_mut()) => {
                     match maybe_ctrl {
-                        Some(StreamControl::RequestKeyFrame) => tracing::debug!(session = %self.bindings.session_id, "MoQ publisher received a keyframe request"),
+                        Some(StreamControl::RequestKeyFrame) => {
+                            if let (Some(ingest), Some(moqt)) = (ingest, self.driver.moqt_mut()) {
+                                ingest.request_keyframe(moqt);
+                            }
+                        }
                         Some(_) => {}
                         None => {
                             break "publication_ended";

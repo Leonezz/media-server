@@ -1,6 +1,6 @@
 //! Host discovery uses the same provider lists as ingestion and capture.
 use analyzer_core::{AnalysisSession, CodecKind, FrameKind, MediaFrame, MediaTrack, TrackKind};
-use analyzer_inputs::{analyzers, codecs, detect};
+use analyzer_inputs::{MatroskaSession, OggSession, analyzers, codecs, detect};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -15,6 +15,9 @@ pub fn codec_name(codec: &CodecKind) -> Option<String> {
 }
 
 pub fn presentation_available(s: &AnalysisSession, t: &MediaTrack) -> bool {
+    // Some providers establish picture identity only for samples that
+    // require it, such as AVC sequences with picture-adaptive fields.
+    let graph = s.presentation();
     t.codec
         .id()
         .zip(s.queries().analyzers())
@@ -24,6 +27,16 @@ pub fn presentation_available(s: &AnalysisSession, t: &MediaTrack) -> bool {
                 .iter()
                 .any(|v| v.kind == analyzer_core::ViewKind::Presentation)
         })
+        || (t.kind == TrackKind::Video
+            && !graph.pictures().is_empty()
+            && s.track_frames(t.id).iter().any(|&id| {
+                graph.actions_for_record(id).any(|action| {
+                    matches!(
+                        action.kind,
+                        analyzer_core::presentation::ActionKind::Reconstruct(_)
+                    )
+                })
+            }))
 }
 
 /// Eligibility is a property of the provider and its input. Only an
@@ -85,7 +98,12 @@ fn provider(kind: TrackKind, codec: &CodecKind, operation: Operation) -> Availab
     }
 }
 
-fn track_status(s: &AnalysisSession, t: &MediaTrack, operation: Operation) -> Availability {
+fn media_status(
+    s: &AnalysisSession,
+    t: &MediaTrack,
+    record: Option<&MediaFrame>,
+    operation: Operation,
+) -> Availability {
     let status = provider(t.kind, &t.codec, operation);
     if status != Availability::Available {
         return status;
@@ -93,11 +111,12 @@ fn track_status(s: &AnalysisSession, t: &MediaTrack, operation: Operation) -> Av
     if s.indexed_samples(t.id) == 0 {
         return Availability::MissingPrerequisite;
     }
-    if t.container_info
-        .as_ref()
-        .is_some_and(|info| match operation {
-            Operation::Decode => !info.capabilities.preview_compatible,
-            Operation::DeepSyntax => !info.capabilities.syntax_inspectable,
+    if s.track_capabilities(t.id)
+        .is_some_and(|capabilities| match operation {
+            Operation::Decode => !record.map_or(capabilities.preview_compatible, |frame| {
+                analyzer_inputs::record_preview_compatible(s, frame)
+            }),
+            Operation::DeepSyntax => !capabilities.syntax_inspectable,
         })
     {
         return Availability::UnsupportedConfiguration;
@@ -112,14 +131,46 @@ fn record_status(s: &AnalysisSession, frame: &MediaFrame, operation: Operation) 
     ) {
         return Availability::NotApplicable;
     }
+    let frame = match s.presentation().continuation_of(frame) {
+        Some(_) if operation == Operation::Decode => return Availability::NotApplicable,
+        Some(owner) => match s.frame(owner) {
+            Some(first) => first,
+            None => return Availability::MissingPrerequisite,
+        },
+        None => frame,
+    };
     let Some(track) = s.track(frame.track_id) else {
         return Availability::MissingPrerequisite;
     };
-    let status = track_status(s, track, operation);
-    if status != Availability::Available || frame.codec == track.codec {
-        return status;
+    let status = media_status(s, track, Some(frame), operation);
+    let status = if status == Availability::Available && frame.codec != track.codec {
+        provider(track.kind, &frame.codec, operation)
+    } else {
+        status
+    };
+    #[cfg(feature = "deep-analysis")]
+    if status == Availability::Available
+        && let Some(check) = frame
+            .codec
+            .id()
+            .and_then(|id| analyzer_decode::playback().video_provider(id))
+            .and_then(|provider| provider.accepts_configuration)
+        && !check(s, frame)
+    {
+        use analyzer_core::presentation::{ActionKind, MissingDependency};
+        if s.presentation().actions_for_record(frame.id).any(|a| {
+            matches!(
+                a.kind,
+                ActionKind::Unresolved(
+                    MissingDependency::MissingPayload | MissingDependency::UnpairedField
+                )
+            )
+        }) {
+            return Availability::MissingPrerequisite;
+        }
+        return Availability::UnsupportedConfiguration;
     }
-    provider(track.kind, &frame.codec, operation)
+    status
 }
 
 pub fn decode_status(s: &AnalysisSession, frame: &MediaFrame) -> Availability {
@@ -136,8 +187,25 @@ pub fn track_row(s: &AnalysisSession, t: &MediaTrack, verbose: bool) -> Value {
     if verbose {
         row["gop"] = json!(s.track_gop_stats(t.id));
         row["init_packet"] = json!(t.init_packet);
+        if let Some(c) = s.track_capabilities(t.id) {
+            row["capabilities"] = json!(c);
+        }
+        if let Some(stream) = s.ogg_stream(t.id) {
+            row["ogg"] = json!({
+                "serial":stream.serial, "link":stream.link, "codec":stream.codec,
+                "bos_page":stream.beginning, "eos_page":stream.end
+            });
+        }
+        if let Some(detail) = s.matroska_track(t.id) {
+            row["matroska"] = json!({
+                "number":detail.number,"uid":detail.uid,"track_type":detail.track_type,
+                "codec_id":detail.codec_id,"language":detail.language,"name":detail.name,
+                "codec_delay_ns":detail.codec_delay_ns,"seek_pre_roll_ns":detail.seek_pre_roll_ns,
+                "content_encodings":detail.content_encodings.is_some(),
+                "track_entry_packet":s.matroska_track_packet(t.id)
+            });
+        }
         if let Some(info) = &t.container_info {
-            row["capabilities"] = json!(info.capabilities);
             row["encrypted"] = info.encrypted.into();
             row["declared_samples"] = info.declared_sample_count.into();
         }
@@ -194,6 +262,12 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                 for op in ["blocks", "motion", "verified_references", "trace"] {
                     probes[op] = json!(Availability::NotImplemented);
                 }
+            }
+            VideoProbes::Intra => {
+                for op in ["motion", "verified_references"] {
+                    probes[op] = json!(Availability::NotApplicable);
+                }
+                probes["max_trace_depth"] = 0.into();
             }
             VideoProbes::MotionGrid => {
                 probes["motion_model"] = "reference_lists".into();
@@ -268,6 +342,9 @@ fn record_capabilities(s: &AnalysisSession, f: &MediaFrame) -> Value {
         }
         record["contextual_candidates"] = json!(candidates);
     }
+    if let Some(owner) = s.presentation().continuation_of(f) {
+        record["continuation_of"] = json!(owner);
+    }
     record["has_candidate_lists"] = s.picture_references(f.id).is_some().into();
     record
 }
@@ -325,8 +402,8 @@ pub fn capabilities(
             .filter(|t| selected.is_none_or(|id| id == t.id.0) && matches_codec(&t.codec, codec))
         {
             let mut row = track_row(s, t, true);
-            row["decode"] = json!(track_status(s, t, Operation::Decode));
-            row["deep_syntax"] = json!(track_status(s, t, Operation::DeepSyntax));
+            row["decode"] = json!(media_status(s, t, None, Operation::Decode));
+            row["deep_syntax"] = json!(media_status(s, t, None, Operation::DeepSyntax));
             tracks.push(row);
         }
         if tracks.is_empty() && codec.is_some() {

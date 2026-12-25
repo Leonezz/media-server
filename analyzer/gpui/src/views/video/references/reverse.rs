@@ -49,7 +49,11 @@ pub(super) fn readout(
             coverage = counts(coverage)
         ));
         if used && let Some(hits) = edge.and_then(|e| e.overlap) {
-            label.push_str(&format!(" · ≈{hits} px"));
+            if coverage.samples == analyzer_app::ReferenceSamples::AllColourPlanes {
+                label.push_str(&t!("ref_overlap_planes", count = hits));
+            } else {
+                label.push_str(&format!(" · ≈{hits} px"));
+            }
             hint.push_str(&t!("ref_overlap", count = hits));
         }
     } else {

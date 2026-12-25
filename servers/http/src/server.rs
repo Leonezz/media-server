@@ -19,11 +19,11 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use ice_formats::IceServerConfig;
 use observability::ObservabilityHub;
-use server_utils::auth::AdmissionService;
+use server_utils::{auth::AdmissionService, playback::Playback};
 use stream_center::stream_center::StreamCenterHandle;
 
 use crate::{
-    config::{DynamicCertHashesGetter, ServerProtocolsInfo},
+    config::{DynamicCertHashesGetter, RelayManagement, ServerProtocolsInfo},
     errors::{HttpServerError, HttpServerResult},
     routes,
     sessions::{
@@ -36,6 +36,8 @@ use crate::{
 pub struct HttpServerContext {
     pub protocols_info: watch::Receiver<ServerProtocolsInfo>,
     pub moq_cert_hashes_getter: Option<DynamicCertHashesGetter>,
+    pub relays: Option<Arc<dyn RelayManagement>>,
+    pub playback: Playback,
     pub stream_center: StreamCenterHandle,
     pub signaling: Option<webrtc_signaling::WebRtcSignaling>,
     pub observability: ObservabilityHub,
@@ -94,7 +96,9 @@ async fn limit_request(
     let lane = match (req.method(), route) {
         (&Method::GET, "/debug/pprof/profile") => capacity.profile,
         (&Method::DELETE, "/webrtc/v1/resource/{session_id}/layer") => capacity.control,
-        (&Method::DELETE, "/webrtc/v1/resource/{session_id}") => capacity.delete,
+        (&Method::DELETE, "/webrtc/v1/resource/{session_id}" | "/rest/v1/relays/{id}")
+        | (&Method::POST, "/rest/v1/relays/{id}/stop") => capacity.delete,
+        (&Method::POST, "/rest/v1/relays" | "/rest/v1/relays/{id}/start") => capacity.control,
         (&Method::POST, "/webrtc/v1/whep/{app}/{stream}" | "/webrtc/v1/whip/{app}/{stream}") => {
             capacity.opens
         }
@@ -117,6 +121,12 @@ async fn limit_request(
         let decision = (route.starts_with("/webrtc/v1/resource/")
             && matches!(*req.method(), Method::PATCH | Method::DELETE))
         .then(webrtc_signaling::MutationDecision::default);
+        let relay = (route.starts_with("/rest/v1/relays")
+            && matches!(*req.method(), Method::POST | Method::DELETE))
+        .then(routes::relays::Dispatch::default);
+        if let Some(relay) = &relay {
+            req.extensions_mut().insert(relay.clone());
+        }
         if let Some(decision) = &decision {
             req.extensions_mut().insert(decision.clone());
         }
@@ -126,6 +136,9 @@ async fn limit_request(
             biased;
             _ = stop.cancelled() => {
                 use axum::response::IntoResponse;
+                if relay.is_some_and(|relay| relay.submitted()) {
+                    return Ok(routes::relays::unknown_response());
+                }
                 if let Some(decision) = decision {
                     let outcome = decision.abandon();
                     if matches!(outcome, webrtc_signaling::WebRtcSignalingError::OutcomeUnknown) {
@@ -236,6 +249,8 @@ impl HttpServer {
             context: HttpServerContext {
                 protocols_info: watch::channel(protocols_info).1,
                 moq_cert_hashes_getter: None,
+                relays: None,
+                playback: Default::default(),
                 stream_center,
                 signaling,
                 observability: ObservabilityHub::noop(),
@@ -292,6 +307,16 @@ impl HttpServer {
         self
     }
 
+    pub fn with_playback(mut self, playback: Playback) -> Self {
+        self.context.playback = playback;
+        self
+    }
+
+    pub fn with_relay_management(mut self, relays: Arc<dyn RelayManagement>) -> Self {
+        self.context.relays = Some(relays);
+        self
+    }
+
     pub fn build_router(context: HttpServerContext) -> axum::Router {
         Self::router_with_capacity(context, Capacity::new(16, 512))
     }
@@ -319,6 +344,16 @@ impl HttpServer {
                 "/debug/pprof/profile",
                 get(routes::observability::serve_cpu_profile),
             )
+            .route(
+                "/rest/v1/relays",
+                get(routes::relays::read).post(routes::relays::write),
+            )
+            .route(
+                "/rest/v1/relays/{id}",
+                get(routes::relays::read).delete(routes::relays::write),
+            )
+            .route("/rest/v1/relays/{id}/start", post(routes::relays::write))
+            .route("/rest/v1/relays/{id}/stop", post(routes::relays::write))
             .route("/rest/v1/streams", get(routes::observability::list_streams))
             .route(
                 "/rest/v1/streams/{app}/{stream}",
@@ -680,6 +715,7 @@ mod tests {
             ("POST", "/webrtc/v1/whep/live/x", 404),
             ("OPTIONS", "/webrtc/v1/whip/live/x", 404),
             ("GET", "/rest/v1/events", 403),
+            ("GET", "/rest/v1/relays", 403),
             ("GET", "/rest/v1/events/stream", 403),
             ("GET", "/metrics", 403),
             ("GET", "/debug/pprof/profile", 403),
@@ -1057,6 +1093,8 @@ mod tests {
         let ctx = HttpServerContext {
             protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
             moq_cert_hashes_getter: None,
+            relays: None,
+            playback: Default::default(),
             stream_center: handle.clone(),
             signaling: None,
             observability: ObservabilityHub::noop(),

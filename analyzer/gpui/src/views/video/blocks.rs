@@ -8,7 +8,7 @@ use analyzer_app::{AppCommand, PredictionStats, StageDataKind, project_video_blo
 use analyzer_core::EntityAnchor;
 use analyzer_playback::{
     DecodedVideoFrame, GridSampling,
-    model::{BlockRect, MotionVector, Prediction, VideoBlock},
+    model::{BlockRect, MotionVector, Prediction, SampleRows, VideoBlock},
 };
 use gpui::{
     Anchor, AnyElement, App, BorderStyle, Bounds, ContentMask, Corners, Hsla, InteractiveElement,
@@ -146,7 +146,7 @@ impl Band {
             BlockOverlay::References => {
                 // A zero vector is still a real reference. Missing vectors on
                 // an inter cell cannot prove that no reference was used.
-                let intra = matches!(mode, Prediction::Intra | Prediction::Pcm);
+                let intra = mode.is_intra();
                 Some(match (intra, motion) {
                     (true, [None, None]) => Self::NoRef,
                     (false, [Some(_), None]) => Self::L0,
@@ -170,6 +170,7 @@ impl Band {
                 Self::Mode(Prediction::Skip),
                 Self::Mode(Prediction::Direct),
                 Self::Mode(Prediction::Pcm),
+                Self::Mode(Prediction::Palette),
             ],
             _ => &[],
         }
@@ -187,6 +188,7 @@ impl Band {
             Self::Mode(Prediction::Skip) => ("Skip".into(), colors::warning()),
             Self::Mode(Prediction::Direct) => ("Direct".into(), colors::escape()),
             Self::Mode(Prediction::Pcm) => ("PCM".into(), colors::text_muted()),
+            Self::Mode(Prediction::Palette) => (t!("mv_palette"), colors::config()),
         }
     }
 
@@ -203,6 +205,7 @@ impl Band {
             Self::Mode(Prediction::Skip) => stats.skip,
             Self::Mode(Prediction::Direct) => stats.direct,
             Self::Mode(Prediction::Pcm) => stats.pcm,
+            Self::Mode(Prediction::Palette) => stats.palette,
         }
     }
 }
@@ -226,8 +229,8 @@ fn block_color(overlay: BlockOverlay, block: VideoBlock, depth: u8) -> Option<Hs
 }
 
 pub(super) fn motion_delta(mv: MotionVector, scale: f32) -> Point<Pixels> {
-    let offset = |n: i16| px(f32::from(n) * 0.25 * scale);
-    point(offset(mv.dx), offset(mv.dy))
+    let [x, y] = mv.display_pixels();
+    point(px(x * scale), px(y * scale))
 }
 
 pub(super) fn arrow(window: &mut Window, start: Point<Pixels>, delta: Point<Pixels>, color: Hsla) {
@@ -301,18 +304,31 @@ fn paint_motion_field(
     let crop = map.picture_geometry().crop;
     for y in motion_samples(area.y, area.height, crop.height, step) {
         for x in motion_samples(area.x, area.width, crop.width, step) {
-            let (Some(cell), Some(at)) = (map.prediction_at(x, y), image.pixel_center((x, y)))
-            else {
+            let Some(cell) = map.prediction_at(x, y) else {
                 continue;
             };
-            for (list, mv) in cell.motion.into_iter().enumerate() {
-                if let Some(mv) = mv {
-                    arrow(
-                        window,
-                        at,
-                        motion_delta(mv, image.scale),
-                        motion_color(list),
-                    );
+            let second = (cell.rows != SampleRows::Frame).then_some(y ^ 1);
+            for line in [Some(y), second].into_iter().flatten() {
+                let Some(at) = image.pixel_center((x, line)) else {
+                    continue;
+                };
+                let mv = if line == y {
+                    cell.motion
+                } else {
+                    let Some(other) = map.prediction_at(x, line) else {
+                        continue;
+                    };
+                    other.motion
+                };
+                for (list, motion) in mv.into_iter().enumerate() {
+                    if let Some(motion) = motion {
+                        arrow(
+                            window,
+                            at,
+                            motion_delta(motion, image.scale),
+                            motion_color(list),
+                        );
+                    }
                 }
             }
         }
@@ -323,6 +339,11 @@ fn dense(area: BlockRect, step: u32) -> bool {
     // Either viewport edge can cut through a cell in a cropped or panned image.
     let count = |n: u32| u64::from(n.saturating_sub(1).div_ceil(step)) + 1;
     count(area.width) * count(area.height) > 8_192
+}
+
+fn dense_grid(area: BlockRect, step: u32, fields: bool) -> bool {
+    dense(area, step)
+        || (fields && u64::from(area.width.div_ceil(step) + 1) * u64::from(area.height) > 8192)
 }
 
 fn overview_size(w: u32, h: u32, step: u32) -> (u32, u32) {
@@ -343,8 +364,8 @@ pub(super) fn overview(
     }
     let map = frame.blocks.as_ref()?.motion_grid()?;
     let step = sample_step(video.blocks, map.sampling());
-    let (w, h) = (frame.width, frame.height);
-    if !dense(video.visible_pixels()?, step) {
+    let (w, h) = (frame.width(), frame.height());
+    if !dense_grid(video.visible_pixels()?, step, map.interleaved_fields()) {
         return None;
     }
     let (cols, rows) = overview_size(w, h, step);
@@ -355,24 +376,31 @@ pub(super) fn overview(
         };
         RgbaImage::from_fn(cols, rows, |x, y| {
             let (x, y) = (center(x, cols, w), center(y, rows, h));
-            let color = if video.blocks == BlockOverlay::Qp {
-                map.at(x, y)
-                    .and_then(|b| block_color(video.blocks, b, frame.source_bit_depth))
-            } else {
-                map.prediction_at(x, y)
-                    .and_then(|c| Band::at(video.blocks, c.mode, c.motion))
-                    .map(|band| band.swatch().1)
+            let sample = |line| {
+                let (rows, color) = if video.blocks == BlockOverlay::Qp {
+                    let b = map.at(x, line)?;
+                    (
+                        b.evidence.rows,
+                        block_color(video.blocks, b, frame.source_bit_depth())?,
+                    )
+                } else {
+                    let c = map.prediction_at(x, line)?;
+                    (c.rows, Band::at(video.blocks, c.mode, c.motion)?.swatch().1)
+                };
+                let c = tint(video.blocks, color).to_rgb();
+                Some((rows, [c.b, c.g, c.r, c.a]))
             };
-            let Some(color) = color else {
+            let Some((rows, mut color)) = sample(y) else {
                 return Rgba([0; 4]);
             };
-            let color = tint(video.blocks, color).to_rgb();
-            Rgba([
-                (color.b * 255.) as u8,
-                (color.g * 255.) as u8,
-                (color.r * 255.) as u8,
-                (color.a * 255.) as u8,
-            ])
+            // A zoomed-out tile represents both fields. Preserve both
+            // contributions even when every tile centre is on an even line.
+            if rows != SampleRows::Frame
+                && let Some((_, other)) = sample(y ^ 1)
+            {
+                color = std::array::from_fn(|i| (color[i] + other[i]) * 0.5);
+            }
+            Rgba(color.map(|v| (v * 255.) as u8))
         })
     })
 }
@@ -399,6 +427,31 @@ fn region_step(area: BlockRect, scale: f32) -> u32 {
     let visual = (5. / scale.max(0.001)).ceil() as u32;
     let budget = area.width.max(area.height).div_ceil(256);
     visual.max(budget).max(4).next_power_of_two()
+}
+
+/// Field partitions are one visible row high. At a scale where a row
+/// can carry an outline, visit both parities and spend the remaining
+/// sampling budget horizontally. Never outline the intervening field.
+fn grid_steps(area: BlockRect, scale: f32, fields: bool) -> Option<(u32, u32)> {
+    if !fields {
+        let step = region_step(area, scale);
+        return Some((step, step));
+    }
+    if scale < 3. || area.height == 0 {
+        return None;
+    }
+    // region_samples includes the clipped right edge even when it
+    // misses the sampling lattice. Reserve one visit per row for it.
+    let columns = (256u32 * 256 / area.height).checked_sub(1)?;
+    if columns == 0 {
+        return None;
+    }
+    let step = area
+        .width
+        .div_ceil(columns)
+        .max(4)
+        .checked_next_power_of_two()?;
+    Some((step, 1))
 }
 
 /// Visit both clipped edges of the viewport. The previous sample lets a
@@ -451,14 +504,16 @@ fn paint_regions(
                 }
             }
         }
-        if video.blocks == BlockOverlay::Grid {
-            let step = region_step(area, image.scale);
-            for (top, y) in region_samples(area.y, area.height, step) {
-                for (left, x) in region_samples(area.x, area.width, step) {
+        if video.blocks == BlockOverlay::Grid
+            && let Some((sx, sy)) = grid_steps(area, image.scale, probe.interleaved_fields())
+        {
+            for (top, y) in region_samples(area.y, area.height, sy) {
+                for (left, x) in region_samples(area.x, area.width, sx) {
                     let draw = |window: &mut Window, rect: BlockRect, color: Hsla| {
                         if rect.x.max(area.x) >= left
                             && rect.y.max(area.y) >= top
-                            && rect.width.min(rect.height) >= step
+                            && rect.width >= sx
+                            && rect.height >= sy
                         {
                             window.paint_quad(outline(
                                 image.block_bounds(rect),
@@ -513,6 +568,62 @@ fn paint_regions(
     });
 }
 
+/// At a readable zoom, outline only the selected field's display rows.
+pub(super) fn outline_grid(
+    window: &mut Window,
+    image: &VideoGeometry,
+    area: BlockRect,
+    rows: SampleRows,
+    color: Hsla,
+    style: BorderStyle,
+) {
+    if rows == SampleRows::Frame || image.scale * window.scale_factor() < 2. {
+        window.paint_quad(outline(image.block_bounds(area), color, style));
+    } else {
+        for y in (area.y..area.y + area.height).step_by(rows.step() as usize) {
+            window.paint_quad(outline(
+                image.block_bounds(BlockRect {
+                    y,
+                    height: 1,
+                    ..area
+                }),
+                color,
+                style,
+            ));
+        }
+    }
+}
+
+// Draw only the parts of this line that start a new coding region.
+// Adjacent columns may have different vertical sampling. A crop can
+// cut through either edge of the first or last visible region.
+fn horizontal_runs(
+    span: std::ops::Range<u32>,
+    mut block: impl FnMut(u32) -> Option<(u32, bool)>,
+    mut draw: impl FnMut(u32, u32),
+) {
+    let mut x = span.start;
+    let mut run = None;
+    while x < span.end {
+        let Some((end, starts)) = block(x) else {
+            return;
+        };
+        let end = end.min(span.end);
+        if end <= x {
+            return;
+        }
+        if starts && run.is_none() {
+            run = Some(x);
+        }
+        if (!starts || end == span.end)
+            && let Some(left) = run.take()
+        {
+            draw(left, if starts { end } else { x });
+        }
+        x = end;
+    }
+}
+
 pub(super) fn paint(
     window: &mut Window,
     bounds: Bounds<Pixels>,
@@ -550,11 +661,14 @@ pub(super) fn paint(
         if video.blocks == BlockOverlay::Motion {
             paint_motion_field(window, image, map, area);
             if let Some((block, center)) = probe {
-                window.paint_quad(outline(
-                    image.block_bounds(block.cell),
+                outline_grid(
+                    window,
+                    image,
+                    block.cell,
+                    block.evidence.rows,
                     colors::warning(),
                     BorderStyle::Solid,
-                ));
+                );
                 for (list, mv) in block.motion.iter().enumerate() {
                     if let Some(mv) = mv {
                         arrow(
@@ -569,7 +683,7 @@ pub(super) fn paint(
             return;
         }
         let step = sample_step(video.blocks, sampling);
-        let detail = if dense(area, step) {
+        let detail = if dense_grid(area, step, grid.interleaved_fields()) {
             if let Some(texture) = overview {
                 let _ = window.paint_image(
                     image.bounds,
@@ -599,11 +713,23 @@ pub(super) fn paint(
                     // A single MB or CU can select several reference lists.
                     // Keep the actual CU edges independent of the color grid.
                     let tile = if step == 4 { block.cell } else { block.unit };
-                    if (y == rect.y || y == tile.y)
+                    let field = block.evidence.rows != SampleRows::Frame;
+                    if (field || y == rect.y || y == tile.y)
                         && let Some(color) = block_color(video.blocks, block, depth)
                     {
-                        window
-                            .paint_quad(fill(image.block_bounds(tile), tint(video.blocks, color)));
+                        let stripe = if field {
+                            BlockRect {
+                                y,
+                                height: 1,
+                                ..tile
+                            }
+                        } else {
+                            tile
+                        };
+                        window.paint_quad(fill(
+                            image.block_bounds(stripe),
+                            tint(video.blocks, color),
+                        ));
                     }
                     if (x == rect.x || x == block.unit.x) && (y == rect.y || y == block.unit.y) {
                         let quad = image.block_bounds(block.unit);
@@ -614,7 +740,7 @@ pub(super) fn paint(
                         }
                     }
                     x = tile.x + tile.width;
-                    next_y = next_y.min(tile.y + tile.height);
+                    next_y = next_y.min(if field { y + 1 } else { tile.y + tile.height });
                 }
                 y = next_y;
             }
@@ -629,6 +755,7 @@ pub(super) fn paint(
         // Draw shared CTU or macroblock edges just once, including when a crop cuts through
         // the first column or row. The content mask clips any panned edges.
         if first.grid_size as f32 * image.scale >= 4. {
+            let interleaved = grid.interleaved_fields();
             let mut grid = PathBuilder::stroke(px(1.));
             for x in (first.grid.x + first.grid.width..area.x + area.width)
                 .step_by(first.grid_size as usize)
@@ -637,12 +764,29 @@ pub(super) fn paint(
                 grid.move_to(point(edge, clip.top()));
                 grid.line_to(point(edge, clip.bottom()));
             }
-            for y in (first.grid.y + first.grid.height..area.y + area.height)
-                .step_by(first.grid_size as usize)
-            {
+            let crop = map.picture_geometry().crop;
+            let n = first.grid_size;
+            let start = area.y + n - (area.y + crop.y) % n;
+            for y in (start..area.y + area.height).step_by(n as usize) {
                 let edge = image.bounds.top() + px(y as f32 * image.scale);
-                grid.move_to(point(clip.left(), edge));
-                grid.line_to(point(clip.right(), edge));
+                if !interleaved {
+                    grid.move_to(point(clip.left(), edge));
+                    grid.line_to(point(clip.right(), edge));
+                    continue;
+                }
+                horizontal_runs(
+                    area.x..area.x + area.width,
+                    |x| {
+                        let b = map.at(x, y)?;
+                        Some((b.grid.x + b.grid.width, b.grid.y == y))
+                    },
+                    |from, to| {
+                        let at =
+                            |x: u32| point(image.bounds.left() + px(x as f32 * image.scale), edge);
+                        grid.move_to(at(from));
+                        grid.line_to(at(to));
+                    },
+                );
             }
             if let Ok(path) = grid.build() {
                 let color = if video.blocks != BlockOverlay::Grid {
@@ -661,17 +805,27 @@ pub(super) fn paint(
                     BorderStyle::Solid,
                 ));
             }
-            window.paint_quad(outline(
-                image.block_bounds(block.unit),
+            outline_grid(
+                window,
+                image,
+                block.unit,
+                block.evidence.rows,
                 colors::warning(),
                 BorderStyle::Solid,
-            ));
+            );
             // The dashed box marks the queried 4×4 cell. Its edges can
             // lie inside a prediction or transform unit.
             let quad = image.block_bounds(block.cell);
             let threshold = px(14. / window.scale_factor());
             if quad.size.width >= threshold && quad.size.height >= threshold {
-                window.paint_quad(outline(quad, colors::text_primary(), BorderStyle::Dashed));
+                outline_grid(
+                    window,
+                    image,
+                    block.cell,
+                    block.evidence.rows,
+                    colors::text_primary(),
+                    BorderStyle::Dashed,
+                );
             }
             for (list, mv) in block.motion.iter().enumerate() {
                 if let Some(mv) = mv {
@@ -944,9 +1098,12 @@ pub(super) fn readout(
         };
         if video.blocks == BlockOverlay::Qp {
             row = row.child("QP");
-            let low = -6 * frame.source_bit_depth.saturating_sub(8).min(8) as i8;
+            let low = -6 * frame.source_bit_depth().saturating_sub(8).min(8) as i8;
             for qp in [low, 12, 24, 36, 51] {
-                row = row.child(swatch(qp.to_string(), qp_color(qp, frame.source_bit_depth)));
+                row = row.child(swatch(
+                    qp.to_string(),
+                    qp_color(qp, frame.source_bit_depth()),
+                ));
             }
         }
         if video.blocks == BlockOverlay::Motion {
@@ -1003,7 +1160,7 @@ pub(super) fn readout(
         let Some(motion) = motion else {
             if let Some(mv) = block.motion[list] {
                 row =
-                    row.child(t!("video_unresolved", list = list, index = mv.ref_idx).into_owned());
+                    row.child(t!("video_unresolved", list = list, index = mv.slot()).into_owned());
             }
             continue;
         };
@@ -1040,11 +1197,12 @@ mod tests {
     #[test]
     fn both_distributions_cover_the_picture_without_double_counting_lists() {
         let stats = PredictionStats {
-            cells: 10,
+            cells: 11,
             intra: 2,
             skip: 3,
             direct: 1,
             pcm: 1,
+            palette: 1,
             inter: 3,
             l0_only: 3,
             l1_only: 2,
@@ -1061,11 +1219,37 @@ mod tests {
             );
         }
         assert_eq!(Band::Both.cells(stats), 2);
-        assert_eq!(Band::NoRef.cells(stats), 3);
+        assert_eq!(Band::NoRef.cells(stats), 4);
+        assert_eq!(Band::Mode(Prediction::Palette).cells(stats), 1);
         assert_eq!(
             distribution_summary(BlockOverlay::Motion, stats),
             t!("video_all_static", count = 7)
         );
+    }
+
+    #[test]
+    fn field_grid_preserves_both_parities_and_clipped_rows_without_a_full_image_scan() {
+        let area = BlockRect {
+            x: 17,
+            y: 9,
+            width: 603,
+            height: 359,
+        };
+        let (sx, sy) = grid_steps(area, 4., true).unwrap();
+        assert_eq!((sx, sy), (4, 1));
+        let rows = region_samples(area.y, area.height, sy);
+        assert!(rows.eq((9..368).map(|y| (y, y))));
+        assert_eq!(grid_steps(area, 1., true), None);
+        assert_eq!(grid_steps(area, 4., false), Some((4, 4)));
+        let large = BlockRect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        };
+        let (sx, sy) = grid_steps(large, 3., true).unwrap();
+        assert_eq!(sy, 1);
+        assert!(region_samples(0, large.width, sx).count() * large.height as usize <= 65_536);
     }
 
     #[test]
@@ -1091,6 +1275,17 @@ mod tests {
             assert_eq!(next, start + length);
         }
         assert_eq!(region_samples(0, 0, step).count(), 0);
+    }
+
+    #[test]
+    fn horizontal_runs_stop_at_columns_with_no_boundary_on_this_line() {
+        let mut lines = Vec::new();
+        horizontal_runs(
+            5..73,
+            |x| Some(((x / 16 + 1) * 16, x / 16 != 2)),
+            |a, b| lines.push((a, b)),
+        );
+        assert_eq!(lines, [(5, 32), (48, 73)]);
     }
 
     #[test]
@@ -1216,6 +1411,7 @@ mod tests {
     #[test]
     fn reference_colors_use_real_slots_even_at_zero_motion() {
         let mv = Some(MotionVector {
+            field: None,
             dx: 0,
             dy: 0,
             ref_idx: 1,
@@ -1227,6 +1423,7 @@ mod tests {
         assert_eq!(band(Prediction::Direct, [None, None]), Band::Unknown);
         assert_eq!(band(Prediction::Intra, [None, None]), Band::NoRef);
         assert_eq!(band(Prediction::Pcm, [None, None]), Band::NoRef);
+        assert_eq!(band(Prediction::Palette, [None, None]), Band::NoRef);
         assert_eq!(band(Prediction::Intra, [mv, None]), Band::Unknown);
         for mode in [BlockOverlay::References, BlockOverlay::Prediction] {
             for (i, band) in Band::legend(mode).iter().enumerate() {
@@ -1270,7 +1467,7 @@ mod tests {
                 let sampled = Band::at(overlay, cell.mode, cell.motion).unwrap();
                 assert_eq!(sampled, band);
                 assert_eq!(
-                    block_color(overlay, block, frame.source_bit_depth),
+                    block_color(overlay, block, frame.source_bit_depth()),
                     Some(sampled.swatch().1)
                 );
             }
@@ -1280,6 +1477,7 @@ mod tests {
     #[test]
     fn quarter_sample_displacements_follow_source_zoom() {
         let mv = MotionVector {
+            field: None,
             dx: -3,
             dy: 10,
             ref_idx: 1,

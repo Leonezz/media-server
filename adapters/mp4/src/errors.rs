@@ -60,6 +60,11 @@ pub enum Mp4AdapterError {
     #[error("invalid fragmented MP4 stream: {0}")]
     InvalidFragment(String),
 
+    #[error("unexpected EOF in MP4 box at byte {offset} ({buffered} bytes buffered)")]
+    TruncatedBox { offset: u64, buffered: usize },
+    #[error("unexpected EOF at byte {offset} waiting for fragment mdat")]
+    TruncatedFragment { offset: u64 },
+
     #[error("invalid fragment layout at {0}")]
     FragmentLayout(#[from] crate::fragment::FragmentIssue),
 
@@ -90,6 +95,12 @@ pub enum Mp4AdapterError {
 
     #[error("requested track_id {0} was not found in MP4 moov")]
     TrackNotFound(u32),
+
+    #[error("video sample entry changed after the track was committed")]
+    VideoConfigurationChanged,
+
+    #[error("audio sample entry changed after the track was committed")]
+    AudioConfigurationChanged,
 
     #[error("unsupported MP4 codec or track configuration: {0}")]
     UnsupportedCodec(String),
@@ -126,6 +137,24 @@ pub enum Mp4AdapterError {
 
 pub type Mp4AdapterResult<T> = Result<T, Mp4AdapterError>;
 
+impl Mp4AdapterError {
+    /// The sample entry itself is valid but cannot apply to the committed track.
+    pub fn requires_new_init(&self) -> bool {
+        matches!(
+            self,
+            Self::VideoConfigurationChanged | Self::AudioConfigurationChanged
+        )
+    }
+
+    /// The input ended in a partial top-level box or between moof and mdat.
+    pub fn is_truncated_fragment(&self) -> bool {
+        matches!(
+            self,
+            Self::TruncatedBox { .. } | Self::TruncatedFragment { .. }
+        )
+    }
+}
+
 impl Diagnostic for Mp4AdapterError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
@@ -150,6 +179,10 @@ impl Diagnostic for Mp4AdapterError {
             Self::MissingMoov => reason!("mp4.missing_moov"),
             Self::MissingMoof => reason!("mp4.missing_moof"),
             Self::InvalidFragment(_) => reason!("mp4.invalid_fragment"),
+            Self::TruncatedBox { offset, buffered } => {
+                reason!("mp4.truncated_box", offset, buffered)
+            }
+            Self::TruncatedFragment { offset } => reason!("mp4.missing_mdat", offset),
             Self::FragmentLayout(ref issue) => reason!(
                 "mp4.fragment_layout",
                 track_id = issue.track_id,
@@ -182,6 +215,8 @@ impl Diagnostic for Mp4AdapterError {
                 grouping_type = grouping_type.to_be_u32()
             ),
             Self::UnsupportedCodec(_) => reason!("mp4.unsupported_codec"),
+            Self::VideoConfigurationChanged => reason!("mp4.video_configuration_changed"),
+            Self::AudioConfigurationChanged => reason!("mp4.audio_configuration_changed"),
             Self::NonLocalData { track_id, index } => {
                 reason!("mp4.non_local_data", track_id, index)
             }

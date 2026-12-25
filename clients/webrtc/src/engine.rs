@@ -30,7 +30,7 @@ use webrtc_proto::{
     dtls::DtlsSession,
     ice::{IceAgent, IceEvent},
     negotiate::{ClientNegotiatedSession, SessionRole},
-    peer::{ReceivedMedia, TransportEngine, TransportEvent, TransportInput},
+    peer::{CloseReason, ReceivedMedia, TransportEngine, TransportEvent, TransportInput},
     srtp::srtp_profile_name,
     transport::TransportId,
 };
@@ -67,7 +67,7 @@ pub enum WebRtcClientEvent {
         rid: Option<String>,
     },
     /// Session closed with static diagnostic reason.
-    Closed(&'static str),
+    Closed(CloseReason),
 }
 
 impl std::fmt::Debug for WebRtcClientEvent {
@@ -184,10 +184,8 @@ impl<T: WireTap> WebRtcClientEngine<T> {
     }
 
     #[inline]
-    pub fn close_reason(&self) -> Option<&'static str> {
-        self.transport
-            .close_reason()
-            .map(webrtc_proto::peer::CloseReason::as_str)
+    pub fn close_reason(&self) -> Option<CloseReason> {
+        self.transport.close_reason()
     }
 
     #[inline]
@@ -458,9 +456,9 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 }
                 self.events.push_back(WebRtcClientEvent::MediaEstablished);
             }
-            TransportEvent::Closed(reason) => self
-                .events
-                .push_back(WebRtcClientEvent::Closed(reason.as_str())),
+            TransportEvent::Closed(reason) => {
+                self.events.push_back(WebRtcClientEvent::Closed(reason))
+            }
             _ => {}
         });
         result?;

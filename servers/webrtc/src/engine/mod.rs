@@ -56,7 +56,7 @@ pub enum WebRtcPeerEvent {
     /// Previous `ice-ufrag` grace window expired (`SessionNotify::UfragRetired`).
     UfragRetired(String),
     /// Peer session terminated internally (ICE timeout, consent expiry, DTLS `close_notify` or mismatch).
-    Closed(&'static str),
+    Closed(CloseReason),
 }
 
 impl std::fmt::Debug for WebRtcPeerEvent {
@@ -199,6 +199,17 @@ impl WebRtcPeerEngine {
     #[inline]
     pub fn is_srtp_ready(&self) -> bool {
         self.transport.is_srtp_ready()
+    }
+
+    pub(crate) fn active_route(&self) -> Option<(TransportId, SocketAddr)> {
+        if !self.is_srtp_ready() {
+            return None;
+        }
+        self.transport.ice().selected_route()
+    }
+
+    pub(crate) fn send_close_notify(&mut self, now: Instant) -> WebRtcServerResult<bool> {
+        Ok(self.transport.send_close_notify(now)?)
     }
 
     #[inline]
@@ -384,12 +395,11 @@ impl WebRtcPeerEngine {
                     self.obs.on_dtls_closed();
                 }
                 // Keep the pre-existing server diagnostics used by session observers.
-                let reason = match reason {
+                self.obs.close_reason = match reason {
                     CloseReason::IceTimeout => "ice_connect_timeout",
                     CloseReason::FingerprintUnverified => "dtls_fingerprint_mismatch",
                     other => other.as_str(),
                 };
-                self.obs.close_reason = reason;
                 self.events.push_back(WebRtcPeerEvent::Closed(reason));
             }
         })?;

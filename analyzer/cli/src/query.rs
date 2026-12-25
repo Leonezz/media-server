@@ -241,9 +241,17 @@ impl Plan<'_> {
                 }))),
             Entity::Units => page.collect(records().flat_map(|f| f.sub_units.iter().enumerate().filter_map(move |(i,id)| {
                 let unit = s.sub_unit(*id)?;
-                Some(json!({"record":f.id,"track":f.track_id,"sub_unit":i,"unit_id":id,
-                    "kind":unit.kind,"target":unit.inspect_target,"range":unit.byte_range,
-                    "action":graph.action_for_unit(*id).map(|a| a.id.0)}))
+                let ranges = s.unit_ranges(unit);
+                let mut row = json!({"record":f.id,"track":f.track_id,"sub_unit":i,"unit_id":id,
+                    "kind":unit.kind,"target":unit.inspect_target,
+                    "action":graph.action_for_unit(*id).map(|a| a.id.0)});
+                if let [range] = ranges {
+                    row["range"] = json!(range);
+                } else {
+                    row["range"] = Value::Null;
+                    row["source_ranges"] = json!(ranges);
+                }
+                Some(row)
             }))),
             Entity::Configs => page.collect(records().flat_map(|f| {
                 let updates = graph.actions_for_record(f.id).filter_map(|a| match a.kind {

@@ -10,19 +10,16 @@ use std::{
 use yams_diagnostics::ResultExt;
 
 use crate::video::Bindings;
-use codec_common::audio::AudioCodecCommon;
-use codec_common::video::VideoCodecCommon;
 use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
     demux::{Mp4BoxLocation, SampleInterpreter, declared_duration},
     errors::Mp4AdapterError,
     fragment::{TrackFragmentDefaults, TrackSample, index_fragment},
-    inventory::{Mp4TrackCodec, Mp4TrackInventory, inventory_moov_tracks},
+    inventory::{Mp4TrackInventory, inventory_moov_tracks},
     timeline::{index_track_samples, ticks_to_ns},
-    track::DecodedTrackConfig,
 };
 use mp4_formats::{
-    boxes::{HandlerType, SampleEntry, TrackExtendsBox, moov::MovieInventory as Moov},
+    boxes::{HandlerType, TrackExtendsBox, moov::MovieInventory as Moov},
     fourcc::FourCC,
     header::BoxHeader,
 };
@@ -30,32 +27,16 @@ use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
 use yams_diagnostics::{Diagnostic, DiagnosticReport};
 
-use super::{LocatedFrame, Mp4Indexer, Mp4Record, Track, span_in};
+use super::{
+    Captured, LocatedFrame, Mp4Description, Mp4DescriptionStatus, Mp4Indexer, Mp4Record, Track,
+    description, span_in,
+};
 use crate::{
     AnalysisSession, AnalyzerResult, ByteSource, CodecKind, DiagnosticId, DiagnosticIssue,
     DiagnosticSeverity, FrameId, FrameKind, IndexObserver, IndexPhase, MediaFrame, MediaTrack,
     PacketId, TrackCapabilities, TrackCapabilityReason, TrackContainerInfo, TrackFlags, TrackId,
     TrackKind, ingest::IngestDraft,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mp4DescriptionStatus {
-    Supported,
-    NonLocal,
-    Unsupported,
-    Encrypted,
-    Invalid,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mp4Description {
-    pub index: u32,
-    pub format: [u8; 4],
-    pub range: Range<usize>,
-    pub record: Option<Range<usize>>,
-    pub status: Mp4DescriptionStatus,
-    pub codec: CodecKind,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mp4BoxPosition {
@@ -125,6 +106,7 @@ pub(super) fn issue(
                 | "MP4_SYNC_CONFLICT"
                 | "MP4_UNSUPPORTED_TRACKS"
                 | "MP4_MISSING_INIT"
+                | "MP4_EAC3_PARTIAL_SAMPLE"
         ) {
             DiagnosticSeverity::Warning
         } else {
@@ -141,7 +123,7 @@ pub(super) fn issue(
     });
 }
 
-fn reason(error: &(impl Diagnostic + std::error::Error + 'static)) -> String {
+pub(super) fn reason(error: &(impl Diagnostic + std::error::Error + 'static)) -> String {
     DiagnosticReport::capture(error)
         .with_fallback(error.diagnostic_or("mp4.inventory"))
         .to_string()
@@ -149,25 +131,6 @@ fn reason(error: &(impl Diagnostic + std::error::Error + 'static)) -> String {
 
 fn format_fourcc(bytes: [u8; 4]) -> String {
     mp4_formats::fourcc::FourCC::new(bytes).to_string()
-}
-
-fn map_inventory_codec(codec: &Mp4TrackCodec, video: Bindings) -> CodecKind {
-    match codec {
-        Mp4TrackCodec::H264 => video.identify(VideoCodecCommon::AVC),
-        Mp4TrackCodec::Hevc => video.identify(VideoCodecCommon::HEVC),
-        Mp4TrackCodec::Av1 => video.identify(VideoCodecCommon::AV1),
-        Mp4TrackCodec::Vp8 => video.identify(VideoCodecCommon::VP8),
-        Mp4TrackCodec::Vp9 => video.identify(VideoCodecCommon::VP9),
-        Mp4TrackCodec::Aac => super::audio_codec(AudioCodecCommon::AAC),
-        Mp4TrackCodec::Opus => super::audio_codec(AudioCodecCommon::OPUS),
-        Mp4TrackCodec::MpegAudio => CodecKind::Unknown("MPEG Audio".to_owned()),
-        Mp4TrackCodec::Ac3 => super::audio_codec(AudioCodecCommon::AC3),
-        Mp4TrackCodec::Eac3 => CodecKind::Unknown("E-AC-3".to_owned()),
-        Mp4TrackCodec::Encrypted { original_format } => {
-            CodecKind::Unknown(format!("Encrypted ({original_format})"))
-        }
-        Mp4TrackCodec::Unknown(name) => CodecKind::Unknown(name.clone()),
-    }
 }
 
 fn map_inventory_reason(
@@ -232,7 +195,7 @@ fn media_track(
         mp4_adapter::inventory::Mp4TrackKind::Audio => TrackKind::Audio,
         mp4_adapter::inventory::Mp4TrackKind::Unknown => TrackKind::Unknown,
     };
-    let codec = map_inventory_codec(&inv.codec, video);
+    let codec = description::map_inventory_codec(&inv.codec, video);
     let name = if kind == TrackKind::Unknown {
         "Unknown track"
     } else {
@@ -280,17 +243,6 @@ fn media_track(
             trak_byte_range: Some(trak_byte_range),
             stsd_byte_range,
         }),
-    }
-}
-
-fn codec_of(desc: Option<&DecodedTrackConfig>, format: FourCC, video: Bindings) -> CodecKind {
-    match desc {
-        Some(DecodedTrackConfig::Video { codec, .. }) => video.identify(*codec),
-        Some(DecodedTrackConfig::Audio { codec, .. }) => super::audio_codec(*codec),
-        Some(DecodedTrackConfig::MpegAudio { .. }) => {
-            map_inventory_codec(&Mp4TrackCodec::MpegAudio, video)
-        }
-        None => CodecKind::Unknown(format.to_string()),
     }
 }
 
@@ -366,36 +318,28 @@ impl Mp4Stream {
             for (slot, extent) in item.entries.into_iter().enumerate() {
                 let index = slot as u32 + 1;
                 let entry = trak.and_then(|t| t.mdia.minf.stbl.stsd.entries.get(slot));
-                let decoded = reader.as_ref().and_then(|r| r.description(index));
-                let status = match entry {
-                    _ if matches!(
-                        failures.get(slot),
-                        Some(Some(Mp4AdapterError::NonLocalData { .. }))
-                    ) =>
-                    {
-                        if let Some(id) = track_id {
-                            self.non_local.insert((id, index));
-                        }
-                        Mp4DescriptionStatus::NonLocal
+                let (codec, admission) = description::classify(
+                    &extent,
+                    entry,
+                    trak.map(|t| t.mdia.hdlr.handler_type),
+                    reader.as_ref().and_then(|r| r.description(index)),
+                    failures.get(slot).and_then(Option::as_ref),
+                    draft.container_configs.video,
+                );
+                let (status, local, local_error) = match admission {
+                    description::Admission::Standard(status) => (status, None, None),
+                    description::Admission::File(Ok(local)) => {
+                        (Mp4DescriptionStatus::Supported, Some(local), None)
                     }
-                    _ if extent.error.is_some() => Mp4DescriptionStatus::Invalid,
-                    Some(SampleEntry::Encrypted { .. }) => Mp4DescriptionStatus::Encrypted,
-                    Some(SampleEntry::Unknown { .. }) => Mp4DescriptionStatus::Unsupported,
-                    _ if decoded.is_some() => Mp4DescriptionStatus::Supported,
-                    _ if matches!(
-                        failures.get(slot),
-                        Some(Some(
-                            Mp4AdapterError::UnsupportedCodec(_)
-                                | Mp4AdapterError::UnsupportedEssentialGroup { .. }
-                                | Mp4AdapterError::UnsupportedAudioObjectType { .. }
-                                | Mp4AdapterError::UnsupportedEsdsObjectType { .. }
-                        ))
-                    ) =>
-                    {
-                        Mp4DescriptionStatus::Unsupported
+                    description::Admission::File(Err(error)) => {
+                        (Mp4DescriptionStatus::Invalid, None, Some(error))
                     }
-                    _ => Mp4DescriptionStatus::Invalid,
                 };
+                if status == Mp4DescriptionStatus::NonLocal
+                    && let Some(id) = track_id
+                {
+                    self.non_local.insert((id, index));
+                }
                 let code = match status {
                     Mp4DescriptionStatus::Supported => None,
                     Mp4DescriptionStatus::NonLocal => Some("MP4_NON_LOCAL_DATA"),
@@ -408,6 +352,7 @@ impl Mp4Stream {
                         .error
                         .as_ref()
                         .map(reason)
+                        .or_else(|| local_error.as_ref().map(reason))
                         .or_else(|| failures.get(slot).and_then(Option::as_ref).map(reason))
                         .unwrap_or_default();
                     issue(
@@ -433,13 +378,15 @@ impl Mp4Stream {
                     range: absolute(&extent.range),
                     record,
                     status,
-                    codec: codec_of(decoded, extent.format, draft.container_configs.video),
+                    color: entry.and_then(description::color),
+                    local,
+                    codec,
                 });
             }
             let number = track_id.map_or_else(|| "?".into(), |i| i.to_string());
             // A malformed trak occupies its own UI row. Only successfully
             // parsed tracks have an index into the compact MovieBox.
-            let track = if let Some(i) = item.movie_index {
+            let mut track = if let Some(i) = item.movie_index {
                 media_track(
                     draft.container_configs.video,
                     id,
@@ -508,6 +455,27 @@ impl Mp4Stream {
                     }),
                 }
             };
+            // An init-only recording has no sample from which to derive
+            // these facts. Retain transport policy separately from local
+            // analysis and keep preview unavailable until media arrives.
+            if let [desc] = descriptions.as_slice()
+                && desc.local.is_some()
+                && item.error.is_none()
+                && let Some(info) = track.container_info.as_mut()
+            {
+                info.capabilities.demux_supported = true;
+                info.capabilities.reason = (info.declared_sample_count == Some(0)).then(|| {
+                    if movie.has_mvex() {
+                        TrackCapabilityReason::NoMediaFragmentsYet
+                    } else {
+                        TrackCapabilityReason::EmptyTrack
+                    }
+                });
+                if let Some(cfg) = desc.eac3_config() {
+                    track.sample_rate = Some(cfg.streams()[0].sample_rate());
+                    track.channels = Some(cfg.streams()[0].channels().into());
+                }
+            }
             draft.tracks.push(track);
             draft
                 .container_configs
@@ -669,7 +637,19 @@ impl Mp4Stream {
         if let Some(init) = self.init
             && let Some(state) = self.indexer.tracks.get_mut(&(init, track_id))
         {
-            state.video.invalidate();
+            state.invalidate();
+        }
+    }
+
+    fn invalidate_fragment(&mut self, init: PacketId) {
+        for (id, reader) in &mut self.readers {
+            reader.invalidate();
+            if let Some(state) = self.indexer.tracks.get_mut(&(init, *id)) {
+                state.invalidate();
+            }
+        }
+        for defaults in self.defaults.values_mut() {
+            defaults.next_dts_ticks = None;
         }
     }
 
@@ -791,12 +771,7 @@ impl Mp4Stream {
                 // resource. Binding it to the init is not a discontinuity.
                 if self.epoch.is_some() && self.epoch != epoch {
                     self.shift = None;
-                    for reader in self.readers.values_mut() {
-                        reader.invalidate();
-                    }
-                    for defaults in self.defaults.values_mut() {
-                        defaults.next_dts_ticks = None;
-                    }
+                    self.invalidate_fragment(init);
                 }
                 self.epoch = epoch;
                 self.fragment = Some(packet);
@@ -866,15 +841,7 @@ impl Mp4Stream {
                         return Err(e).diagnose(crate::AnalyzerError::Container);
                     }
                     Err(e) => {
-                        for defaults in self.defaults.values_mut() {
-                            defaults.next_dts_ticks = None;
-                        }
-                        for reader in self.readers.values_mut() {
-                            reader.invalidate();
-                        }
-                        for track in self.indexer.tracks.values_mut() {
-                            track.video.invalidate();
-                        }
+                        self.invalidate_fragment(init);
                         issue(draft, packet, None, "MP4_INVALID_FRAGMENT", reason(&e));
                     }
                 }
@@ -971,8 +938,9 @@ impl Mp4Stream {
             is_sync: sample.is_sync,
             explicit: item.flags_explicit,
         };
+        let local = desc.and_then(|d| d.local.clone());
         let mut failure = None;
-        if status == Mp4DescriptionStatus::Supported {
+        if status == Mp4DescriptionStatus::Supported && local.is_none() {
             match reader.interpret(raw.clone(), sample, span, shift) {
                 Ok(parsed) => {
                     if let Some((source, frame)) = parsed.configuration {
@@ -1007,30 +975,7 @@ impl Mp4Stream {
                         .expect("just inserted");
                     record.sync = Some(sync);
                     record.edited_ns = Some(edit);
-                    let frame = &draft.frames[frame_id.0 as usize];
-                    if frame.is_corrupted {
-                        reader.invalidate();
-                        issue(
-                            draft,
-                            packet,
-                            Some(frame_id),
-                            "MP4_INVALID_SAMPLE",
-                            format!("Track {track_id}, sample at {}", sample.file_offset),
-                        );
-                    } else if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
-                        && sync.is_sync != (frame.kind == FrameKind::VideoKey)
-                    {
-                        issue(
-                            draft,
-                            packet,
-                            Some(frame_id),
-                            "MP4_SYNC_CONFLICT",
-                            format!(
-                                "Track {track_id}, sync declaration {} disagrees with the sample at {}",
-                                sync.is_sync, sample.file_offset
-                            ),
-                        );
-                    }
+                    check_sample(draft, reader, packet, frame_id, item);
                     return Ok(());
                 }
                 Err(e) => failure = Some(e),
@@ -1046,7 +991,6 @@ impl Mp4Stream {
             .tracks
             .get_mut(&(init, track_id))
             .expect("resolved track");
-        state.video.invalidate();
         let index = draft.frames.len();
         let frame_id = FrameId(index as u32);
         let config = state.config.filter(|(_, c)| {
@@ -1057,6 +1001,12 @@ impl Mp4Stream {
                 .get(c)
                 .is_some_and(|r| r.source.description_index == sample.sample_description_index)
         });
+        if state.config.is_some() && config.is_none() {
+            // Do not revive a file-local binding after an opaque stsd slot.
+            state.invalidate();
+        } else if local.is_none() {
+            state.video.invalidate();
+        }
         let record = Mp4Record {
             init,
             sync: Some(sync),
@@ -1079,6 +1029,54 @@ impl Mp4Stream {
             audible_samples: None,
             presentation: None,
         };
+        if let Some(local) = local {
+            let track = &mut draft.tracks[id.0 as usize];
+            if let Some(info) = &mut track.container_info {
+                info.capabilities.demux_supported = true;
+                info.capabilities.syntax_inspectable = true;
+            }
+            match local {
+                description::Local::ProRes => {
+                    let frame_id = state.index_record(
+                        draft,
+                        record,
+                        Captured {
+                            raw,
+                            range,
+                            packets,
+                            codec,
+                            kind: FrameKind::VideoKey,
+                            damaged: false,
+                        },
+                    );
+                    check_sample(draft, reader, packet, frame_id, item);
+                }
+                description::Local::Eac3(config) => {
+                    let location = reader.record(sample.sample_description_index).ok_or(
+                        crate::AnalyzerError::InvalidSampleSource {
+                            track_id,
+                            init: init.0,
+                        },
+                    )?;
+                    state.index_eac3(
+                        draft,
+                        bytes,
+                        record,
+                        Captured {
+                            raw,
+                            range,
+                            packets,
+                            codec,
+                            kind: FrameKind::Audio,
+                            damaged: false,
+                        },
+                        location,
+                        config,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
         let is_corrupted = failure.is_some() || status == Mp4DescriptionStatus::Invalid;
         let label = if is_corrupted {
             "Damaged"
@@ -1116,7 +1114,7 @@ impl Mp4Stream {
             super::index_units(
                 &mut frame,
                 &mut draft.sub_units,
-                active.map(AsRef::as_ref),
+                active.and_then(super::Configuration::transport),
                 &mut crate::video::Track::default(),
                 draft.container_configs.video,
                 raw,
@@ -1160,6 +1158,41 @@ impl Mp4Stream {
             );
         }
         Ok(())
+    }
+}
+
+fn check_sample(
+    draft: &mut IngestDraft,
+    reader: &mut SampleInterpreter,
+    packet: PacketId,
+    frame_id: FrameId,
+    item: TrackSample,
+) {
+    let track_id = item.track_id;
+    let file_offset = item.sample.file_offset;
+    let frame = &draft.frames[frame_id.0 as usize];
+    if frame.is_corrupted {
+        reader.invalidate();
+        issue(
+            draft,
+            packet,
+            Some(frame_id),
+            "MP4_INVALID_SAMPLE",
+            format!("Track {track_id}, sample at {}", file_offset),
+        );
+    } else if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+        && item.sample.is_sync != (frame.kind == FrameKind::VideoKey)
+    {
+        issue(
+            draft,
+            packet,
+            Some(frame_id),
+            "MP4_SYNC_CONFLICT",
+            format!(
+                "Track {track_id}, sync declaration {} disagrees with the sample at {}",
+                item.sample.is_sync, file_offset
+            ),
+        );
     }
 }
 

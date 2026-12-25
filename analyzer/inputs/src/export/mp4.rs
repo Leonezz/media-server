@@ -1,7 +1,7 @@
 //! Copy a sample range to a seekable movie. Box offsets, sample tables and
 //! track edits are owned by the same muxer that writes client recordings.
 
-use crate::Movie;
+use crate::{Movie, MovieInventory};
 use std::{
     io::{Seek, Write},
     num::NonZeroU64,
@@ -159,6 +159,12 @@ pub(super) fn plan(
                 first: other.0,
                 second: track.id.0,
             });
+        }
+        if let Some(description) = session.mp4_description(first).filter(|d| d.file_only()) {
+            return Err(AnalyzerError::InvalidRange(format!(
+                "MP4 clip export does not support {} sample entries",
+                description.codec.short_name()
+            )));
         }
         entries.check(first, last)?;
         if track.kind == TrackKind::Audio {

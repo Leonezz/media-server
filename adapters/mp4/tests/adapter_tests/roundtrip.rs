@@ -292,7 +292,30 @@ fn sans_io_live_fmp4_mux_and_byte_by_byte_demux_roundtrip() {
     trunc_demux
         .push_bytes(&wire[..wire.len() - 3], &mut tmp)
         .unwrap();
-    assert!(trunc_demux.finish_eof().is_err());
+    use mp4_adapter::errors::Mp4AdapterError;
+    use yams_diagnostics::Diagnostic;
+    let truncated = trunc_demux.finish_eof().unwrap_err();
+    assert!(
+        matches!(truncated,Mp4AdapterError::TruncatedBox{offset,buffered}
+        if offset == trunc_demux.bytes_consumed() && buffered==trunc_demux.buffered_bytes() && buffered>0)
+    );
+    assert_eq!(truncated.diagnostic().unwrap().code(), "mp4.truncated_box");
+    let mdat_start = seen_boxes
+        .iter()
+        .take_while(|(kind, _)| *kind != FourCC::MDAT)
+        .map(|(_, len)| *len)
+        .sum::<usize>();
+    let mut pending = Fmp4StreamDemuxEngine::new(Default::default());
+    pending
+        .push_bytes(&full_wire[..mdat_start], &mut Vec::new())
+        .unwrap();
+    let missing = pending.finish_eof().unwrap_err();
+    assert!(
+        matches!(missing,Mp4AdapterError::TruncatedFragment{offset} if offset==mdat_start as u64)
+    );
+    assert_eq!(missing.diagnostic().unwrap().code(), "mp4.missing_mdat");
+    assert!(truncated.is_truncated_fragment() && missing.is_truncated_fragment());
+    assert!(!Mp4AdapterError::MissingMoov.is_truncated_fragment());
 
     let small_cfg = Fmp4StreamDemuxConfig {
         max_box_size: 64,

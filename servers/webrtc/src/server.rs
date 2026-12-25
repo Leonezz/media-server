@@ -14,7 +14,7 @@ use webrtc_signaling::{
 };
 
 use observability::ObservabilityHub;
-use server_utils::tcp::TcpAcceptor;
+use server_utils::{playback::Playback, tcp::TcpAcceptor};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio::{
     net::{TcpListener, UdpSocket},
@@ -48,6 +48,7 @@ use tcp::{TcpMuxEvent, accept_tcp_opt, ice_tcp_connection};
 pub struct WebRtcServer {
     config: WebRtcServerConfig,
     center: StreamCenterHandle,
+    playback: Playback,
     obs_hub: ObservabilityHub,
 }
 
@@ -70,6 +71,11 @@ struct WebRtcBindings {
 }
 
 impl PreparedWebRtcServer {
+    pub fn with_playback(mut self, playback: Playback) -> Self {
+        self.server.playback = playback;
+        self
+    }
+
     pub fn signaling(&self) -> WebRtcSignaling {
         self.signaling.clone()
     }
@@ -87,6 +93,7 @@ impl WebRtcServer {
         Self {
             config,
             center,
+            playback: Playback::default(),
             obs_hub: ObservabilityHub::noop(),
         }
     }

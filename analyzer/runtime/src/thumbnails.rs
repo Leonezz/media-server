@@ -1,7 +1,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use analyzer_core::{AnalysisSession, FrameId, FrameKind};
-use analyzer_playback::VideoCursor;
+use analyzer_playback::{
+    DecodeState, VideoCursor,
+    display::{DisplayBounds, DisplayCursor},
+};
 use image::{
     Rgba, RgbaImage,
     imageops::{FilterType, resize},
@@ -23,15 +26,12 @@ impl From<FrameId> for ThumbnailRequest {
 }
 
 impl ThumbnailRequest {
-    fn size(self, width: u32, height: u32) -> (u32, u32) {
-        let (max_w, max_h) = match self {
-            Self::Timeline(_) => (96., 54.),
-            Self::Card(_) => (256., 144.),
-            Self::Poster(_) => (960., 540.),
-        };
-        let scale = (max_w / width as f32).min(max_h / height as f32).min(1.);
-        let scaled = |dim| ((dim as f32 * scale).round() as u32).max(1);
-        (scaled(width), scaled(height))
+    fn bounds(self) -> DisplayBounds {
+        match self {
+            Self::Timeline(_) => DisplayBounds::new(96, 54),
+            Self::Card(_) => DisplayBounds::new(256, 144),
+            Self::Poster(_) => DisplayBounds::new(960, 540),
+        }
     }
 }
 
@@ -47,11 +47,19 @@ pub fn build<K: Copy + Into<ThumbnailRequest>>(
 ) -> Vec<(K, Option<RgbaImage>)> {
     let stopped = || cancelled.load(Ordering::Relaxed);
     let mut decoder = playback.video();
+    let mut display = playback.display();
     ids.iter()
         .copied()
         .take_while(|_| !stopped())
         .map_while(|id| {
-            let image = thumbnail(session, &mut decoder, id.into(), stopped);
+            let image = thumbnail(
+                session,
+                &mut decoder,
+                &mut display,
+                id.into(),
+                ids.len() == 1,
+                stopped,
+            );
             (!stopped()).then_some((id, image))
         })
         .collect()
@@ -60,7 +68,9 @@ pub fn build<K: Copy + Into<ThumbnailRequest>>(
 fn thumbnail(
     session: &AnalysisSession,
     decoder: &mut VideoCursor,
+    display: &mut DisplayCursor,
     request: ThumbnailRequest,
+    isolated: bool,
     stopped: impl Fn() -> bool,
 ) -> Option<RgbaImage> {
     let (ThumbnailRequest::Timeline(id)
@@ -70,20 +80,43 @@ fn thumbnail(
     if record.is_corrupted || !matches!(record.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
         return None;
     }
-    if !decoder.supports_thumbnail(session, id) {
-        return None;
-    }
-    let state = decoder.decode_thumbnail(session, id, &stopped);
-    let frame = state.frame()?;
     if stopped() {
         return None;
     }
-    let (width, height) = request.size(frame.width, frame.height);
-    // Sample at twice the thumbnail resolution. This avoids allocating and
-    // converting a full-size BGRA image for every 4K/8K keyframe.
-    let sw = (2 * width).min(frame.width);
-    let sh = (2 * height).min(frame.height);
-    let src = sample_picture(frame, sw, sh, stopped)?;
+    // Only one independent picture can take this shortcut. A batch or a
+    // seek may amortize session setup across several decoder submissions.
+    let native_first =
+        isolated && record.kind == FrameKind::VideoKey && display.prefer_native_still(session, id);
+    // Keep the same sampling grid and final filter across isolated keys,
+    // hardware batches and native fallback. Even a poster fits in 1920 x 1080.
+    let target = request.bounds();
+    let samples = target.supersampled_2x();
+    let mut render = || {
+        let src = crate::display::render(display, session, id, samples, &stopped)?;
+        downsample(src, target)
+    };
+    if !native_first && let Some(image) = render() {
+        return Some(image);
+    }
+    let state = (!stopped() && decoder.supports_thumbnail(session, id))
+        .then(|| decoder.decode_thumbnail(session, id, &stopped));
+    if stopped() {
+        return None;
+    }
+    if native_first
+        && !matches!(state, Some(DecodeState::Ready(_)))
+        && let Some(image) = render()
+    {
+        return Some(image);
+    }
+    let frame = state.as_ref()?.frame()?;
+    let (sw, sh) = samples.fit(frame.width(), frame.height())?;
+    downsample(sample_picture(frame, sw, sh, stopped)?, target)
+}
+
+fn downsample(src: RgbaImage, target: DisplayBounds) -> Option<RgbaImage> {
+    let (sw, sh) = src.dimensions();
+    let (width, height) = target.fit(sw, sh)?;
     if (sw, sh) == (width, height) {
         Some(src)
     } else {
@@ -102,11 +135,16 @@ pub(super) fn sample_picture(
         if y % 16 == 0 && stopped() {
             return None;
         }
-        let y = (2 * y as u32 + 1) * frame.height / (2 * sh);
+        let y = (2 * y as u32 + 1) * frame.height() / (2 * sh);
         for (x, sample) in row.enumerate() {
-            let x = (2 * x as u32 + 1) * frame.width / (2 * sw);
+            let x = (2 * x as u32 + 1) * frame.width() / (2 * sw);
             let pixel = frame.probe_pixel(x, y)?;
-            *sample = Rgba([pixel.b, pixel.g, pixel.r, 255]);
+            *sample = Rgba([
+                pixel.b,
+                pixel.g,
+                pixel.r,
+                pixel.alpha.map_or(255, |v| v.to_u8()),
+            ]);
         }
     }
     Some(src)
@@ -126,14 +164,179 @@ mod tests {
     }
 
     #[test]
+    fn sampled_preview_preserves_opacity_separately_from_colour() {
+        use analyzer_playback::{
+            ChannelView, ColorConversion, DecodedVideoFrame, DefaultMatrix, PlaneLayout,
+            VideoPlanes,
+        };
+        let frame = DecodedVideoFrame {
+            blocks: None,
+            block_error: None,
+            pts_ms: 0,
+            label: String::new(),
+            color: ColorConversion::new(Default::default(), DefaultMatrix::Bt709),
+            planes: VideoPlanes::try_from_wide(
+                (3, 1),
+                PlaneLayout::Monochrome,
+                10,
+                [vec![512; 3], vec![], vec![]],
+                || false,
+            )
+            .unwrap()
+            .with_alpha(16, vec![0, 32768, 65535], || false)
+            .unwrap(),
+        };
+        let image = sample_picture(&frame, 3, 1, || false).unwrap();
+        assert_eq!(image.as_raw(), &frame.to_bgra(ChannelView::Rgb));
+        assert_eq!(
+            sample_picture(&frame, 1, 1, || false)
+                .unwrap()
+                .get_pixel(0, 0)
+                .0[3],
+            128
+        );
+    }
+
+    #[test]
     fn preview_geometry_matches_its_surface_without_upscaling() {
         let id = FrameId(42);
         let poster = ThumbnailRequest::Poster(id);
-        assert_eq!(poster.size(3840, 2160), (960, 540));
-        assert_eq!(poster.size(640, 360), (640, 360));
-        assert_eq!(poster.size(1080, 1920), (304, 540));
-        assert_eq!(ThumbnailRequest::Card(id).size(3840, 2160), (256, 144));
-        assert_eq!(ThumbnailRequest::from(id).size(3840, 2160), (96, 54));
+        assert_eq!(poster.bounds().fit(3840, 2160), Some((960, 540)));
+        assert_eq!(poster.bounds().fit(640, 360), Some((640, 360)));
+        assert_eq!(poster.bounds().fit(1080, 1920), Some((304, 540)));
+        assert_eq!(
+            ThumbnailRequest::Card(id).bounds().fit(3840, 2160),
+            Some((256, 144))
+        );
+        assert_eq!(
+            ThumbnailRequest::from(id).bounds().fit(3840, 2160),
+            Some((96, 54))
+        );
+    }
+
+    #[test]
+    fn display_thumbnails_filter_the_same_source_samples_as_native_thumbnails() {
+        use analyzer_playback::display::{DisplayBackend, DisplaySurface};
+
+        struct Stripes;
+        impl DisplayBackend for Stripes {
+            fn render(
+                &mut self,
+                _: &AnalysisSession,
+                id: FrameId,
+                bounds: DisplayBounds,
+                _: &mut dyn FnMut() -> bool,
+            ) -> Option<DisplaySurface> {
+                let (w, h) = bounds.fit(192, 108)?;
+                let image = RgbaImage::from_fn(w, h, |x, _| {
+                    let column = (2 * x + 1) * 192 / (2 * w);
+                    let value = (column % 2) as u8 * 200;
+                    Rgba([value, 31, 71, 200 - value])
+                });
+                DisplaySurface::from_bgra(id, w, h, image.into_raw())
+            }
+        }
+
+        let source = analyzer_inputs::Inputs::from_bytes(
+            "test.flv",
+            analyzer_decode::build_decodable_demo_flv_bytes(),
+            None,
+        )
+        .unwrap();
+        let playback = analyzer_playback::Playback::default().with_display(|| Box::new(Stripes));
+        let images = build(playback, &source, &[FrameId(3)], &AtomicBool::new(false));
+        let image = images[0].1.as_ref().unwrap();
+        assert_eq!(image.dimensions(), (96, 54));
+        // Point sampling alone would select the odd column at every output pixel.
+        assert_eq!(image.get_pixel(48, 27).0, [100, 31, 71, 100]);
+    }
+
+    #[test]
+    fn display_only_thumbnails_respect_the_target_and_reject_damaged_pictures() {
+        let mut session = analyzer_inputs::Inputs::from_bytes(
+            "test.flv",
+            analyzer_decode::build_decodable_demo_flv_bytes(),
+            None,
+        )
+        .unwrap();
+        let playback = crate::display::tests::display(analyzer_playback::Playback::default());
+        let id = FrameId(3);
+        let requests = [
+            ThumbnailRequest::Timeline(id),
+            ThumbnailRequest::Card(id),
+            ThumbnailRequest::Poster(id),
+        ];
+        let cancel = AtomicBool::new(false);
+        let images = build(playback, &session, &requests, &cancel);
+        for (request, image) in images {
+            assert_eq!(
+                image.unwrap().dimensions(),
+                request.bounds().fit(1280, 720).unwrap()
+            );
+        }
+        session.frames[3].is_error_propagated = true;
+        assert!(build(playback, &session, &[id], &cancel)[0].1.is_none());
+    }
+
+    #[test]
+    fn isolated_keys_can_avoid_startup_without_losing_display_only_or_batched_requests() {
+        use analyzer_playback::Playback;
+        use analyzer_playback::display::{DisplayBackend, DisplaySurface};
+
+        struct Cold;
+        impl DisplayBackend for Cold {
+            fn prefer_native_still(&self, _: &AnalysisSession, _: FrameId) -> bool {
+                true
+            }
+
+            fn render(
+                &mut self,
+                _: &AnalysisSession,
+                id: FrameId,
+                _: DisplayBounds,
+                _: &mut dyn FnMut() -> bool,
+            ) -> Option<DisplaySurface> {
+                DisplaySurface::from_bgra(id, 1, 1, vec![1, 2, 3, 255])
+            }
+        }
+        let bytes = include_bytes!("../../decode/tests/open_gop.h265");
+        let session = analyzer_inputs::Inputs::from_source(
+            ByteSource::from_bytes("sample.h265", bytes.as_slice().into()),
+            analyzer_inputs::formats::HEVC_ANNEX_B,
+        )
+        .unwrap();
+        let key = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        let delta = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoDelta)
+            .unwrap()
+            .id;
+        let cancel = AtomicBool::new(false);
+        let render = |playback, ids: &[FrameId]| {
+            build(playback, &session, ids, &cancel)
+                .into_iter()
+                .map(|(_, image)| image.unwrap().dimensions())
+                .collect::<Vec<_>>()
+        };
+        let native = analyzer_decode::playback();
+        let combined = native.with_display(|| Box::new(Cold));
+        let expected = render(native, &[key]);
+        assert_ne!(expected, [(1, 1)]);
+        assert_eq!(render(combined, &[key]), expected);
+        assert_eq!(render(combined, &[key, delta]), [(1, 1), (1, 1)]);
+        assert_eq!(render(combined, &[delta]), [(1, 1)]);
+        assert_eq!(
+            render(Playback::default().with_display(|| Box::new(Cold)), &[key]),
+            [(1, 1)]
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(render(combined, &[key]).is_empty());
     }
 
     #[test]

@@ -249,6 +249,7 @@ impl Map {
             Err(e) => (Vec::new(), Some(e)),
         };
         Ok(SampleEvidence {
+            rows: analyzer_playback::regions::SampleRows::Frame,
             selected,
             resampling,
             fields,

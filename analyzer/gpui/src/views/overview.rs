@@ -962,6 +962,19 @@ mod tests {
             None,
             PreparedSession::new(session),
         )]);
+        let mut unknown = bytes.to_vec();
+        let start = unknown.windows(4).position(|v| v == b"ec-3").unwrap();
+        unknown[start..start + 4].copy_from_slice(b"xaud");
+        let other = Inputs::from_bytes("opaque.mp4", unknown.into(), None).unwrap();
+        let unsupported = crate::stores::EngineStore::new(vec![(
+            "opaque".into(),
+            None,
+            PreparedSession::new(other),
+        )]);
+        let overview = unsupported.active_tab().overview();
+        let sibling = &overview.tracks[2];
+        assert!(sibling.status.is_some() && sibling.status_reason.is_some());
+
         for source in [1, 2, 3] {
             let tab = store.active_tab();
             let overview = tab.overview();
@@ -970,11 +983,6 @@ mod tests {
                 .iter()
                 .find(|row| row.track.source_track_id == Some(source))
                 .unwrap();
-            if source == 3 {
-                // The unsupported sibling must remain discoverable with a reason.
-                assert!(row.status.is_some() && row.status_reason.is_some());
-                continue;
-            }
             let track = row.track.id;
             assert!(
                 row.status.is_none(),
@@ -1085,7 +1093,7 @@ mod tests {
 
         let bytes = include_bytes!("../../../decode/tests/audio.mp4").as_slice();
         let movie = Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap();
-        for (source, format) in [(1, formats::MP3), (2, formats::AC3)] {
+        for (source, format) in [(1, formats::MP3), (2, formats::AC3), (3, formats::EAC3)] {
             let track = movie
                 .tracks
                 .iter()

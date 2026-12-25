@@ -196,7 +196,7 @@ pub(super) fn fill(
     b: &mut impl BitCursor,
     input: &mut Input<'_>,
     preceding: Option<(u8, bool)>,
-    packets: &mut Vec<sbr::Packet>,
+    block: &mut RawDataBlock,
 ) -> Result<(), DecodeError> {
     let f = &Fields::F;
     let mut count = usize::from(input.read(b, f.count, 4)?);
@@ -232,9 +232,12 @@ pub(super) fn fill(
                     let Some((channel, pair)) = preceding.filter(|_| index == 0) else {
                         return Err(input.invalid(b, f.extension_type, start, kind));
                     };
-                    packets.extend(b.scope(f.sbr_extension_data, |b| {
+                    match b.scope(f.sbr_extension_data, |b| {
                         sbr::read(b, input, channel, pair, kind == 14)
-                    })?);
+                    })? {
+                        sbr::Payload::Decoded(packets) => block.sbr.extend(packets),
+                        sbr::Payload::Pending(element) => block.pending_sbr.push(element),
+                    }
                     // §4.5.2.1.5.2 forbids mixing any other extension with
                     // this SBR payload. Only its own alignment may follow.
                     if input.pos != end {

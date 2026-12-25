@@ -1,7 +1,16 @@
 use crate::{errors::VideoIssue, prediction::Capture};
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, TrackKind};
 pub(crate) use analyzer_playback::DecodePurpose;
-use analyzer_playback::{DecodeState, DecodedVideoFrame, FrameError, PredictionError};
+use analyzer_playback::{
+    ColorConversion, DecodeState, DecodedVideoFrame, DefaultMatrix, FrameError, PredictionError,
+};
+
+pub(super) fn h26x_color(signal: Option<codec_h26x::VideoSignal>) -> ColorConversion {
+    ColorConversion::new(
+        signal.map(analyzer_inputs::h26x_signal).unwrap_or_default(),
+        DefaultMatrix::Bt709,
+    )
+}
 
 /// Shared replay contract for the built-in sample probes. Other playback
 /// providers can implement VideoBackend directly without a block map.
@@ -104,9 +113,21 @@ impl<T: PictureDecoder> Decoder<T> {
             };
         }
 
+        if analyzer_inputs::requires_separate_alpha(session, frame.track_id) {
+            return DecodeState::Undecodable {
+                missing_prereq: VideoIssue::SeparateAlpha.at(frame_id, "select"),
+                nearest_keyframe: None,
+            };
+        }
+
         let decoded = self
             .0
-            .decode(session, frame, purpose, capture, cancelled, blocked);
+            .decode(session, frame, purpose, capture, cancelled, blocked)
+            .map(|mut picture| {
+                let container = analyzer_inputs::ingest::video_color(session, frame.id);
+                picture.color = picture.color.with_container(container);
+                picture
+            });
         match decoded {
             Ok(pixels) if frame.is_corrupted || frame.is_error_propagated => {
                 let reason = crate::errors::VideoIssue::damaged(frame);
@@ -152,14 +173,16 @@ impl<T: PictureDecoder> analyzer_playback::VideoBackend for Decoder<T> {
     }
 
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
-        self.0.supports_thumbnail(s, id)
+        s.frame(id)
+            .is_some_and(|f| !analyzer_inputs::requires_separate_alpha(s, f.track_id))
+            && self.0.supports_thumbnail(s, id)
     }
     fn trace_prediction(
         &mut self,
         s: &AnalysisSession,
         id: FrameId,
         expected: &crate::DecodedVideoFrame,
-        point: (u32, u32),
+        point: analyzer_playback::prediction::TracePoint,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<analyzer_playback::prediction::PredictionTrace, crate::PredictionError> {
         self.trace_prediction(s, id, expected, point, cancelled)

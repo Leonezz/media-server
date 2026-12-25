@@ -679,16 +679,24 @@ impl AnalysisSession {
         self.frame(id)
             .into_iter()
             .flat_map(move |frame| {
-                let (whole, fragments) = if self.queries().fragmented(frame) {
+                let parts = self.queries().frame_fragments(id);
+                let (whole, packets) = if parts.is_some() {
+                    (None, &[][..])
+                } else if self.queries().fragmented(frame) {
                     (None, frame.packet_ids.as_slice())
                 } else {
                     (Some(frame.byte_range.clone()), &[][..])
                 };
-                whole.into_iter().chain(
-                    fragments
-                        .iter()
-                        .filter_map(|id| self.packet(*id).map(|p| p.byte_range.clone())),
-                )
+                parts
+                    .unwrap_or_default()
+                    .iter()
+                    .cloned()
+                    .chain(whole)
+                    .chain(
+                        packets
+                            .iter()
+                            .filter_map(|id| self.packet(*id).map(|p| p.byte_range.clone())),
+                    )
             })
             .map(|range| SourceSpan {
                 source: self.source_id,

@@ -5,8 +5,8 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, ScopeTarget, StructSchema, SyntaxValue, WireCodecError,
-    WireDecode, WireEncode, WireInspect, WireSchema,
+    ByteCursor, ByteReader, ByteWriter, FieldSpec, ScopeTarget, StructSchema, SyntaxValue,
+    WireCodecError, WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
 use crate::{
@@ -441,12 +441,71 @@ pub(crate) fn decode_child_boxes_checked<C: ByteCursor>(
     header_scope: impl ScopeTarget,
     payload_scope: impl ScopeTarget,
     base: usize,
+    check_type: impl FnMut(FourCC) -> Mp4FormatResult<()>,
+    on_child: impl FnMut(BoxHeader, &mut C::Sub, std::ops::Range<usize>) -> Mp4FormatResult<()>,
+) -> Mp4FormatResult<()> {
+    decode_list_at(
+        c,
+        (box_scope, header_scope, payload_scope),
+        base,
+        None,
+        check_type,
+        on_child,
+    )?;
+    Ok(())
+}
+
+/// QuickTime permits a final zero size word in some atom lists. Inspect it
+/// only between fully consumed children, never inside the preceding payload.
+/// With no terminator field the list follows ordinary ISO child framing.
+pub(crate) fn decode_atom_list<C: ByteCursor>(
+    c: &mut C,
+    box_scope: impl ScopeTarget,
+    header_scope: impl ScopeTarget,
+    payload_scope: impl ScopeTarget,
+    terminator: Option<(FourCC, FieldSpec)>,
+    mut on_child: impl FnMut(BoxHeader, &mut C::Sub) -> Mp4FormatResult<()>,
+) -> Mp4FormatResult<bool> {
+    decode_list_at(
+        c,
+        (box_scope, header_scope, payload_scope),
+        0,
+        terminator,
+        |_| Ok(()),
+        |hdr, sub, _| on_child(hdr, sub),
+    )
+}
+
+fn decode_list_at<C: ByteCursor>(
+    c: &mut C,
+    (box_scope, header_scope, payload_scope): (
+        impl ScopeTarget,
+        impl ScopeTarget,
+        impl ScopeTarget,
+    ),
+    base: usize,
+    terminator: Option<(FourCC, FieldSpec)>,
     mut check_type: impl FnMut(FourCC) -> Mp4FormatResult<()>,
     mut on_child: impl FnMut(BoxHeader, &mut C::Sub, std::ops::Range<usize>) -> Mp4FormatResult<()>,
-) -> Mp4FormatResult<()> {
+) -> Mp4FormatResult<bool> {
     let initial = c.remaining();
     let mut idx = 0u32;
     while c.has_remaining() {
+        if c.remaining() == 4
+            && let Some((parent, field)) = terminator
+        {
+            return c.try_map_u32_be(field, |word| {
+                if word == 0 {
+                    Ok(true)
+                } else {
+                    Err(Mp4FormatError::InvalidField {
+                        box_type: parent,
+                        field: "terminator",
+                        reason: "expected zero terminator".into(),
+                    })
+                }
+            });
+        }
         c.scope_indexed(box_scope, idx, |bc| {
             let header = bc.scope(header_scope, |hc| {
                 let header = BoxHeader::decode_child(hc)?;
@@ -470,7 +529,7 @@ pub(crate) fn decode_child_boxes_checked<C: ByteCursor>(
         })?;
         idx = idx.saturating_add(1);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Ensure a child box sub-cursor consumed all bytes inside its bounded payload.

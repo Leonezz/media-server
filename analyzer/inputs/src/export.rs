@@ -21,7 +21,8 @@ impl ClipExporter for SessionIndex {
                 | crate::formats::IVF
                 | crate::formats::ADTS
                 | crate::formats::MP3
-                | crate::formats::AC3,
+                | crate::formats::AC3
+                | crate::formats::EAC3,
             ) => Original,
             (SessionOrigin::Reconstructed, crate::formats::FLV) => Reconstructed,
             (_, crate::formats::MP4) if self.container_configs.mp4.has_samples() => Remux,

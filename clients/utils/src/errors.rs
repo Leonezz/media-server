@@ -12,6 +12,12 @@ use crate::dial::DialStage;
 pub enum HttpProtocolError {
     #[error("{0}")]
     Violation(&'static str),
+    #[error("HTTP response ended before the complete header block")]
+    TruncatedHeaders,
+    #[error("HTTP response ended with {remaining} body bytes still expected")]
+    TruncatedBody { remaining: u64 },
+    #[error("HTTP response ended before chunked framing was complete")]
+    TruncatedChunk,
     #[error("ambiguous Location")]
     AmbiguousLocation,
     #[error("HTTP body exceeds {limit} bytes")]
@@ -44,6 +50,62 @@ pub enum HttpProtocolError {
     #[context]
     #[error("HTTP body failed")]
     Body,
+}
+
+impl HttpProtocolError {
+    /// Report transient connection loss independently of the HTTP backend.
+    /// Syntax, framing policy and header validation errors are not outages.
+    pub fn is_transport_interruption(&self) -> bool {
+        if matches!(
+            self,
+            Self::TruncatedHeaders | Self::TruncatedBody { .. } | Self::TruncatedChunk
+        ) {
+            return true;
+        }
+        if !matches!(
+            self,
+            Self::Handshake(_) | Self::Connection(_) | Self::Response(_) | Self::Body(_)
+        ) {
+            return false;
+        }
+        #[cfg(feature = "hyper-client")]
+        if let Some(error) = yams_diagnostics::find_source::<hyper::Error>(self) {
+            if error.is_parse() || error.is_user() {
+                return false;
+            }
+            if error.is_incomplete_message()
+                || error.is_timeout()
+                || error.is_closed()
+                || error.is_canceled()
+            {
+                return true;
+            }
+        }
+        interrupted_transport(self)
+    }
+}
+
+/// Classify transient I/O interruptions inside a scoped transport operation.
+/// Do not apply this to an arbitrary protocol error with a nested I/O cause.
+pub fn interrupted_transport(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::{Error, ErrorKind};
+    yams_diagnostics::find_source::<Error>(error).is_some_and(|e| {
+        matches!(
+            e.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::WriteZero
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NotConnected
+                | ErrorKind::NetworkDown
+                | ErrorKind::Interrupted
+                | ErrorKind::TimedOut
+                | ErrorKind::UnexpectedEof
+        )
+    })
 }
 
 impl From<&'static str> for HttpProtocolError {
@@ -173,6 +235,11 @@ impl ClientUtilsError {
                     end = *end
                 ),
                 HttpProtocolError::Violation(_) => reason!("http.protocol"),
+                HttpProtocolError::TruncatedHeaders => reason!("http.truncated_headers"),
+                HttpProtocolError::TruncatedBody { remaining } => {
+                    reason!("http.truncated_body", remaining = *remaining)
+                }
+                HttpProtocolError::TruncatedChunk => reason!("http.truncated_chunk"),
                 HttpProtocolError::Handshake(_) => reason!("http.handshake"),
                 HttpProtocolError::Connection(_) => reason!("http.connection"),
                 HttpProtocolError::Request(_) => reason!("http.request"),

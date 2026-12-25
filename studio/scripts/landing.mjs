@@ -88,6 +88,8 @@ export function landingPage(template, locale, catalog) {
             description: filmDescription, operatingSystem: 'macOS, Linux', applicationCategory: 'DeveloperApplication',
             isAccessibleForFree: true, screenshot: origin + mediaDir + 'reference.webp', downloadUrl: url + '#download-analyzer',
             video: { '@type': 'VideoObject', name: 'YAMS Analyzer — ' + filmTitle, description: filmDescription,
+              // Both films first went live in the Pages deployment for #270.
+              uploadDate: '2026-12-21T19:18:24Z',
               inLanguage: locale.lang, duration: 'PT36S', thumbnailUrl: origin + mediaDir + 'share.jpg',
               contentUrl: origin + mediaDir + 'promo.mp4' } },
           { '@type': 'SoftwareApplication', name: 'YAMS Server', url: url + '#server', operatingSystem: 'macOS, Linux',

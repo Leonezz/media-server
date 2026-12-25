@@ -3,10 +3,10 @@
 
 use std::{fmt, str::FromStr};
 
-use tokio_util::bytes::Buf;
+use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, StructSchema, TextCursor, TextInspect, WireCodecError,
-    WireDecode, WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, TextCursor, TextInspect,
+    WireCodecError, WireDecode, WireEncode, WireInspect, WireSchema,
 };
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
@@ -311,6 +311,76 @@ impl WireDecode for OpusTags {
     }
 }
 
+/// An Opus comment packet contains a self-delimiting tag list followed
+/// by optional extension data extending to the packet boundary.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::RFC7845, syntax = "5.2")]
+#[wire(name = "opus_tags_packet")]
+#[wire_scope(
+    header,
+    doc = "OpusTags signature, vendor string and length-prefixed user comments."
+)]
+#[wire_scope(
+    extension,
+    doc = "Optional bytes following the last comment up to the end of the packet."
+)]
+#[wire_scope(
+    first_byte,
+    doc = "Leading extension octet containing the preservation flag in its least significant bit."
+)]
+#[wire_transient(
+    data_bits,
+    doc = "Seven upper bits of the first extension octet, available for extension data."
+)]
+#[wire_transient(
+    data,
+    doc = "Remaining bytes of optional data following the preservation flag."
+)]
+pub struct OpusTagsPacket {
+    #[wire(skip)]
+    pub tags: OpusTags,
+    #[wire(skip)]
+    pub suffix: Bytes,
+    /// A set low bit asks editors to preserve the trailing data when updating the comments.
+    pub preserve_suffix: bool,
+}
+
+impl WireInspect for OpusTagsPacket {
+    type Error = OpusCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> OpusCodecResult<Self> {
+        let f = Self::F;
+        let tags = c.scope(f.header, OpusTags::decode_wire)?;
+        let (suffix, preserve_suffix) = if c.has_remaining() {
+            c.sub_bytes_with_raw(f.extension, c.remaining(), |v| {
+                let preserve = v.msb_fields::<1, _, _, OpusCodecError, _>(f.first_byte, |b| {
+                    b.u8_bits(f.data_bits, 7)?;
+                    Ok(b.bit(f.preserve_suffix)?)
+                })?;
+                if v.has_remaining() {
+                    v.advance(f.data, v.remaining())?;
+                }
+                Ok::<_, OpusCodecError>(preserve)
+            })?
+        } else {
+            (Bytes::new(), false)
+        };
+        Ok(Self {
+            tags,
+            suffix,
+            preserve_suffix,
+        })
+    }
+}
+
+impl WireDecode for OpusTagsPacket {
+    type Error = OpusCodecError;
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> OpusCodecResult<Self> {
+        Self::decode_wire(reader)
+    }
+}
+
 impl WireEncode for OpusTags {
     type Error = OpusCodecError;
 
@@ -353,5 +423,85 @@ impl WireEncode for OpusTags {
 
     fn encoded_size_hint(&self) -> usize {
         self.encoded_len()
+    }
+}
+
+#[cfg(test)]
+mod packet_tests {
+    use super::*;
+    use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue};
+
+    #[test]
+    fn bounded_packet_preserves_the_header_boundary_and_extension_flag() {
+        let header = b"OpusTags\x01\0\0\0v\x01\0\0\0\x03\0\0\0A=b";
+        for (extra, preserve) in [
+            (&[][..], false),
+            (&[0][..], false),
+            (&[0x80, 0xaa], false),
+            (&[0x81, 0xff], true),
+        ] {
+            let raw = Bytes::from([header.as_slice(), extra].concat());
+            let (declared, rest) = OpusTags::decode_prefix(raw.clone()).unwrap();
+            assert_eq!(rest.as_ref(), extra);
+            let parsed = OpusTagsPacket::decode_exact(raw.clone()).unwrap();
+            let report = OpusTagsPacket::inspect_bytes(raw.clone());
+            assert_eq!(report.parsed.unwrap(), parsed);
+            assert_eq!(parsed.tags, declared);
+            assert_eq!(parsed.suffix.as_ref(), extra);
+            assert_eq!(parsed.preserve_suffix, preserve);
+            let tree = &report.tree;
+            assert!(tree.diagnostics.is_empty());
+            assert_eq!(
+                tree.find_by_path("header").unwrap().span.byte_range(),
+                0..header.len()
+            );
+            if extra.is_empty() {
+                assert!(tree.find_by_path("extension").is_none());
+            } else {
+                assert!(OpusTags::decode_exact(raw.clone()).is_err());
+                let flag = tree
+                    .find_by_path("extension.first_byte.preserve_suffix")
+                    .unwrap();
+                assert_eq!(flag.value, SyntaxValue::Bool(preserve));
+                assert_eq!(flag.span.start, BitPos::new(header.len() as u32, 7));
+                assert_eq!(tree.node_at_bit(flag.span.start), BitHit::Node(flag.id));
+                let range = tree.find_by_path("extension").unwrap().span.byte_range();
+                assert_eq!(&raw[range], extra);
+            }
+            for node in &tree.nodes {
+                assert_eq!(node.status, NodeStatus::Ok);
+                let mut children = tree
+                    .nodes
+                    .iter()
+                    .filter(|n| n.parent == Some(node.id))
+                    .peekable();
+                if children.peek().is_none() {
+                    continue;
+                }
+                let mut end = node.span.start;
+                for child in children {
+                    assert_eq!(child.span.start, end);
+                    end = child.span.end;
+                }
+                assert_eq!(end, node.span.end);
+            }
+            for split in 0..raw.len() {
+                let mut segments = std::collections::VecDeque::with_capacity(raw.len());
+                for &b in raw[..split].iter().rev() {
+                    segments.push_front(b);
+                }
+                segments.extend(&raw[split..]);
+                assert_eq!(OpusTagsPacket::decode_exact(segments).unwrap(), parsed);
+            }
+        }
+        for end in 0..header.len() {
+            let input = Bytes::from_static(&header[..end]);
+            let mut r = ByteReader::new(input.clone());
+            let plain = OpusTagsPacket::decode(&mut r).unwrap_err();
+            let (report, left) = OpusTagsPacket::inspect_prefix(input);
+            assert_eq!(r.into_inner(), left);
+            assert_eq!(plain.to_string(), report.parsed.unwrap_err().to_string());
+            assert!(report.tree.nodes.iter().any(|n| n.status != NodeStatus::Ok));
+        }
     }
 }
