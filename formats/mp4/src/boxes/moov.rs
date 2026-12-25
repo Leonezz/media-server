@@ -126,6 +126,7 @@ pub struct SampleTableBox {
     /// Indexed 'sbgp' child boxes assigning runs of samples to sample group descriptions.
     pub sbgp: Vec<SampleToGroupBox>,
     /// Indexed 'sgpd' child boxes defining payload descriptions for sample groups.
+    #[wire(constraint = "10.12.1")]
     pub sgpd: Vec<SampleGroupDescriptionBox>,
 }
 
@@ -563,11 +564,13 @@ impl WireEncode for MediaBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_slice(&encode_box(FourCC::MDHD, &self.mdhd)?);
-        writer.write_slice(&encode_box(FourCC::HDLR, &self.hdlr)?);
-        let minf_bytes = self.minf.encode_for_handler(self.hdlr.handler_type)?;
-        writer.write_slice(&encode_raw_box(FourCC::MINF, &minf_bytes)?);
-        Ok(())
+        writer.transaction(|writer| {
+            writer.write_slice(&encode_box(FourCC::MDHD, &self.mdhd)?);
+            writer.write_slice(&encode_box(FourCC::HDLR, &self.hdlr)?);
+            let minf_bytes = self.minf.encode_for_handler(self.hdlr.handler_type)?;
+            writer.write_slice(&encode_raw_box(FourCC::MINF, &minf_bytes)?);
+            Ok(())
+        })
     }
 }
 
@@ -609,6 +612,13 @@ impl WireInspect for TrackBox {
 }
 
 impl TrackBox {
+    fn check_essential_hierarchy(&self) -> Mp4FormatResult<()> {
+        SampleGroupDescriptionBox::check_essential_hierarchy(
+            self.tkhd.track_id,
+            &self.mdia.minf.stbl.sgpd,
+        )
+    }
+
     fn read_children<C: ByteCursor>(
         c: &mut C,
         base: usize,
@@ -696,21 +706,23 @@ impl WireEncode for TrackBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_slice(&encode_box(FourCC::TKHD, &self.tkhd)?);
-        if let Some(tref) = &self.tref {
-            writer.write_slice(&encode_box(FourCC::TREF, tref)?);
-        }
-        if let Some(edts) = &self.edts {
-            writer.write_slice(&encode_box(FourCC::EDTS, edts)?);
-        }
-        writer.write_slice(&encode_box(FourCC::MDIA, &self.mdia)?);
-        if let Some(udta) = &self.udta {
-            writer.write_slice(&encode_box(FourCC::UDTA, udta)?);
-        }
-        if let Some(meta) = &self.meta {
-            writer.write_slice(&encode_box(FourCC::META, meta)?);
-        }
-        Ok(())
+        writer.transaction(|writer| {
+            writer.write_slice(&encode_box(FourCC::TKHD, &self.tkhd)?);
+            if let Some(tref) = &self.tref {
+                writer.write_slice(&encode_box(FourCC::TREF, tref)?);
+            }
+            if let Some(edts) = &self.edts {
+                writer.write_slice(&encode_box(FourCC::EDTS, edts)?);
+            }
+            writer.write_slice(&encode_box(FourCC::MDIA, &self.mdia)?);
+            if let Some(udta) = &self.udta {
+                writer.write_slice(&encode_box(FourCC::UDTA, udta)?);
+            }
+            if let Some(meta) = &self.meta {
+                writer.write_slice(&encode_box(FourCC::META, meta)?);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -747,6 +759,17 @@ impl MovieBox {
     #[inline]
     pub fn has_mvex(&self) -> bool {
         self.mvex.is_some()
+    }
+
+    // mvex can follow trak. In a fragmented movie §8.9.4 permits more
+    // descriptions in traf, so the initialization alone is not conclusive.
+    fn check_essential_hierarchies(&self) -> Mp4FormatResult<()> {
+        if !self.has_mvex() {
+            self.tracks
+                .iter()
+                .try_for_each(TrackBox::check_essential_hierarchy)?;
+        }
+        Ok(())
     }
 }
 
@@ -811,7 +834,28 @@ impl WireInspectWith<InventoryInput> for MovieInventory {
             input: input.0,
             tracks: Vec::new(),
         };
-        let movie = MovieBox::read_children(c, 0, Some(&mut scan))?;
+        let mut movie = MovieBox::read_children(c, 0, Some(&mut scan))?;
+        if !movie.has_mvex() {
+            // Keep the same physical extents as a failed trak read. Only
+            // successfully parsed tracks receive an index in the movie.
+            let mut kept = 0;
+            for item in &mut scan.tracks {
+                let Some(index) = item.movie_index else {
+                    continue;
+                };
+                if let Err(error) = movie.tracks[index].check_essential_hierarchy() {
+                    item.error = Some(error);
+                    item.movie_index = None;
+                    continue;
+                }
+                if index != kept {
+                    movie.tracks.swap(index, kept);
+                    item.movie_index = Some(kept);
+                }
+                kept += 1;
+            }
+            movie.tracks.truncate(kept);
+        }
         Ok(Self {
             movie,
             tracks: scan.tracks,
@@ -824,7 +868,9 @@ impl WireInspect for MovieBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        Self::read_children(c, 0, None)
+        let movie = Self::read_children(c, 0, None)?;
+        movie.check_essential_hierarchies()?;
+        Ok(movie)
     }
 }
 
@@ -935,22 +981,323 @@ impl WireEncode for MovieBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_slice(&encode_box(FourCC::MVHD, &self.mvhd)?);
-        for track in &self.tracks {
-            writer.write_slice(&encode_box(FourCC::TRAK, track)?);
+        self.check_essential_hierarchies()?;
+        writer.transaction(|writer| {
+            writer.write_slice(&encode_box(FourCC::MVHD, &self.mvhd)?);
+            for track in &self.tracks {
+                writer.write_slice(&encode_box(FourCC::TRAK, track)?);
+            }
+            if let Some(mvex) = &self.mvex {
+                writer.write_slice(&encode_box(FourCC::MVEX, mvex)?);
+            }
+            if let Some(udta) = &self.udta {
+                writer.write_slice(&encode_box(FourCC::UDTA, udta)?);
+            }
+            if let Some(meta) = &self.meta {
+                writer.write_slice(&encode_box(FourCC::META, meta)?);
+            }
+            for box_pssh in &self.pssh {
+                writer.write_slice(&encode_box(FourCC::PSSH, box_pssh)?);
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use wire_codec::{BitHit, NodeStatus, SyntaxValue};
+
+    use super::*;
+    use crate::mp4_box::Mp4Box;
+
+    const EXTN: &[u8] = b"\x03\0\0\0extn\0\0\0\x01\0\0\0\x01\0\0\0\x01\xff";
+    const OTHER: &[u8] = b"\x03\0\0\0othr\0\0\0\x01\0\0\0\x01\0\0\0\x01\xfe";
+    const STSD_ONLY: &[u8] = b"\x03\0\0\0esgh\0\0\0\x08\0\0\0\x01\0\0\0\x01\0\0\0\x01stsd";
+    const LISTS_EXTN: &[u8] = b"\x03\0\0\0esgh\0\0\0\x08\0\0\0\x01\0\0\0\x01\0\0\0\x01extn";
+
+    fn audio_movie(groups: &[&[u8]]) -> MovieBox {
+        // Two samples using a restricted audio entry with an essg transformation.
+        let raw = b"\0\0\0\x5cstsd\0\0\0\0\0\0\0\x01\
+                    \0\0\0\x4cresa\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\
+                    \0\x02\0\x10\0\0\0\0\xbb\x80\0\0\
+                    \0\0\0\x28rinf\0\0\0\x0cfrmalpcm\0\0\0\x14schm\0\0\0\0essg\0\0\0\x01\
+                    \0\0\0\x18stts\0\0\0\0\0\0\0\x01\0\0\0\x02\0\0\0\x01\
+                    \0\0\0\x1cstsc\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\x02\0\0\0\x01\
+                    \0\0\0\x14stsz\0\0\0\0\0\0\0\x04\0\0\0\x02\
+                    \0\0\0\x14stco\0\0\0\0\0\0\0\x01\0\0\0\x20";
+        let mut stbl = SampleTableBox::decode_exact(raw.as_slice()).unwrap();
+        stbl.sgpd = groups
+            .iter()
+            .map(|&raw| SampleGroupDescriptionBox::decode_exact(raw).unwrap())
+            .collect();
+        MovieBox {
+            mvhd: MovieHeaderBox {
+                next_track_id: 2,
+                ..Default::default()
+            },
+            tracks: vec![TrackBox {
+                tkhd: TrackHeaderBox::default_audio(1, 0),
+                tref: None,
+                edts: None,
+                mdia: MediaBox {
+                    mdhd: MediaHeaderBox {
+                        timescale: NonZeroU32::new(48_000).unwrap(),
+                        duration: 2,
+                        ..Default::default()
+                    },
+                    hdlr: HandlerBox::audio("Audio"),
+                    minf: MediaInformationBox {
+                        media_header: Some(MediaHeaderVariant::Sound(Default::default())),
+                        dinf: Some(DataInformationBox::self_contained()),
+                        stbl,
+                    },
+                },
+                udta: None,
+                meta: None,
+            }],
+            mvex: None,
+            udta: None,
+            meta: None,
+            pssh: vec![],
         }
-        if let Some(mvex) = &self.mvex {
-            writer.write_slice(&encode_box(FourCC::MVEX, mvex)?);
+    }
+
+    // Individual tracks cannot know whether moov will also contain mvex.
+    fn header_and_tracks(movie: &MovieBox) -> Bytes {
+        let mut raw = BytesMut::from(encode_box(FourCC::MVHD, &movie.mvhd).unwrap().as_ref());
+        for track in &movie.tracks {
+            raw.extend_from_slice(&encode_box(FourCC::TRAK, track).unwrap());
         }
-        if let Some(udta) = &self.udta {
-            writer.write_slice(&encode_box(FourCC::UDTA, udta)?);
+        raw.freeze()
+    }
+
+    fn encode_error(value: &dyn WireEncode<Error = Mp4FormatError>) -> Mp4FormatError {
+        let mut output = BytesMut::from(&b"prefix"[..]);
+        let error = value.encode(&mut ByteWriter::new(&mut output)).unwrap_err();
+        assert_eq!(output.as_ref(), b"prefix");
+        error
+    }
+
+    #[test]
+    fn ordinary_movie_requires_every_essential_group_in_its_tracks_hierarchy() {
+        let mut unmapped = EXTN.to_vec();
+        unmapped[15] = 0;
+        for (groups, missing) in [
+            (vec![EXTN], "extn"),
+            (vec![unmapped.as_slice()], "extn"),
+            (vec![EXTN, STSD_ONLY], "extn"),
+            (vec![LISTS_EXTN, EXTN, OTHER], "othr"),
+        ] {
+            let movie = audio_movie(&groups);
+            let raw = header_and_tracks(&movie);
+            let report = MovieBox::inspect_bytes(raw.clone());
+            let mut framed = encode_raw_box(FourCC::MOOV, &raw).unwrap().to_vec();
+            framed.extend_from_slice(b"\0\0\0\x08free");
+            let mut reader = ByteReader::from_slice(&framed);
+            let (outer, suffix) = Mp4Box::inspect_prefix(Bytes::copy_from_slice(&framed));
+            for error in [
+                MovieBox::decode_exact(raw.clone()).unwrap_err(),
+                report.parsed.unwrap_err(),
+                Mp4Box::decode(&mut reader).unwrap_err(),
+                outer.parsed.unwrap_err(),
+                encode_error(&movie),
+                encode_error(&Mp4Box::Moov(Box::new(movie))),
+            ] {
+                assert!(matches!(
+                    error,
+                    Mp4FormatError::InvalidField {
+                        box_type: FourCC::STBL,
+                        field: "sgpd",
+                        reason,
+                    } if reason.contains(missing) && reason.contains("esgh")
+                ));
+            }
+            assert_eq!(suffix.as_ref(), b"\0\0\0\x08free");
+            assert_eq!(reader.read_remaining_bytes(), suffix);
+            assert_eq!(report.tree.nodes[0].status, NodeStatus::Invalid);
+            assert_eq!(report.tree.nodes[0].span.byte_range(), 0..raw.len());
+            assert_eq!(report.tree.diagnostics.len(), 1);
+            assert_eq!(report.tree.diagnostics[0].node_id, report.tree.nodes[0].id);
+            let group = report
+                .tree
+                .nodes
+                .iter()
+                .find(|node| {
+                    node.name() == "grouping_type"
+                        && &raw[node.span.byte_range()] == missing.as_bytes()
+                })
+                .unwrap();
+            assert_eq!(
+                report.tree.node_at_bit(group.span.start),
+                BitHit::Node(group.id)
+            );
         }
-        if let Some(meta) = &self.meta {
-            writer.write_slice(&encode_box(FourCC::META, meta)?);
+    }
+
+    #[test]
+    fn inventory_isolates_a_bad_hierarchy_without_borrowing_from_another_track() {
+        let mut movie = audio_movie(&[EXTN]);
+        let mut valid = audio_movie(&[LISTS_EXTN, EXTN]).tracks.remove(0);
+        valid.tkhd.track_id = 2;
+        movie.tracks.push(valid.clone());
+        movie.mvhd.next_track_id = 3;
+        let raw = header_and_tracks(&movie);
+        assert!(matches!(
+            MovieBox::decode_exact(raw.clone()),
+            Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::STBL,
+                field: "sgpd",
+                ..
+            })
+        ));
+        for inventory in [
+            MovieInventory::read(raw.clone()).unwrap(),
+            MovieInventory::inspect(raw.clone()).parsed.unwrap(),
+        ] {
+            assert_eq!(inventory.tracks.len(), 2);
+            assert_eq!(inventory.tracks[0].movie_index, None);
+            assert_eq!(inventory.tracks[0].header.as_ref().unwrap().track_id, 1);
+            assert_eq!(inventory.tracks[0].entries[0].format, FourCC(*b"resa"));
+            assert!(matches!(
+                inventory.tracks[0].error,
+                Some(Mp4FormatError::InvalidField {
+                    box_type: FourCC::STBL,
+                    field: "sgpd",
+                    ..
+                })
+            ));
+            assert_eq!(inventory.tracks[1].movie_index, Some(0));
+            assert_eq!(inventory.movie.tracks, std::slice::from_ref(&valid));
         }
-        for box_pssh in &self.pssh {
-            writer.write_slice(&encode_box(FourCC::PSSH, box_pssh)?);
+    }
+
+    #[test]
+    fn different_samples_can_use_different_hierarchy_entries() {
+        let hierarchy = b"\x03\0\0\0esgh\0\0\0\0\0\0\0\x01\0\0\0\x02\
+                          \0\0\0\x08\0\0\0\x01extn\0\0\0\x0c\0\0\0\x02stsdothr";
+        let mut movie = audio_movie(&[EXTN, hierarchy, OTHER]);
+        // Sample 1 uses extn and hierarchy 1. Sample 2 uses othr and hierarchy 2.
+        movie.tracks[0].mdia.minf.stbl.sbgp = [
+            b"\0\0\0\0esgh\0\0\0\x02\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\0\0\x02",
+            b"\0\0\0\0extn\0\0\0\x02\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\0\0\0",
+            b"\0\0\0\0othr\0\0\0\x02\0\0\0\x01\0\0\0\0\0\0\0\x01\0\0\0\x01",
+        ]
+        .map(|raw| SampleToGroupBox::decode_exact(raw.as_slice()).unwrap())
+        .into();
+        let raw = header_and_tracks(&movie);
+        let report = MovieBox::inspect_bytes(raw.clone());
+        assert_eq!(report.parsed.unwrap(), movie);
+        assert_eq!(MovieBox::decode_exact(raw.clone()).unwrap(), movie);
+        assert_eq!(movie.encode_to_bytes().unwrap(), raw);
+        let order: Vec<_> = report
+            .tree
+            .nodes
+            .iter()
+            .filter(|node| node.name() == "sample_group_description_type")
+            .map(|node| &raw[node.span.byte_range()])
+            .collect();
+        assert_eq!(order, [b"extn", b"stsd", b"othr"]);
+    }
+
+    #[test]
+    fn listed_unknown_groups_round_trip_and_fragmented_hierarchies_can_be_deferred() {
+        let mut movie = audio_movie(&[LISTS_EXTN, EXTN, OTHER]);
+        // The v2 group need not appear in esgh.
+        movie.tracks[0].mdia.minf.stbl.sgpd[2].full_header.version = 2;
+        let raw = header_and_tracks(&movie);
+        let report = MovieBox::inspect_bytes(raw.clone());
+        assert_eq!(report.parsed.unwrap(), movie);
+        assert_eq!(MovieBox::decode_exact(raw.clone()).unwrap(), movie);
+        assert_eq!(movie.encode_to_bytes().unwrap(), raw);
+        let kind = report
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.name() == "sample_group_description_type")
+            .unwrap();
+        assert_eq!(
+            kind.value,
+            SyntaxValue::UInt(u32::from_be_bytes(*b"extn").into())
+        );
+        assert_eq!(&raw[kind.span.byte_range()], b"extn");
+        assert_eq!(
+            report.tree.node_at_bit(kind.span.start),
+            BitHit::Node(kind.id)
+        );
+
+        let mut init = audio_movie(&[EXTN]);
+        init.tracks[0].mdia.minf.stbl.sgpd[0].default_sample_description_index = Some(0);
+        init.mvex = Some(
+            MovieExtendsBox::decode_exact(
+                &b"\0\0\0\x20trex\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\0\0\x04\0\0\0\0"[..],
+            )
+            .unwrap(),
+        );
+        let raw = init.encode_to_bytes().unwrap();
+        assert_eq!(MovieBox::decode_exact(raw.clone()).unwrap(), init);
+        assert_eq!(MovieBox::inspect_bytes(raw.clone()).parsed.unwrap(), init);
+        assert_eq!(MovieInventory::read(raw).unwrap().movie, init);
+    }
+
+    #[test]
+    fn nested_movie_encoders_roll_back_bad_handlers_and_sync_samples() {
+        for bad_handler in [true, false] {
+            let mut movie = audio_movie(&[EXTN, LISTS_EXTN]);
+            let media = &mut movie.tracks[0].mdia;
+            if bad_handler {
+                media.hdlr.full_header.version = 1;
+            } else {
+                media.minf.stbl.stss = Some(SyncSampleBox {
+                    full_header: Default::default(),
+                    sample_numbers: vec![NonZeroU32::new(2).unwrap(), NonZeroU32::MIN],
+                });
+            }
+            for error in [
+                encode_error(&movie.tracks[0].mdia),
+                encode_error(&movie.tracks[0]),
+                encode_error(&movie),
+                encode_error(&Mp4Box::Moov(Box::new(movie))),
+            ] {
+                if bad_handler {
+                    assert!(matches!(
+                        error,
+                        Mp4FormatError::UnsupportedVersion {
+                            box_type: FourCC::HDLR,
+                            version: 1
+                        }
+                    ));
+                } else {
+                    assert!(matches!(
+                        error,
+                        Mp4FormatError::InvalidField {
+                            box_type: FourCC::STSS,
+                            field: "sample_number",
+                            ..
+                        }
+                    ));
+                }
+            }
         }
-        Ok(())
+    }
+
+    #[test]
+    fn movie_rolls_back_on_a_late_invalid_meta() {
+        let mut movie = audio_movie(&[EXTN, LISTS_EXTN]);
+        movie.meta = Some(MetaBox::default());
+        for error in [
+            encode_error(&movie),
+            encode_error(&Mp4Box::Moov(Box::new(movie))),
+        ] {
+            assert!(matches!(
+                error,
+                Mp4FormatError::MissingRequiredBox {
+                    parent: FourCC::META,
+                    child: FourCC::HDLR
+                }
+            ));
+        }
     }
 }

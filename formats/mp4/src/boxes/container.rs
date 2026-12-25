@@ -241,10 +241,12 @@ impl WireEncode for UserDataBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        for raw in &self.children {
-            writer.write_slice(&raw.encode_to_bytes()?);
-        }
-        Ok(())
+        writer.transaction(|writer| {
+            for raw in &self.children {
+                writer.write_slice(&raw.encode_to_bytes()?);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -359,6 +361,43 @@ mod tests {
     use wire_codec::NodeStatus;
 
     use super::*;
+    use crate::{boxes::SchemeInformationBox, mp4_box::Mp4Box};
+
+    #[test]
+    fn raw_child_containers_roll_back_when_a_late_uuid_is_reserved() {
+        let raw = b"\0\0\0\x08free\0\0\0\x18uuidabcd\0\x11\0\x10\x80\0\0\xaa\0\x38\x9b\x70";
+        let tenc = b"\0\0\0\x20tenc\0\0\0\0\0\0\x01\x08abcdefghijklmnop";
+        let scheme = [tenc.as_slice(), raw.as_slice()].concat();
+        let mut udta = UserDataBox::decode_exact(raw.as_slice()).unwrap();
+        let mut schi = SchemeInformationBox::decode_exact(scheme.as_slice()).unwrap();
+        assert_eq!(UserDataBox::inspect_slice(raw).parsed.unwrap(), udta);
+        assert_eq!(
+            SchemeInformationBox::inspect_slice(&scheme).parsed.unwrap(),
+            schi
+        );
+        assert_eq!(udta.encode_to_bytes().unwrap().as_ref(), raw);
+        assert_eq!(schi.encode_to_bytes().unwrap().as_ref(), scheme);
+        for child in [&mut udta.children[1], &mut schi.children[1]] {
+            child.header.user_type.as_mut().unwrap()[15] = 0x71;
+        }
+        let outer = Mp4Box::Udta(udta.clone());
+        for value in [
+            &udta as &dyn WireEncode<Error = Mp4FormatError>,
+            &schi,
+            &outer,
+        ] {
+            let mut output = BytesMut::from(&b"prefix"[..]);
+            assert!(matches!(
+                value.encode(&mut ByteWriter::new(&mut output)),
+                Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::UUID,
+                    field: "user_type",
+                    ..
+                })
+            ));
+            assert_eq!(output.as_ref(), b"prefix");
+        }
+    }
 
     #[test]
     fn meta_requires_a_handler_unless_a_primary_item_or_groups_list_is_present() {

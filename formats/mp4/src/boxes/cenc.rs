@@ -459,13 +459,15 @@ impl WireEncode for SchemeInformationBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        if let Some(tenc) = &self.tenc {
-            writer.write_slice(&encode_box(FourCC::TENC, tenc)?);
-        }
-        for raw in &self.children {
-            writer.write_slice(&raw.encode_to_bytes()?);
-        }
-        Ok(())
+        writer.transaction(|writer| {
+            if let Some(tenc) = &self.tenc {
+                writer.write_slice(&encode_box(FourCC::TENC, tenc)?);
+            }
+            for raw in &self.children {
+                writer.write_slice(&raw.encode_to_bytes()?);
+            }
+            Ok(())
+        })
     }
 }
 

@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeSet};
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
@@ -257,6 +257,13 @@ pub struct SampleGroupDescriptionEntry {
 
 impl SampleGroupDescriptionEntry {
     fn read_hierarchy<C: ByteCursor>(c: &mut C) -> Mp4FormatResult<()> {
+        Self::visit_hierarchy(c, |_| {})
+    }
+
+    fn visit_hierarchy<C: ByteCursor>(
+        c: &mut C,
+        mut visit: impl FnMut(FourCC),
+    ) -> Mp4FormatResult<()> {
         let f = &Self::F;
         let length = c.remaining();
         let count = c.try_map_u32_be(f.num_groupings, |count| {
@@ -278,6 +285,7 @@ impl SampleGroupDescriptionEntry {
                 FourCC::from_be_u32(c.u32_be_indexed(f.sample_group_description_type, index)?);
             has_stsd |= kind == FourCC::STSD;
             has_cenc |= kind == FourCC(*b"cenc");
+            visit(kind);
         }
         if has_cenc && !has_stsd {
             return Err(Mp4FormatError::InvalidField {
@@ -334,6 +342,44 @@ impl SampleGroupDescriptionBox {
     /// before processing the track, even if no explicit mapping is present.
     pub fn is_essential(&self) -> bool {
         self.full_header.version == 3
+    }
+
+    /// §10.12.1 applies to the complete set of descriptions for one track.
+    /// Bound the set by the declared groups, independent of the number of transformations.
+    pub(super) fn check_essential_hierarchy(track_id: u32, groups: &[Self]) -> Mp4FormatResult<()> {
+        let mut missing: BTreeSet<_> = groups
+            .iter()
+            .filter(|g| g.is_essential() && g.grouping_type != FourCC::ESGH)
+            .map(|g| g.grouping_type)
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        for entry in groups
+            .iter()
+            .filter(|g| g.grouping_type == FourCC::ESGH)
+            .flat_map(|g| &g.entries)
+        {
+            SampleGroupDescriptionEntry::visit_hierarchy(
+                &mut ByteReader::from_slice(&entry.payload),
+                |kind| {
+                    missing.remove(&kind);
+                },
+            )?;
+            if missing.is_empty() {
+                return Ok(());
+            }
+        }
+        if let Some(kind) = missing.first() {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::STBL,
+                field: "sgpd",
+                reason: format!(
+                    "track {track_id} must list essential group {kind} in an esgh entry"
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn check_version(version: u8) -> Mp4FormatResult<u8> {
