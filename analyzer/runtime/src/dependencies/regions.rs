@@ -1,5 +1,7 @@
 //! Follow actual predictor inputs on the producer timeline. Only one
 //! producer map is retained across probes. The result contains no pictures.
+use std::{collections::HashMap, mem::size_of_val};
+
 use analyzer_core::{
     AnalysisSession, FrameId,
     presentation::{ActionKind, PictureId},
@@ -100,11 +102,28 @@ fn trace_region(
     if cancelled() {
         return Err(DependencyError::Cancelled);
     }
-    let (mut graph, source) = RegionGraph::from_region(session, id, frame, point, sample, limits)?;
+    let (graph, source) = RegionGraph::from_region(session, id, frame, point, sample, limits)?;
+    expand(session, graph, source.replay, cancelled)
+}
+
+fn read_at(graph: &RegionGraph, i: InputIndex) -> (RegionAddress, u16) {
+    let node = &graph.nodes[i.node];
+    let op = &node.operations[i.operation];
+    let read = op.edges[i.edge].read;
+    (node.source(op, read), read.value)
+}
+
+fn expand(
+    session: &AnalysisSession,
+    mut graph: RegionGraph,
+    replay: ProducerReplay,
+    cancelled: impl Fn() -> bool,
+) -> DependencyResult<RegionGraph> {
+    let limits = graph.limits;
     let mut probes = Probes::new(limits.probes, graph.nodes.iter().map(|n| n.address));
     let mut map = Producer {
         session,
-        replay: source.replay,
+        replay,
         cancelled: &cancelled,
         cached: None,
     };
@@ -132,27 +151,38 @@ fn trace_region(
             }
         }
         for group in batches.items {
-            for input in group {
+            let mut prepared = CapturedReads::new(limits.bytes);
+            let mut inputs = group.into_iter();
+            while let Some(input) = inputs.next() {
                 if cancelled() {
                     return Err(DependencyError::Cancelled);
                 }
-                let node = &graph.nodes[input.node];
-                let op = &node.operations[input.operation];
-                let read = op.edges[input.edge].read;
-                let address = node.source(op, read);
-                let depth = node.depth + 1;
+                let (address, expected) = read_at(&graph, input);
+                let depth = graph.nodes[input.node].depth + 1;
                 let link = if let Some(link) = probes.claim(address) {
                     match link {
-                        Link::Node(i) if graph.nodes[i].value != read.value => Link::InputMismatch,
+                        Link::Node(i) if graph.nodes[i].value != expected => Link::InputMismatch,
                         _ => link,
                     }
                 } else {
-                    let observed = map.observe(&graph, address, depth);
+                    let observed = if let Some(node) = prepared.nodes.remove(&address) {
+                        Ok(node)
+                    } else {
+                        // Keep the original order for claiming probes, verifying
+                        // values and committing nodes, including at either limit.
+                        let upcoming = inputs
+                            .as_slice()
+                            .iter()
+                            .take(probes.remaining)
+                            .map(|&i| read_at(&graph, i).0)
+                            .filter(|a| !probes.visited.contains_key(a));
+                        map.observe(&graph, address, depth, upcoming, &mut prepared)
+                    };
                     if cancelled() {
                         return Err(DependencyError::Cancelled);
                     }
                     let link = match observed {
-                        Ok(sample) if sample.value != read.value => Link::InputMismatch,
+                        Ok(sample) if sample.value != expected => Link::InputMismatch,
                         Ok(sample) => graph.try_push(sample)?,
                         Err(reason) => reason,
                     };
@@ -167,6 +197,36 @@ fn trace_region(
         return Err(DependencyError::Cancelled);
     }
     Ok(graph)
+}
+
+// Short-lived projections from a single picture and depth. Charge the
+// payloads cumulatively against a separate allowance the size of the graph.
+// A cache miss never changes which reads are eligible for replay.
+struct CapturedReads {
+    nodes: HashMap<RegionAddress, RegionNode>,
+    remaining: usize,
+}
+
+impl CapturedReads {
+    fn new(bytes: usize) -> Self {
+        Self {
+            nodes: HashMap::new(),
+            remaining: bytes,
+        }
+    }
+
+    fn retain(&mut self, node: RegionNode) -> bool {
+        let mut bytes = size_of_val(&node) + size_of_val(node.operations.as_slice());
+        for op in &node.operations {
+            bytes += size_of_val(op.edges.as_slice()) + size_of_val(op.defaults.as_slice());
+        }
+        let Some(left) = self.remaining.checked_sub(bytes) else {
+            return false;
+        };
+        self.remaining = left;
+        self.nodes.insert(node.address, node);
+        true
+    }
 }
 
 struct Producer<'a, F> {
@@ -234,6 +294,8 @@ impl<F: Fn() -> bool> Producer<'_, F> {
         graph: &RegionGraph,
         address: RegionAddress,
         depth: u8,
+        upcoming: impl Iterator<Item = RegionAddress>,
+        prepared: &mut CapturedReads,
     ) -> Result<RegionNode, Link> {
         let index = self.session.presentation();
         let producer = index
@@ -261,8 +323,8 @@ impl<F: Fn() -> bool> Producer<'_, F> {
             self.load(address.picture, ProducerCapture::Samples)?;
         }
         let (probe, visible, at) = self.position(address)?;
-        let (probe, sample) = match probe.sample(visible, address.component) {
-            Ok(sample) => (probe, sample),
+        let (probe, sample, focused) = match probe.sample(visible, address.component) {
+            Ok(sample) => (probe, sample, false),
             Err(EvidenceError::Budget | EvidenceError::NotCaptured) => {
                 self.load(
                     address.picture,
@@ -278,6 +340,7 @@ impl<F: Fn() -> bool> Producer<'_, F> {
                 (
                     probe,
                     probe.sample(visible, address.component).map_err(failure)?,
+                    true,
                 )
             }
             Err(reason) => return Err(failure(reason)),
@@ -286,14 +349,44 @@ impl<F: Fn() -> bool> Producer<'_, F> {
         if source.bit_depth != graph.nodes[0].bit_depth {
             return Err(Link::InputMismatch);
         }
-        RegionNode::observe(
-            self.session,
-            source,
-            address,
-            depth,
-            probe.origin(visible),
-            &sample,
-        )
+        let project = |address, point, sample: &SampleEvidence| {
+            RegionNode::observe(
+                self.session,
+                source,
+                address,
+                depth,
+                probe.origin(point),
+                sample,
+            )
+        };
+        let current = project(address, visible, &sample)?;
+        if focused {
+            // Intra prediction can alternate between the top and left borders.
+            // Before another replay replaces the transform, retain just the
+            // requested observations it already contains, never another map.
+            for next in upcoming {
+                if (self.cancelled)() {
+                    break;
+                }
+                if next == address
+                    || next.picture != address.picture
+                    || next.component != address.component
+                    || prepared.nodes.contains_key(&next)
+                {
+                    continue;
+                }
+                // A miss here is speculative. The ordinary path above still
+                // handles it at its own turn, including all typed failures.
+                if let Ok((_, point, _)) = self.position(next)
+                    && let Ok(sample) = probe.sample(point, next.component)
+                    && let Ok(node) = project(next, point, &sample)
+                    && !prepared.retain(node)
+                {
+                    break;
+                }
+            }
+        }
+        Ok(current)
     }
 }
 
@@ -360,6 +453,74 @@ mod tests {
             }
         }
         graph
+    }
+
+    #[test]
+    fn alternating_intra_reads_reuse_each_captured_transform_in_original_order() {
+        // Simulate a picture over the full capture budget on a small real
+        // VP9 stream. Its 4x4 DC predictor alternates between two transforms.
+        fn sparse(
+            session: &AnalysisSession,
+            picture: PictureId,
+            request: ProducerCapture,
+            stop: &mut dyn FnMut() -> bool,
+        ) -> Result<BlockMap, PredictionError> {
+            let capture = match request {
+                ProducerCapture::Samples => ProducerCapture::Point {
+                    component: Component::Y,
+                    at: (0, 0),
+                },
+                ProducerCapture::Point {
+                    at: (56, 31) | (55, 32),
+                    ..
+                } => request,
+                _ => panic!("replayed a transform already captured: {request:?}"),
+            };
+            let DecodeState::Ready(frame) = playback().video().decode_frame(session, FrameId(0))
+            else {
+                panic!("missing display")
+            };
+            let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+            (probe.dependency_source().unwrap().replay)(session, picture, capture, stop)
+        }
+
+        let id = FrameId(0);
+        let (session, frame) = display(VP9, id);
+        let point = (56, 32).into();
+        let sample = probe_region(&session, id, &frame, point, None, || false)
+            .unwrap()
+            .sample;
+        assert_eq!(sample.inputs[0].reads.len(), 8);
+        for probes in [1, 2, 3, 5, 9] {
+            let limits = Limits {
+                depth: 1,
+                probes,
+                ..Limits::default()
+            };
+            let (graph, source) =
+                RegionGraph::from_region(&session, id, &frame, point, &sample, limits).unwrap();
+            let full = expand(&session, graph.clone(), source.replay, || false).unwrap();
+            let focused = expand(&session, graph, sparse, || false).unwrap();
+            assert_eq!(full.nodes.len(), probes);
+            assert_eq!(focused.json().unwrap(), full.json().unwrap());
+        }
+        // A prepared read must still match the value measured at the consumer.
+        let mut damaged = sample;
+        damaged.inputs[0].reads[2].value ^= 1;
+        let limits = Limits {
+            depth: 1,
+            ..Limits::default()
+        };
+        let (graph, _) =
+            RegionGraph::from_region(&session, id, &frame, point, &damaged, limits).unwrap();
+        let focused = expand(&session, graph, sparse, || false).unwrap();
+        assert_eq!(
+            focused.nodes[0].operations[0].edges[2].link,
+            Link::InputMismatch
+        );
+        let mut tiny = CapturedReads::new(size_of::<RegionNode>());
+        assert!(!tiny.retain(focused.nodes[0].clone()));
+        assert!(tiny.nodes.is_empty());
     }
 
     #[test]
