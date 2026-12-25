@@ -4,6 +4,7 @@ use stream_relay::{
     Activation, ControlError, DemandError, JobPhase, RelayPlan, RelayService, Transfer,
 };
 use stream_types::TrackSelection;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{task::JoinSet, time::Instant};
 
 use super::*;
@@ -19,6 +20,141 @@ pub(super) fn service(edge: &Node, url: &str, idle_ms: u64) -> RelayService {
     .try_with_idle_timeout(Duration::from_millis(idle_ms))
     .unwrap();
     RelayService::new(edge.center.clone(), plan)
+}
+
+#[tokio::test]
+async fn local_publisher_wins_during_connect_and_after_terminal_refusal() {
+    for denied in [false, true] {
+        let edge = Node::new();
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let url = format!("http://{}/live.flv", upstream.local_addr().unwrap());
+        let service = service(&edge, &url, 50);
+        let mut monitor = service.watch("source").unwrap();
+        let demand = service.demand();
+        let stop = CancellationToken::new();
+        let check = async {
+            let stream = stream("out");
+            let first = demand.acquire(&stream, TrackSelection::Auto);
+            tokio::pin!(first);
+            let (mut connection, _) = tokio::select! {
+                _ = &mut first => panic!("no source yet"),
+                incoming = upstream.accept() => incoming.unwrap(),
+            };
+            if denied {
+                let mut bytes = [0; 1024];
+                assert!(connection.read(&mut bytes).await.unwrap() > 0);
+                connection
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    (&mut first).await,
+                    Err(DemandError::Failed {
+                        code: "http.status"
+                    })
+                ));
+            }
+            let local = edge.publish("out").await;
+            if !denied {
+                let lease = timeout(Duration::from_secs(1), &mut first)
+                    .await
+                    .expect("a stalled upstream must not hide local arrival")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(lease.key(), local.key());
+            }
+            let another = demand
+                .acquire(&stream, TrackSelection::Auto)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(another.key(), local.key());
+            assert_eq!(monitor.demand(), Some(0));
+            if denied {
+                assert_eq!(monitor.snapshot().phase, JobPhase::Failed);
+            } else {
+                monitor
+                    .wait_for(|s| s.phase == JobPhase::Dormant)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(monitor.snapshot().attempts, 1);
+            assert_eq!(
+                edge.center.describe(&stream).await.unwrap().key(),
+                *local.key()
+            );
+            local.close().await.unwrap();
+            stop.cancel();
+        };
+        let (result, ()) = timeout(LIMIT, async {
+            tokio::join!(service.run_until(stop.clone()), check)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        edge.tasks.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn previous_generation_cannot_redial_or_release_the_next_generation() {
+    let mut origin = Node::new();
+    let edge = Node::new();
+    let url = origin.serve("rtmp", "in").await;
+    let service = service(&edge, &url, 40);
+    let demand = service.demand();
+    let mut monitor = service.watch("source").unwrap();
+    let stop = CancellationToken::new();
+    let check = async {
+        let stream = stream("out");
+        let source = origin.publish("in").await;
+        let first = super::supervised::feed_until(&source, async {
+            demand
+                .acquire(&stream, TrackSelection::VideoOnly)
+                .await
+                .unwrap()
+                .unwrap()
+        })
+        .await;
+        source.close().await.unwrap();
+        timeout(
+            Duration::from_secs(2),
+            monitor.wait_for(|s| s.phase == JobPhase::Dormant),
+        )
+        .await
+        .expect("a bound lease cannot request a new generation")
+        .unwrap();
+        assert_eq!(monitor.snapshot().attempts, 1);
+        assert_eq!(monitor.demand(), Some(0));
+        let next = origin.publish("in").await;
+        super::supervised::feed_until(&next, async {
+            let second = demand
+                .acquire(&stream, TrackSelection::VideoOnly)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(first.key(), second.key());
+            drop(first);
+            sleep(Duration::from_millis(100)).await;
+            assert_eq!(monitor.demand(), Some(1));
+            assert_eq!(monitor.snapshot().publication, Some(second.key().id));
+            drop(second);
+            monitor
+                .wait_for(|s| s.phase == JobPhase::Dormant)
+                .await
+                .unwrap();
+        })
+        .await;
+        next.close().await.unwrap();
+        stop.cancel();
+    };
+    let (result, ()) = timeout(LIMIT, async {
+        tokio::join!(service.run_until(stop.clone()), check)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    tokio::join!(origin.tasks.shutdown(), edge.tasks.shutdown());
 }
 
 #[tokio::test]
@@ -198,6 +334,55 @@ impl Node {
 }
 
 #[tokio::test]
+async fn http_flv_can_play_a_local_publisher_after_a_terminal_upstream_denial() {
+    use httpflv_client::errors::HttpFlvClientError;
+    let mut edge = Node::new();
+    let viewer = Node::new();
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upstream_url = format!("http://{}/input.flv", upstream.local_addr().unwrap());
+    let monitor = edge.on_demand(&upstream_url);
+    let pull = Pull::try_new(&edge.serve("http", "out").await, stream("out")).unwrap();
+    let deny = async {
+        let (mut conn, _) = upstream.accept().await.unwrap();
+        let mut request = [0; 1024];
+        assert!(conn.read(&mut request).await.unwrap() > 0);
+        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let (first, ()) = timeout(LIMIT, async {
+        tokio::join!(
+            Box::pin(pull.run(&viewer.center, CancellationToken::new())),
+            deny
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        first,
+        Err(RelayError::HttpFlv(
+            HttpFlvClientError::UnexpectedHttpStatus { status: 503 }
+        ))
+    ));
+    assert_eq!(monitor.snapshot().phase, JobPhase::Failed);
+    let local = edge.publish("out").await;
+    let stop = CancellationToken::new();
+    super::supervised::feed_until(&local, async {
+        let (played, ()) = tokio::join!(Box::pin(pull.run(&viewer.center, stop.clone())), async {
+            viewer.verify_media().await;
+            assert_eq!(monitor.demand(), Some(0));
+            assert_eq!(monitor.snapshot().attempts, 1);
+            assert_eq!(monitor.snapshot().phase, JobPhase::Failed);
+            stop.cancel();
+        });
+        assert_eq!(played.unwrap().end, SessionEnd::Stopped);
+    })
+    .await;
+    local.close().await.unwrap();
+    tokio::join!(edge.tasks.shutdown(), viewer.tasks.shutdown());
+}
+
+#[tokio::test]
 async fn rtmp_flv_and_fmp4_share_one_upstream_until_the_last_body_drops() {
     let mut origin = Node::new();
     let mut edge = Node::new();
@@ -264,6 +449,60 @@ async fn rtmp_flv_and_fmp4_share_one_upstream_until_the_last_body_drops() {
         b.tasks.shutdown(),
         c.tasks.shutdown()
     );
+}
+
+#[tokio::test]
+async fn closing_an_rtsp_describe_cancels_only_that_waiter_before_the_open_timeout() {
+    let mut edge = Node::new();
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut monitor = edge.on_demand(&format!(
+        "rtmp://{}/live/stalled",
+        upstream.local_addr().unwrap()
+    ));
+    let url = edge.serve("rtsp", "out").await;
+    let dial = || async {
+        let authority = url
+            .strip_prefix("rtsp://")
+            .unwrap()
+            .split_once('/')
+            .unwrap()
+            .0;
+        let mut peer = tokio::net::TcpStream::connect(authority).await.unwrap();
+        peer.write_all(
+            format!("DESCRIBE {url} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        peer
+    };
+    timeout(Duration::from_secs(2), async {
+        let (mut first, second) = tokio::join!(dial(), dial());
+        let (_stalled, _) = upstream.accept().await.unwrap();
+        while monitor.demand() != Some(2) {
+            tokio::task::yield_now().await;
+        }
+        // A small pipelined request must not prevent detection of FIN.
+        first
+            .write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+            .await
+            .unwrap();
+        drop(first);
+        while monitor.demand() != Some(1) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(monitor.snapshot().phase, JobPhase::Connecting);
+        drop(second);
+        monitor
+            .wait_for(|s| s.phase == JobPhase::Dormant)
+            .await
+            .unwrap();
+        assert_eq!(monitor.demand(), Some(0));
+        assert_eq!(monitor.snapshot().attempts, 1);
+    })
+    .await
+    .expect("RTSP disconnect must not wait for the five-second source deadline");
+    edge.tasks.shutdown().await;
 }
 
 #[tokio::test]

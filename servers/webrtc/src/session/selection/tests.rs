@@ -34,7 +34,7 @@ struct WhepFixture {
 
 async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
     use crate::negotiate::{
-        WhepClientAnswerParams, WhepOfferParams, generate_whep_offer,
+        ServerDescriptionParams, WhepClientAnswerParams, generate_whep_offer,
         negotiate_whep_server_offer_as_client,
     };
     use stream_center::stream_source::{PlayProtocol, PublishProtocol};
@@ -65,7 +65,7 @@ async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
     let now = Instant::now();
     let ice = IceAgent::new(now, IceAgentConfig::default());
     let cert = ServerCertificate::generate().unwrap();
-    let offer = generate_whep_offer(WhepOfferParams {
+    let offer = generate_whep_offer(ServerDescriptionParams {
         local_ufrag: ice.local_ufrag(),
         local_pwd: ice.local_pwd(),
         cert_fingerprint: &cert.sha256_fingerprint,

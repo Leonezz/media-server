@@ -126,6 +126,56 @@ fn a_one_track_burst_releases_only_its_oldest_prefix_after_the_sync_window() {
     }
 }
 
+#[tokio::test]
+async fn publication_observers_see_only_applied_tracks_and_never_follow_a_replacement() {
+    let (center, id) = center();
+    let arrival = center.publication_arrival(&id).unwrap();
+    let publisher = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+        .await
+        .unwrap();
+    // No first poll of arrival until after the claim has been acknowledged.
+    timeout(Duration::from_secs(1), arrival)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut observer = publisher.observe_codecs();
+    publisher.try_send(config(320)).unwrap();
+    publisher.try_send(video(1, 320, true)).unwrap();
+    {
+        let video = observer.wait_for(|c| c.video.is_some());
+        tokio::pin!(video);
+        assert!(futures::poll!(&mut video).is_pending());
+        assert_eq!(
+            timeout(Duration::from_secs(1), video)
+                .await
+                .unwrap()
+                .unwrap()
+                .video,
+            Some(VideoCodecCommon::VP8)
+        );
+    }
+    let desc = center.describe(&id).await.unwrap();
+    assert_eq!(desc.key(), *publisher.key());
+    assert!(desc.video_config.is_some());
+    publisher.close().await.unwrap();
+    let replacement = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, id))
+        .await
+        .unwrap();
+    replacement.send(opus(ChannelLayout::Stereo)).await.unwrap();
+    assert!(
+        timeout(
+            Duration::from_secs(1),
+            observer.wait_for(|c| c.audio.is_some())
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    replacement.close().await.unwrap();
+}
+
 #[test]
 fn audio_arriving_inside_the_sync_window_interleaves_with_the_video_burst() {
     let now = Instant::now();

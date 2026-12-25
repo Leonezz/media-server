@@ -40,9 +40,9 @@ async fn dynamic_pull_is_idempotent_releases_before_ack_and_ignores_stale_comman
             handle.create("a", "camera", deadline()),
             handle.create("a", "camera", deadline())
         );
-        let first = a.unwrap();
+        let mut first = a.unwrap();
         assert_eq!(b.unwrap().revision, first.revision);
-        assert!(first.managed);
+        assert_eq!(first.template.as_deref(), Some("camera"));
         assert!(matches!(
             handle.create("a", "alternate", deadline()).await,
             Err(ControlError::Conflict)
@@ -63,6 +63,15 @@ async fn dynamic_pull_is_idempotent_releases_before_ack_and_ignores_stale_comman
                 assert_eq!(end.unwrap().snapshot().phase, JobPhase::Stopped);
             }
             assert!(matches!(
+                timeout(
+                    Duration::from_millis(200),
+                    first.wait_for(|s| { s.phase == JobPhase::Delivering })
+                )
+                .await
+                .expect("stopped revision never delivers again"),
+                Err(stream_relay::JobWaitError::Terminated(JobPhase::Stopped))
+            ));
+            assert!(matches!(
                 edge.center.describe(&stream("out")).await,
                 Err(StreamCenterError::StreamNotFound(_))
             ));
@@ -80,6 +89,7 @@ async fn dynamic_pull_is_idempotent_releases_before_ack_and_ignores_stale_comman
                 .unwrap();
             assert!(handle.watch("a").is_none());
             let replacement = handle.create("a", "alternate", deadline()).await.unwrap();
+            assert_eq!(replacement.template.as_deref(), Some("alternate"));
             assert_ne!(replacement.revision, restart.revision);
             assert!(matches!(
                 handle.stop("a", restart.revision, deadline()).await,

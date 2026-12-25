@@ -14,7 +14,8 @@ use webrtc_formats::sdp_extension::{
 
 use super::{
     ClientNegotiatedSession, NegotiateParams, NegotiatedExtMap, NegotiatedRtx, NegotiatedSession,
-    NegotiatedTrack, SessionRole, WhepClientAnswerParams, WhepMsidConfig, build_local_candidates,
+    NegotiatedTrack, ServerDescriptionParams, SessionRole, WhepClientAnswerParams, WhepMsidConfig,
+    build_local_candidates,
     codec::{
         match_first_video_in_media, match_opus, match_rtx_for_pt, match_video_codec, rtp_payloads,
         unsupported_whip_audio,
@@ -35,6 +36,42 @@ enum Answerer<'a> {
     WhipServer,
     WhepServer(&'a WhepMsidConfig),
     WhepClient,
+}
+
+/// The payload declarations borrow their m= sections. Keep the validated
+/// input together until the local publication and its codecs are known.
+struct RemoteOffer<'a> {
+    sdp: &'a Sdp,
+    transport: RemoteTransport,
+    payloads: Vec<Option<Vec<RtpPayload<'a>>>>,
+}
+
+impl<'a> RemoteOffer<'a> {
+    fn read(sdp: &'a Sdp, kind: RemoteKind) -> WebRtcProtoResult<Self> {
+        let transport = RemoteTransport::read(sdp, kind)?;
+        let mut payloads = Vec::with_capacity(sdp.media_description.len());
+        for (index, media) in sdp.media_description.iter().enumerate() {
+            // A bundled-only offer may use port zero before BUNDLE is accepted.
+            let active = matches!(
+                media.media_line.media_type,
+                SDPMediaType::Audio | SDPMediaType::Video
+            ) && !is_inactive(sdp, media)
+                && (media.media_line.port.port != 0
+                    || media.attributes.iter().any(|a| a.name() == "bundle-only"));
+            payloads.push(active.then(|| rtp_payloads(media, index)).transpose()?);
+        }
+        Ok(Self {
+            sdp,
+            transport,
+            payloads,
+        })
+    }
+}
+
+fn incompatible_offer() -> WebRtcProtoError {
+    WebRtcProtoError::Negotiation(
+        "no compatible video (H.264/H.265/AV1/VP9/VP8) or audio (Opus) codec found in offer".into(),
+    )
 }
 
 struct Response {
@@ -140,7 +177,7 @@ impl Answerer<'_> {
 
     fn respond(
         &self,
-        offer: &Sdp,
+        remote: &RemoteOffer<'_>,
         local: &LocalDescription<'_>,
         has_video: bool,
         has_audio: bool,
@@ -156,6 +193,7 @@ impl Answerer<'_> {
                 mid: String,
             },
         }
+        let offer = remote.sdp;
         let mut pending = Vec::with_capacity(offer.media_description.len());
         let mut extensions = NegotiatedExtMap::default();
         let mut video = None;
@@ -168,51 +206,47 @@ impl Answerer<'_> {
             Self::WhipServer | Self::WhepClient => MediaDirection::RecvOnly,
         };
 
-        for (idx, media) in offer.media_description.iter().enumerate() {
+        for (idx, (media, payloads)) in offer
+            .media_description
+            .iter()
+            .zip(&remote.payloads)
+            .enumerate()
+        {
             let mid = media
                 .attributes
                 .iter()
                 .find_map(|a| Mid::try_from_attr(a).ok())
                 .map(|m| m.0)
                 .unwrap_or_else(|| idx.to_string());
-            // A bundled-only offer can use port zero before its BUNDLE group
-            // is accepted. Port zero in an answer always rejects that section.
-            let active = !is_inactive(offer, media)
-                && (media.media_line.port.port != 0
-                    || media.attributes.iter().any(|a| a.name() == "bundle-only"));
-            let matched = match media.media_line.media_type {
+            let matched = match (&media.media_line.media_type, payloads.as_deref()) {
                 // A valid single-kind offer can arrive before the matching
                 // source track. Inspect that section using the same PT rules
                 // without constructing a provisional, unplayable answer.
-                SDPMediaType::Video
-                    if active && !has_video && matches!(self, Self::WhepServer(_)) =>
+                (SDPMediaType::Video, Some(payloads))
+                    if !has_video && matches!(self, Self::WhepServer(_)) =>
                 {
-                    missing_video |=
-                        match_first_video_in_media(&rtp_payloads(media, idx)?).is_some();
+                    missing_video |= match_first_video_in_media(payloads).is_some();
                     None
                 }
-                SDPMediaType::Audio
-                    if active && !has_audio && matches!(self, Self::WhepServer(_)) =>
+                (SDPMediaType::Audio, Some(payloads))
+                    if !has_audio && matches!(self, Self::WhepServer(_)) =>
                 {
-                    missing_audio |= match_opus(&rtp_payloads(media, idx)?).is_some();
+                    missing_audio |= match_opus(payloads).is_some();
                     None
                 }
-                SDPMediaType::Video if active && has_video && video.is_none() => {
-                    let payloads = rtp_payloads(media, idx)?;
-                    self.video(media, &payloads, &mid, &local.cname)
-                        .map(|track| {
-                            video = Some(track.clone());
-                            track.map_codec(RtpCodec::Video)
-                        })
-                }
-                SDPMediaType::Audio if active && has_audio && audio.is_none() => {
-                    let payloads = rtp_payloads(media, idx)?;
-                    let selected = self.audio(media, &payloads, &mid, &local.cname);
+                (SDPMediaType::Video, Some(payloads)) if has_video && video.is_none() => self
+                    .video(media, payloads, &mid, &local.cname)
+                    .map(|track| {
+                        video = Some(track.clone());
+                        track.map_codec(RtpCodec::Video)
+                    }),
+                (SDPMediaType::Audio, Some(payloads)) if has_audio && audio.is_none() => {
+                    let selected = self.audio(media, payloads, &mid, &local.cname);
                     // RFC 9725 §4.4.3. Do not create a video-only WHIP
                     // publication when the requested audio is unsupported.
                     if selected.is_none()
                         && matches!(self, Self::WhipServer)
-                        && let Some(codec) = unsupported_whip_audio(media, &payloads)
+                        && let Some(codec) = unsupported_whip_audio(media, payloads)
                     {
                         return Err(WebRtcProtoError::UnsupportedWhipAudio(codec));
                     }
@@ -270,9 +304,7 @@ impl Answerer<'_> {
                     audio: missing_audio,
                 });
             }
-            return Err(WebRtcProtoError::Negotiation(
-                "no compatible video (H.264/H.265/AV1/VP9/VP8) or audio (Opus) codec found in offer".into(),
-            ));
+            return Err(incompatible_offer());
         }
         let (local_semantic, msid_semantic) = match self {
             Self::WhepServer(_) => {
@@ -297,49 +329,120 @@ impl Answerer<'_> {
 
 /// Negotiate an incoming WebRTC Offer SDP into a server Answer SDP.
 pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcProtoResult<NegotiatedSession> {
-    let offer = Sdp::reader().read_from(params.offer_sdp)?;
-    let remote = RemoteTransport::read(&offer, RemoteKind::ClientOffer)?;
-    let local_candidates =
-        build_local_candidates(params.candidate_ips, params.udp_port, params.tcp_port);
-    let local = LocalDescription {
-        ufrag: params.local_ufrag,
-        pwd: params.local_pwd,
-        fingerprint: params.cert_fingerprint,
-        candidates: &local_candidates,
-        cname: format!("yams-{}", params.local_ufrag),
-        setup: remote.local_setup,
-        trickle: remote.trickle,
-        ice_lite: params.ice_mode == IceMode::Lite,
-        rtcp_rsize: false,
-    };
-    let answerer = match params.role {
-        SessionRole::WhipPublish => Answerer::WhipServer,
-        SessionRole::WhepPlay => Answerer::WhepServer(&params.whep_msid),
-    };
-    let response = answerer.respond(&offer, &local, params.has_video, params.has_audio)?;
-    Ok(NegotiatedSession {
-        role: params.role,
-        remote_ufrag: remote.ufrag,
-        remote_pwd: remote.pwd,
-        remote_fingerprint: remote.fingerprint,
-        remote_candidates: remote.candidates,
-        dtls_setup: remote.local_setup,
-        transport_cc: response.extensions.transport_wide_cc.is_some(),
-        rtcp_rsize: response.rtcp_rsize,
-        extmap: response.extensions,
-        msid_semantic: response.msid_semantic,
-        video: response.video,
-        audio: response.audio,
-        answer_sdp: response.sdp,
+    let offer = Sdp::parse(params.offer_sdp)?;
+    PreparedClientOffer::prepare(&offer, params.role)?.answer(ServerDescriptionParams {
+        local_ufrag: params.local_ufrag,
+        local_pwd: params.local_pwd,
+        cert_fingerprint: params.cert_fingerprint,
+        candidate_ips: params.candidate_ips,
+        udp_port: params.udp_port,
+        tcp_port: params.tcp_port,
+        ice_mode: params.ice_mode,
+        has_video: params.has_video,
+        has_audio: params.has_audio,
+        whep_msid: params.whep_msid,
     })
+}
+
+/// A client offer checked before allocating a source or transport resources.
+pub struct PreparedClientOffer<'a> {
+    offer: RemoteOffer<'a>,
+    role: SessionRole,
+}
+
+impl<'a> PreparedClientOffer<'a> {
+    pub fn prepare(sdp: &'a Sdp, role: SessionRole) -> WebRtcProtoResult<Self> {
+        Ok(Self {
+            offer: RemoteOffer::read(sdp, RemoteKind::ClientOffer)?,
+            role,
+        })
+    }
+
+    pub fn ice_lite(&self) -> bool {
+        self.offer.transport.ice_lite
+    }
+
+    /// Check only capabilities independent of the eventual source snapshot.
+    pub fn check_playback(&self, video: bool, audio: bool) -> WebRtcProtoResult<()> {
+        let (mut offered_video, mut offered_audio) = (false, false);
+        for (media, payloads) in self
+            .offer
+            .sdp
+            .media_description
+            .iter()
+            .zip(&self.offer.payloads)
+        {
+            let Some(payloads) = payloads else { continue };
+            match media.media_line.media_type {
+                SDPMediaType::Video => {
+                    offered_video |= match_first_video_in_media(payloads).is_some()
+                }
+                SDPMediaType::Audio => offered_audio |= match_opus(payloads).is_some(),
+                _ => {}
+            }
+            if (video && offered_video) || (audio && offered_audio) {
+                return Ok(());
+            }
+        }
+        if offered_video || offered_audio {
+            return Err(WebRtcProtoError::NoCompatibleWhepTracks {
+                video: offered_video,
+                audio: offered_audio,
+            });
+        }
+        Err(incompatible_offer())
+    }
+
+    pub fn answer(
+        self,
+        params: ServerDescriptionParams<'_>,
+    ) -> WebRtcProtoResult<NegotiatedSession> {
+        let Self { offer, role } = self;
+        let remote = &offer.transport;
+        let local_candidates =
+            build_local_candidates(params.candidate_ips, params.udp_port, params.tcp_port);
+        let local = LocalDescription {
+            ufrag: params.local_ufrag,
+            pwd: params.local_pwd,
+            fingerprint: params.cert_fingerprint,
+            candidates: &local_candidates,
+            cname: format!("yams-{}", params.local_ufrag),
+            setup: remote.local_setup,
+            trickle: remote.trickle,
+            ice_lite: params.ice_mode == IceMode::Lite,
+            rtcp_rsize: false,
+        };
+        let answerer = match role {
+            SessionRole::WhipPublish => Answerer::WhipServer,
+            SessionRole::WhepPlay => Answerer::WhepServer(&params.whep_msid),
+        };
+        let response = answerer.respond(&offer, &local, params.has_video, params.has_audio)?;
+        let remote = offer.transport;
+        Ok(NegotiatedSession {
+            role,
+            remote_ufrag: remote.ufrag,
+            remote_pwd: remote.pwd,
+            remote_fingerprint: remote.fingerprint,
+            remote_candidates: remote.candidates,
+            dtls_setup: remote.local_setup,
+            transport_cc: response.extensions.transport_wide_cc.is_some(),
+            rtcp_rsize: response.rtcp_rsize,
+            extmap: response.extensions,
+            msid_semantic: response.msid_semantic,
+            video: response.video,
+            audio: response.audio,
+            answer_sdp: response.sdp,
+        })
+    }
 }
 
 /// Negotiate a server-generated WHEP Offer SDP (from empty `POST`) into a client `a=recvonly` Answer SDP.
 pub fn negotiate_whep_server_offer_as_client(
     params: WhepClientAnswerParams<'_>,
 ) -> WebRtcProtoResult<ClientNegotiatedSession> {
-    let offer = Sdp::reader().read_from(params.server_offer_sdp)?;
-    let remote = RemoteTransport::read(&offer, RemoteKind::ServerOffer)?;
+    let sdp = Sdp::parse(params.server_offer_sdp)?;
+    let offer = RemoteOffer::read(&sdp, RemoteKind::ServerOffer)?;
+    let remote = &offer.transport;
     let local = LocalDescription {
         ufrag: params.local_ufrag,
         pwd: params.local_pwd,
@@ -353,6 +456,7 @@ pub fn negotiate_whep_server_offer_as_client(
     };
     let response =
         Answerer::WhepClient.respond(&offer, &local, params.want_video, params.want_audio)?;
+    let remote = offer.transport;
     Ok(ClientNegotiatedSession {
         role: SessionRole::WhepPlay,
         local_sdp: response.sdp,
