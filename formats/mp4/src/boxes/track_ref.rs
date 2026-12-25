@@ -29,6 +29,17 @@ pub struct TrackReferenceTypeBox {
 }
 
 impl TrackReferenceTypeBox {
+    fn check_type(reference_type: FourCC) -> Result<(), Mp4FormatError> {
+        if TrackReferenceBox::is_free_space(reference_type) {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::TREF,
+                field: "reference_type",
+                reason: format!("{reference_type} is reserved for free space"),
+            });
+        }
+        Ok(())
+    }
+
     fn record_id(
         reference_type: FourCC,
         seen: &mut HashSet<u32>,
@@ -53,6 +64,7 @@ impl WireInspectWith<FourCC> for TrackReferenceTypeBox {
         c: &mut C,
         reference_type: FourCC,
     ) -> Result<Self, Self::Error> {
+        Self::check_type(reference_type)?;
         let f = &Self::F;
         if !c.remaining().is_multiple_of(4) {
             return Err(Mp4FormatError::InvalidField {
@@ -82,6 +94,7 @@ impl WireEncode for TrackReferenceTypeBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        Self::check_type(self.reference_type)?;
         let mut seen = HashSet::new();
         for &id in &self.track_ids {
             Self::record_id(self.reference_type, &mut seen, id)?;
@@ -298,6 +311,48 @@ mod tests {
                 assert_eq!(id.span.byte_range(), 68..72);
                 assert_eq!(tree.node_at_bit(id.span.start), BitHit::Node(id.id));
             }
+        }
+    }
+
+    #[test]
+    fn tref_keeps_padding_out_of_typed_references() {
+        for reference_type in [FourCC::FREE, FourCC::SKIP] {
+            let tref = TrackReferenceBox {
+                references: vec![
+                    TrackReferenceTypeBox {
+                        reference_type: FourCC::CDSC,
+                        track_ids: vec![1],
+                    },
+                    TrackReferenceTypeBox {
+                        reference_type,
+                        track_ids: vec![2],
+                    },
+                ],
+            };
+            let mut out = BytesMut::from(&b"prefix"[..]);
+            let input = Bytes::from_static(b"\0\0\0\x02");
+            let mut plain = ByteReader::new(input.clone());
+            let (report, suffix) =
+                TrackReferenceTypeBox::inspect_prefix_with(input.clone(), reference_type);
+            for result in [
+                tref.encode(&mut ByteWriter::new(&mut out)),
+                tref.references[1].encode(&mut ByteWriter::new(&mut out)),
+                TrackReferenceTypeBox::decode_wire_with(&mut plain, reference_type).map(|_| ()),
+                report.parsed.map(|_| ()),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::TREF,
+                        field: "reference_type",
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(out.as_ref(), b"prefix");
+            assert_eq!(suffix, input);
+            assert_eq!(plain.read_remaining_bytes(), input);
+            assert!(report.tree.find_by_path("track_ids[0]").is_none());
         }
     }
 
