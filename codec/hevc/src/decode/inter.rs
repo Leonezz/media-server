@@ -6,6 +6,58 @@ use super::{
 };
 use crate::slice::SliceType;
 
+// §8.5.3.2. Round the chosen predictor down before adding a whole-sample
+// difference. Candidate ordering and duplicate removal use full precision.
+// Motion fields always retain quarter-sample units and wrap to 16 bits.
+fn derive_mv(predictor: [i16; 2], difference: [i32; 2], integer: bool) -> [i16; 2] {
+    let shift = if integer { 2 } else { 0 };
+    std::array::from_fn(|i| {
+        (predictor[i] >> shift)
+            .wrapping_add(difference[i] as i16)
+            .wrapping_shl(shift)
+    })
+}
+
+// §8.5.3.2.1, (8-104)–(8-106). A fractional chroma tap
+// extends a copy by two luma samples on each affected side.
+fn check_copy(
+    cu: Rect,
+    area: Rect,
+    sub_block: (usize, usize),
+    mv: [i16; 2],
+    chroma: Option<super::frame::Grid>,
+    log: u8,
+    available: impl Fn(isize, isize) -> bool,
+) -> Result<()> {
+    let [dx, dy] = mv.map(|v| isize::from(v >> 2));
+    let (ox, oy) = chroma.map_or((0, 0), |grid| {
+        let pad = |v: isize, shift: usize| if shift != 0 && v & 1 != 0 { 2isize } else { 0 };
+        (pad(dx, grid.x), pad(dy, grid.y))
+    });
+    let x = area.x as isize + dx;
+    let y = area.y as isize + dy;
+    let right = x + area.width as isize - 1 + ox;
+    let bottom = y + area.height as isize - 1 + oy;
+    // Both corners must belong to completed coding units in this
+    // tile and independent slice. Never read from the current CU.
+    if !available(x - ox, y - oy)
+        || !available(right, bottom)
+        || (right >= cu.x as isize && bottom >= cu.y as isize)
+    {
+        return Err(DecodeError::Invalid(
+            "unavailable HEVC block-copy reference",
+        ));
+    }
+    let col = (x + sub_block.0 as isize - 1 + ox) >> log;
+    let row = (y + sub_block.1 as isize - 1 + oy) >> log;
+    if col + row > ((cu.x >> log) + (cu.y >> log)) as isize {
+        return Err(DecodeError::Invalid(
+            "HEVC block copy crosses wavefront boundary",
+        ));
+    }
+    Ok(())
+}
+
 type Pair = [Option<Motion>; 2];
 type SpatialPrediction = (CandidateSource, [i16; 2]);
 type Neighbors = [Option<Pair>; 5];
@@ -63,6 +115,22 @@ impl Partition {
             Self::Quarters => 4,
             _ => 2,
         }
+    }
+
+    /// (8-86), (8-87). Parallel decoding limits use the nominal
+    /// sub-block size, even for asymmetric motion partitions.
+    fn sub_block(self, n: usize) -> (usize, usize) {
+        let w = if matches!(self, Self::Full | Self::Horizontal(2)) {
+            n
+        } else {
+            n / 2
+        };
+        let h = if matches!(self, Self::Full | Self::Vertical(2)) {
+            n
+        } else {
+            n / 2
+        };
+        (w, h)
     }
 
     fn area(self, cu: Rect, index: usize) -> Rect {
@@ -190,10 +258,25 @@ impl Frame<'_, '_> {
                     };
                     self.merge(cu, part, index, selected, traces)?
                 } else {
-                    self.amvp(c, cu, area, traces)?
+                    self.amvp(c, cu, area, part.sub_block(cu.width), traces)?
                 };
                 Ok((motion, decision, temporal))
             })?;
+            for (list, m) in motion.iter().enumerate() {
+                if let Some(m) = m
+                    && self.current(list, usize::from(m.index))
+                {
+                    check_copy(
+                        cu,
+                        area,
+                        part.sub_block(cu.width),
+                        m.mv,
+                        self.image.has_chroma().then(|| self.image.grid(1)),
+                        self.sps.ctb_log2,
+                        |x, y| self.available(x, y).is_some_and(|cell| cell.ready != 0),
+                    )?;
+                }
+            }
             let weights = self.coding.weights.as_ref().map(|table| {
                 std::array::from_fn(|i| motion[i].map(|m| table[i][usize::from(m.index)]))
             });
@@ -215,6 +298,20 @@ impl Frame<'_, '_> {
                 .prediction(area, if skip { Mode::Skip } else { Mode::Inter }, motion);
         }
         Ok((part != Partition::Full, full_merge))
+    }
+
+    // §8.5.3.2.1. The 8×8 bi-prediction restriction applies equally
+    // to merge and explicit prediction. A single integer vector suffices.
+    fn suppress_bi(&self, motion: Pair, sub_block: (usize, usize)) -> bool {
+        let [Some(a), Some(b)] = motion else {
+            return false;
+        };
+        sub_block == (8, 8)
+            && self.pps.two_versions(self.sps)
+            && [a, b].iter().all(|m| m.mv.iter().any(|v| v & 3 != 0))
+            && (a.mv != b.mv
+                || self.slice().lists[0][usize::from(a.index)]
+                    != self.slice().lists[1][usize::from(b.index)])
     }
 
     fn neighbors(&self, area: Rect, merge: bool) -> Neighbors {
@@ -342,8 +439,20 @@ impl Frame<'_, '_> {
             item.motion = [Some(zero), bi.then_some(zero)];
         }
         let mut motion = items[selected].motion;
-        let suppressed_l1 =
-            original.width + original.height == 12 && motion.iter().all(Option::is_some);
+        let integer_mv = std::array::from_fn(|i| {
+            self.coding.integer_mv
+                || motion[i].is_some_and(|m| self.current(i, usize::from(m.index)))
+        });
+        for (component, integer) in motion.iter_mut().zip(integer_mv) {
+            if let Some(m) = component
+                && integer
+            {
+                m.mv = derive_mv(m.mv, [0; 2], true);
+            }
+        }
+        let suppressed_l1 = (original.width + original.height == 12
+            && motion.iter().all(Option::is_some))
+            || self.suppress_bi(motion, part.sub_block(cu.width));
         if suppressed_l1 {
             motion[1] = None;
         }
@@ -358,6 +467,7 @@ impl Frame<'_, '_> {
                 selected,
                 candidates,
                 suppressed_l1,
+                integer_mv,
             },
         ))
     }
@@ -367,6 +477,7 @@ impl Frame<'_, '_> {
         c: &mut Cabac<'_>,
         cu: Rect,
         area: Rect,
+        sub_block: (usize, usize),
         mut traces: Option<&mut Vec<Temporal>>,
     ) -> Result<(Pair, Decision)> {
         let ty = self.slice().slice_type;
@@ -416,8 +527,8 @@ impl Frame<'_, '_> {
             {
                 candidates[count] = (CandidateSource::Temporal, mv);
             }
-            let mv =
-                std::array::from_fn(|i| (i32::from(candidates[selected].1[i]) + mvd[i]) as i16);
+            let integer_mv = self.coding.integer_mv || self.current(list, idx);
+            let mv = derive_mv(candidates[selected].1, mvd, integer_mv);
             pair[list] = Some(Motion {
                 index: idx as u8,
                 mv,
@@ -426,10 +537,21 @@ impl Frame<'_, '_> {
                 candidates,
                 selected,
                 mvd,
+                integer_mv,
                 inferred_zero,
             });
         }
-        Ok((pair, Decision::Amvp(predictors)))
+        let suppressed_l1 = self.suppress_bi(pair, sub_block);
+        if suppressed_l1 {
+            pair[1] = None;
+        }
+        Ok((
+            pair,
+            Decision::Amvp {
+                lists: predictors,
+                suppressed_l1,
+            },
+        ))
     }
 
     fn spatial_predictors(
@@ -438,7 +560,8 @@ impl Frame<'_, '_> {
         list: usize,
         index: usize,
     ) -> Result<[Option<SpatialPrediction>; 2]> {
-        let (target, long) = self.reference(self.segment, list, index)?;
+        let target = self.reference(self.segment, list, index)?;
+        let long = target.long_term();
         let candidate = |positions: &[usize], scaled: bool| -> Result<Option<SpatialPrediction>> {
             for &i in positions {
                 let Some(pair) = neighbors[i] else {
@@ -448,14 +571,14 @@ impl Frame<'_, '_> {
                     let Some(m) = pair[which] else {
                         continue;
                     };
-                    let (r, is_long) = self.reference(self.segment, which, usize::from(m.index))?;
-                    if (!scaled && r.poc != target.poc) || (scaled && is_long != long) {
+                    let r = self.reference(self.segment, which, usize::from(m.index))?;
+                    if (!scaled && r.poc() != target.poc()) || (scaled && r.long_term() != long) {
                         continue;
                     }
                     let (mv, _) = scale(
                         m.mv,
-                        self.picture.poc - r.poc,
-                        self.picture.poc - target.poc,
+                        self.picture.poc - r.poc(),
+                        self.picture.poc - target.poc(),
                         long,
                     )?;
                     return Ok(Some((CandidateSource::Neighbor(NAMES[i]), mv)));
@@ -487,12 +610,21 @@ impl Frame<'_, '_> {
         let Some((list, col_index)) = self.coding.collocated else {
             return Ok(None);
         };
-        let (col, _) = self.reference(self.segment, list, col_index)?;
-        let (target, long) = self.reference(self.segment, destination, index)?;
+        let super::PredictionRef::Stored { picture: col, .. } =
+            self.reference(self.segment, list, col_index)?
+        else {
+            return Err(DecodeError::Invalid(
+                "current picture cannot supply temporal motion",
+            ));
+        };
+        let target = self.reference(self.segment, destination, index)?;
+        let long = target.long_term();
         let low_delay = self.slice().lists.iter().flatten().flatten().all(|id| {
-            self.references
-                .iter()
-                .any(|r| r.id == *id && r.poc <= self.picture.poc)
+            *id == self.id
+                || self
+                    .references
+                    .iter()
+                    .any(|r| r.id == *id && r.poc <= self.picture.poc)
         });
         let center = (area.x + area.width / 2, area.y + area.height / 2);
         let br = (area.x + area.width, area.y + area.height);
@@ -518,7 +650,7 @@ impl Frame<'_, '_> {
             let (predictor, terms) = scale(
                 v.motion.mv,
                 col.poc - v.poc,
-                self.picture.poc - target.poc,
+                self.picture.poc - target.poc(),
                 long,
             )?;
             if let Some(records) = traces.as_mut() {
@@ -536,5 +668,60 @@ impl Frame<'_, '_> {
             return Ok(Some(predictor));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::frame::Grid;
+    use super::{Partition, Rect, check_copy, derive_mv};
+
+    #[test]
+    fn copy_requires_both_completed_corners_including_fractional_chroma() {
+        let cu = Rect::square(16, 16, 8);
+        let copy = |x: i16, y: i16, grid| {
+            check_copy(cu, cu, (8, 8), [x * 4, y * 4], grid, 6, |x, y| {
+                (0..64).contains(&x) && (0..64).contains(&y)
+            })
+        };
+        let y420 = Some(Grid { x: 1, y: 1 });
+        let y422 = Some(Grid { x: 1, y: 0 });
+        let y444 = Some(Grid { x: 0, y: 0 });
+        assert!(copy(-8, 0, y420).is_ok());
+        assert!(copy(-7, 0, None).is_err());
+        assert!(copy(-9, 0, y444).is_ok());
+        assert!(copy(-9, 0, y422).is_err());
+        assert!(copy(-15, 0, y422).is_err());
+        assert!(copy(0, -9, y422).is_ok());
+        assert!(copy(0, -9, y420).is_err());
+        assert!(copy(0, -11, y420).is_ok());
+        for unavailable in [(8, 16), (15, 23)] {
+            assert!(
+                check_copy(cu, cu, (8, 8), [-32, 0], None, 6, |x, y| (x, y)
+                    != unavailable)
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_limit_uses_the_nominal_size_even_for_asymmetric_partitions() {
+        let cu = Rect::square(0, 64, 16);
+        for part in [Partition::Horizontal(1), Partition::Vertical(3)] {
+            let area = part.area(cu, 0);
+            let nominal = part.sub_block(cu.width);
+            assert_eq!(nominal, (8, 8));
+            let copy = |x: i16| check_copy(cu, area, nominal, [x * 4, -64], None, 6, |_, _| true);
+            assert!(copy(120).is_ok());
+            assert!(copy(121).is_err());
+        }
+    }
+
+    #[test]
+    fn integer_motion_rounds_after_selection_and_wraps_in_quarter_samples() {
+        assert_eq!(derive_mv([-1, 7], [0, 0], true), [-4, 4]);
+        assert_eq!(derive_mv([-1, 7], [1, -2], true), [0, -4]);
+        assert_eq!(derive_mv([-1, 7], [1, -2], false), [0, 5]);
+        assert_eq!(derive_mv([32767, -32768], [1, -1], true), [-32768, 32764]);
     }
 }

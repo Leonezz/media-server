@@ -73,6 +73,8 @@ pub enum MissingDependency {
     MissingHeader,
     #[error("missing coded payload")]
     MissingPayload,
+    #[error("missing complementary field")]
+    UnpairedField,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,7 +203,8 @@ impl PresentationIndex {
             .map_or(Restart::Unknown, |r| r.restart)
     }
 
-    /// Some(false) means that syntax establishes no output at this record.
+    /// Some(false) means that the bitstream or the enclosing container
+    /// explicitly suppresses output at this record.
     /// Unknown formats still have navigable container timestamps. A display
     /// with a missing picture remains an occurrence at its own time.
     pub fn has_display(&self, record: FrameId) -> Option<bool> {
@@ -213,6 +216,13 @@ impl PresentationIndex {
             .filter_map(|a| self.display(a.display?))
     }
 
+    /// Apply a container constraint after observing every codec action in
+    /// the sample. Preserve the coded display events for inspection and
+    /// keep reconstructions in the reference graph for future pictures.
+    pub fn suppress_output(&mut self, record: FrameId) {
+        self.records[record.0 as usize].has_display = Some(false);
+    }
+
     pub fn no_display(&mut self, record: FrameId) {
         // Multiple pictures can belong to one record. Any display wins.
         self.records[record.0 as usize]
@@ -222,6 +232,37 @@ impl PresentationIndex {
 
     pub fn action_for_unit(&self, unit: SubUnitId) -> Option<&DecodeAction> {
         self.action((*self.owners.get(unit.0 as usize)?)?)
+    }
+
+    /// The record that starts reconstruction of a coded unit. A continuation
+    /// retains its original physical record and byte range for navigation.
+    pub fn reconstruction_record(&self, unit: &crate::SubUnit) -> FrameId {
+        self.action_for_unit(unit.id)
+            .filter(|a| matches!(a.kind, ActionKind::Reconstruct(_)))
+            .map_or(unit.frame_id, |a| a.record)
+    }
+
+    /// Some records only supply more coded units for an earlier picture.
+    /// In-band configuration stays local to the sample that supplied it.
+    /// A hidden picture can still have its own actions and reference users.
+    pub fn continuation_of(&self, frame: &crate::MediaFrame) -> Option<FrameId> {
+        if self.has_display(frame.id) != Some(false)
+            || self
+                .actions_for_record(frame.id)
+                .any(|a| !matches!(a.kind, ActionKind::Configure(_)))
+        {
+            return None;
+        }
+        let mut owners = frame
+            .sub_units
+            .iter()
+            .filter_map(|&id| self.action_for_unit(id))
+            .filter(|a| !matches!(a.kind, ActionKind::Configure(_)));
+        let first = owners.next()?;
+        (first.record < frame.id
+            && matches!(first.kind, ActionKind::Reconstruct(_))
+            && owners.all(|a| a.id == first.id))
+        .then_some(first.record)
     }
 
     /// Actions triggered by this record. A continuation unit can instead
@@ -338,6 +379,14 @@ impl PresentationIndex {
         self.actions[action.0 as usize].units.push(unit);
     }
 
+    /// Keep the physical inputs of a pending action when the producer
+    /// learns why it cannot complete the picture.
+    pub fn reject_pending(&mut self, id: DecodeActionId, reason: MissingDependency) {
+        let action = &mut self.actions[id.0 as usize];
+        debug_assert!(matches!(action.kind, ActionKind::Unresolved(_)));
+        action.kind = ActionKind::Unresolved(reason);
+    }
+
     pub fn reconstruct(
         &mut self,
         record: FrameId,
@@ -412,6 +461,26 @@ impl AnalysisSession {
         self.frame_time(self.presentation().action(event.trigger)?.record)
     }
 
+    /// The final physical record consumed by the action, in decoding order.
+    pub fn action_last_record(&self, id: DecodeActionId) -> Option<FrameId> {
+        let action = self.presentation().action(id)?;
+        Some(self.sub_unit(*action.units.last()?)?.frame_id)
+    }
+
+    /// The last continuation supplying a picture owned by this record.
+    /// A later hidden picture with its own action does not extend this one.
+    pub fn picture_continuation(&self, owner: FrameId) -> Option<FrameId> {
+        let graph = self.presentation();
+        graph
+            .actions_for_record(owner)
+            .filter(|a| matches!(a.kind, ActionKind::Reconstruct(_)))
+            .filter_map(|a| self.action_last_record(a.id))
+            .filter(|&id| {
+                id > owner && self.frame(id).and_then(|f| graph.continuation_of(f)) == Some(owner)
+            })
+            .max()
+    }
+
     /// Each origin remains in its own source coordinate system. Never
     /// replace disjoint units with their bounding byte range.
     pub fn action_spans(&self, id: DecodeActionId) -> impl Iterator<Item = SourceSpan> + '_ {
@@ -443,14 +512,7 @@ impl AnalysisSession {
     ) -> impl Iterator<Item = SourceSpan> + 'a {
         units
             .filter_map(|unit| self.sub_unit(*unit))
-            .flat_map(|unit| {
-                // An access unit can span unrelated packets. Only the logical
-                // sample uses all fragments, never a contained syntax element.
-                self.frame(unit.frame_id)
-                    .filter(|frame| frame.payload_range == unit.byte_range)
-                    .map(|frame| self.sample_ranges(frame))
-                    .unwrap_or_else(|| std::slice::from_ref(&unit.byte_range))
-            })
+            .flat_map(|unit| self.unit_ranges(unit))
             .map(|range| SourceSpan {
                 source: self.source_id,
                 range: range.clone(),

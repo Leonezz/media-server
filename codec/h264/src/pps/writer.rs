@@ -61,6 +61,7 @@ impl BitEncode for SliceGroupMapTypeRelated {
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         match self {
             Self::Type0(item) => item.encode_bits(writer),
+            Self::Type1 => Ok(()),
             Self::Type2(item) => item.encode_bits(writer),
             Self::Type345(item) => item.encode_bits(writer),
             Self::Type6(item) => item.encode_bits(writer),
@@ -111,6 +112,11 @@ impl BitEncode for Pps {
     type Error = H264CodecError;
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        if !self.valid_groups() {
+            return Err(H264CodecError::ParameterField {
+                field: "slice_group",
+            });
+        }
         writer.write_ue(self.pic_parameter_set_id as u64)?;
         writer.write_ue(self.seq_parameter_set_id as u64)?;
         writer.write_bit(self.entropy_coding_mode_flag);

@@ -65,6 +65,7 @@ impl Mp4TrackFlags {
 /// Identified codec or sample entry classification without falsely inferring AAC from `mp4a`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Mp4TrackCodec {
+    ProRes,
     H264,
     Hevc,
     Av1,
@@ -333,10 +334,11 @@ pub(crate) fn local_data(track: &TrackBox, entry: &SampleEntry) -> bool {
     };
     match &track.mdia.minf.dinf {
         None => index == 1,
-        Some(dinf) => matches!(
-            dinf.dref.entries.get(usize::from(slot)),
-            Some(mp4_formats::boxes::DataReferenceEntry::Url(url)) if url.is_self_contained()
-        ),
+        Some(dinf) => dinf
+            .dref
+            .entries
+            .get(usize::from(slot))
+            .is_some_and(|entry| entry.is_self_contained()),
     }
 }
 
@@ -485,6 +487,8 @@ fn classify_sample_entry_codec(
     decoded: Option<&crate::errors::Mp4AdapterResult<DecodedTrackConfig>>,
 ) -> Mp4TrackCodec {
     match entry {
+        SampleEntry::ProRes { .. } => Mp4TrackCodec::ProRes,
+        SampleEntry::Eac3 { .. } => Mp4TrackCodec::Eac3,
         SampleEntry::Avc { .. } => Mp4TrackCodec::H264,
         SampleEntry::Hevc { .. } => Mp4TrackCodec::Hevc,
         SampleEntry::Av1 { .. } => Mp4TrackCodec::Av1,
@@ -566,7 +570,8 @@ fn declared_track_duration_ticks(trak: &TrackBox, sample_count: u32) -> Option<u
 
 fn visual_header(entry: &SampleEntry) -> Option<&VisualSampleEntryHeader> {
     match entry {
-        SampleEntry::Avc { visual, .. }
+        SampleEntry::ProRes { visual, .. }
+        | SampleEntry::Avc { visual, .. }
         | SampleEntry::Hevc { visual, .. }
         | SampleEntry::Av1 { visual, .. }
         | SampleEntry::Vp8 { visual, .. }
@@ -670,8 +675,10 @@ fn reason_for_entry_error(
                 fourcc: entry.format(),
             }
         }
-        SampleEntry::Unknown { format, .. } => {
-            Mp4TrackCapabilityReason::UnsupportedSampleEntry { fourcc: *format }
+        SampleEntry::ProRes { .. } | SampleEntry::Eac3 { .. } | SampleEntry::Unknown { .. } => {
+            Mp4TrackCapabilityReason::UnsupportedSampleEntry {
+                fourcc: entry.format(),
+            }
         }
         _ => {
             let code = DiagnosticReport::capture(err)

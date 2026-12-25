@@ -56,8 +56,10 @@ pub(super) fn ingest_annexb_observed(
     };
 
     let mut frame_dts_ms = 0i64;
+    let mut indexed = false;
     let mut gop_index = 0u32;
     let mut avc = codec_h264::picture::PictureBoundary::default();
+    let mut fields = FieldPairing::default();
     let mut hevc = codec_hevc::picture::PictureBoundary::default();
 
     for (full_range, nalu_range) in nalu_ranges {
@@ -71,7 +73,11 @@ pub(super) fn ingest_annexb_observed(
         let (placement, dimensions) = if is_hevc {
             (hevc.observe(nal), hevc.picture_dimensions())
         } else {
-            (avc.observe(nal), avc.picture_dimensions())
+            let placement = avc.observe(nal);
+            (
+                fields.observe(&mut draft, &avc, nalu_bytes, placement),
+                avc.picture_dimensions(),
+            )
         };
         // Annex B has no sample entry. Describe the initial visible picture
         // without applying a later SPS retroactively to the whole track.
@@ -101,8 +107,8 @@ pub(super) fn ingest_annexb_observed(
         }
         let frame_id = FrameId(draft.frames.len() as u32);
         let id = SubUnitId(draft.sub_units.len() as u32);
-        let (mut unit, kind) =
-            super::index_nalu(id, frame_id, nalu_range.start, nalu_bytes, is_hevc);
+        let mut sample = super::NaluSample::default();
+        let (mut unit, kind) = sample.index(id, frame_id, nalu_range.start, nalu_bytes, is_hevc);
         let picture = matches!(kind, FrameKind::VideoKey | FrameKind::VideoDelta);
         let starts_picture = picture && placement != NalPlacement::SamePicture;
         if starts_picture && kind == FrameKind::VideoKey {
@@ -126,12 +132,13 @@ pub(super) fn ingest_annexb_observed(
                 gop_index,
                 sub_units: vec![id],
                 packet_ids: vec![packet_id],
-                is_corrupted: is_hevc && nalu_bytes.len() < 2,
+                is_corrupted: sample.damaged,
                 is_error_propagated: false,
                 summary: summary.clone(),
             });
         } else {
             let frame = draft.frames.last_mut().expect("prefix or previous slice");
+            frame.is_corrupted |= sample.damaged;
             unit.frame_id = frame.id;
             frame.byte_range.end = full_range.end;
             frame.payload_range.end = nalu_range.end;
@@ -145,12 +152,12 @@ pub(super) fn ingest_annexb_observed(
             }
             if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
                 frame.summary = format!(
-                    "{} access unit ({} NALs, {}B)",
+                    "{} ({} NALs, {}B)",
                     match (is_hevc, frame.kind) {
-                        (true, FrameKind::VideoKey) => "HEVC IRAP",
-                        (true, _) => "HEVC non-IRAP",
-                        (false, FrameKind::VideoKey) => "H.264 IDR",
-                        (false, _) => "H.264 non-IDR",
+                        (true, FrameKind::VideoKey) => "HEVC IRAP access unit",
+                        (true, _) => "HEVC non-IRAP access unit",
+                        (false, FrameKind::VideoKey) => "H.264 IDR frame",
+                        (false, _) => "H.264 non-IDR frame",
                     },
                     frame.sub_units.len(),
                     frame.byte_range.len(),
@@ -173,11 +180,91 @@ pub(super) fn ingest_annexb_observed(
         draft.sub_units.push(unit);
 
         if starts_picture {
+            indexed = true;
             frame_dts_ms += 33;
         }
     }
 
+    if is_hevc {
+        draft.container_configs.annex_b = Some(Box::new(crate::TrackCapabilities {
+            discovered: true,
+            demux_supported: true,
+            indexed,
+            syntax_inspectable: true,
+            preview_compatible: indexed,
+            reason: (!indexed).then(crate::codecs::hevc_base_layer),
+        }));
+    }
     Ok(draft)
+}
+
+/// Annex B exposes two access units for a complementary pair. Delay
+/// assigning intervening prefix NALs to either display record until the
+/// next slice has selected its own parameter sets.
+#[derive(Default)]
+struct FieldPairing {
+    pending: Option<(usize, codec_h264::slice::SliceHeader)>,
+}
+
+impl FieldPairing {
+    fn observe(
+        &mut self,
+        draft: &mut IngestDraft,
+        boundary: &codec_h264::picture::PictureBoundary,
+        nal: &[u8],
+        placement: NalPlacement,
+    ) -> NalPlacement {
+        use codec_h264::nalu_type::NALUType::*;
+        let Some(&header) = nal.first() else {
+            self.pending = None;
+            return placement;
+        };
+        match codec_h264::nalu_type::NALUType::from_header_byte(header) {
+            SPS | PPS | SPSExtension | AccessUnitDelimiter | SEI | FillerData => return placement,
+            IDRSlice | NonIDRSlice if placement == NalPlacement::SamePicture => return placement,
+            IDRSlice | NonIDRSlice => {}
+            _ => {
+                self.pending = None;
+                return placement;
+            }
+        }
+        let previous = self.pending.take();
+        let Some(slice) = boundary
+            .last_slice()
+            .filter(|s| s.field_pic_flag == Some(true))
+        else {
+            return placement;
+        };
+        if let Some((index, first)) = previous
+            && first.complementary_field(slice)
+        {
+            Self::attach_prefix(draft, index);
+            return NalPlacement::SamePicture;
+        }
+        let index = draft.frames.len() - usize::from(placement == NalPlacement::AfterPrefix);
+        self.pending = Some((index, slice.clone()));
+        placement
+    }
+
+    fn attach_prefix(draft: &mut IngestDraft, index: usize) {
+        if draft.frames.len() == index + 1 {
+            return;
+        }
+        let prefix = draft.frames.split_off(index + 1);
+        let first = &mut draft.frames[index];
+        for frame in prefix {
+            for unit in frame.sub_units {
+                draft.sub_units[unit.0 as usize].frame_id = first.id;
+                first.sub_units.push(unit);
+            }
+            for packet in frame.packet_ids {
+                let record = &mut draft.packets[packet.0 as usize];
+                record.frame_id = Some(first.id);
+                record.arrival_us = first.dts_ms.saturating_mul(1000);
+                first.packet_ids.push(packet);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -216,6 +303,51 @@ mod tests {
         }
         crate::Inputs::from_source(ByteSource::from_bytes("slices", Bytes::from(raw)), format)
             .unwrap()
+    }
+
+    #[test]
+    fn field_pairs_keep_intervening_headers_and_each_slice_in_source_order() {
+        let bytes = include_bytes!("../../../../codec/h264/tests/fixtures/paff-fields-cabac.264");
+        let mut units: Vec<_> = find_annexb_nalu_ranges(bytes)
+            .into_iter()
+            .map(|(_, r)| &bytes[r])
+            .collect();
+        let first = units.iter().position(|n| n[0] & 31 == 5).unwrap();
+        let pps = units[1];
+        units.splice(first + 1..first + 1, [AUD, pps, SEI]);
+        let s = stream(crate::formats::AVC_ANNEX_B, &units);
+        let frames: Vec<_> = s
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .collect();
+        assert_eq!(frames.len(), 7);
+        let key = frames[0];
+        assert_eq!(key.sub_units.len(), 5);
+        assert_eq!(key.packet_ids.len(), 5);
+        for (i, f) in frames.iter().enumerate() {
+            assert_eq!(f.dts_ms, 33 * i as i64);
+            assert_eq!(f.duration_ms, Some(33));
+            let picture = s.picture_references(f.id).unwrap();
+            assert_eq!(picture.slices.len(), 2);
+            assert_eq!(picture.slices[0].sub_unit_id, f.sub_units[0]);
+            assert_eq!(picture.slices[1].sub_unit_id, *f.sub_units.last().unwrap());
+            for (&unit, &packet) in f.sub_units.iter().zip(&f.packet_ids) {
+                let u = s.sub_unit(unit).unwrap();
+                assert_eq!(u.frame_id, f.id);
+                let p = &s.packets[packet.0 as usize];
+                assert_eq!(p.frame_id, Some(f.id));
+                assert_eq!(p.arrival_us, f.dts_ms * 1000);
+                assert!(
+                    p.byte_range.start <= u.byte_range.start
+                        && u.byte_range.end <= p.byte_range.end
+                );
+                assert_eq!(
+                    s.source.slice(u.byte_range.clone()).unwrap(),
+                    units[unit.0 as usize]
+                );
+            }
+        }
     }
 
     #[test]
@@ -654,16 +786,118 @@ mod tests {
     }
 
     #[test]
+    fn hevc_preview_reports_external_or_missing_base_pictures_without_a_sample_entry() {
+        use codec_hevc::params::HevcVps;
+        use wire_codec::WireEncode;
+
+        let upper = &[0x26, 9, 0x80][..];
+        for (internal, has_base) in [(false, true), (true, true), (true, false)] {
+            let vps = HevcVps {
+                base_layer_internal_flag: internal,
+                ..Default::default()
+            }
+            .to_nalu()
+            .encode_to_bytes()
+            .unwrap();
+            let mut units = vec![vps.as_ref(), HEVC_SPS, HEVC_PPS, upper];
+            if has_base {
+                units.push(HEVC_IDR0);
+            }
+            let s = stream(crate::formats::HEVC_ANNEX_B, &units);
+            let caps = s.track_capabilities(s.tracks[0].id).unwrap();
+            assert!(caps.discovered && caps.demux_supported && caps.syntax_inspectable);
+            assert_eq!(caps.indexed, has_base);
+            assert_eq!(caps.preview_compatible, internal && has_base);
+            assert_eq!(
+                caps.reason,
+                (!(internal && has_base)).then(crate::codecs::hevc_base_layer)
+            );
+        }
+    }
+
+    #[test]
+    fn hevc_foreign_layers_keep_their_bytes_without_splitting_the_base_picture() {
+        let enhancement = &[0x26, 9, 0x80][..]; // layer 1 IDR
+        let upper_pps = &[0x45, 9, 0xc0][..]; // layer 33
+        let units: &[&[u8]] = &[
+            HEVC_SPS,
+            HEVC_PPS,
+            &[0x46, 1, 0x30],
+            upper_pps,
+            HEVC_IDR0,
+            enhancement,
+            HEVC_P0,
+            enhancement,
+            HEVC_P8,
+        ];
+        let session = stream(crate::formats::HEVC_ANNEX_B, units);
+        assert_eq!(session.frames.len(), 4);
+        assert_eq!(session.summary.keyframe_count, 1);
+        assert_eq!(session.sub_units.len(), units.len());
+        let key = &session.frames[2];
+        let delta = &session.frames[3];
+        assert_eq!(
+            (key.kind, key.dts_ms, key.sub_units.len()),
+            (FrameKind::VideoKey, 0, 4)
+        );
+        assert_eq!(
+            (delta.kind, delta.dts_ms, delta.gop_index),
+            (FrameKind::VideoDelta, 33, 1)
+        );
+        assert_eq!(delta.packet_ids.len(), 3);
+        let picture = session.picture_references(delta.id).unwrap();
+        assert_eq!(picture.slices.len(), 2);
+        assert_eq!(picture.slices[1].sub_unit_id, SubUnitId(8));
+        for (i, unit) in session.sub_units.iter().enumerate() {
+            assert_eq!(
+                &session.source.as_slice()[unit.byte_range.clone()],
+                units[i]
+            );
+            assert_eq!(session.packets[i].frame_id, Some(unit.frame_id));
+        }
+        assert!(session.sub_units[3].label.contains("layer 33"));
+        let exported = export_sample_bytes(
+            &session,
+            ExportRange {
+                start_frame: 3,
+                end_frame: 3,
+                snap_to_gop_idr: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(exported.as_ref(), session.source.as_slice());
+
+        let upper = stream(crate::formats::HEVC_ANNEX_B, &[upper_pps, enhancement]);
+        assert_eq!(upper.summary.keyframe_count, 0);
+        assert!(upper.frames.iter().all(|f| f.kind == FrameKind::Script
+            && f.duration_ms.is_none()
+            && f.dts_ms == 0
+            && upper.picture_references(f.id).is_none()));
+    }
+
+    #[test]
+    fn invalid_nal_headers_mark_their_record_without_losing_the_wire_unit() {
+        for (format, bad) in [
+            (crate::formats::HEVC_ANNEX_B, &[0x46, 0x00, 0x50][..]),
+            (crate::formats::HEVC_ANNEX_B, &[0xc6, 0x01, 0x50]),
+            (crate::formats::AVC_ANNEX_B, &[0x89, 0xf0]),
+        ] {
+            let session = stream(format, &[bad]);
+            let frame = &session.frames[0];
+            assert!(frame.is_corrupted, "{bad:x?}");
+            let unit = session.sub_unit(frame.sub_units[0]).unwrap();
+            assert_eq!(session.source.slice(unit.byte_range.clone()).unwrap(), bad);
+        }
+    }
+
+    #[test]
     fn hevc_missing_or_incompatible_segments_break_grouping() {
         let unknown = stream(crate::formats::HEVC_ANNEX_B, &[HEVC_P0, HEVC_P8]);
         assert_eq!(unknown.frames.len(), 2);
-        let mut enhancement = HEVC_P8.to_vec();
-        enhancement[1] = 9;
         let mut temporal = HEVC_P8.to_vec();
         temporal[1] = 2;
         for invalid in [
             &HEVC_P8[..3],
-            &enhancement,
             &temporal,
             &[
                 2, 1, 0x61, 1, 0x1f, 0xe2, 0xe, 0x49, 0x80, 0x9f, 0x84, 0x22, 0xa0,

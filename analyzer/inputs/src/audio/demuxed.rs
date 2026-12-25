@@ -10,7 +10,7 @@ use tokio_util::bytes::Bytes;
 use yams_diagnostics::Diagnostic;
 
 use super::{Binding, Syntax, binding, identify};
-use crate::{CodecKind, FrameId, FrameKind, SubUnit, SubUnitId, ingest::IngestDraft};
+use crate::{CodecKind, FrameId, FrameKind, SubUnitId, ingest::IngestDraft};
 
 #[derive(Default)]
 pub struct DemuxedAudio {
@@ -51,19 +51,7 @@ impl DemuxedRecord {
         frame_id: FrameId,
         range: Range<usize>,
     ) -> Vec<SubUnitId> {
-        let Some(syntax) = self.syntax.filter(|_| !range.is_empty()) else {
-            return Vec::new();
-        };
-        let id = SubUnitId(draft.sub_units.len() as u32);
-        draft.sub_units.push(SubUnit {
-            id,
-            frame_id,
-            kind: syntax.kind,
-            label: syntax.label.to_owned(),
-            byte_range: range,
-            inspect_target: syntax.target,
-        });
-        vec![id]
+        super::index_unit(draft, frame_id, range, self.syntax)
     }
 }
 
@@ -77,12 +65,14 @@ impl DemuxedAudio {
     ) -> DemuxedRecord {
         let codec = identify((&config).into());
         let mut record = DemuxedRecord::new(codec, FrameKind::Config, format);
-        if let Some(provider) = binding(&record.codec) {
-            (provider.demuxed)(provider, Some(&config), None, &mut record);
+        if let Some(provider) = binding(&record.codec)
+            && let Some(project) = provider.demuxed
+        {
+            project(provider, Some(&config), None, &mut record);
         }
-        draft.container_configs.negotiated.insert(
+        draft.container_configs.audio_configs.insert(
             id,
-            super::NegotiatedAudio {
+            super::IndexedAudioConfig {
                 config,
                 duration_us: record.configured_duration_us,
             },
@@ -118,14 +108,16 @@ impl DemuxedAudio {
                 .is_multiple_of(1_000_000)
                 .then_some((ns.get() / 1_000_000) as i64)
         });
-        if let Some(provider) = binding(&record.codec) {
+        if let Some(provider) = binding(&record.codec)
+            && let Some(project) = provider.demuxed
+        {
             let config = self
                 .latest
-                .and_then(|id| draft.container_configs.negotiated.get(&id))
+                .and_then(|id| draft.container_configs.audio_configs.get(&id))
                 .map(|negotiated| &negotiated.config)
                 .filter(|c| provider.common.contains(&(*c).into()));
             record.syntax = provider.packet(config);
-            (provider.demuxed)(provider, config, Some(payload), &mut record);
+            project(provider, config, Some(payload), &mut record);
         }
         record
     }
@@ -222,11 +214,7 @@ pub(super) fn fixed(
         }
         Err(error) => {
             record.damaged = true;
-            record.summary = format!(
-                "Live {} · {}",
-                record.codec.short_name(),
-                error.diagnostic_or("audio.frame").code()
-            );
+            record.summary = format!("Live {} · {}", record.codec.short_name(), error.report());
         }
     }
 }

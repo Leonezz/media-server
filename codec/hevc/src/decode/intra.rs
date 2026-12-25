@@ -4,6 +4,44 @@ use super::{
     Cabac, Frame, Mode, Rect, Result, Syntax,
     trace::{Decision, Inputs, Prediction},
 };
+use crate::params::HevcChromaFormatIdc::{Chroma422, Chroma444};
+
+#[derive(Clone, Copy)]
+pub(super) struct ChromaModes {
+    // Nonzero only for four independent 4:4:4 prediction units in a CU.
+    partition: usize,
+    modes: [u8; 4],
+    pub all_derived: bool,
+}
+
+impl ChromaModes {
+    pub fn at(self, rect: Rect) -> u8 {
+        let col = usize::from(rect.x & self.partition != 0);
+        let row = usize::from(rect.y & self.partition != 0);
+        self.modes[row * 2 + col]
+    }
+}
+
+fn chroma_mode(c: &mut Cabac<'_>, luma: u8, is_422: bool) -> Result<u8> {
+    // Table 8-2 substitutes mode 34 for a duplicate explicit mode.
+    let mode = if c.intra_chroma_pred_mode(0)? {
+        let index = c.bins(Syntax::F.intra_chroma_pred_mode_suffix, 2)? as usize;
+        let direction = [0, 26, 10, 1][index];
+        if direction == luma { 34 } else { direction }
+    } else {
+        luma
+    };
+    // Table 8-3 adjusts the direction on a non-square sample grid.
+    const DIRECTIONS_422: [u8; 35] = [
+        0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20, 21, 22, 23, 23, 24, 24, 25,
+        25, 26, 27, 27, 28, 28, 29, 29, 30, 31,
+    ];
+    Ok(if is_422 {
+        DIRECTIONS_422[usize::from(mode)]
+    } else {
+        mode
+    })
+}
 
 fn most_probable(a: u8, b: u8) -> [u8; 3] {
     if a == b {
@@ -28,7 +66,12 @@ fn most_probable(a: u8, b: u8) -> [u8; 3] {
 }
 
 impl Frame<'_, '_> {
-    pub(super) fn intra_modes(&mut self, c: &mut Cabac<'_>, cu: Rect, split: bool) -> Result<u8> {
+    pub(super) fn intra_modes(
+        &mut self,
+        c: &mut Cabac<'_>,
+        cu: Rect,
+        split: bool,
+    ) -> Result<Option<ChromaModes>> {
         let n = if split { cu.width / 2 } else { cu.width };
         let mut flags = [false; 4];
         let flags = &mut flags[..if split { 4 } else { 1 }];
@@ -36,7 +79,7 @@ impl Frame<'_, '_> {
             *flag = c.prev_intra_luma_pred_flag(0)?;
         }
         let f = Syntax::F;
-        let mut first = 0;
+        let mut modes = [0; 4];
         for (index, &flag) in flags.iter().enumerate() {
             let x = cu.x + (index & 1) * n;
             let y = cu.y + (index >> 1) * n;
@@ -68,9 +111,7 @@ impl Frame<'_, '_> {
                     Ok((mode, None))
                 }
             })?;
-            if index == 0 {
-                first = mode;
-            }
+            modes[index] = mode;
             self.map.prediction(area, Mode::Intra(mode), [None; 2]);
             if let Some(w) = &mut self.watch
                 && area.contains(w.point)
@@ -90,23 +131,38 @@ impl Frame<'_, '_> {
                 });
             }
         }
-        // Table 8-2 substitutes mode 34 for a duplicate explicit mode.
-        if !c.intra_chroma_pred_mode(0)? {
-            return Ok(first);
+        if !self.image.has_chroma() {
+            return Ok(None);
         }
-        let mode = [0, 26, 10, 1][c.bins(f.intra_chroma_pred_mode_suffix, 2)? as usize];
-        Ok(if mode == first { 34 } else { mode })
+        let format = self.image.chroma_format;
+        let luma = modes;
+        let partition = if split && format == Chroma444 {
+            for (index, mode) in modes.iter_mut().enumerate() {
+                *mode = c.group(f.intra_chroma, index, |c| chroma_mode(c, *mode, false))?;
+            }
+            n
+        } else {
+            modes[0] = chroma_mode(c, modes[0], format == Chroma422)?;
+            0
+        };
+        // In 4:4:4 an explicit mode cannot match the luma mode (Table
+        // 8-2). ACT eligibility depends on all the PUs of the CU.
+        Ok(Some(ChromaModes {
+            partition,
+            modes,
+            all_derived: modes == luma,
+        }))
     }
 
     pub(super) fn intra_predict(&mut self, rect: Rect, plane: usize, mode: u8, bypass: bool) {
         let n = rect.width;
         let luma = plane == 0;
-        let scale = if luma { 1 } else { 2 };
+        let grid = self.image.grid(plane);
         let stride = self.image.stride(plane);
         let x = rect.x as isize;
         let y = rect.y as isize;
         let sample = |sx: isize, sy: isize| {
-            let cell = self.available(sx * scale, sy * scale)?;
+            let cell = self.available(sx << grid.x, sy << grid.y)?;
             (cell.ready & (1 << plane) != 0
                 && (!self.pps.constrained_intra_pred_flag || cell.mode.intra()))
             .then(|| self.image.planes[plane][sy as usize * stride + sx as usize])
@@ -119,7 +175,7 @@ impl Frame<'_, '_> {
             left[i] = sample(x - 1, y + i as isize);
         }
         if let Some(w) = &mut self.watch
-            && rect.contains(w.component(plane))
+            && rect.contains(grid.point(w.point))
         {
             w.observer.inputs(
                 plane,
@@ -133,7 +189,11 @@ impl Frame<'_, '_> {
             );
         }
         let mut refs = References::substitute(n, &top, &left, corner, self.image.bit_depth);
-        if luma && !self.sps.range.intra_smoothing_disabled && n > 4 && mode != 1 {
+        if (luma || self.image.chroma_format == Chroma444)
+            && !self.sps.range.intra_smoothing_disabled
+            && n > 4
+            && mode != 1
+        {
             let threshold = match n {
                 8 => 7,
                 16 => 1,
@@ -143,13 +203,13 @@ impl Frame<'_, '_> {
                 refs.filter(
                     n,
                     self.image.bit_depth,
-                    self.sps.strong_intra_smoothing_enabled_flag,
+                    luma && self.sps.strong_intra_smoothing_enabled_flag,
                 );
             }
         }
         let max = self.image.max();
         let pixels = &mut self.image.planes[plane][rect.y * stride + rect.x..];
-        let boundary = luma && n < 32;
+        let boundary = luma && n < 32 && !self.sps.screen.disable_boundary_filter;
         match mode {
             0 => refs.planar(pixels, stride, n),
             1 => refs.dc(pixels, stride, n, boundary),

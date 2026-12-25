@@ -1031,6 +1031,26 @@ mod tests {
     };
 
     #[test]
+    fn split_fields_keep_the_selected_record_and_show_the_complete_picture() {
+        let data = include_bytes!("../../../decode/tests/paff-samples.mp4");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("fields.mp4", data.as_slice().into(), None)
+                .unwrap();
+        let first = FrameId(1);
+        let second = FrameId(2);
+        let slice = session.picture_references(first).unwrap().slices[1].sub_unit_id;
+        let mut tab = SessionState::new(SessionId(1), "fields".into(), None, false, session).0;
+        for anchor in [EntityAnchor::Frame(second), EntityAnchor::SubUnit(slice)] {
+            tab.select_anchor(anchor, true);
+            assert_eq!(tab.selection.anchor, anchor);
+            assert_eq!(tab.selection.selected_frame, Some(second));
+            assert!(
+                matches!(tab.stage_data, StageDataKind::Video { frame_id, .. } if frame_id == first)
+            );
+        }
+    }
+
+    #[test]
     fn block_links_are_local_to_the_exact_input_revision_and_coded_unit() {
         use analyzer_playback::prediction::UnitOrigin;
         let session = analyzer_inputs::Inputs::from_bytes(

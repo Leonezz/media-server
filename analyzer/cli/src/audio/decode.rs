@@ -18,6 +18,19 @@ use crate::{
     selection::{self, Clock},
 };
 
+/// The selected programme applies to every chunk in the window, including
+/// PCM-only jobs that deliberately omit syntax probes.
+pub(crate) fn describe_pcm(data: &mut Value, key: &str, frame: &MediaFrame) {
+    if let Some(id) = frame
+        .codec
+        .id()
+        .and_then(|codec| analyzer_decode::playback().audio_provider(codec))
+        .and_then(|provider| provider.independent_substream)
+    {
+        data[key] = json!({"independent_substream":id, "other_substreams":"excluded"});
+    }
+}
+
 pub(super) fn run(
     q: &Request,
     s: &AnalysisSession,
@@ -62,6 +75,7 @@ pub(super) fn run(
         let analysis = pcm.analysis();
         measure(q, &analysis, &mut report)?;
     }
+    describe_pcm(&mut report.data, "pcm_scope", frame);
     Ok(report)
 }
 
@@ -318,11 +332,13 @@ fn wav(s: &AnalysisSession, q: &Request, input: &InputArgs) -> Result<Report, Pr
     let count = pcm.samples.len() / pcm.layout.len();
     let bytes = analyzer_runtime::wave_bytes(&pcm, 0..count)?;
     write_export(path, &bytes, &input.paths(), ExistingFile::Reject)?;
-    Ok(Report::new(
+    let mut report = Report::new(
         "audio.wav",
         Some(s),
         json!({"track":frame.track_id,"record":frame.id,"from_us":bounds.start,"to_us":bounds.end}),
         json!({"sample_rate":pcm.sample_rate,"samples_per_channel":count,"channels":pcm.layout.len(),
             "format":"f32le","wav_bytes":bytes.len()}),
-    ))
+    );
+    describe_pcm(&mut report.data, "pcm_scope", frame);
+    Ok(report)
 }

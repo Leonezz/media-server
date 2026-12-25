@@ -4,19 +4,25 @@
 use std::sync::Arc;
 
 use analyzer_playback::model::{
-    BlockRect, CoefficientSample, LumaResidual, MotionVector, PictureGeometry, Prediction,
-    PredictionCell,
+    BlockRect, ChromaSample, CoefficientSample, ComponentResidual, FieldReference, MotionVector,
+    PictureGeometry, Prediction, PredictionCell, SampleRows,
 };
-use codec_h264::decode::{Geometry, Macroblock, Mode, Motion, Rect, SliceInfo};
+use analyzer_playback::{
+    BlockMap, BlockProbe, CodingRegion, MotionGrid, reconstruction::Component,
+};
+use codec_h264::decode::{Geometry, Macroblock, Mode, Motion, Rect, Rows, SliceInfo};
 
-use crate::blocks::{motion_vector, visible_square};
+use crate::blocks::visible_square;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AvcBlock {
+    pub rows: SampleRows,
     pub rect: BlockRect,
     pub cell: BlockRect,
     pub address: u32,
     pub slice_index: usize,
+    pub slice_group: Option<u8>,
+    pub colour_plane: Option<Component>,
     pub qp_y: i8,
     pub slice_qp_y: i8,
     pub mode: Prediction,
@@ -29,8 +35,8 @@ pub struct AvcBlock {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AvcBlockMap {
-    geometry: PictureGeometry,
-    colour: bool,
+    geometry: Geometry,
+    fields: bool,
     mbs: Arc<[Macroblock]>,
     slices: Arc<[SliceInfo]>,
 }
@@ -52,63 +58,159 @@ pub(super) fn geometry(g: Geometry) -> PictureGeometry {
     }
 }
 
-pub(super) fn vector(m: Motion) -> MotionVector {
-    motion_vector(m.index, m.vector)
+pub(super) fn sampling(rows: Rows) -> SampleRows {
+    match rows {
+        Rows::Frame => SampleRows::Frame,
+        Rows::Top => SampleRows::TopField,
+        Rows::Bottom => SampleRows::BottomField,
+    }
 }
 
-fn sample(mb: &Macroblock, i: usize, colour: bool) -> Option<CoefficientSample> {
-    let c = i / 8 * 2 + (i % 4) / 2;
-    let luma = match mb.mode {
-        Mode::Skip | Mode::Pcm => return None,
-        Mode::Intra16(_) => LumaResidual::GroupedDc {
-            ac_nonzero: mb.luma[i],
-            dc_coded: mb.dc[0] != 0,
-        },
+pub(super) fn vector(rows: Rows, m: Motion) -> MotionVector {
+    MotionVector {
+        ref_idx: m.index,
+        dx: m.vector[0],
+        dy: m.vector[1],
+        field: rows.field().then(|| FieldReference {
+            slot: m.slot(rows),
+            source: sampling(rows),
+            target: sampling(m.target(rows)),
+        }),
+    }
+}
+
+fn sample(mb: &Macroblock, i: usize, chroma: Option<(u8, u8)>) -> Option<CoefficientSample> {
+    if matches!(mb.mode, Mode::Skip | Mode::Pcm) {
+        return None;
+    }
+    let grouped = |plane: usize, cell: usize| ComponentResidual::GroupedDc {
+        ac_nonzero: mb.nonzero[plane][cell],
+        dc_coded: mb.dc[plane] != 0,
+    };
+    let full = |plane: usize| match mb.mode {
+        Mode::Intra16(_) => grouped(plane, i),
         _ if mb.transform_8x8 == Some(true) => {
-            // CAVLC distributes this transform's coefficients over four
-            // interleaved lists, none of which is a spatial 4×4 block.
+            // A CAVLC 8×8 transform has four interleaved coefficient lists.
+            // Only their combined activity is meaningful at a spatial point.
             let first = i & !5;
-            let coded = [0, 1, 4, 5].iter().any(|d| mb.luma[first + d] != 0);
-            LumaResidual::Coded8x8 { coded }
+            let coded = [0, 1, 4, 5]
+                .iter()
+                .any(|d| mb.nonzero[plane][first + d] != 0);
+            ComponentResidual::Coded8x8 { coded }
         }
-        Mode::Inter | Mode::Direct if mb.pattern & 15 == 0 => LumaResidual::Uncoded,
-        _ => LumaResidual::Nonzero4x4 {
-            nonzero: mb.luma[i],
+        Mode::Inter | Mode::Direct if mb.pattern & 15 == 0 => ComponentResidual::Uncoded,
+        _ => ComponentResidual::Nonzero4x4 {
+            nonzero: mb.nonzero[plane][i],
         },
     };
     Some(CoefficientSample {
         intra_mode: (mb.mode == Mode::IntraNxN).then_some(mb.intra_modes[i]),
-        luma: Some(luma),
-        chroma_intra_mode: mb.chroma_mode,
-        chroma_qp: [mb.qp[1], mb.qp[2]],
-        chroma_ac: mb.chroma_ac.map(|ac| ac[c]),
-        chroma_dc: colour.then_some([mb.dc[1] != 0, mb.dc[2] != 0]),
+        luma: Some(full(0)),
+        chroma: chroma.map(|(sx, sy)| {
+            let cell = ((i / 4) >> sy) * (4 >> sx) + ((i % 4) >> sx);
+            ChromaSample {
+                intra_mode: mb.chroma_mode,
+                qp: [mb.qp[1], mb.qp[2]],
+                residual: [1, 2].map(|plane| {
+                    if (sx, sy) == (0, 0) {
+                        full(plane)
+                    } else {
+                        grouped(plane, cell)
+                    }
+                }),
+            }
+        }),
     })
 }
 
+/// Display overlays retain the first component as their default. A
+/// component-specific query must go back to that component's own grid.
+#[derive(Debug, PartialEq, Eq)]
+struct Independent([BlockMap; 3]);
+
+impl BlockProbe for Independent {
+    fn picture_geometry(&self) -> PictureGeometry {
+        self.0[0].picture_geometry()
+    }
+
+    fn region_at(&self, x: u32, y: u32) -> Option<CodingRegion> {
+        self.0[0].region_at(x, y)
+    }
+
+    fn motion_grid(&self) -> Option<&dyn MotionGrid> {
+        self.0[0].motion_grid()
+    }
+
+    fn independent_planes(&self) -> Option<&[BlockMap; 3]> {
+        Some(&self.0)
+    }
+
+    fn same_map(&self, other: &dyn BlockProbe) -> bool {
+        (other as &dyn std::any::Any).downcast_ref::<Self>() == Some(self)
+    }
+}
+
+pub(super) fn indexed(
+    session: &analyzer_core::AnalysisSession,
+    frame: analyzer_core::FrameId,
+    geometry: Geometry,
+    observations: Vec<codec_h264::decode::Observation>,
+    slices: Vec<SliceInfo>,
+) -> Result<Option<BlockMap>, crate::errors::VideoIssue> {
+    if observations.is_empty() {
+        return Ok(None);
+    }
+    let slices: Arc<[SliceInfo]> = slices.into();
+    let grid = |mbs| {
+        let map = AvcBlockMap::new(geometry, mbs, Arc::clone(&slices));
+        let bounds = map.picture_geometry();
+        crate::blocks::indexed(map, bounds, session, frame)
+    };
+    let independent = observations.len() == 3;
+    let mut observations = observations.into_iter();
+    if independent {
+        let mut next = |id| {
+            observations
+                .next()
+                .filter(|o| o.colour_plane_id == Some(id))
+                .and_then(|o| o.blocks)
+                .map(grid)
+                .ok_or("Missing independent AVC block map")
+        };
+        Ok(Some(BlockMap::new(Independent([
+            next(0)?,
+            next(1)?,
+            next(2)?,
+        ]))))
+    } else {
+        Ok(observations.next().and_then(|o| o.blocks).map(grid))
+    }
+}
+
 impl AvcBlockMap {
-    pub(super) fn new(g: Geometry, mbs: Vec<Macroblock>, slices: Vec<SliceInfo>) -> Self {
+    pub(super) fn new(g: Geometry, mbs: Vec<Macroblock>, slices: Arc<[SliceInfo]>) -> Self {
         Self {
-            geometry: geometry(g),
-            colour: g.plane_count() > 1,
+            geometry: g,
+            fields: mbs.iter().any(|mb| mb.field_coded),
             mbs: mbs.into(),
-            slices: slices.into(),
+            slices,
         }
     }
 
     pub(crate) fn picture_geometry(&self) -> PictureGeometry {
-        self.geometry
+        geometry(self.geometry)
     }
 
-    fn lookup(&self, x: u32, y: u32) -> Option<(PredictionCell, usize, usize)> {
-        let crop = self.geometry.crop;
+    fn lookup(&self, x: u32, y: u32) -> Option<(PredictionCell, &Macroblock, usize)> {
+        let crop = self.picture_geometry().crop;
         if x >= crop.width || y >= crop.height {
             return None;
         }
         let (x, y) = (x + crop.x, y + crop.y);
-        let address = (y / 16 * (self.geometry.coded_width / 16) + x / 16) as usize;
+        let mb = self.geometry.macroblock_at(&self.mbs, (x, y))?;
+        let rows = sampling(mb.rows());
+        let y = rows.grid_row(y);
         let i = ((y / 4 % 4) * 4 + x / 4 % 4) as usize;
-        let mb = &self.mbs[address];
         let mode = match mb.mode {
             Mode::IntraNxN | Mode::Intra16(_) => Prediction::Intra,
             Mode::Inter if mb.cells[i].direct => Prediction::Direct,
@@ -118,12 +220,13 @@ impl AvcBlockMap {
             Mode::Pcm => Prediction::Pcm,
         };
         let prediction = PredictionCell {
-            cell: visible_square(crop, x, y, 4),
+            rows,
+            cell: rows.display_rect(visible_square(rows.grid_window(crop), x, y, 4))?,
             slice_index: mb.slice_index as usize,
             mode,
-            motion: mb.cells[i].motion.map(|m| m.map(vector)),
+            motion: mb.cells[i].motion.map(|m| m.map(|v| vector(mb.rows(), v))),
         };
-        Some((prediction, address, i))
+        Some((prediction, mb, i))
     }
 
     pub(crate) fn prediction_at(&self, x: u32, y: u32) -> Option<PredictionCell> {
@@ -131,9 +234,9 @@ impl AvcBlockMap {
     }
 
     pub fn at(&self, x: u32, y: u32) -> Option<AvcBlock> {
-        let (prediction, address, i) = self.lookup(x, y)?;
-        let crop = self.geometry.crop;
-        let mb = &self.mbs[address];
+        let (prediction, mb, i) = self.lookup(x, y)?;
+        let rows = prediction.rows;
+        let crop = self.picture_geometry().crop;
         let slice = &self.slices[prediction.slice_index];
         // This is the effective transform size. Presence of the coded flag
         // itself is retained independently in the codec and Wire Inspect.
@@ -141,13 +244,31 @@ impl AvcBlockMap {
             || (!mb.mode.intra() && mb.pattern & 15 != 0))
             .then_some(mb.transform_8x8.unwrap_or(false));
         Some(AvcBlock {
-            rect: visible_square(crop, x + crop.x, y + crop.y, 16),
+            rows,
+            rect: rows.display_rect(visible_square(
+                rows.grid_window(crop),
+                x + crop.x,
+                rows.grid_row(y + crop.y),
+                16,
+            ))?,
             cell: prediction.cell,
-            sample: sample(mb, i, self.colour),
-            address: address as u32,
+            sample: sample(
+                mb,
+                i,
+                if slice.colour_plane_id.is_some() {
+                    None
+                } else {
+                    self.geometry.chroma.subsampling()
+                },
+            ),
+            address: mb.address,
             slice_index: prediction.slice_index,
-            qp_y: mb.qp[0] as i8,
-            slice_qp_y: slice.initial_qp as i8,
+            slice_group: slice.slice_group,
+            colour_plane: slice
+                .colour_plane_id
+                .map(|id| Component::ALL[usize::from(id)]),
+            qp_y: mb.qp[0],
+            slice_qp_y: slice.initial_qp,
             mode: prediction.mode,
             cabac: slice.cabac,
             cbp: (mb.mode != Mode::Pcm).then_some(mb.pattern),
@@ -158,6 +279,10 @@ impl AvcBlockMap {
 }
 
 impl analyzer_playback::MotionGrid for AvcBlockMap {
+    fn interleaved_fields(&self) -> bool {
+        self.fields
+    }
+
     fn sampling(&self) -> analyzer_playback::GridSampling {
         analyzer_playback::GridSampling {
             unit_step: const { std::num::NonZeroU32::new(16).unwrap() },
@@ -189,12 +314,20 @@ impl analyzer_playback::MotionGrid for AvcBlockMap {
         };
         let evidence = BlockEvidence {
             grid_label: "MB",
+            slice_group: b.slice_group,
+            colour_plane: b.colour_plane,
+            rows: b.rows,
             entropy: Some(if b.cabac { "CABAC" } else { "CAVLC" }),
             transform_size: b.transform_8x8.map(|large| if large { 8 } else { 4 }),
             pattern: b.cbp.map(|raw| analyzer_playback::model::CodedGroups {
                 raw,
                 luma: raw & 15,
-                chroma: raw >> 4,
+                chroma: self
+                    .geometry
+                    .chroma
+                    .subsampling()
+                    .filter(|&s| s != (0, 0))
+                    .map(|_| raw >> 4),
             }),
             intra_mode: b.sample.and_then(|sample| sample.intra_mode),
             modes,
@@ -229,6 +362,9 @@ mod tests {
 
     fn macroblock(mode: Mode) -> Macroblock {
         Macroblock {
+            address: 0,
+            field_coded: false,
+            field_picture: None,
             slice_index: 0,
             mode,
             mb_type: None,
@@ -238,15 +374,26 @@ mod tests {
             transform_8x8: None,
             intra_modes: [2; 16],
             chroma_mode: None,
-            luma: std::array::from_fn(|i| i as u8),
-            chroma_ac: [[1, 2, 3, 4], [8, 7, 6, 5]],
+            nonzero: [
+                std::array::from_fn(|i| i as u8),
+                std::array::from_fn(|i| (i + 1) as u8),
+                std::array::from_fn(|i| (8 - i % 8) as u8),
+            ],
             dc: [0, 1, 0],
             cells: [Cell::default(); 16],
         }
     }
 
+    fn subsampled(s: CoefficientSample) -> [u8; 2] {
+        s.chroma.unwrap().residual.map(|component| match component {
+            ComponentResidual::GroupedDc { ac_nonzero, .. } => ac_nonzero,
+            _ => panic!("expected a separate chroma DC group"),
+        })
+    }
+
     fn map(mb: Macroblock, cabac: bool) -> AvcBlockMap {
         let picture = Geometry {
+            mbaff: false,
             width: 16,
             height: 16,
             bit_depth: 8,
@@ -259,9 +406,11 @@ mod tests {
             },
         };
         let slice = SliceInfo {
+            colour_plane_id: None,
             kind: SliceType::I,
             cabac,
             first_mb: 0,
+            slice_group: None,
             macroblocks: 1,
             initial_qp: 24,
             nonzero_cabac_alignment: false,
@@ -271,7 +420,7 @@ mod tests {
                 beta: 0,
             },
         };
-        AvcBlockMap::new(picture, vec![mb], vec![slice])
+        AvcBlockMap::new(picture, vec![mb], Arc::from([slice]))
     }
 
     #[test]
@@ -280,19 +429,19 @@ mod tests {
         let first = map.at(0, 0).unwrap();
         assert_eq!((first.cell.width, first.cell.height), (2, 2));
         let sample = |x, y| map.at(x, y).unwrap().sample.unwrap();
-        assert_eq!(sample(0, 0).chroma_qp, [22, 25]);
-        assert_eq!(sample(0, 0).chroma_ac, [1, 8]);
+        assert_eq!(sample(0, 0).chroma.unwrap().qp, [22, 25]);
+        assert_eq!(subsampled(sample(0, 0)), [1, 8]);
         assert_eq!(
             sample(5, 5).luma,
-            Some(LumaResidual::Nonzero4x4 { nonzero: 5 })
+            Some(ComponentResidual::Nonzero4x4 { nonzero: 5 })
         );
-        assert_eq!(sample(5, 5).chroma_ac, [1, 8]);
-        assert_eq!(sample(6, 5).chroma_ac, [2, 7]);
-        assert_eq!(sample(5, 6).chroma_ac, [3, 6]);
-        assert_eq!(sample(6, 6).chroma_ac, [4, 5]);
+        assert_eq!(subsampled(sample(5, 5)), [1, 8]);
+        assert_eq!(subsampled(sample(6, 5)), [2, 7]);
+        assert_eq!(subsampled(sample(5, 6)), [3, 6]);
+        assert_eq!(subsampled(sample(6, 6)), [4, 5]);
         assert_eq!(
             sample(11, 11).luma,
-            Some(LumaResidual::Nonzero4x4 { nonzero: 15 })
+            Some(ComponentResidual::Nonzero4x4 { nonzero: 15 })
         );
         for (x, y) in [(12, 11), (11, 12), (u32::MAX, u32::MAX)] {
             assert_eq!(map.at(x, y), None);
@@ -308,7 +457,7 @@ mod tests {
                 let mut mb = macroblock(Mode::IntraNxN);
                 mb.pattern = 0;
                 mb.transform_8x8 = Some(size);
-                mb.luma.fill(0);
+                mb.nonzero[0].fill(0);
                 let block = map(mb, cabac).at(0, 0).unwrap();
                 assert_eq!(block.cbp, Some(0));
                 assert_eq!(block.transform_8x8, Some(size));
@@ -321,21 +470,34 @@ mod tests {
     fn an_interleaved_cavlc_coefficient_belongs_to_the_entire_eight_by_eight() {
         let mut mb = macroblock(Mode::IntraNxN);
         mb.transform_8x8 = Some(true);
-        mb.luma.fill(0);
-        mb.luma[5] = 1;
+        mb.nonzero[0].fill(0);
+        mb.nonzero[0][5] = 1;
         let picture = map(mb, false);
         for x in 0..12 {
             for y in 0..12 {
                 let s = picture.at(x, y).unwrap().sample.unwrap();
                 assert_eq!(
                     s.luma,
-                    Some(LumaResidual::Coded8x8 {
+                    Some(ComponentResidual::Coded8x8 {
                         coded: x < 6 && y < 6
                     })
                 );
-                assert_eq!(s.chroma_dc, Some([true, false]));
+                assert_eq!(
+                    s.chroma
+                        .unwrap()
+                        .residual
+                        .map(|p| matches!(p, ComponentResidual::GroupedDc { dc_coded: true, .. })),
+                    [true, false]
+                );
             }
         }
+    }
+
+    #[test]
+    fn chroma_ac_uses_the_component_row_of_the_selected_luma_cell() {
+        let mb = macroblock(Mode::Inter);
+        assert_eq!(subsampled(sample(&mb, 15, Some((1, 0))).unwrap()), [8, 1]);
+        assert_eq!(subsampled(sample(&mb, 15, Some((1, 1))).unwrap()), [4, 5]);
     }
 
     #[test]
@@ -343,29 +505,29 @@ mod tests {
         let mut mb = macroblock(Mode::Direct);
         mb.pattern = 0;
         assert_eq!(
-            sample(&mb, 1, true).unwrap().luma,
-            Some(LumaResidual::Uncoded)
+            sample(&mb, 1, Some((1, 1))).unwrap().luma,
+            Some(ComponentResidual::Uncoded)
         );
         mb.pattern = 1;
         assert_eq!(
-            sample(&mb, 1, true).unwrap().luma,
-            Some(LumaResidual::Nonzero4x4 { nonzero: 1 })
+            sample(&mb, 1, Some((1, 1))).unwrap().luma,
+            Some(ComponentResidual::Nonzero4x4 { nonzero: 1 })
         );
         mb.transform_8x8 = Some(true);
         assert_eq!(
-            sample(&mb, 1, true).unwrap().luma,
-            Some(LumaResidual::Coded8x8 { coded: true })
+            sample(&mb, 1, Some((1, 1))).unwrap().luma,
+            Some(ComponentResidual::Coded8x8 { coded: true })
         );
         mb.mode = Mode::IntraNxN;
         mb.qp = [0; 3];
-        mb.luma.fill(16);
+        mb.nonzero[0].fill(16);
         assert_eq!(
             map(mb.clone(), false).at(0, 0).unwrap().mode,
             Prediction::Intra
         );
         for mode in [Mode::Pcm, Mode::Skip] {
             mb.mode = mode;
-            assert_eq!(sample(&mb, 1, true), None);
+            assert_eq!(sample(&mb, 1, Some((1, 1))), None);
         }
     }
 }

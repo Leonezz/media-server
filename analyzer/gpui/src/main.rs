@@ -26,7 +26,17 @@ use crate::{layout::AnalyzerWindow, presenters::PresenterRegistry};
 
 // Desktop composition. Each consumer creates an independent cursor from this
 // immutable list. A build without decoders can supply Playback::default().
-use analyzer_decode::playback;
+fn playback() -> analyzer_playback::Playback {
+    let playback = analyzer_decode::playback();
+    #[cfg(all(target_os = "macos", feature = "hardware-video"))]
+    let playback = playback.with_display(analyzer_videotoolbox::create);
+    #[cfg(all(
+        feature = "gstreamer-video",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    let playback = playback.with_display(analyzer_gstreamer::create);
+    playback
+}
 
 fn main() -> ExitCode {
     let option = std::env::args_os().nth(1);

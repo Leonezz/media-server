@@ -11,6 +11,23 @@ use wire_codec::{
     WireCodecResult, WireSchema, inspect::OwnedRbspBitReader, inspect_rbsp,
 };
 
+/// The active H.264 or H.265 SPS can signal the sample range without
+/// supplying a colour description. Absence of the signal is distinct from
+/// explicit limited range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoSignal {
+    pub full_range: bool,
+    pub colour: Option<ColourDescription>,
+}
+
+/// Raw H.273 values. Preserve unspecified and reserved codes for inspection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColourDescription {
+    pub primaries: u8,
+    pub transfer: u8,
+    pub matrix: u8,
+}
+
 /// A length-prefixed NAL unit or the first framing error in an AVC/HEVC sample.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LengthPrefixedNalu {

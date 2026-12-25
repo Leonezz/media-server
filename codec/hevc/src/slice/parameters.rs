@@ -3,7 +3,7 @@
 
 use wire_codec::{BitCursor, WireCodecError, WireSchema};
 
-use super::{references::ReferenceSets, se, ue};
+use super::{references::ReferenceSets, screen, se, ue};
 use crate::{
     errors::{HevcCodecError, HevcCodecResult},
     params::{HevcChromaFormatIdc, HevcPps, HevcSps},
@@ -159,9 +159,13 @@ fn scaling_list_data(b: &mut impl BitCursor) -> HevcCodecResult<ScalingLists> {
 #[wire_scope(vui_parameters)]
 #[wire_transient(sps_extension_present_flag)]
 #[wire_transient(sps_range_extension_flag)]
-#[wire_transient(sps_multilayer_extension_flag)]
+#[wire_scope(sps_multilayer_extension)]
+#[wire_transient(inter_view_mv_vert_constraint_flag)]
 #[wire_transient(sps_3d_extension_flag)]
 #[wire_transient(sps_extension_4bits)]
+#[wire_transient(sps_scc_extension_flag)]
+#[wire_scope(sps_scc_extension)]
+#[wire_scope(rbsp_trailing_bits)]
 #[wire_scope(sps_range_extension)]
 #[wire_transient(transform_skip_rotation_enabled_flag)]
 #[wire_transient(transform_skip_context_enabled_flag)]
@@ -173,6 +177,7 @@ fn scaling_list_data(b: &mut impl BitCursor) -> HevcCodecResult<ScalingLists> {
 #[wire_transient(persistent_rice_adaptation_enabled_flag)]
 #[wire_transient(cabac_bypass_alignment_enabled_flag)]
 pub(crate) struct SliceSps {
+    pub(super) sps_multilayer_extension_flag: bool,
     #[wire(skip)]
     pub(crate) sps: HevcSps,
     #[wire(skip)]
@@ -185,7 +190,8 @@ pub(crate) struct SliceSps {
     pub(crate) pic_height_in_ctbs: u64,
     pub(crate) sample_adaptive_offset_enabled_flag: bool,
     pub(crate) sps_temporal_mvp_enabled_flag: bool,
-    pub(crate) sps_scc_extension_flag: bool,
+    #[wire(skip)]
+    pub(crate) screen: screen::Sequence,
     #[wire(skip)]
     pub(super) rps: ReferenceSets,
     #[wire(skip)]
@@ -209,6 +215,34 @@ pub(crate) struct SliceSps {
     pub(crate) pcm: Option<Pcm>,
     #[wire(skip)]
     pub(crate) range: RangeTools,
+}
+
+#[derive(WireSchema)]
+#[wire_transient(rbsp_stop_one_bit)]
+#[wire_transient(rbsp_alignment_zero_bit)]
+struct ParameterEnd;
+
+fn trailing_bits(b: &mut impl BitCursor) -> wire_codec::WireCodecResult<()> {
+    let f = ParameterEnd::F;
+    b.try_map_bit(f.rbsp_stop_one_bit, |v| {
+        v.then_some(()).ok_or(WireCodecError::InvalidData(
+            "expected parameter set rbsp_stop_one_bit",
+        ))
+    })?;
+    if b.has_bits(8) {
+        return Err(WireCodecError::InvalidData(
+            "unexpected bytes after parameter set rbsp_stop_one_bit",
+        ));
+    }
+    let alignment = (1..8).rev().find(|&n| b.has_bits(n)).unwrap_or(0);
+    if alignment != 0 {
+        b.try_map_bits(f.rbsp_alignment_zero_bit, alignment as u32, |v| {
+            (v == 0).then_some(()).ok_or(WireCodecError::InvalidData(
+                "nonzero parameter set alignment bits",
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 impl SliceSps {
@@ -327,12 +361,14 @@ impl SliceSps {
         // Read the extension selector even when profile_idc is unspecified.
         // The range extension precedes any other extension payloads.
         let mut range = RangeTools::default();
-        let sps_scc_extension_flag = if b.bit(f.sps_extension_present_flag)? {
+        let mut screen = screen::Sequence::default();
+        let mut sps_multilayer_extension_flag = false;
+        if b.bit(f.sps_extension_present_flag)? {
             let has_range = b.bit(f.sps_range_extension_flag)?;
-            b.bit(f.sps_multilayer_extension_flag)?;
-            b.bit(f.sps_3d_extension_flag)?;
+            sps_multilayer_extension_flag = b.bit(f.sps_multilayer_extension_flag)?;
+            let three_d = b.bit(f.sps_3d_extension_flag)?;
             let scc = b.bit(f.sps_scc_extension_flag)?;
-            b.bits(f.sps_extension_4bits, 4)?;
+            let reserved = b.bits(f.sps_extension_4bits, 4)?;
             if has_range {
                 range = b.scope(f.sps_range_extension, |b| -> HevcCodecResult<_> {
                     Ok(RangeTools {
@@ -348,12 +384,27 @@ impl SliceSps {
                     })
                 })?;
             }
-            scc
-        } else {
-            false
-        };
+            if sps_multilayer_extension_flag {
+                // Annex F. The inter-view restriction does not change the
+                // reconstruction of the independently coded base view.
+                b.scope(f.sps_multilayer_extension, |b| {
+                    b.bit(f.inter_view_mv_vert_constraint_flag)
+                })?;
+            }
+            if three_d || reserved != 0 {
+                return Err(WireCodecError::InvalidData(
+                    "unsupported HEVC SPS extension (3D or reserved)",
+                )
+                .into());
+            }
+            if scc {
+                screen = b.scope(f.sps_scc_extension, |b| screen::Sequence::read(b, &sps))?;
+            }
+        }
+        b.scope(f.rbsp_trailing_bits, trailing_bits)?;
         Ok(Self {
             sps,
+            sps_multilayer_extension_flag,
             min_cb_log2: min_log2 as u8,
             ctb_log2: ctb_log2 as u8,
             min_tb_log2: min_tb_log2 as u8,
@@ -372,7 +423,7 @@ impl SliceSps {
             pic_height_in_ctbs: rows,
             sample_adaptive_offset_enabled_flag,
             sps_temporal_mvp_enabled_flag,
-            sps_scc_extension_flag,
+            screen,
             rps,
             vui,
         })
@@ -391,12 +442,16 @@ impl SliceSps {
 #[wire_transient(pps_scaling_list_data_present_flag)]
 #[wire_transient(pps_extension_present_flag)]
 #[wire_transient(pps_range_extension_flag)]
-#[wire_transient(pps_multilayer_extension_flag)]
+#[wire_scope(pps_multilayer_extension)]
+#[wire_transient(poc_reset_info_present_flag)]
+#[wire_transient(pps_infer_scaling_list_flag)]
+#[wire_transient(num_ref_loc_offsets)]
+#[wire_transient(colour_mapping_enabled_flag)]
 #[wire_transient(pps_3d_extension_flag)]
 #[wire_transient(pps_scc_extension_flag)]
+#[wire_scope(pps_scc_extension)]
 #[wire_transient(pps_extension_4bits)]
 #[wire_scope(pps_range_extension)]
-#[wire_transient(cross_component_prediction_enabled_flag)]
 #[wire_transient(diff_cu_chroma_qp_offset_depth)]
 #[wire_transient(chroma_qp_offset_list_len_minus1)]
 #[wire_scope(chroma_offset)]
@@ -405,9 +460,10 @@ impl SliceSps {
 #[wire_transient(log2_sao_offset_scale_luma)]
 #[wire_transient(log2_sao_offset_scale_chroma)]
 #[wire_scope(rbsp_trailing_bits)]
-#[wire_transient(rbsp_stop_one_bit)]
-#[wire_transient(rbsp_alignment_zero_bit)]
 pub(crate) struct SlicePps {
+    pub(super) pps_multilayer_extension_flag: bool,
+    #[wire(skip)]
+    pub(crate) screen: screen::Picture,
     #[wire(skip)]
     pub(crate) pps: HevcPps,
     pub(crate) cabac_init_present_flag: bool,
@@ -428,6 +484,7 @@ pub(crate) struct SlicePps {
     pub(crate) pps_deblocking_filter_disabled_flag: bool,
     pub(crate) lists_modification_present_flag: bool,
     pub(crate) slice_segment_header_extension_present_flag: bool,
+    pub(crate) cross_component_prediction_enabled_flag: bool,
     pub(crate) chroma_qp_offset_list_enabled_flag: bool,
     pub(crate) sign_data_hiding_enabled_flag: bool,
     pub(crate) constrained_intra_pred_flag: bool,
@@ -455,6 +512,15 @@ pub(crate) struct SlicePps {
 }
 
 impl SlicePps {
+    /// (7-40) Current-picture prediction uses unfiltered samples. When
+    /// loop filters can change them, the standard counts both versions.
+    pub(crate) fn two_versions(&self, sps: &SliceSps) -> bool {
+        self.screen.current
+            && (sps.sample_adaptive_offset_enabled_flag
+                || !self.pps_deblocking_filter_disabled_flag
+                || self.deblocking_filter_override_enabled_flag)
+    }
+
     /// H.265 §7.3.2.3.1. The PPS can arrive before its SPS, so use the
     /// widest supported bounds for values depending on bit depth or CTB size.
     pub(crate) fn decode_rbsp<C: BitCursor>(b: &mut C) -> HevcCodecResult<Self> {
@@ -526,42 +592,50 @@ impl SlicePps {
             b.bit(f.slice_segment_header_extension_present_flag)?;
         if b.bit(f.pps_extension_present_flag)? {
             let range = b.bit(f.pps_range_extension_flag)?;
-            let multilayer = b.bit(f.pps_multilayer_extension_flag)?;
+            out.pps_multilayer_extension_flag = b.bit(f.pps_multilayer_extension_flag)?;
             let three_d = b.bit(f.pps_3d_extension_flag)?;
             let scc = b.bit(f.pps_scc_extension_flag)?;
             let reserved = b.bits(f.pps_extension_4bits, 4)?;
             if range {
                 b.scope(f.pps_range_extension, |b| out.range_extension(b))?;
             }
-            if multilayer || three_d || scc || reserved != 0 {
+            if out.pps_multilayer_extension_flag {
+                b.scope(f.pps_multilayer_extension, Self::base_layer_extension)?;
+            }
+            if three_d || reserved != 0 {
                 return Err(WireCodecError::InvalidData(
-                    "unsupported HEVC PPS extension (multilayer, 3D, SCC or reserved)",
+                    "unsupported HEVC PPS extension (3D or reserved)",
                 )
                 .into());
             }
+            if scc {
+                out.screen = b.scope(f.pps_scc_extension, screen::Picture::read)?;
+            }
         }
-        b.scope(f.rbsp_trailing_bits, |b| {
-            b.try_map_bit(f.rbsp_stop_one_bit, |v| {
-                v.then_some(()).ok_or(WireCodecError::InvalidData(
-                    "expected PPS rbsp_stop_one_bit",
-                ))
-            })?;
-            if b.has_bits(8) {
-                return Err(WireCodecError::InvalidData(
-                    "unexpected bytes after PPS rbsp_stop_one_bit",
-                ));
-            }
-            let alignment = (1..8).rev().find(|&n| b.has_bits(n)).unwrap_or(0);
-            if alignment != 0 {
-                b.try_map_bits(f.rbsp_alignment_zero_bit, alignment as u32, |v| {
-                    (v == 0)
-                        .then_some(())
-                        .ok_or(WireCodecError::InvalidData("nonzero PPS alignment bits"))
-                })?;
-            }
-            Ok(())
-        })?;
+        b.scope(f.rbsp_trailing_bits, trailing_bits)?;
         Ok(out)
+    }
+
+    /// Annex F. Only the self-contained layer-zero subset is supported.
+    /// Reject tools at the selecting field, before any dependent syntax.
+    fn base_layer_extension(b: &mut impl BitCursor) -> wire_codec::WireCodecResult<()> {
+        let f = Self::F;
+        b.try_map_bit(f.poc_reset_info_present_flag, |set| {
+            (!set)
+                .then_some(())
+                .ok_or(WireCodecError::InvalidData("unsupported HEVC POC reset"))
+        })?;
+        b.try_map_bit(f.pps_infer_scaling_list_flag, |set| {
+            (!set).then_some(()).ok_or(WireCodecError::InvalidData(
+                "unsupported HEVC inter-layer scaling lists",
+            ))
+        })?;
+        ue(b, f.num_ref_loc_offsets, 0)?;
+        b.try_map_bit(f.colour_mapping_enabled_flag, |set| {
+            (!set).then_some(()).ok_or(WireCodecError::InvalidData(
+                "unsupported HEVC inter-layer colour mapping",
+            ))
+        })
     }
 
     fn range_extension(&mut self, b: &mut impl BitCursor) -> HevcCodecResult<()> {
@@ -570,7 +644,8 @@ impl SlicePps {
             self.log2_max_transform_skip_block_size_minus2 =
                 ue(b, f.log2_max_transform_skip_block_size_minus2, 3)? as u8;
         }
-        b.bit(f.cross_component_prediction_enabled_flag)?;
+        self.cross_component_prediction_enabled_flag =
+            b.bit(f.cross_component_prediction_enabled_flag)?;
         self.chroma_qp_offset_list_enabled_flag = b.bit(f.chroma_qp_offset_list_enabled_flag)?;
         if self.chroma_qp_offset_list_enabled_flag {
             self.chroma_depth = ue(b, f.diff_cu_chroma_qp_offset_depth, 3)? as u8;
@@ -830,7 +905,7 @@ mod tests {
             assert_eq!(node.status, NodeStatus::Invalid);
             assert_eq!(report.tree.diagnostics[0].node_id, node.id);
         }
-        let raw = extended_pps(1, 0x90, 1);
+        let raw = extended_pps(1, 0xc0, 1); // truncated multilayer extension after range tools
         let report = inspect_rbsp(HevcPps::F.pps_rbsp, &raw, |b| SlicePps::decode_rbsp(b));
         assert!(report.parsed.is_err());
         assert!(
@@ -850,6 +925,111 @@ mod tests {
             report.tree.find_by_path(path).unwrap().status,
             NodeStatus::Invalid
         );
+    }
+
+    #[test]
+    fn embedded_base_parameter_extensions_have_physical_field_positions() {
+        use wire_codec::{BitHit, BitPos, SyntaxValue};
+
+        // HM 20 SHVC, intra_2x. trace_headers counts 203 bits up to the
+        // SPS flag, including the NAL header but excluding four escapes.
+        let sps = &[
+            1, 1, 0x60, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0x78, 0xa0, 0x20, 0x83, 0x16, 0x5f,
+            0x92, 0x46, 0xd9, 0xed, 0xa8, 8,
+        ];
+        let plain = SliceSps::decode_rbsp(&mut RbspBitReader::new(sps)).unwrap();
+        let report = inspect_rbsp(HevcSps::F.sps_rbsp, sps, |b| SliceSps::decode_rbsp(b));
+        assert_eq!(report.parsed.unwrap(), plain);
+        assert!(plain.sps_multilayer_extension_flag);
+        let flag = report
+            .tree
+            .find_by_path("sps_multilayer_extension.inter_view_mv_vert_constraint_flag")
+            .unwrap();
+        assert_eq!(flag.span.start, BitPos::new(27, 3));
+        assert_eq!(flag.span.end, BitPos::new(27, 4));
+        assert_eq!(flag.value, SyntaxValue::Bool(false));
+        assert_eq!(
+            report.tree.node_at_bit(flag.span.start),
+            BitHit::Node(flag.id)
+        );
+
+        let pps = [0xc5, 0xf5, 0x81, 0x15, 0, 0xa0];
+        let plain = SlicePps::decode_rbsp(&mut RbspBitReader::new(&pps)).unwrap();
+        let inspect =
+            |raw: &[u8]| inspect_rbsp(HevcPps::F.pps_rbsp, raw, |b| SlicePps::decode_rbsp(b));
+        let report = inspect(&pps);
+        assert_eq!(report.parsed.unwrap(), plain);
+        assert!(plain.pps_multilayer_extension_flag);
+        for (field, byte, bit, value) in [
+            (
+                "poc_reset_info_present_flag",
+                4,
+                6,
+                SyntaxValue::Bool(false),
+            ),
+            (
+                "pps_infer_scaling_list_flag",
+                4,
+                7,
+                SyntaxValue::Bool(false),
+            ),
+            ("num_ref_loc_offsets", 5, 0, SyntaxValue::UInt(0)),
+            (
+                "colour_mapping_enabled_flag",
+                5,
+                1,
+                SyntaxValue::Bool(false),
+            ),
+        ] {
+            let path = format!("pps_multilayer_extension.{field}");
+            let node = report.tree.find_by_path(&path).unwrap();
+            assert_eq!(node.span.start, BitPos::new(byte, bit));
+            assert_eq!(node.value, value);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+
+            let mut invalid = pps;
+            invalid[byte as usize] ^= 0x80 >> bit;
+            if field == "num_ref_loc_offsets" {
+                invalid[5] = 0x48; // ue(v) = 1
+            }
+            let plain = SlicePps::decode_rbsp(&mut RbspBitReader::new(&invalid)).unwrap_err();
+            let traced = inspect(&invalid);
+            for error in [plain, traced.parsed.unwrap_err()] {
+                assert!(matches!(
+                    error,
+                    HevcCodecError::Wire(
+                        WireCodecError::InvalidData(_) | WireCodecError::Malformed(_)
+                    )
+                ));
+            }
+            let bad = traced.tree.find_by_path(&path).unwrap();
+            assert_eq!(bad.status, NodeStatus::Invalid);
+            assert_eq!(traced.tree.diagnostics[0].node_id, bad.id);
+        }
+        for len in 0..pps.len() {
+            let truncated = &pps[..len];
+            let plain = SlicePps::decode_rbsp(&mut RbspBitReader::new(truncated)).unwrap_err();
+            let traced = inspect(truncated);
+            for error in [plain, traced.parsed.unwrap_err()] {
+                assert!(matches!(
+                    error,
+                    HevcCodecError::Wire(WireCodecError::UnexpectedEof { .. })
+                ));
+            }
+            if len == 5 {
+                assert_eq!(
+                    traced
+                        .tree
+                        .find_by_path("pps_multilayer_extension.num_ref_loc_offsets")
+                        .unwrap()
+                        .status,
+                    NodeStatus::Truncated
+                );
+            }
+        }
     }
 
     #[test]

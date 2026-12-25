@@ -3,11 +3,16 @@
 
 use wire_codec::{BitCursor, FieldSpec, SyntaxValue, WireSchema};
 
-use super::{Bands, DecodeError, Grid, Input, Packet, SbrHeader, tables::DELTAS};
+use super::{
+    Bands, DecodeError, Grid, Input, Packet, Payload, PendingSbr, SbrHeader, SbrStartup,
+    tables::DELTAS,
+};
 
 #[derive(WireSchema)]
 #[wire_transient(bs_sbr_crc_bits, hex)]
 #[wire_transient(bs_header_flag)]
+#[wire_scope(unresolved_sbr_data)]
+#[wire_transient(unresolved_bits, binary)]
 #[wire_scope(sbr_header)]
 #[wire_transient(bs_data_extra)]
 #[wire_scope(extra)]
@@ -50,7 +55,7 @@ pub(in crate::decode) fn read(
     channel: u8,
     pair: bool,
     crc: bool,
-) -> Result<Vec<Packet>, DecodeError> {
+) -> Result<Payload, DecodeError> {
     let f = &Fields::F;
     let start = r.pos - 4;
     let history = r.history;
@@ -61,6 +66,25 @@ pub(in crate::decode) fn read(
         None
     };
     let header = r.flag(b, f.bs_header_flag)?;
+    if !header
+        && previous(0).is_none()
+        && r.config.has_sbr()
+        && history.startup() == SbrStartup::UseCore
+    {
+        // Without the frequency tables even the grid widths are unknown.
+        // This extension owns the rest of the FIL, including its fill bits.
+        b.scope(f.unresolved_sbr_data, |b| {
+            while r.pos < r.limit {
+                r.bits(b, f.unresolved_bits, (r.limit - r.pos).min(64) as u32)?;
+            }
+            Ok::<_, DecodeError>(())
+        })?;
+        verify_crc(b, r, start, checksum)?;
+        return Ok(Payload::Pending(PendingSbr {
+            channels: channel..channel + 1 + u8::from(pair),
+            bits: start..r.pos,
+        }));
+    }
     let (h, bands) = if header {
         b.scope(f.sbr_header, |b| {
             let extras = (r.lookahead() >> 16) & 3;
@@ -187,14 +211,7 @@ pub(in crate::decode) fn read(
     if fill != 0 {
         r.bits(b, f.bs_fill_bits, fill as u32)?;
     }
-    if let Some(actual) = checksum {
-        // Figure 4.21: the range includes bs_header_flag and bs_fill_bits.
-        let mut sum = crate::decode::checksum::Checksum::SBR;
-        let body = start + 4 + 10..r.pos;
-        sum.feed(r.data, body.clone(), body.len());
-        sum.check(start + 4, actual)
-            .map_err(|error| b.field_error(f.bs_sbr_crc_bits, error))?;
-    }
+    verify_crc(b, r, start, checksum)?;
     for ch in &mut channels {
         ch.bits.end = r.pos;
     }
@@ -207,7 +224,24 @@ pub(in crate::decode) fn read(
             ch.dequantize();
         }
     }
-    Ok(channels)
+    Ok(Payload::Decoded(channels))
+}
+
+fn verify_crc(
+    b: &mut impl BitCursor,
+    r: &Input<'_>,
+    start: usize,
+    checksum: Option<u16>,
+) -> Result<(), DecodeError> {
+    if let Some(actual) = checksum {
+        // Figure 4.21 includes bs_header_flag and bs_fill_bits.
+        let mut sum = crate::decode::checksum::Checksum::SBR;
+        let body = start + 4 + 10..r.pos;
+        sum.feed(r.data, body.clone(), body.len());
+        sum.check(start + 4, actual)
+            .map_err(|error| b.field_error(Fields::F.bs_sbr_crc_bits, error))?;
+    }
+    Ok(())
 }
 
 fn extension(
@@ -229,7 +263,7 @@ fn extension(
         b.scope_indexed(f.sbr_extension, index, |b| {
             let id = r.read(b, f.bs_extension_id, 2)?;
             if id == 2 {
-                if ps.is_some() || !r.config.has_mono_core() {
+                if ps.is_some() || !r.config.allows_ps() {
                     return Err(r.invalid(b, f.bs_extension_id, r.pos - 2, id));
                 }
                 ps = Some(b.scope(f.ps_data, |b| super::ps::read(b, r, previous))?);

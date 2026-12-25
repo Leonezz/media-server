@@ -354,3 +354,39 @@ fn replay_accepts_a_proven_append_and_invalidates_on_repair_or_new_source() {
     collect(&mut video, &other);
     assert!(!video.replay.visible() && video.replay.origin().is_none());
 }
+
+#[test]
+fn independent_colour_plane_switches_the_visible_block_and_slice_before_replay() {
+    use analyzer_playback::reconstruction::Component;
+    let bytes = include_bytes!("../../../../codec/h264/tests/fixtures/separate-rows.264");
+    let input = Inputs::from_bytes("planes.h264", bytes.as_slice().into(), None).unwrap();
+    let id = FrameId(4);
+    let engine = selected(input, id);
+    let tab = engine.active_tab();
+    let picture = decode(&engine, analyzer_decode::playback());
+    let maps = picture.state.frame().unwrap().blocks.as_ref().unwrap();
+    let mut video = Video::default();
+    video.locate(tab, Some(&picture), 24, 37).unwrap();
+    let mut units = Vec::new();
+    for component in Component::ALL {
+        assert_eq!(video.inspect(tab, Some(&picture)), Some(id));
+        assert_eq!(video.component(), component);
+        let unit = video.probe.unit(tab, id).unwrap();
+        assert!(!units.contains(&unit));
+        units.push(unit);
+        let block = maps.for_component(component).at(24, 37).unwrap();
+        assert_eq!(video.probe.cell.unwrap().slice_index, block.slice_index);
+        assert_eq!(
+            unit,
+            tab.session.picture_references(id).unwrap().slices[block.slice_index].sub_unit_id
+        );
+        assert!(
+            video
+                .probe
+                .lines
+                .iter()
+                .any(|line| line.to_string().ends_with(&format!("QP {}", block.qp_y)))
+        );
+        video.key(KeyCode::Char('p'), tab, Some(&picture), true);
+    }
+}

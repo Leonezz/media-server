@@ -207,17 +207,69 @@ impl WireEncode for DataEntryUrnBox {
     }
 }
 
+/// QuickTime media data reference of type alis. The alias record belongs
+/// to the platform file system and is never resolved while parsing media.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "alis")]
+pub struct DataEntryAliasBox {
+    pub full_header: FullBoxHeader,
+    pub record: Bytes,
+}
+
+impl WireInspect for DataEntryAliasBox {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = Self::F;
+        Ok(Self {
+            full_header: c.scope(f.full_header, FullBoxHeader::decode_wire)?,
+            record: c.remaining_bytes(f.record),
+        })
+    }
+}
+
+impl WireDecode for DataEntryAliasBox {
+    type Error = Mp4FormatError;
+    fn decode<B: Buf + Clone>(r: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(r)
+    }
+}
+
+impl WireEncode for DataEntryAliasBox {
+    type Error = Mp4FormatError;
+    fn encode(&self, w: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.full_header.encode(w)?;
+        w.write_slice(&self.record);
+        Ok(())
+    }
+}
+
 /// Entry inside `DataReferenceBox` (`dref`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataReferenceEntry {
+    Alias(DataEntryAliasBox),
     Url(DataEntryUrlBox),
     Urn(DataEntryUrnBox),
     Unknown(RawBox),
 }
 
 impl DataReferenceEntry {
+    /// Only the empty version-zero QuickTime self reference has an
+    /// unambiguous local interpretation without resolving alias data.
+    pub fn is_self_contained(&self) -> bool {
+        match self {
+            Self::Url(url) => url.is_self_contained(),
+            Self::Alias(alias) => {
+                alias.full_header == FullBoxHeader::new(0, SELF_CONTAINED_FLAG)
+                    && alias.record.is_empty()
+            }
+            Self::Urn(_) | Self::Unknown(_) => false,
+        }
+    }
+
     pub fn encode_box_bytes(&self) -> Mp4FormatResult<Bytes> {
         match self {
+            Self::Alias(alias) => encode_box(FourCC::ALIS, alias),
             Self::Url(u) => encode_box(FourCC::URL_, u),
             Self::Urn(u) => encode_box(FourCC::URN_, u),
             Self::Unknown(raw) => raw.encode_to_bytes(),
@@ -231,6 +283,7 @@ impl DataReferenceEntry {
 #[wire_transient(entry_count)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
+#[wire_scope(alias)]
 #[wire_scope(url)]
 #[wire_scope(urn)]
 #[wire_transient(unknown_payload)]
@@ -290,7 +343,11 @@ impl WireInspect for DataReferenceBox {
                     });
                 }
                 bc.sub_bytes(f.box_payload, payload_len, |sub| {
-                    if header.box_type == FourCC::URL_ {
+                    if header.box_type == FourCC::ALIS {
+                        let alias = sub.scope(f.alias, DataEntryAliasBox::decode_wire)?;
+                        finish_exact_sub(sub)?;
+                        Ok(DataReferenceEntry::Alias(alias))
+                    } else if header.box_type == FourCC::URL_ {
                         let url = sub.scope(f.url, DataEntryUrlBox::decode_wire)?;
                         finish_exact_sub(sub)?;
                         Ok(DataReferenceEntry::Url(url))

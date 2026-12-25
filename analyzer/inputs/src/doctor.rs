@@ -1199,6 +1199,7 @@ mod tests {
             .find(|f| f.kind == FrameKind::VideoDelta)
             .unwrap();
         let picture = PictureReferences {
+            color: None,
             dpb: Default::default(),
             poc: 4,
             details: PictureDetails::FrameNumber {
@@ -1208,8 +1209,10 @@ mod tests {
             is_reference: true,
             slices: [0, 1]
                 .map(|id| SliceReferences {
+                    field: None,
                     sub_unit_id: SubUnitId(id),
                     slice_type: SliceKind::P,
+                    colour_plane_id: None,
                     dependent: false,
                     lists: [vec![Some(FrameId(0)), None, None], vec![]],
                 })

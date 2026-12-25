@@ -12,7 +12,7 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     errors::{HevcCodecError, HevcCodecResult},
-    nalu::{HevcNalUnit, HevcNaluType},
+    nalu::{HevcLayerId, HevcNalUnit, HevcNaluType},
     params::{HevcBitDepth, HevcChromaFormatIdc, HevcSps},
     ptl::{
         HevcConstraintFlags, HevcLevel, HevcProfileIdc, HevcProfileSpace, HevcProfileTierLevel,
@@ -487,25 +487,47 @@ impl HevcDecoderConfigurationRecord {
     /// Read the first advertised entry. A damaged first entry cannot be
     /// substituted by a later one because that would change selection.
     pub fn first_nalu_of_type(&self, target: HevcNaluType) -> HevcCodecResult<Option<HevcNalUnit>> {
-        let Some(raw) = self.first_raw_of_type(target) else {
-            return Ok(None);
-        };
-        let nalu = HevcNalUnit::decode_exact(raw.clone())?;
-        if nalu.header.nal_unit_type != target {
-            return Err(HevcCodecError::UnexpectedNaluType {
-                expected: target,
-                actual: nalu.header.nal_unit_type,
-            });
+        self.first_matching_nalu(target, None)
+    }
+
+    /// Preserve wire order within a layer. A malformed header is never
+    /// silently discarded in favour of a later parameter set.
+    pub fn first_base_nalu_of_type(
+        &self,
+        target: HevcNaluType,
+    ) -> HevcCodecResult<Option<HevcNalUnit>> {
+        self.first_matching_nalu(target, Some(HevcLayerId::BASE))
+    }
+
+    fn first_matching_nalu(
+        &self,
+        target: HevcNaluType,
+        layer: Option<HevcLayerId>,
+    ) -> HevcCodecResult<Option<HevcNalUnit>> {
+        for raw in self.entries(target) {
+            let nalu = HevcNalUnit::decode_exact(raw.clone())?;
+            if nalu.header.nal_unit_type != target {
+                return Err(HevcCodecError::UnexpectedNaluType {
+                    expected: target,
+                    actual: nalu.header.nal_unit_type,
+                });
+            }
+            if layer.is_none_or(|id| id == nalu.header.layer_id) {
+                return Ok(Some(nalu));
+            }
         }
-        Ok(Some(nalu))
+        Ok(None)
+    }
+
+    fn entries(&self, target: HevcNaluType) -> impl Iterator<Item = &Bytes> {
+        self.arrays
+            .iter()
+            .filter(move |a| a.nal_unit_type == target)
+            .flat_map(|a| a.nalus.iter())
     }
 
     pub fn first_raw_of_type(&self, target: HevcNaluType) -> Option<&Bytes> {
-        self.arrays
-            .iter()
-            .filter(|a| a.nal_unit_type == target)
-            .flat_map(|a| a.nalus.iter())
-            .next()
+        self.entries(target).next()
     }
 
     #[inline]

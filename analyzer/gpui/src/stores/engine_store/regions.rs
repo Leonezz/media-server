@@ -101,7 +101,7 @@ impl EngineStore {
         };
         let probe = decoded.blocks.as_ref()?.regions()?;
         probe.sample_replay()?;
-        let component = if decoded.layout.sampling(component).is_some() {
+        let component = if decoded.layout().sampling(component).is_some() {
             component
         } else {
             Component::Y

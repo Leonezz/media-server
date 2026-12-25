@@ -127,7 +127,11 @@ fn window(session: &AnalysisSession, anchor: FrameId) -> (Vec<FrameId>, bool) {
             truncated = true;
             break;
         }
-        match session.frames[id.0 as usize].kind {
+        let frame = &session.frames[id.0 as usize];
+        if session.presentation().continuation_of(frame).is_some() {
+            continue;
+        }
+        match frame.kind {
             FrameKind::VideoKey
                 if id != anchor
                     && (next_gop
@@ -153,8 +157,11 @@ fn window(session: &AnalysisSession, anchor: FrameId) -> (Vec<FrameId>, bool) {
                 truncated = true;
                 break;
             }
-            let kind = session.frames[id.0 as usize].kind;
-            if !matches!(kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
+            let frame = &session.frames[id.0 as usize];
+            let kind = frame.kind;
+            if !matches!(kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                || session.presentation().continuation_of(frame).is_some()
+            {
                 continue;
             }
             if frames.len() == MAX_PICTURES {
@@ -204,16 +211,17 @@ impl Region {
         cell: PredictionCell,
     ) -> u64 {
         let rect = cell.cell;
-        if !(1..=4).contains(&rect.width) || !(1..=4).contains(&rect.height) {
+        let step = cell.rows.step();
+        let Some(height) = cell.sample_height() else {
             return 0;
-        }
+        };
         let mut mask = 0_u16;
         for (list, motion) in cell.motion.into_iter().enumerate() {
             let Some(mv) = motion else { continue };
             let slot = ReferenceSlot {
                 slice: cell.slice_index,
                 list,
-                index: usize::from(mv.ref_idx),
+                index: mv.slot(),
             };
             if slot.target(picture) != Some(self.anchor) {
                 continue;
@@ -234,8 +242,8 @@ impl Region {
             }
             // The same 4×4 source cell may select this picture in both lists,
             // possibly at different displacements. Union by source position.
-            for y in 0..rect.height {
-                if self.y.contains(&(p.y_quarters + 4 * i64::from(y))) {
+            for y in 0..height {
+                if self.y.contains(&(p.y_quarters + 4 * i64::from(y * step))) {
                     for x in 0..rect.width {
                         if self.x.contains(&(p.x_quarters + 4 * i64::from(x))) {
                             mask |= 1 << (y * 4 + x);
@@ -533,20 +541,20 @@ fn scan_with(
             continue;
         };
         let geometry = map.picture_geometry();
-        let Some(map) = map.motion_grid() else {
+        if map.motion_grid().is_none() {
             row.status = unavailable;
             continue;
-        };
+        }
         let region = area
             .as_ref()
             .filter(|_| row.edges.iter().any(|e| e.target == anchor));
         let mut hits = 0;
         let usage = ReferenceUsage::analyze(
             picture,
-            preview.width,
-            preview.height,
-            |x, y| {
-                let cell = map.prediction_at(x, y)?;
+            preview.width(),
+            preview.height(),
+            |component, x, y| {
+                let cell = map.for_component(component).prediction_at(x, y)?;
                 if let Some(area) = region {
                     hits += area.hits(picture, geometry, cell);
                 }
@@ -570,7 +578,11 @@ fn scan_with(
             }
             if edge.coverage.is_some_and(|c| c.used > 0) {
                 edge.slice = first_used_slice(picture, &usage, edge.target);
-                scan.users.entry(edge.target).or_default().push(row.id);
+                // The second field can predict from the first. Keep its
+                // measured edge without making the picture its own user.
+                if edge.target != row.id {
+                    scan.users.entry(edge.target).or_default().push(row.id);
+                }
             }
         }
     }
@@ -594,6 +606,31 @@ mod tests {
     fn stream(bytes: &'static [u8], format: InputFormat) -> AnalysisSession {
         analyzer_inputs::Inputs::from_source(ByteSource::from_bytes("sample", bytes.into()), format)
             .unwrap()
+    }
+
+    #[test]
+    fn split_fields_count_one_picture_and_keep_the_second_field_reference() {
+        let data = include_bytes!("../../decode/tests/paff-samples.mp4");
+        let s = analyzer_inputs::Inputs::from_bytes("fields.mp4", data.as_slice().into(), None)
+            .unwrap();
+        for anchor in [FrameId(1), FrameId(5)] {
+            let scan = scan_references(analyzer_decode::playback(), &s, anchor, None, || false);
+            assert!(!scan.cancelled && !scan.truncated);
+            assert_eq!(
+                scan.frames.iter().map(|row| row.id.0).collect::<Vec<_>>(),
+                [1, 3, 5, 7, 9, 11, 13]
+            );
+            assert!(scan.frames.iter().all(|row| row.status.is_verified()));
+            let first = FrameId(1);
+            let intra_pair = scan.edge(first, first).unwrap();
+            assert_eq!(intra_pair.coverage.unwrap().used, 2048);
+            assert_eq!(
+                s.sub_unit(intra_pair.slice.unwrap()).unwrap().frame_id,
+                FrameId(2)
+            );
+            assert!(!scan.users(first).contains(&first));
+            assert!(scan.users(first).contains(&FrameId(5)));
+        }
     }
 
     #[test]
@@ -753,13 +790,15 @@ mod tests {
             picture,
             4,
             8,
-            |x, y| {
+            |_, x, y| {
                 let mv = MotionVector {
+                    field: None,
                     dx: 0,
                     dy: 0,
                     ref_idx: 0,
                 };
                 Some(PredictionCell {
+                    rows: Default::default(),
                     cell: BlockRect {
                         x,
                         y,
@@ -839,12 +878,14 @@ mod tests {
         let region = Region::new(FrameId(3), rect, target).unwrap();
         let mv = |dx| {
             Some(MotionVector {
+                field: None,
                 dx,
                 dy: 0,
                 ref_idx: 0,
             })
         };
         let mut cell = PredictionCell {
+            rows: Default::default(),
             cell: BlockRect { x: 0, y: 0, ..rect },
             slice_index: 0,
             mode: Prediction::Inter,

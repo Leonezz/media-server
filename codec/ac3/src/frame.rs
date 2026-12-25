@@ -264,7 +264,7 @@ impl Ac3Frame {
 }
 
 /// MSB-first polynomial x^16 + x^15 + x^2 + 1.
-fn crc16(mut crc: u16, data: &[u8]) -> u16 {
+pub(crate) fn crc16(mut crc: u16, data: &[u8]) -> u16 {
     const TABLE: [u16; 256] = {
         let mut table = [0; 256];
         let mut i = 0;

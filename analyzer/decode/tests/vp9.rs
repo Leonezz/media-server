@@ -39,7 +39,7 @@ fn check(
     depth: u8,
 ) {
     assert_eq!(
-        (frame.width, frame.height, frame.source_bit_depth),
+        (frame.width(), frame.height(), frame.source_bit_depth()),
         (width, height, depth)
     );
     let n = (width * height) as usize;
@@ -48,31 +48,59 @@ fn check(
         .chunks_exact(step)
         .map(|pair| {
             if step == 1 {
-                pair[0]
+                u16::from(pair[0])
             } else {
-                (u16::from_le_bytes([pair[0], pair[1]]) >> (depth - 8)) as u8
+                u16::from_le_bytes([pair[0], pair[1]])
             }
         });
-    for (data, size) in [
-        (&frame.y_plane, n),
-        (&frame.u_plane, n / 4),
-        (&frame.v_plane, n / 4),
-    ] {
-        assert_eq!(data.len(), size);
+    let mut last = [0; 3];
+    for (c, size) in Component::ALL.into_iter().zip([n, n / 4, n / 4]) {
+        let mut samples = frame.planes.samples(c);
+        assert_eq!(samples.len(), size);
+        last[c as usize] = samples.next_back().unwrap();
         assert!(
-            data.iter().copied().eq(expected.by_ref().take(size)),
-            "frame {index}, depth {depth}"
+            samples
+                .chain([last[c as usize]])
+                .eq(expected.by_ref().take(size)),
+            "frame {index}, depth {depth}, {c:?}"
         );
     }
-    assert_eq!(
-        frame.yuv_at(width - 1, height - 1),
-        Some([
-            frame.y_plane[n - 1],
-            frame.u_plane[n / 4 - 1],
-            frame.v_plane[n / 4 - 1]
-        ])
-    );
+    assert_eq!(frame.yuv_at(width - 1, height - 1), Some(last));
 }
+#[test]
+fn webm_separate_alpha_remains_inspectable_but_cannot_be_rendered_as_opaque() {
+    fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
+        assert!(body.len() < 0x3fff);
+        [id, &(0x4000 | body.len() as u16).to_be_bytes(), body].concat()
+    }
+    let key = &REFS[44..44 + u32::from_le_bytes(REFS[32..36].try_into().unwrap()) as usize];
+    let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01\x86\x85V_VP9".to_vec();
+    entry.extend(element(
+        &[0xe0],
+        b"\xb0\x81\x80\xba\x81\x62\x53\xc0\x81\x01",
+    ));
+    let mut data = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff".to_vec();
+    data.extend(element(b"\x16\x54\xae\x6b", &element(&[0xae], &entry)));
+    data.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
+    let mut block = element(&[0xa1], &[b"\x81\0\0\0".as_slice(), key].concat());
+    let mut more = vec![0xee, 0x81, 1];
+    more.extend(element(&[0xa5], key));
+    block.extend(element(&[0x75, 0xa1], &element(&[0xa6], &more)));
+    data.extend(element(&[0xa0], &block));
+    let s = Inputs::from_bytes("alpha.webm", data.into(), None).unwrap();
+    let f = &s.frames[0];
+    let caps = s.track_capabilities(f.track_id).unwrap();
+    assert!(caps.indexed && caps.syntax_inspectable && caps.demux_supported);
+    assert_eq!(s.source.slice(f.payload_range.clone()).unwrap(), key);
+    assert!(!caps.preview_compatible);
+    let mut cursor = playback().video();
+    assert!(!cursor.supports_thumbnail(&s, f.id));
+    let DecodeState::Undecodable { missing_prereq, .. } = cursor.decode_frame(&s, f.id) else {
+        panic!("a discarded alpha plane must never produce an opaque preview");
+    };
+    assert_eq!(missing_prereq.stage(), "select");
+}
+
 #[test]
 fn profile_0_and_2_previews_and_thumbnails_follow_native_planes_after_seeks() {
     let mut cursor = playback().video();
@@ -262,7 +290,11 @@ fn reference_compatibility_excludes_range_and_redisplay_uses_each_picture_metada
         (2, Bt601),
     ] {
         let frame = ready(c.decode_frame(&s, FrameId(id)));
-        assert_eq!(frame.matrix, color);
+        assert_eq!(frame.matrix(), color);
+        assert_eq!(
+            analyzer_inputs::indexed_video_color(&s, FrameId(id)),
+            Some(frame.color.coded())
+        );
         assert_eq!(frame.yuv_at(0, 0), Some([81, 90, 240]));
         assert_eq!(frame.pts_ms, s.frames[id as usize].pts_ms);
     }
@@ -544,15 +576,15 @@ fn native_planes(data: &'static [u8], bytes: &[u8], depth: u8, indices: &[u32]) 
         let frame = ready(c.decode_frame(&s, FrameId(i)));
         let map = frame.blocks.as_ref().unwrap();
         let probe = map.regions().unwrap();
-        assert!(probe.layout((frame.width, 0)).is_none());
-        let n = (frame.width * frame.height) as usize;
+        assert!(probe.layout((frame.width(), 0)).is_none());
+        let n = (frame.width() * frame.height()) as usize;
         let stride = if depth == 8 { 1 } else { 2 };
         let raw = &bytes[i as usize * n * 3 / 2 * stride..];
         for component in Component::ALL {
             let (w, h) = if component == Component::Y {
-                (frame.width, frame.height)
+                (frame.width(), frame.height())
             } else {
-                (frame.width / 2, frame.height / 2)
+                (frame.width() / 2, frame.height() / 2)
             };
             let offset = match component {
                 Component::Y => 0,
@@ -763,8 +795,8 @@ fn segmentation_changes_the_quantizer_per_block() {
     let f = ready(playback().video().decode_frame(&s, FrameId(0)));
     let probe = f.blocks.as_ref().unwrap().regions().unwrap();
     let mut pairs = std::collections::BTreeSet::new();
-    for y in (0..f.height).step_by(4) {
-        for x in (0..f.width).step_by(4) {
+    for y in (0..f.height()).step_by(4) {
+        for x in (0..f.width()).step_by(4) {
             let d = probe.details((x, y)).unwrap();
             let field = |key| {
                 d.fields
@@ -791,9 +823,12 @@ fn profile_one_keeps_its_samples_and_syntax_while_empty_slots_stay_unavailable()
     let id = FrameId(0);
     assert!(c.supports_thumbnail(&s, id));
     let frame = ready(c.decode_frame(&s, id));
-    assert_eq!(frame.layout, PlaneLayout::Yuv444);
+    assert_eq!(frame.layout(), PlaneLayout::Yuv444);
     assert_eq!(
-        (frame.u_plane.len(), frame.v_plane.len()),
+        (
+            frame.planes.samples(Component::Cb).len(),
+            frame.planes.samples(Component::Cr).len()
+        ),
         (34 * 26, 34 * 26)
     );
     assert_eq!(frame.yuv_at(33, 25), Some([54, 137, 100]));
@@ -868,17 +903,19 @@ fn asymmetric_chroma_and_gbr_use_native_probe_coordinates_after_a_seek() {
             assert!(cursor.supports_thumbnail(&s, id));
             let f = ready(cursor.decode_frame(&s, id));
             assert_eq!(
-                (f.layout, f.source_bit_depth, f.matrix),
+                (f.layout(), f.source_bit_depth(), f.matrix()),
                 (layout, depth, matrix)
             );
-            assert_eq!((f.width, f.height), (35, 29));
+            assert_eq!((f.width(), f.height()), (35, 29));
             let map = f.blocks.as_ref().unwrap().regions().unwrap();
             assert_eq!(map.plane_layout(), layout);
             let expected = expected[i as usize];
-            let preview = expected.map(|value: u16| (value >> (depth - 8)) as u8);
-            assert_eq!(f.yuv_at(34, 28), Some(preview));
+
+            assert_eq!(f.yuv_at(34, 28), Some(expected));
             if matrix == YuvMatrix::Identity {
                 let pixel = f.probe_pixel(34, 28).unwrap();
+                let preview = expected
+                    .map(|v| (f64::from(v) * 255. / f64::from((1 << depth) - 1)).round() as u8);
                 assert_eq!(
                     [pixel.r, pixel.g, pixel.b],
                     [preview[2], preview[0], preview[1]]
@@ -886,7 +923,7 @@ fn asymmetric_chroma_and_gbr_use_native_probe_coordinates_after_a_seek() {
             }
             for component in Component::ALL {
                 let (w, h) = layout.dimensions(component, (35, 29)).unwrap();
-                let plane = [&f.y_plane, &f.u_plane, &f.v_plane][component as usize];
+                let plane = f.planes.samples(component);
                 assert_eq!(plane.len(), (w * h) as usize);
                 for point in [(0, 0), (7, 11), (20, 15), (33, 27), (34, 28)] {
                     let trace = map.sample(point, component).unwrap();
@@ -904,16 +941,13 @@ fn asymmetric_chroma_and_gbr_use_native_probe_coordinates_after_a_seek() {
                     if point == (34, 28) {
                         assert_eq!(value, expected[component as usize]);
                     }
-                    assert_eq!(
-                        Some((value >> (depth - 8)) as u8),
-                        f.component_at(component, point.0, point.1)
-                    );
+                    assert_eq!(Some(value), f.component_at(component, point.0, point.1));
                     assert!(!trace.inputs.is_empty());
                 }
             }
             let thumb = ready(cursor.decode_thumbnail(&s, id, || false));
-            assert_eq!(thumb.layout, layout);
-            assert_eq!(thumb.yuv_at(34, 28), Some(preview));
+            assert_eq!(thumb.layout(), layout);
+            assert_eq!(thumb.yuv_at(34, 28), Some(expected));
             let u = s.sub_unit(s.frames[i as usize].sub_units[0]).unwrap();
             let view =
                 playback().unit_inspector(&s, u.id).unwrap()(&s, u, None, &mut || false).unwrap();
@@ -999,12 +1033,12 @@ fn mp4_accepts_profile_one_but_rejects_a_disagreeing_chroma_declaration() {
     let mut data = include_bytes!("vp9-422.mp4").to_vec();
     let open_mp4 = |data: Vec<u8>| Inputs::from_bytes("video.mp4", data.into(), None).unwrap();
     let s = open_mp4(data.clone());
-    assert!(playback().can_preview(&s.tracks[0]));
+    assert!(playback().can_preview(&s, s.tracks[0].id));
     let id = s.frames.last().unwrap().id;
     let mut cursor = playback().video();
     assert!(cursor.supports_thumbnail(&s, id));
     let f = ready(cursor.decode_frame(&s, id));
-    assert_eq!(f.layout, PlaneLayout::Yuv422);
+    assert_eq!(f.layout(), PlaneLayout::Yuv422);
     assert_eq!(f.yuv_at(34, 28), Some([155, 87, 59]));
 
     let v = data.windows(4).position(|w| w == b"vpcC").unwrap();
@@ -1035,8 +1069,8 @@ fn high_depth_redisplay_uses_the_hidden_superframe_members_probes() {
     for index in [3, 1, 2, 3] {
         let id = FrameId(index);
         let frame = ready(c.decode_frame(&s, id));
-        assert_eq!(frame.layout, PlaneLayout::Yuv440);
-        assert_eq!(frame.source_bit_depth, 10);
+        assert_eq!(frame.layout(), PlaneLayout::Yuv440);
+        assert_eq!(frame.source_bit_depth(), 10);
         assert_eq!(frame.pts_ms, 100 * i64::from(index));
         let values = [
             [600, 625, 654],
@@ -1044,10 +1078,7 @@ fn high_depth_redisplay_uses_the_hidden_superframe_members_probes() {
             [438, 710, 731],
             [474, 757, 801],
         ][index as usize];
-        assert_eq!(
-            frame.yuv_at(129, 96),
-            Some(values.map(|v: u16| (v >> 2) as u8))
-        );
+        assert_eq!(frame.yuv_at(129, 96), Some(values));
         let map = frame.blocks.as_ref().unwrap();
         if index == 3 {
             assert_eq!(map.region_at(0, 0).unwrap().unit, Some(producer.units[0]));
@@ -1102,7 +1133,7 @@ fn locked_points_resolve_to_the_producers_exact_wire_block_even_on_redisplay() {
         let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
         let origin = probe.origin(point).unwrap();
         assert_eq!(origin.bits, expected);
-        assert!(probe.origin((frame.width, 0)).is_none());
+        assert!(probe.origin((frame.width(), 0)).is_none());
         assert!(origin.resolve(&foreign).is_none());
         let mut newer = origin.clone();
         newer.revision = s.revision + 1;

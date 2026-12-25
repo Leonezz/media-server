@@ -31,9 +31,10 @@ pub(super) fn detail_image(
 ) -> Option<AnyElement> {
     let image = store.active_render_image()?;
     let frame = store.active_decode_state().and_then(DecodeState::frame)?;
-    let dims = (frame.width, frame.height);
+    let dims = (frame.width(), frame.height());
     let parent = trace.block.unit;
     let part = trace.visible_partition();
+    let rows = trace.block.evidence.rows;
     let sample = trace.visible;
     Some(
         div()
@@ -60,11 +61,14 @@ pub(super) fn detail_image(
                             if area.width == 0 || area.height == 0 {
                                 continue;
                             }
-                            window.paint_quad(outline(
-                                geometry.block_bounds(area),
+                            super::blocks::outline_grid(
+                                window,
+                                &geometry,
+                                area,
+                                rows,
                                 color,
                                 BorderStyle::Solid,
-                            ));
+                            );
                         }
                         if let Some(center) = geometry.pixel_center(sample) {
                             let ring = Bounds::centered_at(center, size(px(9.), px(9.)));
@@ -267,11 +271,14 @@ fn source_flow(
         .and_then(|patch| patch.prediction?.0.get(patch.locked).copied());
     let mut flow = stack().text_size(metrics().small);
     let Some(motion) = report.motion.as_ref() else {
+        if trace.block.mode == analyzer_playback::model::Prediction::Palette {
+            return flow.child(note(t!("recon_palette_help")));
+        }
         if trace.block.mode == analyzer_playback::model::Prediction::Pcm {
             return flow.child(note(t!("inspector_raw")));
         }
         flow = flow.child(note(t!("inspector_intra")));
-        if let Some(at) = trace.reconstruction.layout.point(component, trace.coded) {
+        if let Some(at) = trace.component_sample(component) {
             for group in &trace.inputs.planes[component as usize].groups {
                 if let InputKind::Intra { block, .. } = group.kind {
                     flow = flow
@@ -294,7 +301,7 @@ fn source_flow(
         .motion
         .iter()
         .flatten()
-        .all(|mv| mv.dx == 0 && mv.dy == 0);
+        .all(|mv| mv.display_delta() == [0; 2]);
     flow = flow.child(note(match (count, stationary) {
         (2, true) => t!("inspector_bi_still"),
         (2, _) => t!("inspector_bi"),
@@ -694,7 +701,9 @@ pub(super) fn render(
         };
         let target = EntityAnchor::SubUnit(unit);
         let origin = selected.map_or(&trace.origin, |node| &node.origin).clone();
-        let valid = session.sub_unit(unit).is_some_and(|s| s.frame_id == frame);
+        let valid = session
+            .sub_unit(unit)
+            .is_some_and(|s| session.presentation().reconstruction_record(s) == frame);
         slice = valid.then_some(unit);
         let mut links = div()
             .max_w_full()

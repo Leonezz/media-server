@@ -86,11 +86,15 @@ impl<'a> Access<'a> {
     }
 
     pub fn bytes(&self) -> Result<Bytes, AudioIssue> {
+        // Includes the largest single sync frame and every supported padded Layer III frame.
+        self.bounded_bytes(4096)
+    }
+
+    pub fn bounded_bytes(&self, limit: usize) -> Result<Bytes, AudioIssue> {
         if self.frame.is_corrupted || self.frame.is_error_propagated {
             return Err(AudioIssue::Damaged);
         }
-        // Includes the largest syncframe and every supported padded Layer III frame.
-        let data = self.session.sample_bytes(self.frame, 4096)?;
+        let data = self.session.sample_bytes(self.frame, limit)?;
         if data.is_empty() {
             return Err(AudioIssue::Damaged);
         }
@@ -190,19 +194,18 @@ fn continuous(
         session
             .frame_time(frame.id)
             .map_or((frame.pts_ms.saturating_mul(1000), 1000), |t| {
-                let tick =
-                    (1_000_000 * u64::from(t.numerator)).div_ceil(u64::from(t.denominator.max(1)));
+                let tick = session.timestamp_resolution_us(frame.id).unwrap_or(1);
                 (t.micros(), tick)
             })
     };
     let (a, d1) = stamp(previous);
     let (b, d2) = stamp(next);
-    let tolerance = d1.max(d2).clamp(1, 1000) + 1;
     b > a
         && (requirement == Continuity::CodedOrder
-            || session
-                .audio_duration_us(previous.id)
-                .is_none_or(|us| b.abs_diff(a).abs_diff(us) <= tolerance))
+            || session.audio_duration_us(previous.id).is_none_or(|us| {
+                b.abs_diff(a).abs_diff(us)
+                    <= analyzer_playback::audio_clock_tolerance_us(d1.max(d2), us)
+            }))
 }
 
 /// A reader can expose contextual syntax independently of PCM selection.
@@ -211,6 +214,7 @@ pub(super) fn inspect(
     session: &AnalysisSession,
     unit: &SubUnit,
     codec: CodecId,
+    limit: usize,
     focus: Option<InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
     read: impl FnOnce(
@@ -232,10 +236,10 @@ pub(super) fn inspect(
         }
         let access = Access::new(session, frame, codec)?;
         let bytes = if unit.byte_range == frame.payload_range {
-            session.sample_bytes(frame, MAX_PACKET_BYTES)?
+            session.sample_bytes(frame, limit)?
         } else if unit.byte_range == frame.byte_range
             && session.queries().sample_fragments(frame.id).is_none()
-            && unit.byte_range.len() <= MAX_PACKET_BYTES
+            && unit.byte_range.len() <= limit
             && unit.byte_range.start <= frame.payload_range.start
             && frame.payload_range.end <= unit.byte_range.end
         {

@@ -37,8 +37,8 @@ const fn order<const SIZE: usize>(n: usize, scan: Scan) -> [u16; SIZE] {
 }
 
 impl Scan {
-    pub(super) fn for_block(n: usize, plane: usize, mode: Option<u8>) -> Self {
-        if n == 4 || (n == 8 && plane == 0) {
+    pub(super) fn for_block(n: usize, full_resolution: bool, mode: Option<u8>) -> Self {
+        if n == 4 || (n == 8 && full_resolution) {
             match mode {
                 Some(6..=14) => Self::Vertical,
                 Some(22..=30) => Self::Horizontal,
@@ -292,7 +292,9 @@ impl Coding {
     }
 
     fn remainder(&self, c: &mut Cabac<'_>, rice: u32) -> Result<u32> {
-        if rice > 20 {
+        // A 16-bit extended-precision coefficient can have magnitude
+        // 2^22 and thus exceed 3 << 20 in (9-25), but never 3 << 21.
+        if rice > 21 {
             return Err(DecodeError::Invalid("coefficient Rice parameter"));
         }
         let field = Syntax::F.coeff_abs_level_remaining;
@@ -326,7 +328,7 @@ mod tests {
     fn scan_order_visits_every_coefficient_once_in_groups_of_sixteen() {
         for size in [4, 8, 16, 32] {
             for mode in [0, 10, 26] {
-                let scan = Scan::for_block(size, 0, Some(mode));
+                let scan = Scan::for_block(size, true, Some(mode));
                 let mut order = scan.to_raster(size).to_vec();
                 for g in order.as_chunks::<16>().0 {
                     let local = |v: u16| (usize::from(v) / size / 4, usize::from(v) % size / 4);

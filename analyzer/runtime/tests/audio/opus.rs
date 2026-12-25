@@ -10,7 +10,7 @@ use analyzer_playback::{AudioDecoder, AudioPurpose, ChannelLayout, DecodeError, 
 use analyzer_runtime::context::analyze_audio_context;
 use wire_codec::{BitHit, BitPos, SyntaxValue};
 
-use super::{single_audio_chunk, track};
+use super::{element, single_audio_chunk, track};
 
 // Three consecutive 5 ms packets from a local libopus 1.6.1 multistream
 // encode at 48 kHz and 112 kb/s in restricted low delay mode. The input
@@ -57,6 +57,142 @@ fn movie(dops: &[u8], packets: [&[u8]; 3]) -> AnalysisSession {
 fn view(s: &AnalysisSession, anchor: EntityAnchor) -> InspectView {
     let stack = s.resolve_lineage(anchor);
     inspect_lineage_node(s, stack.active_node().unwrap()).unwrap()
+}
+
+fn webm_header() -> Vec<u8> {
+    let mut opus = b"OpusHead\x01\x06\x38\x01\x44\xac\0\0\0\xfd".to_vec();
+    opus.extend_from_slice(&SURROUND[10..]);
+    let mut track = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x02\x86\x86A_OPUS".to_vec();
+    track.extend(element(&[0x63, 0xa2], &opus));
+    track.extend(element(&[0x56, 0xaa], &6_500_000u32.to_be_bytes()));
+    let mut bytes = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff".to_vec();
+    bytes.extend(element(
+        &[0x16, 0x54, 0xae, 0x6b],
+        &element(&[0xae], &track),
+    ));
+    bytes.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
+    bytes
+}
+
+#[test]
+fn matroska_preserves_opus_history_across_a_single_quantized_tick() {
+    let recording = |jitter: u8| {
+        let mut bytes = webm_header();
+        for (&t, p) in [0, 5 + jitter, 10 + jitter].iter().zip(PACKETS) {
+            let mut body = vec![0x81, 0, t, 0x80];
+            body.extend_from_slice(p);
+            bytes.extend(element(&[0xa3], &body));
+        }
+        analyzer_inputs::Inputs::from_bytes("opus.webm", bytes.into(), None).unwrap()
+    };
+    let decode = |s: &AnalysisSession, position: i32| {
+        let mut decoder = playback().audio();
+        let mut pcm = vec![];
+        for i in position..=2 {
+            pcm = decoder
+                .decode_request(s, FrameId(i as u32), AudioPurpose::Pcm, &mut || false)
+                .unwrap()
+                .samples;
+        }
+        pcm
+    };
+    let exact = recording(0);
+    let rounded = recording(1);
+    let broken = recording(2);
+    let expected = decode(&exact, 1);
+    assert!(decode(&rounded, 1) == expected);
+    assert!(decode(&rounded, 2) == expected);
+    assert!(decode(&broken, 1) != expected);
+    assert!(decode(&broken, 2) != expected);
+    assert_eq!(rounded.frame_time(FrameId(2)).unwrap().micros(), -500);
+    let context = |s: &AnalysisSession| {
+        analyze_audio_context(playback(), s, FrameId(3), 1, &AtomicBool::new(false)).unwrap()
+    };
+    assert!(context(&rounded).pcm.samples == context(&exact).pcm.samples);
+}
+
+#[test]
+fn matroska_lace_preserves_multistream_sources_and_trims_priming_and_padding_once() {
+    // The same packets as the dOps case, now in a single Xiph lace.
+    // The negative presentation origin and OpusHead describe the same delay.
+    let mut body = vec![0x81, 0, 0, 2, 2];
+    for p in &PACKETS[..2] {
+        assert!(p.len() < 255);
+        body.push(p.len() as u8);
+    }
+    body.extend(PACKETS.concat());
+    let mut block = element(&[0xa1], &body);
+    block.extend(element(&[0x75, 0xa2], &1_000_000i32.to_be_bytes()));
+    let mut bytes = webm_header();
+    bytes.extend(element(&[0xa0], &block));
+    let s = analyzer_inputs::Inputs::from_bytes("opus.webm", bytes.into(), None).unwrap();
+    assert_multistream_window(&s, [FrameId(1), FrameId(2), FrameId(3)]);
+}
+
+#[test]
+fn ogg_granule_trim_matches_the_same_multistream_webm_packets() {
+    fn page(n: u32, flags: u8, granule: u64, packets: &[&[u8]]) -> Vec<u8> {
+        let mut data = b"OggS\0".to_vec();
+        data.push(flags);
+        data.extend(granule.to_le_bytes());
+        data.extend(7_u32.to_le_bytes());
+        data.extend(n.to_le_bytes());
+        data.extend([0, 0, 0, 0, packets.len() as u8]);
+        for packet in packets {
+            assert!(packet.len() < 255);
+            data.push(packet.len() as u8);
+        }
+        data.extend(packets.concat());
+        let mut checksum = 0_u32;
+        for b in &data {
+            checksum ^= u32::from(*b) << 24;
+            for _ in 0..8 {
+                checksum = (checksum << 1) ^ ((checksum >> 31) * 0x04c11db7);
+            }
+        }
+        data[22..26].copy_from_slice(&checksum.to_le_bytes());
+        data
+    }
+    let mut opus = b"OpusHead\x01\x06\x38\x01\x44\xac\0\0\0\xfd".to_vec();
+    opus.extend_from_slice(&SURROUND[10..]);
+    let file = [
+        page(0, 2, 0, &[&opus]),
+        page(1, 0, 0, &[b"OpusTags\x01\0\0\0v\0\0\0\0"]),
+        page(2, 0, 240, &PACKETS[..1]),
+        page(3, 4, 672, &PACKETS[1..]),
+    ]
+    .concat();
+    let s = analyzer_inputs::Inputs::from_bytes("sample.opus", file.into(), None).unwrap();
+    assert_multistream_window(&s, [FrameId(2), FrameId(3), FrameId(4)]);
+}
+
+fn assert_multistream_window(s: &AnalysisSession, ids: [FrameId; 3]) {
+    let projection = s.queries().container().unwrap();
+    let mut decoder = playback().audio();
+    let mut samples = Vec::new();
+    for (i, id) in ids.into_iter().enumerate() {
+        let frame = s.frame(id).unwrap();
+        assert_eq!(s.sample_bytes(frame, 256).unwrap().as_ref(), PACKETS[i]);
+        assert_eq!(s.frame_time(id).unwrap().micros(), [-6500, -1500, 3500][i]);
+        assert_eq!(
+            projection.audible_samples(id, 48000),
+            Some([0..0, 72..240, 0..192][i].clone())
+        );
+        let pcm = decoder
+            .decode_request(s, id, AudioPurpose::Pcm, &mut || false)
+            .unwrap();
+        assert_eq!(pcm.layout.len(), 6);
+        assert_eq!(pcm.samples.len(), 240 * 6);
+        samples.extend(pcm.samples);
+    }
+    assert_contextual_streams(s, ids[2], &[0, 26, 55, 69, 82]);
+    let context = analyze_audio_context(playback(), s, ids[2], 1, &AtomicBool::new(false)).unwrap();
+    assert_eq!(context.start_us, 0);
+    assert_eq!(context.skipped, 0);
+    assert_eq!(context.samples(), 360);
+    assert_eq!(context.frame_sample(0), Some((ids[1], 72)));
+    assert_eq!(context.frame_sample(359), Some((ids[2], 191)));
+    assert_eq!(context.pcm.samples, samples[312 * 6..672 * 6]);
 }
 
 #[test]

@@ -9,8 +9,8 @@ mod strip;
 use std::borrow::Cow;
 
 use analyzer_app::{
-    AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceScope, ReferenceSlot, ReferenceUsage,
-    SessionState,
+    AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceSamples, ReferenceScope, ReferenceSlot,
+    ReferenceUsage, SessionState,
 };
 use analyzer_core::{DpbAction, EntityAnchor, FrameId};
 use gpui::{
@@ -79,10 +79,20 @@ pub(super) fn fraction_label(used: u64, total: u64, precision: usize) -> String 
     }
 }
 
+pub(super) fn sample_unit(area: ReferenceCoverage) -> String {
+    match area.samples {
+        ReferenceSamples::Luma => t!("ref_samples_luma"),
+        ReferenceSamples::ColourPlane(id) => t!("ref_samples_plane", id = id),
+        ReferenceSamples::AllColourPlanes => t!("ref_samples_all"),
+    }
+    .into_owned()
+}
+
 /// Cropping changes the sample count independently of the cell count.
 fn counts(area: ReferenceCoverage) -> String {
     t!(
         "ref_coverage",
+        unit = sample_unit(area),
         used = area.used,
         total = area.total,
         cells = area.used_cells,
@@ -317,7 +327,7 @@ fn source_node(
                     .expect("observed slots have a vector");
                 (
                     Evidence::Used,
-                    t!("ref_motion", dx = f32::from(mv.dx) / 4. : {:+}, dy = f32::from(mv.dy) / 4. : {:+}).into_owned(),
+                    t!("ref_motion", dx = mv.display_pixels()[0] : {:+}, dy = mv.display_pixels()[1] : {:+}).into_owned(),
                 )
             }
             Some(false) => (Evidence::Unused, t!("ref_block_unused").into_owned()),
@@ -746,9 +756,26 @@ mod tests {
     }
 
     #[test]
+    fn independent_slot_and_whole_picture_name_different_sample_sets() {
+        let mut area = ReferenceCoverage {
+            samples: ReferenceSamples::ColourPlane(2),
+            used: 4,
+            total: 4,
+            used_cells: 1,
+            total_cells: 1,
+        };
+        assert!(counts(area).contains("4 / 4 visible samples in plane 2"));
+        area.samples = ReferenceSamples::AllColourPlanes;
+        area.total = 12;
+        area.total_cells = 3;
+        assert!(counts(area).contains("4 / 12 visible samples across three planes"));
+    }
+
+    #[test]
     fn rounded_coverage_reserves_zero_and_full_for_exact_counts() {
         let label = |used| {
             percent(ReferenceCoverage {
+                samples: ReferenceSamples::Luma,
                 used,
                 total: 10_000,
                 used_cells: used.div_ceil(16),

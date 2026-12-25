@@ -81,6 +81,11 @@ pub trait SessionQueries: Any + Debug + Send + Sync {
     fn sample_fragments(&self, _id: FrameId) -> Option<&[Range<usize>]> {
         None
     }
+    /// Shared container pages can carry fragments of different records.
+    /// When present, these extents are more specific than the owning packets.
+    fn frame_fragments(&self, _id: FrameId) -> Option<&[Range<usize>]> {
+        None
+    }
     fn fragmented(&self, _frame: &MediaFrame) -> bool {
         false
     }
@@ -139,6 +144,29 @@ impl AnalysisSession {
             channels: track.channels,
             bit_rate: None,
         })
+    }
+
+    /// Tracks from other containers need not fabricate an ISO BMFF
+    /// handler, sample entry or initialization box to describe availability.
+    pub fn track_capabilities(&self, id: TrackId) -> Option<&TrackCapabilities> {
+        self.queries()
+            .container()
+            .and_then(|c| c.track_capabilities(id))
+            .or_else(|| Some(&self.track(id)?.container_info.as_ref()?.capabilities))
+    }
+
+    /// Two adjacent timestamps can each be rounded by half a source
+    /// tick. Normalizing their units must not discard that information.
+    pub fn timestamp_resolution_us(&self, id: FrameId) -> Option<u64> {
+        if let Some(ns) = self
+            .queries()
+            .container()
+            .and_then(|c| c.timestamp_resolution_ns(self.frame(id)?))
+        {
+            return Some(ns.div_ceil(1_000));
+        }
+        let t = self.frame_time(id)?;
+        Some((1_000_000 * u64::from(t.numerator)).div_ceil(u64::from(t.denominator.max(1))))
     }
 
     pub fn audio_duration_us(&self, id: FrameId) -> Option<u64> {
@@ -211,6 +239,9 @@ pub struct SampleBinding {
 /// Optional per-sample facts. Presence means a reader has evidence for
 /// the value. An unknown duration stays unknown even for a known codec.
 pub trait ContainerProjection {
+    fn track_capabilities(&self, _id: TrackId) -> Option<&TrackCapabilities> {
+        None
+    }
     /// True only for a container record that carries side information without
     /// changing video decoder state, configuration or continuity. Commands
     /// and end-of-sequence markers do not qualify.
@@ -229,6 +260,11 @@ pub trait ContainerProjection {
     /// The audible part of an untrimmed packet in the decoder's output
     /// clock. A container can declare a different rate before reconstruction.
     fn audible_samples(&self, _id: FrameId, _output_rate: u32) -> Option<std::ops::Range<usize>> {
+        None
+    }
+    /// Precision of the original timestamp if the reader rescaled it
+    /// into a finer clock to retain fractional offsets.
+    fn timestamp_resolution_ns(&self, _frame: &MediaFrame) -> Option<u64> {
         None
     }
     fn duration_us(&self, _id: FrameId) -> Option<u64> {
@@ -256,6 +292,15 @@ impl AnalysisSession {
             .unwrap_or_else(|| std::slice::from_ref(&frame.payload_range))
     }
 
+    /// Only a whole-sample unit inherits every packet fragment. A nested
+    /// syntax element keeps its own original extent.
+    pub fn unit_ranges<'a>(&'a self, unit: &'a SubUnit) -> &'a [Range<usize>] {
+        self.frame(unit.frame_id)
+            .filter(|frame| frame.payload_range == unit.byte_range)
+            .map(|frame| self.sample_ranges(frame))
+            .unwrap_or_else(|| std::slice::from_ref(&unit.byte_range))
+    }
+
     pub fn sample_byte_len(&self, frame: &MediaFrame) -> usize {
         self.sample_ranges(frame)
             .iter()
@@ -270,25 +315,7 @@ impl AnalysisSession {
         frame: &MediaFrame,
         limit: usize,
     ) -> AnalyzerResult<tokio_util::bytes::Bytes> {
-        let ranges = self.sample_ranges(frame);
-        let invalid =
-            || AnalyzerError::InvalidRange("Invalid or oversized sample fragments".into());
-        let size = ranges.iter().try_fold(0_usize, |sum, range| {
-            if range.end > self.source.len() || range.start > range.end {
-                return Err(invalid());
-            }
-            sum.checked_add(range.len())
-                .filter(|&total| total <= limit)
-                .ok_or_else(invalid)
-        })?;
-        if let [range] = ranges {
-            return self.source.slice_bytes(range.clone());
-        }
-        let mut bytes = Vec::with_capacity(size);
-        for range in ranges {
-            bytes.extend_from_slice(self.source.slice(range.clone())?);
-        }
-        Ok(bytes.into())
+        self.source.gather_bytes(self.sample_ranges(frame), limit)
     }
 
     pub fn sample_binding(&self, frame: &MediaFrame) -> SampleBinding {

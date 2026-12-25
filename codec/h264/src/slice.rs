@@ -78,7 +78,6 @@ pub enum SliceType {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "slice_header")]
-#[wire_transient(colour_plane_id)]
 #[wire_scope(poc)]
 #[wire_transient(num_ref_idx_active_override_flag)]
 #[wire_transient(num_ref_idx_l0_active_minus1)]
@@ -118,13 +117,14 @@ pub enum SliceType {
 #[wire_computed(slice_qp_y)]
 #[wire_transient(sp_for_switch_flag)]
 #[wire_transient(slice_qs_delta)]
-#[wire_transient(slice_group_change_cycle)]
 pub struct SliceHeader {
     #[wire(skip)]
     pub nal_ref_idc: u8,
     pub first_mb_in_slice: u64,
     pub slice_type: SliceType,
     pub pic_parameter_set_id: u8,
+    /// Present only for separately coded 4:4:4 components.
+    pub colour_plane_id: Option<u8>,
     pub frame_num: u16,
     pub field_pic_flag: Option<bool>,
     pub bottom_field_flag: Option<bool>,
@@ -151,6 +151,7 @@ pub struct SliceHeader {
     pub disable_deblocking_filter_idc: Option<u8>,
     pub slice_alpha_c0_offset_div2: Option<i64>,
     pub slice_beta_offset_div2: Option<i64>,
+    pub slice_group_change_cycle: Option<u64>,
 }
 
 fn ue(c: &mut impl BitCursor, field: FieldSpec, max: u64) -> H264CodecResult<u64> {
@@ -196,6 +197,18 @@ impl SliceHeader {
             && self.delta_pic_order_cnt_bottom == other.delta_pic_order_cnt_bottom
             && self.delta_pic_order_cnt == other.delta_pic_order_cnt
             && self.idr_pic_id == other.idr_pic_id
+    }
+
+    /// §3.35–37. This predicate only joins two successive access units
+    /// for presentation. Slices from different fields are never one picture.
+    pub fn complementary_field(&self, other: &Self) -> bool {
+        self.field_pic_flag == Some(true)
+            && other.field_pic_flag == Some(true)
+            && matches!((self.bottom_field_flag,other.bottom_field_flag),(Some(a),Some(b)) if a!=b)
+            && self.frame_num == other.frame_num
+            && (self.nal_ref_idc != 0) == (other.nal_ref_idc != 0)
+            && other.idr_pic_id.is_none()
+            && !matches!(&other.marking,RefMarking::Adaptive(ops) if ops.contains(&Mmco::Reset))
     }
 
     pub fn inspect_ebsp(
@@ -259,20 +272,18 @@ impl SliceHeader {
         if idr && (header.nal_ref_idc == 0 || !matches!(slice_type, I | SI)) {
             return Err(invalid("invalid IDR reference or slice type"));
         }
-        let separate_planes = s
-            .profile_idc_related
-            .as_ref()
-            .and_then(|p| p.separate_colour_plane_flag)
-            .unwrap_or(false);
-        if separate_planes {
-            c.try_map_bits(f.colour_plane_id, 2, |v| {
+        let separate_planes = s.separate_colour_planes();
+        let colour_plane_id = if separate_planes {
+            Some(c.try_map_bits(f.colour_plane_id, 2, |v| {
                 if v <= 2 {
-                    Ok(v)
+                    Ok(v as u8)
                 } else {
                     Err(invalid("reserved colour_plane_id"))
                 }
-            })?;
-        }
+            })?)
+        } else {
+            None
+        };
         let frame_num = c.u16_bits(f.frame_num, s.log2_max_frame_num_minus4 as u32 + 4)?;
         let field_pic_flag = (!s.frame_mbs_only())
             .then(|| c.bit(f.field_pic_flag))
@@ -404,7 +415,7 @@ impl SliceHeader {
                 slice_beta_offset_div2 = Some(se(c, f.slice_beta_offset_div2, -6, 6)?);
             }
         }
-        if let Some(groups) = &p.num_slice_groups_minus1_positive
+        let slice_group_change_cycle = if let Some(groups) = &p.num_slice_groups_minus1_positive
             && let SliceGroupMapTypeRelated::Type345(changes) = &groups.slice_group_map_type_related
         {
             let size = (s.pic_width_in_mbs_minus1 + 1) * (s.pic_height_in_map_units_minus1 + 1);
@@ -412,7 +423,7 @@ impl SliceHeader {
                 return Err(invalid("invalid slice group change rate"));
             }
             let max = size.div_ceil(changes.slice_group_change_rate_minus1 + 1);
-            c.try_map_bits(
+            Some(c.try_map_bits(
                 f.slice_group_change_cycle,
                 u64::BITS - max.leading_zeros(),
                 |v| {
@@ -422,13 +433,17 @@ impl SliceHeader {
                         Err(invalid("invalid slice group change cycle"))
                     }
                 },
-            )?;
-        }
+            )?)
+        } else {
+            None
+        };
         let slice = Self {
+            slice_group_change_cycle,
             nal_ref_idc: header.nal_ref_idc,
             first_mb_in_slice,
             slice_type,
             pic_parameter_set_id,
+            colour_plane_id,
             frame_num,
             field_pic_flag,
             bottom_field_flag,
