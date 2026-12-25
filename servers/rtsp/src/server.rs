@@ -121,6 +121,16 @@ fn record_session_result(session_id: &str, result: RtspServerResult<()>) -> &'st
         Err(error) if is_peer_disconnect(&error) => {
             tracing::debug!(session_id, "RTSP peer closed");
         }
+        Err(error @ RtspServerError::PipelineLimit { .. }) => {
+            log_failure!(
+                WARN,
+                "rtsp.session",
+                &error,
+                error.reason(),
+                "RTSP control pipeline exceeded its lookahead budget",
+                session_id = session_id
+            );
+        }
         Err(error) => {
             log_failure!(
                 ERROR,

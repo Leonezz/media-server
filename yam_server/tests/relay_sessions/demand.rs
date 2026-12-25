@@ -97,6 +97,77 @@ async fn local_publisher_wins_during_connect_and_after_terminal_refusal() {
 }
 
 #[tokio::test]
+async fn an_interrupted_live_pull_reports_its_cause_once_without_redialing() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    for truncated in [true, false] {
+        let edge = Node::new();
+        let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let url = format!(
+            "http://{}/in.flv?token=private-input",
+            origin.local_addr().unwrap()
+        );
+        let relay = service(&edge, &url, 100);
+        let mut monitor = relay.watch("source").unwrap();
+        let demand = relay.demand();
+        let stop = CancellationToken::new();
+        let check = async {
+            let id = stream("out");
+            let first = demand.acquire(&id, TrackSelection::AudioOnly);
+            tokio::pin!(first);
+            let (mut conn, _) = tokio::select! {
+                _ = &mut first => panic!("no samples yet"),
+                incoming = origin.accept() => incoming.unwrap(),
+            };
+            assert!(conn.read(&mut [0; 1024]).await.unwrap() > 0);
+            // FLV header, AAC AudioSpecificConfig, one coded audio packet.
+            conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nConnection: close\r\n\r\n\
+                FLV\x01\x04\0\0\0\x09\0\0\0\0\
+                \x08\0\0\x04\0\0\0\0\0\0\0\xaf\0\x12\x10\0\0\0\x0f\
+                \x08\0\0\x06\0\0\0\0\0\0\0\xaf\x01\xfc\x10\x20\x30\0\0\0\x11",
+            )
+            .await
+            .unwrap();
+            let _viewer = first.await.unwrap().unwrap();
+            assert_eq!(monitor.demand(), Some(1));
+            if truncated {
+                conn.write_all(&[8, 0, 0]).await.unwrap();
+            }
+            conn.shutdown().await.unwrap();
+            let state = monitor
+                .wait_for(|s| s.phase == JobPhase::Dormant)
+                .await
+                .unwrap();
+            assert_eq!(state.last_error, truncated.then_some("flv.unexpected_eof"));
+            assert_eq!(
+                (state.attempts, state.retries, monitor.demand()),
+                (1, 0, Some(0))
+            );
+            stop.cancel();
+        };
+        let (result, ()) = timeout(LIMIT, async {
+            tokio::join!(relay.run_until(stop.clone()), check)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        edge.tasks.shutdown().await;
+    }
+    let output = logs.contents();
+    assert_eq!(output.matches("relay.interrupted").count(), 1, "{output}");
+    for field in ["flv.unexpected_eof", "buffered", "session_id", "job_id"] {
+        assert!(output.contains(field), "{output}");
+    }
+    assert!(!output.contains("private-input"));
+}
+
+#[tokio::test]
 async fn previous_generation_cannot_redial_or_release_the_next_generation() {
     let mut origin = Node::new();
     let edge = Node::new();
@@ -334,6 +405,59 @@ impl Node {
 }
 
 #[tokio::test]
+async fn repeated_local_subscriptions_do_not_keep_a_stalled_pull_alive() {
+    use server_utils::auth::PlayIntent;
+
+    let mut edge = Node::new();
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let monitor = edge.on_demand(&format!(
+        "http://{}/input.flv",
+        upstream.local_addr().unwrap()
+    ));
+    let id = stream("out");
+    let subscribe = || {
+        edge.playback.subscribe(
+            &edge.center,
+            PlayProtocol::HTTPFLV,
+            PlayIntent {
+                stream: id.clone(),
+                options: Default::default(),
+            },
+            Default::default(),
+            Default::default(),
+        )
+    };
+    timeout(LIMIT, async {
+        let first = subscribe();
+        tokio::pin!(first);
+        let (_stalled, _) = tokio::select! {
+            _ = &mut first => panic!("no publication yet"),
+            incoming = upstream.accept() => incoming.unwrap(),
+        };
+        let local = edge.publish("out").await;
+        let first = first.await.unwrap();
+        assert_eq!(first.publication(), local.key());
+        assert_eq!(monitor.demand(), Some(0));
+        // Keep the first viewer and add a new one more often than the 100ms idle limit.
+        for _ in 0..10 {
+            sleep(Duration::from_millis(25)).await;
+            let extra = subscribe().await.unwrap();
+            assert_eq!(extra.publication(), local.key());
+            assert_eq!(monitor.demand(), Some(0));
+            extra.close().await.unwrap();
+        }
+        assert_eq!(monitor.snapshot().phase, JobPhase::Dormant);
+        assert_eq!(monitor.snapshot().attempts, 1);
+        assert_eq!(edge.center.describe(&id).await.unwrap().subscriber_count, 1);
+        first.close().await.unwrap();
+        local.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+    edge.tasks.shutdown().await;
+}
+
+#[tokio::test]
 async fn http_flv_can_play_a_local_publisher_after_a_terminal_upstream_denial() {
     use httpflv_client::errors::HttpFlvClientError;
     let mut edge = Node::new();
@@ -477,21 +601,24 @@ async fn closing_an_rtsp_describe_cancels_only_that_waiter_before_the_open_timeo
         peer
     };
     timeout(Duration::from_secs(2), async {
-        let (mut first, second) = tokio::join!(dial(), dial());
+        let second = dial().await;
         let (_stalled, _) = upstream.accept().await.unwrap();
-        while monitor.demand() != Some(2) {
-            tokio::task::yield_now().await;
+        for bytes in [64, 16 * 1024, 16 * 1024 + 1] {
+            let mut first = dial().await;
+            while monitor.demand() != Some(2) {
+                tokio::task::yield_now().await;
+            }
+            // FIN must remain observable even at the exact lookahead limit.
+            let mut pipeline = b"OPTIONS * RTSP/1.0\r\nCSeq: 2\r\nUser-Agent: ".to_vec();
+            pipeline.resize(bytes - 4, b'x');
+            pipeline.extend_from_slice(b"\r\n\r\n");
+            first.write_all(&pipeline).await.unwrap();
+            drop(first);
+            while monitor.demand() != Some(1) {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(monitor.snapshot().phase, JobPhase::Connecting);
         }
-        // A small pipelined request must not prevent detection of FIN.
-        first
-            .write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 2\r\n\r\n")
-            .await
-            .unwrap();
-        drop(first);
-        while monitor.demand() != Some(1) {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(monitor.snapshot().phase, JobPhase::Connecting);
         drop(second);
         monitor
             .wait_for(|s| s.phase == JobPhase::Dormant)
