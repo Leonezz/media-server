@@ -5,6 +5,7 @@ pub mod hls;
 pub mod httpflv;
 pub mod httpfmp4;
 pub mod observability;
+pub(crate) mod relays;
 pub mod whep;
 pub mod whip;
 

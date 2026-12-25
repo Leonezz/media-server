@@ -141,7 +141,7 @@ stream = "camera"
 url = "rtmp://127.0.0.1:31935/live/out"
 ```
 
-通过 `yam_server --config <path>` 选用配置文件。[INI 示例](../../config/config.example.ini)使用 `[relay]` 下的 `jobs` JSON 数组。环境变量 `YAM_RELAY_JOBS` 接受同一组 JSON 对象，整体覆盖文件中的任务，`[]` 停用全部任务。配置变更在重启后生效。仅运行中继也可关闭所有监听入口，仍需设置准入模式。
+通过 `yam_server --config <path>` 选用配置文件。[INI 示例](../../config/config.example.ini)使用 `[relay]` 下的 `jobs` JSON 数组。环境变量 `YAM_RELAY_JOBS` 接受同一组 JSON 对象，整体覆盖文件中的任务，`[]` 停用全部任务。配置文件内容在重启后生效。仅运行中继也可关闭所有监听入口，仍需设置准入模式。
 
 - 每个对象都需要 `id`、`direction`、`app`、`stream`、`url`。app 和 stream 始终指本地。可显式指定 `protocol`，与 URL 或方向冲突会在启动前拒绝。省略时按 URL 识别 RTMP(S)、RTSP(S)，拉取 HTTP(S) 时默认按 HTTP-FLV 处理。RTMP、RTSP 支持双向。静态 Push 用默认播放策略。TLS 依赖客户端的证书校验。
 - HTTP(S) 拉流可选 `protocol = "httpflv"`、`"httpfmp4"`、`"hls"` 或 `"dash"`。清单和分片由相应客户端处理，使用其直播与低延迟默认策略及子资源访问范围。不会根据扩展名猜测清单类型。
@@ -190,13 +190,14 @@ url = "rtmp://127.0.0.1:31935/live/out"
 
 ## 6. 管理、权限与观测
 
-### 6.1 查询静态任务
+### 6.1 查询任务
 
-已接入 `GET /rest/v1/relays`。接口读取本节点全部静态任务的最新状态，按配置顺序返回 JSON 数组。没有任务时返回 `[]`。调用方需要节点级 `ManagementAction::ListRelays` 授权。仅有播放或某个实例的权限会被拒绝。接口不接受查询参数，响应带 `Cache-Control: no-store`。关闭运行观测不影响任务查询。
+已接入 `GET /rest/v1/relays`。接口读取本节点已登记任务的最新状态，按配置顺序返回 JSON 数组。没有任务时返回 `[]`。调用方需要节点级 `ManagementAction::ListRelays` 授权。仅有播放或某个实例的权限会被拒绝。接口不接受查询参数，响应带 `Cache-Control: no-store`。关闭运行观测不影响任务查询。
 
 | 字段 | 含义 |
 | --- | --- |
 | `id`、`direction`、`protocol`、`app`、`stream` | 任务 ID、方向、协议族和本地流名。响应不包含远端 URL、查询参数、凭据或原始错误 |
+| `revision`、`managed`、`template` | 当前控制版本、是否由 API 创建和公开模板 ID。配置任务的模板为 `null`。控制版本与自动重连产生的会话 ID 相互独立 |
 | `phase` | `pending` 等待启动、`waiting` 等待本地发布、`connecting` 正在连接、`delivering` 本地已有样本交付、`releasing` 释放中、`backoff` 等待重试、`failed` 终止失败、`stopped` 已停止 |
 | `attempts`、`retries`、`retry_in_ms` | 进入客户端的尝试次数（含拨号前的媒体探测，等待本地开播期间不计数）、安排退避的次数、距下次重试的剩余毫秒数。没有重试计划时剩余时间为 `null` |
 | `session_id`、`publication_id` | 当次尝试的会话 ID 与绑定的本地发布代次。退避或失败期间保留最近一次尝试的信息，尚未获取时为 `null` |
@@ -214,7 +215,23 @@ Pull 的计数边界是本地发布接受样本，Push 的计数边界是客户�
 
 命令通道按提交顺序执行，普通操作和清理分别保留 64 和 16 个名额，名额覆盖排队和待回复的关闭。消息只含受限 ID、版本、期限和回复权。命令过期后不再提交，提交后丢失回复按结果未知处理，通过最新目录核对。观测关闭不影响控制。
 
-### 6.3 管理约束与后续写操作
+### 6.3 HTTP 管理操作
+
+在 `[[relay.jobs]]` 中设置 `activation = "manual"` 将一条完整路由声明为手动模板。省略时默认为 `always`。模板不占用运行任务 ID，不会主动连接，对端地址、认证材料、方向和本地映射只能由宿主提供。服务重启后仅恢复配置中的常驻任务。
+
+| 请求 | 权限与结果 |
+| --- | --- |
+| `GET /rest/v1/relays/{id}` | `ReadRelay(id)`，读取一个任务和控制版本 |
+| `POST /rest/v1/relays` | 先检查 `CreateRelay`，再读取最多 512 字节的 JSON，例如 `{"id":"edge-1","template":"camera"}`。按同一已验证身份检查 `InstantiateRelay` 中的两个标识，成功及幂等重放返回 200 |
+| `POST /rest/v1/relays/{id}/start` | `StartRelay(id)`，返回当前运行任务或新启动的修订版 |
+| `POST /rest/v1/relays/{id}/stop` | `StopRelay(id)`，等待工作任务结束后返回任务 |
+| `DELETE /rest/v1/relays/{id}` | `DeleteRelay(id)`，确认删除后返回 204，任务已不存在时返回 404 |
+
+单项成功响应附带双引号包围的控制版本 `ETag`。启停和删除使用空正文，并将该版本原样放入 `If-Match`。缺少版本返回 428，版本过期返回 412，冲突返回 409。提交后结果未知时返回 504 和安全原因码，先按 ID 查询。创建请求要核对 `template` 是否一致，其他操作核对修订号及阶段，再决定是否发出新命令。接口不接收查询参数、URL 或凭据字段。
+
+默认开发策略不开放写操作。本机调试可在 `[access]` 下同时设置 `mode = "local-development"` 与 `local_relay_control = true`，仅允许回环访问。公开播放策略拒绝管理操作。嵌入宿主使用 `AppConfig::with_admission` 实现自己的节点管理授权。单实例读取许可不能用于任何 Relay 操作。
+
+### 6.4 管理约束
 
 - 配置文件、环境和管理命令汇合到同一套受检构造。受信管理员决定本地发布名和远端目标。管理接口按操作授权并限制可用端点、并发、重定向和凭据范围，不能由播放参数任意指定出站地址。配置示例使用无凭据的回环地址。
 - 节点间独立认证与授权，按操作、流和层限制范围。观众的令牌不得作为节点凭据复用。现有[本地开发与公开播放模式](../../yam_server/src/config.rs)没有授予远端节点通用发布权。私有部署需明确安装适用的 [AdmissionService](../../servers/utils/src/auth/admission.rs)。

@@ -244,12 +244,20 @@ impl TryFrom<RawAppConfig> for AppConfig {
     type Error = AppError;
 
     fn try_from(raw: RawAppConfig) -> AppResult<Self> {
+        let relay_control = raw.get("access.local_relay_control", false)?;
+        if relay_control && raw.value("access.mode") != Some("local-development") {
+            return Err(raw.error(
+                "access.local_relay_control",
+                "requires local-development mode",
+            ));
+        }
         let access = match raw.value("access.mode") {
             None => None,
             Some("local-development") => Some(
-                AdmissionService::local_development_with_origins(
+                AdmissionService::local_development_with_relays(
                     raw.value("access.local_browser_origins")
                         .unwrap_or_default(),
+                    relay_control,
                 )
                 .map_err(|error| {
                     raw.invalid_value(

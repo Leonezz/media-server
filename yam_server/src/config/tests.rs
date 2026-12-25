@@ -1090,3 +1090,32 @@ fn relay_self_dial_identifies_task_and_winning_source_without_disclosing_url() {
         "embedded",
     );
 }
+
+#[test]
+fn relay_write_opt_in_is_local_only_and_manual_templates_cannot_target_listeners() {
+    let error = rejected(load(
+        &[],
+        &[
+            ("YAM_ACCESS_MODE", "public-playback"),
+            ("YAM_ACCESS_LOCAL_RELAY_CONTROL", "true"),
+        ],
+    ));
+    assert!(
+        error
+            .public_message()
+            .contains("access.local_relay_control")
+    );
+    let error = load(
+        &[],
+        &[
+            ("YAM_ACCESS_MODE", "local-development"),
+            ("YAM_HTTP_PORT", "8181"),
+            (
+                "YAM_RELAY_JOBS",
+                r#"[{"id":"source","activation":"manual","direction":"pull","app":"live","stream":"cam","url":"http://127.0.0.1:8181/live/secret"}]"#,
+            ),
+        ],
+    ).unwrap().validate().unwrap_err();
+    assert!(error.public_message().contains("relay.jobs"));
+    assert!(!error.public_message().contains("secret"));
+}

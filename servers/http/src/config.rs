@@ -4,13 +4,50 @@ use serde::{Deserialize, Serialize};
 
 pub type DynamicCertHashesGetter = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
-/// A bounded, local snapshot. Remote targets, credentials and transport
-/// errors must never enter the HTTP server's read model.
-pub type RelayStatusGetter = Arc<dyn Fn() -> Vec<RelayJobInfo> + Send + Sync>;
+/// HTTP never sees remote addresses or client credentials. The host maps
+/// registry decisions into this bounded management projection.
+pub trait RelayManagement: Send + Sync {
+    fn jobs(&self) -> Vec<RelayJobInfo>;
+    fn execute(&self, action: RelayCommand, deadline: tokio::time::Instant) -> RelayReply<'_>;
+}
+
+pub type RelayReply<'a> = futures::future::BoxFuture<'a, Result<RelayJobInfo, RelayRejection>>;
+
+pub enum RelayCommand {
+    Create { id: String, template: String },
+    Start { id: String, revision: uuid::Uuid },
+    Stop { id: String, revision: uuid::Uuid },
+    Delete { id: String, revision: uuid::Uuid },
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("relay management request rejected")]
+pub struct RelayRejection {
+    #[source]
+    pub source: Box<dyn std::error::Error + Send + Sync>,
+    pub kind: RelayRejectionKind,
+    pub code: &'static str,
+}
+
+#[derive(Debug)]
+pub enum RelayRejectionKind {
+    Invalid,
+    Missing,
+    Stale,
+    Conflict,
+    Busy,
+    Expired,
+    Unconfirmed,
+    Unknown,
+}
 
 #[derive(Serialize)]
 pub struct RelayJobInfo {
     pub id: String,
+    pub revision: uuid::Uuid,
+    pub managed: bool,
+    /// Operator-assigned public ID. Never project the template's endpoint.
+    pub template: Option<String>,
     pub direction: &'static str,
     pub protocol: &'static str,
     pub app: String,

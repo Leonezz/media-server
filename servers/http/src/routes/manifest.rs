@@ -209,7 +209,7 @@ mod tests {
         let ctx = HttpServerContext {
             protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
             moq_cert_hashes_getter: None,
-            relay_status_getter: None,
+            relays: None,
             stream_center: _center.handle(),
             signaling: None,
             observability: ObservabilityHub::noop(),

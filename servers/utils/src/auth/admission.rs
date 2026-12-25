@@ -43,8 +43,10 @@ impl Authenticator for PublicViewer {
         })
     }
 }
-#[derive(Debug)]
-pub(super) struct LocalDevelopment;
+#[derive(Debug, Default)]
+pub(super) struct LocalDevelopment {
+    relay_control: bool,
+}
 impl Authenticator for LocalDevelopment {
     fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
         Box::pin(async move {
@@ -67,8 +69,16 @@ impl Authenticator for LocalDevelopment {
 }
 impl AccessPolicy for LocalDevelopment {
     fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
+        use ManagementAction::*;
         Ok(match input.action {
-            Action::Management(ManagementAction::CpuProfile) => Decision::Deny,
+            Action::Management(CpuProfile) => Decision::Deny,
+            Action::Management(
+                CreateRelay
+                | InstantiateRelay { .. }
+                | StartRelay(_)
+                | StopRelay(_)
+                | DeleteRelay(_),
+            ) if !self.relay_control => Decision::Deny,
             _ => Decision::Allow(Approval::default()),
         })
     }
@@ -108,6 +118,14 @@ impl AdmissionService {
     /// Local peers have no credentials. Trust only explicitly configured
     /// web frontends in addition to the local Studio dev/preview servers.
     pub fn local_development_with_origins(extra: &str) -> Result<Self, AuthError> {
+        Self::local_development_with_relays(extra, false)
+    }
+
+    /// Opt-in for loopback-only operators. Public playback never grants writes.
+    pub fn local_development_with_relays(
+        extra: &str,
+        relay_control: bool,
+    ) -> Result<Self, AuthError> {
         let mut origins = Vec::new();
         for host in ["127.0.0.1", "localhost", "[::1]"] {
             for port in [5173, 4173] {
@@ -131,7 +149,10 @@ impl AdmissionService {
         Ok(Self {
             mode: Mode::LocalDevelopment,
             browser_origins: BrowserOrigins::Only(origins.into()),
-            ..Self::new(Arc::new(LocalDevelopment), Arc::new(LocalDevelopment))
+            ..Self::new(
+                Arc::new(LocalDevelopment::default()),
+                Arc::new(LocalDevelopment { relay_control }),
+            )
         })
     }
 
@@ -250,6 +271,36 @@ impl AdmissionService {
                 expires_at: request.grant.expires_at,
             },
         )
+    }
+}
+
+impl AuthorizedRequest<ManagementAction> {
+    pub fn authorize_relay_creation(
+        &self,
+        id: String,
+        template: String,
+    ) -> Result<AuthorizedRequest<ManagementAction>, AuthError> {
+        if self.meta.protocol != AuthProtocol::Management
+            || self.payload != ManagementAction::CreateRelay
+        {
+            return Err(AuthError::forbidden("invalid relay parent action"));
+        }
+        let payload = ManagementAction::InstantiateRelay { id, template };
+        let grant = AdmissionService::evaluate(
+            self.policy.as_ref(),
+            &self.meta,
+            payload.action(),
+            Identity {
+                subject: self.grant.subject.clone(),
+                expires_at: self.grant.expires_at,
+            },
+        )?;
+        Ok(AuthorizedRequest {
+            meta: self.meta.clone(),
+            payload,
+            grant,
+            policy: self.policy.clone(),
+        })
     }
 }
 
@@ -494,10 +545,11 @@ async fn authorize_request<T: Intent>(
 
     let close = matches!(
         action,
-        Action::Resource(ResourceIntent {
-            action: ResourceAction::Delete,
-            ..
-        })
+        Action::Management(ManagementAction::StopRelay(_) | ManagementAction::DeleteRelay(_))
+            | Action::Resource(ResourceIntent {
+                action: ResourceAction::Delete,
+                ..
+            })
     );
     let identity = auth.identify(&meta, credential, rtsp, close).await?;
     let grant = AdmissionService::evaluate(auth.policy.as_ref(), &meta, action, identity)?;

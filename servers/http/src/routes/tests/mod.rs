@@ -97,7 +97,7 @@ fn cmaf_router(
     HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
-        relay_status_getter: None,
+        relays: None,
         stream_center: handle.clone(),
         signaling: None,
         observability,
@@ -117,7 +117,7 @@ pub(super) fn router(
     HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
-        relay_status_getter: None,
+        relays: None,
         stream_center: center.handle(),
         signaling: Some(bus),
         observability: ObservabilityHub::noop(),
@@ -417,7 +417,7 @@ async fn unavailable_optional_ice_authorization_omits_secrets_and_keeps_the_offe
     let app = HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
-        relay_status_getter: None,
+        relays: None,
         stream_center: StreamCenter::new().handle(),
         signaling: Some(bus),
         observability: ObservabilityHub::noop(),
@@ -1223,7 +1223,76 @@ async fn relay_list_requires_node_wide_management_and_never_accepts_a_target() {
             .unwrap();
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
         let write = fetch(Method::POST, "/rest/v1/relays").await.unwrap();
-        assert_eq!(write.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(write.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
+async fn relay_creation_reauthorizes_the_concrete_template_and_never_exposes_a_url() {
+    use server_utils::auth::ManagementAction;
+
+    #[derive(Debug)]
+    struct OneTemplate;
+    impl AccessPolicy for OneTemplate {
+        fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
+            use ManagementAction::*;
+            let allowed = match input.action {
+                Action::Management(CreateRelay) => true,
+                Action::Management(InstantiateRelay { id, template }) => {
+                    id == "job" && template == "approved"
+                }
+                Action::Management(StopRelay(id)) => id == "job",
+                _ => false,
+            };
+            Ok(if allowed {
+                Decision::Allow(Approval::default())
+            } else {
+                Decision::Deny
+            })
+        }
+    }
+    let center = StreamCenter::new();
+    let app = cmaf_router(
+        &center.handle(),
+        Default::default(),
+        AdmissionService::new(Arc::new(Policy::default()), Arc::new(OneTemplate)),
+        ObservabilityHub::noop(),
+    );
+    for (path, body, status) in [
+        (
+            "",
+            r#"{"id":"job","template":"other"}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "",
+            r#"{"id":"another","template":"approved"}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "",
+            r#"{"id":"job","template":"approved"}"#,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "",
+            r#"{"id":"job","id":"other","template":"approved"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/job/stop", "", StatusCode::PRECONDITION_REQUIRED),
+        ("/other/stop", "", StatusCode::FORBIDDEN),
+        ("/job/start", "", StatusCode::FORBIDDEN),
+    ] {
+        let mut req = request(
+            Method::POST,
+            &format!("/rest/v1/relays{path}"),
+            Body::from(body),
+        );
+        req.headers_mut()
+            .insert(header::AUTHORIZATION, "Bearer approved".parse().unwrap());
+        req.headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), status);
     }
 }
 
@@ -1245,7 +1314,7 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
     let app = HttpServer::build_router(HttpServerContext {
         protocols_info,
         moq_cert_hashes_getter: Some(Arc::new(|| vec!["ab".repeat(32)])),
-        relay_status_getter: None,
+        relays: None,
         stream_center: StreamCenter::new().handle(),
         signaling: None,
         observability: ObservabilityHub::noop(),
