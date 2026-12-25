@@ -18,12 +18,35 @@ use crate::{
 struct AccessUnit(Vec<(Bytes, AvcParameterSets)>);
 
 impl AccessUnit {
+    fn first_header(&self) -> SliceHeader {
+        let (nal, parameters) = &self.0[0];
+        parameters.parse_slice(nal).unwrap().0
+    }
+
     fn slices(&self) -> Vec<Slice<'_>> {
         self.0
             .iter()
             .map(|(nal, parameters)| Slice { nal, parameters })
             .collect()
     }
+}
+
+// Annex B separates fields into access units. The decoder accepts one
+// complete display picture, including both fields' parameter snapshots.
+fn display_slices(units: &[AccessUnit]) -> impl Iterator<Item = Vec<Slice<'_>>> {
+    let mut units = units.iter().peekable();
+    std::iter::from_fn(move || {
+        let first = units.next()?;
+        let mut slices = first.slices();
+        let header = first.first_header();
+        if header.field_pic_flag == Some(true)
+            && let Some(second) =
+                units.next_if(|unit| header.complementary_field(&unit.first_header()))
+        {
+            slices.extend(second.slices());
+        }
+        Some(slices)
+    })
 }
 
 fn stream(data: Bytes) -> Vec<AccessUnit> {
@@ -273,9 +296,9 @@ fn compare(path: &Path) {
     let mut decoded = BTreeMap::new();
     let mut order = Vec::new();
     let mut decoder = Decoder::default();
-    for (id, au) in stream.iter().enumerate() {
+    for (id, slices) in display_slices(&stream).enumerate() {
         let picture = decoder
-            .decode(id as u32, &au.slices(), Capture::default(), || false)
+            .decode(id as u32, &slices, Capture::default(), || false)
             .unwrap_or_else(|e| panic!("{path:?} picture {id}: {e:?}"));
         decoded.insert(picture.id, picture.pixels);
         for id in picture.discarded {

@@ -201,14 +201,10 @@ fn complementary_fields_are_a_single_atomic_display_output() {
         let mut traced = Decoder::default();
         let mut order = Vec::new();
         let mut pictures = BTreeMap::new();
-        let mut next = 0;
+        let mut frames = display_slices(&units);
         for (id, &count) in counts.iter().enumerate() {
             let id = id as u32;
-            let slices: Vec<_> = units[next..next + count]
-                .iter()
-                .flat_map(AccessUnit::slices)
-                .collect();
-            next += count;
+            let slices = frames.next().unwrap();
             assert_eq!(slices.len(), count);
             let capture = Capture {
                 blocks: true,
@@ -237,7 +233,7 @@ fn complementary_fields_are_a_single_atomic_display_output() {
             order.extend(image.ready);
             pictures.insert(id, image.pixels);
         }
-        assert_eq!(next, units.len());
+        assert!(frames.next().is_none());
         order.extend(decoder.drain());
         assert_eq!(order.len(), counts.len());
         assert_eq!(visible_hashes(order, pictures), expected);
@@ -249,14 +245,9 @@ fn a_failed_second_field_discards_the_first_and_cancellation_is_retryable() {
     let units = stream(Bytes::from_static(include_bytes!(
         "../../../tests/fixtures/paff-fields-cabac.264"
     )));
-    let pair = |n: usize| {
-        units[2 * n..2 * n + 2]
-            .iter()
-            .flat_map(AccessUnit::slices)
-            .collect::<Vec<_>>()
-    };
-    let key = pair(0);
-    let next = pair(1);
+    let mut frames = display_slices(&units);
+    let key = frames.next().unwrap();
+    let next = frames.next().unwrap();
     let mut decoder = Decoder::default();
     let decode = |decoder: &mut Decoder, id, slices: &[Slice<'_>]| {
         decoder.decode(id, slices, Capture::default(), || false)
