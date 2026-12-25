@@ -32,6 +32,19 @@ pub enum Capture {
     },
 }
 
+/// Failure to record sample history does not invalidate the reconstructed picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SampleError {
+    #[error("Sample history was not requested")]
+    NotRequested,
+    #[error("Sample ({x}, {y}) is outside output plane {plane}")]
+    OutsidePicture { plane: usize, x: u32, y: u32 },
+    #[error("No transform covers the requested sample")]
+    MissingTransform,
+    #[error("Sample recording exceeded its budget or could not be allocated")]
+    Budget,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cell {
     pub level: i32,
@@ -105,16 +118,17 @@ impl Recording {
         header: &FrameHeader,
         tiles: &[Tile],
         capture: Capture,
-    ) -> Option<Self> {
+    ) -> Result<Self, SampleError> {
         let focus = match capture {
-            Capture::Off | Capture::Blocks => return None,
+            Capture::Off | Capture::Blocks => return Err(SampleError::NotRequested),
             Capture::Samples => None,
             Capture::Point { plane, x, y } => {
-                let src = frame.planes.get(plane)?;
+                let outside = SampleError::OutsidePicture { plane, x, y };
+                let src = frame.planes.get(plane).ok_or(outside)?;
                 let (sx, _) = frame.color.subsampling(plane);
                 if x as usize >= header.upscaled_width.div_ceil(1 << sx) || y as usize >= src.height
                 {
-                    return None;
+                    return Err(outside);
                 }
                 let x = Upscale::new(header, sx as u32).coded(x) as usize;
                 let y = y as usize;
@@ -123,13 +137,15 @@ impl Recording {
                     .flat_map(|t| &t.transforms)
                     .filter(|tx| usize::from(tx.plane) == plane)
                     .map(|tx| Area::transform(tx, frame.color))
-                    .find(|a| a.contains(plane, x, y))?;
+                    .find(|a| a.contains(plane, x, y))
+                    .ok_or(SampleError::MissingTransform)?;
                 Some(area)
             }
         };
         let count = tiles.iter().map(|tile| tile.blocks.len()).sum::<usize>();
         let prediction_limit =
-            Self::prediction_budget(frame, header.upscaled_width, count, focus, Self::LIMIT)?;
+            Self::prediction_budget(frame, header.upscaled_width, count, focus, Self::LIMIT)
+                .ok_or(SampleError::Budget)?;
         let mut cells = vec![Vec::new(); frame.planes.len()].into_boxed_slice();
         for (i, (buffer, plane)) in cells.iter_mut().zip(&frame.planes).enumerate() {
             let len = match focus {
@@ -137,12 +153,16 @@ impl Recording {
                 Some(_) => continue,
                 None => plane.data.len(),
             };
-            buffer.try_reserve_exact(len).ok()?;
+            buffer
+                .try_reserve_exact(len)
+                .map_err(|_| SampleError::Budget)?;
             buffer.resize(len, Cell::default());
         }
         let mut blocks = Vec::new();
-        blocks.try_reserve_exact(count).ok()?;
-        Some(Self {
+        blocks
+            .try_reserve_exact(count)
+            .map_err(|_| SampleError::Budget)?;
+        Ok(Self {
             cells,
             focus,
             predictions: Vec::new(),
@@ -183,27 +203,27 @@ impl Recording {
         self.blocks.push(n..n);
     }
 
-    pub(super) fn observe(&mut self, prediction: Prediction) -> bool {
+    pub(super) fn observe(&mut self, prediction: Prediction) -> Result<(), SampleError> {
         if !self.observes(prediction.area) {
-            return true;
+            return Ok(());
         }
-        // The observer must never make an otherwise valid picture fail.
-        let Some(block) = self.blocks.last_mut() else {
-            return false;
-        };
+        let block = self
+            .blocks
+            .last_mut()
+            .ok_or(SampleError::MissingTransform)?;
         let len = self.predictions.len();
         if len >= self.prediction_limit {
-            return false;
+            return Err(SampleError::Budget);
         }
         if len == self.predictions.capacity() {
             let additional = len.max(256).min(self.prediction_limit - len);
-            if self.predictions.try_reserve_exact(additional).is_err() {
-                return false;
-            }
+            self.predictions
+                .try_reserve_exact(additional)
+                .map_err(|_| SampleError::Budget)?;
         }
         self.predictions.push(prediction);
         block.end += 1;
-        true
+        Ok(())
     }
 
     pub(super) fn predictions(&self, block: usize) -> Option<&[Prediction]> {
@@ -230,8 +250,7 @@ impl Location {
 pub struct Inspection {
     pub superblock: usize,
     pub tiles: Vec<Tile>,
-    pub samples: Option<Samples>,
-    samples_limited: bool,
+    pub samples: Result<Samples, SampleError>,
     color: Av1ColorConfig,
     sizes: [(usize, usize); 3],
     map: [Vec<Location>; 3],
@@ -246,8 +265,7 @@ impl Inspection {
         width: usize,
         height: usize,
         tiles: Vec<Tile>,
-        capture: Capture,
-        samples: Option<Samples>,
+        samples: Result<Samples, SampleError>,
     ) -> Self {
         let color = seq.color_config;
         let sizes = std::array::from_fn(|p| {
@@ -302,8 +320,6 @@ impl Inspection {
                 64
             },
             tiles,
-            samples_limited: matches!(capture, Capture::Samples | Capture::Point { .. })
-                && samples.is_none(),
             samples,
             color,
             sizes,
@@ -318,7 +334,7 @@ impl Inspection {
     /// recording exceeded its budget or could not be allocated. Block-only
     /// requests never report a limit.
     pub fn samples_limited(&self) -> bool {
-        self.samples_limited
+        matches!(self.samples, Err(SampleError::Budget))
     }
 
     pub fn block_count(&self) -> usize {
@@ -413,10 +429,14 @@ mod tests {
     #[test]
     fn omitted_recordings_are_distinct_from_unrequested_samples() {
         let seq = crate::headers::tests::sequence();
-        for request in [Capture::Blocks, Capture::Samples] {
-            let inspected = Inspection::new(&seq, 66, 50, Vec::new(), request, None);
-            assert_eq!(inspected.samples_limited(), request == Capture::Samples);
-            assert!(inspected.samples.is_none());
+        for error in [
+            SampleError::NotRequested,
+            SampleError::Budget,
+            SampleError::MissingTransform,
+        ] {
+            let inspected = Inspection::new(&seq, 66, 50, Vec::new(), Err(error));
+            assert_eq!(inspected.samples_limited(), error == SampleError::Budget);
+            assert_eq!(inspected.samples.unwrap_err(), error);
         }
     }
 

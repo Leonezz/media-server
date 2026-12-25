@@ -270,10 +270,11 @@ fn record(ctx: &mut Context<'_>, prediction: Prediction) {
     if let Some(slot) = prediction.slot {
         ctx.result.used |= 1 << slot;
     }
-    if let Some(rec) = &mut ctx.result.recording
-        && !rec.observe(prediction)
+    if let Ok(rec) = &mut ctx.result.recording
+        && let Err(error) = rec.observe(prediction)
     {
-        ctx.result.recording = None;
+        // Discard partial observations while preserving the picture and the reason.
+        ctx.result.recording = Err(error);
     }
 }
 
@@ -389,6 +390,7 @@ fn region(
         .result
         .recording
         .as_mut()
+        .ok()
         .filter(|rec| rec.observes(area));
     for y in 0..area.h {
         for x in 0..area.w {

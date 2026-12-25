@@ -7,7 +7,7 @@ use analyzer_playback::{
     regions::{EvidenceError, Resampling, SampleEvidence, SampleStage},
 };
 use codec_av1::decode::{
-    Cell, Frame, Samples, Upscale, matrix_level,
+    Cell, Frame, SampleError, Samples, Upscale, matrix_level,
     tiles::{self, Leaf},
 };
 
@@ -138,12 +138,11 @@ impl Map {
             .layout
             .point(component, point)
             .ok_or(EvidenceError::OutsidePicture)?;
-        let s = self.inspection.samples.as_ref().ok_or_else(|| {
-            if self.inspection.samples_limited() {
-                EvidenceError::Budget
-            } else {
-                EvidenceError::NotCaptured
-            }
+        let s = self.inspection.samples.as_ref().map_err(|e| match e {
+            SampleError::NotRequested => EvidenceError::NotCaptured,
+            SampleError::Budget => EvidenceError::Budget,
+            SampleError::OutsidePicture { .. } => EvidenceError::OutsidePicture,
+            SampleError::MissingTransform => EvidenceError::Unverified,
         })?;
         let plane = component as usize;
         let scale = self.scale(component);

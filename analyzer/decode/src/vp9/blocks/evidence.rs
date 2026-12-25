@@ -18,12 +18,10 @@ impl Map {
         component: Component,
     ) -> Result<SampleEvidence, EvidenceError> {
         let leaf = self.leaf(point).ok_or(EvidenceError::OutsidePicture)?;
-        let samples = self.inspection.samples.as_ref().ok_or_else(|| {
-            if self.inspection.samples_limited() {
-                EvidenceError::Budget
-            } else {
-                EvidenceError::NotCaptured
-            }
+        let samples = self.inspection.samples.as_ref().map_err(|e| match e {
+            decode::SampleError::NotRequested => EvidenceError::NotCaptured,
+            decode::SampleError::Budget => EvidenceError::Budget,
+            decode::SampleError::OutsidePicture { .. } => EvidenceError::OutsidePicture,
         })?;
         let mi = &leaf.mode;
         let plane = component as usize;

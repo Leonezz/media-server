@@ -340,7 +340,7 @@ fn prediction_uses_the_retained_sources_and_rejects_inconsistent_observations() 
         inter.prediction(0, 3, 4),
         Err(PredictionError::MissingReference)
     ));
-    inter.samples = None;
+    inter.samples = Err(super::SampleError::NotRequested);
     assert!(matches!(
         inter.prediction(0, 3, 4),
         Err(PredictionError::Unavailable)
@@ -760,6 +760,29 @@ fn bad_continuations_drop_the_pending_frame_and_a_new_header_can_restart() {
         assert!(read(&mut d, HEADER).unwrap().is_none());
         assert!(read(&mut d, LEFT).unwrap().is_none());
         assert!(read(&mut d, RIGHT).unwrap().is_some());
+    }
+}
+
+#[test]
+fn invalid_point_does_not_consume_the_sample_budget_or_damage_references() {
+    for (plane, x, y) in [(3, 0, 0), (0, 16, 0), (1, 8, 0), (2, 0, 8)] {
+        let mut d = decoder(SEQ);
+        let mut stop = || false;
+        let mut req = request(&mut d, &mut stop);
+        req.capture = Capture::Point { plane, x, y };
+        let key = DecodedObu::decode_with_exact(KEY, req)
+            .unwrap()
+            .picture
+            .unwrap();
+        red(&key);
+        let inspection = key.inspection.unwrap();
+        assert!(!inspection.samples_limited());
+        assert_eq!(
+            inspection.samples.as_ref().unwrap_err(),
+            &super::SampleError::OutsidePicture { plane, x, y }
+        );
+        assert!(inspection.at(0, 0, 0).is_some());
+        red(&read(&mut d, INTER).unwrap().unwrap());
     }
 }
 

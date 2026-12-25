@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::{
     Frame,
     frame::Area,
-    inspect::{Capture, Recording},
+    inspect::{Capture, Recording, SampleError},
     inter, intra,
     quant::Quantizer,
     tiles::{Leaf, Tile, TileError, Transform},
@@ -17,7 +17,7 @@ use crate::{headers::FrameHeader, seq::Av1SequenceHeader};
 
 pub(super) struct Reconstructed {
     pub frame: Frame,
-    pub recording: Option<Recording>,
+    pub recording: Result<Recording, SampleError>,
     pub used: u8,
 }
 
@@ -99,7 +99,7 @@ pub(super) fn picture(
             if cancelled() {
                 return Err(TileError::Cancelled);
             }
-            if let Some(rec) = &mut ctx.result.recording {
+            if let Ok(rec) = &mut ctx.result.recording {
                 rec.begin();
             }
             if block.inter {
@@ -140,6 +140,7 @@ impl Context<'_> {
             .result
             .recording
             .as_mut()
+            .ok()
             .filter(|rec| rec.observes(area));
         if !b.inter {
             intra::predict(picture, b, tx, predictor, capture.as_deref_mut())?;

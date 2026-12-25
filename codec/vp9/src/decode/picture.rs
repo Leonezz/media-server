@@ -259,6 +259,17 @@ pub enum Capture {
     },
 }
 
+/// Failure to record sample history does not invalidate the reconstructed picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SampleError {
+    #[error("Sample history was not requested")]
+    NotRequested,
+    #[error("Sample ({x}, {y}) is outside plane {plane}")]
+    OutsidePicture { plane: usize, x: usize, y: usize },
+    #[error("Sample recording exceeded its budget or could not be allocated")]
+    Budget,
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Cell {
     pub level: i32,
@@ -328,8 +339,7 @@ pub struct Inspection {
     pub dequant: Dequant,
     pub filter_level: u8,
     pub lossless: bool,
-    pub samples: Option<Samples>,
-    samples_limited: bool,
+    pub samples: Result<Samples, SampleError>,
     width: usize,
     height: usize,
     owners: Vec<u32>,
@@ -339,7 +349,7 @@ impl Inspection {
     /// The requested sample recording could not fit or be allocated.
     /// Block-only requests never report a limit.
     pub fn samples_limited(&self) -> bool {
-        self.samples_limited
+        matches!(self.samples, Err(SampleError::Budget))
     }
 
     pub fn block(&self, x: usize, y: usize) -> Option<(usize, &Block)> {
@@ -355,32 +365,13 @@ pub(super) struct Recording {
     map: Option<Inspection>,
     unit_bytes: usize,
     tile_start: usize,
-    cells: Option<Cells>,
+    cells: Result<Cells, SampleError>,
 }
 
 impl Recording {
     pub fn new(h: &Header, frame: &Frame, capture: Capture, unit_bytes: usize) -> Self {
         let count = h.width.div_ceil(8) * h.height.div_ceil(8);
-        let cells = match capture {
-            Capture::Samples => Self::capture_cells(frame).map(Cells::Full),
-            Capture::Point { plane, x, y } => {
-                // Reserve for one maximum transform, before reconstruction.
-                let mut data = Vec::new();
-                (frame
-                    .planes
-                    .get(plane)
-                    .is_some_and(|p| x < p.width && y < p.height)
-                    && data.try_reserve_exact(32 * 32).is_ok())
-                .then_some(Cells::Point {
-                    plane,
-                    x,
-                    y,
-                    selected: None,
-                    data,
-                })
-            }
-            _ => None,
-        };
+        let cells = Self::capture_cells(frame, capture);
         let map = (capture != Capture::Off).then(|| Inspection {
             blocks: Vec::new(),
             ref_frame_idx: h.ref_frame_idx,
@@ -389,9 +380,7 @@ impl Recording {
             dequant: h.dequant,
             filter_level: h.filter.level,
             lossless: h.lossless,
-            samples: None,
-            samples_limited: matches!(capture, Capture::Samples | Capture::Point { .. })
-                && cells.is_none(),
+            samples: Err(SampleError::NotRequested),
             width: h.width,
             height: h.height,
             owners: vec![0; count],
@@ -418,7 +407,7 @@ impl Recording {
 
     pub fn transform(&mut self, tx: Transform, stride: usize) -> Option<TransformCells<'_>> {
         let side = tx.side();
-        match self.cells.as_mut()? {
+        match self.cells.as_mut().ok()? {
             Cells::Full(planes) => Some(TransformCells {
                 data: &mut planes[tx.plane][tx.y * stride + tx.x..],
                 stride,
@@ -447,18 +436,43 @@ impl Recording {
         }
     }
 
-    fn capture_cells(frame: &Frame) -> Option<[Vec<Cell>; 3]> {
+    fn capture_cells(frame: &Frame, capture: Capture) -> Result<Cells, SampleError> {
+        match capture {
+            Capture::Off | Capture::Map => return Err(SampleError::NotRequested),
+            Capture::Point { plane, x, y } => {
+                if !frame
+                    .planes
+                    .get(plane)
+                    .is_some_and(|p| x < p.width && y < p.height)
+                {
+                    return Err(SampleError::OutsidePicture { plane, x, y });
+                }
+                // Reserve for one maximum transform, before reconstruction.
+                let mut data = Vec::new();
+                data.try_reserve_exact(32 * 32)
+                    .map_err(|_| SampleError::Budget)?;
+                return Ok(Cells::Point {
+                    plane,
+                    x,
+                    y,
+                    selected: None,
+                    data,
+                });
+            }
+            Capture::Samples => {}
+        }
         // The original 4096×2304 4:2:0 sample budget includes UV.
         const MAX: usize = 4096 * 2304 * 3 / 2;
         if frame.planes.iter().map(|p| p.data.len()).sum::<usize>() > MAX {
-            return None;
+            return Err(SampleError::Budget);
         }
         let mut cells = [const { Vec::new() }; 3];
         for (dst, plane) in cells.iter_mut().zip(&frame.planes) {
-            dst.try_reserve_exact(plane.data.len()).ok()?;
+            dst.try_reserve_exact(plane.data.len())
+                .map_err(|_| SampleError::Budget)?;
             dst.resize(plane.data.len(), Cell::default());
         }
-        Some(cells)
+        Ok(Cells::Full(cells))
     }
 
     pub fn record(&mut self, mut block: Block, bits: Range<usize>) {

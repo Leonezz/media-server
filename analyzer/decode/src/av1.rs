@@ -456,7 +456,7 @@ fn preview(
 ) -> Result<DecodedVideoFrame, VideoIssue> {
     if let Some(m) = &mut map
         && m.header.grain.is_some()
-        && m.inspection.samples.is_some()
+        && m.inspection.samples.is_ok()
     {
         m.grain = Some(picture.clone());
     }

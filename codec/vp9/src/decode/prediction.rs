@@ -115,7 +115,7 @@ impl Surface {
 impl Inspection {
     /// Inspect a position in the selected plane's own sample coordinates.
     pub fn prediction(&self, plane: usize, x: usize, y: usize) -> Option<Vec<Prediction>> {
-        let samples = self.samples.as_ref()?;
+        let samples = self.samples.as_ref().ok()?;
         let frame = &samples.before;
         let source = frame.planes.get(plane)?;
         if x >= source.width || y >= source.height {

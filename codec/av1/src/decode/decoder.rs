@@ -430,28 +430,25 @@ fn reconstruct_picture(
         });
         let reconstructed =
             reconstruct::picture(seq, &header, &tiles, &references, capture, cancelled)?;
-        let before = reconstructed
+        let recording = reconstructed
             .recording
-            .as_ref()
-            .map(|_| reconstructed.frame.clone());
+            .map(|r| (reconstructed.frame.clone(), r));
         let (reference, stages) = filters::apply(
             seq,
             &header,
             &tiles,
             reconstructed.frame,
-            before.is_some(),
+            recording.is_ok(),
             cancelled,
         )?;
         let inspection = (capture != Capture::Off).then(|| {
-            let samples = before
-                .zip(reconstructed.recording)
-                .map(|(before, reconstruction)| Samples {
-                    before,
-                    stages,
-                    references,
-                    reconstruction,
-                });
-            Inspection::new(seq, header.width, header.height, tiles, capture, samples)
+            let samples = recording.map(|(before, reconstruction)| Samples {
+                before,
+                stages,
+                references,
+                reconstruction,
+            });
+            Inspection::new(seq, header.width, header.height, tiles, samples)
         });
         (reference, reconstructed.used, inspection)
     };

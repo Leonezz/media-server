@@ -20,7 +20,7 @@ pub use decoder::{
 };
 pub use filters::{Stages, Upscale};
 pub use frame::{Frame, Plane};
-pub use inspect::{Capture, Cell, Inspection, Samples};
+pub use inspect::{Capture, Cell, Inspection, SampleError, Samples};
 pub use probe::{Contributor, PredictionDetail, PredictionError, Read, Source, Tap};
 pub use quant::matrix_level;
 

@@ -151,7 +151,11 @@ impl Inspection {
         y: usize,
     ) -> Result<Vec<Contributor>, PredictionError> {
         use PredictionError::*;
-        let samples = self.samples.as_ref().ok_or(Unavailable)?;
+        let samples = self.samples.as_ref().map_err(|e| match e {
+            super::SampleError::OutsidePicture { .. } => OutsidePicture,
+            super::SampleError::MissingTransform => Mismatch,
+            super::SampleError::NotRequested | super::SampleError::Budget => Unavailable,
+        })?;
         let src = samples.before.planes.get(plane).ok_or(OutsidePicture)?;
         if x >= src.width || y >= src.height {
             return Err(OutsidePicture);
