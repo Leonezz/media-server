@@ -25,7 +25,7 @@ use super::{
     errors::{CmafPackagerError, CmafPackagerResult},
     handle::CmafPackagerHandle,
     registry::{Commit, PackagerKey, PackagerRegistry, ResolvedWindow},
-    worker::run_packager_loop,
+    worker::{PackagerInputs, run_packager_loop},
 };
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -451,9 +451,11 @@ impl CmafPackagerManager {
                     center.clone(),
                     obs_hub.clone(),
                     self.inner.registry.clone(),
-                    playback.clone(),
-                    source,
-                    vod,
+                    PackagerInputs {
+                        playback: playback.clone(),
+                        source,
+                        vod_archive: vod,
+                    },
                 ));
                 (entry, evicted)
             };
@@ -699,9 +701,11 @@ mod tests {
             _center.handle(),
             ObservabilityHub::noop(),
             registry,
-            Playback::default(),
-            None,
-            None,
+            PackagerInputs {
+                playback: Playback::default(),
+                source: None,
+                vod_archive: None,
+            },
         )
         .await;
         let output = logs.contents();

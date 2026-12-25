@@ -705,9 +705,9 @@ fn prepare_track_fragment(
                     0
                 };
             entry.subsamples = subs;
-            sizes.push(u8::try_from(sz).map_err(|_| {
+            sizes.push(u32::from(u8::try_from(sz).map_err(|_| {
                 Mp4AdapterError::CencError("sample auxiliary info exceeds u8::MAX".to_owned())
-            })?);
+            })?));
         }
         let default_sz = sizes
             .first()

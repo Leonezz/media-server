@@ -751,8 +751,7 @@ impl DemuxTracks {
                 id,
                 label,
                 read_sample_tables,
-                &config.cenc_keys,
-                config.fallback_constant_iv,
+                config,
                 &mut failures,
             )
         };
@@ -1087,14 +1086,12 @@ impl DemuxTracks {
         from_fragment: bool,
     ) -> Mp4AdapterResult<(Option<MediaFrame>, Vec<MediaFrame>)> {
         let (track, alternates) = match fs.kind {
-            FragmentTrackKind::Video => (
-                self.video.active.as_mut(),
-                Some(&mut self.video.alternates),
-            ),
-            FragmentTrackKind::Audio => (
-                self.audio.active.as_mut(),
-                Some(&mut self.audio.alternates),
-            ),
+            FragmentTrackKind::Video => {
+                (self.video.active.as_mut(), Some(&mut self.video.alternates))
+            }
+            FragmentTrackKind::Audio => {
+                (self.audio.active.as_mut(), Some(&mut self.audio.alternates))
+            }
             FragmentTrackKind::Subtitle => (self.subtitle.as_mut(), None),
         };
         let track = track.expect("only selected tracks produce samples");
@@ -1109,7 +1106,7 @@ impl DemuxTracks {
         if let Some(alternates) = alternates
             && !alternates.is_empty()
         {
-            *alternates = VecDeque::new();
+            drop(std::mem::take(alternates));
         }
         Ok(frames)
     }
@@ -1516,8 +1513,7 @@ fn select_track(
     explicit_id: Option<u32>,
     label: &'static str,
     read_sample_tables: bool,
-    cenc_keys: &CencKeyRing,
-    fallback_constant_iv: Option<[u8; 16]>,
+    config: &Mp4DemuxConfig,
     failures: &mut TrackFailures,
 ) -> Mp4AdapterResult<TrackSelection> {
     let tracks = &moov.tracks;
@@ -1527,19 +1523,19 @@ fn select_track(
                 track_id: trak.tkhd.track_id,
                 grouping_type,
             }),
-            None => decode_track_stsd_entries(trak, desired_handler, cenc_keys),
+            None => decode_track_stsd_entries(trak, desired_handler, &config.cenc_keys),
         };
         match entries {
             Err(err @ Mp4AdapterError::EncryptedTrack { .. }) => Err(err),
             other => other.ctx(Mp4AdapterError::DecodeTrack, |e| {
-            frame!(
-                "mp4.decode_track",
-                track_id = trak.tkhd.track_id,
-                handler = label,
-                explicit = explicit_id.is_some()
-            )
-            .with_reason(e.diagnostic())
-        }),
+                frame!(
+                    "mp4.decode_track",
+                    track_id = trak.tkhd.track_id,
+                    handler = label,
+                    explicit = explicit_id.is_some()
+                )
+                .with_reason(e.diagnostic())
+            }),
         }
     };
     if let Some(id) = explicit_id {
@@ -1558,7 +1554,7 @@ fn select_track(
                 moov,
                 trak,
                 decode(trak)?,
-                fallback_constant_iv,
+                config.fallback_constant_iv,
                 read_sample_tables,
             )?),
             alternates: VecDeque::new(),
@@ -1589,7 +1585,7 @@ fn select_track(
                 moov,
                 trak,
                 decoded,
-                fallback_constant_iv,
+                config.fallback_constant_iv,
                 read_sample_tables,
             );
             if selection.active.is_none() {

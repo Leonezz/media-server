@@ -14,17 +14,30 @@ use crate::{
     header::{decode_child_boxes, encode_box, encode_raw_box, finish_exact_sub},
 };
 
-/// Single ISO/IEC 14496-30 §6.5 `VTTCueBox` (`vttc`).
+/// Single ISO/IEC 14496-30 `VTTCueBox` (`vttc`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "vttc")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(unknown_box)]
+#[wire(name = "vttc", spec = media_standards::ISO_14496_30_2018, syntax = "6.5")]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box contained within a WebVTT cue box."
+)]
+#[wire_scope(
+    box_header,
+    doc = "Standard box header delimiting a child box within vttc."
+)]
+#[wire_scope(box_payload, doc = "Bounded payload bytes of a child box within vttc.")]
+#[wire_transient(
+    unknown_box,
+    doc = "Unrecognized or duplicate child box payload inside vttc."
+)]
 pub struct WebVttCueBox {
+    /// Optional WebVTT cue identifier string carried in the `iden` child box.
     pub id: Option<String>,
+    /// Optional WebVTT cue settings string carried in the `sttg` child box.
     pub settings: Option<String>,
+    /// UTF-8 WebVTT cue text payload carried in the `payl` child box.
     pub payload: String,
+    /// Optional original WebVTT cue start timestamp carried in the `ctim` child box.
     pub cue_time: Option<String>,
 }
 
@@ -115,14 +128,31 @@ impl WireEncode for WebVttCueBox {
 
 /// Top-level sample payload inside a `wvtt` track `mdat`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "wvtt_sample")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(vtte)]
-#[wire_transient(unknown_box)]
+#[wire(name = "wvtt_sample", spec = media_standards::ISO_14496_30_2018, syntax = "6.5")]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box contained within a WebVTT media sample."
+)]
+#[wire_scope(
+    box_header,
+    doc = "Standard box header delimiting a child box within a WebVTT sample."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of a child box within a WebVTT sample."
+)]
+#[wire_transient(
+    vtte,
+    doc = "Empty cue marker box (`vtte`) indicating no active WebVTT cue."
+)]
+#[wire_transient(
+    unknown_box,
+    doc = "Unrecognized child box payload inside a WebVTT sample."
+)]
 pub struct WebVttSample {
+    /// WebVTT cue boxes (`vttc`) active during this media sample.
     pub cues: Vec<WebVttCueBox>,
+    /// Indicates whether an empty cue marker box (`vtte`) appeared in this sample.
     pub empty: bool,
 }
 

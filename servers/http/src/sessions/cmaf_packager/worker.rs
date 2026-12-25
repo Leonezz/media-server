@@ -48,16 +48,25 @@ impl Drop for PackagerLoopGuard {
     }
 }
 
+pub(super) struct PackagerInputs {
+    pub(super) playback: Playback,
+    pub(super) source: Option<Arc<SourceLease>>,
+    pub(super) vod_archive: Option<Arc<VodArchiveManager>>,
+}
+
 pub(super) async fn run_packager_loop(
     entry: Arc<ManagedPackager>,
     options: PlaybackOptions,
     center: StreamCenterHandle,
     hub: ObservabilityHub,
     registry: Arc<RwLock<PackagerRegistry>>,
-    playback: Playback,
-    source: Option<Arc<SourceLease>>,
-    vod_archive: Option<Arc<VodArchiveManager>>,
+    inputs: PackagerInputs,
 ) {
+    let PackagerInputs {
+        playback,
+        source,
+        vod_archive,
+    } = inputs;
     let obs = CmafPackagerObs::register(&hub, &entry.handle, &entry.publication, &options);
     drop(hub);
     let mut guard = PackagerLoopGuard {

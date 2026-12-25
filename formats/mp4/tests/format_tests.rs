@@ -4477,7 +4477,7 @@ fn emsg_zero_timescale_schm_strict_utf8_stpp_btrt_and_tkhd_subtitle() {
     stpp_payload.extend_from_slice(&encode_box(FourCC::BTRT, &btrt).unwrap());
     use wire_codec::WireInspectWith;
     let mut reader = wire_codec::ByteReader::new(Bytes::from(stpp_payload));
-    let decoded = SampleEntry::decode_wire_with(&mut reader, FourCC::STPP).unwrap();
+    let decoded = SampleEntry::decode_wire_with(&mut reader, (FourCC::STPP, 0)).unwrap();
     assert!(matches!(
         decoded,
         SampleEntry::Stpp {

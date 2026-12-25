@@ -1,7 +1,7 @@
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue, WireCodecError,
-    WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireCodecError, WireDecode,
+    WireEncode, WireInspect, WireInspectWith, WireSchema,
 };
 
 use super::streaming::read_nul_utf8;
@@ -907,7 +907,10 @@ pub struct SampleEncryptionEntry {
 /// `SampleEncryptionBox` (`senc` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "senc", spec = media_standards::ISO_23001_7_2023, syntax = "7.2")]
-#[wire_scope(entries, doc = "Per-sample encryption entries decoded with the track IV size.")]
+#[wire_scope(
+    entries,
+    doc = "Per-sample encryption entries decoded with the track IV size."
+)]
 pub struct SampleEncryptionBox {
     /// FullBox version (must be 0) and flags. Bit 1 (0x000002) indicates per-sample subsample encryption tables follow each IV in payload.
     pub full_header: FullBoxHeader,
@@ -1086,19 +1089,28 @@ impl WireDecode for SampleEncryptionBox {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "senc_subsample")]
+/// Per-subsample clear and protected byte counts inside a `senc` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "senc_subsample", spec = media_standards::ISO_23001_7_2023, syntax = "7.2")]
 pub struct SencSubsampleInspect {
+    /// Count of leading unencrypted bytes in this subsample.
     pub bytes_of_clear_data: u16,
+    /// Count of trailing encrypted bytes in this subsample.
     pub bytes_of_protected_data: u32,
 }
 
+/// Per-sample IV and subsample table inside a `senc` box payload.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "senc_entry")]
-#[wire_transient(subsample_count)]
+#[wire(name = "senc_entry", spec = media_standards::ISO_23001_7_2023, syntax = "7.2")]
+#[wire_transient(
+    subsample_count,
+    doc = "Number of subsample encryption records following the initialization vector."
+)]
 pub struct SencEntryInspect {
+    /// Per-sample initialization vector bytes (0, 8, or 16 bytes according to track encryption defaults).
     #[wire(hex)]
     pub iv: Bytes,
+    /// Clear and protected byte-count pairs dividing the sample payload.
     pub subsamples: Vec<SencSubsampleInspect>,
 }
 

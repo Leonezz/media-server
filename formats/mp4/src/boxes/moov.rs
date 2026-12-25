@@ -130,8 +130,14 @@ pub struct SampleTableBox {
     /// Indexed 'sgpd' child boxes defining payload descriptions for sample groups.
     #[wire(constraint = "10.12.1")]
     pub sgpd: Vec<SampleGroupDescriptionBox>,
+    /// Sample auxiliary information size tables ('saiz') within this sample table.
+    #[wire(syntax = "8.7.8.2")]
     pub saiz: Vec<SampleAuxiliaryInformationSizesBox>,
+    /// Sample auxiliary information offset tables ('saio') within this sample table.
+    #[wire(syntax = "8.7.9.2")]
     pub saio: Vec<SampleAuxiliaryInformationOffsetsBox>,
+    /// Optional sample encryption box ('senc') carrying per-sample IVs and subsample maps.
+    #[wire(direct_only, spec = media_standards::ISO_23001_7_2023, syntax = "7.2")]
     pub senc: Option<SampleEncryptionBox>,
 }
 

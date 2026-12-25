@@ -417,7 +417,9 @@ pub struct MediaRendition {
     )]
     pub autoselect: bool,
     /// Indicates whether the rendition contains forced subtitles (FORCED).
-    #[wire(note = "Optional YES/NO enumerated-string; defaults to NO and applies only to SUBTITLES.")]
+    #[wire(
+        note = "Optional YES/NO enumerated-string; defaults to NO and applies only to SUBTITLES."
+    )]
     pub forced: bool,
     /// Optional quoted comma-separated list of Uniform Type Identifiers describing rendition characteristics (CHARACTERISTICS).
     pub characteristics: Option<String>,

@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 bytes.workspace = true
+media-standards.workspace = true
 thiserror.workspace = true
 wire-codec.workspace = true
 yams-diagnostics.workspace = true

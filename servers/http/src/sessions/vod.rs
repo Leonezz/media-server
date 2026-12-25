@@ -701,6 +701,7 @@ pub fn build_dash_segment_base_mpd(
             base_url: None,
             segment_base: None,
             segment_template: None,
+            service_descriptions: Vec::new(),
             event_streams: Vec::new(),
             adaptation_sets: vec![AdaptationSet {
                 id: Some(1),

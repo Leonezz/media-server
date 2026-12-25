@@ -231,10 +231,10 @@ impl CmafVodArchive {
 
         let mfra = MovieFragmentRandomAccessBox {
             tfras: final_tfras,
-            mfro: Some(MovieFragmentRandomAccessOffsetBox {
+            mfro: MovieFragmentRandomAccessOffsetBox {
                 full_header: FullBoxHeader::new(0, 0),
                 size: 0,
-            }),
+            },
         };
         let mfra_bytes = encode_box(FourCC::MFRA, &mfra)?;
         let total_bytes = cursor

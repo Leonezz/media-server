@@ -366,6 +366,7 @@ fn build_mpd(
                     availability_time_offset: None,
                     availability_time_complete: None,
                     timeline,
+                    ..Default::default()
                 }),
             }],
         });

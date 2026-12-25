@@ -22,26 +22,40 @@ pub enum WebVttBlock {
 
 /// Single WebVTT timed subtitle cue.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "webvtt_cue")]
-#[wire_transient(arrow)]
+#[wire(name = "webvtt_cue", spec = media_standards::W3C_WEBVTT_2019, syntax = "4.1")]
+#[wire_transient(
+    arrow,
+    doc = "Cue timing separator token (`-->`) between start and end timestamps."
+)]
 pub struct WebVttCue {
+    /// Optional cue identifier line preceding the cue timing line.
     pub id: Option<String>,
+    /// Cue start timestamp relative to the media timeline.
     #[wire(unit = "ms")]
     pub start_ms: u64,
+    /// Cue end timestamp relative to the media timeline, not earlier than start_ms.
     #[wire(unit = "ms")]
     pub end_ms: u64,
+    /// Optional cue settings list following the end timestamp.
     pub settings: Option<String>,
+    /// Cue text payload lines displayed during the cue interval.
     pub payload: String,
 }
 
 /// Complete W3C WebVTT subtitle document.
 #[derive(Debug, Clone, Default, PartialEq, Eq, WireSchema)]
-#[wire(name = "webvtt_document")]
-#[wire_transient(magic)]
-#[wire_transient(block)]
+#[wire(name = "webvtt_document", spec = media_standards::W3C_WEBVTT_2019, syntax = "4.1")]
+#[wire_transient(
+    magic,
+    doc = "Leading `WEBVTT` signature token identifying a WebVTT document."
+)]
+#[wire_transient(block, doc = "Raw non-cue NOTE, STYLE, or REGION block text.")]
 pub struct WebVttDocument {
+    /// Optional header description text trailing the `WEBVTT` signature on the first line.
     pub header: Option<String>,
+    /// Non-cue metadata blocks (`NOTE`, `STYLE`, or `REGION`) appearing in document order.
     pub blocks: Vec<WebVttBlock>,
+    /// Timed subtitle cues carried by the document.
     #[wire(rename = "cue")]
     pub cues: Vec<WebVttCue>,
 }

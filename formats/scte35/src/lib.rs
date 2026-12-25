@@ -83,11 +83,16 @@ fn hex_nibble(b: u8) -> Scte35Result<u8> {
 
 /// Optional 33-bit 90 kHz PTS splice time (`splice_time()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_time")]
-#[wire_scope(bits)]
-#[wire_transient(reserved)]
+#[wire(name = "scte35_splice_time", spec = media_standards::SCTE_35_2023, syntax = "9.4.1")]
+#[wire_scope(bits, doc = "Bit-aligned splice_time syntax fields.")]
+#[wire_transient(
+    reserved,
+    doc = "Reserved bits padded with ones before pts_time or end of splice_time."
+)]
 pub struct SpliceTime {
+    /// Flag indicating whether the 33-bit pts_time field follows.
     pub time_specified_flag: bool,
+    /// Optional 33-bit splice presentation timestamp on a 90 kHz clock.
     #[wire(unit = "90kHz")]
     pub pts_time: Option<u64>,
 }
@@ -148,11 +153,13 @@ impl SpliceTime {
 
 /// Optional 33-bit 90 kHz break duration (`break_duration()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_break_duration")]
-#[wire_scope(bits)]
-#[wire_transient(reserved)]
+#[wire(name = "scte35_break_duration", spec = media_standards::SCTE_35_2023, syntax = "9.4.2")]
+#[wire_scope(bits, doc = "Bit-aligned break_duration syntax fields.")]
+#[wire_transient(reserved, doc = "Six reserved bits between auto_return and duration.")]
 pub struct BreakDuration {
+    /// Indicates whether receivers automatically return to the network after duration elapses.
     pub auto_return: bool,
+    /// Duration of the commercial break in 90 kHz clock ticks.
     #[wire(unit = "90kHz")]
     pub duration: u64,
 }
@@ -188,32 +195,58 @@ impl BreakDuration {
 
 /// Component-level splice entry inside [`SpliceInsert`] when `program_splice_flag == false`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_insert_component")]
+#[wire(name = "scte35_splice_insert_component", spec = media_standards::SCTE_35_2023, syntax = "9.3.3")]
 pub struct SpliceInsertComponent {
+    /// Elementary stream component tag targeted by this splice point.
     pub component_tag: u8,
+    /// Optional component-specific splice time when splice_immediate_flag is false.
     pub splice_time: Option<SpliceTime>,
 }
 
 /// SCTE-35 `splice_insert()` command (command type `0x05`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_insert")]
-#[wire_scope(cancel_byte)]
-#[wire_scope(flags_byte)]
-#[wire_transient(reserved)]
-#[wire_transient(component_count)]
+#[wire(name = "scte35_splice_insert", spec = media_standards::SCTE_35_2023, syntax = "9.3.3")]
+#[wire_scope(
+    cancel_byte,
+    doc = "Byte carrying splice_event_cancel_indicator and trailing reserved bits."
+)]
+#[wire_scope(
+    flags_byte,
+    doc = "Byte carrying splice_insert control flags and trailing reserved bits."
+)]
+#[wire_transient(
+    reserved,
+    doc = "Reserved bits filled with ones in splice_insert flag bytes."
+)]
+#[wire_transient(
+    component_count,
+    doc = "Number of component splice entries present when program_splice_flag is false."
+)]
 pub struct SpliceInsert {
+    /// Unique identifier for the splice event.
     #[wire(hex)]
     pub splice_event_id: u32,
+    /// Indicates that a previously sent splice event with the same identifier is cancelled.
     pub splice_event_cancel_indicator: bool,
+    /// Indicates whether the splice event exits (true) or re-enters (false) the network feed.
     pub out_of_network_indicator: bool,
+    /// Indicates that the splice applies to all program components together.
     pub program_splice_flag: bool,
+    /// Indicates whether a break_duration structure follows.
     pub duration_flag: bool,
+    /// Indicates that the splice executes at the earliest possible opportunity without a splice_time.
     pub splice_immediate_flag: bool,
+    /// Optional program-level splice time when program_splice_flag is true and splice_immediate_flag is false.
     pub splice_time: Option<SpliceTime>,
+    /// Per-component splice entries present when program_splice_flag is false.
     pub components: Vec<SpliceInsertComponent>,
+    /// Optional break duration present when duration_flag is true.
     pub break_duration: Option<BreakDuration>,
+    /// Unique identifier for a viewing event within the service.
     pub unique_program_id: u16,
+    /// Index of the specific avail within the current viewing event.
     pub avail_num: u8,
+    /// Total number of expected avails within the current viewing event.
     pub avails_expected: u8,
 }
 
@@ -369,20 +402,36 @@ impl SpliceInsert {
 
 /// SCTE-35 `splice_command_type` discriminated payload.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_command", variant_scopes)]
-#[wire_transient(command_identifier, hex)]
-#[wire_transient(private_payload)]
-#[wire_transient(unknown_payload)]
+#[wire(name = "scte35_splice_command", spec = media_standards::SCTE_35_2023, syntax = "9.3", variant_scopes)]
+#[wire_transient(
+    command_identifier,
+    hex,
+    doc = "32-bit private_command registration identifier."
+)]
+#[wire_transient(
+    private_payload,
+    doc = "Opaque bytes belonging to a private_command payload."
+)]
+#[wire_transient(
+    unknown_payload,
+    doc = "Opaque bytes belonging to an unrecognized splice command type."
+)]
 pub enum SpliceCommand {
+    /// Null splice command (`0x00`) carrying no payload.
     SpliceNull,
+    /// Program or component splice insertion command (`0x05`).
     SpliceInsert(SpliceInsert),
+    /// Program time signal command (`0x06`) carrying a single splice_time.
     TimeSignal(SpliceTime),
+    /// Bandwidth reservation command (`0x07`) carrying no payload.
     BandwidthReservation,
+    /// Private extension command (`0xFF`) carrying a 32-bit identifier and opaque bytes.
     PrivateCommand {
         #[wire(hex)]
         identifier: u32,
         private_bytes: Bytes,
     },
+    /// Unrecognized splice command type preserved as raw bytes.
     Unknown {
         #[wire(hex)]
         command_type: u8,
@@ -453,44 +502,84 @@ impl SpliceCommand {
 
 /// Component-level segmentation entry inside [`SegmentationDescriptor`] when `program_segmentation_flag == false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_segmentation_component")]
-#[wire_scope(pts_offset_bits)]
-#[wire_transient(reserved)]
+#[wire(name = "scte35_segmentation_component", spec = media_standards::SCTE_35_2023, syntax = "10.3.3")]
+#[wire_scope(
+    pts_offset_bits,
+    doc = "Five-byte field holding seven reserved bits and the 33-bit pts_offset."
+)]
+#[wire_transient(reserved, doc = "Seven reserved bits preceding pts_offset.")]
 pub struct SegmentationComponent {
+    /// Elementary stream component tag for this segmentation entry.
     pub component_tag: u8,
+    /// Signed-free 33-bit 90 kHz PTS offset applied to the component.
     #[wire(unit = "90kHz")]
     pub pts_offset: u64,
 }
 
 /// SCTE-35 `segmentation_descriptor()` (tag `0x02`, identifier `"CUEI"`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_segmentation_descriptor")]
-#[wire_scope(cancel_byte)]
-#[wire_scope(flags_byte)]
-#[wire_scope(duration_bits)]
-#[wire_transient(segmentation_duration_flag)]
-#[wire_transient(component_count)]
-#[wire_transient(reserved)]
-#[wire_transient(upid_length)]
+#[wire(name = "scte35_segmentation_descriptor", spec = media_standards::SCTE_35_2023, syntax = "10.3.3")]
+#[wire_scope(
+    cancel_byte,
+    doc = "Byte carrying segmentation_event_cancel_indicator and trailing reserved bits."
+)]
+#[wire_scope(
+    flags_byte,
+    doc = "Byte carrying segmentation flags and optional delivery restriction fields."
+)]
+#[wire_scope(duration_bits, doc = "40-bit segmentation_duration field.")]
+#[wire_transient(
+    segmentation_duration_flag,
+    doc = "Indicates whether the 40-bit segmentation_duration field is present."
+)]
+#[wire_transient(
+    component_count,
+    doc = "Number of component entries present when program_segmentation_flag is false."
+)]
+#[wire_transient(
+    reserved,
+    doc = "Reserved bits filled with ones in segmentation_descriptor headers."
+)]
+#[wire_transient(
+    upid_length,
+    doc = "Byte length of the segmentation_upid field that follows."
+)]
 pub struct SegmentationDescriptor {
+    /// Unique identifier for the segmentation event.
     #[wire(hex)]
     pub segmentation_event_id: u32,
+    /// Indicates that a previously sent segmentation event with the same identifier is cancelled.
     pub segmentation_event_cancel_indicator: bool,
+    /// Indicates that segmentation applies to the full program rather than individual components.
     pub program_segmentation_flag: bool,
+    /// Indicates that delivery restrictions are absent when true.
     pub delivery_not_restricted_flag: bool,
+    /// Optional flag indicating whether web delivery is allowed when delivery is restricted.
     pub web_delivery_allowed_flag: Option<bool>,
+    /// Optional flag indicating whether regional blackout does not apply when delivery is restricted.
     pub no_regional_blackout_flag: Option<bool>,
+    /// Optional flag indicating whether archiving is allowed when delivery is restricted.
     pub archive_allowed_flag: Option<bool>,
+    /// Optional 2-bit device restriction group code when delivery is restricted.
     pub device_restrictions: Option<u8>,
+    /// Per-component segmentation entries present when program_segmentation_flag is false.
     pub components: Vec<SegmentationComponent>,
+    /// Optional 40-bit segmentation duration in 90 kHz clock ticks.
     #[wire(unit = "90kHz")]
     pub segmentation_duration: Option<u64>,
+    /// Unique program identifier type code (segmentation_upid_type).
     pub upid_type: u8,
+    /// Raw unique program identifier bytes of length upid_length.
     pub upid: Bytes,
+    /// Identifier classifying the segmentation event type (segmentation_type_id).
     pub segmentation_type_id: u8,
+    /// One-based segment number within a multi-segment event.
     pub segment_num: u8,
+    /// Total expected number of segments for the event.
     pub segments_expected: u8,
+    /// Optional sub-segment number present for eligible segmentation types.
     pub sub_segment_num: Option<u8>,
+    /// Optional total expected sub-segments present for eligible segmentation types.
     pub sub_segments_expected: Option<u8>,
 }
 
@@ -740,13 +829,24 @@ impl SegmentationDescriptor {
 
 /// SCTE-35 `splice_descriptor()`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_descriptor", variant_scopes)]
-#[wire_transient(descriptor_tag)]
-#[wire_transient(descriptor_length)]
-#[wire_transient(identifier)]
-#[wire_transient(descriptor_data)]
+#[wire(name = "scte35_descriptor", spec = media_standards::SCTE_35_2023, syntax = "10.2", variant_scopes)]
+#[wire_transient(
+    descriptor_tag,
+    doc = "Eight-bit splice descriptor tag identifying the descriptor format."
+)]
+#[wire_transient(
+    descriptor_length,
+    doc = "Byte length of the descriptor payload including the 4-byte identifier."
+)]
+#[wire_transient(identifier, doc = "32-bit registered descriptor format identifier.")]
+#[wire_transient(
+    descriptor_data,
+    doc = "Descriptor body bytes bounded by descriptor_length."
+)]
 pub enum SpliceDescriptor {
+    /// Segmentation descriptor (`tag = 0x02`, identifier `"CUEI"`).
     Segmentation(SegmentationDescriptor),
+    /// Unrecognized splice descriptor preserved with its tag, identifier, and raw body bytes.
     Unknown {
         tag: u8,
         #[wire(hex)]
@@ -822,32 +922,70 @@ impl SpliceDescriptor {
 
 /// Complete ANSI/SCTE 35 `splice_info_section()`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_info_section")]
-#[wire_scope(section_header)]
-#[wire_scope(pts_header)]
-#[wire_scope(tier_and_cmd_len)]
-#[wire_transient(reserved)]
-#[wire_transient(section_length)]
-#[wire_transient(splice_command_length)]
-#[wire_transient(descriptor_loop_length)]
-#[wire_transient(crc_32, hex)]
+#[wire(name = "scte35_splice_info_section", spec = media_standards::SCTE_35_2023, syntax = "9.2")]
+#[wire_scope(
+    section_header,
+    doc = "Two-byte section header carrying syntax flags, SAP type, and section_length."
+)]
+#[wire_scope(
+    pts_header,
+    doc = "Five-byte encryption header and 33-bit pts_adjustment field."
+)]
+#[wire_scope(
+    tier_and_cmd_len,
+    doc = "Three-byte field packing 12-bit tier and 12-bit splice_command_length."
+)]
+#[wire_transient(
+    reserved,
+    doc = "Trailing reserved or padding bytes within a bounded splice command."
+)]
+#[wire_transient(
+    section_length,
+    doc = "12-bit byte count of the section following section_length, including CRC_32."
+)]
+#[wire_transient(
+    splice_command_length,
+    doc = "12-bit byte length of the splice command payload, or 0x0FFF when unbounded."
+)]
+#[wire_transient(
+    descriptor_loop_length,
+    doc = "16-bit byte length of the trailing splice descriptor loop."
+)]
+#[wire_transient(
+    crc_32,
+    hex,
+    doc = "32-bit MPEG-2 CRC-32 checksum over the complete section before CRC_32."
+)]
 pub struct SpliceInfoSection {
+    /// Section table identifier, fixed at `0xFC` for splice_info_section.
     #[wire(hex)]
     pub table_id: u8,
+    /// MPEG-2 section_syntax_indicator bit (false for SCTE-35 private sections).
     pub section_syntax_indicator: bool,
+    /// Private indicator flag bit.
     pub private_indicator: bool,
+    /// Two-bit Stream Access Point type indicator.
     pub sap_type: u8,
+    /// SCTE-35 protocol version number (0 for current sections).
     pub protocol_version: u8,
+    /// Indicates whether the command payload and descriptors are encrypted.
     pub encrypted_packet: bool,
+    /// Six-bit encryption algorithm code when encrypted_packet is true.
     pub encryption_algorithm: u8,
+    /// 33-bit 90 kHz PTS offset added to splice times in this section.
     #[wire(unit = "90kHz")]
     pub pts_adjustment: u64,
+    /// Control word index used when decrypting encrypted sections.
     pub cw_index: u8,
+    /// 12-bit authorization tier value filtering downstream splicers.
     #[wire(hex)]
     pub tier: u16,
+    /// Eight-bit discriminator identifying the splice command structure.
     #[wire(hex)]
     pub splice_command_type: u8,
+    /// Decoded splice command payload selected by splice_command_type.
     pub command: SpliceCommand,
+    /// Zero or more splice descriptors attached to this section.
     pub descriptors: Vec<SpliceDescriptor>,
 }
 

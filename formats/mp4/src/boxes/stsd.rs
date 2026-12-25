@@ -1959,7 +1959,12 @@ impl SampleEntry {
             }
         }
         let mut reader = ByteReader::from_bytes(body.freeze());
-        let inner = Self::decode_wire_with(&mut reader, orig)?;
+        let stsd_version = u8::from(
+            audio
+                .as_ref()
+                .is_some_and(AudioSampleEntryHeader::is_iso_v1),
+        );
+        let inner = Self::decode_wire_with(&mut reader, (orig, stsd_version))?;
         Ok(Some(inner))
     }
 }
