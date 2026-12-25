@@ -50,12 +50,18 @@ use crate::{
 const H3_ALPN: &[u8] = b"h3";
 const H3_NO_ERROR: u32 = 0x0100;
 const H3_INTERNAL_ERROR: u32 = 0x0102;
+const H3_STREAM_CREATION_ERROR: u32 = 0x0103;
 const H3_FRAME_UNEXPECTED: u32 = 0x0105;
+const H3_FRAME_ERROR: u32 = 0x0106;
+const H3_MISSING_SETTINGS: u32 = 0x010a;
 const H3_MESSAGE_ERROR: u32 = 0x010e;
 
 const MAX_H3_SESSIONS: usize = 1024;
 const MAX_H3_HEADERS_BYTES: usize = 64 * 1024;
 const MAX_H3_CONTROL_BUF_BYTES: usize = 64 * 1024;
+const MAX_H3_IGNORED_UNI_STREAMS: usize = 64;
+const MAX_H3_PENDING_UNI_STREAMS: usize = 64;
+const MAX_H3_UNI_TYPE_BYTES: usize = 8;
 const MAX_H3_STREAM_OUTBOUND_BYTES: usize = 256 * 1024;
 const MAX_H3_CONN_OUTBOUND_BYTES: usize = 2 * 1024 * 1024;
 const H3_REQUEST_CHUNK_BYTES: usize = 16 * 1024;
@@ -591,6 +597,281 @@ fn abort_stream(
     let _ = conn.recv_stream(sid).stop(VarInt::from_u32(H3_NO_ERROR));
 }
 
+enum UniStreamAction {
+    Continue,
+    StopSending(u32),
+    CloseConnection { code: u32, reason: &'static [u8] },
+}
+
+#[derive(Default)]
+struct PeerUniStreams {
+    control_sid: Option<StreamId>,
+    control_buf: BytesMut,
+    control_settings_seen: bool,
+    qpack_enc_sid: Option<StreamId>,
+    qpack_dec_sid: Option<StreamId>,
+    pending_uni: HashMap<StreamId, BytesMut>,
+    ignored_uni: HashSet<StreamId>,
+}
+
+impl PeerUniStreams {
+    fn feed_stream(&mut self, sid: StreamId, data: &[u8]) -> UniStreamAction {
+        if Some(sid) == self.control_sid {
+            return self.feed_control(data);
+        }
+        if Some(sid) == self.qpack_enc_sid || Some(sid) == self.qpack_dec_sid {
+            return UniStreamAction::Continue;
+        }
+        if self.ignored_uni.contains(&sid) {
+            return UniStreamAction::Continue;
+        }
+
+        let Some(stream_type_and_rest) = self.read_stream_type(sid, data) else {
+            return if self.pending_uni.contains_key(&sid) {
+                UniStreamAction::Continue
+            } else {
+                UniStreamAction::StopSending(H3_STREAM_CREATION_ERROR)
+            };
+        };
+        match stream_type_and_rest {
+            Err(action) => action,
+            Ok((stream_type, remainder)) => match H3UniStreamType::from_wire(stream_type) {
+                H3UniStreamType::Control => {
+                    if self.control_sid.is_some() {
+                        return UniStreamAction::CloseConnection {
+                            code: H3_STREAM_CREATION_ERROR,
+                            reason: b"duplicate control stream",
+                        };
+                    }
+                    self.control_sid = Some(sid);
+                    self.feed_control(&remainder)
+                }
+                H3UniStreamType::QpackEncoder => {
+                    if self.qpack_enc_sid.is_some() {
+                        return UniStreamAction::CloseConnection {
+                            code: H3_STREAM_CREATION_ERROR,
+                            reason: b"duplicate qpack encoder stream",
+                        };
+                    }
+                    self.qpack_enc_sid = Some(sid);
+                    UniStreamAction::Continue
+                }
+                H3UniStreamType::QpackDecoder => {
+                    if self.qpack_dec_sid.is_some() {
+                        return UniStreamAction::CloseConnection {
+                            code: H3_STREAM_CREATION_ERROR,
+                            reason: b"duplicate qpack decoder stream",
+                        };
+                    }
+                    self.qpack_dec_sid = Some(sid);
+                    UniStreamAction::Continue
+                }
+                H3UniStreamType::Push => UniStreamAction::CloseConnection {
+                    code: H3_STREAM_CREATION_ERROR,
+                    reason: b"client push stream not allowed",
+                },
+                H3UniStreamType::WebTransport | H3UniStreamType::Unknown(_) => {
+                    if self.ignored_uni.len() < MAX_H3_IGNORED_UNI_STREAMS {
+                        self.ignored_uni.insert(sid);
+                    }
+                    UniStreamAction::StopSending(H3_STREAM_CREATION_ERROR)
+                }
+            },
+        }
+    }
+
+    fn read_stream_type(
+        &mut self,
+        sid: StreamId,
+        data: &[u8],
+    ) -> Option<Result<(u64, Bytes), UniStreamAction>> {
+        if let Some(buf) = self.pending_uni.get_mut(&sid) {
+            let take = data
+                .len()
+                .min(MAX_H3_UNI_TYPE_BYTES.saturating_sub(buf.len()));
+            buf.extend_from_slice(&data[..take]);
+            let mut reader = ByteReader::from_slice(buf);
+            let Some(stream_type) = reader.try_read_quic_varint() else {
+                if buf.len() >= MAX_H3_UNI_TYPE_BYTES {
+                    self.pending_uni.remove(&sid);
+                    return Some(Err(UniStreamAction::CloseConnection {
+                        code: H3_STREAM_CREATION_ERROR,
+                        reason: b"invalid uni stream type",
+                    }));
+                }
+                return None;
+            };
+            let consumed = buf.len() - reader.remaining();
+            let mut remainder = buf.split_off(consumed);
+            remainder.extend_from_slice(&data[take..]);
+            self.pending_uni.remove(&sid);
+            return Some(Ok((stream_type, remainder.freeze())));
+        }
+
+        let mut reader = ByteReader::from_slice(data);
+        if let Some(stream_type) = reader.try_read_quic_varint() {
+            let consumed = data.len() - reader.remaining();
+            return Some(Ok((stream_type, Bytes::copy_from_slice(&data[consumed..]))));
+        }
+        if data.is_empty() {
+            if self.pending_uni.len() < MAX_H3_PENDING_UNI_STREAMS {
+                self.pending_uni.entry(sid).or_default();
+            }
+            return None;
+        }
+        if data.len() >= MAX_H3_UNI_TYPE_BYTES {
+            return Some(Err(UniStreamAction::CloseConnection {
+                code: H3_STREAM_CREATION_ERROR,
+                reason: b"invalid uni stream type",
+            }));
+        }
+        if self.pending_uni.len() < MAX_H3_PENDING_UNI_STREAMS {
+            self.pending_uni.insert(sid, BytesMut::from(data));
+        }
+        None
+    }
+
+    fn feed_control(&mut self, data: &[u8]) -> UniStreamAction {
+        if self.control_buf.len().saturating_add(data.len()) > MAX_H3_CONTROL_BUF_BYTES {
+            return UniStreamAction::CloseConnection {
+                code: H3_FRAME_ERROR,
+                reason: b"control buffer overflow",
+            };
+        }
+        self.control_buf.extend_from_slice(data);
+
+        loop {
+            // Guard against huge declared frame lengths overflowing usize addition in `H3Frame::try_decode`.
+            let mut peek = ByteReader::from_slice(&self.control_buf);
+            if peek.try_read_quic_varint().is_none() {
+                break;
+            }
+            let Some(frame_len) = peek.try_read_quic_varint() else {
+                break;
+            };
+            let header_len = self.control_buf.len() - peek.remaining();
+            let max_payload = MAX_H3_CONTROL_BUF_BYTES.saturating_sub(header_len) as u64;
+            if frame_len > max_payload {
+                return UniStreamAction::CloseConnection {
+                    code: H3_FRAME_ERROR,
+                    reason: b"control frame exceeds buffer limit",
+                };
+            }
+            let frame = match H3Frame::try_decode(&mut self.control_buf) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(_) => {
+                    return UniStreamAction::CloseConnection {
+                        code: H3_FRAME_ERROR,
+                        reason: b"invalid control frame",
+                    };
+                }
+            };
+            if !self.control_settings_seen {
+                if matches!(frame, H3Frame::Settings(_)) {
+                    self.control_settings_seen = true;
+                } else {
+                    return UniStreamAction::CloseConnection {
+                        code: H3_MISSING_SETTINGS,
+                        reason: b"expected SETTINGS frame first",
+                    };
+                }
+            } else {
+                match frame {
+                    H3Frame::Settings(_) => {
+                        return UniStreamAction::CloseConnection {
+                            code: H3_FRAME_UNEXPECTED,
+                            reason: b"duplicate SETTINGS frame",
+                        };
+                    }
+                    H3Frame::Data(_) | H3Frame::Headers(_) => {
+                        return UniStreamAction::CloseConnection {
+                            code: H3_FRAME_UNEXPECTED,
+                            reason: b"unexpected frame on control stream",
+                        };
+                    }
+                    H3Frame::Goaway(_) | H3Frame::Unknown { .. } => {}
+                }
+            }
+        }
+        UniStreamAction::Continue
+    }
+
+    fn is_tracked_non_request(&self, sid: StreamId) -> bool {
+        Some(sid) == self.control_sid
+            || Some(sid) == self.qpack_enc_sid
+            || Some(sid) == self.qpack_dec_sid
+            || self.pending_uni.contains_key(&sid)
+            || self.ignored_uni.contains(&sid)
+    }
+
+    fn remove_finished_or_reset(&mut self, sid: StreamId) {
+        self.pending_uni.remove(&sid);
+        self.ignored_uni.remove(&sid);
+    }
+}
+
+fn apply_uni_stream_action(
+    conn: &mut Connection,
+    peer_uni: &mut PeerUniStreams,
+    sid: StreamId,
+    action: UniStreamAction,
+) {
+    match action {
+        UniStreamAction::Continue => {}
+        UniStreamAction::StopSending(code) => {
+            peer_uni.remove_finished_or_reset(sid);
+            let _ = conn.recv_stream(sid).stop(VarInt::from_u32(code));
+        }
+        UniStreamAction::CloseConnection { code, reason } => {
+            conn.close(
+                Instant::now(),
+                VarInt::from_u32(code),
+                Bytes::from_static(reason),
+            );
+        }
+    }
+}
+
+fn drain_peer_uni_stream(conn: &mut Connection, peer_uni: &mut PeerUniStreams, sid: StreamId) {
+    let mut finished = false;
+    let mut action = UniStreamAction::Continue;
+    if let Ok(mut chunks) = conn.recv_stream(sid).read(true) {
+        let mut saw_chunk = false;
+        loop {
+            match chunks.next(4096) {
+                Ok(Some(chunk)) => {
+                    saw_chunk = true;
+                    action = peer_uni.feed_stream(sid, &chunk.bytes);
+                    if !matches!(action, UniStreamAction::Continue) {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    finished = true;
+                    break;
+                }
+                Err(ReadError::Blocked) => break,
+                Err(ReadError::Reset(_)) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        let _ = chunks.finalize();
+        if !saw_chunk && !finished && !peer_uni.is_tracked_non_request(sid) {
+            // Ensure streams whose type varint hasn't arrived yet stay tracked (bounded).
+            action = peer_uni.feed_stream(sid, &[]);
+        }
+    } else {
+        finished = true;
+    }
+    if finished {
+        peer_uni.remove_finished_or_reset(sid);
+    }
+    apply_uni_stream_action(conn, peer_uni, sid, action);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_h3_connection(
     handle: ConnectionHandle,
@@ -606,9 +887,7 @@ async fn run_h3_connection(
     let mut tx_buf = Vec::with_capacity(1500);
     let mut control_stream_opened = false;
     let mut server_control_sid: Option<StreamId> = None;
-    let mut peer_control_sid: Option<StreamId> = None;
-    let mut peer_control_buf = BytesMut::new();
-    let mut ignored_uni = HashSet::new();
+    let mut peer_uni = PeerUniStreams::default();
     let mut requests: HashMap<StreamId, RequestBuf> = HashMap::new();
     let mut outbound: HashMap<StreamId, OutboundStreamBuf> = HashMap::new();
     let mut total_outbound_bytes: usize = 0;
@@ -820,48 +1099,7 @@ async fn run_h3_connection(
             match ev {
                 Event::Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
                     while let Some(sid) = conn.streams().accept(Dir::Uni) {
-                        let mut control_overflow = false;
-                        if (peer_control_sid.is_none() || !ignored_uni.contains(&sid))
-                            && let Ok(mut chunks) = conn.recv_stream(sid).read(true)
-                        {
-                            if let Ok(Some(chunk)) = chunks.next(16) {
-                                let mut reader = ByteReader::from_slice(&chunk.bytes);
-                                if let Ok(stream_type) =
-                                    read_varint_u64(&mut reader, "h3.uni_stream_type")
-                                {
-                                    match H3UniStreamType::from_wire(stream_type) {
-                                        H3UniStreamType::Control => {
-                                            peer_control_sid = Some(sid);
-                                            let rem = reader.remaining();
-                                            if rem > 0 {
-                                                let bytes =
-                                                    reader.read_bytes(rem).unwrap_or_default();
-                                                if peer_control_buf
-                                                    .len()
-                                                    .saturating_add(bytes.len())
-                                                    <= MAX_H3_CONTROL_BUF_BYTES
-                                                {
-                                                    peer_control_buf.extend_from_slice(&bytes);
-                                                } else {
-                                                    control_overflow = true;
-                                                }
-                                            }
-                                        }
-                                        _ => {
-                                            ignored_uni.insert(sid);
-                                        }
-                                    }
-                                }
-                            }
-                            let _ = chunks.finalize();
-                        }
-                        if control_overflow {
-                            conn.close(
-                                Instant::now(),
-                                VarInt::from_u32(H3_FRAME_UNEXPECTED),
-                                Bytes::from_static(b"control buffer overflow"),
-                            );
-                        }
+                        drain_peer_uni_stream(&mut conn, &mut peer_uni, sid);
                     }
                 }
                 Event::Stream(StreamEvent::Opened { dir: Dir::Bi }) => {
@@ -886,36 +1124,8 @@ async fn run_h3_connection(
                     }
                 }
                 Event::Stream(StreamEvent::Readable { id }) => {
-                    if Some(id) == peer_control_sid {
-                        let mut overflow = false;
-                        if let Ok(mut chunks) = conn.recv_stream(id).read(true) {
-                            while let Ok(Some(chunk)) = chunks.next(4096) {
-                                if peer_control_buf.len().saturating_add(chunk.bytes.len())
-                                    > MAX_H3_CONTROL_BUF_BYTES
-                                {
-                                    overflow = true;
-                                    break;
-                                }
-                                peer_control_buf.extend_from_slice(&chunk.bytes);
-                            }
-                            let _ = chunks.finalize();
-                        }
-                        if overflow {
-                            conn.close(
-                                Instant::now(),
-                                VarInt::from_u32(H3_FRAME_UNEXPECTED),
-                                Bytes::from_static(b"control buffer overflow"),
-                            );
-                        } else {
-                            while let Ok(Some(_frame)) = H3Frame::try_decode(&mut peer_control_buf)
-                            {
-                            }
-                        }
-                    } else if ignored_uni.contains(&id) {
-                        if let Ok(mut chunks) = conn.recv_stream(id).read(true) {
-                            while let Ok(Some(_)) = chunks.next(4096) {}
-                            let _ = chunks.finalize();
-                        }
+                    if peer_uni.is_tracked_non_request(id) {
+                        drain_peer_uni_stream(&mut conn, &mut peer_uni, id);
                     } else if id.dir() == Dir::Bi {
                         if let Some(st) = requests.get_mut(&id) {
                             st.blocked = false;
@@ -938,6 +1148,7 @@ async fn run_h3_connection(
                     }
                 }
                 Event::Stream(StreamEvent::Stopped { id, .. }) => {
+                    peer_uni.remove_finished_or_reset(id);
                     if Some(id) != server_control_sid {
                         abort_stream(
                             id,
@@ -1853,5 +2064,191 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), wait)
             .await
             .expect("dropping H3RequestBody must notify connection loop immediately");
+    }
+
+    #[test]
+    fn peer_uni_streams_reject_duplicates_stop_unknown_and_enforce_control_grammar() {
+        let uni = |i: u64| StreamId::new(quinn_proto::Side::Client, Dir::Uni, i);
+
+        // 1. Unknown uni-streams emit STOP_SENDING(H3_STREAM_CREATION_ERROR), stay bounded, and clear on finish/reset.
+        let mut state = PeerUniStreams::default();
+        for i in 0..(MAX_H3_IGNORED_UNI_STREAMS as u64 + 16) {
+            let sid = uni(i);
+            let mut buf = BytesMut::new();
+            moq_formats::varint::write_varint_u64(&mut ByteWriter::new(&mut buf), 0x2f).unwrap();
+            assert!(matches!(
+                state.feed_stream(sid, &buf),
+                UniStreamAction::StopSending(H3_STREAM_CREATION_ERROR)
+            ));
+            assert!(state.ignored_uni.len() <= MAX_H3_IGNORED_UNI_STREAMS);
+        }
+        state.remove_finished_or_reset(uni(0));
+        assert!(!state.ignored_uni.contains(&uni(0)));
+
+        // 2. Duplicate Control, QPACK Encoder, and QPACK Decoder fail with H3_STREAM_CREATION_ERROR
+        //    without overwriting the original stream ID.
+        let mut state = PeerUniStreams::default();
+        let ctrl1 = uni(0);
+        let ctrl2 = uni(1);
+        let qenc1 = uni(2);
+        let qenc2 = uni(3);
+        let qdec1 = uni(4);
+        let qdec2 = uni(5);
+        assert!(matches!(
+            state.feed_stream(ctrl1, &[H3UniStreamType::ID_CONTROL as u8]),
+            UniStreamAction::Continue
+        ));
+        assert_eq!(state.control_sid, Some(ctrl1));
+        assert!(matches!(
+            state.feed_stream(ctrl2, &[H3UniStreamType::ID_CONTROL as u8]),
+            UniStreamAction::CloseConnection {
+                code: H3_STREAM_CREATION_ERROR,
+                ..
+            }
+        ));
+        assert_eq!(state.control_sid, Some(ctrl1));
+
+        assert!(matches!(
+            state.feed_stream(qenc1, &[H3UniStreamType::ID_QPACK_ENCODER as u8]),
+            UniStreamAction::Continue
+        ));
+        assert!(matches!(
+            state.feed_stream(qenc2, &[H3UniStreamType::ID_QPACK_ENCODER as u8]),
+            UniStreamAction::CloseConnection {
+                code: H3_STREAM_CREATION_ERROR,
+                ..
+            }
+        ));
+        assert_eq!(state.qpack_enc_sid, Some(qenc1));
+
+        assert!(matches!(
+            state.feed_stream(qdec1, &[H3UniStreamType::ID_QPACK_DECODER as u8]),
+            UniStreamAction::Continue
+        ));
+        assert!(matches!(
+            state.feed_stream(qdec2, &[H3UniStreamType::ID_QPACK_DECODER as u8]),
+            UniStreamAction::CloseConnection {
+                code: H3_STREAM_CREATION_ERROR,
+                ..
+            }
+        ));
+        assert_eq!(state.qpack_dec_sid, Some(qdec1));
+
+        // Client push stream is rejected with H3_STREAM_CREATION_ERROR.
+        assert!(matches!(
+            state.feed_stream(uni(6), &[H3UniStreamType::ID_PUSH as u8]),
+            UniStreamAction::CloseConnection {
+                code: H3_STREAM_CREATION_ERROR,
+                ..
+            }
+        ));
+
+        // 3. Split multi-byte stream type varint classifies cleanly and processes trailing SETTINGS immediately.
+        let mut state = PeerUniStreams::default();
+        let init = H3Frame::encode_http3_control_stream_init();
+        assert!(matches!(
+            state.feed_stream(uni(10), &[]),
+            UniStreamAction::Continue
+        ));
+        assert!(matches!(
+            state.feed_stream(uni(10), &init),
+            UniStreamAction::Continue
+        ));
+        assert!(state.control_settings_seen);
+
+        // GOAWAY and unknown extension frames after SETTINGS are allowed.
+        let mut goaway = BytesMut::new();
+        H3Frame::Goaway(4)
+            .encode(&mut ByteWriter::new(&mut goaway))
+            .unwrap();
+        assert!(matches!(
+            state.feed_stream(uni(10), &goaway),
+            UniStreamAction::Continue
+        ));
+
+        // Duplicate SETTINGS, DATA, and HEADERS after SETTINGS close with H3_FRAME_UNEXPECTED.
+        let mut settings = BytesMut::new();
+        H3Frame::Settings(vec![])
+            .encode(&mut ByteWriter::new(&mut settings))
+            .unwrap();
+        assert!(matches!(
+            state.feed_stream(uni(10), &settings),
+            UniStreamAction::CloseConnection {
+                code: H3_FRAME_UNEXPECTED,
+                ..
+            }
+        ));
+        for bad_frame in [
+            H3Frame::Data(Bytes::from_static(b"x")),
+            H3Frame::Headers(vec![HeaderField::new(":method", "GET")]),
+        ] {
+            let mut st = PeerUniStreams::default();
+            assert!(matches!(
+                st.feed_stream(uni(0), &init),
+                UniStreamAction::Continue
+            ));
+            let mut encoded = BytesMut::new();
+            bad_frame
+                .encode(&mut ByteWriter::new(&mut encoded))
+                .unwrap();
+            assert!(matches!(
+                st.feed_stream(uni(0), &encoded),
+                UniStreamAction::CloseConnection {
+                    code: H3_FRAME_UNEXPECTED,
+                    ..
+                }
+            ));
+        }
+
+        // 4. First frame other than SETTINGS fails with H3_MISSING_SETTINGS.
+        let mut st = PeerUniStreams::default();
+        assert!(matches!(
+            st.feed_stream(uni(0), &[H3UniStreamType::ID_CONTROL as u8]),
+            UniStreamAction::Continue
+        ));
+        assert!(matches!(
+            st.feed_stream(uni(0), &goaway),
+            UniStreamAction::CloseConnection {
+                code: H3_MISSING_SETTINGS,
+                ..
+            }
+        ));
+
+        // 5. Malformed control frame (reserved HTTP/2 setting 0x02) fails with H3_FRAME_ERROR.
+        let mut st = PeerUniStreams::default();
+        let mut bad_settings = BytesMut::new();
+        H3Frame::Settings(vec![(0x02, 0)])
+            .encode(&mut ByteWriter::new(&mut bad_settings))
+            .unwrap();
+        assert!(matches!(
+            st.feed_stream(uni(0), &[H3UniStreamType::ID_CONTROL as u8]),
+            UniStreamAction::Continue
+        ));
+        assert!(matches!(
+            st.feed_stream(uni(0), &bad_settings),
+            UniStreamAction::CloseConnection {
+                code: H3_FRAME_ERROR,
+                ..
+            }
+        ));
+
+        // 6. Declared control frame length overflowing buffer limit fails with H3_FRAME_ERROR without panicking.
+        let mut st = PeerUniStreams::default();
+        let mut huge = BytesMut::new();
+        let mut w = ByteWriter::new(&mut huge);
+        moq_formats::varint::write_varint_u64(&mut w, H3Frame::TYPE_SETTINGS).unwrap();
+        moq_formats::varint::write_varint_u64(&mut w, moq_formats::varint::QUIC_VARINT_MAX)
+            .unwrap();
+        assert!(matches!(
+            st.feed_stream(uni(0), &[H3UniStreamType::ID_CONTROL as u8]),
+            UniStreamAction::Continue
+        ));
+        assert!(matches!(
+            st.feed_stream(uni(0), &huge),
+            UniStreamAction::CloseConnection {
+                code: H3_FRAME_ERROR,
+                ..
+            }
+        ));
     }
 }
