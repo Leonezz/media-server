@@ -128,7 +128,14 @@ impl Playback {
         stream: &StreamIdentifier,
         options: &PlaybackOptions,
     ) -> StreamCenterResult<(StreamDescription, Option<SourceLease>)> {
-        let lease = self.acquire(stream, options.tracks()).await?;
+        // A named layer cannot be negotiated from audio alone. Keep the
+        // optional audio track in the actual description and subscription.
+        let required = if options.preferred_layer().is_some() {
+            TrackSelection::VideoOnly
+        } else {
+            options.tracks()
+        };
+        let lease = self.acquire(stream, required).await?;
         let desc = center
             .describe_layer(stream, options.preferred_layer())
             .await?;

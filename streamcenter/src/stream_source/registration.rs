@@ -161,7 +161,7 @@ impl StreamSource {
             registration,
             frames,
             control: self.subscriber_control_sender.clone(),
-            codecs: self.observe_codecs(),
+            tracks: self.observe_tracks(),
             snapshot,
             selected_layer: rid,
             available_layers: if self.request.track_ids.simulcast_rids.is_empty() {

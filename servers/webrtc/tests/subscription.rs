@@ -372,6 +372,82 @@ impl SourceProvider for ReservedSource {
 }
 
 #[tokio::test]
+async fn whep_waits_for_the_receivable_tracks_and_answers_only_those_sections() {
+    use stream_types::TrackSelection::{self, AudioOnly, Auto, VideoOnly};
+
+    struct Observe(tokio::sync::mpsc::Sender<TrackSelection>);
+    impl SourceProvider for Observe {
+        fn retain(
+            &self,
+            _: &stream_center::events::PublicationKey,
+        ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
+        {
+            panic!("initial playback must acquire by authorized stream")
+        }
+
+        fn acquire<'a>(
+            &'a self,
+            _: &'a StreamIdentifier,
+            tracks: TrackSelection,
+        ) -> SourceReply<'a> {
+            self.0.try_send(tracks).unwrap();
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    timeout(Duration::from_secs(5), async {
+        let (tx, _center) = start_center();
+        let publisher = publish_declared(
+            &tx,
+            Some(VideoCodecCommon::VP8),
+            Some(AudioCodecCommon::OPUS),
+            true,
+        )
+        .await;
+        let (send, mut received) = tokio::sync::mpsc::channel(1);
+        let (bus, _server) =
+            start_with_playback(tx, CancellationToken::new(), Playback::new(Observe(send))).await;
+        let both = client_offer(true, true);
+        let audio_only = both.replacen("a=recvonly", "a=sendonly", 1);
+        let video_override = both
+            .replace("t=0 0\r\n", "t=0 0\r\na=sendonly\r\n")
+            .replacen("a=recvonly\r\n", "a=sendrecv\r\n", 1)
+            .replace("a=recvonly\r\n", "");
+        for (offer, query, tracks) in [
+            (client_offer(true, false), None, VideoOnly),
+            (client_offer(false, true), None, AudioOnly),
+            (audio_only.clone(), None, AudioOnly),
+            (video_override, None, VideoOnly),
+            (both.clone(), Some("tracks=audio"), AudioOnly),
+            (both.replace("a=recvonly\r\n", ""), None, Auto),
+        ] {
+            let response = open_play(&bus, play_request(Some(offer), query))
+                .await
+                .unwrap();
+            assert_eq!(received.try_recv().unwrap(), tracks);
+            assert_eq!(response.sdp.contains("m=video 9 "), tracks.video());
+            assert_eq!(response.sdp.contains("m=audio 9 "), tracks.audio());
+            assert!(
+                bus.delete(delete(&response.session_id))
+                    .await
+                    .unwrap()
+                    .deleted
+            );
+        }
+        for query in ["tracks=video", "layer=low"] {
+            assert!(matches!(
+                open_play(&bus, play_request(Some(audio_only.clone()), Some(query))).await,
+                Err(WebRtcSignalingError::BadRequest(_))
+            ));
+            assert!(received.try_recv().is_err());
+        }
+        publisher.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
     timeout(Duration::from_secs(5), async {
         let (tx, _center) = start_center();
@@ -388,6 +464,10 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
         for malformed in [
             "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n".into(),
             client_offer(true, true) + "a=rtpmap:111 PRIVATE/48000/2\r\n",
+            client_offer(true, true).replace("a=recvonly", "a=sendonly"),
+            client_offer(true, true)
+                .replace("a=recvonly\r\n", "")
+                .replace("t=0 0\r\n", "t=0 0\r\na=sendonly\r\n"),
         ] {
             assert!(matches!(
                 open_play(&bus, request(Some(malformed))).await,

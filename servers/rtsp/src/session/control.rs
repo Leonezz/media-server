@@ -78,7 +78,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         };
         let response = match res {
             Ok(resp) => resp,
-            Err(error @ (RtspServerError::GracefulExit | RtspServerError::IoError(_)))
+            Err(error @ (RtspServerError::PipelineLimit { .. } | RtspServerError::IoError(_)))
                 if request.method() == RtspMethod::Describe =>
             {
                 return Err(error);
@@ -265,13 +265,20 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 tokio::select! {
                     biased;
                     _ = description.grant().expired() => return Err(AuthError::forbidden("expired grant").into()),
+                    _ = super::sleep_until_opt(self.read_eof_deadline) => {
+                        return Ok(rtsp_server_simple_response(RtspStatus::ServiceUnavailable));
+                    }
                     result = &mut lookup => break result,
-                    read = self.reader.read(&mut scratch[..available]), if available > 0 => {
-                        let n = read?;
-                        if n == 0 {
-                            return Err(RtspServerError::GracefulExit);
+                    // At capacity a one-byte probe distinguishes FIN from overflow.
+                    // Never resume parsing after consuming an over-budget byte.
+                    read = self.reader.read(&mut scratch[..available.max(1)]), if self.read_eof_deadline.is_none() => {
+                        match read? {
+                            0 => self.read_eof_deadline = Some(super::engine_now() + super::HALF_CLOSE_GRACE),
+                            _ if available == 0 => return Err(RtspServerError::PipelineLimit {
+                                limit_bytes: super::TCP_READ_SCRATCH_LEN,
+                            }),
+                            n => self.engine.feed_inbound(&scratch[..n]),
                         }
-                        self.engine.feed_inbound(&scratch[..n]);
                     }
                     written = self.writer.write(self.engine.out_buf()), if self.engine.has_pending_outbound() => {
                         super::advance_tcp_write(&mut self.engine, written?)?;
