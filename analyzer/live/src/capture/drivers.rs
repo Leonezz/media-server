@@ -333,6 +333,9 @@ struct WhepCaptureTap<W>(W);
 fn redact_http_head(raw: &[u8]) -> Bytes {
     let text = String::from_utf8_lossy(raw);
     let mut out = String::with_capacity(text.len());
+    let mut in_headers = true;
+    let mut active_sensitive = false;
+
     for (line_idx, segment) in text.split_inclusive('\n').enumerate() {
         let (body, ending) = if let Some(s) = segment.strip_suffix("\r\n") {
             (s, "\r\n")
@@ -350,23 +353,35 @@ fn redact_http_head(raw: &[u8]) -> Bytes {
                         "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "HEAD"
                     ) =>
                 {
-                    let redacted_target = match target.split_once('?') {
-                        Some((path, _)) => format!("{path}?REDACTED"),
-                        None => target.to_owned(),
-                    };
                     out.push_str(method);
                     out.push(' ');
-                    out.push_str(&redacted_target);
+                    out.push_str(&redact_uri(target));
                     out.push(' ');
                     out.push_str(version);
                 }
                 _ => out.push_str(body),
+            }
+        } else if !in_headers {
+            out.push_str(body);
+        } else if body.is_empty() {
+            in_headers = false;
+            active_sensitive = false;
+        } else if body.starts_with([' ', '\t']) {
+            if active_sensitive {
+                let ws_len = body.find(|c| c != ' ' && c != '\t').unwrap_or(body.len());
+                out.push_str(&body[..ws_len]);
+                if ws_len < body.len() {
+                    out.push_str("REDACTED");
+                }
+            } else {
+                out.push_str(body);
             }
         } else if let Some((name, val)) = body.split_once(':') {
             let trimmed_name = name.trim();
             if trimmed_name.eq_ignore_ascii_case("authorization")
                 || trimmed_name.eq_ignore_ascii_case("proxy-authorization")
             {
+                active_sensitive = true;
                 out.push_str(name);
                 out.push_str(": ");
                 let scheme = val.trim_start().split_once(' ').map(|(s, _)| s);
@@ -387,27 +402,25 @@ fn redact_http_head(raw: &[u8]) -> Bytes {
                 || trimmed_name.eq_ignore_ascii_case("www-authenticate")
                 || trimmed_name.eq_ignore_ascii_case("proxy-authenticate")
             {
+                active_sensitive = true;
                 out.push_str(name);
                 out.push_str(": REDACTED");
             } else if trimmed_name.eq_ignore_ascii_case("location") {
+                active_sensitive = true;
                 out.push_str(name);
                 out.push_str(": ");
-                let trimmed_val = val.trim_start();
-                match trimmed_val.split_once('?') {
-                    Some((path, _)) => {
-                        out.push_str(path);
-                        out.push_str("?REDACTED");
-                    }
-                    None => out.push_str(trimmed_val),
-                }
+                out.push_str(&redact_uri(val.trim_start()));
             } else if trimmed_name.eq_ignore_ascii_case("link") {
+                active_sensitive = true;
                 out.push_str(name);
                 out.push(':');
                 out.push_str(&redact_link_header(val));
             } else {
+                active_sensitive = false;
                 out.push_str(body);
             }
         } else {
+            active_sensitive = false;
             out.push_str(body);
         }
         out.push_str(ending);
@@ -415,50 +428,120 @@ fn redact_http_head(raw: &[u8]) -> Bytes {
     Bytes::from(out)
 }
 
-/// Redact query strings on non-ICE URIs, non-allowlisted query params on `stun(s):`/`turn(s):`
-/// URIs, and `credential` parameters inside RFC 8288 / RFC 9725 `Link` header values.
-fn redact_link_uri(uri: &str) -> String {
-    let Some((base, query_and_frag)) = uri.split_once('?') else {
-        return uri.to_owned();
-    };
-    let (query, frag) = match query_and_frag.split_once('#') {
-        Some((q, f)) => (q, Some(f)),
-        None => (query_and_frag, None),
-    };
-    let lower_base = base.to_ascii_lowercase();
-    let is_ice_scheme = lower_base.starts_with("stun:")
-        || lower_base.starts_with("stuns:")
-        || lower_base.starts_with("turn:")
-        || lower_base.starts_with("turns:");
-    let redacted_query = if is_ice_scheme {
-        let mut kept = Vec::new();
-        let mut redacted_any = false;
-        for part in query.split('&') {
-            if part.eq_ignore_ascii_case("transport=udp")
-                || part.eq_ignore_ascii_case("transport=tcp")
-                || part.eq_ignore_ascii_case("transport=tls")
-            {
-                kept.push(part);
-            } else if !part.is_empty() {
-                redacted_any = true;
-            }
-        }
-        if redacted_any {
-            kept.push("REDACTED");
-        }
-        if kept.is_empty() {
-            "REDACTED".to_owned()
-        } else {
-            kept.join("&")
-        }
-    } else {
-        "REDACTED".to_owned()
-    };
-    match frag {
-        Some(f) if !f.is_empty() => format!("{base}?{redacted_query}#REDACTED"),
-        Some(_) => format!("{base}?{redacted_query}#"),
-        None => format!("{base}?{redacted_query}"),
+fn split_uri_scheme(uri: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = uri.split_once(':')?;
+    let mut bytes = scheme.bytes();
+    let first = bytes.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
     }
+    if bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+        Some((scheme, rest))
+    } else {
+        None
+    }
+}
+
+fn is_ice_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("stun")
+        || scheme.eq_ignore_ascii_case("stuns")
+        || scheme.eq_ignore_ascii_case("turn")
+        || scheme.eq_ignore_ascii_case("turns")
+}
+
+fn redact_authority_userinfo(authority: &str, out: &mut String) {
+    if let Some((userinfo, hostport)) = authority.rsplit_once('@')
+        && !userinfo.is_empty()
+    {
+        out.push_str("REDACTED@");
+        out.push_str(hostport);
+    } else {
+        out.push_str(authority);
+    }
+}
+
+/// Redact userinfo on hierarchical (`scheme://`, `//`) and opaque ICE (`stun(s):`/`turn(s):`)
+/// URIs, query strings (keeping only `transport=udp|tcp|tls` on ICE URIs), and fragments.
+fn redact_uri(uri: &str) -> String {
+    let (before_frag, frag) = match uri.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (uri, None),
+    };
+    let (base, query) = match before_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (before_frag, None),
+    };
+
+    let scheme_split = split_uri_scheme(base);
+    let ice_scheme = scheme_split.is_some_and(|(s, _)| is_ice_scheme(s));
+
+    let mut out = String::with_capacity(uri.len());
+    if let Some((scheme, after_scheme)) = scheme_split {
+        out.push_str(scheme);
+        out.push(':');
+        if let Some(after_slashes) = after_scheme.strip_prefix("//") {
+            out.push_str("//");
+            let authority_end = after_slashes.find('/').unwrap_or(after_slashes.len());
+            redact_authority_userinfo(&after_slashes[..authority_end], &mut out);
+            out.push_str(&after_slashes[authority_end..]);
+        } else if ice_scheme {
+            let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+            redact_authority_userinfo(&after_scheme[..authority_end], &mut out);
+            out.push_str(&after_scheme[authority_end..]);
+        } else {
+            out.push_str(after_scheme);
+        }
+    } else if let Some(after_slashes) = base.strip_prefix("//") {
+        out.push_str("//");
+        let authority_end = after_slashes.find('/').unwrap_or(after_slashes.len());
+        redact_authority_userinfo(&after_slashes[..authority_end], &mut out);
+        out.push_str(&after_slashes[authority_end..]);
+    } else {
+        out.push_str(base);
+    }
+
+    if let Some(q) = query {
+        out.push('?');
+        if ice_scheme {
+            let mut wrote = false;
+            let mut redacted_any = false;
+            for part in q.split('&') {
+                if part.eq_ignore_ascii_case("transport=udp")
+                    || part.eq_ignore_ascii_case("transport=tcp")
+                    || part.eq_ignore_ascii_case("transport=tls")
+                {
+                    if wrote {
+                        out.push('&');
+                    }
+                    out.push_str(part);
+                    wrote = true;
+                } else if !part.is_empty() {
+                    redacted_any = true;
+                }
+            }
+            if redacted_any {
+                if wrote {
+                    out.push('&');
+                }
+                out.push_str("REDACTED");
+                wrote = true;
+            }
+            if !wrote {
+                out.push_str("REDACTED");
+            }
+        } else {
+            out.push_str("REDACTED");
+        }
+    }
+
+    if let Some(f) = frag {
+        out.push('#');
+        if !f.is_empty() {
+            out.push_str("REDACTED");
+        }
+    }
+
+    out
 }
 
 fn redact_link_header(val: &str) -> String {
@@ -484,11 +567,11 @@ fn redact_link_header(val: &str) -> String {
             out.push('<');
             rest = &rest[1..];
             if let Some(end_idx) = rest.find('>') {
-                out.push_str(&redact_link_uri(&rest[..end_idx]));
+                out.push_str(&redact_uri(&rest[..end_idx]));
                 out.push('>');
                 rest = &rest[end_idx + 1..];
             } else {
-                out.push_str(&redact_link_uri(rest));
+                out.push_str(&redact_uri(rest));
                 break;
             }
             continue;
@@ -901,5 +984,139 @@ mod tests {
         let raw_frag = std::str::from_utf8(&view.raw_bytes).unwrap();
         assert!(!raw_frag.contains("SECRET_FRAG_ICE_PASSWORD_123456"));
         assert!(raw_frag.contains("REDACTEDICEPASSWORD00000"));
+    }
+
+    #[test]
+    fn redact_uri_handles_userinfo_fragments_opaque_ice_and_ipv6() {
+        assert_eq!(
+            redact_uri("turn:user:pass@host:3478?transport=udp"),
+            "turn:REDACTED@host:3478?transport=udp"
+        );
+        assert_eq!(
+            redact_uri("turn:user:pass@host:3478?transport=udp&foo=bar#frag_secret"),
+            "turn:REDACTED@host:3478?transport=udp&REDACTED#REDACTED"
+        );
+        assert_eq!(
+            redact_uri("turns:alice:secret@turn.example.com:5349"),
+            "turns:REDACTED@turn.example.com:5349"
+        );
+        assert_eq!(
+            redact_uri("stun:alice@stun.example.com:3478#stun_frag"),
+            "stun:REDACTED@stun.example.com:3478#REDACTED"
+        );
+        assert_eq!(
+            redact_uri("turn:user:p@ss@[::1]:3478?transport=tcp"),
+            "turn:REDACTED@[::1]:3478?transport=tcp"
+        );
+        assert_eq!(
+            redact_uri("https://user:pass@example.com/live#secret_token"),
+            "https://REDACTED@example.com/live#REDACTED"
+        );
+        assert_eq!(
+            redact_uri("https://example.com/live#frag?looks_like_query"),
+            "https://example.com/live#REDACTED"
+        );
+        assert_eq!(
+            redact_uri("//user:pass@example.com/live#secret"),
+            "//REDACTED@example.com/live#REDACTED"
+        );
+        assert_eq!(
+            redact_uri("http://[::1]:8080/whep"),
+            "http://[::1]:8080/whep"
+        );
+        assert_eq!(
+            redact_uri("http://user:pass@[::1]:8080/whep/@public"),
+            "http://REDACTED@[::1]:8080/whep/@public"
+        );
+        assert_eq!(
+            redact_uri("https://example.com/live/@channel"),
+            "https://example.com/live/@channel"
+        );
+        assert_eq!(
+            redact_uri("https://example.com/live#"),
+            "https://example.com/live#"
+        );
+    }
+
+    #[test]
+    fn redact_http_head_handles_fragments_userinfo_ipv6_and_obs_fold() {
+        let req_crlf = concat!(
+            "POST /whep/live#REQ_FRAG_SECRET HTTP/1.1\r\n",
+            "Host: [::1]:8080\r\n",
+            "Location: https://LOC_USER:LOC_PASS@example.com/session/1#LOC_FRAG_SECRET\r\n",
+            "Link: <turn:TURN_USER:TURN_PASS@turn.example.com:3478?transport=udp>; rel=\"ice-server\"; title=\"ops@example.com\",\r\n",
+            " <turns:TURNS_USER:TURNS_PASS@turn.example.com:5349>; credential=\"FOLD_LINK_SECRET\"\r\n",
+            "Authorization: Bearer AUTH_SECRET_1\r\n",
+            "\tAUTH_SECRET_2\r\n",
+            "Cookie: sid=COOKIE_SECRET_1;\r\n",
+            "  other: COOKIE_SECRET_2\r\n",
+            "X-Note: first line\r\n",
+            " second readable line\r\n",
+            "Link: <http://[::1]:8080/whep>; rel=\"self\", <https://HOOK_USER:HOOK_PASS@example.com/hook#HOOK_FRAG_SECRET>; rel=\"next\"\r\n",
+            "\r\n",
+        );
+        let redacted = redact_http_head(req_crlf.as_bytes());
+        let out = std::str::from_utf8(&redacted).unwrap();
+        for secret in [
+            "REQ_FRAG_SECRET",
+            "LOC_USER",
+            "LOC_PASS",
+            "LOC_FRAG_SECRET",
+            "TURN_USER",
+            "TURN_PASS",
+            "TURNS_USER",
+            "TURNS_PASS",
+            "FOLD_LINK_SECRET",
+            "AUTH_SECRET_1",
+            "AUTH_SECRET_2",
+            "COOKIE_SECRET_1",
+            "COOKIE_SECRET_2",
+            "HOOK_USER",
+            "HOOK_PASS",
+            "HOOK_FRAG_SECRET",
+        ] {
+            assert!(!out.contains(secret), "leaked {secret}:\n{out}");
+        }
+        let expected = concat!(
+            "POST /whep/live#REDACTED HTTP/1.1\r\n",
+            "Host: [::1]:8080\r\n",
+            "Location: https://REDACTED@example.com/session/1#REDACTED\r\n",
+            "Link: <turn:REDACTED@turn.example.com:3478?transport=udp>; rel=\"ice-server\"; title=\"ops@example.com\",\r\n",
+            " REDACTED\r\n",
+            "Authorization: Bearer REDACTED\r\n",
+            "\tREDACTED\r\n",
+            "Cookie: REDACTED\r\n",
+            "  REDACTED\r\n",
+            "X-Note: first line\r\n",
+            " second readable line\r\n",
+            "Link: <http://[::1]:8080/whep>; rel=\"self\", <https://REDACTED@example.com/hook#REDACTED>; rel=\"next\"\r\n",
+            "\r\n",
+        );
+        assert_eq!(out, expected);
+
+        let req_lf = concat!(
+            "GET https://REQ_U:REQ_P@example.com/whep#LF_FRAG HTTP/1.1\n",
+            "Location: \n",
+            " https://FOLD_LOC_U:FOLD_LOC_P@example.com/res#FOLD_LOC_FRAG\n",
+            "Cookie: a=1\n",
+            "   b=LF_COOKIE_CONT\n",
+            "X-Plain: keep\n",
+            " kept-continuation\n",
+            "\n",
+        );
+        let expected_lf = concat!(
+            "GET https://REDACTED@example.com/whep#REDACTED HTTP/1.1\n",
+            "Location: \n",
+            " REDACTED\n",
+            "Cookie: REDACTED\n",
+            "   REDACTED\n",
+            "X-Plain: keep\n",
+            " kept-continuation\n",
+            "\n",
+        );
+        assert_eq!(
+            std::str::from_utf8(&redact_http_head(req_lf.as_bytes())).unwrap(),
+            expected_lf
+        );
     }
 }
