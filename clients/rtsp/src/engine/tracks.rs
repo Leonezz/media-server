@@ -47,19 +47,39 @@ type LineagePackets = SmallVec<[(u16, TapUnitId); 4]>;
 /// still held by the transport or codec. Only consulted with WireTap enabled.
 #[derive(Debug, Default)]
 struct TrackLineageRing {
+    highest_rx_seq: Option<u16>,
     entries: BTreeMap<u32, LineagePackets>,
     recent: VecDeque<u32>,
     prune_at: usize,
 }
 
 impl TrackLineageRing {
-    fn record(
-        &mut self,
-        rtp_ts: u32,
-        seq: u16,
-        unit_id: TapUnitId,
-        pipeline: &ClientTrackPipeline,
-    ) {
+    /// Report the first missing sequence only when advancing the high water mark.
+    fn observe_sequence(&mut self, seq: u16) -> Option<u16> {
+        let highest = self.highest_rx_seq.get_or_insert(seq);
+        let delta = seq.wrapping_sub(*highest);
+        if delta >= 0x8000 {
+            return None;
+        }
+        let expected = highest.wrapping_add(1);
+        *highest = seq;
+        (delta > 1).then_some(expected)
+    }
+
+    /// Snapshot before a packet can release a whole batch of pending AUs.
+    /// Geometric pruning amortizes scans of large AAC reorder windows.
+    fn prune(&mut self, ingest: &RtpIngestTrackEngine) {
+        if self.entries.len() > self.prune_at.max(LINEAGE_TIMESTAMP_RING_CAP) {
+            let mut keep: HashSet<_> = self.recent.iter().copied().collect();
+            ingest.visit_pending_packet_timestamps(|ts| {
+                keep.insert(ts);
+            });
+            self.entries.retain(|ts, _| keep.contains(ts));
+            self.prune_at = self.entries.len() * 2;
+        }
+    }
+
+    fn record(&mut self, rtp_ts: u32, seq: u16, unit_id: TapUnitId) {
         if let Some(list) = self.entries.get_mut(&rtp_ts) {
             if !list.iter().any(|(s, _)| *s == seq) {
                 list.push((seq, unit_id));
@@ -68,19 +88,6 @@ impl TrackLineageRing {
         }
         if self.recent.len() == LINEAGE_TIMESTAMP_RING_CAP {
             self.recent.pop_front();
-        }
-        // Snapshot on eviction, before the new packet can release a whole
-        // batch. Geometric pruning amortizes scans of large AAC windows and
-        // bounds history by twice the recent and pending timestamp counts.
-        if self.entries.len() >= self.prune_at.max(LINEAGE_TIMESTAMP_RING_CAP) {
-            let mut keep: HashSet<_> = self.recent.iter().copied().collect();
-            if let ClientTrackPipeline::Ingest(ingest) = pipeline {
-                ingest.visit_pending_packet_timestamps(|ts| {
-                    keep.insert(ts);
-                });
-            }
-            self.entries.retain(|ts, _| keep.contains(ts));
-            self.prune_at = self.entries.len() * 2;
         }
         self.recent.push_back(rtp_ts);
         self.entries
@@ -126,7 +133,6 @@ pub(super) struct ClientTrackState {
     drops: rtp_session::errors::PacketDrops,
     pipeline: ClientTrackPipeline,
     remote_ssrc: Option<u32>,
-    highest_rx_seq: Option<u16>,
     lineage: TrackLineageRing,
 }
 
@@ -561,7 +567,6 @@ impl RtspClientEngine {
             drops: Default::default(),
             pipeline,
             remote_ssrc,
-            highest_rx_seq: None,
             lineage: TrackLineageRing::default(),
         });
         Ok(())
@@ -681,34 +686,12 @@ impl RtspClientEngine {
             }
         };
         self.rtp_packets_received = self.rtp_packets_received.saturating_add(1);
-        track.remote_ssrc = Some(pkt.header.ssrc);
-
-        if T::ENABLED {
-            let seq = pkt.header.sequence_number;
-            if let Some(prev_max) = track.highest_rx_seq {
-                let expected = prev_max.wrapping_add(1);
-                let forward_delta = seq.wrapping_sub(expected);
-                if forward_delta > 0 && forward_delta < 0x8000 {
-                    tap.on_event(
-                        now,
-                        TapEvent::Qos(TapQosEvent::SequenceGap {
-                            track_key: track_index as u64,
-                            expected_seq: u64::from(expected),
-                            actual_seq: u64::from(seq),
-                        }),
-                    );
-                }
-                if seq.wrapping_sub(prev_max) < 0x8000 {
-                    track.highest_rx_seq = Some(seq);
-                }
-            } else {
-                track.highest_rx_seq = Some(seq);
-            }
-
+        let seq = pkt.header.sequence_number;
+        let timestamp = pkt.header.timestamp;
+        // Report every received unit, including packets the transport
+        // discards. Only accepted packets can contribute to a frame.
+        let unit_id = T::ENABLED.then(|| {
             let unit_id = self.tap_seq.next_unit_id();
-            track
-                .lineage
-                .record(pkt.header.timestamp, seq, unit_id, &track.pipeline);
             tap.on_event(
                 now,
                 TapEvent::TransportUnit {
@@ -726,15 +709,36 @@ impl RtspClientEngine {
                     payload,
                 },
             );
-        }
+            unit_id
+        });
 
-        let ingest_out = match track.pipeline {
-            ClientTrackPipeline::Ingest(ref mut ingest) => Some(ingest.push_rtp(now, pkt)?),
-            ClientTrackPipeline::Egress(_) => None,
+        let ClientTrackPipeline::Ingest(ingest) = &mut track.pipeline else {
+            return Ok(());
         };
-        if let Some(out) = ingest_out
-            && !out.frames.is_empty()
-        {
+        if T::ENABLED {
+            track.lineage.prune(ingest);
+        }
+        let out = ingest.push_rtp(now, pkt)?;
+        if let Some(ssrc) = out.accepted_ssrc {
+            if track.remote_ssrc != Some(ssrc) {
+                track.remote_ssrc = Some(ssrc);
+                track.lineage = TrackLineageRing::default();
+            }
+            if let Some(unit_id) = unit_id {
+                if let Some(expected) = track.lineage.observe_sequence(seq) {
+                    tap.on_event(
+                        now,
+                        TapEvent::Qos(TapQosEvent::SequenceGap {
+                            track_key: track_index as u64,
+                            expected_seq: u64::from(expected),
+                            actual_seq: u64::from(seq),
+                        }),
+                    );
+                }
+                track.lineage.record(timestamp, seq, unit_id);
+            }
+        }
+        if !out.frames.is_empty() {
             self.emit_ingested_frames(now, track_index, out, tap);
         }
         Ok(())

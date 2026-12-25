@@ -21,7 +21,7 @@ pub(super) struct Interleaving {
     byte_limit: usize,
     next: Option<i64>,
     expected_sequence: Option<u16>,
-    transport_gap: bool,
+    packet_gap: bool,
     loss_through: Option<i64>,
     early: BTreeMap<i64, RtpMpeg4GenericBufferItem>,
     early_bytes: usize,
@@ -84,7 +84,9 @@ impl Interleaving {
             byte_limit: bytes as usize,
             next: None,
             expected_sequence: None,
-            transport_gap: false,
+            // A receiver may join after an early AU has already been sent.
+            // No sequence number before the first packet is observable.
+            packet_gap: true,
             loss_through: None,
             early: BTreeMap::new(),
             early_bytes: 0,
@@ -95,8 +97,12 @@ impl Interleaving {
     /// The outer sequencer skips missing packets only after abandoning
     /// repair. Count every physical packet, including individual fragments.
     pub(super) fn observe_sequence(&mut self, sequence: u16) {
-        self.transport_gap |= self.expected_sequence.is_some_and(|n| sequence != n);
+        self.packet_gap |= self.expected_sequence.is_some_and(|n| sequence != n);
         self.expected_sequence = Some(sequence.wrapping_add(1));
+    }
+
+    pub(super) fn abandon_packet(&mut self) {
+        self.packet_gap = true;
     }
 
     pub(super) fn visit_pending_packet_timestamps(&self, visit: &mut dyn FnMut(u32)) {
@@ -118,13 +124,15 @@ impl Interleaving {
             .or_else(|| self.next.map(|next| next - self.duration))
             .unwrap_or_else(|| i64::from(first_timestamp));
         let extend = |raw: u32| reference + i64::from(raw.wrapping_sub(reference as u32) as i32);
-        // An AU in a lost packet could precede the first complete AU after
-        // the loss in transmission order by at most maxDisplacement in media
-        // time. Later, unrelated overflows must still be rejected.
-        let mut loss_through = self.loss_through;
-        if self.transport_gap {
-            loss_through = loss_through.max(Some(extend(first_timestamp) + self.displacement));
-        }
+        // RFC 3640 §3.2.3.3 bounds an unobserved AU by the timestamp of
+        // *every* later AU in transmission order plus maxDisplacement.
+        // A later packet with an earlier timestamp tightens that bound.
+        let latest_missing = extend(first_timestamp) + self.displacement;
+        let loss_through = if self.packet_gap {
+            Some(latest_missing)
+        } else {
+            self.loss_through.map(|end| end.min(latest_missing))
+        };
         let mut added = Vec::with_capacity(packet.len());
         let mut bytes = self.early_bytes;
         for item in packet {
@@ -149,7 +157,7 @@ impl Interleaving {
         for (&ts, item) in &self.early {
             // If the predecessor were still coming, every remaining AU
             // would count as early (§3.2.3.3). Byte pressure can therefore
-            // establish a start or resolve an actual transport loss.
+            // establish a start or resolve a gap within the loss window.
             let predecessor = ts - self.duration;
             let missing = bytes > self.byte_limit
                 && (next.is_none() || loss_through.is_some_and(|end| predecessor <= end));
@@ -168,7 +176,7 @@ impl Interleaving {
             }
             return Err(RtpError::ReorderCapacity.into());
         }
-        self.transport_gap = false;
+        self.packet_gap = false;
         self.loss_through = loss_through.filter(|end| next.is_none_or(|time| time <= *end));
         self.release(count, bytes, ready);
         Ok(())

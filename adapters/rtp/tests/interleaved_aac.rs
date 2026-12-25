@@ -307,6 +307,117 @@ fn a_lost_packet_does_not_turn_the_negotiated_early_window_into_more_loss() {
 }
 
 #[test]
+fn joining_after_an_early_packet_does_not_discard_the_rest_of_the_stream() {
+    // Sixteen 48 kHz AAC-LC sample sizes. Only AU 4 is early. When
+    // reception starts at AU 0, all observed sequence numbers are contiguous.
+    let sizes = [
+        259u16, 109, 176, 137, 122, 135, 147, 144, 152, 164, 179, 180, 182, 203, 198, 202,
+    ];
+    let now = Instant::now();
+    for join_late in [false, true] {
+        let mut ingest = configured_receiver(
+            "1190",
+            "constantDuration=1024;maxDisplacement=4096;de-interleaveBufferSize=122",
+        );
+        let mut got = Vec::new();
+        let order = [4u8, 0, 1, 2, 3].into_iter().chain(5..16);
+        for (seq, id) in order.enumerate().skip(usize::from(join_late)) {
+            let size = sizes[usize::from(id)];
+            let mut payload = vec![0, 16];
+            payload.extend_from_slice(&(size << 3).to_be_bytes());
+            payload.resize(4 + usize::from(size), id);
+            let ts = (u32::MAX - 2047).wrapping_add(u32::from(id) * 1024);
+            let packet = rtp(100 + seq as u16, ts, true, &payload);
+            got.extend(ids(ingest.push_rtp(now, packet).unwrap()));
+        }
+        assert_eq!(
+            got,
+            (0..16)
+                .filter(|&id| !join_late || id != 4)
+                .collect::<Vec<_>>()
+        );
+        assert!(ids(ingest.finish()).is_empty());
+    }
+}
+
+#[test]
+fn the_first_aggregate_can_follow_an_unobserved_early_au() {
+    // RFC 3640 §3.2.3.3 counts only AUs sent ahead of a later packet.
+    // After [1], [0,2,4,6,8], only 4,6,8 must wait for [3,5,7]. A receiver
+    // joining at the second packet cannot assume that 1 is still coming.
+    let now = Instant::now();
+    for join_late in [false, true] {
+        let mut ingest =
+            receiver("constantDuration=960;maxDisplacement=6720;de-interleaveBufferSize=3");
+        let mut got = Vec::new();
+        if !join_late {
+            let first = rtp(99, 960, true, &[0, 16, 0, 8, 1]);
+            assert!(ids(ingest.push_rtp(now, first).unwrap()).is_empty());
+        }
+        got.extend(ids(ingest.push_rtp(now, column(100, 0, 0)).unwrap()));
+        let tail = rtp(101, 3 * 960, true, &[0, 48, 0, 8, 0, 9, 0, 9, 3, 5, 7]);
+        got.extend(ids(ingest.push_rtp(now, tail).unwrap()));
+        assert_eq!(
+            got,
+            (0..9)
+                .filter(|&id| !join_late || id != 1)
+                .collect::<Vec<_>>()
+        );
+        assert!(ids(ingest.finish()).is_empty());
+    }
+}
+
+#[test]
+fn a_damaged_packet_or_unfinished_fragment_cannot_cost_more_complete_aus() {
+    let now = Instant::now();
+    for (marker, broken) in [
+        (true, &[0, 16, 0][..]),           // short AU header
+        (true, &[0, 16, 0, 24, 9, 9][..]), // short final fragment
+        (false, &[0, 16, 0, 24, 9][..]),   // following packet starts a different AU
+    ] {
+        let mut ingest =
+            receiver("constantDuration=960;maxDisplacement=2880;de-interleaveBufferSize=1");
+        let mut got = Vec::new();
+        // Start beyond the join window. AU 12 occupies the entire early
+        // buffer while the damaged AU 9 and its successors arrive.
+        for (i, id) in (0u8..9).chain([12, 9, 10, 11, 13, 14, 15]).enumerate() {
+            let seq = 100 + i as u16;
+            let ts = u32::from(id) * 960;
+            if id == 9 {
+                // A malformed header cannot advance the media clock, even
+                // if the rejected packet advertises a distant timestamp.
+                let timestamp = if broken.len() == 3 { 1 << 30 } else { ts };
+                let out = ingest
+                    .push_rtp(now, rtp(seq, timestamp, marker, broken))
+                    .unwrap();
+                assert!(out.frames.is_empty());
+                if marker {
+                    let [(rejected, err)] = out.rejected_packets.as_slice() else {
+                        panic!("expected one rejection: {out:?}");
+                    };
+                    assert_eq!(*rejected, seq);
+                    match find_source::<RtpMpeg4Error>(err) {
+                        Some(RtpMpeg4Error::Wire(_)) if broken.len() == 3 => {}
+                        Some(RtpMpeg4Error::InvalidFragment) if broken.len() == 6 => {}
+                        other => panic!("unexpected error: {other:?}"),
+                    }
+                } else {
+                    assert!(out.rejected_packets.is_empty());
+                }
+                continue;
+            }
+            let packet = rtp(seq, ts, true, &[0, 16, 0, 8, id]);
+            got.extend(ids(ingest.push_rtp(now, packet).unwrap()));
+        }
+        assert_eq!(got, (0..16).filter(|&id| id != 9).collect::<Vec<_>>());
+        let mut pending = Vec::new();
+        ingest.visit_pending_packet_timestamps(|ts| pending.push(ts));
+        assert!(pending.is_empty());
+        assert!(ids(ingest.finish()).is_empty());
+    }
+}
+
+#[test]
 fn the_transport_batch_size_does_not_change_aggregate_delivery() {
     // A mono AAC-LC silence AU. Even a 200-AU packet fits in 1214 bytes.
     let packet = |seq: u16| {
@@ -432,15 +543,27 @@ fn an_old_loss_cannot_mask_a_later_window_overrun() {
     }
     got.extend(ids(ingest.mark_abandoned(now, &[2]).unwrap()));
     assert_eq!(got, [0, 2, 3, 4, 5, 6]);
-    assert!(ids(ingest.push_rtp(now, packet(7, 8)).unwrap()).is_empty());
-    let out = ingest.push_rtp(now, packet(8, 9)).unwrap();
-    assert!(out.frames.is_empty());
-    assert!(matches!(
-        find_source::<RtpMpeg4Error>(&out.rejected_packets[0].1),
-        Some(RtpMpeg4Error::RtpError(RtpError::ReorderCapacity))
-    ));
-    assert_eq!(ids(ingest.push_rtp(now, packet(9, 7)).unwrap()), [7, 8]);
-    assert!(ingest.finish().frames.is_empty());
+    let mut continuous =
+        receiver("constantDuration=960;maxDisplacement=2880;de-interleaveBufferSize=1");
+    let prefix = (0..=6)
+        .flat_map(|i| ids(continuous.push_rtp(now, packet(i, i as u8)).unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(prefix, [0, 1, 2, 3, 4, 5, 6]);
+    // Both the initial join window and the explicit loss above have
+    // expired. Rejecting the first overrun must not excuse the next one.
+    for mut receiver in [ingest, continuous] {
+        assert!(ids(receiver.push_rtp(now, packet(7, 8)).unwrap()).is_empty());
+        for (seq, id) in [(8, 9), (9, 10)] {
+            let out = receiver.push_rtp(now, packet(seq, id)).unwrap();
+            assert!(out.frames.is_empty());
+            assert!(matches!(
+                find_source::<RtpMpeg4Error>(&out.rejected_packets[0].1),
+                Some(RtpMpeg4Error::RtpError(RtpError::ReorderCapacity))
+            ));
+        }
+        assert_eq!(ids(receiver.push_rtp(now, packet(10, 7)).unwrap()), [7, 8]);
+        assert!(ids(receiver.finish()).is_empty());
+    }
 }
 
 #[test]
@@ -538,19 +661,32 @@ fn a_rejected_packet_cannot_commit_a_partial_prefix_or_move_the_clock() {
     let now = Instant::now();
     let mut ingest =
         receiver("constantDuration=960;maxDisplacement=6720;de-interleaveBufferSize=3");
-    let out = ingest.push_rtp(now, column(100, 0, 0)).unwrap();
+    // Beyond the join window AU 10 cannot have been sent before reception.
+    // Admitting 9 would require retaining four early AUs on a three-byte budget.
+    let mut prefix = Vec::new();
+    for id in 0u8..9 {
+        let packet = rtp(
+            91 + u16::from(id),
+            u32::from(id) * 960,
+            true,
+            &[0, 16, 0, 8, id],
+        );
+        prefix.extend(ids(ingest.push_rtp(now, packet).unwrap()));
+    }
+    assert_eq!(prefix, (0..9).collect::<Vec<_>>());
+    let ts = 9 * 960;
+    let out = ingest.push_rtp(now, column(100, ts, 9)).unwrap();
     assert!(out.frames.is_empty());
     assert!(matches!(
         find_source::<RtpMpeg4Error>(&out.rejected_packets[0].1),
         Some(RtpMpeg4Error::RtpError(RtpError::ReorderCapacity))
     ));
-    assert!(
-        ids(ingest
-            .push_rtp(now, rtp(101, 0, true, &[0, 16, 0, 8, 42]))
-            .unwrap())
-        .is_empty()
+    let retry = rtp(101, ts, true, &[0, 16, 0, 8, 42]);
+    assert_eq!(
+        audio(ingest.push_rtp(now, retry).unwrap()),
+        [(42, ts, ts, 180_000_000)]
     );
-    assert_eq!(ids(ingest.finish()), [42]);
+    assert!(ids(ingest.finish()).is_empty());
 
     let mut interleaved = receiver(INTERLEAVED);
     let out = interleaved
