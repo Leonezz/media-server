@@ -27,7 +27,7 @@ pub enum ControlError {
     Conflict,
     #[error("relay job revision changed")]
     Stale,
-    #[error("configured relay cannot be deleted")]
+    #[error("operation is owned by configured relay policy")]
     Configured,
     #[error("relay job is being released")]
     Releasing,

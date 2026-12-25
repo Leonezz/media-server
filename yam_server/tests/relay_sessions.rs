@@ -36,6 +36,8 @@ use webrtc_server::{
 #[path = "../../servers/utils/tests/support/services.rs"]
 mod services_owner;
 use services_owner::ServiceTasks;
+#[path = "relay_sessions/demand.rs"]
+mod demand;
 #[path = "common/live.rs"]
 mod live;
 #[path = "relay_sessions/negotiation.rs"]

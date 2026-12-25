@@ -1119,3 +1119,34 @@ fn relay_write_opt_in_is_local_only_and_manual_templates_cannot_target_listeners
     assert!(error.public_message().contains("relay.jobs"));
     assert!(!error.public_message().contains("secret"));
 }
+
+#[test]
+fn on_demand_routes_require_a_pull_and_a_bounded_idle_deadline() {
+    let job = r#"[{"id":"source","activation":"on-demand","direction":"pull","app":"live","stream":"cam","url":"rtmp://example.org/live/cam"}]"#;
+    for value in ["1", "3600000"] {
+        assert_eq!(
+            load(
+                &[],
+                &[
+                    ("YAM_RELAY_JOBS", job),
+                    ("YAM_RELAY_IDLE_TIMEOUT_MS", value)
+                ]
+            )
+            .unwrap()
+            .relays
+            .len(),
+            1
+        );
+    }
+    for value in ["0", "3600001", "-1"] {
+        let error = rejected(load(&[], &[("YAM_RELAY_IDLE_TIMEOUT_MS", value)]));
+        assert!(
+            error.public_message().contains("relay.idle_timeout_ms"),
+            "{}",
+            error.public_message()
+        );
+    }
+    let push = job.replace("pull", "push");
+    let error = rejected(load(&[], &[("YAM_RELAY_JOBS", &push)]));
+    assert!(error.public_message().contains("relay.jobs"));
+}

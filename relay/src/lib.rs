@@ -18,8 +18,8 @@ pub use moq_client::engine::MoqPublishMode;
 pub use plan::{Activation, MAX_JOBS, PlanError, RelayListener, RelayPlan, Transfer};
 pub use rtsp_client::engine::RtspTransportPreference;
 pub use service::{
-    ControlError, JobMonitor, JobPhase, JobStatus, JobWaitError, RelayHandle, RelayService,
-    ServiceError,
+    ControlError, DemandCoordinator, DemandError, DemandLease, JobMonitor, JobPhase, JobStatus,
+    JobWaitError, RelayHandle, RelayService, ServiceError,
 };
 pub use session::{SessionEnd, SessionReport};
 pub use webrtc_client::client::WhepSignalingMode;

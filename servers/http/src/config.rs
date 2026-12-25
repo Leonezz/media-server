@@ -46,6 +46,7 @@ pub struct RelayJobInfo {
     pub id: String,
     pub revision: uuid::Uuid,
     pub managed: bool,
+    pub demand: Option<usize>,
     /// Operator-assigned public ID. Never project the template's endpoint.
     pub template: Option<String>,
     pub direction: &'static str,

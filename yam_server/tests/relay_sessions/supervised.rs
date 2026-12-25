@@ -19,9 +19,9 @@ async fn wait(status: &mut JobMonitor, phase: JobPhase) -> JobStatus {
     }
 }
 
-pub(super) async fn feed_until(publisher: &Publication, done: impl Future<Output = ()>) {
+pub(super) async fn feed_until<T>(publisher: &Publication, done: impl Future<Output = T>) -> T {
     let config = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into();
-    feed_audio_until(publisher, config, done).await;
+    feed_audio_until(publisher, config, done).await
 }
 
 fn output_audio(kind: &str) -> codec_common::audio::AudioConfig {
@@ -32,11 +32,11 @@ fn output_audio(kind: &str) -> codec_common::audio::AudioConfig {
     }
 }
 
-async fn feed_audio_until(
+async fn feed_audio_until<T>(
     publisher: &Publication,
     config: codec_common::audio::AudioConfig,
-    done: impl Future<Output = ()>,
-) {
+    done: impl Future<Output = T>,
+) -> T {
     tokio::select! {
         _ = live::feed(publisher, config) => unreachable!(),
         result = timeout(LIMIT, done) => result.unwrap(),

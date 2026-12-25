@@ -14,6 +14,7 @@ use yams_diagnostics::{Diagnostic, log_failure};
 use super::{
     ControlError, Job, JobMonitor, JobPhase, JobStatus, RelayHandle, ServiceError, WorkerExit,
     control::{Command, Mutation, Response},
+    demand::{Demand, DemandCoordinator},
     status_code,
 };
 use crate::{Activation, RelayPlan, Transfer};
@@ -39,11 +40,17 @@ enum State {
 }
 
 impl Entry {
-    fn new(id: String, template: Option<String>, transfer: Arc<Transfer>) -> Self {
+    fn new(
+        id: String,
+        template: Option<String>,
+        transfer: Arc<Transfer>,
+        demand: Option<Arc<Demand>>,
+    ) -> Self {
         Self {
             job: Arc::new(Job {
                 id,
                 template,
+                demand,
                 transfer,
                 revision: Uuid::now_v7(),
                 status: watch::Sender::new(JobStatus::default()),
@@ -93,7 +100,11 @@ impl RelayService {
         let mut templates = HashMap::new();
         for (id, transfer, activation) in plan.routes {
             match activation {
-                Activation::Always => entries.push(Entry::new(id, None, Arc::new(transfer))),
+                Activation::Always | Activation::OnDemand => {
+                    let demand = (activation == Activation::OnDemand)
+                        .then(|| Arc::new(Demand::new(plan.idle)));
+                    entries.push(Entry::new(id, None, Arc::new(transfer), demand));
+                }
                 Activation::Manual => {
                     templates.insert(id, Arc::new(transfer));
                 }
@@ -110,6 +121,14 @@ impl RelayService {
             directory,
             workers: JoinSet::new(),
         }
+    }
+
+    /// Only authorized playback adapters receive this capability.
+    pub fn demand(&self) -> DemandCoordinator {
+        DemandCoordinator::new(
+            self.center.clone(),
+            self.entries.iter().map(|e| e.job.as_ref()),
+        )
     }
 
     pub fn handle(&self) -> RelayHandle {
@@ -178,7 +197,7 @@ impl RelayService {
                 .map(|e| e.job.transfer.as_ref())
                 .chain(std::iter::once(route.as_ref())),
         )?;
-        let mut entry = Entry::new(id.into(), Some(template.into()), route.clone());
+        let mut entry = Entry::new(id.into(), Some(template.into()), route.clone(), None);
         let monitor = entry.job.monitor();
         entry.launch(&self.center, &mut self.workers, shutdown);
         self.entries.push(entry);
@@ -216,7 +235,7 @@ impl RelayService {
             return cmd.reply(Err(ControlError::Unconfirmed));
         }
         let delete = matches!(cmd.action, Mutation::Delete(_));
-        if delete && entry.job.template.is_none() {
+        if entry.job.demand.is_some() || (delete && entry.job.template.is_none()) {
             return cmd.reply(Err(ControlError::Configured));
         }
         if let State::Closing {
@@ -239,6 +258,7 @@ impl RelayService {
                     previous.id.clone(),
                     previous.template.clone(),
                     previous.transfer.clone(),
+                    None,
                 );
                 entry.launch(&self.center, &mut self.workers, shutdown);
                 self.publish_directory();
@@ -308,6 +328,9 @@ impl RelayService {
         let previous = std::mem::replace(&mut entry.state, next);
         entry.job.status.send_modify(|status| {
             status.retry_at = None;
+            if result.is_ok() {
+                status.claiming = false;
+            }
             if let Some(code) = failure {
                 status.last_error = Some(code);
                 status.phase = JobPhase::Failed;

@@ -1,4 +1,6 @@
 //! Trusted local configuration only. Clients cannot select an outbound URL.
+use std::time::Duration;
+
 use serde::Deserialize;
 use stream_relay::{
     Activation, CmafMethod, Direction, EndpointOptions, MAX_JOBS, MoqPublishMode, Protocol, Pull,
@@ -83,6 +85,17 @@ struct JobInput {
 
 impl RawAppConfig {
     pub(super) fn relay_plan(&self) -> AppResult<RelayPlan> {
+        const IDLE: &str = "relay.idle_timeout_ms";
+        let plan = self.relay_routes()?;
+        let idle = self.get(IDLE, RelayPlan::DEFAULT_IDLE_TIMEOUT_MS)?;
+        plan.try_with_idle_timeout(Duration::from_millis(idle))
+            .map_err(|error| {
+                let cause = error.diagnostic_or("relay.idle_timeout");
+                self.invalid_value(IDLE, "expected 1 to 3600000 milliseconds", error, cause)
+            })
+    }
+
+    fn relay_routes(&self) -> AppResult<RelayPlan> {
         let Some(raw) = self.value(FIELD) else {
             return Ok(RelayPlan::default());
         };

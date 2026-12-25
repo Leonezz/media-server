@@ -2,7 +2,10 @@
 //! connection attempts sequentially, including cleanup and retry deadlines.
 use std::{fmt, sync::Arc};
 
-use stream_center::{events::PublicationId, stream_center::StreamCenterHandle};
+use stream_center::{
+    events::{PublicationId, PublicationTracks},
+    stream_center::StreamCenterHandle,
+};
 use stream_types::StreamIdentifier;
 use tokio::{
     sync::watch,
@@ -21,6 +24,7 @@ use crate::{
 pub enum JobPhase {
     #[default]
     Pending,
+    Dormant,
     Waiting,
     Connecting,
     Delivering,
@@ -44,12 +48,19 @@ pub struct JobStatus {
     pub samples: u64,
     pub last_error: Option<&'static str>,
     pub retry_at: Option<Instant>,
+    // The center announces publication before replying to its owner.
+    pub(crate) claiming: bool,
+    // A receiver never owns the source. Read the timeline directly during
+    // acquisition so that a config change cannot leave a stale ready bit here.
+    pub(crate) tracks: Option<PublicationTracks>,
 }
 
 mod control;
+mod demand;
 mod registry;
 
 pub use control::{ControlError, RelayHandle};
+pub use demand::{DemandCoordinator, DemandError, DemandLease};
 pub use registry::RelayService;
 
 #[derive(Clone, Debug)]
@@ -63,9 +74,15 @@ pub struct JobMonitor {
     pub direction: Direction,
     pub protocol: Protocol,
     status: watch::Receiver<JobStatus>,
+    usage: Option<watch::Receiver<demand::Usage>>,
 }
 
 impl JobMonitor {
+    /// Includes requests waiting for their first playable generation.
+    pub fn demand(&self) -> Option<usize> {
+        self.usage.as_ref().map(|usage| usage.borrow().count())
+    }
+
     /// Return an owned value so observers cannot hold a watch read guard
     /// across an await and block the worker that updates it.
     pub fn snapshot(&self) -> JobStatus {
@@ -143,6 +160,7 @@ struct Job {
     id: String,
     revision: Uuid,
     template: Option<String>,
+    demand: Option<Arc<demand::Demand>>,
     transfer: Arc<Transfer>,
     status: watch::Sender<JobStatus>,
 }
@@ -166,12 +184,27 @@ impl Job {
             direction,
             protocol,
             status: self.status.subscribe(),
+            usage: self.demand.as_ref().map(|d| d.subscribe()),
         }
     }
 
     async fn run(&self, center: &StreamCenterHandle, stop: &CancellationToken) -> WorkerExit {
+        if let Some(demand) = &self.demand {
+            return demand.run(self, center, stop).await;
+        }
+        self.run_active(center, stop).await
+    }
+
+    async fn run_active(
+        &self,
+        center: &StreamCenterHandle,
+        stop: &CancellationToken,
+    ) -> WorkerExit {
         let mut backoff = Backoff::default();
         while !stop.is_cancelled() {
+            if self.demand.as_ref().is_some_and(|d| !d.has_waiters()) {
+                break;
+            }
             let mut attempt = Attempt::monitored(&self.status);
             let outcome = match self.transfer.as_ref() {
                 Transfer::Pull(pull) => Box::pin(pull.run_once(center, stop, &mut attempt)).await,
@@ -179,6 +212,9 @@ impl Job {
                     Box::pin(push.run_once(center, stop, &mut attempt, true)).await
                 }
             };
+            if let Some(demand) = &self.demand {
+                demand.end_generation();
+            }
             backoff.record_progress(attempt.media_duration());
             let error = match outcome {
                 Ok(report) if report.end == SessionEnd::Stopped => break,
@@ -212,7 +248,23 @@ impl Job {
                     };
                 }
             };
-            if stop.is_cancelled() {
+            if stop.is_cancelled() || self.demand.as_ref().is_some_and(|d| !d.has_waiters()) {
+                // Releasing the generation removes its bound viewers. A failed
+                // transfer is still observable even when nobody needs a retry.
+                if let Some(error) = error {
+                    let code = status_code(&error, "relay.interrupted");
+                    self.status.send_modify(|s| s.last_error = Some(code));
+                    log_failure!(
+                        WARN,
+                        "relay.interrupted",
+                        &error,
+                        error.diagnostic_or("relay.interrupted"),
+                        "relay transfer ended without retry",
+                        job_id = self.id.as_str(),
+                        revision = tracing::field::display(self.revision),
+                        session_id = tracing::field::display(attempt.id)
+                    );
+                }
                 break;
             }
             let delay = backoff.next();
@@ -220,6 +272,7 @@ impl Job {
             let code = error.as_ref().map(|e| status_code(e, "relay.retry"));
             self.status.send_modify(|s| {
                 s.phase = JobPhase::Backoff;
+                s.claiming = false;
                 s.retries = s.retries.saturating_add(1);
                 s.last_error = code;
                 s.retry_at = Some(until);
@@ -266,6 +319,7 @@ mod tests {
             direction: Direction::Pull,
             protocol: Protocol::Rtmp,
             status: rx,
+            usage: None,
         };
         let original = watcher.snapshot();
         tx.send_modify(|s| s.phase = JobPhase::Delivering);
