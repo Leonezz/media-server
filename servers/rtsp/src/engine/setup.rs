@@ -453,7 +453,7 @@ pub fn build_describe_sdp_with_options(
             .ctx(RtspServerError::BuildDescription, |e| {
                 frame!("rtsp.describe_track", media = "audio").with_reason(e.diagnostic())
             })?
-            .into_rtp_avp_media()
+            .into_rtp_avp_media_with_dtmf()
             .attribute_extension(RtspSDPControl::Relative("control=audio".to_owned()));
         if include_sdes_crypto {
             audio = attach_sdes_crypto_offers(audio);

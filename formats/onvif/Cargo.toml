@@ -12,6 +12,7 @@ crate-type = ["lib"]
 
 [dependencies]
 base64 = { workspace = true }
+media-standards = { workspace = true }
 sha1 = { workspace = true }
 thiserror = { workspace = true }
 wire-codec = { workspace = true, features = ["xml"] }

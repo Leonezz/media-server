@@ -660,6 +660,7 @@ pub struct RtpEgressTrackEngine {
     ssrc: u32,
     payload_type: u8,
     clock_rate: u64,
+    dtmf: Option<(rtp_formats::codec::telephone_event::RtpDtmfPacketizer, u32)>,
     active_layer: Option<String>,
     last_video_timestamp: Option<u32>,
     layer_offset: u32,
@@ -737,6 +738,7 @@ impl RtpEgressTrackEngine {
             ssrc,
             payload_type: payload_type.into(),
             clock_rate,
+            dtmf: None,
             active_layer: None,
             last_video_timestamp: None,
             layer_offset: 0,
@@ -756,6 +758,62 @@ impl RtpEgressTrackEngine {
     #[inline]
     pub fn clock_rate(&self) -> u64 {
         self.clock_rate
+    }
+
+    /// Attach a secondary RFC 4733 `telephone-event` payload type on this audio track.
+    pub fn with_telephone_event_pt(
+        mut self,
+        payload_type: u8,
+        clock_rate: u32,
+    ) -> RtpAdapterResult<Self> {
+        let pt = rtp_formats::header::PayloadType::try_from(payload_type)?;
+        let rate = if clock_rate == 0 { 8_000 } else { clock_rate };
+        self.dtmf = Some((
+            rtp_formats::codec::telephone_event::RtpDtmfPacketizer::new(self.ssrc, pt, 1),
+            rate,
+        ));
+        Ok(self)
+    }
+
+    /// Configured secondary RFC 4733 `telephone-event` payload type, if any.
+    #[inline]
+    pub fn telephone_event_pt(&self) -> Option<u8> {
+        self.dtmf.as_ref().map(|(p, _)| p.payload_type().into())
+    }
+
+    /// Packetize an RFC 4733 DTMF event using this track's shared SSRC sequence space.
+    /// Returns `Ok(None)` when no `telephone-event` payload type was negotiated.
+    pub fn packetize_dtmf(
+        &mut self,
+        dtmf: media_core::DtmfEventInfo,
+        timestamp_nano: u64,
+    ) -> RtpAdapterResult<Option<Vec<RtpTrivialPacket>>> {
+        let Some((dtmf_pktzr, clock_rate)) = self.dtmf.as_mut() else {
+            return Ok(None);
+        };
+        let rate = *clock_rate;
+        let start_ts = (u128::from(timestamp_nano) * u128::from(rate) / 1_000_000_000) as u32;
+        let raw_duration = if dtmf.clock_rate != 0 && dtmf.clock_rate != rate {
+            (u128::from(dtmf.duration_ticks) * u128::from(rate) / u128::from(dtmf.clock_rate))
+                as u32
+        } else {
+            dtmf.duration_ticks
+        };
+        let total = raw_duration.min(u32::from(u16::MAX)) as u16;
+        let step = (rate / 50).max(1).min(u32::from(u16::MAX)) as u16;
+        let mut packets = dtmf_pktzr.packetize_tone(
+            start_ts,
+            dtmf.event,
+            dtmf.volume_dbm0.min(63),
+            total.max(step),
+            step,
+        )?;
+        // RFC 4733 §2.5: DTMF shares the audio SSRC sequence space.
+        for packet in &mut packets {
+            packet.header.sequence_number = self.next_sequence;
+            self.next_sequence = self.next_sequence.wrapping_add(1);
+        }
+        Ok(Some(packets))
     }
 
     /// Reserves the next RTP sequence number on this track's SSRC so interleaved

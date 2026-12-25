@@ -60,13 +60,17 @@ pub enum SoapResponseBody {
     EmptyOk,
 }
 
+/// Parsed ONVIF SOAP 1.2 response envelope.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "onvif_soap_response")]
-#[wire_transient(declaration)]
-#[wire_transient(comment)]
-#[wire_transient(token)]
-#[wire_scope(envelope)]
-#[wire_scope(item)]
+#[wire(name = "onvif_soap_response", spec = media_standards::SOAP_1_2_PART1, syntax = "5")]
+#[wire_transient(declaration, doc = "XML declaration header.")]
+#[wire_transient(comment, doc = "XML comment node.")]
+#[wire_transient(token, doc = "XML markup or character data token.")]
+#[wire_scope(
+    envelope,
+    doc = "SOAP 1.2 envelope carrying an ONVIF response or fault."
+)]
+#[wire_scope(item, doc = "Repeated service or media profile response element.")]
 pub struct SoapResponseEnvelope {
     #[wire(skip)]
     pub body: SoapResponseBody,

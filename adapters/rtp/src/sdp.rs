@@ -174,6 +174,31 @@ impl RtpMediaParameters {
             None => media,
         }
     }
+
+    /// Build a transport-neutral RTP/AVP track description and advertise RFC 4733
+    /// `telephone-event/8000` on audio tracks when the payload type does not collide.
+    pub fn into_rtp_avp_media_with_dtmf(self) -> SdpMediaBuilder {
+        let is_audio = self.media_type == SDPMediaType::Audio;
+        let primary_pt = self.rtpmap.payload_type;
+        let mut media = self.into_rtp_avp_media();
+        let te_pt = rtp_formats::payload_types::rtp_payload_type::TELEPHONE_EVENT_AUDIO;
+        if is_audio && primary_pt != te_pt {
+            media = media
+                .media_format(te_pt.to_string())
+                .rtpmap(RtpMap {
+                    payload_type: te_pt,
+                    encoding_name: iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT.to_owned(),
+                    clock_rate: 8_000,
+                    encoding_params: None,
+                })
+                .fmtp(FormatParameters {
+                    fmt: te_pt,
+                    params: rtp_formats::codec::telephone_event::TelephoneEventFmtp::DEFAULT_DTMF
+                        .to_owned(),
+                });
+        }
+        media
+    }
 }
 
 /// Validated optional FEC payload associations declared in an SDP media section.

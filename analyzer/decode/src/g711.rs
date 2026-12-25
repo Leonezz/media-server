@@ -112,11 +112,19 @@ fn inspect_g711(
     focus: Option<InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<InspectView, FrameError> {
-    audio::inspect(session, unit, codec_id, focus, cancelled, |_, bytes, _| {
-        if unit.kind != units::G711_FRAME {
-            return Err(AudioIssue::InvalidUnit);
-        }
-        let report = G711Frame::inspect_bytes(bytes.clone());
-        Ok((report.tree, report.parsed.err().map(|e| e.to_string())))
-    })
+    audio::inspect(
+        session,
+        unit,
+        codec_id,
+        audio::MAX_PACKET_BYTES,
+        focus,
+        cancelled,
+        |_, bytes, _| {
+            if unit.kind != units::G711_FRAME {
+                return Err(AudioIssue::InvalidUnit);
+            }
+            let report = G711Frame::inspect_bytes(bytes.clone());
+            Ok((report.tree, report.parsed.err().map(|e| e.to_string())))
+        },
+    )
 }

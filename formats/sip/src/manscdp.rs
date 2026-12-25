@@ -25,13 +25,14 @@ pub struct CatalogItem {
     pub parent_id: Option<String>,
 }
 
+/// GB/T 28181 MANSCDP+XML control, query, notify, and response document.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "manscdp_message")]
-#[wire_transient(declaration)]
-#[wire_transient(comment)]
-#[wire_transient(token)]
-#[wire_scope(root)]
-#[wire_scope(item)]
+#[wire(name = "manscdp_message", spec = media_standards::GB_T_28181_2022, syntax = "Annex A.2")]
+#[wire_transient(declaration, doc = "XML declaration header.")]
+#[wire_transient(comment, doc = "XML comment node.")]
+#[wire_transient(token, doc = "XML markup or character data token.")]
+#[wire_scope(root, doc = "Top-level MANSCDP command element.")]
+#[wire_scope(item, doc = "Repeated catalog DeviceList Item element.")]
 pub enum ManscdpMessage {
     KeepaliveNotify {
         #[wire(skip)]

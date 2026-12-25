@@ -66,16 +66,23 @@ impl DtmfDigit {
     }
 }
 
-/// 4-byte RFC 4733 §2.3 `telephone-event` payload.
+/// 4-byte RFC 4733 `telephone-event` payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "dtmf_event_payload")]
-#[wire_scope(flags)]
-#[wire_transient(reserved)]
+#[wire(name = "dtmf_event_payload", spec = media_standards::RFC4733, syntax = "2.3")]
+#[wire_scope(
+    flags,
+    doc = "Packed end-of-event flag, reserved bit, and volume octet."
+)]
+#[wire_transient(reserved, doc = "Reserved bit that must be set to zero.")]
 pub struct DtmfEventPayload {
+    /// Eight-bit telephone event code identifying the digit or tone.
     pub event: u8,
+    /// End-of-event flag marking the final packets of a tone.
     pub end: bool,
+    /// Power level of the tone expressed as negative dBm0 (0..=63).
     #[wire(unit = "dBm0")]
     pub volume: u8,
+    /// Duration of the tone so far in RTP timestamp units.
     #[wire(unit = "ticks")]
     pub duration: u16,
 }
@@ -141,11 +148,12 @@ impl WireEncode for DtmfEventPayload {
     }
 }
 
-/// Validated `a=fmtp:<pt> 0-16,66,70` event-code list (RFC 4733 §2.4.1).
+/// Validated `a=fmtp` event-code list for `telephone-event`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "telephone_event_fmtp")]
-#[wire_transient(comma)]
+#[wire(name = "telephone_event_fmtp", spec = media_standards::RFC4733, syntax = "2.4.1")]
+#[wire_transient(comma, doc = "Comma separator between event code entries or ranges.")]
 pub struct TelephoneEventFmtp {
+    /// Supported inclusive telephone-event code ranges.
     pub ranges: Vec<(u8, u8)>,
 }
 
@@ -335,6 +343,11 @@ impl RtpDtmfPacketizer {
             payload_type,
             next_sequence: initial_sequence,
         }
+    }
+
+    #[inline]
+    pub const fn payload_type(&self) -> PayloadType {
+        self.payload_type
     }
 
     pub fn packetize_tone(

@@ -688,7 +688,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
             )
             .expect("unique PCMU provider")
         },
-        demuxed: demuxed::sample_audio,
+        demuxed: Some(demuxed::sample_audio),
         limit: |_| None,
         framing: None,
     },
@@ -712,7 +712,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
             )
             .expect("unique PCMA provider")
         },
-        demuxed: demuxed::sample_audio,
+        demuxed: Some(demuxed::sample_audio),
         limit: |_| None,
         framing: None,
     },
@@ -736,7 +736,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
             )
             .expect("unique G.722 provider")
         },
-        demuxed: demuxed::sample_audio,
+        demuxed: Some(demuxed::sample_audio),
         limit: |_| None,
         framing: None,
     },

@@ -342,6 +342,9 @@ pub enum SyntheticVideoChoice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SyntheticAudioChoice {
     Opus,
+    Pcmu,
+    Pcma,
+    G722,
     None,
 }
 
@@ -365,9 +368,9 @@ pub struct SyntheticArgs {
     #[arg(long = "video", value_enum, default_value_t = SyntheticVideoChoice::H264)]
     pub video: SyntheticVideoChoice,
 
-    /// Synthetic audio codec
-    #[arg(long = "audio", value_enum, default_value_t = SyntheticAudioChoice::Opus)]
-    pub audio: SyntheticAudioChoice,
+    /// Synthetic audio codec (defaults to `opus`, or `pcmu` when pushing to `gb28181`)
+    #[arg(long = "audio", value_enum)]
+    pub audio: Option<SyntheticAudioChoice>,
 
     /// Video dimensions (`WxH`)
     #[arg(long, value_parser = RedactedValue(parse_size), default_value = "640x360")]
@@ -394,7 +397,7 @@ impl Default for SyntheticArgs {
     fn default() -> Self {
         Self {
             video: SyntheticVideoChoice::H264,
-            audio: SyntheticAudioChoice::Opus,
+            audio: None,
             size: (640, 360),
             fps: 30,
             gop: 30,

@@ -12,6 +12,7 @@ crate-type = ["lib"]
 
 [dependencies]
 bytes = { workspace = true }
+media-standards = { workspace = true }
 percent-encoding = { workspace = true }
 sdp-formats = { workspace = true }
 thiserror = { workspace = true }

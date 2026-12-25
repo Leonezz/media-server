@@ -59,11 +59,19 @@ pub(super) fn inspect_unit(
     focus: Option<InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<InspectView, FrameError> {
-    audio::inspect(session, unit, G722_ID, focus, cancelled, |_, bytes, _| {
-        if unit.kind != units::G722_FRAME {
-            return Err(AudioIssue::InvalidUnit);
-        }
-        let report = G722Frame::inspect_bytes(bytes.clone());
-        Ok((report.tree, report.parsed.err().map(|e| e.to_string())))
-    })
+    audio::inspect(
+        session,
+        unit,
+        G722_ID,
+        audio::MAX_PACKET_BYTES,
+        focus,
+        cancelled,
+        |_, bytes, _| {
+            if unit.kind != units::G722_FRAME {
+                return Err(AudioIssue::InvalidUnit);
+            }
+            let report = G722Frame::inspect_bytes(bytes.clone());
+            Ok((report.tree, report.parsed.err().map(|e| e.to_string())))
+        },
+    )
 }

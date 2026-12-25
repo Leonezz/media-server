@@ -91,12 +91,14 @@ impl G722Config {
     }
 }
 
-/// One 8-bit ITU-T G.722 SB-ADPCM codeword (`ih`: 2-bit upper sub-band, `il`: 6-bit lower sub-band).
+/// One 8-bit ITU-T G.722 SB-ADPCM codeword.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "g722_codeword")]
-#[wire_scope(fields)]
+#[wire(name = "g722_codeword", spec = media_standards::G722_1988, syntax = "2")]
+#[wire_scope(fields, doc = "Packed 8-bit SB-ADPCM codeword bitfields.")]
 pub struct G722Codeword {
+    /// Two-bit upper sub-band quantized codeword.
     pub ih: u8,
+    /// Six-bit lower sub-band quantized codeword.
     pub il: u8,
 }
 
@@ -141,8 +143,9 @@ impl WireEncode for G722Codeword {
 
 /// Non-empty frame of G.722 SB-ADPCM codewords.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "g722_frame")]
+#[wire(name = "g722_frame", spec = media_standards::G722_1988, syntax = "2")]
 pub struct G722Frame {
+    /// Sequence of encoded 8-bit G.722 SB-ADPCM codeword octets.
     pub codewords: Bytes,
 }
 

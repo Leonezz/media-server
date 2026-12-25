@@ -134,16 +134,19 @@ pub fn playback() -> analyzer_playback::Playback {
             create: || Box::<OpusDecoder>::default(),
         },
         AudioProvider {
+            independent_substream: None,
             inspect_unit: Some(g711::inspect_pcmu),
             codec: G711_PCMU_ID,
             create: || Box::<G711PcmuDecoder>::default(),
         },
         AudioProvider {
+            independent_substream: None,
             inspect_unit: Some(g711::inspect_pcma),
             codec: G711_PCMA_ID,
             create: || Box::<G711PcmaDecoder>::default(),
         },
         AudioProvider {
+            independent_substream: None,
             inspect_unit: Some(g722::inspect_unit),
             codec: G722_ID,
             create: || Box::<G722Decoder>::default(),

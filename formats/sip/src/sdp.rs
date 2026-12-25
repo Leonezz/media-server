@@ -22,12 +22,15 @@ impl GbMediaTransport {
 
 /// GB/T 28181 session description focused on live Play/Push negotiation.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "gb28181_sdp")]
-#[wire_scope(line)]
-#[wire_transient(line_prefix)]
-#[wire_transient(line_value)]
-#[wire_transient(ssrc_y)]
-#[wire_transient(media_f)]
+#[wire(name = "gb28181_sdp", spec = media_standards::GB_T_28181_2022, syntax = "Annex F")]
+#[wire_scope(line, doc = "Single SDP description line.")]
+#[wire_transient(line_prefix, doc = "Single-character SDP field type prefix.")]
+#[wire_transient(line_value, doc = "Text value of an SDP description line.")]
+#[wire_transient(
+    ssrc_y,
+    doc = "Ten-digit GB/T 28181 y= synchronization source identifier."
+)]
+#[wire_transient(media_f, doc = "GB/T 28181 f= media format descriptor line.")]
 pub struct Gb28181Sdp {
     #[wire(skip)]
     pub session_name: String,

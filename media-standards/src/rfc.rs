@@ -66,6 +66,7 @@ rfcs! {
     (RFC2890, 2890, "2000-09", "Key and Sequence Number Extensions to GRE"),
     (RFC3175, 3175, "2001-09", "Aggregation of RSVP for IPv4 and IPv6 Reservations"),
     (RFC3209, 3209, "2001-12", "RSVP-TE: Extensions to RSVP for LSP Tunnels"),
+    (RFC3261, 3261, "2002-06", "SIP: Session Initiation Protocol"),
     (RFC3378, 3378, "2002-09", "EtherIP: Tunneling Ethernet Frames in IP Datagrams"),
     (RFC3389, 3389, "2002-10", "Real-time Transport Protocol (RTP) Payload for Comfort Noise (CN)"),
     (RFC3533, 3533, "2003-05", "The Ogg Encapsulation Format Version 0"),

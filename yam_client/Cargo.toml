@@ -32,6 +32,8 @@ url = { workspace = true }
 
 client-utils = { workspace = true }
 codec-common = { workspace = true }
+codec-g711 = { workspace = true }
+codec-g722 = { workspace = true }
 codec-h264 = { workspace = true }
 codec-opus = { workspace = true }
 flv-adapter = { workspace = true }
@@ -69,6 +71,7 @@ wire-codec = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["test-support"] }
 tracing-subscriber = { workspace = true }
 client-utils = { workspace = true, features = ["test-support"] }
+gb28181-server = { workspace = true }
 http-server = { workspace = true }
 moq-server = { workspace = true }
 mp4-formats = { workspace = true }
@@ -76,6 +79,7 @@ observability = { workspace = true }
 rtmp-server = { workspace = true }
 rtsp-server = { workspace = true }
 server-utils = { workspace = true }
+sip-formats = { workspace = true }
 stream-center = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 turn-server = { workspace = true }

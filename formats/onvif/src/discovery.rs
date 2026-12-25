@@ -19,13 +19,17 @@ pub struct ProbeMatch {
     pub xaddrs: Vec<String>,
 }
 
+/// Parsed WS-Discovery `ProbeMatches` SOAP envelope.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "onvif_probe_matches")]
-#[wire_transient(declaration)]
-#[wire_transient(comment)]
-#[wire_transient(token)]
-#[wire_scope(envelope)]
-#[wire_scope(probe_match)]
+#[wire(name = "onvif_probe_matches", spec = media_standards::WS_DISCOVERY_1_1, syntax = "5.3")]
+#[wire_transient(declaration, doc = "XML declaration header.")]
+#[wire_transient(comment, doc = "XML comment node.")]
+#[wire_transient(token, doc = "XML markup or character data token.")]
+#[wire_scope(
+    envelope,
+    doc = "SOAP 1.2 envelope enclosing WS-Discovery ProbeMatches."
+)]
+#[wire_scope(probe_match, doc = "Individual WS-Discovery ProbeMatch entry.")]
 pub struct ProbeMatchesDocument {
     #[wire(skip)]
     pub relates_to: Option<String>,

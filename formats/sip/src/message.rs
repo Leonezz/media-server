@@ -77,11 +77,11 @@ impl SipHeader {
 
 /// Parsed SIP `Via` header (first/top hop).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sip_via")]
-#[wire_transient(transport)]
-#[wire_transient(host)]
-#[wire_transient(port)]
-#[wire_transient(param)]
+#[wire(name = "sip_via", spec = media_standards::RFC3261, syntax = "20.42")]
+#[wire_transient(transport, doc = "Transport token such as UDP or TCP.")]
+#[wire_transient(host, doc = "Sent-by host name or IP literal.")]
+#[wire_transient(port, doc = "Optional sent-by port number.")]
+#[wire_transient(param, doc = "Semicolon-delimited Via header parameter.")]
 pub struct SipVia {
     #[wire(skip)]
     pub transport: String,
@@ -200,12 +200,12 @@ fn split_sent_by(raw: &str) -> SipFormatResult<(&str, Option<&str>)> {
     Ok((raw, None))
 }
 
-/// Parsed `From` / `To` / `Contact` address header with optional `tag`.
+/// Parsed `From`, `To`, or `Contact` address header with optional `tag`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sip_address")]
-#[wire_transient(display_name)]
-#[wire_transient(uri)]
-#[wire_transient(tag)]
+#[wire(name = "sip_address", spec = media_standards::RFC3261, syntax = "20.20")]
+#[wire_transient(display_name, doc = "Optional human-readable display name.")]
+#[wire_transient(uri, doc = "SIP or SIPS address URI.")]
+#[wire_transient(tag, doc = "Optional dialog tag header parameter.")]
 pub struct SipAddress {
     #[wire(skip)]
     pub display_name: Option<String>,
@@ -272,9 +272,11 @@ impl TextInspect for SipAddress {
 
 /// Parsed `CSeq` header (`<num> <METHOD>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "sip_cseq")]
+#[wire(name = "sip_cseq", spec = media_standards::RFC3261, syntax = "20.16")]
 pub struct SipCSeq {
+    /// Unsigned 32-bit command sequence number.
     pub number: u32,
+    /// SIP request method token associated with this sequence number.
     pub method: SipMethod,
 }
 
@@ -319,12 +321,11 @@ impl fmt::Display for SipCSeq {
     }
 }
 
-/// Parsed `Authorization` / `WWW-Authenticate` parameters (Digest and GB 35114 Capability/Bidirectional).
-/// Secret fields (`nonce`, `response`, `cnonce`, `opaque`, `signature`) are redacted in `Debug`.
+/// Parsed `Authorization` / `WWW-Authenticate` parameters.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sip_auth_header")]
-#[wire_transient(scheme)]
-#[wire_transient(param)]
+#[wire(name = "sip_auth_header", spec = media_standards::RFC3261, syntax = "20.7")]
+#[wire_transient(scheme, doc = "Authentication scheme name such as Digest.")]
+#[wire_transient(param, doc = "Authentication challenge or credential parameter.")]
 pub struct SipAuthHeader {
     #[wire(skip)]
     pub scheme: String,
@@ -520,13 +521,14 @@ impl fmt::Debug for SipStartLine {
     }
 }
 
+/// Parsed SIP request or response message.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sip_message")]
-#[wire_transient(start_line)]
-#[wire_scope(header)]
-#[wire_transient(header_name)]
-#[wire_transient(header_value)]
-#[wire_transient(body)]
+#[wire(name = "sip_message", spec = media_standards::RFC3261, syntax = "7")]
+#[wire_transient(start_line, doc = "SIP request line or response status line.")]
+#[wire_scope(header, doc = "Single SIP header line.")]
+#[wire_transient(header_name, doc = "Case-insensitive SIP header field name.")]
+#[wire_transient(header_value, doc = "SIP header field value.")]
+#[wire_transient(body, doc = "Raw SIP message body payload.")]
 pub struct SipMessage {
     #[wire(skip)]
     pub start_line: SipStartLine,

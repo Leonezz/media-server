@@ -3,7 +3,7 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cli::{GlobalOpts, PushArgs, PushSourceKind},
+    cli::{GlobalOpts, PushArgs, PushSourceKind, SyntheticAudioChoice},
     commands::with_ctrl_c,
     errors::{ClientError, ClientResult},
     pipeline::{
@@ -19,7 +19,7 @@ use crate::{
         },
         validate_timeout,
     },
-    target::{Direction, PreparedTarget},
+    target::{Direction, Endpoint, PreparedTarget},
 };
 
 pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<PipelineReport> {
@@ -43,7 +43,11 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
 
     let source = match args.source {
         PushSourceKind::Synthetic => {
-            spawn_synthetic_source(args.synthetic.clone(), cancel.clone())?
+            let mut synthetic = args.synthetic.clone();
+            if synthetic.audio.is_none() && matches!(target.endpoint, Endpoint::Gb28181(_)) {
+                synthetic.audio = Some(SyntheticAudioChoice::Pcmu);
+            }
+            spawn_synthetic_source(synthetic, cancel.clone())?
         }
         PushSourceKind::Flv => {
             let input = args.input.clone().ok_or_else(|| {

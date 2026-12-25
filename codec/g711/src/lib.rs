@@ -218,13 +218,16 @@ pub fn decode_g711_frame(law: G711Law, input: &[u8], out: &mut Vec<i16>) {
     }
 }
 
-/// Wire layout of one G.711 logarithmic PCM codeword (`sign`, `chord`, `step`).
+/// Wire layout of one G.711 logarithmic PCM codeword.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "g711_sample")]
-#[wire_scope(fields)]
+#[wire(name = "g711_sample", spec = media_standards::G711_1988, syntax = "2")]
+#[wire_scope(fields, doc = "Packed 8-bit logarithmic PCM codeword bitfields.")]
 pub struct G711SampleByte {
+    /// Sign bit indicating positive or negative polarity.
     pub sign: u8,
+    /// Three-bit segment (chord) index.
     pub chord: u8,
+    /// Four-bit quantization step within the segment.
     pub step: u8,
 }
 
@@ -270,8 +273,9 @@ impl WireEncode for G711SampleByte {
 
 /// Non-empty frame of G.711 coded sample bytes.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "g711_frame")]
+#[wire(name = "g711_frame", spec = media_standards::G711_1988, syntax = "2")]
 pub struct G711Frame {
+    /// Sequence of encoded 8-bit G.711 logarithmic PCM sample octets.
     pub samples: Bytes,
 }
 

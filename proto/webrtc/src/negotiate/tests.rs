@@ -1888,7 +1888,7 @@ fn whep_negotiates_pcmu_pcma_and_g722_without_opus_fmtp_and_accepts_static_pts()
         assert_eq!(cli.audio.as_ref().unwrap().payload_type, pt);
 
         // 2. WHEP server offer -> client answer (including static PT without a=rtpmap).
-        let srv_offer = generate_whep_offer(WhepOfferParams {
+        let srv_offer = generate_whep_offer(ServerDescriptionParams {
             local_ufrag: "srvOff",
             local_pwd: "srvOffPassword1234567890",
             cert_fingerprint: "11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF:11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF",

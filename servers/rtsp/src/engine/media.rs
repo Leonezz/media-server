@@ -184,12 +184,20 @@ impl RtspTrackState {
             }
             TrackCodecPipeline::Record(Box::new(ingest))
         } else {
-            TrackCodecPipeline::Play(RtpEgressTrackEngine::from_sdp(
+            let mut egress = RtpEgressTrackEngine::from_sdp(
                 local_ssrc,
                 &plan.rtpmap,
                 fmtp.as_ref(),
                 mtu,
-            )?)
+            )?;
+            if matches!(plan.media_sdp.media_line.media_type, SDPMediaType::Audio)
+                && let Some((te_pt, te_rate)) =
+                    rtp_adapter::sdp::RtpTrackSpec::find_telephone_event(&plan.media_sdp)
+                && te_pt != plan.rtpmap.payload_type
+            {
+                egress = egress.with_telephone_event_pt(te_pt, te_rate)?;
+            }
+            TrackCodecPipeline::Play(egress)
         };
 
         let clock_rate = match &pipeline {
@@ -449,6 +457,42 @@ impl RtspServerEngine {
         }
 
         self.reserve_output(frame.retained_bytes(), false)?;
+        if let MediaFrame::Metadata {
+            timestamp_nano,
+            metadata,
+        } = &frame
+            && let Some(dtmf) = metadata.dtmf
+        {
+            for idx in 0..self.tracks.len() {
+                if self.tracks[idx].is_record()
+                    || !matches!(self.tracks[idx].media_type, SDPMediaType::Audio)
+                {
+                    continue;
+                }
+                let packets = match &mut self.tracks[idx].pipeline {
+                    TrackCodecPipeline::Play(egress) => {
+                        egress.packetize_dtmf(dtmf, *timestamp_nano)?
+                    }
+                    TrackCodecPipeline::Record(_) => None,
+                };
+                if let Some(packets) = packets {
+                    for pkt in packets {
+                        let raw = pkt.encode_to_bytes()?;
+                        self.enqueue_track_packet(
+                            idx,
+                            now,
+                            raw,
+                            Completion::Rtp {
+                                packet: pkt,
+                                frame_end: None,
+                                failed: Arc::default(),
+                            },
+                        )?;
+                    }
+                }
+            }
+            return Ok(());
+        }
         let is_video = frame.is_video();
         let is_audio = frame.is_audio();
         let ingested_at = frame.ingested_at();

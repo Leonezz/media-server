@@ -199,98 +199,115 @@ fn append_emitted_frames(
     let mut audio_cursor = 0usize;
     let mut consumed_audio = false;
     for frame in frames {
-        let (is_video, codec, kind, pts_ns, dts_ns, len, is_config) = match &frame {
-            media_core::MediaFrame::VideoConfig {
-                timestamp_nano,
-                config,
-                ..
-            } => {
-                let codec = match config.as_ref() {
-                    codec_common::video::VideoConfig::Hevc(_) => crate::codecs::HEVC,
-                    _ => crate::codecs::AVC,
-                };
-                (
-                    true,
-                    codec,
-                    FrameKind::Config,
-                    *timestamp_nano,
-                    *timestamp_nano,
-                    0,
-                    true,
-                )
-            }
-            media_core::MediaFrame::Video {
-                frame_info,
-                payload,
-            } => {
-                let codec = match payload {
-                    codec_common::video::VideoFrameUnit::Hevc { .. } => crate::codecs::HEVC,
-                    _ => crate::codecs::AVC,
-                };
-                let kind = if matches!(frame_info.frame_type, codec_common::FrameType::KeyFrame) {
-                    FrameKind::VideoKey
-                } else {
-                    FrameKind::VideoDelta
-                };
-                (
-                    true,
-                    codec,
-                    kind,
-                    frame_info.timestamp.pts(),
-                    frame_info.timestamp.dts(),
-                    payload.bytes_cnt(4),
-                    false,
-                )
-            }
-            media_core::MediaFrame::AudioConfig {
-                timestamp_nano,
-                config,
-                ..
-            } => {
-                let codec = match config.as_ref() {
-                    codec_common::audio::AudioConfig::G711(c) => match c.law() {
-                        codec_common::audio::G711Law::ALaw => crate::codecs::G711_PCMA,
-                        codec_common::audio::G711Law::MuLaw => crate::codecs::G711_PCMU,
-                    },
-                    codec_common::audio::AudioConfig::G722(_) => crate::codecs::G722,
-                    _ => crate::codecs::AAC,
-                };
-                (
-                    false,
-                    codec,
-                    FrameKind::Config,
-                    *timestamp_nano,
-                    *timestamp_nano,
-                    0,
-                    true,
-                )
-            }
-            media_core::MediaFrame::Audio {
-                frame_info,
-                payload,
-            } => {
-                let codec = match frame_info.codec_id {
-                    codec_common::audio::AudioCodecCommon::G711ALawLogarithmicPCM => {
-                        crate::codecs::G711_PCMA
-                    }
-                    codec_common::audio::AudioCodecCommon::G711MULawLogarithmicPCM => {
-                        crate::codecs::G711_PCMU
-                    }
-                    codec_common::audio::AudioCodecCommon::G722 => crate::codecs::G722,
-                    _ => crate::codecs::AAC,
-                };
-                (
-                    false,
-                    codec,
-                    FrameKind::Audio,
-                    frame_info.timestamp_nano,
-                    frame_info.timestamp_nano,
-                    payload.len(),
-                    false,
-                )
-            }
-            media_core::MediaFrame::Metadata { .. } => continue,
-        };
+        let (is_video, codec, kind, pts_ns, dts_ns, len, is_config, video_dims, audio_meta) =
+            match &frame {
+                media_core::MediaFrame::VideoConfig {
+                    timestamp_nano,
+                    config,
+                    ..
+                } => {
+                    let codec = match config.as_ref() {
+                        codec_common::video::VideoConfig::Hevc(_) => crate::codecs::HEVC,
+                        _ => crate::codecs::AVC,
+                    };
+                    (
+                        true,
+                        codec,
+                        FrameKind::Config,
+                        *timestamp_nano,
+                        *timestamp_nano,
+                        0,
+                        true,
+                        config.dimensions(),
+                        None,
+                    )
+                }
+                media_core::MediaFrame::Video {
+                    frame_info,
+                    payload,
+                } => {
+                    let codec = match payload {
+                        codec_common::video::VideoFrameUnit::Hevc { .. } => crate::codecs::HEVC,
+                        _ => crate::codecs::AVC,
+                    };
+                    let kind = if matches!(frame_info.frame_type, codec_common::FrameType::KeyFrame)
+                    {
+                        FrameKind::VideoKey
+                    } else {
+                        FrameKind::VideoDelta
+                    };
+                    (
+                        true,
+                        codec,
+                        kind,
+                        frame_info.timestamp.pts(),
+                        frame_info.timestamp.dts(),
+                        payload.bytes_cnt(4),
+                        false,
+                        None,
+                        None,
+                    )
+                }
+                media_core::MediaFrame::AudioConfig {
+                    timestamp_nano,
+                    audio_format,
+                    config,
+                    ..
+                } => {
+                    let codec = match config.as_ref() {
+                        codec_common::audio::AudioConfig::G711(c) => match c.law() {
+                            codec_common::audio::G711Law::ALaw => crate::codecs::G711_PCMA,
+                            codec_common::audio::G711Law::MuLaw => crate::codecs::G711_PCMU,
+                        },
+                        codec_common::audio::AudioConfig::G722(_) => crate::codecs::G722,
+                        _ => crate::codecs::AAC,
+                    };
+                    (
+                        false,
+                        codec,
+                        FrameKind::Config,
+                        *timestamp_nano,
+                        *timestamp_nano,
+                        0,
+                        true,
+                        None,
+                        Some((
+                            audio_format.sample_rate.as_hz(),
+                            u16::from(audio_format.channels.count()),
+                        )),
+                    )
+                }
+                media_core::MediaFrame::Audio {
+                    frame_info,
+                    payload,
+                } => {
+                    let codec = match frame_info.codec_id {
+                        codec_common::audio::AudioCodecCommon::G711ALawLogarithmicPCM => {
+                            crate::codecs::G711_PCMA
+                        }
+                        codec_common::audio::AudioCodecCommon::G711MULawLogarithmicPCM => {
+                            crate::codecs::G711_PCMU
+                        }
+                        codec_common::audio::AudioCodecCommon::G722 => crate::codecs::G722,
+                        _ => crate::codecs::AAC,
+                    };
+                    (
+                        false,
+                        codec,
+                        FrameKind::Audio,
+                        frame_info.timestamp_nano,
+                        frame_info.timestamp_nano,
+                        payload.len(),
+                        false,
+                        None,
+                        Some((
+                            frame_info.format.sample_rate.as_hz(),
+                            u16::from(frame_info.format.channels.count()),
+                        )),
+                    )
+                }
+                media_core::MediaFrame::Metadata { .. } => continue,
+            };
         let track_id = if is_video {
             *video_track.get_or_insert_with(|| {
                 let id = TrackId(draft.tracks.len() as u32);
@@ -332,6 +349,20 @@ fn append_emitted_frames(
                 id
             })
         };
+        let track = &mut draft.tracks[track_id.0 as usize];
+        if let Some((width, height)) = video_dims {
+            track.width = Some(width);
+            track.height = Some(height);
+        }
+        if let Some((sample_rate, channels)) = audio_meta {
+            if is_config {
+                track.sample_rate = Some(sample_rate);
+                track.channels = Some(channels);
+            } else {
+                track.sample_rate.get_or_insert(sample_rate);
+                track.channels.get_or_insert(channels);
+            }
+        }
 
         let frame_id = FrameId(*next_frame_id);
         *next_frame_id = next_frame_id.saturating_add(1);
@@ -543,6 +574,9 @@ mod tests {
         let sub = &draft.sub_units[audio_frame.sub_units[0].0 as usize];
         assert_eq!(sub.kind, crate::units::G711_FRAME);
         assert_eq!(sub.byte_range, audio_frame.payload_range);
+        let audio_track = &draft.tracks[audio_frame.track_id.0 as usize];
+        assert_eq!(audio_track.sample_rate, Some(8_000));
+        assert_eq!(audio_track.channels, Some(1));
 
         // Corrupt trailing bytes must return an error instead of silently swallowing.
         let mut corrupt = source.as_slice().to_vec();
@@ -550,5 +584,107 @@ mod tests {
         assert!(
             ingest_mpegps(&ByteSource::from_bytes("corrupt.ps", Bytes::from(corrupt))).is_err()
         );
+    }
+
+    #[test]
+    fn ingest_mpegps_populates_video_and_audio_track_metadata() {
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            audio::{
+                AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, G711Config,
+                SampleFormat, SampleRate,
+            },
+            video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+        };
+        use codec_h264::{
+            avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+            nalu::NalUnit,
+            pps::Pps,
+            sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+        };
+        use mpegps_adapter::MpegPsMuxer;
+
+        let sps_nalu = NalUnit::decode_exact(Bytes::from_static(&[
+            0x67, 0x64, 0x00, 0x0a, 0xac, 0xd9, 0x44, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00,
+            0x04, 0x00, 0x00, 0x03, 0x00, 0x28, 0x3c, 0x48, 0x96, 0x58,
+        ]))
+        .unwrap();
+        let pps_nalu =
+            NalUnit::decode_exact(Bytes::from_static(&[0x68, 0xcb, 0x83, 0xcb, 0x20])).unwrap();
+        let idr_nalu =
+            NalUnit::decode_exact(Bytes::from_static(&[0x65, 0x88, 0x84, 0x00, 0x10])).unwrap();
+        let sps = Sps::try_from(&sps_nalu).unwrap();
+        let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
+        let vcfg =
+            VideoConfig::from(AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap());
+        let expected_dims = vcfg.dimensions().expect("SPS dimensions");
+
+        let mut muxer = MpegPsMuxer::new();
+        let mut ps = Vec::new();
+        ps.extend_from_slice(
+            &muxer
+                .mux_frame(&media_core::MediaFrame::VideoConfig {
+                    timestamp_nano: 0,
+                    config: Box::new(vcfg),
+                    layer_id: None,
+                })
+                .unwrap(),
+        );
+        ps.extend_from_slice(
+            &muxer
+                .mux_frame(
+                    &media_core::MediaFrame::audio_config(0, AudioConfig::G711(G711Config::pcma()))
+                        .unwrap(),
+                )
+                .unwrap(),
+        );
+        ps.extend_from_slice(
+            &muxer
+                .mux_frame(&media_core::MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::AVC,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_nano(0),
+                    ),
+                    payload: VideoFrameUnit::H264 {
+                        nal_units: vec![idr_nalu],
+                    },
+                })
+                .unwrap(),
+        );
+        ps.extend_from_slice(
+            &muxer
+                .mux_frame(&media_core::MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::G711ALawLogarithmicPCM,
+                        FrameType::CodedFrames,
+                        SampleRate::Hz8000,
+                        SampleFormat::S16,
+                        ChannelLayout::Mono,
+                        0,
+                    ),
+                    payload: Bytes::from(vec![0xD5u8; 160]),
+                })
+                .unwrap(),
+        );
+
+        let source = ByteSource::from_bytes("meta.ps", Bytes::from(ps));
+        let draft = ingest_mpegps(&source).unwrap();
+        let video_track = draft
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Video)
+            .expect("video track");
+        assert_eq!(
+            (video_track.width, video_track.height),
+            (Some(expected_dims.0), Some(expected_dims.1))
+        );
+        let audio_track = draft
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Audio)
+            .expect("audio track");
+        assert_eq!(audio_track.sample_rate, Some(8_000));
+        assert_eq!(audio_track.channels, Some(1));
     }
 }

@@ -544,7 +544,8 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
         let _ = tokio::time::timeout(Duration::from_secs(2), push_task).await;
     }
 
-    // Verify RFC 4733 telephone-event DTMF flows end-to-end across WebRTC WHIP -> StreamCenter -> WHEP.
+    // Verify RFC 4733 telephone-event DTMF flows end-to-end across WebRTC WHIP -> StreamCenter ->
+    // both direct subscriber and RTSP Play -> rtsp-client.
     let (whip_tx, whip_rx) = mpsc::channel(32);
     let whip_url = format!("http://127.0.0.1:{http_port}/webrtc/v1/whip/voip/dtmf");
     let whip_task = tokio::spawn(async move {
@@ -590,7 +591,7 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
     .await
     .expect("DTMF WHIP stream should publish");
     // Keep sending live audio until the server receives the first SRTP audio frame (DTLS ready),
-    // then emit RFC 4733 DTMF digit 5 metadata and assert it arrives via StreamCenter.
+    // then emit RFC 4733 DTMF digit 5 metadata and assert it arrives via StreamCenter and RTSP Play.
     let dtmf_feed_stop = CancellationToken::new();
     let dtmf_feed_stop_c = dtmf_feed_stop.clone();
     let dtmf_audio_tx = whip_tx.clone();
@@ -629,6 +630,30 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
     })
     .await
     .expect("first WHIP audio frame must arrive before sending DTMF");
+
+    let (mut rtsp_dtmf_sink, mut rtsp_dtmf_rx) = frame_channel(32);
+    let rtsp_dtmf_url = format!("rtsp://127.0.0.1:{rtsp_port}/voip/dtmf");
+    let rtsp_dtmf_pull = tokio::spawn(async move {
+        if let Err(e) = RtspClient::default()
+            .pull(&rtsp_dtmf_url, &mut rtsp_dtmf_sink, None)
+            .await
+        {
+            eprintln!("DTMF RTSP pull error: {e}");
+        }
+    });
+    // Wait until RTSP Play is actively receiving audio so DTMF is not sent before PLAY setup completes.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match rtsp_dtmf_rx.recv().await {
+                Ok(seq) if matches!(seq.frame, MediaFrame::Audio { .. }) => break,
+                Ok(_) => {}
+                Err(e) => panic!("RTSP DTMF pull closed before audio: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("RTSP Play must receive audio before sending DTMF");
+
     whip_tx
         .send(MediaFrame::Metadata {
             timestamp_nano: 300_000_000,
@@ -666,6 +691,29 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
         got_dtmf,
         "expected end-to-end DTMF digit 5 metadata on WHIP ingest"
     );
+    let got_rtsp_dtmf = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match rtsp_dtmf_rx.recv().await {
+                Ok(seq) => {
+                    if let MediaFrame::Metadata { metadata, .. } = seq.frame
+                        && metadata
+                            .dtmf
+                            .is_some_and(|d| d.event == DtmfDigit::D5.code() && d.end)
+                    {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        got_rtsp_dtmf,
+        "expected end-to-end DTMF digit 5 metadata over RTSP Play -> rtsp-client"
+    );
+    rtsp_dtmf_pull.abort();
     dtmf_feed_stop.cancel();
     let _ = dtmf_feed.await;
     sub_dtmf.close().await.unwrap();

@@ -526,7 +526,9 @@ impl<'a> PreparedClientOffer<'a> {
                 SDPMediaType::Video => {
                     offered_video |= match_first_video_in_media(payloads).is_some()
                 }
-                SDPMediaType::Audio => offered_audio |= match_opus(payloads).is_some(),
+                SDPMediaType::Audio => {
+                    offered_audio |= match_audio_codec(media, payloads, None).is_some()
+                }
                 _ => {}
             }
         }
