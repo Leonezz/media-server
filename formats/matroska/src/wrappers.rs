@@ -7,15 +7,48 @@ use wire_codec::{ByteCursor, WireSchema};
 use crate::{MatroskaError as Error, Result, fields::*};
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::RFC9559, syntax = "5.1.4.1.31")]
 #[wire(name = "matroska_content_encoding")]
-#[wire_transient(content_encoding_order)]
-#[wire_transient(content_encoding_scope)]
-#[wire_transient(content_encoding_type)]
-#[wire_transient(content_comp_algo)]
-#[wire_transient(content_comp_settings)]
-#[wire_transient(content_enc_algo)]
-#[wire_transient(content_enc_key_id)]
-#[wire_transient(aes_settings_cipher_mode)]
+#[wire_transient(
+    content_encoding_order,
+    semantics = "5.1.4.1.31.2",
+    doc = "Position in the encoding chain, undone in descending order during decoding."
+)]
+#[wire_transient(
+    content_encoding_scope,
+    semantics = "5.1.4.1.31.3",
+    doc = "Bit mask specifying whether the encoding covers frame data, codec initialization data or another encoding."
+)]
+#[wire_transient(
+    content_encoding_type,
+    semantics = "5.1.4.1.31.4",
+    doc = "Selects compression or encryption for this transformation."
+)]
+#[wire_transient(
+    content_comp_algo,
+    semantics = "5.1.4.1.31.6",
+    doc = "Compression method applied to the selected data."
+)]
+#[wire_transient(
+    content_comp_settings,
+    semantics = "5.1.4.1.31.7",
+    doc = "Method-specific compression parameters, including stripped header bytes when applicable."
+)]
+#[wire_transient(
+    content_enc_algo,
+    semantics = "5.1.4.1.31.9",
+    doc = "Encryption algorithm used for the selected data."
+)]
+#[wire_transient(
+    content_enc_key_id,
+    semantics = "5.1.4.1.31.10",
+    doc = "Opaque identifier of the key associated with this encryption."
+)]
+#[wire_transient(
+    aes_settings_cipher_mode,
+    semantics = "5.1.4.1.31.12",
+    doc = "Block cipher mode used for AES encryption."
+)]
 struct Encoding;
 
 pub(super) fn encodings(c: &mut impl ByteCursor, max: u8) -> Result<()> {
@@ -93,9 +126,18 @@ pub struct Addition {
 }
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::RFC9559, syntax = "5.1.3.5.2.1")]
 #[wire(name = "matroska_block_more")]
-#[wire_transient(block_add_id)]
-#[wire_transient(block_additional)]
+#[wire_transient(
+    block_add_id,
+    semantics = "5.1.3.5.2.3",
+    doc = "Identifies the mapping that defines the interpretation of the additional block data."
+)]
+#[wire_transient(
+    block_additional,
+    semantics = "5.1.3.5.2.2",
+    doc = "Supplementary bytes associated with the block and identified by BlockAddID."
+)]
 struct More;
 
 pub(super) fn additions(c: &mut impl ByteCursor, max: u8, offset: usize) -> Result<Vec<Addition>> {

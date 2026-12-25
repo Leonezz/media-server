@@ -196,28 +196,121 @@ impl fmt::Debug for Connection {
     }
 }
 
+/// RTSP `Transport` header supporting both RTSP 1.0 and RTSP 2.0 parameters.
 #[derive(Debug, Default, Clone, wire_codec::WireSchema)]
-#[wire(name = "rtsp_transport_header")]
+#[wire(
+    name = "rtsp_transport_header",
+    spec = media_standards::RFC7826,
+    syntax = "18.54",
+    reference(spec = media_standards::RFC2326, clause = "12.39", role = syntax)
+)]
 pub struct TransportHeader {
+    /// Transport protocol, profile, and lower-layer transport (e.g. RTP/AVP/UDP or RTP/AVP/TCP).
     pub profile: Option<TransportProtocol>,
+    /// Delivery transmission mode (`unicast` or `multicast`).
     pub cast: Option<TransportCast>,
+    /// Interleaved binary channel number or range (`ch1[-ch2]`, 0..=255) for TCP multiplexing.
+    #[wire(
+        semantics = "14",
+        reference(spec = media_standards::RFC2326, clause = "10.12", role = semantics)
+    )]
     pub interleaved: Option<(u8, u8)>,
+    /// Multicast IP Time-To-Live hop count limit (0..=255).
+    #[wire(unit = "hops")]
     pub ttl: Option<u8>,
+    /// Number of multicast transport layers (0..=255).
     pub layers: Option<u8>,
-    #[wire(rename = "ssrc")]
+    /// RTP Synchronization Source (SSRC) 32-bit hexadecimal identifier(s).
+    #[wire(
+        rename = "ssrc",
+        reference(spec = media_standards::RFC3550, clause = "5.1", role = semantics)
+    )]
     pub ssrc_list: Vec<u32>,
+    /// Permitted stream operation mode(s) (`PLAY` in RTSP 1.0/2.0; `RECORD` in RTSP 1.0).
     pub mode: Vec<TransportMode>,
+    /// Destination address/port specification(s) for media delivery.
+    #[wire(
+        direct_only,
+        spec = media_standards::RFC7826,
+        syntax = "18.54",
+        note = "RTSP 2.0 parameter replacing RTSP 1.0 destination, client_port, and port."
+    )]
     pub dest_addr: Vec<Addr>,
+    /// Source address/port specification(s) for media delivery.
+    #[wire(
+        direct_only,
+        spec = media_standards::RFC7826,
+        syntax = "18.54",
+        note = "RTSP 2.0 parameter replacing RTSP 1.0 source and server_port."
+    )]
     pub src_addr: Vec<Addr>,
+    /// Connection-oriented transport setup role (`active`, `passive`, or `actpass`).
+    #[wire(
+        direct_only,
+        spec = media_standards::RFC7826,
+        syntax = "18.54",
+        reference(spec = media_standards::RFC4145, clause = "4", role = semantics)
+    )]
     pub setup: Option<Setup>,
+    /// Connection-oriented transport reuse policy (`new` or `existing`).
+    #[wire(
+        direct_only,
+        spec = media_standards::RFC7826,
+        syntax = "18.54",
+        reference(spec = media_standards::RFC4145, clause = "4", role = semantics)
+    )]
     pub connection: Option<Connection>,
+    /// Signals multiplexing of RTP and RTCP packets on a single port (`RTCP-mux`).
+    #[wire(
+        direct_only,
+        spec = media_standards::RFC7826,
+        syntax = "18.54",
+        reference(spec = media_standards::RFC5761, role = semantics)
+    )]
     pub rtcp_mux: bool,
+    /// Base64-encoded Multimedia Internet KEYing (MIKEY) parameter for SRTP key management.
+    #[wire(direct_only, spec = media_standards::RFC7826, syntax = "18.54")]
     pub mikey: Option<String>,
 
+    /// Client unicast RTP/RTCP port or port range.
+    #[wire(
+        direct_only,
+        spec = media_standards::RFC2326,
+        syntax = "12.39",
+        note = "RTSP 1.0 parameter; replaced by dest_addr/src_addr in RTSP 2.0."
+    )]
     pub client_port: Option<(u16, u16)>,
+    /// Server unicast RTP/RTCP port or port range.
+    #[wire(
+        direct_only,
+        spec = media_standards::RFC2326,
+        syntax = "12.39",
+        note = "RTSP 1.0 parameter; replaced by src_addr/dest_addr in RTSP 2.0."
+    )]
     pub server_port: Option<(u16, u16)>,
+    /// Multicast RTP/RTCP port or port range.
+    #[wire(
+        direct_only,
+        spec = media_standards::RFC2326,
+        syntax = "12.39",
+        note = "RTSP 1.0 multicast parameter; replaced by dest_addr in RTSP 2.0."
+    )]
     pub port: Option<(u16, u16)>,
+    /// Requests appending recorded data to an existing resource when `mode=RECORD`.
+    #[wire(
+        direct_only,
+        spec = media_standards::RFC2326,
+        syntax = "12.39",
+        note = "RTSP 1.0 parameter valid only with mode=RECORD."
+    )]
     pub append: bool,
+    /// Destination host address for media stream delivery.
+    #[wire(
+        direct_only,
+        spec = media_standards::RFC2326,
+        syntax = "12.39",
+        note = "RTSP 1.0 parameter; replaced by dest_addr in RTSP 2.0."
+    )]
     pub destination: Option<String>,
 }
 
@@ -566,5 +659,81 @@ mod tests {
         assert_eq!(th.ssrc_list, vec![0xDEAD_BEEF]);
         assert!(matches!(th.mode.first(), Some(TransportMode::Record)));
         assert!(th.to_string().contains("ssrc=DEADBEEF"));
+    }
+
+    #[test]
+    fn transport_header_distinguishes_rtsp_1_0_and_2_0_parameter_sources() {
+        use wire_codec::{RefOrigin, TextInspect};
+
+        let v1 = "RTP/AVP;unicast;destination=192.0.2.1;client_port=5000-5001;server_port=6000-6001;port=7000-7001;ttl=16;append;mode=\"RECORD\"";
+        let v1_report = TransportHeader::inspect_text(v1);
+        assert!(v1_report.parsed.is_ok());
+        for field in [
+            "destination",
+            "client_port",
+            "server_port",
+            "port",
+            "append",
+        ] {
+            let node = v1_report.tree.find_by_path(field).unwrap();
+            let cites: Vec<_> = node.semantics().refs().map(|r| r.citation()).collect();
+            assert_eq!(cites, ["RFC 2326 §12.39"], "{field}");
+            assert_eq!(
+                node.semantics().sources().next().unwrap().0,
+                RefOrigin::Field,
+                "{field}"
+            );
+        }
+        assert_eq!(
+            v1_report.tree.find_by_path("ttl").unwrap().desc.unit,
+            Some("hops")
+        );
+
+        let v2 = "RTP/AVP/TCP;unicast;interleaved=0-1;dest_addr=192.0.2.53:4588;src_addr=198.51.100.241:6256;setup=active;connection=new;RTCP-mux;MIKEY=AQID;ssrc=DEADBEEF";
+        let v2_report = TransportHeader::inspect_text(v2);
+        assert!(v2_report.parsed.is_ok());
+        for field in ["dest_addr", "src_addr", "mikey"] {
+            let node = v2_report.tree.find_by_path(field).unwrap();
+            let cites: Vec<_> = node.semantics().refs().map(|r| r.citation()).collect();
+            assert_eq!(cites, ["RFC 7826 §18.54"], "{field}");
+        }
+        let setup_cites: Vec<_> = v2_report
+            .tree
+            .find_by_path("setup")
+            .unwrap()
+            .semantics()
+            .refs()
+            .map(|r| r.citation())
+            .collect();
+        assert_eq!(setup_cites, ["RFC 7826 §18.54", "RFC 4145 §4"]);
+        let mux_cites: Vec<_> = v2_report
+            .tree
+            .find_by_path("rtcp_mux")
+            .unwrap()
+            .semantics()
+            .refs()
+            .map(|r| r.citation())
+            .collect();
+        assert_eq!(mux_cites, ["RFC 7826 §18.54", "RFC 5761"]);
+        let interleaved_cites: Vec<_> = v2_report
+            .tree
+            .find_by_path("interleaved")
+            .unwrap()
+            .semantics()
+            .refs()
+            .take(2)
+            .map(|r| r.citation())
+            .collect();
+        assert_eq!(interleaved_cites, ["RFC 7826 §14", "RFC 2326 §10.12"]);
+        let ssrc_cites: Vec<_> = v2_report
+            .tree
+            .find_by_path("ssrc")
+            .unwrap()
+            .semantics()
+            .refs()
+            .take(2)
+            .map(|r| r.citation())
+            .collect();
+        assert_eq!(ssrc_cites, ["RFC 3550 §5.1", "RFC 7826 §18.54"]);
     }
 }

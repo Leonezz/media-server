@@ -84,7 +84,6 @@ fn an_announced_period_published_as_a_timeline_is_not_an_evicted_period() {
         r#"<S t="0" d="1" r="1"/>"#,
     );
     let announced = timeline_period(r#"start="PT2S""#, "p1", 1, "")
-        .replace("<SegmentTimeline></SegmentTimeline>", "")
         .replace(r#"timescale="1""#, r#"timescale="1" duration="1""#);
     let published = timeline_period(r#"start="PT2S""#, "p1", 1, r#"<S t="0" d="1"/>"#);
     for ordered in [true, false] {
@@ -241,12 +240,13 @@ fn ast_multi_period_open_duration_finite_timeline_closes_on_published_successor_
     // Issue #16: Dynamic MPD WITH `@availabilityStartTime` and `timeShiftBufferDepth="PT3S"`,
     // where `p0` omits `@duration` (`start="PT0S"`, finite `<SegmentTimeline>` with `availabilityTimeComplete="false"`)
     // and `p1` omits `@start` (`duration="PT4S"`).
-    // - While `p1` has `<SegmentTimeline/>`, `p0` stays open (deferring active CTE segment `p0-2` in Standard mode).
+    // - While p1 has no timeline, p0 stays open (deferring active CTE segment p0-2 in Standard mode).
     // - Once `p1` publishes `<S t="0" d="1000" r="1"/>` at `now = 10_500ms`, `p0` closes (emitting `p0-2`),
     //   advances to `p1`, AND `p1`'s start time is `None` (NOT falsely `0.0s`, which at `10.5s` with `PT3S` TSBD
     //   would have clipped `p1`'s `[0..2000ms)` segments out of existence!).
     let clock = r#"availabilityStartTime="1970-01-01T00:00:00Z" timeShiftBufferDepth="PT3S""#;
     let build = |p1_entries: &str| {
+        let p1_timeline = timeline_xml(p1_entries);
         format!(
             r#"<Period id="p0" start="PT0S">
               <AdaptationSet contentType="video">
@@ -259,7 +259,7 @@ fn ast_multi_period_open_duration_finite_timeline_closes_on_published_successor_
             <Period id="p1" duration="PT4S">
               <AdaptationSet contentType="video">
                 <SegmentTemplate timescale="1000" startNumber="1" media="p1-$Number$.m4s">
-                  <SegmentTimeline>{p1_entries}</SegmentTimeline>
+                  {p1_timeline}
                 </SegmentTemplate>
                 <Representation id="v" bandwidth="1000"/>
               </AdaptationSet>

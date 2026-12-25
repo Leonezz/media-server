@@ -260,12 +260,12 @@ fn expand_samples(
 
 /// Compute signed `elst` presentation offset shift in nanoseconds for a track.
 pub fn compute_edit_shift_ns(track: &TrackBox, movie_timescale: NonZeroU32) -> i128 {
-    let Some(edts) = &track.edts else {
+    let Some(elst) = track.edts.as_ref().and_then(|edts| edts.elst.as_ref()) else {
         return 0;
     };
     let timescale = track.mdia.mdhd.timescale;
     let mut edit_shift_ns: i128 = 0;
-    for entry in &edts.elst.entries {
+    for entry in &elst.entries {
         if entry.is_empty() {
             // Empty edit delays presentation by segment_duration (in movie timescale).
             edit_shift_ns += ticks_to_ns(entry.segment_duration as i128, movie_timescale);
@@ -298,7 +298,7 @@ impl PresentationEdit {
         movie_timescale: NonZeroU32,
         decoded_ticks: u64,
     ) -> Option<Self> {
-        let (edit, leading) = track.edts.as_ref()?.elst.entries.split_last()?;
+        let (edit, leading) = track.edts.as_ref()?.elst.as_ref()?.entries.split_last()?;
         if edit.media_time < 0
             || edit.media_rate_integer != 1
             || edit.media_rate_fraction != 0

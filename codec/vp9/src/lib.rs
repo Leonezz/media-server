@@ -27,14 +27,17 @@ mod tests {
     };
 
     #[test]
-    fn vp09_fields_keep_zero_level_on_wire_and_distinguish_invalid_values() {
+    fn vp09_fields_preserve_declared_levels_and_distinguish_invalid_values() {
         use wire_codec::{BitHit, NodeStatus, SyntaxValue, TextInspect};
         use yams_diagnostics::{Diagnostic, find_source};
-        let valid = "vp09.00.00.08.00.01.01.01.00";
+        let valid = "vp09.00.31.08.00.01.01.01.00";
         let report = Vp09CodecStringParams::inspect_text(valid);
         let params = report.parsed.unwrap();
         assert_eq!(params, valid.parse().unwrap());
-        assert_eq!(params.level, crate::config::DEFAULT_VP9_LEVEL);
+        assert_eq!(params.level, crate::config::VpLevel::L3_1);
+        assert_eq!(params.to_string(), &valid[5..]);
+        let record = crate::config::VpCodecConfigurationRecord::from(params);
+        assert_eq!(Vp09CodecStringParams::from(record), params);
         let mut end = 0;
         for node in &report.tree.nodes[1..] {
             assert_eq!(node.span.byte_range().start, end);
@@ -46,7 +49,7 @@ mod tests {
         }
         assert_eq!(end, valid.len());
         let level = report.tree.find_by_path("level").unwrap();
-        assert_eq!(level.value, SyntaxValue::UInt(0));
+        assert_eq!(level.value, SyntaxValue::UInt(31));
         assert_eq!(level.span.byte_range(), 8..10);
         for (input, field, range, code) in [
             (
@@ -55,6 +58,7 @@ mod tests {
                 11..18,
                 "wire.invalid_integer",
             ),
+            ("vp09.00.00.08", "level", 8..10, "vpcc.level"),
             ("00.31", "bit_depth", 5..5, "wire.invalid_integer"),
             ("00.31.09", "bit_depth", 6..8, "vpcc.bit_depth"),
             (
@@ -86,6 +90,33 @@ mod tests {
                 assert!(!format!("{err} {err:?}").contains("PRIVATE"));
             }
         }
+    }
+
+    #[test]
+    fn vp09_codec_parameters_are_two_digits_and_the_optional_group_is_atomic() {
+        use wire_codec::{NodeStatus, TextInspect};
+        for (text, field) in [
+            ("vp09.0.10.08", "profile"),
+            ("vp09.00.255.08", "level"),
+            ("vp09.00.31.8", "bit_depth"),
+            ("vp09.00.31.08.00", "colour_primaries"),
+            ("vp09.00.31.08.00.01.01.01", "video_full_range_flag"),
+            ("vp09.00.31.08.00.01.01.01.0", "video_full_range_flag"),
+        ] {
+            let report = Vp09CodecStringParams::inspect_text(text);
+            assert!(report.parsed.is_err(), "{text}");
+            assert!(text.parse::<Vp09CodecStringParams>().is_err());
+            assert_eq!(
+                report.tree.find_by_path(field).unwrap().status,
+                NodeStatus::Invalid
+            );
+        }
+        let short = "vp09.00.31.08".parse::<Vp09CodecStringParams>().unwrap();
+        let explicit = "vp09.00.31.08.01.01.01.01.00"
+            .parse::<Vp09CodecStringParams>()
+            .unwrap();
+        assert_eq!(short, explicit);
+        assert_eq!(short.to_string(), "00.31.08.01.01.01.01.00");
     }
 
     #[test]
@@ -650,5 +681,107 @@ mod tests {
             );
             assert!(report.tree.diagnostics.is_empty());
         }
+    }
+
+    #[test]
+    fn vp9_superframe_and_codec_string_reports_expose_semantics_sources_and_locations() {
+        use wire_codec::{BitHit, BitPos, SyntaxValue, TextInspect};
+
+        let kf = Vp9FrameHeader {
+            profile: Vp9Profile::Profile0,
+            kind: Vp9FrameHeaderKind::KeyFrame {
+                show_frame: true,
+                error_resilient_mode: false,
+                info: Vp9IntraFrameInfo {
+                    color_config: Vp9ColorConfig {
+                        bit_depth: VpBitDepth::Bit8,
+                        color_space: Vp9ColorSpace::Bt709,
+                        color_range: Vp9ColorRange::StudioSwing,
+                        subsampling_x: true,
+                        subsampling_y: true,
+                    },
+                    width: NonZeroU32::new(1280).unwrap(),
+                    height: NonZeroU32::new(720).unwrap(),
+                    render_width: NonZeroU32::new(1280).unwrap(),
+                    render_height: NonZeroU32::new(720).unwrap(),
+                },
+            },
+        };
+        let frame = Bytes::from(kf.encode_prefix_with_tail(&[0xAB, 0xCD]).unwrap());
+        let packed = pack_superframe(&[frame.clone(), frame.clone()]).unwrap();
+        let report = Vp9Superframe::inspect_sample(packed.clone());
+        assert_eq!(report.parsed.unwrap().frames.len(), 2);
+
+        let sf_hdr = report
+            .tree
+            .find_by_path("superframe_index.superframe_header")
+            .unwrap();
+        assert_eq!(
+            report.tree.node_at_bit(sf_hdr.span.start),
+            BitHit::Node(sf_hdr.id)
+        );
+        let sf_hdr_refs: Vec<_> = sf_hdr.semantics().refs().map(|r| r.citation()).collect();
+        assert!(sf_hdr_refs.iter().any(|c| c == "VP9 Annex B.2.2"));
+        assert!(sf_hdr_refs.iter().any(|c| c == "VP9 Annex B.3"));
+
+        let fs0 = report
+            .tree
+            .find_by_path("superframe_index.frame_size[0]")
+            .unwrap();
+        assert_eq!(fs0.value, SyntaxValue::UInt(frame.len() as u64));
+        assert_eq!(fs0.unit(), Some("bytes"));
+        assert_eq!(
+            report.tree.node_at_bit(fs0.span.start),
+            BitHit::Node(fs0.id)
+        );
+        assert!(
+            fs0.semantics()
+                .refs()
+                .any(|r| r.citation() == "VP9 Annex B.2.1")
+        );
+
+        let cs = report
+            .tree
+            .find_by_path(
+                "frames[0].vp9_frame.coded_frame.uncompressed_header.color_config.color_space",
+            )
+            .unwrap();
+        assert_eq!(cs.value, SyntaxValue::UInt(2));
+        assert_eq!(report.tree.node_at_bit(cs.span.start), BitHit::Node(cs.id));
+        let cs_sem = report.tree.semantics(cs.id).unwrap();
+        assert_eq!(cs_sem.value.unwrap().label, "Bt709");
+        assert!(cs_sem.refs().any(|r| r.citation() == "VP9 §6.2.2"));
+        assert!(cs_sem.refs().any(|r| r.citation() == "VP9 §7.2.2"));
+
+        let codec_str = "vp09.00.40.08.00.01.01.01.00";
+        let text_report = Vp09CodecStringParams::inspect_text(codec_str);
+        assert!(text_report.parsed.is_ok());
+
+        let depth = text_report.tree.find_by_path("bit_depth").unwrap();
+        assert_eq!(depth.value, SyntaxValue::UInt(8));
+        assert_eq!(depth.unit(), Some("bits"));
+        assert_eq!(depth.span.byte_range(), 11..13);
+        assert_eq!(
+            text_report.tree.node_at_bit(BitPos::from_byte(11)),
+            BitHit::Node(depth.id)
+        );
+        assert_eq!(depth.value_info().unwrap().label, "8-bit");
+        assert!(
+            depth
+                .semantics()
+                .refs()
+                .any(|r| r.citation() == "VP-ISOBMFF")
+        );
+
+        let primaries = text_report.tree.find_by_path("colour_primaries").unwrap();
+        assert_eq!(primaries.value, SyntaxValue::UInt(1));
+        assert_eq!(primaries.span.byte_range(), 17..19);
+        assert_eq!(
+            text_report.tree.node_at_bit(BitPos::from_byte(17)),
+            BitHit::Node(primaries.id)
+        );
+        let primaries_refs: Vec<_> = primaries.semantics().refs().map(|r| r.citation()).collect();
+        assert!(primaries_refs.iter().any(|c| c == "ITU-T H.273 §8.1"));
+        assert!(primaries_refs.iter().any(|c| c == "VP-ISOBMFF"));
     }
 }

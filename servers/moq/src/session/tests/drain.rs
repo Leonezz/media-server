@@ -1,6 +1,102 @@
 use super::*;
 
 #[tokio::test]
+async fn overlapping_video_subscriptions_replay_separately_and_finish_after_cancellation() {
+    let mut session = Session::new().await;
+    let id = StreamIdentifier::new("live".to_owned(), "a".to_owned()).unwrap();
+    let publisher = session
+        .center
+        .publish(CenterPublish::new(PublishProtocol::RTMP, id))
+        .await
+        .unwrap();
+    let mut aliases = Vec::new();
+    let mut streams = Vec::new();
+    for request_id in [0, 2] {
+        let (reply, mut actions) = session.request(subscribe(request_id, "a", "video")).await;
+        let Message::SubscribeOk(ok) = reply else {
+            panic!("expected subscription")
+        };
+        if request_id == 0 {
+            session
+                .bindings
+                .dispatch_batch(&mut session.engine, vp8(0, b"first"))
+                .unwrap();
+            actions.extend(session.engine.poll().actions);
+        }
+        let [
+            Action::OpenUniDataStream {
+                context,
+                initial_bytes,
+                ..
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("expected one independent replay: {actions:?}");
+        };
+        let (UniStreamHeader::Subgroup(header), _) =
+            UniStreamHeader::decode_prefix(initial_bytes.clone()).unwrap()
+        else {
+            panic!("expected subgroup")
+        };
+        assert_eq!(header.track_alias, ok.track_alias);
+        assert_eq!(header.group_id, GroupId(0));
+        aliases.push(header.track_alias);
+        let stream = StreamId::new(Side::Server, Dir::Uni, request_id / 2);
+        session.engine.register_opened_uni_stream(context, stream);
+        streams.push(stream);
+    }
+    assert_ne!(aliases[0], aliases[1]);
+    let (reply, actions) = session.request(subscribe(4, "a", "video")).await;
+    assert!(
+        matches!(reply, Message::RequestError(err) if err.error_code == RequestErrorCode::NotSupported)
+    );
+    assert!(actions.is_empty());
+    assert!(
+        !session
+            .bindings
+            .egress()
+            .unwrap()
+            .is_subscribed(RequestId(4))
+    );
+
+    session
+        .engine
+        .handle_bi_stream_data(StreamId::new(Side::Client, Dir::Bi, 1), &[], true);
+    for event in session.engine.poll().events {
+        session
+            .bindings
+            .handle_event(&mut session.engine, Instant::now(), event)
+            .await;
+    }
+    let MediaFrame::Video { mut frame_info, .. } = vp8(33, b"") else {
+        unreachable!()
+    };
+    frame_info.frame_type = FrameType::CodedFrames;
+    let delta = MediaFrame::Video {
+        frame_info,
+        payload: VideoFrameUnit::Vp8 {
+            frame: Bytes::from_static(&[0x11, 0, 0, 0xaa, 0xbb]),
+        },
+    };
+    session
+        .bindings
+        .dispatch_batch(&mut session.engine, delta)
+        .unwrap();
+    assert!(matches!(session.engine.poll().actions.as_slice(),
+        [Action::WriteStream { stream_id, bytes, fin: false }] if *stream_id == streams[1] && !bytes.is_empty()));
+    session.bindings.mark_egress_ended(&mut session.engine);
+    let fins = session.engine.poll().actions;
+    for stream in streams {
+        assert!(fins.iter().any(|action| matches!(action,
+            Action::WriteStream { stream_id, fin: true, .. } if *stream_id == stream)));
+        session.engine.notify_uni_stream_flushed(stream);
+    }
+    assert!(!session.engine.has_unfinished_subgroups());
+    session.bindings.close().await;
+    publisher.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn ended_egress_bootstraps_the_last_audio_group_when_video_closed_it() {
     let mut session = Session::new().await;
     let id = StreamIdentifier::new("live".to_owned(), "a".to_owned()).unwrap();

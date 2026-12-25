@@ -10,8 +10,100 @@ import { MediaFailure } from '../src/core/media/media-error.ts';
 import messages from '../src/core/media/media-error.zh-CN.json' with { type: 'json' };
 import {
   encodeFramedControlMessage, encodeSubgroupHeader, encodeSubgroupObject, encodeUtf8,
+  encodeSetupMessage, encodeSubscribeRequest, encodeFullTrackName, MoqStreamReader, encodeVi64, tryDecodeVi64,
   MSG_SETUP, MSG_SUBSCRIBE_OK, MSG_PUBLISH_OK, MSG_REQUEST_ERROR, tryDecodeVarInt,
 } from '../src/core/media/moq-wire.ts';
+
+test('vi64 accepts all prefix widths and waits for every required octet', () => {
+  for (const [value, raw] of [
+    [37n, [0x25]], [15_293n, [0xbb, 0xbd]], [226_442_877n, [0xed, 0x7f, 0x3e, 0x7d]],
+    [2_893_212_287_960n, [0xfa, 0xa1, 0xa0, 0xe4, 3, 0xd8]], [(1n << 64n) - 1n, Array(9).fill(0xff)],
+  ]) {
+    assert.deepEqual([...encodeVi64(value)], raw);
+    assert.deepEqual(tryDecodeVi64(Uint8Array.from(raw)), { value, bytesRead: raw.length });
+  }
+  assert.deepEqual(tryDecodeVi64(Uint8Array.of(0x80, 37)), { value: 37n, bytesRead: 2 });
+  for (let width = 1; width <= 9; width++) {
+    const value = 1n << BigInt(7 * (width - 1));
+    const bytes = encodeVi64(value);
+    assert.equal(bytes.length, width);
+    for (let cut = 0; cut < width; cut++) assert.equal(tryDecodeVi64(bytes.subarray(0, cut)), null);
+    assert.deepEqual(tryDecodeVi64(bytes), { value, bytesRead: width });
+  }
+  assert.throws(() => encodeVi64(-1), RangeError);
+  assert.throws(() => encodeVi64(1n << 64n), RangeError);
+});
+
+test('MoQ keeps QUIC request fields separate from vi64 setup and track names', () => {
+  const setup = encodeSetupMessage('/moq');
+  assert.deepEqual([...setup.slice(0, 2)], [0x6f, 0x00]);
+  assert.deepEqual([...setup.slice(4, 13)], [1, 4, 47, 109, 111, 113, 1, 0x80, 0x80]);
+  const name = encodeFullTrackName(['x'.repeat(64)], 'y'.repeat(128));
+  assert.deepEqual([...name.slice(0, 2)], [1, 64]);
+  assert.deepEqual([...name.slice(66, 68)], [0x80, 0x80]);
+  assert.throws(() => encodeFullTrackName(['a', ''], 'video'), RangeError);
+  assert.throws(() => encodeFullTrackName(['é'.repeat(2048)], 'v'), RangeError);
+  const request = encodeSubscribeRequest({ requestId: 128, namespace: ['a'], trackName: 'b', priority: 128 });
+  assert.deepEqual([...request.slice(3)], [0x40, 0x80, 1, 1, 97, 1, 98, 2, 0x20, 0x40, 0x80, 1, 1, 2]);
+});
+
+function subgroupReader(bytes) {
+  return new MoqStreamReader(new ReadableStream({ start(controller) {
+    for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+    controller.close();
+  } }));
+}
+
+test('MoQ reads the Rust subgroup vectors one byte at a time and writes matching LOC properties', async () => {
+  // Same independent bytes as formats/moq/src/tests.rs, including the First Object bit.
+  const reader = subgroupReader([0x70, 64, 0x80, 0x80]);
+  assert.deepEqual(await reader.readSubgroupHeader(), { trackAlias: 64, groupId: 128, hasProperties: false });
+  const record = [0, 5, 8, 64, 8, 0x80, 0x80, 1, 120];
+  assert.deepEqual([...encodeSubgroupObject({
+    objectIdDelta: 0, hasProperties: true,
+    properties: [{ key: 8, varint: 64 }, { key: 16, varint: 128 }], payload: Uint8Array.of(120),
+  })], record);
+  const obj = await subgroupReader(record).readSubgroupObject(true);
+  assert.equal(obj.timestampUs, 2_000_000);
+  assert.equal(obj.timescale, 64);
+  assert.deepEqual([...obj.payload], [120]);
+});
+
+test('MoQ rejects invalid or incomplete objects instead of consuming the next record', async () => {
+  for (const bytes of [
+    [0, 0, 0, 1], // FETCH-only status
+    [0, 2, 16, 1, 0, 3], // properties on EndOfGroup
+    [0, 2, 8, 0, 1, 120], // zero timescale
+    [0, 2, 16, 0x80, 1, 120], // truncated LOC value inside a bounded block
+    [0, 0, 0x81], // truncated vi64
+    [0, 0, 2, 120], // truncated payload
+    [0, 0, 0xe1, 0, 0, 0], // 16 MiB plus framing
+  ]) {
+    await assert.rejects(subgroupReader(bytes).readSubgroupObject(true), RangeError);
+  }
+});
+
+test('MoQ preserves payload boundaries, frame marking and timestamps across adjacent objects', async () => {
+  const header = [0x59, 1, 0x80, 0x80, 32];
+  const payload = new Uint8Array(256).fill(0xaa);
+  const bytes = [0, 10, 8, 0xcf, 0x42, 0x40, 1, 1, 0xe8, 7, 0x80, 0x80, 0x81, 0, ...payload];
+  assert.deepEqual([...encodeSubgroupHeader({
+    trackAlias: 1, groupId: 128, hasProperties: true, endOfGroupOnFin: true, priority: 32,
+  })], header);
+  assert.deepEqual([...encodeSubgroupObject({
+    objectIdDelta: 0, hasProperties: true,
+    properties: [{ key: 8, varint: 1_000_000 }, { key: 9, bytes: Uint8Array.of(0xe8) }, { key: 16, varint: 128 }],
+    payload,
+  })], bytes);
+  const reader = subgroupReader([...header, ...bytes, 0, 0, 0, 3]);
+  assert.deepEqual(await reader.readSubgroupHeader(), { trackAlias: 1, groupId: 128, hasProperties: true });
+  const obj = await reader.readSubgroupObject(true);
+  assert.equal(obj.timestampUs, 128);
+  assert.ok(obj.isKeyFrame);
+  assert.deepEqual(obj.payload, payload);
+  assert.equal((await reader.readSubgroupObject(true)).payload.length, 0);
+  assert.equal(await reader.readSubgroupObject(true), null);
+});
 
 const target = { httpBaseUrl: useStudioStore.getState().targets[0].httpBaseUrl, app: 'live', stream: 'cam' };
 const publish = {

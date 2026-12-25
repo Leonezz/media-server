@@ -1,27 +1,36 @@
-use std::borrow::Cow;
-
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue, WireCodecError,
-    WireDecode, WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireCodecError, WireDecode,
+    WireEncode, WireInspect, WireSchema,
 };
 
+use super::streaming::read_nul_utf8;
 use crate::{
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
     header::{FullBoxHeader, RawBox, decode_child_boxes, encode_box, finish_exact_sub},
 };
 
-/// ISO/IEC 23001-7 §8.1 `ProtectionSystemSpecificHeaderBox` (`pssh` FullBox payload).
+/// `ProtectionSystemSpecificHeaderBox` (`pssh` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "pssh")]
-#[wire_transient(kid_count)]
-#[wire_transient(data_size)]
+#[wire(name = "pssh", spec = media_standards::ISO_23001_7_2023, syntax = "8.1")]
+#[wire_transient(
+    kid_count,
+    doc = "Number of 16-byte key identifiers in key_ids, present only in version 1."
+)]
+#[wire_transient(
+    data_size,
+    doc = "Byte length of the system-specific data payload that follows."
+)]
 pub struct ProtectionSystemSpecificHeaderBox {
+    /// FullBox version and flags. Version 0 omits key_ids, while version 1 includes kid_count and key_ids.
     pub full_header: FullBoxHeader,
+    /// 16-byte UUID identifying the content protection system that interprets data.
     #[wire(hex)]
     pub system_id: [u8; 16],
+    /// List of 16-byte content key identifiers (KIDs) referenced by this header, present only in version 1.
     pub key_ids: Vec<[u8; 16]>,
+    /// Protection-system-specific payload bytes of length data_size.
     pub data: Bytes,
 }
 
@@ -117,10 +126,11 @@ impl WireEncode for ProtectionSystemSpecificHeaderBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.12.2 `OriginalFormatBox` (`frma`).
+/// `OriginalFormatBox` (`frma`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "frma")]
+#[wire(name = "frma", spec = media_standards::ISO_14496_12_2026, syntax = "13.4.3.2")]
 pub struct OriginalFormatBox {
+    /// FourCC of the original unprotected sample entry format replaced by the protected sample entry.
     #[wire(fourcc)]
     pub data_format: FourCC,
 }
@@ -155,14 +165,18 @@ impl WireEncode for OriginalFormatBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.12.5 `SchemeTypeBox` (`schm` FullBox payload).
+/// `SchemeTypeBox` (`schm` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "schm")]
+#[wire(name = "schm", spec = media_standards::ISO_14496_12_2026, syntax = "13.4.6.2")]
 pub struct SchemeTypeBox {
+    /// FullBox version (must be 0) and flags. Bit 0 (0x000001) indicates that scheme_uri is present.
     pub full_header: FullBoxHeader,
+    /// FourCC identifying the protection scheme (for example, cenc or cbcs).
     #[wire(fourcc)]
     pub scheme_type: FourCC,
+    /// 32-bit scheme version number defined by scheme_type.
     pub scheme_version: u32,
+    /// Optional NUL-terminated UTF-8 URI for obtaining scheme support, present when flags bit 0 (0x000001) is set.
     pub scheme_uri: Option<String>,
 }
 
@@ -172,26 +186,11 @@ impl WireInspect for SchemeTypeBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::SCHM,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::SCHM))?;
         let scheme_type = FourCC::from_be_u32(c.u32_be(f.scheme_type)?);
         let scheme_version = c.u32_be(f.scheme_version)?;
-        let scheme_uri = if (full_header.flags & 0x0000_0001) != 0 && c.has_remaining() {
-            let raw = c.remaining_bytes(f.scheme_uri);
-            let trimmed = match raw.iter().position(|&b| b == 0) {
-                Some(idx) => &raw[..idx],
-                None => &raw[..],
-            };
-            let uri = String::from_utf8_lossy(trimmed).into_owned();
-            c.annotate_field(f.scheme_uri, || {
-                (SyntaxValue::Text(Cow::Owned(uri.clone())), None)
-            });
-            Some(uri)
+        let scheme_uri = if full_header.flags & 1 != 0 {
+            Some(read_nul_utf8(c, f.scheme_uri, FourCC::SCHM, "scheme_uri")?)
         } else {
             None
         };
@@ -234,7 +233,13 @@ impl WireEncode for SchemeTypeBox {
         }
         let mut flags = self.full_header.flags;
         if self.scheme_uri.is_some() {
-            flags |= 0x0000_0001;
+            flags |= 1;
+        } else if flags & 1 != 0 {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SCHM,
+                field: "scheme_uri",
+                reason: "flag 1 requires a NUL-terminated scheme URI".to_owned(),
+            });
         }
         FullBoxHeader::new(0, flags).encode(writer)?;
         writer.write_slice(self.scheme_type.as_bytes());
@@ -247,21 +252,40 @@ impl WireEncode for SchemeTypeBox {
     }
 }
 
-/// ISO/IEC 23001-7 §8.2 `TrackEncryptionBox` (`tenc` FullBox payload).
+/// `TrackEncryptionBox` (`tenc` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "tenc")]
-#[wire_transient(reserved)]
-#[wire_scope(pattern)]
-#[wire_transient(pattern_reserved)]
-#[wire_transient(constant_iv_size)]
+#[wire(name = "tenc", spec = media_standards::ISO_23001_7_2023, syntax = "8.2")]
+#[wire_transient(
+    reserved,
+    doc = "First reserved byte before the pattern byte (written as 0)."
+)]
+#[wire_scope(
+    pattern,
+    doc = "1-byte bitfield holding reserved bits in version 0 or the 4-bit crypt and skip pattern counts in version 1."
+)]
+#[wire_transient(
+    pattern_reserved,
+    doc = "8-bit reserved pattern byte present in version 0 in place of crypt and skip block counts."
+)]
+#[wire_transient(
+    constant_iv_size,
+    doc = "Byte length of default_constant_iv, present only when default_is_protected is 1 and default_per_sample_iv_size is 0."
+)]
 pub struct TrackEncryptionBox {
+    /// FullBox version and flags. Version 0 reserves the pattern byte, while version 1 enables 4-bit crypt and skip pattern fields.
     pub full_header: FullBoxHeader,
+    /// Number of 16-byte blocks encrypted per pattern cycle, taken from the upper nibble in version 1 and zero in version 0.
     pub default_crypt_byte_block: u8,
+    /// Number of 16-byte blocks left clear per pattern cycle, taken from the lower nibble in version 1 and zero in version 0.
     pub default_skip_byte_block: u8,
+    /// Selects protected (1) or clear (0) samples by default. Protected samples with a per-sample IV size of zero use a constant IV.
     pub default_is_protected: u8,
+    /// Default per-sample initialization vector length in bytes (typically 0, 8, or 16). 0 with default_is_protected == 1 selects default_constant_iv.
     pub default_per_sample_iv_size: u8,
+    /// 16-byte default content key identifier (KID) applied to protected samples in this track.
     #[wire(hex)]
     pub default_kid: [u8; 16],
+    /// Constant initialization vector of length constant_iv_size, present only when default_is_protected is 1 and default_per_sample_iv_size is 0.
     pub default_constant_iv: Option<Bytes>,
 }
 
@@ -374,14 +398,25 @@ impl WireEncode for TrackEncryptionBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.12.6 `SchemeInformationBox` (`schi`).
+/// `SchemeInformationBox` (`schi`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "schi")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
+#[wire(name = "schi", spec = media_standards::ISO_14496_12_2026, syntax = "13.4.7.2")]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry parsed sequentially inside schi."
+)]
+#[wire_scope(
+    box_header,
+    doc = "Standard box header delimiting a child box inside schi."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload byte range of a child box inside schi."
+)]
 pub struct SchemeInformationBox {
+    /// Optional TrackEncryptionBox (tenc) carrying default track encryption parameters.
     pub tenc: Option<TrackEncryptionBox>,
+    /// Additional or unrecognized child boxes inside schi preserved as raw headers and payloads.
     pub children: Vec<RawBox>,
 }
 
@@ -424,27 +459,59 @@ impl WireEncode for SchemeInformationBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        if let Some(tenc) = &self.tenc {
-            writer.write_slice(&encode_box(FourCC::TENC, tenc)?);
-        }
-        for raw in &self.children {
-            writer.write_slice(&raw.encode_to_bytes()?);
-        }
-        Ok(())
+        writer.transaction(|writer| {
+            if let Some(tenc) = &self.tenc {
+                writer.write_slice(&encode_box(FourCC::TENC, tenc)?);
+            }
+            for raw in &self.children {
+                writer.write_slice(&raw.encode_to_bytes()?);
+            }
+            Ok(())
+        })
     }
 }
 
-/// ISO/IEC 14496-12 §8.12.1 `ProtectionSchemeInfoBox` (`sinf`).
+/// `ProtectionSchemeInfoBox` (`sinf`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sinf")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
+#[wire(name = "sinf", spec = media_standards::ISO_14496_12_2026, syntax = "13.4.2.2")]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry parsed sequentially inside sinf."
+)]
+#[wire_scope(
+    box_header,
+    doc = "Standard box header delimiting a child box inside sinf."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload byte range of a child box inside sinf."
+)]
 pub struct ProtectionSchemeInfoBox {
+    /// Required OriginalFormatBox (frma) recording the original unprotected sample entry FourCC.
     pub frma: OriginalFormatBox,
+    /// Scheme type, version and optional URI. Present together with schi for scheme signalling.
     pub schm: Option<SchemeTypeBox>,
+    /// Scheme-specific children such as tenc. Present together with schm for scheme signalling.
     pub schi: Option<SchemeInformationBox>,
+    /// Additional or unrecognized child boxes inside sinf preserved as raw headers and payloads.
     pub children: Vec<RawBox>,
+}
+
+impl ProtectionSchemeInfoBox {
+    // Sample entry protection may instead use IPMP, in which case both boxes are absent.
+    fn check_scheme_pair(&self) -> Mp4FormatResult<()> {
+        match (&self.schm, &self.schi) {
+            (Some(_), None) => Err(Mp4FormatError::MissingRequiredBox {
+                parent: FourCC::SINF,
+                child: FourCC::SCHI,
+            }),
+            (None, Some(_)) => Err(Mp4FormatError::MissingRequiredBox {
+                parent: FourCC::SINF,
+                child: FourCC::SCHM,
+            }),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl WireInspect for ProtectionSchemeInfoBox {
@@ -484,12 +551,14 @@ impl WireInspect for ProtectionSchemeInfoBox {
             parent: FourCC::SINF,
             child: FourCC::FRMA,
         })?;
-        Ok(Self {
+        let protection = Self {
             frma,
             schm,
             schi,
             children,
-        })
+        };
+        protection.check_scheme_pair()?;
+        Ok(protection)
     }
 }
 
@@ -506,31 +575,50 @@ impl WireEncode for ProtectionSchemeInfoBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_slice(&encode_box(FourCC::FRMA, &self.frma)?);
-        if let Some(schm) = &self.schm {
-            writer.write_slice(&encode_box(FourCC::SCHM, schm)?);
-        }
-        if let Some(schi) = &self.schi {
-            writer.write_slice(&encode_box(FourCC::SCHI, schi)?);
-        }
-        for raw in &self.children {
-            writer.write_slice(&raw.encode_to_bytes()?);
-        }
-        Ok(())
+        self.check_scheme_pair()?;
+        writer.transaction(|w| {
+            w.write_slice(&encode_box(FourCC::FRMA, &self.frma)?);
+            if let Some(schm) = &self.schm {
+                w.write_slice(&encode_box(FourCC::SCHM, schm)?);
+            }
+            if let Some(schi) = &self.schi {
+                w.write_slice(&encode_box(FourCC::SCHI, schi)?);
+            }
+            for raw in &self.children {
+                w.write_slice(&raw.encode_to_bytes()?);
+            }
+            Ok(())
+        })
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.8 `SampleAuxiliaryInformationSizesBox` (`saiz` FullBox payload).
+/// `SampleAuxiliaryInformationSizesBox` (`saiz` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "saiz")]
+#[wire(name = "saiz", spec = media_standards::ISO_14496_12_2026, syntax = "8.7.8.2")]
 pub struct SampleAuxiliaryInformationSizesBox {
+    /// FullBox versions 0, 1 and 2 select 8-, 16- and 32-bit sizes respectively. Bit 0 (0x000001) indicates aux_info_type and aux_info_type_parameter are present.
     pub full_header: FullBoxHeader,
+    /// Optional FourCC identifying the sample auxiliary information type, present when flags bit 0 (0x000001) is set.
     #[wire(fourcc)]
     pub aux_info_type: Option<FourCC>,
+    /// Optional 32-bit qualifier for aux_info_type, present when flags bit 0 (0x000001) is set.
     pub aux_info_type_parameter: Option<u32>,
-    pub default_sample_info_size: u8,
+    /// Uniform auxiliary information size in bytes per sample, or 0 when per-sample sizes are listed in sample_info_sizes.
+    pub default_sample_info_size: u32,
+    /// Number of samples described by this box, and the entry count of sample_info_sizes when default_sample_info_size is 0.
     pub sample_count: u32,
-    pub sample_info_sizes: Vec<u8>,
+    /// Per-sample auxiliary information sizes in bytes, indexed by sample order, present only when default_sample_info_size is 0.
+    pub sample_info_sizes: Vec<u32>,
+}
+
+fn saiz_version(version: u8) -> Mp4FormatResult<u8> {
+    match version {
+        0..=2 => Ok(version),
+        _ => Err(Mp4FormatError::UnsupportedVersion {
+            box_type: FourCC::SAIZ,
+            version,
+        }),
+    }
 }
 
 impl WireInspect for SampleAuxiliaryInformationSizesBox {
@@ -539,13 +627,9 @@ impl WireInspect for SampleAuxiliaryInformationSizesBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::SAIZ,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| {
+            FullBoxHeader::decode_checked(c, saiz_version)
+        })?;
         let (aux_info_type, aux_info_type_parameter) = if (full_header.flags & 1) != 0 {
             (
                 Some(FourCC::from_be_u32(c.u32_be(f.aux_info_type)?)),
@@ -554,20 +638,31 @@ impl WireInspect for SampleAuxiliaryInformationSizesBox {
         } else {
             (None, None)
         };
-        let default_sample_info_size = c.u8(f.default_sample_info_size)?;
+        let default_sample_info_size = match full_header.version {
+            0 => u32::from(c.u8(f.default_sample_info_size)?),
+            1 => u32::from(c.u16_be(f.default_sample_info_size)?),
+            _ => c.u32_be(f.default_sample_info_size)?,
+        };
         let sample_count = c.u32_be(f.sample_count)?;
         let mut sample_info_sizes = Vec::new();
         if default_sample_info_size == 0 {
             let cnt = sample_count as usize;
-            if c.remaining() < cnt {
+            let expected = cnt
+                .checked_mul(1usize << full_header.version)
+                .ok_or(Mp4FormatError::SizeOverflow("saiz sizes"))?;
+            if c.remaining() < expected {
                 return Err(Mp4FormatError::BoxTruncated {
                     box_type: FourCC::SAIZ,
-                    expected: cnt as u64,
+                    expected: expected as u64,
                     actual: c.remaining() as u64,
                 });
             }
             sample_info_sizes = c.table_entries(f.sample_info_sizes, cnt, |ec, idx| {
-                Ok::<_, Mp4FormatError>(ec.u8_indexed(f.sample_info_sizes, idx)?)
+                Ok::<_, Mp4FormatError>(match full_header.version {
+                    0 => u32::from(ec.u8_indexed(f.sample_info_sizes, idx)?),
+                    1 => u32::from(ec.u16_be_indexed(f.sample_info_sizes, idx)?),
+                    _ => ec.u32_be_indexed(f.sample_info_sizes, idx)?,
+                })
             })?;
         }
         Ok(Self {
@@ -594,12 +689,7 @@ impl WireEncode for SampleAuxiliaryInformationSizesBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        if self.full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::SAIZ,
-                version: self.full_header.version,
-            });
-        }
+        let version = saiz_version(self.full_header.version)?;
         let mut flags = self.full_header.flags;
         let aux_fields = match (self.aux_info_type, self.aux_info_type_parameter) {
             (Some(t), Some(p)) => {
@@ -616,42 +706,69 @@ impl WireEncode for SampleAuxiliaryInformationSizesBox {
                 });
             }
         };
-        if self.default_sample_info_size == 0
-            && self.sample_info_sizes.len() != self.sample_count as usize
-        {
+        let expected = if self.default_sample_info_size == 0 {
+            self.sample_count as usize
+        } else {
+            0
+        };
+        if self.sample_info_sizes.len() != expected {
             return Err(Mp4FormatError::InvalidField {
                 box_type: FourCC::SAIZ,
                 field: "sample_info_sizes",
                 reason: format!(
-                    "expected {} sample_info_sizes entries when default_sample_info_size == 0, got {}",
-                    self.sample_count,
+                    "expected {expected} sizes, got {}",
                     self.sample_info_sizes.len()
                 ),
             });
         }
-        FullBoxHeader::new(0, flags).encode(writer)?;
-        if let Some((aux_type, aux_param)) = aux_fields {
-            writer.write_slice(aux_type.as_bytes());
-            writer.write_u32_be(aux_param);
-        }
-        writer.write_u8(self.default_sample_info_size);
-        writer.write_u32_be(self.sample_count);
-        if self.default_sample_info_size == 0 {
-            writer.write_slice(&self.sample_info_sizes);
-        }
-        Ok(())
+        let width = 1usize << version;
+        let write_size = |w: &mut ByteWriter<'_>, value: u32, field| {
+            let bytes = value.to_be_bytes();
+            let (high, low) = bytes.split_at(4 - width);
+            if high.iter().any(|&byte| byte != 0) {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::SAIZ,
+                    field,
+                    reason: format!(
+                        "size {value} exceeds the {width}-byte field in version {version}"
+                    ),
+                });
+            }
+            w.write_slice(low);
+            Ok(())
+        };
+        writer.transaction(|w| {
+            FullBoxHeader::new(version, flags).encode(w)?;
+            if let Some((aux_type, aux_param)) = aux_fields {
+                w.write_slice(aux_type.as_bytes());
+                w.write_u32_be(aux_param);
+            }
+            write_size(w, self.default_sample_info_size, "default_sample_info_size")?;
+            w.write_u32_be(self.sample_count);
+            for &size in &self.sample_info_sizes {
+                write_size(w, size, "sample_info_sizes")?;
+            }
+            Ok(())
+        })
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.9 `SampleAuxiliaryInformationOffsetsBox` (`saio` FullBox payload).
+/// `SampleAuxiliaryInformationOffsetsBox` (`saio` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "saio")]
-#[wire_transient(entry_count)]
+#[wire(name = "saio", spec = media_standards::ISO_14496_12_2026, syntax = "8.7.9.2")]
+#[wire_transient(
+    entry_count,
+    doc = "Number of offset entries in offsets (1 for contiguous auxiliary data, or one per chunk or track run)."
+)]
 pub struct SampleAuxiliaryInformationOffsetsBox {
+    /// FullBox version and flags. Version 0 uses 32-bit offsets and version 1 uses 64-bit offsets, while bit 0 (0x000001) enables aux_info_type fields.
     pub full_header: FullBoxHeader,
+    /// Optional FourCC identifying the sample auxiliary information type, present when flags bit 0 (0x000001) is set.
     #[wire(fourcc)]
     pub aux_info_type: Option<FourCC>,
+    /// Optional 32-bit qualifier for aux_info_type, present when flags bit 0 (0x000001) is set.
     pub aux_info_type_parameter: Option<u32>,
+    /// Byte offsets to sample auxiliary information blocks (32-bit in v0, 64-bit in v1), file-relative in moov or relative to the fragment base data offset in traf.
     pub offsets: Vec<u64>,
 }
 
@@ -779,12 +896,15 @@ pub struct SampleEncryptionEntry {
     pub subsamples: Vec<SampleEncryptionSubsample>,
 }
 
-/// ISO/IEC 23001-7 §7.2 `SampleEncryptionBox` (`senc` FullBox payload).
+/// `SampleEncryptionBox` (`senc` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "senc")]
+#[wire(name = "senc", spec = media_standards::ISO_23001_7_2023, syntax = "7.2")]
 pub struct SampleEncryptionBox {
+    /// FullBox version (must be 0) and flags. Bit 1 (0x000002) indicates per-sample subsample encryption tables follow each IV in payload.
     pub full_header: FullBoxHeader,
+    /// Number of per-sample encryption entries packed sequentially inside payload.
     pub sample_count: u32,
+    /// Unparsed per-sample IVs and optional subsample clear/protected byte-count tables, requiring the track's per-sample IV size (from tenc) to split.
     pub payload: Bytes,
 }
 
@@ -965,5 +1085,210 @@ impl WireEncode for SampleEncryptionBox {
         writer.write_u32_be(self.sample_count);
         writer.write_slice(&self.payload);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wire_codec::{BitHit, NodeStatus, SyntaxValue};
+
+    use super::*;
+
+    #[test]
+    fn scheme_signalling_needs_both_boxes_or_neither() {
+        let frma = b"\0\0\0\x0cfrmaavc1".as_slice();
+        let schm = b"\0\0\0\x14schm\0\0\0\0cenc\0\x01\0\0".as_slice();
+        let schi = b"\0\0\0\x08schi".as_slice();
+        let complete = [frma, schm, schi].concat();
+        let report = ProtectionSchemeInfoBox::inspect_slice(&complete);
+        let pair = ProtectionSchemeInfoBox::decode_exact(complete.as_slice()).unwrap();
+        assert_eq!(report.parsed.unwrap(), pair);
+        assert_eq!(pair.encode_to_bytes().unwrap().as_ref(), complete);
+        let original = ProtectionSchemeInfoBox::decode_exact(frma).unwrap();
+        assert_eq!(original.encode_to_bytes().unwrap().as_ref(), frma);
+        for (only, missing) in [(schm, FourCC::SCHI), (schi, FourCC::SCHM)] {
+            let raw = [frma, only].concat();
+            let mut incomplete = pair.clone();
+            if missing == FourCC::SCHI {
+                incomplete.schi = None;
+            } else {
+                incomplete.schm = None;
+            }
+            let mut prefix = BytesMut::from(&b"prefix"[..]);
+            let report = ProtectionSchemeInfoBox::inspect_slice(&raw);
+            assert_eq!(
+                report
+                    .tree
+                    .find_by_path("child_box[0].box_payload.frma.data_format")
+                    .unwrap()
+                    .span
+                    .byte_range(),
+                8..12
+            );
+            for error in [
+                ProtectionSchemeInfoBox::decode_exact(raw.as_slice()).unwrap_err(),
+                report.parsed.unwrap_err(),
+                incomplete
+                    .encode(&mut ByteWriter::new(&mut prefix))
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, Mp4FormatError::MissingRequiredBox { parent: FourCC::SINF, child } if child == missing)
+                );
+            }
+            assert_eq!(prefix.as_ref(), b"prefix");
+        }
+    }
+
+    #[test]
+    fn scheme_uri_is_a_required_terminated_string_when_signalled() {
+        let raw = b"\0\0\0\x01cenc\0\x01\0\0info\0";
+        let report = SchemeTypeBox::inspect_slice(raw);
+        let mut parsed = SchemeTypeBox::decode_exact(&raw[..]).unwrap();
+        assert_eq!(report.parsed.unwrap(), parsed);
+        assert_eq!(parsed.encode_to_bytes().unwrap().as_ref(), raw);
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("scheme_uri")
+                .unwrap()
+                .span
+                .byte_range(),
+            12..17
+        );
+        parsed.scheme_uri = None;
+        for error in [
+            SchemeTypeBox::decode_exact(&raw[..12]).unwrap_err(),
+            SchemeTypeBox::inspect_slice(&raw[..16]).parsed.unwrap_err(),
+            parsed.encode_to_bytes().unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                Mp4FormatError::InvalidField {
+                    box_type: FourCC::SCHM,
+                    field: "scheme_uri",
+                    ..
+                }
+            ));
+        }
+        let invalid = SchemeTypeBox::inspect_slice(b"\0\0\0\x01cenc\0\x01\0\0\xff\0");
+        assert!(matches!(
+            invalid.parsed,
+            Err(Mp4FormatError::InvalidUtf8 {
+                field: "scheme_uri",
+                ..
+            })
+        ));
+        assert_eq!(
+            invalid.tree.find_by_path("scheme_uri").unwrap().status,
+            NodeStatus::Invalid
+        );
+    }
+
+    #[test]
+    fn saiz_versions_select_the_same_width_for_default_and_per_sample_sizes() {
+        for (version, size_bytes, value) in [
+            (0u8, &[0xfe][..], 254u32),
+            (1, &[0x12, 0x34][..], 0x1234),
+            (2, &[0x89, 0xab, 0xcd, 0xef][..], 0x89ab_cdef),
+        ] {
+            for uniform in [true, false] {
+                // The auxiliary type and parameter precede both size layouts.
+                let mut raw = vec![version, 0, 0, 1, b'a', b'u', b'x', b'1', 0, 0, 0, 7];
+                if uniform {
+                    raw.extend_from_slice(size_bytes);
+                } else {
+                    raw.resize(raw.len() + size_bytes.len(), 0);
+                }
+                raw.extend_from_slice(&2u32.to_be_bytes());
+                if !uniform {
+                    raw.extend_from_slice(size_bytes);
+                    raw.extend_from_slice(size_bytes);
+                }
+                let report = SampleAuxiliaryInformationSizesBox::inspect_slice(&raw);
+                let sizes =
+                    SampleAuxiliaryInformationSizesBox::decode_exact(raw.as_slice()).unwrap();
+                assert_eq!(report.parsed.unwrap(), sizes);
+                assert_eq!(sizes.sample_count, 2);
+                assert_eq!(sizes.aux_info_type_parameter, Some(7));
+                assert_eq!(sizes.encode_to_bytes().unwrap().as_ref(), raw);
+                let path = if uniform {
+                    "default_sample_info_size"
+                } else {
+                    "sample_info_sizes[1]"
+                };
+                let start = if uniform {
+                    12
+                } else {
+                    16 + 2 * size_bytes.len()
+                };
+                let node = report.tree.find_by_path(path).unwrap();
+                assert_eq!(node.span.byte_range(), start..start + size_bytes.len());
+                assert_eq!(node.value, SyntaxValue::UInt(u64::from(value)));
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+                if !uniform {
+                    assert_eq!(sizes.sample_info_sizes, [value, value]);
+                    raw.pop();
+                    let short = SampleAuxiliaryInformationSizesBox::inspect_slice(&raw);
+                    assert_eq!(
+                        short.tree.find_by_path("sample_count").unwrap().value,
+                        SyntaxValue::UInt(2)
+                    );
+                    for error in [
+                        short.parsed.unwrap_err(),
+                        SampleAuxiliaryInformationSizesBox::decode_exact(raw.as_slice())
+                            .unwrap_err(),
+                    ] {
+                        assert!(
+                            matches!(error, Mp4FormatError::BoxTruncated { box_type: FourCC::SAIZ, expected, actual }
+                            if expected == 2 * size_bytes.len() as u64 && actual + 1 == expected)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn saiz_rejects_unrepresentable_sizes_without_partial_output() {
+        for (version, too_large) in [(0, 256), (1, 65536)] {
+            let mut sizes = SampleAuxiliaryInformationSizesBox {
+                full_header: FullBoxHeader::new(version, 0),
+                aux_info_type: None,
+                aux_info_type_parameter: None,
+                default_sample_info_size: 0,
+                sample_count: 2,
+                sample_info_sizes: vec![1, too_large],
+            };
+            let mut out = BytesMut::from(&b"prefix"[..]);
+            for path in ["sample_info_sizes", "default_sample_info_size"] {
+                let error = sizes.encode(&mut ByteWriter::new(&mut out)).unwrap_err();
+                assert!(
+                    matches!(error, Mp4FormatError::InvalidField { box_type: FourCC::SAIZ, field, .. } if field == path)
+                );
+                assert_eq!(out.as_ref(), b"prefix");
+                sizes.default_sample_info_size = too_large;
+                sizes.sample_info_sizes.clear();
+            }
+        }
+        let report = SampleAuxiliaryInformationSizesBox::inspect_slice(&[3, 0, 0, 0]);
+        assert!(matches!(
+            report.parsed,
+            Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::SAIZ,
+                version: 3
+            })
+        ));
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("full_header.version")
+                .unwrap()
+                .status,
+            NodeStatus::Invalid
+        );
     }
 }

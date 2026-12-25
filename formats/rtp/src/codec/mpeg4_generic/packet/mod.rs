@@ -18,12 +18,15 @@ use super::{
 };
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_mpeg4_generic_packet")]
+#[wire(name = "rtp_mpeg4_generic_packet", spec = media_standards::RFC3640, syntax = "3.2")]
 pub struct RtpMpeg4GenericPacket {
     #[wire(skip)]
     pub header: RtpHeader,
+    /// Optional AU header section present when negotiated fmtp enables any AU-header field.
     pub au_header_section: Option<AuHeaderSection>,
+    /// Optional auxiliary data section present when auxiliaryDataSizeLength is configured in fmtp.
     pub auxiliary_data_section: Option<AuxiliaryData>,
+    /// Access unit data section holding either one or more complete access units or a single AU fragment.
     pub au_section: AccessUnitSection,
 }
 

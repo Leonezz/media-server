@@ -16,7 +16,7 @@ fn seekable_fmp4_multi_fragment_bframes_and_rewind() {
         tkhd: TrackHeaderBox::default_video(1, 256, 144, 0),
         tref: None,
         edts: Some(EditBox {
-            elst: EditListBox {
+            elst: Some(EditListBox {
                 full_header: FullBoxHeader::new(0, 0),
                 entries: vec![EditListEntry {
                     segment_duration: 0,
@@ -24,7 +24,7 @@ fn seekable_fmp4_multi_fragment_bframes_and_rewind() {
                     media_rate_integer: 1,
                     media_rate_fraction: 0,
                 }],
-            },
+            }),
         }),
         mdia: MediaBox {
             mdhd: MediaHeaderBox {

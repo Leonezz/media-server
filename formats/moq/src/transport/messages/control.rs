@@ -17,9 +17,7 @@ use crate::{
         kvp::{decode_single_stream_kvps, encode_single_stream_kvps},
         params::SetupOption,
     },
-    varint::{
-        read_varint_string_cursor, read_varint_u64_cursor, write_varint_str, write_varint_u64,
-    },
+    varint::{read_varint_u64_cursor, write_varint_u64},
 };
 
 use super::{
@@ -61,6 +59,19 @@ pub struct GoawayMessage {
     pub timeout: Option<Duration>,
 }
 
+impl GoawayMessage {
+    fn check_uri_len(length: u64) -> MoqFormatResult<usize> {
+        if length > 8192 {
+            return Err(MoqFormatError::FieldLengthExceeded {
+                field: "goaway.new_session_uri",
+                length,
+                max: 8192,
+            });
+        }
+        Ok(length as usize)
+    }
+}
+
 impl ControlStreamMessage {
     #[inline]
     pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
@@ -81,21 +92,21 @@ impl ControlStreamMessage {
                 Self::Setup(SetupMessage { options })
             }
             MSG_GOAWAY => {
-                let new_session_uri = read_varint_string_cursor(
-                    payload,
-                    f.new_session_uri_len,
-                    f.new_session_uri,
-                    "goaway.new_session_uri",
-                )?;
-                let timeout = if payload.has_remaining() {
-                    Some(Duration::from_millis(read_varint_u64_cursor(
-                        payload,
-                        f.timeout,
-                        "goaway.timeout",
-                    )?))
-                } else {
-                    None
-                };
+                let len =
+                    payload.try_map_vi64(f.new_session_uri_len, GoawayMessage::check_uri_len)?;
+                let raw = payload
+                    .bytes(f.new_session_uri, len)
+                    .map_err(|e| MoqFormatError::wire_field("goaway.new_session_uri", e))?;
+                let new_session_uri = std::str::from_utf8(&raw)
+                    .map_err(|source| MoqFormatError::InvalidUtf8 {
+                        field: "goaway.new_session_uri",
+                        source,
+                    })?
+                    .to_owned();
+                let ms = payload
+                    .vi64(f.timeout)
+                    .map_err(|e| MoqFormatError::wire_field("goaway.timeout", e))?;
+                let timeout = (ms != 0).then(|| Duration::from_millis(ms));
                 Self::Goaway(GoawayMessage {
                     new_session_uri,
                     timeout,
@@ -139,10 +150,22 @@ impl WireEncode for ControlStreamMessage {
                 encode_single_stream_kvps(&raw, body)
             }),
             Self::Goaway(goaway) => encode_framed_message(MSG_GOAWAY, writer, |body| {
-                write_varint_str(body, &goaway.new_session_uri)?;
-                if let Some(d) = goaway.timeout {
-                    write_varint_u64(body, d.as_millis() as u64)?;
-                }
+                let length = goaway.new_session_uri.len() as u64;
+                GoawayMessage::check_uri_len(length)?;
+                // Zero denotes no requested timeout. Do not turn a positive fractional millisecond into zero.
+                let ms = u64::try_from(
+                    goaway
+                        .timeout
+                        .unwrap_or_default()
+                        .as_nanos()
+                        .div_ceil(1_000_000),
+                )
+                .map_err(|_| {
+                    MoqFormatError::ProtocolViolation("GOAWAY timeout exceeds 64 bits".to_owned())
+                })?;
+                body.write_vi64(length);
+                body.write_slice(goaway.new_session_uri.as_bytes());
+                body.write_vi64(ms);
                 Ok(())
             }),
             Self::MaxRequestId(id) => encode_framed_message(MSG_MAX_REQUEST_ID, writer, |body| {

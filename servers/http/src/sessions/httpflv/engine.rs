@@ -63,7 +63,7 @@ impl Default for FlvStreamMuxConfig {
 pub struct FlvStreamMuxEngine {
     config: FlvStreamMuxConfig,
     buf: BytesMut,
-    flv_mux: flv_adapter::FlvMuxState,
+    flv_mux: flv_adapter::FlvOutput,
     has_video_sequence_header: bool,
     audio_configured: bool,
     first_video_frame_flushed: bool,
@@ -90,7 +90,7 @@ impl FlvStreamMuxEngine {
         Ok(Self {
             config,
             buf,
-            flv_mux: flv_adapter::FlvMuxState::default(),
+            flv_mux: flv_adapter::FlvOutput::default(),
             has_video_sequence_header: !config.has_video,
             audio_configured: !config.has_audio,
             first_video_frame_flushed: false,
@@ -164,33 +164,63 @@ impl FlvStreamMuxEngine {
             return Ok(None);
         }
 
-        let written = self.write_flv_tag(&frame)?;
-        self.audio_configured |= matches!(frame, MediaFrame::AudioConfig { .. });
-        self.has_video_sequence_header |= matches!(frame, MediaFrame::VideoConfig { .. });
-        if !written {
+        let audio_config = matches!(frame, MediaFrame::AudioConfig { .. });
+        let video_config = matches!(frame, MediaFrame::VideoConfig { .. });
+        let dts_ns = frame.get_decode_timestamp_ns();
+        let payload_bytes = frame.payload_bytes_len();
+        let tags = self
+            .flv_mux
+            .push(frame, mux_options(self.config.mode))
+            .ctx(HttpFlvSessionError::FlvAdapterError, |error| {
+                frame!("http.flv_mux", dts_ns, payload_bytes).with_reason(error.diagnostic())
+            })?;
+        let written = !tags.is_empty();
+        let mut force_initial_flush = false;
+        for (frame, tag) in tags {
+            self.write_flv_tag(tag)?;
+            obs.on_tag_written(&frame, now, self.config.mode != FlvMode::Standard);
+            if let Some(t0) = frame.ingested_at() {
+                self.pending_ingested_at = Some(t0);
+            }
+            let is_coded_video = matches!(frame, MediaFrame::Video { .. });
+            let is_coded_audio = matches!(frame, MediaFrame::Audio { .. });
+            force_initial_flush |= (!self.first_video_frame_flushed && is_coded_video)
+                || (!self.first_audio_frame_flushed && is_coded_audio);
+            self.first_video_frame_flushed |= is_coded_video;
+            self.first_audio_frame_flushed |= is_coded_audio;
+        }
+        self.audio_configured |= audio_config;
+        self.has_video_sequence_header |= video_config;
+        if !written || (!force_initial_flush && self.buf.len() < self.config.chunk_size) {
             return Ok(None);
         }
-        obs.on_tag_written(&frame, now, self.config.mode != FlvMode::Standard);
-        if let Some(t0) = frame.ingested_at() {
-            self.pending_ingested_at = Some(t0);
-        }
-
-        let is_coded_video = matches!(frame, MediaFrame::Video { .. });
-        let is_coded_audio = matches!(frame, MediaFrame::Audio { .. });
-        let force_initial_flush = (!self.first_video_frame_flushed && is_coded_video)
-            || (!self.first_audio_frame_flushed && is_coded_audio);
-        if !force_initial_flush && self.buf.len() < self.config.chunk_size {
-            return Ok(None);
-        }
-        self.first_video_frame_flushed |= is_coded_video;
-        self.first_audio_frame_flushed |= is_coded_audio;
 
         let chunk = self.flush_trailing(obs, now);
         self.buf.reserve(self.config.chunk_size);
         Ok(chunk)
     }
 
-    /// Capacity, timer and EOF flushes all deliver already committed tags.
+    /// A coalescing timer only flushes committed tags. At clean EOF a stream
+    /// with no coded samples still owns any timed script and following headers.
+    pub(super) fn finish(
+        &mut self,
+        obs: &mut HttpFlvSessionObs,
+        now: Instant,
+    ) -> HttpFlvSessionResult<Option<Bytes>> {
+        let tags = self
+            .flv_mux
+            .finish(mux_options(self.config.mode))
+            .ctx(HttpFlvSessionError::FlvAdapterError, |error| {
+                frame!("http.flv_finish").with_reason(error.diagnostic())
+            })?;
+        for (frame, tag) in tags {
+            self.write_flv_tag(tag)?;
+            obs.on_tag_written(&frame, now, self.config.mode != FlvMode::Standard);
+        }
+        Ok(self.flush_trailing(obs, now))
+    }
+
+    /// Capacity and timer flushes deliver already committed tags.
     pub fn flush_trailing(&mut self, obs: &HttpFlvSessionObs, now: Instant) -> Option<Bytes> {
         if self.buf.is_empty() {
             return None;
@@ -200,19 +230,7 @@ impl FlvStreamMuxEngine {
         Some(chunk)
     }
 
-    fn write_flv_tag(&mut self, frame: &MediaFrame) -> HttpFlvSessionResult<bool> {
-        let tag = self.flv_mux.mux(frame, mux_options(self.config.mode)).ctx(
-            super::errors::HttpFlvSessionError::FlvAdapterError,
-            |error| {
-                frame!(
-                    "http.flv_mux",
-                    dts_ns = frame.get_decode_timestamp_ns(),
-                    payload_bytes = frame.payload_bytes_len()
-                )
-                .with_reason(error.diagnostic())
-            },
-        )?;
-        let Some(tag) = tag else { return Ok(false) };
+    fn write_flv_tag(&mut self, tag: flv_formats::tag::FLVTag) -> HttpFlvSessionResult<()> {
         let mut writer = ByteWriter::new(&mut self.buf);
         let tag_start = writer.len();
         writer.transaction(|writer| {
@@ -228,7 +246,7 @@ impl FlvStreamMuxEngine {
                 })?;
             let prev_tag_size = (writer.len() - tag_start) as u32;
             writer.write_u32_be(prev_tag_size);
-            Ok(true)
+            Ok(())
         })
     }
 }
@@ -281,10 +299,21 @@ mod tests {
     #[test]
     fn failed_tag_retains_its_adapter_reason_timestamp_and_pending_prefix() {
         let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig::default()).unwrap();
+        let mut obs = HttpFlvSessionObs::default();
+        let now = Instant::now();
+        engine
+            .push_frame(make_vp8_config_frame(), &mut obs, now)
+            .unwrap();
+        engine
+            .push_frame(make_vp8_video_frame(0, true), &mut obs, now)
+            .unwrap();
+        engine
+            .push_frame(make_vp8_video_frame(33, false), &mut obs, now)
+            .unwrap();
         let prefix = engine.buf.clone();
-        let timestamp = u64::from(u32::MAX) + 1;
+        let timestamp = i32::MAX as u64 + 1;
         let error = engine
-            .write_flv_tag(&make_vp8_video_frame(timestamp, true))
+            .push_frame(make_vp8_video_frame(timestamp, true), &mut obs, now)
             .unwrap_err();
         let report = yams_diagnostics::DiagnosticReport::capture(&error);
         assert_eq!(report.code(), "flv.timestamp");
@@ -301,6 +330,32 @@ mod tests {
                 .contains(&format!("dts_ns={}", timestamp * 1_000_000))
         );
         assert_eq!(engine.buf, prefix);
+    }
+
+    #[test]
+    fn only_clean_eof_flushes_a_script_only_preamble() {
+        use flv_formats::tag::FLVTag;
+        use wire_codec::WireDecode;
+
+        let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig::default()).unwrap();
+        let mut obs = HttpFlvSessionObs::default();
+        let now = Instant::now();
+        for ms in [100u64, 120] {
+            let script = MediaFrame::Metadata {
+                timestamp_nano: ms * 1_000_000,
+                metadata: Box::default(),
+            };
+            assert!(engine.push_frame(script, &mut obs, now).unwrap().is_none());
+        }
+        let header = engine.flush_trailing(&obs, now).unwrap();
+        assert_eq!(header.len(), FLVHeader::LEN + 4);
+        let tags = engine.finish(&mut obs, now).unwrap().unwrap();
+        let (first, rest) = FLVTag::decode_prefix(tags).unwrap();
+        let (second, rest) = FLVTag::decode_prefix(&rest[4..]).unwrap();
+        assert_eq!(first.tag_header.timestamp, 0);
+        assert_eq!(second.tag_header.timestamp, 20);
+        assert_eq!(rest.len(), 4);
+        assert!(engine.finish(&mut obs, now).unwrap().is_none());
     }
 
     #[test]
@@ -336,17 +391,26 @@ mod tests {
         );
         assert!(engine.pending_len() > 13);
 
-        // First coded video frame forces immediate TTFF flush even when < 4096 bytes!
+        // The first frame after a zero bootstrap header can have an
+        // arbitrary RTMP epoch and must still flush immediately.
+        let epoch = u64::from(u32::MAX) - 1;
         let first_chunk = engine
-            .push_frame(make_vp8_video_frame(33, true), &mut obs, t0)
+            .push_frame(make_vp8_video_frame(epoch, true), &mut obs, t0)
             .unwrap()
             .expect("first coded video frame must flush immediately");
         assert_eq!(&first_chunk[..3], b"FLV");
+        use flv_formats::tag::FLVTag;
+        use wire_codec::WireDecode;
+        let (config, rest) = FLVTag::decode_prefix(&first_chunk[13..]).unwrap();
+        assert_eq!(config.tag_header.timestamp, 0);
+        let (first, rest) = FLVTag::decode_prefix(&rest[4..]).unwrap();
+        assert_eq!(first.tag_header.timestamp, 0);
+        assert_eq!(rest.len(), 4);
 
-        // Second small video frame stays buffered until chunk_size or trailing flush
+        // The next frame crosses RTMP rollover without resetting the output.
         assert!(
             engine
-                .push_frame(make_vp8_video_frame(66, false), &mut obs, t0)
+                .push_frame(make_vp8_video_frame(epoch + 33, false), &mut obs, t0)
                 .unwrap()
                 .is_none()
         );
@@ -354,7 +418,9 @@ mod tests {
         let trailing = engine
             .flush_trailing(&obs, t0)
             .expect("trailing bytes flushed");
-        assert!(!trailing.is_empty());
+        let (second, rest) = FLVTag::decode_prefix(trailing).unwrap();
+        assert_eq!(second.tag_header.timestamp, 33);
+        assert_eq!(rest.len(), 4);
         assert_eq!(engine.pending_len(), 0);
     }
 
@@ -443,7 +509,8 @@ mod tests {
             let (mut silent, mut noop) = mux_with_observer(&ObservabilityHub::noop());
             let config = AudioConfig::from_inband_frame(codec, payload.clone()).unwrap();
             let format = config.audio_format().unwrap();
-            let config = MediaFrame::audio_config(0, config).unwrap();
+            // This configuration emits no tag and cannot pin the origin.
+            let config = MediaFrame::audio_config(100_000_000, config).unwrap();
             assert!(
                 engine
                     .push_frame(config.clone(), &mut obs, now)

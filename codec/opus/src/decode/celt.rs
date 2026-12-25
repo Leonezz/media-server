@@ -26,49 +26,278 @@ use synthesis::Synthesis;
 type Result<T> = std::result::Result<T, DecodeError>;
 
 #[derive(WireSchema)]
-#[wire_scope(celt_header)]
-#[wire_scope(coarse_energy)]
-#[wire_scope(time_frequency)]
-#[wire_scope(tf_selector)]
-#[wire_scope(celt_allocation)]
-#[wire_scope(band_boost)]
-#[wire_scope(band_skip)]
-#[wire_scope(stereo_allocation)]
-#[wire_scope(fine_energy)]
-#[wire_scope(spectral_shape)]
-#[wire_scope(celt_finalization)]
-#[wire_scope(final_energy)]
-#[wire_transient(silence)]
-#[wire_transient(post_filter)]
-#[wire_transient(octave)]
-#[wire_transient(fine_pitch)]
-#[wire_transient(pitch_gain)]
-#[wire_transient(tapset)]
-#[wire_transient(transient)]
-#[wire_transient(intra)]
-#[wire_transient(energy_residual)]
-#[wire_transient(energy_decrement)]
-#[wire_transient(small_energy_index)]
-#[wire_transient(tf_change)]
-#[wire_transient(tf_select)]
-#[wire_transient(spread)]
-#[wire_transient(boost)]
-#[wire_transient(allocation_trim)]
-#[wire_transient(stop_skipping)]
-#[wire_transient(intensity_offset)]
-#[wire_transient(dual_stereo)]
-#[wire_transient(refinement)]
-#[wire_transient(left_refinement)]
-#[wire_transient(right_refinement)]
-#[wire_transient(stereo_angle_index)]
-#[wire_transient(partition_angle_index)]
-#[wire_transient(invert_side)]
-#[wire_transient(sign)]
-#[wire_transient(pvq_codeword)]
-#[wire_transient(anti_collapse)]
-#[wire_transient(final_bit)]
-#[wire_transient(left_final_bit)]
-#[wire_transient(right_final_bit)]
+#[wire(
+    doc = "CELT MDCT layer entropy-coded and raw-bit syntax symbols for CELT-only and Hybrid frames.",
+    spec = media_standards::RFC6716,
+    syntax = "4.3",
+    semantics = "4.3",
+    reference(spec = media_standards::RFC8251, clause = "8", role = semantics),
+    reference(spec = media_standards::RFC8251, clause = "9", role = semantics)
+)]
+#[wire_scope(
+    celt_header,
+    doc = "CELT frame header containing silence, optional post-filter, transient, and intra flags.",
+    syntax = "4.3",
+    semantics = "4.3"
+)]
+#[wire_scope(
+    coarse_energy,
+    doc = "Per-band coarse log2 energy residual symbols (6 dB step resolution).",
+    syntax = "4.3.2.1",
+    semantics = "4.3.2.1"
+)]
+#[wire_scope(
+    time_frequency,
+    doc = "Per-band differential time-frequency resolution change symbols.",
+    syntax = "4.3.4.5",
+    semantics = "4.3.4.5"
+)]
+#[wire_scope(
+    tf_selector,
+    doc = "Optional alternate time-frequency resolution table selector.",
+    syntax = "4.3.4.5",
+    semantics = "4.3.4.5"
+)]
+#[wire_scope(
+    celt_allocation,
+    doc = "Frame-level CELT bit-allocation controls (spreading mode and allocation trim).",
+    syntax = "4.3.3",
+    semantics = "4.3.3"
+)]
+#[wire_scope(
+    band_boost,
+    doc = "Per-band dynamic allocation boost symbols.",
+    syntax = "4.3.3",
+    semantics = "4.3.3"
+)]
+#[wire_scope(
+    band_skip,
+    doc = "Top-down band skipping decision symbols determining the highest shape-coded band.",
+    syntax = "4.3.3",
+    semantics = "4.3.3"
+)]
+#[wire_scope(
+    stereo_allocation,
+    doc = "Stereo bit-allocation controls signaling intensity stereo start band and dual-stereo mode.",
+    syntax = "4.3.3",
+    semantics = "4.3.3"
+)]
+#[wire_scope(
+    fine_energy,
+    doc = "Per-band raw-bit fine energy refinement values.",
+    syntax = "4.3.2.2",
+    semantics = "4.3.2.2"
+)]
+#[wire_scope(
+    spectral_shape,
+    doc = "Per-band PVQ spectral shape codewords, split angles, and sign bits.",
+    syntax = "4.3.4",
+    semantics = "4.3.4"
+)]
+#[wire_scope(
+    celt_finalization,
+    doc = "End-of-frame CELT anti-collapse flag preceding final energy refinement bits.",
+    syntax = "4.3.5",
+    semantics = "4.3.5"
+)]
+#[wire_scope(
+    final_energy,
+    doc = "Per-band extra 1-bit energy finalization symbols consuming remaining frame budget.",
+    syntax = "4.3.2",
+    semantics = "4.3.2"
+)]
+#[wire_transient(
+    silence,
+    doc = "Flag indicating a silent CELT frame with zero spectral energy (logp=15 at frame start).",
+    syntax = "4.3",
+    semantics = "4.3"
+)]
+#[wire_transient(
+    post_filter,
+    doc = "Flag enabling the pitch-enhancing CELT post-filter (CELT-only frames with >= 16 bits remaining).",
+    syntax = "4.3.7.1",
+    semantics = "4.3.7.1"
+)]
+#[wire_transient(
+    octave,
+    doc = "Post-filter pitch period octave index (uniform 0..=5).",
+    syntax = "4.3.7.1",
+    semantics = "4.3.7.1"
+)]
+#[wire_transient(
+    fine_pitch,
+    unit = "samples",
+    doc = "Raw (4 + octave)-bit pitch offset combined as period = (16 << octave) + fine_pitch - 1.",
+    note = "Pitch period is measured in 48 kHz samples.",
+    syntax = "4.3.7.1",
+    semantics = "4.3.7.1"
+)]
+#[wire_transient(
+    pitch_gain,
+    doc = "3-bit raw post-filter gain index (0..=7) mapping to gain = (pitch_gain + 1) * 3 / 32.",
+    syntax = "4.3.7.1",
+    semantics = "4.3.7.1"
+)]
+#[wire_transient(
+    tapset,
+    doc = "Post-filter comb tapset index (0..=2) selecting the three-tap impulse response.",
+    syntax = "4.3.7.1",
+    semantics = "4.3.7.1"
+)]
+#[wire_transient(
+    transient,
+    doc = "Flag selecting short-block MDCT transforms for transient frames (logp=3, omitted for 2.5 ms frames).",
+    syntax = "4.3.1",
+    semantics = "4.3.1"
+)]
+#[wire_transient(
+    intra,
+    doc = "Flag disabling inter-frame temporal prediction for coarse energy decoding (logp=3).",
+    syntax = "4.3.2.1",
+    semantics = "4.3.2.1"
+)]
+#[wire_transient(
+    energy_residual,
+    unit = "6 dB",
+    doc = "Laplace-coded signed coarse band energy prediction residual in 6 dB (1 log2 unit) steps.",
+    syntax = "4.3.2.1",
+    semantics = "4.3.2.1"
+)]
+#[wire_transient(
+    energy_decrement,
+    unit = "6 dB",
+    doc = "1-bit fallback coarse energy residual (0 or -1 in 6 dB steps) used when exactly 1 bit remains.",
+    syntax = "4.3.2.1",
+    semantics = "4.3.2.1"
+)]
+#[wire_transient(
+    small_energy_index,
+    unit = "6 dB",
+    doc = "3-symbol fallback coarse energy residual index (0 -> 0, 1 -> -1, 2 -> +1 in 6 dB steps) used when 2..=14 bits remain.",
+    syntax = "4.3.2.1",
+    semantics = "4.3.2.1"
+)]
+#[wire_transient(
+    tf_change,
+    doc = "Differential bit toggling the per-band time-frequency resolution state across bands.",
+    syntax = "4.3.4.5",
+    semantics = "4.3.4.5"
+)]
+#[wire_transient(
+    tf_select,
+    doc = "Flag selecting the alternate row of the time-frequency resolution table (Tables 60-63).",
+    syntax = "4.3.4.5",
+    semantics = "4.3.4.5"
+)]
+#[wire_transient(
+    spread,
+    doc = "Spreading mode (0 = none, 1 = light, 2 = normal, 3 = aggressive) controlling PVQ rotation and folding.",
+    syntax = "4.3.4.3",
+    semantics = "4.3.4.3"
+)]
+#[wire_transient(
+    boost,
+    doc = "Unary-coded per-band dynamic allocation boost flag adding extra bit budget to high-energy bands.",
+    syntax = "4.3.3",
+    semantics = "4.3.3"
+)]
+#[wire_transient(
+    allocation_trim,
+    doc = "Spectral tilt index (0..=10, default 5) biasing bit allocation toward lower (< 5) or higher (> 5) bands.",
+    syntax = "4.3.3",
+    semantics = "4.3.3"
+)]
+#[wire_transient(
+    stop_skipping,
+    doc = "Flag (1 = stop skipping, 0 = skip band) determining the highest band that receives shape bits.",
+    syntax = "4.3.3",
+    semantics = "4.3.3"
+)]
+#[wire_transient(
+    intensity_offset,
+    unit = "bands",
+    doc = "Uniform offset from the first coded band to the starting band of intensity stereo.",
+    syntax = "4.3.3",
+    semantics = "4.3.3"
+)]
+#[wire_transient(
+    dual_stereo,
+    doc = "Flag enabling independent left/right channel shape coding below the intensity stereo start band.",
+    syntax = "4.3.3",
+    semantics = "4.3.3"
+)]
+#[wire_transient(
+    refinement,
+    doc = "Mono raw-bit fine energy refinement value refining the band's coarse energy.",
+    syntax = "4.3.2.2",
+    semantics = "4.3.2.2"
+)]
+#[wire_transient(
+    left_refinement,
+    doc = "Left-channel raw-bit fine energy refinement value in a stereo frame.",
+    syntax = "4.3.2.2",
+    semantics = "4.3.2.2"
+)]
+#[wire_transient(
+    right_refinement,
+    doc = "Right-channel raw-bit fine energy refinement value in a stereo frame.",
+    syntax = "4.3.2.2",
+    semantics = "4.3.2.2"
+)]
+#[wire_transient(
+    stereo_angle_index,
+    doc = "Quantized mid-side stereo split angle index (converted to Q14 itheta) controlling stereo gains and bit split.",
+    syntax = "4.3.4.4",
+    semantics = "4.3.4.4"
+)]
+#[wire_transient(
+    partition_angle_index,
+    doc = "Quantized recursive time/frequency PVQ split angle index (converted to Q14 itheta) distributing gain and budget across sub-vectors.",
+    syntax = "4.3.4.4",
+    semantics = "4.3.4.4"
+)]
+#[wire_transient(
+    invert_side,
+    doc = "Flag inverting the phase of the side/right band vector in intensity or low-precision stereo coding.",
+    syntax = "4.3.4.4",
+    semantics = "4.3.4.4"
+)]
+#[wire_transient(
+    sign,
+    doc = "1-bit raw sign (0 = +1, 1 = -1) for a 1-bin band or 2-bin orthogonal stereo complement.",
+    syntax = "4.3.4",
+    semantics = "4.3.4"
+)]
+#[wire_transient(
+    pvq_codeword,
+    doc = "Uniformly coded Pyramid Vector Quantizer (PVQ) lattice index for a spectral partition.",
+    syntax = "4.3.4.2",
+    semantics = "4.3.4.2"
+)]
+#[wire_transient(
+    anti_collapse,
+    doc = "1-bit raw flag enabling anti-collapse noise injection in transient frames with short blocks.",
+    syntax = "4.3.5",
+    semantics = "4.3.5"
+)]
+#[wire_transient(
+    final_bit,
+    doc = "Mono 1-bit raw energy finalization refinement consuming leftover frame bits.",
+    syntax = "4.3.2",
+    semantics = "4.3.2"
+)]
+#[wire_transient(
+    left_final_bit,
+    doc = "Left-channel 1-bit raw energy finalization refinement in a stereo frame.",
+    syntax = "4.3.2",
+    semantics = "4.3.2"
+)]
+#[wire_transient(
+    right_final_bit,
+    doc = "Right-channel 1-bit raw energy finalization refinement in a stereo frame.",
+    syntax = "4.3.2",
+    semantics = "4.3.2"
+)]
 struct CeltSymbols;
 
 const BANDS: usize = 21;

@@ -35,24 +35,77 @@ mod amf0_marker {
 }
 
 #[derive(Debug, Clone, PartialEq, WireSchema)]
-#[wire(name = "amf0_value")]
-#[wire_transient(marker, hex)]
-#[wire_transient(number)]
-#[wire_transient(boolean)]
-#[wire_transient(length)]
-#[wire_transient(string)]
-#[wire_transient(key_length)]
-#[wire_transient(key)]
-#[wire_transient(object_end, hex)]
-#[wire_transient(reference_index)]
-#[wire_transient(ecma_count)]
-#[wire_transient(array_count)]
-#[wire_transient(date_timestamp)]
-#[wire_transient(time_zone)]
-#[wire_transient(class_name)]
-#[wire_scope(property)]
-#[wire_scope(entry)]
-#[wire_scope(avmplus)]
+#[wire(name = "amf0_value", spec = media_standards::AMF0, syntax = "2")]
+#[wire_transient(
+    marker,
+    hex,
+    doc = "Leading AMF 0 type marker byte (0x00..=0x11) selecting the payload encoding that follows."
+)]
+#[wire_transient(
+    number,
+    doc = "IEEE 754 big-endian 64-bit floating-point payload for an AMF 0 Number value."
+)]
+#[wire_transient(
+    boolean,
+    doc = "1-byte AMF 0 Boolean payload where 0 is false and any nonzero value is true."
+)]
+#[wire_transient(
+    length,
+    doc = "UTF-8 byte length encoded as a big-endian u16 for strings and typed object class names or a u32 for long strings and XML documents."
+)]
+#[wire_transient(
+    string,
+    doc = "UTF-8 text bytes for AMF 0 String, Long String, or XML Document bounded by the preceding length."
+)]
+#[wire_transient(
+    key_length,
+    doc = "Big-endian 16-bit byte length of this AMF 0 property name. A zero length alone can also introduce an empty key."
+)]
+#[wire_transient(
+    key,
+    doc = "UTF-8 property name bytes for an AMF 0 Object, Typed Object, or ECMA Array entry."
+)]
+#[wire_transient(
+    object_end,
+    hex,
+    doc = "3-byte object terminator sequence (0x00 0x00 0x09) closing an AMF 0 Object, Typed Object, or ECMA Array property list."
+)]
+#[wire_transient(
+    reference_index,
+    doc = "Big-endian 16-bit zero-based index into the AMF 0 object reference table for an already-decoded complex value."
+)]
+#[wire_transient(
+    ecma_count,
+    doc = "Big-endian 32-bit approximate entry count hint preceding an AMF 0 ECMA Array's object-end-terminated property list."
+)]
+#[wire_transient(
+    array_count,
+    doc = "Big-endian 32-bit exact element count for an AMF 0 Strict Array."
+)]
+#[wire_transient(
+    date_timestamp,
+    doc = "IEEE 754 big-endian 64-bit float milliseconds since the Unix epoch for an AMF 0 Date value."
+)]
+#[wire_transient(
+    time_zone,
+    doc = "Reserved signed 16-bit offset. It should be zero and does not modify the UTC date."
+)]
+#[wire_transient(
+    class_name,
+    doc = "UTF-8 class name string for an AMF 0 Typed Object whose byte length is given by the preceding u16 length."
+)]
+#[wire_scope(
+    property,
+    doc = "Indexed key-value property entry within an AMF 0 Object, Typed Object, or ECMA Array containing key_length, key, and nested value."
+)]
+#[wire_scope(
+    entry,
+    doc = "Indexed element scope within an AMF 0 Strict Array (0..array_count) holding a nested AMF 0 value."
+)]
+#[wire_scope(
+    avmplus,
+    doc = "Nested AMF 3 value decoded after an AMF 0 AVM+ Object marker (0x11) switches the wire encoding to AMF 3."
+)]
 pub enum Value {
     /// @see: 2.2 Number Type
     Number(f64),
@@ -71,7 +124,9 @@ pub enum Value {
     /// @see: 2.8 undefined Type
     Undefined,
     /// @see: 2.9 Reference Type
-    Reference { index: u16 },
+    Reference {
+        index: u16,
+    },
     /// @see: 2.10 ECMA Array Type
     ECMAArray(Vec<(String, Value)>),
     /// @see: 2.11 Object End Type
@@ -80,8 +135,6 @@ pub enum Value {
     StrictArray(Vec<Value>),
     // @see: 2.13 Date Type
     Date {
-        ///NOTE - this is reserved, should always be 0x0000, otherwise it will be unexpected
-        time_zone: i16,
         millis_timestamp: time::Duration,
     },
     /// @see: 2.17 XML Document Type

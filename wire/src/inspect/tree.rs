@@ -170,7 +170,7 @@ impl SyntaxNode {
 
     #[inline]
     pub const fn doc(&self) -> Option<&'static str> {
-        self.desc.doc
+        self.desc.semantics.summary
     }
 
     /// Format `name`, `name[index]`, or `name[start..end]` for omitted table ranges.

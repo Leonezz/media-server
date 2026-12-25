@@ -111,6 +111,7 @@ impl Probability {
 macro_rules! contexts {
     ($($name:ident : $n:literal => $values:expr;)*) => {
         #[derive(WireSchema)]
+        #[wire(id = "hevc_cabac_decision", spec = media_standards::H265_V11, semantics = "9.3")]
         $(#[wire_transient($name)])*
         struct Decision;
 
@@ -152,71 +153,306 @@ pub(super) use tables::Models;
 use tables::{LPS_RANGE, NEXT_LPS};
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::H265_V11, syntax = "7.3.8", semantics = "9.3")]
 #[wire(name = "slice_segment_data")]
-#[wire_transient(substream)]
-#[wire_scope(coding_tree_unit)]
-#[wire_scope(palette_coding)]
-#[wire_scope(predictor)]
-#[wire_scope(palette_component)]
-#[wire_scope(palette_entry)]
-#[wire_scope(palette_index)]
-#[wire_scope(palette_run)]
-#[wire_scope(palette_escape)]
-#[wire_transient(palette_predictor_run)]
-#[wire_transient(num_signalled_palette_entries)]
-#[wire_transient(new_palette_entries)]
-#[wire_transient(palette_escape_val_present_flag)]
-#[wire_transient(num_palette_indices_minus1)]
-#[wire_transient(palette_idx_idc)]
-#[wire_transient(copy_above_indices_for_final_run_flag)]
-#[wire_transient(palette_run_prefix)]
-#[wire_transient(palette_run_suffix)]
-#[wire_transient(palette_escape_val)]
-#[wire_scope(coding_unit)]
-#[wire_scope(prediction_unit)]
-#[wire_scope(intra_chroma)]
-#[wire_scope(chroma_block)]
-#[wire_scope(chroma_cbf)]
-#[wire_scope(cross_comp_pred)]
-#[wire_scope(transform_unit)]
-#[wire_scope(residual_coding)]
-#[wire_scope(pcm_sample)]
-#[wire_transient(ivl_offset)]
-#[wire_transient(alignment_bit_equal_to_zero)]
-#[wire_transient(pcm_alignment_zero_bit)]
-#[wire_transient(rbsp_alignment_zero_bit)]
-#[wire_transient(cabac_zero_word)]
-#[wire_transient(pcm_sample_luma)]
-#[wire_transient(pcm_sample_chroma)]
-#[wire_transient(end_of_slice_segment_flag)]
-#[wire_transient(end_of_subset_one_bit)]
-#[wire_transient(pcm_flag)]
-#[wire_transient(sao_merge_up_flag)]
-#[wire_transient(sao_type_idx_chroma)]
-#[wire_transient(sao_type_suffix)]
-#[wire_transient(sao_offset_abs)]
-#[wire_transient(sao_offset_sign)]
-#[wire_transient(sao_band_position)]
-#[wire_transient(sao_eo_class_luma)]
-#[wire_transient(sao_eo_class_chroma)]
-#[wire_transient(part_mode_suffix)]
-#[wire_transient(mpm_idx)]
-#[wire_transient(rem_intra_luma_pred_mode)]
-#[wire_transient(intra_chroma_pred_mode_suffix)]
-#[wire_transient(merge_idx_suffix)]
-#[wire_transient(ref_idx_l1)]
-#[wire_transient(ref_idx_suffix)]
-#[wire_transient(mvp_l1_flag)]
-#[wire_transient(abs_mvd_greater1_flag)]
-#[wire_transient(abs_mvd_minus2)]
-#[wire_transient(mvd_sign_flag)]
-#[wire_transient(cbf_cr)]
-#[wire_transient(cu_qp_delta_abs_suffix)]
-#[wire_transient(cu_qp_delta_sign_flag)]
-#[wire_transient(last_sig_coeff_x_suffix)]
-#[wire_transient(last_sig_coeff_y_suffix)]
-#[wire_transient(coeff_sign_flag)]
-#[wire_transient(coeff_abs_level_remaining)]
+#[wire_transient(
+    substream,
+    doc = "Byte-aligned entropy-coded partition for a tile or wavefront row, bounded by slice entry-point offsets."
+)]
+#[wire_scope(
+    coding_tree_unit,
+    doc = "SAO parameters and coding quadtree for one coding tree unit, indexed by picture raster-scan CTU address."
+)]
+#[wire_scope(
+    palette_coding,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Palette entries, index runs and escape samples of a palette-coded block."
+)]
+#[wire_scope(
+    predictor,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "One decision about reusing entries from the palette predictor."
+)]
+#[wire_scope(
+    palette_component,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "New palette values transmitted for one colour component."
+)]
+#[wire_scope(
+    palette_entry,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Value of one new palette entry for the current component."
+)]
+#[wire_scope(
+    palette_index,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "One explicitly coded index in the sequence used by palette runs."
+)]
+#[wire_scope(
+    palette_run,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Coding mode and extent of a run of palette indices in scan order."
+)]
+#[wire_scope(
+    palette_escape,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "One component sample coded separately at an escape index."
+)]
+#[wire_transient(
+    palette_predictor_run,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Selects the next predictor entry to reuse, with a code of one ending predictor reuse."
+)]
+#[wire_transient(
+    num_signalled_palette_entries,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Number of explicitly transmitted entries appended after the reused entries."
+)]
+#[wire_transient(
+    new_palette_entries,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Sample value for one component of a newly transmitted palette entry."
+)]
+#[wire_transient(
+    palette_escape_val_present_flag,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Enables a special palette index for samples represented by escape values."
+)]
+#[wire_transient(
+    num_palette_indices_minus1,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Number of explicitly coded palette indices minus one."
+)]
+#[wire_transient(
+    palette_idx_idc,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Index code used to derive a palette or escape index after excluding any predicted index."
+)]
+#[wire_transient(
+    copy_above_indices_for_final_run_flag,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Selects copying from the preceding line for the final run instead of using an explicit index."
+)]
+#[wire_transient(
+    palette_run_prefix,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Prefix determining the range of the coded palette run length."
+)]
+#[wire_transient(
+    palette_run_suffix,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Additional bits refining the run length selected by the prefix."
+)]
+#[wire_transient(
+    palette_escape_val,
+    syntax = "7.3.8.13",
+    semantics = "7.4.9.13",
+    doc = "Value or quantized level of a component sample represented by the escape index."
+)]
+#[wire_scope(
+    coding_unit,
+    doc = "Prediction and transform syntax for one leaf coding unit, indexed by its top-left 4x4 luma grid position."
+)]
+#[wire_scope(
+    prediction_unit,
+    doc = "Intra luma mode selection or inter merge/AMVP motion parameters for one partition, indexed within the coding unit."
+)]
+#[wire_scope(
+    intra_chroma,
+    syntax = "7.3.8.5",
+    semantics = "7.4.9.5",
+    doc = "Intra prediction mode syntax for a chroma prediction block."
+)]
+#[wire_scope(
+    chroma_block,
+    syntax = "7.3.8.10",
+    semantics = "7.4.9.10",
+    doc = "Residual coding syntax for one chroma transform block."
+)]
+#[wire_scope(
+    chroma_cbf,
+    syntax = "7.3.8.8",
+    semantics = "7.4.9.8",
+    doc = "Coded block flag indicating the presence of chroma transform coefficients."
+)]
+#[wire_scope(
+    cross_comp_pred,
+    syntax = "7.3.8.12",
+    semantics = "7.4.9.12",
+    doc = "Scale and sign information used to predict chroma residuals from luma residuals."
+)]
+#[wire_scope(
+    transform_unit,
+    doc = "Optional QP deltas and coded residual components for one transform leaf, indexed by its top-left 4x4 luma grid position."
+)]
+#[wire_scope(
+    residual_coding,
+    doc = "Transform-skip, RDPCM, and coefficient level syntax for one coded transform block, indexed by plane (0 = Y, 1 = Cb, 2 = Cr)."
+)]
+#[wire_scope(
+    pcm_sample,
+    doc = "Single uncompressed PCM sample container, indexed sequentially across luma, Cb, and Cr samples in raster order."
+)]
+#[wire_transient(
+    ivl_offset,
+    doc = "Initial nine-bit CABAC arithmetic offset at the start of a substream or after PCM. Values must be below 510."
+)]
+#[wire_transient(
+    alignment_bit_equal_to_zero,
+    doc = "Zero padding bit after end_of_subset_one_bit aligning an entropy substream to the next byte boundary."
+)]
+#[wire_transient(
+    pcm_alignment_zero_bit,
+    doc = "Zero padding bit after pcm_flag aligning the bitstream to a byte boundary before raw PCM samples."
+)]
+#[wire_transient(
+    rbsp_alignment_zero_bit,
+    doc = "Zero padding bit after slice-segment CABAC termination aligning the slice RBSP to a byte boundary."
+)]
+#[wire_transient(
+    cabac_zero_word,
+    doc = "Optional trailing 16-bit zero word (0x0000) appended after slice RBSP byte alignment."
+)]
+#[wire_transient(
+    pcm_sample_luma,
+    doc = "Uncompressed luma sample coded as raw bits using the SPS PCM luma bit depth."
+)]
+#[wire_transient(
+    pcm_sample_chroma,
+    doc = "Uncompressed Cb or Cr chroma sample coded as raw bits using the SPS PCM chroma bit depth."
+)]
+#[wire_transient(
+    end_of_slice_segment_flag,
+    doc = "Terminate-mode CABAC bin after each CTU. 1 terminates the slice segment and 0 continues decoding."
+)]
+#[wire_transient(
+    end_of_subset_one_bit,
+    doc = "CABAC termination bin set to one at the end of a tile or wavefront row substream."
+)]
+#[wire_transient(
+    pcm_flag,
+    doc = "Terminate-mode CABAC bin for eligible 2Nx2N intra CUs. 1 selects raw PCM samples followed by a CABAC restart."
+)]
+#[wire_transient(
+    sao_merge_up_flag,
+    doc = "Context-coded bin (sharing sao_merge_left_flag context). 1 copies SAO parameters from the above CTU."
+)]
+#[wire_transient(
+    sao_type_idx_chroma,
+    doc = "Context-coded first bin of shared Cb/Cr SAO type (sharing sao_type_idx_luma context). 0 disables chroma SAO, 1 enables it."
+)]
+#[wire_transient(
+    sao_type_suffix,
+    doc = "Bypass-coded second bin of an active luma or chroma SAO type. 0 selects band offset, 1 selects edge offset."
+)]
+#[wire_transient(
+    sao_offset_abs,
+    doc = "Bypass-coded truncated-unary magnitude of one of four SAO offsets, bounded by (1 << (min(bit_depth, 10) - 5)) - 1 before scaling."
+)]
+#[wire_transient(
+    sao_offset_sign,
+    doc = "Bypass-coded sign bit for a nonzero SAO band offset. 0 is positive and 1 is negative."
+)]
+#[wire_transient(
+    sao_band_position,
+    doc = "5-bit bypass-coded starting band index (0..31) for the four consecutive bands in SAO band offset mode."
+)]
+#[wire_transient(
+    sao_eo_class_luma,
+    doc = "2-bit bypass-coded edge orientation for luma SAO edge offset (0 = 0 deg, 1 = 90 deg, 2 = 135 deg, 3 = 45 deg)."
+)]
+#[wire_transient(
+    sao_eo_class_chroma,
+    doc = "2-bit bypass-coded edge orientation shared by Cb and Cr in SAO edge offset (0 = 0 deg, 1 = 90 deg, 2 = 135 deg, 3 = 45 deg)."
+)]
+#[wire_transient(
+    part_mode_suffix,
+    doc = "Bypass-coded AMP partition bin for non-minimum inter CUs. 0 selects 1/4:3/4 (2NxnU/nLx2N) and 1 selects 3/4:1/4 (2NxnD/nRx2N)."
+)]
+#[wire_transient(
+    mpm_idx,
+    doc = "Bypass-coded truncated-unary index (0..2) selecting from the three most probable intra luma modes when prev_intra_luma_pred_flag is 1."
+)]
+#[wire_transient(
+    rem_intra_luma_pred_mode,
+    doc = "5-bit bypass-coded index (0..31) selecting among the 32 intra luma modes outside the MPM list when prev_intra_luma_pred_flag is 0."
+)]
+#[wire_transient(
+    intra_chroma_pred_mode_suffix,
+    doc = "2-bit bypass-coded explicit intra chroma mode suffix (0 = planar, 1 = vertical, 2 = horizontal, 3 = DC, remaps to mode 34 on luma collision)."
+)]
+#[wire_transient(
+    merge_idx_suffix,
+    doc = "Bypass-coded truncated-unary suffix added to 1 for merge_idx (up to max merge candidates minus 1) when its first bin is 1."
+)]
+#[wire_transient(
+    ref_idx_l1,
+    doc = "Context-coded first two truncated-unary bins of the list-1 reference index (sharing ref_idx_l0 contexts). Higher bins use ref_idx_suffix."
+)]
+#[wire_transient(
+    ref_idx_suffix,
+    doc = "Bypass-coded truncated-unary continuation bin for ref_idx_l0 or ref_idx_l1 at index 2 and above."
+)]
+#[wire_transient(
+    mvp_l1_flag,
+    doc = "Context-coded bin (sharing mvp_l0_flag context) selecting candidate 0 or 1 from the list-1 AMVP predictor list."
+)]
+#[wire_transient(
+    abs_mvd_greater1_flag,
+    doc = "Context-coded bin (using abs_mvd_greater0_flag context 1) for a nonzero MVD component. 1 indicates magnitude >= 2 and precedes abs_mvd_minus2."
+)]
+#[wire_transient(
+    abs_mvd_minus2,
+    doc = "Bypass-coded order-1 Exp-Golomb value added to 2 for MVD component magnitude when abs_mvd_greater1_flag is 1."
+)]
+#[wire_transient(
+    mvd_sign_flag,
+    doc = "Bypass-coded sign bit for a nonzero MVD component. 0 is positive and 1 is negative."
+)]
+#[wire_transient(
+    cbf_cr,
+    doc = "Context-coded bin indexed by transform depth (sharing cbf_cb contexts). 1 indicates nonzero Cr coefficients in this transform subtree."
+)]
+#[wire_transient(
+    cu_qp_delta_abs_suffix,
+    doc = "Bypass-coded order-0 Exp-Golomb suffix added to 5 for CU QP delta magnitude when the cu_qp_delta_abs prefix equals 5."
+)]
+#[wire_transient(
+    cu_qp_delta_sign_flag,
+    doc = "Bypass-coded sign bit for a nonzero CU luma QP delta. 0 is positive and 1 is negative."
+)]
+#[wire_transient(
+    last_sig_coeff_x_suffix,
+    doc = "Bypass-coded fixed-length suffix of (prefix >> 1) - 1 bits refining the last significant coefficient X coordinate (swapped with Y in vertical scan) when prefix > 3."
+)]
+#[wire_transient(
+    last_sig_coeff_y_suffix,
+    doc = "Bypass-coded fixed-length suffix of (prefix >> 1) - 1 bits refining the last significant coefficient Y coordinate (swapped with X in vertical scan) when prefix > 3."
+)]
+#[wire_transient(
+    coeff_sign_flag,
+    doc = "Sign bits for significant coefficients in a 4 by 4 sub-block. Sign hiding omits the last sign in reverse scan order."
+)]
+#[wire_transient(
+    coeff_abs_level_remaining,
+    doc = "Bypass-coded Golomb-Rice/Exp-Golomb remainder added to the base magnitude (1, 2, or 3) of a significant coefficient using the adaptive Rice parameter."
+)]
 pub(super) struct Syntax;
 
 #[derive(Debug, Default)]

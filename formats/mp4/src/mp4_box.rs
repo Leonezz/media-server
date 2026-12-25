@@ -20,26 +20,52 @@ use crate::{
 
 /// Top-level ISO BMFF / MP4 box AST enumerating all supported standard boxes plus [`RawBox`] fallback.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ISO_14496_12_2026, syntax = "4.2.2")]
 #[wire(name = "mp4_box", variant_scopes)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(unknown_payload)]
+#[wire_scope(
+    box_header,
+    doc = "Leading box header framing this top-level box and declaring its type and payload length."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of this top-level box dispatched by box_type."
+)]
+#[wire_transient(
+    unknown_payload,
+    doc = "Unparsed payload bytes of an unrecognized top-level box type."
+)]
 pub enum Mp4Box {
+    /// File type and brand compatibility declaration ('ftyp') payload.
     Ftyp(FileTypeBox),
+    /// Segment type and brand compatibility declaration ('styp') payload for media segments.
     Styp(SegmentTypeBox),
+    /// Progressive download bitrate and initial delay table ('pdin') payload.
     Pdin(ProgressiveDownloadInfoBox),
+    /// Movie metadata container ('moov') payload holding the movie header and tracks.
     Moov(Box<MovieBox>),
+    /// Movie fragment metadata container ('moof') payload.
     Moof(MovieFragmentBox),
+    /// Media data container ('mdat') payload holding raw media samples.
     Mdat(MediaDataBox),
+    /// Free-space padding ('free') payload whose contents may be ignored.
     Free(FreeSpaceBox),
+    /// Skippable free-space padding ('skip') payload whose contents may be ignored.
     Skip(FreeSpaceBox),
+    /// Segment index ('sidx') payload mapping subsegment byte ranges and durations.
     Sidx(SegmentIndexBox),
+    /// Subsegment index mapping byte ranges to the levels defined by the level assignment box.
     Ssix(SubsegmentIndexBox),
+    /// Producer reference time ('prft') payload associating NTP wall-clock time with media time.
     Prft(ProducerReferenceTimeBox),
+    /// In-band event message ('emsg') payload carrying timed application events.
     Emsg(EventMessageBox),
+    /// Movie fragment random access ('mfra') payload indexing fragment sync points.
     Mfra(MovieFragmentRandomAccessBox),
+    /// Protection system specific header ('pssh') payload carrying DRM initialization data.
     Pssh(ProtectionSystemSpecificHeaderBox),
+    /// Untimed descriptive metadata in a meta box, including the handler that identifies its format.
     Meta(MetaBox),
+    /// User-defined metadata container ('udta') payload.
     Udta(UserDataBox),
     #[wire(skip)]
     Unknown(RawBox),
@@ -56,8 +82,9 @@ impl Mp4Box {
             let Ok((header, body)) = BoxHeader::decode_prefix(payload) else {
                 break;
             };
-            let len = header.payload_size.unwrap_or(body.len() as u64);
-            let Ok(len) = usize::try_from(len) else { break };
+            let Ok(len) = header.child_payload_len() else {
+                break;
+            };
             let Some((child, suffix)) = body.split_at_checked(len) else {
                 break;
             };
@@ -147,7 +174,9 @@ impl Mp4Box {
             FourCC::SSIX => Self::Ssix(c.scope(f.ssix, SubsegmentIndexBox::decode_wire)?),
             FourCC::PRFT => Self::Prft(c.scope(f.prft, ProducerReferenceTimeBox::decode_wire)?),
             FourCC::EMSG => Self::Emsg(c.scope(f.emsg, EventMessageBox::decode_wire)?),
-            FourCC::MFRA => Self::Mfra(c.scope(f.mfra, MovieFragmentRandomAccessBox::decode_wire)?),
+            FourCC::MFRA => Self::Mfra(c.scope(f.mfra, |c| {
+                MovieFragmentRandomAccessBox::decode_payload(c, Some(header.header_size))
+            })?),
             FourCC::PSSH => {
                 Self::Pssh(c.scope(f.pssh, ProtectionSystemSpecificHeaderBox::decode_wire)?)
             }

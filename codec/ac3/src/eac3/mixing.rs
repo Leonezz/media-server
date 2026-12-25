@@ -6,63 +6,286 @@ use super::Eac3StreamType;
 use crate::{Ac3Error, config::checked, trailer::remaining};
 
 #[derive(WireSchema)]
-#[wire_transient(dmixmod)]
-#[wire_transient(ltrtcmixlev)]
-#[wire_transient(lorocmixlev)]
-#[wire_transient(ltrtsurmixlev)]
-#[wire_transient(lorosurmixlev)]
-#[wire_transient(lfemixlevcode)]
-#[wire_transient(lfemixlevcod)]
-#[wire_transient(pgmscle)]
-#[wire_transient(pgmscl)]
-#[wire_transient(pgmscl2e)]
-#[wire_transient(pgmscl2)]
-#[wire_transient(extpgmscle)]
-#[wire_transient(extpgmscl)]
-#[wire_transient(mixdef)]
-#[wire_transient(premixcmpsel)]
-#[wire_transient(drcsrc)]
-#[wire_transient(premixcmpscl)]
-#[wire_transient(mixdata)]
-#[wire_transient(mixdeflen)]
-#[wire_transient(mixdata2e)]
-#[wire_transient(extpgmlscle)]
-#[wire_transient(extpgmlscl)]
-#[wire_transient(extpgmcscle)]
-#[wire_transient(extpgmcscl)]
-#[wire_transient(extpgmrscle)]
-#[wire_transient(extpgmrscl)]
-#[wire_transient(extpgmlsscle)]
-#[wire_transient(extpgmlsscl)]
-#[wire_transient(extpgmrsscle)]
-#[wire_transient(extpgmrsscl)]
-#[wire_transient(extpgmlfescle)]
-#[wire_transient(extpgmlfescl)]
-#[wire_transient(dmixscle)]
-#[wire_transient(dmixscl)]
-#[wire_transient(addche)]
-#[wire_transient(extpgmaux1scle)]
-#[wire_transient(extpgmaux1scl)]
-#[wire_transient(extpgmaux2scle)]
-#[wire_transient(extpgmaux2scl)]
-#[wire_transient(mixdata3e)]
-#[wire_transient(spchdat)]
-#[wire_transient(addspchdate)]
-#[wire_transient(spchdat1)]
-#[wire_transient(spchan1att)]
-#[wire_transient(addspchdat1e)]
-#[wire_transient(spchdat2)]
-#[wire_transient(spchan2att)]
-#[wire_transient(mixdatafill)]
-#[wire_transient(paninfoe)]
-#[wire_transient(panmean)]
-#[wire_transient(paninfo)]
-#[wire_transient(frmmixcfginfoe)]
-#[wire_transient(blkmixcfginfoe)]
-#[wire_transient(blkmixcfginfo)]
-#[wire_scope(pan)]
-#[wire_scope(block)]
-#[wire_scope(additional)]
+#[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex E.1.2.2", semantics = "Annex E.1.3.1", semantics = "Annex E.2.10")]
+#[wire_transient(
+    dmixmod,
+    semantics = "Annex D.1",
+    doc = "Preferred mode for reducing the programme to a stereo pair."
+)]
+#[wire_transient(
+    ltrtcmixlev,
+    semantics = "Annex D.1",
+    doc = "Centre channel gain for a matrix-compatible Lt/Rt downmix."
+)]
+#[wire_transient(
+    lorocmixlev,
+    semantics = "Annex D.1",
+    doc = "Centre channel gain for a conventional Lo/Ro downmix."
+)]
+#[wire_transient(
+    ltrtsurmixlev,
+    semantics = "Annex D.1",
+    doc = "Surround channel gain for a matrix-compatible Lt/Rt downmix."
+)]
+#[wire_transient(
+    lorosurmixlev,
+    semantics = "Annex D.1",
+    doc = "Surround channel gain for a conventional Lo/Ro downmix."
+)]
+#[wire_transient(
+    lfemixlevcode,
+    semantics = "Annex E.1.3.1.10",
+    doc = "Indicates that a low-frequency effects mixing level follows."
+)]
+#[wire_transient(
+    lfemixlevcod,
+    semantics = "Annex E.1.3.1.11",
+    doc = "Level at which to include the low-frequency effects channel in a downmix."
+)]
+#[wire_transient(
+    pgmscle,
+    semantics = "Annex E.1.3.1.12",
+    doc = "Signals a scale factor for the programme or first mono channel."
+)]
+#[wire_transient(
+    pgmscl,
+    semantics = "Annex E.1.3.1.13",
+    doc = "Programme gain used during decoding, with zero indicating mute."
+)]
+#[wire_transient(
+    pgmscl2e,
+    semantics = "Annex E.1.3.1.14",
+    doc = "Signals a scale factor for the second dual-mono programme."
+)]
+#[wire_transient(
+    pgmscl2,
+    semantics = "Annex E.1.3.1.15",
+    doc = "Gain applied to the second dual-mono programme."
+)]
+#[wire_transient(
+    extpgmscle,
+    semantics = "Annex E.1.3.1.16",
+    doc = "Indicates a scale factor for the external programme."
+)]
+#[wire_transient(
+    extpgmscl,
+    semantics = "Annex E.1.3.1.17",
+    doc = "Overall gain applied to the external programme before mixing."
+)]
+#[wire_transient(
+    mixdef,
+    semantics = "Annex E.1.3.1.18",
+    doc = "Selects the layout and size of the programme mixing control data."
+)]
+#[wire_transient(
+    premixcmpsel,
+    semantics = "Annex E.1.3.1.19",
+    doc = "Selects the dynamic range or compression gain word for premix compression."
+)]
+#[wire_transient(
+    drcsrc,
+    semantics = "Annex E.1.3.1.20",
+    doc = "Identifies the programme supplying dynamic range control for the mixed output."
+)]
+#[wire_transient(
+    premixcmpscl,
+    semantics = "Annex E.1.3.1.21",
+    doc = "Scale applied to the selected compression word before mixing."
+)]
+#[wire_transient(
+    mixdata,
+    semantics = "Annex E.1.3.1.23",
+    doc = "Mixing parameter data carried within the extent selected by the mix definition."
+)]
+#[wire_transient(
+    mixdeflen,
+    semantics = "Annex E.1.3.1.22",
+    doc = "Size of the variable-length mixing parameter field in bytes minus two."
+)]
+#[wire_transient(
+    mixdata2e,
+    semantics = "Annex E.1.3.1.24",
+    doc = "Signals individual channel scaling and premix compression controls."
+)]
+#[wire_transient(
+    extpgmlscle,
+    semantics = "Annex E.1.3.1.25",
+    doc = "Indicates an individual gain for the left channel of the external programme."
+)]
+#[wire_transient(
+    extpgmlscl,
+    semantics = "Annex E.1.3.1.26",
+    doc = "Scale factor applied to the external programme's left channel before mixing."
+)]
+#[wire_transient(
+    extpgmcscle,
+    semantics = "Annex E.1.3.1.27",
+    doc = "Indicates an individual gain for the centre channel of the external programme."
+)]
+#[wire_transient(
+    extpgmcscl,
+    semantics = "Annex E.1.3.1.28",
+    doc = "Scale factor applied to the external programme's centre channel before mixing."
+)]
+#[wire_transient(
+    extpgmrscle,
+    semantics = "Annex E.1.3.1.29",
+    doc = "Indicates an individual gain for the right channel of the external programme."
+)]
+#[wire_transient(
+    extpgmrscl,
+    semantics = "Annex E.1.3.1.30",
+    doc = "Scale factor applied to the external programme's right channel before mixing."
+)]
+#[wire_transient(
+    extpgmlsscle,
+    semantics = "Annex E.1.3.1.31",
+    doc = "Indicates an individual gain for the left surround channel of the external programme."
+)]
+#[wire_transient(
+    extpgmlsscl,
+    semantics = "Annex E.1.3.1.32",
+    doc = "Scale factor applied to the external programme's left surround channel before mixing."
+)]
+#[wire_transient(
+    extpgmrsscle,
+    semantics = "Annex E.1.3.1.33",
+    doc = "Indicates an individual gain for the right surround channel of the external programme."
+)]
+#[wire_transient(
+    extpgmrsscl,
+    semantics = "Annex E.1.3.1.34",
+    doc = "Scale factor applied to the external programme's right surround channel before mixing."
+)]
+#[wire_transient(
+    extpgmlfescle,
+    semantics = "Annex E.1.3.1.35",
+    doc = "Indicates an individual gain for the low-frequency effects channel of the external programme."
+)]
+#[wire_transient(
+    extpgmlfescl,
+    semantics = "Annex E.1.3.1.36",
+    doc = "Scale factor applied to the external programme's low-frequency effects channel before mixing."
+)]
+#[wire_transient(
+    dmixscle,
+    semantics = "Annex E.1.3.1.37",
+    doc = "Indicates a scale factor for an external programme already downmixed to stereo."
+)]
+#[wire_transient(
+    dmixscl,
+    semantics = "Annex E.1.3.1.38",
+    doc = "Gain applied to the stereo downmix of the external programme."
+)]
+#[wire_transient(
+    addche,
+    semantics = "Annex E.1.3.1.39",
+    doc = "Signals scaling information for additional external programme channels."
+)]
+#[wire_transient(
+    extpgmaux1scle,
+    semantics = "Annex E.1.3.1.40",
+    doc = "Indicates an individual gain for the first auxiliary channel of the external programme."
+)]
+#[wire_transient(
+    extpgmaux1scl,
+    semantics = "Annex E.1.3.1.41",
+    doc = "Scale factor applied to the external programme's first auxiliary channel before mixing."
+)]
+#[wire_transient(
+    extpgmaux2scle,
+    semantics = "Annex E.1.3.1.42",
+    doc = "Indicates an individual gain for the second auxiliary channel of the external programme."
+)]
+#[wire_transient(
+    extpgmaux2scl,
+    semantics = "Annex E.1.3.1.43",
+    doc = "Scale factor applied to the external programme's second auxiliary channel before mixing."
+)]
+#[wire_transient(
+    mixdata3e,
+    semantics = "Annex E.1.3.1.44",
+    doc = "Signals the presence of speech enhancement parameters."
+)]
+#[wire_transient(
+    spchdat,
+    semantics = "Annex E.1.3.1.45",
+    doc = "Enhancement parameters for the first speech channel or channel pair."
+)]
+#[wire_transient(
+    addspchdate,
+    semantics = "Annex E.1.3.1.46",
+    doc = "Signals further speech enhancement settings."
+)]
+#[wire_transient(
+    spchdat1,
+    semantics = "Annex E.1.3.1.47",
+    doc = "Enhancement parameters for the second speech channel or channel pair."
+)]
+#[wire_transient(
+    spchan1att,
+    semantics = "Annex E.1.3.1.48",
+    doc = "Identifies speech channels and attenuation of the other channels."
+)]
+#[wire_transient(
+    addspchdat1e,
+    semantics = "Annex E.1.3.1.49",
+    doc = "Signals a further set of speech channel parameters."
+)]
+#[wire_transient(
+    spchdat2,
+    semantics = "Annex E.1.3.1.50",
+    doc = "Enhancement parameters for the third speech channel or channel pair."
+)]
+#[wire_transient(
+    spchan2att,
+    semantics = "Annex E.1.3.1.51",
+    doc = "Selects additional speech channels and attenuation of other channels."
+)]
+#[wire_transient(
+    mixdatafill,
+    semantics = "Annex E.1.3.1.52",
+    doc = "Zero bits rounding the mixing parameter field up to an integral number of bytes."
+)]
+#[wire_transient(
+    paninfoe,
+    semantics = "Annex E.1.3.1.53",
+    semantics = "Annex E.1.3.1.56",
+    doc = "Indicates a panning direction for the indexed mono programme."
+)]
+#[wire_transient(
+    panmean,
+    semantics = "Annex E.1.3.1.54",
+    semantics = "Annex E.1.3.1.57",
+    doc = "Index of the mean angle of the mono source relative to the centre position."
+)]
+#[wire_transient(
+    paninfo,
+    semantics = "Annex E.1.3.1.55",
+    semantics = "Annex E.1.3.1.58",
+    doc = "Six reserved bits following the mono panning direction."
+)]
+#[wire_transient(
+    frmmixcfginfoe,
+    semantics = "Annex E.1.3.1.59",
+    doc = "Signals mixing configuration information for the audio blocks of the frame."
+)]
+#[wire_transient(
+    blkmixcfginfoe,
+    semantics = "Annex E.1.3.1.60",
+    doc = "Indicates that the indexed block carries mixing configuration information."
+)]
+#[wire_transient(
+    blkmixcfginfo,
+    semantics = "Annex E.1.3.1.61",
+    doc = "Mixing configuration for the designated audio block."
+)]
+#[wire_scope(pan, doc = "Panning metadata for one mono programme.")]
+#[wire_scope(block, doc = "Mixing configuration controls for one audio block.")]
+#[wire_scope(
+    additional,
+    doc = "One additional byte within the declared mixing parameter field."
+)]
 struct Mixing;
 
 fn optional(

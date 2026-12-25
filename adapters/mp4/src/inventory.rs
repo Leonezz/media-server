@@ -5,7 +5,8 @@ use std::ops::Range;
 use bytes::Bytes;
 use mp4_formats::{
     boxes::{
-        HandlerType, MovieBox, SampleEntry, TrackBox, TrackHeaderFlags, VisualSampleEntryHeader,
+        HandlerType, MovieBox, SampleEntry, SampleGroupDescriptionBox, TrackBox, TrackFragmentBox,
+        TrackHeaderFlags, VisualSampleEntryHeader,
     },
     descriptors::ObjectTypeIndication,
     errors::{Mp4FormatError, Mp4FormatResult},
@@ -100,6 +101,9 @@ pub enum Mp4TrackCapabilityReason {
     UnsupportedSampleEntry {
         fourcc: FourCC,
     },
+    UnsupportedEssentialGroup {
+        grouping_type: FourCC,
+    },
     HandlerSampleEntryMismatch {
         handler: FourCC,
         sample_entry: FourCC,
@@ -157,10 +161,16 @@ pub struct Mp4TrackInventory {
 }
 
 impl Mp4TrackInventory {
-    pub(crate) fn add_fragment_samples(&mut self, count: u64) -> Mp4AdapterResult<()> {
+    pub(crate) fn add_fragment(&mut self, traf: &TrackFragmentBox) -> Mp4AdapterResult<()> {
+        let count = declared_samples(traf);
         self.sample_count = self.sample_count.checked_add(count).ok_or_else(|| {
             Mp4AdapterError::InvalidFragment("track sample count overflow".into())
         })?;
+        if let Some(grouping_type) = unsupported_essential_group(&traf.sgpd) {
+            self.capabilities.demux_supported = false;
+            self.capabilities.reason =
+                Some(Mp4TrackCapabilityReason::UnsupportedEssentialGroup { grouping_type });
+        }
         if self.sample_count > 0
             && matches!(
                 self.capabilities.reason,
@@ -283,27 +293,33 @@ fn captured_payload(bytes: Bytes, expected: FourCC) -> Mp4FormatResult<(BoxHeade
 /// A track can have multiple trafs. The caller owns the initialization association.
 pub fn fragment_sample_counts(bytes: Bytes) -> Mp4AdapterResult<Vec<(u32, u64)>> {
     let (_, payload) = captured_payload(bytes, FourCC::MOOF)?;
-    counts_from_moof_payload(payload)
-}
-
-pub(crate) fn counts_from_moof_payload(payload: Bytes) -> Mp4AdapterResult<Vec<(u32, u64)>> {
     let moof = decode_moof(payload, MAX_FILE_FRAGMENT_SAMPLES)?;
     Ok(counts_from_moof(&moof))
 }
 
-pub(crate) fn counts_from_moof(moof: &mp4_formats::boxes::MovieFragmentBox) -> Vec<(u32, u64)> {
+fn declared_samples(traf: &TrackFragmentBox) -> u64 {
     // The shared preflight limits the sum across *all* runs in this moof.
+    traf.truns
+        .iter()
+        .map(|run| u64::from(run.sample_count))
+        .sum()
+}
+
+pub(crate) fn counts_from_moof(moof: &mp4_formats::boxes::MovieFragmentBox) -> Vec<(u32, u64)> {
     moof.trafs
         .iter()
-        .map(|traf| {
-            let count = traf
-                .truns
-                .iter()
-                .map(|run| u64::from(run.sample_count))
-                .sum();
-            (traf.tfhd.track_id, count)
-        })
+        .map(|traf| (traf.tfhd.track_id, declared_samples(traf)))
         .collect()
+}
+
+// Parsing the hierarchy does not implement its restricted sample transformations.
+// Prefer reporting the actual group over its hierarchy when both are present.
+pub(crate) fn unsupported_essential_group(groups: &[SampleGroupDescriptionBox]) -> Option<FourCC> {
+    groups
+        .iter()
+        .filter(|group| group.is_essential())
+        .map(|group| group.grouping_type)
+        .min_by_key(|kind| *kind == FourCC::ESGH)
 }
 
 /// Enumerate every `moov/trak` in file order independently of playback selection and decoders.
@@ -386,7 +402,13 @@ fn inventory_single_track(
     let (width, height) = extract_dimensions(kind, trak, primary, primary_decoded.as_ref());
     let (sample_rate, channels) = extract_audio_properties(primary, primary_decoded.as_ref());
 
-    let (demux_supported, reason) = if stbl
+    let essential = unsupported_essential_group(&stbl.sgpd);
+    let (demux_supported, reason) = if let Some(grouping_type) = essential {
+        (
+            false,
+            Some(Mp4TrackCapabilityReason::UnsupportedEssentialGroup { grouping_type }),
+        )
+    } else if stbl
         .stsd
         .entries
         .iter()
@@ -633,9 +655,9 @@ fn extract_audio_properties(
             .as_ref()
             .is_some_and(|dc| dc.object_type_indication.may_contain_aac());
         // Never use AudioSampleEntry rate as a fallback for undecoded AAC, and never treat
-        // ISO 14496-14 v0/v1 AudioSampleEntry.channel_count (often placeholder 2) as trustworthy.
+        // the version 0 AudioSampleEntry.channel_count (often placeholder 2) as trustworthy.
         let sample_rate = (!is_aac_oti && audio.sample_rate_hz > 0).then_some(audio.sample_rate_hz);
-        let channels = if audio.version == 2 && audio.channel_count > 0 {
+        let channels = if (audio.version == 2 || audio.is_iso_v1()) && audio.channel_count > 0 {
             Some(audio.channel_count)
         } else {
             chnl.as_ref().and_then(|layout| {

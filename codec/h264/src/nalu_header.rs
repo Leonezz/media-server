@@ -9,15 +9,18 @@ use crate::{
     nalu_type::{H264_NALU_TYPE_U8_MASK, NALUType},
 };
 
+/// AVC NAL unit header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "h264_nalu_header")]
-#[wire_scope(bits)]
+#[wire(name = "h264_nalu_header", spec = media_standards::H264_V15, syntax = "7.3.1", semantics = "7.4.1")]
+#[wire_scope(bits, doc = "Bit-packed fields of the one-byte NAL unit header.")]
 pub struct NaluHeader {
-    /// 1 bit (`forbidden_zero_bit`, must be 0)
+    /// Forbidden bit preceding the reference indicator.
+    #[wire(constraint = "7.4.1", note = "Must be zero.")]
     pub forbidden_zero_bit: bool,
-    /// 2 bits (`nal_ref_idc`)
+    /// Indicates the relevance of this unit for reference picture reconstruction.
     pub nal_ref_idc: u8,
-    /// 5 bits (`nal_unit_type`)
+    /// Selects the syntax of the raw byte sequence payload.
+    #[wire(values = NALUType)]
     pub nal_unit_type: NALUType,
 }
 
@@ -109,6 +112,45 @@ impl WireEncode for NaluHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nal_unit_type_table_matches_every_header_code() {
+        use wire_codec::{InspectLabel, InspectValues};
+
+        for code in 0..32u8 {
+            let raw = [code];
+            let plain = NaluHeader::decode_exact(&raw[..]).unwrap();
+            let report = NaluHeader::inspect_slice(&raw);
+            assert_eq!(report.parsed.unwrap(), plain);
+            let node = report.tree.find_by_path("bits.nal_unit_type").unwrap();
+            assert_eq!(node.value, wire_codec::SyntaxValue::UInt(u64::from(code)));
+            let entry = NALUType::TABLE.lookup(u64::from(code)).unwrap();
+            assert!(std::ptr::eq(
+                plain.nal_unit_type.value_info().unwrap(),
+                entry
+            ));
+            assert!(std::ptr::eq(node.value_info().unwrap(), entry));
+            assert_eq!(
+                plain.nal_unit_type.inspect_label().as_deref(),
+                Some(entry.label)
+            );
+            assert_eq!(node.meaning.as_deref(), Some(entry.label));
+            assert_eq!(
+                node.semantics().refs().next().unwrap().citation(),
+                "ITU-T H.264 Table 7-1"
+            );
+        }
+        assert!(NALUType::TABLE.lookup(32).is_none());
+        assert!(NALUType::Reserved(7).value_info().is_none());
+        assert_eq!(
+            NALUType::TABLE.lookup(17).unwrap().status,
+            wire_codec::ValueStatus::Reserved
+        );
+        assert_eq!(
+            NALUType::TABLE.lookup(24).unwrap().status,
+            wire_codec::ValueStatus::Unspecified
+        );
+    }
 
     #[test]
     fn forbidden_zero_bit_error_preserves_offending_byte() {

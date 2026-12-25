@@ -515,14 +515,20 @@ impl From<OpusFrameCountCode> for u8 {
     }
 }
 
-/// Parsed RFC 6716 §3.1 Table of Contents (TOC) byte.
+/// Table of Contents (TOC) byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "opus_toc")]
-#[wire_scope(bits)]
+#[wire(name = "opus_toc", spec = media_standards::RFC6716, syntax = "3.1")]
+#[wire_scope(
+    bits,
+    doc = "MSB-first bitfield grouping of the 1-byte Opus TOC into config (5 bits), stereo flag (1 bit), and frame count code (2 bits)."
+)]
 pub struct OpusToc {
+    /// 5-bit configuration index (0..=31) selecting SILK, Hybrid, or CELT mode, audio bandwidth, and frame duration.
     pub config: OpusTocConfig,
+    /// 1-bit stereo flag (0 = mono, 1 = stereo) for this Opus stream.
     #[wire(rename = "s")]
     pub channel_mode: OpusChannelMode,
+    /// Frame packing code selecting one frame (0), two equal-size frames (1), two separately sized frames (2) or a frame count byte (3).
     #[wire(rename = "c")]
     pub frame_count_code: OpusFrameCountCode,
 }

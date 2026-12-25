@@ -11,45 +11,37 @@ use crate::{
     },
 };
 
+/// Enhanced RTMP 4-bit video packet type discriminator.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[inspect(table = "flv.ex_video_packet_type", spec = media_standards::ENHANCED_RTMP_V2)]
 pub enum VideoPacketType {
+    /// Decoder configuration record starting a video sequence.
+    #[inspect(reference(spec = media_standards::ENHANCED_RTMP_V1, role = value_table))]
     SequenceStart = 0,
+    /// Coded video frames; AVC and HEVC precede the frame with an SI24 composition time offset.
+    #[inspect(reference(spec = media_standards::ENHANCED_RTMP_V1, role = value_table))]
     CodedFrames = 1,
+    /// End of the current video sequence.
+    #[inspect(reference(spec = media_standards::ENHANCED_RTMP_V1, role = value_table))]
     SequenceEnd = 2,
 
-    // CompositionTime Offset is implicitly set to zero. This optimization
-    // avoids transmitting an SI24 composition time value of zero over the wire.
-    // See the ExVideoTagBody section below for corresponding pseudocode.
+    /// Coded video frames with an implicit zero composition time offset (omits the SI24 offset).
+    #[inspect(reference(spec = media_standards::ENHANCED_RTMP_V1, role = value_table))]
     CodedFramesX = 3,
 
-    // ExVideoTagBody does not contain video data. Instead, it contains
-    // an AMF-encoded metadata. Refer to the Metadata Frame section for
-    // an illustration of its usage. For example, the metadata might include
-    // HDR information. This also enables future possibilities for expressing
-    // additional metadata meant for subsequent video sequences.
-    //
-    // If VideoPacketType.Metadata is present, the FrameType flags
-    // at the top of this table should be ignored.
+    /// AMF-encoded video metadata such as HDR color information (FrameType bits are ignored).
+    #[inspect(reference(spec = media_standards::ENHANCED_RTMP_V1, role = value_table))]
     Metadata = 4,
 
-    // Carriage of bitstream in MPEG-2 TS format
-    //
-    // PacketTypeSequenceStart and PacketTypeMPEG2TSSequenceStart
-    // are mutually exclusive
+    /// MPEG-2 Transport Stream sequence start (mutually exclusive with SequenceStart).
+    #[inspect(reference(spec = media_standards::ENHANCED_RTMP_V1, role = value_table))]
     MPEG2TSSequenceStart = 5,
 
-    // Turns on video multitrack mode
+    /// Multitrack video container carrying one or more identified video tracks.
     Multitrack = 6,
 
-    // ModEx is a special signal within the VideoPacketType enum that
-    // serves to both modify and extend the behavior of the current packet.
-    // When this signal is encountered, it indicates the presence of
-    // additional modifiers or extensions, requiring further processing to
-    // adjust or augment the packet's functionality. ModEx can be used to
-    // introduce new capabilities or modify existing ones, such as
-    // enabling support for high-precision timestamps or other advanced
-    // features that enhance the base packet structure.
+    /// Packet modifier/extension prefix preceding the inner video packet type.
     ModEx = 7,
     // 8 - Reserved
     // ...
@@ -102,9 +94,12 @@ impl TryInto<AVCPacketType> for VideoPacketType {
     }
 }
 
+/// Enhanced RTMP v2 4-bit video packet modifier/extension type.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[inspect(table = "flv.ex_video_mod_ex_type", spec = media_standards::ENHANCED_RTMP_V2)]
 pub enum VideoPacketModExType {
+    /// 24-bit unsigned nanosecond offset added to the tag millisecond timestamp.
     TimestampOffsetNano = 0,
     // ...
     // 14 - reserved
@@ -127,12 +122,33 @@ impl TryFrom<u8> for VideoPacketModExType {
     }
 }
 
+/// FourCC identifiers signaling enhanced video codecs in `ExVideoTagHeader`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[inspect(table = "flv.ex_video_fourcc", spec = media_standards::ENHANCED_RTMP_V2)]
 pub enum VideoFourCC {
+    /// VP8 video (`vp08`).
+    #[inspect(value = 0x7670_3038)]
     VP8,
+    /// VP9 video (`vp09`).
+    #[inspect(
+        value = 0x7670_3039,
+        reference(spec = media_standards::ENHANCED_RTMP_V1, role = value_table)
+    )]
     VP9,
+    /// AV1 video (`av01`).
+    #[inspect(
+        value = 0x6176_3031,
+        reference(spec = media_standards::ENHANCED_RTMP_V1, role = value_table)
+    )]
     AV1,
+    /// H.264/AVC video (`avc1`).
+    #[inspect(value = 0x6176_6331)]
     AVC,
+    /// H.265/HEVC video (`hvc1`).
+    #[inspect(
+        value = 0x6876_6331,
+        reference(spec = media_standards::ENHANCED_RTMP_V1, role = value_table)
+    )]
     HEVC,
 }
 
@@ -189,24 +205,69 @@ pub struct VideoTrackInfo {
     pub payload: Option<Bytes>,
 }
 
+/// Enhanced RTMP extended video tag header (`ExVideoTagHeader`).
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "ex_video_tag_header")]
-#[wire_transient(mod_ex_data_size)]
-#[wire_transient(mod_ex_data)]
-#[wire_computed(timestamp_nano)]
-#[wire_transient(four_cc, fourcc)]
-#[wire_transient(track_id)]
-#[wire_transient(track_data_size)]
-#[wire_transient(track_payload)]
-#[wire_transient(composition_time)]
+#[wire(
+    name = "ex_video_tag_header",
+    reference(spec = media_standards::ENHANCED_RTMP_V2, role = syntax),
+    reference(spec = media_standards::ENHANCED_RTMP_V1, role = informative)
+)]
+#[wire_transient(
+    mod_ex_data_size,
+    doc = "ModEx payload length minus 1 (or 16-bit extended length minus 1 when 255), also framing the ModEx payload slice.",
+    note = "Encoded as payload byte length minus 1; 255 precedes a 16-bit extended size."
+)]
+#[wire_transient(
+    mod_ex_data,
+    doc = "Raw ModEx modifier payload bytes interpreted according to the trailing VideoPacketModExType nibble."
+)]
+#[wire_computed(
+    timestamp_nano,
+    unit = "ns",
+    doc = "Derived 24-bit unsigned nanosecond timestamp offset decoded from mod_ex_data when VideoPacketModExType is TimestampOffsetNano (0)."
+)]
+#[wire_transient(
+    four_cc,
+    fourcc,
+    values = VideoFourCC,
+    doc = "4-byte ASCII FourCC identifying the enhanced video codec.",
+    reference(spec = media_standards::ENHANCED_RTMP_V1, role = syntax)
+)]
+#[wire_transient(
+    track_id,
+    doc = "8-bit video track identifier distinguishing concurrent tracks within a multitrack stream."
+)]
+#[wire_transient(
+    track_data_size,
+    unit = "bytes",
+    doc = "24-bit byte length of the following track payload (including any per-track composition time offset)."
+)]
+#[wire_transient(
+    track_payload,
+    doc = "Coded video or sequence payload bytes for this multitrack entry."
+)]
+#[wire_transient(
+    composition_time,
+    unit = "ms",
+    doc = "Signed 24-bit composition time offset (PTS minus DTS) present for AVC and HEVC CodedFrames packets.",
+    reference(spec = media_standards::ENHANCED_RTMP_V1, role = syntax)
+)]
 pub struct ExVideoTagHeader {
+    /// Packed ModEx tail byte carrying VideoPacketModExType in bits 7..4 and the next VideoPacketType in bits 3..0.
     pub packet_type: VideoPacketType,
     #[wire(skip)]
     pub frame_type: FrameTypeFLV,
     #[wire(skip)]
     pub packet_mod_ex: VideoModEx,
+    /// Packed multitrack byte carrying AvMultiTrackType in bits 7..4 and the inner VideoPacketType in bits 3..0.
     #[wire(rename = "multi_track_type")]
     pub track_type: Option<AvMultiTrackType>,
+    /// Video command byte present when FrameType is CommandFrame (5) and VideoPacketType is not Metadata (4).
+    #[wire(
+        values = VideoCommand,
+        reference(spec = media_standards::ENHANCED_RTMP_V1, role = syntax),
+        reference(spec = media_standards::FLV_10_1, clause = "Annex E.4.3.1", role = semantics)
+    )]
     pub video_command: Option<VideoCommand>,
     #[wire(skip)]
     pub tracks: HashMap<u8, VideoTrackInfo>,

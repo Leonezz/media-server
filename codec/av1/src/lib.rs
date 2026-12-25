@@ -37,6 +37,36 @@ mod tests {
     };
 
     #[test]
+    fn obu_type_table_matches_every_header_code() {
+        use wire_codec::{InspectLabel, InspectValues};
+
+        for code in 0..16u8 {
+            let raw = [code << 3];
+            let plain = Av1ObuHeader::decode_exact(&raw[..]).unwrap();
+            let report = Av1ObuHeader::inspect_slice(&raw);
+            assert_eq!(report.parsed.unwrap(), plain);
+            let node = report.tree.find_by_path("bits.obu_type").unwrap();
+            assert_eq!(node.value, wire_codec::SyntaxValue::UInt(u64::from(code)));
+            let entry = Av1ObuType::TABLE.lookup(u64::from(code)).unwrap();
+            assert!(std::ptr::eq(plain.obu_type.value_info().unwrap(), entry));
+            assert!(std::ptr::eq(node.value_info().unwrap(), entry));
+            assert_eq!(plain.obu_type.inspect_label().as_deref(), Some(entry.label));
+            assert_eq!(node.meaning.as_deref(), Some(entry.label));
+            assert_eq!(
+                node.semantics().refs().next().unwrap().citation(),
+                "AV1 §6.2.2"
+            );
+        }
+        assert!(Av1ObuType::TABLE.lookup(16).is_none());
+        assert!(Av1ObuType::Reserved(1).value_info().is_none());
+        assert_eq!(
+            Av1ObuType::TABLE.lookup(0).unwrap().status,
+            wire_codec::ValueStatus::Reserved
+        );
+        assert_eq!(Av1ObuType::TABLE.lookup(15).unwrap().label, "OBU_PADDING");
+    }
+
+    #[test]
     fn av01_fields_have_source_offsets_without_echoing_the_codec_string() {
         use wire_codec::{NodeStatus, SyntaxValue, TextInspect};
         use yams_diagnostics::{Diagnostic, find_source};

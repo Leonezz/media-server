@@ -2,7 +2,7 @@
 use std::ops::Range;
 
 use codec_common::audio::AudioConfig;
-use flv_adapter::{FlvDemuxState, flv_tag_to_media_frames};
+use flv_adapter::FlvDemuxState;
 use flv_formats::tag::{
     FLVTag,
     audio_tag_header::{AudioTagHeader, SoundRate, SoundType},
@@ -123,7 +123,12 @@ impl AudioIndex {
         framing: Framing,
     ) -> Result<Vec<Sample>, &'static str> {
         let mut demux = self.demux.clone();
-        let frames = flv_tag_to_media_frames(tag, &mut demux)
+        // Index raw wire ticks independently of the playback time origin.
+        let frames = demux
+            .decode_at(
+                tag.body_with_filter.body,
+                u64::from(tag.tag_header.timestamp),
+            )
             .map_err(|error| error.diagnostic_or("flv.audio").code())?;
         let mut samples = Vec::with_capacity(frames.len());
         for frame in frames {
@@ -209,6 +214,10 @@ impl AudioIndex {
         };
         let mut audio = classify_audio_header(header);
         let filtered = tag.tag_header.filter_enabled;
+        // Translate raw AU ticks once, preserving sub-ms offsets across zero.
+        let clock_shift_ns = (i64::from(tag.tag_header.signed_timestamp_ms())
+            - i64::from(tag.tag_header.timestamp))
+            * 1_000_000;
         let timestamp_ns = u64::from(tag.tag_header.timestamp) * 1_000_000
             + u64::from(audio.offset_ns.unwrap_or_default());
         // The FLV grammar reads the remaining tag bytes after the (possibly
@@ -344,7 +353,7 @@ impl AudioIndex {
         let packet = PacketRecord {
             id: packet_id,
             index: draft.packets.len(),
-            arrival_us: (timestamp_ns / 1000) as i64,
+            arrival_us: (timestamp_ns as i64 + clock_shift_ns) / 1000,
             protocol: "FLV-Audio".to_owned(),
             seq: Some(packet_id.0),
             byte_range: range.clone(),
@@ -366,6 +375,7 @@ impl AudioIndex {
             gop_index,
             corrupted,
             has_offset: offset_ns.is_some(),
+            clock_shift_ns,
         };
         if samples.is_empty() {
             output.append(
@@ -414,6 +424,7 @@ struct TagOutput {
     gop_index: u32,
     corrupted: bool,
     has_offset: bool,
+    clock_shift_ns: i64,
 }
 
 impl TagOutput {
@@ -427,6 +438,7 @@ impl TagOutput {
         }
         // A plain tag timestamp has millisecond precision. Preserve that
         // resolution across tags while retaining all intra-tag sample offsets.
+        let elapsed_ns = record.timestamp_ns as i64 + self.clock_shift_ns;
         if self.has_offset || !packet.extra_frame_ids.is_empty() {
             draft.frame_times.insert(
                 id,
@@ -435,7 +447,7 @@ impl TagOutput {
                         timescale: 1_000_000_000,
                     },
                     ticks: record.timestamp_ns,
-                    elapsed_ticks: record.timestamp_ns.into(),
+                    elapsed_ticks: elapsed_ns.into(),
                     numerator: 1,
                     denominator: 1_000_000_000,
                 },
@@ -456,7 +468,7 @@ impl TagOutput {
             });
             sub_units.push(sub_id);
         }
-        let dts_ms = (record.timestamp_ns / 1_000_000) as i64;
+        let dts_ms = elapsed_ns / 1_000_000;
         draft.frames.push(MediaFrame {
             id,
             track_id: self.track_id,

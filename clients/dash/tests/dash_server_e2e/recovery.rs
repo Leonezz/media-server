@@ -1,6 +1,77 @@
 use super::*;
 
 #[tokio::test]
+async fn calendar_duration_stops_pull_at_the_failing_manifest_and_preserves_delivered_media() {
+    use dash_client::errors::DashClientError;
+
+    let (init, segments) = build_video_only_dash_segments(&[(5, 5)]);
+    let mpd = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S" minimumUpdatePeriod="PT0.2S"
+      availabilityStartTime="1970-01-01T00:00:00Z" publishTime="1970-01-01T00:00:01Z">
+      <Period id="p0" start="PT0S"><AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1" initialization="init.mp4" media="s$Number$.m4s" startNumber="1">
+          <SegmentTimeline><S t="0" d="1"/></SegmentTimeline>
+        </SegmentTemplate>
+        <Representation id="v" bandwidth="100"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let invalid = mpd.replace("PT0.2S", "P1M");
+    for reload in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/manifest.mpd",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let mut responses: Vec<(&str, &[u8])> = Vec::new();
+        if reload {
+            responses.extend([
+                ("/manifest.mpd", mpd.as_bytes()),
+                ("/init.mp4", init.as_ref()),
+                ("/s1.m4s", segments[0].as_ref()),
+            ]);
+        }
+        responses.push(("/manifest.mpd", invalid.as_bytes()));
+        let (mut sink, mut rx) = frame_channel(16);
+        let client = DashClient::<NativeHttp1Backend>::new(DashClientConfig {
+            session: SessionOptions::ordered(),
+            ..Default::default()
+        });
+        let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                client_utils::http::serve_get_responses(listener, &responses),
+                client.pull_into_sink(&url, &mut sink)
+            )
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(DashClientError::CalendarDuration {
+                    attribute: "MPD@minimumUpdatePeriod"
+                })
+            ),
+            "{result:?}"
+        );
+        drop(sink);
+        let mut timestamps = Vec::new();
+        while let Some(item) = rx.next().await {
+            if matches!(item.frame, MediaFrame::Video { .. }) {
+                timestamps.push(item.frame.get_decode_timestamp_ns());
+            }
+        }
+        if reload {
+            assert_eq!(
+                timestamps,
+                [0, 200_000_000, 400_000_000, 600_000_000, 800_000_000]
+            );
+        } else {
+            assert!(timestamps.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn e2e_dash_4s_60fps_240_frame_segment_and_missing_middle_segment_ordered_vs_live() {
     use dash_client::errors::DashClientError;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -6,6 +6,40 @@ async fn e2e_dash_select_layer_during_inflight_segment_does_not_skip_new_layer_i
 }
 
 #[tokio::test]
+async fn selecting_main_in_flight_prefers_the_exact_id_over_earlier_base_urls() {
+    let (init, segments) = build_video_only_dash_segments(&[(10, 10); 2]);
+    let mpd = br#"<MPD type="static" profiles="vod" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
+      <Period>
+        <SegmentTemplate duration="1" initialization="$RepresentationID$.mp4" media="$RepresentationID$-$Number$.m4s"/>
+        <AdaptationSet contentType="video"><Representation id="low" bandwidth="100"/></AdaptationSet>
+        <AdaptationSet contentType="video">
+          <Representation id="other" bandwidth="400"><BaseURL>players/main/</BaseURL></Representation>
+          <Representation id="alias" bandwidth="300"><BaseURL>layers/main/</BaseURL></Representation>
+        </AdaptationSet>
+        <AdaptationSet contentType="video"><Representation id="main" bandwidth="200"/></AdaptationSet>
+      </Period></MPD>"#;
+    let (report, frames) = pull_layer_script::<NativeHttp1Backend>(
+        &[
+            ("/manifest.mpd", mpd),
+            ("/low.mp4", &init),
+            ("/low-1.m4s", &segments[0]),
+            ("/main.mp4", &init),
+            ("/main-2.m4s", &segments[1]),
+        ],
+        &[("/low-1.m4s", "main")],
+        None,
+    )
+    .await;
+    assert_eq!(report.segments_fetched, 2);
+    assert_eq!(report.segments_skipped, 0);
+    let timestamps = frames
+        .iter()
+        .filter(|frame| matches!(frame, MediaFrame::Video { .. }))
+        .map(MediaFrame::get_decode_timestamp_ns);
+    assert!(timestamps.eq((0..20).map(|i| i * 100_000_000u64)));
+}
+
+#[tokio::test]
 async fn e2e_dash_rejected_live_layer_keeps_the_playable_queue() {
     let logs = yams_diagnostics::testing::LogBuffer::default();
     let subscriber = tracing_subscriber::fmt()
@@ -430,11 +464,20 @@ async fn e2e_ended_simulcast_uses_a_shared_pto_across_different_start_numbers() 
         assert!(expected_pto > 0);
         assert_eq!(tpl_0.presentation_time_offset, Some(expected_pto));
         assert_eq!(tpl_1.presentation_time_offset, Some(expected_pto));
-        let end_0 = tpl_0.timeline.last().map(|e| e.t.unwrap() + e.d).unwrap();
-        let end_1 = tpl_1.timeline.last().map(|e| e.t.unwrap() + e.d).unwrap();
+        let end_0 = tpl_0
+            .timeline
+            .last()
+            .map(|e| e.t.unwrap() + e.d.unwrap())
+            .unwrap();
+        let end_1 = tpl_1
+            .timeline
+            .last()
+            .map(|e| e.t.unwrap() + e.d.unwrap())
+            .unwrap();
         let expected_dur_secs = (end_0.max(end_1) - expected_pto) as f64 / 1000.0;
         assert_eq!(
-            mpd.media_presentation_duration.map(|d| d.as_secs_f64()),
+            mpd.media_presentation_duration
+                .and_then(|d| d.as_secs_f64()),
             Some(expected_dur_secs)
         );
     }

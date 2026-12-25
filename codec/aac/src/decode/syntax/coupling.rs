@@ -48,25 +48,87 @@ enum Side {
     Both,
 }
 
+/// Syntax elements of coupling_channel_element() control headers and coupling gain lists.
 #[derive(WireSchema)]
-#[wire_transient(ind_sw_cce_flag)]
-#[wire_transient(num_coupled_elements)]
-#[wire_scope(target)]
-#[wire_transient(cc_target_is_cpe)]
-#[wire_transient(cc_target_tag_select)]
-#[wire_transient(cc_l)]
-#[wire_transient(cc_r)]
-#[wire_transient(cc_domain)]
-#[wire_transient(gain_element_sign)]
-#[wire_transient(gain_element_scale)]
-#[wire_scope(gain_list)]
-#[wire_transient(common_gain_element_present)]
-#[wire_transient(common_gain_element, binary)]
-#[wire_scope(group)]
-#[wire_scope(sfb)]
-#[wire_transient(dpcm_gain_element, binary)]
-#[wire_computed(gain_element)]
-#[wire_computed(cc_gain)]
+#[wire(
+    id = "coupling_channel",
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "4.4.2",
+    semantics = "4.6.8.3"
+)]
+#[wire_transient(
+    ind_sw_cce_flag,
+    doc = "1-bit flag selecting an independently switched (time-domain) CCE when 1, or dependently switched (frequency-domain) CCE when 0."
+)]
+#[wire_transient(
+    num_coupled_elements,
+    note = "Actual target element count is value + 1 (1 to 8 elements).",
+    doc = "3-bit count of coupled target elements minus 1."
+)]
+#[wire_scope(
+    target,
+    doc = "One coupled target element reference in coupling_channel_element()."
+)]
+#[wire_transient(
+    cc_target_is_cpe,
+    doc = "1 when the coupled target is a CPE, 0 when an SCE."
+)]
+#[wire_transient(
+    cc_target_tag_select,
+    doc = "4-bit element_instance_tag of the coupled target SCE or CPE."
+)]
+#[wire_transient(
+    cc_l,
+    doc = "1-bit flag enabling coupling into the left channel of a target CPE (both cc_l and cc_r zero means one shared gain list for both channels)."
+)]
+#[wire_transient(
+    cc_r,
+    doc = "1-bit flag enabling coupling into the right channel of a target CPE (both cc_l and cc_r zero means one shared gain list for both channels)."
+)]
+#[wire_transient(
+    cc_domain,
+    doc = "1-bit frequency-domain coupling placement flag: 0 couples before TNS, 1 couples after TNS (ignored when ind_sw_cce_flag is 1)."
+)]
+#[wire_transient(
+    gain_element_sign,
+    doc = "1-bit flag indicating that the LSB of each differentially coded gain_element carries polarity sign."
+)]
+#[wire_transient(
+    gain_element_scale,
+    note = "Maps 0..=3 to gain steps of 2^(1/8), 2^(1/4), 2^(1/2), and 2 per attenuation unit.",
+    doc = "2-bit selector for the exponential step size of coupling gain multipliers."
+)]
+#[wire_scope(
+    gain_list,
+    doc = "One target channel's coupling gain list (target 0 uses an implicit unity list)."
+)]
+#[wire_transient(
+    common_gain_element_present,
+    doc = "1-bit flag selecting a single broadband coupling gain for the target instead of per-band gains (always broadband when ind_sw_cce_flag is 1)."
+)]
+#[wire_transient(
+    common_gain_element,
+    binary,
+    doc = "Huffman codeword from codebook 0 encoding a single signed coupling gain index (symbol index minus 60)."
+)]
+#[wire_scope(group, doc = "One window group in a per-band coupling gain list.")]
+#[wire_scope(
+    sfb,
+    doc = "One active scalefactor band in a per-band coupling gain list."
+)]
+#[wire_transient(
+    dpcm_gain_element,
+    binary,
+    doc = "Huffman codeword from codebook 0 encoding a signed coupling gain delta (symbol index minus 60) accumulated per active band."
+)]
+#[wire_computed(
+    gain_element,
+    doc = "Reconstructed integer coupling gain index from common_gain_element or accumulated dpcm_gain_element deltas (LSB encodes sign when gain_element_sign is 1)."
+)]
+#[wire_computed(
+    cc_gain,
+    doc = "Linear coupling multiplier computed as +/- 2^(-step * attenuation), where step = 2^gain_element_scale / 8 and attenuation = gain_element >> 1 (signed) or gain_element (unsigned)."
+)]
 struct Fields;
 
 impl CouplingEvidence {

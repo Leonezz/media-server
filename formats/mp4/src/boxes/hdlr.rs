@@ -49,15 +49,24 @@ impl From<HandlerType> for FourCC {
     }
 }
 
-/// ISO/IEC 14496-12 §8.4.3 `HandlerBox` (`hdlr` FullBox payload).
+/// `HandlerBox` (`hdlr` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "hdlr")]
-#[wire_transient(pre_defined)]
-#[wire_transient(reserved)]
+#[wire(name = "hdlr", spec = media_standards::ISO_14496_12_2026, syntax = "8.4.3.2")]
+#[wire_transient(
+    pre_defined,
+    doc = "4-byte pre-defined field, written as 0 and skipped on decode."
+)]
+#[wire_transient(
+    reserved,
+    doc = "12-byte reserved zero padding following handler_type."
+)]
 pub struct HandlerBox {
+    /// Version and flags preceding the handler type and its display name.
     pub full_header: FullBoxHeader,
+    /// Four-character media or metadata handler type code (such as 'vide', 'soun', 'hint', or 'meta').
     #[wire(fourcc)]
     pub handler_type: HandlerType,
+    /// Human-readable handler name spanning remaining bytes (UTF-8 NUL-terminated in ISO BMFF, or legacy length-prefixed Pascal string).
     pub name: String,
 }
 
@@ -85,7 +94,7 @@ impl WireInspect for HandlerBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::HDLR))?;
         c.advance(f.pre_defined, 4)?;
         let handler_type = c.try_map_u32_be(f.handler_type, |raw| {
             Ok::<_, Mp4FormatError>(HandlerType::from(FourCC::from_be_u32(raw)))
@@ -131,7 +140,14 @@ impl WireEncode for HandlerBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
+        if self.name.contains('\0') {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::HDLR,
+                field: "name",
+                reason: "handler name must not contain embedded NUL".to_owned(),
+            });
+        }
+        self.full_header.encode_v0(writer, FourCC::HDLR)?;
         writer.write_u32_be(0);
         let code: FourCC = self.handler_type.into();
         writer.write_slice(code.as_bytes());
@@ -139,5 +155,54 @@ impl WireEncode for HandlerBox {
         writer.write_slice(self.name.as_bytes());
         writer.write_u8(0);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wire_codec::NodeStatus;
+
+    use super::*;
+
+    #[test]
+    fn handler_is_version_zero_and_preserves_quicktime_pascal_names() {
+        let mut h = HandlerBox::video("name");
+        h.full_header.version = 1;
+        let raw = [1, 0, 0, 0];
+        let report = HandlerBox::inspect_slice(&raw);
+        for error in [
+            report.parsed.unwrap_err(),
+            HandlerBox::decode_exact(raw.as_slice()).unwrap_err(),
+            h.encode_to_bytes().unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                Mp4FormatError::UnsupportedVersion {
+                    box_type: FourCC::HDLR,
+                    version: 1
+                }
+            ));
+        }
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("full_header.version")
+                .unwrap()
+                .status,
+            NodeStatus::Invalid
+        );
+        assert!(matches!(
+            HandlerBox::video("a\0b").encode_to_bytes(),
+            Err(Mp4FormatError::InvalidField { field: "name", .. })
+        ));
+        let raw = b"\0\0\0\0mhlrvideappl\0\0\0\0\0\0\0\0\x04name";
+        let report = HandlerBox::inspect_slice(raw);
+        let parsed = HandlerBox::decode_exact(&raw[..]).unwrap();
+        assert_eq!(parsed.name, "name");
+        assert_eq!(report.parsed.unwrap(), parsed);
+        assert_eq!(
+            report.tree.find_by_path("name").unwrap().span.byte_range(),
+            24..29
+        );
     }
 }

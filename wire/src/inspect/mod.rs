@@ -12,6 +12,7 @@ mod arithmetic;
 pub mod bit_cursor;
 pub mod byte_cursor;
 pub mod options;
+pub mod semantics;
 pub mod text_cursor;
 pub mod tree;
 
@@ -221,21 +222,44 @@ mod tests {
         static COMPUTED_EVAL_COUNT: Cell<usize> = const { Cell::new(0) };
     }
 
+    static DEMO: crate::Spec = crate::Spec {
+        publisher: crate::Publisher::Other("Test"),
+        id: "Demo",
+        edition: "1",
+        title: "Example syntax",
+        url: None,
+        kind: crate::DocumentKind::Specification,
+    };
+    static OTHER: crate::Spec = crate::Spec {
+        id: "Other",
+        ..DEMO
+    };
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
-    #[inspect(rename_all = "SCREAMING_SNAKE_CASE")]
+    #[inspect(rename_all = "SCREAMING_SNAKE_CASE", table = "demo.kind", spec = DEMO, clause = "Table 1")]
     enum DummyKind {
+        #[inspect(value = 1)]
         AudioTag,
-        #[inspect(label = "VIDEO_KEY_TAG")]
+        /// A random access video tag.
+        #[inspect(value = 2, label = "VIDEO_KEY_TAG", semantics = "2.1")]
         VideoTag,
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire_transient(magic_check, hex, doc = "1-byte framing sync prefix")]
+    #[wire(id = "demo", version = 2, spec = DEMO, syntax = "1", semantics = "2.1", constraint = "3")]
+    #[wire_transient(
+        magic_check,
+        hex,
+        doc = "1-byte framing sync prefix",
+        constraint = "1.2",
+        note = "Must be 0xaa."
+    )]
     #[wire_computed(expensive_derived)]
     struct DummyPacket {
         /// Kind of demo payload.
+        #[wire(values = DummyKind, clause = "2.1", reference(spec = OTHER, role = syntax, clause = "5"))]
         kind: DummyKind,
-        #[wire(unit = "bytes")]
+        #[wire(unit = "bytes", spec = OTHER, clause = "7")]
         len: u16,
     }
 
@@ -319,12 +343,15 @@ mod tests {
         let magic = report.tree.find_by_path("magic_check").unwrap();
         assert_eq!(magic.role(), FieldRole::Transient);
         assert_eq!(magic.formatted_value(), "0xaa");
-        assert_eq!(magic.desc.doc, Some("1-byte framing sync prefix"));
+        assert_eq!(
+            magic.desc.semantics.summary,
+            Some("1-byte framing sync prefix")
+        );
 
         let kind = report.tree.find_by_path("kind").unwrap();
         assert_eq!(kind.role(), FieldRole::Stored);
         assert_eq!(kind.meaning.as_deref(), Some("VIDEO_KEY_TAG"));
-        assert_eq!(kind.desc.doc, Some("Kind of demo payload."));
+        assert_eq!(kind.desc.semantics.summary, Some("Kind of demo payload."));
 
         let len = report.tree.find_by_path("len").unwrap();
         assert_eq!(len.desc.unit, Some("bytes"));
@@ -332,6 +359,98 @@ mod tests {
         let derived = report.tree.find_by_path("expensive_derived").unwrap();
         assert_eq!(derived.role(), FieldRole::Computed);
         assert_eq!(derived.value, SyntaxValue::Text(Cow::Borrowed("computed")));
+    }
+
+    #[test]
+    fn plain_mapping_never_requests_labels_or_semantics() {
+        struct Probe;
+
+        impl InspectLabel for Probe {
+            fn inspect_label(&self) -> Option<Cow<'static, str>> {
+                panic!("plain decoding requested a label")
+            }
+
+            fn value_info(&self) -> Option<&'static crate::ValueInfo> {
+                panic!("plain decoding requested a value description")
+            }
+        }
+
+        let mut reader = ByteReader::from_slice(&[2, 4]);
+        let parsed: Result<Probe, WireCodecError> = reader.try_map_u8(DummyPacket::F.kind, |n| {
+            assert_eq!(n, 2);
+            Ok(Probe)
+        });
+        assert!(parsed.is_ok());
+        assert_eq!(reader.remaining(), 1);
+    }
+
+    #[test]
+    fn references_distinguish_provenance_roles_and_editions() {
+        use crate::{InspectValues, RefOrigin, RefRole};
+
+        let packet = DummyPacket::inspect_slice(&[0xaa, 2, 0, 4]);
+        assert_eq!(packet.parsed.unwrap().kind, DummyKind::VideoTag);
+        let tree = packet.tree;
+        let node = tree.find_by_path("kind").unwrap();
+        let data = node.semantics();
+        assert_eq!(data.field.key, "wire-codec/demo@2.kind");
+        assert!(std::ptr::eq(
+            data.field.owner.unwrap(),
+            DummyPacket::SCHEMA.root.descriptor()
+        ));
+        let value = data.value.unwrap();
+        assert_eq!(value.summary, Some("A random access video tag."));
+        assert_eq!(Some(value), DummyKind::VideoTag.value_info());
+        assert!(std::ptr::eq(value, DummyKind::TABLE.lookup(2).unwrap()));
+        assert_eq!(tree.semantics(node.id).unwrap().value, Some(value));
+        assert!(tree.semantics(NodeId(u32::MAX)).is_none());
+        let all: Vec<_> = data.sources().map(|(origin, _)| origin).collect();
+        assert_eq!(
+            all,
+            [
+                RefOrigin::Value,
+                RefOrigin::Table,
+                RefOrigin::Field,
+                RefOrigin::Field,
+                RefOrigin::Schema,
+                RefOrigin::Schema,
+            ]
+        );
+        assert_eq!(
+            data.refs()
+                .map(|r| (r.role, r.citation()))
+                .collect::<Vec<_>>(),
+            [
+                (RefRole::Semantics, "Demo §2.1".into()),
+                (RefRole::ValueTable, "Demo Table 1".into()),
+                (RefRole::Syntax, "Other §5".into()),
+                (RefRole::Syntax, "Demo §1".into()),
+            ]
+        );
+        let magic = tree.find_by_path("magic_check").unwrap().semantics();
+        assert_eq!(magic.field.semantics.note, Some("Must be 0xaa."));
+        assert_eq!(magic.refs().next().unwrap().citation(), "Demo §1.2");
+        let len = tree.find_by_path("len").unwrap().semantics();
+        assert_eq!(len.refs().next().unwrap().citation(), "Other §7");
+        let root = tree.root().unwrap().semantics();
+        assert_eq!(root.refs().count(), 3);
+        assert!(root.field.owner.is_none());
+        assert!(root.refs().all(|r| r.url().is_none()));
+    }
+
+    #[test]
+    fn incomplete_and_undeclared_codes_have_no_implicit_label() {
+        let truncated = DummyPacket::inspect_slice(&[0xaa]);
+        assert!(truncated.parsed.is_err());
+        let node = truncated.tree.find_by_path("kind").unwrap();
+        assert_eq!(node.status, NodeStatus::Truncated);
+        assert!(node.value_info().is_none());
+        let invalid = DummyPacket::inspect_slice(&[0xaa, 7, 0, 0]);
+        assert!(invalid.parsed.is_err());
+        let node = invalid.tree.find_by_path("kind").unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert!(node.value_info().is_none());
+        assert!(node.semantics().refs().next().is_some());
     }
 
     #[derive(WireSchema)]
@@ -848,7 +967,7 @@ mod tests {
 
         let f = Record::F;
         let scope: ScopeSpec = f.media_data;
-        assert_eq!(scope.descriptor().doc, Some("Segment data."));
+        assert_eq!(scope.descriptor().semantics.summary, Some("Segment data."));
         assert_eq!(scope.descriptor().role, FieldRole::Scope);
         assert_eq!(f.sync_point.descriptor().name, "sync");
         assert_eq!(f.end.descriptor().name, "end");

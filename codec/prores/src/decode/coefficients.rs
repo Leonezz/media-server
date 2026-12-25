@@ -31,20 +31,60 @@ impl BlockLayout {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
-#[wire_transient(bit)]
-#[wire_transient(suffix)]
-#[wire_transient(sign)]
-#[wire_transient(zero_bit)]
-#[wire_transient(zero_byte)]
-#[wire_scope(data)]
-#[wire_scope(first_dc_coeff)]
-#[wire_scope(dc_coeff_difference)]
-#[wire_scope(prefix)]
-#[wire_scope(ac)]
-#[wire_scope(run)]
-#[wire_scope(abs_level_minus_1)]
-#[wire_scope(padding_bit)]
-#[wire_scope(padding_byte)]
+#[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.3.2", semantics = "6.3.2", semantics = "7.1.1")]
+#[wire_transient(bit, doc = "One bit of the unary prefix, terminated by a one.")]
+#[wire_transient(
+    suffix,
+    doc = "Remaining bits of a coefficient codeword, with length selected by its prefix and codebook."
+)]
+#[wire_transient(
+    sign,
+    doc = "Sign of a nonzero AC coefficient, with one identifying a negative value."
+)]
+#[wire_transient(
+    zero_bit,
+    doc = "Zero bit used to align the end of the coefficient symbols to a byte boundary."
+)]
+#[wire_transient(
+    zero_byte,
+    doc = "All-zero octet following byte alignment of the coded component."
+)]
+#[wire_scope(
+    data,
+    doc = "Entropy-coded transform coefficients of one colour component in a slice."
+)]
+#[wire_scope(
+    first_dc_coeff,
+    doc = "DC value of the first transform block of the component."
+)]
+#[wire_scope(
+    dc_coeff_difference,
+    doc = "Coded change from the previous transform block's DC value."
+)]
+#[wire_scope(
+    prefix,
+    doc = "One position in the variable-length prefix of a coefficient codeword."
+)]
+#[wire_scope(
+    ac,
+    doc = "Run, magnitude and sign of a nonzero AC coefficient in scan order."
+)]
+#[wire_scope(
+    run,
+    doc = "Number of zero AC coefficients preceding the next nonzero coefficient."
+)]
+#[wire_scope(
+    abs_level_minus_1,
+    doc = "Absolute value of the nonzero AC coefficient minus one."
+)]
+#[wire_scope(
+    padding_bit,
+    doc = "One bit position used for zero alignment at the end of the component."
+)]
+#[wire_scope(
+    padding_byte,
+    doc = "One of up to three optional zero octets after alignment."
+)]
 pub struct Coefficients {
     /// Quantized coefficients in raster order within each coded block.
     #[wire(skip)]

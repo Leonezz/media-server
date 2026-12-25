@@ -71,6 +71,7 @@ impl QuicLink {
             publisher_priority: Some(MoqStandardTrackKind::Catalog.default_publisher_priority()),
             has_properties: false,
             end_of_group_on_fin: true,
+            first_object: false,
         })
         .encode_to_bytes()
         .unwrap()
@@ -155,6 +156,7 @@ impl QuicLink {
             publisher_priority: Some(MoqStandardTrackKind::Video.default_publisher_priority()),
             has_properties: true,
             end_of_group_on_fin: false,
+            first_object: false,
         })
         .encode_to_bytes()
         .unwrap();
@@ -257,6 +259,7 @@ async fn cancellation_of_repeated_unfinished_subgroups_releases_receive_state() 
         publisher_priority: Some(MoqStandardTrackKind::Video.default_publisher_priority()),
         has_properties: false,
         end_of_group_on_fin: false,
+        first_object: false,
     })
     .encode_to_bytes()
     .unwrap();
@@ -1052,6 +1055,7 @@ async fn runtime_layer_switch_to_unknown_or_unanswered_track_times_out_within_se
             publisher_priority: Some(MoqStandardTrackKind::Catalog.default_publisher_priority()),
             has_properties: false,
             end_of_group_on_fin: true,
+            first_object: false,
         })
         .encode_to_bytes()
         .unwrap()
@@ -1085,6 +1089,7 @@ async fn runtime_layer_switch_to_unknown_or_unanswered_track_times_out_within_se
             publisher_priority: Some(MoqStandardTrackKind::Video.default_publisher_priority()),
             has_properties: false,
             end_of_group_on_fin: true,
+            first_object: false,
         })
         .encode_to_bytes()
         .unwrap()

@@ -525,4 +525,87 @@ mod tests {
             Some(Q7_8Db::from_raw(128))
         );
     }
+
+    #[test]
+    fn opus_dops_packet_and_access_unit_semantics_cite_their_standards() {
+        use crate::access_unit::OpusAccessUnit;
+        use wire_codec::WireInspectWith;
+
+        // dOps box: Opus-ISOBMFF 4.3.2 plus RFC 7845 / RFC 8486 cross-references.
+        let dops = OpusSpecificBox::from(&OpusHead::stereo_48k(DEFAULT_OPUS_PRE_SKIP));
+        let dops_report = OpusSpecificBox::inspect_bytes(dops.encode_to_bytes().unwrap());
+        assert!(dops_report.parsed.is_ok());
+        let ch_node = dops_report
+            .tree
+            .find_by_path("output_channel_count")
+            .unwrap();
+        assert_eq!(ch_node.desc.unit, Some("channels"));
+        let ch_refs: Vec<_> = ch_node.semantics().refs().map(|r| r.citation()).collect();
+        assert!(ch_refs.iter().any(|c| c == "Opus-ISOBMFF §4.3.2"));
+        assert!(ch_refs.iter().any(|c| c == "RFC 7845 §5.1"));
+        assert_eq!(
+            dops_report
+                .tree
+                .find_by_path("output_gain")
+                .unwrap()
+                .desc
+                .unit,
+            Some("1/256 dB")
+        );
+
+        // Code 3 VBR padded packet with 2-byte length coding.
+        let mut pkt_bytes = vec![0xe3, 0xc2, 2, 252, 0];
+        pkt_bytes.resize(pkt_bytes.len() + 252 + 1 + 2, 0xaa);
+        let pkt_report = OpusPacket::inspect_bytes(Bytes::from(pkt_bytes));
+        assert!(pkt_report.parsed.is_ok());
+        let count_node = pkt_report
+            .tree
+            .find_by_path("code3_header.frame_count")
+            .unwrap();
+        assert_eq!(count_node.desc.unit, Some("frames"));
+        assert_eq!(
+            count_node.semantics().refs().next().unwrap().citation(),
+            "RFC 6716 §3.2.5"
+        );
+        let decoded_len = pkt_report
+            .tree
+            .find_by_path("code3_payload.frame_length_entry[0].frame_length_decoded")
+            .unwrap();
+        assert_eq!(decoded_len.desc.unit, Some("bytes"));
+        assert_eq!(decoded_len.span.wire_bits(), 0);
+        assert!(
+            decoded_len
+                .semantics()
+                .field
+                .semantics
+                .note
+                .unwrap()
+                .contains("frame_length_b1")
+        );
+        let pad_refs: Vec<_> = pkt_report
+            .tree
+            .find_by_path("padding_len_indicator[0]")
+            .unwrap()
+            .semantics()
+            .refs()
+            .map(|r| r.citation())
+            .collect();
+        assert!(pad_refs.iter().any(|c| c == "RFC 6716 §3.2.5"));
+        assert!(pad_refs.iter().any(|c| c == "RFC 8251 §4"));
+
+        // Multistream access unit: RFC 7845 5.1.1 + RFC 6716 Appendix B.
+        let au_bytes = Bytes::from_static(&[0xfc, 1, 0x11, 0xf8, 0x22]);
+        let au_report = OpusAccessUnit::inspect_bytes_with(au_bytes, NonZeroU8::new(2).unwrap());
+        assert!(au_report.parsed.is_ok());
+        let stream_refs: Vec<_> = au_report
+            .tree
+            .find_by_path("streams.stream[0]")
+            .unwrap()
+            .semantics()
+            .refs()
+            .map(|r| r.citation())
+            .collect();
+        assert!(stream_refs.iter().any(|c| c == "RFC 6716 Appendix B"));
+        assert!(stream_refs.iter().any(|c| c == "RFC 7845 §5.1.1"));
+    }
 }

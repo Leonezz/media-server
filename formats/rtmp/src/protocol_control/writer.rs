@@ -4,7 +4,7 @@ use crate::chunk::errors::ChunkMessageError;
 
 use super::{
     AbortMessage, Acknowledgement, ProtocolControlMessage, SetChunkSize, SetPeerBandwidth,
-    WindowAckSize, consts::MAX_CHUNK_SIZE,
+    WindowAckSize,
 };
 
 impl WireEncode for ProtocolControlMessage {
@@ -32,11 +32,7 @@ impl WireEncode for SetChunkSize {
     type Error = ChunkMessageError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        if (self.chunk_size as i32) < 0 {
-            return Err(ChunkMessageError::InvalidChunkSize(self.chunk_size));
-        }
-
-        writer.write_u32_be(self.chunk_size.min(MAX_CHUNK_SIZE));
+        writer.write_u32_be(self.chunk_size.get());
         Ok(())
     }
 

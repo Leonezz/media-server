@@ -8,9 +8,11 @@ use sdp_formats::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
-#[wire(name = "sdp_fingerprint")]
+#[wire(name = "sdp_fingerprint", spec = media_standards::RFC8122, syntax = "5")]
 pub struct Fingerprint {
+    /// Hash algorithm token identifying the digest function used over the certificate (normalized to lowercase, e.g., sha-256).
     pub hash_func: String,
+    /// Colon-separated hexadecimal certificate digest for comparison with the peer certificate, normalized to uppercase.
     pub value: String,
 }
 

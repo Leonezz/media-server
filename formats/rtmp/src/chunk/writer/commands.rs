@@ -7,10 +7,10 @@ use super::{
 };
 use crate::commands::{
     CallCommandRequest, CallCommandResponse, ConnectCommandRequest, ConnectCommandResponse,
-    CreateStreamCommandRequest, CreateStreamCommandResponse, DeleteStreamCommand, OnStatusCommand,
-    PauseCommand, Play2Command, PlayCommand, PublishCommand, ReceiveAudioCommand,
-    ReceiveVideoCommand, RtmpC2SCommands, RtmpS2CCommands, RtmpStatusCode, RtmpStatusLevel,
-    SeekCommand,
+    CreateStreamCommandRequest, CreateStreamCommandResponse, DeleteStreamCommand,
+    EnhancedRtmpCapabilities, OnStatusCommand, PauseCommand, Play2Command, PlayCommand,
+    PublishCommand, ReceiveAudioCommand, ReceiveVideoCommand, RtmpC2SCommands, RtmpS2CCommands,
+    RtmpStatusCode, RtmpStatusLevel, SeekCommand,
     consts::s2c_command_names::{self, ON_STATUS},
 };
 
@@ -51,6 +51,7 @@ impl Writer {
         transaction_id: f64,
         fmsver: &str,
         capabilities: f64,
+        enhanced: EnhancedRtmpCapabilities,
         level: RtmpStatusLevel,
         code: RtmpStatusCode,
         description: &str,
@@ -63,6 +64,7 @@ impl Writer {
             amf_formats::number(capabilities, encoding),
         );
 
+        enhanced.insert_into(&mut properties, encoding);
         let mut information = status_fields(level, code, description, encoding, HashMap::new());
         information.insert(
             "objectEncoding".into(),

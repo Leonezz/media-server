@@ -5,9 +5,10 @@
 use std::{borrow::Cow, collections::HashSet, fmt};
 
 use quick_xml::{
-    Reader,
+    NsReader, XmlVersion,
     errors::IllFormedError,
     events::{BytesStart, Event},
+    name::{NamespaceResolver, QName, ResolveResult},
 };
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame, reason, with_context};
@@ -65,7 +66,7 @@ pub struct Attribute<'a> {
     pub name: &'a str,
     /// Exact unquoted slice in the original document, including entity references.
     pub raw: &'a str,
-    /// Value for semantic parsing. Borrowed when no references need expansion.
+    /// XML 1.0 normalized value. Borrowed when no normalization is needed.
     pub value: Cow<'a, str>,
 }
 
@@ -76,8 +77,8 @@ pub struct StartTag<'a> {
     pub self_closing: bool,
 }
 
-impl StartTag<'_> {
-    pub fn local_name(&self) -> &str {
+impl<'a> StartTag<'a> {
+    pub fn local_name(&self) -> &'a str {
         self.name.rsplit(':').next().unwrap_or(self.name)
     }
 }
@@ -91,10 +92,27 @@ pub fn unescape(raw: &str) -> Result<Cow<'_, str>> {
 }
 
 pub fn write_escaped(out: &mut impl fmt::Write, text: &str) -> fmt::Result {
+    out.write_str(&escaped(text)?)
+}
+
+fn escaped(text: &str) -> std::result::Result<Cow<'_, str>, fmt::Error> {
     if !text.chars().all(is_valid_xml_char) {
         return Err(fmt::Error);
     }
-    out.write_str(&quick_xml::escape::escape(text))
+    Ok(quick_xml::escape::escape(text))
+}
+
+/// Literal tabs and line breaks in attributes become spaces under XML 1.0
+/// §3.3.3. Character references preserve the original code points.
+pub fn write_escaped_attribute(out: &mut impl fmt::Write, text: &str) -> fmt::Result {
+    let escaped = escaped(text)?;
+    let mut start = 0;
+    for (pos, whitespace) in escaped.match_indices(['\t', '\n', '\r']) {
+        out.write_str(&escaped[start..pos])?;
+        write!(out, "&#x{:X};", whitespace.as_bytes()[0])?;
+        start = pos + 1;
+    }
+    out.write_str(&escaped[start..])
 }
 
 pub const fn is_valid_xml_char(ch: char) -> bool {
@@ -152,10 +170,25 @@ fn source_slice<'a>(raw: &'a str, bytes: &[u8]) -> Result<&'a str> {
         .ok_or_else(|| invalid("token outside its source range"))
 }
 
-fn start_tag<'a>(event: BytesStart<'_>, raw: &'a str, self_closing: bool) -> Result<StartTag<'a>> {
+fn start_tag<'a>(
+    event: BytesStart<'_>,
+    raw: &'a str,
+    self_closing: bool,
+    resolver: &NamespaceResolver,
+) -> Result<StartTag<'a>> {
     let name = source_slice(raw, event.name().as_ref())?;
     if !is_valid_xml_name(name) {
         return Err(invalid("invalid element name"));
+    }
+    // NsReader has already installed declarations from this very tag. Check
+    // the prefix before committing the event, including in skipped subtrees.
+    if let Some(prefix) = event.name().prefix()
+        && matches!(
+            resolver.resolve_prefix(Some(prefix), true),
+            ResolveResult::Unknown(_)
+        )
+    {
+        return Err(invalid("unbound element prefix"));
     }
     let mut attrs = Vec::new();
     let mut seen = HashSet::new();
@@ -178,10 +211,21 @@ fn start_tag<'a>(event: BytesStart<'_>, raw: &'a str, self_closing: bool) -> Res
         if value.contains('<') {
             return Err(invalid("unescaped '<' in attribute"));
         }
+        let normalized = match attr.normalized_value(XmlVersion::Implicit1_0) {
+            Ok(Cow::Borrowed(_)) => Cow::Borrowed(value),
+            Ok(Cow::Owned(text)) => {
+                if !text.chars().all(is_valid_xml_char) {
+                    return Err(invalid("illegal XML 1.0 character"));
+                }
+                Cow::Owned(text)
+            }
+            Err(quick_xml::Error::Escape(e)) => return Err(e.into()),
+            Err(e) => return Err(e).at(XmlError::Read),
+        };
         attrs.push(Attribute {
             name,
             raw: value,
-            value: unescape(value)?,
+            value: normalized,
         });
     }
     Ok(StartTag {
@@ -204,7 +248,7 @@ fn xml_space(ch: char) -> bool {
 }
 
 pub struct XmlReader<'a> {
-    reader: Reader<&'a [u8]>,
+    reader: NsReader<&'a [u8]>,
     input: &'a str,
     position: usize,
     depth: usize,
@@ -222,7 +266,7 @@ impl<'a> XmlReader<'a> {
         comment: FieldSpec,
     ) -> Self {
         let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-        let mut reader = Reader::from_str(input);
+        let mut reader = NsReader::from_str(input);
         reader.config_mut().enable_all_checks(true);
         Self {
             reader,
@@ -322,7 +366,7 @@ impl<'a> XmlReader<'a> {
                         max: self.max_depth,
                     });
                 }
-                let tag = start_tag(tag, raw, empty)
+                let tag = start_tag(tag, raw, empty, self.reader.resolver())
                     .ctx(XmlError::StartTag, |e| token().with_reason(e.diagnostic()))?;
                 self.depth += usize::from(!empty);
                 Token::Start(tag)
@@ -397,6 +441,26 @@ impl<'a> XmlReader<'a> {
             .ok_or(WireCodecError::InvalidData(
                 "expected the current XML start tag",
             ))
+    }
+
+    /// Resolve the current element while its own namespace declarations are in
+    /// scope. An element without a prefix or a default binding has no namespace.
+    pub fn element_namespace(&self, tag: &StartTag<'_>) -> Result<Option<Cow<'_, str>>> {
+        self.current_start(tag)?;
+        match self
+            .reader
+            .resolver()
+            .resolve_element(QName(tag.name.as_bytes()))
+            .0
+        {
+            ResolveResult::Unbound => Ok(None),
+            ResolveResult::Bound(ns) => {
+                let raw = std::str::from_utf8(ns.into_inner())
+                    .map_err(|_| invalid("invalid namespace encoding"))?;
+                unescape(raw).map(Some)
+            }
+            ResolveResult::Unknown(_) => Err(invalid("unbound element prefix")),
+        }
     }
 
     /// Unknown extensions use the same token, depth, and attribute checks as known elements.
@@ -485,6 +549,64 @@ mod tests {
         );
         assert!(xml.skip(&mut cursor, &child, field).is_err());
         assert_eq!(xml.remaining(), "<end/></root>");
+    }
+
+    #[test]
+    fn attribute_normalization_keeps_references_distinct_from_literal_whitespace() {
+        let raw = "左\t\r\n\r\n中&#x9;&#xD;&#xA;&amp;右";
+        let input = format!("<root a='{raw}'/>");
+        let field = XmlTest::F.token;
+        let mut xml = XmlReader::new(&input, 1, field, field);
+        let mut cursor = PlainTextReader::new(&input);
+        let root = xml.next_child(&mut cursor, field).unwrap().unwrap();
+        assert_eq!(root.attrs[0].raw, raw);
+        assert_eq!(root.attrs[0].value, "左   中\t\r\n&右");
+        let mut attribute = String::new();
+        write_escaped_attribute(&mut attribute, &root.attrs[0].value).unwrap();
+        assert_eq!(attribute, "左   中&#x9;&#xD;&#xA;&amp;右");
+        assert!(write_escaped_attribute(&mut attribute, "ok\t\u{1}").is_err());
+        assert_eq!(attribute, "左   中&#x9;&#xD;&#xA;&amp;右");
+        let mut text = String::new();
+        write_escaped(&mut text, &root.attrs[0].value).unwrap();
+        assert_eq!(text, "左   中\t\r\n&amp;右");
+    }
+
+    #[test]
+    fn element_namespace_follows_the_current_tag_and_nested_rebindings() {
+        let input = r#"<root xmlns="urn:a&amp;b" xmlns:p="urn:outer"><p:x xmlns:p="urn:inner"><x xmlns=""/></p:x><p:x/><x/><unbound:x/></root>"#;
+        let field = XmlTest::F.token;
+        let mut xml = XmlReader::new(input, 3, field, field);
+        let mut cursor = PlainTextReader::new(input);
+        let root = xml.next_child(&mut cursor, field).unwrap().unwrap();
+        assert_eq!(
+            xml.element_namespace(&root).unwrap().as_deref(),
+            Some("urn:a&b")
+        );
+        let nested = xml.next_child(&mut cursor, field).unwrap().unwrap();
+        assert_eq!(
+            xml.element_namespace(&nested).unwrap().as_deref(),
+            Some("urn:inner")
+        );
+        assert!(xml.element_namespace(&root).is_err());
+        let unqualified = xml.next_child(&mut cursor, field).unwrap().unwrap();
+        assert_eq!(xml.element_namespace(&unqualified).unwrap(), None);
+        assert!(xml.next_child(&mut cursor, field).unwrap().is_none());
+        for expected in ["urn:outer", "urn:a&b"] {
+            let child = xml.next_child(&mut cursor, field).unwrap().unwrap();
+            assert_eq!(
+                xml.element_namespace(&child).unwrap().as_deref(),
+                Some(expected)
+            );
+        }
+        let Err(err) = xml.next_child(&mut cursor, field) else {
+            panic!("unbound prefix must fail before committing the tag");
+        };
+        assert_eq!(xml.remaining(), "<unbound:x/></root>");
+        let report = yams_diagnostics::DiagnosticReport::capture(&err);
+        assert!(report.to_string().contains(&format!(
+            "byte_offset={}",
+            input.find("<unbound:x/>").unwrap()
+        )));
     }
 
     #[test]

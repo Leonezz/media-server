@@ -31,26 +31,138 @@ pub struct MasteringDisplay {
 }
 
 #[derive(WireSchema)]
-#[wire(name = "metadata_obu")]
-#[wire_transient(metadata_type)]
-#[wire_scope(metadata_hdr_cll)]
-#[wire_transient(max_cll, unit = "cd/m²")]
-#[wire_transient(max_fall, unit = "cd/m²")]
-#[wire_scope(metadata_hdr_mdcv)]
-#[wire_scope(primary, doc = "0 = red, 1 = green, 2 = blue")]
-#[wire_transient(primary_chromaticity_x, unit = "1/65536")]
-#[wire_transient(primary_chromaticity_y, unit = "1/65536")]
-#[wire_transient(white_point_chromaticity_x, unit = "1/65536")]
-#[wire_transient(white_point_chromaticity_y, unit = "1/65536")]
-#[wire_transient(luminance_max, unit = "1/256 cd/m²")]
-#[wire_transient(luminance_min, unit = "1/16384 cd/m²")]
-#[wire_scope(metadata_itut_t35)]
-#[wire_scope(registered_data)]
-#[wire_opaque(itu_t_t35_payload_bytes)]
-#[wire_opaque(uninterpreted_metadata)]
-#[wire_scope(trailing_bits)]
-#[wire_transient(trailing_one_bit)]
-#[wire_transient(trailing_zero_bit)]
+#[wire(
+    name = "metadata_obu",
+    spec = media_standards::AV1,
+    syntax = "5.8",
+    semantics = "6.7",
+    doc = "Metadata OBU carrying a type discriminator, its type-specific data and trailing bits."
+)]
+#[wire_transient(
+    metadata_type,
+    syntax = "5.8.1",
+    semantics = "6.7.1",
+    doc = "LEB128 code selecting the metadata payload syntax."
+)]
+#[wire_scope(
+    metadata_hdr_cll,
+    syntax = "5.8.3",
+    semantics = "6.7.3",
+    doc = "Content light levels for the video sequence."
+)]
+#[wire_transient(
+    max_cll,
+    unit = "cd/m²",
+    syntax = "5.8.3",
+    semantics = "6.7.3",
+    doc = "Maximum content light level."
+)]
+#[wire_transient(
+    max_fall,
+    unit = "cd/m²",
+    syntax = "5.8.3",
+    semantics = "6.7.3",
+    doc = "Maximum of the frame-average light levels."
+)]
+#[wire_scope(
+    metadata_hdr_mdcv,
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "Colour volume of the mastering display."
+)]
+#[wire_scope(
+    primary,
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "Chromaticity pair in primary order (0 red, 1 green, 2 blue)."
+)]
+#[wire_transient(
+    primary_chromaticity_x,
+    unit = "1/65536",
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "CIE 1931 x coordinate of this display primary."
+)]
+#[wire_transient(
+    primary_chromaticity_y,
+    unit = "1/65536",
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "CIE 1931 y coordinate of this display primary."
+)]
+#[wire_transient(
+    white_point_chromaticity_x,
+    unit = "1/65536",
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "CIE 1931 x coordinate of the display white point."
+)]
+#[wire_transient(
+    white_point_chromaticity_y,
+    unit = "1/65536",
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "CIE 1931 y coordinate of the display white point."
+)]
+#[wire_transient(
+    luminance_max,
+    unit = "1/256 cd/m²",
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "Maximum display luminance as an unsigned 24.8 fixed-point value."
+)]
+#[wire_transient(
+    luminance_min,
+    unit = "1/16384 cd/m²",
+    syntax = "5.8.4",
+    semantics = "6.7.4",
+    doc = "Minimum display luminance as an unsigned 18.14 fixed-point value."
+)]
+#[wire_scope(
+    metadata_itut_t35,
+    syntax = "5.8.2",
+    semantics = "6.7.2",
+    doc = "Registered ITU-T T.35 message bounded by the OBU trailing bits."
+)]
+#[wire_scope(
+    registered_data,
+    syntax = "5.8.2",
+    semantics = "6.7.2",
+    doc = "Country code and any provider-specific data inside the T.35 message."
+)]
+#[wire_opaque(
+    itu_t_t35_payload_bytes,
+    syntax = "5.8.2",
+    semantics = "6.7.2",
+    doc = "Remaining provider data before the OBU trailing bits."
+)]
+#[wire_opaque(
+    uninterpreted_metadata,
+    syntax = "5.8.1",
+    semantics = "6.7.1",
+    doc = "Payload after the metadata type, including any trailing bits whose position depends on the type."
+)]
+#[wire_scope(
+    trailing_bits,
+    direct_only,
+    syntax = "5.3.4",
+    semantics = "6.2.4",
+    doc = "End marker and padding extending to the OBU boundary."
+)]
+#[wire_transient(
+    trailing_one_bit,
+    direct_only,
+    syntax = "5.3.4",
+    semantics = "6.2.4",
+    doc = "One bit terminating the metadata payload."
+)]
+#[wire_transient(
+    trailing_zero_bit,
+    direct_only,
+    syntax = "5.3.4",
+    semantics = "6.2.4",
+    doc = "Zero padding following the end marker."
+)]
 struct Metadata;
 
 // T.35 carries whole bytes. Bound its reader before the final one bit
@@ -208,6 +320,16 @@ mod tests {
                 let node = tree.find_by_path(path).unwrap();
                 assert_eq!(node.value, SyntaxValue::UInt(value));
                 assert_eq!(node.unit(), Some(unit));
+                let clause = if matches!(path, "max_cll" | "max_fall") {
+                    "6.7.3"
+                } else {
+                    "6.7.4"
+                };
+                assert!(
+                    node.semantics()
+                        .refs()
+                        .any(|r| r.spec == &media_standards::AV1 && r.clause == Some(clause))
+                );
                 assert_eq!(node.span.start, BitPos::from_byte(base + start));
                 assert!(
                     matches!(tree.node_at_bit(node.span.start), BitHit::Node(id) if id == node.id)

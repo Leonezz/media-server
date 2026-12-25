@@ -11,4 +11,5 @@ crate-type = ["lib"]
 
 [dependencies]
 codec-video-metadata = { workspace = true }
+media-standards = { workspace = true }
 wire-codec = { workspace = true }

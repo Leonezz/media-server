@@ -106,6 +106,53 @@ mod tests {
     use wire_codec::ByteWriter;
 
     #[test]
+    fn connect_result_accepts_information_maps_but_never_invents_capabilities() {
+        use amf_formats::amf0::{self, Value::ECMAArray};
+        use wire_codec::WireEncodeWith;
+        let information = ECMAArray(vec![
+            ("capsEx".into(), amf0::number(12)),
+            (
+                "audioFourCcInfoMap".into(),
+                ECMAArray(vec![
+                    ("mp4a".into(), amf0::number(1)),
+                    ("*".into(), amf0::number(2)),
+                ]),
+            ),
+            (
+                "videoFourCcInfoMap".into(),
+                ECMAArray(vec![
+                    ("avc1".into(), amf0::number(2)),
+                    ("*".into(), amf0::number(4)),
+                ]),
+            ),
+        ]);
+        for (mask, nano) in [
+            (None, true),
+            (Some(0.0), false),
+            (Some(256.0), false),
+            (Some(12.5), false),
+        ] {
+            let response = ConnectCommandResponse {
+                success: true,
+                transaction_id: 1,
+                properties: mask
+                    .map(|n| HashMap::from([("capsEx".into(), amf0::number(n).into())])),
+                information: Some(Either::Left(information.clone().into())),
+            };
+            let wire = response.encode_with_to_bytes(Version::Amf0).unwrap();
+            let inspected = ConnectCommandResponse::inspect_bytes_with(wire.clone(), Version::Amf0);
+            assert!(inspected.tree.diagnostics.is_empty());
+            let normal = ConnectCommandResponse::decode_with_exact(wire, Version::Amf0).unwrap();
+            for result in [normal, inspected.parsed.unwrap()] {
+                let peer = result.into_enhanced();
+                assert_eq!(peer.supports_nano_offsets(), nano);
+                assert!(!peer.accepts_audio("mp4a"));
+                assert!(peer.accepts_video("avc1"));
+            }
+        }
+    }
+
+    #[test]
     fn vendor_status_survives_inspection_and_reencoding_without_becoming_a_public_code() {
         use tokio_util::bytes::Bytes;
         use wire_codec::{BitHit, BitPos, SyntaxValue, WireEncodeWith};
@@ -245,6 +292,42 @@ mod tests {
             ConnectCommandRequest::inspect_bytes_with(req_buf.freeze(), amf_formats::Version::Amf0);
         assert!(req_rep.is_ok());
         assert!(req_rep.tree.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn play_distinguishes_an_omitted_reset_from_a_numeric_or_boolean_flag() {
+        let mut raw = BytesMut::new();
+        let version = Version::Amf0;
+        let mut writer = ByteWriter::new(&mut raw);
+        Value::write_number(0, &mut writer, version).unwrap();
+        Value::write_null(&mut writer, version).unwrap();
+        Value::write_str("stream", &mut writer, version).unwrap();
+        let command = PlayCommand::decode_with_exact(&raw[..], version).unwrap();
+        assert_eq!(
+            (command.start, command.duration, command.reset),
+            (-2, -1, None)
+        );
+        let mut writer = ByteWriter::new(&mut raw);
+        Value::write_number(-1, &mut writer, version).unwrap();
+        Value::write_number(-1, &mut writer, version).unwrap();
+        for flag in [false, true] {
+            for numeric in [false, true] {
+                let mut bytes = raw.clone();
+                let mut w = ByteWriter::new(&mut bytes);
+                if numeric {
+                    Value::write_number(u8::from(flag), &mut w, version).unwrap();
+                } else {
+                    Value::write_bool(flag, &mut w, version).unwrap();
+                }
+                assert_eq!(
+                    PlayCommand::inspect_slice_with(&bytes, version)
+                        .parsed
+                        .unwrap()
+                        .reset,
+                    Some(flag)
+                );
+            }
+        }
     }
 
     #[test]

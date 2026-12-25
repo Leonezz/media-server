@@ -35,23 +35,38 @@ fn zero_aac_timescale_is_rejected_before_any_muxer_accepts_the_config() {
     use codec_aac::mpeg4_configuration::audio_specific_config::{
         AudioSpecificConfig, sampling_frequency_index::SamplingFrequencyIndex,
     };
+    use codec_common::{audio::AudioFormat, errors::CodecCommonError};
+    use mp4_adapter::errors::Mp4AdapterError;
+
     let mut asc = AudioSpecificConfig::decode_exact(Bytes::from_static(&[0x11, 0x90])).unwrap();
+    let audio_format = AudioFormat::try_from(&asc).unwrap();
     asc.sampling_frequency_index = SamplingFrequencyIndex::Escape;
     asc.sampling_frequency = Some(0);
     let config = AudioConfig::from(asc);
+    assert!(matches!(
+        MediaFrame::audio_config(0, config.clone()),
+        Err(CodecCommonError::InvalidAacClock { core_index: 15 })
+    ));
+    // Directly constructed frames can carry a stale, valid format. Both
+    // muxers must still derive the timescale from the actual configuration.
     let frame = MediaFrame::AudioConfig {
         timestamp_nano: 0,
-        audio_format: config.audio_format().unwrap(),
+        audio_format,
         config: Box::new(config),
     };
     let mut file = Cursor::new(Vec::new());
     let mut fragmented = Vec::new();
-    assert!(Mp4Muxer::new(&mut file).write_frame(&frame).is_err());
-    assert!(
-        Fmp4Muxer::new(&mut fragmented, Fmp4MuxConfig::default())
-            .write_frame(&frame)
-            .is_err()
-    );
+    for result in [
+        Mp4Muxer::new(&mut file).write_frame(&frame),
+        Fmp4Muxer::new(&mut fragmented, Fmp4MuxConfig::default()).write_frame(&frame),
+    ] {
+        assert!(matches!(
+            result,
+            Err(Mp4AdapterError::CodecCommon(
+                CodecCommonError::InvalidAacClock { core_index: 15 }
+            ))
+        ));
+    }
     assert!(file.into_inner().is_empty() && fragmented.is_empty());
 }
 
@@ -81,7 +96,7 @@ fn delayed_b_frames_are_inside_the_mp4_presentation_edit_through_eos() {
         let (_, raw) = boxes.into_iter().find(|(t, _)| *t == FourCC::MOOV).unwrap();
         let movie = MovieBox::decode_exact(raw).unwrap();
         let track = &movie.tracks[0];
-        let edits = &track.edts.as_ref().unwrap().elst.entries;
+        let edits = &track.edts.as_ref().unwrap().elst.as_ref().unwrap().entries;
         assert_eq!(edits.len(), 2);
         assert!(edits[0].is_empty());
         let media = &edits[1];
@@ -184,7 +199,7 @@ fn negative_cts_bframe_and_tkhd_delay_duration_and_esds_es_id_zero() {
     assert_eq!(v_trak.mdia.mdhd.duration, 6_000);
     assert_eq!(moov.mvhd.timescale.get(), 48_000);
     assert_eq!(v_trak.tkhd.duration, 14_400);
-    let edits = &v_trak.edts.as_ref().unwrap().elst.entries;
+    let edits = &v_trak.edts.as_ref().unwrap().elst.as_ref().unwrap().entries;
     assert_eq!(edits.len(), 2);
     assert_eq!(edits[0].media_time, -1);
     assert_eq!(edits[0].segment_duration, 8_000);
@@ -613,7 +628,14 @@ fn mp4_elst_no_spurious_empty_edit_zero_drift_negative_ct_av_sync_and_stts_overf
     let boxes1 = extract_top_level_boxes(&bytes1);
     let (_, moov1_raw) = boxes1.iter().find(|(t, _)| *t == FourCC::MOOV).unwrap();
     let moov1 = MovieBox::decode_exact(moov1_raw.clone()).unwrap();
-    let edits1 = &moov1.tracks[0].edts.as_ref().unwrap().elst.entries;
+    let edits1 = &moov1.tracks[0]
+        .edts
+        .as_ref()
+        .unwrap()
+        .elst
+        .as_ref()
+        .unwrap()
+        .entries;
     assert_eq!(
         edits1.len(),
         1,
@@ -718,7 +740,14 @@ fn mp4_elst_no_spurious_empty_edit_zero_drift_negative_ct_av_sync_and_stts_overf
     );
     assert_eq!(av_moov.mvhd.timescale.get(), 48_000);
     assert_eq!(av_moov.tracks[0].tkhd.duration, 6_400);
-    let a_edits = &av_moov.tracks[1].edts.as_ref().unwrap().elst.entries;
+    let a_edits = &av_moov.tracks[1]
+        .edts
+        .as_ref()
+        .unwrap()
+        .elst
+        .as_ref()
+        .unwrap()
+        .entries;
     assert_eq!(a_edits.len(), 2);
     assert_eq!(a_edits[0].media_time, -1);
     assert_eq!(a_edits[0].segment_duration, 2_400);
@@ -1086,7 +1115,7 @@ fn late_video_uses_the_recordings_aac_priming_after_a_hard_cut() {
     assert_eq!(first.trafs.len(), 1);
     assert_eq!(first.trafs[0].tfhd.track_id, moov.tracks[1].tkhd.track_id);
     for (track, skip) in moov.tracks.iter().zip([1920, 1024]) {
-        let entries = &track.edts.as_ref().unwrap().elst.entries;
+        let entries = &track.edts.as_ref().unwrap().elst.as_ref().unwrap().entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].media_time, skip);
     }
@@ -1143,7 +1172,7 @@ fn hybrid_mp4_includes_empty_stbl_fragmented_audio_preroll() {
     v_stbl.stsz.mode = mp4_formats::boxes::SampleSizeMode::Variable(vec![v_size]);
     // Give AAC a single media_time=1024 edit list (no empty delay) so edit_shift_ns = -21.33ms.
     moov.tracks[1].edts = Some(mp4_formats::boxes::EditBox {
-        elst: mp4_formats::boxes::EditListBox {
+        elst: Some(mp4_formats::boxes::EditListBox {
             full_header: FullBoxHeader::new(0, 0),
             entries: vec![mp4_formats::boxes::EditListEntry {
                 segment_duration: 0,
@@ -1151,7 +1180,7 @@ fn hybrid_mp4_includes_empty_stbl_fragmented_audio_preroll() {
                 media_rate_integer: 1,
                 media_rate_fraction: 0,
             }],
-        },
+        }),
     });
     let moof_bytes_placeholder = encode_box(FourCC::MOOF, &moof_audio_only).unwrap();
     let mdat_bytes = encode_raw_box(FourCC::MDAT, &mdat_payload).unwrap();

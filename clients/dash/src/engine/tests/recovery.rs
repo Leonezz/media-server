@@ -211,6 +211,125 @@ fn invalid_switch_keeps_the_current_decode_boundary_and_declared_tail() {
 }
 
 #[test]
+fn calendar_offsets_reject_the_first_manifest_before_selecting_media() {
+    let url = Url::parse("https://example.org/live.mpd").unwrap();
+    let xml = live_periods(3, true, 60, false);
+    for (attribute, invalid) in [
+        (
+            "MPD@mediaPresentationDuration",
+            xml.replace("<MPD ", r#"<MPD mediaPresentationDuration="P1Y" "#),
+        ),
+        (
+            "MPD@minimumUpdatePeriod",
+            xml.replace("<MPD ", r#"<MPD minimumUpdatePeriod="P1M" "#),
+        ),
+        ("MPD@timeShiftBufferDepth", xml.replace("PT60S", "P1MT10S")),
+        ("Period@start", xml.replace("PT3S", "P1Y2M")),
+        (
+            "Period@duration",
+            xml.replace(r#"id="p1""#, r#"id="p1" duration="P1M""#),
+        ),
+    ] {
+        let mut engine = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("low".into()),
+            Default::default(),
+        );
+        let error = engine
+            .schedule_manifest_at(&url, &invalid, 2500)
+            .unwrap_err();
+        assert!(
+            matches!(error, DashClientError::CalendarDuration { attribute: field } if field == attribute)
+        );
+        assert_eq!(engine.manifests_fetched(), 1);
+        assert!(engine.manifest_url().is_none() && engine.last_mpd.is_none());
+        assert!(engine.primary.schedule.representation.is_none());
+        assert_eq!(engine.next_action().unwrap(), DashAction::Finished);
+
+        engine.schedule_manifest_at(&url, &xml, 2500).unwrap();
+        assert_eq!(
+            engine.primary.schedule.representation.as_deref(),
+            Some("low")
+        );
+        take_segment(&mut engine, "/p0-1.m4s");
+    }
+}
+
+#[test]
+fn calendar_period_boundary_does_not_consume_a_pending_live_switch() {
+    let url = Url::parse("https://example.org/live.mpd").unwrap();
+    let xml = live_periods(3, true, 60, false)
+        .replace("-$Number$", "-$RepresentationID$-$Number$")
+        .replace(
+            r#"minBufferTime="PT1S""#,
+            r#"minBufferTime="P1Y" suggestedPresentationDelay="P1M" minimumUpdatePeriod="P0Y0MT1M""#,
+        );
+    for ordered in [false, true] {
+        let mut engine = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("low".into()),
+            Default::default(),
+        )
+        .with_require_complete(ordered);
+        engine.schedule_manifest_at(&url, &xml, 2500).unwrap();
+        // Calendar-valued hints are not media offsets. PT1M is a minute.
+        assert_eq!(engine.reload_delay, Duration::from_secs(60));
+        take_segment(&mut engine, "/p0-low-1.m4s");
+        assert!(engine.set_preferred_layer(Some("high".into())).unwrap());
+        assert_eq!(
+            engine.next_action().unwrap(),
+            DashAction::FetchManifest(url.clone())
+        );
+        let queue = engine.queue.clone();
+        let generation = engine.period_generation;
+        let previous = engine.last_mpd.clone();
+        let invalid = xml.replace("PT3S", "P1MT3S");
+        assert!(matches!(
+            engine.schedule_manifest_at(&url, &invalid, 4500),
+            Err(DashClientError::CalendarDuration {
+                attribute: "Period@start"
+            })
+        ));
+        assert_eq!(engine.queue, queue);
+        assert_eq!(engine.last_mpd, previous);
+        assert_eq!(engine.period_generation, generation);
+        assert_eq!(engine.active_period_id.as_deref(), Some("p0"));
+        assert_eq!(engine.preferred_layer.as_deref(), Some("low"));
+        assert_eq!(engine.primary.schedule.next_expected_number, Some(2));
+        assert_eq!(engine.segments_skipped(), 0);
+
+        // The same pending request can still commit at the retained cursor.
+        engine.schedule_manifest_at(&url, &xml, 4500).unwrap();
+        assert_eq!(engine.preferred_layer.as_deref(), Some("high"));
+        take_segment(&mut engine, "/p0-high-2.m4s");
+        take_segment(&mut engine, "/p0-high-3.m4s");
+        take_segment(&mut engine, "/p1-high-1.m4s");
+        assert_eq!(engine.segments_skipped(), 0);
+    }
+}
+
+#[test]
+fn calendar_reload_keeps_the_previous_schedule() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default());
+    let xml = live_periods(3, true, 60, false);
+    engine.schedule_manifest_at(&url, &xml, 2500).unwrap();
+    let prior = engine.reload_delay;
+    let invalid = xml.replace("<MPD ", r#"<MPD minimumUpdatePeriod="P1M" "#);
+    assert!(matches!(
+        engine.schedule_manifest_at(&url, &invalid, 3000),
+        Err(DashClientError::CalendarDuration {
+            attribute: "MPD@minimumUpdatePeriod"
+        })
+    ));
+    assert_eq!(engine.reload_delay, prior);
+    assert_eq!(
+        engine.last_mpd.as_ref().unwrap().1.minimum_update_period,
+        None
+    );
+}
+
+#[test]
 fn manifest_reload_must_fit_a_timer() {
     let url = Url::parse("https://example.org/manifest.mpd").unwrap();
     let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default());

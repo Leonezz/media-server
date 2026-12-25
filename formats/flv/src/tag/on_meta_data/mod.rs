@@ -1,7 +1,6 @@
 use std::{collections::HashMap, iter::zip};
 
 use amf_formats::{AmfComplexObject, Value};
-use codec_common::video::VideoCodecCommon;
 
 use super::{
     audio_tag_header::SoundFormat,
@@ -42,6 +41,35 @@ impl From<AudioCodecId> for u32 {
         match id {
             AudioCodecId::Legacy(format) => u8::from(format).into(),
             AudioCodecId::FourCC(four_cc) => four_cc.into(),
+        }
+    }
+}
+
+/// Distinguish the legacy AVC CodecID from Enhanced RTMP's avc1 FourCC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodecId {
+    Legacy(CodecID),
+    FourCC(VideoFourCC),
+}
+
+impl VideoCodecId {
+    fn from_number(value: f64) -> Option<Self> {
+        let id = value as u32;
+        if f64::from(id) != value {
+            return None;
+        }
+        match u8::try_from(id) {
+            Ok(byte) => CodecID::try_from(byte).ok().map(Self::Legacy),
+            Err(_) => VideoFourCC::try_from(id).ok().map(Self::FourCC),
+        }
+    }
+}
+
+impl From<VideoCodecId> for u32 {
+    fn from(id: VideoCodecId) -> Self {
+        match id {
+            VideoCodecId::Legacy(codec) => u8::from(codec).into(),
+            VideoCodecId::FourCC(four_cc) => four_cc.into(),
         }
     }
 }
@@ -98,7 +126,7 @@ pub struct OnMetaData {
     /// When [FourCC] is used to signal the codec, this property is set to a FOURCC value.
     /// Note: A FOURCC value is big-endian relative to the underlying ASCII character sequence
     /// (e.g., "av01" == 0x61763031 == 1635135537.0).
-    pub video_codec_id: Option<VideoCodecCommon>,
+    pub video_codec_id: Option<VideoCodecId>,
     /// "videodatarate"
     /// Video bitrate, in kilobits per second
     pub video_data_rate: Option<f64>,
@@ -173,14 +201,9 @@ impl From<HashMap<String, amf_formats::Value>> for OnMetaData {
             frame_rate: value.extract_number_field("framerate"),
             height: value.extract_number_field("height"),
             stereo: value.extract_bool_field("stereo"),
-            video_codec_id: value.extract_number_field("videocodecid").map(|v| {
-                let four_cc_codec: Result<VideoFourCC, _> = (v as u32).try_into();
-                if let Ok(codec) = four_cc_codec {
-                    return codec.into();
-                }
-                let legacy_codec: Result<CodecID, _> = (v as u8).try_into();
-                legacy_codec.unwrap_or(CodecID::AVC).into()
-            }),
+            video_codec_id: value
+                .extract_number_field("videocodecid")
+                .and_then(VideoCodecId::from_number),
             video_data_rate: value.extract_number_field("videodatarate"),
             width: value.extract_number_field("width"),
             audio_track_id_info_map: value.extract_object_field("audioTrackIdInfoMap").map(
@@ -270,11 +293,9 @@ impl From<&OnMetaData> for Vec<(String, amf_formats::amf0::Value)> {
             result.push(("stereo".to_string(), amf_formats::amf0::bool(stereo)));
         }
         if let Some(video_codec) = value.video_codec_id {
-            let video_four_cc: VideoFourCC = video_codec.try_into().unwrap_or(VideoFourCC::AVC);
-            let video_codec_num: u32 = video_four_cc.into();
             result.push((
                 "videocodecid".to_string(),
-                amf_formats::amf0::number(video_codec_num),
+                amf_formats::amf0::number(u32::from(video_codec)),
             ));
         }
         if let Some(video_data_rate) = value.video_data_rate {
@@ -384,6 +405,40 @@ mod tests {
             assert_eq!(meta.audio_codec_id, Some(expected));
             let fields: Vec<_> = (&meta).into();
             assert_eq!(fields[0], ("audiocodecid".to_owned(), amf0::number(number)));
+        }
+    }
+
+    #[test]
+    fn video_identifiers_preserve_the_signaling_and_never_invent_avc() {
+        let parse_video = |id| {
+            OnMetaData::from(HashMap::from([(
+                "videocodecid".into(),
+                amf0::number(id).into(),
+            )]))
+        };
+        for (number, expected) in [
+            (7, VideoCodecId::Legacy(CodecID::AVC)),
+            (
+                u32::from_be_bytes(*b"avc1"),
+                VideoCodecId::FourCC(VideoFourCC::AVC),
+            ),
+            (
+                u32::from_be_bytes(*b"hvc1"),
+                VideoCodecId::FourCC(VideoFourCC::HEVC),
+            ),
+        ] {
+            let meta = parse_video(f64::from(number));
+            assert_eq!(meta.video_codec_id, Some(expected));
+            let fields: Vec<_> = (&meta).into();
+            assert_eq!(fields, [("videocodecid".to_owned(), amf0::number(number))]);
+        }
+        for invalid in [
+            7.5,
+            263.0,
+            f64::NAN,
+            f64::from(u32::from_be_bytes(*b"xxxx")),
+        ] {
+            assert_eq!(parse_video(invalid).video_codec_id, None);
         }
     }
 

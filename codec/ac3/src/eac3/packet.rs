@@ -14,10 +14,18 @@ const MAX_GROUP_FRAMES: usize = 8 * (1 + 8);
 /// One to six audio blocks per substream. Frame order and per-frame
 /// integrity information are preserved even without PCM reconstruction.
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex E.1.2.0", semantics = "Annex E.1.3.1.2")]
 #[wire(name = "eac3_packet")]
-#[wire_scope(substreams)]
-#[wire_scope(frame)]
-#[wire_scope(syncframe)]
+#[wire_scope(substreams, reference(spec = media_standards::ETSI_TS_102_366_V141, role = informative, clause = "Annex F.2"), doc = "Consecutive syncframes of independent services and any associated dependent substreams.")]
+#[wire_scope(
+    frame,
+    doc = "One syncframe in transmission order within the bounded sequence."
+)]
+#[wire_scope(
+    syncframe,
+    semantics = "Annex E.1.3.1.3",
+    doc = "Complete syncframe delimited by the length in its bitstream information."
+)]
 pub struct Eac3Packet {
     #[wire(skip)]
     frames: Vec<Eac3Frame>,

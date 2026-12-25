@@ -49,7 +49,7 @@ impl CsrcList {
     }
 }
 
-/// RFC 3550 §5.1 RTP fixed header with optional CSRC list and RFC 8285 header extension.
+/// RTP fixed header and optional contributors and extension.
 ///
 ///  0                   1                   2                   3
 ///  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
@@ -64,22 +64,46 @@ impl CsrcList {
 /// |                               ....                            |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 #[derive(Debug, Default, Clone, WireSchema)]
-#[wire(name = "rtp_header")]
-#[wire_scope(flags)]
-#[wire_transient(version, doc = "RTP protocol version (RFC 3550 §5.1, expected 2).")]
-#[wire_transient(padding)]
-#[wire_transient(extension)]
-#[wire_transient(csrc_count)]
+#[wire(name = "rtp_header", spec = media_standards::RFC3550, syntax = "5.1")]
+#[wire_scope(
+    flags,
+    doc = "First two fixed-header octets packing V, P, X, CC, M, and 7-bit payload type."
+)]
+#[wire_transient(
+    version,
+    doc = "RTP protocol version.",
+    constraint = "5.1",
+    note = "This specification defines version 2."
+)]
+#[wire_transient(padding, doc = "Indicates that padding octets follow the payload.")]
+#[wire_transient(
+    extension,
+    doc = "Indicates a header extension following the CSRC list."
+)]
+#[wire_transient(
+    csrc_count,
+    doc = "Number of contributing sources listed in this header."
+)]
 pub struct RtpHeader {
+    /// Profile-specific marker. Its interpretation depends on the payload format.
     pub marker: bool,
+    /// Seven-bit code. The static RTP/AVP assignments may be superseded by session bindings.
+    #[wire(values = iana_formats::rtp_parameters::StaticRtpPayloadTypeInfo,
+        reference(spec = media_standards::RFC3551, role = semantics, clause = "6"))]
     payload_type: PayloadType,
+    /// Per-source packet sequence number, incremented modulo 65536.
     pub sequence_number: u16,
-    #[wire(unit = "90kHz ticks")]
+    /// Sampling instant of the first payload octet in the payload format's clock.
+    #[wire(unit = "clock ticks")]
     pub timestamp: u32,
+    /// Synchronization source identifier within this RTP session.
     #[wire(hex)]
     pub ssrc: u32,
+    /// Identifiers of the sources contributing to a mixed packet.
     #[wire(rename = "csrc", hex)]
     csrc_list: CsrcList,
+    /// Optional profile-defined header extension following the CSRC list when the X bit is set.
+    #[wire(syntax = "5.3.1")]
     header_extension: Option<RtpHeaderExtension>,
 }
 
@@ -87,26 +111,67 @@ pub const ONE_BYTE_EXTENSION_PROFILE: u16 = 0xBEDE;
 pub const TWO_BYTE_EXTENSION_PROFILE: u16 = 0x1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire_scope(header)]
-#[wire_transient(len_minus_1)]
-#[wire_transient(length, unit = "bytes")]
+#[wire(spec = media_standards::RFC8285, syntax = "4")]
+#[wire_scope(
+    header,
+    doc = "One-byte extension element header packing the 4-bit local ID and 4-bit length-minus-one."
+)]
+#[wire_transient(
+    len_minus_1,
+    syntax = "4.2",
+    doc = "One-byte form. Element data length minus one."
+)]
+#[wire_transient(
+    length,
+    unit = "bytes",
+    syntax = "4.3",
+    doc = "Two-byte form. Element data length."
+)]
 pub struct RtpHeaderExtensionEntry {
+    /// Local identifier bound to an extension URI by signaling.
     pub id: u8,
+    /// Extension element data bytes (1..=16 bytes in one-byte form, 0..=255 bytes in two-byte form).
     pub payload: Bytes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtp_header_extension")]
-#[wire_transient(length, unit = "words")]
-#[wire_scope(extension_data)]
-#[wire_scope(entry)]
-#[wire_transient(padding_zero)]
-#[wire_transient(terminator_0xf0, hex)]
-#[wire_transient(trailing_padding)]
-#[wire_transient(opaque_bytes)]
+#[wire(name = "rtp_header_extension", spec = media_standards::RFC3550, syntax = "5.3.1",
+    reference(spec = media_standards::RFC8285, clause = "4", role = semantics))]
+#[wire_transient(
+    length,
+    unit = "words",
+    doc = "Number of 32-bit words following the extension header."
+)]
+#[wire_scope(
+    extension_data,
+    doc = "32-bit-aligned extension body of length * 4 bytes parsed into entries for one-byte or two-byte profiles."
+)]
+#[wire_scope(
+    entry,
+    doc = "Indexed one-byte or two-byte header extension element within extension_data."
+)]
+#[wire_transient(
+    padding_zero,
+    doc = "Single zero padding octet skipped between or after header extension elements."
+)]
+#[wire_transient(
+    terminator_0xf0,
+    hex,
+    doc = "One-byte form terminator octet (ID=15) ending extension element parsing."
+)]
+#[wire_transient(
+    trailing_padding,
+    doc = "Remaining alignment padding bytes after the one-byte form ID=15 terminator."
+)]
+#[wire_transient(
+    opaque_bytes,
+    doc = "Unparsed extension bytes for unknown profile identifiers or a truncated element tail."
+)]
 pub struct RtpHeaderExtension {
+    /// Profile identifier selecting the extension format.
     #[wire(hex)]
     profile_defined: u16,
+    /// Raw 32-bit-aligned extension payload bytes (length * 4 bytes) following the 4-byte extension header.
     bytes: Bytes,
 }
 
@@ -765,6 +830,29 @@ mod tests {
     }
 
     #[test]
+    fn raw_pt_uses_the_profile_registry_without_requiring_a_mapped_read() {
+        let mut raw = [0x80, 0x80, 0, 1, 0, 0, 0, 7, 0, 0, 0, 9];
+        for code in 0..=127 {
+            raw[1] = 0x80 | code;
+            let plain = RtpHeader::decode_exact(&raw[..]).unwrap();
+            let report = RtpHeader::inspect_slice(&raw);
+            assert_eq!(report.parsed.unwrap().payload_type, plain.payload_type);
+            let pt = report.tree.find_by_path("flags.payload_type").unwrap();
+            assert_eq!(pt.value, wire_codec::SyntaxValue::UInt(u64::from(code)));
+            let info = pt.value_info().unwrap();
+            if code == 0 {
+                assert_eq!(info.label, "PCMU");
+                assert_eq!(
+                    pt.semantics().refs().next().unwrap().citation(),
+                    "RFC 3551 Table 4"
+                );
+            } else if code >= 96 {
+                assert_eq!(info.status, wire_codec::ValueStatus::Dynamic);
+            }
+        }
+    }
+
+    #[test]
     fn test_rtp_header_wire_inspect_bit_spans_rfc8285_entries_and_truncation() {
         use wire_codec::{BitHit, BitOrder, BitPos, NodeStatus, SyntaxValue};
 
@@ -801,10 +889,18 @@ mod tests {
         assert_eq!(ver.span.bit_order, BitOrder::Msb0);
         assert_eq!(ver.value, SyntaxValue::UInt(2));
         assert_eq!(ver.role(), wire_codec::FieldRole::Transient);
+        let version = ver.semantics();
+        let first = version.refs().next().unwrap();
+        assert_eq!(first.role, wire_codec::RefRole::Constraint);
         assert_eq!(
-            ver.doc(),
-            Some("RTP protocol version (RFC 3550 §5.1, expected 2).")
+            first.url().as_deref(),
+            Some("https://www.rfc-editor.org/rfc/rfc3550.html#section-5.1")
         );
+        assert_eq!(
+            report.tree.find_by_path("timestamp").unwrap().desc.unit,
+            Some("clock ticks")
+        );
+        assert_eq!(ver.doc(), Some("RTP protocol version."));
 
         let ssrc_node = report.tree.find_by_path("ssrc").unwrap();
         assert_eq!(ssrc_node.display_hint(), wire_codec::DisplayHint::Hex);
@@ -833,6 +929,19 @@ mod tests {
         assert_eq!(e1_id.span.start, BitPos::new(26, 0));
         assert_eq!(e1_id.span.end, BitPos::new(26, 4));
         assert_eq!(e1_id.value, SyntaxValue::UInt(3));
+        assert_eq!(
+            e1_id.semantics().refs().next().unwrap().citation(),
+            "RFC 8285 §4"
+        );
+        let length = report.tree.find_by_path("header_extension.length").unwrap();
+        assert_eq!(
+            length
+                .semantics()
+                .refs()
+                .map(|r| r.citation())
+                .collect::<Vec<_>>(),
+            ["RFC 3550 §5.3.1", "RFC 8285 §4"]
+        );
 
         // Truncate mid-CSRC[1] (keep only 18 bytes: 2 of 4 bytes of csrc[1])
         let truncated = RtpHeader::inspect_slice(&wire[..18]);

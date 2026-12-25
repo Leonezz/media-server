@@ -185,7 +185,6 @@ impl WireInspect for StsdBoxFrame {
             f.box_header,
             f.box_payload,
             f.trailing_bytes,
-            "stsd payload",
             SampleDescriptionBox::decode_wire,
         )?;
         Ok(Self)
@@ -210,7 +209,6 @@ impl WireInspect for TrakBoxFrame {
             f.box_header,
             f.box_payload,
             f.trailing_bytes,
-            "trak payload",
             TrackBox::decode_wire,
         )?;
         Ok(Self)
@@ -222,16 +220,10 @@ fn inspect_child_box_frame<C: ByteCursor, T>(
     header_scope: impl ScopeTarget,
     payload_scope: impl ScopeTarget,
     trailing_field: FieldSpec,
-    overflow_label: &'static str,
     decode_body: impl FnOnce(&mut C::Sub) -> Result<T, Mp4FormatError>,
 ) -> Result<(), Mp4FormatError> {
-    let header = c.scope(header_scope, BoxHeader::decode_wire)?;
-    let payload_len = match header.payload_size {
-        Some(sz) => {
-            usize::try_from(sz).map_err(|_| Mp4FormatError::SizeOverflow(overflow_label))?
-        }
-        None => c.remaining(),
-    };
+    let header = c.scope(header_scope, BoxHeader::decode_child)?;
+    let payload_len = header.child_payload_len()?;
     if c.remaining() < payload_len {
         return Err(Mp4FormatError::BoxTruncated {
             box_type: header.box_type,

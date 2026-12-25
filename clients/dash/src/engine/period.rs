@@ -1,7 +1,7 @@
 //! Match the active Period across MPD reloads and settle both tracks before reusing numbers.
 use dash_formats::{
     mpd::Mpd,
-    types::{MpdType, Period, SegmentTemplate},
+    types::{MpdType, Period},
 };
 
 use super::{
@@ -94,7 +94,7 @@ impl DashPullEngine {
             .then(|| {
                 let elapsed = timeline::mpd_elapsed_since_ast_ns(mpd, now_unix_ms)?;
                 let depth =
-                    timeline::period_boundary_ns(mpd.time_shift_buffer_depth?.as_secs_f64());
+                    timeline::period_boundary_ns(mpd.time_shift_buffer_depth?.as_secs_f64()?);
                 Some(elapsed.saturating_sub(depth))
             })
             .flatten();
@@ -158,7 +158,7 @@ impl DashPullEngine {
                 .periods
                 .first()
                 .and_then(|p| p.start)
-                .map(|s| s.as_secs_f64())
+                .and_then(|s| s.as_secs_f64())
                 .or_else(|| offset_for(index));
             return PeriodRefresh {
                 index,
@@ -176,7 +176,10 @@ impl DashPullEngine {
                 ((old_idx + 1)..previous.periods.len())
                     .find(|&k| previous.periods[k].id.as_ref() == Some(id))
             } else {
-                let mpd0_start_old = first_new.start.map(|s| s.as_secs_f64() + shift);
+                let mpd0_start_old = first_new
+                    .start
+                    .and_then(|s| s.as_secs_f64())
+                    .map(|s| s + shift);
                 ((old_idx + 1)..previous.periods.len()).find(|&k| {
                     let prev_k = &previous.periods[k];
                     if prev_k.id.is_some() {
@@ -207,7 +210,7 @@ impl DashPullEngine {
             .or_else(|| {
                 if evicted_end_idx == old_idx + 1 {
                     let os = old_start?;
-                    let end = mpd.periods.first()?.start?.as_secs_f64() + shift;
+                    let end = mpd.periods.first()?.start?.as_secs_f64()? + shift;
                     (end > os).then_some(end - os)
                 } else {
                     None
@@ -241,9 +244,9 @@ impl DashPullEngine {
         let mut has_gap = skipped_segments > 0;
         if let (Some(evicted_end), Some(first_new_start)) = (
             evicted_end_in_old_clock,
-            mpd.periods.first().and_then(|p| p.start),
+            mpd.periods.first().and_then(|p| p.start?.as_secs_f64()),
         ) {
-            let mpd0_start_old_clock = first_new_start.as_secs_f64() + shift;
+            let mpd0_start_old_clock = first_new_start + shift;
             let gap_secs = mpd0_start_old_clock - evicted_end;
             if gap_secs > 1e-6 {
                 has_gap = true;
@@ -251,7 +254,7 @@ impl DashPullEngine {
                     .periods
                     .first()
                     .and_then(|p| select_representations_for(p, preferred).ok())
-                    .map(|(pri, _)| estimate_period_seg_secs(&pri.template))
+                    .map(|(pri, _)| pri.estimated_segment_secs())
                     .unwrap_or(2.0);
                 let tracks = 1u64 + u64::from(self.audio.is_some());
                 let gap_segs = ((gap_secs / seg_secs).ceil() as u64)
@@ -279,7 +282,7 @@ impl DashPullEngine {
             .periods
             .first()
             .and_then(|p| p.start)
-            .map(|s| s.as_secs_f64())
+            .and_then(|s| s.as_secs_f64())
             .or_else(|| {
                 matched_k.and_then(|k| {
                     timeline::try_abs_period_start_secs(previous, k, old_offset)
@@ -303,8 +306,8 @@ impl DashPullEngine {
             sum
         });
         let period_delta_secs = old_start
-            .zip(mpd.periods.first().and_then(|p| p.start))
-            .map(|(old_s, new_s)| new_s.as_secs_f64() + shift - old_s)
+            .zip(mpd.periods.first().and_then(|p| p.start?.as_secs_f64()))
+            .map(|(old_s, new_s)| new_s + shift - old_s)
             .filter(|&d| d > 0.0)
             .or(evicted_span_secs)
             .or(summed_evicted_secs);
@@ -626,17 +629,6 @@ fn same_template_header(old: &Selection<'_>, next: &Selection<'_>) -> bool {
             == next.template.presentation_time_offset.unwrap_or(0)
 }
 
-fn estimate_period_seg_secs(tpl: &SegmentTemplate) -> f64 {
-    let ts = tpl.timescale.max(1) as f64;
-    if let Some(dur) = tpl.duration.filter(|&d| d > 0) {
-        return ((dur as f64) / ts).max(0.1);
-    }
-    if let Some(last) = tpl.timeline.last().filter(|e| e.d > 0) {
-        return ((last.d as f64) / ts).max(0.1);
-    }
-    2.0
-}
-
 fn count_skipped_period_segments(
     mpd: &Mpd,
     period_idx: usize,
@@ -660,19 +652,19 @@ fn count_skipped_period_segments(
             let mut cur_t: Option<u64> = None;
             let mut segs = 0u64;
             for (i, entry) in tpl.timeline.iter().enumerate() {
-                if entry.d == 0 {
+                let Some(d) = entry.d.filter(|&d| d > 0) else {
                     continue;
-                }
+                };
                 let t0 = entry.t.or(cur_t).unwrap_or(pto);
                 let c = match entry.r.unwrap_or(0) {
                     r if r >= 0 => (r as u64).saturating_add(1),
                     _ => match tpl.timeline.get(i + 1).and_then(|n| n.t) {
-                        Some(nt) if nt >= t0 => (nt - t0) / entry.d,
+                        Some(nt) if nt >= t0 => (nt - t0) / d,
                         _ => match p_dur {
                             Some(secs) if secs > 0.0 => {
                                 let bound = pto.saturating_add((secs * ts).round() as u64);
                                 if bound > t0 {
-                                    (bound - t0).div_ceil(entry.d)
+                                    (bound - t0).div_ceil(d)
                                 } else {
                                     1
                                 }
@@ -682,7 +674,7 @@ fn count_skipped_period_segments(
                     },
                 };
                 segs = segs.saturating_add(c);
-                cur_t = Some(t0.saturating_add(c.saturating_mul(entry.d)));
+                cur_t = Some(t0.saturating_add(c.saturating_mul(d)));
             }
             segs
         } else if let Some(dur) = tpl.duration.filter(|&d| d > 0) {

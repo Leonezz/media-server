@@ -31,39 +31,99 @@ pub enum Alpha {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire_transient(reserved)]
-#[wire_transient(chroma_format)]
-#[wire_transient(reserved_chroma)]
-#[wire_transient(interlace_mode)]
-#[wire_transient(reserved_interlace)]
-#[wire_transient(reserved_alpha)]
-#[wire_transient(alpha_channel_type)]
-#[wire_transient(reserved_quantization)]
-#[wire_transient(load_luma_quantization_matrix)]
-#[wire_transient(load_chroma_quantization_matrix)]
-#[wire_transient(weight)]
-#[wire_transient(extension)]
-#[wire_scope(flags)]
-#[wire_scope(display)]
-#[wire_scope(alpha_flags)]
-#[wire_scope(matrix_flags)]
-#[wire_scope(luma_quantization_matrix)]
-#[wire_scope(chroma_quantization_matrix)]
-#[wire_scope(entry)]
+#[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.1.1", semantics = "6.1.1")]
+#[wire_transient(reserved, doc = "Reserved octet preceding the bitstream version.")]
+#[wire_transient(
+    chroma_format,
+    doc = "Chroma sampling code, with 2 for 4:2:2 and 3 for 4:4:4."
+)]
+#[wire_transient(
+    reserved_chroma,
+    doc = "Reserved bits between chroma format and interlace mode."
+)]
+#[wire_transient(
+    interlace_mode,
+    doc = "Identifies progressive coding, top field first or bottom field first."
+)]
+#[wire_transient(
+    reserved_interlace,
+    doc = "Reserved low bits following the field order."
+)]
+#[wire_transient(
+    reserved_alpha,
+    doc = "Reserved upper bits of the alpha channel description."
+)]
+#[wire_transient(
+    alpha_channel_type,
+    doc = "Indicates absent, 8-bit or 16-bit alpha data."
+)]
+#[wire_transient(
+    reserved_quantization,
+    doc = "Reserved bits preceding the quantization matrix presence flags."
+)]
+#[wire_transient(
+    load_luma_quantization_matrix,
+    doc = "Signals that the frame header supplies the luma quantization matrix."
+)]
+#[wire_transient(
+    load_chroma_quantization_matrix,
+    doc = "Signals that the frame header supplies the chroma quantization matrix."
+)]
+#[wire_transient(
+    weight,
+    doc = "Quantization weight for one transform coefficient position."
+)]
+#[wire_transient(
+    extension,
+    semantics = "6.4",
+    doc = "Additional header bytes within the signalled frame header size."
+)]
+#[wire_scope(flags, doc = "Packed chroma sampling and field order information.")]
+#[wire_scope(display, doc = "Packed aspect ratio and frame rate codes.")]
+#[wire_scope(
+    alpha_flags,
+    doc = "Octet identifying the presence and precision of the alpha plane."
+)]
+#[wire_scope(
+    matrix_flags,
+    doc = "Presence flags for explicit luma and chroma quantization matrices."
+)]
+#[wire_scope(
+    luma_quantization_matrix,
+    doc = "Explicit 8 by 8 matrix of weights used for luma inverse quantization."
+)]
+#[wire_scope(
+    chroma_quantization_matrix,
+    doc = "Explicit 8 by 8 matrix of weights used for chroma inverse quantization."
+)]
+#[wire_scope(
+    entry,
+    doc = "One matrix position in the transmitted sequence of weights."
+)]
 pub struct FrameHeader {
+    /// Length in bytes of the frame header including its size field.
     pub frame_header_size: u16,
+    /// Version of the ProRes bitstream syntax governing the available coding modes.
     pub bitstream_version: u8,
+    /// Four-byte code identifying the encoder that produced this frame.
     pub encoder_identifier: [u8; 4],
+    /// Width of the frame in luma samples.
     pub horizontal_size: u16,
+    /// Height of the complete frame in luma samples, including both fields when interlaced.
     pub vertical_size: u16,
     #[wire(skip)]
     pub chroma: Chroma,
     #[wire(skip)]
     pub order: FieldOrder,
+    /// Code describing the intended aspect ratio of the picture.
     pub aspect_ratio_information: u8,
+    /// Code indicating the nominal frame rate.
     pub frame_rate_code: u8,
+    /// Code identifying the chromaticities of the source primaries and white point.
     pub color_primaries: u8,
+    /// Code identifying the transfer function used for the colour signals.
     pub transfer_characteristic: u8,
+    /// Code identifying the matrix relating the colour components to luma and chroma.
     pub matrix_coefficients: u8,
     #[wire(skip)]
     pub alpha: Alpha,

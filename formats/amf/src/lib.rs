@@ -121,10 +121,23 @@ impl ExpandedValue for amf3::Value {
     }
 }
 
+/// Local version-dispatched union view over AMF 0 and AMF 3 wire values.
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "amf_value")]
-#[wire_scope(amf0)]
-#[wire_scope(amf3)]
+#[wire(name = "amf_value", local)]
+#[wire_scope(
+    amf0,
+    direct_only,
+    doc = "AMF 0 encoded value decoded when Version::Amf0 is selected.",
+    spec = media_standards::AMF0,
+    syntax = "2"
+)]
+#[wire_scope(
+    amf3,
+    direct_only,
+    doc = "AMF 3 encoded value decoded when Version::Amf3 is selected.",
+    spec = media_standards::AMF3,
+    syntax = "3"
+)]
 pub enum Value {
     AMF0Value(amf0::Value),
     AMF3Value(amf3::Value),
@@ -487,5 +500,74 @@ impl AmfComplexObject for HashMap<String, Value> {
             Some(v) => v.try_into_pairs().ok(),
             None => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wire_codec::{BitHit, BitPos, CitationPolicy, RefRole, SyntaxValue};
+
+    use super::*;
+
+    #[test]
+    fn union_value_preserves_branch_citations_without_cross_inheritance() {
+        let amf0_raw = b"\x02\x00\x02hi";
+        let r0 = Value::inspect_slice_with(amf0_raw, Version::Amf0);
+        assert!(
+            matches!(&r0.parsed, Ok(Value::AMF0Value(amf0::Value::String(text))) if text == "hi")
+        );
+        let root0 = r0.tree.root().unwrap();
+        assert!(root0.desc.semantics.summary.is_some());
+        assert_eq!(root0.desc.semantics.citation_policy, CitationPolicy::Local);
+        assert_eq!(root0.semantics().refs().count(), 0);
+        let scope0 = r0.tree.find_by_path("amf0").unwrap();
+        assert_eq!(scope0.span.byte_range(), 0..5);
+        assert_eq!(
+            scope0
+                .semantics()
+                .refs()
+                .map(|r| (r.spec, r.clause, r.role))
+                .collect::<Vec<_>>(),
+            vec![(&media_standards::AMF0, Some("2"), RefRole::Syntax)]
+        );
+        let s0 = r0.tree.find_by_path("amf0.string").unwrap();
+        assert_eq!(s0.span.byte_range(), 3..5);
+        assert_eq!(s0.value, SyntaxValue::Text("hi".into()));
+        assert_eq!(
+            r0.tree.node_at_bit(BitPos::from_byte(3)),
+            BitHit::Node(s0.id)
+        );
+        assert_eq!(
+            s0.semantics().refs().map(|r| r.spec).collect::<Vec<_>>(),
+            [&media_standards::AMF0]
+        );
+
+        let amf3_raw = b"\x06\x05hi";
+        let r3 = Value::inspect_slice_with(amf3_raw, Version::Amf3);
+        assert!(
+            matches!(&r3.parsed, Ok(Value::AMF3Value(amf3::Value::String(text))) if text == "hi")
+        );
+        let scope3 = r3.tree.find_by_path("amf3").unwrap();
+        assert_eq!(scope3.span.byte_range(), 0..4);
+        assert_eq!(
+            scope3
+                .semantics()
+                .refs()
+                .map(|r| (r.spec, r.clause, r.role))
+                .collect::<Vec<_>>(),
+            vec![(&media_standards::AMF3, Some("3"), RefRole::Syntax)]
+        );
+        let s3 = r3.tree.find_by_path("amf3.string").unwrap();
+        assert_eq!(s3.span.byte_range(), 2..4);
+        assert_eq!(s3.value, SyntaxValue::BytesRange { start: 2, len: 2 });
+        assert_eq!(&amf3_raw[s3.span.byte_range()], b"hi");
+        assert_eq!(
+            r3.tree.node_at_bit(BitPos::from_byte(2)),
+            BitHit::Node(s3.id)
+        );
+        assert_eq!(
+            s3.semantics().refs().map(|r| r.spec).collect::<Vec<_>>(),
+            [&media_standards::AMF3]
+        );
     }
 }

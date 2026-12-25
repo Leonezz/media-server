@@ -245,13 +245,47 @@ impl Partition {
     }
 }
 
+/// Layer III part-2 scalefactor entry (transmitted bits, MPEG-1 scfsi reuse, or zero-width implicit scalefactor) for one scalefactor band.
 #[derive(WireSchema)]
-#[wire_scope(scalefactor)]
-#[wire_transient(value)]
-#[wire_computed(reused)]
-#[wire_computed(implicit)]
-#[wire_computed(sfb)]
-#[wire_computed(window)]
+#[wire(
+    spec = media_standards::ISO_11172_3_1993,
+    syntax = "2.4.1.7",
+    semantics = "2.4.3.4.7",
+    reference(spec = media_standards::ISO_13818_3_1998, clause = "2.4.3.2", role = semantics)
+)]
+#[wire_scope(
+    scalefactor,
+    doc = "Indexed scalefactor band entry in bitstream transmission order."
+)]
+#[wire_transient(
+    value,
+    doc = "Transmitted unsigned scalefactor (or intensity stereo position on right channel when intensity stereo is active) read using the active partition bit width (1..=5 bits)."
+)]
+#[wire_computed(
+    reused,
+    direct_only,
+    spec = media_standards::ISO_11172_3_1993,
+    semantics = "2.4.2.7",
+    doc = "Scalefactor value copied from granule 0 of the same channel when MPEG-1 long-window scfsi reuse is enabled for this band group (zero wire bits consumed)."
+)]
+#[wire_computed(
+    implicit,
+    doc = "Implicit zero scalefactor emitted when the partition bit width derived from scalefac_compress is zero (zero wire bits consumed).",
+    semantics = "2.4.2.7",
+    reference(spec = media_standards::ISO_13818_3_1998, clause = "2.4.3.2", role = semantics)
+)]
+#[wire_computed(
+    sfb,
+    doc = "Zero-based scalefactor band index derived from the active long, short, or mixed window layout and sampling rate.",
+    semantics = "2.4.3.4.7",
+    reference(spec = media_standards::ISO_11172_3_1993, clause = "Table B.8", role = table),
+    reference(spec = media_standards::ISO_13818_3_1998, clause = "Table B.2", role = table)
+)]
+#[wire_computed(
+    window,
+    doc = "Short-window subblock index (0..=2) derived from the short or mixed window band layout; omitted for long-window bands.",
+    semantics = "2.4.3.4.7"
+)]
 struct Scale;
 
 pub(super) struct StereoPositions([Option<u8>; 39]);

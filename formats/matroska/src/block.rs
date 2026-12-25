@@ -24,26 +24,69 @@ pub enum Lacing {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::RFC9559, syntax = "10.1", syntax = "10.2")]
 #[wire(name = "matroska_block")]
-#[wire_scope(track)]
-#[wire_scope(flags)]
-#[wire_scope(lace)]
-#[wire_scope(length)]
-#[wire_scope(delta)]
-#[wire_scope(frame)]
-#[wire_transient(reserved)]
-#[wire_transient(reserved_low)]
-#[wire_transient(frame_count_minus_one)]
-#[wire_transient(xiph_size)]
-#[wire_transient(coded_frame)]
+#[wire_scope(
+    track,
+    doc = "Variable-size integer selecting the TrackNumber of the enclosed frames."
+)]
+#[wire_scope(
+    flags,
+    doc = "Block control octet, with additional keyframe and discardable flags for SimpleBlock."
+)]
+#[wire_scope(
+    lace,
+    syntax = "10.3",
+    doc = "Frame count and any lengths required to separate the frames of a lace."
+)]
+#[wire_scope(
+    length,
+    syntax = "10.3.3",
+    doc = "Unsigned size in bytes of the first frame of an EBML lace."
+)]
+#[wire_scope(
+    delta,
+    syntax = "10.3.3",
+    doc = "Signed difference in bytes between successive frame sizes in an EBML lace."
+)]
+#[wire_scope(frame, doc = "One frame within the block, in stored order.")]
+#[wire_transient(
+    reserved,
+    doc = "Unused high flag bits reserved as zero, excluding the keyframe bit in a SimpleBlock."
+)]
+#[wire_transient(
+    reserved_low,
+    doc = "Low bit reserved as zero in a Block carried by a BlockGroup."
+)]
+#[wire_transient(
+    frame_count_minus_one,
+    syntax = "10.3",
+    doc = "Number of frames in the lace minus one."
+)]
+#[wire_transient(
+    xiph_size,
+    syntax = "10.3.2",
+    doc = "One term of a Xiph frame length, with 255 indicating another term follows."
+)]
+#[wire_transient(
+    coded_frame,
+    doc = "Encoded frame bytes delimited by the lace or by the end of the block."
+)]
 pub struct Block {
     #[wire(skip)]
     pub track_number: u64,
+    /// Signed offset of the first frame from the Cluster timestamp in Track Ticks.
+    #[wire(semantics = "11.2")]
     pub timestamp: i16,
     /// BlockGroup signals random access through the absence of references.
     pub keyframe: Option<bool>,
+    /// Indicates that the decoded frames are to be hidden during presentation.
     pub invisible: bool,
+    /// Selects a single frame or Xiph, fixed-size or EBML lacing for multiple frames.
+    #[wire(semantics = "10.3")]
     pub lacing: Lacing,
+    /// A SimpleBlock with this flag may be dropped without affecting the decoding of subsequent blocks.
+    #[wire(semantics = "10.2")]
     pub discardable: Option<bool>,
     /// Half-open ranges within the block payload, including its header.
     #[wire(skip)]

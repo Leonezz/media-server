@@ -1,9 +1,15 @@
+#[cfg(test)]
+mod coverage;
+mod references;
+mod values;
+
 use proc_macro::TokenStream;
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
+use references::Metadata;
 use syn::{
-    Attribute, Data, DeriveInput, Error, Expr, Fields, Lit, Meta, Token, parse::Parser,
-    parse_macro_input, punctuated::Punctuated, spanned::Spanned,
+    Attribute, Data, DeriveInput, Error, Expr, Fields, Lit, Meta, Token, parse_macro_input,
+    punctuated::Punctuated,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,9 +48,15 @@ struct SchemaItem {
     display: DisplayMode,
     unit: Option<String>,
     doc: Option<String>,
+    metadata: Metadata,
+    id: Option<String>,
 }
 
 impl SchemaItem {
+    fn key(&self) -> &str {
+        self.id.as_deref().unwrap_or(&self.wire_name)
+    }
+
     fn role_tokens(&self) -> TokenStream2 {
         match self.role {
             ItemRole::Stored => quote!(::wire_codec::FieldRole::Stored),
@@ -75,30 +87,35 @@ impl SchemaItem {
         }
     }
 
-    fn descriptor_tokens(&self) -> TokenStream2 {
+    fn descriptor_tokens(
+        &self,
+        schema_key: &str,
+        spec: Option<&syn::Path>,
+    ) -> syn::Result<TokenStream2> {
         let name = &self.wire_name;
+        let key = self.key();
         let rust_name = self.rust_ident.to_string();
         let role = self.role_tokens();
         let display = self.display.to_tokens();
-        let unit = match &self.unit {
-            Some(u) => quote!(::core::option::Option::Some(#u)),
-            None => quote!(::core::option::Option::None),
-        };
-        let doc = match &self.doc {
-            Some(d) => quote!(::core::option::Option::Some(#d)),
-            None => quote!(::core::option::Option::None),
-        };
-        quote! {
+        let unit = references::option(self.unit.as_ref());
+        let semantics = self.metadata.tokens(self.doc.as_deref(), spec)?;
+        Ok(quote! {
             ::wire_codec::FieldDescriptor {
                 name: #name,
                 rust_name: #rust_name,
                 role: #role,
                 display: #display,
                 unit: #unit,
-                doc: #doc,
+                key: concat!(env!("CARGO_PKG_NAME"), "/", #schema_key, ".", #key),
+                semantics: #semantics,
+                owner: ::core::option::Option::Some(&__ROOT_DESC),
             }
-        }
+        })
     }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty() && !id.contains(['@', '/'])
 }
 
 #[derive(Default)]
@@ -107,10 +124,15 @@ struct FieldModifiers {
     display: DisplayMode,
     unit: Option<String>,
     doc: Option<String>,
+    metadata: Metadata,
+    id: Option<String>,
     skip: bool,
 }
 
 fn apply_modifier_meta(mods: &mut FieldModifiers, meta: &Meta) -> syn::Result<()> {
+    if mods.metadata.parse(meta)? {
+        return Ok(());
+    }
     match meta {
         Meta::Path(path) => {
             if path.is_ident("hex") {
@@ -130,7 +152,11 @@ fn apply_modifier_meta(mods: &mut FieldModifiers, meta: &Meta) -> syn::Result<()
         }
         Meta::NameValue(nv) => {
             let val = extract_str_lit(&nv.value)?;
-            if nv.path.is_ident("rename") || nv.path.is_ident("name") {
+            if nv.path.is_ident("id") {
+                if !valid_id(&val) || mods.id.replace(val).is_some() {
+                    return Err(Error::new_spanned(meta, "invalid or duplicate field id"));
+                }
+            } else if nv.path.is_ident("rename") || nv.path.is_ident("name") {
                 mods.rename = Some(val);
             } else if nv.path.is_ident("unit") {
                 mods.unit = Some(val);
@@ -215,6 +241,8 @@ fn variant_scope(variant: &syn::Variant) -> syn::Result<Option<SchemaItem>> {
         display: DisplayMode::Default,
         unit: None,
         doc: mods.doc,
+        metadata: mods.metadata,
+        id: mods.id,
     }))
 }
 
@@ -259,6 +287,8 @@ fn parse_extra_attr(attr: &Attribute, role: ItemRole) -> syn::Result<SchemaItem>
         display: mods.display,
         unit: mods.unit,
         doc: mods.doc,
+        metadata: mods.metadata,
+        id: mods.id,
     })
 }
 
@@ -315,7 +345,16 @@ fn to_screaming_snake_case(s: &str) -> String {
 ///
 /// Supported attributes:
 /// - Container:
-///   - `#[wire(name = "custom_root_name")]`
+///   - `#[wire(name = "custom_root_name", id = "stable_schema_id", version = 1)]`
+///     IDs default to the wire name. Disambiguate roots sharing a path in one crate
+///     and fields sharing a display name in one definition with explicit `id` values.
+///   - `#[wire(spec = path::SPEC, syntax = "5.1", semantics = "5.2")]`
+///   - Fields and roots may declare `clause`, `constraint`, `note` or `values = MyEnum`.
+///     Use `reference(spec = path::OTHER, clause = "4", role = semantics)`
+///     for another document. A bare spec cites the complete document.
+///   - Use `local` with a summary for a project-defined grouping or diagnostic.
+///     Local definitions have no external references. A field with `direct_only`
+///     declares its own references and omits unrelated container clauses.
 ///   - `#[wire(variant_scopes)]` derives a snake_case scope for each enum variant.
 ///     Variant attributes can rename the wire path, document it or skip an opaque
 ///     fallback. Discriminants and shared framing stay explicit on the enum.
@@ -337,11 +376,21 @@ pub fn derive_wire_schema(input: TokenStream) -> TokenStream {
     }
 }
 
-fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
+struct ParsedSchema {
+    schema_key: String,
+    root_wire_name: String,
+    root_doc: Option<String>,
+    root_metadata: Metadata,
+    items: Vec<SchemaItem>,
+}
+
+fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
     let struct_ident = &input.ident;
-    let vis = &input.vis;
     let mut root_wire_name = to_snake_case(&struct_ident.to_string());
-    let root_doc = extract_first_doc_line(&input.attrs);
+    let mut root_doc = extract_first_doc_line(&input.attrs);
+    let mut root_metadata = Metadata::default();
+    let mut id = None;
+    let mut version = None;
 
     let mut extra_items = Vec::new();
     let mut variant_scopes = false;
@@ -351,7 +400,43 @@ fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
             let metas: Punctuated<Meta, Token![,]> =
                 attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
             for meta in &metas {
+                if root_metadata.parse(meta)? {
+                    continue;
+                }
                 if let Meta::NameValue(nv) = meta
+                    && nv.path.is_ident("id")
+                {
+                    let value = extract_str_lit(&nv.value)?;
+                    if !valid_id(&value) || id.replace(value).is_some() {
+                        return Err(Error::new_spanned(meta, "invalid or duplicate schema id"));
+                    }
+                } else if let Meta::NameValue(nv) = meta
+                    && nv.path.is_ident("version")
+                {
+                    let Expr::Lit(expr) = &nv.value else {
+                        return Err(Error::new_spanned(
+                            meta,
+                            "expected a positive integer version",
+                        ));
+                    };
+                    let Lit::Int(n) = &expr.lit else {
+                        return Err(Error::new_spanned(
+                            meta,
+                            "expected a positive integer version",
+                        ));
+                    };
+                    let value = n.base10_parse::<u16>()?;
+                    if value == 0 || version.replace(value).is_some() {
+                        return Err(Error::new_spanned(
+                            meta,
+                            "invalid or duplicate schema version",
+                        ));
+                    }
+                } else if let Meta::NameValue(nv) = meta
+                    && nv.path.is_ident("doc")
+                {
+                    root_doc = Some(extract_str_lit(&nv.value)?);
+                } else if let Meta::NameValue(nv) = meta
                     && (nv.path.is_ident("name") || nv.path.is_ident("rename"))
                 {
                     root_wire_name = extract_str_lit(&nv.value)?;
@@ -397,6 +482,8 @@ fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
                         display: mods.display,
                         unit: mods.unit,
                         doc: mods.doc,
+                        metadata: mods.metadata,
+                        id: mods.id,
                     });
                 }
             }
@@ -430,6 +517,8 @@ fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
                         display: mods.display,
                         unit: mods.unit,
                         doc: mods.doc,
+                        metadata: mods.metadata,
+                        id: mods.id,
                     });
                 }
             }
@@ -451,13 +540,53 @@ fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
     }
 
     items.extend(extra_items);
+    root_metadata.validate(root_doc.as_deref(), true)?;
+    let mut keys = std::collections::HashSet::new();
+    for item in &items {
+        item.metadata.validate(item.doc.as_deref(), false)?;
+        if !valid_id(item.key()) {
+            return Err(Error::new_spanned(
+                &item.rust_ident,
+                "wire name cannot be used as a definition ID, give this field an explicit id",
+            ));
+        }
+        if !keys.insert(item.key()) {
+            return Err(Error::new_spanned(
+                &item.rust_ident,
+                "duplicate wire definition ID, give each field a distinct id",
+            ));
+        }
+    }
+    let id = id.as_ref().unwrap_or(&root_wire_name);
+    if !valid_id(id) {
+        return Err(Error::new_spanned(
+            struct_ident,
+            "wire name cannot be used as a definition ID, give this schema an explicit id",
+        ));
+    }
+    let schema_key = format!("{id}@{}", version.unwrap_or(1));
+    Ok(ParsedSchema {
+        schema_key,
+        root_wire_name,
+        root_doc,
+        root_metadata,
+        items,
+    })
+}
 
+fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    let ParsedSchema {
+        schema_key,
+        root_wire_name,
+        root_doc,
+        root_metadata,
+        items,
+    } = parse_schema(input)?;
+    let struct_ident = &input.ident;
+    let vis = &input.vis;
     let companion_ident = format_ident!("__{}WireFields", struct_ident);
     let root_rust_name = struct_ident.to_string();
-    let root_doc_tokens = match &root_doc {
-        Some(d) => quote!(::core::option::Option::Some(#d)),
-        None => quote!(::core::option::Option::None),
-    };
+    let root_semantics = root_metadata.tokens(root_doc.as_deref(), None)?;
 
     let field_decls = items.iter().map(|item| {
         let id = &item.rust_ident;
@@ -477,10 +606,14 @@ fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
         })
         .collect();
 
-    let static_desc_defs = items.iter().zip(&static_desc_idents).map(|(item, s_id)| {
-        let desc = item.descriptor_tokens();
-        quote!(static #s_id: ::wire_codec::FieldDescriptor = #desc;)
-    });
+    let static_desc_defs = items
+        .iter()
+        .zip(&static_desc_idents)
+        .map(|(item, s_id)| {
+            let desc = item.descriptor_tokens(&schema_key, root_metadata.refs.spec.as_ref())?;
+            Ok(quote!(static #s_id: ::wire_codec::FieldDescriptor = #desc;))
+        })
+        .collect::<syn::Result<Vec<_>>>()?;
 
     let field_inits = items.iter().zip(&static_desc_idents).map(|(item, s_id)| {
         let id = &item.rust_ident;
@@ -506,7 +639,9 @@ fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 role: ::wire_codec::FieldRole::Scope,
                 display: ::wire_codec::DisplayHint::Default,
                 unit: ::core::option::Option::None,
-                doc: #root_doc_tokens,
+                key: concat!(env!("CARGO_PKG_NAME"), "/", #schema_key),
+                semantics: #root_semantics,
+                owner: ::core::option::Option::None,
             };
             #(#static_desc_defs)*
             static __ITEMS: &[&::wire_codec::FieldDescriptor] = &[
@@ -569,98 +704,226 @@ impl RenameRule {
 /// Supported attributes:
 /// - Container: `#[inspect(rename_all = "SCREAMING_SNAKE_CASE" | "snake_case" | ...)]`
 /// - Variant: `#[inspect(label = "CUSTOM_LABEL")]` or `#[inspect(none)]`
+/// - Opt in to an indexed table with `#[inspect(table = "codec.kind", spec = SPEC,
+///   clause = "Table 1")]`. Give variants numeric or literal text `value` keys,
+///   inclusive `range` keys or explicit numeric Rust discriminants. Rust variant
+///   order is never used to infer a wire code.
 #[proc_macro_derive(InspectLabel, attributes(inspect))]
 pub fn derive_inspect_label(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    match expand_inspect_label(&input) {
+    match values::expand_inspect_label(&input) {
         Ok(ts) => ts.into(),
         Err(err) => err.to_compile_error().into(),
     }
 }
 
-fn expand_inspect_label(input: &DeriveInput) -> syn::Result<TokenStream2> {
-    let enum_ident = &input.ident;
-    let Data::Enum(de) = &input.data else {
-        return Err(Error::new_spanned(
-            enum_ident,
-            "`InspectLabel` derive only supports enums",
-        ));
-    };
+#[cfg(test)]
+mod tests {
+    use syn::parse_quote;
 
-    let mut rename_rule = RenameRule::Verbatim;
-    for attr in &input.attrs {
-        if attr.path().is_ident("inspect") {
-            let metas = Punctuated::<Meta, Token![,]>::parse_terminated
-                .parse2(attr.meta.require_list()?.tokens.clone())?;
-            for meta in &metas {
-                if let Meta::NameValue(nv) = meta
-                    && nv.path.is_ident("rename_all")
-                {
-                    let val = extract_str_lit(&nv.value)?;
-                    rename_rule = RenameRule::from_str(&val, nv.value.span())?;
-                } else {
-                    return Err(Error::new_spanned(
-                        meta,
-                        "enum `#[inspect(...)]` only supports `rename_all = \"...\"`",
-                    ));
-                }
-            }
+    use super::*;
+
+    #[test]
+    fn citations_must_name_a_document_and_a_supported_role() {
+        for (input, message) in [
+            (
+                parse_quote!(
+                    #[wire_transient(x, syntax = "1")]
+                    struct S;
+                ),
+                "requires a field or container spec",
+            ),
+            (
+                parse_quote!(
+                    #[wire(spec = A, clause = "5..1")]
+                    struct S;
+                ),
+                "expected a section number",
+            ),
+            (
+                parse_quote!(
+                    #[wire(reference(role = syntax))]
+                    struct S;
+                ),
+                "reference requires spec",
+            ),
+            (
+                parse_quote!(
+                    #[wire(reference(spec = A, role = draft))]
+                    struct S;
+                ),
+                "unknown reference role",
+            ),
+            (
+                parse_quote!(
+                    #[wire(spec = A, spec = B)]
+                    struct S;
+                ),
+                "duplicate metadata option",
+            ),
+        ] {
+            let err = expand_wire_schema(&input).unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
         }
     }
 
-    let mut arms = Vec::with_capacity(de.variants.len());
-    for variant in &de.variants {
-        let v_ident = &variant.ident;
-        let mut custom_label: Option<String> = None;
-        let mut is_none = false;
-
-        for attr in &variant.attrs {
-            if attr.path().is_ident("inspect") {
-                let metas = Punctuated::<Meta, Token![,]>::parse_terminated
-                    .parse2(attr.meta.require_list()?.tokens.clone())?;
-                for meta in &metas {
-                    match meta {
-                        Meta::Path(p) if p.is_ident("none") => {
-                            is_none = true;
-                        }
-                        Meta::NameValue(nv) if nv.path.is_ident("label") => {
-                            custom_label = Some(extract_str_lit(&nv.value)?);
-                        }
-                        other => {
-                            return Err(Error::new_spanned(
-                                other,
-                                "variant `#[inspect(...)]` expects `label = \"...\"` or `none`",
-                            ));
-                        }
-                    }
-                }
-            }
+    #[test]
+    fn section_and_schema_locators_remain_structured() {
+        for (label, valid) in [
+            ("Annex 4.A", true),
+            ("Table 4.A.1", true),
+            ("Table F.4.1", true),
+            ("Figure A-1", true),
+            ("Appendix B.2", true),
+            ("Annex 4.1", false),
+            ("Table 4.A..1", false),
+            ("Table A-", false),
+            ("Table 5---3", false),
+            ("Annex a", false),
+            ("XSD MPDtype", true),
+            ("XSD SegmentTimelineType/S", true),
+            ("XSD MultipleSegmentBaseType/@startNumber", true),
+            ("XSD ", false),
+            ("XSD /@id", false),
+            ("XSD Type/@", false),
+            ("XSD Type/S/extra", false),
+            ("XSD 2Type", false),
+            ("XSD Type comment", false),
+        ] {
+            let schema = parse_quote! {
+                #[wire(spec = A, clause = #label)]
+                struct S;
+            };
+            assert_eq!(expand_wire_schema(&schema).is_ok(), valid, "{label}");
         }
-
-        let pat = match &variant.fields {
-            Fields::Unit => quote!(Self::#v_ident),
-            Fields::Unnamed(_) => quote!(Self::#v_ident(..)),
-            Fields::Named(_) => quote!(Self::#v_ident { .. }),
-        };
-
-        let rhs = if is_none {
-            quote!(::core::option::Option::None)
-        } else {
-            let text = custom_label.unwrap_or_else(|| rename_rule.apply(&v_ident.to_string()));
-            quote!(::core::option::Option::Some(::std::borrow::Cow::Borrowed(#text)))
-        };
-
-        arms.push(quote!(#pat => #rhs));
     }
 
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    Ok(quote! {
-        impl #impl_generics ::wire_codec::InspectLabel for #enum_ident #ty_generics #where_clause {
-            fn inspect_label(&self) -> ::core::option::Option<::std::borrow::Cow<'static, str>> {
-                match self {
-                    #(#arms,)*
-                }
-            }
+    #[test]
+    fn citation_policy_requires_explicit_evidence_or_a_local_explanation() {
+        for input in [
+            parse_quote!(
+                #[wire(local)]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire_computed(x, local, doc = " ")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(local, spec = A, doc = "Wrapper")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire_scope(x, local, values = V, doc = "Group")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(direct_only, spec = A)]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, direct_only)]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire_scope(x, direct_only, local, doc = "Group")]
+                struct S;
+            ),
+        ] {
+            assert!(expand_wire_schema(&input).is_err());
         }
-    })
+    }
+
+    #[test]
+    fn definition_keys_are_unambiguous_across_roles() {
+        for input in [
+            parse_quote!(
+                #[wire(version = 0)]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(id = "s@1")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(name = "a/b")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire_computed(derived, id = "raw")]
+                struct S {
+                    raw: u8,
+                }
+            ),
+            parse_quote!(
+                #[wire_scope(group)]
+                #[wire_transient(flag, rename = "group")]
+                struct S;
+            ),
+        ] {
+            assert!(expand_wire_schema(&input).is_err());
+        }
+        let alias = parse_quote! {
+            #[wire(name = "a/b", id = "header")]
+            #[wire_computed(derived, rename = "raw", id = "normalized")]
+            struct S { raw: u8 }
+        };
+        expand_wire_schema(&alias).unwrap();
+    }
+
+    #[test]
+    fn indexed_enums_need_explicit_unambiguous_keys() {
+        for input in [
+            parse_quote!(
+                enum E {
+                    #[inspect(value = 1)]
+                    A,
+                }
+            ),
+            parse_quote!(
+                #[inspect(table = "e")]
+                enum E {
+                    A,
+                }
+            ),
+            parse_quote!(
+                #[inspect(table = "e")]
+                enum E {
+                    #[inspect(range = 1..3)]
+                    A(u8),
+                }
+            ),
+            parse_quote!(
+                #[inspect(table = "e")]
+                enum E {
+                    #[inspect(range = 3..=1)]
+                    A(u8),
+                }
+            ),
+            parse_quote!(
+                #[inspect(table = "e")]
+                enum E {
+                    #[inspect(range = 1..=3)]
+                    A,
+                }
+            ),
+            parse_quote!(
+                #[inspect(table = "e")]
+                enum E {
+                    #[inspect(none, value = 1)]
+                    A,
+                }
+            ),
+            parse_quote!(
+                #[inspect(table = "e")]
+                enum E {
+                    #[inspect(none, label = "x")]
+                    A,
+                }
+            ),
+        ] {
+            assert!(values::expand_inspect_label(&input).is_err());
+        }
+    }
 }

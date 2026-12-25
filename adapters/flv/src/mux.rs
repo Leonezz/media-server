@@ -13,12 +13,11 @@ use flv_formats::tag::{
     },
     flv_tag_body::{FLVTagBody, FLVTagBodyWithFilter},
     flv_tag_header::{FLVTagHeader, FLVTagType},
-    on_meta_data::AudioCodecId,
-    video_tag_header::{
-        AVCPacketType, CodecID, FrameTypeFLV, LegacyVideoTagHeader, VideoTagHeader,
-    },
+    on_meta_data::{AudioCodecId, VideoCodecId},
+    video_tag_header::{AVCPacketType, CodecID, LegacyVideoTagHeader, VideoTagHeader},
 };
 use media_core::MediaFrame;
+use smallvec::{SmallVec, smallvec};
 use wire_codec::{NaluPackaging, WireCodecError, WireEncode, WireEncodeWith};
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -33,6 +32,8 @@ use crate::{
 #[derive(Clone, Copy, Debug)]
 pub struct FlvMuxOptions {
     emit_mod_ex: bool,
+    pub(super) aac_fourcc: bool,
+    pub(super) avc_fourcc: bool,
     enhanced: bool,
     mp3_fourcc: bool,
     ac3: bool,
@@ -41,6 +42,8 @@ pub struct FlvMuxOptions {
 impl FlvMuxOptions {
     pub const STANDARD: Self = Self {
         emit_mod_ex: false,
+        aac_fourcc: false,
+        avc_fourcc: false,
         enhanced: false,
         mp3_fourcc: false,
         ac3: false,
@@ -53,10 +56,22 @@ impl FlvMuxOptions {
     pub const fn negotiated(emit_mod_ex: bool, mp3_fourcc: bool, ac3: bool) -> Self {
         Self {
             emit_mod_ex,
+            // Select one signaling mode for the whole track, including its
+            // metadata, sequence header and samples on integer milliseconds.
+            aac_fourcc: emit_mod_ex,
+            avc_fourcc: emit_mod_ex,
             enhanced: true,
             mp3_fourcc,
             ac3,
         }
+    }
+
+    /// AAC and AVC need a FourCC header to carry ModEx. A viewer may
+    /// advertise nano offsets while accepting only a subset of FourCCs.
+    pub const fn restrict_fourcc(mut self, aac: bool, avc: bool) -> Self {
+        self.aac_fourcc &= aac;
+        self.avc_fourcc &= avc;
+        self
     }
 
     pub fn mp3_fourcc(self) -> bool {
@@ -82,6 +97,133 @@ impl FlvMuxOptions {
     }
 }
 
+/// File and HTTP delivery share startup ordering. A live script can overtake
+/// the first coded sample in an interleave queue. Hold that script and the
+/// following headers until their common time origin is known.
+#[derive(Debug, Default)]
+pub struct FlvOutput {
+    mux: FlvMuxState,
+    pending: Vec<(MediaFrame, FLVTag)>,
+    bytes: usize,
+}
+
+type OutputTags = SmallVec<[(MediaFrame, FLVTag); 1]>;
+
+impl FlvOutput {
+    const MAX_HEADERS: usize = 256;
+    const MAX_BYTES: usize = 1024 * 1024;
+
+    /// Return only frames that really emitted a tag. Untimed headers and every
+    /// frame following startup go through without an extra copy or allocation.
+    pub fn push(
+        &mut self,
+        frame: MediaFrame,
+        options: FlvMuxOptions,
+    ) -> FlvAdapterResult<OutputTags> {
+        if !matches!(self.mux.flv_origin, Some(FlvOrigin::Timed(_))) {
+            if !self.pending.is_empty() && !frame.is_metadata() && !frame.is_sequence_header() {
+                return self.drain(Some(frame), options);
+            }
+            if !self.pending.is_empty()
+                || (frame.is_metadata() && frame.get_decode_timestamp_ns() != 0)
+            {
+                // Validate the header under its own delivery options now.
+                // Only the timestamp depends on the eventual first sample.
+                if matches!(frame, MediaFrame::VideoConfig { .. }) {
+                    // An invalid or over-budget replacement must fence the
+                    // previous NAL width even when the candidate is discarded.
+                    self.mux.awaiting_config = true;
+                }
+                let mut mux = self.mux.clone();
+                let clock = OutputClock::Flv {
+                    origin_ms: frame.get_decode_timestamp_ms(),
+                };
+                if let Some(tag) = mux.mux_with_clock(&frame, options, clock)? {
+                    let frames = self.pending.len() + 1;
+                    let bytes = self
+                        .bytes
+                        .saturating_add(frame.retained_bytes())
+                        .saturating_add(size_of::<FLVTag>())
+                        .saturating_add(tag.tag_header.data_size as usize);
+                    if frames > Self::MAX_HEADERS || bytes > Self::MAX_BYTES {
+                        return Err(FlvAdapterError::StartupLimit { frames, bytes });
+                    }
+                    self.pending.push((frame, tag));
+                    self.bytes = bytes;
+                }
+                self.mux = mux;
+                return Ok(SmallVec::new());
+            }
+        }
+        match self.mux.mux(&frame, options)? {
+            Some(tag) => Ok(smallvec![(frame, tag)]),
+            None => Ok(SmallVec::new()),
+        }
+    }
+
+    /// HTTP still delivers script-only streams at clean EOF. File recorders
+    /// have no recording to publish without at least one coded sample.
+    pub fn finish(&mut self, options: FlvMuxOptions) -> FlvAdapterResult<OutputTags> {
+        if self.pending.is_empty() {
+            return Ok(SmallVec::new());
+        }
+        self.drain(None, options)
+    }
+
+    fn drain(
+        &mut self,
+        first: Option<MediaFrame>,
+        options: FlvMuxOptions,
+    ) -> FlvAdapterResult<OutputTags> {
+        // Recorders can skip an oversized NAL and retry the next sample.
+        // Keep the validated headers until the entire batch has a valid time.
+        let mut mux = self.mux.clone();
+        let first_ns = first.as_ref().map(|frame| {
+            frame
+                .get_decode_timestamp_ns()
+                .min(frame.get_presentation_timestamp_ns())
+        });
+        let origin = self
+            .pending
+            .iter()
+            .filter(|(frame, _)| frame.get_decode_timestamp_ns() != 0)
+            .map(|(frame, _)| frame.get_decode_timestamp_ms())
+            .chain(first_ns.map(|ns| ns / 1_000_000))
+            .chain(match mux.flv_origin {
+                Some(FlvOrigin::Configuration(ms)) => Some(ms),
+                _ => None,
+            })
+            .min()
+            .expect("the first deferred script is timed");
+        let clock = OutputClock::Flv { origin_ms: origin };
+        for (frame, tag) in &mut self.pending {
+            let ns = frame.get_decode_timestamp_ns();
+            if ns != 0 {
+                tag.tag_header.timestamp = clock.wire_ms(ns)?;
+            }
+        }
+        let mut sample = None;
+        mux.flv_origin = Some(FlvOrigin::Timed(origin));
+        if let Some(frame) = first
+            && let Some(tag) = mux.mux(&frame, options)?
+        {
+            sample = Some((frame, tag));
+        }
+        let mut output = OutputTags::from_vec(std::mem::take(&mut self.pending));
+        output.extend(sample);
+        if let Some(first_ns) = first_ns {
+            // Preserve order except for future scripts that overtook the
+            // first sample. Decoder headers must always precede the sample.
+            output.sort_by_key(|(frame, _)| {
+                frame.is_metadata() && frame.get_decode_timestamp_ns() > first_ns
+            });
+        }
+        self.mux = mux;
+        self.bytes = 0;
+        Ok(output)
+    }
+}
+
 /// One output stream has a single active video sequence header. A failed
 /// reconfiguration preserves the last committed plan but fences subsequent
 /// samples until the publisher identifies their configuration again.
@@ -90,6 +232,49 @@ pub struct FlvMuxState {
     video: Option<(VideoCodecCommon, Option<u8>)>,
     awaiting_config: bool,
     inband_audio: Option<AudioConfig>,
+    // Per output, shared by all tracks. RTMP messages retain their own epoch.
+    flv_origin: Option<FlvOrigin>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FlvOrigin {
+    // A sequence header can precede its first sample. Keep this lead-in,
+    // but let that sample's signed CTS place presentation before the header.
+    Configuration(u64),
+    Timed(u64),
+}
+
+#[derive(Clone, Copy)]
+enum OutputClock {
+    Flv { origin_ms: u64 },
+    Rtmp,
+}
+
+impl OutputClock {
+    fn wire_ms(self, dts_ns: u64) -> FlvAdapterResult<u32> {
+        let ms = dts_ns / 1_000_000;
+        match self {
+            Self::Flv { origin_ms } => {
+                // A late track can interleave behind another, but cannot
+                // move the origin of media already written to this output.
+                let relative =
+                    ms.checked_sub(origin_ms)
+                        .ok_or(FlvAdapterError::BeforeFlvOrigin {
+                            timestamp_ms: ms as i64,
+                            origin_ms: origin_ms as i64,
+                        })?;
+                i32::try_from(relative)
+                    .map(|ms| ms as u32)
+                    .map_err(|source| FlvAdapterError::TimestampOutOfRange {
+                        dts_ns,
+                        origin_ms,
+                        source,
+                    })
+            }
+            // RTMP §4 specifies unsigned 32-bit milliseconds with rollover.
+            Self::Rtmp => Ok(ms as u32),
+        }
+    }
 }
 
 impl FlvMuxState {
@@ -99,6 +284,49 @@ impl FlvMuxState {
         &mut self,
         frame: &MediaFrame,
         options: FlvMuxOptions,
+    ) -> FlvAdapterResult<Option<FLVTag>> {
+        // Replay may inject untimed sequence headers and metadata at zero,
+        // even after the stream has started. A zero *sample* is timed.
+        if frame.get_decode_timestamp_ns() == 0
+            && (frame.is_sequence_header() || frame.is_metadata())
+        {
+            return self.mux_with_clock(frame, options, OutputClock::Flv { origin_ms: 0 });
+        }
+        let earliest_ms = frame
+            .get_decode_timestamp_ms()
+            .min(frame.get_presentation_timestamp_ms());
+        let origin_ms = match self.flv_origin {
+            None => earliest_ms,
+            Some(FlvOrigin::Configuration(ms)) => ms.min(earliest_ms),
+            Some(FlvOrigin::Timed(ms)) => ms,
+        };
+        let tag = self.mux_with_clock(frame, options, OutputClock::Flv { origin_ms })?;
+        if tag.is_some() && !matches!(self.flv_origin, Some(FlvOrigin::Timed(_))) {
+            self.flv_origin = Some(if frame.is_sequence_header() {
+                FlvOrigin::Configuration(origin_ms)
+            } else {
+                // Coded samples and real timed script data fix the output epoch.
+                FlvOrigin::Timed(origin_ms)
+            });
+        }
+        Ok(tag)
+    }
+
+    /// Package the body for an RTMP message. Its header uses a wrapping
+    /// millisecond clock even when the same body also appears in FLV files.
+    pub fn mux_rtmp(
+        &mut self,
+        frame: &MediaFrame,
+        options: FlvMuxOptions,
+    ) -> FlvAdapterResult<Option<FLVTag>> {
+        self.mux_with_clock(frame, options, OutputClock::Rtmp)
+    }
+
+    fn mux_with_clock(
+        &mut self,
+        frame: &MediaFrame,
+        options: FlvMuxOptions,
+        clock: OutputClock,
     ) -> FlvAdapterResult<Option<FLVTag>> {
         let width = match frame {
             MediaFrame::AudioConfig {
@@ -115,7 +343,7 @@ impl FlvMuxState {
                     self.inband_audio = Some(config.as_ref().clone());
                     return Ok(None);
                 }
-                let (tag, _) = encode_frame(frame, 4, options, None)?;
+                let (tag, _) = encode_frame(frame, 4, options, None, clock)?;
                 self.inband_audio = None;
                 return Ok(Some(tag));
             }
@@ -129,11 +357,12 @@ impl FlvMuxState {
                 let Some(config) = &self.inband_audio else {
                     return Err(FlvAdapterError::AudioConfigMismatch(frame_info.codec_id));
                 };
-                return encode_frame(frame, 4, options, Some(config)).map(|(tag, _)| Some(tag));
+                return encode_frame(frame, 4, options, Some(config), clock)
+                    .map(|(tag, _)| Some(tag));
             }
             MediaFrame::VideoConfig { config, .. } => {
                 self.awaiting_config = true;
-                let (tag, width) = encode_frame(frame, 4, options, None)?;
+                let (tag, width) = encode_frame(frame, 4, options, None, clock)?;
                 self.video = Some((config.as_ref().into(), width));
                 self.awaiting_config = false;
                 return Ok(Some(tag));
@@ -157,7 +386,7 @@ impl FlvMuxState {
             }
             _ => 4,
         };
-        media_frame_to_flv_tag_with_options(frame, width, options).map(Some)
+        encode_frame(frame, width, options, None, clock).map(|(tag, _)| Some(tag))
     }
 }
 
@@ -173,7 +402,15 @@ pub fn media_frame_to_flv_tag_with_options(
     nalu_size_length: u8,
     options: FlvMuxOptions,
 ) -> FlvAdapterResult<FLVTag> {
-    encode_frame(frame, nalu_size_length, options, None).map(|(tag, _)| tag)
+    // Standalone tags already use the caller's file coordinates.
+    encode_frame(
+        frame,
+        nalu_size_length,
+        options,
+        None,
+        OutputClock::Flv { origin_ms: 0 },
+    )
+    .map(|(tag, _)| tag)
 }
 
 // The new width is returned by the exact record serialized into the tag.
@@ -182,13 +419,13 @@ fn encode_frame(
     nalu_size_length: u8,
     options: FlvMuxOptions,
     active_audio: Option<&AudioConfig>,
+    clock: OutputClock,
 ) -> FlvAdapterResult<(FLVTag, Option<u8>)> {
     if !matches!(nalu_size_length, 1 | 2 | 4) {
         return Err(FlvAdapterError::InvalidNaluWidth(nalu_size_length));
     }
     let dts_ns = frame.get_decode_timestamp_ns();
-    let timestamp = u32::try_from(dts_ns / 1_000_000)
-        .map_err(|source| FlvAdapterError::TimestampOutOfRange { dts_ns, source })?;
+    let timestamp = clock.wire_ms(dts_ns)?;
     let fraction = (dts_ns % 1_000_000) as u32;
     let mod_ex = (options.emit_mod_ex && fraction > 0).then_some(fraction);
 
@@ -261,7 +498,22 @@ fn encode_frame(
                     actual: payload.codec_id(),
                 });
             }
-            let header = video_header(frame_info, mod_ex)?;
+            let header = video_header(frame_info, mod_ex, options)?;
+            if let OutputClock::Flv { origin_ms } = clock
+                && matches!(
+                    frame_info.codec_id,
+                    VideoCodecCommon::AVC | VideoCodecCommon::HEVC
+                )
+                && frame_info.timestamp.pts_ms() < origin_ms
+            {
+                let cts_ms =
+                    frame_info.timestamp.pts_ms() as i64 - frame_info.timestamp.dts_ms() as i64;
+                return Err(FlvAdapterError::PresentationTimeOutOfRange {
+                    track_id: 0,
+                    dts_ns: dts_ns - origin_ms * 1_000_000,
+                    offset_ns: cts_ms * 1_000_000,
+                });
+            }
             let bytes = payload.bytes_cnt(nalu_size_length as usize);
             if bytes > MAX_TAG_DATA_BYTES {
                 return Err(FlvAdapterError::TagTooLarge {
@@ -292,7 +544,7 @@ fn encode_frame(
             FLVTagBody::Video { header, body }
         }
         MediaFrame::VideoConfig { config, .. } => {
-            let (body, width) = video_config(config, dts_ns, mod_ex).ctx(
+            let (body, width) = video_config(config, dts_ns, mod_ex, options).ctx(
                 FlvAdapterError::EncodeVideoConfig,
                 |error| {
                     frame!(
@@ -322,7 +574,7 @@ fn audio_header(
     match metadata::audio_id(
         info.codec_id,
         Some(info.format.sample_rate.as_hz()),
-        options.mp3_fourcc,
+        options,
     )? {
         AudioCodecId::Legacy(sound_format) => {
             let mut header = LegacyAudioTagHeader::try_from(info)?;
@@ -335,7 +587,11 @@ fn audio_header(
     }
 }
 
-fn video_header(info: &VideoFrameInfo, mod_ex: Option<u32>) -> FlvAdapterResult<VideoTagHeader> {
+fn video_header(
+    info: &VideoFrameInfo,
+    mod_ex: Option<u32>,
+    options: FlvMuxOptions,
+) -> FlvAdapterResult<VideoTagHeader> {
     // Both values are u64 nanoseconds divided by 1_000_000, so even
     // the largest possible signed difference fits in i64 milliseconds.
     let cts_ms = info.timestamp.pts_ms() as i64 - info.timestamp.dts_ms() as i64;
@@ -343,7 +599,7 @@ fn video_header(info: &VideoFrameInfo, mod_ex: Option<u32>) -> FlvAdapterResult<
         return Err(FlvAdapterError::CompositionTimeOutOfRange { cts_ms });
     }
     let cts_ms = cts_ms as i32;
-    if info.codec_id == VideoCodecCommon::AVC {
+    let VideoCodecId::FourCC(fourcc) = metadata::video_id(info.codec_id, options)? else {
         return Ok(VideoTagHeader::Legacy(LegacyVideoTagHeader {
             codec_id: CodecID::AVC,
             frame_type: info.frame_type.into(),
@@ -355,16 +611,19 @@ fn video_header(info: &VideoFrameInfo, mod_ex: Option<u32>) -> FlvAdapterResult<
             }),
             composition_time: Some(cts_ms),
         }));
-    }
-    let fourcc = info.codec_id.try_into()?;
-    let (packet_type, composition_time) = match fourcc {
-        VideoFourCC::AVC | VideoFourCC::HEVC if cts_ms == 0 => {
-            (VideoPacketType::CodedFramesX, None)
-        }
-        VideoFourCC::AVC | VideoFourCC::HEVC => (VideoPacketType::CodedFrames, Some(cts_ms)),
-        VideoFourCC::VP8 | VideoFourCC::VP9 | VideoFourCC::AV1 => {
-            (VideoPacketType::CodedFrames, None)
-        }
+    };
+    let (packet_type, composition_time) = match info.frame_type {
+        FrameType::SequenceStart => (VideoPacketType::SequenceStart, None),
+        FrameType::SequenceEnd => (VideoPacketType::SequenceEnd, None),
+        FrameType::CodedFrames | FrameType::KeyFrame => match fourcc {
+            VideoFourCC::AVC | VideoFourCC::HEVC if cts_ms == 0 => {
+                (VideoPacketType::CodedFramesX, None)
+            }
+            VideoFourCC::AVC | VideoFourCC::HEVC => (VideoPacketType::CodedFrames, Some(cts_ms)),
+            VideoFourCC::VP8 | VideoFourCC::VP9 | VideoFourCC::AV1 => {
+                (VideoPacketType::CodedFrames, None)
+            }
+        },
     };
     Ok(VideoTagHeader::Enhanced(ExVideoTagHeader::single_track(
         info.frame_type.into(),
@@ -379,6 +638,7 @@ fn video_config(
     config: &VideoConfig,
     dts_ns: u64,
     mod_ex: Option<u32>,
+    options: FlvMuxOptions,
 ) -> FlvAdapterResult<(FLVTagBody, Option<u8>)> {
     config.validate_parameter_sets()?;
     let frame_info = VideoFrameInfo::new(
@@ -386,16 +646,7 @@ fn video_config(
         FrameType::SequenceStart,
         MediaFrameTimestamp::with_timestamp_nano(dts_ns),
     );
-    let header = match config {
-        VideoConfig::H264(_) => video_header(&frame_info, mod_ex)?,
-        _ => VideoTagHeader::Enhanced(ExVideoTagHeader::single_track(
-            FrameTypeFLV::KeyFrame,
-            VideoPacketType::SequenceStart,
-            frame_info.codec_id.try_into()?,
-            None,
-            mod_ex,
-        )),
-    };
+    let header = video_header(&frame_info, mod_ex, options)?;
     let missing = || FlvAdapterError::MissingDecoderRecord(frame_info.codec_id);
     let (body, width) = match config {
         VideoConfig::H264(cfg) => {

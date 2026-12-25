@@ -47,15 +47,27 @@ impl ProResSampleEntryKind {
 /// sample entries reserve the same header positions. The optional global
 /// header is encoder-specific and is not a ProRes decoder configuration.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::QTFF)]
 pub struct QuickTimeImageDescription {
+    /// Version of the image description format.
     pub version: u16,
+    /// Revision level of the image description, normally zero.
     pub revision_level: u16,
+    /// Four-byte identifier of the vendor that compressed the image.
     pub vendor: [u8; 4],
+    /// Requested quality of temporal compression, on a scale from 0 to 1023.
     pub temporal_quality: u32,
+    /// Requested quality of spatial compression, on a scale from 0 to 1024.
     pub spatial_quality: u32,
+    /// Compressed image size in bytes, set to zero for a movie sample description.
     pub data_size: u32,
+    /// Identifier of the colour table, with minus one selecting the default and zero indicating an appended table.
     pub color_table_id: i16,
+    /// QuickTime alpha interpretation code, including straight and premultiplied alpha modes.
+    #[wire(direct_only, spec = media_standards::QT_CONSTANTS)]
     pub alpha_mode: Option<u32>,
+    /// Codec initialization bytes in the glbl extension, shared by samples using the description.
+    #[wire(direct_only, spec = media_standards::FFMPEG_MOVENC_8)]
     pub global_header: Option<Bytes>,
     #[wire(skip)]
     pub terminated: bool,

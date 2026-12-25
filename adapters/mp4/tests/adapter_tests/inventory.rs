@@ -432,7 +432,10 @@ fn inventory_handles_encrypted_disabled_alternate_and_unknown_handlers() {
                 scheme_version: 0x0001_0000,
                 scheme_uri: None,
             }),
-            schi: None,
+            schi: Some(mp4_formats::boxes::SchemeInformationBox {
+                tenc: None,
+                children: Vec::new(),
+            }),
             children: Vec::new(),
         },
         children: Vec::new(),

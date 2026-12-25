@@ -726,15 +726,15 @@ impl<T: WireTap> MoqClientEngine<T> {
             } => {
                 // An earlier catalog event in the same transport batch may have
                 // withdrawn this subscription, even when the name was reused.
-                if !self
-                    .catalog
-                    .accepts_object(&track.name, request_id, track_alias)
-                {
+                let Some(name) = track.name_str() else {
+                    return;
+                };
+                if !self.catalog.accepts_object(name, request_id, track_alias) {
                     return;
                 }
                 self.on_inbound_object(
                     now,
-                    track,
+                    name,
                     track_alias,
                     group_id,
                     subgroup_id,
@@ -805,7 +805,10 @@ impl<T: WireTap> MoqClientEngine<T> {
                 track,
                 track_alias,
             } => {
-                if self.catalog.accepted(&track.name, request_id, track_alias) {
+                if track
+                    .name_str()
+                    .is_some_and(|name| self.catalog.accepted(name, request_id, track_alias))
+                {
                     self.pending_events
                         .push(MoqClientEngineEvent::VideoTrack { active: true });
                 }
@@ -865,7 +868,7 @@ impl<T: WireTap> MoqClientEngine<T> {
     fn on_inbound_object(
         &mut self,
         now: Instant,
-        track: FullTrackName,
+        name: &str,
         track_alias: TrackAlias,
         group_id: GroupId,
         subgroup_id: SubgroupId,
@@ -875,7 +878,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         payload: Bytes,
         from_datagram: bool,
     ) {
-        let is_catalog = track.name == FullTrackName::CATALOG_TRACK_NAME;
+        let is_catalog = name == FullTrackName::CATALOG_TRACK_NAME;
         let unit_id = if T::ENABLED {
             if is_catalog && !payload.is_empty() {
                 self.tap.on_event(
@@ -908,6 +911,9 @@ impl<T: WireTap> MoqClientEngine<T> {
             None
         };
 
+        if status != ObjectStatus::Normal {
+            return;
+        }
         let bytes = payload.len();
         let wrap = if is_catalog {
             ObjectFailure::Catalog
@@ -916,7 +922,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         };
         match self
             .ingest
-            .on_media_object_at(now, &track.name, group_id, object_id, &properties, payload)
+            .on_media_object_at(now, name, group_id, object_id, &properties, payload)
             .ctx(wrap, |e| {
                 frame!(
                     "moq.receive",
@@ -949,14 +955,14 @@ impl<T: WireTap> MoqClientEngine<T> {
                         continue;
                     }
                     self.catalog
-                        .observe_media(&track.name, track_alias, group_id, &item.frame);
+                        .observe_media(name, track_alias, group_id, &item.frame);
                     self.emit_pull_frame(now, item.frame, unit_id);
                 }
                 if is_catalog {
                     self.fetch_catalog_ready(now);
                 }
             }
-            Err(error) => self.reject_object(error, &track.name, group_id),
+            Err(error) => self.reject_object(error, name, group_id),
         }
     }
 

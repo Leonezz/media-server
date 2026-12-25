@@ -19,26 +19,45 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
 
 use crate::{codec::fmtp, errors::RtpError};
 
-/// Normative RFC 7798 §7.1 HEVC SDP `a=fmtp` parameter set.
+/// HEVC SDP `a=fmtp` parameter set.
 #[derive(Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "hevc_fmtp")]
-#[wire_transient(vps_separator)]
-#[wire_transient(sps_separator)]
-#[wire_transient(pps_separator)]
-#[wire_transient(list_padding)]
+#[wire(name = "hevc_fmtp", spec = media_standards::RFC7798, syntax = "7.2.1", semantics = "7.1")]
+#[wire_transient(
+    vps_separator,
+    doc = "Comma delimiter separating Base64-encoded VPS NAL units in sprop-vps."
+)]
+#[wire_transient(
+    sps_separator,
+    doc = "Comma delimiter separating Base64-encoded SPS NAL units in sprop-sps."
+)]
+#[wire_transient(
+    pps_separator,
+    doc = "Comma delimiter separating Base64-encoded PPS NAL units in sprop-pps."
+)]
+#[wire_transient(
+    list_padding,
+    doc = "Optional whitespace trimmed around Base64 entries inside sprop-vps, sprop-sps, or sprop-pps."
+)]
 pub struct RtpHevcFmtp {
+    /// Negotiated 2-bit HEVC general_profile_space identifier (0..=3) qualifying profile-id.
     #[wire(rename = "profile-space")]
     pub profile_space: Option<HevcProfileSpace>,
+    /// Negotiated HEVC general_profile_idc value identifying the bitstream profile.
     #[wire(rename = "profile-id")]
     pub profile_id: Option<HevcProfileIdc>,
+    /// Negotiated HEVC general_tier_flag selecting Main (0) or High (1) tier for level-id.
     #[wire(rename = "tier-flag")]
     pub tier_flag: Option<HevcTier>,
+    /// Negotiated HEVC general_level_idc value equal to 30 times the level number.
     #[wire(rename = "level-id")]
     pub level_id: Option<HevcLevel>,
+    /// Indexed Base64-encoded out-of-band HEVC Video Parameter Set (VPS) NAL units.
     #[wire(rename = "sprop-vps")]
     pub sprop_vps: Vec<Bytes>,
+    /// Indexed Base64-encoded out-of-band HEVC Sequence Parameter Set (SPS) NAL units.
     #[wire(rename = "sprop-sps")]
     pub sprop_sps: Vec<Bytes>,
+    /// Indexed Base64-encoded out-of-band HEVC Picture Parameter Set (PPS) NAL units.
     #[wire(rename = "sprop-pps")]
     pub sprop_pps: Vec<Bytes>,
 }

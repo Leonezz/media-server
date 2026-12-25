@@ -250,7 +250,7 @@ struct InboundUniState {
     local_request_end: RequestId,
     buf: BytesMut,
     header: Option<UniStreamHeader>,
-    next_expected_obj_id: ObjectId,
+    previous_object: Option<ObjectId>,
     resolved_subgroup: Option<SubgroupId>,
     fin_seen: bool,
 }
@@ -262,7 +262,7 @@ struct ActiveOutboundSubgroup {
     pending_buf: BytesMut,
     pending_fin: bool,
     finished: bool,
-    next_expected_obj_id: ObjectId,
+    previous_object: ObjectId,
 }
 
 pub(crate) const MAX_QUEUED_STREAM_BYTES: usize = 32 * 1024 * 1024;
@@ -319,7 +319,9 @@ pub struct MoqtSessionEngine {
 
     // Track alias registries
     next_egress_alias: u64,
-    egress_track_aliases: HashMap<FullTrackName, TrackAlias>,
+    // A track can have concurrent SUBSCRIBEs with independent replay cursors.
+    // Retain each alias until the request and its outbound streams have retired.
+    egress_track_aliases: HashMap<FullTrackName, Vec<(RequestId, TrackAlias)>>,
     inbound_alias_to_track: HashMap<TrackAlias, InboundTrack>,
 
     // Data plane streams

@@ -4,8 +4,8 @@ use std::{collections::HashMap, time::Instant};
 use rtmp_formats::{
     chunk::ChunkMessageCommonHeader,
     commands::{
-        CallCommandRequest, ConnectCommandRequest, CreateStreamCommandRequest, RtmpC2SCommands,
-        RtmpStatusCode, RtmpStatusLevel,
+        CallCommandRequest, CapsExInfo, ConnectCommandRequest, CreateStreamCommandRequest,
+        EnhancedRtmpCapabilities, FourCCInfo, RtmpC2SCommands, RtmpStatusCode, RtmpStatusLevel,
         consts::{RESPONSE_STREAM_ID, four_cc},
     },
     protocol_control::SetPeerBandWidthLimitType,
@@ -68,29 +68,45 @@ impl RtmpSessionEngine {
         stream_types::validate_segment(&app).map_err(|_| ParamError::Target)?;
         let (_, credential) = parse_rtmp(query, false)?;
 
-        // An explicit capability map takes precedence over the legacy list.
-        // Keep untrusted names and arbitrary strings out of session state.
-        let accepts = |cc: &str| {
-            if let Some(map) = &command.audio_four_cc_info {
-                return map
-                    .get("*")
-                    .or_else(|| map.get(cc))
-                    .is_some_and(|info| info.can_decode || info.can_forward);
-            }
-            command
-                .four_cc_list
-                .as_ref()
-                .is_some_and(|list| list.iter().any(|v| v == cc || v == "*"))
-        };
+        let peer = command.enhanced;
         self.flv_options = flv_adapter::FlvMuxOptions::negotiated(
-            true,
-            accepts(four_cc::MP3),
-            accepts(four_cc::AC3),
+            peer.supports_nano_offsets(),
+            peer.accepts_audio(four_cc::MP3),
+            peer.accepts_audio(four_cc::AC3),
+        )
+        .restrict_fourcc(
+            peer.accepts_audio(four_cc::AAC),
+            peer.accepts_video(four_cc::AVC),
         );
+        // Advertise our ingest support to enhanced publishers. Never
+        // reflect the peer's untrusted codec names or unsupported flags.
+        let enhanced = if peer.advertised() {
+            EnhancedRtmpCapabilities::for_codecs(
+                CapsExInfo {
+                    support_mod_ex: true,
+                    support_timestamp_nano: true,
+                    ..Default::default()
+                },
+                FourCCInfo {
+                    can_forward: true,
+                    ..Default::default()
+                },
+                &[
+                    four_cc::HEVC,
+                    four_cc::AV1,
+                    four_cc::VP9,
+                    four_cc::VP8,
+                    four_cc::AVC,
+                ],
+                &[four_cc::OPUS, four_cc::AAC, four_cc::MP3, four_cc::AC3],
+            )
+        } else {
+            EnhancedRtmpCapabilities::default()
+        };
         self.connect_info = RtmpConnectInfo {
             app,
             object_encoding: command.object_encoding,
-            four_cc_list: command
+            four_cc_list: peer
                 .four_cc_list
                 .unwrap_or_default()
                 .into_iter()
@@ -104,6 +120,7 @@ impl RtmpSessionEngine {
             request.transaction_id.into(),
             FMSVER,
             FMS_CAPABILITIES,
+            enhanced,
             RtmpStatusLevel::Status,
             RtmpStatusCode::ConnectSuccess,
             "Connection Succeeded.",

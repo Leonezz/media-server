@@ -28,8 +28,6 @@ pub enum AmfError {
     InspectionLimit,
     #[error("AMF expanded value budget exceeded")]
     ExpansionLimit,
-    #[error("unexpected timezone in amf0: offset: {offset}")]
-    UnexpectedTimeZone { offset: i16 },
     #[error("invalid value for a unix date: {milliseconds}")]
     InvalidDate { milliseconds: f64 },
     #[error("unsupported AMF externalizable class ({name_bytes} bytes)")]
@@ -61,7 +59,6 @@ impl Diagnostic for AmfError {
             Self::NestingTooDeep => reason!("amf.depth_limit"),
             Self::InspectionLimit => reason!("amf.inspection_limit"),
             Self::ExpansionLimit => reason!("amf.expansion_limit"),
-            Self::UnexpectedTimeZone { offset } => reason!("amf.timezone", offset),
             Self::InvalidDate { .. } => reason!("amf.invalid_date"),
             Self::UnsupportedExternalizable { name_bytes } => {
                 reason!("amf.externalizable", name_bytes)

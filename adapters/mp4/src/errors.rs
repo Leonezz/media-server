@@ -1,5 +1,6 @@
 use std::io;
 
+use mp4_formats::fourcc::FourCC;
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
@@ -110,6 +111,12 @@ pub enum Mp4AdapterError {
     #[error("unsupported MPEG-4 audio object type {aot}")]
     UnsupportedAudioObjectType { aot: u8 },
 
+    #[error("track {track_id} requires unsupported essential sample group {grouping_type}")]
+    UnsupportedEssentialGroup {
+        track_id: u32,
+        grouping_type: FourCC,
+    },
+
     #[error("track {track_id} data reference {index} does not identify local media")]
     NonLocalData { track_id: u32, index: u16 },
 
@@ -199,6 +206,14 @@ impl Diagnostic for Mp4AdapterError {
             Self::UnsupportedAudioObjectType { aot } => {
                 reason!("mp4.unsupported_audio_object_type", aot)
             }
+            Self::UnsupportedEssentialGroup {
+                track_id,
+                grouping_type,
+            } => reason!(
+                "mp4.unsupported_essential_group",
+                track_id,
+                grouping_type = grouping_type.to_be_u32()
+            ),
             Self::UnsupportedCodec(_) => reason!("mp4.unsupported_codec"),
             Self::VideoConfigurationChanged => reason!("mp4.video_configuration_changed"),
             Self::AudioConfigurationChanged => reason!("mp4.audio_configuration_changed"),

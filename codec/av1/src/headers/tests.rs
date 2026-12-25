@@ -90,6 +90,20 @@ fn complete_headers_match_at_each_split_and_cut_and_preserve_tile_payload() {
                     assert_eq!(q.value, SyntaxValue::UInt(15));
                     assert_eq!(q.span.start, BitPos::new(2, 4));
                     assert_eq!(q.span.end, BitPos::new(3, 4));
+                    let width = report
+                        .tree
+                        .find_by_path("uncompressed_header.frame_size.frame_width")
+                        .unwrap();
+                    assert_eq!(width.value, SyntaxValue::UInt(66));
+                    assert_eq!(width.span.effective_bits, 0);
+                    assert_eq!(width.desc.unit, Some("px"));
+                    assert_eq!(
+                        width.semantics().refs().next(),
+                        Some(
+                            &media_standards::AV1
+                                .reference(wire_codec::RefRole::Syntax, Some("5.9.8"))
+                        )
+                    );
                 }
             } else {
                 assert_eq!(rest.as_ref(), &raw[..cut]);

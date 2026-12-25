@@ -19,6 +19,16 @@ pub const fn quic_varint_len(val: u64) -> usize {
     }
 }
 
+/// Minimal width of a leading-ones variable-length integer (MOQT draft-23 §8.1).
+pub const fn vi64_len(value: u64) -> usize {
+    let bits = u64::BITS - value.leading_zeros();
+    match bits {
+        0 => 1,
+        1..=56 => bits.div_ceil(7) as usize,
+        _ => 9,
+    }
+}
+
 /// Zero-panic, zero-copy-capable binary wire reader over any [`Buf`] + [`Clone`] source
 /// (primarily [`Bytes`] in production pipelines and `&[u8]` in unit tests / slice parsers).
 #[derive(Debug, Clone)]
@@ -286,6 +296,43 @@ impl<B: Buf + Clone> ByteReader<B> {
         Err(WireCodecError::VarIntOverflow("uleb128"))
     }
 
+    /// A leading run of ones gives the number of additional big-endian octets.
+    /// The 0xff form carries all 64 bits in the next eight octets.
+    pub fn peek_vi64(&self) -> WireCodecResult<(u64, usize)> {
+        let first = self.peek_u8()?;
+        let extra = first.leading_ones() as usize;
+        let len = extra + 1;
+        self.ensure_remaining(len)?;
+        if extra == 0 {
+            return Ok((first.into(), len));
+        }
+        let mut bytes = [0u8; 8];
+        let tail = &mut bytes[8 - extra..];
+        let chunk = self.buf.chunk();
+        if chunk.len() >= len {
+            tail.copy_from_slice(&chunk[1..len]);
+        } else {
+            let mut buf = self.buf.clone();
+            buf.advance(1);
+            buf.copy_to_slice(tail);
+        }
+        if extra < 8 {
+            bytes[7 - extra] = first & (0x7f >> extra);
+        }
+        let value = u64::from_be_bytes(bytes);
+        Ok((value, len))
+    }
+
+    pub fn try_read_vi64(&mut self) -> Option<u64> {
+        self.read_vi64().ok()
+    }
+
+    pub fn read_vi64(&mut self) -> WireCodecResult<u64> {
+        let (val, len) = self.peek_vi64()?;
+        self.buf.advance(len);
+        Ok(val)
+    }
+
     /// Peek an RFC 9000 §16 62-bit QUIC variable-length integer (`(value, encoded_byte_len)`)
     /// without advancing the reader.
     pub fn peek_quic_varint(&self) -> WireCodecResult<(u64, usize)> {
@@ -310,7 +357,7 @@ impl<B: Buf + Clone> ByteReader<B> {
         Some(val)
     }
 
-    /// Read an RFC 9000 §16 62-bit QUIC variable-length integer (`vi64`).
+    /// Read an RFC 9000 §16 62-bit QUIC variable-length integer.
     /// Leaves the reader cursor unadvanced if the multi-byte integer is truncated.
     #[inline]
     pub fn read_quic_varint(&mut self) -> WireCodecResult<u64> {

@@ -1,16 +1,16 @@
 use wire_codec::{InspectLabel, WireSchema};
 
 use crate::errors::FLVError;
+/// Enhanced RTMP v2 multichannel speaker ordering mode.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[inspect(table = "flv.audio_channel_order", spec = media_standards::ENHANCED_RTMP_V2)]
 pub enum AudioChannelOrder {
-    // Only the channel count is specified, without any further information about the channel order
+    /// Only the channel count is declared without speaker position assignments.
     Unspecified = 0,
-    // The native channel order (i.e., the channels are in the same order in
-    // which as defined in the AudioChannel enum).
+    /// Channels follow ascending AudioChannel bit positions selected by a 32-bit speaker flag mask.
     Native = 1,
-    // The channel order does not correspond to any predefined
-    // order and is stored as an explicit map.
+    /// Channels follow an explicit ordered array of AudioChannel identifiers.
     Custom = 2,
 }
 
@@ -82,44 +82,64 @@ pub mod audio_channel_mask {
     pub const BOTTOM_FRONT_RIGHT: u32 = 0x800000;
 }
 
-/// Channel mappings enums
+/// Enhanced RTMP v2 speaker channel position identifiers (covering up to 22.2 surround).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[inspect(table = "flv.audio_channel", spec = media_standards::ENHANCED_RTMP_V2)]
 pub enum AudioChannel {
-    // commonly used speaker configurations
-    // see - <https://en.wikipedia.org/wiki/Surround_sound#Standard_speaker_channels>
-    FrontLeft = 0, // i.e., FrontLeft is assigned to channel zero
+    /// Front left speaker (bit 0).
+    FrontLeft = 0,
+    /// Front right speaker (bit 1).
     FrontRight = 1,
+    /// Front center speaker (bit 2).
     FrontCenter = 2,
+    /// Low-frequency effects channel 1 (bit 3).
     LowFrequency1 = 3,
+    /// Back left speaker (bit 4).
     BackLeft = 4,
+    /// Back right speaker (bit 5).
     BackRight = 5,
+    /// Front left-of-center speaker (bit 6).
     FrontLeftCenter = 6,
+    /// Front right-of-center speaker (bit 7).
     FrontRightCenter = 7,
+    /// Back center speaker (bit 8).
     BackCenter = 8,
+    /// Side left speaker (bit 9).
     SideLeft = 9,
+    /// Side right speaker (bit 10).
     SideRight = 10,
+    /// Top center speaker (bit 11).
     TopCenter = 11,
+    /// Top front left speaker (bit 12).
     TopFrontLeft = 12,
+    /// Top front center speaker (bit 13).
     TopFrontCenter = 13,
+    /// Top front right speaker (bit 14).
     TopFrontRight = 14,
+    /// Top back left speaker (bit 15).
     TopBackLeft = 15,
+    /// Top back center speaker (bit 16).
     TopBackCenter = 16,
+    /// Top back right speaker (bit 17).
     TopBackRight = 17,
-    // mappings to complete 22.2 multichannel audio, as
-    // standardized in SMPTE ST2036-2-2008
-    // see - <https://en.wikipedia.org/wiki/22.2_surround_sound>
+    /// Low-frequency effects channel 2 for 22.2 surround (bit 18).
     LowFrequency2 = 18,
+    /// Top side left speaker for 22.2 surround (bit 19).
     TopSideLeft = 19,
+    /// Top side right speaker for 22.2 surround (bit 20).
     TopSideRight = 20,
+    /// Bottom front center speaker for 22.2 surround (bit 21).
     BottomFrontCenter = 21,
+    /// Bottom front left speaker for 22.2 surround (bit 22).
     BottomFrontLeft = 22,
+    /// Bottom front right speaker for 22.2 surround (bit 23).
     BottomFrontRight = 23,
     // 24 - Reserved
     // ... // 0xfd - reserved
-    // Channel is empty and can be safely skipped.
+    /// Empty channel slot that can be skipped (custom order only).
     Unused = 0xfe,
-    // Channel contains data, but its speaker configuration is unknown.
+    /// Active channel whose speaker position is unknown (custom order only).
     Unknown = 0xff,
 }
 
@@ -184,18 +204,44 @@ pub fn make_channel_masks(channels: &[AudioChannel]) -> u32 {
     })
 }
 
-/// Enhanced RTMP v2 ExAudioTagBody. Unspecified carries only a count.
-/// Native order is ascending AudioChannel ID. Custom preserves the supplied
-/// order including explicit Unused and Unknown channel slots.
+/// Enhanced RTMP v2 ExAudioTagBody multichannel speaker layout configuration.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "audio_multichannel_config")]
-#[wire_transient(channel_count)]
-#[wire_scope(channel_mask)]
-#[wire_transient(reserved, hex)]
-#[wire_scope(speaker)]
-#[wire_transient(present)]
-#[wire_scope(channel)]
+#[wire(
+    name = "audio_multichannel_config",
+    reference(spec = media_standards::ENHANCED_RTMP_V2, role = syntax)
+)]
+#[wire_transient(
+    channel_count,
+    doc = "Number of audio channels declared in the stream.",
+    note = "Must be at least 1; at most 24 in Native order and at most 255 in Unspecified or Custom order."
+)]
+#[wire_scope(
+    channel_mask,
+    doc = "32-bit big-endian audioChannelFlags bitfield present only when channel_order is Native (1)."
+)]
+#[wire_transient(
+    reserved,
+    hex,
+    doc = "Upper 8 reserved bits (bits 31..24) of audioChannelFlags.",
+    note = "Must be zero."
+)]
+#[wire_scope(
+    speaker,
+    doc = "Individual speaker flag position indexed by AudioChannel ID (23 down to 0 on the wire)."
+)]
+#[wire_transient(
+    present,
+    doc = "1-bit speaker presence flag inside audioChannelFlags; the count of set bits must equal channel_count."
+)]
+#[wire_scope(
+    channel,
+    doc = "Indexed entry in the explicit Custom channel mapping list."
+)]
 pub struct AudioMultichannelConfig {
+    /// Selects whether channel layout is Unspecified (0), Native bitmask (1), or Custom array (2).
+    #[wire(values = AudioChannelOrder)]
     pub channel_order: AudioChannelOrder,
+    /// Speaker position identifier for each slot in Custom order (derived from channel_mask in Native order).
+    #[wire(values = AudioChannel)]
     pub channel_mapping: Vec<AudioChannel>,
 }

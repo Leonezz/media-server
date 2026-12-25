@@ -76,11 +76,22 @@ pub enum FlvAdapterError {
         bytes: usize,
         source: TryFromIntError,
     },
+    #[error("FLV startup would retain {frames} headers ({bytes} bytes) before the first sample")]
+    StartupLimit { frames: usize, bytes: usize },
     #[error("FLV {tag_type:?} tag exceeds the 24-bit data size with at least {bytes} bytes")]
     TagTooLarge { tag_type: FLVTagType, bytes: usize },
-    #[error("FLV decode timestamp of {dts_ns} ns exceeds the millisecond timestamp range")]
+    #[error("FLV timestamp {timestamp_ms} ms precedes stream origin {origin_ms} ms")]
+    BeforeFlvOrigin { timestamp_ms: i64, origin_ms: i64 },
+    #[error("RTMP timestamp {timestamp_ms} cannot be extended from {previous_ms} ms")]
+    InvalidRtmpTimestamp { previous_ms: u64, timestamp_ms: u32 },
+    #[error("media time at {dts_ms} ms plus {offset_ns} ns exceeds the nanosecond clock")]
+    MediaTimeOverflow { dts_ms: u64, offset_ns: u64 },
+    #[error(
+        "FLV decode timestamp of {dts_ns} ns exceeds the signed millisecond range relative to {origin_ms} ms"
+    )]
     TimestampOutOfRange {
         dts_ns: u64,
+        origin_ms: u64,
         source: TryFromIntError,
     },
     #[error("FLV composition time of {cts_ms} ms exceeds signed 24-bit range")]
@@ -167,16 +178,45 @@ impl Diagnostic for FlvAdapterError {
             Self::BodyLengthOverflow { bytes, .. } => {
                 Some(reason!("flv.body_length", bytes = *bytes, max = u32::MAX))
             }
+            Self::StartupLimit { frames, bytes } => Some(reason!(
+                "flv.startup_limit",
+                frames = *frames,
+                bytes = *bytes
+            )),
             Self::TagTooLarge { tag_type, bytes } => Some(reason!(
                 "flv.tag_too_large",
                 tag_type = u8::from(*tag_type),
                 bytes = *bytes,
                 max = MAX_TAG_DATA_BYTES
             )),
-            Self::TimestampOutOfRange { dts_ns, .. } => Some(reason!(
+            Self::BeforeFlvOrigin {
+                timestamp_ms,
+                origin_ms,
+            } => Some(reason!(
+                "flv.before_origin",
+                timestamp_ms = *timestamp_ms,
+                origin_ms = *origin_ms
+            )),
+            Self::InvalidRtmpTimestamp {
+                previous_ms,
+                timestamp_ms,
+            } => Some(reason!(
+                "rtmp.timestamp",
+                previous_ms = *previous_ms,
+                timestamp_ms = *timestamp_ms
+            )),
+            Self::MediaTimeOverflow { dts_ms, offset_ns } => Some(reason!(
+                "flv.media_time_overflow",
+                dts_ms = *dts_ms,
+                offset_ns = *offset_ns
+            )),
+            Self::TimestampOutOfRange {
+                dts_ns, origin_ms, ..
+            } => Some(reason!(
                 "flv.timestamp",
                 dts_ns = *dts_ns,
-                max_ms = u32::MAX
+                origin_ms = *origin_ms,
+                max_ms = i32::MAX
             )),
             Self::CompositionTimeOutOfRange { cts_ms } => Some(reason!(
                 "flv.composition_time",

@@ -233,9 +233,9 @@ impl fmt::Display for OpusPtimeMs {
     }
 }
 
-/// Normative RFC 7587 §6.1 SDP `a=fmtp` parameters for `opus/48000/2`.
+/// SDP `a=fmtp` parameters for `opus/48000/2`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtp_opus_fmtp")]
+#[wire(name = "rtp_opus_fmtp", spec = media_standards::RFC7587, syntax = "7", semantics = "6.1")]
 pub struct RtpOpusFmtp {
     /// Maximum playback sample rate in Hz (`8000..=48000`, default `48000`).
     pub maxplaybackrate: Option<OpusSampleRateHint>,

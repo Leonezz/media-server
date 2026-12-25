@@ -292,6 +292,235 @@ fn aggregated_audio_config_and_samples_share_the_source_packet() {
     }
 }
 
+fn aac_play_engine(now: Instant) -> RtspClientEngine {
+    let target = RtspTargetUrl::parse("rtsp://127.0.0.1/live/audio").unwrap();
+    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=audio\r\nt=0 0\r\n\
+           m=audio 0 RTP/AVP 98\r\na=rtpmap:98 MPEG4-GENERIC/48000/2\r\n\
+           a=fmtp:98 streamtype=5;profile-level-id=1;mode=AAC-hbr;config=1194;\
+           sizeLength=13;indexLength=3;indexDeltaLength=3;constantDuration=960;\
+           maxDisplacement=76800;de-interleaveBufferSize=80\r\na=control:track1\r\n";
+    let plan = crate::sdp::parse_describe_presentation(sdp, &target.request_uri).unwrap();
+    let mut engine = RtspClientEngine::new_play(
+        target,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        RtspClientEngineConfig {
+            reorder_capacity: 64,
+            ..Default::default()
+        },
+        ClockAnchor::new(now, UNIX_EPOCH),
+        now,
+    );
+    engine.presentation = Some(plan);
+    let setup = RtspResponse::builder(RtspStatus::OK)
+        .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;interleaved=0-1")
+        .unwrap()
+        .build()
+        .unwrap();
+    engine.commit_track_setup(now, 0, &setup).unwrap();
+    engine.phase = RtspClientPhase::Playing;
+    engine
+}
+
+#[test]
+fn aac_batches_resume_after_delivery_and_finish_once() {
+    use client_utils::tap::NoopTap;
+    use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+    let now = Instant::now();
+    for eof in [false, true] {
+        let mut engine = aac_play_engine(now);
+        let mut tap = NoopTap;
+        let mut send = |seq: u16| {
+            let header = RtpHeaderBuilder::new(98.try_into().unwrap())
+                .ssrc(123)
+                .sequence_number(seq)
+                .timestamp(u32::from(seq) * 200 * 960)
+                .marker(true)
+                .build();
+            let mut payload = 3200u16.to_be_bytes().to_vec();
+            payload.extend_from_slice(&[0, 8].repeat(200));
+            payload.extend_from_slice(&[seq as u8; 200]);
+            let raw = RtpTrivialPacket::new(header, payload.into())
+                .encode_to_bytes()
+                .unwrap();
+            engine
+                .process_inbound_track_packet(now, 0, false, raw, &mut tap)
+                .unwrap();
+        };
+        send(0);
+        for seq in 2..=43 {
+            send(seq);
+        }
+        if eof {
+            assert!(!engine.finish_ingest(now, &mut tap));
+            assert_eq!(engine.frames_received, 1 + 42 * 200);
+            assert!(engine.finish_ingest(now, &mut tap));
+            assert_eq!(engine.frames_received, 1 + 43 * 200);
+        } else {
+            send(1);
+            assert_eq!(engine.frames_received, 1 + 42 * 200);
+            assert_eq!(engine.poll_timeout(), Some(now));
+            engine.pause_read_idle();
+            assert!(engine.poll_timeout().is_none_or(|due| due > now));
+            engine.handle_timeout(now, 1., &mut tap).unwrap();
+            assert_eq!(engine.frames_received, 1 + 42 * 200);
+            engine.resume_read_idle(now);
+            assert_eq!(engine.poll_timeout(), Some(now));
+            engine.handle_timeout(now, 1., &mut tap).unwrap();
+            assert_eq!(engine.frames_received, 1 + 44 * 200);
+            assert!(engine.finish_ingest(now, &mut tap));
+        }
+        let delivered = engine.frames_received;
+        assert!(engine.finish_ingest(now, &mut tap));
+        assert_eq!(engine.frames_received, delivered);
+    }
+}
+
+#[test]
+fn aac_lineage_follows_the_accepted_source_even_when_old_packets_arrive_late() {
+    use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+
+    let now = Instant::now();
+    let mut engine = aac_play_engine(now);
+    let mut tap = MemoryTap::new();
+    let mut send = |ssrc, pt: u8, seq, ts, marker, id, size: usize| {
+        let header = RtpHeaderBuilder::new(pt.try_into().unwrap())
+            .ssrc(ssrc)
+            .sequence_number(seq)
+            .timestamp(ts)
+            .marker(marker)
+            .build();
+        let mut payload = vec![0, 16, 2, 136]; // 81 bytes, AU-Index 0
+        payload.resize(4 + size, id);
+        let raw = RtpTrivialPacket::new(header, payload.into())
+            .encode_to_bytes()
+            .unwrap();
+        engine
+            .process_inbound_track_packet(now, 0, false, raw, &mut tap)
+            .unwrap();
+    };
+    for i in 0..34u16 {
+        send(123, 98, 100 + i, u32::from(i) * 960, true, i as u8, 81);
+    }
+    // Reuse the old source's timestamp and sequence. The retired SSRC
+    // and an unnegotiated PT must not claim or reset the pending fragments.
+    send(456, 98, 101, 960, false, 201, 1);
+    send(123, 98, 401, 960, true, 202, 81);
+    send(789, 97, 102, 960, true, 203, 81);
+    send(456, 98, 102, 960, true, 201, 80);
+    assert!(engine.finish_ingest(now, &mut tap));
+
+    let events = tap.snapshot();
+    let sources: Vec<_> = events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            TapEvent::TransportUnit { id, .. } => Some(*id),
+            TapEvent::Qos(TapQosEvent::SequenceGap { .. }) => panic!("gap across RTP sources"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sources.len(), 38);
+    let mut audio = Vec::new();
+    while let Some(event) = engine.step(now, &mut tap).unwrap() {
+        if let RtspClientEvent::MediaFrame(item) = event
+            && let MediaFrame::Audio { payload, .. } = item.frame
+        {
+            audio.push((item.frame_seq, payload));
+        }
+    }
+    assert_eq!(audio.len(), 35);
+    let (last, payload) = audio.last().unwrap();
+    assert_eq!(payload.as_ref(), &[201; 81]);
+    let (units, missing) = events
+        .iter()
+        .find_map(|(_, e)| match e {
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                frame_seq,
+                units,
+                missing_fragments,
+                ..
+            }) if frame_seq == last => Some((units, *missing_fragments)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(units.as_slice(), &[sources[34], sources[37]]);
+    assert_eq!(missing, 0);
+}
+
+#[test]
+fn interleaved_aac_retains_aggregate_lineage_until_release_or_eof() {
+    use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+
+    let now = Instant::now();
+    for eof in [false, true] {
+        let mut engine = aac_play_engine(now);
+        // The first packet supplies two AUs. Both wait for AU 0 while
+        // more than two full generations of packet timestamps arrive.
+        let mut tap = MemoryTap::new();
+        let order = [1u8].into_iter().chain(3..=80).chain((!eof).then_some(0));
+        for (seq, id) in order.enumerate() {
+            let header = RtpHeaderBuilder::new(98.try_into().unwrap())
+                .ssrc(123)
+                .sequence_number(100 + seq as u16)
+                .timestamp(u32::from(id) * 960)
+                .marker(true)
+                .build();
+            let payload = if id == 1 {
+                vec![0, 32, 0, 8, 0, 8, 1, 2]
+            } else {
+                vec![0, 16, 0, 8, id]
+            };
+            let raw = RtpTrivialPacket::new(header, payload.into())
+                .encode_to_bytes()
+                .unwrap();
+            engine
+                .process_inbound_track_packet(now, 0, false, raw, &mut tap)
+                .unwrap();
+        }
+        if eof {
+            assert!(engine.finish_ingest(now, &mut tap));
+        }
+        let events = tap.snapshot();
+        let sources = events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                TapEvent::TransportUnit { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut delivered = Vec::new();
+        while let Some(event) = engine.step(now, &mut tap).unwrap() {
+            let RtspClientEvent::MediaFrame(item) = event else {
+                continue;
+            };
+            let MediaFrame::Audio { payload, .. } = item.frame else {
+                continue;
+            };
+            let id = payload[0];
+            let index = match id {
+                0 => sources.len() - 1,
+                1 | 2 => 0,
+                _ => usize::from(id) - 2,
+            };
+            let (units, missing) = events
+                .iter()
+                .find_map(|(_, e)| match e {
+                    TapEvent::Qos(TapQosEvent::FrameLineage {
+                        frame_seq,
+                        units,
+                        missing_fragments,
+                        ..
+                    }) if *frame_seq == item.frame_seq => Some((units, *missing_fragments)),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(units.as_slice(), &[sources[index]], "AU {id}");
+            assert_eq!(missing, 0);
+            delivered.push(id);
+        }
+        assert_eq!(delivered, (u8::from(eof)..=80).collect::<Vec<_>>());
+    }
+}
+
 #[test]
 fn sans_io_tcp_play_digest_auth_multifragment_frame_lineage_and_keepalive() {
     let t0 = Instant::now();

@@ -1,5 +1,8 @@
 //! Choose the effective Representation and validate its template before building any requests.
-use dash_formats::types::{AdaptationSet, ContentType, Period, Representation, SegmentTemplate};
+use dash_formats::types::{
+    AdaptationSet, ContentType, Period, Representation, SegmentTemplate, TimingRequirements,
+};
+use url::Url;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::DashPullMode;
@@ -16,15 +19,19 @@ impl<'a> Selection<'a> {
     fn new(
         period: &'a Period,
         aset: &'a AdaptationSet,
-        preferred: Option<&str>,
+        rep: &'a Representation,
     ) -> DashClientResult<Self> {
-        let rep = pick_representation(aset, preferred);
         let template = SegmentTemplate::resolve_hierarchy(
             period.segment_template.as_ref(),
             aset.segment_template.as_ref(),
             rep.segment_template.as_ref(),
         )
         .ok_or(DashClientError::MissingSegmentTemplate)?;
+        template
+            .validate_sequential_timing()
+            .ctx(DashClientError::DashFormat, |e| {
+                frame!("dash.select_timing", bandwidth = rep.bandwidth).with_reason(e.diagnostic())
+            })?;
         if (template.duration.is_some() || !template.timeline.is_empty())
             && template
                 .media
@@ -44,6 +51,14 @@ impl<'a> Selection<'a> {
 
     pub(super) fn audio_only(&self) -> bool {
         is_pure_audio_aset(self.aset)
+    }
+
+    pub(super) fn estimated_segment_secs(&self) -> f64 {
+        let tpl = &self.template;
+        tpl.duration
+            .or_else(|| tpl.timeline.last()?.d)
+            .filter(|&d| d > 0)
+            .map_or(2.0, |d| (d as f64 / tpl.timescale.max(1) as f64).max(0.1))
     }
 
     pub(super) fn chunked(&self, mode: DashPullMode, live: bool) -> bool {
@@ -91,40 +106,44 @@ pub(super) fn select_representations_with_audio_for<'a>(
     preferred_layer: Option<&str>,
     preferred_audio: Option<&str>,
 ) -> DashClientResult<(Selection<'a>, Option<Selection<'a>>)> {
-    let primary_aset = period
+    let sets = period
         .adaptation_sets
         .iter()
-        .find(|a| !a.representations.is_empty() && (is_muxed_aset(a) || is_video_aset(a)))
-        .or_else(|| {
-            period
-                .adaptation_sets
-                .iter()
-                .find(|a| !a.representations.is_empty() && is_audio_aset(a))
-        })
-        .or_else(|| {
-            period
-                .adaptation_sets
-                .iter()
-                .find(|a| !a.representations.is_empty())
-        })
+        .filter(|a| !a.representations.is_empty());
+    // An unsupported video track must never turn Ordered playback into
+    // successful audio-only delivery.
+    let primary_kind = sets
+        .clone()
+        .map(primary_priority)
+        .max()
         .ok_or(DashClientError::EmptyManifest)?;
-
-    let primary = Selection::new(period, primary_aset, preferred_layer)?;
+    let primary = select_track(
+        period,
+        sets.clone().filter(|a| primary_priority(a) == primary_kind),
+        preferred_layer,
+    )?
+    .ok_or(DashClientError::EmptyManifest)?;
+    let primary_aset = primary.aset;
 
     let audio_pair = if !is_muxed_aset(primary_aset) && !is_pure_audio_aset(primary_aset) {
-        period
-            .adaptation_sets
-            .iter()
-            .find(|a| {
-                !std::ptr::eq(*a, primary_aset) && !a.representations.is_empty() && is_audio_aset(a)
-            })
-            .map(|aset| Selection::new(period, aset, preferred_audio))
-            .transpose()?
+        select_track(
+            period,
+            sets.filter(|a| !std::ptr::eq(*a, primary_aset) && is_audio_aset(a)),
+            preferred_audio,
+        )?
     } else {
         None
     };
 
     Ok((primary, audio_pair))
+}
+
+fn primary_priority(aset: &AdaptationSet) -> u8 {
+    if is_muxed_aset(aset) || is_video_aset(aset) {
+        2
+    } else {
+        u8::from(is_audio_aset(aset))
+    }
 }
 
 fn is_muxed_aset(a: &AdaptationSet) -> bool {
@@ -167,23 +186,109 @@ fn is_pure_audio_aset(a: &AdaptationSet) -> bool {
     is_audio_aset(a) && !is_video_aset(a) && !is_muxed_aset(a)
 }
 
-fn pick_representation<'a>(aset: &'a AdaptationSet, preferred: Option<&str>) -> &'a Representation {
-    if let Some(wanted) = preferred {
-        let needle = format!("layers/{wanted}/");
-        aset.representations
-            .iter()
-            .find(|r| {
-                r.id == wanted
-                    || r.base_url
-                        .as_deref()
-                        .is_some_and(|u| u.contains(&needle) || u == wanted)
-            })
-            .or_else(|| aset.representations.iter().max_by_key(|r| r.bandwidth))
-            .unwrap_or(&aset.representations[0])
-    } else {
-        aset.representations
-            .iter()
-            .max_by_key(|r| r.bandwidth)
-            .unwrap_or(&aset.representations[0])
+/// Check the inherited fields needed by this scheduler without copying a
+/// shared timeline or expanding repeats for every Representation.
+#[derive(Clone, Copy, Default)]
+struct TemplateSupport {
+    timing: TimingRequirements,
+    has_media: bool,
+    duration: Option<u64>,
+    has_timeline: bool,
+}
+
+impl TemplateSupport {
+    fn with_template(mut self, template: Option<&SegmentTemplate>) -> Self {
+        if let Some(tpl) = template {
+            self.timing = self.timing.with_template(Some(tpl));
+            if let Some(media) = &tpl.media {
+                self.has_media = !media.trim().is_empty();
+            }
+            self.duration = tpl.duration.or(self.duration);
+            self.has_timeline |= !tpl.timeline.is_empty();
+        }
+        self
     }
+}
+
+fn matches_layer_path(root: &Url, reference: &str, wanted: &str) -> bool {
+    let Ok(url) = root.join(reference) else {
+        return false;
+    };
+    let Some(segments) = url.path_segments() else {
+        return false;
+    };
+    segments
+        .clone()
+        .zip(segments.skip(1))
+        .any(|(scope, id)| scope == "layers" && id == wanted)
+}
+
+fn select_track<'a>(
+    period: &'a Period,
+    sets: impl Iterator<Item = &'a AdaptationSet> + Clone,
+    preferred: Option<&str>,
+) -> DashClientResult<Option<Selection<'a>>> {
+    // A known explicit request must report its own error. A preference absent
+    // in this Period continues to use the normal automatic selection policy.
+    if let Some(wanted) = preferred {
+        let mut candidates = sets
+            .clone()
+            .flat_map(|aset| aset.representations.iter().map(move |rep| (aset, rep)));
+        if let Some((aset, rep)) = candidates.clone().find(|(_, rep)| rep.id == wanted) {
+            return Selection::new(period, aset, rep).map(Some);
+        }
+        // Parse relative references against an empty path so only BaseURL's
+        // own path segments participate, never the host, query or fragment.
+        let root = Url::parse("https://dash.invalid/")?;
+        if let Some((aset, rep)) = candidates.find(|(_, rep)| {
+            rep.base_url
+                .as_deref()
+                .is_some_and(|base| base == wanted || matches_layer_path(&root, base, wanted))
+        }) {
+            return Selection::new(period, aset, rep).map(Some);
+        }
+    }
+
+    // Preserve AdaptationSet order and rank usable renditions by bandwidth
+    // within each set. Resolve and clone only the selected timeline.
+    let inherited = TemplateSupport::default().with_template(period.segment_template.as_ref());
+    let mut untimed = None;
+    let mut rejected = None;
+    for aset in sets {
+        let support = inherited.with_template(aset.segment_template.as_ref());
+        let best = aset
+            .representations
+            .iter()
+            .filter_map(|rep| {
+                let candidate = support.with_template(rep.segment_template.as_ref());
+                if !candidate.has_media
+                    || !candidate.timing.is_sequential()
+                    || candidate.duration == Some(0)
+                {
+                    return None;
+                }
+                Some((candidate.duration.is_some() || candidate.has_timeline, rep))
+            })
+            .max_by_key(|(timed, rep)| (*timed, rep.bandwidth));
+        if let Some((timed, rep)) = best {
+            if timed {
+                return Selection::new(period, aset, rep).map(Some);
+            }
+            // A live announcement may have no published timeline yet. Keep
+            // it only if no set has a schedulable alternative.
+            untimed.get_or_insert((aset, rep));
+        }
+        if rejected.is_none() {
+            rejected = aset
+                .representations
+                .iter()
+                .max_by_key(|rep| rep.bandwidth)
+                .map(|rep| (aset, rep));
+        }
+    }
+    // Surface a typed cause if none of the advertised choices can be scheduled.
+    untimed
+        .or(rejected)
+        .map(|(aset, rep)| Selection::new(period, aset, rep))
+        .transpose()
 }

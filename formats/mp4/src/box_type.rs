@@ -140,6 +140,7 @@ pub enum BoxType {
     Mdcv,
     Fiel,
     Chnl,
+    Srat,
 
     // Common encryption / protection (ISO/IEC 23001-7 & 14496-12 §8.12)
     Pssh,
@@ -290,6 +291,7 @@ static CATALOG: &[BoxCatalogRow] = &[
     row(BoxType::Mdcv, FourCC::MDCV, Cta861_3, false, false),
     row(BoxType::Fiel, FourCC::FIEL, QuickTime, false, false),
     row(BoxType::Chnl, FourCC::CHNL, Iso14496_12, true, false),
+    row(BoxType::Srat, FourCC::SRAT, Iso14496_12, true, false),
     // CENC / protection
     row(BoxType::Pssh, FourCC::PSSH, Iso23001_7, true, false),
     row(BoxType::Sinf, FourCC::SINF, Iso14496_12, false, true),

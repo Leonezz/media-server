@@ -9,26 +9,116 @@ use super::{
 };
 use crate::{Ac3Error, Eac3Feature};
 
+/// AC-3 audio block channel coupling strategy, band structure, coupling coordinates, and phase flags.
 #[derive(WireSchema)]
-#[wire_transient(cplstre)]
-#[wire_transient(cplinu)]
-#[wire_transient(ecplinu)]
-#[wire_transient(cplbndstrce)]
-#[wire_scope(participant)]
-#[wire_transient(chincpl)]
-#[wire_transient(phsflginu)]
-#[wire_transient(cplbegf)]
-#[wire_transient(cplendf)]
-#[wire_scope(subband)]
-#[wire_transient(cplbndstrc)]
-#[wire_scope(coordinates)]
-#[wire_transient(cplcoe)]
-#[wire_transient(mstrcplco)]
-#[wire_scope(band)]
-#[wire_transient(cplcoexp)]
-#[wire_transient(cplcomant)]
-#[wire_scope(phase)]
-#[wire_transient(phsflg)]
+#[wire(
+    id = "coupling",
+    spec = media_standards::ETSI_TS_102_366_V141,
+    syntax = "4.3.3",
+    semantics = "4.4.3",
+    reference(spec = media_standards::ETSI_TS_102_366_V141, clause = "6.4", role = semantics)
+)]
+#[wire_transient(
+    cplstre,
+    doc = "Coupling strategy exists flag; required in block 0.",
+    constraint = "4.4.3",
+    note = "Must be 1 in audblk[0]."
+)]
+#[wire_transient(
+    cplinu,
+    doc = "Coupling in use flag enabling high-frequency channel coupling.",
+    constraint = "6.4.2",
+    note = "When 1, at least two full-bandwidth channels must have chincpl set."
+)]
+#[wire_transient(
+    ecplinu,
+    direct_only,
+    syntax = "Annex E.1.2.4",
+    semantics = "Annex E.1.3.3.14",
+    doc = "Selects enhanced coupling in place of standard coupling for this block."
+)]
+#[wire_transient(
+    cplbndstrce,
+    direct_only,
+    syntax = "Annex E.1.2.4",
+    semantics = "Annex E.1.3.3.15",
+    doc = "Signals an explicit coupling band structure for grouping adjacent coupling sub-bands."
+)]
+#[wire_scope(
+    participant,
+    doc = "Per-full-bandwidth-channel coupling participation entry."
+)]
+#[wire_transient(
+    chincpl,
+    doc = "Channel in coupling flag indicating this full-bandwidth channel shares coupled high-frequency mantissas."
+)]
+#[wire_transient(
+    phsflginu,
+    doc = "Phase flags in use indicator, present only in 2/0 stereo mode (acmod == 2) when coupling is active."
+)]
+#[wire_transient(
+    cplbegf,
+    doc = "Four-bit coupling begin frequency code; coupling starts at transform bin 37 + 12 * cplbegf.",
+    semantics = "6.4.2"
+)]
+#[wire_transient(
+    cplendf,
+    doc = "Four-bit coupling end frequency code; coupling ends at exclusive bin 37 + 12 * (cplendf + 3).",
+    semantics = "6.4.2",
+    constraint = "6.4.2",
+    note = "Must satisfy cplbegf <= cplendf + 2."
+)]
+#[wire_scope(
+    subband,
+    doc = "Per-subband merge decision entry across the 12-bin coupling subbands after the first.",
+    semantics = "6.4.2"
+)]
+#[wire_transient(
+    cplbndstrc,
+    doc = "Coupling band structure bit; 1 merges this 12-bin subband with the preceding coupling band, 0 starts a new band.",
+    semantics = "6.4.2"
+)]
+#[wire_scope(
+    coordinates,
+    doc = "Per-participating-channel coupling coordinate update block.",
+    semantics = "6.4.3"
+)]
+#[wire_transient(
+    cplcoe,
+    doc = "Coupling coordinates exist flag for this channel; required when the channel newly enters coupling or band count increases.",
+    constraint = "4.4.3",
+    note = "Must be 1 when the channel was not coupled in the previous block or new coupling bands were added."
+)]
+#[wire_transient(
+    mstrcplco,
+    doc = "Two-bit master coupling coordinate scaling exponent shifting all band coordinates for this channel by 3 * mstrcplco bits.",
+    semantics = "6.4.3"
+)]
+#[wire_scope(
+    band,
+    doc = "Per-merged-coupling-band exponent and mantissa pair.",
+    semantics = "6.4.3"
+)]
+#[wire_transient(
+    cplcoexp,
+    doc = "Four-bit coupling coordinate exponent; value 15 uses denormalized mantissa scaling without an implicit leading bit.",
+    semantics = "6.4.3"
+)]
+#[wire_transient(
+    cplcomant,
+    doc = "Four-bit coupling coordinate mantissa combined with cplcoexp and mstrcplco to scale coupled coefficients.",
+    semantics = "6.4.3"
+)]
+#[wire_scope(
+    phase,
+    doc = "Per-coupling-band phase flag entry, present when phsflginu is set and any channel refreshed coordinates.",
+    semantics = "6.4.2"
+)]
+#[wire_transient(
+    phsflg,
+    doc = "Phase flag inverting the sign of the right channel (channel 1) coupled coefficients in this band when set.",
+    semantics = "6.4.2"
+)]
 struct Syntax;
 
 // Up to 18 twelve-bin subbands and five full-bandwidth channels (6.4.2).
