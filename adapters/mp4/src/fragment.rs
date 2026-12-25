@@ -55,7 +55,7 @@ pub struct FragmentSample {
 
 // A constraint in a later traf applies to the entire track, including earlier
 // runs in this moof. Record it before resolving offsets or advancing clocks.
-fn essential_groups(moof: &MovieFragmentBox) -> impl Iterator<Item = (u32, FourCC)> {
+pub(crate) fn essential_groups(moof: &MovieFragmentBox) -> impl Iterator<Item = (u32, FourCC)> {
     moof.trafs
         .iter()
         .filter_map(|traf| Some((traf.tfhd.track_id, unsupported_essential_group(&traf.sgpd)?)))
@@ -88,12 +88,26 @@ pub fn resolve_moof_samples(
             grouping_type,
         });
     }
+    resolve_selected_samples(moof, moof_offset, selected, std::iter::empty(), all_trex)
+}
+
+/// Track selection must account for all essential groups before resolving runs.
+pub(crate) fn resolve_selected_samples<'a>(
+    moof: &MovieFragmentBox,
+    moof_offset: u64,
+    selected: [Option<&'a mut TrackFragmentDefaults>; 2],
+    alternates: impl Iterator<Item = &'a mut TrackFragmentDefaults>,
+    all_trex: &[TrackExtendsBox],
+) -> Mp4AdapterResult<Vec<FragmentSample>> {
+    let alternates: HashMap<_, _> = alternates.map(|track| (track.track_id, track)).collect();
+    let tracks = || selected.iter().filter_map(Option::as_deref);
     let mut out = Vec::new();
     let next = resolve_layout(
         moof,
         moof_offset,
         all_trex,
         |id| tracks().find(|t| t.track_id == id),
+        |id| alternates.get(&id).map(|t| &**t),
         true,
         |record| {
             out.push(FragmentSample {
@@ -111,7 +125,11 @@ pub fn resolve_moof_samples(
         },
     )?;
     out.sort_by_key(|s| s.sample.dts_ns);
-    for track in selected.into_iter().flatten() {
+    for track in selected
+        .into_iter()
+        .flatten()
+        .chain(alternates.into_values())
+    {
         if let Some(&ticks) = next.advances.get(&track.track_id) {
             track.next_dts_ticks = ticks;
         }
@@ -170,6 +188,7 @@ pub fn index_fragment(
         moof_offset,
         all_trex,
         |id| tracks.get(&id),
+        |_| None,
         false,
         |item| samples.push(item),
     )?;
@@ -199,6 +218,7 @@ fn resolve_layout<'a>(
     moof_offset: u64,
     all_trex: &[TrackExtendsBox],
     track: impl Fn(u32) -> Option<&'a TrackFragmentDefaults>,
+    alternate: impl Fn(u32) -> Option<&'a TrackFragmentDefaults>,
     strict: bool,
     mut emit: impl FnMut(TrackSample),
 ) -> Mp4AdapterResult<Layout> {
@@ -209,6 +229,9 @@ fn resolve_layout<'a>(
         let track_id = header.track_id;
         // Keep walking excluded byte extents for siblings with an implicit base.
         let state = track(track_id).filter(|t| t.unsupported_essential_group.is_none());
+        // A pending fallback needs its own implicit clock, even after an empty
+        // traf with just tfdt. It does not emit samples or gate playback.
+        let clock = state.or_else(|| alternate(track_id));
         let trex = all_trex.iter().find(|t| t.track_id == track_id);
         let base = header
             .base_data_offset
@@ -246,7 +269,7 @@ fn resolve_layout<'a>(
                 .advances
                 .get(&track_id)
                 .copied()
-                .unwrap_or_else(|| state.and_then(|t| t.next_dts_ticks))
+                .unwrap_or_else(|| clock.and_then(|t| t.next_dts_ticks))
         });
         for (run_index, trun) in traf.truns.iter().enumerate() {
             if let Some(rel) = trun.data_offset {
@@ -326,7 +349,7 @@ fn resolve_layout<'a>(
                 });
             }
         }
-        if state.is_some() {
+        if clock.is_some() {
             layout.advances.insert(track_id, dts);
         }
         prev_traf_end = cursor;
