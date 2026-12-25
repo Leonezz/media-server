@@ -10,6 +10,7 @@ use httpfmp4_client::client::HttpFmp4Client;
 use rtmp_client::client::RtmpClient;
 use stream_center::{
     control::StreamControl,
+    errors::StreamCenterError,
     events::{Publication, PublishRequest},
     stream_center::StreamCenterHandle,
     stream_source::PublishProtocol,
@@ -72,6 +73,7 @@ impl Pull {
                 self.local.clone(),
             );
             request.endpoint = attempt.endpoint();
+            attempt.claiming();
             let publication = media_by(
                 attempt.deadline,
                 "publish",
@@ -149,6 +151,13 @@ impl Pull {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstSample {
+    Missing,
+    Queued,
+    Confirmed,
+}
+
 async fn forward(
     first: SequencedMediaFrame,
     frames: &mut Receiver<SequencedMediaFrame>,
@@ -158,18 +167,39 @@ async fn forward(
     mut supports_feedback: bool,
 ) -> Result<(), RelayError> {
     let mut next = Some(first);
+    let mut codecs = publication.observe_codecs();
+    let mut first_audio = FirstSample::Missing;
+    let mut first_key = FirstSample::Missing;
     while let Some(item) = next {
         let sample = Attempt::sample(&item.frame);
         let audio = item.frame.is_audio();
         let key = item.frame.is_video_key_frame();
         media_by(attempt.deadline, "ingress", publication.send(item.frame)).await??;
         if sample {
-            attempt.accepted_pull_sample(audio, key);
+            attempt.accepted();
+            if audio && first_audio == FirstSample::Missing {
+                first_audio = FirstSample::Queued;
+            }
+            if key && first_key == FirstSample::Missing {
+                first_key = FirstSample::Queued;
+            }
         }
         let next_frame = async {
             loop {
+                // Keep driving the sender and feedback while the center
+                // applies the first samples. No watch reads in steady state.
+                let audio = first_audio == FirstSample::Queued;
+                let video = first_key == FirstSample::Queued;
                 tokio::select! {
-                    item = frames.next() => break item,
+                    item = frames.next() => break Ok::<_, StreamCenterError>(item),
+                    observed = codecs.wait_for(|c| (audio && c.audio.is_some()) || (video && c.video.is_some())), if audio || video => {
+                        let observed = observed.ok_or(StreamCenterError::Closed)?;
+                        let confirmed_audio = audio && observed.audio.is_some();
+                        let confirmed_key = video && observed.video.is_some();
+                        if confirmed_audio { first_audio = FirstSample::Confirmed; }
+                        if confirmed_key { first_key = FirstSample::Confirmed; }
+                        attempt.confirm_tracks(confirmed_audio, confirmed_key);
+                    }
                     control = publication.recv_control(), if supports_feedback => {
                         match control {
                             Some(StreamControl::RequestKeyFrame | StreamControl::RequestLayerKeyFrame { .. }) => {
@@ -184,7 +214,7 @@ async fn forward(
                 }
             }
         };
-        next = media_by(attempt.deadline, "upstream", next_frame).await?;
+        next = media_by(attempt.deadline, "upstream", next_frame).await??;
     }
     if attempt.samples == 0 {
         return Err(RelayError::EmptySource);

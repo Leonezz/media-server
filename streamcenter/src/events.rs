@@ -70,7 +70,8 @@ pub use ingress::{PublicationPermit, ReserveError};
 pub use lifetime::ResourceLifetime;
 pub(crate) use lifetime::ResourceOwner;
 pub use ownership::{
-    Publication, PublishError, PublishRequest, SubscribeRequest, Subscription, TryRecvError,
+    Publication, PublicationCodecs, PublishError, PublishRequest, SubscribeRequest, Subscription,
+    TryRecvError,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
