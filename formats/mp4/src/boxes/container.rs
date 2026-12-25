@@ -250,7 +250,7 @@ impl WireEncode for UserDataBox {
 
 /// `MetaBox` (`meta` FullBox payload).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "meta", spec = media_standards::ISO_14496_12_2026, syntax = "8.11.1.2")]
+#[wire(name = "meta", spec = media_standards::ISO_14496_12_2026, syntax = "8.11.1.2", constraint = "8.11.1.1")]
 #[wire_scope(
     child_box,
     doc = "Indexed child box entry within the metadata container."
@@ -263,10 +263,34 @@ impl WireEncode for UserDataBox {
 pub struct MetaBox {
     /// Version and flags before the metadata handler and child boxes. The version is 0.
     pub full_header: FullBoxHeader,
-    /// First 'hdlr' child box declaring the metadata format handler.
+    /// Metadata format handler, required in the absence of both 'pitm' and 'grpl'.
     pub hdlr: Option<HandlerBox>,
     /// Raw payload bytes of all remaining child boxes in encounter order.
     pub children: Vec<RawBox>,
+}
+
+impl MetaBox {
+    fn validate_handler(&self) -> Result<(), Mp4FormatError> {
+        if self.hdlr.is_some() {
+            return Ok(());
+        }
+        let mut can_omit = false;
+        for child in &self.children {
+            match child.header.box_type.as_bytes() {
+                b"pitm" | b"grpl" => can_omit = true,
+                // A caller can supply the handler as a raw child when encoding.
+                b"hdlr" => return HandlerBox::decode_exact(child.payload.clone()).map(drop),
+                _ => {}
+            }
+        }
+        if !can_omit {
+            return Err(Mp4FormatError::MissingRequiredBox {
+                parent: FourCC::META,
+                child: FourCC::HDLR,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl WireInspect for MetaBox {
@@ -292,11 +316,13 @@ impl WireInspect for MetaBox {
             }
             Ok(())
         })?;
-        Ok(Self {
+        let meta = Self {
             full_header,
             hdlr,
             children,
-        })
+        };
+        meta.validate_handler()?;
+        Ok(meta)
     }
 }
 
@@ -313,13 +339,100 @@ impl WireEncode for MetaBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode_v0(writer, FourCC::META)?;
-        if let Some(hdlr) = &self.hdlr {
-            writer.write_slice(&encode_box(FourCC::HDLR, hdlr)?);
+        writer.transaction(|writer| {
+            self.full_header.encode_v0(writer, FourCC::META)?;
+            self.validate_handler()?;
+            if let Some(hdlr) = &self.hdlr {
+                writer.write_slice(&encode_box(FourCC::HDLR, hdlr)?);
+            }
+            for raw in &self.children {
+                writer.write_slice(&raw.encode_to_bytes()?);
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::BytesMut;
+    use wire_codec::NodeStatus;
+
+    use super::*;
+
+    #[test]
+    fn meta_requires_a_handler_unless_a_primary_item_or_groups_list_is_present() {
+        for raw in [b"\0\0\0\0".as_slice(), b"\0\0\0\0\0\0\0\x10freepitmgrpl"] {
+            let report = MetaBox::inspect_slice(raw);
+            let meta = MetaBox {
+                children: crate::header::parse_child_boxes(Bytes::copy_from_slice(&raw[4..]))
+                    .unwrap(),
+                ..MetaBox::default()
+            };
+            let mut output = BytesMut::from(&b"prefix"[..]);
+            for error in [
+                MetaBox::decode_exact(raw).unwrap_err(),
+                report.parsed.unwrap_err(),
+                meta.encode(&mut ByteWriter::new(&mut output)).unwrap_err(),
+            ] {
+                assert!(matches!(
+                    error,
+                    Mp4FormatError::MissingRequiredBox {
+                        parent: FourCC::META,
+                        child: FourCC::HDLR,
+                    }
+                ));
+            }
+            assert_eq!(report.tree.nodes[0].status, NodeStatus::Invalid);
+            assert_eq!(output.as_ref(), b"prefix");
         }
-        for raw in &self.children {
-            writer.write_slice(&raw.encode_to_bytes()?);
+        for raw in [
+            b"\0\0\0\0\0\0\0\x0epitm\0\0\0\0\0\x01".as_slice(),
+            b"\0\0\0\0\0\0\0\x08free\0\0\0\x24grpl\0\0\0\x1caltr\
+              \0\0\0\0\0\0\0\x03\0\0\0\x02\0\0\0\x01\0\0\0\x02",
+        ] {
+            let meta = MetaBox::decode_exact(raw).unwrap();
+            assert_eq!(MetaBox::inspect_slice(raw).parsed.unwrap(), meta);
+            assert!(meta.hdlr.is_none());
+            assert_eq!(meta.encode_to_bytes().unwrap().as_ref(), raw);
         }
-        Ok(())
+    }
+
+    #[test]
+    fn meta_checks_a_handler_supplied_as_a_raw_child() {
+        let handler = HandlerBox::video("name");
+        let raw = encode_box(FourCC::HDLR, &handler).unwrap();
+        let mut meta = MetaBox {
+            children: crate::header::parse_child_boxes(raw).unwrap(),
+            ..MetaBox::default()
+        };
+        let encoded = meta.encode_to_bytes().unwrap();
+        assert_eq!(MetaBox::decode_exact(encoded).unwrap().hdlr, Some(handler));
+        meta.children[0].payload = Bytes::from_static(&[1, 0, 0, 0]);
+        assert!(matches!(
+            meta.encode_to_bytes(),
+            Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::HDLR,
+                version: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn meta_rolls_back_the_full_header_on_invalid_handler_name() {
+        let meta = MetaBox {
+            hdlr: Some(HandlerBox::video("a\0b")),
+            ..MetaBox::default()
+        };
+        let mut output = BytesMut::from(&b"prefix"[..]);
+        assert!(matches!(
+            meta.encode(&mut ByteWriter::new(&mut output)),
+            Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::HDLR,
+                field: "name",
+                ..
+            })
+        ));
+        assert_eq!(output.as_ref(), b"prefix");
     }
 }

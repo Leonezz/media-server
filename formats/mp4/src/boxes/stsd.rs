@@ -1013,6 +1013,17 @@ impl SampleEntry {
         stsd_version: u8,
         entry_header_size: u64,
     ) -> Mp4FormatResult<Self> {
+        let entry = Self::read_fields(c, format, stsd_version, entry_header_size)?;
+        entry.validate_sampling_rate()?;
+        Ok(entry)
+    }
+
+    fn read_fields<C: ByteCursor>(
+        c: &mut C,
+        format: FourCC,
+        stsd_version: u8,
+        entry_header_size: u64,
+    ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         if format == FourCC::AVC1 || format == FourCC::AVC3 {
             let visual = c.scope(f.visual, VisualSampleEntryHeader::decode_wire)?;
@@ -1331,7 +1342,9 @@ impl SampleEntry {
         }
     }
 
-    fn encode_entry_box(&self) -> Mp4FormatResult<Bytes> {
+    // Only the complete entry can check for a required child. A standalone
+    // audio header ends before the codec-specific and rate boxes.
+    fn validate_sampling_rate(&self) -> Mp4FormatResult<()> {
         if self
             .audio_header()
             .is_some_and(|audio| audio.is_iso_v1() && !audio.has_srat)
@@ -1341,6 +1354,11 @@ impl SampleEntry {
                 child: FourCC::SRAT,
             });
         }
+        Ok(())
+    }
+
+    fn encode_entry_box(&self) -> Mp4FormatResult<Bytes> {
+        self.validate_sampling_rate()?;
         let mut body = BytesMut::with_capacity(128);
         match self {
             Self::Avc {
@@ -1737,10 +1755,15 @@ impl WireEncode for SampleDescriptionBox {
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         writer.transaction(|writer| {
             FullBoxHeader::require_v0_v1(FourCC::STSD, self.full_header.version)?;
-            // Both versions have the same table syntax. Only an ISO V1 audio
-            // entry requires the alternate version tag to distinguish it from QT.
+            // An opaque entry (e.g. restricted audio 'resa', §13.5.2) can
+            // still contain an ISO V1 header. Downgrade only a fully known table.
             let mut audio = self.entries.iter().filter_map(SampleEntry::audio_header);
-            let needs_v1 = audio.clone().any(AudioSampleEntryHeader::is_iso_v1);
+            let needs_v1 = audio.clone().any(AudioSampleEntryHeader::is_iso_v1)
+                || (self.full_header.version == 1
+                    && self
+                        .entries
+                        .iter()
+                        .any(|entry| matches!(entry, SampleEntry::Unknown { .. })));
             if needs_v1 && audio.any(|entry| entry.quicktime.is_some()) {
                 return Err(Mp4FormatError::InvalidField {
                     box_type: FourCC::STSD,
@@ -1764,6 +1787,152 @@ impl WireEncode for SampleDescriptionBox {
 mod tests {
     use super::*;
     use wire_codec::{BitHit, BitPos, NodeStatus};
+
+    fn audio_entry(format: &[u8; 4], version: u8, children: &[u8]) -> Vec<u8> {
+        let mut entry = ((36 + children.len()) as u32).to_be_bytes().to_vec();
+        entry.extend_from_slice(format);
+        entry.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1, 0, version, 0, 0, 0, 0, 0, 0]);
+        entry.extend_from_slice(&[0, 2, 0, 16, 0, 0, 0, 0, 0xbb, 0x80, 0, 0]);
+        entry.extend_from_slice(children);
+        entry
+    }
+
+    #[test]
+    fn opaque_audio_preserves_its_enclosing_version_in_mixed_tables() {
+        // Restricted audio retains the original ISO V1 fields and appends rinf (§13.5.2).
+        let resa = audio_entry(
+            b"resa",
+            1,
+            b"\0\0\0\x10srat\0\0\0\0\0\x01\x77\0\
+              \0\0\0\x10chnl\0\0\0\0\x01\0\0\x01\
+              \0\0\0\x28rinf\0\0\0\x0cfrmalpcm\0\0\0\x14schm\0\0\0\0essg\0\0\0\x01",
+        );
+        let ac3 = audio_entry(b"ac-3", 0, b"\0\0\0\x0bdac3\x10\x3d\xa0");
+        for entries in [vec![&resa], vec![&ac3, &resa], vec![&resa, &ac3]] {
+            let mut raw = vec![1, 0, 0, 0, 0, 0, 0, entries.len() as u8];
+            for entry in entries {
+                raw.extend_from_slice(entry);
+            }
+            let stsd = SampleDescriptionBox::decode_exact(&raw[..]).unwrap();
+            let report = SampleDescriptionBox::inspect_slice(&raw);
+            assert_eq!(report.parsed.unwrap(), stsd);
+            assert_eq!(stsd.encode_to_bytes().unwrap().as_ref(), raw);
+            let opaque = report
+                .tree
+                .nodes
+                .iter()
+                .find(|n| n.name() == "unknown_payload")
+                .unwrap();
+            assert_eq!(&raw[opaque.span.byte_range()], &resa[16..]);
+        }
+
+        let mut raw = [b"\x01\0\0\0\0\0\0\x01".as_slice(), &ac3].concat();
+        let typed = SampleDescriptionBox::decode_exact(&raw[..]).unwrap();
+        raw[0] = 0;
+        assert_eq!(typed.encode_to_bytes().unwrap().as_ref(), raw);
+
+        let qt = audio_entry(
+            b"ac-3",
+            1,
+            b"\0\0\x04\0\0\0\0\x02\0\0\0\x04\0\0\0\x02\0\0\0\x0bdac3\x10\x3d\xa0",
+        );
+        let raw = [b"\0\0\0\0\0\0\0\x01".as_slice(), &qt].concat();
+        let mut qt_table = SampleDescriptionBox::decode_exact(&raw[..]).unwrap();
+        assert_eq!(qt_table.encode_to_bytes().unwrap().as_ref(), raw);
+        let mut opaque = ByteReader::from_bytes(Bytes::copy_from_slice(&resa[8..]));
+        qt_table
+            .entries
+            .push(SampleEntry::opaque(&mut opaque, FourCC(*b"resa")).unwrap());
+        qt_table.full_header.version = 1;
+        assert!(matches!(
+            qt_table.encode_to_bytes(),
+            Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::STSD,
+                field: "version",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn iso_v1_requires_srat_for_every_audio_entry_on_read_and_write() {
+        let esds = encode_box(
+            FourCC::ESDS,
+            &EsdsBox::from_aac_audio_specific_config(1, Bytes::from_static(&[0x11, 0x90]), 96_000),
+        )
+        .unwrap();
+        for (format, child) in [
+            (FourCC::MP4A, esds.as_ref()),
+            (
+                FourCC::OPUS,
+                b"\0\0\0\x13dOps\0\x02\x01\x38\0\0\xbb\x80\0\0\0",
+            ),
+            (FourCC::AC_3, b"\0\0\0\x0bdac3\x10\x3d\xa0"),
+            (FourCC::ENCA, b"\0\0\0\x14sinf\0\0\0\x0cfrmamp4a"),
+        ] {
+            let entry = audio_entry(format.as_bytes(), 1, child);
+            let mut raw = [b"\x01\0\0\0\0\0\0\x01".as_slice(), &entry].concat();
+            let report = SampleDescriptionBox::inspect_slice(&raw);
+            for error in [
+                SampleDescriptionBox::decode_exact(&raw[..]).unwrap_err(),
+                report.parsed.unwrap_err(),
+                SampleEntry::inspect_slice_with(&entry[8..], (format, 1))
+                    .parsed
+                    .unwrap_err(),
+            ] {
+                assert!(matches!(error, Mp4FormatError::MissingRequiredBox {
+                    parent, child: FourCC::SRAT
+                } if parent == format));
+            }
+            let payload = report.tree.find_by_path("entries[0].box_payload").unwrap();
+            assert_eq!(payload.status, NodeStatus::Invalid);
+            assert_eq!(payload.span.byte_range(), 16..raw.len());
+            assert_eq!(
+                report
+                    .tree
+                    .find_by_path("entries[0].box_payload.audio.version")
+                    .unwrap()
+                    .value,
+                SyntaxValue::UInt(1)
+            );
+
+            let children = [child, b"\0\0\0\x10srat\0\0\0\0\0\0\xbb\x80"].concat();
+            let valid = audio_entry(format.as_bytes(), 1, &children);
+            let valid = [&raw[..8], &valid].concat();
+            let parsed = SampleDescriptionBox::decode_exact(&valid[..]).unwrap();
+            assert_eq!(
+                SampleDescriptionBox::inspect_slice(&valid).parsed.unwrap(),
+                parsed
+            );
+            assert_eq!(parsed.encode_to_bytes().unwrap().as_ref(), valid);
+
+            // The same codec children are sufficient for an ISO v0 entry in either table.
+            raw[25] = 0;
+            let mut table = SampleDescriptionBox::decode_exact(&raw[..]).unwrap();
+            assert_eq!(
+                SampleDescriptionBox::inspect_slice(&raw).parsed.unwrap(),
+                table
+            );
+            raw[0] = 0;
+            assert_eq!(table.encode_to_bytes().unwrap().as_ref(), raw);
+            let audio = match &mut table.entries[0] {
+                SampleEntry::Mp4a { audio, .. }
+                | SampleEntry::Opus { audio, .. }
+                | SampleEntry::Ac3 { audio, .. }
+                | SampleEntry::Encrypted {
+                    audio: Some(audio), ..
+                } => audio,
+                _ => unreachable!(),
+            };
+            audio.version = 1;
+            let mut buf = BytesMut::from(&b"prefix"[..]);
+            assert!(matches!(
+                table.encode(&mut ByteWriter::new(&mut buf)),
+                Err(Mp4FormatError::MissingRequiredBox { parent, child: FourCC::SRAT }) if parent == format
+            ));
+            assert_eq!(&buf[..], b"prefix");
+        }
+    }
 
     #[test]
     fn v0_sampling_rate_box_keeps_the_exact_fixed_point_ratio() {

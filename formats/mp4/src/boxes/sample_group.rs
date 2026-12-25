@@ -6,7 +6,11 @@ use wire_codec::{
     WireInspect, WireSchema,
 };
 
-use crate::{errors::Mp4FormatError, fourcc::FourCC, header::FullBoxHeader};
+use crate::{
+    errors::{Mp4FormatError, Mp4FormatResult},
+    fourcc::FourCC,
+    header::FullBoxHeader,
+};
 
 /// Packed 8-bit sample dependency byte inside `sdtp` (ISO/IEC 14496-12 §8.6.4).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -125,10 +129,22 @@ pub struct SampleToGroupBox {
     /// Four-character code identifying the sample grouping criterion shared with the corresponding `sgpd` box.
     #[wire(fourcc)]
     pub grouping_type: FourCC,
-    /// Sub-type parameter differentiating multiple groupings of the same `grouping_type`, present only in version 1.
+    /// Sub-type parameter differentiating groupings in version 1. Zero for `esgh`.
+    #[wire(constraint = "10.12.1")]
     pub grouping_type_parameter: Option<u32>,
     /// Run-length entries indexed from zero mapping consecutive samples to `sgpd` group descriptions.
     pub entries: Vec<SampleToGroupEntry>,
+}
+
+fn check_grouping_parameter(grouping_type: FourCC, parameter: u32) -> Mp4FormatResult<u32> {
+    if grouping_type == FourCC::ESGH && parameter != 0 {
+        return Err(Mp4FormatError::InvalidField {
+            box_type: FourCC::SBGP,
+            field: "grouping_type_parameter",
+            reason: format!("esgh requires zero, got {parameter}"),
+        });
+    }
+    Ok(parameter)
 }
 
 impl WireInspect for SampleToGroupBox {
@@ -142,7 +158,9 @@ impl WireInspect for SampleToGroupBox {
         })?;
         let grouping_type = FourCC::from_be_u32(c.u32_be(f.grouping_type)?);
         let grouping_type_parameter = if full_header.version == 1 {
-            Some(c.u32_be(f.grouping_type_parameter)?)
+            Some(c.try_map_u32_be(f.grouping_type_parameter, |parameter| {
+                check_grouping_parameter(grouping_type, parameter)
+            })?)
         } else {
             None
         };
@@ -185,6 +203,10 @@ impl WireEncode for SampleToGroupBox {
         let count = u32::try_from(self.entries.len())
             .map_err(|_| Mp4FormatError::SizeOverflow("sbgp entry count"))?;
         FullBoxHeader::require_v0_v1(FourCC::SBGP, self.full_header.version)?;
+        let parameter = check_grouping_parameter(
+            self.grouping_type,
+            self.grouping_type_parameter.unwrap_or(0),
+        )?;
         let mut hdr = self.full_header;
         if self.grouping_type_parameter.is_some() && hdr.version == 0 {
             hdr.version = 1;
@@ -192,7 +214,7 @@ impl WireEncode for SampleToGroupBox {
         hdr.encode(writer)?;
         writer.write_slice(self.grouping_type.as_bytes());
         if hdr.version >= 1 {
-            writer.write_u32_be(self.grouping_type_parameter.unwrap_or(0));
+            writer.write_u32_be(parameter);
         }
         writer.write_u32_be(count);
         for e in &self.entries {
@@ -206,12 +228,67 @@ impl WireEncode for SampleToGroupBox {
 /// Entry payload inside `SampleGroupDescriptionBox` (`sgpd`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sgpd_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.9.3.2", semantics = "8.9.3.3")]
+#[wire_scope(
+    esgh,
+    direct_only,
+    syntax = "10.12.2",
+    constraint = "10.12.1",
+    doc = "Processing order of essential sample groups and transformations."
+)]
+#[wire_transient(
+    num_groupings,
+    direct_only,
+    syntax = "10.12.2",
+    semantics = "10.12.3",
+    doc = "Number of four-character codes in this hierarchy entry."
+)]
+#[wire_transient(
+    sample_group_description_type,
+    fourcc,
+    direct_only,
+    syntax = "10.12.2",
+    semantics = "10.12.3",
+    doc = "Transformation or essential grouping type in processing order."
+)]
 pub struct SampleGroupDescriptionEntry {
     /// Raw sample group description entry bytes whose internal format is defined by the parent box's `grouping_type`.
     pub payload: Bytes,
 }
 
 impl SampleGroupDescriptionEntry {
+    fn read_hierarchy<C: ByteCursor>(c: &mut C) -> Mp4FormatResult<()> {
+        let f = &Self::F;
+        let length = c.remaining();
+        let count = c.try_map_u32_be(f.num_groupings, |count| {
+            if 4 + 4 * u64::from(count) != length as u64 {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::SGPD,
+                    field: "num_groupings",
+                    reason: format!(
+                        "{count} transformations cannot fill a {length}-byte esgh entry"
+                    ),
+                });
+            }
+            Ok(count)
+        })?;
+        let mut has_stsd = false;
+        let mut has_cenc = false;
+        for index in 0..count {
+            let kind =
+                FourCC::from_be_u32(c.u32_be_indexed(f.sample_group_description_type, index)?);
+            has_stsd |= kind == FourCC::STSD;
+            has_cenc |= kind == FourCC(*b"cenc");
+        }
+        if has_cenc && !has_stsd {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SGPD,
+                field: "sample_group_description_type",
+                reason: "an esgh entry containing cenc must include stsd".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Parse `roll` audio pre-roll / roll recovery distance (`i16` big-endian) when 2 bytes.
     pub fn as_roll_recovery(&self) -> Option<i16> {
         if self.payload.len() == 2 {
@@ -238,18 +315,54 @@ impl SampleGroupDescriptionEntry {
     doc = "Raw payload bytes for each sample group description entry, indexed from zero."
 )]
 pub struct SampleGroupDescriptionBox {
-    /// Version 1 adds default_length and version 2 adds default_group_description_index. Flags are zero in a track fragment. In a sample table bits 0 and 1 signal static descriptions and static mapping.
+    /// Version 1 adds default_length, version 2 adds default_group_description_index, and version 3 marks an essential group. Flags are zero in a track fragment. In a sample table bits 0 and 1 signal static descriptions and static mapping.
     pub full_header: FullBoxHeader,
-    /// Four-character code identifying the sample grouping criterion referenced by matching `sbgp` boxes.
-    #[wire(fourcc)]
+    /// Grouping criterion referenced by matching `sbgp` boxes. The hierarchy `esgh` requires version 3.
+    #[wire(fourcc, constraint = "10.12.1")]
     pub grouping_type: FourCC,
-    /// Common entry byte length for version 1 and 2, or 0 when each entry carries its own `description_length` prefix.
+    /// Common entry byte length for version 1 and later, or 0 when each entry carries its own `description_length` prefix.
     pub default_length: Option<u32>,
     /// Default description for samples with no group mapping, introduced in version 2. Zero means none, track indices start at 1 and fragment-local indices at 0x10001.
     #[wire(rename = "default_group_description_index")]
     pub default_sample_description_index: Option<u32>,
     /// Descriptions in wire order, indexed from zero in the trace. References in sbgp start at 1 for the track and 0x10001 for the fragment.
     pub entries: Vec<SampleGroupDescriptionEntry>,
+}
+
+impl SampleGroupDescriptionBox {
+    /// ISO/IEC 14496-12 §8.9.3.1. A reader must understand these descriptions
+    /// before processing the track, even if no explicit mapping is present.
+    pub fn is_essential(&self) -> bool {
+        self.full_header.version == 3
+    }
+
+    fn check_version(version: u8) -> Mp4FormatResult<u8> {
+        match version {
+            0..=3 => Ok(version),
+            _ => Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::SGPD,
+                version,
+            }),
+        }
+    }
+
+    fn check_grouping_type(version: u8, grouping_type: FourCC) -> Mp4FormatResult<FourCC> {
+        if grouping_type == FourCC::ESGH && version != 3 {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SGPD,
+                field: "grouping_type",
+                reason: format!("esgh requires version 3, got {version}"),
+            });
+        }
+        Ok(grouping_type)
+    }
+
+    fn check_entry_count(count: usize) -> Mp4FormatResult<()> {
+        if count > (64 * 1024 * 1024) / size_of::<SampleGroupDescriptionEntry>() {
+            return Err(Mp4FormatError::SizeOverflow("expanded sgpd entries"));
+        }
+        Ok(())
+    }
 }
 
 impl WireInspect for SampleGroupDescriptionBox {
@@ -259,15 +372,11 @@ impl WireInspect for SampleGroupDescriptionBox {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let full_header = c.scope(f.full_header, |c| {
-            FullBoxHeader::decode_checked(c, |version| match version {
-                0..=2 => Ok(version),
-                _ => Err(Mp4FormatError::UnsupportedVersion {
-                    box_type: FourCC::SGPD,
-                    version,
-                }),
-            })
+            FullBoxHeader::decode_checked(c, Self::check_version)
         })?;
-        let grouping_type = FourCC::from_be_u32(c.u32_be(f.grouping_type)?);
+        let grouping_type = c.try_map_u32_be(f.grouping_type, |value| {
+            Self::check_grouping_type(full_header.version, FourCC::from_be_u32(value))
+        })?;
         let default_length = if full_header.version >= 1 {
             Some(c.u32_be(f.default_length)?)
         } else {
@@ -314,26 +423,12 @@ impl WireInspect for SampleGroupDescriptionBox {
                 });
             }
         } else {
-            if let Some(def_len) = default_length {
-                let min_per_entry = if def_len == 0 {
-                    4usize
-                } else {
-                    def_len as usize
-                };
-                let min_total = entry_count
-                    .checked_mul(min_per_entry)
-                    .ok_or(Mp4FormatError::SizeOverflow("sgpd entries"))?;
-                if c.remaining() < min_total {
-                    return Err(Mp4FormatError::BoxTruncated {
-                        box_type: FourCC::SGPD,
-                        expected: min_total as u64,
-                        actual: c.remaining() as u64,
-                    });
-                }
-            }
             None
         };
 
+        // Each versioned entry consumes either a length word or a non-zero
+        // fixed size. Let the cursor locate a short read at the exact entry.
+        Self::check_entry_count(entry_count)?;
         let mut entries = Vec::with_capacity(entry_count.min(1024));
         for idx in 0..entry_count {
             let entry_len = if let Some(def_len) = default_length {
@@ -345,14 +440,18 @@ impl WireInspect for SampleGroupDescriptionBox {
             } else {
                 fixed_v0_len.unwrap_or(0)
             };
-            if c.remaining() < entry_len {
-                return Err(Mp4FormatError::BoxTruncated {
-                    box_type: FourCC::SGPD,
-                    expected: entry_len as u64,
-                    actual: c.remaining() as u64,
-                });
-            }
-            let payload = c.bytes_indexed(f.entry_payload, idx as u32, entry_len)?;
+            let payload = if grouping_type == FourCC::ESGH {
+                c.scope_indexed(f.entries, idx as u32, |c| {
+                    c.sub_bytes_with_raw(
+                        SampleGroupDescriptionEntry::F.esgh,
+                        entry_len,
+                        SampleGroupDescriptionEntry::read_hierarchy,
+                    )
+                })?
+                .0
+            } else {
+                c.bytes_indexed(f.entry_payload, idx as u32, entry_len)?
+            };
             entries.push(SampleGroupDescriptionEntry { payload });
         }
 
@@ -379,12 +478,9 @@ impl WireEncode for SampleGroupDescriptionBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        if self.full_header.version > 2 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::SGPD,
-                version: self.full_header.version,
-            });
-        }
+        Self::check_version(self.full_header.version)?;
+        Self::check_grouping_type(self.full_header.version, self.grouping_type)?;
+        Self::check_entry_count(self.entries.len())?;
         let count = u32::try_from(self.entries.len())
             .map_err(|_| Mp4FormatError::SizeOverflow("sgpd entry count"))?;
         let version = if self.default_sample_description_index.is_some() {
@@ -445,6 +541,11 @@ impl WireEncode for SampleGroupDescriptionBox {
             }
             writer.write_u32_be(count);
             for entry in &self.entries {
+                if self.grouping_type == FourCC::ESGH {
+                    SampleGroupDescriptionEntry::read_hierarchy(&mut ByteReader::from_slice(
+                        &entry.payload,
+                    ))?;
+                }
                 if def_len == Some(0) {
                     let len = u32::try_from(entry.payload.len())
                         .map_err(|_| Mp4FormatError::SizeOverflow("sgpd entry length"))?;
@@ -460,7 +561,200 @@ impl WireEncode for SampleGroupDescriptionBox {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_codec::{NodeStatus, SyntaxValue};
+    use bytes::BytesMut;
+    use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue};
+
+    const HIERARCHY: &[u8] = b"\x03\0\0\0esgh\0\0\0\x08\0\0\0\x01\0\0\0\x01\0\0\0\x01stsd";
+
+    #[test]
+    fn sgpd_v3_hierarchy_is_bounded_and_traced_in_wire_order() {
+        let report = SampleGroupDescriptionBox::inspect_slice(HIERARCHY);
+        let group = report.parsed.unwrap();
+        assert_eq!(group.full_header.version, 3);
+        assert_eq!(group.entries[0].payload.as_ref(), &HIERARCHY[20..]);
+        assert_eq!(group.encode_to_bytes().unwrap().as_ref(), HIERARCHY);
+        for split in 1..HIERARCHY.len() {
+            let (a, b) = HIERARCHY.split_at(split);
+            let mut input = std::collections::VecDeque::from([b, a].concat());
+            input.rotate_right(split);
+            assert_eq!(input.as_slices(), (a, b));
+            assert_eq!(
+                SampleGroupDescriptionBox::decode_exact(input).unwrap(),
+                group
+            );
+        }
+        for (path, range, value) in [
+            ("full_header.version", 0..1, 3),
+            ("full_header.flags", 1..4, 0),
+            ("grouping_type", 4..8, u32::from_be_bytes(*b"esgh")),
+            ("default_length", 8..12, 8),
+            ("default_group_description_index", 12..16, 1),
+            ("entry_count", 16..20, 1),
+            ("entries[0].esgh.num_groupings", 20..24, 1),
+            (
+                "entries[0].esgh.sample_group_description_type[0]",
+                24..28,
+                FourCC::STSD.to_be_u32(),
+            ),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(node.value, SyntaxValue::UInt(u64::from(value)));
+            assert_eq!(
+                report.tree.node_at_bit(BitPos::new(range.start as u32, 0)),
+                BitHit::Node(node.id)
+            );
+        }
+        for end in 0..HIERARCHY.len() {
+            let input = &HIERARCHY[..end];
+            let report = SampleGroupDescriptionBox::inspect_slice(input);
+            let plain = SampleGroupDescriptionBox::decode_exact(input).unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&plain),
+                std::mem::discriminant(&report.parsed.unwrap_err())
+            );
+            if end >= 20 {
+                let entry = report.tree.find_by_path("entries[0].esgh").unwrap();
+                assert_eq!(entry.status, NodeStatus::Truncated);
+                assert_eq!(entry.span.byte_range(), 20..end);
+            }
+        }
+        let mut raw = HIERARCHY.to_vec();
+        raw.extend_from_slice(b"tail");
+        let (plain, tail) = SampleGroupDescriptionBox::decode_prefix(&raw[..]).unwrap();
+        let (report, rest) =
+            SampleGroupDescriptionBox::inspect_prefix(Bytes::copy_from_slice(&raw));
+        assert_eq!(report.parsed.unwrap(), plain);
+        assert_eq!(tail, b"tail");
+        assert_eq!(rest.as_ref(), tail);
+
+        let variable = b"\x03\0\0\0esgh\0\0\0\0\0\0\0\x01\0\0\0\x02\
+                         \0\0\0\x04\0\0\0\0\0\0\0\x0c\0\0\0\x02cencstsd";
+        let report = SampleGroupDescriptionBox::inspect_slice(variable);
+        let parsed = SampleGroupDescriptionBox::decode_exact(&variable[..]).unwrap();
+        assert_eq!(report.parsed.unwrap(), parsed);
+        assert_eq!(parsed.encode_to_bytes().unwrap().as_ref(), variable);
+        let last = report
+            .tree
+            .find_by_path("entries[1].esgh.sample_group_description_type[1]")
+            .unwrap();
+        assert_eq!(last.span.byte_range(), 40..44);
+        assert_eq!(&variable[last.span.byte_range()], b"stsd");
+    }
+
+    #[test]
+    fn sgpd_rejects_future_versions_and_invalid_hierarchies_on_both_paths() {
+        let mut raw = HIERARCHY.to_vec();
+        raw[4..8].copy_from_slice(b"extn");
+        raw[20..].copy_from_slice(b"opaque!!");
+        let opaque = SampleGroupDescriptionBox::decode_exact(&raw[..]).unwrap();
+        assert_eq!(opaque.encode_to_bytes().unwrap().as_ref(), raw);
+        let report = SampleGroupDescriptionBox::inspect_slice(&raw);
+        assert_eq!(report.parsed.unwrap(), opaque);
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("entry_payload[0]")
+                .unwrap()
+                .span
+                .byte_range(),
+            20..28
+        );
+        for (version, path, range) in [
+            (4, "full_header.version", 0..1),
+            (2, "grouping_type", 4..8),
+            (1, "grouping_type", 4..8),
+            (0, "grouping_type", 4..8),
+        ] {
+            let mut invalid = HIERARCHY.to_vec();
+            invalid[0] = version;
+            let report = SampleGroupDescriptionBox::inspect_slice(&invalid);
+            let mut group = SampleGroupDescriptionBox::decode_exact(HIERARCHY).unwrap();
+            group.full_header.version = version;
+            for error in [
+                SampleGroupDescriptionBox::decode_exact(&invalid[..]).unwrap_err(),
+                report.parsed.unwrap_err(),
+                group.encode_to_bytes().unwrap_err(),
+            ] {
+                if version == 4 {
+                    assert!(matches!(
+                        error,
+                        Mp4FormatError::UnsupportedVersion {
+                            box_type: FourCC::SGPD,
+                            version: 4
+                        }
+                    ));
+                } else {
+                    assert!(matches!(
+                        error,
+                        Mp4FormatError::InvalidField {
+                            box_type: FourCC::SGPD,
+                            field: "grouping_type",
+                            ..
+                        }
+                    ));
+                }
+            }
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.span.byte_range(), range);
+        }
+        for payload in [b"\xff\xff\xff\xffstsd", b"\0\0\0\0stsd", b"\0\0\0\x01cenc"] {
+            let mut invalid = HIERARCHY.to_vec();
+            invalid[20..].copy_from_slice(payload);
+            let report = SampleGroupDescriptionBox::inspect_slice(&invalid);
+            let mut group = SampleGroupDescriptionBox::decode_exact(HIERARCHY).unwrap();
+            group.entries[0].payload = Bytes::from_static(payload);
+            let mut bytes = BytesMut::from(&b"prefix"[..]);
+            for error in [
+                SampleGroupDescriptionBox::decode_exact(&invalid[..]).unwrap_err(),
+                report.parsed.unwrap_err(),
+                group.encode(&mut ByteWriter::new(&mut bytes)).unwrap_err(),
+            ] {
+                assert!(matches!(
+                    error,
+                    Mp4FormatError::InvalidField {
+                        box_type: FourCC::SGPD,
+                        ..
+                    }
+                ));
+            }
+            assert_eq!(&bytes[..], b"prefix");
+            assert_eq!(
+                report.tree.find_by_path("entries[0].esgh").unwrap().status,
+                NodeStatus::Invalid
+            );
+        }
+    }
+
+    #[test]
+    fn esgh_mapping_parameter_must_be_zero() {
+        let raw = b"\x01\0\0\0esgh\0\0\0\x01\0\0\0\0";
+        let report = SampleToGroupBox::inspect_slice(raw);
+        let mapping = SampleToGroupBox {
+            full_header: FullBoxHeader::new(1, 0),
+            grouping_type: FourCC(*b"esgh"),
+            grouping_type_parameter: Some(1),
+            entries: vec![],
+        };
+        for error in [
+            SampleToGroupBox::decode_exact(&raw[..]).unwrap_err(),
+            report.parsed.unwrap_err(),
+            mapping.encode_to_bytes().unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                Mp4FormatError::InvalidField {
+                    box_type: FourCC::SBGP,
+                    field: "grouping_type_parameter",
+                    ..
+                }
+            ));
+        }
+        let node = report.tree.find_by_path("grouping_type_parameter").unwrap();
+        assert_eq!(node.span.byte_range(), 8..12);
+        assert_eq!(node.status, NodeStatus::Invalid);
+    }
 
     #[test]
     fn sgpd_v2_default_group_index_and_sbgp_version_are_inspectable() {

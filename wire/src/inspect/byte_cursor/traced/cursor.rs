@@ -522,6 +522,13 @@ impl ByteCursor for InspectByteReader {
         })
     }
 
+    fn field_error<E: fmt::Display>(&mut self, field: FieldSpec, error: E) -> E {
+        if !self.silent && !self.builder.output_omitted() {
+            self.builder.invalidate_field(field, error.to_string());
+        }
+        error
+    }
+
     fn try_map_bytes<T, E, F>(&mut self, field: FieldSpec, len: usize, map: F) -> Result<T, E>
     where
         T: InspectLabel,
@@ -677,7 +684,7 @@ impl ByteCursor for InspectByteReader {
         Ok(values)
     }
 
-    fn table_entries<Sc, T, E, F>(
+    fn table_entries_with_previous<Sc, T, E, F>(
         &mut self,
         entry_target: Sc,
         count: usize,
@@ -686,28 +693,25 @@ impl ByteCursor for InspectByteReader {
     where
         Sc: ScopeTarget,
         E: fmt::Display,
-        F: Fn(&mut Self, u32) -> Result<T, E>,
+        F: Fn(&mut Self, u32, Option<&T>) -> Result<T, E>,
     {
         if count == 0 {
             return Ok(Vec::new());
         }
-        if self.silent {
-            let mut out = Vec::with_capacity(count.min(self.remaining()));
+        let window = if self.silent {
+            None
+        } else {
+            self.resolve_table_window(count, &decode_entry)
+        };
+        let mut out = Vec::with_capacity(count.min(self.remaining()));
+        let Some(window) = window else {
             for idx in 0..count {
-                out.push(decode_entry(self, idx as u32)?);
-            }
-            return Ok(out);
-        }
-        let Some(window) = self.resolve_table_window(count, &decode_entry) else {
-            let mut out = Vec::with_capacity(count.min(self.remaining()));
-            for idx in 0..count {
-                out.push(decode_entry(self, idx as u32)?);
+                out.push(decode_entry(self, idx as u32, out.last())?);
             }
             return Ok(out);
         };
         let desc = entry_target.scope_descriptor();
         let total = u32::try_from(count).unwrap_or(u32::MAX);
-        let mut out = Vec::with_capacity(count.min(self.remaining()));
         if window.is_empty() {
             self.decode_silent_table_range(desc, 0, count, total, &mut out, &decode_entry)?;
             return Ok(out);
@@ -716,7 +720,7 @@ impl ByteCursor for InspectByteReader {
             self.decode_silent_table_range(desc, 0, window.start, total, &mut out, &decode_entry)?;
         }
         for idx in window.start..window.end {
-            out.push(decode_entry(self, idx as u32)?);
+            out.push(decode_entry(self, idx as u32, out.last())?);
         }
         if window.end < count {
             self.decode_silent_table_range(

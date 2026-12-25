@@ -3,9 +3,11 @@ use bytes::{Bytes, BytesMut};
 use media_core::{MediaFrame, sample::SampleSource};
 use mp4_formats::{
     boxes::{FileTypeBox, MovieBox, MovieFragmentBox, TrackExtendsBox},
+    errors::Mp4FormatError,
     fourcc::FourCC,
+    header::BoxHeader,
 };
-use wire_codec::WireDecode;
+use wire_codec::{WireCodecError, WireDecode};
 
 use crate::{
     demux::{
@@ -278,36 +280,19 @@ impl Fmp4StreamDemuxEngine {
         if self.buf.len() < 8 {
             return Ok(None);
         }
-        let compact_size = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
-        let box_type = FourCC::new([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]);
-        if compact_size == 0 {
-            return Err(Mp4AdapterError::InvalidFragment(format!(
-                "open-ended {box_type} box (size=0) is unsupported in live fMP4 streams"
-            )));
-        }
-        let (total_u64, mut header_size) = if compact_size == 1 {
-            if self.buf.len() < 16 {
-                return Ok(None);
-            }
-            let mut large = [0u8; 8];
-            large.copy_from_slice(&self.buf[8..16]);
-            (u64::from_be_bytes(large), 16usize)
-        } else {
-            (u64::from(compact_size), 8usize)
+        // Probe only the header. The payload can arrive later, but a complete
+        // malformed header must fail before committing bytes or notifying observers.
+        let (header, body) = match BoxHeader::decode_prefix(&self.buf[..]) {
+            Err(Mp4FormatError::Wire(WireCodecError::UnexpectedEof { .. })) => return Ok(None),
+            result => result?,
         };
-
-        if box_type == FourCC::UUID {
-            if self.buf.len() < header_size + 16 {
-                return Ok(None);
-            }
-            header_size += 16;
-        }
-
-        if total_u64 < header_size as u64 {
-            return Err(Mp4AdapterError::InvalidFragment(format!(
-                "invalid {box_type} box size {total_u64} smaller than header {header_size}"
-            )));
-        }
+        let box_type = header.box_type;
+        let header_size = self.buf.len() - body.len();
+        let total_u64 = header.total_size().ok_or_else(|| {
+            Mp4AdapterError::InvalidFragment(format!(
+                "open-ended {box_type} box (size=0) is unsupported in live fMP4 streams"
+            ))
+        })?;
         let total_size = usize::try_from(total_u64).map_err(|_| {
             Mp4AdapterError::InvalidFragment(format!("{box_type} box size exceeds platform usize"))
         })?;
@@ -376,9 +361,10 @@ impl Fmp4StreamDemuxEngine {
 
         if box_type == FourCC::MOOF {
             self.allow_optional_empty_mdat = false;
-            if self.file_info.is_none() {
-                return Err(Mp4AdapterError::MissingMoov);
-            }
+            let info = self
+                .file_info
+                .as_mut()
+                .ok_or(Mp4AdapterError::MissingMoov)?;
             if self.pending_moof.is_some() {
                 return Err(Mp4AdapterError::InvalidFragment(
                     "encountered next moof before mdat for previous fragment".into(),
@@ -390,7 +376,7 @@ impl Fmp4StreamDemuxEngine {
                 self.tracks.trex(),
                 self.config.max_samples_per_fragment,
             )?;
-            let pending = self.tracks.prepare_fragment(&moof, box_start)?;
+            let pending = self.tracks.prepare_fragment(&moof, box_start, info)?;
             if total_samples == 0 || total_bytes == 0 {
                 self.tracks = pending.finish_empty();
                 self.allow_optional_empty_mdat = true;

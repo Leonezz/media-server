@@ -134,7 +134,9 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                     bytes,
                     crate::fragment::MAX_FILE_FRAGMENT_SAMPLES,
                 )?;
-                let pending = self.tracks.prepare_fragment(&moof, box_start)?;
+                let pending =
+                    self.tracks
+                        .prepare_fragment(&moof, box_start, &mut self.file_info)?;
                 if !pending.has_payload() {
                     self.tracks = pending.finish_empty();
                     continue;

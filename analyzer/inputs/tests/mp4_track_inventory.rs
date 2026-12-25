@@ -825,6 +825,105 @@ fn audio_fragment(entry: SampleEntry) -> Vec<u8> {
 }
 
 #[test]
+fn essential_sample_tables_do_not_feed_the_indexer_or_hide_an_alternate_track() {
+    use mp4_formats::boxes::SampleGroupDescriptionBox;
+    let payload = [0x21, 0x10, 0x04, 0x60];
+    let mut movie = MovieBox {
+        mvhd: MovieHeaderBox::default(),
+        tracks: (1..=2)
+            .map(|id| {
+                make_track(
+                    TrackHeaderBox::default_audio(id, 1024),
+                    HandlerType::Audio,
+                    "Audio",
+                    *b"und",
+                    48_000,
+                    1024,
+                    single_stbl(aac_entry(2, &[0x11, 0x90]), vec![4], 1024, 0),
+                )
+            })
+            .collect(),
+        mvex: None,
+        udta: None,
+        meta: None,
+        pssh: Vec::new(),
+    };
+    let group = SampleGroupDescriptionBox::decode_exact(
+        &b"\x03\0\0\0esgh\0\0\0\x08\0\0\0\x01\0\0\0\x01\0\0\0\x01stsd"[..],
+    )
+    .unwrap();
+    movie.tracks[0].mdia.minf.stbl.sgpd.push(group);
+    let offset = (build_mp4(&movie, &payload).len() - payload.len()) as u64;
+    for track in &mut movie.tracks {
+        track.mdia.minf.stbl.stco.offsets[0] = offset;
+    }
+    let session =
+        analyzer_inputs::Inputs::from_bytes("mixed.mp4", build_mp4(&movie, &payload), None)
+            .unwrap();
+    assert_eq!(session.tracks.len(), 2);
+    let blocked = session.tracks[0].container_info.as_ref().unwrap();
+    assert_eq!(blocked.declared_sample_count, Some(1));
+    assert!(blocked.capabilities.syntax_inspectable && blocked.stsd_byte_range.is_some());
+    assert!(!blocked.capabilities.demux_supported && !blocked.capabilities.preview_compatible);
+    assert!(session.track_frames(TrackId(0)).is_empty());
+    assert_eq!(session.indexed_samples(TrackId(1)), 1);
+}
+
+#[test]
+fn essential_groups_preserve_inventory_and_block_only_the_affected_initialization() {
+    use mp4_formats::{
+        boxes::{MovieFragmentBox, SampleGroupDescriptionBox},
+        header::parse_child_boxes,
+    };
+    let audio = audio_fragment(aac_entry(2, &[0x11, 0x90]));
+    for location in [FourCC::MOOV, FourCC::MOOF] {
+        let mut wire = Vec::new();
+        for mut child in parse_child_boxes(Bytes::copy_from_slice(&audio)).unwrap() {
+            if child.header.box_type == location {
+                let mut group = SampleGroupDescriptionBox::decode_exact(
+                    &b"\x03\0\0\0esgh\0\0\0\x08\0\0\0\x01\0\0\0\x01\0\0\0\x01stsd"[..],
+                )
+                .unwrap();
+                if location == FourCC::MOOV {
+                    let mut movie = MovieBox::decode_exact(child.payload).unwrap();
+                    movie.tracks[0].mdia.minf.stbl.sgpd.push(group);
+                    child.payload = movie.encode_to_bytes().unwrap();
+                } else {
+                    group.default_sample_description_index = Some(0x10001);
+                    let extra = encode_box(FourCC::SGPD, &group).unwrap().len() as i32;
+                    let mut moof = MovieFragmentBox::decode_exact(child.payload).unwrap();
+                    let traf = &mut moof.trafs[0];
+                    traf.sgpd.push(group);
+                    *traf.truns[0].data_offset.as_mut().unwrap() += extra;
+                    child.payload = moof.encode_to_bytes().unwrap();
+                }
+            }
+            wire.extend(child.encode_to_bytes().unwrap());
+        }
+        wire.extend_from_slice(&audio);
+        let session =
+            analyzer_inputs::Inputs::from_bytes("essential.mp4", wire.into(), None).unwrap();
+        assert_eq!(session.tracks.len(), 2);
+        let blocked = session.tracks[0].container_info.as_ref().unwrap();
+        assert_eq!(blocked.declared_sample_count, Some(1));
+        assert!(blocked.stsd_byte_range.is_some() && blocked.capabilities.syntax_inspectable);
+        assert!(!blocked.capabilities.demux_supported && !blocked.capabilities.preview_compatible);
+        assert_eq!(
+            blocked.capabilities.reason,
+            Some(TrackCapabilityReason::UnsupportedEssentialGroup {
+                grouping_type: "esgh".into(),
+            })
+        );
+        assert_eq!(session.indexed_samples(TrackId(0)), 0);
+        assert_eq!(session.indexed_samples(TrackId(1)), 1);
+        assert_eq!(
+            session.tracks[0].source_track_id,
+            session.tracks[1].source_track_id
+        );
+    }
+}
+
+#[test]
 fn orphan_moof_does_not_borrow_a_later_initialization() {
     use mp4_formats::header::parse_child_boxes;
 

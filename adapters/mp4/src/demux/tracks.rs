@@ -23,6 +23,7 @@ use super::{Mp4DemuxConfig, Mp4FileInfo};
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::{FragmentSample, FragmentTrackKind, TrackFragmentDefaults, resolve_moof_samples},
+    inventory::unsupported_essential_group,
     timeline::{
         IndexedSample, PresentationEdit, compute_edit_shift_ns, expand_track_samples,
         normalize_timelines_with_floor, ticks_to_ns,
@@ -62,6 +63,7 @@ fn track_defaults(
         edit_shift_ns: compute_edit_shift_ns(trak, moov.mvhd.timescale),
         next_dts_ticks: sum_stts_ticks(trak),
         stsd_entry_count: u32::try_from(stbl.stsd.entries.len()).unwrap_or(u32::MAX),
+        unsupported_essential_group: unsupported_essential_group(&stbl.sgpd),
     };
     // Hybrid files begin on the first chunk. Streaming input starts from trex.
     let index = stbl
@@ -817,9 +819,10 @@ impl DemuxTracks {
     }
 
     pub(crate) fn prepare_fragment(
-        &self,
+        &mut self,
         moof: &MovieFragmentBox,
         box_start: u64,
+        info: &mut Mp4FileInfo,
     ) -> Mp4AdapterResult<PendingFragment> {
         let mut tracks = self.clone();
         let samples = resolve_moof_samples(
@@ -828,8 +831,46 @@ impl DemuxTracks {
             tracks.video.as_mut().map(|t| &mut t.frag),
             tracks.audio.as_mut().map(|t| &mut t.frag),
             &tracks.all_trex,
-        )?;
-        let mut pending = PendingFragment { tracks, samples };
+        );
+        // Retire the track from both the live selection and candidate state.
+        // A failed layout or mdat must not undo a restriction from a valid moof.
+        let retire = |slot: &mut Option<SelectedTrack>| {
+            let Some(track) = slot.as_ref() else {
+                return false;
+            };
+            let Some(grouping_type) = track.frag.unsupported_essential_group else {
+                return false;
+            };
+            if samples.is_ok() {
+                tracing::warn!(
+                    operation = "mp4.select_tracks",
+                    code = "mp4.unsupported_essential_group",
+                    track_id = track.frag.track_id,
+                    grouping_type = grouping_type.to_be_u32(),
+                    "skipping MP4 track requiring unsupported sample processing"
+                );
+            }
+            *slot = None;
+            true
+        };
+        if retire(&mut tracks.video) {
+            self.video = None;
+            info.video_track_id = None;
+            info.video_codec = None;
+            info.width = None;
+            info.height = None;
+        }
+        if retire(&mut tracks.audio) {
+            self.audio = None;
+            info.audio_track_id = None;
+            info.audio_codec = None;
+            info.sample_rate = None;
+            info.channels = None;
+        }
+        let mut pending = PendingFragment {
+            tracks,
+            samples: samples?,
+        };
         if pending.has_payload() {
             let shift = *pending
                 .tracks
@@ -1018,7 +1059,14 @@ fn select_track<'a>(
     failures: &mut TrackFailures,
 ) -> Mp4AdapterResult<Option<(&'a TrackBox, Vec<DecodedTrackConfig>)>> {
     let decode = |trak: &TrackBox| {
-        decode_track_stsd_entries(trak, desired_handler).ctx(Mp4AdapterError::DecodeTrack, |e| {
+        let entries = match unsupported_essential_group(&trak.mdia.minf.stbl.sgpd) {
+            Some(grouping_type) => Err(Mp4AdapterError::UnsupportedEssentialGroup {
+                track_id: trak.tkhd.track_id,
+                grouping_type,
+            }),
+            None => decode_track_stsd_entries(trak, desired_handler),
+        };
+        entries.ctx(Mp4AdapterError::DecodeTrack, |e| {
             frame!(
                 "mp4.decode_track",
                 track_id = trak.tkhd.track_id,

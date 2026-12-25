@@ -279,41 +279,43 @@ impl WireEncode for SampleTableBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_slice(&encode_box(FourCC::STSD, &self.stsd)?);
-        writer.write_slice(&encode_box(FourCC::STTS, &self.stts)?);
-        if let Some(ctts) = &self.ctts {
-            writer.write_slice(&encode_box(FourCC::CTTS, ctts)?);
-        }
-        writer.write_slice(&encode_box(FourCC::STSC, &self.stsc)?);
-        writer.write_slice(&encode_box(FourCC::STSZ, &self.stsz)?);
-        let mut offset_buf = BytesMut::new();
-        {
-            let mut ow = ByteWriter::new(&mut offset_buf);
-            if self.stco.is_64bit() {
-                self.stco.encode_co64(&mut ow)?;
-            } else {
-                self.stco.encode_stco(&mut ow)?;
+        writer.transaction(|writer| {
+            writer.write_slice(&encode_box(FourCC::STSD, &self.stsd)?);
+            writer.write_slice(&encode_box(FourCC::STTS, &self.stts)?);
+            if let Some(ctts) = &self.ctts {
+                writer.write_slice(&encode_box(FourCC::CTTS, ctts)?);
             }
-        }
-        let chunk_fourcc = if self.stco.is_64bit() {
-            FourCC::CO64
-        } else {
-            FourCC::STCO
-        };
-        writer.write_slice(&encode_raw_box(chunk_fourcc, &offset_buf)?);
-        if let Some(stss) = &self.stss {
-            writer.write_slice(&encode_box(FourCC::STSS, stss)?);
-        }
-        if let Some(sdtp) = &self.sdtp {
-            writer.write_slice(&encode_box(FourCC::SDTP, sdtp)?);
-        }
-        for sbgp in &self.sbgp {
-            writer.write_slice(&encode_box(FourCC::SBGP, sbgp)?);
-        }
-        for sgpd in &self.sgpd {
-            writer.write_slice(&encode_box(FourCC::SGPD, sgpd)?);
-        }
-        Ok(())
+            writer.write_slice(&encode_box(FourCC::STSC, &self.stsc)?);
+            writer.write_slice(&encode_box(FourCC::STSZ, &self.stsz)?);
+            let mut offset_buf = BytesMut::new();
+            {
+                let mut ow = ByteWriter::new(&mut offset_buf);
+                if self.stco.is_64bit() {
+                    self.stco.encode_co64(&mut ow)?;
+                } else {
+                    self.stco.encode_stco(&mut ow)?;
+                }
+            }
+            let chunk_fourcc = if self.stco.is_64bit() {
+                FourCC::CO64
+            } else {
+                FourCC::STCO
+            };
+            writer.write_slice(&encode_raw_box(chunk_fourcc, &offset_buf)?);
+            if let Some(stss) = &self.stss {
+                writer.write_slice(&encode_box(FourCC::STSS, stss)?);
+            }
+            if let Some(sdtp) = &self.sdtp {
+                writer.write_slice(&encode_box(FourCC::SDTP, sdtp)?);
+            }
+            for sbgp in &self.sbgp {
+                writer.write_slice(&encode_box(FourCC::SBGP, sbgp)?);
+            }
+            for sgpd in &self.sgpd {
+                writer.write_slice(&encode_box(FourCC::SGPD, sgpd)?);
+            }
+            Ok(())
+        })
     }
 }
 

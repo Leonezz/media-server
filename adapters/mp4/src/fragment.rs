@@ -12,6 +12,7 @@ use mp4_formats::boxes::{MovieFragmentBox, TrackExtendsBox};
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
+    inventory::unsupported_essential_group,
     timeline::{IndexedSample, ticks_to_ns, u_ticks_to_ns},
 };
 
@@ -29,6 +30,8 @@ pub struct TrackFragmentDefaults {
     /// Lost clocks stay unknown until the next explicit tfdt.
     pub next_dts_ticks: Option<u64>,
     pub stsd_entry_count: u32,
+    /// A required transformation discovered in stbl or any traf of this initialization.
+    pub unsupported_essential_group: Option<FourCC>,
 }
 
 impl TrackFragmentDefaults {
@@ -50,8 +53,18 @@ pub struct FragmentSample {
     pub flags_explicit: bool,
 }
 
+// A constraint in a later traf applies to the entire track, including earlier
+// runs in this moof. Record it before resolving offsets or advancing clocks.
+fn essential_groups(moof: &MovieFragmentBox) -> impl Iterator<Item = (u32, FourCC)> {
+    moof.trafs
+        .iter()
+        .filter_map(|traf| Some((traf.tfhd.track_id, unsupported_essential_group(&traf.sgpd)?)))
+}
+
 /// Resolve all selected-track samples inside a `moof` box into absolute offsets and timestamps,
 /// accurately maintaining `prev_traf_end` even across unselected `traf`s per ISO/IEC 14496-12 §8.8.
+/// An unsupported essential group disables the track for this initialization
+/// even if layout fails. Decode clocks advance only on success.
 pub fn resolve_moof_samples(
     moof: &MovieFragmentBox,
     moof_offset: u64,
@@ -59,21 +72,32 @@ pub fn resolve_moof_samples(
     audio: Option<&mut TrackFragmentDefaults>,
     all_trex: &[TrackExtendsBox],
 ) -> Mp4AdapterResult<Vec<FragmentSample>> {
+    let mut selected = [video, audio];
+    for (id, kind) in essential_groups(moof) {
+        if let Some(track) = selected.iter_mut().flatten().find(|t| t.track_id == id) {
+            track.unsupported_essential_group.get_or_insert(kind);
+        }
+    }
+    let tracks = || selected.iter().filter_map(Option::as_deref);
+    if let Some(track) = tracks().next()
+        && let Some(grouping_type) = track.unsupported_essential_group
+        && tracks().all(|t| t.unsupported_essential_group.is_some())
+    {
+        return Err(Mp4AdapterError::UnsupportedEssentialGroup {
+            track_id: track.track_id,
+            grouping_type,
+        });
+    }
     let mut out = Vec::new();
     let next = resolve_layout(
         moof,
         moof_offset,
         all_trex,
-        |id| {
-            video
-                .as_deref()
-                .filter(|v| v.track_id == id)
-                .or_else(|| audio.as_deref().filter(|a| a.track_id == id))
-        },
+        |id| tracks().find(|t| t.track_id == id),
         true,
         |record| {
             out.push(FragmentSample {
-                kind: if video
+                kind: if selected[0]
                     .as_ref()
                     .is_some_and(|v| v.track_id == record.track_id)
                 {
@@ -87,7 +111,7 @@ pub fn resolve_moof_samples(
         },
     )?;
     out.sort_by_key(|s| s.sample.dts_ns);
-    for track in video.into_iter().chain(audio) {
+    for track in selected.into_iter().flatten() {
         if let Some(&ticks) = next.advances.get(&track.track_id) {
             track.next_dts_ticks = ticks;
         }
@@ -135,6 +159,11 @@ pub fn index_fragment(
     all_trex: &[TrackExtendsBox],
 ) -> Mp4AdapterResult<FragmentIndex> {
     let moof = decode_moof(payload, MAX_FILE_FRAGMENT_SAMPLES)?;
+    for (id, kind) in essential_groups(&moof) {
+        if let Some(track) = tracks.get_mut(&id) {
+            track.unsupported_essential_group.get_or_insert(kind);
+        }
+    }
     let mut samples = Vec::new();
     let resolved = resolve_layout(
         &moof,
@@ -178,7 +207,8 @@ fn resolve_layout<'a>(
     for (traf_index, traf) in moof.trafs.iter().enumerate() {
         let header = &traf.tfhd;
         let track_id = header.track_id;
-        let state = track(track_id);
+        // Keep walking excluded byte extents for siblings with an implicit base.
+        let state = track(track_id).filter(|t| t.unsupported_essential_group.is_none());
         let trex = all_trex.iter().find(|t| t.track_id == track_id);
         let base = header
             .base_data_offset

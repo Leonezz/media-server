@@ -88,7 +88,7 @@ fn read_be_uint<C: ByteCursor>(
     match byte_len {
         1 => c.try_map_u8(field, |v| check(u32::from(v))),
         2 => c.try_map_u16_be(field, |v| check(u32::from(v))),
-        3 => check(c.u24_be(field)?),
+        3 => check(c.u24_be(field)?).map_err(|e| c.field_error(field, e)),
         4 => c.try_map_u32_be(field, check),
         _ => Err(Mp4FormatError::InvalidField {
             box_type: FourCC::TFRA,
@@ -1508,6 +1508,45 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn tfra_invalid_three_byte_sample_number_retains_its_integer_span() {
+        let raw = Bytes::from_static(&[
+            0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 32, 1, 1, 0, 0, 0,
+        ]);
+        for limit in [0, 1] {
+            let report = TrackFragmentRandomAccessBox::inspect_bytes_with_options(
+                raw.clone(),
+                wire_codec::InspectOptions::new().with_table_inline_limit(limit),
+            );
+            for result in [
+                report.parsed,
+                TrackFragmentRandomAccessBox::decode_exact(raw.clone()),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::TFRA,
+                        field: "sample_number",
+                        ..
+                    })
+                ));
+            }
+            let node = report
+                .tree
+                .find_by_path("entries[0].sample_number")
+                .unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.value, SyntaxValue::UInt(0));
+            assert_eq!(node.span.byte_range(), 26..29);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                wire_codec::BitHit::Node(node.id)
+            );
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+            assert_eq!(report.tree.diagnostics[0].span, node.span);
+        }
     }
 
     #[test]

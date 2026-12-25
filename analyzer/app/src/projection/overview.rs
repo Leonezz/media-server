@@ -89,6 +89,11 @@ pub fn format_track_capability_reason(reason: &TrackCapabilityReason) -> String 
         TrackCapabilityReason::UnsupportedSampleEntry { fourcc } => {
             t!("overview_track_reason_unsupported_entry", fourcc = fourcc).into_owned()
         }
+        TrackCapabilityReason::UnsupportedEssentialGroup { grouping_type } => t!(
+            "overview_track_reason_unsupported_essential_group",
+            grouping_type = grouping_type
+        )
+        .into_owned(),
         TrackCapabilityReason::HandlerSampleEntryMismatch {
             handler,
             sample_entry,

@@ -1284,6 +1284,7 @@
   "overview_track_reason_unsupported_av1_format": "Unsupported AV1 profile, bit depth or chroma sampling",
   "overview_track_reason_unsupported_avc_format": "H.264 preview requires progressive 8-bit monochrome or 4:2:0",
   "overview_track_reason_unsupported_entry": "Unsupported sample entry %{fourcc}",
+  "overview_track_reason_unsupported_essential_group": "Unsupported essential sample group %{grouping_type}",
   "overview_track_reason_unsupported_hevc_format": "HEVC preview requires 4:2:0 with 8, 10 or 12 bits per component",
   "overview_track_reason_unsupported_opus_mapping": "Preview does not support Opus mapping family %{family}",
   "overview_track_reason_unsupported_oti": "Unsupported esds OTI %{oti}",

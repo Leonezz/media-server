@@ -771,8 +771,8 @@ pub struct SyncSampleBox {
     pub sample_numbers: Vec<NonZeroU32>,
 }
 
-fn check_sync_order(samples: &[NonZeroU32]) -> Mp4FormatResult<()> {
-    if !samples.is_sorted_by(|a, b| a < b) {
+fn check_sync_order(previous: NonZeroU32, sample: NonZeroU32) -> Mp4FormatResult<()> {
+    if previous >= sample {
         return Err(Mp4FormatError::InvalidField {
             box_type: FourCC::STSS,
             field: "sample_number",
@@ -800,18 +800,23 @@ impl WireInspect for SyncSampleBox {
                 actual: c.remaining() as u64,
             });
         }
-        let sample_numbers = c.table_entries(f.entry, count, |ec, idx| {
-            ec.scope_indexed(f.entry, idx, |sc| {
-                sc.try_map_u32_be(f.sample_numbers, |raw| {
-                    NonZeroU32::new(raw).ok_or_else(|| Mp4FormatError::InvalidField {
-                        box_type: FourCC::STSS,
-                        field: "sample_number",
-                        reason: "stss sample_number is 1-based and cannot be 0".to_owned(),
+        let sample_numbers =
+            c.table_entries_with_previous(f.entry, count, |ec, idx, previous| {
+                ec.scope_indexed(f.entry, idx, |sc| {
+                    sc.try_map_u32_be(f.sample_numbers, |raw| {
+                        let sample =
+                            NonZeroU32::new(raw).ok_or_else(|| Mp4FormatError::InvalidField {
+                                box_type: FourCC::STSS,
+                                field: "sample_number",
+                                reason: "stss sample_number is 1-based and cannot be 0".to_owned(),
+                            })?;
+                        if let Some(&prev) = previous {
+                            check_sync_order(prev, sample)?;
+                        }
+                        Ok::<_, Mp4FormatError>(sample)
                     })
                 })
-            })
-        })?;
-        check_sync_order(&sample_numbers)?;
+            })?;
         Ok(Self {
             full_header,
             sample_numbers,
@@ -832,7 +837,9 @@ impl WireEncode for SyncSampleBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        check_sync_order(&self.sample_numbers)?;
+        for pair in self.sample_numbers.windows(2) {
+            check_sync_order(pair[0], pair[1])?;
+        }
         let count = u32::try_from(self.sample_numbers.len())
             .map_err(|_| Mp4FormatError::SizeOverflow("stss entry count"))?;
         self.full_header.encode_v0(writer, FourCC::STSS)?;
@@ -980,7 +987,10 @@ mod stz2_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_codec::{NodeStatus, SyntaxValue};
+    use bytes::Bytes;
+    use wire_codec::{
+        BitHit, InspectOptions, NodeStatus, SyntaxValue, TableSelection, TableWindow,
+    };
 
     #[test]
     fn ctts_version_controls_signedness_and_stts_only_accepts_v0() {
@@ -1023,19 +1033,72 @@ mod tests {
     }
 
     #[test]
+    fn stbl_rolls_back_all_preceding_boxes_on_bad_sync_order() {
+        use crate::boxes::SampleTableBox;
+        use bytes::BytesMut;
+
+        let raw = b"\0\0\0\x10stsd\0\0\0\0\0\0\0\0\
+                    \0\0\0\x10stts\0\0\0\0\0\0\0\0\
+                    \0\0\0\x10stsc\0\0\0\0\0\0\0\0\
+                    \0\0\0\x14stsz\0\0\0\0\0\0\0\x04\0\0\0\x02\
+                    \0\0\0\x10stco\0\0\0\0\0\0\0\0\
+                    \0\0\0\x18stss\0\0\0\0\0\0\0\x02\0\0\0\x01\0\0\0\x02";
+        let mut table = SampleTableBox::decode_exact(raw.as_slice()).unwrap();
+        assert_eq!(table.encode_to_bytes().unwrap().as_ref(), raw);
+        table.stss.as_mut().unwrap().sample_numbers.reverse();
+        let mut output = BytesMut::from(&b"prefix"[..]);
+        assert!(matches!(
+            table.encode(&mut ByteWriter::new(&mut output)),
+            Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::STSS,
+                field: "sample_number",
+                ..
+            })
+        ));
+        assert_eq!(output.as_ref(), b"prefix");
+    }
+
+    #[test]
     fn sync_samples_are_in_increasing_order() {
-        let raw = [0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1];
-        for result in [
-            SyncSampleBox::inspect_slice(&raw).parsed,
-            SyncSampleBox::decode_exact(&raw[..]),
+        let raw = Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 4]);
+        let mut plain = ByteReader::new(raw.clone());
+        assert!(matches!(
+            SyncSampleBox::decode(&mut plain),
+            Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::STSS,
+                field: "sample_number",
+                ..
+            })
+        ));
+        let tail = plain.read_remaining_bytes();
+        assert_eq!(tail, raw.slice(16..));
+        for options in [
+            InspectOptions::new(),
+            InspectOptions::new().with_table_inline_limit(1),
+            InspectOptions::new()
+                .with_table_selection(TableSelection::window_at(8, TableWindow::new(2, 3))),
+            InspectOptions::new().with_table_selection(TableSelection::containing_byte(10, 1)),
         ] {
+            let (report, suffix) = SyncSampleBox::inspect_prefix_with_options(raw.clone(), options);
             assert!(matches!(
-                result,
+                report.parsed,
                 Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::STSS,
                     field: "sample_number",
                     ..
                 })
             ));
+            assert_eq!(suffix, tail);
+            let node = report.tree.find_by_path("entry[1].sample_numbers").unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.span.byte_range(), 12..16);
+            assert_eq!(node.value, SyntaxValue::UInt(1));
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+            assert_eq!(report.tree.diagnostics[0].span, node.span);
         }
         let sync = SyncSampleBox {
             full_header: FullBoxHeader::new(0, 0),

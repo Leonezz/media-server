@@ -59,7 +59,13 @@ async fn ordered_dash_drains_a_valid_fragment_before_a_coalesced_invalid_box() {
         matches!(
             result,
             Err(dash_client::errors::DashClientError::Mp4Adapter(
-                mp4_adapter::errors::Mp4AdapterError::InvalidFragment(_)
+                mp4_adapter::errors::Mp4AdapterError::Format(
+                    mp4_formats::errors::Mp4FormatError::InvalidBoxSize {
+                        box_type: mp4_formats::fourcc::FourCC::MOOF,
+                        size: 4,
+                        header_size: 8,
+                    }
+                )
             ))
         ),
         "{result:?}"

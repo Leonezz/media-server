@@ -112,7 +112,8 @@ impl WireInspect for EditListBox {
             ec.scope_indexed(f.entries, idx, |sc| {
                 let entry = EditListEntry::decode_wire_with(sc, full_header.version)?;
                 if idx as usize + 1 == entry_count {
-                    validate_last_edit(&entry)?;
+                    validate_last_edit(&entry)
+                        .map_err(|e| sc.field_error(EditListEntry::F.media_time, e))?;
                 }
                 Ok::<_, Mp4FormatError>(entry)
             })
@@ -172,8 +173,50 @@ impl WireEncode for EditListBox {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::BytesMut;
-    use wire_codec::SyntaxValue;
+    use bytes::{Bytes, BytesMut};
+    use wire_codec::{BitHit, InspectOptions, NodeStatus, SyntaxValue};
+
+    #[test]
+    fn final_empty_edit_marks_the_signed_media_time_even_outside_the_window() {
+        for (raw, range) in [
+            (
+                b"\0\0\0\0\0\0\0\x01\0\0\0\x0a\xff\xff\xff\xff\0\x01\0\0".as_slice(),
+                12..16,
+            ),
+            (
+                b"\x01\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x0a\xff\xff\xff\xff\xff\xff\xff\xff\0\x01\0\0"
+                    .as_slice(),
+                16..24,
+            ),
+        ] {
+            for limit in [0, 1] {
+                let report = EditListBox::inspect_bytes_with_options(
+                    Bytes::copy_from_slice(raw),
+                    InspectOptions::new().with_table_inline_limit(limit),
+                );
+                for result in [report.parsed, EditListBox::decode_exact(raw)] {
+                    assert!(matches!(
+                        result,
+                        Err(Mp4FormatError::InvalidField {
+                            box_type: FourCC::ELST,
+                            field: "media_time",
+                            ..
+                        })
+                    ));
+                }
+                let node = report.tree.find_by_path("entries[0].media_time").unwrap();
+                assert_eq!(node.status, NodeStatus::Invalid);
+                assert_eq!(node.span.byte_range(), range);
+                assert_eq!(node.value, SyntaxValue::Int(-1));
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+                assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+                assert_eq!(report.tree.diagnostics[0].span, node.span);
+            }
+        }
+    }
 
     #[test]
     fn a_leading_empty_edit_is_valid_but_a_final_empty_edit_is_not() {

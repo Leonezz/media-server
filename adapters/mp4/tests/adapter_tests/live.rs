@@ -1,6 +1,78 @@
 use super::*;
 
 #[test]
+fn live_uuid_headers_use_the_same_user_type_check_at_every_split() {
+    use mp4_adapter::errors::Mp4AdapterError;
+    use mp4_formats::{errors::Mp4FormatError, header::BoxHeader};
+    use wire_codec::WireInspect;
+
+    let reserved = b"moov\0\x11\0\x10\x80\0\0\xaa\0\x38\x9b\x71";
+    let free = b"\0\0\0\x08free";
+    for prefix in [
+        b"\0\0\0\x18uuid".as_slice(),
+        b"\0\0\0\x01uuid\0\0\0\0\0\0\0\x20",
+    ] {
+        let mut raw = [prefix, reserved].concat();
+        for result in [
+            BoxHeader::decode_exact(&raw[..]),
+            BoxHeader::inspect_slice(&raw).parsed,
+            BoxHeader::read_from_reader(&mut &raw[..]).map(Option::unwrap),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::UUID,
+                    field: "user_type",
+                    ..
+                })
+            ));
+        }
+        for split in 0..raw.len() {
+            let mut demux = Fmp4StreamDemuxEngine::new(Default::default());
+            let mut frames = Vec::new();
+            let mut seen = Vec::new();
+            demux
+                .push_bytes_with_boxes(
+                    &[free.as_slice(), &raw[..split]].concat(),
+                    &mut frames,
+                    |kind, _| seen.push(kind),
+                )
+                .unwrap();
+            let result = demux.push_bytes_with_boxes(
+                &[&raw[split..], free].concat(),
+                &mut frames,
+                |kind, _| seen.push(kind),
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(Mp4AdapterError::Format(Mp4FormatError::InvalidField {
+                        box_type: FourCC::UUID,
+                        field: "user_type",
+                        ..
+                    }))
+                ),
+                "split={split} {result:?}"
+            );
+            assert_eq!(seen, [FourCC::FREE]);
+            assert_eq!(demux.bytes_consumed(), free.len() as u64);
+            assert_eq!(demux.buffered_bytes(), raw.len() + free.len());
+            assert!(frames.is_empty());
+        }
+        *raw.last_mut().unwrap() ^= 1;
+        let mut demux = Fmp4StreamDemuxEngine::new(Default::default());
+        let mut seen = Vec::new();
+        for byte in raw.iter().chain(free) {
+            demux
+                .push_bytes_with_boxes(&[*byte], &mut vec![], |kind, _| seen.push(kind))
+                .unwrap();
+        }
+        assert_eq!(seen, [FourCC::UUID, FourCC::FREE]);
+        assert!(demux.is_at_box_boundary());
+    }
+}
+
+#[test]
 fn fmp4_stream_demux_traced_rollback_boundary_max_samples_reinit_and_empty_moof() {
     let frames = build_h264_and_opus_test_frames();
     let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {

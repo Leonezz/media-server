@@ -218,6 +218,9 @@ pub enum TrackCapabilityReason {
     UnsupportedSampleEntry {
         fourcc: String,
     },
+    UnsupportedEssentialGroup {
+        grouping_type: String,
+    },
     HandlerSampleEntryMismatch {
         handler: String,
         sample_entry: String,
@@ -285,6 +288,9 @@ impl TrackCapabilityReason {
             } => format!("Unsupported esds OTI 0x{object_type_indication:02X}"),
             Self::UnsupportedSampleEntry { fourcc } => {
                 format!("Unsupported sample entry {fourcc}")
+            }
+            Self::UnsupportedEssentialGroup { grouping_type } => {
+                format!("Unsupported essential sample group {grouping_type}")
             }
             Self::HandlerSampleEntryMismatch {
                 handler,

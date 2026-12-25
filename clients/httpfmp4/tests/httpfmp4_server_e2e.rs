@@ -460,9 +460,13 @@ fn segment_prefix_and_error_are_independent_of_http_chunk_boundaries() {
         assert!(
             matches!(
                 result,
-                Err(HttpFmp4ClientError::Mp4Adapter(
-                    Mp4AdapterError::InvalidFragment(_)
-                ))
+                Err(HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::Format(
+                    mp4_formats::errors::Mp4FormatError::InvalidBoxSize {
+                        box_type: mp4_formats::fourcc::FourCC::MOOF,
+                        size: 4,
+                        header_size: 8,
+                    }
+                )))
             ),
             "step {step}: {result:?}"
         );

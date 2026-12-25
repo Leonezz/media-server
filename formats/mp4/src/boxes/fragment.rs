@@ -800,7 +800,8 @@ impl TrackRunBox {
         let f = &Self::F;
         let full_header = c.scope(f.full_header, |c| {
             let header = FullBoxHeader::decode_v0_v1(c, FourCC::TRUN)?;
-            TrunFlags::check_sample_flags(header.flags)?;
+            TrunFlags::check_sample_flags(header.flags)
+                .map_err(|e| c.field_error(FullBoxHeader::F.flags, e))?;
             Ok::<_, Mp4FormatError>(header)
         })?;
         let sample_count = c.u32_be(f.sample_count)?;
@@ -1351,10 +1352,16 @@ mod tests {
                 })
             ));
         }
+        let flags = report.tree.find_by_path("full_header.flags").unwrap();
+        assert_eq!(flags.value, SyntaxValue::UInt(0x404));
+        assert_eq!(flags.status, NodeStatus::Invalid);
+        assert_eq!(flags.span.byte_range(), 1..4);
         assert_eq!(
-            report.tree.find_by_path("full_header.flags").unwrap().value,
-            SyntaxValue::UInt(0x404)
+            report.tree.node_at_bit(flags.span.start),
+            wire_codec::BitHit::Node(flags.id)
         );
+        assert_eq!(report.tree.diagnostics[0].node_id, flags.id);
+        assert_eq!(report.tree.diagnostics[0].span, flags.span);
         let run = TrackRunBox {
             full_header: FullBoxHeader::new(0, 0),
             sample_count: 1,

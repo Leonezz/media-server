@@ -28,16 +28,17 @@ pub struct TrackReferenceTypeBox {
 }
 
 impl TrackReferenceTypeBox {
-    fn validate_ids(&self) -> Result<(), Mp4FormatError> {
-        let mut seen = HashSet::new();
-        for &id in &self.track_ids {
-            if id == 0 || !seen.insert(id) {
-                return Err(Mp4FormatError::InvalidField {
-                    box_type: self.reference_type,
-                    field: "track_ids",
-                    reason: format!("zero or repeated reference identifier {id}"),
-                });
-            }
+    fn record_id(
+        reference_type: FourCC,
+        seen: &mut HashSet<u32>,
+        id: u32,
+    ) -> Result<(), Mp4FormatError> {
+        if id == 0 || !seen.insert(id) {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: reference_type,
+                field: "track_ids",
+                reason: format!("zero or repeated reference identifier {id}"),
+            });
         }
         Ok(())
     }
@@ -60,17 +61,19 @@ impl WireInspectWith<FourCC> for TrackReferenceTypeBox {
             });
         }
         let mut track_ids = Vec::with_capacity(c.remaining() / 4);
+        let mut seen = HashSet::new();
         let mut idx = 0u32;
         while c.has_remaining() {
-            track_ids.push(c.u32_be_indexed(f.track_ids, idx)?);
+            let id = c.u32_be_indexed(f.track_ids, idx)?;
+            Self::record_id(reference_type, &mut seen, id)
+                .map_err(|e| c.field_error(f.track_ids, e))?;
+            track_ids.push(id);
             idx = idx.saturating_add(1);
         }
-        let reference = Self {
+        Ok(Self {
             reference_type,
             track_ids,
-        };
-        reference.validate_ids()?;
-        Ok(reference)
+        })
     }
 }
 
@@ -78,7 +81,10 @@ impl WireEncode for TrackReferenceTypeBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.validate_ids()?;
+        let mut seen = HashSet::new();
+        for &id in &self.track_ids {
+            Self::record_id(self.reference_type, &mut seen, id)?;
+        }
         for &id in &self.track_ids {
             writer.write_u32_be(id);
         }
@@ -168,10 +174,45 @@ impl WireEncode for TrackReferenceBox {
 
 #[cfg(test)]
 mod tests {
-    use bytes::BytesMut;
-    use wire_codec::SyntaxValue;
+    use bytes::{Bytes, BytesMut};
+    use wire_codec::{BitHit, NodeStatus, SyntaxValue};
 
     use super::*;
+
+    #[test]
+    fn tref_marks_the_repeated_id_in_its_bounded_child() {
+        let raw = Bytes::from_static(b"\0\0\0\x10cdsc\0\0\0\x01\0\0\0\x01\0\0\0\x0csync\0\0\0\x02");
+        for input in [raw.slice(..16), raw] {
+            let mut plain = ByteReader::new(input.clone());
+            let (report, suffix) = TrackReferenceBox::inspect_prefix(input.clone());
+            for result in [report.parsed, TrackReferenceBox::decode(&mut plain)] {
+                assert!(matches!(
+                    result,
+                    Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::CDSC,
+                        field: "track_ids",
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(suffix, input.slice(16..));
+            assert_eq!(plain.read_remaining_bytes(), suffix);
+            let tree = report.tree;
+            let first = tree
+                .find_by_path("child_box[0].box_payload.references[0].track_ids[0]")
+                .unwrap();
+            assert_eq!(first.status, NodeStatus::Ok);
+            let node = tree
+                .find_by_path("child_box[0].box_payload.references[0].track_ids[1]")
+                .unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.value, SyntaxValue::UInt(1));
+            assert_eq!(node.span.byte_range(), 12..16);
+            assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+            assert_eq!(tree.diagnostics[0].node_id, node.id);
+            assert_eq!(tree.diagnostics[0].span, node.span);
+        }
+    }
 
     #[test]
     fn tref_checks_identifiers_per_type_and_never_serializes_a_partial_list() {
