@@ -118,6 +118,15 @@ pub struct BlockInfo {
     pub channels: Vec<ChannelInfo>,
 }
 
+/// Reconstructed interleaved samples and their validated source header.
+/// The playback path retains no per-block spectrum or coupling snapshots.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodedPcm<H> {
+    pub header: H,
+    pub samples: Vec<f32>,
+    pub channels: Vec<Channel>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedFrame {
     pub frame: Ac3Frame,
@@ -125,6 +134,17 @@ pub struct DecodedFrame {
     pub samples: Vec<f32>,
     pub channels: Vec<Channel>,
     pub blocks: [BlockInfo; 6],
+}
+
+impl DecodedFrame {
+    fn from_pcm(pcm: DecodedPcm<Ac3Frame>, blocks: Vec<BlockInfo>) -> Self {
+        Self {
+            frame: pcm.header,
+            samples: pcm.samples,
+            channels: pcm.channels,
+            blocks: blocks.try_into().expect("six chunks per sync frame"),
+        }
+    }
 }
 
 /// Cross-frame history consists solely of the previous window tails.
@@ -163,7 +183,11 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, input: &[u8]) -> Result<DecodedFrame, Ac3Error> {
-        self.decode_record(input)
+        self.decode_record(input, DecodedFrame::from_pcm)
+    }
+
+    pub fn decode_pcm(&mut self, input: &[u8]) -> Result<DecodedPcm<Ac3Frame>, Ac3Error> {
+        self.pcm_record(input, None)
     }
 
     pub fn inspect(&mut self, input: Bytes) -> InspectReport<DecodedFrame, Ac3Error> {
@@ -175,37 +199,84 @@ impl Decoder {
         input: Bytes,
         options: InspectOptions,
     ) -> InspectReport<DecodedFrame, Ac3Error> {
-        self.inspect_record(input, options)
+        self.inspect_record(input, options, DecodedFrame::from_pcm)
     }
 
     // Only exact parsing may commit the candidate. The frame grammar
     // validates CRC before returning, and Wire checks the final suffix.
-    fn decode_record<T>(&mut self, input: &[u8]) -> Result<T, Ac3Error>
+    fn pcm_record<H>(
+        &mut self,
+        input: &[u8],
+        blocks: Option<&mut Vec<BlockInfo>>,
+    ) -> Result<DecodedPcm<H>, Ac3Error>
     where
-        T: for<'a> WireDecodeWith<Pending<'a>, Error = Ac3Error>,
+        DecodedPcm<H>: for<'a> WireDecodeWith<Pending<'a>, Error = Ac3Error>,
     {
         let mut candidate = self.clone();
-        let output = T::decode_with_exact(input, Pending(&mut candidate))?;
+        let output = DecodedPcm::decode_with_exact(
+            input,
+            Pending {
+                decoder: &mut candidate,
+                blocks,
+                offset: 0,
+            },
+        )?;
         *self = candidate;
         Ok(output)
     }
 
-    fn inspect_record<T>(
+    fn decode_record<H, T>(
+        &mut self,
+        input: &[u8],
+        finish: fn(DecodedPcm<H>, Vec<BlockInfo>) -> T,
+    ) -> Result<T, Ac3Error>
+    where
+        DecodedPcm<H>: for<'a> WireDecodeWith<Pending<'a>, Error = Ac3Error>,
+    {
+        let mut blocks = Vec::new();
+        let pcm = self.pcm_record(input, Some(&mut blocks))?;
+        Ok(finish(pcm, blocks))
+    }
+
+    fn inspect_record<H, T>(
         &mut self,
         input: Bytes,
         options: InspectOptions,
+        finish: fn(DecodedPcm<H>, Vec<BlockInfo>) -> T,
     ) -> InspectReport<T, Ac3Error>
     where
-        T: for<'a> WireInspectWith<Pending<'a>, Error = Ac3Error>,
+        DecodedPcm<H>: for<'a> WireInspectWith<Pending<'a>, Error = Ac3Error>,
     {
         let mut candidate = self.clone();
-        let report = T::inspect_bytes_with_options(input, Pending(&mut candidate), options);
-        if report.parsed.is_ok() {
-            *self = candidate;
+        let mut blocks = Vec::new();
+        let report = DecodedPcm::inspect_bytes_with_options(
+            input,
+            Pending {
+                decoder: &mut candidate,
+                blocks: Some(&mut blocks),
+                offset: 0,
+            },
+            options,
+        );
+        InspectReport {
+            parsed: report.parsed.map(|pcm| {
+                *self = candidate;
+                finish(pcm, blocks)
+            }),
+            tree: report.tree,
         }
-        report
     }
+}
 
+// Block storage belongs to the caller, never to the history cloned for a seek.
+// Offset is the syncframe's bit position within a multi-service packet.
+struct Pending<'a> {
+    decoder: &'a mut Decoder,
+    blocks: Option<&'a mut Vec<BlockInfo>>,
+    offset: usize,
+}
+
+impl Pending<'_> {
     fn read_blocks(
         &mut self,
         b: &mut impl BitCursor,
@@ -213,32 +284,32 @@ impl Decoder {
         config: DecoderConfig,
         seed: u16,
         plan: Option<FramePlan>,
-    ) -> Result<(Vec<f32>, Vec<BlockInfo>), Ac3Error> {
+    ) -> Result<Vec<f32>, Ac3Error> {
         let n = plan.as_ref().map_or(6, |p| p.blocks.len());
         let channels = usize::from(config.channels());
-        if self.config != Some(config) {
-            self.reset();
-            self.overlap.resize(channels, [0.; 256]);
-            self.config = Some(config);
+        if self.decoder.config != Some(config) {
+            self.decoder.reset();
+            self.decoder.overlap.resize(channels, [0.; 256]);
+            self.decoder.config = Some(config);
         }
         let mut state = Blocks::new(config, seed, plan);
         let stride = channels * 256;
         let mut samples = vec![0.; stride * n];
-        let mut blocks = Vec::with_capacity(n);
-        for (idx, pcm) in samples.chunks_exact_mut(stride).enumerate() {
-            let start_bit = end_bit - remaining(b);
-            let block = b.scope_indexed(Syntax::F.audblk, idx as u32, |b| {
-                state.read(b, idx as u8, start_bit, self, pcm)
-            })?;
-            blocks.push(block);
+        if let Some(blocks) = &mut self.blocks {
+            blocks.reserve(n);
         }
-        Ok((samples, blocks))
+        for (idx, pcm) in samples.chunks_exact_mut(stride).enumerate() {
+            let start = self.offset + end_bit - remaining(b);
+            b.scope_indexed(Syntax::F.audblk, idx as u32, |b| {
+                state.read(b, idx as u8, self.decoder, pcm)
+            })?;
+            if let Some(blocks) = &mut self.blocks {
+                blocks.push(state.info(start, self.offset + end_bit - remaining(b)));
+            }
+        }
+        Ok(samples)
     }
 }
-
-// The candidate is private so callers cannot commit it before exact-record
-// validation has checked the suffix.
-struct Pending<'a>(&'a mut Decoder);
 
 #[derive(WireSchema)]
 #[wire_scope(bits)]
@@ -246,7 +317,7 @@ struct Pending<'a>(&'a mut Decoder);
 #[wire_scope(fill)]
 struct Syntax;
 
-impl WireDecodeWith<Pending<'_>> for DecodedFrame {
+impl WireDecodeWith<Pending<'_>> for DecodedPcm<Ac3Frame> {
     type Error = Ac3Error;
     fn decode_with<B: Buf + Clone>(
         c: &mut ByteReader<B>,
@@ -256,14 +327,14 @@ impl WireDecodeWith<Pending<'_>> for DecodedFrame {
     }
 }
 
-impl WireInspectWith<Pending<'_>> for DecodedFrame {
+impl WireInspectWith<Pending<'_>> for DecodedPcm<Ac3Frame> {
     type Error = Ac3Error;
     const SCHEMA: &'static StructSchema = &Ac3Frame::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(c: &mut C, ctx: Pending<'_>) -> Result<Self, Ac3Error> {
         let f = Syntax::F;
-        let d = ctx.0;
-        let (frame, (samples, blocks)) = Ac3Frame::read_with(c, |body, header| {
+        let mut pending = ctx;
+        let (frame, samples) = Ac3Frame::read_with(c, |body, header| {
             let body_len = header.frame_size() - 8;
             let available = body.remaining();
             let mut tail = [0; 2];
@@ -271,7 +342,7 @@ impl WireInspectWith<Pending<'_>> for DecodedFrame {
             body.msb_bits(f.bits, available, |b| {
                 let bsi = b.scope(Ac3Frame::F.bsi, |b| BitStreamInfo::read(b, header.bsid))?;
                 let config = header.config(&bsi)?;
-                let (samples, blocks) = d.read_blocks(
+                let samples = pending.read_blocks(
                     b,
                     48 + available * 8,
                     config.decoder_config(),
@@ -287,15 +358,14 @@ impl WireInspectWith<Pending<'_>> for DecodedFrame {
                         Ac3Frame::F.crcrsv,
                     )
                 })?;
-                Ok::<_, Ac3Error>((bsi, auxdatal, (samples, blocks)))
+                Ok::<_, Ac3Error>((bsi, auxdatal, samples))
             })
         })?;
         frame.validate_crc()?;
         Ok(Self {
-            frame,
+            header: frame,
             samples,
             channels: channel_layout(frame.config()),
-            blocks: blocks.try_into().expect("six chunks per sync frame"),
         })
     }
 }

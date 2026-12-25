@@ -7,7 +7,6 @@ use super::{
     coupling::Coupling,
     enhanced::unsupported_if_set,
     plan::FramePlan,
-    remaining,
     spectrum::{Dither, Mantissas, Spectrum},
     transform::synthesize,
 };
@@ -104,12 +103,10 @@ impl Blocks {
         &mut self,
         b: &mut impl BitCursor,
         block: u8,
-        start_bit: usize,
         decoder: &mut Decoder,
         pcm: &mut [f32],
-    ) -> Result<BlockInfo, Ac3Error> {
+    ) -> Result<(), Ac3Error> {
         let f = Syntax::F;
-        let initial = remaining(b);
         let plan = self.plan.as_ref();
         let strategy = plan.map(|p| &p.blocks[usize::from(block)]);
         let full = &mut self.channels[..self.full_band];
@@ -202,7 +199,6 @@ impl Blocks {
             self.undo_rematrix();
         }
 
-        let mut channels = Vec::with_capacity(self.channels.len());
         for (slot, &(ch, channel)) in self.order.iter().enumerate() {
             let spectrum = &mut self.channels[ch];
             if decoder.drc {
@@ -222,23 +218,36 @@ impl Blocks {
                 self.order.len(),
                 decoder.unclipped,
             );
-            channels.push(ChannelInfo {
-                channel,
-                block_switch: spectrum.switch,
-                dither: spectrum.dither,
-                coupled: self.coupling.includes(ch),
-                gain_range: spectrum.gain_range,
-                spectrum: spectrum.info(),
-            });
         }
-        Ok(BlockInfo {
+        Ok(())
+    }
+
+    // Spectrum snapshots copy the exponent and allocation bins. Materialize
+    // them only for analysis, after the identical synthesis path has run.
+    pub(super) fn info(&self, start_bit: usize, end_bit: usize) -> BlockInfo {
+        let channels = self
+            .order
+            .iter()
+            .map(|&(ch, channel)| {
+                let spectrum = &self.channels[ch];
+                ChannelInfo {
+                    channel,
+                    block_switch: spectrum.switch,
+                    dither: spectrum.dither,
+                    coupled: self.coupling.includes(ch),
+                    gain_range: spectrum.gain_range,
+                    spectrum: spectrum.info(),
+                }
+            })
+            .collect();
+        BlockInfo {
             start_bit,
-            end_bit: start_bit + initial - remaining(b),
+            end_bit,
             dynamic_range: self.dynamic_range,
             rematrix: self.rematrix,
             coupling: self.coupling.info(),
             channels,
-        })
+        }
     }
 
     fn undo_rematrix(&mut self) {

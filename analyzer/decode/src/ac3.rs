@@ -16,7 +16,7 @@ use analyzer_playback::{
 };
 use codec_ac3::{
     Ac3Config,
-    decode::{BlockInfo, Channel, DecodedFrame, Decoder, SpectrumInfo},
+    decode::{BlockInfo, Channel, Decoder, SpectrumInfo},
 };
 use codec_common::audio::AudioConfig;
 use wire_codec::{InspectFocus, WireDecode};
@@ -58,18 +58,34 @@ impl Format {
         match self {
             Self::Enhanced => enhanced::decode(decoder, access, purpose),
             Self::Standard => {
-                let output = decoder.decode(&access.bytes()?)?;
-                let cfg = output.frame.config();
+                let bytes = access.bytes()?;
+                let (frame, channels, samples, blocks) = match purpose {
+                    AudioPurpose::Pcm => {
+                        let pcm = decoder.decode_pcm(&bytes)?;
+                        (pcm.header, pcm.channels, pcm.samples, None)
+                    }
+                    AudioPurpose::Analysis => {
+                        let output = decoder.decode(&bytes)?;
+                        (
+                            output.frame,
+                            output.channels,
+                            output.samples,
+                            Some(output.blocks),
+                        )
+                    }
+                };
+                let cfg = frame.config();
                 let declared = declaration(access, cfg)?;
-                let layout = speakers(&output.channels);
-                let probe = (purpose == AudioPurpose::Analysis)
-                    .then(|| probe(access, &output, declared, &layout).map(Arc::new))
+                let layout = speakers(&channels);
+                let probe = blocks
+                    .as_ref()
+                    .map(|blocks| probe(access, &frame, blocks, declared, &layout).map(Arc::new))
                     .transpose()?;
                 Ok(DecodedAudioChunk {
                     gaps: Vec::new(),
                     layout,
                     sample_rate: cfg.sample_rate(),
-                    samples: output.samples,
+                    samples,
                     probe,
                 })
             }
@@ -176,11 +192,12 @@ fn flags(flags: &[bool]) -> String {
 
 fn probe(
     access: &Access<'_>,
-    output: &DecodedFrame,
+    frame: &codec_ac3::Ac3Frame,
+    blocks: &[BlockInfo],
     declared: Option<Ac3Config>,
     layout: &ChannelLayout,
 ) -> Result<AudioProbe, AudioIssue> {
-    let cfg = output.frame.config();
+    let cfg = frame.config();
     let mut fields = vec![
         (
             "Syncframe bit rate",
@@ -212,8 +229,8 @@ fn probe(
     Ok(AudioProbe {
         title: "AC-3",
         fields,
-        sources: access.origins(0..output.frame.frame_size() * 8)?,
-        regions: block_regions(access, &output.blocks, cfg.acmod(), layout)?,
+        sources: access.origins(0..frame.frame_size() * 8)?,
+        regions: block_regions(access, blocks, cfg.acmod(), layout)?,
     })
 }
 

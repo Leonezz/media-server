@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use analyzer_inputs::{MovieInventory, codecs::EAC3_ID};
-use codec_ac3::{Eac3Config, Eac3Packet, decode::DecodedEac3Primary};
+use codec_ac3::{Eac3Config, Eac3Packet};
 use wire_codec::InspectOptions;
 
 use super::*;
@@ -15,34 +15,49 @@ pub(super) fn decode(
     purpose: AudioPurpose,
 ) -> Result<DecodedAudioChunk, AudioIssue> {
     let bytes = access.bounded_bytes(Eac3Packet::MAX_BYTES)?;
-    let output = decoder.decode_eac3_primary(&bytes)?;
+    let (packet, channels, samples, blocks) = match purpose {
+        AudioPurpose::Pcm => {
+            let pcm = decoder.decode_eac3_primary_pcm(&bytes)?;
+            (pcm.header, pcm.channels, pcm.samples, None)
+        }
+        AudioPurpose::Analysis => {
+            let output = decoder.decode_eac3_primary(&bytes)?;
+            (
+                output.packet,
+                output.channels,
+                output.samples,
+                Some(output.blocks),
+            )
+        }
+    };
     let config = if let Some(description) = access.session.mp4_description(access.frame.id) {
         let config = description.eac3_config().ok_or(AudioIssue::Configuration)?;
-        output.packet.validate_config(config)?;
+        packet.validate_config(config)?;
         Some(config)
     } else {
         None
     };
-    let layout = speakers(&output.channels);
-    let probe = (purpose == AudioPurpose::Analysis)
-        .then(|| probe(access, &output, config, &layout).map(Arc::new))
+    let layout = speakers(&channels);
+    let probe = blocks
+        .as_deref()
+        .map(|blocks| probe(access, &packet, blocks, config, &layout).map(Arc::new))
         .transpose()?;
     Ok(DecodedAudioChunk {
         layout,
         probe,
         gaps: Vec::new(),
-        sample_rate: output.packet.sample_rate(),
-        samples: output.samples,
+        sample_rate: packet.sample_rate(),
+        samples,
     })
 }
 
 fn probe(
     access: &Access<'_>,
-    output: &DecodedEac3Primary,
+    p: &Eac3Packet,
+    blocks: &[BlockInfo],
     config: Option<&Eac3Config>,
     layout: &ChannelLayout,
 ) -> Result<AudioProbe, AudioIssue> {
-    let p = &output.packet;
     let bsi = p.primary().bsi();
     let mut fields = vec![
         (
@@ -87,7 +102,7 @@ fn probe(
         title: "E-AC-3",
         fields,
         sources,
-        regions: block_regions(access, &output.blocks, bsi.acmod(), layout)?,
+        regions: block_regions(access, blocks, bsi.acmod(), layout)?,
     })
 }
 

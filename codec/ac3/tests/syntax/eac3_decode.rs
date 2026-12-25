@@ -290,6 +290,21 @@ fn decoding_primary_keeps_each_crc_seed_and_skips_additional_programmes() {
     let reference = Decoder::new().decode_eac3(ENHANCED).unwrap();
     let mut decoder = Decoder::new();
     let output = decoder.decode_eac3_primary(&input).unwrap();
+    let mut pcm_decoder = Decoder::new();
+    let pcm = pcm_decoder.decode_eac3_primary_pcm(&input).unwrap();
+    assert_eq!(pcm.header, output.packet);
+    assert_eq!(pcm.channels, output.channels);
+    assert_eq!(pcm.samples, output.samples);
+    let mut damaged = input.to_vec();
+    *damaged.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        pcm_decoder.decode_eac3_primary_pcm(&damaged),
+        Err(Ac3Error::Crc { .. })
+    ));
+    assert_eq!(
+        pcm_decoder.decode_eac3_primary(ENHANCED).unwrap(),
+        decoder.clone().decode_eac3_primary(ENHANCED).unwrap()
+    );
     assert_eq!(output.samples, reference.samples);
     assert_eq!(output.channels, reference.channels);
     assert_eq!(output.blocks, reference.blocks);
