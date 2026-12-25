@@ -98,7 +98,12 @@ fn provider(kind: TrackKind, codec: &CodecKind, operation: Operation) -> Availab
     }
 }
 
-fn track_status(s: &AnalysisSession, t: &MediaTrack, operation: Operation) -> Availability {
+fn media_status(
+    s: &AnalysisSession,
+    t: &MediaTrack,
+    record: Option<&MediaFrame>,
+    operation: Operation,
+) -> Availability {
     let status = provider(t.kind, &t.codec, operation);
     if status != Availability::Available {
         return status;
@@ -108,7 +113,9 @@ fn track_status(s: &AnalysisSession, t: &MediaTrack, operation: Operation) -> Av
     }
     if s.track_capabilities(t.id)
         .is_some_and(|capabilities| match operation {
-            Operation::Decode => !capabilities.preview_compatible,
+            Operation::Decode => !record.map_or(capabilities.preview_compatible, |frame| {
+                analyzer_inputs::record_preview_compatible(s, frame)
+            }),
             Operation::DeepSyntax => !capabilities.syntax_inspectable,
         })
     {
@@ -135,7 +142,7 @@ fn record_status(s: &AnalysisSession, frame: &MediaFrame, operation: Operation) 
     let Some(track) = s.track(frame.track_id) else {
         return Availability::MissingPrerequisite;
     };
-    let status = track_status(s, track, operation);
+    let status = media_status(s, track, Some(frame), operation);
     let status = if status == Availability::Available && frame.codec != track.codec {
         provider(track.kind, &frame.codec, operation)
     } else {
@@ -395,8 +402,8 @@ pub fn capabilities(
             .filter(|t| selected.is_none_or(|id| id == t.id.0) && matches_codec(&t.codec, codec))
         {
             let mut row = track_row(s, t, true);
-            row["decode"] = json!(track_status(s, t, Operation::Decode));
-            row["deep_syntax"] = json!(track_status(s, t, Operation::DeepSyntax));
+            row["decode"] = json!(media_status(s, t, None, Operation::Decode));
+            row["deep_syntax"] = json!(media_status(s, t, None, Operation::DeepSyntax));
             tracks.push(row);
         }
         if tracks.is_empty() && codec.is_some() {

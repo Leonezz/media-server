@@ -56,6 +56,14 @@ pub fn matroska_hevc_with_tail(tail: &[u8]) -> analyzer_core::AnalysisSession {
 }
 
 pub fn prores_samples(tag: &[u8; 4], width: u8) -> analyzer_core::AnalysisSession {
+    prores_with_matrix(tag, width, 1)
+}
+
+pub fn prores_with_matrix(
+    tag: &[u8; 4],
+    width: u8,
+    first_matrix: u8,
+) -> analyzer_core::AnalysisSession {
     let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01".to_vec();
     entry.extend(element(&[0x86], b"V_PRORES"));
     entry.extend(element(&[0x63, 0xa2], tag));
@@ -91,7 +99,7 @@ pub fn prores_samples(tag: &[u8; 4], width: u8) -> analyzer_core::AnalysisSessio
             0x13,
             1,
             1,
-            1,
+            if i == 0 { first_matrix } else { 1 },
             if i == 2 { 2 } else { 0 },
             0,
             0,

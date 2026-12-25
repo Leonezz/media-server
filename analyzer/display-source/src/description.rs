@@ -34,12 +34,6 @@ fn configuration<'a>(
         .then_some(config)
 }
 
-#[derive(Clone, Copy)]
-pub struct Derived {
-    pub(super) keyframe: FrameId,
-    pub(super) color: VideoColor,
-}
-
 /// A display backend receives an ISO sample entry or a codec-specific
 /// initialization record and dimensions. Keep the original declaration
 /// intact in each case. Matroska has no ISO sample-entry header.
@@ -53,7 +47,7 @@ pub enum Description {
     Private {
         atom: &'static str,
         data: Bytes,
-        derived: Option<Derived>,
+        derived: Option<FrameId>,
         width: i32,
         height: i32,
     },
@@ -122,10 +116,7 @@ impl Description {
                     data: init.vpcc.into(),
                     width,
                     height,
-                    derived: Some(Derived {
-                        keyframe: anchor,
-                        color: init.signal,
-                    }),
+                    derived: Some(anchor),
                 },
             ));
         }
@@ -190,7 +181,7 @@ impl Description {
         })
     }
 
-    pub(super) fn derived(&self) -> Option<Derived> {
+    pub(super) fn derived(&self) -> Option<FrameId> {
         match self {
             Self::Private { derived, .. } => *derived,
             Self::Iso(_) | Self::Bare { .. } => None,

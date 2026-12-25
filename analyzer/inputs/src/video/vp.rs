@@ -175,7 +175,6 @@ impl AccessUnits for Reader {
 pub struct Vp9Restart {
     pub width: u32,
     pub height: u32,
-    pub signal: analyzer_core::VideoColor,
     pub vpcc: Vec<u8>,
 }
 
@@ -193,7 +192,6 @@ impl Vp9Restart {
         Some(Self {
             width: intra.width.get(),
             height: intra.height.get(),
-            signal: super::vp9_signal(intra.color_config, None),
             vpcc: VpcCFullBox::from(config).encode_to_vec().ok()?,
         })
     }

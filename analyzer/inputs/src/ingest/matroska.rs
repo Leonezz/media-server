@@ -3,6 +3,7 @@
 //! and access units to the Analyzer's existing codec providers.
 mod catalog;
 mod sample;
+pub use sample::requires_separate_alpha;
 pub(crate) use sample::video_framing;
 #[cfg(test)]
 mod tests;

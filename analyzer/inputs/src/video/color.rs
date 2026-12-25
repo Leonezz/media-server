@@ -99,19 +99,29 @@ pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<Vid
             ))
         }
         codecs::VP9_ID => {
-            let MediaFrame::VideoConfig { config, .. } = session.mp4_config(id)? else {
-                return None;
+            use crate::{
+                index::BuiltinSession,
+                ingest::presentation::{Producers, Vp9},
             };
-            let VideoConfig::Vp9(vp9) = config.as_ref() else {
+            let graph = session.presentation();
+            let mut displays = graph.displays_for_record(id);
+            let picture = displays.next()?.target.ok()?;
+            if displays.next().is_some() {
                 return None;
+            }
+            let analyzer = session.builtin()?.analyzers.video(codecs::VP9_ID)?;
+            let color = (analyzer as &dyn std::any::Any)
+                .downcast_ref::<Producers<Vp9>>()?
+                .color(session.frame(id)?.track_id, picture)?;
+            let config = match session.mp4_config(id) {
+                Some(MediaFrame::VideoConfig { config, .. }) => match config.as_ref() {
+                    VideoConfig::Vp9(vp9) => Some(&vp9.vpcc),
+                    _ => return None,
+                },
+                None => None,
+                _ => return None,
             };
-            let record = &vp9.vpcc;
-            Some(VideoColor::new(
-                record.colour_primaries.as_u8().into(),
-                record.transfer_characteristics.as_u8().into(),
-                record.matrix_coefficients.as_u8().into(),
-                record.video_full_range_flag,
-            ))
+            Some(vp9_signal(color, config))
         }
         _ => None,
     }

@@ -252,6 +252,19 @@ fn webm_uses_the_vp9_restart_header_instead_of_reading_private_features_as_vpcc(
 }
 
 #[test]
+fn an_unsupported_matrix_is_a_per_picture_limit_not_a_device_failure() {
+    let s = support::prores_with_matrix(b"ap4h", 160, 10);
+    assert_eq!(
+        analyzer_inputs::indexed_video_color(&s, FrameId(0))
+            .unwrap()
+            .matrix,
+        Some(10)
+    );
+    assert!(Request::new(&s, FrameId(0)).is_none());
+    assert!(Request::new(&s, FrameId(1)).is_some());
+}
+
+#[test]
 fn prores_replay_preserves_stored_bytes_and_reopens_for_alpha() {
     let s = prores_samples(b"ap4h", 160);
     let request = |id| Request::new(&s, FrameId(id)).unwrap();

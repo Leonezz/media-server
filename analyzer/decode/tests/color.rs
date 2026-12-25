@@ -98,6 +98,16 @@ fn the_same_codes_in_pq_and_hlg_produce_different_sdr_previews() {
 }
 
 #[test]
+fn vp9_uses_the_bitstream_matrix_even_when_vpcc_disagrees() {
+    let mut mp4 = include_bytes!("pq-vp9.mp4").to_vec();
+    let matrix = mp4.windows(4).position(|s| s == b"vpcC").unwrap() + 13;
+    assert_eq!(mp4[matrix], 9);
+    mp4[matrix] = 1;
+    let frame = decode(mp4, formats::MP4);
+    assert_eq!(frame.color.coded(), VideoColor::new(9, 16, 9, false));
+}
+
+#[test]
 fn the_sample_entry_only_fills_missing_colour_fields() {
     let f = decode(include_bytes!("nclx-hevc.mp4").as_slice(), formats::MP4);
     assert!(f.color.coded().transfer.is_none_or(|c| c == 2));

@@ -100,6 +100,48 @@ fn discovery_checks_the_parameter_sets_used_by_each_avc_slice() {
 }
 
 #[test]
+fn hevc_discovery_uses_the_selected_vps_even_on_a_mixed_track() {
+    let base = include_bytes!("../../../decode/tests/pq-hevc.h265").as_slice();
+    let mut external = base.to_vec();
+    assert_eq!(&external[..7], &[0, 0, 0, 1, 0x40, 1, 0x0c]);
+    external[6] &= !8; // vps_base_layer_internal_flag
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("switch.h265");
+    let file = input.to_str().unwrap();
+    for (a, b, valid, unsupported) in [
+        (base, external.as_slice(), "3", "7"),
+        (external.as_slice(), base, "7", "3"),
+    ] {
+        std::fs::write(&input, [a, b].concat()).unwrap();
+        let info = report(&["info", file, "--verbose"]);
+        assert_eq!(
+            info["data"]["tracks"][0]["capabilities"]["preview_compatible"],
+            false
+        );
+        let active = report(&["capabilities", file, "--record", valid]);
+        let missing = report(&["capabilities", file, "--record", unsupported]);
+        if cfg!(feature = "deep-analysis") {
+            assert_eq!(
+                active["data"]["tracks"][0]["decode"],
+                "unsupported_configuration"
+            );
+            assert_eq!(active["data"]["record"]["decode"], "available");
+            assert_eq!(
+                missing["data"]["record"]["decode"],
+                "unsupported_configuration"
+            );
+            let doctor = report(&["doctor", file, "--decode", "--record", valid]);
+            assert_eq!(doctor["coverage"]["decode"]["checked"], 1);
+            assert_eq!(doctor["coverage"]["decode"]["failed"], 0);
+            report(&["video", "frame", file, "--record", valid]);
+        } else {
+            assert_eq!(active["data"]["record"]["decode"], "not_built");
+            assert_eq!(missing["data"]["record"]["decode"], "not_built");
+        }
+    }
+}
+
+#[test]
 fn discovery_matches_the_installed_registries_and_source_inventory() {
     let build = report(&["capabilities"]);
     let data = &build["data"];

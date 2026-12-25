@@ -18,6 +18,8 @@ pub(crate) enum VideoIssue {
     Corrupted,
     #[error("Error propagated from a damaged reference in GOP #{0}")]
     Propagated(u32),
+    #[error("Preview requires a separate alpha bitstream. Bitstream inspection is available.")]
+    SeparateAlpha,
     #[error("No picture decoder for {codec} {kind}. Bitstream inspection is available.")]
     Unsupported { codec: String, kind: &'static str },
     #[context(from = analyzer_playback::PlaneError, diagnostic)]
@@ -135,6 +137,7 @@ impl Diagnostic for VideoIssue {
             Self::Corrupted => reason!("video.corrupted"),
             Self::Propagated(gop) => reason!("video.propagated", gop = *gop),
             Self::Unsupported { .. } => reason!("video.unsupported"),
+            Self::SeparateAlpha => reason!("video.separate_alpha"),
             Self::Planes(source) => source.diagnostic_or("video.planes"),
             Self::Data(source) => source.diagnostic_or("video.data"),
             Self::Index(source) => source.diagnostic_or("video.index"),

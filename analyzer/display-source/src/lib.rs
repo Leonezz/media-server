@@ -36,6 +36,7 @@ pub struct Request<'a> {
     key: Configuration,
     description: Description,
     anchor: FrameId,
+    color: analyzer_playback::ColorConversion,
     prores: Option<description::ProRes>,
     target: FrameId,
 }
@@ -110,24 +111,35 @@ impl<'a> Request<'a> {
     }
 
     pub fn color(&self) -> analyzer_playback::ColorConversion {
-        use analyzer_playback::{ColorConversion, DefaultMatrix};
-        let default = match &self.key.format {
+        self.color
+    }
+
+    fn resolve_color(
+        session: &AnalysisSession,
+        target: FrameId,
+        format: [u8; 4],
+        prores: Option<description::ProRes>,
+    ) -> Option<analyzer_playback::ColorConversion> {
+        use analyzer_playback::{ColorConversion, DefaultMatrix, DisplayMapping};
+        let default = match &format {
             b"avc1" | b"avc3" | b"hvc1" | b"hev1" => DefaultMatrix::Bt709,
-            _ if self.prores.is_some() => DefaultMatrix::Bt709,
+            _ if prores.is_some() => DefaultMatrix::Bt709,
             _ => DefaultMatrix::Bt601,
         };
         // A device can substitute the container's transfer function even
         // when the coded SPS names a different one. Resolve by record here.
-        let coded = self
-            .prores
+        let coded = prores
             .map(|p| p.color)
-            .or_else(|| self.description.derived().map(|init| init.color))
-            .or_else(|| analyzer_inputs::indexed_video_color(self.session, self.target))
-            .unwrap_or_default();
-        ColorConversion::new(coded, default).with_container(analyzer_inputs::ingest::video_color(
-            self.session,
-            self.target,
-        ))
+            .or_else(|| analyzer_inputs::indexed_video_color(session, target));
+        let coded = match (&format, coded) {
+            (b"vp09", None) => return None,
+            (_, signal) => signal.unwrap_or_default(),
+        };
+        let color = ColorConversion::new(coded, default)
+            .with_container(analyzer_inputs::ingest::video_color(session, target));
+        // Neither backend can reproduce an approximate transform. Decline
+        // before starting the device or marking the configuration as failed.
+        (color.mapping() != DisplayMapping::Approximate).then_some(color)
     }
 
     pub fn new(session: &'a AnalysisSession, target: FrameId) -> Option<Self> {
@@ -171,7 +183,7 @@ impl<'a> Request<'a> {
             None
         };
         let key = Configuration {
-            derived_at: description.derived().map(|init| init.keyframe),
+            derived_at: description.derived(),
             source: session.source_id,
             revision: session.revision,
             track: frame.track_id,
@@ -184,6 +196,7 @@ impl<'a> Request<'a> {
             key,
             description,
             anchor,
+            color: Self::resolve_color(session, target, format, prores)?,
             prores,
             target,
         })

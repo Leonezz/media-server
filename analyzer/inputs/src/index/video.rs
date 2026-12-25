@@ -11,6 +11,31 @@ use analyzer_core::{
 };
 use imbl::HashMap;
 
+/// The track summary covers every configuration observed so far. Only a
+/// restriction derived from selected parameters may be refined per picture.
+pub fn record_preview_compatible(
+    session: &crate::AnalysisSession,
+    frame: &crate::MediaFrame,
+) -> bool {
+    use crate::{DecoderParameters, index::BuiltinSession};
+    let Some(caps) = session.track_capabilities(frame.track_id) else {
+        return true;
+    };
+    if frame.codec == crate::codecs::HEVC
+        && caps.indexed
+        && caps.demux_supported
+        && let Some(summary) = session
+            .builtin()
+            .and_then(|s| s.video(crate::codecs::HEVC_ID))
+            .and_then(|v| v.hevc.get(&frame.track_id))
+        && summary == &caps.reason
+        && let Some(selected) = session.hevc_decoder_parameters(frame.id)
+    {
+        return selected.supports_reconstruction;
+    }
+    caps.preview_compatible
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NalVideo {
     configs: Producers<NalConfig>,

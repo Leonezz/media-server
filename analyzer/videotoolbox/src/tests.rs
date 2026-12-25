@@ -96,6 +96,27 @@ fn hardware_avc_seek_matches_continuous_output() {
 }
 
 #[test]
+#[ignore = "requires Metal and hardware VP9 profile 2"]
+fn vp9_bitstream_matrix_overrides_the_sample_entry() {
+    let mut mp4 = include_bytes!("../../decode/tests/pq-vp9.mp4").to_vec();
+    let matrix = mp4.windows(4).position(|s| s == b"vpcC").unwrap() + 13;
+    let render = |data: &[u8]| {
+        let session = Inputs::from_bytes("vp9.mp4", data.to_vec().into(), None).unwrap();
+        let id = FrameId(1);
+        let request = Request::new(&session, id).unwrap();
+        assert_eq!(request.color().coded().matrix, Some(9));
+        create()
+            .render(&session, id, DisplayBounds::new(64, 64), &mut || false)
+            .expect("VP9 hardware display")
+            .into_bgra()
+    };
+    let original = render(&mp4);
+    assert_eq!(mp4[matrix], 9);
+    mp4[matrix] = 1;
+    assert_eq!(render(&mp4), original);
+}
+
+#[test]
 #[ignore = "requires Metal and hardware HEVC Main 10"]
 fn metal_hdr_surfaces_match_native_probes_through_resize_seek_and_cancel() {
     let playback = Playback::default().with_display(create);

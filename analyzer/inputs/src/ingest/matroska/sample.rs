@@ -84,6 +84,17 @@ fn has_config(codec: &CodecKind) -> bool {
     )
 }
 
+fn separate_alpha(track: &Track) -> bool {
+    track.video.is_some_and(|v| v.alpha_mode != 0)
+        && matches!(track.codec_id.as_str(), "V_VP8" | "V_VP9")
+}
+
+/// The VPx base picture alone cannot represent an alpha stream carried
+/// in BlockAdditional. Syntax and packet access remain independent.
+pub fn requires_separate_alpha(session: &AnalysisSession, id: TrackId) -> bool {
+    session.matroska_track(id).is_some_and(separate_alpha)
+}
+
 fn describe(id: TrackId, codec: CodecKind, t: &Track) -> MediaTrack {
     let kind = match t.track_type {
         1 => TrackKind::Video,
@@ -142,6 +153,13 @@ pub(super) fn prepare(
             Some(TrackCapabilityReason::NoPreviewDecoder {
                 codec: codec.clone(),
             })
+        } else if separate_alpha(track) {
+            Some(TrackCapabilityReason::PreviewLimit(
+                analyzer_core::model::PreviewLimit::new(
+                    crate::Key::literal("separate_alpha"),
+                    "Preview requires a separate alpha bitstream",
+                ),
+            ))
         } else {
             None
         };
