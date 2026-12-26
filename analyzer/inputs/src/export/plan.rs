@@ -25,7 +25,7 @@ struct Totals {
     pictures: usize,
 }
 
-fn damaged(frame: &MediaFrame) -> bool {
+pub(super) fn damaged(frame: &MediaFrame) -> bool {
     frame.is_corrupted || frame.is_error_propagated
 }
 fn picture(frame: &MediaFrame) -> bool {
@@ -111,8 +111,21 @@ impl ExportIndex {
 
     /// A previously pending record was already included in the byte and
     /// picture counts. Only its damage flag can change at the next boundary.
-    pub(crate) fn reconcile_damage(&mut self, old: &MediaFrame, new: &MediaFrame) {
+    pub(crate) fn reconcile_damage(
+        &mut self,
+        format: InputFormat,
+        old: &MediaFrame,
+        new: &MediaFrame,
+    ) {
         if damaged(old) == damaged(new) {
+            return;
+        }
+        if format == crate::formats::MP4 {
+            if new.kind != FrameKind::Config
+                && let Some(track) = self.mp4.get_mut(&new.track_id)
+            {
+                track.update_damage(new);
+            }
             return;
         }
         let adjust = |totals: &mut Totals| {
