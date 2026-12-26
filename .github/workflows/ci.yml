@@ -134,6 +134,8 @@ jobs:
           check_deps codec-identity 'codec-common|wire-codec|media-core|tokio|tokio-util' --no-default-features
           check_deps media-events 'getrandom|rand|tokio|tokio-util|tracing|observability|media-core|codec-common|wire-codec|stream-center|stream-relay|server-utils|[a-z0-9-]+-client|[a-z0-9-]+-formats' --no-default-features
           cargo test --target-dir "$MIN_TARGET" -p stream-types -p codec-identity -p media-events --no-default-features
+          check_deps media-event-dispatch 'tracing|observability|media-core|codec-common|wire-codec|stream-center|stream-relay|server-utils|[a-z0-9-]+-client|[a-z0-9-]+-formats' --no-default-features
+          cargo test --target-dir "$MIN_TARGET" -p media-event-dispatch --no-default-features
           check_deps server-utils 'stream-center|stream-relay' --no-default-features
           check_deps server-utils 'stream-relay|[a-z0-9-]+-client' --no-default-features --features playback
           cargo check -p server-utils --no-default-features --features playback
