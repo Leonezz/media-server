@@ -91,7 +91,9 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
              git diff --quiet HEAD^1 HEAD -- .github/workflows/ci.yml Cargo.toml wire media-standards \
                formats/moq adapters/moq proto/moq clients/moq servers/moq servers/utils \
-               streamcenter yam_server/tests/moq_e2e{,.rs} studio/tests/fixtures/moqt-23.json; then
+               clients/utils/src/tap.rs streamcenter yam_client/src/cli/moq.rs yam_client/src/tap.rs \
+               yam_client/src/pipeline/sources/protocol.rs yam_client/src/pipeline/sinks/protocol.rs \
+               yam_server/tests/moq_e2e{,.rs} studio/tests/fixtures/moqt-23.json; then
             echo 'run=false' >> "$GITHUB_OUTPUT"
           else
             echo 'run=true' >> "$GITHUB_OUTPUT"
@@ -114,7 +116,7 @@ jobs:
           export YAMS_BIN="$PWD/target/debug"
           suite=yam_server/tests/moq_e2e/interop
           sh "$suite/build-imquic.sh" "$IMQUIC_SOURCE"
-          cargo build -p yams --bin yam_server
+          cargo build -p yams --bin yam_server --bin yam_client
           cargo test -p yam_server --test moq_e2e -- --include-ignored --test-threads=1 --nocapture
           python3 -B "$suite/run.py"
 

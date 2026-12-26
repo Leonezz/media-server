@@ -1,10 +1,11 @@
-"""Validate only bytes observed by imquic. Compare with the source after remuxing."""
+"""Cross-check the independent receiver and YAMS recordings against the source."""
 
 import hashlib
 import json
 import re
 import struct
 import subprocess as sp
+from collections import Counter
 from typing import NamedTuple
 
 
@@ -30,6 +31,12 @@ def objects(log):
         int(v): requests[int(k)]
         for k, v in re.findall(r"Subscription (\d+) accepted [^\n]*\n[^\n]*Track Alias: (\d+)", log)
     }
+    # In discovery mode YAMS initiates PUBLISH. Its ID also labels Fill.
+    for name, request, alias in re.findall(
+        r"Incoming publish for '[^']*--(catalog|video|audio)' \(ID (\d+)/(\d+);", log
+    ):
+        requests[int(request)] = name
+        aliases[int(alias)] = name
     entries = []
     for block in log.split("Incoming object: ")[1:]:
         header = block.splitlines()[0]
@@ -56,6 +63,31 @@ def objects(log):
             Object(track, int(fields["group"]), int(fields["id"]), props, payload, fields["delivery"])
         )
     return entries
+
+
+def verify_discovery(requests, received):
+    assert Counter(m["type"] for m in requests) == {
+        "subscribe_namespace": 1, "subscribe_tracks": 1, "request_ok": 3,
+    }
+    namespace = next(m for m in requests if m["type"] == "subscribe_namespace")
+    tracks = next(m for m in requests if m["type"] == "subscribe_tracks")
+    prefix = namespace["track_namespace_prefix"]
+    assert prefix and prefix == tracks["track_namespace_prefix"]
+    params = {p["name"]: p["value"] for p in tracks["parameters"]}
+    fill = {p["name"]: p["value"] for p in params["fill_parameters"]}
+    assert fill["location_filter"]["type"] == 1  # Relative Start
+    published = [m for m in received if m["type"] == "publish"]
+    assert {m["track_name"]["value"] for m in published} == {"catalog", "video", "audio"}
+    assert len({m["track_alias"] for m in published}) == 3
+    for message in published:
+        assert message["track_namespace"] == prefix
+        params = {p["name"]: p["value"] for p in message["parameters"]}
+        assert params["subscribe_tracks_id"] == tracks["request_id"]
+    for message in received:
+        if message["type"] in ("namespace", "namespace_done"):
+            assert message["track_namespace_suffix"] == []
+        elif message["type"] == "publish_done":
+            assert message["status_code"] == 2 and message["streams_count"] > 0  # Track Ended
 
 
 def capture(args):
@@ -120,7 +152,55 @@ def remux(tmp, tracks, init, entries):
     return path
 
 
-def verify(tmp, received, fetched):
+def verify_client(tmp, role, received):
+    # Neither endpoint knows the other connection's request or alias space.
+    # Objects delivered by one YAMS timeline do share group/object positions.
+    events = [json.loads(line) for line in (tmp / f"{role}.jsonl").read_text().splitlines()]
+    messages = [e["moq"] for e in events if e["event"] == "MoqtControl"]
+    counts = Counter(m["message"] for m in messages)
+    assert counts["SETUP"] == 2, counts
+    observed = [e["moq"] for e in events if e["event"] == "MoqObject"]
+    if role == "lookup":
+        assert counts["FETCH"] == counts["REQUEST_OK"] == 1, counts
+        request = next(m["request_id"] for m in messages if m["message"] == "FETCH")
+        history = [o for o in observed if o["request_id"] == request]
+        assert all(o["delivery"] == "fetch" and o["track_alias"] is None for o in history)
+        assert [(o["group_id"], o["object_id"], o["payload_bytes"]) for o in history] == [
+            (o.group, o.index, len(o.payload)) for o in received
+        ]
+        return
+    assert counts["PUBLISH_DONE"] == 3, counts
+    if role == "sender":
+        assert counts["PUBLISH"] == counts["REQUEST_OK"] == 3, counts
+        # Publication and server delivery use separate clocks.
+        assert Counter(o["payload_bytes"] for o in observed if o["payload_bytes"]) == Counter(
+            len(o.payload) for o in received if o.track != "catalog"
+        )
+        return
+
+    assert counts["SUBSCRIBE"] == counts["SUBSCRIBE_OK"] == 3, counts
+    subscriptions = {m["request_id"] for m in messages if m["message"] == "SUBSCRIBE" and m["fill"]}
+    assert len(subscriptions) == 3
+    assert {o["subscription_id"] for o in observed if o["delivery"] == "fill"} == subscriptions
+    assert {o["delivery"] for o in observed} == {"fill", "subgroup"}
+    assert Counter((o["group_id"], o["object_id"], o["payload_bytes"]) for o in observed) == Counter(
+        (o.group, o.index, 0 if o.track == "catalog" else len(o.payload)) for o in received
+    )
+    for video in (True, False):
+        raw = decoded(tmp / "reader.mp4", video)
+        assert raw == decoded(tmp / "input.mp4", video) and any(raw), "CLI decoded bytes mismatch"
+    print("YAMS CLI subscriber matched all received locations, decoded frames and PCM samples", flush=True)
+
+
+def source_packets(source):
+    hashes = (
+        "ffprobe -v error -show_entries packet=stream_index,pts_time,data_hash "
+        "-show_data_hash SHA256 -of json"
+    )
+    return json.loads(capture([*hashes.split(), source]))["packets"]
+
+
+def verify(tmp, received, fetched, packets):
     entries = {
         name: sorted([o for o in received if o.track == name], key=lambda o: (o.group, o.index))
         for name in ("catalog", "video", "audio")
@@ -149,11 +229,6 @@ def verify(tmp, received, fetched):
         assert abs(float(frame["best_effort_timestamp_time"]) * 1e6 - sample.properties[TIMESTAMP]) <= 1
 
     source = tmp / "input.mp4"
-    hashes = (
-        "ffprobe -v error -show_entries packet=stream_index,pts_time,data_hash "
-        "-show_data_hash SHA256 -of json"
-    )
-    packets = json.loads(capture([*hashes.split(), source]))["packets"]
     for i, name in enumerate(("video", "audio")):
         expected = [p for p in packets if p["stream_index"] == i]
         samples = entries[name]

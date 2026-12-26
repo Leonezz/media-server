@@ -1,4 +1,4 @@
-"""Native QUIC loopback test using two independent imquic endpoints and yam_server.
+"""Native QUIC loopback between imquic and YAMS through yam_server in both directions.
 
 Requires Python 3.9+, a C compiler, make, pkg-config, GLib, Jansson and FFmpeg
 5.1+ (development libraries, ffprobe, libx264 and libopus). The optional
@@ -11,7 +11,7 @@ From the workspace root, with a fresh build directory:
     testdir=yam_server/tests/moq_e2e/interop
     export IMQUIC_SOURCE="$(mktemp -d)/imquic"
     sh "$testdir/build-imquic.sh" "$IMQUIC_SOURCE"
-    cargo build --bin yam_server
+    cargo build -p yams --bin yam_server --bin yam_client
     YAMS_BIN="$PWD/target/debug" python3 -B "$testdir/run.py"
 
 Reuse an existing in-tree imquic 134ccba build by setting IMQUIC_SOURCE to
@@ -29,11 +29,13 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 
-from verify import objects, verify
+from verify import objects, source_packets, verify, verify_client, verify_discovery
 
 HERE = Path(__file__).resolve().parent
 # src/moq.c from meetecho/imquic@134ccba28182456d3a2ee999b3b73733da76f2cb.
@@ -109,13 +111,37 @@ def stop(process):
             process.wait()
 
 
+def fragmented_input(path):
+    # Pause after the first fragment, inside the first video GOP. Letting
+    # the file run freely would make the history boundary depend on CPU load.
+    data = sp.check_output(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-c", "copy", "-movflags",
+         "+empty_moov+default_base_moof+frag_keyframe", "-frag_duration", "190000", "-f", "mp4", "-"],
+        timeout=30,
+    )
+    # Small, explicitly sized top-level boxes in this generated fixture only.
+    offset = 0
+    while offset + 8 <= len(data):
+        size = int.from_bytes(data[offset:offset + 4], "big")
+        assert 8 <= size <= len(data) - offset
+        end = offset + size
+        if data[offset + 4:offset + 8] == b"mdat":
+            assert end < len(data)
+            return data[:end], data[end:]
+        offset = end
+    raise AssertionError("missing first video fragment")
+
+
 def exercise(tmp, source, server_bin):
     build = compile_peers(tmp, source)
+    packets = source_packets(tmp / "input.mp4")
     processes = []
     (tmp / "server.ini").write_text("""[access]
 mode = local-development
 [http_server]
-enable = false
+enable = true
+address = 127.0.0.1
+port = 0
 [rtmp_server]
 enable = false
 [rtsp_server]
@@ -152,17 +178,17 @@ otlp_enable = false
     def log(tag):
         return (tmp / (tag + ".log")).read_text(errors="replace")
 
-    def demo(tag, linked, kind, options):
+    def demo(tag, linked, kind, options, stream="stream"):
         qlog = tmp / tag
         qlog.mkdir()
         exe = linked / "examples/.libs" / ("imquic-moq-" + kind)
         args = (
             f"-M 23 -q -b 127.0.0.1 -d 5 -r 127.0.0.1 -R {port} -S localhost -H /moq "
-            f"-n yams -n live -n stream -l moq -J {options}"
+            f"-n yams -n live -n {stream} -l moq -J {options}"
         )
         return start(tag, [exe, *args.split(), "-Q", qlog], linked)
 
-    def controls(tag, authority):
+    def controls(tag, authority, role=None):
         # The demo's debug logger labels stream type 0x05 as REQUEST_ERROR
         # before classifying FETCH_HEADER. Inspect the parsed QLOG events.
         path = next((tmp / tag).glob("*.sqlog"), None)
@@ -178,19 +204,107 @@ otlp_enable = false
         # The unmodified peer may send optimistic requests before the close
         # arrives. Only the absence of successful replies matters on rejection.
         requests = sent[1:] if authority else []
-        expected = {"sub": ["subscribe"] * 3, "fetch": ["fetch"]}.get(tag, [])
+        received = [e["data"]["message"] for e in events if e.get("name") == "moqt:control_message_parsed"]
+        counts = Counter(m["type"] for m in received)
+        if role == "discovery":
+            verify_discovery(requests, received)
+            return counts
+        expected = {"sub": ["subscribe"] * 3, "fetch": ["fetch"]}.get(role, [])
         assert [m["type"] for m in requests] == expected
         for request in requests:
             params = {p["name"]: p["value"] for p in request["parameters"]}
-            if tag == "sub":
+            if role == "sub":
                 fill = {p["name"]: p["value"] for p in params["fill_parameters"]}
                 assert params["location_filter"]["type"] == 5  # Next Object
                 assert fill["location_filter"]["type"] == 1  # Relative Start
             else:
                 assert params["location_filter"]["type"] == 4  # Absolute Range
-        return Counter(
-            e["data"]["message"]["type"] for e in events if e.get("name") == "moqt:control_message_parsed"
+        return counts
+
+    def snapshot(stream):
+        try:
+            with urllib.request.urlopen(f"{http}/rest/v1/streams/live/{stream}", timeout=3) as response:
+                return json.load(response)["snapshot"]
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            return {}
+
+    def fetch_prefix(tag, stream, group):
+        # The demo adds one to -O. The wire range has inclusive IDs 0..2.
+        options = f"-N video -t hex -f ascending -g {group} -o 0 -G {group} -O 1"
+        fetch = demo(tag, build, "sub", options, stream)
+        rc = fetch.wait(timeout=15)
+        assert rc == 0, f"imquic FETCH demo exited with {rc}"
+        assert controls(tag, authority, "fetch") == {"setup": 1, "request_ok": 1}
+        fetched = objects(log(tag))
+        assert len(fetched) == 3 and all(o.delivery == "FETCH_HEADER" for o in fetched)
+        return fetched
+
+    def finish_subscription(subscriber, tag, role):
+        # Control and media cross independently on QUIC streams. Do not stop
+        # the demo on PUBLISH_DONE while the final LOC objects are in flight.
+        wait_for("all LOC samples", subscriber, lambda: log(tag).count("Property '16'") >= len(packets))
+        wait_for("three PUBLISH_DONE messages", subscriber, lambda: log(tag).count(">> PUBLISH_DONE") >= 3)
+        if role == "discovery":
+            wait_for("NAMESPACE_DONE", subscriber, lambda: ">> NAMESPACE_DONE" in log(tag))
+            expected = {
+                "setup": 1, "request_ok": 2, "namespace": 1, "publish": 3,
+                "namespace_done": 1, "publish_done": 3,
+            }
+        else:
+            expected = {"setup": 1, "subscribe_ok": 3, "publish_done": 3}
+        stop(subscriber)
+        actual = controls(tag, authority, role)
+        assert actual == expected, actual
+        return objects(log(tag))
+
+    def publish_from_rust():
+        tag = "rust-discovery"
+        stream = "from-rust"
+        head, tail = fragmented_input(tmp / "input.mp4")
+        tx = start(
+            "rust-sender",
+            [*cli, "push", f"moqt://{authority}/moq/live/{stream}",
+             "--source", "mp4", "--input", "-", "--tap-out", "sender.jsonl"],
+            interactive=True,
         )
+        tx.stdin.write(head)
+        tx.stdin.flush()
+        wait_for(
+            "first Rust GOP",
+            tx,
+            lambda: snapshot(stream).get("gop_and_sync", {}).get("buffered_video_frames", 0) >= 3,
+        )
+        subscriber = demo(tag, build, "sub", "-B -t hex -f ascending -j 0", stream)
+
+        def initial_fill_group():
+            # An in-progress log can end partway through a hex payload.
+            # Use complete headers for synchronization, parse bytes after FIN.
+            text = log(tag)
+            requests = dict(re.findall(
+                r"Incoming publish for '[^']*--(catalog|video|audio)' \(ID (\d+)/", text
+            ))
+            for name, index in (("catalog", 0), ("audio", 0), ("video", 2)):
+                if name not in requests:
+                    return None
+                match = re.search(
+                    rf"Incoming object: reqid={requests[name]}, alias=\d+, group=(\d+), .*?, id={index},", text
+                )
+                if not match:
+                    return None
+                if name == "video":
+                    return int(match[1])
+
+        wait_for("all three Fills", subscriber, lambda: initial_fill_group() is not None)
+        fetched = fetch_prefix("rust-fetch", stream, initial_fill_group())
+        tx.communicate(input=tail, timeout=45)
+        assert tx.returncode == 0, log("rust-sender")[-500:]
+        received = finish_subscription(subscriber, tag, "discovery")
+        print("YAMS CLI publisher to imquic namespace and track discovery subscriber", flush=True)
+        verify(tmp, received, fetched, packets)
+        verify_client(tmp, "sender", received)
+        wait_for("Rust publication release", server, lambda: not snapshot(stream))
 
     offset = 0
     progress = re.compile(r"^(\w+)_SENT video=(\d+) audio=(\d+)\n", re.M)
@@ -211,6 +325,8 @@ otlp_enable = false
         wait_for("server readiness", server, lambda: "YAMS ready" in log("server"))
         port = int(re.search(r"MoQ UDP (\d+)", log("server"))[1])
         authority = f"127.0.0.1:{port}"
+        http = "http://127.0.0.1:" + re.search(r"HTTP (\d+)", log("server"))[1]
+        cli = [server_bin.parent / "yam_client", "--format", "json", "--moq-server-info", http]
         for kind in ["pub", "sub"]:
             tag = "original-" + kind
             rc = demo(tag, source, kind, "-N catalog").wait(timeout=15)
@@ -224,6 +340,17 @@ otlp_enable = false
         assert stage == "HISTORY"
         assert "SETUP ALPN=moqt-23" in log("sender")
         assert log("sender").count("REQUEST_OK for PUBLISH request=") == 3
+        pull = [*cli, "pull", f"moqt://{authority}/moq/live/stream"]
+        reader = start(
+            "reader",
+            [*pull, "--tap-out", "reader.jsonl", "--output", "reader.mp4", "--moq-fill", "relative:1",
+             "--min-video-frames", "1", "--min-audio-frames", "1", "--timeout", "90s"],
+        )
+        wait_for(
+            "Rust reader on the source",
+            reader,
+            lambda: snapshot("stream").get("topology", {}).get("subscribers"),
+        )
         subscriber = demo("sub", build, "sub", "-N catalog -N video -N audio -t hex -f ascending -j 0")
         wait_for(
             "initial catalog and history",
@@ -232,13 +359,14 @@ otlp_enable = false
         )
         received = objects(log("sub"))
         group = min(o.group for o in received if o.track == "video")
-        # This CLI adds one to -O. The actual wire range has inclusive IDs 0..2.
-        fetch = demo("fetch", build, "sub", f"-N video -t hex -f ascending -g {group} -o 0 -G {group} -O 1")
-        rc = fetch.wait(timeout=15)
-        assert rc == 0, f"imquic FETCH demo exited with {rc}"
-        assert controls("fetch", authority) == {"setup": 1, "request_ok": 1}
-        fetched = objects(log("fetch"))
-        assert len(fetched) == 3 and all(o.delivery == "FETCH_HEADER" for o in fetched)
+        fetched = fetch_prefix("fetch", "stream", group)
+        lookup = start(
+            "lookup",
+            [*pull, "--tap-out", "lookup.jsonl", "--moq-fetch", "standalone",
+             "--moq-start", f"{group}:0", "--moq-end", f"{group}:2", "--min-video-frames", "3"],
+        )
+        assert lookup.wait(timeout=15) == 0, log("lookup")[-500:]
+        verify_client(tmp, "lookup", fetched)
         print("Three publications accepted, initial fill and standalone FETCH received", flush=True)
         while True:
             resume()
@@ -249,14 +377,17 @@ otlp_enable = false
                 break
         resume()
         assert barrier() == ("DONE", total)
-        wait_for("three PUBLISH_DONE messages", subscriber, lambda: log("sub").count(">> PUBLISH_DONE") >= 3)
+        received = finish_subscription(subscriber, "sub", "sub")
         resume()
         assert publisher.wait(timeout=8) == 0
-        stop(subscriber)
-        assert controls("sub", authority) == {"setup": 1, "subscribe_ok": 3, "publish_done": 3}
+        assert reader.wait(timeout=15) == 0, log("reader")[-500:]
+        print("imquic publisher to imquic and YAMS CLI subscribers", flush=True)
+        verify(tmp, received, fetched, packets)
+        verify_client(tmp, "reader", received)
+        wait_for("imquic publication release", server, lambda: not snapshot("stream"))
+        publish_from_rust()
         stop(server)
         assert server.returncode == 0
-        verify(tmp, objects(log("sub")), fetched)
     finally:
         for process in reversed(processes):
             stop(process)
