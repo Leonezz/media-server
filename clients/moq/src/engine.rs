@@ -70,6 +70,17 @@ pub enum MoqPublishMode {
     PublishNamespace,
 }
 
+/// Selection for a standalone FETCH. Only absolute positions travel on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoqFetchRange {
+    /// Read object zero through the largest object reported by TRACK_STATUS
+    /// in that same group. An empty track has no such range.
+    LatestGroup,
+    /// Use the caller's absolute filter. [`LocationFilter::None`] requests all
+    /// history, including any gaps before the first retained group.
+    Absolute(LocationFilter),
+}
+
 /// Operating mode of a [`MoqClientEngine`] session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoqSessionMode {
@@ -82,7 +93,7 @@ pub enum MoqSessionMode {
     },
     PullFetch {
         track_name: String,
-        filter: LocationFilter,
+        range: MoqFetchRange,
         group_order: GroupOrder,
     },
     Push {
@@ -92,6 +103,13 @@ pub enum MoqSessionMode {
 }
 
 impl MoqSessionMode {
+    /// A latest-group read of the catalog subscribes only to bind the timeline.
+    fn pins_catalog(&self) -> bool {
+        matches!(self, Self::PullFetch {
+            track_name, range: MoqFetchRange::LatestGroup, ..
+        } if track_name == FullTrackName::CATALOG_TRACK_NAME)
+    }
+
     /// The async dialer and Sans-I/O entry point enforce the same constraints.
     pub(crate) fn validate(
         &self,
@@ -117,12 +135,14 @@ impl MoqSessionMode {
                 }
             }
             Self::PullFetch {
-                track_name, filter, ..
+                track_name, range, ..
             } => {
-                if filter.is_relative() {
-                    return Err(MoqFormatError::InvalidFilter.into());
+                if let MoqFetchRange::Absolute(filter) = range {
+                    if filter.is_relative() {
+                        return Err(MoqFormatError::InvalidFilter.into());
+                    }
+                    validate_range(*filter)?;
                 }
-                validate_range(*filter)?;
                 namespace.validate_track_name(track_name.as_bytes())?;
             }
             Self::Push { .. } => {}
@@ -433,11 +453,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             .deadline()
             .map(|at| (at, "SUBSCRIBE response timeout"))
             .into_iter()
-            .chain(
-                self.fetches
-                    .required_deadline()
-                    .map(|at| (at, "FETCH response timeout")),
-            )
+            .chain(self.fetches.required_deadline())
             .min_by_key(|&(at, _)| at)
     }
 
@@ -464,10 +480,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         if let Some((deadline, reason)) = self.pull_deadline()
             && now >= deadline
         {
-            self.cancel_all_fetches();
-            if let Some(moqt) = self.driver.moqt_mut() {
-                self.catalog.cancel(moqt);
-            }
+            self.cancel_pull_requests();
             self.fail_protocol(reason);
         } else if self
             .fetches
@@ -578,6 +591,9 @@ impl<T: WireTap> MoqClientEngine<T> {
             return;
         }
         self.check_pull_deadlines(now);
+        if self.fetches.batch.is_some() {
+            self.cancel_pull_requests();
+        }
         if let Some(moqt) = self.driver.moqt_mut() {
             moqt.close_session(reason);
         } else {
@@ -846,7 +862,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                         .as_ref()
                         .is_some_and(|(track, ..)| self.catalog.is_catalog(track))
                 {
-                    self.cancel_all_fetches();
+                    self.cancel_pull_requests();
                     self.fail_protocol("catalog or FETCH data stream reset");
                 } else if let Some(needs_video_keyframe) = self.catalog.interrupt(subgroup) {
                     self.pending_events
@@ -889,7 +905,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                     raw_properties,
                     &payload,
                 );
-                if status == ObjectStatus::Normal {
+                if status == ObjectStatus::Normal && !self.mode.pins_catalog() {
                     self.on_live_object(
                         now,
                         request_id,
@@ -972,7 +988,11 @@ impl<T: WireTap> MoqClientEngine<T> {
                     // An earlier catalog or control retired this request in the same batch.
                     return;
                 }
-                self.fetches.retire(request_id);
+                if matches!(self.mode, MoqSessionMode::PullFetch { .. }) {
+                    self.cancel_pull_requests();
+                } else {
+                    self.fetches.retire(request_id);
+                }
                 self.protocol_failure.get_or_insert("request rejected");
                 self.pending_events
                     .push(MoqClientEngineEvent::RequestRejected {
@@ -1039,7 +1059,11 @@ impl<T: WireTap> MoqClientEngine<T> {
                 | DiscoveryEvent::PublishSkipped { .. }
                 | DiscoveryEvent::DiscoveryFinished { .. } => {}
             },
-            MoqtSessionEvent::TrackStatusReceived { .. } => {}
+            MoqtSessionEvent::TrackStatusReceived {
+                request_id,
+                largest_object,
+                ..
+            } => self.accept_fetch_status(request_id, largest_object),
         }
     }
 

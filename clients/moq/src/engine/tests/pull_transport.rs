@@ -22,6 +22,14 @@ fn subscribe_mode() -> MoqSessionMode {
     }
 }
 
+fn latest_group(track_name: &str) -> MoqSessionMode {
+    MoqSessionMode::PullFetch {
+        track_name: track_name.into(),
+        range: MoqFetchRange::LatestGroup,
+        group_order: GroupOrder::Descending,
+    }
+}
+
 fn fetch_records(records: &[FetchObjectRecord]) -> Bytes {
     let mut bytes = BytesMut::new();
     let mut writer = ByteWriter::new(&mut bytes);
@@ -99,10 +107,15 @@ impl QuicLink {
             .into_iter()
             .next()
             .unwrap();
-        let cat_uni = link.peer.streams().open(Dir::Uni).unwrap();
+        link.send_catalog_snapshot(cat_obj.group_id, cat_obj.payload);
+        link
+    }
+
+    fn send_catalog_snapshot(&mut self, group_id: GroupId, payload: Bytes) {
+        let cat_uni = self.peer.streams().open(Dir::Uni).unwrap();
         let mut cat_wire = UniStreamHeader::Subgroup(SubgroupHeader {
             track_alias: TrackAlias(1),
-            group_id: cat_obj.group_id,
+            group_id,
             subgroup_id_mode: SubgroupIdMode::Zero,
             publisher_priority: Some(MoqStandardTrackKind::Catalog.default_publisher_priority()),
             has_properties: false,
@@ -117,16 +130,34 @@ impl QuicLink {
                 object_id_delta: 0,
                 properties: Vec::new(),
                 status: ObjectStatus::Normal,
-                payload: cat_obj.payload,
+                payload,
             }
             .encode_with_to_bytes(false)
             .unwrap(),
         );
-        link.write(cat_uni, cat_wire.into());
-        link.peer.send_stream(cat_uni).finish().unwrap();
-        link.exchange();
+        self.write(cat_uni, cat_wire.into());
+        self.peer.send_stream(cat_uni).finish().unwrap();
+        self.exchange();
+    }
 
-        link
+    fn take_request(&mut self) -> (StreamId, RequestStreamMessage) {
+        let stream = self.peer.streams().accept(Dir::Bi).expect("request stream");
+        let message = RequestStreamMessage::decode_exact(self.received(stream)).unwrap();
+        (stream, message)
+    }
+
+    fn take_status(&mut self, track_name: &str) -> (StreamId, RequestId) {
+        let (stream, RequestStreamMessage::TrackStatus(request)) = self.take_request() else {
+            panic!("expected TRACK_STATUS");
+        };
+        assert_eq!(
+            request.track,
+            FullTrackName::new(self.client.namespace.clone(), track_name)
+        );
+        assert!(!request.include_properties());
+        assert!(self.peer.streams().accept(Dir::Bi).is_none());
+        assert!(self.client.pending_setup().is_some());
+        (stream, request.request_id)
     }
 
     fn video_subscription(&mut self) -> (StreamId, RequestId) {
@@ -292,7 +323,7 @@ impl QuicLink {
         self.exchange();
     }
 
-    fn accept_fetch(&mut self, stream: StreamId, largest: Option<Location>) {
+    fn finish_request_ok(&mut self, stream: StreamId, largest: Option<Location>) {
         self.write(
             stream,
             RequestStreamMessage::RequestOk(RequestOkMessage {
@@ -822,11 +853,245 @@ async fn late_reset_of_an_older_group_preserves_a_newer_recovery_boundary() {
     );
 }
 
+const VIDEO_CATALOG: &[u8] = br#"{"version":"draft-02","tracks":[
+    {"name":"video","isLive":true,"packaging":"loc","codec":"vp8","role":"video",
+     "framerate":30,"bitrate":600000}]}"#;
+
+fn catalog_record(group: u64, payload: Bytes) -> FetchObjectRecord {
+    FetchObjectRecord::Object {
+        group_id: GroupId(group),
+        object_id: ObjectId(0),
+        subgroup_id: Some(SubgroupId(0)),
+        publisher_priority: PublisherPriority(0),
+        properties: Vec::new(),
+        payload,
+    }
+}
+
+#[tokio::test]
+async fn latest_group_waits_for_catalog_fin_then_pins_the_status_snapshot() {
+    let mut link = QuicLink::before_setup_mode(latest_group("video")).await;
+    link.complete_setup();
+    let (control, RequestStreamMessage::Subscribe(sub)) = link.take_request() else {
+        panic!("expected catalog SUBSCRIBE");
+    };
+    assert!(link.peer.streams().accept(Dir::Bi).is_none());
+    link.write(
+        control,
+        RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
+            track_alias: TrackAlias(1),
+            parameters: vec![MessageParameter::LargestObject(Location::ZERO)],
+            track_properties: vec![],
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    );
+    link.exchange();
+    let fill = link.open_fill(sub.request_id);
+    link.write(
+        fill,
+        fetch_records(&[catalog_record(0, Bytes::from_static(VIDEO_CATALOG))]),
+    );
+    link.exchange();
+    assert!(link.client.ingest.catalog().is_some());
+    assert!(link.client.pending_setup().is_some());
+    assert!(link.peer.streams().accept(Dir::Bi).is_none());
+    link.peer.send_stream(fill).finish().unwrap();
+    link.exchange();
+
+    let (status, status_id) = link.take_status("video");
+    // A newer catalog and an unrelated status cannot issue another query or FETCH.
+    link.send_catalog_snapshot(GroupId(1), Bytes::from_static(VIDEO_CATALOG));
+    link.client
+        .accept_fetch_status(sub.request_id, Some(Location::ZERO));
+    link.client.drive(link.now);
+    link.exchange();
+    assert!(link.peer.streams().accept(Dir::Bi).is_none());
+    let at = |n| Location {
+        group: GroupId(73),
+        object: ObjectId(n),
+    };
+    link.finish_request_ok(status, Some(at(2)));
+    let (stream, RequestStreamMessage::Fetch(fetch)) = link.take_request() else {
+        panic!("expected FETCH");
+    };
+    assert_ne!(fetch.request_id, status_id);
+    assert_eq!(
+        fetch.filter(),
+        LocationFilter::AbsoluteRange {
+            start: at(0),
+            end: at(2)
+        }
+    );
+    assert_eq!(fetch.group_order(), GroupOrder::Descending);
+    assert!(link.client.pending_setup().is_some());
+    let _ = link.client.poll_events();
+
+    // The group aged out between requests. Retain the raw suffix without
+    // decoding it, even when the FETCH stream beats its own REQUEST_OK.
+    let data = link.open_fill(fetch.request_id);
+    let records = [
+        FetchObjectRecord::EndOfRange {
+            kind: FetchRangeKind::Gone,
+            end: at(1),
+        },
+        video_record(73, 2, make_synthetic_vp8_keyframe()),
+    ];
+    link.write(data, fetch_records(&records));
+    link.peer.send_stream(data).finish().unwrap();
+    link.exchange();
+    assert!(link.client.poll_events().is_empty());
+    link.finish_request_ok(stream, None);
+    let events = link.client.poll_events();
+    let [MoqClientEngineEvent::FetchCompleted(batch)] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(batch.objects.len(), records.len());
+    assert_eq!(batch.objects[1].record, records[1]);
+    assert!(matches!(
+        batch.decode_result.as_ref().map_err(Arc::as_ref),
+        Err(ObjectFailure::IncompleteRange {
+            kind: FetchRangeKind::Gone,
+            group: 73,
+            object: 1
+        })
+    ));
+    assert!(
+        !batch
+            .frame_prefix
+            .iter()
+            .any(|item| item.frame.is_video_key_frame())
+    );
+    assert!(link.client.pending_setup().is_none());
+}
+
+#[tokio::test]
+async fn latest_catalog_only_decodes_the_history_stream() {
+    let mut link = QuicLink::before_setup_mode(latest_group("catalog")).await;
+    link.complete_setup();
+    let (control, RequestStreamMessage::Subscribe(sub)) = link.take_request() else {
+        panic!("expected catalog SUBSCRIBE");
+    };
+    assert!(sub.paused() && sub.fill_parameters().is_none());
+    assert!(link.peer.streams().accept(Dir::Bi).is_none());
+    link.write(
+        control,
+        RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
+            track_alias: TrackAlias(1),
+            parameters: vec![MessageParameter::LargestObject(Location::ZERO)],
+            track_properties: vec![],
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    );
+    link.exchange();
+    let (status, _) = link.take_status("catalog");
+    // A subscription object cannot poison the decoder or advance its cursor.
+    link.send_catalog_snapshot(GroupId(90), Bytes::from_static(b"not a catalog"));
+    assert!(link.client.ingest.catalog().is_none());
+    let end = Location {
+        group: GroupId(37),
+        object: ObjectId(0),
+    };
+    link.finish_request_ok(status, Some(end));
+    let (stream, RequestStreamMessage::Fetch(fetch)) = link.take_request() else {
+        panic!("expected catalog FETCH");
+    };
+    assert_eq!(
+        fetch.filter(),
+        LocationFilter::AbsoluteRange { start: end, end }
+    );
+    link.finish_request_ok(stream, Some(end));
+    let data = link.open_fill(fetch.request_id);
+    let record = catalog_record(37, Bytes::from_static(VIDEO_CATALOG));
+    link.write(data, fetch_records(std::slice::from_ref(&record)));
+    link.peer.send_stream(data).finish().unwrap();
+    link.exchange();
+    let events = link.client.poll_events();
+    let [
+        MoqClientEngineEvent::SetupCompleted { .. },
+        MoqClientEngineEvent::FetchCompleted(batch),
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(batch.objects.len(), 1);
+    assert_eq!(batch.objects[0].record, record);
+    assert_eq!(link.client.ingest.last_catalog_location(), Some(end));
+    assert!(batch.frame_prefix.is_empty() && batch.decode_result.is_ok());
+}
+
+#[tokio::test]
+async fn empty_or_rejected_status_stops_before_fetch_and_preserves_the_cause() {
+    for rejected in [false, true] {
+        let mut link = QuicLink::with_video_catalog_mode(latest_group("video"), vec![]).await;
+        let (status, id) = link.take_status("video");
+        let _ = link.client.poll_events();
+        if rejected {
+            link.write(
+                status,
+                RequestStreamMessage::RequestError(RequestErrorMessage {
+                    error_code: RequestErrorCode::ExcessiveLoad,
+                    retry_interval_ms: Some(1234),
+                    reason_phrase: "private reason".into(),
+                    details: vec![],
+                })
+                .encode_to_bytes()
+                .unwrap(),
+            );
+            link.peer.send_stream(status).finish().unwrap();
+            link.exchange();
+            assert!(matches!(link.client.poll_events().as_slice(), [
+                MoqClientEngineEvent::RequestRejected { request_id, code: RequestErrorCode::ExcessiveLoad, retry_after: Some(delay) }
+            ] if *request_id == id && *delay == Duration::from_millis(1234)));
+        } else {
+            link.finish_request_ok(status, None);
+            assert!(matches!(link.client.poll_events().as_slice(), [
+                MoqClientEngineEvent::ObjectRejected { error, .. }
+            ] if matches!(error.as_ref(), ObjectFailure::NoLargestObject)));
+        }
+        assert!(!link.client.fetches.pending());
+        assert!(link.client.pending_setup().is_none());
+        assert!(link.peer.streams().accept(Dir::Bi).is_none());
+    }
+}
+
+#[tokio::test]
+async fn latest_group_bounds_catalog_and_status_waits_and_cancels_before_fetch() {
+    let mut missing = QuicLink::with_video_catalog_mode(latest_group("audio"), vec![]).await;
+    assert!(missing.peer.streams().accept(Dir::Bi).is_none());
+    assert!(missing.client.pending_setup().is_some());
+    missing.now += MoqtEngineConfig::default().setup_timeout;
+    missing.client.handle_timeout(missing.now);
+    assert_eq!(
+        missing.client.protocol_failure(),
+        Some("FETCH catalog timeout")
+    );
+    assert!(!missing.client.fetches.pending());
+
+    for cancelled in [false, true] {
+        let mut link = QuicLink::with_video_catalog_mode(latest_group("video"), vec![]).await;
+        let (status, _) = link.take_status("video");
+        if cancelled {
+            link.client.close(link.now, "cancelled");
+        } else {
+            link.now += MoqtEngineConfig::default().setup_timeout;
+            link.finish_request_ok(status, Some(Location::ZERO));
+            assert_eq!(
+                link.client.protocol_failure(),
+                Some("TRACK_STATUS response timeout")
+            );
+        }
+        assert!(!link.client.fetches.pending());
+        assert!(link.peer.streams().accept(Dir::Bi).is_none());
+    }
+}
+
 #[tokio::test]
 async fn fetch_data_fin_waits_for_fetch_ok() {
     let mut link = QuicLink::before_setup_mode(MoqSessionMode::PullFetch {
         track_name: "catalog".to_owned(),
-        filter: LocationFilter::None,
+        range: MoqFetchRange::Absolute(LocationFilter::None),
         group_order: GroupOrder::Ascending,
     })
     .await;
@@ -851,7 +1116,7 @@ async fn fetch_data_fin_waits_for_fetch_ok() {
             .any(|e| matches!(e, MoqClientEngineEvent::FetchCompleted(_)))
     );
 
-    link.accept_fetch(request, Some(Location::ZERO));
+    link.finish_request_ok(request, Some(Location::ZERO));
     let events = link.client.poll_events();
     assert!(
         matches!(events.as_slice(), [MoqClientEngineEvent::FetchCompleted(batch)] if batch.objects.is_empty()),
@@ -864,7 +1129,7 @@ async fn unbounded_fetch_cannot_finish_without_its_snapshot() {
     let mut link = QuicLink::with_video_catalog_mode(
         MoqSessionMode::PullFetch {
             track_name: "video".to_owned(),
-            filter: LocationFilter::None,
+            range: MoqFetchRange::Absolute(LocationFilter::None),
             group_order: GroupOrder::Ascending,
         },
         Vec::new(),
@@ -873,7 +1138,7 @@ async fn unbounded_fetch_cannot_finish_without_its_snapshot() {
     let request = link.peer.streams().accept(Dir::Bi).unwrap();
     let _ = link.received(request);
     let _ = link.client.poll_events();
-    link.accept_fetch(request, None);
+    link.finish_request_ok(request, None);
     let events = link.client.poll_events();
     assert!(
         events
@@ -894,13 +1159,13 @@ async fn standalone_fetch_keeps_raw_objects_and_stops_decoding_at_the_first_gap(
         let mut link = QuicLink::with_video_catalog_mode(
             MoqSessionMode::PullFetch {
                 track_name: "video".to_owned(),
-                filter: LocationFilter::AbsoluteRange {
+                range: MoqFetchRange::Absolute(LocationFilter::AbsoluteRange {
                     start: Location::ZERO,
                     end: Location {
                         group: GroupId(0),
                         object: ObjectId(2),
                     },
-                },
+                }),
                 group_order: GroupOrder::Ascending,
             },
             Vec::new(),
@@ -915,7 +1180,7 @@ async fn standalone_fetch_keeps_raw_objects_and_stops_decoding_at_the_first_gap(
         let id = req.request_id;
         let _ = link.client.poll_events();
         if !early {
-            link.accept_fetch(request, None);
+            link.finish_request_ok(request, None);
         }
         let stream = link.peer.streams().open(Dir::Uni).unwrap();
         link.write(
@@ -937,7 +1202,7 @@ async fn standalone_fetch_keeps_raw_objects_and_stops_decoding_at_the_first_gap(
         link.exchange();
         if early {
             assert!(link.client.poll_events().is_empty());
-            link.accept_fetch(request, None);
+            link.finish_request_ok(request, None);
         }
         let events = link.client.poll_events();
         let [MoqClientEngineEvent::FetchCompleted(batch)] = events.as_slice() else {
@@ -983,7 +1248,7 @@ async fn history_range_indicators_retain_the_raw_suffix_and_report_the_first_los
     let mut link = QuicLink::with_video_catalog_mode(
         MoqSessionMode::PullFetch {
             track_name: "video".to_owned(),
-            filter: LocationFilter::None,
+            range: MoqFetchRange::Absolute(LocationFilter::None),
             group_order: GroupOrder::Ascending,
         },
         Vec::new(),
@@ -1000,7 +1265,7 @@ async fn history_range_indicators_retain_the_raw_suffix_and_report_the_first_los
         group: GroupId(0),
         object: ObjectId(n),
     };
-    link.accept_fetch(request, Some(loc(3)));
+    link.finish_request_ok(request, Some(loc(3)));
     let stream = link.open_fill(req.request_id);
     let records = [
         video_record(0, 0, make_synthetic_vp8_keyframe()),
@@ -1367,7 +1632,7 @@ async fn push_and_pull_fetch_remain_in_pending_setup_until_initial_admission() {
     {
         let mut link = QuicLink::before_setup_mode(MoqSessionMode::PullFetch {
             track_name: "video".to_owned(),
-            filter: LocationFilter::None,
+            range: MoqFetchRange::Absolute(LocationFilter::None),
             group_order: GroupOrder::Ascending,
         })
         .await;
@@ -1389,7 +1654,7 @@ async fn push_and_pull_fetch_remain_in_pending_setup_until_initial_admission() {
         };
 
         assert_ne!(cat_id, fetch_id);
-        link.accept_fetch(fetch_bi, Some(Location::ZERO));
+        link.finish_request_ok(fetch_bi, Some(Location::ZERO));
         assert!(
             link.client.pending_setup().is_some(),
             "PullFetch needing catalog must wait for catalog SUBSCRIBE_OK"
@@ -1757,14 +2022,7 @@ async fn catalog_fill_is_projected_and_namespace_scoped_credentials_never_follow
          "role":"video","framerate":30,"bitrate":600000,"authInfo":{"cat":"PRIVATE_CATALOG"},
          "connectionURI":"moqt://PRIVATE_CATALOG"}]}"#,
     );
-    let object = FetchObjectRecord::Object {
-        group_id: GroupId(0),
-        object_id: ObjectId(0),
-        subgroup_id: Some(SubgroupId(0)),
-        publisher_priority: PublisherPriority(0),
-        properties: Vec::new(),
-        payload: raw.clone(),
-    };
+    let object = catalog_record(0, raw.clone());
     link.write(fill, fetch_records(&[object]));
     link.peer.send_stream(fill).finish().unwrap();
     link.exchange();

@@ -601,22 +601,22 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
 #[test]
 fn history_preflight_checks_the_combined_name_budget_and_absolute_filter() {
     let ns = TrackNamespace::from_yams_stream("live", "video");
-    let validate = |track_name: &str, filter| {
+    let validate = |track_name: &str, range| {
         MoqSessionMode::PullFetch {
             track_name: track_name.to_owned(),
-            filter,
+            range,
             group_order: GroupOrder::Ascending,
         }
         .validate(&ns, None)
     };
     let oversized = "v".repeat(TrackNamespace::MAX_NAME_BYTES as usize);
     assert!(matches!(
-        validate(&oversized, LocationFilter::None),
+        validate(&oversized, MoqFetchRange::LatestGroup),
         Err(MoqClientError::Format(
             MoqFormatError::FieldLengthExceeded { .. }
         ))
     ));
-    assert!(validate("", LocationFilter::None).is_err());
+    assert!(validate("", MoqFetchRange::Absolute(LocationFilter::None)).is_err());
     for filter in [
         LocationFilter::NextObject,
         LocationFilter::RelativeStart { groups: 1 },
@@ -629,17 +629,17 @@ fn history_preflight_checks_the_combined_name_budget_and_absolute_filter() {
         },
     ] {
         assert!(matches!(
-            validate("video", filter),
+            validate("video", MoqFetchRange::Absolute(filter)),
             Err(MoqClientError::Format(MoqFormatError::InvalidFilter))
         ));
     }
     assert!(
         validate(
             "video",
-            LocationFilter::AbsoluteRange {
+            MoqFetchRange::Absolute(LocationFilter::AbsoluteRange {
                 start: Location::ZERO,
                 end: Location::ZERO
-            }
+            })
         )
         .is_ok()
     );
@@ -747,7 +747,7 @@ async fn oversized_request_token_keeps_the_encoding_error() {
             "FETCH",
             MoqSessionMode::PullFetch {
                 track_name: FullTrackName::CATALOG_TRACK_NAME.into(),
-                filter: LocationFilter::None,
+                range: MoqFetchRange::Absolute(LocationFilter::None),
                 group_order: GroupOrder::Ascending,
             },
         ),

@@ -900,7 +900,7 @@ async fn run_moq_fetch_case(
         moq_underlay: MoqUnderlayChoice::Webtransport,
         moq: MoqPullPlan::Standalone {
             track: moq_formats::primitives::FullTrackName::VIDEO_TRACK_NAME.into(),
-            filter: moq_formats::transport::params::LocationFilter::None,
+            range: moq_client::engine::MoqFetchRange::LatestGroup,
             order: moq_formats::transport::params::GroupOrder::Ascending,
         },
         ordered: false,

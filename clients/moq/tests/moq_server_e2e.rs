@@ -9,7 +9,7 @@
 //! 2. `MoqPublishMode::PublishNamespace` (`PUBLISH_NAMESPACE` -> server-initiated odd-`RequestId`
 //!    `SUBSCRIBE`s) + unreliable `OBJECT_DATAGRAM` audio delivery (`subgroup_id == None`) +
 //!    subscriber `ClientControl::RequestKeyFrame` (`REQUEST_UPDATE` `NewGroupRequest`).
-//! 3. Standalone historical GOP range `MoqClient::fetch` (`FETCH` -> `FETCH_OK` -> `FETCH_HEADER`)
+//! 3. Absolute and latest-group history (`TRACK_STATUS`, `FETCH`, `REQUEST_OK` and `FETCH_HEADER`)
 //!    and MOQT `AuthToken` authentication (`RequestErrorCode::Unauthorized` rejection
 //!    without token for both `PUBLISH` and `FETCH`, success with `AuthToken::UseValue`).
 
@@ -758,6 +758,235 @@ impl Authenticator for StaticMoqAuth {
             }
         })
     }
+}
+
+fn assert_latest_group_wire(
+    tap: &MemoryTap,
+    name: &str,
+    credential: &AuthToken,
+) -> moq_formats::primitives::Location {
+    use moq_formats::{
+        primitives::{Location, ObjectId},
+        transport::{messages::RequestStreamMessage as Message, params::MessageParameter},
+    };
+
+    let events = tap.snapshot();
+    let controls: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, event))| {
+            let TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                direction,
+                stream_id,
+                msg_kind,
+                raw_bytes,
+            }) = event
+            else {
+                return None;
+            };
+            if *msg_kind == "SETUP" {
+                return None;
+            }
+            let message = Message::decode_exact(raw_bytes.clone()).unwrap();
+            assert_eq!(message.message_name(), *msg_kind);
+            Some((index, *direction, *stream_id, message))
+        })
+        .collect();
+    let [
+        (_, TapDir::Tx, sub_stream, Message::Subscribe(sub)),
+        (_, TapDir::Rx, sub_reply, Message::SubscribeOk(_)),
+        (status_index, TapDir::Tx, status_stream, Message::TrackStatus(status)),
+        (_, TapDir::Rx, status_reply, Message::RequestOk(snapshot)),
+        (fetch_index, TapDir::Tx, fetch_stream, Message::Fetch(fetch)),
+        (_, TapDir::Rx, fetch_reply, Message::RequestOk(_)),
+    ] = controls.as_slice()
+    else {
+        panic!(
+            "unexpected request sequence: {:?}",
+            controls
+                .iter()
+                .map(|(_, d, id, m)| (d, id, m.message_name()))
+                .collect::<Vec<_>>()
+        );
+    };
+    assert_eq!(
+        (sub_stream, status_stream, fetch_stream),
+        (sub_reply, status_reply, fetch_reply)
+    );
+    assert!(sub.request_id != status.request_id && status.request_id != fetch.request_id);
+    assert_eq!(sub.track.name_str(), Some("catalog"));
+    assert_eq!(sub.track.namespace, status.track.namespace);
+    assert_eq!(status.track.name_str(), Some(name));
+    assert_eq!(status.track, fetch.track);
+    assert_eq!(sub.filter(), LocationFilter::NextObject);
+    assert_eq!(sub.fill_parameters().is_none(), name == "catalog");
+    for params in [&sub.parameters, &status.parameters, &fetch.parameters] {
+        assert!(params.iter().any(
+            |p| matches!(p, MessageParameter::AuthorizationToken(token) if token == credential)
+        ));
+    }
+    let catalog_index = events
+        .iter()
+        .position(|(_, event)| {
+            matches!(
+                event,
+                TapEvent::Signaling(TapSignalingEvent::MsfCatalog {
+                    direction: TapDir::Rx,
+                    ..
+                })
+            )
+        })
+        .expect("decoded MSF catalog");
+    if name == "catalog" {
+        assert!(catalog_index > *fetch_index);
+    } else {
+        assert!(catalog_index < *status_index);
+    }
+    let end = snapshot.largest_object().unwrap();
+    assert!(end.group.0 > 0);
+    let start = Location {
+        group: end.group,
+        object: ObjectId(0),
+    };
+    assert_eq!(fetch.filter(), LocationFilter::AbsoluteRange { start, end });
+    assert!(
+        events
+            .iter()
+            .any(|(_, event)| matches!(event, TapEvent::TransportUnit {
+        direction: TapDir::Rx,
+        kind: TapTransportKind::MoqObject {
+            request_id, track_alias: None, group_id, object_id, ..
+        }, payload, ..
+    } if *request_id == fetch.request_id.0 && *group_id == end.group.0 && *object_id == end.object.0
+        && payload.is_empty() == (name == "catalog")))
+    );
+    end
+}
+
+#[tokio::test]
+async fn latest_group_fetch_pins_a_cold_timeline_on_both_transports() {
+    use moq_client::{engine::MoqFetchRange, url::MoqTargetUrl};
+    use moq_formats::transport::data_streams::FetchObjectRecord;
+
+    let token = b"\xfflatest-group";
+    let env = TestMoqEnv::start(Some(AdmissionService::new(
+        Arc::new(StaticMoqAuth {
+            expected_token: token,
+        }),
+        Arc::new(server_utils::auth::RequireIdentity),
+    )))
+    .await;
+    let credential = AuthToken::UseValue {
+        token_type: 37,
+        token_value: Bytes::from_static(token),
+    };
+    let mut config = MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
+    config.auth = Some(credential.clone());
+    for (stream, name, webtransport) in [
+        ("raw_video", "video", false),
+        ("wt_video", "video", true),
+        ("raw_catalog", "catalog", false),
+        ("wt_catalog", "catalog", true),
+    ] {
+        // Each source has cached media but no existing MoQ reader or object clock.
+        let publication = env
+            .center
+            .publish(PublishRequest::new(
+                PublishProtocol::MoQ,
+                StreamIdentifier::new("live".into(), stream.into()).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let (cfg, make_video) = build_video_generator(VideoCodecCommon::AVC);
+        publication
+            .send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(cfg),
+                layer_id: None,
+            })
+            .await
+            .unwrap();
+        // Configuration readiness alone does not establish that the first
+        // sample has reached the center. Release this observer before dialing.
+        let mut observer = env
+            .center
+            .subscribe(SubscribeRequest::same_publication(
+                PlayProtocol::MoQ,
+                publication.key().clone(),
+                PlaybackOptions::default(),
+            ))
+            .await
+            .unwrap();
+        publication.send(make_video(0)).await.unwrap();
+        timeout(Duration::from_secs(4), async {
+            while !observer.recv().await.unwrap().unwrap().is_video_key_frame() {}
+        })
+        .await
+        .expect("center did not commit the keyframe");
+        observer.close().await.unwrap();
+
+        let url = if webtransport {
+            env.webtransport_url("live", stream)
+        } else {
+            env.raw_quic_url("live", stream)
+        };
+        let tap = MemoryTap::new();
+        let client = MoqClient::new(config.clone()).with_tap(tap.clone());
+        let batch = timeout(
+            Duration::from_secs(4),
+            client.fetch_target(
+                MoqTargetUrl::parse(&url).unwrap(),
+                name,
+                MoqFetchRange::LatestGroup,
+                GroupOrder::Ascending,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{stream}: latest group timed out"))
+        .unwrap_or_else(|error| panic!("{stream}: latest group failed: {error:?}"));
+        assert!(batch.decode_result.is_ok(), "{:?}", batch.decode_result);
+        let end = assert_latest_group_wire(&tap, name, &credential);
+        assert!(batch.bytes_received > 0 && batch.bytes_sent > 0);
+        assert!(
+            batch
+                .objects
+                .iter()
+                .all(|item| item.track_name.name_str() == Some(name))
+        );
+        let mut objects = batch.objects.iter().filter_map(|item| match &item.record {
+            FetchObjectRecord::Object {
+                group_id,
+                object_id,
+                payload,
+                ..
+            } => Some((*group_id, *object_id, payload)),
+            _ => None,
+        });
+        let (group, object, payload) = objects.next().expect("a retained snapshot or keyframe");
+        assert_eq!((group, object), (end.group, end.object));
+        assert!(objects.next().is_none());
+        if name == "catalog" {
+            assert!(batch.frame_prefix.is_empty());
+            moq_formats::msf::MsfCatalogDocument::from_json_slice(payload).unwrap();
+        } else {
+            assert!(
+                batch
+                    .frame_prefix
+                    .iter()
+                    .any(|item| matches!(item.frame, MediaFrame::VideoConfig { .. }))
+            );
+            assert_eq!(
+                batch
+                    .frame_prefix
+                    .iter()
+                    .filter(|item| item.frame.is_video_key_frame())
+                    .count(),
+                1
+            );
+        }
+        publication.close().await.unwrap();
+    }
+    env.tasks.shutdown().await;
 }
 
 #[tokio::test]
