@@ -717,8 +717,12 @@ impl RistSessionEngine {
         Ok(actions)
     }
 
+    pub fn idle_deadline(&self) -> Instant {
+        self.last_recv_at + self.cfg.idle_timeout
+    }
+
     pub fn next_deadline(&self, now: Instant) -> Instant {
-        let idle = self.last_recv_at + self.cfg.idle_timeout;
+        let idle = self.idle_deadline();
         let rtcp = self.last_rtcp_at + DEFAULT_RTCP_INTERVAL;
         let mut d = idle.min(rtcp);
         if self.media_ssrc.is_some() && self.loss_detector.missing_count() > 0 {

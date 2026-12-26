@@ -17,7 +17,7 @@ rist-formats = { workspace = true }
 rist-proto = { workspace = true }
 rtp-formats = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-server-utils = { workspace = true }
+server-utils = { workspace = true, features = ["playback", "live-ingress"] }
 stream-center = { workspace = true }
 stream-types = { workspace = true }
 thiserror = { workspace = true }

@@ -1053,6 +1053,12 @@ impl SrtSessionEngine {
     }
 
     fn on_handshake(&mut self, hs: HandshakeCif, now: Instant) -> SrtProtoResult<Vec<SrtAction>> {
+        if self.state == SrtState::Connected
+            && matches!(hs.handshake_type, HandshakeType::Rejection(_))
+        {
+            // A late handshake response cannot tear down an established data session.
+            return Ok(Vec::new());
+        }
         self.last_recv_at = now;
         if let HandshakeType::Rejection(reason) = hs.handshake_type {
             self.state = SrtState::Closed;
@@ -1441,9 +1447,14 @@ impl SrtSessionEngine {
         Ok(actions)
     }
 
+    /// Bound an ingress admission wait by the existing session lifetime.
+    pub fn idle_deadline(&self) -> Instant {
+        self.last_recv_at + self.cfg.idle_timeout
+    }
+
     /// Next wake-up deadline for event-loop timers.
     pub fn next_deadline(&self, now: Instant) -> Instant {
-        let idle = self.last_recv_at + self.cfg.idle_timeout;
+        let idle = self.idle_deadline();
         match self.state {
             SrtState::InductionSent | SrtState::ConclusionSent | SrtState::WaveAHandSent => {
                 (self.last_hs_sent_at + HS_RETRY_INTERVAL).min(idle)

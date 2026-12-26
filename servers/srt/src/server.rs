@@ -16,13 +16,14 @@ use server_utils::auth::{
     AdmissionService, AuthCredential, AuthProtocol, PlayIntent, PublishIntent, RequestMeta,
     authorize,
 };
+use server_utils::playback::Playback;
 use srt_formats::{
     HandshakeCif, HandshakeType, SeqNumber, SrtControlCif, SrtPacket, SrtRejectReason, SrtStreamId,
     SrtStreamMode,
 };
 use srt_proto::{SrtSessionConfig, SrtSessionEngine, SynCookieGenerator, csprng_socket_id};
 use stream_center::{
-    events::{PublishRequest, SubscribeRequest},
+    events::PublishRequest,
     stream_center::StreamCenterHandle,
     stream_source::{PlayProtocol, PublishProtocol},
 };
@@ -40,7 +41,7 @@ use crate::{
     config::SrtServerConfig,
     errors::SrtServerResult,
     obs::{record_handshake, record_queue_drop},
-    session::{PreparedMediaResource, run_session, send_srt_packet},
+    session::{PreparedMediaResource, encode_srt_packet, run_session, send_srt_packet},
 };
 
 const SESSION_CHANNEL_CAPACITY: usize = 2048;
@@ -48,12 +49,59 @@ const MAX_PENDING_PER_IP: usize = 8;
 
 type SessionEntry = (SocketAddr, mpsc::Sender<(Instant, SrtPacket)>);
 
+type HandshakeKey = (SocketAddr, u32);
+
+enum HandshakeState {
+    Pending,
+    Established {
+        local_socket_id: u32,
+        cookie: u32,
+        initial_sequence: u32,
+        response: Bytes,
+    },
+}
+
+enum Conclusion {
+    New,
+    Ignore,
+    Replay(Bytes),
+}
+
 #[derive(Default)]
 struct SessionRegistry {
     sessions: HashMap<u32, SessionEntry>,
     reserved_ids: HashSet<u32>,
-    pending: HashSet<(SocketAddr, u32)>,
+    handshakes: HashMap<HandshakeKey, HandshakeState>,
     pending_by_ip: HashMap<IpAddr, usize>,
+}
+
+impl SessionRegistry {
+    fn conclusion(&self, key: HandshakeKey, cookie: u32, initial_sequence: u32) -> Conclusion {
+        match self.handshakes.get(&key) {
+            None => Conclusion::New,
+            Some(HandshakeState::Established {
+                cookie: expected,
+                initial_sequence: initial,
+                response,
+                ..
+            }) if cookie == *expected && initial_sequence == *initial => {
+                Conclusion::Replay(response.clone())
+            }
+            // An admission already in progress owns this key. A conflicting offer
+            // must neither replace the running session nor receive its response.
+            Some(_) => Conclusion::Ignore,
+        }
+    }
+
+    fn release_pending(&mut self, key: HandshakeKey, local_socket_id: u32) {
+        self.reserved_ids.remove(&local_socket_id);
+        if let Some(count) = self.pending_by_ip.get_mut(&key.0.ip()) {
+            *count -= 1;
+            if *count == 0 {
+                self.pending_by_ip.remove(&key.0.ip());
+            }
+        }
+    }
 }
 
 type SharedRegistry = Arc<Mutex<SessionRegistry>>;
@@ -95,38 +143,63 @@ fn allocate_socket_id(reg: &mut SessionRegistry, listener_socket_id: u32) -> Opt
 
 struct PendingGuard {
     registry: SharedRegistry,
-    key: (SocketAddr, u32),
+    key: HandshakeKey,
     local_socket_id: u32,
-    ip: IpAddr,
-    active: bool,
+}
+
+impl PendingGuard {
+    fn establish(
+        self,
+        cookie: u32,
+        initial_sequence: u32,
+        response: Bytes,
+        tx: mpsc::Sender<(Instant, SrtPacket)>,
+    ) -> SessionDropGuard {
+        let id = self.local_socket_id;
+        let mut reg = lock_registry(&self.registry);
+        reg.release_pending(self.key, id);
+        reg.handshakes.insert(
+            self.key,
+            HandshakeState::Established {
+                local_socket_id: id,
+                cookie,
+                initial_sequence,
+                response,
+            },
+        );
+        reg.sessions.insert(id, (self.key.0, tx));
+        SessionDropGuard {
+            id,
+            key: self.key,
+            registry: self.registry.clone(),
+        }
+    }
 }
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
         let mut reg = lock_registry(&self.registry);
-        reg.pending.remove(&self.key);
-        reg.reserved_ids.remove(&self.local_socket_id);
-        if let Some(count) = reg.pending_by_ip.get_mut(&self.ip) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                reg.pending_by_ip.remove(&self.ip);
-            }
+        if matches!(reg.handshakes.get(&self.key), Some(HandshakeState::Pending)) {
+            reg.handshakes.remove(&self.key);
+            reg.release_pending(self.key, self.local_socket_id);
         }
     }
 }
 
 struct SessionDropGuard {
     id: u32,
+    key: HandshakeKey,
     registry: SharedRegistry,
 }
 
 impl Drop for SessionDropGuard {
     fn drop(&mut self) {
         let mut reg = lock_registry(&self.registry);
-        reg.sessions.remove(&self.id);
+        if matches!(reg.handshakes.get(&self.key), Some(HandshakeState::Established { local_socket_id, .. }) if *local_socket_id == self.id)
+        {
+            reg.handshakes.remove(&self.key);
+            reg.sessions.remove(&self.id);
+        }
     }
 }
 
@@ -135,6 +208,7 @@ pub struct PreparedSrtServer {
     socket: Arc<UdpSocket>,
     local_addr: SocketAddr,
     center: StreamCenterHandle,
+    playback: Playback,
     admission: AdmissionService,
     obs_hub: Option<ObservabilityHub>,
 }
@@ -156,9 +230,15 @@ impl PreparedSrtServer {
             socket: Arc::new(socket),
             local_addr,
             center,
+            playback: Playback::default(),
             admission,
             obs_hub,
         })
+    }
+
+    pub fn with_playback(mut self, playback: Playback) -> Self {
+        self.playback = playback;
+        self
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -291,6 +371,24 @@ impl PreparedSrtServer {
                                 }
                                 continue;
                             }
+                            // Check before either semaphore. The running session may
+                            // own the last permit and its first answer may have been lost.
+                            let key = (peer_addr, hs.srt_socket_id);
+                            let disposition = lock_registry(&registry)
+                                .conclusion(key, hs.syn_cookie, hs.initial_packet_seq);
+                            match disposition {
+                                Conclusion::New => {}
+                                Conclusion::Ignore => continue,
+                                Conclusion::Replay(response) => {
+                                    if let Err(err) = self.socket.send_to(&response, peer_addr).await
+                                        && let Some(count) = send_failures.record()
+                                    {
+                                        tracing::debug!(operation = "srt.conclusion_replay", count,
+                                            kind = ?err.kind(), "failed to repeat the SRT handshake response");
+                                    }
+                                    continue;
+                                }
+                            }
                             let Ok(session_permit) = session_sem.clone().try_acquire_owned()
                             else {
                                 record_handshake("backlog");
@@ -336,17 +434,16 @@ impl PreparedSrtServer {
                                 }
                                 continue;
                             };
-                            let key = (peer_addr, hs.srt_socket_id);
                             let local_socket_id = {
                                 let mut reg = lock_registry(&registry);
                                 let ip_pending =
                                     reg.pending_by_ip.get(&peer_addr.ip()).copied().unwrap_or(0);
-                                if ip_pending >= MAX_PENDING_PER_IP || reg.pending.contains(&key) {
+                                if ip_pending >= MAX_PENDING_PER_IP || reg.handshakes.contains_key(&key) {
                                     None
                                 } else if let Some(sid) =
                                     allocate_socket_id(&mut reg, listener_socket_id)
                                 {
-                                    reg.pending.insert(key);
+                                    reg.handshakes.insert(key, HandshakeState::Pending);
                                     *reg.pending_by_ip.entry(peer_addr.ip()).or_insert(0) += 1;
                                     Some(sid)
                                 } else {
@@ -362,16 +459,14 @@ impl PreparedSrtServer {
                             let local_ip = self.local_addr.ip();
                             let config = self.config.clone();
                             let center = self.center.clone();
+                            let playback = self.playback.clone();
                             let admission = self.admission.clone();
                             let obs_hub = self.obs_hub.clone();
-                            let registry = registry.clone();
                             let cancel = cancel.clone();
                             let pending_guard = PendingGuard {
                                 registry: registry.clone(),
                                 key,
                                 local_socket_id,
-                                ip: peer_addr.ip(),
-                                active: true,
                             };
                             join_set.spawn(async move {
                                 let res = handle_conclusion(
@@ -384,7 +479,7 @@ impl PreparedSrtServer {
                                     center,
                                     admission,
                                     obs_hub,
-                                    registry,
+                                    playback,
                                     pending_guard,
                                     session_permit,
                                     hs_permit,
@@ -434,8 +529,8 @@ async fn handle_conclusion(
     center: StreamCenterHandle,
     admission: AdmissionService,
     obs_hub: Option<ObservabilityHub>,
-    registry: SharedRegistry,
-    mut pending_guard: PendingGuard,
+    playback: Playback,
+    pending_guard: PendingGuard,
     session_permit: OwnedSemaphorePermit,
     hs_permit: OwnedSemaphorePermit,
     cancel: CancellationToken,
@@ -523,7 +618,9 @@ async fn handle_conclusion(
     engine_cfg.latency_ms = config.latency_ms;
     engine_cfg.idle_timeout = config.idle_timeout;
     engine_cfg.tlpktdrop = config.tlpktdrop;
-    let initial_seq = SeqNumber::from_masked(hs.initial_packet_seq);
+    let cookie = hs.syn_cookie;
+    let initial_sequence = hs.initial_packet_seq;
+    let initial_seq = SeqNumber::from_masked(initial_sequence);
 
     // Validate HaiCrypt passphrase and KMREQ parameters BEFORE touching StreamCenter.
     let (engine, initial_actions) = tokio::task::spawn_blocking(move || {
@@ -536,13 +633,29 @@ async fn handle_conclusion(
     .await
     .map_err(|_| SrtRejectReason::System)??;
 
+    let response = initial_actions
+        .iter()
+        .find_map(|action| match action {
+            srt_proto::SrtAction::SendPacket(packet) => Some(encode_srt_packet(packet)),
+            _ => None,
+        })
+        .ok_or(SrtRejectReason::System)?
+        .map_err(|_| SrtRejectReason::System)?;
+
     // Acquire StreamCenter resource only after authentication and crypto negotiation succeed.
     let (resource, stream_key) = match authorized {
         AuthorizedAction::Publish { stream, grant } => {
             let stream_key = stream.to_string();
             let mut req = PublishRequest::new(PublishProtocol::SRT, stream);
             req.endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_addr));
-            let publication = match center.publish(req).await {
+            req.attributes = grant.attributes.clone();
+            let published = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(SrtRejectReason::Close),
+                _ = grant.expired() => return Err(SrtRejectReason::Peer),
+                published = center.publish(req) => published,
+            };
+            let publication = match published {
                 Ok(p) => p,
                 Err(err) => {
                     if tracing::enabled!(tracing::Level::WARN) {
@@ -570,9 +683,14 @@ async fn handle_conclusion(
             grant,
         } => {
             let stream_key = stream.to_string();
-            let mut req = SubscribeRequest::current(PlayProtocol::SRT, stream, options);
-            req.endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_addr));
-            let subscription = match center.subscribe(req).await {
+            let endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_addr));
+            let subscribed = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(SrtRejectReason::Close),
+                _ = grant.expired() => return Err(SrtRejectReason::Peer),
+                subscribed = playback.subscribe(&center, PlayProtocol::SRT, PlayIntent {stream, options}, endpoint, grant.attributes.clone()) => subscribed,
+            };
+            let subscription = match subscribed {
                 Ok(s) => s,
                 Err(err) => {
                     if tracing::enabled!(tracing::Level::WARN) {
@@ -624,28 +742,19 @@ async fn handle_conclusion(
             )
         }
     };
+    let grant = match &resource {
+        PreparedMediaResource::Publish { grant, .. }
+        | PreparedMediaResource::Play { grant, .. } => grant,
+    };
+    if cancel.is_cancelled() || grant.is_expired() {
+        resource.close(&session_id).await;
+        return Err(SrtRejectReason::Peer);
+    }
     record_handshake("established");
 
     let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
-    {
-        let mut reg = lock_registry(&registry);
-        reg.pending.remove(&pending_guard.key);
-        reg.reserved_ids.remove(&local_socket_id);
-        if let Some(count) = reg.pending_by_ip.get_mut(&pending_guard.ip) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                reg.pending_by_ip.remove(&pending_guard.ip);
-            }
-        }
-        pending_guard.active = false;
-        reg.sessions.insert(local_socket_id, (peer_addr, tx));
-    }
+    let _session_guard = pending_guard.establish(cookie, initial_sequence, response, tx);
     drop(hs_permit);
-
-    let _session_guard = SessionDropGuard {
-        id: local_socket_id,
-        registry: registry.clone(),
-    };
     let _session_permit = session_permit;
 
     run_session(
@@ -668,6 +777,38 @@ async fn handle_conclusion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_conclusion_owns_the_reservation_and_cached_response_until_session_drop() {
+        let key: HandshakeKey = ("127.0.0.1:4123".parse().unwrap(), 101);
+        let registry = SharedRegistry::default();
+        let mut reg = lock_registry(&registry);
+        reg.handshakes.insert(key, HandshakeState::Pending);
+        reg.reserved_ids.insert(202);
+        reg.pending_by_ip.insert(key.0.ip(), 1);
+        assert!(matches!(reg.conclusion(key, 7, 9), Conclusion::Ignore));
+        drop(reg);
+        let pending = PendingGuard {
+            registry: registry.clone(),
+            key,
+            local_socket_id: 202,
+        };
+        let (tx, _rx) = mpsc::channel(1);
+        let guard = pending.establish(7, 9, Bytes::from_static(b"response"), tx);
+        let reg = lock_registry(&registry);
+        assert!(reg.pending_by_ip.is_empty() && reg.reserved_ids.is_empty());
+        assert!(
+            matches!(reg.conclusion(key, 7, 9), Conclusion::Replay(bytes) if bytes.as_ref() == b"response")
+        );
+        assert!(matches!(reg.conclusion(key, 8, 9), Conclusion::Ignore));
+        assert!(matches!(reg.conclusion(key, 7, 10), Conclusion::Ignore));
+        assert_eq!(reg.sessions.len(), 1);
+        drop(reg);
+        drop(guard);
+        let reg = lock_registry(&registry);
+        assert!(reg.sessions.is_empty());
+        assert!(matches!(reg.conclusion(key, 7, 9), Conclusion::New));
+    }
 
     #[test]
     fn build_credential_fails_closed_on_partial_or_invalid_credentials() {
@@ -739,8 +880,6 @@ mod tests {
             registry: registry.clone(),
             key: (peer_addr, 101),
             local_socket_id: 202,
-            ip: local_ip,
-            active: true,
         };
         let config = SrtServerConfig {
             address: local_ip,
@@ -759,7 +898,7 @@ mod tests {
             handle,
             AdmissionService::local_development(),
             None,
-            registry,
+            Playback::default(),
             pending_guard,
             session_sem.try_acquire_owned().unwrap(),
             hs_sem.try_acquire_owned().unwrap(),

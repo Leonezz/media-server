@@ -12,6 +12,7 @@ crate-type = ["lib"]
 [features]
 default = ["tcp-server", "tls-server"]
 playback = ["dep:stream-center"]
+live-ingress = ["dep:stream-center", "dep:media-core", "dep:tracing", "dep:tokio-util", "tokio/macros"]
 tcp-server = ["tokio/net", "tokio/rt", "tokio/macros", "dep:tokio-util", "dep:tracing", "dep:libc"]
 tls-server = [
     "tcp-server",
@@ -29,6 +30,7 @@ tls-server = [
 
 [dependencies]
 yams-diagnostics = { workspace = true, features = ["macros"] }
+media-core = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 arc-swap = { workspace = true, optional = true }
 base64 = { workspace = true }

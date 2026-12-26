@@ -115,6 +115,77 @@ fn retry_moq(error: &MoqClientError) -> bool {
     }
 }
 
+fn retry_mpegts(error: &mpegts_client::MpegTsClientError) -> bool {
+    use mpegts_client::MpegTsClientError as Ts;
+    match error {
+        Ts::Io(e) => interrupted_transport(e),
+        Ts::ClientUtils(e) => transport(e),
+        Ts::ReadIdleTimeout(_) => true,
+        Ts::HttpStatus(status) => retry_status(*status),
+        Ts::Adapter(_)
+        | Ts::Format(_)
+        | Ts::Rtp(_)
+        | Ts::Bridge(_)
+        | Ts::InvalidUrl(_)
+        | Ts::InvalidConfig(_)
+        | Ts::InvalidDatagram(_) => false,
+    }
+}
+
+fn retry_srt_rejection(reason: srt_formats::SrtRejectReason) -> bool {
+    use srt_formats::SrtRejectReason as Reject;
+    match reason {
+        Reject::System | Reject::Resource | Reject::Backlog | Reject::Close | Reject::Timeout => {
+            true
+        }
+        Reject::Unknown
+        | Reject::Peer
+        | Reject::Rogue
+        | Reject::Ipe
+        | Reject::Version
+        | Reject::RdvCookie
+        | Reject::BadSecret
+        | Reject::Unsecure
+        | Reject::MessageApi
+        | Reject::Congestion
+        | Reject::Filter
+        | Reject::Group
+        | Reject::Crypto
+        | Reject::Custom(_) => false,
+    }
+}
+
+fn retry_srt_proto(error: &srt_proto::SrtProtoError) -> bool {
+    use srt_proto::SrtProtoError as Srt;
+    match error {
+        Srt::Closed | Srt::Timeout | Srt::BufferFull { .. } => true,
+        Srt::Rejected { reason } => retry_srt_rejection(*reason),
+        Srt::Format(_)
+        | Srt::Wire(_)
+        | Srt::InvalidUrl(_)
+        | Srt::InvalidPassphraseLength
+        | Srt::InvalidHandshake(_)
+        | Srt::InvalidSynCookie
+        | Srt::Crypto(_)
+        | Srt::BadSecret
+        | Srt::Unsecure
+        | Srt::PayloadTooLarge { .. } => false,
+    }
+}
+
+fn retry_rist_proto(error: &rist_proto::RistProtoError) -> bool {
+    use rist_proto::RistProtoError as Rist;
+    match error {
+        Rist::Closed | Rist::Timeout => true,
+        Rist::Format(_)
+        | Rist::Rtp(_)
+        | Rist::Wire(_)
+        | Rist::InvalidUrl(_)
+        | Rist::UnsupportedEncryption
+        | Rist::InvalidPacket(_) => false,
+    }
+}
+
 impl RelayError {
     pub(super) fn retryable(&self) -> bool {
         use HttpFlvClientError as Flv;
@@ -125,10 +196,21 @@ impl RelayError {
         use dash_client::errors::DashClientError as Dash;
         use hls_client::errors::HlsClientError as Hls;
         use httpfmp4_client::errors::HttpFmp4ClientError as Fmp4;
+        use rist_client::RistClientError as Rist;
+        use srt_client::SrtClientError as Srt;
         use webrtc_client::errors::WebRtcClientError as Rtc;
 
         match self {
             Self::Moq(error) => retry_moq(error),
+            Self::SrtProto(error) | Self::Srt(Srt::Proto(error)) => retry_srt_proto(error),
+            Self::RistProto(error) | Self::Rist(Rist::Proto(error)) => retry_rist_proto(error),
+            Self::Srt(Srt::Rejected { reason }) => retry_srt_rejection(*reason),
+            Self::Srt(Srt::MpegTsClient(error)) | Self::Rist(Rist::MpegTsClient(error)) => retry_mpegts(error),
+            Self::Srt(Srt::Io(error)) | Self::Rist(Rist::Io(error)) => interrupted_transport(error),
+            Self::Srt(Srt::Closed) | Self::Rist(Rist::Closed) => true,
+            Self::Srt(Srt::InvalidTarget(_) | Srt::MpegTsAdapter(_) | Srt::Format(_) | Srt::Wire(_))
+            | Self::Rist(Rist::InvalidTarget(_) | Rist::MpegTsAdapter(_) | Rist::Format(_) | Rist::Wire(_) | Rist::Rtp(_)) => false,
+            Self::Srt(Srt::ClientUtils(e)) | Self::Rist(Rist::ClientUtils(e)) => transport(e),
             Self::Rtmp(Rtmp::ClientUtils(e))
             | Self::Rtsp(Rtsp::ClientUtils(e))
             | Self::HttpFlv(Flv::ClientUtils(e))
@@ -201,7 +283,12 @@ impl RelayError {
             | Self::DrainTimeout(_) => true,
             // New failure modes require an explicit retry decision. In particular
             // never retry unconfirmed releases, denials or incompatible media.
-            _ => false,
+            Self::InvalidEndpoint | Self::UrlSyntax(_) | Self::LocalNameTooLong
+            | Self::UnsupportedProtocol | Self::InvalidOptions | Self::Policy(_)
+            | Self::InvalidMoqPins | Self::Rtmp(_) | Self::Rtsp(_) | Self::HttpFlv(_)
+            | Self::HttpFmp4(_) | Self::Hls(_) | Self::Dash(_) | Self::WebRtc(_)
+            | Self::Center(_) | Self::Ingress(PublishError::FrameTooLarge(_))
+            | Self::Close(_) | Self::CloseTimeout(_) | Self::Unconfirmed { .. } => false,
         }
     }
 }
@@ -211,6 +298,43 @@ mod tests {
     use rtmp_client::errors::{RtmpCommandStage, RtmpStatusCode};
 
     use super::*;
+
+    #[test]
+    fn srt_and_rist_retry_transport_loss_but_not_authentication_or_media_errors() {
+        use rist_client::RistClientError as Rist;
+        use rist_proto::RistProtoError;
+        use srt_client::SrtClientError as Srt;
+        use srt_formats::SrtRejectReason;
+        use srt_proto::SrtProtoError;
+        for err in [
+            RelayError::SrtProto(SrtProtoError::Timeout),
+            RelayError::Srt(Srt::Proto(SrtProtoError::Closed)),
+            RelayError::Srt(Srt::Rejected {
+                reason: SrtRejectReason::Backlog,
+            }),
+            RelayError::RistProto(RistProtoError::Timeout),
+            RelayError::Rist(Rist::Io(std::io::ErrorKind::ConnectionReset.into())),
+            RelayError::Rist(Rist::MpegTsClient(
+                mpegts_client::MpegTsClientError::ReadIdleTimeout(Duration::from_secs(1)),
+            )),
+        ] {
+            assert!(err.retryable(), "{err:?}");
+        }
+        for err in [
+            RelayError::Srt(Srt::Rejected {
+                reason: SrtRejectReason::BadSecret,
+            }),
+            RelayError::SrtProto(SrtProtoError::Unsecure),
+            RelayError::Srt(Srt::InvalidTarget("unsupported")),
+            RelayError::RistProto(RistProtoError::UnsupportedEncryption),
+            RelayError::Rist(Rist::Proto(RistProtoError::InvalidPacket("unsupported"))),
+            RelayError::Rist(Rist::MpegTsClient(
+                mpegts_client::MpegTsClientError::InvalidDatagram(1),
+            )),
+        ] {
+            assert!(!err.retryable(), "{err:?}");
+        }
+    }
 
     #[test]
     fn udp_and_tls_interruption_retain_the_io_cause_and_permanent_errors_stop() {

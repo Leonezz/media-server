@@ -642,14 +642,18 @@ impl Application {
             startup.spawn(
                 &mut app.protocols,
                 "SRT",
-                server.run_until(app.stop_protocols.clone()),
+                server
+                    .with_playback(playback.clone())
+                    .run_until(app.stop_protocols.clone()),
             );
         }
         if let Some(server) = rist {
             startup.spawn(
                 &mut app.protocols,
                 "RIST",
-                server.run_until(app.stop_protocols.clone()),
+                server
+                    .with_playback(playback.clone())
+                    .run_until(app.stop_protocols.clone()),
             );
         }
         if let Some(server) = webrtc {
