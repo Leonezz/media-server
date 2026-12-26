@@ -17,7 +17,9 @@ use moq_formats::{
     webtransport::{
         H3Frame, WebTransportConnectRequest, WebTransportStreamHeader, WebTransportStreamKind,
         decode_wt_datagram, encode_wt_datagram,
-        error_code::{H3_CLOSED_CRITICAL_STREAM, H3_ID_ERROR, WT_SESSION_GONE},
+        error_code::{
+            H3_CLOSED_CRITICAL_STREAM, H3_ID_ERROR, WT_REQUIREMENTS_NOT_MET, WT_SESSION_GONE,
+        },
     },
 };
 use utils::net::BrowserOrigins;
@@ -174,14 +176,23 @@ pub struct UnderlayPoll {
     pub events: Vec<UnderlayEvent>,
 }
 
+const MISSING_WT_SETTINGS: &str = "missing required WebTransport SETTINGS";
+
 impl UnderlayPoll {
     #[track_caller]
     fn malformed(&mut self, code: u64, error: MoqFormatError) {
         if self.failure.is_none() {
+            // PeerControl emits REQUIREMENTS_NOT_MET only for missing SETTINGS.
+            // Never echo a decoder error or a peer-provided field in a QUIC close.
+            let reason = if code == WT_REQUIREMENTS_NOT_MET {
+                MISSING_WT_SETTINGS
+            } else {
+                "malformed WebTransport message"
+            };
             self.failure = Some(MoqProtoError::decode(error, "moq.webtransport"));
             self.actions.push(UnderlayAction::CloseConnection {
                 code,
-                reason: "malformed WebTransport message".into(),
+                reason: reason.into(),
             });
         }
     }

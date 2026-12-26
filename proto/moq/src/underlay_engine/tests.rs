@@ -310,10 +310,13 @@ fn both_endpoints_require_modern_settings_and_apply_peer_field_limits() {
             missing.push((0x2c7c_f000, 1)); // An older draft cannot substitute for -17.
             let mut peer = if remote == uni(0) { server() } else { client() };
             let bytes = H3Frame::Settings(missing).encode_to_bytes().unwrap();
-            assert_closed(
-                &peer.handle_stream_data(remote, &[&[0][..], &bytes].concat(), false),
-                WT_REQUIREMENTS_NOT_MET,
-            );
+            let poll = peer.handle_stream_data(remote, &[&[0][..], &bytes].concat(), false);
+            assert_closed(&poll, WT_REQUIREMENTS_NOT_MET);
+            assert!(matches!(
+                poll.actions.as_slice(),
+                [UnderlayAction::CloseConnection { reason, .. }]
+                    if reason == "missing required WebTransport SETTINGS"
+            ));
             assert!(peer.negotiated_version().is_none());
         }
         required.push((H3_SETTING_MAX_FIELD_SECTION_SIZE, 1));
