@@ -48,6 +48,7 @@ members = [
     "stream-types",
     "media-core",
     "media-events",
+    "media-event-dispatch",
     "media-standards",
     "debug_tools",
     "yam_server",
