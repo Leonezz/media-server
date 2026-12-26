@@ -3,14 +3,14 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { access, constants, mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 import { preview } from 'vite';
-import { pagesOrigin, testHostedStudio } from './hosted-studio.browser.mjs';
+import { pagesOrigin, testHostedMoq, testHostedStudio } from './hosted-studio.browser.mjs';
 
 const sleepUntil = async (read, label, timeout = 20000) => {
   const end = Date.now() + timeout;
@@ -93,22 +93,37 @@ function observeMedia(page, base) {
   }
 }
 
-try {
+const launchBrowser = () => chromium.launch({
+  executablePath: process.env.STUDIO_CHROME,
+  channel: process.env.STUDIO_CHROME_CHANNEL,
+});
+
+async function run() {
+  const moqOnly = process.argv.includes('--moq');
+  const binary = resolve(process.env.YAM_SERVER ?? '../target/debug/yam_server');
+  await access(binary, constants.X_OK);
+  if (moqOnly) await access('dist/pages/studio/index.html');
   const kinds = ['http', 'rtmp', 'rtsp', 'webrtc', 'moq'];
   const ports = await unusedPorts(kinds.length);
   const base = `http://127.0.0.1:${ports[0]}`;
   const api = async (key, signal) => (await fetch(`${base}/rest/v1/${key}`, { signal })).json();
-  site = await preview({ preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
-  const studio = `http://127.0.0.1:${site.httpServer.address().port}`;
-  const server = start(resolve(process.env.YAM_SERVER ?? '../target/debug/yam_server'), [
+  if (!moqOnly) site = await preview({ preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
+  const studio = site && `http://127.0.0.1:${site.httpServer.address().port}`;
+  const server = start(binary, [
     '-c', resolve('../config/config.example.ini'), '--log-level', 'warn', '--log-dir', temp,
-    '--local-browser-origins', `${studio},${pagesOrigin}`,
+    '--local-browser-origins', [studio, pagesOrigin].filter(Boolean).join(','),
     '--otlp-enable', 'false', ...kinds.flatMap((kind, index) => [`--${kind}-port`, String(ports[index])]),
   ], { YAM_HTTP_CMAF_IDLE_TIMEOUT_MS: '6000' });
   const info = await sleepUntil(() => {
     assert.equal(server.exitCode, null, server.log);
     return api('server-info').catch(() => null);
   }, 'HTTP discovery');
+
+  if (moqOnly) {
+    browser = await launchBrowser();
+    await testHostedMoq(browser, base, api, sleepUntil);
+    return;
+  }
 
   for (const proto of ['httpflv', 'httpfmp4', 'hls', 'dash']) assert.ok(info.http_media.playback.includes(proto));
   assert.ok(info.http_media.publish.includes('cmaf'));
@@ -127,7 +142,7 @@ try {
     return (await api('sessions')).some(n => n.meta.kind === 'cmaf_ingest_session' && n.snapshot.video_frames >= 40);
   }, 'CMAF video frames');
 
-  browser = await chromium.launch({ executablePath: process.env.STUDIO_CHROME, channel: process.env.STUDIO_CHROME_CHANNEL });
+  browser = await launchBrowser();
   page = await browser.newPage({ viewport: { width: 1500, height: 960 } });
   await page.addInitScript((httpBaseUrl) => {
     const send = window.fetch;
@@ -357,6 +372,10 @@ try {
   await page.close();
   page = undefined;
   if (process.argv.includes('--pages')) await testHostedStudio(browser, base, api, sleepUntil);
+}
+
+try {
+  await run();
 } catch (err) {
   if (page) {
     const videos = await page.locator('video').evaluateAll(elements => {

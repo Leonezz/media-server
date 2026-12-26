@@ -1,24 +1,12 @@
 import { MediaFailure, type MoqTrackRole } from './media-error.ts';
 import { moqNamespace, type StreamTarget } from './media-request.ts';
 import {
-  LOC_MICROSECOND_TIMESCALE,
-  LOC_PROP_TIMESCALE,
-  LOC_PROP_TIMESTAMP,
-  LOC_PROP_VIDEO_FRAME_MARKING,
-  MSG_PUBLISH_OK,
-  MSG_REQUEST_ERROR,
-  bytesToBase64,
-  encodePublishRequest,
-  encodeSubgroupHeader,
-  encodeSubgroupObject,
-  encodeUtf8,
-  requestMoqTrack,
-  startMoqSession,
-  tryDecodeVarInt,
-  type MoqSession,
-  type MsfCatalogSnapshot,
-  type MsfTrackDescriptor,
+  LOC_MICROSECOND_TIMESCALE, LOC_PROP_TIMESCALE, LOC_PROP_TIMESTAMP, LOC_PROP_VIDEO_FRAME_MARKING,
+  LOC_PROP_AUDIO_CONFIG, LOC_PROP_VIDEO_CONFIG,
+  encodeSubgroupHeader, encodeSubgroupObject, encodeUtf8, type Location,
 } from './moq-wire.ts';
+import { startMoqSession, type MoqSession } from './moq-session.ts';
+import { MSF_VERSION, type InitSource, type MsfCatalogSnapshot, type MsfTrackDescriptor } from './moq-catalog.ts';
 
 export type MoqVideoCodecKind = 'h264' | 'vp8' | 'vp9' | 'av1' | 'hevc';
 export type MoqAudioCodecKind = 'opus' | 'aac' | 'none';
@@ -137,6 +125,7 @@ export interface MoqPublishOptions extends StreamTarget {
 }
 
 export interface MoqPublishHandle {
+  readonly drainOnStop: true;
   stop: () => Promise<void>;
 }
 
@@ -201,7 +190,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
   const wantsAudio =
     audioCodecKind !== 'none' &&
     opts.mediaStream.getAudioTracks().length > 0 &&
-    typeof AudioEncoder !== 'undefined';
+    typeof AudioEncoder !== 'undefined' && 'MediaStreamTrackProcessor' in globalThis;
   const targetAudioCodecStr = audioCodecKind === 'aac' ? 'mp4a.40.2' : 'opus';
   if (wantsAudio && typeof AudioEncoder.isConfigSupported === 'function') {
     const aSup = await AudioEncoder.isConfigSupported({
@@ -224,41 +213,30 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
   const wt = await session.connect();
   signal.throwIfAborted();
 
-  const announceTrack = async (reqId: number, role: MoqTrackRole, alias: number) => {
-    const resp = await requestMoqTrack(wt, signal, reqId, encodePublishRequest({
-      requestId: reqId, namespace, trackName: role, trackAlias: alias,
-    }));
-    if (!resp) {
-      throw MediaFailure.track('PUBLISH', role, 'trackUnanswered');
-    }
-    if (resp.msgType === MSG_REQUEST_ERROR) {
-      const codeVi = tryDecodeVarInt(resp.payload);
-      throw MediaFailure.track('PUBLISH', role, 'trackRefused', codeVi?.value);
-    }
-    if (resp.msgType !== MSG_PUBLISH_OK) {
-      throw MediaFailure.track('PUBLISH', role, 'trackUnexpected', resp.msgType);
-    }
-  };
+  const last = new Map<MoqTrackRole, Location>();
+  let forceKeyFrame = false;
+  const announce = (role: MoqTrackRole, alias: number) => wt.publish(role, namespace, alias, {
+    latest: () => last.get(role),
+    newGroup: role === 'video' ? () => { forceKeyFrame = true; } : undefined,
+  });
 
-  await announceTrack(0, 'catalog', ALIAS_CATALOG);
-  await announceTrack(2, 'video', ALIAS_VIDEO);
-
-  const hasAudioTrack = wantsAudio;
-  if (hasAudioTrack) {
-    await announceTrack(4, 'audio', ALIAS_AUDIO);
-  }
+  await announce('catalog', ALIAS_CATALOG);
+  await announce('video', ALIAS_VIDEO);
+  if (wantsAudio) await announce('audio', ALIAS_AUDIO);
   signal.throwIfAborted();
 
   let catalogGroupId = 0;
-  let lastCatalogB64: string | null = null;
+  let lastCatalog: string | undefined;
+  let stopping = false;
+  let audioStreams = 0;
   let activeVideoCodecStr = selectedVideoCfg.codec;
   let latestVideoDesc: Uint8Array | null = null;
   let latestAudioDesc: Uint8Array | null =
     audioCodecKind === 'aac' ? DEFAULT_AAC_LC_48K_STEREO_ASC : null;
 
-  const publishCatalogIfNeeded = async () => {
-    signal.throwIfAborted();
+  const snapshot = (): MsfCatalogSnapshot => {
     const tracks: MsfTrackDescriptor[] = [];
+    const initDataList: InitSource[] = [];
     let vCodec = activeVideoCodecStr;
     if (videoCodecKind === 'h264' && latestVideoDesc && latestVideoDesc.length >= 4) {
       const pHex = latestVideoDesc[1].toString(16).padStart(2, '0');
@@ -274,49 +252,51 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
       packaging: 'loc',
       role: 'video',
       isLive: true,
-      streamMapping: 'group',
+      packagingMetadata: 'streamMapping=group',
       codec: vCodec,
       width: opts.width,
       height: opts.height,
       framerate: opts.fps,
       bitrate: opts.maxBitrateKbps * 1000,
-      timescale: LOC_MICROSECOND_TIMESCALE,
       renderGroup: 1,
     };
     if (latestVideoDesc && latestVideoDesc.length > 0) {
-      vTrackDesc.initData = bytesToBase64(latestVideoDesc);
+      vTrackDesc.initRef = 'video-config';
+      initDataList.push({ id: vTrackDesc.initRef, type: 'object-property', data: '0x0D' });
     }
     tracks.push(vTrackDesc);
 
-    if (hasAudioTrack) {
+    if (wantsAudio) {
       const aTrackDesc: MsfTrackDescriptor = {
         name: 'audio',
         packaging: 'loc',
         role: 'audio',
         isLive: true,
-        streamMapping: 'group',
+        packagingMetadata: 'streamMapping=group',
         codec: targetAudioCodecStr,
         samplerate: 48000,
         channelConfig: '2',
         bitrate: 128000,
-        timescale: LOC_MICROSECOND_TIMESCALE,
         renderGroup: 1,
       };
       if (latestAudioDesc && latestAudioDesc.length > 0) {
-        aTrackDesc.initData = bytesToBase64(latestAudioDesc);
+        aTrackDesc.initRef = 'audio-config';
+        initDataList.push({ id: aTrackDesc.initRef, type: 'object-property', data: '0x0F' });
       }
       tracks.push(aTrackDesc);
     }
 
-    const snap: MsfCatalogSnapshot = {
-      version: 1,
-      isComplete: true,
+    return {
+      version: MSF_VERSION,
       tracks,
+      ...(initDataList.length ? { initDataList } : {}),
     };
-    const jsonBytes = encodeUtf8(JSON.stringify(snap));
-    const sig = bytesToBase64(jsonBytes);
-    if (sig === lastCatalogB64) return;
-    lastCatalogB64 = sig;
+  };
+  const sendCatalog = async (snap: MsfCatalogSnapshot) => {
+    signal.throwIfAborted();
+    const json = JSON.stringify(snap);
+    if (json === lastCatalog) return;
+    const jsonBytes = encodeUtf8(json);
 
     const uni = await wt.createUnidirectionalStream();
     signal.throwIfAborted();
@@ -324,7 +304,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
     await w.write(
       encodeSubgroupHeader({
         trackAlias: ALIAS_CATALOG,
-        groupId: catalogGroupId++,
+        groupId: catalogGroupId,
         priority: 0,
         hasProperties: true,
         endOfGroupOnFin: true,
@@ -340,6 +320,18 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
       }),
     );
     await w.close();
+    signal.throwIfAborted();
+    last.set('catalog', { groupId: BigInt(catalogGroupId++), objectId: 0n });
+    lastCatalog = json;
+  };
+
+  // Configuration updates can be triggered concurrently by the two codecs.
+  // Only commit a catalog group and its deduplication signature after delivery.
+  let catalogs = Promise.resolve();
+  const publishCatalogIfNeeded = () => {
+    const catalog = snapshot();
+    catalogs = catalogs.then(() => sendCatalog(catalog));
+    return catalogs;
   };
 
   let currentVideoGroup = -1;
@@ -353,13 +345,15 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
   // Shared capture-time monotonic clock (`performance.now() * 1000`)
   const captureOriginPerfUs = performance.now() * 1000;
   let lastVideoPtsUs = -1;
-  let lastAudioPtsUs: number | null = null;
+  let audioOrigin: { input: number; capture: number } | undefined;
+  const drainWriters: Array<() => Promise<void>> = [];
 
   // A stalled WebTransport writer must not retain an unbounded chain of encoded frames.
   const sendQueue = () => {
     let chain = Promise.resolve();
     let bytes = 0;
     let frames = 0;
+    drainWriters.push(() => chain);
     return (chunk: EncodedVideoChunk | EncodedAudioChunk, send: (data: Uint8Array) => Promise<void>) => {
       const size = chunk.byteLength;
       if (frames >= 120 || bytes + size > 8 * 1024 * 1024) {
@@ -389,7 +383,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
 
   const vEncoder = new VideoEncoder({
     output: (chunk, meta) => {
-      if (signal.aborted) return;
+      if (signal.aborted || stopping) return;
       const isKey = chunk.type === 'key';
       const ptsUs = Math.max(0, Math.round(chunk.timestamp));
 
@@ -416,6 +410,10 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
           signal.throwIfAborted();
           catalogReady = true;
         }
+        if (!isKey && !videoWriter) {
+          forceKeyFrame = true;
+          return;
+        }
         if (isKey || videoWriter === null) {
           if (videoWriter) {
             await videoWriter.close();
@@ -437,15 +435,13 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
           );
         }
 
-        const props = [];
-        if (videoObjId === 0) {
-          props.push({ key: LOC_PROP_TIMESCALE, varint: LOC_MICROSECOND_TIMESCALE });
-        }
-        props.push({
-          key: LOC_PROP_VIDEO_FRAME_MARKING,
-          bytes: new Uint8Array([isKey ? 0xe8 : 0xc0]),
-        });
-        props.push({ key: LOC_PROP_TIMESTAMP, varint: ptsUs });
+        const props = [
+          { key: LOC_PROP_TIMESCALE, varint: LOC_MICROSECOND_TIMESCALE },
+          { key: LOC_PROP_VIDEO_FRAME_MARKING, bytes: Uint8Array.of(isKey ? 0xe8 : 0xc0) },
+          { key: LOC_PROP_TIMESTAMP, varint: ptsUs },
+          ...((videoObjId === 0 || descBytes) && latestVideoDesc
+            ? [{ key: LOC_PROP_VIDEO_CONFIG, bytes: latestVideoDesc }] : []),
+        ];
 
         signal.throwIfAborted();
         await videoWriter.write(
@@ -456,7 +452,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
             payload: buf,
           }),
         );
-        videoObjId += 1;
+        last.set('video', { groupId: BigInt(currentVideoGroup), objectId: BigInt(videoObjId++) });
         session.progress();
       });
     },
@@ -485,6 +481,11 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
 
   let encodedFrames = 0;
   const gopInterval = Math.max(15, Math.round(opts.fps * 2));
+  const encodeFrame = (frame: VideoFrame) => {
+    vEncoder.encode(frame, { keyFrame: forceKeyFrame || encodedFrames % gopInterval === 0 });
+    encodedFrames++;
+    forceKeyFrame = false;
+  };
 
   if (TrackProcessorCtor) {
     const proc = new TrackProcessorCtor({ track: vTrack });
@@ -492,11 +493,11 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
     signal.addEventListener('abort', () => { void trackReader.cancel().catch(() => {}); }, { once: true });
     void (async () => {
       try {
-        while (!signal.aborted) {
+        while (!signal.aborted && !stopping) {
           const { value: frame, done } = await trackReader.read();
           if (done || !frame) break;
           try {
-            if (signal.aborted || vEncoder.encodeQueueSize >= 3) continue;
+            if (signal.aborted || stopping || vEncoder.encodeQueueSize >= 3) continue;
             const rawCapturePtsUs = Math.max(
               0,
               Math.round(performance.now() * 1000 - captureOriginPerfUs),
@@ -504,16 +505,16 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
             const capturePtsUs = Math.max(lastVideoPtsUs + 1, rawCapturePtsUs);
             lastVideoPtsUs = capturePtsUs;
             const stamped = new VideoFrame(frame, { timestamp: capturePtsUs });
-            try { vEncoder.encode(stamped, { keyFrame: encodedFrames % gopInterval === 0 }); }
+            try { encodeFrame(stamped); }
             finally { stamped.close(); }
-            encodedFrames += 1;
+
           } finally {
             frame.close();
           }
         }
-        session.fail('moqVideoEnded');
+        if (!stopping) session.fail('moqVideoEnded');
       } catch (cause) {
-        session.fail('moqVideoCapture', cause);
+        if (!stopping) session.fail('moqVideoCapture', cause);
       }
     })();
   } else {
@@ -528,16 +529,16 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
     await helperVideo.play();
     signal.throwIfAborted();
     const videoPumpTimer = window.setInterval(() => {
-      if (signal.aborted || helperVideo.readyState < 2) return;
+      if (signal.aborted || stopping || helperVideo.readyState < 2) return;
       const rawTsUs = Math.max(0, Math.round(performance.now() * 1000 - captureOriginPerfUs));
       const tsUs = Math.max(lastVideoPtsUs + 1, rawTsUs);
       lastVideoPtsUs = tsUs;
       try {
         if (vEncoder.encodeQueueSize < 3) {
           const vf = new VideoFrame(helperVideo, { timestamp: tsUs });
-          try { vEncoder.encode(vf, { keyFrame: encodedFrames % gopInterval === 0 }); }
+          try { encodeFrame(vf); }
           finally { vf.close(); }
-          encodedFrames += 1;
+
         }
       } catch (cause) {
         session.fail('moqVideoCapture', cause);
@@ -546,7 +547,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
     signal.addEventListener('abort', () => window.clearInterval(videoPumpTimer), { once: true });
   }
 
-  // Optional Opus Audio encoding
+  // Optional encoded audio, anchored on the same capture clock as video.
   const aTrack = opts.mediaStream.getAudioTracks()[0];
   const AudioProcCtor = (
     globalThis as unknown as {
@@ -556,10 +557,10 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
     }
   ).MediaStreamTrackProcessor;
 
-  if (hasAudioTrack && aTrack && AudioProcCtor) {
+  if (wantsAudio && aTrack && AudioProcCtor) {
     const aEncoder = new AudioEncoder({
       output: (chunk, meta) => {
-        if (signal.aborted) return;
+        if (signal.aborted || stopping) return;
         let aDescBytes: Uint8Array | null = null;
         const aDesc = meta?.decoderConfig?.description;
         if (aDesc) {
@@ -570,23 +571,8 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
         }
         if (!catalogReady && !aDescBytes) return;
 
-        const frameDurUs = chunk.duration && chunk.duration > 0 ? chunk.duration : 20_000;
-        const wallStartPtsUs = Math.max(
-          0,
-          Math.round(performance.now() * 1000 - captureOriginPerfUs - frameDurUs),
-        );
-        let ptsUs: number;
-        if (lastAudioPtsUs === null) {
-          ptsUs = wallStartPtsUs;
-        } else {
-          const expectedPtsUs = lastAudioPtsUs + frameDurUs;
-          // Keep sample-accurate stepping, but re-lock if WebAudio underruns > 35ms under CPU load
-          ptsUs =
-            Math.abs(wallStartPtsUs - expectedPtsUs) > 35_000
-              ? Math.max(lastAudioPtsUs + 1_000, wallStartPtsUs)
-              : expectedPtsUs;
-        }
-        lastAudioPtsUs = ptsUs;
+        if (!audioOrigin) return;
+        const ptsUs = Math.max(0, audioOrigin.capture + (chunk.timestamp - audioOrigin.input));
 
         enqueueAudioSend(chunk, async (abuf) => {
           if (signal.aborted) return;
@@ -609,6 +595,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
             const uni = await wt.createUnidirectionalStream();
             signal.throwIfAborted();
             audioWriter = uni.getWriter();
+            audioStreams++;
             await audioWriter.write(
               encodeSubgroupHeader({
                 trackAlias: ALIAS_AUDIO,
@@ -620,11 +607,12 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
             );
           }
 
-          const props = [];
-          if (audioObjId === 0) {
-            props.push({ key: LOC_PROP_TIMESCALE, varint: LOC_MICROSECOND_TIMESCALE });
-          }
-          props.push({ key: LOC_PROP_TIMESTAMP, varint: ptsUs });
+          const props = [
+            { key: LOC_PROP_TIMESCALE, varint: LOC_MICROSECOND_TIMESCALE },
+            { key: LOC_PROP_TIMESTAMP, varint: ptsUs },
+            ...((audioObjId === 0 || aDescBytes) && latestAudioDesc
+              ? [{ key: LOC_PROP_AUDIO_CONFIG, bytes: latestAudioDesc }] : []),
+          ];
 
           signal.throwIfAborted();
           await audioWriter.write(
@@ -635,7 +623,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
               payload: abuf,
             }),
           );
-          audioObjId += 1;
+          last.set('audio', { groupId: BigInt(audioGroup), objectId: BigInt(audioObjId++) });
         });
       },
       error: (cause) => session.fail('moqAudioEncode', cause),
@@ -663,15 +651,32 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
         while (!signal.aborted) {
           const { value: ad, done } = await audioTrackReader.read();
           if (done || !ad) break;
-          try { if (!signal.aborted) aEncoder.encode(ad); }
-          finally { ad.close(); }
+          try {
+            if (signal.aborted || stopping) break;
+            audioOrigin ??= {
+              input: ad.timestamp,
+              capture: Math.max(0, Math.round(performance.now() * 1000 - captureOriginPerfUs - ad.duration)),
+            };
+            aEncoder.encode(ad);
+          } finally { ad.close(); }
         }
       } catch (cause) {
-        session.fail('moqAudioCapture', cause);
+        if (!stopping) session.fail('moqAudioCapture', cause);
       }
     })();
   }
 
+  session.onStop(async () => {
+    stopping = true;
+    await Promise.all(drainWriters.map(drain => drain()));
+    signal.throwIfAborted();
+    await Promise.all([videoWriter?.close(), audioWriter?.close()]);
+    await wt.endPublication('video', currentVideoGroup + 1);
+    if (wantsAudio) await wt.endPublication('audio', audioStreams);
+    if (catalogReady) await sendCatalog({ version: MSF_VERSION, isComplete: true, tracks: [] });
+    await wt.endPublication('catalog', catalogGroupId);
+  });
+
   opts.onStateChange?.('MoQ 推流中');
-  return {};
+  return { drainOnStop: true as const };
 }

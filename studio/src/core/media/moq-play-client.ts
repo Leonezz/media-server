@@ -2,19 +2,12 @@ import { MediaFailure, type MoqTrackRole } from './media-error.ts';
 import { playbackIssue } from './audio-codec.ts';
 import { moqNamespace, type StreamTarget, type TrackSelection } from './media-request.ts';
 import {
-  MSG_REQUEST_ERROR,
-  MSG_SUBSCRIBE_OK,
-  MoqStreamReader,
-  TRACK_DOES_NOT_EXIST,
-  base64ToBytes,
-  decodeUtf8,
-  encodeSubscribeRequest,
-  requestMoqTrack,
-  startMoqSession,
-  tryDecodeVarInt,
-  type MoqSession,
-  type MsfCatalogSnapshot,
+  TRACK_DOES_NOT_EXIST, LOC_PROP_VIDEO_FRAME_MARKING, base64ToBytes, bytesToBase64,
+  type Properties, type MoqObject,
 } from './moq-wire.ts';
+import { pending, startMoqSession, type MoqSession } from './moq-session.ts';
+import { initProperty, MsfCatalog, msfPayload, type CatalogTrack } from './moq-catalog.ts';
+import { LocClock, PlaybackRouter, type TrackDelivery } from './moq-delivery.ts';
 
 export interface MoqPlayerHandle {
   stream: MediaStream;
@@ -44,7 +37,8 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
   if (!receiveVideo && !receiveAudio) throw new MediaFailure('audioDecoderUnsupported');
 
   const namespace = moqNamespace(opts);
-  const wt = await session.connect();
+  const router = new PlaybackRouter(signal);
+  const wt = await session.connect(router);
   signal.throwIfAborted();
 
   const canvas = document.createElement('canvas');
@@ -81,57 +75,9 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
     }
   }
 
-  const aliasToRole = new Map<number, MoqTrackRole>();
-  const aliasWaiters = new Map<number, Array<(role: MoqTrackRole | undefined) => void>>();
   let subscriptionsSettled = false;
-
-  const registerAliasRole = (alias: number, role: MoqTrackRole) => {
-    aliasToRole.set(alias, role);
-    const waiters = aliasWaiters.get(alias);
-    if (waiters) {
-      aliasWaiters.delete(alias);
-      for (const resolve of waiters) {
-        resolve(role);
-      }
-    }
-  };
-
-  const finishSubscriptions = () => {
-    subscriptionsSettled = true;
-    for (const waiters of aliasWaiters.values()) {
-      for (const resolve of waiters) {
-        resolve(undefined);
-      }
-    }
-    aliasWaiters.clear();
-  };
-  signal.addEventListener('abort', finishSubscriptions, { once: true });
-
-  const resolveRole = (alias: number): Promise<MoqTrackRole | undefined> => {
-    const existing = aliasToRole.get(alias);
-    if (existing !== undefined) return Promise.resolve(existing);
-    if (subscriptionsSettled || signal.aborted) return Promise.resolve(undefined);
-    return new Promise((resolve) => {
-      const list = aliasWaiters.get(alias) ?? [];
-      list.push(resolve);
-      aliasWaiters.set(alias, list);
-    });
-  };
-
-  // YAMS can accept a standard track name before it has any samples. A complete
-  // catalog and individual SUBSCRIBE responses both constrain the selection.
-  const available = new Set<MoqTrackRole>();
-  if (wantVideo) available.add('video');
-  if (audioDest) available.add('audio');
-  const declared = new Set<MoqTrackRole>(available);
-  let catalogGroup = -1;
   let decoded = false;
-  const selectTracks = () => {
-    const video = available.has('video') && declared.has('video');
-    if (!video && !(available.has('audio') && declared.has('audio'))) {
-      session.fail('moqNoTracks');
-      return;
-    }
+  const selectVideo = (video: boolean) => {
     if (video === receiveVideo) return;
     receiveVideo = video;
     if (!subscriptionsSettled) decoded = false;
@@ -162,10 +108,10 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
     const sig = `${codec}|${initDataB64 ?? ''}`;
     if (decoders.video && decoders.video.state !== 'closed' && activeVideoSig === sig) return;
     if (!decoders.video || decoders.video.state === 'closed') {
-      decoders.video = new VideoDecoder({
+      const decoder = new VideoDecoder({
         output: (frame) => {
           try {
-            if (signal.aborted || !receiveVideo) return;
+            if (signal.aborted || !receiveVideo || decoders.video !== decoder) return;
             if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
               canvas.width = frame.displayWidth || 1280;
               canvas.height = frame.displayHeight || 720;
@@ -179,8 +125,9 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
           }
           onOutput('video');
         },
-        error: (cause) => { if (receiveVideo) session.fail('moqVideoDecode', cause); },
+        error: (cause) => { if (receiveVideo && decoders.video === decoder) session.fail('moqVideoDecode', cause); },
       });
+      decoders.video = decoder;
     }
 
     const cfg: VideoDecoderConfig = {
@@ -209,10 +156,10 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
     const sig = `${codec}|${sampleRate}|${channels}|${initDataB64 ?? ''}`;
     if (decoders.audio && decoders.audio.state !== 'closed' && activeAudioSig === sig) return;
     if (!decoders.audio || decoders.audio.state === 'closed') {
-      decoders.audio = new AudioDecoder({
+      const decoder = new AudioDecoder({
         output: (audioData) => {
           try {
-            if (signal.aborted || !audioCtx || !audioDest) return;
+            if (signal.aborted || !audioCtx || !audioDest || decoders.audio !== decoder) return;
             const numCh = audioData.numberOfChannels;
             const numFrames = audioData.numberOfFrames;
             const audioBuf = audioCtx.createBuffer(numCh, numFrames, audioData.sampleRate);
@@ -238,14 +185,15 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
           }
           onOutput('audio');
         },
-        error: (cause) => { if (!receiveVideo) session.fail('moqAudioDecode', cause); },
+        error: (cause) => { if (!receiveVideo && decoders.audio === decoder) session.fail('moqAudioDecode', cause); },
       });
+      decoders.audio = decoder;
     }
 
     const acfg: AudioDecoderConfig = {
       codec,
-      sampleRate: sampleRate || 48000,
-      numberOfChannels: channels || 2,
+      sampleRate,
+      numberOfChannels: channels,
     };
     try {
       if (initDataB64) {
@@ -258,135 +206,182 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
     }
   };
 
-  const subscribeTrack = async (
-    reqId: number,
-    role: MoqTrackRole,
-    priority: number,
-  ) => {
-    const resp = await requestMoqTrack(wt, signal, reqId, encodeSubscribeRequest({
-      requestId: reqId, namespace, trackName: role, priority,
-    }));
-    if (!resp) {
-      throw MediaFailure.track('SUBSCRIBE', role, 'trackUnanswered');
+  type MediaRole = Exclude<MoqTrackRole, 'catalog'>;
+  interface Binding {
+    track: CatalogTrack;
+    delivery: TrackDelivery;
+    configure: (selected: CatalogTrack) => void;
+  }
+  const bindings = new Map<MediaRole, Binding>();
+  const retire = (role: MediaRole) => {
+    const binding = bindings.get(role);
+    if (!binding) return;
+    binding.delivery.retire();
+    bindings.delete(role);
+    const decoder = decoders[role];
+    decoders[role] = null;
+    if (decoder && decoder.state !== 'closed') decoder.close();
+    if (role === 'video') {
+      activeVideoSig = '';
+      waitingForVideoKey = true;
+    } else {
+      activeAudioSig = '';
+      nextAudioPlayTime = 0;
     }
-    if (resp.msgType === MSG_REQUEST_ERROR) {
-      const codeVi = tryDecodeVarInt(resp.payload);
-      if (auto && role !== 'catalog' && codeVi?.value === TRACK_DOES_NOT_EXIST &&
-          available.has(role === 'video' ? 'audio' : 'video')) {
-        available.delete(role);
-        selectTracks();
-        return;
-      }
-      throw MediaFailure.track('SUBSCRIBE', role, 'trackRefused', codeVi?.value);
-    }
-    if (resp.msgType !== MSG_SUBSCRIBE_OK) {
-      throw MediaFailure.track('SUBSCRIBE', role, 'trackUnexpected', resp.msgType);
-    }
-    const aliasVi = tryDecodeVarInt(resp.payload);
-    if (!aliasVi) throw MediaFailure.track('SUBSCRIBE', role, 'trackMissingAlias');
-    registerAliasRole(Number(aliasVi.value), role);
   };
 
-  // Start background unidirectional Subgroup stream reader BEFORE sending SUBSCRIBE
-  const uniStreamsReader = wt.incomingUnidirectionalStreams.getReader();
-  const subgroups = new Set<MoqStreamReader>();
-  signal.addEventListener('abort', () => {
-    void uniStreamsReader.cancel().catch(() => {});
-    for (const reader of subgroups) void reader.cancel();
-  }, { once: true });
-  void (async () => {
-    try {
-      while (!signal.aborted) {
-        const { value: uniReadable, done } = await uniStreamsReader.read();
-        if (done || !uniReadable || signal.aborted) break;
-        void (async () => {
-          const sr = new MoqStreamReader(uniReadable);
-          subgroups.add(sr);
-          try {
-            const hdr = await sr.readSubgroupHeader();
-            if (!hdr || signal.aborted) return;
-            const role = await resolveRole(hdr.trackAlias);
-            if (!role || signal.aborted) return;
-            while (!signal.aborted) {
-              const obj = await sr.readSubgroupObject(hdr.hasProperties);
-              if (!obj || signal.aborted) break;
-              if (obj.payload.length === 0) continue;
-
-              if (role === 'catalog') {
-                const snap = JSON.parse(decodeUtf8(obj.payload)) as MsfCatalogSnapshot;
-                if (hdr.groupId < catalogGroup || !Array.isArray(snap.tracks)) continue;
-                catalogGroup = hdr.groupId;
-                const video = snap.tracks.find(tr => tr.role === 'video' || tr.name === 'video');
-                const audio = snap.tracks.find(tr => tr.role === 'audio' || tr.name === 'audio');
-                if (snap.isComplete === true) declared.clear();
-                if (video) declared.add('video');
-                if (audio) declared.add('audio');
-                if (available.has('audio')) {
-                  const issue = playbackIssue('moq', { audioCodec: audio?.codec });
-                  if (issue) return session.fail(issue);
-                }
-                selectTracks();
-                if (signal.aborted) return;
-                if (video?.codec && receiveVideo) ensureVideoDecoder(video.codec, video.initData);
-                if (audio?.codec && available.has('audio') && !signal.aborted) {
-                  ensureAudioDecoder(
-                    audio.codec, audio.samplerate ?? 48000, Number(audio.channelConfig ?? '2') || 2, audio.initData,
-                  );
-                }
-              } else if (
-                role === 'video' &&
-                receiveVideo &&
-                decoders.video &&
-                decoders.video.state === 'configured'
-              ) {
-                if (waitingForVideoKey && !obj.isKeyFrame) {
-                  continue;
-                }
-                if (obj.isKeyFrame) {
-                  waitingForVideoKey = false;
-                }
-                decoders.video.decode(
-                  new EncodedVideoChunk({
-                    type: obj.isKeyFrame ? 'key' : 'delta',
-                    timestamp: obj.timestampUs ?? 0,
-                    data: obj.payload as BufferSource,
-                  }),
-                );
-              } else if (
-                role === 'audio' &&
-                decoders.audio &&
-                decoders.audio.state === 'configured'
-              ) {
-                if (audioCtx?.state === 'suspended') {
-                  void audioCtx.resume().catch(() => {});
-                }
-                decoders.audio.decode(
-                  new EncodedAudioChunk({
-                    type: 'key',
-                    timestamp: obj.timestampUs ?? 0,
-                    data: obj.payload as BufferSource,
-                  }),
-                );
-              }
-            }
-          } catch {
-            // Subgroup reset (e.g. intentional stale GOP drop!) -> wait cleanly for next keyframe
-            waitingForVideoKey = true;
-          } finally {
-            subgroups.delete(sr);
-          }
-        })();
-      }
-    } catch (cause) {
-      session.fail('moqRead', cause);
+  const subscribeMedia = async (role: MediaRole, selected: CatalogTrack, optional: boolean) => {
+    const previous = bindings.get(role);
+    if (previous?.track.key === selected.key && previous.track.mapping === selected.mapping) {
+      previous.configure(selected);
+      previous.track = selected;
+      return true;
     }
-  })();
+    retire(role);
+    const clock = new LocClock();
+    let track = selected;
+    let trackProps: Properties;
+    let initialised = false;
+    const configureDecoder = (data?: string) => {
+      const desc = track.descriptor;
+      if (role === 'video') ensureVideoDecoder(desc.codec!, data);
+      else {
+        const channels = Number(desc.channelConfig);
+        if (!Number.isSafeInteger(channels) || channels <= 0) throw new MediaFailure('moqAudioConfig');
+        ensureAudioDecoder(desc.codec!, desc.samplerate!, channels, data);
+      }
+      initialised = decoders[role]?.state === 'configured';
+    };
+    const configure = (next: CatalogTrack) => {
+      const changed = next.init?.data !== track.init?.data || next.init?.type !== track.init?.type ||
+        next.descriptor.codec !== track.descriptor.codec;
+      track = next;
+      if (changed) {
+        clock.reset();
+        initialised = false;
+      }
+      if (track.init?.type === 'object-property') return;
+      if (track.init?.type === 'track-property') {
+        const data = initProperty(track.init, trackProps);
+        if (!data) throw new MediaFailure(role === 'video' ? 'moqVideoConfig' : 'moqAudioConfig');
+        configureDecoder(bytesToBase64(data));
+      } else {
+        configureDecoder(track.init?.data);
+      }
+    };
+    const gap = () => {
+      clock.reset();
+      if (role === 'video') waitingForVideoKey = true;
+    };
+    const sample = async (object: MoqObject) => {
+      const payload = await msfPayload(object, trackProps, false);
+      if (signal.aborted || bindings.get(role)?.configure !== configure) return;
+      if (track.init?.type === 'object-property') {
+        const bytes = initProperty(track.init, object.properties);
+        if (bytes) configureDecoder(bytesToBase64(bytes));
+      }
+      if (!initialised) return;
+      const timestamp = clock.timestamp(object, trackProps, track.descriptor.codec!, payload);
+      if (timestamp === null) { gap(); return; }
+      if (role === 'video' && receiveVideo && decoders.video?.state === 'configured') {
+        const marking = object.properties.get(BigInt(LOC_PROP_VIDEO_FRAME_MARKING));
+        const independent = marking instanceof Uint8Array ? (marking[0] & 0x20) !== 0 : object.objectId === 0n;
+        if (waitingForVideoKey && !independent) return;
+        waitingForVideoKey = false;
+        decoders.video.decode(new EncodedVideoChunk({
+          type: independent ? 'key' : 'delta', timestamp, data: payload as BufferSource,
+        }));
+      } else if (role === 'audio' && decoders.audio?.state === 'configured') {
+        if (audioCtx?.state === 'suspended') void audioCtx.resume().catch(() => {});
+        decoders.audio.decode(new EncodedAudioChunk({ type: 'key', timestamp, data: payload as BufferSource }));
+      }
+    };
+    const delivery = await router.subscribe(wt, role, selected, role === 'video' ? 64 : 32, sub => {
+      trackProps = sub.properties;
+      configure(selected);
+      const ended = () => {
+        if (bindings.get(role)?.configure !== configure) return;
+        retire(role);
+        if (!bindings.size) session.fail('moqClosed');
+        else if (role === 'video') selectVideo(false);
+      };
+      return { object: sample, gap, mapping: selected.mapping, ended };
+    });
+    if ('error' in delivery) {
+      if (optional && delivery.error === TRACK_DOES_NOT_EXIST) return false;
+      throw MediaFailure.track('SUBSCRIBE', role, 'trackRefused', delivery.error);
+    }
+    bindings.set(role, { track, delivery, configure });
+    return true;
+  };
 
-  await subscribeTrack(0, 'catalog', 0);
-  if (wantVideo) await subscribeTrack(2, 'video', 64);
-  if (receiveAudio && audioDest) await subscribeTrack(4, 'audio', 32);
+  const opening = pending<void>();
+  const catalog = new MsfCatalog(namespace);
+  const applySelection = async () => {
+    // A final empty catalog may overtake the last media streams. Their
+    // PUBLISH_DONE stream counts, including fills, decide when to retire.
+    if (catalog.isComplete && !catalog.tracks.length && subscriptionsSettled) return;
+    const choices = catalog.tracks;
+    const video = wantVideo && choices.find(track => track.mediaRole === 'video');
+    const audio = receiveAudio && audioDest && choices.find(track => track.mediaRole === 'audio');
+    if (audio) {
+      const issue = playbackIssue('moq', { audioCodec: audio.descriptor.codec });
+      if (issue) throw new MediaFailure(issue);
+    }
+    if (!video) retire('video');
+    if (!audio) retire('audio');
+    const hasVideo = !!video && await subscribeMedia('video', video, auto && !!audio);
+    signal.throwIfAborted();
+    selectVideo(hasVideo);
+    const hasAudio = !!audio && await subscribeMedia('audio', audio, auto && hasVideo);
+    signal.throwIfAborted();
+    if (!hasVideo && !hasAudio) throw new MediaFailure('moqNoTracks');
+    if (!subscriptionsSettled) {
+      subscriptionsSettled = true;
+      if (decoded) opts.onDecoded?.(receiveVideo ? 'video' : 'audio');
+      opening.resolve();
+    }
+  };
+
+  // The media names exist only in the catalog. Apply all deltas in a fill
+  // before opening any media request for its final set of tracks.
+  const catalogReady = pending<TrackDelivery>();
+  let needsSnapshot = false;
+  let refreshing = false;
+  let changed = false;
+  const commitCatalog = async () => {
+    if (needsSnapshot) {
+      if (refreshing) throw new MediaFailure('moqCatalog');
+      needsSnapshot = false;
+      refreshing = true;
+      await router.refill(await catalogReady.promise);
+    } else {
+      refreshing = false;
+      if (!changed) return;
+      changed = false;
+      await applySelection();
+    }
+  };
+  const subscription = await router.subscribe(wt, 'catalog', { namespace, trackName: 'catalog' }, 0, sub => ({
+    gap() { needsSnapshot = true; },
+    filled: commitCatalog,
+    interrupted: commitCatalog,
+    ended() { if (!subscriptionsSettled) session.fail('moqClosed'); },
+    async object(object, fromFill) {
+      try {
+        if (object.subgroupId !== 0n) throw new MediaFailure('moqCatalog');
+        const result = catalog.apply(object, await msfPayload(object, sub.properties, true));
+        if (result === 'gap') needsSnapshot = true;
+        if (result === 'applied') changed = true;
+      } catch (cause) {
+        throw MediaFailure.from('moqCatalog', cause);
+      }
+      if (!fromFill) await commitCatalog();
+    },
+  }));
+  if ('error' in subscription) throw MediaFailure.track('SUBSCRIBE', 'catalog', 'trackRefused', subscription.error);
+  catalogReady.resolve(subscription);
+  await opening.promise;
   signal.throwIfAborted();
-  finishSubscriptions();
-  if (decoded) opts.onDecoded?.(receiveVideo ? 'video' : 'audio');
   return { stream: outStream };
 }

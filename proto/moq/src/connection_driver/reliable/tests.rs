@@ -2,6 +2,7 @@
 //! simulated monotonic clock and deterministic packet loss.
 
 mod legacy;
+mod origin;
 mod wire;
 
 use std::{
@@ -155,6 +156,37 @@ impl Peer {
         poll
     }
 
+    /// Drive QUIC alone when a test needs to inspect HTTP/3 or application
+    /// bytes before the local connection driver can consume them.
+    fn poll_raw(
+        &mut self,
+        now: Instant,
+    ) -> Result<Vec<StreamId>, moq_quinn_proto::ConnectionError> {
+        let mut opened_streams = Vec::new();
+        let (ch, drv) = self.state.as_mut().unwrap();
+        let conn = &mut drv.conn;
+        if conn.poll_timeout().is_some_and(|due| due <= now) {
+            conn.handle_timeout(now);
+        }
+        while let Some(event) = conn.poll() {
+            match event {
+                Event::Stream(StreamEvent::Opened { dir }) => {
+                    while let Some(opened) = conn.streams().accept(dir) {
+                        opened_streams.push(opened);
+                    }
+                }
+                Event::ConnectionLost { reason } => return Err(reason),
+                _ => {}
+            }
+        }
+        while let Some(event) = conn.poll_endpoint_events() {
+            if let Some(reply) = self.ep.handle_event(*ch, event) {
+                conn.handle_event(reply);
+            }
+        }
+        Ok(opened_streams)
+    }
+
     fn events(&mut self, now: Instant) -> Vec<MoqtSessionEvent> {
         let poll = self.drive(now);
         assert!(poll.close_reason.is_none(), "{:?}: {poll:?}", self.addr);
@@ -185,6 +217,43 @@ impl Peer {
         for packet in self.packets(now, &mut false) {
             other.receive(now, self.addr, packet);
         }
+    }
+}
+
+#[derive(Default)]
+struct Capture {
+    bytes: Vec<u8>,
+    reset: Option<(u64, u64)>,
+    fin: bool,
+}
+
+impl Capture {
+    fn read(&mut self, receiver: &mut Peer, id: StreamId) {
+        if self.fin || self.reset.is_some() {
+            return;
+        }
+        let mut recv = receiver.driver().conn.recv_stream(id);
+        let Ok(mut chunks) = recv.read(true) else {
+            return;
+        };
+        loop {
+            match chunks.next(8192) {
+                Ok(Some(chunk)) => self.bytes.extend_from_slice(&chunk.bytes),
+                Ok(None) => {
+                    self.fin = true;
+                    break;
+                }
+                Err(ReadError::Blocked) => break,
+                Err(ReadError::Reset {
+                    error_code,
+                    final_size,
+                }) => {
+                    self.reset = Some((error_code.into_inner(), final_size));
+                    break;
+                }
+            }
+        }
+        let _ = chunks.finalize();
     }
 }
 

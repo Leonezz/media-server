@@ -243,7 +243,7 @@ export function MoqPublishTab({
             <Button
               className="flex-1"
               variant="danger"
-              onClick={() => void pubState.stopCurrent()}
+              onClick={() => void pubState.finishCurrent()}
             >
               停止 MoQ 推流
             </Button>
