@@ -1,6 +1,6 @@
 //! Translate command-line intent to exactly one MOQT-23 operation before
 //! opening outputs, discovering certificates, or creating a QUIC connection.
-use moq_client::{client::MoqClientConfig, errors::MoqClientError};
+use moq_client::{client::MoqClientConfig, engine::MoqFetchRange, errors::MoqClientError};
 use moq_formats::{
     primitives::{FullTrackName, GroupId, Location, ObjectId, TrackNamespace},
     transport::params::{GroupOrder, LocationFilter},
@@ -63,13 +63,13 @@ fn parse_fill(raw: &str) -> Result<MoqFillChoice, MoqPositionError> {
 
 #[derive(Clone, Default, Args)]
 pub struct MoqPullArgs {
-    /// Fetch one track from history and exit. Omit to subscribe to live objects.
+    /// Fetch a track and exit. With no bounds, read the latest group through the reported largest object. Omit to subscribe live.
     #[arg(long, value_enum, conflicts_with = "moq_fill")]
     pub moq_fetch: Option<MoqFetchModeChoice>,
     /// Track for standalone FETCH (default video)
     #[arg(long, requires = "moq_fetch")]
     pub moq_track: Option<String>,
-    /// First location of the standalone FETCH (inclusive)
+    /// First location (inclusive). Defaults to 0:0 when only --moq-end is set.
     #[arg(long, requires = "moq_fetch", value_name = "GROUP:OBJECT", value_parser = RedactedValue(parse_location))]
     pub moq_start: Option<Location>,
     /// Last location of the standalone FETCH (inclusive, default latest)
@@ -91,7 +91,7 @@ pub enum MoqPullPlan {
     },
     Standalone {
         track: String,
-        filter: LocationFilter,
+        range: MoqFetchRange,
         order: GroupOrder,
     },
 }
@@ -133,20 +133,22 @@ impl MoqPullArgs {
             namespace
                 .validate_track_name(track.as_bytes())
                 .map_err(MoqClientError::from)?;
-            let filter = match (self.moq_start, self.moq_end) {
-                (None, None) => LocationFilter::None,
-                (Some(start), None) => LocationFilter::AbsoluteStart { start },
+            let range = match (self.moq_start, self.moq_end) {
+                (None, None) => MoqFetchRange::LatestGroup,
+                (Some(start), None) => {
+                    MoqFetchRange::Absolute(LocationFilter::AbsoluteStart { start })
+                }
                 (start, Some(end)) => {
                     let start = start.unwrap_or(Location::ZERO);
                     if start > end {
                         return Err(invalid("--moq-start must precede or equal --moq-end"));
                     }
-                    LocationFilter::AbsoluteRange { start, end }
+                    MoqFetchRange::Absolute(LocationFilter::AbsoluteRange { start, end })
                 }
             };
             return Ok(MoqPullPlan::Standalone {
                 track: track.to_owned(),
-                filter,
+                range,
                 order: order.unwrap_or_default(),
             });
         }
@@ -227,7 +229,7 @@ mod tests {
         ));
         assert!(matches!(
             resolve(&["--moq-fetch", "standalone"]),
-            MoqPullPlan::Standalone { track, filter: LocationFilter::None, order: GroupOrder::Ascending } if track == "video"
+            MoqPullPlan::Standalone { track, range: MoqFetchRange::LatestGroup, order: GroupOrder::Ascending } if track == "video"
         ));
     }
 
@@ -247,22 +249,36 @@ mod tests {
             "descending",
         ]);
         assert!(matches!(result, MoqPullPlan::Standalone {
-            track, filter: LocationFilter::AbsoluteRange {start, end}, order: GroupOrder::Descending
+            track, range: MoqFetchRange::Absolute(LocationFilter::AbsoluteRange {start, end}), order: GroupOrder::Descending
         } if track == "audio" && start == end && start.group.0 == u64::MAX && end.object.0 == u64::MAX));
         assert!(matches!(
             resolve(&["--moq-fetch", "standalone", "--moq-end", "1:2"]),
             MoqPullPlan::Standalone {
-                filter: LocationFilter::AbsoluteRange {
+                range: MoqFetchRange::Absolute(LocationFilter::AbsoluteRange {
                     start: Location::ZERO,
                     ..
-                },
+                }),
                 ..
             }
         ));
         assert!(matches!(
             resolve(&["--moq-fetch", "standalone", "--moq-start", "1:2"]),
             MoqPullPlan::Standalone {
-                filter: LocationFilter::AbsoluteStart { .. },
+                range: MoqFetchRange::Absolute(LocationFilter::AbsoluteStart {
+                    start: Location {
+                        group: GroupId(1),
+                        object: ObjectId(2)
+                    }
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            resolve(&["--moq-fetch", "standalone", "--moq-start", "0:0"]),
+            MoqPullPlan::Standalone {
+                range: MoqFetchRange::Absolute(LocationFilter::AbsoluteStart {
+                    start: Location::ZERO
+                }),
                 ..
             }
         ));

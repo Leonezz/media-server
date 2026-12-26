@@ -557,7 +557,7 @@ pub fn spawn_protocol_pull_source(
                 let client = MoqClient::new(client_cfg).with_tap(tap);
                 if let MoqPullPlan::Standalone {
                     track,
-                    filter,
+                    range,
                     order,
                 } = cfg.moq
                 {
@@ -569,7 +569,7 @@ pub fn spawn_protocol_pull_source(
                             hard_cancel_fetch.cancel();
                         }));
                     let batch = client
-                        .fetch_target(target, &track, filter, order)
+                        .fetch_target(target, &track, range, order)
                         .await
                         .ctx(ClientError::MoqFetch, |e| {
                             frame!("client.moq_fetch", track_bytes = track.len())
