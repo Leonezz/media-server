@@ -643,13 +643,13 @@ impl MoqtSessionEngine {
                     if self
                         .inbound_alias_to_track
                         .get(&alias)
-                        .is_none_or(|prev| prev.active().is_none())
+                        .is_none_or(|prev| !prev.active())
                     {
                         self.inbound_alias_to_track.insert(
                             alias,
                             super::InboundTrack {
                                 track: track.clone(),
-                                request_id: None,
+                                requests: Vec::new(),
                             },
                         );
                         self.evict_subgroups(Some(alias));
@@ -720,7 +720,7 @@ impl MoqtSessionEngine {
                     if self
                         .inbound_alias_to_track
                         .get(&alias)
-                        .is_some_and(|prev| prev.track != *track && prev.active().is_some())
+                        .is_some_and(|prev| prev.track != *track && prev.active())
                     {
                         return self.fail_session(
                             SessionErrorCode::DuplicateTrackAlias,
@@ -744,13 +744,7 @@ impl MoqtSessionEngine {
                     let track = track.clone();
                     let largest = ok.largest_object();
                     self.establish_subscription(id, alias, largest, &properties);
-                    self.inbound_alias_to_track.insert(
-                        alias,
-                        super::InboundTrack {
-                            track: track.clone(),
-                            request_id: Some(id),
-                        },
-                    );
+                    self.bind_inbound_alias(id, alias, &track);
                     self.pending_events
                         .push(MoqtSessionEvent::ServerSubscribeAccepted {
                             request_id: id,

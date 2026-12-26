@@ -15,7 +15,7 @@ use moq_formats::{
 };
 use moq_quinn_proto::StreamId;
 
-use super::{MAX_PENDING_STREAMS, MoqtSessionEngine, Phase, Role};
+use super::{MAX_PENDING_STREAMS, MoqtSessionEngine, Phase, Role, SentUpdate};
 use crate::{
     errors::{MoqProtoError, MoqProtoResult},
     moqt_engine::{MoqtSessionEvent, TokenScope},
@@ -77,7 +77,11 @@ impl MoqtSessionEngine {
                 .get_mut(&id)
                 .expect("checked publisher")
                 .sent
-                .push_back((update.request_id, None));
+                .push_back(SentUpdate {
+                    id: update.request_id,
+                    fill: None,
+                    location: None,
+                });
             return Ok(());
         }
         if !sub.dynamic_groups
@@ -100,8 +104,14 @@ impl MoqtSessionEngine {
             .get_mut(&id)
             .expect("checked subscription");
         sub.settings = settings;
-        sub.sent
-            .push_back((update.request_id, fill.map(|f| f.filter)));
+        sub.sent.push_back(SentUpdate {
+            id: update.request_id,
+            fill: fill.map(|f| f.filter),
+            location: update.parameters.iter().find_map(|p| match p {
+                MessageParameter::LocationFilter(f) => Some(*f),
+                _ => None,
+            }),
+        });
         Ok(())
     }
 
@@ -263,7 +273,6 @@ impl MoqtSessionEngine {
         if publisher {
             // Stop the application producer as well as pending QUIC opens.
             // The publisher owes PUBLISH_DONE for either direction of PUBLISH.
-            sub.sent.clear();
             self.cancel_outbound_subgroups(alias);
             let fills: Vec<_> = self
                 .outbound_fetches
@@ -277,8 +286,10 @@ impl MoqtSessionEngine {
             self.pending_events
                 .push(MoqtSessionEvent::RequestCancelled { request_id: id });
         } else {
+            // PUBLISH is bidirectional. Rejecting an update on the peer's
+            // queue does not reject our own requests. Their responses may
+            // already follow that update on the very same byte stream.
             sub.phase = Phase::AwaitingDone(alias);
-            self.discard_unanswered_updates(id);
         }
     }
 
@@ -288,9 +299,9 @@ impl MoqtSessionEngine {
         let Some(sub) = self.subscriptions.get_mut(&id) else {
             return;
         };
-        for (key, fill) in std::mem::take(&mut sub.sent) {
-            if fill.is_some() {
-                self.cancel_fill(key);
+        for update in std::mem::take(&mut sub.sent) {
+            if update.fill.is_some() {
+                self.cancel_fill(update.id);
             }
         }
     }
@@ -300,7 +311,11 @@ impl MoqtSessionEngine {
         id: RequestId,
         msg: RequestStreamMessage,
     ) {
-        let Some((update_id, fill)) = self
+        let Some(SentUpdate {
+            id: update_id,
+            fill,
+            location,
+        }) = self
             .subscriptions
             .get_mut(&id)
             .and_then(|s| s.sent.pop_front())
@@ -316,6 +331,11 @@ impl MoqtSessionEngine {
                     return self.fail_decode(error, "moq.update_ok");
                 }
                 let largest_object = ok.largest_object();
+                if let Some(filter) = location {
+                    let sub = self.subscriptions.get_mut(&id).expect("pending update");
+                    sub.live = SubscriptionRange::new(filter, largest_object);
+                    sub.largest = sub.largest.max(largest_object);
+                }
                 if fill.is_some_and(|f| SubscriptionRange::fill(f, largest_object).is_none()) {
                     self.cancel_fill(update_id);
                 }
@@ -331,6 +351,9 @@ impl MoqtSessionEngine {
                 }
                 let publisher = self.subscriptions[&id].role == Role::Publisher;
                 self.cancel_fill(update_id);
+                // A single ERROR can cover several coalesced updates in
+                // this direction (§9.5). None of their fills can start.
+                self.discard_unanswered_updates(id);
                 self.terminate_failed_update(id, publisher);
                 self.pending_events.push(MoqtSessionEvent::RequestRejected {
                     request_id: update_id,

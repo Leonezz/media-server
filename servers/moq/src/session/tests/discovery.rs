@@ -98,6 +98,214 @@ async fn cancel(session: &mut Session, id: u64) {
     }
 }
 
+async fn limited_listeners(auth: AdmissionService, total: usize) -> Session {
+    let mut center = StreamCenter::with_limits(
+        observability::ObservabilityHub::noop(),
+        stream_center::stream_center::CenterLimits {
+            subscriptions: total,
+            subscriptions_per_source: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handle = center.handle();
+    tokio::spawn(async move { center.run().await.unwrap() });
+    Session::on_center(
+        handle,
+        Timelines::new(NonZeroUsize::new(4).unwrap()),
+        auth,
+        vec![],
+        Default::default(),
+    )
+    .await
+}
+
+fn listener_held(session: &Session, name: &str) -> bool {
+    let stream = StreamIdentifier::new("live".into(), name.into()).unwrap();
+    match session.center.publication_listener(&stream) {
+        Err(stream_center::errors::StreamCenterError::Busy) => true,
+        Ok(_) => false,
+        Err(error) => panic!("unexpected registration failure: {error:?}"),
+    }
+}
+
+#[tokio::test]
+async fn same_name_renewal_and_republication_keep_one_listener() {
+    let mut session = limited_listeners(AdmissionService::local_development(), 1).await;
+    let id = RequestId(0);
+    let (ok, _) = session.request(discovery(id.0, "a", vec![])).await;
+    assert!(matches!(ok, Message::RequestOk(_)));
+    // The waiter need not have been polled yet. Registration is already held.
+    assert!(listener_held(&session, "a"));
+    let (ok, actions) = session
+        .exchange(
+            Instant::now(),
+            request_stream(id),
+            change(2, vec![prefix("a")]),
+            false,
+        )
+        .await;
+    assert!(matches!(ok, Message::RequestOk(_)) && actions.is_empty());
+    let first = publish_source(&session, "a").await;
+    assert_eq!(announced(&notifications(&mut session, 1).await, id), [true]);
+    first.close().await.unwrap();
+    let second = publish_source(&session, "a").await;
+    assert_eq!(
+        announced(&notifications(&mut session, 2).await, id),
+        [false, true]
+    );
+    assert!(listener_held(&session, "a"));
+    cancel(&mut session, id.0).await;
+    assert!(!listener_held(&session, "a"));
+    session.bindings.close().await;
+    second.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_observation_releases_listener_before_collecting_worker() {
+    for completed in [false, true] {
+        let mut session = limited_listeners(AdmissionService::local_development(), 1).await;
+        let mut pending = super::super::binding::Admissions::default();
+        let sid = request_stream(RequestId(0));
+        let request = discovery(0, "a", vec![]);
+        session
+            .engine
+            .handle_bi_stream_data(sid, &request.encode_to_bytes().unwrap(), false);
+        for event in session.engine.poll().events {
+            pending.dispatch(
+                &mut session.bindings,
+                &mut session.engine,
+                Instant::now(),
+                event,
+            );
+        }
+        let decision = pending.next().await;
+        pending.complete(
+            &mut session.bindings,
+            &mut session.engine,
+            Instant::now(),
+            decision,
+        );
+        assert!(listener_held(&session, "a"));
+        let ready = if completed {
+            Some(pending.next().await)
+        } else {
+            None
+        };
+        session
+            .engine
+            .handle_stream_reset(sid, StreamResetErrorCode::Cancelled);
+        for event in session.engine.poll().events {
+            pending.dispatch(
+                &mut session.bindings,
+                &mut session.engine,
+                Instant::now(),
+                event,
+            );
+        }
+        assert!(!listener_held(&session, "a"));
+        let late = match ready {
+            Some(reply) => reply,
+            None => pending.next().await,
+        };
+        pending.complete(
+            &mut session.bindings,
+            &mut session.engine,
+            Instant::now(),
+            late,
+        );
+        assert!(pending.is_idle());
+        assert!(!listener_held(&session, "a"));
+        assert!(!session.engine.peer_request_active(RequestId(0)));
+        session.bindings.close().await;
+    }
+}
+
+#[tokio::test]
+async fn prefix_change_reuses_global_slot_and_ignores_queued_old_wakeup() {
+    let mut session = limited_listeners(AdmissionService::local_development(), 1).await;
+    let id = RequestId(0);
+    let (ok, _) = session.request(discovery(id.0, "a", vec![])).await;
+    assert!(matches!(ok, Message::RequestOk(_)));
+    let first = publish_source(&session, "a").await;
+    let late = tokio::time::timeout(Duration::from_secs(2), session.bindings.drivers().2.next())
+        .await
+        .unwrap();
+    let second = publish_source(&session, "b").await;
+    let (ok, actions) = session
+        .exchange(
+            Instant::now(),
+            request_stream(id),
+            change(2, vec![prefix("b")]),
+            false,
+        )
+        .await;
+    assert!(matches!(ok, Message::RequestOk(_)));
+    assert_eq!(announced(&actions, id), [true]);
+    session.bindings.on_discovery(&mut session.engine, late);
+    assert!(session.engine.poll().actions.is_empty());
+    second.close().await.unwrap();
+    assert_eq!(
+        announced(&notifications(&mut session, 1).await, id),
+        [false]
+    );
+    cancel(&mut session, id.0).await;
+    assert!(!listener_held(&session, "b"));
+    session.bindings.close().await;
+    first.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_prefix_registration_releases_only_the_old_listener() {
+    let mut session = limited_listeners(AdmissionService::local_development(), 2).await;
+    for (id, name) in [(0, "a"), (2, "b")] {
+        let (ok, _) = session.request(discovery(id, name, vec![])).await;
+        assert!(matches!(ok, Message::RequestOk(_)));
+    }
+    let (error, _) = session
+        .exchange(
+            Instant::now(),
+            request_stream(RequestId(0)),
+            change(4, vec![prefix("b")]),
+            false,
+        )
+        .await;
+    assert!(
+        matches!(error, Message::RequestError(e) if e.error_code == RequestErrorCode::ExcessiveLoad)
+    );
+    assert!(!listener_held(&session, "a"));
+    assert!(listener_held(&session, "b"));
+    assert!(!session.engine.peer_request_active(RequestId(0)));
+    assert!(session.engine.peer_request_active(RequestId(2)));
+    session.bindings.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_releases_listener_before_the_waiter_is_joined() {
+    let policy = Arc::new(NamespacePolicy {
+        available: AtomicBool::new(true),
+        deadline: Some(tokio::time::Instant::now() + Duration::from_secs(10)),
+    });
+    let mut session = limited_listeners(
+        AdmissionService::new(Arc::new(admission::RequireNativeToken), policy),
+        1,
+    )
+    .await;
+    let (ok, _) = session
+        .request(discovery(0, "a", vec![token(b"\xffPRIVATE")]))
+        .await;
+    assert!(matches!(ok, Message::RequestOk(_)));
+    assert!(listener_held(&session, "a"));
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let actions = notifications(&mut session, 1).await;
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::WriteStream { fin: true, .. }]
+    ));
+    assert!(!listener_held(&session, "a"));
+    session.bindings.close().await;
+}
+
 #[tokio::test]
 async fn exact_interest_follows_republication_without_creating_a_reader() {
     let mut session = Session::new().await;

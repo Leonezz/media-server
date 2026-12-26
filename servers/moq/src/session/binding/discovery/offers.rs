@@ -53,7 +53,7 @@ pub(super) struct TrackInterest {
     // Retain only parameters the PUBLISH grammar permits. In particular,
     // never send the subscriber's credential back on the child request.
     request: SubscribeTracksRequest,
-    current: Observation,
+    pub(super) current: Observation,
     preparing: Option<AbortHandle>,
     // §9.5.2: A prefix can change away and back while this source is alive.
     // Retain sent and skipped names until the corresponding generation closes.

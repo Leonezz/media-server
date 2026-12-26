@@ -43,7 +43,7 @@ mod local_requests;
 mod peer_requests;
 mod subscriptions;
 use fetch::OutboundFetch;
-use subscriptions::{OutboundDelivery, Subscription};
+use subscriptions::{OutboundDelivery, SubgroupRecipients, Subscription};
 
 use local_requests::LocalRequests;
 use peer_requests::{PeerRequestIds, PeerStream};
@@ -276,14 +276,14 @@ pub struct MoqtEnginePoll {
 #[derive(Debug)]
 struct InboundTrack {
     track: FullTrackName,
-    // The alias names a track for the whole connection. Its current grant
-    // lasts only until the owning SUBSCRIBE or PUBLISH is withdrawn.
-    request_id: Option<RequestId>,
+    // Several subscriptions can share an alias, but only for this track.
+    // An empty list is a tombstone for late media (§3.1.3).
+    requests: Vec<RequestId>,
 }
 
 impl InboundTrack {
-    fn active(&self) -> Option<(RequestId, &FullTrackName)> {
-        self.request_id.map(|id| (id, &self.track))
+    fn active(&self) -> bool {
+        !self.requests.is_empty()
     }
 }
 
@@ -307,7 +307,7 @@ struct InboundUniState {
     previous_object: Option<ObjectId>,
     resolved_subgroup: Option<SubgroupId>,
     subgroup_ended: bool,
-    subgroup_noted: bool,
+    recipients: SubgroupRecipients,
     fin_seen: bool,
 }
 

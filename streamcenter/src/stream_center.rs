@@ -20,8 +20,8 @@ mod state;
 
 pub use state::StreamCenterReader;
 
-pub use handle::StreamCenterHandle;
 pub(crate) use handle::{Dispatch, StreamCenterEvent, request};
+pub use handle::{PublicationListener, StreamCenterHandle};
 pub use requests::CenterLimits;
 use requests::{CenterCommand, CommandQuota, acquire};
 pub(crate) use requests::{
@@ -110,7 +110,7 @@ impl StreamCenter {
             event_receiver,
             event_sender: Arc::new(Dispatch::Registry {
                 tx,
-                arrivals: arrivals::Arrivals::new(limits),
+                arrivals: Arc::new(arrivals::Arrivals::new(limits)),
                 ordinary: Arc::new(Semaphore::new(limits.center_requests)),
                 replies: Arc::new(Semaphore::new(limits.outstanding_replies)),
                 command_bytes: Arc::new(Semaphore::new(limits.command_bytes)),

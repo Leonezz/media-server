@@ -135,6 +135,21 @@ impl SubscriptionRange {
         (start <= end).then_some((start, end))
     }
 
+    /// A subgroup header identifies a group before any object IDs are known.
+    pub fn intersects_group(&self, group: GroupId) -> bool {
+        use std::ops::Bound;
+        let last = Location {
+            group,
+            object: ObjectId(u64::MAX),
+        };
+        let starts_in_time = match self.start {
+            Bound::Included(start) => start <= last,
+            Bound::Excluded(start) => start < last,
+            Bound::Unbounded => true,
+        };
+        starts_in_time && self.end.is_none_or(|end| group <= end.group)
+    }
+
     pub fn permits(&self, first: Location, last: Location) -> bool {
         use std::ops::{Bound, RangeBounds};
         let bounds = (
@@ -301,6 +316,37 @@ mod tests {
         assert!(after(at(4, u64::MAX)).is_subset_of(&range(at(5, 0), max)));
         assert!(range(at(5, 0), max).is_subset_of(&after(at(4, u64::MAX))));
         assert!(range(at(3, 2), at(3, 1)).is_subset_of(&after(max)));
+    }
+
+    #[test]
+    fn subgroup_headers_respect_exclusive_starts_and_inclusive_group_ends() {
+        let next = |group, object| {
+            SubscriptionRange::new(
+                LocationFilter::NextObject,
+                Some(Location {
+                    group: GroupId(group),
+                    object: ObjectId(object),
+                }),
+            )
+        };
+        assert!(next(2, u64::MAX - 1).intersects_group(GroupId(2)));
+        assert!(!next(2, u64::MAX).intersects_group(GroupId(2)));
+        assert!(next(2, u64::MAX).intersects_group(GroupId(3)));
+        assert!(!next(u64::MAX, u64::MAX).intersects_group(GroupId(u64::MAX)));
+        let range = SubscriptionRange::new(
+            LocationFilter::AbsoluteGroupRange {
+                start: Location {
+                    group: GroupId(2),
+                    object: ObjectId(u64::MAX),
+                },
+                end_group: GroupId(3),
+            },
+            None,
+        );
+        assert!(!range.intersects_group(GroupId(1)));
+        assert!(range.intersects_group(GroupId(2)));
+        assert!(range.intersects_group(GroupId(3)));
+        assert!(!range.intersects_group(GroupId(4)));
     }
 
     #[test]

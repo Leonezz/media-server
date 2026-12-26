@@ -14,7 +14,7 @@ import {
   encodeFramedControlMessage, encodeSubgroupHeader, encodeSubgroupObject, encodeUtf8,
   encodeSetupMessage, encodeSubscribeRequest, encodeFullTrackName, MoqStreamReader, encodeVi64, tryDecodeVi64,
   MSG_SUBSCRIBE_OK, MSG_REQUEST_OK, MSG_REQUEST_ERROR, mediaTimestampUs,
-  decodeSubscribeOk, validatePublishOk, requestErrorCode, encodePublishRequest, decodeDatagram,
+  decodeSubscribeOk, validatePublishResponse, requestErrorCode, encodePublishRequest, decodeDatagram,
   encodeFillUpdate, validateServerSetup, Close, concatBytes,
   MSG_GOAWAY, MSG_PUBLISH_DONE, decodeGoaway, decodePublishDone, publishDone,
 } from '../src/core/media/moq-wire.ts';
@@ -67,7 +67,7 @@ test('draft-23 control messages match independent vi64 bytes, no old request IDs
   assert.deepEqual(await reader.readControlFrame(), subscription);
   const ok = await reader.readControlFrame();
   assert.equal(ok.msgType, MSG_REQUEST_OK);
-  validatePublishOk(ok.payload);
+  validatePublishResponse(ok.payload);
   const error = await reader.readControlFrame();
   assert.equal(error.msgType, MSG_REQUEST_ERROR);
   assert.equal(requestErrorCode(error.payload), 0x10n);
@@ -90,7 +90,7 @@ test('SETUP ignores unknown extensions, honors odd 0x09 and rejects old or malfo
   for (const raw of [[0x30, 2], [0x0e, 0x81, 0], [0x22, 0], [0x0b, 0, 0, 0]]) {
     assert.throws(() => decodeSubscribeOk(Uint8Array.of(1, 0, ...raw)), { code: Close.malformedKvp });
   }
-  assert.throws(() => validatePublishOk(Uint8Array.of(0, 2, 4)), RangeError);
+  assert.throws(() => validatePublishResponse(Uint8Array.of(0, 2, 4)), RangeError);
   const badOk = await subgroupReader(wire.invalid_subscribe_ok).readControlFrame();
   assert.throws(() => decodeSubscribeOk(badOk.payload), { code: Close.invalidParameter });
   const badGoaway = await subgroupReader(wire.missing_goaway_timeout).readControlFrame();

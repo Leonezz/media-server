@@ -368,7 +368,7 @@ export function decodeSubscribeOk(payload: Uint8Array) {
   return { alias, largest, properties: properties(c.take(c.remaining), 'track') };
 }
 
-export function validatePublishOk(payload: Uint8Array) {
+export function validatePublishResponse(payload: Uint8Array) {
   const c = new Cursor(payload);
   responseParameters(c, false);
   if (c.remaining) throw new MoqWireError(Close.invalidField, 'Track properties in PUBLISH response');
