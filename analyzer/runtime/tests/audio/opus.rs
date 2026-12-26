@@ -285,7 +285,7 @@ fn dops_surround_routes_pcm_and_trims_only_the_playback_window() {
         assert!((channel.rms - rms).abs() < 0.0001);
         assert!((channel.samples[219] - sample).abs() < 0.0001);
     }
-    let probe = analysis.probe.unwrap();
+    let probe = analysis.probe.as_ref().unwrap();
     assert_eq!(probe.title, "Opus");
     for (key, expected) in [
         ("Mapping family", "1"),
@@ -306,7 +306,35 @@ fn dops_surround_routes_pcm_and_trims_only_the_playback_window() {
     }
     let base = s.frame(ids[2]).unwrap().payload_range.start;
     assert_eq!(probe.sources.len(), 4);
-    assert_eq!(probe.regions.len(), 8);
+    assert_eq!(probe.regions.len(), 12);
+    // Vorbis order 0,4,1,2,3,5. The entropy and stereo decisions of
+    // each coupled stream are shared. The independent energy vectors are
+    // mapped to the output columns, not the coded stream number.
+    for (output, expected) in [
+        &[0, 1, 2][..],
+        &[8, 9],
+        &[0, 1, 3],
+        &[4, 5, 6],
+        &[4, 5, 7],
+        &[10, 11],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let page = analysis.region_page(Some(output), Some(120), 0, 20);
+        assert_eq!(page.indices, expected);
+        assert!(page.partial && page.next_cursor.is_none());
+        let last = &probe.regions[*expected.last().unwrap()];
+        assert_eq!(
+            last.channels,
+            analyzer_playback::AudioChannels::Output(output)
+        );
+        assert!(
+            last.series
+                .iter()
+                .any(|p| p.label.starts_with("Reconstructed energy"))
+        );
+    }
     for (stream, (begin, body, end)) in [(0, 2, 26), (26, 28, 55), (55, 57, 69), (69, 70, 82)]
         .into_iter()
         .enumerate()
@@ -315,25 +343,44 @@ fn dops_surround_routes_pcm_and_trims_only_the_playback_window() {
         assert_eq!(toc.frame_id, ids[2]);
         let bit = |offset: usize| (base + offset) as u64 * 8;
         assert_eq!(toc.bits, bit(begin)..bit(begin + 1));
-        let main = &probe.regions[2 * stream];
+        let start = [0, 4, 8, 10][stream];
+        let main = &probe.regions[start];
         assert_eq!(main.samples, 0..240);
         assert_eq!(main.sources.len(), 1);
         assert_eq!(main.sources[0].frame_id, ids[2]);
         assert_eq!(main.sources[0].bits, bit(body)..bit(end));
-        let celt = &probe.regions[2 * stream + 1];
+        let celt = &probe.regions[start + 1];
+        assert_eq!(celt.channels, main.channels);
         assert_eq!(celt.samples, main.samples);
         assert_eq!(celt.sources, main.sources);
-        for label in ["Reconstructed energy · Ch 1", "PVQ pulses"] {
-            let plot = celt.series.iter().find(|p| p.label == label).unwrap();
+        if stream < 2 {
+            assert_eq!(
+                main.channels.sharing(),
+                Some(analyzer_playback::AudioSharing::CoupledStream)
+            );
+        }
+        let pulses = celt
+            .series
+            .iter()
+            .find(|p| p.label == "PVQ pulses")
+            .unwrap();
+        assert!(!pulses.values.is_empty());
+        assert!(pulses.values.iter().all(|v| v.is_finite()));
+        for component in 0..if stream < 2 { 2 } else { 1 } {
+            let energy = if stream < 2 {
+                &probe.regions[start + 2 + component]
+            } else {
+                celt
+            };
+            assert_eq!(energy.sources, main.sources);
+            let plot = energy
+                .series
+                .iter()
+                .find(|p| p.label == format!("Reconstructed energy · Ch {}", component + 1))
+                .unwrap();
             assert!(!plot.values.is_empty());
             assert!(plot.values.iter().all(|v| v.is_finite()));
         }
-        assert_eq!(
-            celt.series
-                .iter()
-                .any(|p| p.label == "Reconstructed energy · Ch 2"),
-            stream < 2
-        );
     }
     // The continuous window clips pre-skip exactly once. It keeps the
     // physical frame id and untrimmed sample index for every audible sample.

@@ -630,10 +630,17 @@ fn native_pcm_seeks_spectra_and_windows_survive_track_changes() {
                     assert!((hz - tone[ch]).abs() < 3., "channel {ch}, frequency {hz}");
                 }
                 if count == 1152 {
-                    assert_eq!(probe.regions.len(), 4);
-                    assert_eq!(probe.regions[2].samples, 576..1152);
+                    let individual = probe
+                        .regions
+                        .iter()
+                        .filter(|r| {
+                            matches!(r.channels, analyzer_playback::AudioChannels::Output(_))
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(individual.len(), 4);
+                    assert_eq!(individual[2].samples, 576..1152);
                     assert!(probe.sources.iter().any(|a| a.frame_id < ids[i]));
-                    for r in &probe.regions {
+                    for r in individual {
                         assert!(!r.series[0].values.is_empty());
                         let bits: u64 = r.sources.iter().map(|s| s.bits.end - s.bits.start).sum();
                         assert_eq!(r.fields[1].1, format!("{bits} bits"));
@@ -788,6 +795,49 @@ fn packetized_mp3(movie: &AnalysisSession, ids: &[FrameId]) -> [AnalysisSession;
         Inputs::from_bytes("paired.flv", flv.freeze(), None).unwrap(),
         Inputs::from_bytes("split.pcap", pcap.freeze(), None).unwrap(),
     ]
+}
+
+#[test]
+fn reused_mp3_scales_keep_exact_physical_fragments_across_the_reservoir() {
+    // MPEG-1 mono, 160 kb/s at 48 kHz. Frame 1 borrows one byte.
+    // scfsi 1101 copies bands 0..11 and 16..21. The middle group
+    // is transmitted again with two bits per scale in granule 1.
+    let mut frame = vec![0xff, 0xfb, 0xa4, 0xc4];
+    frame.resize(480, 0);
+    let mut bytes = frame.repeat(3);
+    bytes[484..501].copy_from_slice(&[
+        0x00, 0x83, 0x40, 0x54, 0x00, 0x00, 0xa0, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x24, 0x00,
+        0x00, 0x00,
+    ]);
+    let session = Inputs::from_bytes("scfsi.mp3", bytes.into(), None).unwrap();
+    let analysis = playback()
+        .audio()
+        .decode_audio(&session, FrameId(1))
+        .unwrap()
+        .analysis();
+    let page = analysis.region_page(Some(0), Some(576), 0, 4);
+    assert_eq!(page.indices, [1]);
+    let region = &analysis.probe.as_ref().unwrap().regions[1];
+    let sources: Vec<_> = region
+        .sources
+        .iter()
+        .map(|s| (s.frame_id.0, s.bits.clone()))
+        .collect();
+    let data = 501 * 8;
+    assert_eq!(
+        sources,
+        [
+            (0, 479 * 8..480 * 8),
+            (1, data..data + 3),
+            (1, data + 8..data + 13),
+            (1, data + 13..data + 23),
+        ]
+    );
+    assert!(
+        region
+            .fields
+            .contains(&("Reused scalefactors", "16 bits".into()))
+    );
 }
 
 #[test]

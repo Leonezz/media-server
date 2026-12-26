@@ -112,6 +112,7 @@ pub struct BlockInfo {
     pub end_bit: usize,
     /// Last signalled gain word per programme, or None for implicit unity.
     pub dynamic_range: [Option<u8>; 2],
+    /// Effective bands with at least one pair of independent bins in this block.
     pub rematrix: [bool; 4],
     pub coupling: Option<CouplingInfo>,
     /// Same order as the interleaved samples.

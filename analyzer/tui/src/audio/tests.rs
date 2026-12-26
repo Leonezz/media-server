@@ -82,6 +82,34 @@ fn screen(
 }
 
 #[test]
+fn right_channel_only_offers_its_own_or_shared_regions() {
+    let (mut engine, result) = aac();
+    let mut ui = Audio::default();
+    let command = ui
+        .locate(engine.active_tab(), Some(&result), 512, Some(1))
+        .unwrap();
+    engine.reduce(command);
+    let Ok(view) = ui.view(engine.active_tab(), Some(&result)) else {
+        panic!("AAC")
+    };
+    let evidence = Evidence::new(&view);
+    assert!(evidence.partial);
+    let page = view.audio.region_page(Some(1), Some(512), 0, MAX_REGIONS);
+    let probe = view.audio.probe.as_ref().unwrap();
+    assert_eq!(evidence.regions.len(), page.indices.len());
+    assert!(
+        evidence
+            .regions
+            .iter()
+            .any(|r| r.channels == analyzer_playback::AudioChannels::Output(1))
+    );
+    for (region, index) in evidence.regions.iter().zip(page.indices) {
+        assert!(std::ptr::eq(*region, &probe.regions[index]));
+        assert_ne!(region.channels, analyzer_playback::AudioChannels::Output(0));
+    }
+}
+
+#[test]
 fn real_aac_uses_independent_channel_sample_and_fft_axes() {
     let (mut engine, result) = aac();
     let mut ui = Audio::default();
@@ -142,7 +170,7 @@ fn real_aac_uses_independent_channel_sample_and_fft_axes() {
 }
 
 #[test]
-fn gaps_have_neither_a_fake_zero_nor_an_origin() {
+fn gaps_retain_frame_origins_without_a_fake_zero_or_sample_regions() {
     assert_eq!(pcm_level(0.), "+0.0000000");
     assert_eq!(pcm_level(-1e-9), "-1.00000e-9");
     let (mut engine, mut result) = aac();
@@ -166,7 +194,21 @@ fn gaps_have_neither_a_fake_zero_nor_an_origin() {
     let detail = screen(&mut ui, tab, Some(&result), true, 40, 24);
     assert!(detail.contains("PCM[1] — gap"), "{detail}");
     assert!(detail.contains("No continuous run for FFT"), "{detail}");
-    assert_eq!(ui.key(Enter, tab, Some(&result), false), None);
+    let Ok(view) = ui.view(tab, Some(&result)) else {
+        panic!("AAC")
+    };
+    let evidence = Evidence::new(&view);
+    assert!(evidence.partial && evidence.regions.is_empty());
+    assert!(view.audio.probe.as_ref().unwrap().synthesis.is_some());
+    assert!(evidence.synthesis.is_none());
+    assert!(!evidence.origins.is_empty());
+    assert!(evidence.origins.iter().all(|item| item.kind == "Frame"));
+    assert_eq!(
+        ui.key(Enter, tab, Some(&result), false),
+        Some(AppCommand::RevealAudioSource(
+            evidence.origins[0].origin.clone()
+        ))
+    );
 }
 
 #[test]

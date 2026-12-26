@@ -2,12 +2,15 @@
 //! complete coded frame. Their entropy costs share a coder in Hybrid mode.
 use std::ops::Range;
 
-use analyzer_playback::{AudioOrigin, AudioProbe, AudioRegion, AudioSeries};
+use analyzer_playback::{
+    AudioChannels, AudioOrigin, AudioProbe, AudioRegion, AudioSeries, AudioSharing, AudioSynthesis,
+};
 use codec_opus::{
     decode::{
-        CeltBand, CeltTrace, DecodedPacket, Entropy, SilkFrameTrace, SilkSignal, TransitionPosition,
+        CeltBand, CeltTrace, DecodedPacket, Decoder, Entropy, SilkFrameTrace, SilkSignal,
+        TransitionPosition,
     },
-    head::{ChannelMapEntry, OpusChannelMapping, OpusHead},
+    head::{ChannelMapEntry, OpusChannelMapping},
 };
 
 use crate::{audio::Access, errors::AudioIssue};
@@ -45,6 +48,7 @@ fn silk(
     frame: &SilkFrameTrace,
     rate: u32,
     component: &str,
+    channels: &AudioChannels,
     interval: Range<usize>,
     sources: &[AudioOrigin],
     regions: &mut Vec<AudioRegion>,
@@ -154,6 +158,7 @@ fn silk(
                 .flat_map(|s| s.pulses.iter().copied().map(f32::from)),
         ));
         regions.push(AudioRegion {
+            channels: channels.clone(),
             label: format!("{label} · LBRR"),
             samples: interval,
             sources: sources.to_vec(),
@@ -164,6 +169,7 @@ fn silk(
     }
     let first = interval.start + usize::from(frame.index) * frame.subframes.len() * 240;
     regions.push(AudioRegion {
+        channels: channels.clone(),
         label: label.clone(),
         samples: first..first + frame.subframes.len() * 240,
         sources: sources.to_vec(),
@@ -218,6 +224,7 @@ fn silk(
             }
         }
         regions.push(AudioRegion {
+            channels: channels.clone(),
             label: format!("{label} · Subframe {i}"),
             samples: at..at + 240,
             fields,
@@ -227,12 +234,46 @@ fn silk(
     }
 }
 
+/// The entropy stream and SILK mid/side data feed the whole stream.
+/// CELT can additionally expose independent energy curves for its left
+/// and right components before the header's output mapping.
+struct Routing {
+    common: AudioChannels,
+    components: Option<[AudioChannels; 2]>,
+}
+
+impl Routing {
+    fn new(decoder: &Decoder, stream: usize) -> Self {
+        let coupled = decoder.is_coupled(stream);
+        let projection = matches!(
+            decoder.head().channel_mapping,
+            OpusChannelMapping::Family3ProjectionAmbisonics { .. }
+        );
+        let route = |component: Option<usize>| {
+            let reason = if projection {
+                AudioSharing::Projection
+            } else if component.is_none() && coupled {
+                AudioSharing::CoupledStream
+            } else {
+                AudioSharing::ChannelMapping
+            };
+            AudioChannels::routed(decoder.stream_outputs(stream, component), reason)
+        };
+        Self {
+            common: route(None),
+            components: coupled.then(|| [route(Some(0)), route(Some(1))]),
+        }
+    }
+}
+
 fn celt(
     label: String,
+    routing: &Routing,
     trace: &CeltTrace,
     samples: Range<usize>,
     sources: Vec<AudioOrigin>,
-) -> AudioRegion {
+) -> Vec<AudioRegion> {
+    let mut components = Vec::new();
     let mut fields = vec![
         ("Silence", trace.silence.to_string()),
         ("Transient", trace.transient.to_string()),
@@ -271,12 +312,27 @@ fn celt(
                     trace.bands.iter().map(|b| f(b, channel)),
                 )
             };
-            plots.extend([
+            let energy = [
                 channel_plot("Reconstructed energy", "log₂", |b, i| b.energy_log2[i]),
                 channel_plot("Coarse energy", "log₂", |b, i| b.coarse_log2[i]),
                 channel_plot("Energy residual", "index", |b, i| b.residuals[i].into()),
                 channel_plot("Block occupancy", "mask", |b, i| b.collapse_masks[i].into()),
-            ]);
+            ];
+            if let Some(pair) = &routing.components
+                && first.energy_log2.len() == pair.len()
+            {
+                components.push(AudioRegion {
+                    channels: pair[channel].clone(),
+                    label: format!("{label} · Ch {}", channel + 1),
+                    samples: samples.clone(),
+                    sources: sources.clone(),
+                    fields: Vec::new(),
+                    series: energy.into(),
+                });
+            } else {
+                // Mono upmix and stereo downmix have no one-to-one assignment.
+                plots.extend(energy);
+            }
         }
         plots.extend([
             band("Lower edge", "Hz", |b| b.start_hz.into()),
@@ -356,21 +412,27 @@ fn celt(
             ]);
         }
     }
-    AudioRegion {
-        label,
-        samples,
-        sources,
-        fields,
-        series: plots,
-    }
+    components.insert(
+        0,
+        AudioRegion {
+            channels: routing.common.clone(),
+            label,
+            samples,
+            sources,
+            fields,
+            series: plots,
+        },
+    );
+    components
 }
 
 pub(super) fn build(
     access: &Access<'_>,
-    head: &OpusHead,
+    decoder: &Decoder,
     packet: &DecodedPacket,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<AudioProbe, AudioIssue> {
+    let head = decoder.head();
     let mut fields = vec![
         ("Mapping family", head.channel_mapping.family().to_string()),
         (
@@ -435,6 +497,7 @@ pub(super) fn build(
         if f.index == 0 {
             sources.extend(access.origins(f.toc_offset * 8..(f.toc_offset + 1) * 8)?);
         }
+        let routing = Routing::new(decoder, f.stream);
         let label = format!("Stream {} · Frame {}", f.stream, f.index);
         let mut details = vec![
             ("Mode", f.toc.mode().to_string()),
@@ -451,6 +514,7 @@ pub(super) fn build(
         let end = f.bytes.start + f.entropy.bytes;
         let main = access.origins(f.bytes.start * 8..end * 8)?;
         regions.push(AudioRegion {
+            channels: routing.common.clone(),
             label: label.clone(),
             samples: f.samples.clone(),
             sources: main.clone(),
@@ -468,6 +532,7 @@ pub(super) fn build(
                     frame,
                     low.rate_hz,
                     &format!("{} · {component}", f.stream),
+                    &routing.common,
                     f.samples.clone(),
                     &main,
                     &mut regions,
@@ -475,8 +540,9 @@ pub(super) fn build(
             }
         }
         if let Some(high) = &f.celt {
-            regions.push(celt(
+            regions.extend(celt(
                 format!("CELT · {label}"),
+                &routing,
                 high,
                 f.samples.clone(),
                 main,
@@ -489,15 +555,17 @@ pub(super) fn build(
                 }
                 TransitionPosition::End => (f.samples.end - 120..f.samples.end, "End"),
             };
-            let mut r = celt(
+            let mut transition = celt(
                 format!("CELT · Transition · {label}"),
+                &routing,
                 &t.celt,
                 interval,
                 access.origins(end * 8..f.bytes.end * 8)?,
             );
-            r.fields.push(("Redundancy", position.into()));
-            r.fields.extend(entropy(t.entropy));
-            regions.push(r);
+            let common = &mut transition[0];
+            common.fields.push(("Redundancy", position.into()));
+            common.fields.extend(entropy(t.entropy));
+            regions.extend(transition);
         }
     }
     if packet.missing.len() > super::MAX_FRAME_DETAILS {
@@ -512,6 +580,7 @@ pub(super) fn build(
             sources.extend(access.origins(gap.toc_offset * 8..(gap.toc_offset + 1) * 8)?);
         }
         regions.push(AudioRegion {
+            channels: Routing::new(decoder, gap.stream).common,
             label: format!(
                 "Stream {} · Frame {} · No coded audio",
                 gap.stream, gap.index
@@ -531,6 +600,11 @@ pub(super) fn build(
     }
     Ok(AudioProbe {
         title: "Opus",
+        truncated: packet.omitted_frames > 0 || packet.missing.len() > super::MAX_FRAME_DETAILS,
+        synthesis: Some(AudioSynthesis {
+            transform: "SILK prediction and/or CELT inverse MDCT according to the frame mode",
+            history: "Predictor, overlap and transition state can depend on earlier frames of this stream. Lost frames reset its history.",
+        }),
         fields,
         regions,
         sources,

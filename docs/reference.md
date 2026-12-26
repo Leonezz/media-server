@@ -407,7 +407,8 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe audio wav train-passage.mp4 --track 1 --from 5s --to 8s -o clip.wav
 ```
 
-- 声道和采样号均从 0 开始。采样号在单个未裁剪的音频访问单元内按声道计数。第 452 条记录声道 0 的第 512 号采样约为 0.166729。`rows` 列出覆盖该时刻的编码区域，区域可跨多个声道。`sources` 保留来源记录和物理位范围，`--series` 同时展开记录到的系数序列。
+- 声道和采样号均从 0 开始。采样号在单个未裁剪的音频访问单元内按声道计数。第 452 条记录声道 0 的第 512 号采样约为 0.166729。`sample` 默认选择声道 0，`frame` 省略 `--channel` 时列出全部声道。`rows` 先按声道和采样位置筛选，再分页。`next_cursor` 按筛选后的行计数，`index` 指向原区域。`sources` 保留来源记录和物理位范围，`--series` 同时展开记录到的系数序列。
+- `rows[].channels.kind` 区分单声道归属（`output`）、共享（`shared`）、全局（`global`）、未映射（`unmapped`）和待确认（`unknown`）。共享区域用 `outputs` 和 `reason` 说明所涉及的输出和原因。`probe.synthesis` 说明变换及历史依赖。若无法逐位追溯跨帧合成、声道归属不明确或证据达到预算，查询会标记 `partial`，已解出的 PCM 读数保持不变。采样落入缺口时没有读数和对应区域。
 - `waveform` 输出每个区间的有符号极值。`spectrogram` 输出从直流到奈奎斯特频率的各列，0 到 255 对应 −96 到 0 dBFS。两者支持 1、5、10、30 秒窗口，默认 5 秒。缺失区间见 `window.gaps`，整列缺失时数值为 `null`。`spectrum` 默认返回单帧连续采样的线性幅度，显式指定窗口时返回所选帧首个有效采样所在列的量化频谱。
 - WAV 保留原始声道顺序、采样率和 32 位浮点值。按 PTS 指定左闭右开的区间，最长 30 秒，边界按原始采样时钟就近取整。范围越界、解码缺口或配置切换导致覆盖不足时不写文件。样片的 5 到 8 秒应有每声道 144,000 个采样。
 - 同一轨道的 PTS 回退后可能有多个音频包覆盖 `--from`。此时先用 `query timing` 查看记录号，再给 `audio wav` 加上 `--record N` 指定包含起点的包。若未指定或记录与起点不符，命令返回 2，保留原有文件。

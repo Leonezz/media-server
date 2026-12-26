@@ -14,7 +14,8 @@ use ratatui::{
 use analyzer_app::{AppCommand, AudioPlot, SessionState, StageDataKind};
 use analyzer_core::{EntityAnchor, SourceId, TrackKind};
 use analyzer_playback::{
-    AudioAnalysis, AudioOrigin, AudioRegion, ChannelAnalysis, DecodeError, frame::measured_ranges,
+    AudioAnalysis, AudioOrigin, AudioRegion, AudioSynthesis, ChannelAnalysis, DecodeError,
+    frame::measured_ranges,
 };
 use analyzer_runtime::{
     context::bin_samples,
@@ -29,7 +30,7 @@ mod tests;
 // A decoded record can be arbitrarily long. Move its window instead of
 // reducing an entire PCM plane on every terminal repaint.
 const MAX_WINDOW: usize = 16_384;
-const MAX_REGIONS: usize = 256;
+const MAX_REGIONS: usize = 16;
 const MAX_ORIGINS: usize = 128;
 const MAX_FIELDS: usize = 12;
 const MAX_SERIES: usize = 4;
@@ -494,11 +495,21 @@ impl Audio {
             for (name, value) in probe.fields.iter().take(MAX_FIELDS) {
                 rows.push(format!("{} {}", label(name), label(value)).into());
             }
+            if evidence.partial {
+                rows.push(Line::styled("Partial sample attribution", WARNING));
+            }
+            if let Some(synthesis) = evidence.synthesis {
+                rows.push(label(synthesis.transform).into());
+                rows.push(label(synthesis.history).into());
+            }
             if evidence.regions.is_empty() && view.sample.is_some() {
                 rows.push(Line::styled("No region for sample", DIM));
             }
             for region in &evidence.regions {
                 rows.push(Line::styled(label(&region.label), ACCENT));
+                if let Some(scope) = region.channels.scope_label() {
+                    rows.push(Line::styled(scope, DIM));
+                }
                 rows.push(
                     format!("Samples {}..{}", region.samples.start, region.samples.end).into(),
                 );
@@ -539,6 +550,8 @@ struct Origin<'a> {
 struct Evidence<'a> {
     origins: Vec<Origin<'a>>,
     regions: Vec<&'a AudioRegion>,
+    partial: bool,
+    synthesis: Option<AudioSynthesis>,
     limited: bool,
 }
 
@@ -549,26 +562,19 @@ impl<'a> Evidence<'a> {
             return evidence;
         };
         evidence.limited = probe.fields.len() > MAX_FIELDS;
-        if let Some(sample) = view.sample {
-            if view.audio.sample(view.channel, sample).is_none() {
-                return evidence;
-            }
-            // Regions are time intervals. Coupled channels may share an
-            // interval, so never infer a channel from a provider's label.
-            evidence.limited |= probe.regions.len() > MAX_REGIONS;
-            for region in probe.regions.iter().take(MAX_REGIONS) {
-                if region.samples.end <= view.audio.samples_per_channel
-                    && region.samples.contains(&sample)
-                {
-                    if evidence.regions.len() >= 16 {
-                        evidence.limited = true;
-                        break;
-                    }
-                    evidence.limited |=
-                        region.fields.len() > MAX_FIELDS || region.series.len() > MAX_SERIES;
-                    evidence.regions.push(region);
-                    evidence.push(&region.sources, "Region");
-                }
+        let page = view
+            .audio
+            .region_page(Some(view.channel), view.sample, 0, MAX_REGIONS);
+        evidence.partial = page.partial;
+        evidence.synthesis = page.synthesis;
+        if view.sample.is_some() {
+            evidence.limited |= page.next_cursor.is_some();
+            for index in page.indices {
+                let region = &probe.regions[index];
+                evidence.limited |=
+                    region.fields.len() > MAX_FIELDS || region.series.len() > MAX_SERIES;
+                evidence.regions.push(region);
+                evidence.push(&region.sources, "Region");
             }
         }
         evidence.push(&probe.sources, "Frame");

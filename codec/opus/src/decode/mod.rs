@@ -256,20 +256,49 @@ impl Decoder {
         }
     }
 
-    fn routed(&self, stream: usize) -> bool {
-        let start = stream + stream.min(self.coupled);
-        let columns = start..start + 1 + usize::from(stream < self.coupled);
-        match &self.head.channel_mapping {
-            OpusChannelMapping::Family0=>true,
-            OpusChannelMapping::Family1Vorbis{mapping,..}
-            |OpusChannelMapping::Family2Ambisonics{mapping,..}
-            |OpusChannelMapping::Family255Discrete{mapping,..}=>mapping.iter().any(|entry|matches!(entry,ChannelMapEntry::DecodedChannel(i) if columns.contains(&usize::from(*i)))),
-            OpusChannelMapping::Family3ProjectionAmbisonics{demixing_matrix_q15,..}=>{
-                let width=usize::from(self.head.output_channel_count.get());
-                demixing_matrix_q15[columns.start*width..columns.end*width].iter().any(|&x|x!=0)
+    /// Coupled streams own two adjacent output columns, even for a mono TOC.
+    /// Out-of-range indices never name a coupled stream.
+    pub fn is_coupled(&self, stream: usize) -> bool {
+        stream < self.coupled
+    }
+
+    fn stream_width(&self, stream: usize) -> usize {
+        1 + usize::from(self.is_coupled(stream))
+    }
+
+    /// PCM outputs fed by an elementary stream, in interleaved order.
+    /// A silent mapping or an all-zero projection adds no edge.
+    /// Pass a stream-local output index for a single component, or None
+    /// for the union of all components (shared coding and gap handling).
+    pub fn stream_outputs(
+        &self,
+        stream: usize,
+        component: Option<usize>,
+    ) -> impl Iterator<Item = usize> + '_ {
+        let width = usize::from(self.head.output_channel_count.get());
+        (0..width).filter(move |&row| {
+            if stream >= self.streams.len() {
+                return false;
             }
-            OpusChannelMapping::Unknown{..}=>false,
-        }
+            let start = stream + stream.min(self.coupled);
+            let end = start + self.stream_width(stream);
+            let mut columns = match component {
+                None => start..end,
+                Some(i) if i < end - start => start+i..start+i+1,
+                Some(_) => return false,
+            };
+            match &self.head.channel_mapping {
+                OpusChannelMapping::Family0 => columns.contains(&row),
+                OpusChannelMapping::Family1Vorbis { mapping, .. }
+                | OpusChannelMapping::Family2Ambisonics { mapping, .. }
+                | OpusChannelMapping::Family255Discrete { mapping, .. } => {
+                    matches!(mapping[row], ChannelMapEntry::DecodedChannel(i) if columns.contains(&usize::from(i)))
+                }
+                OpusChannelMapping::Family3ProjectionAmbisonics { demixing_matrix_q15, .. } =>
+                    columns.any(|column| demixing_matrix_q15[column * width + row] != 0),
+                OpusChannelMapping::Unknown { .. } => false,
+            }
+        })
     }
 
     fn render(
@@ -292,7 +321,7 @@ impl Decoder {
         // contribute one channel, regardless of their per-frame TOC flags.
         let mut columns = Vec::with_capacity(self.streams.len() + self.coupled);
         for (i, block) in blocks.iter().enumerate() {
-            let width = 1 + usize::from(i < self.coupled);
+            let width = self.stream_width(i);
             for offset in 0..width {
                 columns.push(block.iter().skip(offset).step_by(width));
             }
@@ -386,7 +415,7 @@ impl WireInspectWith<Context<'_>> for DecodedPacket {
                 let mut output = Vec::new();
                 let mut last_range = 0;
                 let mut written = 0;
-                let channels = 1 + usize::from(stream < decoder.coupled);
+                let channels = decoder.stream_width(stream);
                 let summary = walk_packet::<_, DecodeError>(c, delimited, |c, toc, index, len| {
                     check(cancelled)?;
                     let evidence = matches!(mode,DecodeMode::Analysis{frames_per_stream} if index<frames_per_stream);
@@ -420,7 +449,10 @@ impl WireInspectWith<Context<'_>> for DecodedPacket {
                                 toc_offset,
                                 bytes: at..at + len,
                                 samples: first..end,
-                                affects_output: decoder.routed(stream),
+                                affects_output: decoder
+                                    .stream_outputs(stream, None)
+                                    .next()
+                                    .is_some(),
                             });
                             written = end;
                             if render {

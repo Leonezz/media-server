@@ -92,6 +92,7 @@ impl Layout {
                 window,
                 lines: start..start + width,
                 scalefactor: 0,
+                scalefactor_bits: 0..0,
                 gain: 1.0,
                 energy: 0.0,
                 intensity: false,
@@ -321,14 +322,20 @@ impl Layout {
                         b.computed(f.window, || (SyntaxValue::UInt(w.into()), None));
                     }
                     if mpeg1 && e.granule == 1 && matches!(shape, Shape::Long) && reuse[group] {
-                        let s = previous.ok_or(DecodeError::InvalidFrame)?.bands[idx].scalefactor;
-                        b.computed(f.reused, || (SyntaxValue::UInt(s.into()), None));
-                        Ok(s)
+                        let original = &previous.ok_or(DecodeError::InvalidFrame)?.bands[idx];
+                        band.scalefactor_bits = original.scalefactor_bits.clone();
+                        b.computed(f.reused, || {
+                            (SyntaxValue::UInt(original.scalefactor.into()), None)
+                        });
+                        Ok(original.scalefactor)
                     } else if width == 0 {
                         b.computed(f.implicit, || (SyntaxValue::UInt(0), None));
                         Ok(0)
                     } else {
-                        Ok::<_, DecodeError>(budget.read(b, f.value, usize::from(width))? as u8)
+                        let start = budget.pos;
+                        let value = budget.read(b, f.value, usize::from(width))? as u8;
+                        band.scalefactor_bits = start..budget.pos;
+                        Ok::<_, DecodeError>(value)
                     }
                 })?;
                 band.scalefactor = value;
