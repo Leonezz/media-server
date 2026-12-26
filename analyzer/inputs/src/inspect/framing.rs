@@ -91,7 +91,10 @@ pub(super) fn inspect(
         }
         crate::targets::ANNEX_B => super::from_report(
             slice,
-            AnnexB::inspect_bytes_with(slice.clone(), AnnexB::payload_range(slice)),
+            AnnexB::inspect_bytes_with(
+                slice.clone(),
+                wire_codec::nalu::annexb_payload_range(slice),
+            ),
         ),
         _ => unreachable!("framing target"),
     };

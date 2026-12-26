@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use bytes::{Buf, Bytes};
 
 use crate::{
@@ -15,48 +17,71 @@ pub enum NaluPackaging {
     LengthPrefixed { len_bytes: u8 },
 }
 
-/// Split an Annex-B byte buffer into zero-copy NAL unit [`Bytes`] slices (`00 00 01` and
-/// `00 00 00 01` start codes), stripping trailing zero padding prior to subsequent start codes
-/// and preserving the final NAL unit at the end of `data`.
-pub fn split_annexb_nalus(data: Bytes) -> Vec<Bytes> {
-    let slice = &data[..];
-    let len = slice.len();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    let mut nal_start: Option<usize> = None;
+/// ITU-T H.264 and H.265 Annex B.2. Allow leading_zero_8bits before
+/// the first prefix, while rejecting junk and bare NALs in framing probes.
+pub fn has_annexb_prefix(mut data: &[u8]) -> bool {
+    while let [0, 0, 0, 0, ..] = data {
+        data = &data[1..];
+    }
+    start_code_len(data) != 0
+}
 
-    while i + 3 <= len {
-        let is_sc3 = slice[i] == 0 && slice[i + 1] == 0 && slice[i + 2] == 1;
-        let is_sc4 = i + 4 <= len
-            && slice[i] == 0
-            && slice[i + 1] == 0
-            && slice[i + 2] == 0
-            && slice[i + 3] == 1;
+/// NAL range within a single packet. Bare NALs have no Annex B padding.
+pub fn annexb_payload_range(packet: &[u8]) -> Range<usize> {
+    let start = start_code_len(packet);
+    let mut end = packet.len();
+    if start != 0 {
+        while end > start && packet[end - 1] == 0 {
+            end -= 1;
+        }
+    }
+    start..end
+}
 
-        if is_sc4 || is_sc3 {
-            if let Some(start) = nal_start
-                && start < i
-            {
-                out.push(data.slice(start..i));
+/// Number of prefix bytes at the beginning of a NAL, or zero for a bare unit.
+pub fn start_code_len(data: &[u8]) -> usize {
+    match data {
+        [0, 0, 0, 1, ..] => 4,
+        [0, 0, 1, ..] => 3,
+        _ => 0,
+    }
+}
+
+/// Return (packet, NAL) ranges in source coordinates. The packet includes the
+/// start code and any trailing_zero_8bits, so export retains the original wire bytes.
+/// Scanning is lazy so probes can stop before indexing an entire recording.
+/// Without a start code the input is treated as one bare NAL, as for explicit
+/// elementary stream input. Callers inferring framing must check the prefix.
+pub fn find_annexb_nalu_ranges(data: &[u8]) -> impl Iterator<Item = (Range<usize>, Range<usize>)> {
+    let mut offset = 0;
+    let mut starts = std::iter::from_fn(move || {
+        while offset + 3 <= data.len() {
+            let start = offset;
+            let len = start_code_len(&data[start..]);
+            offset += len.max(1);
+            if len != 0 {
+                return Some(start);
             }
-            let sc_len = if is_sc4 { 4 } else { 3 };
-            i += sc_len;
-            nal_start = Some(i);
-        } else {
-            i += 1;
         }
-    }
+        None
+    });
+    let mut next = starts.next().or_else(|| (!data.is_empty()).then_some(0));
+    std::iter::from_fn(move || {
+        let start = next?;
+        next = starts.next();
+        let packet = start..next.unwrap_or(data.len());
+        let payload = annexb_payload_range(&data[packet.clone()]);
+        Some((packet, start + payload.start..start + payload.end))
+    })
+}
 
-    if let Some(start) = nal_start {
-        if start < len {
-            out.push(data.slice(start..len));
-        }
-    } else if !data.is_empty() {
-        // Raw single NAL unit without leading start code
-        out.push(data);
-    }
-
-    out
+/// Zero-copy nonempty NAL payloads. The range iterator retains empty
+/// packets and padding separately for strict decoders and inspection.
+pub fn split_annexb_nalus(data: Bytes) -> Vec<Bytes> {
+    find_annexb_nalu_ranges(&data)
+        .filter(|(_, payload)| !payload.is_empty())
+        .map(|(_, payload)| data.slice(payload))
+        .collect()
 }
 
 fn validate_length_width(width: u8) -> WireCodecResult<()> {
@@ -115,4 +140,36 @@ pub fn write_length_prefixed_bytes(
     writer.write_uint_be(len_bytes as usize, payload.len() as u64)?;
     writer.write_slice(payload);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_and_payload_ranges_preserve_framing_and_bare_units() {
+        let ranges = |data: &[u8]| find_annexb_nalu_ranges(data).collect::<Vec<_>>();
+        assert_eq!(ranges(&[]), []);
+        assert_eq!(ranges(&[9, 0x10, 0]), [(0..3, 0..3)]);
+        assert_eq!(
+            ranges(&[9, 0, 0, 0, 1, 6, 0, 0, 3, 1, 0, 0, 0, 0, 1, 0, 0, 1, 9, 0]),
+            [(1..11, 5..10), (11..15, 15..15), (15..20, 18..19)]
+        );
+    }
+
+    #[test]
+    fn split_strips_only_annex_b_padding_without_copying_or_losing_escapes() {
+        let bare = Bytes::from_static(&[0x67, 0, 0]);
+        assert!(!has_annexb_prefix(&bare));
+        assert_eq!(split_annexb_nalus(bare.clone()), [bare]);
+        let data = Bytes::from_static(&[
+            0, 0, 0, 0, 1, 0x67, 0, 0, 3, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0x68, 0x80, 0, 0,
+        ]);
+        assert!(has_annexb_prefix(&data));
+        let units = split_annexb_nalus(data.clone());
+        assert_eq!(units, [data.slice(5..10), data.slice(19..21)]);
+        assert_eq!(units[0].as_ptr(), data[5..].as_ptr());
+        assert_eq!(units[1].as_ptr(), data[19..].as_ptr());
+        assert!(split_annexb_nalus(Bytes::from_static(&[0, 0, 1, 0, 0])).is_empty());
+    }
 }

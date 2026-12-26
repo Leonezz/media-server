@@ -81,6 +81,10 @@ pub trait SessionQueries: Any + Debug + Send + Sync {
     fn sample_fragments(&self, _id: FrameId) -> Option<&[Range<usize>]> {
         None
     }
+    /// A nested syntax unit may itself cross disjoint transport fragments.
+    fn unit_fragments(&self, _unit: &SubUnit) -> Option<&[Range<usize>]> {
+        None
+    }
     /// Shared container pages can carry fragments of different records.
     /// When present, these extents are more specific than the owning packets.
     fn frame_fragments(&self, _id: FrameId) -> Option<&[Range<usize>]> {
@@ -295,6 +299,9 @@ impl AnalysisSession {
     /// Only a whole-sample unit inherits every packet fragment. A nested
     /// syntax element keeps its own original extent.
     pub fn unit_ranges<'a>(&'a self, unit: &'a SubUnit) -> &'a [Range<usize>] {
+        if let Some(ranges) = self.queries().unit_fragments(unit) {
+            return ranges;
+        }
         self.frame(unit.frame_id)
             .filter(|frame| frame.payload_range == unit.byte_range)
             .map(|frame| self.sample_ranges(frame))

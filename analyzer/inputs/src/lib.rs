@@ -901,11 +901,11 @@ mod tests {
 
     #[test]
     fn repeated_hvcc_before_a_cra_keeps_the_previous_gop_available_to_rasl() {
-        use codec_h26x::annexb::find_annexb_nalu_ranges;
         use codec_hevc::{
             hvcc::HevcDecoderConfigurationRecord, nalu::HevcNalUnit, params::HevcSps,
         };
         use tokio_util::bytes::Bytes;
+        use wire_codec::nalu::find_annexb_nalu_ranges;
         use wire_codec::{WireDecode, WireEncode};
 
         // Two five-picture x265 GOPs with two slices per picture. Publish

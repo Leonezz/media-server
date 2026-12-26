@@ -191,6 +191,9 @@ impl crate::SessionQueries for SessionIndex {
         })
     }
     fn sample_fragments(&self, id: FrameId) -> Option<&[std::ops::Range<usize>]> {
+        if let Some(record) = self.container_configs.mpegps.get(&id) {
+            return Some(&record.payload);
+        }
         if let Some(parts) = self.container_configs.ogg.fragments(id) {
             return Some(parts);
         }
@@ -203,7 +206,19 @@ impl crate::SessionQueries for SessionIndex {
         }
     }
     fn frame_fragments(&self, id: FrameId) -> Option<&[std::ops::Range<usize>]> {
-        self.container_configs.ogg.fragments(id)
+        self.container_configs
+            .mpegps
+            .get(&id)
+            .map(|r| r.payload.as_slice())
+            .or_else(|| self.container_configs.ogg.fragments(id))
+    }
+    fn unit_fragments(&self, unit: &crate::SubUnit) -> Option<&[std::ops::Range<usize>]> {
+        let units = &self.container_configs.mpegps.get(&unit.frame_id)?.units;
+        let offset = unit.id.0.checked_sub(units.first()?.unit.0)?;
+        units
+            .get(offset as usize)
+            .filter(|spec| spec.unit == unit.id)
+            .map(|spec| spec.ranges.as_slice())
     }
     fn fragmented(&self, frame: &crate::MediaFrame) -> bool {
         fragmented(self.format, frame)

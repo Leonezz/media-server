@@ -25,6 +25,7 @@ pub mod flv;
 pub mod ivf;
 pub mod matroska;
 pub mod mp4;
+mod mpeg;
 pub mod mpegps;
 pub mod mpegts;
 pub mod ogg;
@@ -80,7 +81,7 @@ pub struct ContainerConfigs {
     pub(crate) mp4: mp4::Mp4Records,
     pub(crate) mpegts: mpegts::MpegTsRecords,
     pub(crate) mpeg_tracks: imbl::HashMap<crate::TrackId, crate::TrackCapabilities>,
-    pub(crate) mpegps: imbl::HashMap<FrameId, Vec<std::ops::Range<usize>>>,
+    pub(crate) mpegps: imbl::HashMap<FrameId, mpegps::PsFrameRecord>,
     pub(crate) pcap: pcap::PcapRecords,
 }
 

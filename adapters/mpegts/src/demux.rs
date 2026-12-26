@@ -18,7 +18,6 @@ use codec_common::{
     },
     video::{HevcVideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
 };
-use codec_h26x::annexb::find_annexb_nalu_ranges;
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
     nalu::NalUnit,
@@ -44,6 +43,7 @@ use mpegts_formats::{
     strip_psi_pointer, verify_psi_crc_raw,
 };
 use smallvec::SmallVec;
+use wire_codec::nalu::find_annexb_nalu_ranges;
 use wire_codec::{BitRead, RbspBitReader, WireDecode, WireFrame};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 

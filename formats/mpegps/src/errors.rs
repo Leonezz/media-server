@@ -13,6 +13,8 @@ pub enum MpegPsFormatError {
     UnexpectedStreamId { stream_id: u8 },
     #[error("invalid marker bit in {field} (got {value})")]
     InvalidMarker { field: &'static str, value: u8 },
+    #[error("invalid program stream value {value} for {field}")]
+    InvalidValue { field: &'static str, value: u64 },
     #[error("forbidden PTS/DTS flags 0b01")]
     ForbiddenPtsDtsFlags,
     #[error(
@@ -46,6 +48,7 @@ impl Diagnostic for MpegPsFormatError {
             Self::InvalidStartCodePrefix => reason!("mpegps.start_code_prefix"),
             Self::UnexpectedStreamId { stream_id } => reason!("mpegps.stream_id", stream_id),
             Self::InvalidMarker { field, value } => reason!("mpegps.marker", field, value),
+            Self::InvalidValue { field, value } => reason!("mpegps.value", field, value),
             Self::ForbiddenPtsDtsFlags => reason!("mpegps.pts_dts_flags"),
             Self::InvalidPsmLength { len } => reason!("mpegps.psm_length", len),
             Self::PsmCrcMismatch { expected, actual } => {
