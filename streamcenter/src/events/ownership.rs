@@ -146,20 +146,20 @@ impl PublicationTracks {
     pub fn current(&self) -> Option<AppliedTracks> {
         // A closed timeline must not satisfy a late waiter with its last value.
         self.0.has_changed().ok()?;
-        Some(*self.0.borrow())
+        Some(self.0.borrow().clone())
     }
 
     pub async fn wait_for(
         &self,
-        mut accept: impl FnMut(AppliedTracks) -> bool,
+        mut accept: impl FnMut(&AppliedTracks) -> bool,
     ) -> Option<AppliedTracks> {
         let mut updates = self.0.clone();
         loop {
-            let current = *updates.borrow_and_update();
+            let current = updates.borrow_and_update().clone();
             if updates.has_changed().is_err() {
                 return None;
             }
-            if accept(current) {
+            if accept(&current) {
                 return Some(current);
             }
             if updates.changed().await.is_err() {

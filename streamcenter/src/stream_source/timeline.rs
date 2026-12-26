@@ -2,10 +2,11 @@
 use std::time::Instant;
 
 use codec_common::video::VideoCodecCommon;
+use stream_types::{LayerId, TrackRevision};
 use tokio::sync::watch;
 
 use crate::{
-    events::{AppliedTracks, TrackSnapshot},
+    events::{AppliedTracks, PrimaryCodecs, TrackSnapshot},
     gop::{CacheUpdate, GopQueue, MediaFrame},
     metadata::StreamMetadata,
 };
@@ -17,15 +18,17 @@ pub(super) struct Timeline {
     pub(super) snapshot: TrackSnapshot,
     pub(super) tracks: watch::Sender<AppliedTracks>,
     applied: AppliedTracks,
+    pub(super) selection_deadline: Option<Instant>,
     pub(super) layers: Layers,
     /// Unlayered media, shared audio, and the primary GOP for stream-wide statistics.
     pub(super) shared: GopQueue,
     video: VideoContinuity,
 }
 
+#[must_use = "commit the accepted frame after enforcing the cache budget"]
 pub(super) struct FrameUpdate {
-    pub(super) primary: bool,
-    pub(super) best: Option<String>,
+    tracks_changed: bool,
+    audio_sample: Option<TrackRevision>,
 }
 
 /// Whether a viewer watching from the previous keyframe can still decode this
@@ -59,18 +62,22 @@ impl VideoContinuity {
 }
 
 impl Timeline {
-    pub(super) fn new(snapshot: TrackSnapshot) -> Self {
+    pub(super) fn new(snapshot: TrackSnapshot, declared: Vec<LayerId>) -> Self {
         let applied = AppliedTracks {
+            primary_rid: declared.first().cloned(),
             codecs: snapshot.primary_codecs(),
             first_sample_at: None,
             audio_sample: None,
             video_key: None,
         };
+        let mut layers = Layers::default();
+        layers.declare(declared);
         Self {
-            tracks: watch::Sender::new(applied),
+            tracks: watch::Sender::new(applied.clone()),
             applied,
+            selection_deadline: None,
             snapshot,
-            layers: Layers::default(),
+            layers,
             shared: GopQueue::new(60_000, 8000),
             video: VideoContinuity::default(),
         }
@@ -110,80 +117,120 @@ impl Timeline {
         }
     }
 
+    pub(super) fn primary_rid(&self) -> Option<&str> {
+        self.applied.primary_rid.as_ref().map(LayerId::as_str)
+    }
+
+    pub(super) fn primary_tracks(&self) -> media_events::PrimaryTracks {
+        media_events::PrimaryTracks {
+            primary_rid: self.applied.primary_rid.clone(),
+            audio: self.snapshot.audio,
+            video: self.snapshot.for_layer(self.primary_rid()),
+            audio_sample: self.applied.audio_sample,
+            video_key: self.applied.video_key,
+        }
+    }
+
     pub(super) fn record(
         &mut self,
         frame: &MediaFrame,
         now: Instant,
     ) -> Result<FrameUpdate, FrameDrop> {
         let rid = frame.video_layer();
-        let (cache_update, best) = if let Some(rid) = rid {
+        let cache_update = if let Some(rid) = rid {
             let update = self.layers.record(rid, frame, now)?;
-            let best = self.layers.best(now);
-            if best == Some(rid) {
+            if self.layers.best(now).map(LayerId::as_str) == Some(rid) {
                 self.shared.append_frame(frame.clone());
             }
-            (update, best.map(str::to_owned))
+            update
         } else {
             let update = self.shared.append_frame(frame.clone());
             self.video.observe(frame, update, now)?;
-            (update, None)
+            update
         };
-        let primary = rid == best.as_deref();
-        let before = self.applied;
         let changed = cache_update == CacheUpdate::NewConfig;
-        match frame {
+        let mut audio_sample = self.applied.audio_sample;
+        let tracks_changed = match frame {
             MediaFrame::AudioConfig { config, .. } => {
                 self.snapshot.audio.observe(config.as_ref().into(), changed);
                 if changed {
-                    self.applied.audio_sample = None;
+                    audio_sample = None;
                 }
+                changed
             }
             MediaFrame::Audio { frame_info, .. } => {
                 self.snapshot.audio.observe(frame_info.codec_id, false);
-                self.applied.audio_sample = self.snapshot.audio.revision();
+                audio_sample = self.snapshot.audio.revision();
+                false
             }
             MediaFrame::VideoConfig { config, .. } => {
-                self.observe_video(rid, config.as_ref().into(), changed, primary);
-                if primary && changed {
-                    self.applied.video_key = None;
-                }
+                self.observe_video(rid, config.as_ref().into(), changed)
             }
             MediaFrame::Video { frame_info, .. } => {
-                self.observe_video(rid, frame_info.codec_id, false, primary);
-                if primary && frame.is_video_key_frame() {
-                    self.applied.video_key = self.snapshot.video.revision();
-                }
+                self.observe_video(rid, frame_info.codec_id, false)
             }
-            MediaFrame::Metadata { .. } => {}
-        }
-        // The source owns this snapshot. No watch lock on steady-state frames.
-        self.applied.codecs = self.snapshot.primary_codecs();
-        if self.applied != before {
-            if self.applied.audio_sample.is_some() || self.applied.video_key.is_some() {
-                self.applied.first_sample_at.get_or_insert(now);
-            }
-            self.tracks.send_replace(self.applied);
-        }
-        Ok(FrameUpdate { primary, best })
+            MediaFrame::Metadata { .. } => false,
+        };
+        Ok(FrameUpdate {
+            tracks_changed,
+            audio_sample,
+        })
     }
 
-    fn observe_video(
-        &mut self,
-        rid: Option<&str>,
-        codec: VideoCodecCommon,
-        changed: bool,
-        primary: bool,
-    ) {
-        if let Some(rid) = rid {
-            self.snapshot
-                .layers
-                .entry(rid.to_owned())
-                .or_default()
-                .observe(codec, changed);
+    fn observe_video(&mut self, rid: Option<&str>, codec: VideoCodecCommon, changed: bool) -> bool {
+        // Never advance a synthetic stream-wide revision across independent RIDs.
+        let video = match rid {
+            Some(rid) => match self.snapshot.layers.get_mut(rid) {
+                Some(track) => track,
+                None => self.snapshot.layers.entry(rid.to_owned()).or_default(),
+            },
+            None => &mut self.snapshot.video,
+        };
+        let before = *video;
+        video.observe(codec, changed);
+        before != *video
+    }
+
+    /// Header eviction can affect automatic selection, so publish the final
+    /// projection only after the cache has been charged for this frame.
+    pub(super) fn commit(&mut self, update: FrameUpdate, now: Instant) -> bool {
+        self.refresh_primary(now, update.audio_sample) || update.tracks_changed
+    }
+
+    pub(super) fn expire_primary(&mut self, now: Instant) -> bool {
+        self.selection_deadline.is_some_and(|at| at <= now)
+            && self.refresh_primary(now, self.applied.audio_sample)
+    }
+
+    fn refresh_primary(&mut self, now: Instant, audio_sample: Option<TrackRevision>) -> bool {
+        let best = self.layers.best(now);
+        self.selection_deadline = best.and_then(|rid| self.layers.selection_deadline(rid, now));
+        let video = self.snapshot.for_layer(best.map(LayerId::as_str));
+        let has_keyframe = match best {
+            Some(rid) => self.layers.has_keyframe(rid),
+            None => self.video.last_frame_at.is_some(),
+        };
+        let video_key = if has_keyframe { video.revision() } else { None };
+        let codecs = PrimaryCodecs {
+            audio: self.snapshot.audio.codec(),
+            video: video.codec(),
+        };
+        if self.applied.primary_rid.as_ref() == best
+            && self.applied.codecs == codecs
+            && self.applied.audio_sample == audio_sample
+            && self.applied.video_key == video_key
+        {
+            return false;
         }
-        if primary {
-            self.snapshot.video.observe(codec, changed);
+        self.applied.primary_rid = best.cloned();
+        self.applied.codecs = codecs;
+        self.applied.audio_sample = audio_sample;
+        self.applied.video_key = video_key;
+        if audio_sample.is_some() || video_key.is_some() {
+            self.applied.first_sample_at.get_or_insert(now);
         }
+        self.tracks.send_replace(self.applied.clone());
+        true
     }
 
     pub(super) fn synthesize_metadata(&mut self) -> Option<&StreamMetadata> {
@@ -239,7 +286,7 @@ mod tests {
 
     #[test]
     fn bad_layer_keeps_the_validation_error_and_does_not_consume_a_layer_slot() {
-        let mut timeline = Timeline::new(Default::default());
+        let mut timeline = Timeline::new(Default::default(), Vec::new());
         let now = Instant::now();
         let invalid = frame(FrameType::KeyFrame).with_video_layer(Some("PRIVATE RID".into()));
         let Err(error) = timeline.record(&invalid, now) else {
@@ -251,6 +298,11 @@ mod tests {
             Some(&stream_types::InvalidStreamValue::Layer)
         );
         assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+        let delta = frame(FrameType::CodedFrames).with_video_layer(Some("new".into()));
+        assert!(matches!(
+            timeline.record(&delta, now),
+            Err(FrameDrop::BeforeKeyframe)
+        ));
         assert!(timeline.layers.ordered().is_empty());
         assert!(matches!(
             timeline.record(&frame(FrameType::CodedFrames), now),
@@ -260,7 +312,7 @@ mod tests {
 
     #[test]
     fn only_accepted_primary_track_changes_wake_observers() {
-        let mut timeline = Timeline::new(TrackSnapshot::default());
+        let mut timeline = Timeline::new(TrackSnapshot::default(), Vec::new());
         let mut rx = timeline.tracks.subscribe();
         let now = Instant::now();
         assert!(
@@ -269,13 +321,15 @@ mod tests {
                 .is_err()
         );
         assert!(!rx.has_changed().unwrap());
-        assert!(timeline.record(&frame(FrameType::KeyFrame), now).is_ok());
+        let update = timeline.record(&frame(FrameType::KeyFrame), now).unwrap();
+        assert!(timeline.commit(update, now));
         assert!(rx.has_changed().unwrap());
         assert_eq!(
             rx.borrow_and_update().codecs.video,
             Some(VideoCodecCommon::VP8)
         );
-        assert!(timeline.record(&frame(FrameType::KeyFrame), now).is_ok());
+        let update = timeline.record(&frame(FrameType::KeyFrame), now).unwrap();
+        assert!(!timeline.commit(update, now));
         assert!(!rx.has_changed().unwrap());
         drop(timeline);
         assert!(rx.has_changed().is_err());
@@ -289,15 +343,18 @@ mod tests {
         let mut delivery = MediaBudget::new(pools.delivery).account();
         delivery.set(bytes).unwrap();
         let mut cache = MediaBudget::new(pools.cache).account();
-        let mut timeline = Timeline::new(Default::default());
+        let mut timeline = Timeline::new(Default::default(), Vec::new());
         let now = Instant::now();
-        timeline.record(&key, now).unwrap();
+        let update = timeline.record(&key, now).unwrap();
         timeline.fit_cache(&mut cache);
+        assert!(timeline.commit(update, now));
         assert_eq!(timeline.shared.get_video_frame_cnt(), 1);
         let delta = frame(FrameType::CodedFrames);
-        timeline.record(&delta, now).unwrap();
+        let update = timeline.record(&delta, now).unwrap();
         timeline.fit_cache(&mut cache);
+        assert!(!timeline.commit(update, now));
         assert_eq!(timeline.shared.get_video_frame_cnt(), 0);
-        timeline.record(&delta, now).unwrap();
+        let update = timeline.record(&delta, now).unwrap();
+        assert!(!timeline.commit(update, now));
     }
 }

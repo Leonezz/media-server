@@ -5,7 +5,9 @@ use std::{
 };
 
 use media_core::delivery::DeliveryError;
-use stream_types::{PublicationKey, StreamIdentifier, SubscriptionId};
+use media_event_dispatch::Reporter;
+use media_events::{PrimaryTracks, SubscriptionEnd};
+use stream_types::{LayerId, PublicationKey, SubscriptionId};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
@@ -24,6 +26,7 @@ use crate::{
 mod feedback;
 mod registration;
 mod replay;
+mod reporting;
 mod simulcast;
 mod subscriber;
 mod timeline;
@@ -58,6 +61,7 @@ pub enum PublishProtocol {
     SRT,
     RIST,
     Gb28181,
+    Relay(media_events::relay::Session),
     Custom(String),
 }
 
@@ -73,12 +77,14 @@ pub enum PlayProtocol {
     MoQ,
     SRT,
     RIST,
+    Relay(media_events::relay::Session),
     Custom(String),
 }
 
 #[derive(Debug)]
 pub(crate) struct StreamSource {
-    pub(crate) identifier: StreamIdentifier,
+    key: PublicationKey,
+    events: Reporter,
     pub(crate) publish_start_time: SystemTime,
 
     request: PublishRequest,
@@ -104,22 +110,25 @@ impl StreamSource {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         request: PublishRequest,
+        declared: Vec<LayerId>,
         data_receiver: mpsc::Receiver<IngressFrame>,
         data_hub: crate::events::DataChannelHub,
         signal_receiver: mpsc::Receiver<SourceCommand>,
         publisher_control_sender: mpsc::Sender<StreamControl>,
         obs: StreamSourceObs,
+        events: Reporter,
         pools: crate::delivery::MediaPools,
         reply_bytes: Arc<Semaphore>,
     ) -> Self {
         let (subscriber_control_sender, subscriber_control_receiver) = mpsc::channel(64);
-        let mut timeline = Timeline::new(TrackSnapshot::published(&request.track_ids));
-        timeline
-            .layers
-            .declare(request.track_ids.simulcast_rids.clone());
+        let timeline = Timeline::new(TrackSnapshot::published(&request.track_ids), declared);
         let media = MediaBudget::new(pools.delivery);
         Self {
-            identifier: request.stream_id.clone(),
+            key: PublicationKey {
+                stream_id: request.stream_id.clone(),
+                id: timeline.snapshot.publication_id,
+            },
+            events,
             request,
             sequence: 0,
             clean_exit: false,
@@ -147,11 +156,12 @@ impl StreamSource {
         PublicationTracks(self.timeline.tracks.subscribe())
     }
 
-    pub fn key(&self) -> PublicationKey {
-        PublicationKey {
-            stream_id: self.identifier.clone(),
-            id: self.timeline.snapshot.publication_id,
-        }
+    pub(crate) fn key(&self) -> &PublicationKey {
+        &self.key
+    }
+
+    pub(crate) fn primary_tracks(&self) -> PrimaryTracks {
+        self.timeline.primary_tracks()
     }
 
     fn handle_select_layer(
@@ -185,6 +195,7 @@ impl StreamSource {
                 .poll_timeout()
                 .into_iter()
                 .chain(self.feedback.deadline())
+                .chain(self.timeline.selection_deadline)
                 .chain(
                     self.subscribers
                         .values()
@@ -206,7 +217,7 @@ impl StreamSource {
                         }
                     }
                     Some(SourceCommand::Unsubscribe{id,..})=>{
-                        if let Some(handler) = self.subscribers.remove(&id) {
+                        if let Some(handler) = self.remove_subscriber(id, None) {
                             self.obs.on_subscriber_left(id, &self.subscribers);
                             drop(handler);
                         }
@@ -282,6 +293,25 @@ impl StreamSource {
         self.on_media_frame(frame)
     }
 
+    /// Record the actual removal once, before the ownership guard acknowledges
+    /// cleanup. Unpublished invalidates any children still held at source exit.
+    fn remove_subscriber(
+        &mut self,
+        id: SubscriptionId,
+        eviction: Option<DeliveryError>,
+    ) -> Option<SubscribeHandler> {
+        let handler = self.subscribers.remove(&id)?;
+        let reason = match eviction {
+            None => SubscriptionEnd::Released,
+            Some(DeliveryError::FrameTooLarge) => SubscriptionEnd::FrameTooLarge,
+            Some(DeliveryError::Overloaded) => SubscriptionEnd::Overloaded,
+            Some(DeliveryError::RecoveryTimeout) => SubscriptionEnd::RecoveryTimeout,
+        };
+        self.events
+            .unsubscribed(&self.key, id, reason, self.subscribers.len());
+        Some(handler)
+    }
+
     fn remove_subscribers(
         &mut self,
         removed: Vec<(SubscriptionId, Option<DeliveryError>)>,
@@ -291,7 +321,7 @@ impl StreamSource {
         }
         let mut handlers = Vec::with_capacity(removed.len());
         for (id, eviction) in removed {
-            if let Some(handler) = self.subscribers.remove(&id) {
+            if let Some(handler) = self.remove_subscriber(id, eviction) {
                 handlers.push((handler, eviction));
             }
         }
@@ -312,7 +342,18 @@ impl StreamSource {
         }
     }
 
+    fn report_tracks(&self) {
+        self.events.tracks_changed(
+            &self.key,
+            self.primary_tracks(),
+            &self.timeline.snapshot.layers,
+        );
+    }
+
     fn on_timer(&mut self, now: Instant) {
+        if self.timeline.expire_primary(now) {
+            self.report_tracks();
+        }
         let mut removed_ids = Vec::new();
         for (&id, handler) in &mut self.subscribers {
             match handler.data_sender.expire(now) {
@@ -346,10 +387,16 @@ impl StreamSource {
                 return Ok(());
             }
         };
+        if self.timeline.commit(update, now) {
+            self.report_tracks();
+        }
         if frame.is_video_key_frame() {
             self.feedback.received(frame.video_layer());
         }
-        if update.primary {
+        if frame
+            .video_layer()
+            .is_none_or(|rid| Some(rid) == self.timeline.primary_rid())
+        {
             self.obs.on_frame_arrived(&frame, now);
         }
         let ingest_q_len = self.data_receiver.len();
@@ -382,10 +429,9 @@ impl StreamSource {
         for (&id, handler) in &mut self.subscribers {
             handler.sequence = self.sequence;
             match handler.forward(
-                &self.identifier,
+                &self.key.stream_id,
                 &frame,
                 &self.timeline,
-                &update,
                 now,
                 &mut pending_pli_layers,
             ) {

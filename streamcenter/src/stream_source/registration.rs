@@ -44,7 +44,7 @@ impl StreamSource {
                 publisher_endpoint: self.request.endpoint.clone(),
                 publisher_attributes: self.request.attributes.clone(),
                 track_ids: self.request.track_ids.clone(),
-                stream_id: self.identifier.clone(),
+                stream_id: self.key.stream_id.clone(),
                 publish_start_time: self.publish_start_time,
                 subscriber_count: self.subscribers.len(),
                 #[cfg(any(test, feature = "test-support"))]
@@ -70,7 +70,7 @@ impl StreamSource {
         center: Weak<Dispatch>,
         ticket: Arc<CleanupTicket>,
     ) -> StreamCenterResult<Subscription> {
-        let key = self.key();
+        let key = self.key().clone();
         let (options, negotiation) = match request.condition {
             SubscribeCondition::Current(_, options) => (options, None),
             SubscribeCondition::SamePublication(expected, options) if expected == key => {
@@ -149,6 +149,12 @@ impl StreamSource {
         };
         self.subscribers.insert(id, handler);
         let joined = &self.subscribers[&id];
+        self.events.subscribed(
+            &self.key,
+            id,
+            (&joined.play_protocol).into(),
+            self.subscribers.len(),
+        );
         self.obs.on_subscriber_joined(
             id,
             &joined.play_protocol,

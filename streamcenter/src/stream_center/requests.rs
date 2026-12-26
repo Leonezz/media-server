@@ -225,12 +225,18 @@ impl super::StreamSourceHandles {
                 .invariant_failed("source", self.publication_id, subscribe_id);
         }
     }
-    pub(super) fn stop(&mut self, writer: Option<IngressSender>) {
+    pub(super) fn stop(
+        &mut self,
+        writer: Option<IngressSender>,
+        events: &media_event_dispatch::Reporter,
+        key: &PublicationKey,
+    ) {
         if self.closing {
             return;
         }
         self.closing = true;
         self.ticket.lifetime.begin_close();
+        events.closing(key);
         self.cleanup(SourceCommand::Stop {
             writer,
             _ticket: self.ticket.clone(),

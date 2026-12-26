@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use codec_identity::{AudioCodecCommon, VideoCodecCommon};
-use stream_types::{PublicationKey, SubscriptionId, TrackRevision, TrackState};
+use stream_types::{LayerId, PublicationKey, SubscriptionId, TrackRevision, TrackState};
 
 pub mod relay;
 
@@ -91,8 +91,10 @@ impl MediaEvent {
 
 /// A signaled codec alone does not mean that a usable sample has arrived.
 /// A new decoder configuration invalidates readiness for its track.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrimaryTracks {
+    /// The automatically selected video layer. Revisions are local to this RID.
+    pub primary_rid: Option<LayerId>,
     pub audio: TrackState<AudioCodecCommon>,
     pub video: TrackState<VideoCodecCommon>,
     pub audio_sample: Option<TrackRevision>,

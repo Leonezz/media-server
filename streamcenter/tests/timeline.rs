@@ -22,6 +22,9 @@ use stream_types::{
 use tokio::time::timeout;
 use tokio_util::bytes::Bytes;
 
+#[path = "timeline/media_events.rs"]
+mod media_event_tests;
+
 fn video(ms: u64, width: u16, key: bool) -> MediaFrame {
     MediaFrame::Video {
         frame_info: VideoFrameInfo::new(

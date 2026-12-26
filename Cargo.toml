@@ -280,6 +280,7 @@ wire-macros = { path = "wire/macros" }
 
 media-core = { path = "media-core" }
 media-events = { path = "media-events" }
+media-event-dispatch = { path = "media-event-dispatch" }
 stream-center = { path = "streamcenter" }
 stream-relay = { path = "relay" }
 stream-types = { path = "stream-types" }
