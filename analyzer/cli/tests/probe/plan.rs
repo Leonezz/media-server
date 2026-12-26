@@ -132,6 +132,32 @@ fn a_quality_gate_keeps_its_report_and_later_plan_operations() {
     assert_eq!(rows[2]["event"], "end");
 }
 
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn hevc_display_coordinates_are_the_same_in_plans_stdio_and_direct_commands() {
+    let file = "../decode/tests/field-tff.mp4";
+    let request = json!({"id":"p","command":"video.pixel","record":1,"display_xy":[20,89]});
+    let expected = report(&[
+        "video",
+        "pixel",
+        file,
+        "--record",
+        "1",
+        "--display-xy",
+        "20,89",
+    ]);
+    let response = from_stdin(
+        &["run", file, "--plan", "-"],
+        json!({"version":1,"queries":[request]}).to_string(),
+        0,
+    );
+    let plan: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(plan["data"]["rows"][0]["result"], expected);
+    let response = from_stdin(&["run", file, "--stdio"], format!("{request}\n"), 0);
+    let line: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(line["result"], expected);
+}
+
 #[test]
 fn stdio_flushes_before_eof_and_recovers_from_bad_operations() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_yams-probe"))

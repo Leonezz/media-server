@@ -313,8 +313,11 @@ configuration. A citation alone says nothing about which checks ran.
   reject cross-configuration and discontinuous pairs, and leave unresolved
   fields independent. The first field in output order owns the display. Each
   component alternates rows according to the [same source map](core/src/presentation/fields.rs).
-  Preview reconstructs both fields in decode order. Pixel evidence, RPS and
-  picture hashes always belong to individual reconstructions.
+  Preview reconstructs both fields in decode order. Both source PTS values
+  select the owner. For a woven probe, resolve the luma row before native
+  decode, then project component coordinates from the selected field's
+  own chroma grid. CLI, desktop and terminal use the same row map. Pixel
+  evidence, RPS and picture hashes belong to individual reconstructions.
   Hardware display requires a whole progressive picture.
 - **Packet links.** `MediaFrame.packet_ids` covers fragmentation. In the reverse direction,
   `PacketRecord::all_frame_ids()` yields `frame_id` and `extra_frame_ids` to cover aggregation.

@@ -588,3 +588,244 @@ fn region_dependencies_use_hidden_producers_and_preserve_native_values() {
     }
     assert_eq!(nodes[0]["origin"], trace["data"]["origin"]);
 }
+
+#[test]
+fn hevc_display_point_requires_one_coordinate_space_and_a_record_or_time() {
+    let file = "../decode/tests/field-tff.mp4";
+    for args in [
+        vec![
+            "video",
+            "pixel",
+            file,
+            "--record",
+            "1",
+            "--xy",
+            "1,3",
+            "--display-xy",
+            "1,6",
+        ],
+        vec![
+            "video",
+            "trace",
+            file,
+            "--picture",
+            "0",
+            "--display-xy",
+            "20,4",
+        ],
+        vec![
+            "video",
+            "blocks",
+            file,
+            "--display",
+            "0",
+            "--display-xy",
+            "20,4",
+        ],
+        vec![
+            "video",
+            "histogram",
+            file,
+            "--record",
+            "1",
+            "--display-xy",
+            "20,4",
+        ],
+    ] {
+        probe(&args, 2);
+    }
+    probe(
+        &[
+            "video",
+            "pixel",
+            HEVC,
+            "--record",
+            "5",
+            "--display-xy",
+            "5,5",
+        ],
+        4,
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn hevc_display_points_replay_the_physical_field_and_its_chroma_grid() {
+    for (file, row, chroma_y, opposite) in [
+        ("../decode/tests/field-tff.mp4", 89, 45, 88),
+        ("../decode/tests/field-bff.mp4", 88, 44, 89),
+    ] {
+        let displayed = format!("20,{row}");
+        for op in ["pixel", "trace", "blocks", "motion"] {
+            let mut direct = vec!["video", op, file, "--record", "4", "--xy", "20,44"];
+            let mut from_pair = vec![
+                "video",
+                op,
+                file,
+                "--record",
+                "1",
+                "--display-xy",
+                &displayed,
+            ];
+            if matches!(op, "pixel" | "trace") {
+                direct.extend(["--component", "cb"]);
+                from_pair.extend(["--component", "cb"]);
+            }
+            let direct = report(&direct);
+            let mapped = report(&from_pair);
+            let selection = &mapped["selection"];
+            assert_eq!(selection["requested_record"], 1);
+            assert_eq!(selection["record"], 4);
+            assert_eq!(selection["xy"], json!([20, 44]));
+            assert_eq!(selection["display_xy"], json!([20, row]));
+            assert_eq!(direct["selection"]["display_xy"], selection["display_xy"]);
+            assert_eq!(selection["field_presentation"]["first"], 1);
+            assert_eq!(selection["field_presentation"]["second"], 4);
+            let data = &mapped["data"];
+            assert_eq!(data, &direct["data"]);
+            assert_eq!(data["frame"]["height"], 64);
+            assert_eq!(data["frame"]["picture_hash"]["status"], "verified");
+            if matches!(op, "pixel" | "trace") {
+                assert_eq!(data["samples"]["component_xy"], json!([10, 22]));
+                assert_eq!(
+                    data["samples"]["display_component_xy"],
+                    json!([10, chroma_y])
+                );
+                let root = if op == "trace" {
+                    &data["graph"]["nodes"][0]
+                } else {
+                    &data["native"]
+                };
+                assert_eq!(root["address"]["at"], json!([10, 22]));
+                assert_eq!(root["address"]["frame"], 4);
+                assert_eq!(root["value"], data["samples"]["value"]);
+            }
+        }
+        let other = format!("20,{opposite}");
+        let first = report(&[
+            "video",
+            "pixel",
+            file,
+            "--record",
+            "4",
+            "--display-xy",
+            &other,
+        ]);
+        assert_eq!(first["selection"]["record"], 1);
+        assert_eq!(first["selection"]["xy"], json!([20, 44]));
+        let timed = report(&[
+            "video",
+            "pixel",
+            file,
+            "--time",
+            "125ms",
+            "--display-xy",
+            &displayed,
+        ]);
+        assert_eq!(timed["selection"]["record"], 4);
+        // POC 3 was decoded before POC 2. Its PTS selects the same owner
+        // as POC 2, even when this is closer to the next pair's first PTS.
+        let owner = report(&[
+            "video", "pixel", file, "--time", "208334us", "--xy", "20,44",
+        ]);
+        assert_eq!(owner["selection"]["record"], 3);
+        let other = report(&[
+            "video",
+            "pixel",
+            file,
+            "--time",
+            "208334us",
+            "--display-xy",
+            &displayed,
+        ]);
+        assert_eq!(other["selection"]["record"], 2);
+        for invalid in ["0,128", "128,0", "0,4294967295"] {
+            probe(
+                &[
+                    "video",
+                    "pixel",
+                    file,
+                    "--record",
+                    "1",
+                    "--display-xy",
+                    invalid,
+                ],
+                2,
+            );
+        }
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn hevc_decode_clock_targets_physical_fields_and_unpaired_records_allow_native_queries() {
+    let file = "../decode/tests/field-bff.mp4";
+    // The second coded record is the second field of the next output
+    // pair. DTS names that input. PTS names its presentation owner.
+    for (clock, time, expected) in [("dts", "41667us", 2), ("pts", "208334us", 3)] {
+        let syntax = report(&[
+            "inspect", file, "--clock", clock, "--time", time, "--layer", "unit",
+        ]);
+        assert_eq!(syntax["selection"]["anchor"]["Frame"], expected);
+        let native = report(&[
+            "video", "pixel", file, "--clock", clock, "--time", time, "--xy", "20,45",
+        ]);
+        assert_eq!(native["selection"]["record"], expected);
+    }
+    let mapped = report(&[
+        "video",
+        "pixel",
+        file,
+        "--clock",
+        "dts",
+        "--time",
+        "41667us",
+        "--display-xy",
+        "20,90",
+        "--component",
+        "cb",
+    ]);
+    assert_eq!(mapped["selection"]["record"], 2);
+    assert_eq!(mapped["selection"]["xy"], json!([20, 45]));
+    assert_eq!(
+        mapped["data"]["samples"]["display_component_xy"],
+        json!([10, 44])
+    );
+    let opposite = report(&[
+        "video",
+        "pixel",
+        file,
+        "--clock",
+        "dts",
+        "--time",
+        "41667us",
+        "--display-xy",
+        "20,91",
+    ]);
+    assert_eq!(opposite["selection"]["record"], 3);
+
+    // The first field now has an unknown pic_struct, so there is no
+    // reliable phase. Its coded pixels remain individually accessible.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unpaired.mp4");
+    let mut bytes = std::fs::read(file).unwrap();
+    assert_eq!(bytes[52], 0x21);
+    bytes[52] = 0xd1;
+    std::fs::write(&path, bytes).unwrap();
+    let file = path.to_str().unwrap();
+    probe(
+        &[
+            "video",
+            "pixel",
+            file,
+            "--record",
+            "1",
+            "--display-xy",
+            "20,90",
+        ],
+        4,
+    );
+    let raw = report(&["video", "pixel", file, "--record", "1", "--xy", "20,45"]);
+    assert_eq!(raw["selection"]["record"], 1);
+    assert!(raw["selection"].get("display_xy").is_none());
+}

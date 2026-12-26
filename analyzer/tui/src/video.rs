@@ -305,6 +305,13 @@ impl Video {
             area.y += 1;
             area.height -= 1;
         }
+        if area.height >= 3
+            && let Some(label) = analyzer_app::field_probe_label(&tab.session, frame_id, point)
+        {
+            frame.render_widget(Line::styled(label, DIM), area);
+            area.y += 1;
+            area.height -= 1;
+        }
         if area.height >= 3 {
             let meta = format!(
                 "{}×{} · {} · {} bit · {} · {}{}",

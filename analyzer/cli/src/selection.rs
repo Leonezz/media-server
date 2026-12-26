@@ -153,8 +153,21 @@ pub fn at_time(
                     | analyzer_core::FrameKind::Unit
             )
         })
-        .filter(|f| clock != Clock::Pts || s.presentation().has_display(f.id) != Some(false))
-        .filter_map(|f| Some((clock.read(s, f)?.abs_diff(time.0), f)))
+        .filter_map(|f| {
+            let distance = clock.read(s, f)?.abs_diff(time.0);
+            // Both source timestamps select the same displayed picture.
+            // DTS and arrival address individual coded records.
+            let owner = if clock != Clock::Pts {
+                f
+            } else if let Some(pair) = s.presentation().field_pair(f.id) {
+                s.frame(pair.first())?
+            } else if s.presentation().has_display(f.id) == Some(false) {
+                return None;
+            } else {
+                f
+            };
+            Some((distance, owner))
+        })
         .min_by_key(|p| p.0)
         .map(|p| p.1)
         .ok_or(ProbeError::Unavailable(

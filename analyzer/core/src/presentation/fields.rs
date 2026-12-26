@@ -53,6 +53,12 @@ impl FieldPair {
         (source, local)
     }
 
+    /// Project a point within its own plane. For subsampled chroma,
+    /// first obtain the physical component coordinate from the decoder.
+    pub fn display_point(self, id: FrameId, (x, y): (u32, u32)) -> Option<(u32, u32)> {
+        Some((x, self.rows(id)?.display_row(y)?))
+    }
+
     pub fn rows(self, id: FrameId) -> Option<SampleRows> {
         if id == self.first {
             return Some(self.first_parity.rows());

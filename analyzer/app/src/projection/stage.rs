@@ -12,6 +12,24 @@ use analyzer_playback::model::{
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
+/// Detailed analysis is tied to the selected coded field. Expose the
+/// corresponding display position without changing its sample or origin.
+pub fn field_probe_label(s: &AnalysisSession, id: FrameId, point: (u32, u32)) -> Option<String> {
+    let pair = s.presentation().field_pair(id)?;
+    let (x, y) = pair.display_point(id, point)?;
+    Some(
+        t!(
+            "field_probe_position",
+            field = id.0,
+            row = point.1,
+            first = pair.first().0,
+            x = x,
+            y = y
+        )
+        .into_owned(),
+    )
+}
+
 pub fn picture_hash_label(check: &PictureHashCheck) -> String {
     match check {
         PictureHashCheck::Compared { method, .. } if check.is_verified() => {
