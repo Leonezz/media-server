@@ -8,7 +8,7 @@ import {
   MSG_REQUEST_ERROR, MSG_REQUEST_OK, MSG_REQUEST_UPDATE, MSG_SUBSCRIBE_OK, decodeDatagram, decodeGoaway,
   decodePublishDone, decodePublisherUpdate, decodeSubscribeOk, decodeUpdateOk, encodeFillUpdate,
   encodePublishRequest, encodeSetupMessage, encodeSubscribeRequest, encodeUpdateOk, hexToBytes,
-  notSupported, peerRequestId, publishDone, requestErrorCode, validatePublishOk, validateStateNotify,
+  notSupported, peerRequestId, publishDone, requestErrorCode, validatePublishResponse, validateStateNotify,
   type ControlFrame, type DataHeader, type Location, type MoqObject, type TrackName,
 } from './moq-wire.ts';
 
@@ -289,7 +289,7 @@ export class MoqConnection {
       namespace, trackName: role, requestId: this.nextId, trackAlias: alias, dynamicGroups: !!publication.newGroup,
     }));
     if (result.error !== undefined) throw MediaFailure.track('PUBLISH', role, 'trackRefused', result.error);
-    validatePublishOk(result.payload);
+    validatePublishResponse(result.payload);
     void this.observe(result.request, publication);
   }
 
