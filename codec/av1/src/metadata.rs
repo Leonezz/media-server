@@ -2,21 +2,32 @@
 //! even when the optional metadata interpretation reports a diagnostic.
 use tokio_util::bytes::Bytes;
 use wire_codec::{
-    ByteCursor, ByteReader, InspectLabel, InspectReport, StructSchema, WireInspectWith, WireSchema,
+    BitCursor, ByteCursor, ByteReader, InspectLabel, InspectReport, StructSchema, WireInspectWith,
+    WireSchema,
 };
 
+mod scalability;
+mod timecode;
+
 pub use codec_video_metadata::RegisteredData;
+pub use scalability::{
+    ReservedScalabilityMode, Scalability, ScalabilityMode, ScalabilityStructure, SpatialDependency,
+    SpatialDimensions, TemporalGroupEntry,
+};
+pub use timecode::{CountingType, ReservedCountingType, Timecode};
 
 use crate::{
     errors::{Av1CodecError, Av1CodecResult},
     obu::{Av1Obu, Av1ObuType, trailing_bits},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Av1Metadata {
     ContentLightLevel { max_cll: u16, max_fall: u16 },
     MasteringDisplay(MasteringDisplay),
+    Scalability(Scalability),
     Registered(RegisteredData),
+    Timecode(Timecode),
     Other(u32),
 }
 
@@ -260,10 +271,22 @@ impl WireInspectWith<Trailing> for Av1Metadata {
                 let len = c.remaining().saturating_sub(trailing.0);
                 Self::Registered(c.sub_bytes(f.metadata_itut_t35, len, registered)?)
             }
-            MetadataType::Timecode
-            | MetadataType::Scalability
-            | MetadataType::Private(_)
-            | MetadataType::Reserved(_) => {
+            MetadataType::Scalability => {
+                return c.msb_bits(Scalability::SCHEMA.root, c.remaining(), |b| {
+                    let data = Scalability::read(b)?;
+                    finish_bits(b)?;
+                    Ok(Self::Scalability(data))
+                });
+            }
+            MetadataType::Timecode => {
+                // The stop bit may share a byte with time_offset_value.
+                return c.msb_bits(Timecode::SCHEMA.root, c.remaining(), |b| {
+                    let data = Timecode::read(b)?;
+                    finish_bits(b)?;
+                    Ok(Self::Timecode(data))
+                });
+            }
+            MetadataType::Private(_) | MetadataType::Reserved(_) => {
                 // The stop bit can share the last data byte. Keep the exact
                 // boundary opaque, but never borrow a set bit from the type.
                 if c.remaining() >= trailing.0 {
@@ -279,6 +302,13 @@ impl WireInspectWith<Trailing> for Av1Metadata {
         })?;
         Ok(data)
     }
+}
+
+fn finish_bits(b: &mut impl BitCursor) -> Av1CodecResult<()> {
+    let f = Metadata::F;
+    b.scope(f.trailing_bits, |b| {
+        trailing_bits(b, f.trailing_one_bit, f.trailing_zero_bit)
+    })
 }
 
 fn mastering_display(c: &mut impl ByteCursor) -> Av1CodecResult<MasteringDisplay> {
@@ -468,7 +498,7 @@ mod tests {
 
     #[test]
     fn opaque_metadata_still_requires_a_stop_bit_before_the_next_obu() {
-        for kind in [0, 3, 5, 6, 32] {
+        for kind in [0, 6, 32] {
             for (tail, status) in [
                 (&[][..], NodeStatus::Truncated),
                 (&[0, 0][..], NodeStatus::Invalid),
@@ -530,9 +560,9 @@ mod tests {
             }
         }
         // The last data bit and the stop bit can share a byte.
-        let raw = Bytes::from_static(&[5, 0x91, 0, 0]);
+        let raw = Bytes::from_static(&[6, 0x91, 0, 0]);
         let report = inspect(raw);
-        assert_eq!(report.parsed.unwrap(), Av1Metadata::Other(5));
+        assert_eq!(report.parsed.unwrap(), Av1Metadata::Other(6));
         assert_eq!(report.tree.coverage().opaque_ranges, 1);
         assert!(report.tree.diagnostics.is_empty());
     }
@@ -543,8 +573,6 @@ mod tests {
 
         for (code, label, status) in [
             (0, "Reserved", ValueStatus::Reserved),
-            (3, "METADATA_TYPE_SCALABILITY", ValueStatus::Assigned),
-            (5, "METADATA_TYPE_TIMECODE", ValueStatus::Assigned),
             (6, "Private", ValueStatus::Private),
             (31, "Private", ValueStatus::Private),
             (32, "Reserved", ValueStatus::Reserved),
@@ -563,6 +591,8 @@ mod tests {
         for (raw, label) in [
             (CLL, "METADATA_TYPE_HDR_CLL"),
             (MDCV, "METADATA_TYPE_HDR_MDCV"),
+            (&[0x2a, 3, 3, 0, 0x80], "METADATA_TYPE_SCALABILITY"),
+            (&[0x2a, 4, 5, 0, 0, 1], "METADATA_TYPE_TIMECODE"),
         ] {
             let report = Av1Obu::inspect_slice(raw);
             assert!(report.parsed.is_ok() && !report.tree.is_partial());
@@ -574,6 +604,349 @@ mod tests {
                 .unwrap();
             assert_eq!(info.label, label);
         }
+    }
+
+    // Hand-packed OBU payloads. The explicit structure, full timestamp,
+    // partial timestamps and 31-bit offset are also read by FFmpeg trace_headers.
+    const LAYERS: &[u8] = &[
+        3, 14, 0x78, 0, 40, 0, 24, 0, 80, 0, 48, 255, 0, 2, 0x19, 2, 0x2a, 1, 2, 0x80,
+    ];
+    const FULL: &[u8] = &[5, 0x0e, 3, 0xf5, 0xdd, 0x4b, 0xf8];
+    const SHORT: &[u8] = &[5, 0x0a, 3, 0xfa, 2];
+    const SHORT_ALL: &[u8] = &[5, 0x0a, 3, 0xfa, 0xf7, 0xa9, 0x7f];
+
+    fn check_field(
+        tree: &wire_codec::SyntaxTree,
+        path: &str,
+        start: usize,
+        width: usize,
+        value: u64,
+    ) {
+        let node = tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing {path}"));
+        assert_eq!(node.value, SyntaxValue::UInt(value), "{path}");
+        assert_eq!(node.span.start, BitPos::from_total_bits(0, start), "{path}");
+        assert_eq!(
+            node.span.end,
+            BitPos::from_total_bits(0, start + width),
+            "{path}"
+        );
+        assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+    }
+
+    #[test]
+    fn explicit_scalability_preserves_spatial_and_temporal_indices() {
+        use crate::obu::{Av1SpatialId, Av1TemporalId};
+
+        let report = inspect(Bytes::from_static(LAYERS));
+        let Av1Metadata::Scalability(data) = report.parsed.unwrap() else {
+            panic!()
+        };
+        assert_eq!(data.mode(), ScalabilityMode::Explicit);
+        let layers = data.structure().unwrap();
+        assert_eq!(layers.spatial_layers(), 2);
+        let sizes = layers.dimensions().unwrap();
+        assert_eq!(sizes[0].spatial_layer_max_width, 40);
+        assert_eq!(sizes[1].spatial_layer_max_height, 48);
+        assert_eq!(
+            layers.dependencies().unwrap(),
+            [
+                SpatialDependency::Independent,
+                SpatialDependency::Reference(Av1SpatialId::ZERO),
+            ]
+        );
+        let group = layers.temporal_group().unwrap();
+        assert_eq!(group.len(), 2);
+        assert_eq!(group[0].temporal_group_temporal_id, Av1TemporalId::ZERO);
+        assert!(group[0].temporal_group_temporal_switching_up_point_flag);
+        assert!(group[0].temporal_group_spatial_switching_up_point_flag);
+        assert_eq!(group[1].temporal_group_temporal_id.get(), 1);
+        assert_eq!(group[1].temporal_group_ref_pic_diff, [1, 2]);
+        check_field(
+            &report.tree,
+            "spatial_layer_dimensions[1].spatial_layer_max_height",
+            72,
+            16,
+            48,
+        );
+        check_field(
+            &report.tree,
+            "spatial_layer_description[0].spatial_layer_ref_id",
+            88,
+            8,
+            255,
+        );
+        check_field(
+            &report.tree,
+            "temporal_group[1].temporal_group_ref_cnt",
+            133,
+            3,
+            2,
+        );
+        check_field(
+            &report.tree,
+            "temporal_group[1].reference[1].temporal_group_ref_pic_diff",
+            144,
+            8,
+            2,
+        );
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("scalability_mode_idc")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            "SCALABILITY_SS"
+        );
+    }
+
+    #[test]
+    fn scalability_codes_and_optional_groups_do_not_invent_dependencies() {
+        for code in 0..=u8::MAX {
+            let mode = ScalabilityMode::from(code);
+            assert_eq!(u8::from(mode), code);
+            if mode == ScalabilityMode::Explicit {
+                continue;
+            }
+            let report = inspect(Bytes::from(vec![3, code, 0x80]));
+            let Av1Metadata::Scalability(data) = report.parsed.unwrap() else {
+                panic!()
+            };
+            assert_eq!(data.mode(), mode);
+            assert!(data.structure().is_none());
+            let field = report.tree.find_by_path("scalability_mode_idc").unwrap();
+            assert_eq!(
+                field.value_info().unwrap().status == wire_codec::ValueStatus::Reserved,
+                code >= 29
+            );
+            assert!(!report.tree.is_partial());
+        }
+        for (bytes, present) in [
+            (&[3, 14, 0xc0, 0x80][..], false),
+            (&[3, 14, 0xc8, 0, 0x80], true),
+        ] {
+            let Av1Metadata::Scalability(data) =
+                inspect(Bytes::copy_from_slice(bytes)).parsed.unwrap()
+            else {
+                panic!()
+            };
+            let layers = data.structure().unwrap();
+            assert_eq!(layers.spatial_layers(), 4);
+            assert!(layers.dimensions().is_none() && layers.dependencies().is_none());
+            assert_eq!(
+                layers.temporal_group().map(<[_]>::len),
+                present.then_some(0)
+            );
+        }
+    }
+
+    #[test]
+    fn timecode_retains_presence_flags_and_unsigned_offset_widths() {
+        for code in 0..32 {
+            assert_eq!(u8::from(CountingType::try_from(code).unwrap()), code);
+        }
+        assert!(CountingType::try_from(32).is_err());
+        let timecode = |raw: &[u8]| {
+            let report = inspect(Bytes::copy_from_slice(raw));
+            let Av1Metadata::Timecode(data) = report.parsed.unwrap() else {
+                panic!()
+            };
+            assert!(!report.tree.is_partial());
+            data
+        };
+        let full = timecode(FULL);
+        assert_eq!(full.counting_type, CountingType::Continuous);
+        assert!(full.full_timestamp_flag && full.discontinuity_flag && !full.cnt_dropped_flag);
+        assert_eq!(full.n_frames, 7);
+        assert_eq!(
+            (full.hours(), full.minutes(), full.seconds()),
+            (Some(21), Some(59), Some(58))
+        );
+        assert_eq!(full.offset(), Some((5, 31)));
+        let tree = inspect(Bytes::from_static(FULL)).tree;
+        check_field(&tree, "seconds_value", 25, 6, 58);
+        check_field(&tree, "time_offset_value", 47, 5, 31);
+        assert_eq!(
+            tree.find_by_path("trailing_one_bit").unwrap().span.start,
+            BitPos::new(6, 4)
+        );
+        assert!(tree.find_by_path("seconds_flag").is_none());
+        let short = timecode(SHORT);
+        assert_eq!(
+            (short.hours(), short.minutes(), short.seconds()),
+            (None, None, Some(58))
+        );
+        assert!(!short.full_timestamp_flag && short.offset().is_none());
+        let tree = inspect(Bytes::from_static(SHORT)).tree;
+        assert!(tree.find_by_path("minutes_flag").is_some());
+        assert!(tree.find_by_path("hours_flag").is_none());
+        assert!(tree.find_by_path("time_offset_value").is_none());
+        let all = timecode(SHORT_ALL);
+        assert!(!all.full_timestamp_flag);
+        assert_eq!(all.hours(), Some(21));
+        assert_eq!(all.offset(), full.offset());
+        assert_eq!(timecode(&[5, 0, 0, 1]).seconds(), None);
+        assert_eq!(
+            timecode(&[5, 0x0e, 3, 0xf5, 0xdd, 0x4a, 8]).offset(),
+            Some((5, 0))
+        );
+        assert_eq!(
+            timecode(&[5, 0x0e, 3, 0xf5, 0xdd, 0x7f, 255, 255, 255, 254]).offset(),
+            Some((31, 0x7fff_ffff))
+        );
+    }
+
+    #[test]
+    fn bit_metadata_preserves_contiguous_ranges_on_every_split_and_cut() {
+        use std::collections::VecDeque;
+        use yams_diagnostics::Diagnostic;
+        for bytes in [LAYERS, FULL, SHORT, SHORT_ALL, &[3, 0, 0x80]] {
+            for cut in 0..=bytes.len() {
+                let raw = &bytes[..cut];
+                let report = inspect(Bytes::copy_from_slice(raw));
+                for split in 0..=cut {
+                    let mut parts = VecDeque::with_capacity(cut);
+                    for &byte in raw[..split].iter().rev() {
+                        parts.push_front(byte);
+                    }
+                    parts.extend(&raw[split..]);
+                    let mut cursor = ByteReader::new(parts);
+                    let parsed = Av1Metadata::decode_wire_with(&mut cursor, Trailing::of(raw));
+                    match (&report.parsed, parsed) {
+                        (Ok(a), Ok(b)) => {
+                            assert_eq!(a, &b);
+                            assert_eq!(cursor.remaining(), 0);
+                        }
+                        (Err(a), Err(b)) => assert_eq!(
+                            a.diagnostic().unwrap().code(),
+                            b.diagnostic().unwrap().code()
+                        ),
+                        other => panic!("split {split} cut {cut}: {other:?}"),
+                    }
+                }
+                if cut < bytes.len() {
+                    assert!(report.parsed.is_err(), "{cut}");
+                    assert!(
+                        report
+                            .tree
+                            .nodes
+                            .iter()
+                            .any(|n| n.status == NodeStatus::Truncated)
+                    );
+                    let stream = Bytes::from([&[0x2a, cut as u8][..], raw, CLL].concat());
+                    let plain = Av1ObuStream::decode_exact(stream.clone()).unwrap();
+                    let framed = Av1ObuStream::inspect_bytes(stream);
+                    assert_eq!(framed.parsed.unwrap().info, plain.info);
+                    assert!(!framed.tree.diagnostics.is_empty());
+                    assert!(
+                        framed
+                            .tree
+                            .diagnostics
+                            .iter()
+                            .all(|d| d.span.end <= BitPos::from_byte(cut + 2))
+                    );
+                    check_field(
+                        &framed.tree,
+                        "obu[1].metadata_obu.metadata_hdr_cll.max_cll",
+                        (cut + 5) * 8,
+                        16,
+                        1000,
+                    );
+                    continue;
+                }
+                assert!(report.tree.diagnostics.is_empty() && !report.tree.is_partial());
+                for parent in &report.tree.nodes {
+                    let mut next = parent.span.start;
+                    let mut any = false;
+                    for child in report
+                        .tree
+                        .nodes
+                        .iter()
+                        .filter(|n| n.parent == Some(parent.id))
+                    {
+                        assert_eq!(child.span.start, next, "{}", child.name());
+                        assert!(child.span.end <= parent.span.end);
+                        next = child.span.end;
+                        any = true;
+                    }
+                    if any {
+                        assert_eq!(next, parent.span.end);
+                    } else if parent.span.effective_bits != 0 {
+                        assert_eq!(report.tree.node_at_bit(next), BitHit::Node(parent.id));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_metadata_is_attributed_to_the_exact_field() {
+        for (raw, name, offset) in [
+            (
+                &[3, 14, 1, 0x80][..],
+                "scalability_structure_reserved_3bits",
+                21,
+            ),
+            (&[3, 14, 0x10, 1, 0x80], "spatial_layer_ref_id", 24),
+            (&[3, 14, 8, 1, 0x20, 0x80], "temporal_group_temporal_id", 32),
+            (&[5, 0x0e, 3, 0xf9, 0xdd, 0x4b, 0xf8], "seconds_value", 25),
+            (&[5, 0x0e, 3, 0xf5, 0xe5, 0x4b, 0xf8], "minutes_value", 31),
+            (&[5, 0x0e, 3, 0xf5, 0xde, 0x0b, 0xf8], "hours_value", 37),
+            (&[5, 0, 0, 0, 0, 0x40], "trailing_one_bit", 31),
+            (&[3, 0, 0x81], "trailing_zero_bit", 23),
+        ] {
+            let report = inspect(Bytes::copy_from_slice(raw));
+            let node = report
+                .tree
+                .nodes
+                .iter()
+                .find(|n| n.name() == name && n.status == NodeStatus::Invalid)
+                .unwrap_or_else(|| panic!("{name}: {:?}", report.tree.diagnostics));
+            assert_eq!(node.span.start, BitPos::from_total_bits(0, offset));
+            assert!(report.parsed.is_err());
+            assert!(
+                report
+                    .tree
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.node_id == node.id && d.span == node.span)
+            );
+            let obu = Av1Obu::decode_exact([&[0x2a, raw.len() as u8][..], raw].concat().as_slice())
+                .unwrap();
+            assert_eq!(
+                obu.metadata().unwrap_err().to_string(),
+                report.parsed.unwrap_err().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn maximum_temporal_groups_are_bounded_and_tree_limits_do_not_change_framing() {
+        // 255 groups, seven distances each. The payload size is 2045.
+        let mut obu = vec![0x2a, 0xfd, 0x0f, 3, 14, 8, 255];
+        for _ in 0..255 {
+            obu.extend_from_slice(&[7, 1, 2, 3, 4, 5, 6, 7]);
+        }
+        obu.push(0x80);
+        let unit = Av1Obu::decode_exact(obu.as_slice()).unwrap();
+        let Some(Av1Metadata::Scalability(sc)) = unit.metadata().unwrap() else {
+            panic!()
+        };
+        let entries = sc.structure().unwrap().temporal_group().unwrap();
+        assert_eq!(entries.len(), 255);
+        assert_eq!(entries[254].temporal_group_ref_pic_diff.len(), 7);
+        let single = Av1Obu::inspect_slice(&obu);
+        assert!(single.parsed.is_ok() && !single.tree.is_partial());
+        let count = wire_codec::SyntaxTree::MAX_NODES / single.tree.nodes.len() + 2;
+        let raw = Bytes::from(obu.repeat(count));
+        let plain = Av1ObuStream::decode_exact(raw.clone()).unwrap();
+        let traced = Av1ObuStream::inspect_bytes(raw);
+        assert_eq!(traced.parsed.unwrap().info, plain.info);
+        assert!(traced.tree.output_budget_exhausted && traced.tree.is_partial());
+        assert!(traced.tree.nodes.len() <= wire_codec::SyntaxTree::MAX_NODES);
     }
 
     #[test]
