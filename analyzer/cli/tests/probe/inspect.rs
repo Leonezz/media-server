@@ -285,17 +285,29 @@ fn indexed_paths_replay_folded_groups_without_guessing_a_byte() {
 }
 
 #[test]
-fn hdr_inspection_distinguishes_unknown_content_and_broken_syntax_from_framing() {
+fn metadata_inspection_distinguishes_opaque_and_broken_syntax_from_framing() {
     // Insert complete metadata OBUs after the first sequence header of this
     // IVF sample. The last CLL message remains readable in every case.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hdr.ivf");
     let original = include_bytes!("../../../decode/tests/av1-10.ivf");
     let cll = [0x2a, 6, 1, 3, 0xe8, 1, 0x90, 0x80];
+    let layers = [
+        0x2a, 20, 3, 14, 0x78, 0, 40, 0, 24, 0, 80, 0, 48, 255, 0, 2, 0x19, 2, 0x2a, 1, 2, 0x80,
+    ];
+    let full = [0x2a, 7, 5, 0x0e, 3, 0xf5, 0xdd, 0x4b, 0xf8];
     for (prefix, reason) in [
         (&[][..], None),
+        (&[0x2a, 3, 3, 0, 0x80], None),
+        (&layers, None),
+        (&full, None),
+        (&[0x2a, 1, 6], Some("syntax_diagnostic")),
+        (&[0x2a, 2, 6, 0], Some("syntax_diagnostic")),
+        (&[0x2a, 2, 6, 0x80], Some("opaque_payload")),
+        (&[0x2a, 2, 32, 0x80], Some("opaque_payload")),
+        (&[0x2a, 2, 3, 14], Some("syntax_diagnostic")),
         (&[0x2a, 1, 5], Some("syntax_diagnostic")),
-        (&[0x2a, 2, 5, 0], Some("syntax_diagnostic")),
+        (&[0x2a, 6, 5, 0, 0, 0, 0, 0x40], Some("syntax_diagnostic")),
         (
             &[0x2a, 6, 4, 0xff, 0x42, 0xfc, 0x12, 0x80],
             Some("opaque_payload"),
@@ -330,11 +342,31 @@ fn hdr_inspection_distinguishes_unknown_content_and_broken_syntax_from_framing()
         let start = (58 + prefix.len() + 3) * 8;
         assert_eq!(node["span"]["media_bits"], json!([start, start + 16]));
         assert_eq!(node["opaque"], false);
+        let field = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap();
+        if prefix == full {
+            let offset = field("time_offset_value");
+            assert_eq!(offset["value"], 31);
+            assert_eq!(offset["span"]["media_bits"], json!([527, 532]));
+        }
+        if prefix == layers {
+            let refs = rows
+                .iter()
+                .filter(|r| r["name"] == "temporal_group_ref_pic_diff")
+                .map(|r| r["value"].as_u64().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(refs, [2, 1, 2]);
+            assert_eq!(field("spatial_layer_max_height")["value"], 24);
+        }
         if let Some(reason) = reason {
             assert_eq!(result["diagnostics"][0]["code"], reason);
             if reason == "opaque_payload" {
                 let raw = rows.iter().find(|r| r["opaque"] == true).unwrap();
-                assert_eq!(raw["span"]["effective_bits"], 16);
+                let expected = if matches!(prefix, [0x2a, 2, 6 | 32, 0x80]) {
+                    8
+                } else {
+                    16
+                };
+                assert_eq!(raw["span"]["effective_bits"], expected);
                 let tree = &result["data"]["trees"][raw["tree"].as_u64().unwrap() as usize];
                 assert_eq!(tree["opaque_ranges"], 1);
                 assert_eq!(tree["root_ok"], true);
@@ -342,8 +374,10 @@ fn hdr_inspection_distinguishes_unknown_content_and_broken_syntax_from_framing()
                 assert_eq!(tree["budget_exhausted"], false);
             } else {
                 let (name, status) = match prefix {
-                    [0x2a, 1, 5] => ("trailing_one_bit", "Truncated"),
-                    [0x2a, 2, 5, 0] => ("trailing_one_bit", "Invalid"),
+                    [0x2a, 1, 6] => ("trailing_one_bit", "Truncated"),
+                    [0x2a, 2, 6, 0] | [0x2a, 6, 5, ..] => ("trailing_one_bit", "Invalid"),
+                    [0x2a, 2, 3, 14] => ("spatial_layers_cnt_minus_1", "Truncated"),
+                    [0x2a, 1, 5] => ("counting_type", "Truncated"),
                     _ => ("application_version", "Truncated"),
                 };
                 assert!(
@@ -355,4 +389,34 @@ fn hdr_inspection_distinguishes_unknown_content_and_broken_syntax_from_framing()
             assert!(result["diagnostics"].as_array().unwrap().is_empty());
         }
     }
+
+    // Exhaust the existing CLI layer budget using individually complete
+    // metadata OBUs. A partial view cannot satisfy strict inspection.
+    let many = full.repeat(129);
+    let mut file = original.to_vec();
+    let size = u32::from_le_bytes(file[32..36].try_into().unwrap());
+    file[32..36].copy_from_slice(&(size + many.len() as u32).to_le_bytes());
+    file.splice(58..58, many);
+    std::fs::write(&path, file).unwrap();
+    let result = json_status(
+        &[
+            "inspect",
+            path.to_str().unwrap(),
+            "--record",
+            "0",
+            "--layer",
+            "unit",
+            "--require-complete",
+            "--limit",
+            "10",
+        ],
+        5,
+    );
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "layer_budget_exceeded")
+    );
 }
