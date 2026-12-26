@@ -46,6 +46,43 @@ fn explanations_follow_the_declaring_schema_across_mounts_and_pages() {
 }
 
 #[test]
+fn mp4_sample_explanations_keep_media_times_separate_from_session_projections() {
+    let result = report(&[
+        "inspect",
+        "../decode/tests/audio.mp4",
+        "--record",
+        "1",
+        "--layer",
+        "all",
+        "--explain",
+    ]);
+    let rows = result["data"]["rows"].as_array().unwrap();
+    let field = |name: &str| {
+        let key = format!("analyzer-inputs/mp4_sample@1.{name}");
+        &rows
+            .iter()
+            .find(|row| row["explanation"]["key"] == key)
+            .unwrap()["explanation"]
+    };
+    let dts = field("source_dts");
+    assert_eq!(dts["citation_policy"], "DirectOnly");
+    assert!(
+        dts["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| source["document"] == "ISO/IEC 14496-12"
+                && source["edition"] == "2026"
+                && source["clause"] == "8.6.1.2.3")
+    );
+    for name in ["decode_time_ns", "presentation_time_ns", "delivered"] {
+        assert_eq!(field(name)["citation_policy"], "Local");
+        assert_eq!(field(name)["sources"], json!([]));
+        assert!(field(name)["summary"].is_string());
+    }
+}
+
+#[test]
 fn equal_field_names_do_not_transfer_the_sample_width_to_configuration_arrays() {
     let lengths = |record| {
         report(&[

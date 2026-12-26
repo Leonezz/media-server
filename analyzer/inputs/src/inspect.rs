@@ -656,9 +656,17 @@ fn from_report<T, E: std::fmt::Display>(
 }
 
 #[derive(WireSchema)]
-#[wire(name = "redacted_transcript")]
-#[wire_transient(start_line)]
-#[wire_transient(field)]
+#[wire(
+    name = "redacted_transcript",
+    local,
+    doc = "Retained text of a signaling message after redaction."
+)]
+#[wire_transient(start_line, local, doc = "First line of the redacted transcript.")]
+#[wire_transient(
+    field,
+    local,
+    doc = "Subsequent retained line, indexed in transcript order."
+)]
 struct RedactedTranscript;
 
 // Trace the retained UTF-8 text, never parse it as a complete RTSP message.
@@ -1206,6 +1214,33 @@ mod tests {
                 .iter()
                 .any(|n| n.name() == "cenc_sample_layout"),
             "expected cenc_sample_layout node"
+        );
+        let sample_field = |name: &str| {
+            sample_view
+                .tree
+                .nodes
+                .iter()
+                .find(|n| n.name() == name)
+                .unwrap()
+                .semantics()
+        };
+        let scheme = sample_field("scheme");
+        assert_eq!(
+            scheme
+                .refs()
+                .map(|r| (r.spec, r.clause))
+                .collect::<Vec<_>>(),
+            [(&media_standards::ISO_14496_12_2026, Some("13.4.6.3"))]
+        );
+        assert!(
+            sample_field("iv")
+                .refs()
+                .any(|r| r.spec == &media_standards::ISO_23001_7_2023 && r.clause == Some("8.2"))
+        );
+        assert!(
+            sample_field("protected_bytes")
+                .refs()
+                .any(|r| r.spec == &media_standards::ISO_23001_7_2023 && r.clause == Some("7.2"))
         );
         let moof_pkt = enc_session
             .packets
