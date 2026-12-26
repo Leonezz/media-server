@@ -540,7 +540,7 @@ mod tests {
                 );
                 assert_eq!(
                     draft.container_configs.mpegps[&frame.id],
-                    [frame.payload_range.clone()]
+                    std::slice::from_ref(&frame.payload_range)
                 );
             }
         }

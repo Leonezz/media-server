@@ -263,11 +263,15 @@ impl MpegPsRecordDemuxer {
         match record {
             PsRecord::PackHeader(_) => self.finish_access_unit(out),
             PsRecord::ProgramStreamMap(psm) if psm.current_next_indicator => {
-                let next: HashMap<_, _> = psm
-                    .elementary_streams
-                    .iter()
-                    .map(|entry| (entry.elementary_stream_id, entry.stream_type))
-                    .collect();
+                let mut next = HashMap::new();
+                for entry in &psm.elementary_streams {
+                    let sid = entry.elementary_stream_id;
+                    if let Some(previous) = next.insert(sid, entry.stream_type)
+                        && previous != entry.stream_type
+                    {
+                        return Err(MpegPsAdapterError::ConflictingStreamType { stream_id: sid });
+                    }
+                }
                 let completed =
                     if self.pending_video.as_ref().is_some_and(|v| {
                         self.stream_types.get(&v.stream_id) != next.get(&v.stream_id)
@@ -845,6 +849,39 @@ mod tests {
             let mut demux = MpegPsDemuxer::new();
             assert!(demux.push(&pes(VIDEO, sample)).unwrap().is_empty());
             assert!(demux.flush_eof().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn conflicting_map_does_not_commit_or_consume_the_pending_au() {
+        let mut demux = MpegPsDemuxer::new();
+        assert!(demux.push(&pes(VIDEO, AVC)).unwrap().is_empty());
+        let map = ProgramStreamMap::with_streams(
+            0,
+            vec![
+                (stream_type::H264, VIDEO),
+                (stream_type::MPEG2_VIDEO, VIDEO),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            demux.push(&map.encode_to_vec().unwrap()),
+            Err(MpegPsAdapterError::ConflictingStreamType { stream_id: VIDEO })
+        ));
+        assert_eq!(demux.finish_access_unit().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_delimiter_only_pes_keeps_the_established_configuration() {
+        for (sample, aud, delta) in [
+            (AVC, &[0, 0, 1, 9, 0xf0][..], AVC_DELTA),
+            (&hevc(), &[0, 0, 1, 0x46, 1, 0x10], &[0, 0, 1, 2, 1, 0x61]),
+        ] {
+            let mut demux = MpegPsDemuxer::new();
+            for (data, count) in [(sample, 2), (aud, 0), (delta, 1)] {
+                assert!(demux.push(&pes(VIDEO, data)).unwrap().is_empty());
+                assert_eq!(demux.finish_access_unit().unwrap().len(), count);
+            }
         }
     }
 

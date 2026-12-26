@@ -35,6 +35,7 @@ impl AnnexBCodec {
         if !AnnexB::has_prefix(head) {
             return false;
         }
+        let mut parameter_or_delimiter = false;
         for (_, range) in find_annexb_nalu_ranges(head).take(Self::PROBE_UNITS) {
             let nal = &head[range];
             match self {
@@ -42,21 +43,29 @@ impl AnnexBCodec {
                     let Ok(header) = NaluHeader::decode(&mut ByteReader::new(nal)) else {
                         return false;
                     };
-                    if header.nal_unit_type.is_vcl() || header.nal_unit_type == NALUType::PPS {
+                    if header.nal_unit_type.is_vcl() {
                         return true;
                     }
+                    parameter_or_delimiter |= matches!(
+                        header.nal_unit_type,
+                        NALUType::PPS | NALUType::AccessUnitDelimiter
+                    );
                 }
                 Self::Hevc => {
                     let Ok(header) = HevcNaluHeader::from_prefix(nal) else {
                         return false;
                     };
-                    if header.is_base_vcl() || header.nal_unit_type == HevcNaluType::PpsNut {
+                    if header.is_base_vcl() {
                         return true;
                     }
+                    parameter_or_delimiter |= matches!(
+                        header.nal_unit_type,
+                        HevcNaluType::PpsNut | HevcNaluType::VpsNut | HevcNaluType::AudNut
+                    );
                 }
             }
         }
-        false
+        parameter_or_delimiter
     }
 
     /// Look past delimiters and SEI for positive evidence from the codec's
@@ -248,5 +257,15 @@ mod tests {
         assert!(probe(aud.repeat(AnnexBCodec::PROBE_UNITS - 1)));
         assert!(!probe(aud.repeat(AnnexBCodec::PROBE_UNITS)));
         assert!(!probe(vec![0; AnnexBCodec::PROBE_BYTES]));
+
+        // At true EOF the last NAL is complete. The same visible prefix
+        // ending at the byte budget cannot prove a boundary in a longer AU.
+        let start = [0, 0, 1];
+        let mut exact = vec![0; AnnexBCodec::PROBE_BYTES - start.len() - sps.len()];
+        exact.extend_from_slice(&start);
+        exact.extend_from_slice(&sps);
+        assert!(AnnexBCodec::Hevc.has_sequence_header(&exact));
+        exact.push(0x80);
+        assert!(!AnnexBCodec::Hevc.has_sequence_header(&exact));
     }
 }
