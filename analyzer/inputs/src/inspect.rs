@@ -183,10 +183,26 @@ fn inspect_builtin(
         crate::targets::ID3V1 => {
             from_report(&slice, id3_formats::Id3v1Tag::inspect_bytes(slice.clone()))
         }
-        crate::targets::FLV_HEADER => {
-            from_report(&slice, framing::FileHeader::inspect_bytes(slice.clone()))
+        crate::targets::FLV_HEADER => from_report(
+            &slice,
+            flv_formats::file::FileHeader::inspect_bytes(slice.clone()),
+        ),
+        crate::targets::FLV_PREVIOUS_TAG_SIZE => {
+            let expected = match &backing {
+                ByteBacking::StreamSlice { layer_range, .. } => {
+                    session.expected_backlink(layer_range.start)
+                }
+                _ => None,
+            }
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                crate::AnalyzerError::InvalidRange("missing FLV back-pointer boundary".to_owned())
+            })?;
+            from_report(
+                &slice,
+                flv_formats::file::PreviousTagSize::inspect_bytes_with(slice.clone(), expected),
+            )
         }
-        crate::targets::FLV_PREVIOUS_TAG_SIZE => framing::previous_size(session, &backing, &slice),
         crate::targets::FLV_TAG => {
             let context = match &backing {
                 ByteBacking::StreamSlice { layer_range, .. } => {

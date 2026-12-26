@@ -174,6 +174,7 @@ impl<'a> EvidenceFields<'a> {
             return;
         };
         match inputs {
+            DiagnosticEvidence::Container { .. } => {}
             DiagnosticEvidence::RecordIntegrity => self.bind_framing(current),
             DiagnosticEvidence::DecodeOrder { previous, .. } => {
                 let Some(syntax) = self.session.format.profile.record_syntax else {

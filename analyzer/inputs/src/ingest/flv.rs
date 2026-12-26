@@ -9,6 +9,8 @@ use std::ops::Range;
 use crate::video;
 use codec_common::video::VideoCodecCommon;
 use flv_formats::{
+    errors::FLVError,
+    file::{self, PreviousTagSize, RecordEnd},
     header::FLVHeader,
     tag::{
         FLVTag,
@@ -25,7 +27,8 @@ use wire_codec::{FieldSpec, WireDecode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
-    ClockAdjustment, CompositionInput, SnapshotVec,
+    ClockAdjustment, CompositionInput, ContainerProblem, DiagnosticEvidence, DiagnosticId,
+    DiagnosticIssue, DiagnosticSeverity, SnapshotVec,
     errors::{AnalyzerError, AnalyzerResult},
     ingest::IngestDraft,
     model::{
@@ -138,14 +141,19 @@ pub struct FlvTagIndexer {
     video: video::Track,
 }
 
+enum TagDamage {
+    Truncated { declared: usize },
+    Malformed { code: &'static str },
+}
+
 impl FlvTagIndexer {
-    /// Append one complete FLV tag, including its header, at its offset in the container.
+    /// Append a complete tag and return its parsed kind for reconstruction of the file header.
     pub fn push_tag(
         &mut self,
         draft: &mut IngestDraft,
         bytes: &Bytes,
         offset: usize,
-    ) -> AnalyzerResult<()> {
+    ) -> AnalyzerResult<FLVTagType> {
         let tag = FLVTag::decode_exact(bytes.clone()).ctx(AnalyzerError::InvalidRecord, |err| {
             frame!("analyzer.flv_tag", offset, bytes = bytes.len()).with_reason(err.diagnostic())
         })?;
@@ -157,8 +165,100 @@ impl FlvTagIndexer {
         let end = offset
             .checked_add(bytes.len())
             .ok_or_else(|| AnalyzerError::InvalidRange("FLV tag offset overflow".to_owned()))?;
+        let kind = tag.tag_header.tag_type;
         process_decoded_flv_tag(tag, bytes, offset..end, draft, self);
-        Ok(())
+        Ok(kind)
+    }
+
+    /// A fixed tag header identifies the track class and timestamp. Without
+    /// a readable body it cannot identify a picture dependency or audio unit.
+    fn push_damaged(
+        &mut self,
+        draft: &mut IngestDraft,
+        header: &FLVTagHeader,
+        range: Range<usize>,
+        damage: TagDamage,
+    ) {
+        let track_id = match header.tag_type {
+            FLVTagType::Video => {
+                self.video.invalidate();
+                ensure_track(
+                    &mut draft.tracks,
+                    &mut self.video_track_idx,
+                    TrackKind::Video,
+                    CodecKind::Unknown("Unidentified FLV video".to_owned()),
+                    "Video Track #0",
+                )
+            }
+            FLVTagType::Audio => ensure_track(
+                &mut draft.tracks,
+                &mut self.audio.track,
+                TrackKind::Audio,
+                CodecKind::Unknown("Unidentified FLV audio".to_owned()),
+                "Audio (unknown)",
+            ),
+            FLVTagType::Script => ensure_track(
+                &mut draft.tracks,
+                &mut self.script_track_idx,
+                TrackKind::Script,
+                CodecKind::Unknown("AMF0".to_owned()),
+                "Script / Metadata",
+            ),
+        };
+        let (failure, summary) = match damage {
+            TagDamage::Truncated { declared } => (
+                "Truncated",
+                format!(
+                    "Truncated FLV {:?} tag (declared {declared}B, got {}B)",
+                    header.tag_type,
+                    range.len()
+                ),
+            ),
+            TagDamage::Malformed { code } => (
+                "Malformed",
+                format!(
+                    "Corrupted {:?} tag at byte {} ({code})",
+                    header.tag_type, range.start
+                ),
+            ),
+        };
+        let dts_ms = i64::from(header.signed_timestamp_ms());
+        let frame_id = FrameId(draft.frames.len() as u32);
+        let packet_id = PacketId(draft.packets.len() as u32);
+        draft.packets.push(PacketRecord {
+            id: packet_id,
+            index: draft.packets.len(),
+            arrival_us: dts_ms.saturating_mul(1000),
+            protocol: "FLV-Tag".to_owned(),
+            seq: Some(packet_id.0),
+            byte_range: range.clone(),
+            frame_id: Some(frame_id),
+            extra_frame_ids: Vec::new(),
+            inspect_target: crate::targets::FLV_TAG,
+            summary: summary.clone(),
+        });
+        draft.frames.push(MediaFrame {
+            id: frame_id,
+            track_id,
+            index: draft.frames.len(),
+            kind: match header.tag_type {
+                FLVTagType::Audio | FLVTagType::Video => FrameKind::Unit,
+                FLVTagType::Script => FrameKind::Script,
+            },
+            codec: CodecKind::Unknown(failure.to_owned()),
+            dts_ms,
+            pts_ms: dts_ms,
+            cts_ms: 0,
+            duration_ms: None,
+            payload_range: range.start + FLVTagHeader::LEN..range.end,
+            byte_range: range,
+            gop_index: self.current_gop_index,
+            sub_units: Vec::new(),
+            packet_ids: vec![packet_id],
+            is_corrupted: true,
+            is_error_propagated: false,
+            summary,
+        });
     }
 }
 
@@ -166,246 +266,179 @@ pub fn ingest_flv(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     read_tags(source, |_, _| Ok(()))
 }
 
+fn structure_issue(
+    draft: &mut IngestDraft,
+    range: Range<usize>,
+    target: crate::InspectTarget,
+    problem: ContainerProblem,
+    code: &str,
+    title: &str,
+) {
+    let detail = match problem {
+        ContainerProblem::ValueMismatch { expected, actual } => {
+            format!(
+                "At byte {} the back-pointer is {actual} B, expected {expected} B",
+                range.start
+            )
+        }
+        ContainerProblem::Truncated { required_bytes } => {
+            format!(
+                "At byte {} received {} of {required_bytes} required bytes",
+                range.start,
+                range.len()
+            )
+        }
+        ContainerProblem::Invalid => format!("Invalid header at byte {}", range.start),
+    };
+    let issues = &mut draft.container_configs.issues;
+    issues.push(DiagnosticIssue {
+        evidence: Some(DiagnosticEvidence::Container {
+            target,
+            start: range.start,
+            end: range.end,
+            problem,
+        }),
+        id: DiagnosticId(issues.len() as u32),
+        code: code.to_owned(),
+        severity: DiagnosticSeverity::Error,
+        title: title.to_owned(),
+        detail,
+        frame_id: None,
+        packet_id: None,
+        timestamp_ms: None,
+        measured_ms: None,
+        threshold_ms: None,
+    });
+}
+
+/// A back-pointer describes the previous record. Never use its value to
+/// choose the next boundary or mark the preceding media as corrupted.
+fn check_pointer(draft: &mut IngestDraft, start: usize, end: RecordEnd) {
+    let (available, problem, code, title) = match end {
+        RecordEnd::IncompleteContent | RecordEnd::Complete => return,
+        RecordEnd::IncompletePointer { available } => (
+            available,
+            ContainerProblem::Truncated {
+                required_bytes: PreviousTagSize::LEN,
+            },
+            "FLV_TRUNCATED_PREVIOUS_TAG_SIZE",
+            "Truncated FLV PreviousTagSize",
+        ),
+        RecordEnd::Mismatch { expected, actual } => (
+            PreviousTagSize::LEN,
+            ContainerProblem::ValueMismatch { expected, actual },
+            "FLV_PREVIOUS_TAG_SIZE_MISMATCH",
+            "Incorrect FLV PreviousTagSize",
+        ),
+    };
+    structure_issue(
+        draft,
+        start..start + available,
+        crate::targets::FLV_PREVIOUS_TAG_SIZE,
+        problem,
+        code,
+        title,
+    );
+}
+
 pub(crate) fn read_tags(
     source: &ByteSource,
     mut checkpoint: impl FnMut(usize, &mut IngestDraft) -> AnalyzerResult<()>,
 ) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
-    if bytes.len() < 13 {
-        return Err(AnalyzerError::ShortHeader {
-            format: "FLV",
-            needed: 13,
-            available: bytes.len(),
-        });
-    }
-
-    let header = FLVHeader::decode_exact(source.slice_bytes(0..FLVHeader::LEN)?).ctx(
-        AnalyzerError::RecordingHeader,
-        |error| {
+    let preamble = match file::preamble(bytes) {
+        Err(FLVError::InvalidDataOffset(offset)) => {
+            return Err(AnalyzerError::InvalidDataOffset {
+                offset: offset as usize,
+                bytes: bytes.len(),
+            });
+        }
+        result => result.ctx(AnalyzerError::RecordingHeader, |error| {
             frame!("analyzer.flv_header", format = "FLV", bytes = bytes.len())
                 .with_reason(error.diagnostic())
-        },
-    )?;
-
-    let header_len = header.data_offset() as usize;
-    if header_len < FLVHeader::LEN || header_len > bytes.len() - 4 {
+        })?,
+    }
+    .ok_or(AnalyzerError::ShortHeader {
+        format: "FLV",
+        needed: FLVHeader::LEN,
+        available: bytes.len(),
+    })?;
+    if preamble.end == RecordEnd::IncompleteContent {
         return Err(AnalyzerError::InvalidDataOffset {
-            offset: header_len,
+            offset: preamble.content_len,
             bytes: bytes.len(),
         });
     }
     let mut draft = IngestDraft {
-        container_header_range: Some(0..header_len),
+        container_header_range: Some(0..preamble.content_len),
         ..Default::default()
     };
-
+    check_pointer(&mut draft, preamble.content_len, preamble.end);
     let mut indexer = FlvTagIndexer::default();
+    let mut offset = preamble.wire_len();
 
-    // PreviousTagSize0 follows the entire header, including any extension.
-    let mut offset = header_len + 4;
-
-    while offset + FLVTagHeader::LEN <= bytes.len() {
+    while offset < bytes.len() {
         checkpoint(offset, &mut draft)?;
         let tag_start = offset;
-        let header_slice = source.slice_bytes(tag_start..tag_start + FLVTagHeader::LEN)?;
-        let tag_hdr = match FLVTagHeader::decode_exact(header_slice) {
-            Ok(h) => h,
-            Err(err) => {
-                // Record a trailing corrupted frame/tag entry if the remaining bytes fail header decode.
-                let track_id = ensure_track(
-                    &mut draft.tracks,
-                    &mut indexer.script_track_idx,
-                    TrackKind::Script,
-                    CodecKind::Unknown("Raw".to_owned()),
-                    "Container Diagnostics",
+        let record = match file::tag(&bytes[offset..]) {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                structure_issue(
+                    &mut draft,
+                    offset..bytes.len(),
+                    crate::targets::FLV_TAG,
+                    ContainerProblem::Truncated {
+                        required_bytes: FLVTagHeader::LEN,
+                    },
+                    "FLV_TRUNCATED_TAG_HEADER",
+                    "Truncated FLV tag header",
                 );
-                let frame_id = FrameId(draft.frames.len() as u32);
-                draft.frames.push(MediaFrame {
-                    id: frame_id,
-                    track_id,
-                    index: draft.frames.len(),
-                    kind: FrameKind::Script,
-                    codec: CodecKind::Unknown("Corrupted".to_owned()),
-                    dts_ms: draft.frames.last().map(|f| f.dts_ms).unwrap_or(0),
-                    pts_ms: draft.frames.last().map(|f| f.pts_ms).unwrap_or(0),
-                    cts_ms: 0,
-                    duration_ms: None,
-                    byte_range: tag_start..bytes.len(),
-                    payload_range: tag_start..bytes.len(),
-                    gop_index: indexer.current_gop_index,
-                    sub_units: Vec::new(),
-                    packet_ids: Vec::new(),
-                    is_corrupted: true,
-                    is_error_propagated: false,
-                    summary: format!(
-                        "Corrupted FLV tag header at byte {tag_start} ({})",
-                        err.diagnostic_or("flv.header").code()
+                break;
+            }
+            Err(error) => {
+                // The next record boundary is unknown. Leave the suffix raw.
+                structure_issue(
+                    &mut draft,
+                    offset..offset + FLVTagHeader::LEN,
+                    crate::targets::FLV_TAG,
+                    ContainerProblem::Invalid,
+                    "FLV_INVALID_TAG_HEADER",
+                    &format!(
+                        "Invalid FLV tag header ({})",
+                        error.diagnostic_or("flv.header").code()
                     ),
-                });
+                );
                 break;
             }
         };
-
-        let tag_len = FLVTagHeader::LEN + tag_hdr.data_size as usize;
-        let tag_end = tag_start.saturating_add(tag_len);
-        let truncated = tag_end > bytes.len();
-        let clamped_end = tag_end.min(bytes.len());
+        let clamped_end = tag_start + record.content_len.min(bytes.len() - tag_start);
         let tag_range = tag_start..clamped_end;
-
-        let dts_ms = i64::from(tag_hdr.signed_timestamp_ms());
-        let frame_id = FrameId(draft.frames.len() as u32);
-        let packet_id = PacketId(draft.packets.len() as u32);
-
-        if truncated {
-            let track_id = match tag_hdr.tag_type {
-                FLVTagType::Video => ensure_track(
-                    &mut draft.tracks,
-                    &mut indexer.video_track_idx,
-                    TrackKind::Video,
-                    CodecKind::Unknown("Unidentified FLV video".to_owned()),
-                    "Video Track #0",
-                ),
-                FLVTagType::Audio => ensure_track(
-                    &mut draft.tracks,
-                    &mut indexer.audio.track,
-                    TrackKind::Audio,
-                    CodecKind::Unknown("Unidentified FLV audio".to_owned()),
-                    "Audio (unknown)",
-                ),
-                FLVTagType::Script => ensure_track(
-                    &mut draft.tracks,
-                    &mut indexer.script_track_idx,
-                    TrackKind::Script,
-                    CodecKind::Unknown("AMF0".to_owned()),
-                    "Script / Metadata",
-                ),
-            };
-            draft.packets.push(PacketRecord {
-                id: packet_id,
-                index: draft.packets.len(),
-                arrival_us: dts_ms.saturating_mul(1000),
-                protocol: "FLV-Tag".to_owned(),
-                seq: Some(draft.packets.len() as u32),
-                byte_range: tag_range.clone(),
-                frame_id: Some(frame_id),
-                extra_frame_ids: Vec::new(),
-                inspect_target: crate::targets::FLV_TAG,
-                summary: format!(
-                    "Truncated FLV {:?} tag ({} / {} bytes)",
-                    tag_hdr.tag_type,
-                    clamped_end - tag_start,
-                    tag_len
-                ),
-            });
-            draft.frames.push(MediaFrame {
-                id: frame_id,
-                track_id,
-                index: draft.frames.len(),
-                kind: match tag_hdr.tag_type {
-                    FLVTagType::Video => FrameKind::VideoDelta,
-                    FLVTagType::Audio => FrameKind::Audio,
-                    FLVTagType::Script => FrameKind::Script,
+        let header = &record.prefix.header;
+        if record.end == RecordEnd::IncompleteContent {
+            indexer.push_damaged(
+                &mut draft,
+                header,
+                tag_range,
+                TagDamage::Truncated {
+                    declared: record.content_len,
                 },
-                codec: CodecKind::Unknown("Truncated".to_owned()),
-                dts_ms,
-                pts_ms: dts_ms,
-                cts_ms: 0,
-                duration_ms: None,
-                byte_range: tag_range.clone(),
-                payload_range: tag_start + FLVTagHeader::LEN..clamped_end,
-                gop_index: indexer.current_gop_index,
-                sub_units: Vec::new(),
-                packet_ids: vec![packet_id],
-                is_corrupted: true,
-                is_error_propagated: false,
-                summary: format!(
-                    "Truncated FLV tag (declared {tag_len}B, got {}B)",
-                    clamped_end - tag_start
-                ),
-            });
+            );
             break;
         }
-
         let tag_bytes = source.slice_bytes(tag_range.clone())?;
-        if let Err(err) = indexer.push_tag(&mut draft, &tag_bytes, tag_start) {
-            if tag_hdr.tag_type == FLVTagType::Video {
-                indexer.video.invalidate();
-            }
-            let code = err.diagnostic_or("flv.tag").code();
-            let (track_id, kind) = match tag_hdr.tag_type {
-                FLVTagType::Video => (
-                    ensure_track(
-                        &mut draft.tracks,
-                        &mut indexer.video_track_idx,
-                        TrackKind::Video,
-                        CodecKind::Unknown("Unidentified FLV video".to_owned()),
-                        "Video Track #0",
-                    ),
-                    FrameKind::VideoDelta,
-                ),
-                FLVTagType::Audio => (
-                    ensure_track(
-                        &mut draft.tracks,
-                        &mut indexer.audio.track,
-                        TrackKind::Audio,
-                        CodecKind::Unknown("Unidentified FLV audio".to_owned()),
-                        "Audio (unknown)",
-                    ),
-                    FrameKind::Audio,
-                ),
-                FLVTagType::Script => (
-                    ensure_track(
-                        &mut draft.tracks,
-                        &mut indexer.script_track_idx,
-                        TrackKind::Script,
-                        CodecKind::Unknown("AMF0".to_owned()),
-                        "Script / Metadata",
-                    ),
-                    FrameKind::Script,
-                ),
-            };
-            draft.packets.push(PacketRecord {
-                id: packet_id,
-                index: draft.packets.len(),
-                arrival_us: dts_ms.saturating_mul(1000),
-                protocol: "FLV-Tag".to_owned(),
-                seq: Some(draft.packets.len() as u32),
-                byte_range: tag_range.clone(),
-                frame_id: Some(frame_id),
-                extra_frame_ids: Vec::new(),
-                inspect_target: crate::targets::FLV_TAG,
-                summary: format!(
-                    "Corrupted {:?} tag at byte {tag_start} ({code})",
-                    tag_hdr.tag_type
-                ),
-            });
-            draft.frames.push(MediaFrame {
-                id: frame_id,
-                track_id,
-                index: draft.frames.len(),
-                kind,
-                codec: CodecKind::Unknown("Malformed".to_owned()),
-                dts_ms,
-                pts_ms: dts_ms,
-                cts_ms: 0,
-                duration_ms: None,
-                byte_range: tag_range,
-                payload_range: tag_start + FLVTagHeader::LEN..clamped_end,
-                gop_index: indexer.current_gop_index,
-                sub_units: Vec::new(),
-                packet_ids: vec![packet_id],
-                is_corrupted: true,
-                is_error_propagated: false,
-                summary: format!("Tag decode error at byte {tag_start} ({code})"),
-            });
+        if let Err(error) = indexer.push_tag(&mut draft, &tag_bytes, tag_start) {
+            indexer.push_damaged(
+                &mut draft,
+                header,
+                tag_range,
+                TagDamage::Malformed {
+                    code: error.diagnostic_or("flv.tag").code(),
+                },
+            );
         }
 
-        // Advance past FLV tag + 4-byte PreviousTagSize if present.
-        offset = if tag_end + 4 <= bytes.len() {
-            tag_end + 4
-        } else {
-            tag_end
-        };
+        check_pointer(&mut draft, clamped_end, record.end);
+        offset = tag_start + record.wire_len().min(bytes.len() - tag_start);
     }
 
     Ok(draft)
@@ -841,6 +874,7 @@ mod tests {
             assert_eq!(draft.tracks[0].kind, TrackKind::Video);
             assert!(matches!(draft.tracks[0].codec, CodecKind::Unknown(_)));
             assert!(draft.frames[0].is_corrupted);
+            assert_eq!(draft.frames[0].kind, FrameKind::Unit);
         }
     }
 
@@ -1763,6 +1797,124 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_bodies_cannot_supply_picture_dependencies_or_mask_a_later_delta() {
+        let mut file = b"FLV\x01\x05\0\0\0\x09\0\0\0\0".to_vec();
+        for tag in [
+            audio_tag(b"\xaf"),
+            tag_bytes(9, &[b"\x27\x01"]),
+            tag_bytes(9, &[b"\x27\x01\0\0\0\0\0\0\x02\x41\x80"]),
+        ] {
+            file.extend_from_slice(&tag);
+            file.extend_from_slice(&(tag.len() as u32).to_be_bytes());
+        }
+        let session = crate::Inputs::from_bytes("damaged.flv", file.into(), None).unwrap();
+        assert_eq!(session.frames.len(), 3);
+        for frame in session.frames.iter().take(2) {
+            assert_eq!(frame.kind, FrameKind::Unit);
+            assert!(frame.is_corrupted);
+        }
+        assert_eq!(session.frames[2].kind, FrameKind::VideoDelta);
+        assert_eq!(
+            session
+                .diagnostics
+                .iter()
+                .filter(|issue| issue.code == "MISSING_DECODER_CONFIG")
+                .map(|issue| issue.frame_id)
+                .collect::<Vec<_>>(),
+            [Some(FrameId(2))],
+        );
+    }
+
+    #[test]
+    fn each_truncation_distinguishes_structure_from_media_and_clean_eof() {
+        use crate::{EntityAnchor, Inputs, inspect_lineage_node};
+        let tag = tag_bytes(9, &[b"\x17\x02\0\0\0"]);
+        let file = [
+            b"FLV\x01\x01\0\0\0\x09\0\0\0\0".as_slice(),
+            &tag,
+            b"\0\0\0\x10",
+        ]
+        .concat();
+        for n in 9..=file.len() {
+            let s =
+                Inputs::from_bytes("short.flv", Bytes::copy_from_slice(&file[..n]), None).unwrap();
+            let issues: Vec<_> = s
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == DiagnosticSeverity::Error)
+                .collect();
+            let (start, required, target) = match n {
+                13 | 33 => {
+                    assert!(issues.is_empty(), "{n}: {issues:?}");
+                    continue;
+                }
+                9..=12 => (9, 4, crate::targets::FLV_PREVIOUS_TAG_SIZE),
+                14..=23 => (13, 11, crate::targets::FLV_TAG),
+                24..=28 => {
+                    assert_eq!(issues.len(), 1, "cut {n}: {issues:?}");
+                    assert_eq!(s.frames[0].kind, FrameKind::Unit);
+                    assert_eq!(issues[0].code, "CORRUPTED_FRAME");
+                    assert_eq!(issues[0].frame_id, Some(FrameId(0)));
+                    assert!(s.frames[0].is_corrupted);
+                    continue;
+                }
+                _ => (29, 4, crate::targets::FLV_PREVIOUS_TAG_SIZE),
+            };
+            assert_eq!(s.frames.len(), usize::from(n >= 29), "cut {n}");
+            assert!(s.frames.iter().all(|f| !f.is_corrupted));
+            assert_eq!(issues.len(), 1, "cut {n}");
+            let issue = issues[0];
+            assert_eq!(
+                (issue.frame_id, issue.packet_id, issue.timestamp_ms),
+                (None, None, None)
+            );
+            assert_eq!(
+                issue.evidence,
+                Some(DiagnosticEvidence::Container {
+                    target,
+                    start,
+                    end: n,
+                    problem: ContainerProblem::Truncated {
+                        required_bytes: required
+                    },
+                })
+            );
+            let stack = s.resolve_lineage(EntityAnchor::Issue(issue.id));
+            let node = stack.active_node().unwrap();
+            assert_eq!(node.byte_range, start..n);
+            let view = inspect_lineage_node(&s, node).unwrap();
+            assert!(view.error_message.is_some(), "cut {n}");
+            assert_eq!(view.raw_bytes, &file[start..n]);
+            if n > start && required == 4 {
+                let stack = s.resolve_lineage(s.media_byte_anchor(n - 1).unwrap());
+                assert_eq!(stack.active_node().unwrap().target, target);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_tag_header_ends_the_index_without_a_synthetic_track() {
+        let bytes =
+            Bytes::from_static(b"FLV\x01\x01\0\0\0\x09\0\0\0\0\x1f\0\0\0\0\0\0\0\0\0\0tail");
+        let session = crate::Inputs::from_bytes("invalid.flv", bytes, None).unwrap();
+        assert!(
+            session.frames.is_empty() && session.packets.is_empty() && session.tracks.is_empty()
+        );
+        assert_eq!(session.diagnostics.len(), 1);
+        assert_eq!(session.diagnostics[0].code, "FLV_INVALID_TAG_HEADER");
+        assert!(session.diagnostics[0].title.contains("flv.tag_type"));
+        assert!(matches!(
+            session.diagnostics[0].evidence,
+            Some(DiagnosticEvidence::Container {
+                start: 13,
+                end: 24,
+                problem: ContainerProblem::Invalid,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn extended_header_round_trips_and_invalid_offsets_are_rejected() {
         use crate::{ExportRange, export_sample_bytes};
 
@@ -1789,17 +1941,39 @@ mod tests {
             Some(crate::EntityAnchor::SourceBytes(12))
         );
         assert_eq!(session.frames[0].byte_range, 16..32);
-        let slice = export_sample_bytes(
-            &session,
-            ExportRange {
-                start_frame: 0,
-                end_frame: 0,
-                snap_to_gop_idr: false,
-            },
-        )
-        .unwrap();
-        assert_eq!(slice.as_ref(), &bytes);
-        for len in [8, 33] {
+        let export = |session: &crate::AnalysisSession| {
+            export_sample_bytes(
+                session,
+                ExportRange {
+                    start_frame: 0,
+                    end_frame: 0,
+                    snap_to_gop_idr: false,
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(export(&session).as_ref(), &bytes);
+        // Regenerate both pointers while copying the extension and tag verbatim.
+        let mut damaged = bytes[..32].to_vec();
+        damaged[15] = 7;
+        let damaged = crate::Inputs::from_bytes("damaged.flv", damaged.into(), None).unwrap();
+        assert_eq!(damaged.diagnostics.len(), 2);
+        assert_eq!(export(&damaged).as_ref(), &bytes);
+        // A complete extended header followed by three pointer bytes is
+        // distinct from an offset outside the available header.
+        bytes[8] = 33;
+        let short = crate::Inputs::from_bytes("short.flv", bytes.clone().into(), None).unwrap();
+        assert!(short.frames.is_empty());
+        assert!(matches!(
+            short.diagnostics[0].evidence,
+            Some(DiagnosticEvidence::Container {
+                start: 33,
+                end: 36,
+                problem: ContainerProblem::Truncated { required_bytes: 4 },
+                ..
+            })
+        ));
+        for len in [8, 37] {
             bytes[8] = len;
             assert!(crate::Inputs::from_bytes("invalid.flv", bytes.clone().into(), None).is_err());
         }
