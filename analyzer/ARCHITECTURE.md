@@ -840,6 +840,15 @@ its own WebM replay without turning a derived vpcC into a source record.
 Matroska uses the signed presentation timestamp and has no implied DTS.
 
 On macOS, `hardware-video` enables VideoToolbox by default.
+For avc3 and hev1, request the active PPS and its dependencies at the
+target slice. CoreMedia receives those NALs and the original length width.
+The source samples, sample entry, timestamps and inspection spans stay
+unchanged. The selected PPS and the first slice's parameter snapshot
+isolate sessions even if an incomplete pending set delays a new decoder
+record. Compare the selected chain across snapshots before replaying a
+prefix. An unnumbered CMAF init can acquire the first HLS media sequence.
+Keep the media sequence in the replay key and reject mismatched generations.
+GStreamer continues to use the declared codec record and stream format.
 The backend accepts 8- or 10-bit bi-planar images for AVC, HEVC,
 AV1 and VP9. For ProRes, match the FourCC and picture header. Request
 10-bit 4:2:2 or 16-bit 4:4:4 surfaces and require a separate full-range

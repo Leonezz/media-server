@@ -62,6 +62,12 @@ pub(crate) fn is_parameter_unit(kind: &SubUnitKind) -> bool {
     }
 }
 
+/// Opaque, track-local identity of a decoder parameter snapshot. Compare only
+/// within one source revision. An update inside an AU can precede its first
+/// slice even if no complete container configuration was published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParameterRevision(FrameId, usize);
+
 /// One entry per change, shared by recording, packet and HTTP inspection.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ParameterTimeline(imbl::OrdMap<(FrameId, usize), VideoParameters>);
@@ -75,9 +81,17 @@ impl ParameterTimeline {
     // Byte position alone cannot order a file with mdat before moov, or
     // two changes that select the same sample description again.
     pub(crate) fn at_frame(&self, frame: FrameId, start: usize) -> &VideoParameters {
-        self.0
-            .get_prev(&(frame, start))
+        self.snapshot(frame, start)
             .map_or(&VideoParameters::Missing, |(_, params)| params)
+    }
+
+    fn snapshot(
+        &self,
+        frame: FrameId,
+        start: usize,
+    ) -> Option<(ParameterRevision, &VideoParameters)> {
+        let (&(id, offset), sets) = self.0.get_prev(&(frame, start))?;
+        Some((ParameterRevision(id, offset), sets))
     }
 
     #[cfg(test)]
@@ -251,19 +265,29 @@ impl ParameterTimeline {
 }
 
 pub(crate) trait ParameterQuery {
-    fn video_parameters(&self, frame: Option<FrameId>, start: usize) -> &VideoParameters;
+    fn parameter_snapshot(
+        &self,
+        frame: Option<FrameId>,
+        start: usize,
+    ) -> Option<(ParameterRevision, &VideoParameters)>;
+
+    fn video_parameters(&self, frame: Option<FrameId>, start: usize) -> &VideoParameters {
+        self.parameter_snapshot(frame, start)
+            .map_or(&VideoParameters::Missing, |(_, sets)| sets)
+    }
 }
 
 impl ParameterQuery for AnalysisSession {
-    fn video_parameters(&self, frame: Option<FrameId>, start: usize) -> &VideoParameters {
-        let Some(frame) = frame.and_then(|id| self.frame(id)) else {
-            return &VideoParameters::Missing;
-        };
-        self.builtin()
-            .and_then(|s| s.video(frame.codec.id()?)?.parameters(frame.track_id))
-            .map_or(&VideoParameters::Missing, |changes| {
-                changes.at_frame(frame.id, start)
-            })
+    fn parameter_snapshot(
+        &self,
+        frame: Option<FrameId>,
+        start: usize,
+    ) -> Option<(ParameterRevision, &VideoParameters)> {
+        let frame = self.frame(frame?)?;
+        self.builtin()?
+            .video(frame.codec.id()?)?
+            .parameters(frame.track_id)?
+            .snapshot(frame.id, start)
     }
 }
 
