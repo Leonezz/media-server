@@ -296,6 +296,9 @@ pub fn spawn_protocol_push_sink(
             }
             Endpoint::HttpFlv(_)
             | Endpoint::Httpfmp4(_)
+            | Endpoint::HttpTs(_)
+            | Endpoint::UdpTs(_)
+            | Endpoint::RtpTs(_)
             | Endpoint::Hls(_)
             | Endpoint::Dash(_)
             | Endpoint::Whep(_) => Err(ClientError::InvalidArgument(

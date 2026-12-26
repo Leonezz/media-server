@@ -195,6 +195,15 @@ pub enum TapTransportKind {
         timestamp_ms: u32,
         stream_id: u32,
     },
+    MpegTsPacket {
+        pid: u16,
+        continuity_counter: u8,
+        payload_unit_start: bool,
+        has_adaptation: bool,
+        has_payload: bool,
+        discontinuity: bool,
+        stream_offset: u64,
+    },
     RtmpChunk {
         csid: u32,
         msid: u32,

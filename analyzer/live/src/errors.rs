@@ -59,7 +59,7 @@ pub enum LiveCaptureError {
     Runtime,
     #[error("missing stream host")]
     MissingHost,
-    #[error("Strip transport requires HTTP-FLV, HTTP-fMP4, HLS or DASH")]
+    #[error("Strip transport requires HTTP-FLV, HTTP-fMP4, HTTP-TS, HLS or DASH")]
     StripTransportUnsupported,
     #[error("Certificate pins are supported only for MoQ capture")]
     CertificatePinsUnsupported,
@@ -78,13 +78,13 @@ pub enum LiveCaptureError {
     #[error("timed out waiting for capture to stop")]
     StopTimeout,
     #[error(
-        "HTTP/HTTPS URLs require an explicit protocol (HTTP-FLV, HTTP-fMP4, HLS, DASH, or MoQ for HTTPS)"
+        "HTTP/HTTPS URLs require an explicit protocol (HTTP-FLV, HTTP-fMP4, HTTP-TS, HLS, DASH, or MoQ for HTTPS)"
     )]
     ProtocolRequired,
     #[error("{} does not match the URL scheme", .protocol.label())]
     ProtocolSchemeMismatch { protocol: LiveProtocol },
     #[error(
-        "unsupported protocol scheme (supported: HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP, MoQ)"
+        "unsupported protocol scheme (supported: HTTP-FLV, HTTP-fMP4, HTTP-TS, HLS, DASH, RTMP, RTSP, MoQ)"
     )]
     UnsupportedScheme,
     #[error("{}", .0.issue())]
@@ -155,6 +155,9 @@ pub enum CaptureFailure {
     #[error("HTTP-fMP4 capture failed")]
     HttpFmp4,
     #[context]
+    #[error("HTTP-TS capture failed")]
+    HttpTs,
+    #[context]
     #[error("HLS capture failed")]
     Hls,
     #[context]
@@ -191,6 +194,7 @@ impl Diagnostic for CaptureFailure {
             Self::Worker(source)
             | Self::HttpFlv(source)
             | Self::HttpFmp4(source)
+            | Self::HttpTs(source)
             | Self::Hls(source)
             | Self::Dash(source)
             | Self::Rtmp(source)

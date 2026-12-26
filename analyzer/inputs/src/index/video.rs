@@ -73,6 +73,7 @@ impl Lists {
             frame,
             ..
         } = record;
+        let mut projected_units = None;
         if let Some(projection) = record.projected {
             if let Some(epoch) = record.epoch
                 && self
@@ -105,6 +106,7 @@ impl Lists {
                 }
                 return None;
             }
+            projected_units = Some(units);
         } else {
             for unit in record.children() {
                 if parameters::is_parameter_unit(&unit.kind) {
@@ -133,8 +135,14 @@ impl Lists {
                 .fields
                 .observe(record, parameters, &mut self.references, graph);
         }
-        self.references
-            .observe(frame, None, record.units, record.source, parameters);
+        self.references.observe(
+            frame,
+            None,
+            record.units,
+            source,
+            projected_units,
+            parameters,
+        );
         None
     }
 }

@@ -400,6 +400,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
             for piece in effective_slice.chunks(DEMUX_CHUNK_STEP_BYTES) {
                 self.batch.clear();
                 let previous_init = input.demux.init_boxes_received();
+                let previous_has_video = input.demux.has_video_track();
                 let was_active = input.continuation.active();
                 // A body and a newer control may become ready in the same poll.
                 if !was_active {
@@ -427,10 +428,15 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
                     continue;
                 }
                 if input.primary
-                    && (!was_active || input.demux.init_boxes_received() > previous_init)
-                    && let Some(info) = input.demux.file_info()
+                    && (!was_active
+                        || input.demux.init_boxes_received() > previous_init
+                        || input.demux.has_video_track() != previous_has_video)
+                    && let Some(has_video) = input.demux.has_video_track()
                 {
-                    self.delivery.set_video_track(info.video_codec.is_some());
+                    if !has_video {
+                        *input.awaiting_video_keyframe = false;
+                    }
+                    self.delivery.set_video_track(has_video);
                     if *input.awaiting_video_keyframe {
                         self.delivery.require_video_keyframe();
                     }
@@ -475,6 +481,47 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
             }
         }
 
+        // Flush any trailing unbounded PES at an HLS segment/part EOF before checking delivery counters.
+        if input.demux.is_mpegts() {
+            self.batch.clear();
+            let decoded = input.finish_segment(
+                tokio::time::Instant::now().into_std(),
+                &mut self.tap,
+                &mut self.batch,
+            );
+            if input.continuation.active() {
+                if input.primary
+                    && let Some(has_video) = input.demux.has_video_track()
+                {
+                    if !has_video {
+                        *input.awaiting_video_keyframe = false;
+                    }
+                    self.delivery.set_video_track(has_video);
+                    if *input.awaiting_video_keyframe {
+                        self.delivery.require_video_keyframe();
+                    }
+                }
+                if !offer_decoded_prefix(
+                    decoded,
+                    &mut self.delivery,
+                    &mut self.batch,
+                    self.config.session,
+                    &mut self.controls,
+                    &mut self.state,
+                )
+                .await
+                .map_err(SegmentFailure::Session)?
+                {
+                    return Ok(SegmentStreamOutcome::Stopped);
+                }
+            } else {
+                decoded?;
+                if input.continuation.rejected() {
+                    return Ok(SegmentStreamOutcome::ProbeRejected(None));
+                }
+            }
+        }
+
         // A complete HTTP response can still end inside a box or between
         // moof and mdat. Empty segments have their own semantics below.
         if !input.demux.is_at_box_boundary() {
@@ -484,7 +531,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         match kind {
             SegmentKind::Initialization if input.demux.init_boxes_received() <= init_before => Err(
                 HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::InvalidFragment(
-                    "empty or missing moov in initialization segment".into(),
+                    "empty or missing moov/PAT+PMT in initialization segment".into(),
                 ))
                 .into(),
             ),

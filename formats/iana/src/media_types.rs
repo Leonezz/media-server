@@ -236,6 +236,15 @@ define_media_types!(
         None,
         refs!(RFC5109)
     ),
+    (
+        VIDEO_MP2T,
+        Video,
+        "video",
+        "MP2T",
+        Some(90_000),
+        None,
+        refs!(RFC2250, RFC3555)
+    ),
     // Audio RTP Payload Format Media Types
     (
         AUDIO_MPA,
@@ -354,6 +363,8 @@ pub const SUBTYPE_RTX: &str = VIDEO_RTX::SUBTYPE;
 pub const SUBTYPE_RED: &str = VIDEO_RED::SUBTYPE;
 /// RFC 5109 §14: `video/ulpfec` & `audio/ulpfec` IANA media subtype (`"ulpfec"`).
 pub const SUBTYPE_ULPFEC: &str = VIDEO_ULPFEC::SUBTYPE;
+/// RFC 2250 / RFC 3555: `video/MP2T` IANA media subtype (`"MP2T"`).
+pub const SUBTYPE_MP2T: &str = VIDEO_MP2T::SUBTYPE;
 
 /// Strip optional `; parameter=value` suffixes from an HTTP/RTSP `Content-Type` header value
 /// (RFC 9110 §8.3.1) and trim surrounding ASCII whitespace.

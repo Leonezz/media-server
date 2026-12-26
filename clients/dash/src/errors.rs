@@ -115,6 +115,8 @@ pub enum DashClientError {
     ManifestBudgetExceeded { limit: usize },
     #[error("missing DASH media segment (number {number})")]
     MissingSegment { number: u64 },
+    #[error("unexpected MPEG-TS segment in DASH stream")]
+    UnexpectedMpegTs(#[source] HttpFmp4ClientError),
 }
 
 pub type DashClientResult<T> = Result<T, DashClientError>;
@@ -141,6 +143,7 @@ impl Diagnostic for DashClientError {
             Self::UnsupportedSingleSegment => reason!("dash.unsupported_single_segment"),
             Self::ManifestBudgetExceeded { limit } => reason!("dash.segment_limit", limit = *limit),
             Self::MissingSegment { number } => reason!("dash.missing_segment", number = *number),
+            Self::UnexpectedMpegTs(error) => return error.diagnostic(),
         })
     }
 }
@@ -157,6 +160,8 @@ impl From<HttpFmp4ClientError> for DashClientError {
                 Self::UnexpectedHttpStatus { status }
             }
             HttpFmp4ClientError::ReadIdleTimeout(d) => Self::ReadIdleTimeout(d),
+            other @ (HttpFmp4ClientError::MpegTsFormat(_)
+            | HttpFmp4ClientError::MpegTsAdapter(_)) => Self::UnexpectedMpegTs(other),
         }
     }
 }

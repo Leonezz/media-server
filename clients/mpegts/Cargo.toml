@@ -1,0 +1,41 @@
+[package]
+name = "mpegts-client"
+description = "HTTP/HTTPS-TS and UDP/RTP MP2T pull clients with WireTap packet-to-frame lineage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[features]
+default = ["hyper-client"]
+hyper-client = ["client-utils/hyper-client"]
+
+[dependencies]
+bytes = { workspace = true }
+client-utils = { workspace = true, default-features = false, features = ["media-sink"] }
+futures = { workspace = true }
+media-core = { workspace = true }
+mpegts-adapter = { workspace = true }
+mpegts-formats = { workspace = true }
+rtp-adapter = { workspace = true }
+rtp-formats = { workspace = true, features = ["codecs"] }
+smallvec = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
+tokio-util = { workspace = true }
+url = { workspace = true }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+client-utils = { workspace = true, features = ["test-support"] }
+codec-aac = { workspace = true }
+codec-common = { workspace = true }
+codec-h264 = { workspace = true }
+futures = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

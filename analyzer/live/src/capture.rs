@@ -1,6 +1,9 @@
 use std::{
     ops::Range,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -196,6 +199,7 @@ enum Input {
     HttpBody(Instant, HttpBodyKind, Bytes),
     HttpMedia(Range<usize>),
     HttpBox(Instant, TapUnitId, [u8; 4], usize, Option<TapBoxPosition>),
+    HttpTsPacket(Instant, TapUnitId, usize, u16, u8, bool, bool, u64),
     Manifest(Instant, ManifestKind, Bytes),
     Frame(SequencedMediaFrame),
 }
@@ -214,6 +218,18 @@ impl Input {
             Self::HttpBox(now, id, kind, len, position) => {
                 accumulator.push_http_box(now, id, kind, len, position)
             }
+            Self::HttpTsPacket(now, id, len, pid, cc, pusi, discontinuity, stream_offset) => {
+                accumulator.push_http_ts_packet(
+                    now,
+                    id,
+                    len,
+                    pid,
+                    cc,
+                    pusi,
+                    discontinuity,
+                    stream_offset,
+                )
+            }
             Self::Manifest(now, kind, raw) => {
                 accumulator.push_manifest(recorded_at.unwrap_or(now), kind, raw)
             }
@@ -226,7 +242,7 @@ impl Input {
     fn cost(&self) -> (usize, usize) {
         match self {
             Self::HttpBody(_, _, raw) | Self::Manifest(_, _, raw) => (raw.len(), 1),
-            Self::HttpMedia(_) | Self::HttpBox(..) => (0, 1),
+            Self::HttpMedia(_) | Self::HttpBox(..) | Self::HttpTsPacket(..) => (0, 1),
             Self::Frame(item) => VideoInput::from_frame(&item.frame)
                 .map_or_else(|| (item.frame.payload_bytes_len(), 1), VideoInput::cost),
             Self::Tap(_, TapEvent::TransportUnit { payload, kind, .. }) => {
@@ -310,6 +326,7 @@ impl Inbox {
 struct Feed {
     inbox: Mutex<Inbox>,
     format: InputFormat,
+    is_mpegts: AtomicBool,
     limits: CaptureLimits,
     stop: Notify,
     finished: Condvar,
@@ -330,6 +347,7 @@ impl Feed {
             }),
             limits,
             format,
+            is_mpegts: AtomicBool::new(format == analyzer_inputs::formats::MPEG_TS),
             stop: Notify::new(),
             finished: Condvar::new(),
         }
@@ -345,7 +363,10 @@ impl Feed {
         // MP4 payloads are retained in their source boxes. Charge the frame
         // and its sub-units for metadata, never charge the same bytes twice.
         let (bytes, count) = match &input {
-            Input::Frame(item) if self.format == analyzer_inputs::formats::MP4 => {
+            Input::Frame(item)
+                if self.format == analyzer_inputs::formats::MP4
+                    || self.is_mpegts.load(Ordering::Acquire) =>
+            {
                 let records = VideoInput::from_frame(&item.frame).map_or(2, |input| input.cost().1);
                 (0, records)
             }
@@ -371,7 +392,9 @@ impl Feed {
         }
         match &input {
             Input::Frame(_) => inbox.frames += 1,
-            Input::HttpBox(..) | Input::Tap(_, TapEvent::TransportUnit { .. }) => {
+            Input::HttpBox(..)
+            | Input::HttpTsPacket(..)
+            | Input::Tap(_, TapEvent::TransportUnit { .. }) => {
                 inbox.packets += 1;
                 if self.format == analyzer_inputs::formats::FLV {
                     inbox.frames += 1;
@@ -516,6 +539,38 @@ impl WireTap for IsobmffHttpTap {
                 self.inner.0.try_push_with_samples(input, samples);
                 return;
             }
+            TapEvent::TransportUnit {
+                id,
+                kind:
+                    TapTransportKind::MpegTsPacket {
+                        pid,
+                        continuity_counter,
+                        payload_unit_start,
+                        discontinuity,
+                        stream_offset,
+                        ..
+                    },
+                payload,
+                ..
+            } => {
+                self.inner.0.is_mpegts.store(true, Ordering::Release);
+                let input = if self.strip {
+                    Input::Tap(now, event)
+                } else {
+                    Input::HttpTsPacket(
+                        now,
+                        *id,
+                        payload.len(),
+                        *pid,
+                        *continuity_counter,
+                        *payload_unit_start,
+                        *discontinuity,
+                        *stream_offset,
+                    )
+                };
+                self.inner.0.try_push(input);
+                return;
+            }
             TapEvent::Qos(TapQosEvent::FrameLineage { .. }) => {}
             _ if self.strip => return,
             _ => {}
@@ -549,7 +604,9 @@ impl futures::Sink<SequencedMediaFrame> for CaptureWriter {
         item: SequencedMediaFrame,
     ) -> ClientUtilsResult<()> {
         if self.0.format == analyzer_inputs::formats::FLV
-            || (self.0.format == analyzer_inputs::formats::MP4 && item.frame.is_metadata())
+            || ((self.0.format == analyzer_inputs::formats::MP4
+                || self.0.is_mpegts.load(Ordering::Acquire))
+                && item.frame.is_metadata())
         {
             return Ok(());
         }
@@ -1451,6 +1508,7 @@ mod tests {
                 choices: vec![
                     analyzer_inputs::protocols::HTTP_FLV,
                     analyzer_inputs::protocols::HTTP_FMP4,
+                    analyzer_inputs::protocols::HTTP_TS,
                     analyzer_inputs::protocols::HLS,
                     analyzer_inputs::protocols::DASH
                 ]
@@ -1465,6 +1523,7 @@ mod tests {
                 choices: vec![
                     analyzer_inputs::protocols::HTTP_FLV,
                     analyzer_inputs::protocols::HTTP_FMP4,
+                    analyzer_inputs::protocols::HTTP_TS,
                     analyzer_inputs::protocols::HLS,
                     analyzer_inputs::protocols::DASH
                 ]
@@ -1480,6 +1539,23 @@ mod tests {
                 http_choices: vec![
                     analyzer_inputs::protocols::HTTP_FLV,
                     analyzer_inputs::protocols::HTTP_FMP4,
+                    analyzer_inputs::protocols::HTTP_TS,
+                    analyzer_inputs::protocols::HLS,
+                    analyzer_inputs::protocols::DASH
+                ]
+            }
+        );
+        assert_eq!(
+            resolve_url_for_ui(
+                "http://example.org/live.ts",
+                Some(analyzer_inputs::protocols::HTTP_TS)
+            ),
+            LiveUrlResolution::Ready {
+                protocol: analyzer_inputs::protocols::HTTP_TS,
+                http_choices: vec![
+                    analyzer_inputs::protocols::HTTP_FLV,
+                    analyzer_inputs::protocols::HTTP_FMP4,
+                    analyzer_inputs::protocols::HTTP_TS,
                     analyzer_inputs::protocols::HLS,
                     analyzer_inputs::protocols::DASH
                 ]
@@ -1491,6 +1567,7 @@ mod tests {
                 choices: vec![
                     analyzer_inputs::protocols::HTTP_FLV,
                     analyzer_inputs::protocols::HTTP_FMP4,
+                    analyzer_inputs::protocols::HTTP_TS,
                     analyzer_inputs::protocols::HLS,
                     analyzer_inputs::protocols::DASH,
                     analyzer_inputs::protocols::MOQ
@@ -1507,6 +1584,7 @@ mod tests {
                 http_choices: vec![
                     analyzer_inputs::protocols::HTTP_FLV,
                     analyzer_inputs::protocols::HTTP_FMP4,
+                    analyzer_inputs::protocols::HTTP_TS,
                     analyzer_inputs::protocols::HLS,
                     analyzer_inputs::protocols::DASH,
                     analyzer_inputs::protocols::MOQ

@@ -185,7 +185,19 @@ impl Resolver<'_> {
                     return LineageStack::default();
                 };
                 let outer = sig.byte_range.clone();
-                let (byte_range, backing, payload_kind) = if !outer.is_empty() {
+                let (byte_range, backing, payload_kind) = if let Some((bytes, ranges)) = self
+                    .builtin()
+                    .and_then(|b| b.container_configs.mpegts.signaling_psi.get(&sig_id))
+                {
+                    (
+                        0..bytes.len(),
+                        ByteBacking::Reassembled {
+                            bytes: bytes.clone(),
+                            source_ranges: ranges.clone(),
+                        },
+                        self.syntax_profile(sig.inspect_target).payload,
+                    )
+                } else if !outer.is_empty() {
                     (
                         outer.clone(),
                         ByteBacking::StreamSlice {

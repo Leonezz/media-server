@@ -2,14 +2,14 @@
 //! raw_data_block()s. Only protected multi-block frames signal their boundaries.
 
 use wire_codec::{
-    BitCursor, BitEncode, BitWrite, ByteCursor, ByteReader, FieldSpec, MsbBitReader, MsbBitWriter,
-    StructSchema, SyntaxNode, WireInspect, WireSchema,
+    BitCursor, BitEncode, BitWrite, ByteCursor, ByteReader, ByteWriter, FieldSpec, MsbBitReader,
+    MsbBitWriter, StructSchema, SyntaxNode, WireEncode, WireInspect, WireSchema,
 };
 
 use crate::{
     errors::{AACCodecError, AACCodecResult},
     mpeg4_configuration::audio_specific_config::{
-        indexed_channels, sampling_frequency_index::SamplingFrequencyIndex,
+        AudioSpecificConfig, indexed_channels, sampling_frequency_index::SamplingFrequencyIndex,
     },
     mpeg4_configuration::program_config_element::ProgramConfigElement,
     raw_data_block::RawDataBlockPrefix,
@@ -252,6 +252,125 @@ impl AdtsHeader {
             return None;
         }
         indexed_channels(self.channel_configuration).map(u16::from)
+    }
+
+    /// Construct a 7-byte MPEG-4 ADTS header (`protection_absent = true`, single
+    /// raw data block, VBR fullness) from a validated [`AudioSpecificConfig`].
+    pub fn from_asc(asc: &AudioSpecificConfig, raw_payload_len: usize) -> AACCodecResult<Self> {
+        let aot = u8::from(asc.audio_object_type);
+        if !(1..=4).contains(&aot) {
+            return Err(AACCodecError::InvalidSyntax(
+                "ADTS only supports AAC audio object types 1..=4",
+            ));
+        }
+        let sfi = match asc.sampling_frequency_index {
+            SamplingFrequencyIndex::Escape => asc
+                .sampling_frequency
+                .and_then(SamplingFrequencyIndex::get_sampling_frequency_index)
+                .ok_or(AACCodecError::InvalidSyntax(
+                    "ADTS cannot represent explicit sampling frequency",
+                ))?,
+            other => other,
+        };
+        let sfi_code = u8::from(sfi);
+        let sample_rate = sfi
+            .get_sampling_frequency()
+            .ok_or(AACCodecError::UnknownAACSamplingFrequencyIndex(sfi_code))?;
+        if asc.channel_configuration > 7 {
+            return Err(AACCodecError::InvalidSyntax(
+                "ADTS channel configuration exceeds 3-bit range",
+            ));
+        }
+        let aac_frame_length = Self::LEN
+            .checked_add(raw_payload_len)
+            .filter(|&len| len <= 0x1fff)
+            .ok_or(AACCodecError::InvalidSyntax(
+                "ADTS frame length exceeds 13-bit limit",
+            ))?;
+        Ok(Self {
+            id: false,
+            protection_absent: true,
+            profile: aot - 1,
+            sampling_frequency_index: sfi_code,
+            sample_rate,
+            private_bit: false,
+            channel_configuration: asc.channel_configuration,
+            original_copy: false,
+            home: false,
+            copyright_identification_bit: false,
+            copyright_identification_start: false,
+            aac_frame_length,
+            adts_buffer_fullness: 0x7ff,
+            number_of_raw_data_blocks_in_frame: 0,
+        })
+    }
+
+    /// Encode this 7-byte header into a fixed array after range validation.
+    pub fn to_bytes(self) -> AACCodecResult<[u8; Self::LEN]> {
+        if self.profile > 3 {
+            return Err(AACCodecError::InvalidSyntax("ADTS profile exceeds 2 bits"));
+        }
+        let sfi = SamplingFrequencyIndex::try_from(self.sampling_frequency_index)?;
+        if sfi.get_sampling_frequency().is_none() {
+            return Err(AACCodecError::UnknownAACSamplingFrequencyIndex(
+                self.sampling_frequency_index,
+            ));
+        }
+        if self.channel_configuration > 7 {
+            return Err(AACCodecError::InvalidSyntax(
+                "ADTS channel configuration exceeds 3-bit range",
+            ));
+        }
+        if !(Self::LEN..=0x1fff).contains(&self.aac_frame_length) {
+            return Err(AACCodecError::InvalidSyntax(
+                "ADTS frame length out of 13-bit range",
+            ));
+        }
+        if self.adts_buffer_fullness > 0x7ff {
+            return Err(AACCodecError::InvalidSyntax(
+                "ADTS buffer fullness exceeds 11-bit range",
+            ));
+        }
+        if self.number_of_raw_data_blocks_in_frame > 3 {
+            return Err(AACCodecError::InvalidSyntax(
+                "ADTS block count exceeds 2-bit range",
+            ));
+        }
+        let len = self.aac_frame_length;
+        let fullness = self.adts_buffer_fullness;
+        Ok([
+            0xff,
+            0xf0 | (u8::from(self.id) << 3) | u8::from(self.protection_absent),
+            ((self.profile & 0x03) << 6)
+                | ((self.sampling_frequency_index & 0x0f) << 2)
+                | (u8::from(self.private_bit) << 1)
+                | ((self.channel_configuration >> 2) & 0x01),
+            ((self.channel_configuration & 0x03) << 6)
+                | (u8::from(self.original_copy) << 5)
+                | (u8::from(self.home) << 4)
+                | (u8::from(self.copyright_identification_bit) << 3)
+                | (u8::from(self.copyright_identification_start) << 2)
+                | (((len >> 11) as u8) & 0x03),
+            ((len >> 3) & 0xff) as u8,
+            (((len & 0x07) as u8) << 5) | (((fullness >> 6) as u8) & 0x1f),
+            (((fullness & 0x3f) as u8) << 2) | (self.number_of_raw_data_blocks_in_frame & 0x03),
+        ])
+    }
+}
+
+impl WireEncode for AdtsHeader {
+    type Error = AACCodecError;
+
+    fn encode(&self, w: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let bytes = self.to_bytes()?;
+        w.transaction(|w| {
+            w.write_slice(&bytes);
+            Ok(())
+        })
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        Self::LEN
     }
 }
 
@@ -676,5 +795,40 @@ mod tests {
             assert_eq!(node.status, NodeStatus::Invalid);
             assert_eq!(report.tree.diagnostics[0].node_id, node.id);
         }
+    }
+
+    #[test]
+    fn from_asc_roundtrips_through_encode_parse_and_inspect() {
+        let asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap(); // AAC-LC, 48kHz, stereo
+        let header = AdtsHeader::from_asc(&asc, 120).unwrap();
+        let mut buf = tokio_util::bytes::BytesMut::new();
+        let mut writer = ByteWriter::new(&mut buf);
+        header.encode(&mut writer).unwrap();
+        assert_eq!(buf.len(), AdtsHeader::LEN);
+        let parsed = AdtsHeader::parse(&buf).unwrap();
+        assert_eq!(parsed, header);
+        assert_eq!(parsed.sample_rate, 48_000);
+        assert_eq!(parsed.channel_configuration, 2);
+        assert_eq!(parsed.aac_frame_length, 127);
+
+        let mut full = buf.to_vec();
+        full.resize(127, 0x00);
+        full[AdtsHeader::LEN] = 0xe0; // ID_END
+        let report = AdtsFrame::inspect_slice(&full);
+        assert_eq!(report.parsed.unwrap().header, header);
+        assert!(AdtsHeader::from_asc(&asc, 0x1fff - AdtsHeader::LEN + 1).is_err());
+
+        // Unsupported AOT (e.g. AAC Scalable = 6) is rejected explicitly.
+        let mut scalable = asc.clone();
+        scalable.audio_object_type =
+            crate::mpeg4_configuration::audio_specific_config::audio_object_type::AudioObjectType::AACScalable;
+        assert!(AdtsHeader::from_asc(&scalable, 10).is_err());
+
+        // Buffer fullness overflow does not emit bytes.
+        let mut bad = header;
+        bad.adts_buffer_fullness = 0x800;
+        let mut out = tokio_util::bytes::BytesMut::from(&[0xaa][..]);
+        assert!(bad.encode(&mut ByteWriter::new(&mut out)).is_err());
+        assert_eq!(&out[..], &[0xaa]);
     }
 }

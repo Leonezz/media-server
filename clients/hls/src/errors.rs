@@ -65,6 +65,10 @@ pub enum HlsClientError {
     InvalidUtf8,
     #[error("MP4/CMAF adapter error: {0}")]
     Mp4Adapter(#[from] mp4_adapter::errors::Mp4AdapterError),
+    #[error("MPEG-TS adapter error: {0}")]
+    MpegTsAdapter(#[from] mpegts_adapter::MpegTsAdapterError),
+    #[error("MPEG-TS format error: {0}")]
+    MpegTsFormat(#[from] mpegts_formats::MpegTsFormatError),
     #[context(from = url::ParseError)]
     #[error("invalid HLS URL")]
     Url,
@@ -84,11 +88,24 @@ pub enum HlsClientError {
 
 pub type HlsClientResult<T> = Result<T, HlsClientError>;
 
+impl HlsClientError {
+    /// The segment response ended inside an ISO BMFF box/fragment or mid-TS packet.
+    pub fn is_truncated_segment(&self) -> bool {
+        match self {
+            Self::Mp4Adapter(error) => error.is_truncated_fragment(),
+            Self::MpegTsAdapter(mpegts_adapter::MpegTsAdapterError::TruncatedAtEof { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
 impl Diagnostic for HlsClientError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
             Self::ClientUtils(error) => error.reason(),
             Self::Mp4Adapter(error) => return error.diagnostic(),
+            Self::MpegTsAdapter(error) => return error.diagnostic(),
+            Self::MpegTsFormat(error) => return error.diagnostic(),
             Self::HlsFormat(_) => reason!("hls.format"),
             Self::InvalidUtf8(_) => reason!("hls.invalid_utf8"),
             Self::Url(_) => reason!("hls.invalid_url"),
@@ -115,6 +132,8 @@ impl From<HttpFmp4ClientError> for HlsClientError {
             HttpFmp4ClientError::Mp4Format(e) => {
                 Self::Mp4Adapter(mp4_adapter::errors::Mp4AdapterError::Format(e))
             }
+            HttpFmp4ClientError::MpegTsAdapter(e) => Self::MpegTsAdapter(e),
+            HttpFmp4ClientError::MpegTsFormat(e) => Self::MpegTsFormat(e),
             HttpFmp4ClientError::UnexpectedHttpStatus { status } => {
                 Self::UnexpectedHttpStatus { status }
             }

@@ -17,6 +17,14 @@ pub const HTTP_FMP4: LiveProtocol = LiveProtocol {
     strip_transport: true,
     request_keyframe: false,
 };
+pub const HTTP_TS: LiveProtocol = LiveProtocol {
+    id: Key::literal("httpts"),
+    name: "HTTP-TS",
+    schemes: &["http", "https"],
+    format: formats::MPEG_TS,
+    strip_transport: true,
+    request_keyframe: false,
+};
 pub const HLS: LiveProtocol = LiveProtocol {
     id: Key::literal("hls"),
     name: "HLS",

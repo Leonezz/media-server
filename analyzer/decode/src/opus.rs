@@ -92,7 +92,7 @@ fn layout(
         return inferred();
     };
     let header = session.frame(id).ok_or(AudioIssue::MissingHeader)?;
-    if header.payload_range.is_empty() && session.origin == SessionOrigin::LiveTransport {
+    if header.payload_range.is_empty() {
         if header.is_corrupted {
             return Err(AudioIssue::InvalidHeader(header.id.0));
         }

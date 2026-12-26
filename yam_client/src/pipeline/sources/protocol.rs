@@ -18,6 +18,7 @@ use moq_formats::{
     primitives::{GroupId, Location, ObjectId},
     transport::params::SubscriptionFilter,
 };
+use mpegts_client::{HttpTsClient, HttpTsClientConfig, UdpTsClient, UdpTsClientConfig, UdpTsMode};
 use rtmp_client::client::{RtmpClient, RtmpClientConfig};
 use rtsp_client::client::{RtspClient, RtspClientConfig};
 use tokio::sync::mpsc;
@@ -180,6 +181,79 @@ pub fn spawn_protocol_pull_source(
                         "status": report.response_head.status,
                         "boxes_received": report.boxes_received,
                         "final_url": redact_url_for_debug(&report.final_url),
+                    })),
+                })
+            }
+            Endpoint::HttpTs(ref url) => {
+                let mut http = build_http_config(&cfg.global)?;
+                http.connect_timeout = cfg.global.connect_timeout;
+                let client_cfg = HttpTsClientConfig {
+                    session,
+                    http,
+                    read_idle_timeout: cfg.global.idle_timeout,
+                    extra_headers: parse_headers(&cfg.global.headers)?,
+                    ..Default::default()
+                };
+                let mut sink = TokioMpscMediaSink::new(frame_tx);
+                let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+                let _stopper = spawn_cancel_bridge(
+                    cancel.clone(),
+                    hard_cancel.clone(),
+                    ctrl_tx,
+                    ClientControl::Stop,
+                );
+                let report = HttpTsClient::<DefaultHttpBackend>::new(client_cfg)
+                    .with_tap(tap)
+                    .pull(url, &mut sink, Some(&mut ctrl_rx))
+                    .await?;
+                Ok(SourceReport {
+                    kind: "httpts".into(),
+                    target: Some(cfg.target.display),
+                    frames_emitted: report.frames_emitted,
+                    bytes_received: Some(report.bytes_received),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    detail: Some(serde_json::json!({
+                        "status": report.response_head.status,
+                        "packets_received": report.packets_received,
+                        "cc_discontinuities": report.cc_discontinuities,
+                        "final_url": redact_url_for_debug(&report.final_url),
+                    })),
+                })
+            }
+            Endpoint::UdpTs(ref url) | Endpoint::RtpTs(ref url) => {
+                let is_rtp = matches!(cfg.target.endpoint, Endpoint::RtpTs(_));
+                let client_cfg = UdpTsClientConfig {
+                    session,
+                    mode: if is_rtp {
+                        UdpTsMode::RtpMp2t
+                    } else {
+                        UdpTsMode::Auto
+                    },
+                    read_idle_timeout: cfg.global.idle_timeout,
+                    ..Default::default()
+                };
+                let mut sink = TokioMpscMediaSink::new(frame_tx);
+                let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+                let _stopper = spawn_cancel_bridge(
+                    cancel.clone(),
+                    hard_cancel.clone(),
+                    ctrl_tx,
+                    ClientControl::Stop,
+                );
+                let report = UdpTsClient::new(client_cfg)
+                    .with_tap(tap)
+                    .pull(url, &mut sink, Some(&mut ctrl_rx))
+                    .await?;
+                Ok(SourceReport {
+                    kind: if is_rtp { "rtpts" } else { "udpts" }.into(),
+                    target: Some(cfg.target.display),
+                    frames_emitted: report.frames_emitted,
+                    bytes_received: Some(report.bytes_received),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    detail: Some(serde_json::json!({
+                        "datagrams_received": report.datagrams_received,
+                        "packets_received": report.packets_received,
+                        "cc_discontinuities": report.cc_discontinuities,
                     })),
                 })
             }

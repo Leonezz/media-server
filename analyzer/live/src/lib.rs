@@ -36,6 +36,7 @@ mod tests {
     mod audio;
     mod mp4_http;
     mod mp4_inventory;
+    mod mpegts;
     use std::{
         sync::Arc,
         time::{Duration, Instant},

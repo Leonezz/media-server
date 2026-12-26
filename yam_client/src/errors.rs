@@ -88,6 +88,12 @@ pub enum ClientError {
     #[error("http-fmp4 client error: {0}")]
     HttpFmp4(#[from] httpfmp4_client::errors::HttpFmp4ClientError),
 
+    #[error("mpegts client error: {0}")]
+    MpegTs(#[from] mpegts_client::errors::MpegTsClientError),
+
+    #[error("mpegts adapter error: {0}")]
+    MpegTsAdapter(#[from] mpegts_adapter::MpegTsAdapterError),
+
     #[error("cmaf client error: {0}")]
     Cmaf(#[from] cmaf_client::errors::CmafClientError),
 
@@ -310,6 +316,8 @@ impl ClientError {
             }
             Self::HttpFlv(error) => error.diagnostic_or("client.httpflv"),
             Self::HttpFmp4(error) => error.diagnostic_or("client.httpfmp4"),
+            Self::MpegTs(error) => error.diagnostic_or("client.mpegts"),
+            Self::MpegTsAdapter(error) => error.diagnostic_or("client.mpegts_adapter"),
             Self::Cmaf(error) => error.diagnostic_or("client.cmaf"),
             Self::Hls(error) => error.diagnostic_or("client.hls"),
             Self::Dash(error) => error.diagnostic_or("client.dash"),

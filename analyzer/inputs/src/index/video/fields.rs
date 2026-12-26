@@ -168,6 +168,7 @@ impl Pending {
             Some(record.frame),
             record.units,
             record.source,
+            None,
             parameters,
         );
         graph.set_restart(second, Restart::Dependent);
@@ -241,7 +242,7 @@ impl Fields {
             if let Some(open) = previous {
                 open.reject(references, graph);
             }
-            references.observe(frame, None, record.units, record.source, parameters);
+            references.observe(frame, None, record.units, record.source, None, parameters);
             return None;
         };
         // The physical sample names the configuration at entry. A prior
@@ -274,7 +275,7 @@ impl Fields {
         let Coding::Field(field) = coding else {
             // PAFF can alternate between whole frames and field pairs. Give
             // both a stable position in the same picture and display index.
-            references.observe(frame, None, record.units, record.source, parameters);
+            references.observe(frame, None, record.units, record.source, None, parameters);
             let picture = references.picture(frame.id)?;
             let action = graph.push(
                 frame.id,
@@ -287,7 +288,7 @@ impl Fields {
             return None;
         };
         if field.ends_sequence {
-            references.observe(frame, None, record.units, record.source, parameters);
+            references.observe(frame, None, record.units, record.source, None, parameters);
             return None;
         }
         // Leave the first sample's PTS navigable. The second sample never

@@ -212,6 +212,7 @@ matroska-formats = { path = "formats/matroska" }
 ogg-formats = { path = "formats/ogg" }
 moq-formats = { path = "formats/moq" }
 mp4-formats = { path = "formats/mp4" }
+mpegts-formats = { path = "formats/mpegts" }
 rtmp-formats = { path = "formats/rtmp" }
 rtp-formats = { path = "formats/rtp", default-features = false }
 rtsp-formats = { path = "formats/rtsp" }
@@ -231,6 +232,7 @@ hls-client = { path = "clients/hls" }
 httpflv-client = { path = "clients/httpflv" }
 httpfmp4-client = { path = "clients/httpfmp4" }
 moq-client = { path = "clients/moq" }
+mpegts-client = { path = "clients/mpegts" }
 rtmp-client = { path = "clients/rtmp" }
 rtsp-client = { path = "clients/rtsp" }
 stun_client_core = { package = "stun-client", path = "clients/stun" }
@@ -260,6 +262,7 @@ stream-types = { path = "stream-types" }
 flv-adapter = { path = "adapters/flv" }
 moq-adapter = { path = "adapters/moq" }
 mp4-adapter = { path = "adapters/mp4" }
+mpegts-adapter = { path = "adapters/mpegts" }
 rtp-adapter = { path = "adapters/rtp" }
 yam_server = { path = "yam_server" }
 yam_client = { path = "yam_client" }

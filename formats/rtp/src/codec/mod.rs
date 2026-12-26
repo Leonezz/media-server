@@ -11,6 +11,8 @@ pub mod h264;
 #[cfg(feature = "codecs")]
 pub mod hevc;
 #[cfg(feature = "codecs")]
+pub mod mp2t;
+#[cfg(feature = "codecs")]
 pub mod mpeg4_generic;
 #[cfg(feature = "codecs")]
 pub mod opus;

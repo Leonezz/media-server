@@ -1,0 +1,908 @@
+//! MPEG-2 Transport Stream muxer converting `MediaFrame`s to 188-byte TS packets.
+
+use bytes::{Bytes, BytesMut};
+use codec_aac::{
+    adts::AdtsHeader, mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
+};
+use codec_common::{
+    FrameType,
+    audio::{AudioCodecCommon, AudioConfig, OpusConfig},
+    video::{VideoCodecCommon, VideoConfig, VideoFrameUnit},
+};
+use codec_h264::nalu::NalUnit;
+use codec_h264::nalu_type::NALUType;
+use codec_hevc::nalu::{HevcNalUnit, HevcNaluType};
+use codec_mp3::{Mp3Header, MpegVersion};
+use codec_opus::head::OpusChannelMapping;
+use media_core::MediaFrame;
+use mpegts_formats::{
+    AdaptationField, OpusAudioHeader, PatProgram, PatSection, Pcr, PesHeader, Pid, PmtSection,
+    PmtStream, TS_PACKET_LEN, Timestamp33, TsDescriptor, TsPacket, stream_id, stream_type,
+};
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
+use crate::{
+    clock::{ns_to_pcr, ns_to_ts_ticks_mod33},
+    errors::{MpegTsAdapterError, MpegTsAdapterResult},
+};
+
+pub const DEFAULT_PMT_PID: u16 = 0x1000;
+pub const DEFAULT_VIDEO_PID: u16 = 0x0100;
+pub const DEFAULT_AUDIO_PID: u16 = 0x0101;
+const ANNEXB_START_CODE: &[u8] = &[0x00, 0x00, 0x00, 0x01];
+const H264_AUD_NALU: &[u8] = &[0x09, 0xF0];
+const HEVC_AUD_NALU: &[u8] = &[0x46, 0x01, 0x50];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MpegTsMuxConfig {
+    pub transport_stream_id: u16,
+    pub program_number: u16,
+    pub pmt_pid: Pid,
+    pub video_pid: Pid,
+    pub audio_pid: Pid,
+    pub pat_pmt_interval_ns: u64,
+    pub pcr_interval_ns: u64,
+    /// Starting 90 kHz 33-bit timestamp base (useful for testing wraparound across `2^33`).
+    pub base_timestamp_ticks: u64,
+}
+
+impl Default for MpegTsMuxConfig {
+    fn default() -> Self {
+        Self {
+            transport_stream_id: 1,
+            program_number: 1,
+            pmt_pid: Pid::new(DEFAULT_PMT_PID).expect("valid PID"),
+            video_pid: Pid::new(DEFAULT_VIDEO_PID).expect("valid PID"),
+            audio_pid: Pid::new(DEFAULT_AUDIO_PID).expect("valid PID"),
+            pat_pmt_interval_ns: 500_000_000,
+            pcr_interval_ns: 40_000_000,
+            base_timestamp_ticks: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum VideoTrackState {
+    H264 {
+        sps: Vec<Bytes>,
+        pps: Vec<Bytes>,
+        force_ps: bool,
+    },
+    Hevc {
+        vps: Vec<Bytes>,
+        sps: Vec<Bytes>,
+        pps: Vec<Bytes>,
+        force_ps: bool,
+    },
+}
+
+impl VideoTrackState {
+    fn stream_type(&self) -> u8 {
+        match self {
+            Self::H264 { .. } => stream_type::AVC,
+            Self::Hevc { .. } => stream_type::HEVC,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum AudioTrackState {
+    Aac(Box<AudioSpecificConfig>),
+    Mp3 { version: MpegVersion },
+    Ac3,
+    Opus(OpusConfig),
+}
+
+impl AudioTrackState {
+    fn pmt_stream(&self, pid: Pid) -> PmtStream {
+        match self {
+            Self::Aac(_) => PmtStream {
+                stream_type: stream_type::AAC_ADTS,
+                elementary_pid: pid,
+                descriptors: Vec::new(),
+            },
+            Self::Mp3 { version } => PmtStream {
+                stream_type: if *version == MpegVersion::Mpeg1 {
+                    stream_type::MPEG1_AUDIO
+                } else {
+                    stream_type::MPEG2_AUDIO
+                },
+                elementary_pid: pid,
+                descriptors: Vec::new(),
+            },
+            Self::Ac3 => PmtStream {
+                stream_type: stream_type::AC3_ATSC,
+                elementary_pid: pid,
+                descriptors: vec![TsDescriptor::registration(*b"AC-3")],
+            },
+            Self::Opus(cfg) => PmtStream {
+                stream_type: stream_type::PES_PRIVATE_DATA,
+                elementary_pid: pid,
+                descriptors: vec![
+                    TsDescriptor::registration(*b"Opus"),
+                    TsDescriptor::opus_extension(opus_channel_config_code(cfg)),
+                ],
+            },
+        }
+    }
+
+    fn pes_stream_id(&self) -> u8 {
+        match self {
+            Self::Aac(_) | Self::Mp3 { .. } => stream_id::AUDIO_MIN,
+            Self::Ac3 | Self::Opus(_) => stream_id::PRIVATE_STREAM_1,
+        }
+    }
+}
+
+fn opus_channel_config_code(cfg: &OpusConfig) -> u8 {
+    match &cfg.channel_mapping {
+        None | Some(OpusChannelMapping::Family0) => cfg.channels.count().min(2),
+        Some(OpusChannelMapping::Family1Vorbis { .. }) => cfg.channels.count().clamp(1, 8),
+        _ => 0x81,
+    }
+}
+
+/// Incremental Sans-I/O MPEG-2 Transport Stream muxer.
+#[derive(Debug)]
+pub struct MpegTsMuxer {
+    config: MpegTsMuxConfig,
+    pat_cc: u8,
+    pmt_cc: u8,
+    video_cc: u8,
+    audio_cc: u8,
+    pmt_version: u8,
+    psi_dirty: bool,
+    last_psi_ns: Option<u64>,
+    last_pcr_ns: Option<u64>,
+    video: Option<VideoTrackState>,
+    audio: Option<AudioTrackState>,
+    emitted_opus_trim: bool,
+}
+
+impl MpegTsMuxer {
+    pub fn new(config: MpegTsMuxConfig) -> MpegTsAdapterResult<Self> {
+        if config.program_number == 0 {
+            return Err(MpegTsAdapterError::InvalidConfig(
+                "program_number must be non-zero (0 is reserved for NIT)",
+            ));
+        }
+        let is_reserved = |pid: Pid| pid.get() <= 0x000F || pid == Pid::NULL;
+        if is_reserved(config.pmt_pid)
+            || is_reserved(config.video_pid)
+            || is_reserved(config.audio_pid)
+            || config.pmt_pid == config.video_pid
+            || config.pmt_pid == config.audio_pid
+            || config.video_pid == config.audio_pid
+        {
+            return Err(MpegTsAdapterError::InvalidConfig(
+                "PMT, video, and audio PIDs must be distinct non-reserved PIDs (0x0010..=0x1FFE)",
+            ));
+        }
+        Ok(Self {
+            config,
+            pat_cc: 0,
+            pmt_cc: 0,
+            video_cc: 0,
+            audio_cc: 0,
+            pmt_version: 0,
+            psi_dirty: true,
+            last_psi_ns: None,
+            last_pcr_ns: None,
+            video: None,
+            audio: None,
+            emitted_opus_trim: false,
+        })
+    }
+
+    pub fn config(&self) -> MpegTsMuxConfig {
+        self.config
+    }
+
+    /// Force PAT and PMT emission ahead of the next media packet (e.g. start of a new segment).
+    pub fn mark_segment_boundary(&mut self) {
+        self.last_psi_ns = None;
+        self.last_pcr_ns = None;
+    }
+
+    /// Mux one [`MediaFrame`] into zero or more 188-byte TS packets appended to `out`.
+    /// Transactional: on error, `out` and all muxer state remain unchanged.
+    pub fn push_frame(
+        &mut self,
+        frame: &MediaFrame,
+        out: &mut BytesMut,
+    ) -> MpegTsAdapterResult<()> {
+        let out_checkpoint = out.len();
+        let saved_pat_cc = self.pat_cc;
+        let saved_pmt_cc = self.pmt_cc;
+        let saved_video_cc = self.video_cc;
+        let saved_audio_cc = self.audio_cc;
+        let saved_pmt_version = self.pmt_version;
+        let saved_psi_dirty = self.psi_dirty;
+        let saved_last_psi_ns = self.last_psi_ns;
+        let saved_last_pcr_ns = self.last_pcr_ns;
+        let saved_video = self.video.clone();
+        let saved_audio = self.audio.clone();
+        let saved_emitted_opus_trim = self.emitted_opus_trim;
+
+        let res = match frame {
+            MediaFrame::VideoConfig { config, .. } => self.update_video_config(config),
+            MediaFrame::AudioConfig { config, .. } => self.update_audio_config(config),
+            MediaFrame::Video {
+                frame_info,
+                payload,
+            } => self.mux_video(
+                frame_info.codec_id,
+                frame_info.frame_type == FrameType::KeyFrame,
+                frame_info.timestamp.dts(),
+                frame_info.timestamp.pts(),
+                payload,
+                out,
+            ),
+            MediaFrame::Audio {
+                frame_info,
+                payload,
+            } => self.mux_audio(frame_info.codec_id, frame_info.timestamp_nano, payload, out),
+            MediaFrame::Metadata { .. } => Ok(()),
+        };
+        if res.is_err() {
+            out.truncate(out_checkpoint);
+            self.pat_cc = saved_pat_cc;
+            self.pmt_cc = saved_pmt_cc;
+            self.video_cc = saved_video_cc;
+            self.audio_cc = saved_audio_cc;
+            self.pmt_version = saved_pmt_version;
+            self.psi_dirty = saved_psi_dirty;
+            self.last_psi_ns = saved_last_psi_ns;
+            self.last_pcr_ns = saved_last_pcr_ns;
+            self.video = saved_video;
+            self.audio = saved_audio;
+            self.emitted_opus_trim = saved_emitted_opus_trim;
+        }
+        res
+    }
+
+    fn update_video_config(&mut self, config: &VideoConfig) -> MpegTsAdapterResult<()> {
+        config.validate_parameter_sets()?;
+        match config {
+            VideoConfig::H264(cfg) => {
+                let mut sps = Vec::new();
+                let mut pps = Vec::new();
+                if let Some(avcc) = &cfg.avc_decoder_configuration_record {
+                    for item in &avcc.sequence_parameter_sets {
+                        let nal = item
+                            .parameter_set
+                            .try_to_nalu()
+                            .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
+                                frame!("mpegts.mux.h264_sps").with_reason(e.diagnostic())
+                            })?;
+                        sps.push(encode_nal_h264(&nal)?);
+                    }
+                    for item in &avcc.picture_parameter_sets {
+                        let nal = item
+                            .parameter_set
+                            .try_to_nalu()
+                            .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
+                                frame!("mpegts.mux.h264_pps").with_reason(e.diagnostic())
+                            })?;
+                        pps.push(encode_nal_h264(&nal)?);
+                    }
+                } else {
+                    if let Some(s) = &cfg.sps {
+                        let nal = s
+                            .try_to_nalu()
+                            .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
+                                frame!("mpegts.mux.h264_sps").with_reason(e.diagnostic())
+                            })?;
+                        sps.push(encode_nal_h264(&nal)?);
+                    }
+                    if let Some(p) = &cfg.pps {
+                        let nal = p
+                            .try_to_nalu()
+                            .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
+                                frame!("mpegts.mux.h264_pps").with_reason(e.diagnostic())
+                            })?;
+                        pps.push(encode_nal_h264(&nal)?);
+                    }
+                }
+                let stream_changed = !matches!(self.video, Some(VideoTrackState::H264 { .. }));
+                if stream_changed {
+                    self.bump_pmt();
+                }
+                self.video = Some(VideoTrackState::H264 {
+                    sps,
+                    pps,
+                    force_ps: true,
+                });
+                Ok(())
+            }
+            VideoConfig::Hevc(cfg) => {
+                let mut vps = Vec::new();
+                let mut sps = Vec::new();
+                let mut pps = Vec::new();
+                if let Some(hvcc) = cfg.to_or_get_hvcc()? {
+                    for array in &hvcc.arrays {
+                        match array.nal_unit_type {
+                            HevcNaluType::VpsNut => vps.extend(array.nalus.iter().cloned()),
+                            HevcNaluType::SpsNut => sps.extend(array.nalus.iter().cloned()),
+                            HevcNaluType::PpsNut => pps.extend(array.nalus.iter().cloned()),
+                            _ => {}
+                        }
+                    }
+                }
+                let stream_changed = !matches!(self.video, Some(VideoTrackState::Hevc { .. }));
+                if stream_changed {
+                    self.bump_pmt();
+                }
+                self.video = Some(VideoTrackState::Hevc {
+                    vps,
+                    sps,
+                    pps,
+                    force_ps: true,
+                });
+                Ok(())
+            }
+            other => Err(MpegTsAdapterError::UnsupportedVideoCodec(
+                VideoCodecCommon::from(other),
+            )),
+        }
+    }
+
+    fn update_audio_config(&mut self, config: &AudioConfig) -> MpegTsAdapterResult<()> {
+        match config {
+            AudioConfig::AAC(asc) => {
+                let stream_changed = !matches!(self.audio, Some(AudioTrackState::Aac(_)));
+                if stream_changed {
+                    self.bump_pmt();
+                }
+                self.audio = Some(AudioTrackState::Aac(asc.clone()));
+                Ok(())
+            }
+            AudioConfig::Mp3(mp3) => {
+                let next_ver = mp3.version();
+                let stream_changed = !matches!(
+                    self.audio,
+                    Some(AudioTrackState::Mp3 { version }) if version == next_ver
+                );
+                if stream_changed {
+                    self.bump_pmt();
+                }
+                self.audio = Some(AudioTrackState::Mp3 { version: next_ver });
+                Ok(())
+            }
+            AudioConfig::Ac3(_) => {
+                let stream_changed = !matches!(self.audio, Some(AudioTrackState::Ac3));
+                if stream_changed {
+                    self.bump_pmt();
+                }
+                self.audio = Some(AudioTrackState::Ac3);
+                Ok(())
+            }
+            AudioConfig::Opus(opus) => {
+                let changed = match &self.audio {
+                    Some(AudioTrackState::Opus(prev)) => {
+                        opus_channel_config_code(prev) != opus_channel_config_code(opus)
+                    }
+                    _ => true,
+                };
+                if changed {
+                    self.bump_pmt();
+                }
+                self.audio = Some(AudioTrackState::Opus(opus.clone()));
+                Ok(())
+            }
+        }
+    }
+
+    fn bump_pmt(&mut self) {
+        if self.psi_dirty {
+            return;
+        }
+        self.pmt_version = (self.pmt_version + 1) & 0x1F;
+        self.psi_dirty = true;
+    }
+
+    fn maybe_emit_psi(
+        &mut self,
+        ts_ns: u64,
+        force: bool,
+        out: &mut BytesMut,
+    ) -> MpegTsAdapterResult<()> {
+        let interval_due = self
+            .last_psi_ns
+            .is_none_or(|prev| ts_ns.saturating_sub(prev) >= self.config.pat_pmt_interval_ns);
+        if !(force || self.psi_dirty || interval_due) {
+            return Ok(());
+        }
+        let pat = PatSection::new(
+            self.config.transport_stream_id,
+            0,
+            vec![PatProgram {
+                program_number: self.config.program_number,
+                pid: self.config.pmt_pid,
+            }],
+        )?;
+        let pcr_pid = if self.video.is_some() {
+            self.config.video_pid
+        } else {
+            self.config.audio_pid
+        };
+        let mut streams = Vec::new();
+        if let Some(video) = &self.video {
+            streams.push(PmtStream {
+                stream_type: video.stream_type(),
+                elementary_pid: self.config.video_pid,
+                descriptors: Vec::new(),
+            });
+        }
+        if let Some(audio) = &self.audio {
+            streams.push(audio.pmt_stream(self.config.audio_pid));
+        }
+        let pmt = PmtSection::new(
+            self.config.program_number,
+            self.pmt_version,
+            pcr_pid,
+            Vec::new(),
+            streams,
+        )?;
+        emit_psi_section(Pid::PAT, &mut self.pat_cc, &pat, out)?;
+        emit_psi_section(self.config.pmt_pid, &mut self.pmt_cc, &pmt, out)?;
+        self.psi_dirty = false;
+        self.last_psi_ns = Some(ts_ns);
+        Ok(())
+    }
+
+    fn should_emit_pcr(&self, is_video_pid: bool, ts_ns: u64, force: bool) -> bool {
+        let pcr_pid_matches = if self.video.is_some() {
+            is_video_pid
+        } else {
+            !is_video_pid
+        };
+        if !pcr_pid_matches {
+            return false;
+        }
+        force
+            || self
+                .last_pcr_ns
+                .is_none_or(|prev| ts_ns.saturating_sub(prev) >= self.config.pcr_interval_ns)
+    }
+
+    fn mux_video(
+        &mut self,
+        codec: VideoCodecCommon,
+        is_keyframe: bool,
+        dts_ns: u64,
+        pts_ns: u64,
+        payload: &VideoFrameUnit,
+        out: &mut BytesMut,
+    ) -> MpegTsAdapterResult<()> {
+        if !matches!(codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC) {
+            return Err(MpegTsAdapterError::UnsupportedVideoCodec(codec));
+        }
+        // Build the complete Annex-B AU before touching PAT/PMT, CCs, or `out`.
+        let au = match (codec, payload) {
+            (VideoCodecCommon::AVC, VideoFrameUnit::H264 { nal_units }) => {
+                self.build_h264_au(is_keyframe, nal_units)?
+            }
+            (VideoCodecCommon::HEVC, VideoFrameUnit::Hevc { nal_units }) => {
+                self.build_hevc_au(is_keyframe, nal_units)?
+            }
+            _ => return Err(MpegTsAdapterError::UnsupportedVideoCodec(codec)),
+        };
+
+        self.maybe_emit_psi(dts_ns, is_keyframe, out)?;
+        let pts = ns_to_ts_ticks_mod33(pts_ns, self.config.base_timestamp_ticks);
+        let dts = if pts_ns != dts_ns {
+            Some(ns_to_ts_ticks_mod33(
+                dts_ns,
+                self.config.base_timestamp_ticks,
+            ))
+        } else {
+            None
+        };
+        let pcr = self
+            .should_emit_pcr(true, dts_ns, is_keyframe)
+            .then(|| ns_to_pcr(dts_ns, self.config.base_timestamp_ticks.saturating_mul(300)));
+        if pcr.is_some() {
+            self.last_pcr_ns = Some(dts_ns);
+        }
+        emit_pes(
+            self.config.video_pid,
+            &mut self.video_cc,
+            stream_id::VIDEO_MIN,
+            pts,
+            dts,
+            is_keyframe,
+            false,
+            pcr,
+            &au,
+            out,
+        )
+    }
+
+    fn build_h264_au(
+        &mut self,
+        is_keyframe: bool,
+        nal_units: &[NalUnit],
+    ) -> MpegTsAdapterResult<BytesMut> {
+        let mut encoded_nals = Vec::with_capacity(nal_units.len());
+        let mut has_aud = false;
+        let mut has_sps = false;
+        let mut has_pps = false;
+        let mut new_sps = Vec::new();
+        let mut new_pps = Vec::new();
+
+        for nal in nal_units {
+            let raw = encode_nal_h264(nal)?;
+            match nal.header.nal_unit_type {
+                NALUType::AccessUnitDelimiter if encoded_nals.is_empty() => has_aud = true,
+                NALUType::SPS => {
+                    has_sps = true;
+                    new_sps.push(raw.clone());
+                }
+                NALUType::PPS => {
+                    has_pps = true;
+                    new_pps.push(raw.clone());
+                }
+                _ => {}
+            }
+            encoded_nals.push(raw);
+        }
+
+        if !matches!(self.video, Some(VideoTrackState::H264 { .. })) {
+            self.bump_pmt();
+            self.video = Some(VideoTrackState::H264 {
+                sps: new_sps.clone(),
+                pps: new_pps.clone(),
+                force_ps: false,
+            });
+        } else if let Some(VideoTrackState::H264 { sps, pps, .. }) = &mut self.video {
+            if !new_sps.is_empty() {
+                *sps = new_sps;
+            }
+            if !new_pps.is_empty() {
+                *pps = new_pps;
+            }
+        }
+
+        let Some(VideoTrackState::H264 { sps, pps, force_ps }) = &mut self.video else {
+            unreachable!()
+        };
+        let inject_ps = is_keyframe || *force_ps;
+        if inject_ps && (!has_sps && sps.is_empty() || !has_pps && pps.is_empty()) {
+            return Err(MpegTsAdapterError::MissingCodecConfig("H.264 SPS/PPS"));
+        }
+
+        let mut buf = BytesMut::new();
+        if !has_aud {
+            buf.extend_from_slice(ANNEXB_START_CODE);
+            buf.extend_from_slice(H264_AUD_NALU);
+        }
+        if inject_ps {
+            if !has_sps {
+                for s in sps.iter() {
+                    buf.extend_from_slice(ANNEXB_START_CODE);
+                    buf.extend_from_slice(s);
+                }
+            }
+            if !has_pps {
+                for p in pps.iter() {
+                    buf.extend_from_slice(ANNEXB_START_CODE);
+                    buf.extend_from_slice(p);
+                }
+            }
+            *force_ps = false;
+        }
+        for raw in encoded_nals {
+            buf.extend_from_slice(ANNEXB_START_CODE);
+            buf.extend_from_slice(&raw);
+        }
+        Ok(buf)
+    }
+
+    fn build_hevc_au(
+        &mut self,
+        is_keyframe: bool,
+        nal_units: &[HevcNalUnit],
+    ) -> MpegTsAdapterResult<BytesMut> {
+        let mut encoded_nals = Vec::with_capacity(nal_units.len());
+        let mut has_aud = false;
+        let mut has_vps = false;
+        let mut has_sps = false;
+        let mut has_pps = false;
+        let mut new_vps = Vec::new();
+        let mut new_sps = Vec::new();
+        let mut new_pps = Vec::new();
+
+        for nal in nal_units {
+            let raw = encode_nal_hevc(nal)?;
+            match nal.header.nal_unit_type {
+                HevcNaluType::AudNut if encoded_nals.is_empty() => has_aud = true,
+                HevcNaluType::VpsNut => {
+                    has_vps = true;
+                    new_vps.push(raw.clone());
+                }
+                HevcNaluType::SpsNut => {
+                    has_sps = true;
+                    new_sps.push(raw.clone());
+                }
+                HevcNaluType::PpsNut => {
+                    has_pps = true;
+                    new_pps.push(raw.clone());
+                }
+                _ => {}
+            }
+            encoded_nals.push(raw);
+        }
+
+        if !matches!(self.video, Some(VideoTrackState::Hevc { .. })) {
+            self.bump_pmt();
+            self.video = Some(VideoTrackState::Hevc {
+                vps: new_vps.clone(),
+                sps: new_sps.clone(),
+                pps: new_pps.clone(),
+                force_ps: false,
+            });
+        } else if let Some(VideoTrackState::Hevc { vps, sps, pps, .. }) = &mut self.video {
+            if !new_vps.is_empty() {
+                *vps = new_vps;
+            }
+            if !new_sps.is_empty() {
+                *sps = new_sps;
+            }
+            if !new_pps.is_empty() {
+                *pps = new_pps;
+            }
+        }
+
+        let Some(VideoTrackState::Hevc {
+            vps,
+            sps,
+            pps,
+            force_ps,
+        }) = &mut self.video
+        else {
+            unreachable!()
+        };
+        let inject_ps = is_keyframe || *force_ps;
+        if inject_ps
+            && (!has_vps && vps.is_empty()
+                || !has_sps && sps.is_empty()
+                || !has_pps && pps.is_empty())
+        {
+            return Err(MpegTsAdapterError::MissingCodecConfig("HEVC VPS/SPS/PPS"));
+        }
+
+        let mut buf = BytesMut::new();
+        if !has_aud {
+            buf.extend_from_slice(ANNEXB_START_CODE);
+            buf.extend_from_slice(HEVC_AUD_NALU);
+        }
+        if inject_ps {
+            if !has_vps {
+                for v in vps.iter() {
+                    buf.extend_from_slice(ANNEXB_START_CODE);
+                    buf.extend_from_slice(v);
+                }
+            }
+            if !has_sps {
+                for s in sps.iter() {
+                    buf.extend_from_slice(ANNEXB_START_CODE);
+                    buf.extend_from_slice(s);
+                }
+            }
+            if !has_pps {
+                for p in pps.iter() {
+                    buf.extend_from_slice(ANNEXB_START_CODE);
+                    buf.extend_from_slice(p);
+                }
+            }
+            *force_ps = false;
+        }
+        for raw in encoded_nals {
+            buf.extend_from_slice(ANNEXB_START_CODE);
+            buf.extend_from_slice(&raw);
+        }
+        Ok(buf)
+    }
+
+    fn mux_audio(
+        &mut self,
+        codec: AudioCodecCommon,
+        ts_ns: u64,
+        payload: &Bytes,
+        out: &mut BytesMut,
+    ) -> MpegTsAdapterResult<()> {
+        let mut framed = BytesMut::new();
+        let pes_id = match codec {
+            AudioCodecCommon::AAC => {
+                let Some(AudioTrackState::Aac(asc)) = &self.audio else {
+                    return Err(MpegTsAdapterError::MissingCodecConfig(
+                        "AAC AudioSpecificConfig",
+                    ));
+                };
+                if AdtsHeader::has_syncword(payload)
+                    && AdtsHeader::parse(payload).is_ok_and(|h| h.aac_frame_length == payload.len())
+                {
+                    framed.extend_from_slice(payload);
+                } else {
+                    let adts = AdtsHeader::from_asc(asc, payload.len())
+                        .ctx(MpegTsAdapterError::EncodeAudioAccessUnit, |e| {
+                            frame!("mpegts.mux.adts").with_reason(e.diagnostic())
+                        })?;
+                    adts.encode(&mut ByteWriter::new(&mut framed))
+                        .ctx(MpegTsAdapterError::EncodeAudioAccessUnit, |e| {
+                            frame!("mpegts.mux.adts").with_reason(e.diagnostic())
+                        })?;
+                    framed.extend_from_slice(payload);
+                }
+                stream_id::AUDIO_MIN
+            }
+            AudioCodecCommon::MP3 => {
+                let hdr = Mp3Header::decode(&mut ByteReader::from_slice(payload))
+                    .ctx(MpegTsAdapterError::EncodeAudioAccessUnit, |e| {
+                        frame!("mpegts.mux.mp3").with_reason(e.diagnostic())
+                    })?;
+                let version = hdr.version;
+                let changed = !matches!(
+                    self.audio,
+                    Some(AudioTrackState::Mp3 { version: v }) if v == version
+                );
+                if changed {
+                    self.bump_pmt();
+                    self.audio = Some(AudioTrackState::Mp3 { version });
+                }
+                framed.extend_from_slice(payload);
+                stream_id::AUDIO_MIN
+            }
+            AudioCodecCommon::AC3 => {
+                if !matches!(self.audio, Some(AudioTrackState::Ac3)) {
+                    self.bump_pmt();
+                    self.audio = Some(AudioTrackState::Ac3);
+                }
+                framed.extend_from_slice(payload);
+                stream_id::PRIVATE_STREAM_1
+            }
+            AudioCodecCommon::OPUS => {
+                let pre_skip = match &self.audio {
+                    Some(AudioTrackState::Opus(cfg)) => cfg.pre_skip,
+                    _ => {
+                        self.bump_pmt();
+                        let cfg = OpusConfig::default();
+                        let pre_skip = cfg.pre_skip;
+                        self.audio = Some(AudioTrackState::Opus(cfg));
+                        pre_skip
+                    }
+                };
+                let start_trim = if !self.emitted_opus_trim && pre_skip > 0 {
+                    self.emitted_opus_trim = true;
+                    Some(pre_skip.min(0x1FFF))
+                } else {
+                    None
+                };
+                let hdr = OpusAudioHeader {
+                    start_trim_flag: start_trim.is_some(),
+                    end_trim_flag: false,
+                    control_extension_flag: false,
+                    au_size: payload.len(),
+                    start_trim,
+                    end_trim: None,
+                    control_extension_data: None,
+                };
+                hdr.encode(&mut ByteWriter::new(&mut framed))?;
+                framed.extend_from_slice(payload);
+                stream_id::PRIVATE_STREAM_1
+            }
+            other => return Err(MpegTsAdapterError::UnsupportedAudioCodec(other)),
+        };
+
+        let pes_id = self
+            .audio
+            .as_ref()
+            .map_or(pes_id, AudioTrackState::pes_stream_id);
+        self.maybe_emit_psi(ts_ns, false, out)?;
+        let pts = ns_to_ts_ticks_mod33(ts_ns, self.config.base_timestamp_ticks);
+        let pcr = self
+            .should_emit_pcr(false, ts_ns, false)
+            .then(|| ns_to_pcr(ts_ns, self.config.base_timestamp_ticks.saturating_mul(300)));
+        if pcr.is_some() {
+            self.last_pcr_ns = Some(ts_ns);
+        }
+        emit_pes(
+            self.config.audio_pid,
+            &mut self.audio_cc,
+            pes_id,
+            pts,
+            None,
+            true,
+            true,
+            pcr,
+            &framed,
+            out,
+        )
+    }
+}
+
+fn encode_nal_h264(nal: &NalUnit) -> MpegTsAdapterResult<Bytes> {
+    let mut buf = BytesMut::with_capacity(nal.encoded_len());
+    nal.encode(&mut ByteWriter::new(&mut buf))
+        .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
+            frame!("mpegts.mux.h264_nal").with_reason(e.diagnostic())
+        })?;
+    Ok(buf.freeze())
+}
+
+fn encode_nal_hevc(nal: &HevcNalUnit) -> MpegTsAdapterResult<Bytes> {
+    let mut buf = BytesMut::with_capacity(nal.encoded_len());
+    nal.encode(&mut ByteWriter::new(&mut buf))
+        .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
+            frame!("mpegts.mux.hevc_nal").with_reason(e.diagnostic())
+        })?;
+    Ok(buf.freeze())
+}
+
+fn emit_psi_section<T: WireEncode<Error = mpegts_formats::MpegTsFormatError>>(
+    pid: Pid,
+    cc: &mut u8,
+    section: &T,
+    out: &mut BytesMut,
+) -> MpegTsAdapterResult<()> {
+    let mut sec = BytesMut::with_capacity(1 + section.encoded_size_hint());
+    sec.extend_from_slice(&[0x00]); // pointer_field = 0
+    section.encode(&mut ByteWriter::new(&mut sec))?;
+    let mut offset = 0usize;
+    let mut pusi = true;
+    while offset < sec.len() {
+        let (pkt, taken) = TsPacket::pack_payload(pid, pusi, *cc, None, &sec[offset..])?;
+        *cc = (*cc + 1) & 0x0F;
+        pusi = false;
+        let mut pkt_buf = BytesMut::with_capacity(TS_PACKET_LEN);
+        pkt.encode(&mut ByteWriter::new(&mut pkt_buf))?;
+        out.extend_from_slice(&pkt_buf);
+        offset += taken;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_pes(
+    pid: Pid,
+    cc: &mut u8,
+    pes_stream_id: u8,
+    pts: Timestamp33,
+    dts: Option<Timestamp33>,
+    random_access: bool,
+    data_alignment: bool,
+    pcr: Option<Pcr>,
+    payload: &[u8],
+    out: &mut BytesMut,
+) -> MpegTsAdapterResult<()> {
+    let header =
+        PesHeader::with_timestamps(pes_stream_id, payload.len(), Some(pts), dts, data_alignment)?;
+    let mut pes = BytesMut::with_capacity(header.encoded_len() + payload.len());
+    header.encode(&mut ByteWriter::new(&mut pes))?;
+    pes.extend_from_slice(payload);
+
+    let mut offset = 0usize;
+    let mut pusi = true;
+    while offset < pes.len() {
+        let af = if pusi && (random_access || pcr.is_some()) {
+            Some(AdaptationField {
+                random_access_indicator: random_access,
+                pcr_flag: pcr.is_some(),
+                pcr,
+                ..AdaptationField::default()
+            })
+        } else {
+            None
+        };
+        let (pkt, taken) = TsPacket::pack_payload(pid, pusi, *cc, af, &pes[offset..])?;
+        *cc = (*cc + 1) & 0x0F;
+        pusi = false;
+        let mut pkt_buf = BytesMut::with_capacity(TS_PACKET_LEN);
+        pkt.encode(&mut ByteWriter::new(&mut pkt_buf))?;
+        out.extend_from_slice(&pkt_buf);
+        offset += taken;
+    }
+    Ok(())
+}

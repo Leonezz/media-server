@@ -1,0 +1,32 @@
+[package]
+name = "mpegts-adapter"
+description = "MPEG-2 Transport Stream muxing, streaming demuxing, and 90 kHz / 27 MHz clock conversion adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+bytes = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
+
+codec-aac = { workspace = true }
+codec-ac3 = { workspace = true }
+codec-common = { workspace = true }
+codec-h264 = { workspace = true }
+codec-h26x = { workspace = true }
+codec-hevc = { workspace = true }
+codec-mp3 = { workspace = true }
+codec-opus = { workspace = true }
+media-core = { workspace = true }
+mpegts-formats = { workspace = true }
+wire-codec = { workspace = true }
+
+[dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }

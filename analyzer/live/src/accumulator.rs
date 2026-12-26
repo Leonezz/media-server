@@ -126,10 +126,139 @@ struct PendingBox {
     range: Range<usize>,
 }
 
+struct PendingTsPacket {
+    timestamp_us: i64,
+    id: TapUnitId,
+    range: Range<usize>,
+    pid: u16,
+    cc: u8,
+    pusi: bool,
+    discontinuity: bool,
+}
+
+enum PendingMedia {
+    Box(PendingBox),
+    TsPacket(PendingTsPacket),
+}
+
 struct MediaResponse {
     window: Range<usize>,
+    base_offset: usize,
     next_box: usize,
-    pending: VecDeque<PendingBox>,
+    pending: VecDeque<PendingMedia>,
+}
+
+#[derive(Default)]
+struct LivePsiAssembler {
+    buf: Vec<u8>,
+    ranges: Vec<Range<usize>>,
+    active: bool,
+}
+
+impl LivePsiAssembler {
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.ranges.clear();
+        self.active = false;
+    }
+
+    fn push(
+        &mut self,
+        payload: &[u8],
+        payload_start: usize,
+        pusi: bool,
+    ) -> Vec<(Bytes, Vec<Range<usize>>)> {
+        let mut completed = Vec::new();
+        let max_len = usize::from(mpegts_formats::MAX_PSI_SECTION_LEN) + 3;
+        if pusi {
+            let Ok((filler, rest)) = mpegts_formats::strip_psi_pointer(payload) else {
+                self.clear();
+                return completed;
+            };
+            let rest_start = payload_start + 1 + filler.len();
+            if self.active && !filler.is_empty() && self.buf.len() + filler.len() <= max_len {
+                self.buf.extend_from_slice(filler);
+                self.ranges
+                    .push((payload_start + 1)..(payload_start + 1 + filler.len()));
+                if let Ok(Some(total)) = mpegts_formats::psi_section_total_len(&self.buf)
+                    && self.buf.len() >= total
+                {
+                    let sec = Bytes::copy_from_slice(&self.buf[..total]);
+                    let ranges = trim_byte_ranges(&self.ranges, total);
+                    completed.push((sec, ranges));
+                }
+            }
+            self.clear();
+            let mut cursor = 0usize;
+            while cursor < rest.len() && rest[cursor] != 0xFF {
+                let avail = &rest[cursor..];
+                if avail.len() < 3 {
+                    self.active = true;
+                    self.buf.extend_from_slice(avail);
+                    self.ranges
+                        .push((rest_start + cursor)..(rest_start + rest.len()));
+                    break;
+                }
+                let Ok(Some(total)) = mpegts_formats::psi_section_total_len(avail) else {
+                    self.clear();
+                    break;
+                };
+                if total > max_len {
+                    self.clear();
+                    break;
+                }
+                if avail.len() >= total {
+                    completed.push((
+                        Bytes::copy_from_slice(&avail[..total]),
+                        std::iter::once((rest_start + cursor)..(rest_start + cursor + total))
+                            .collect(),
+                    ));
+                    cursor += total;
+                } else {
+                    self.active = true;
+                    self.buf.extend_from_slice(avail);
+                    self.ranges
+                        .push((rest_start + cursor)..(rest_start + rest.len()));
+                    break;
+                }
+            }
+            return completed;
+        }
+        if !self.active || self.buf.len() + payload.len() > max_len {
+            if self.buf.len() + payload.len() > max_len {
+                self.clear();
+            }
+            return completed;
+        }
+        self.buf.extend_from_slice(payload);
+        self.ranges
+            .push(payload_start..(payload_start + payload.len()));
+        if let Ok(Some(total)) = mpegts_formats::psi_section_total_len(&self.buf)
+            && self.buf.len() >= total
+        {
+            let sec = Bytes::copy_from_slice(&self.buf[..total]);
+            let ranges = trim_byte_ranges(&self.ranges, total);
+            self.clear();
+            completed.push((sec, ranges));
+        }
+        completed
+    }
+}
+
+fn trim_byte_ranges(ranges: &[Range<usize>], max_bytes: usize) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut remaining = max_bytes;
+    for r in ranges {
+        if remaining == 0 {
+            break;
+        }
+        let take = r.len().min(remaining);
+        if take > 0 {
+            out.push(r.start..(r.start + take));
+            remaining -= take;
+        }
+    }
+    out
 }
 
 #[derive(Default)]
@@ -199,6 +328,7 @@ pub struct LiveSessionAccumulator {
     mp4_failures: SampleFailures,
     name: String,
     format: InputFormat,
+    origin: SessionOrigin,
     wire_buf: CaptureBytes,
     start_instant: Instant,
     draft: IngestDraft,
@@ -206,6 +336,16 @@ pub struct LiveSessionAccumulator {
     flv: FlvTagIndexer,
     mp4: Mp4Delivery,
     mp4_streams: HashMap<TapUnitId, Mp4Stream>,
+    ts_epoch: u64,
+    ts_delivered: usize,
+    ts_pmt_pid: Option<u16>,
+    ts_pat_asm: LivePsiAssembler,
+    ts_pmt_asm: LivePsiAssembler,
+    ts_media: HashMap<u64, StreamMediaFrame>,
+    ts_video_cfg: HashMap<TrackId, FrameId>,
+    ts_audio_cfg: HashMap<TrackId, FrameId>,
+    ts_audio_tracks: HashMap<CodecKind, TrackId>,
+    ts_audio_cursors: HashMap<TrackId, Option<(PacketId, usize)>>,
     http: HttpProgress,
     lineage: Lineage,
     video_track_idx: Option<usize>,
@@ -261,9 +401,13 @@ impl LiveSessionAccumulator {
         } else {
             SessionOrigin::LiveTransport
         };
+        if format == analyzer_inputs::formats::MPEG_TS {
+            analyzer_inputs::ingest::mpegts::install_live_mpegts(&mut draft);
+        }
         Self {
             name,
             format,
+            origin,
             wire_buf,
             start_instant: Instant::now(),
             draft,
@@ -271,6 +415,16 @@ impl LiveSessionAccumulator {
             flv: FlvTagIndexer::default(),
             mp4: Mp4Delivery::default(),
             mp4_streams: HashMap::new(),
+            ts_epoch: 0,
+            ts_delivered: 0,
+            ts_pmt_pid: None,
+            ts_pat_asm: LivePsiAssembler::default(),
+            ts_pmt_asm: LivePsiAssembler::default(),
+            ts_media: HashMap::new(),
+            ts_video_cfg: HashMap::new(),
+            ts_audio_cfg: HashMap::new(),
+            ts_audio_tracks: HashMap::new(),
+            ts_audio_cursors: HashMap::new(),
             flv_failures: FailureCount::default(),
             mp4_failures: SampleFailures::Live(FailureCount::default()),
             http: HttpProgress::default(),
@@ -435,9 +589,148 @@ impl LiveSessionAccumulator {
         }
     }
 
+    fn ensure_mpegts(&mut self) {
+        if self.format == analyzer_inputs::formats::MPEG_TS {
+            return;
+        }
+        if self.draft.frames.is_empty() && self.draft.packets.is_empty() {
+            self.format = analyzer_inputs::formats::MPEG_TS;
+            self.builder = SessionBuilder::new(analyzer_inputs::formats::MPEG_TS, self.origin);
+            analyzer_inputs::ingest::mpegts::install_live_mpegts(&mut self.draft);
+        }
+    }
+
+    fn resolve_ts(&mut self, seq: u64) {
+        let Some(pending) = self.lineage.frames.get(&seq) else {
+            return;
+        };
+        let Some(units) = pending.units.as_ref() else {
+            return;
+        };
+        if !self.ts_media.contains_key(&seq) {
+            return;
+        }
+        let Some(packets) = units
+            .iter()
+            .map(|u| self.lineage.packets.get(u).copied())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        let missing_fragments = pending.missing_fragments;
+        self.lineage.frames.remove(&seq);
+        let media = self.ts_media.remove(&seq).expect("checked");
+        let track_id = match &media {
+            StreamMediaFrame::VideoConfig { config, .. } => {
+                let codec = match codec_common::video::VideoCodecCommon::from(config.as_ref()) {
+                    codec_common::video::VideoCodecCommon::AVC => analyzer_inputs::codecs::AVC,
+                    codec_common::video::VideoCodecCommon::HEVC => analyzer_inputs::codecs::HEVC,
+                    other => CodecKind::Unknown(format!("{other:?}")),
+                };
+                self.video_track(&codec, None)
+            }
+            StreamMediaFrame::Video { frame_info, .. } => {
+                let codec = match frame_info.codec_id {
+                    codec_common::video::VideoCodecCommon::AVC => analyzer_inputs::codecs::AVC,
+                    codec_common::video::VideoCodecCommon::HEVC => analyzer_inputs::codecs::HEVC,
+                    other => CodecKind::Unknown(format!("{other:?}")),
+                };
+                self.video_track(&codec, None)
+            }
+            StreamMediaFrame::AudioConfig { config, .. } => {
+                let codec = analyzer_inputs::ingest::mpegts::audio_codec_from_config(config);
+                *self
+                    .ts_audio_tracks
+                    .entry(codec.clone())
+                    .or_insert_with(|| {
+                        Self::add_track(
+                            &mut self.draft.tracks,
+                            TrackKind::Audio,
+                            codec.clone(),
+                            format!("Live Audio ({})", codec.short_name()),
+                        )
+                    })
+            }
+            StreamMediaFrame::Audio { frame_info, .. } => {
+                let codec = match frame_info.codec_id {
+                    codec_common::audio::AudioCodecCommon::AAC => analyzer_inputs::codecs::AAC,
+                    codec_common::audio::AudioCodecCommon::OPUS => analyzer_inputs::codecs::OPUS,
+                    codec_common::audio::AudioCodecCommon::MP3 => analyzer_inputs::codecs::MP3,
+                    codec_common::audio::AudioCodecCommon::AC3 => analyzer_inputs::codecs::AC3,
+                    other => CodecKind::Unknown(format!("{other:?}")),
+                };
+                *self
+                    .ts_audio_tracks
+                    .entry(codec.clone())
+                    .or_insert_with(|| {
+                        Self::add_track(
+                            &mut self.draft.tracks,
+                            TrackKind::Audio,
+                            codec.clone(),
+                            format!("Live Audio ({})", codec.short_name()),
+                        )
+                    })
+            }
+            StreamMediaFrame::Metadata { .. } => return,
+        };
+        let frame_id = FrameId(self.draft.frames.len() as u32);
+        let is_video_cfg = matches!(media, StreamMediaFrame::VideoConfig { .. });
+        let is_audio_cfg = matches!(media, StreamMediaFrame::AudioConfig { .. });
+        let vcfg = self.ts_video_cfg.get(&track_id).copied();
+        let acfg = self.ts_audio_cfg.get(&track_id).copied();
+        let audio_cursor = self.ts_audio_cursors.entry(track_id).or_default();
+        let source = self.wire_buf.snapshot("");
+        let result = analyzer_inputs::ingest::mpegts::index_delivered_ts_frame(
+            &mut self.draft,
+            frame_id,
+            media,
+            packets,
+            |r| source.slice_bytes(r),
+            &mut self.audio,
+            track_id,
+            self.ts_epoch,
+            missing_fragments,
+            vcfg,
+            acfg,
+            audio_cursor,
+        );
+        match result {
+            Ok(_) => {
+                self.ts_delivered += 1;
+                if is_video_cfg {
+                    self.ts_video_cfg.insert(track_id, frame_id);
+                } else if is_audio_cfg {
+                    self.ts_audio_cfg.insert(track_id, frame_id);
+                }
+            }
+            Err(error) => match &mut self.mp4_failures {
+                SampleFailures::Live(failures) => {
+                    if let Some(count) = failures.record() {
+                        log_failure!(
+                            WARN,
+                            "analyzer.index_mpegts",
+                            &error,
+                            error.diagnostic_or("mpegts.sample"),
+                            "Skipped MPEG-TS frame with invalid source",
+                            count = count,
+                            frame_seq = seq,
+                        );
+                    }
+                }
+                SampleFailures::Recording(first) => {
+                    first.get_or_insert(error);
+                }
+            },
+        }
+    }
+
     fn resolve_frame(&mut self, seq: u64) {
         if self.format == analyzer_inputs::formats::MP4 {
             self.resolve_mp4(seq);
+            return;
+        }
+        if self.format == analyzer_inputs::formats::MPEG_TS {
+            self.resolve_ts(seq);
             return;
         }
         let Some(PendingFrame {
@@ -656,6 +949,27 @@ impl LiveSessionAccumulator {
                     self.record_box(id, packet, position);
                     return;
                 }
+                if let TapTransportKind::MpegTsPacket {
+                    pid,
+                    continuity_counter,
+                    payload_unit_start,
+                    discontinuity,
+                    ..
+                } = kind
+                {
+                    self.ensure_mpegts();
+                    let range = self.wire_buf.append_shared(payload);
+                    self.push_ts_packet(
+                        id,
+                        range,
+                        ts_us,
+                        pid,
+                        continuity_counter,
+                        payload_unit_start,
+                        discontinuity,
+                    );
+                    return;
+                }
                 let range = if let TapTransportKind::RtmpChunk {
                     raw_header,
                     msg_type_id,
@@ -735,7 +1049,9 @@ impl LiveSessionAccumulator {
                         },
                         format!("TURN Data ({}B)", payload.len()),
                     ),
-                    TapTransportKind::IsobmffBox { .. } => unreachable!("indexed above"),
+                    TapTransportKind::IsobmffBox { .. } | TapTransportKind::MpegTsPacket { .. } => {
+                        unreachable!("indexed above")
+                    }
                 };
 
                 let pkt_id = PacketId(self.draft.packets.len() as u32);
@@ -965,9 +1281,11 @@ impl LiveSessionAccumulator {
     }
 
     pub(crate) fn begin_http_media(&mut self, window: Range<usize>) {
+        let base_offset = self.wire_buf.len();
         self.http.media = Some(MediaResponse {
             window,
-            next_box: self.wire_buf.len(),
+            base_offset,
+            next_box: base_offset,
             pending: VecDeque::new(),
         });
     }
@@ -986,7 +1304,7 @@ impl LiveSessionAccumulator {
         let Some(end) = media.next_box.checked_add(len) else {
             return;
         };
-        media.pending.push_back(PendingBox {
+        media.pending.push_back(PendingMedia::Box(PendingBox {
             timestamp_us: now
                 .saturating_duration_since(self.start_instant)
                 .as_micros() as i64,
@@ -994,21 +1312,247 @@ impl LiveSessionAccumulator {
             box_type,
             position,
             range: media.next_box..end,
-        });
+        }));
         media.next_box = end;
         self.drain_http_boxes();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_http_ts_packet(
+        &mut self,
+        now: Instant,
+        id: TapUnitId,
+        len: usize,
+        pid: u16,
+        cc: u8,
+        pusi: bool,
+        discontinuity: bool,
+        stream_offset: u64,
+    ) {
+        self.ensure_mpegts();
+        let Some(media) = &mut self.http.media else {
+            return;
+        };
+        let Some(start) = media.base_offset.checked_add(stream_offset as usize) else {
+            return;
+        };
+        let Some(end) = start.checked_add(len) else {
+            return;
+        };
+        media.next_box = media.next_box.max(end);
+        media
+            .pending
+            .push_back(PendingMedia::TsPacket(PendingTsPacket {
+                timestamp_us: now
+                    .saturating_duration_since(self.start_instant)
+                    .as_micros() as i64,
+                id,
+                range: start..end,
+                pid,
+                cc,
+                pusi,
+                discontinuity,
+            }));
+        self.drain_http_boxes();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_ts_packet(
+        &mut self,
+        id: TapUnitId,
+        range: Range<usize>,
+        ts_us: i64,
+        pid: u16,
+        cc: u8,
+        pusi: bool,
+        discontinuity: bool,
+    ) {
+        if discontinuity {
+            self.ts_epoch += 1;
+        }
+        let (protocol, inspect_target) = match range.len() {
+            mpegts_formats::M2TS_PACKET_LEN => ("M2TS", analyzer_inputs::targets::M2TS_PACKET),
+            mpegts_formats::TS_204_PACKET_LEN => ("TS204", analyzer_inputs::targets::TS204_PACKET),
+            _ => ("MPEG-TS", analyzer_inputs::targets::MPEGTS_PACKET),
+        };
+        let pkt_id = PacketId(self.draft.packets.len() as u32);
+        self.draft.packets.push(PacketRecord {
+            id: pkt_id,
+            index: self.draft.packets.len(),
+            arrival_us: ts_us,
+            protocol: protocol.to_owned(),
+            seq: Some(u32::from(cc)),
+            byte_range: range.clone(),
+            frame_id: None,
+            extra_frame_ids: Vec::new(),
+            inspect_target,
+            summary: format!(
+                "PID=0x{pid:04x} CC={cc}{}",
+                if pusi { " [PUSI]" } else { "" }
+            ),
+        });
+        self.maybe_index_ts_psi(ts_us, pid, pusi, range);
+        self.record_packet(id, pkt_id);
+    }
+
+    fn maybe_index_ts_psi(&mut self, ts_us: i64, pid: u16, pusi: bool, range: Range<usize>) {
+        use wire_codec::WireDecode;
+        if pid != 0 && self.ts_pmt_pid != Some(pid) {
+            return;
+        }
+        let source = self.wire_buf.snapshot("");
+        let Ok(raw) = source.slice_bytes(range.clone()) else {
+            return;
+        };
+        let (ts, shift) = if raw.len() == mpegts_formats::M2TS_PACKET_LEN {
+            match mpegts_formats::M2tsPacket::decode_exact(raw) {
+                Ok(m) => (m.packet, 4usize),
+                Err(_) => return,
+            }
+        } else if raw.len() == mpegts_formats::TS_204_PACKET_LEN {
+            match mpegts_formats::Ts204Packet::decode_exact(raw) {
+                Ok(t) => (t.packet, 0usize),
+                Err(_) => return,
+            }
+        } else {
+            match mpegts_formats::TsPacket::decode_exact(raw) {
+                Ok(t) => (t, 0usize),
+                Err(_) => return,
+            }
+        };
+        if !ts.adaptation_field_control.has_payload() {
+            return;
+        }
+        let payload_start = range.start + shift + ts.payload_offset();
+        let sections = if pid == 0 {
+            self.ts_pat_asm.push(&ts.payload, payload_start, pusi)
+        } else {
+            self.ts_pmt_asm.push(&ts.payload, payload_start, pusi)
+        };
+        for (sec_bytes, ranges) in sections {
+            if pid == 0 {
+                if let Ok((pat, rem)) = mpegts_formats::PatSection::decode_prefix(sec_bytes.clone())
+                {
+                    let trimmed_len = sec_bytes.len() - rem.len();
+                    let trimmed = sec_bytes.slice(..trimmed_len);
+                    let trimmed_ranges = trim_byte_ranges(&ranges, trimmed_len);
+                    if let Some(prog) = pat.programs.iter().find(|p| p.program_number != 0)
+                        && self.ts_pmt_pid != Some(prog.pid.get())
+                    {
+                        self.ts_pmt_pid = Some(prog.pid.get());
+                        self.ts_pmt_asm.clear();
+                    }
+                    let sig_id = SignalingId(self.draft.signaling.len() as u32);
+                    let byte_range = match trimmed_ranges.as_slice() {
+                        [single] => single.clone(),
+                        [] => 0..0,
+                        _ => {
+                            let span = trimmed_ranges.first().unwrap().start
+                                ..trimmed_ranges.last().unwrap().end;
+                            analyzer_inputs::ingest::mpegts::record_live_psi(
+                                &mut self.draft,
+                                sig_id,
+                                trimmed,
+                                trimmed_ranges,
+                            );
+                            span
+                        }
+                    };
+                    self.draft.signaling.push(SignalingEvent {
+                        id: sig_id,
+                        index: self.draft.signaling.len(),
+                        timestamp_us: ts_us,
+                        direction: "Rx".to_owned(),
+                        protocol: "PAT".to_owned(),
+                        summary: format!(
+                            "PAT TSID=0x{:04x} v{} ({} programs)",
+                            pat.transport_stream_id,
+                            pat.version_number,
+                            pat.programs.len()
+                        ),
+                        byte_range,
+                        frame_id: None,
+                        inspect_target: analyzer_inputs::targets::MPEGTS_PAT,
+                        evidence: analyzer_core::SignalingEvidence::Metadata,
+                    });
+                }
+            } else if let Ok((pmt, rem)) =
+                mpegts_formats::PmtSection::decode_prefix(sec_bytes.clone())
+            {
+                let trimmed_len = sec_bytes.len() - rem.len();
+                let trimmed = sec_bytes.slice(..trimmed_len);
+                let trimmed_ranges = trim_byte_ranges(&ranges, trimmed_len);
+                let sig_id = SignalingId(self.draft.signaling.len() as u32);
+                let byte_range = match trimmed_ranges.as_slice() {
+                    [single] => single.clone(),
+                    [] => 0..0,
+                    _ => {
+                        let span = trimmed_ranges.first().unwrap().start
+                            ..trimmed_ranges.last().unwrap().end;
+                        analyzer_inputs::ingest::mpegts::record_live_psi(
+                            &mut self.draft,
+                            sig_id,
+                            trimmed,
+                            trimmed_ranges,
+                        );
+                        span
+                    }
+                };
+                self.draft.signaling.push(SignalingEvent {
+                    id: sig_id,
+                    index: self.draft.signaling.len(),
+                    timestamp_us: ts_us,
+                    direction: "Rx".to_owned(),
+                    protocol: "PMT".to_owned(),
+                    summary: format!(
+                        "PMT PID=0x{pid:04x} prog={} PCR=0x{:04x} ({} ES)",
+                        pmt.program_number,
+                        pmt.pcr_pid.get(),
+                        pmt.streams.len()
+                    ),
+                    byte_range,
+                    frame_id: None,
+                    inspect_target: analyzer_inputs::targets::MPEGTS_PMT,
+                    evidence: analyzer_core::SignalingEvidence::Metadata,
+                });
+            }
+        }
+    }
+
     fn drain_http_boxes(&mut self) {
-        while let Some(media) = &mut self.http.media
-            && media
-                .pending
-                .front()
-                .is_some_and(|b| b.range.end <= self.wire_buf.len())
-        {
-            let b = media.pending.pop_front().expect("complete box");
-            let packet = mp4::push_box(&mut self.draft, b.box_type, b.range, b.timestamp_us);
-            self.record_box(b.id, packet, b.position);
+        loop {
+            let next = {
+                let Some(media) = &mut self.http.media else {
+                    break;
+                };
+                let ready = media.pending.front().is_some_and(|item| match item {
+                    PendingMedia::Box(b) => b.range.end <= self.wire_buf.len(),
+                    PendingMedia::TsPacket(p) => p.range.end <= self.wire_buf.len(),
+                });
+                if !ready {
+                    break;
+                }
+                media.pending.pop_front()
+            };
+            match next {
+                Some(PendingMedia::Box(b)) => {
+                    let packet =
+                        mp4::push_box(&mut self.draft, b.box_type, b.range, b.timestamp_us);
+                    self.record_box(b.id, packet, b.position);
+                }
+                Some(PendingMedia::TsPacket(p)) => {
+                    self.push_ts_packet(
+                        p.id,
+                        p.range,
+                        p.timestamp_us,
+                        p.pid,
+                        p.cc,
+                        p.pusi,
+                        p.discontinuity,
+                    );
+                }
+                None => break,
+            }
         }
     }
 
@@ -1281,6 +1825,13 @@ impl LiveSessionAccumulator {
             }
             return;
         }
+        if self.format == analyzer_inputs::formats::MPEG_TS {
+            if !item.frame.is_metadata() {
+                self.ts_media.insert(item.frame_seq, item.frame);
+                self.resolve_ts(item.frame_seq);
+            }
+            return;
+        }
         let dts_ms = item.frame.get_decode_timestamp_ms() as i64;
         let pts_ms = item.frame.get_presentation_timestamp_ms() as i64;
         let cts_ms = pts_ms - dts_ms;
@@ -1404,21 +1955,39 @@ impl LiveSessionAccumulator {
     ) -> analyzer_core::AnalyzerResult<AnalysisSession> {
         self.check_recording()?;
         self.finish_http();
-        self.mp4.finish_batch(&mut self.draft);
-        if self.mp4.delivered() != delivered || !self.lineage.mp4_media.is_empty() {
-            return Err(analyzer_core::AnalyzerError::InvalidRange(
-                "a delivered sample could not be linked to its original boxes".into(),
-            ));
-        }
-        if !self
-            .draft
-            .frames
-            .iter()
-            .any(|f| f.kind != FrameKind::Config)
-        {
-            return Err(analyzer_core::AnalyzerError::UnsupportedFormat(
-                "the recording contains no fMP4 media samples".into(),
-            ));
+        if self.format == analyzer_inputs::formats::MPEG_TS {
+            if self.ts_delivered != delivered || !self.ts_media.is_empty() {
+                return Err(analyzer_core::AnalyzerError::InvalidRange(
+                    "a delivered sample could not be linked to its original TS packets".into(),
+                ));
+            }
+            if !self
+                .draft
+                .frames
+                .iter()
+                .any(|f| f.kind != FrameKind::Config)
+            {
+                return Err(analyzer_core::AnalyzerError::UnsupportedFormat(
+                    "the recording contains no MPEG-TS media samples".into(),
+                ));
+            }
+        } else {
+            self.mp4.finish_batch(&mut self.draft);
+            if self.mp4.delivered() != delivered || !self.lineage.mp4_media.is_empty() {
+                return Err(analyzer_core::AnalyzerError::InvalidRange(
+                    "a delivered sample could not be linked to its original boxes".into(),
+                ));
+            }
+            if !self
+                .draft
+                .frames
+                .iter()
+                .any(|f| f.kind != FrameKind::Config)
+            {
+                return Err(analyzer_core::AnalyzerError::UnsupportedFormat(
+                    "the recording contains no fMP4 media samples".into(),
+                ));
+            }
         }
         let source = self.wire_buf.snapshot(&self.name).with_file_ranges(files)?;
         for event in self.draft.signaling.iter_mut() {
@@ -1427,7 +1996,7 @@ impl LiveSessionAccumulator {
                 event.summary = format!("{} ({}B)", name.display(), event.byte_range.len());
             }
         }
-        SessionBuilder::new(analyzer_inputs::formats::MP4, SessionOrigin::Recording)
+        SessionBuilder::new(self.format, SessionOrigin::Recording)
             .finish_observed(source, self.draft, observer)
     }
 

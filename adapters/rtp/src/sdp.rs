@@ -16,6 +16,7 @@ use rtp_formats::{
             rfc6184::RtpH264Fmtp,
         },
         hevc::RtpHevcFmtp,
+        mp2t::{MP2T_CLOCK_RATE, MP2T_STATIC_PT},
         mpeg4_generic::{
             packet::sequencer::RtpMpeg4GenericSequencer, parameters::rfc3640::RtpMpeg4Fmtp,
         },
@@ -212,6 +213,73 @@ impl RtpTrackSpec {
         first_error.map_or(Ok(None), Err)
     }
 
+    /// Select an RFC 2250 `MP2T` payload specification from an SDP media section,
+    /// using the same `rtp_payloads()` join and duplicate/conflict checks as elementary codecs.
+    /// Static PT 33 implies `MP2T/90000` only when no explicit `a=rtpmap:33` contradicts it.
+    pub fn select_mp2t(media: &SDPMediaDescription) -> RtpAdapterResult<Option<Self>> {
+        let mut with_static;
+        let media = if media.media_line.media_type == SDPMediaType::Video
+            && matches!(media.media_line.protocol, SDPMediaProtocol::RtpAvp)
+            && media
+                .media_line
+                .format
+                .iter()
+                .any(|pt| pt.parse() == Ok(MP2T_STATIC_PT))
+            && !media.attributes.iter().any(|attr| {
+                matches!(attr, SDPAttribute::RtpMap(map) if map.payload_type == MP2T_STATIC_PT)
+            }) {
+            with_static = media.clone();
+            with_static.attributes.push(SDPAttribute::RtpMap(RtpMap {
+                payload_type: MP2T_STATIC_PT,
+                encoding_name: "MP2T".to_owned(),
+                clock_rate: u64::from(MP2T_CLOCK_RATE),
+                encoding_params: None,
+            }));
+            &with_static
+        } else {
+            media
+        };
+        for candidate in media.rtp_payloads()? {
+            let map = candidate.map;
+            if !map.encoding_name.eq_ignore_ascii_case("MP2T") {
+                continue;
+            }
+            if map.payload_type > 127 {
+                return Err(RtpAdapterError::InvalidMapping {
+                    field: "payload_type",
+                    payload_type: map.payload_type,
+                    clock_rate: map.clock_rate,
+                });
+            }
+            if map.clock_rate != u64::from(MP2T_CLOCK_RATE) {
+                return Err(RtpAdapterError::InvalidMapping {
+                    field: "clock_rate",
+                    payload_type: map.payload_type,
+                    clock_rate: map.clock_rate,
+                });
+            }
+            if map.encoding_params.is_some() {
+                return Err(RtpAdapterError::InvalidMapping {
+                    field: "encoding_params",
+                    payload_type: map.payload_type,
+                    clock_rate: map.clock_rate,
+                });
+            }
+            if candidate.fmtp.is_some() {
+                return Err(RtpAdapterError::InvalidMapping {
+                    field: "fmtp",
+                    payload_type: map.payload_type,
+                    clock_rate: map.clock_rate,
+                });
+            }
+            return Ok(Some(Self {
+                map: map.clone(),
+                fmtp: None,
+            }));
+        }
+        Ok(None)
+    }
+
     pub fn negotiated(
         codec: impl Into<RtpCodec>,
         payload_type: u8,
@@ -297,6 +365,7 @@ impl PreparedPayload {
         if map.payload_type > 127
             || fmtp.is_some_and(|f| f.fmt != map.payload_type)
             || (map.payload_type == MPA_AUDIO && codec != RtpCodec::Audio(RtpAudioCodec::Mpa))
+            || map.payload_type == MP2T_STATIC_PT
         {
             return Err(invalid("payload_type"));
         }

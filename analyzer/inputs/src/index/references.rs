@@ -102,6 +102,7 @@ impl ReferenceIndex {
         continuation: Option<&MediaFrame>,
         units: &SnapshotVec<SubUnit>,
         source: &ByteSource,
+        projected: Option<&[crate::SourceUnit]>,
         parameters: Option<&ParameterTimeline>,
     ) {
         let track = frame.track_id;
@@ -150,7 +151,13 @@ impl ReferenceIndex {
                     };
                     // Enhancement-layer slices and end markers do not advance
                     // the base-layer DPB. Leave malformed headers to the parser.
-                    if let Some(header) = hevc_header(source, unit)
+                    let header = projected
+                        .and_then(|list| list.iter().find(|u| u.unit == Some(unit.id)))
+                        .and_then(|u| u.backing.source_bytes(source).ok())
+                        .filter(|bytes| bytes.len() >= HevcNaluHeader::LEN)
+                        .and_then(|bytes| HevcNaluHeader::from_bytes([bytes[0], bytes[1]]).ok())
+                        .or_else(|| hevc_header(source, unit));
+                    if let Some(header) = header
                         && header.layer_id != HevcLayerId::BASE
                     {
                         continue;
@@ -169,7 +176,7 @@ impl ReferenceIndex {
                 .tracks
                 .entry(track)
                 .or_insert_with(|| Tracker::new(&frame.codec));
-            let result = tracker.push(frame, &slices, source, parameters);
+            let result = tracker.push(frame, &slices, source, projected, parameters);
             if result.is_err() {
                 self.tracks.remove(&track);
             }
@@ -254,6 +261,7 @@ impl Tracker {
         frame: &MediaFrame,
         units: &[&SubUnit],
         source: &ByteSource,
+        projected: Option<&[crate::SourceUnit]>,
         parameters: Option<&ParameterTimeline>,
     ) -> Result<PictureReferences, ReferenceError> {
         if matches!(self, Self::Hevc(..)) != (frame.codec == crate::codecs::HEVC) {
@@ -267,7 +275,13 @@ impl Tracker {
             let params = parameters.map_or(&VideoParameters::Missing, |timeline| {
                 timeline.at_frame(unit.frame_id, unit.byte_range.start)
             });
-            match source.slice_bytes(unit.byte_range.clone()) {
+            let loaded = match projected
+                .and_then(|list| list.iter().find(|entry| entry.unit == Some(unit.id)))
+            {
+                Some(entry) => entry.backing.source_bytes(source),
+                None => source.slice_bytes(unit.byte_range.clone()),
+            };
+            match loaded {
                 Ok(bytes) => Some((unit.id, params, bytes)),
                 Err(error) => {
                     read_failure = Some(ReferenceError::at(
@@ -600,7 +614,7 @@ mod tests {
             .parameters(frame.track_id);
         let observe = |units: &SnapshotVec<SubUnit>| {
             let mut index = ReferenceIndex::default();
-            index.observe(&frame, None, units, &session.source, parameters);
+            index.observe(&frame, None, units, &session.source, None, parameters);
             assert!(!index.tracks.contains_key(&frame.track_id));
             assert!(index.picture(frame.id).is_none());
             index

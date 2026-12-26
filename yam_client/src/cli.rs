@@ -187,6 +187,9 @@ pub enum ProtocolChoice {
     Rtsp,
     Httpflv,
     Httpfmp4,
+    Httpts,
+    Udpts,
+    Rtpts,
     Hls,
     Dash,
     Cmaf,
@@ -214,6 +217,7 @@ pub enum FileOutputFormat {
     Flv,
     Mp4,
     Fmp4,
+    Ts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

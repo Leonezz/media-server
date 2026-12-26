@@ -27,6 +27,44 @@ pub struct AvcUnit<'a> {
     pub parameters: &'a codec_h264::slice::AvcParameterSets,
 }
 
+pub fn hevc_unit_bytes(
+    session: &crate::AnalysisSession,
+    frame_id: crate::FrameId,
+    unit_id: SubUnitId,
+) -> crate::AnalyzerResult<Bytes> {
+    let frame = session
+        .frame(frame_id)
+        .filter(|frame| frame.codec == codecs::HEVC)
+        .ok_or_else(|| crate::AnalyzerError::InvalidRange("Missing HEVC access unit".into()))?;
+    let unit = session
+        .sub_unit(unit_id)
+        .filter(|u| u.frame_id == frame_id)
+        .ok_or_else(|| crate::AnalyzerError::InvalidRange("Missing HEVC segment".into()))?;
+    if let Some(projection) = crate::ingest::projected_units(session, frame).transpose()? {
+        if frame.kind == FrameKind::VideoDelta
+            && let Some(key) = session.nearest_keyframe_before(frame_id)
+            && let Some(index) = session.builtin()
+        {
+            let epoch = |id| {
+                index
+                    .container_configs
+                    .metadata(id)
+                    .binding
+                    .and_then(|binding| binding.discontinuity)
+            };
+            if epoch(key) != epoch(frame_id) {
+                return Err(crate::AnalyzerError::InvalidRange(
+                    "Missing HEVC reference after a discontinuity".into(),
+                ));
+            }
+        }
+        if let Some(entry) = projection.iter().find(|entry| entry.unit == Some(unit_id)) {
+            return entry.backing.bytes(session);
+        }
+    }
+    session.source.slice_bytes(unit.byte_range.clone())
+}
+
 pub fn avc_units(
     session: &crate::AnalysisSession,
     id: crate::FrameId,
