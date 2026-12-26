@@ -203,7 +203,7 @@ pub enum Command {
     /// The command does not replay the input or reconnect.
     Push(PushArgs),
     /// Pull media from HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP, WHEP, or MoQ with assertions and optional file capture
-    Pull(PullArgs),
+    Pull(Box<PullArgs>),
     /// Connect any input source (synthetic, FLV/MP4/stdin, or live pull URL) to one or more output sinks
     ///
     /// If an auto-detected WHIP output receives a new track after negotiation,
