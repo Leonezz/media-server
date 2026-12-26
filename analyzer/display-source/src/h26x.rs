@@ -71,6 +71,10 @@ fn avc_slice(
 
 pub(super) fn avc_gbr8_size(session: &AnalysisSession, id: FrameId) -> Option<[u16; 2]> {
     let (_, sps, _) = avc_slice(session, id)?;
+    gbr8_size(sps)
+}
+
+fn gbr8_size(sps: &Sps) -> Option<[u16; 2]> {
     if !sps.frame_mbs_only()
         || sps.get_chroma_format_idc()? != ChromaFormatIdc::Chroma444
         || sps.separate_colour_planes()
@@ -79,10 +83,9 @@ pub(super) fn avc_gbr8_size(session: &AnalysisSession, id: FrameId) -> Option<[u
     {
         return None;
     }
-    Some([
-        sps.get_video_width().try_into().ok()?,
-        sps.get_video_height().try_into().ok()?,
-    ])
+    let width: u16 = sps.get_video_width().try_into().ok()?;
+    let height: u16 = sps.get_video_height().try_into().ok()?;
+    valid_size(width.into(), height.into()).then_some([width, height])
 }
 
 fn hevc_pps_id(session: &AnalysisSession, id: FrameId) -> Option<u8> {
@@ -267,5 +270,40 @@ impl Request<'_> {
             depth,
             profile: picture.profile,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_inputs::Inputs;
+    use codec_h264::sps::FrameCropping;
+
+    #[test]
+    fn gbr_rejects_unrenderable_coded_sizes_before_replay() {
+        let bytes = include_bytes!("../tests/support/avc-gbr.mp4").as_slice();
+        let session = Inputs::from_bytes("gbr.mp4", bytes.into(), None).unwrap();
+        let id = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        let (_, original, _) = avc_slice(&session, id).unwrap();
+        assert_eq!(gbr8_size(original), Some([256, 128]));
+        let mut sps = original.clone();
+        sps.frame_cropping = Some(FrameCropping {
+            frame_crop_left_offset: 0,
+            frame_crop_right_offset: 256,
+            frame_crop_top_offset: 0,
+            frame_crop_bottom_offset: 0,
+        });
+        assert_eq!(gbr8_size(&sps), None);
+        sps.frame_cropping = None;
+        for (width, height) in [(8208, 128), (8192, 8192)] {
+            sps.pic_width_in_mbs_minus1 = width / 16 - 1;
+            sps.pic_height_in_map_units_minus1 = height / 16 - 1;
+            assert_eq!(gbr8_size(&sps), None);
+        }
     }
 }

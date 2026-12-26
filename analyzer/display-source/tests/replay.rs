@@ -697,6 +697,18 @@ fn identity_requires_coded_full_range_and_matching_container_signal() {
     // Change only nclx. A disagreement must not be hidden by the priority
     // given to the coded signal when resolving native preview colours.
     let nclx = bytes.windows(4).position(|w| w == b"nclx").unwrap();
+    let mut only_coded = bytes.to_vec();
+    assert_eq!(&only_coded[nclx - 4..nclx], b"colr");
+    only_coded[nclx - 4..nclx].copy_from_slice(b"free");
+    let plain = Inputs::from_bytes("no-colr.mp4", only_coded.into(), None).unwrap();
+    let request = Request::for_active_parameters(&plain, ids[0]).unwrap();
+    assert_eq!(request.required_output(), RequiredOutput::Gbr8([256, 128]));
+    assert!(
+        request
+            .color()
+            .container()
+            .is_none_or(|c| c.matrix.is_none())
+    );
     for (field, value) in [(9, 1), (10, 0)] {
         let mut conflict = bytes.to_vec();
         conflict[nclx + field] = value;

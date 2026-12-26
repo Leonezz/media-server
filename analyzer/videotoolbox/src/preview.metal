@@ -109,7 +109,8 @@ kernel void preview(texture2d<float, access::read> y [[texture(0)]],
     float3 rgb;
     if (p.input.w == Gbr) {
         // Identity carries full-range G in plane 0 and B, R in plane 1.
-        rgb = p.output.w == 0 ? code.zxy : to_srgb(code.zxy / 255.f, p.output.w);
+        float peak = float((1 << p.output.z) - 1);
+        rgb = p.output.w == 0 ? code.zxy : to_srgb(code.zxy / peak, p.output.w);
     } else {
         rgb = p.output.w == 0 ? matrix_rgb(int3(code), p) :
               to_srgb(nonlinear_rgb(code, p), p.output.w);

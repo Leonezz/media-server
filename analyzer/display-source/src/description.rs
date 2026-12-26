@@ -30,21 +30,28 @@ impl RequiredOutput {
         color: analyzer_playback::ColorConversion,
         prores: Option<ProRes>,
     ) -> Option<Self> {
-        let identity = Some(u16::from(CicpMatrixCoefficients::Identity.as_u8()));
-        let coded = color.coded();
-        if coded.matrix != identity && color.container().is_none_or(|v| v.matrix != identity) {
-            return Some(prores.map_or(Self::Native, |p| p.output));
+        let output = prores.map_or(Self::Native, |p| p.output);
+        if output.accepts_color(color) {
+            return Some(output);
         }
-        // A sample entry alone cannot establish the order of the coded
-        // components. Require positive evidence from the active AVC picture.
-        if frame.codec != codecs::AVC
-            || coded.matrix != identity
-            || coded.full_range != Some(true)
-            || color.conflicting()
-        {
+        if frame.codec != codecs::AVC {
             return None;
         }
-        super::h26x::avc_gbr8_size(session, frame.id).map(Self::Gbr8)
+        let gbr = Self::Gbr8(super::h26x::avc_gbr8_size(session, frame.id)?);
+        gbr.accepts_color(color).then_some(gbr)
+    }
+
+    /// A sample entry or a backend pixel format alone cannot establish
+    /// the component order. Enforce the same rule at both boundaries.
+    pub fn accepts_color(self, color: analyzer_playback::ColorConversion) -> bool {
+        let identity = Some(u16::from(CicpMatrixCoefficients::Identity.as_u8()));
+        let coded = color.coded();
+        match self {
+            Self::Gbr8(_) => {
+                coded.matrix == identity && coded.full_range == Some(true) && !color.conflicting()
+            }
+            _ => coded.matrix != identity && color.container().is_none_or(|v| v.matrix != identity),
+        }
     }
 }
 
