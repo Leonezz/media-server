@@ -291,7 +291,7 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
 
         let err = select_publication(&ctx, &auth, ManifestScope::AllLayers)
             .await

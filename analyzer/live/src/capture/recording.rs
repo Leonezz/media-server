@@ -37,6 +37,7 @@ const LIMITS: CaptureLimits = CaptureLimits {
 
 struct RecordingFiles {
     root: PathBuf,
+    url_root: PathBuf,
     manifests: HashSet<PathBuf>,
     ranges: Vec<(PathBuf, Range<u64>)>,
     current: Option<ResourceKind>,
@@ -116,7 +117,9 @@ impl RecordingFiles {
             .to_file_path()
             .map_err(|_| reject(reason!("recording.invalid_uri")))?;
         let outside = || reject(reason!("recording.outside_root"));
-        if !child.starts_with(&self.root) || child.components().any(|c| c == Component::ParentDir) {
+        if !child.starts_with(&self.url_root)
+            || child.components().any(|c| c == Component::ParentDir)
+        {
             return Err(outside());
         }
         let path = fs::canonicalize(&child)?;
@@ -231,8 +234,14 @@ pub fn open_recording_observed(
         .ok_or_else(|| invalid("expected a manifest file"))?
         .to_owned();
     let url = Url::from_file_path(&selected).map_err(|_| invalid("invalid local manifest path"))?;
+    let url_root = url
+        .to_file_path()
+        .ok()
+        .and_then(|file| file.parent().map(Path::to_owned))
+        .ok_or_else(|| invalid("invalid local manifest path"))?;
     let mut files = RecordingFiles {
         root,
+        url_root,
         manifests: HashSet::new(),
         ranges: Vec::new(),
         current: None,

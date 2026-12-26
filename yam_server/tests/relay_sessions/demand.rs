@@ -107,7 +107,7 @@ async fn an_interrupted_live_pull_reports_its_cause_once_without_redialing() {
         .with_ansi(false)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     for truncated in [true, false] {
         let edge = Node::new();
         let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

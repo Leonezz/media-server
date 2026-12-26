@@ -256,7 +256,7 @@ fn device_rext_rejection_reports_the_backend_once_and_allows_native_fallback() {
         .with_max_level(tracing::Level::WARN)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let mut renderer = Renderer::default();
     assert!(
         renderer

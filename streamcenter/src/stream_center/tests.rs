@@ -395,7 +395,7 @@ async fn stream_errors_and_start_event_only_expose_the_publication_id() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let mut center = StreamCenter::new();
     let id = source_id("PRIVATE");
     let publisher = local_publish(&mut center, &id);
@@ -507,7 +507,7 @@ async fn only_full_cleanup_queues_report_the_aborted_generation() {
         .with_max_level(tracing::Level::ERROR)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let id = source_id("PRIVATE");
 
     for queue in ["registry", "source"] {
@@ -998,7 +998,7 @@ async fn shutdown_preserves_the_first_source_failure_and_logs_only_the_secondary
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let mut center = StreamCenter::new();
     center
         .sources

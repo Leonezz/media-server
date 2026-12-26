@@ -74,7 +74,6 @@ uuid = { workspace = true, features = ["v4"], optional = true }
 metrics-exporter-prometheus = { workspace = true, optional = true }
 hdrhistogram = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
-libc = { workspace = true, optional = true }
 pprof = { workspace = true, optional = true }
 fxprof-processed-profile = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
@@ -91,3 +90,6 @@ tracing-opentelemetry = { workspace = true, optional = true }
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true }

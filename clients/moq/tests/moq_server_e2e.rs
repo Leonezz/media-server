@@ -1170,7 +1170,7 @@ async fn server_shutdown_is_not_upstream_eof_and_preserves_the_primary_error() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let env = TestMoqEnv::start(None).await;
     let url = env.raw_quic_url("live", "shutdown");
     // Keep the publication independent of the MoQ server so shutdown cannot

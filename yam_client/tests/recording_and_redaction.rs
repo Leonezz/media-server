@@ -1004,13 +1004,14 @@ async fn local_input_cannot_alias_a_tap_or_recording_in_pipe_or_push() {
     let link = dir.path().join("alias.mp4");
     fs::write(&input, b"original").unwrap();
     fs::hard_link(&input, &link).unwrap();
-    let mut inputs = vec![input.clone(), link];
     #[cfg(unix)]
-    {
+    let inputs = {
         let symlink = dir.path().join("symlink.mp4");
         std::os::unix::fs::symlink(&input, &symlink).unwrap();
-        inputs.push(symlink);
-    }
+        vec![input.clone(), link, symlink]
+    };
+    #[cfg(not(unix))]
+    let inputs = vec![input.clone(), link];
     for name in inputs {
         let global = GlobalOpts {
             tap_out: Some(input.clone()),

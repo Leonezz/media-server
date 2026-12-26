@@ -241,7 +241,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
         let mut sessions = Sessions::default();
         let mut routes = SessionRoutes::default();
         sessions

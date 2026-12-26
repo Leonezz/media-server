@@ -218,7 +218,7 @@ fn only_live_media_recovery_logs_sampled_rejections() {
         .with_ansi(false)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let mut dropped = FailureCount::default();
     let make = |wrap: fn(ContextError) -> ObjectFailure| {
         Arc::new(

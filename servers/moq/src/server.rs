@@ -628,7 +628,7 @@ mod datagram_tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
         let mut failures = FailureCount::default();
         for _ in 0..7 {
             sockets.send(&tx, b"abc", &mut failures).await;

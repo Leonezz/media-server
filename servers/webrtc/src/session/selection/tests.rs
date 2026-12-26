@@ -486,7 +486,7 @@ async fn only_a_second_selection_deadline_terminates_the_session_with_its_cause(
         .with_ansi(false)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     time::advance(super::SELECTION_TIMEOUT).await;
     let expired = selections.next().await;
     selections.complete(&mut session, expired).unwrap();

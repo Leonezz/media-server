@@ -115,7 +115,7 @@ fn whep_live_capture_indexes_lineage_and_redacts_secrets() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
 
     let (url, stop, center_stop, pub_task, http_task, rtc_task, center_task) = rt.block_on(async {
         let hub = ObservabilityHub::noop();
