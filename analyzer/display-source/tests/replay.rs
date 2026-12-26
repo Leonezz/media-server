@@ -672,3 +672,202 @@ fn active_mp4_parameters_follow_the_picture_without_rewriting_the_source() {
         assert!(Request::for_active_parameters(&session, ids[0]).is_some());
     }
 }
+
+#[test]
+fn the_first_hls_media_sequence_can_bind_to_an_unnumbered_init() {
+    use analyzer_inputs::{
+        Movie, MovieInventory, SessionBuilder, SessionOrigin,
+        ingest::{
+            IngestDraft,
+            mp4::{Mp4Stream, push_box},
+        },
+    };
+    // Remux the first two pictures of the changes fixtures as fragmented
+    // MP4. Like an HLS client, learn the sequence only at the first moof.
+    for bytes in [
+        include_bytes!("support/avc3-hls.mp4").as_slice(),
+        include_bytes!("support/hev1-hls.mp4").as_slice(),
+    ] {
+        let local = Inputs::from_bytes("hls.mp4", bytes.into(), None).unwrap();
+        let mut draft = IngestDraft::default();
+        let mut stream = Mp4Stream::default();
+        let mut sequence = None;
+        for packet in &local.packets {
+            let kind = local.mp4_box_type(packet.id).unwrap();
+            if kind == *b"moof" {
+                sequence = Some(7);
+            }
+            let id = push_box(&mut draft, kind, packet.byte_range.clone(), 0);
+            let mut position = local.mp4_box_position(packet.id).unwrap();
+            position.epoch = sequence;
+            stream
+                .index_box(&mut draft, &local.source, id, Some(position), &mut ())
+                .unwrap();
+        }
+        stream.finish(&mut draft);
+        let session = SessionBuilder::new(analyzer_inputs::formats::MP4, SessionOrigin::Recording)
+            .finish(local.source, draft)
+            .unwrap();
+        let mut pictures = 0;
+        for f in session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        {
+            let binding = session.sample_binding(f);
+            let config = session.frame(binding.configuration.unwrap()).unwrap();
+            assert_eq!(session.sample_binding(config).discontinuity, None);
+            assert_eq!(binding.discontinuity, Some(7));
+            let request = Request::for_active_parameters(&session, f.id).unwrap();
+            assert!(request.plan(None, &mut || false).is_some());
+            pictures += 1;
+        }
+        assert_eq!(pictures, 2);
+    }
+}
+
+// Replace one repeated VPS with a seven-byte PPS and an FD_NUT filling
+// the remaining space. Preserve every sample extent and length prefix width.
+fn with_hevc_pps(key: usize, pps: [u8; 7], select: bool) -> analyzer_core::AnalysisSession {
+    let bytes = include_bytes!("support/hev1-changes.mp4").as_slice();
+    let source = Inputs::from_bytes("hev1.mp4", bytes.into(), None).unwrap();
+    let picture = source
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::VideoKey)
+        .nth(key)
+        .unwrap();
+    let mut data = bytes.to_vec();
+    let vps = source
+        .sub_unit(picture.sub_units[1])
+        .unwrap()
+        .byte_range
+        .clone();
+    assert_eq!(data[vps.start], 0x40);
+    data[vps.start - 4..vps.start].copy_from_slice(&7u32.to_be_bytes());
+    data[vps.start..vps.start + 7].copy_from_slice(&pps);
+    data[vps.start + 7..vps.end].copy_from_slice(&[
+        0, 0, 0, 13, 0x4c, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80,
+    ]);
+    if select {
+        // Change the first IDR's slice_pic_parameter_set_id from 0 to 1,
+        // consuming two padding bits. All CABAC bytes stay identical.
+        let idr = source
+            .sub_unit(picture.sub_units[4])
+            .unwrap()
+            .byte_range
+            .start;
+        assert_eq!(&data[idr + 2..idr + 5], &[0xaf, 0x1d, 0x80]);
+        data[idr + 2..idr + 5].copy_from_slice(&[0x93, 0xc7, 0x60]);
+    }
+    Inputs::from_bytes("pps.mp4", data.into(), None).unwrap()
+}
+
+#[test]
+fn a_second_pps_in_the_same_snapshot_stops_prefetch_and_cold_replay() {
+    use analyzer_inputs::DecoderParameters;
+    // PPS 1 references SPS 0 and differs from PPS 0 only in its ID.
+    let session = with_hevc_pps(0, [0x44, 1, 0x50, 0x5c, 0xad, 8, 0x90], true);
+    let mut frames = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta));
+    let first = frames.next().unwrap();
+    let second = frames.next().unwrap();
+    assert_eq!(
+        session.sample_binding(first),
+        session.sample_binding(second)
+    );
+    assert_eq!(
+        session.parameter_revision(first.id),
+        session.parameter_revision(second.id)
+    );
+    let key = Request::for_active_parameters(&session, first.id).unwrap();
+    let delta = Request::for_active_parameters(&session, second.id).unwrap();
+    assert_ne!(key.key(), delta.key());
+    assert_eq!(key.batch(4, &mut || false).unwrap().len(), 1);
+    let old = key.plan(None, &mut || false).unwrap().position;
+    assert!(delta.plan(Some(old), &mut || false).is_none());
+    assert!(delta.plan(None, &mut || false).is_none());
+}
+
+#[test]
+fn a_pending_hevc_parameter_cannot_hide_replacement_of_the_active_pps() {
+    use analyzer_display_source::{ParameterSets, ReplayCooldown};
+    // PPS 1 references a future SPS 1. The active PPS 0 changes in the
+    // second IDR before a complete replacement hvcC can be published.
+    let session = with_hevc_pps(1, [0x44, 1, 0x48, 0x17, 0x2b, 0x42, 0x24], false);
+    let frames: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .collect();
+    assert_eq!(frames.len(), 6);
+    assert_eq!(
+        session.sample_binding(frames[1]),
+        session.sample_binding(frames[2])
+    );
+    let request = |i: usize| Request::for_active_parameters(&session, frames[i].id).unwrap();
+    let pps = |i| {
+        let r = request(i);
+        let Description::Parameters(active) = r.description() else {
+            panic!()
+        };
+        let ParameterSets::Hevc(sets) = active.sets() else {
+            panic!()
+        };
+        sets[2].clone()
+    };
+    assert_ne!(pps(1), pps(2));
+    let before = request(1);
+    let after = request(2);
+    assert_ne!(before.key(), after.key());
+    let mut cooldown = ReplayCooldown::default();
+    let now = std::time::Instant::now();
+    cooldown.failed(before.key(), now);
+    assert!(!cooldown.blocked(after.key(), now));
+    let old = before.plan(None, &mut || false).unwrap().position;
+    let replay = after.plan(Some(old), &mut || false).unwrap();
+    assert!(!replay.resume);
+    assert_eq!(replay.samples.len(), 1);
+    assert_eq!(after.batch(5, &mut || false).unwrap().len(), 2);
+}
+
+#[test]
+fn hevc_replay_declines_a_missing_vps_or_a_foreign_sample_layer() {
+    use analyzer_inputs::DecoderParameters;
+    let bytes = include_bytes!("support/hev1-changes.mp4").as_slice();
+    let original = Inputs::from_bytes("source.mp4", bytes.into(), None).unwrap();
+    let first = original
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap();
+    // Keep the hvcC intact. The first in-band SPS selects VPS 1 even
+    // though only VPS 0 has been supplied.
+    let mut data = bytes.to_vec();
+    let sps = original.sub_unit(first.sub_units[2]).unwrap();
+    assert_eq!(data[sps.byte_range.start], 0x42);
+    data[sps.byte_range.start + 2] |= 0x10;
+    let missing = Inputs::from_bytes("missing.mp4", data.into(), None).unwrap();
+    let id = missing
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap()
+        .id;
+    assert!(missing.hevc_decoder_parameters(id).unwrap().vps.is_none());
+    assert!(Request::for_active_parameters(&missing, id).is_none());
+
+    let mut data = bytes.to_vec();
+    // Change only the layer ID of the access unit delimiter.
+    let aud = original.sub_unit(first.sub_units[0]).unwrap();
+    data[aud.byte_range.start + 1] |= 1 << 3;
+    let mixed = Inputs::from_bytes("mixed.mp4", data.into(), None).unwrap();
+    assert!(!mixed.hevc_single_layer_sample(first.id));
+    assert!(
+        Request::for_active_parameters(&mixed, first.id)
+            .and_then(|r| r.plan(None, &mut || false))
+            .is_none()
+    );
+}

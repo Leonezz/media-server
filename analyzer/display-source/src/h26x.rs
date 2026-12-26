@@ -39,6 +39,7 @@ pub struct H26x420 {
 
 /// Original EBSPs in decoder order, with NAL headers but no length prefixes.
 /// A missing VPS cannot be substituted with another layer's VPS.
+#[derive(PartialEq, Eq)]
 pub enum ParameterSets {
     Avc([Bytes; 2]),
     Hevc([Bytes; 3]),
@@ -47,6 +48,7 @@ pub enum ParameterSets {
 /// One slice-selected chain from the bound configuration. The length width
 /// continues to describe the original samples, including in-band updates.
 pub struct ActiveParameters {
+    pub(super) revision: analyzer_inputs::ParameterRevision,
     pub(super) pps_id: u8,
     length_size: u8,
     sets: ParameterSets,
@@ -93,6 +95,9 @@ impl ActiveParameters {
                 let (header, _, parameters) = avc_slice(session, id)?;
                 let pps_id = header.pic_parameter_set_id;
                 let [sps, pps] = parameters.decoder_nalus(pps_id)?;
+                if sps.encoded_len().checked_add(pps.encoded_len())? > MAX_ENTRY {
+                    return None;
+                }
                 (
                     pps_id,
                     ParameterSets::Avc([sps.encode_to_bytes().ok()?, pps.encode_to_bytes().ok()?]),
@@ -125,20 +130,25 @@ impl ActiveParameters {
             _ => return None,
         };
         Some(Self {
+            revision: session.parameter_revision(id)?,
             pps_id,
             length_size,
             sets,
         })
     }
 
-    // The binding fences replacements under the same ID. A single record
-    // can also declare multiple PPS IDs and select different ones per GOP.
+    // A pending, unrelated parameter can delay publication of a new
+    // configuration. Check the exact selected chain across such a change.
     pub(super) fn covers(&self, session: &AnalysisSession, id: FrameId) -> bool {
         let selected = match self.sets {
             ParameterSets::Avc(_) => avc_slice(session, id).map(|(h, _, _)| h.pic_parameter_set_id),
             ParameterSets::Hevc(_) => hevc_pps_id(session, id),
         };
         selected == Some(self.pps_id)
+            && (session.parameter_revision(id) == Some(self.revision)
+                || Self::resolve(session, id).is_some_and(|other| {
+                    other.length_size == self.length_size && other.sets == self.sets
+                }))
     }
 }
 
