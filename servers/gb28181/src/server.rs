@@ -657,11 +657,10 @@ impl PreparedGb28181Server {
                     if let Ok(remote_ip) = remote_sdp.connection_ip.parse::<IpAddr>()
                         && let Some(entry) = media_tasks.get_mut(&call_id)
                     {
-                        let expected_ssrc = ssrc.parse::<u32>().unwrap_or(0);
                         let _ = entry.established_tx.send(Some(MediaEstablished {
                             remote_ip,
                             remote_port: remote_sdp.media_port,
-                            expected_ssrc,
+                            expected_ssrc: ssrc,
                         }));
                     }
                 }
@@ -873,7 +872,7 @@ impl PreparedGb28181Server {
             media_port,
             media_transport,
         )?;
-        let expected_ssrc = dialog.ssrc.parse::<u32>().unwrap_or(0);
+        let expected_ssrc = dialog.ssrc;
         let mut pub_req = PublishRequest::new(PublishProtocol::Gb28181, stream_id.clone());
         pub_req.attributes = auth_req.grant().attributes.clone();
         pub_req.endpoint = EndpointInfo::new(Some(dialog.call_id.clone()), Some(dev.contact_addr));
@@ -923,7 +922,7 @@ impl PreparedGb28181Server {
         Ok(LiveInviteInfo {
             call_id: dialog.call_id,
             stream_id,
-            ssrc: dialog.ssrc,
+            ssrc: format!("{:010}", dialog.ssrc),
             media_port,
             transport: media_transport,
         })
@@ -940,14 +939,14 @@ enum MediaReceiver {
 async fn run_media_receiver(
     receiver: MediaReceiver,
     expected_peer_ip: IpAddr,
-    mut expected_ssrc: u32,
+    expected_ssrc: u32,
     mut established_rx: watch::Receiver<Option<MediaEstablished>>,
     grant_expires_at: Option<tokio::time::Instant>,
     publication: stream_center::events::Publication,
     call_id: String,
     stop: CancellationToken,
 ) {
-    let mut ingest = PsIngest::new(&call_id);
+    let mut ingest = PsIngest::new(&call_id, expected_ssrc);
     let mut peer_ip_filter = expected_peer_ip;
     let grant_sleep = async {
         match grant_expires_at {
@@ -975,9 +974,7 @@ async fn run_media_receiver(
                         } else if let Some(info) = established_rx.borrow_and_update().clone() {
                             established_done = true;
                             peer_ip_filter = info.remote_ip;
-                            if info.expected_ssrc != 0 {
-                                expected_ssrc = info.expected_ssrc;
-                            }
+                            ingest.select_source(info.expected_ssrc);
                         }
                     }
                     recv = tokio::time::timeout(MEDIA_READ_IDLE_TIMEOUT, sock.recv_from(&mut buf)) => match recv {
@@ -985,7 +982,7 @@ async fn run_media_receiver(
                             if from.ip() != peer_ip_filter {
                                 continue;
                             }
-                            if !forward_rtp_packet(&buf[..len], expected_ssrc, &mut ingest, &publication).await {
+                            if !forward_rtp_packet(&buf[..len], &mut ingest, &publication).await {
                                 break;
                             }
                         }
@@ -1007,9 +1004,8 @@ async fn run_media_receiver(
                 &listener,
                 accept_deadline,
                 &mut peer_ip_filter,
-                &mut expected_ssrc,
+                &mut ingest,
                 &mut established_rx,
-                &call_id,
                 &stop,
                 &mut grant_sleep,
             )
@@ -1032,9 +1028,7 @@ async fn run_media_receiver(
                     };
                     if let Some(info) = wait {
                         peer_ip_filter = info.remote_ip;
-                        if info.expected_ssrc != 0 {
-                            expected_ssrc = info.expected_ssrc;
-                        }
+                        ingest.select_source(info.expected_ssrc);
                         if stream.peer_addr().is_ok_and(|a| a.ip() != peer_ip_filter) {
                             tracing::warn!(call_id = %call_id, expected = %peer_ip_filter, "rejected early TCP media peer after SIP 200 OK IP mismatch");
                             peer_ok = false;
@@ -1042,15 +1036,8 @@ async fn run_media_receiver(
                     }
                 }
                 if peer_ok {
-                    drive_tcp_media_stream(
-                        stream,
-                        expected_ssrc,
-                        &mut ingest,
-                        &publication,
-                        &stop,
-                        grant_sleep,
-                    )
-                    .await;
+                    drive_tcp_media_stream(stream, &mut ingest, &publication, &stop, grant_sleep)
+                        .await;
                 }
             }
         }
@@ -1068,9 +1055,7 @@ async fn run_media_receiver(
                 && info.remote_ip == peer_ip_filter
                 && info.remote_port > 0
             {
-                if info.expected_ssrc != 0 {
-                    expected_ssrc = info.expected_ssrc;
-                }
+                ingest.select_source(info.expected_ssrc);
                 let addr = SocketAddr::new(info.remote_ip, info.remote_port);
                 let connected = tokio::select! {
                     biased;
@@ -1089,15 +1074,8 @@ async fn run_media_receiver(
                     }
                 };
                 if let Some(stream) = connected {
-                    drive_tcp_media_stream(
-                        stream,
-                        expected_ssrc,
-                        &mut ingest,
-                        &publication,
-                        &stop,
-                        grant_sleep,
-                    )
-                    .await;
+                    drive_tcp_media_stream(stream, &mut ingest, &publication, &stop, grant_sleep)
+                        .await;
                 }
             }
         }
@@ -1134,17 +1112,16 @@ async fn run_media_receiver(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn accept_tcp_passive_peer(
     listener: &TcpListener,
     accept_deadline: tokio::time::Instant,
     peer_ip_filter: &mut IpAddr,
-    expected_ssrc: &mut u32,
+    ingest: &mut PsIngest<'_>,
     established_rx: &mut watch::Receiver<Option<MediaEstablished>>,
-    call_id: &str,
     stop: &CancellationToken,
     grant_sleep: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) -> Option<TcpStream> {
+    let call_id = ingest.call_id;
     let mut established_done = established_rx.borrow().is_some();
     loop {
         let got = tokio::select! {
@@ -1157,9 +1134,7 @@ async fn accept_tcp_passive_peer(
                 } else if let Some(info) = established_rx.borrow_and_update().clone() {
                     established_done = true;
                     *peer_ip_filter = info.remote_ip;
-                    if info.expected_ssrc != 0 {
-                        *expected_ssrc = info.expected_ssrc;
-                    }
+                    ingest.select_source(info.expected_ssrc);
                 }
                 continue;
             }
@@ -1179,9 +1154,7 @@ async fn accept_tcp_passive_peer(
         if let Some(info) = established_rx.borrow_and_update().clone() {
             established_done = true;
             *peer_ip_filter = info.remote_ip;
-            if info.expected_ssrc != 0 {
-                *expected_ssrc = info.expected_ssrc;
-            }
+            ingest.select_source(info.expected_ssrc);
         }
         if addr.ip() != *peer_ip_filter {
             tracing::warn!(call_id = %call_id, %addr, expected = %*peer_ip_filter, "rejected TCP media peer IP mismatch");
@@ -1194,7 +1167,6 @@ async fn accept_tcp_passive_peer(
 
 async fn drive_tcp_media_stream(
     mut stream: TcpStream,
-    expected_ssrc: u32,
     ingest: &mut PsIngest<'_>,
     publication: &stream_center::events::Publication,
     stop: &CancellationToken,
@@ -1217,7 +1189,7 @@ async fn drive_tcp_media_stream(
                     Ok(packets) => {
                         let mut keep = true;
                         for pkt in packets {
-                            if !forward_rtp_packet(&pkt, expected_ssrc, ingest, publication).await {
+                            if !forward_rtp_packet(&pkt, ingest, publication).await {
                                 keep = false;
                                 break;
                             }
@@ -1253,24 +1225,27 @@ struct PsIngest<'a> {
 }
 
 impl<'a> PsIngest<'a> {
-    fn new(call_id: &'a str) -> Self {
+    fn new(call_id: &'a str, ssrc: u32) -> Self {
         Self {
             call_id,
-            depacketizer: PsRtpDepacketizer::new(),
+            depacketizer: PsRtpDepacketizer::new(ssrc),
             failures: FailureCount::default(),
         }
     }
 
-    fn receive(&mut self, raw: &[u8], expected_ssrc: u32) -> Vec<MediaFrame> {
+    // Early media may already have populated the PS map, clocks, codec
+    // parameters or an incomplete PES. Only the same source may retain them.
+    fn select_source(&mut self, ssrc: u32) {
+        if self.depacketizer.ssrc() != ssrc {
+            self.depacketizer = PsRtpDepacketizer::new(ssrc);
+        }
+    }
+
+    fn receive(&mut self, raw: &[u8]) -> Vec<MediaFrame> {
         let mut frames = Vec::new();
         let result = RtpTrivialPacket::decode_exact(raw)
             .map_err(MpegPsAdapterError::from)
-            .and_then(|packet| {
-                if expected_ssrc != 0 && packet.header.ssrc != expected_ssrc {
-                    return Ok(());
-                }
-                self.depacketizer.push_packet(&packet, &mut frames)
-            });
+            .and_then(|packet| self.depacketizer.push_packet(&packet, &mut frames));
         if let Err(error) = result
             && let Some(count) = self.failures.record()
         {
@@ -1291,11 +1266,10 @@ impl<'a> PsIngest<'a> {
 
 async fn forward_rtp_packet(
     raw: &[u8],
-    expected_ssrc: u32,
     ingest: &mut PsIngest<'_>,
     publication: &stream_center::events::Publication,
 ) -> bool {
-    for frame in ingest.receive(raw, expected_ssrc) {
+    for frame in ingest.receive(raw) {
         if publication.send(frame).await.is_err() {
             return false;
         }
@@ -1426,15 +1400,53 @@ mod tests {
         let packet = packetizer.packetize(&records, 0).unwrap()[0]
             .encode_to_bytes()
             .unwrap();
-        let mut ingest = PsIngest::new("prefix-test");
-        assert!(ingest.receive(&packet, 41).is_empty());
+        let mut ingest = PsIngest::new("prefix-test", 41);
+        assert!(ingest.receive(&packet).is_empty());
         assert_eq!(ingest.failures.total(), 0);
-        assert!(matches!(ingest.receive(&packet, 42).as_slice(),
+        ingest.select_source(42);
+        assert!(matches!(ingest.receive(&packet).as_slice(),
             [MediaFrame::AudioConfig { .. }, MediaFrame::Audio { payload, .. }]
             if payload.as_ref() == [0x21]));
         assert_eq!(ingest.failures.total(), 1);
-        assert!(ingest.receive(&[], 42).is_empty());
+        assert!(ingest.receive(&[]).is_empty());
         assert_eq!(ingest.failures.total(), 2);
+    }
+
+    #[test]
+    fn zero_is_an_exact_source_and_only_a_change_resets_early_media() {
+        use mpegps_adapter::PsRtpPacketizer;
+        use wire_codec::WireEncode;
+
+        let pes = bytes::Bytes::from_static(&[
+            0, 0, 1, 0xc0, 0, 11, 0x80, 0, 0, 0xff, 0xf1, 0x4c, 0x80, 1, 0x1f, 0xfc, 0x21,
+        ]);
+        let packet = |ssrc, seq, data: &bytes::Bytes| {
+            let mut tx = PsRtpPacketizer::try_new(96, ssrc, seq, 1200).unwrap();
+            let mut part = tx.packetize(data, 0).unwrap().pop().unwrap();
+            part.header.marker = data.len() == pes.len();
+            part.encode_to_bytes().unwrap()
+        };
+        let mut ingest = PsIngest::new("zero-source", 0);
+        assert!(ingest.receive(&packet(42, 0, &pes)).is_empty());
+        let complete = |frames: &[MediaFrame]| {
+            matches!(
+                frames,
+                [MediaFrame::AudioConfig { .. }, MediaFrame::Audio { .. }]
+            )
+        };
+        assert!(complete(&ingest.receive(&packet(0, 0, &pes))));
+        ingest.select_source(0);
+        assert!(matches!(
+            ingest.receive(&packet(0, 1, &pes)).as_slice(),
+            [MediaFrame::Audio { .. }]
+        ));
+        assert!(ingest.receive(&packet(0, 2, &pes.slice(..7))).is_empty());
+        ingest.select_source(42);
+        assert!(ingest.receive(&packet(0, 3, &pes)).is_empty());
+        assert!(complete(&ingest.receive(&packet(42, 3, &pes))));
+        ingest.select_source(0);
+        assert!(complete(&ingest.receive(&packet(0, 0, &pes))));
+        assert_eq!(ingest.failures.total(), 0);
     }
 
     #[test]
@@ -1443,7 +1455,7 @@ mod tests {
         use wire_codec::WireEncode;
 
         let mut packetizer = PsRtpPacketizer::try_new(96, 42, 0, 1200).unwrap();
-        let mut ingest = PsIngest::new("damaged-ps");
+        let mut ingest = PsIngest::new("damaged-ps", 42);
         for bytes in [
             &[0, 0, 1, 0xe0, 0, 0][..],
             &[
@@ -1454,7 +1466,7 @@ mod tests {
             let raw = packetizer.packetize(&data, 0).unwrap()[0]
                 .encode_to_bytes()
                 .unwrap();
-            assert!(ingest.receive(&raw, 42).is_empty());
+            assert!(ingest.receive(&raw).is_empty());
             assert_eq!(ingest.failures.total(), 1);
         }
     }
@@ -1468,7 +1480,7 @@ mod tests {
         let (est_tx, mut est_rx) = watch::channel(None);
         let stop = CancellationToken::new();
         let mut peer_ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 10));
-        let mut expected_ssrc = 111u32;
+        let mut ingest = PsIngest::new("call-passive-test", 111);
         let grant_sleep = std::future::pending::<()>();
         tokio::pin!(grant_sleep);
 
@@ -1499,16 +1511,15 @@ mod tests {
             &listener,
             tokio::time::Instant::now() + Duration::from_secs(3),
             &mut peer_ip,
-            &mut expected_ssrc,
+            &mut ingest,
             &mut est_rx,
-            "call-passive-test",
             &stop,
             &mut grant_sleep,
         )
         .await
         .expect("accept must survive unauthorized peer and accept authorized peer");
         assert_eq!(peer_ip, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        assert_eq!(expected_ssrc, 222);
+        assert_eq!(ingest.depacketizer.ssrc(), 222);
         drop(stream);
         let _ = connector.await.unwrap();
     }

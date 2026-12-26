@@ -122,41 +122,50 @@ mod tests {
                     .any(|e| matches!(e, Gb28181DeviceEvent::PtzReceived(p) if *p == ptz))
             );
 
-            // INVITE -> 200 OK -> ACK -> StartMedia -> BYE
-            let (dlg, inv) = srv
-                .start_live_invite(
-                    now,
-                    &dev_id,
-                    &ch_id,
-                    "127.0.0.1",
-                    30_000,
-                    GbMediaTransport::TcpPassive,
-                )
-                .unwrap();
-            let dev_inv = dev.handle_message(inv.message).unwrap();
-            let inv_ok = match &dev_inv[0] {
-                Gb28181DeviceEvent::Send(m) => m.clone(),
-                other => panic!("expected 200 OK SDP, got {other:?}"),
-            };
-            let srv_ack_ev = srv.handle_message(now, peer, "UDP", inv_ok).unwrap();
-            let ack = match &srv_ack_ev[0] {
-                Gb28181ServerEvent::Send(o) => o.message.clone(),
-                other => panic!("expected ACK, got {other:?}"),
-            };
-            assert!(matches!(
-                srv_ack_ev[1],
-                Gb28181ServerEvent::MediaDialogEstablished { .. }
-            ));
-            let media_ev = dev.handle_message(ack).unwrap();
-            assert!(matches!(media_ev[0], Gb28181DeviceEvent::StartMedia(_)));
+            // An absent y= retains the offer. Both ends of the u32 range
+            // are explicit negotiated sources, including 0000000000.
+            for negotiated in [None, Some(0), Some(u32::MAX)] {
+                // INVITE -> 200 OK -> ACK -> StartMedia -> BYE
+                let (dlg, inv) = srv
+                    .start_live_invite(
+                        now,
+                        &dev_id,
+                        &ch_id,
+                        "127.0.0.1",
+                        30_000,
+                        GbMediaTransport::TcpPassive,
+                    )
+                    .unwrap();
+                let dev_inv = dev.handle_message(inv.message).unwrap();
+                let inv_ok = match &dev_inv[0] {
+                    Gb28181DeviceEvent::Send(m) => m.clone(),
+                    other => panic!("expected 200 OK SDP, got {other:?}"),
+                };
+                let mut answer = sip_formats::Gb28181Sdp::parse(&inv_ok.body).unwrap();
+                answer.ssrc = negotiated.map(|id| format!("{id:010}"));
+                let inv_ok = inv_ok.with_body("Application/SDP", answer.to_wire_string());
+                let srv_ack_ev = srv.handle_message(now, peer, "UDP", inv_ok).unwrap();
+                let ack = match &srv_ack_ev[0] {
+                    Gb28181ServerEvent::Send(o) => o.message.clone(),
+                    other => panic!("expected ACK, got {other:?}"),
+                };
+                let expected = negotiated.unwrap_or(dlg.ssrc);
+                assert!(matches!(
+                    srv_ack_ev[1],
+                    Gb28181ServerEvent::MediaDialogEstablished { ssrc, .. } if ssrc == expected
+                ));
+                assert_eq!(srv.dialog(&dlg.call_id).unwrap().ssrc, expected);
+                let media_ev = dev.handle_message(ack).unwrap();
+                assert!(matches!(media_ev[0], Gb28181DeviceEvent::StartMedia(_)));
 
-            let bye = srv.stop_live_bye(&dlg.call_id).unwrap();
-            let bye_ev = dev.handle_message(bye.message).unwrap();
-            assert!(
-                bye_ev
-                    .iter()
-                    .any(|e| matches!(e, Gb28181DeviceEvent::StopMedia { .. }))
-            );
+                let bye = srv.stop_live_bye(&dlg.call_id).unwrap();
+                let bye_ev = dev.handle_message(bye.message).unwrap();
+                assert!(
+                    bye_ev
+                        .iter()
+                        .any(|e| matches!(e, Gb28181DeviceEvent::StopMedia { .. }))
+                );
+            }
         }
     }
 
@@ -376,7 +385,9 @@ mod tests {
                 GbMediaTransport::TcpActive,
             )
             .unwrap();
-        assert_eq!(dlg.ssrc.len(), 10);
+        let offer = sip_formats::Gb28181Sdp::parse(&inv.message.body).unwrap();
+        assert_eq!(offer.ssrc_u32().unwrap(), Some(dlg.ssrc));
+        assert_eq!(offer.ssrc.unwrap(), format!("{:010}", dlg.ssrc));
         let spoof_bye = SipMessage::request(
             SipMethod::Bye,
             sip_formats::SipUri::parse("sip:34020000002000000001@127.0.0.1:5060").unwrap(),

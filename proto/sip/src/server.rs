@@ -98,7 +98,7 @@ pub struct ActiveInviteDialog {
     pub from_tag: String,
     pub to_tag: Option<String>,
     pub invite_cseq: u32,
-    pub ssrc: String,
+    pub ssrc: u32,
     pub media_transport: GbMediaTransport,
     pub created_at: Instant,
     pub established: bool,
@@ -147,7 +147,7 @@ pub enum Gb28181ServerEvent {
         call_id: String,
         device_id: GbDeviceId,
         channel_id: GbDeviceId,
-        ssrc: String,
+        ssrc: u32,
         remote_sdp: Gb28181Sdp,
     },
     MediaDialogClosed {
@@ -582,7 +582,7 @@ impl Gb28181ServerEngine {
             });
         }
         if let Some(remote_ssrc) = remote_sdp.ssrc_u32()? {
-            dialog.ssrc = format!("{remote_ssrc:010}");
+            dialog.ssrc = remote_ssrc;
         }
         if dialog.media_transport == GbMediaTransport::TcpActive
             && (remote_sdp.transport != GbMediaTransport::TcpPassive || remote_sdp.media_port == 0)
@@ -635,7 +635,7 @@ impl Gb28181ServerEngine {
                 call_id: dialog.call_id.clone(),
                 device_id: dialog.device_id.clone(),
                 channel_id: dialog.channel_id.clone(),
-                ssrc: dialog.ssrc.clone(),
+                ssrc: dialog.ssrc,
                 remote_sdp,
             },
         ])
@@ -832,7 +832,9 @@ impl Gb28181ServerEngine {
             from_tag,
             to_tag: None,
             invite_cseq: cseq,
-            ssrc,
+            ssrc: sdp.ssrc_u32()?.ok_or(SipProtoError::InvalidState {
+                action: "missing local SDP y= SSRC",
+            })?,
             media_transport,
             created_at: now,
             established: false,
