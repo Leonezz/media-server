@@ -363,6 +363,10 @@ pub fn project_stage_data(
                 project_frame_stage(session, fid)
             } else if let Some(pkt_id) = issue.packet_id {
                 project_stage_data(playback, session, EntityAnchor::Packet(pkt_id))
+            } else if let Some(analyzer_core::DiagnosticEvidence::Container { start, .. }) =
+                issue.evidence
+            {
+                project_stage_data(playback, session, EntityAnchor::SourceBytes(start))
             } else {
                 StageDataKind::Empty {
                     hint: t!("stage_select_issue"),

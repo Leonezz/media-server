@@ -218,6 +218,12 @@ url = "rtmp://127.0.0.1:31935/live/out"
 
 嵌入宿主通过 `AppConfig::with_media_events` 为本实例的服务生命周期、StreamCenter 和 Relay 安装同一个 [Reporter](../../media-event-dispatch/src/reporter.rs)。普通独立运行默认关闭。宿主在发现信息提交后报告就绪，撤回后报告排空，在回收结束后按结果报告停止或失败。启动未提交、进程退出或直接丢弃运行任务都不会伪造正常停服事件。
 
+通过 `AppConfig::with_state_reader` 交给宿主一次性发送端。服务就绪后，接收端取得只读的 [ServerReader](../../yam_server/src/state.rs)。启动失败时发送端关闭，接收端提前退出也不会中止启动。读取与事件注册可以独立启用。
+
+- `server()` 返回本次运行的实例 ID、启动时间、带版本的阶段和已启用的监听端口。进入排空后端口列表为空。正常回收后仍可读到终态，未提交终态就丢弃宿主时返回 `None`。实例 ID 变化时重建所有局部视图。
+- `streams` 提供[中心只读查询](01-stream-ownership.md#44-从中心读取已提交状态)。`relays` 只在装配了 Relay 服务时存在，不能创建、重启、停止或删除任务。
+- `RelayReader::jobs()` 返回带目录版本的监视器列表。预配置任务的 `admitted_at` 为零。创建、显式重启和删除推进目录版本，重复请求与自动重试不推进。删除事件带移除后的目录版本。用任务 ID 和 UUID 版本识别同名不同代次，再用 `JobMonitor::state()` 中的局部版本核对 `RelayChanged`。监视器跟随原代次，不能据其终态判断任务是否仍在目录中。
+
 [Relay 状态写入器](../../relay/src/service/status.rs) 在每次状态提交时比较阶段、尝试 ID、本地发布代次和安全错误码。发生变化时，释放 `watch` 写锁后直接投递 `RelayChanged`。样本数、重试期限及实时需求计数保留在查询快照里。绑定改变与进入传输阶段是两个独立事实。
 
 受监督的拉流和转推在向中心提交请求前，把任务版本 `job_revision` 和本次尝试 ID 写入 `relay::Session`。消费者用该版本关联 `RelayChanged.job.revision`，再按发布键和订阅 ID 配对释放事件。即使转推在等待订阅回执时被取消，短暂成立的订阅仍可归属到具体任务。只有开始连接才设置任务的 `session_id` 并增加尝试次数。直接调用 `Pull::run` 或 `Push::run` 时没有受监督任务，`job_revision` 为空。

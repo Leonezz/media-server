@@ -199,12 +199,29 @@ impl DiagnosticSeverity {
     }
 }
 
+/// A structural check over a range of source bytes with no record owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContainerProblem {
+    ValueMismatch { expected: u32, actual: u32 },
+    Truncated { required_bytes: usize },
+    Invalid,
+}
+
 /// Inputs selected by the diagnosing rule. A diagnostic on the same frame
 /// does not automatically share its evidence. Resolve record references
 /// against the snapshot carrying this issue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DiagnosticEvidence {
+    /// Half-open interval in the media source. An empty interval at EOF
+    /// means that none of the required bytes arrived.
+    Container {
+        target: InspectTarget,
+        start: usize,
+        end: usize,
+        problem: ContainerProblem,
+    },
     RecordIntegrity,
     DecodeOrder {
         previous: FrameId,

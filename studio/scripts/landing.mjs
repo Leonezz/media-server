@@ -100,7 +100,7 @@ export function landingPage(template, locale, catalog) {
                 uploadDate: '2026-12-21T19:18:24Z', inLanguage: locale.lang, duration: 'PT36S',
                 thumbnailUrl: origin + mediaDir + 'share.jpg', contentUrl: origin + mediaDir + 'promo.mp4' },
               { '@type': 'VideoObject', name: 'YAMS Analyzer — ' + testTitle, description: testDescription,
-                uploadDate: '2026-12-26', inLanguage: 'zh-Hans', duration: 'PT48S',
+                uploadDate: '2026-12-26T09:18:04Z', inLanguage: 'zh-Hans', duration: 'PT48S',
                 thumbnailUrl: origin + 'media/analyzer/three-platforms.jpg',
                 contentUrl: origin + 'media/analyzer/three-platforms.mp4',
                 caption: { '@type': 'MediaObject', inLanguage: 'en', encodingFormat: 'text/vtt',

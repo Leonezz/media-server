@@ -114,8 +114,8 @@ pub trait SessionQueries: Any + Debug + Send + Sync {
     fn related_packet(&self, _record: TransportId) -> Option<PacketId> {
         None
     }
-    fn has_backlinks(&self) -> bool {
-        false
+    fn backlink_width(&self) -> Option<usize> {
+        None
     }
     fn backlink_packet(&self, _packet: &PacketRecord) -> bool {
         false

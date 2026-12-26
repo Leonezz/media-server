@@ -336,8 +336,19 @@ while opening the complete packet under its payload fragment. The child has
 its own syntax node IDs and local offsets. Use `inspected_frame()` and
 `inspected_packet()` when an action concerns this child. A switch to media
 bytes hides transport framing without deleting captured records. Unmapped bytes
-remain selectable via `SourceBytes`. The [framing inspector](inputs/src/inspect/framing.rs)
-recognizes the FLV file header and previous-tag sizes independently of media tags.
+remain selectable via `SourceBytes`. The [FLV file grammar](../formats/flv/src/file.rs)
+supplies the header extent, tag boundaries and back-pointer checks for both
+offline indexing and HTTP-FLV. The default streaming reader commits a tag
+only after validating its pointer. The file index retains a complete tag
+even if the pointer is wrong or missing. It follows the declared tag length
+and never uses the pointer to resynchronize.
+
+Container findings carry a source range and inspection target without a
+frame or packet ID. The [lineage resolver](inputs/src/lineage.rs) can reopen
+even an empty range at EOF. A partial tag header stops indexing at the last
+known boundary. An unreadable audio or video body remains a damaged
+`Unit` on its identified track. It supplies no picture dependency to the
+doctor. File indexing publishes these findings once across progressive snapshots.
 
 [Selection](app/src/session_state/selection.rs) keeps the transport row distinct
 from its expanded tag. Going back to the row selects the row itself. Going

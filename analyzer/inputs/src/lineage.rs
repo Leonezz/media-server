@@ -283,6 +283,17 @@ impl Resolver<'_> {
                 let Some(issue) = self.diagnostics.get(diag_id.0 as usize) else {
                     return LineageStack::default();
                 };
+                if let Some(crate::DiagnosticEvidence::Container {
+                    target, start, end, ..
+                }) = issue.evidence
+                {
+                    return self.container_bytes(
+                        start..end,
+                        target,
+                        self.format.short_label().to_owned(),
+                        issue.title.clone(),
+                    );
+                }
                 if let Some(pkt_id) = issue.packet_id {
                     self.resolve_lineage(EntityAnchor::Packet(pkt_id))
                 } else if let Some(fid) = issue.frame_id {

@@ -273,7 +273,7 @@ impl Input {
                             1 + usize::from(!loc_header.is_empty()),
                         );
                     }
-                    TapTransportKind::FlvTag { .. } => 4, // PreviousTagSize
+                    TapTransportKind::FlvTag { .. } => flv_formats::file::PreviousTagSize::LEN,
                     TapTransportKind::IsobmffBox { .. } => 0,
                     _ => 0,
                 };

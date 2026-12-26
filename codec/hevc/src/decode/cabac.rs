@@ -109,10 +109,10 @@ impl Probability {
 // Give each syntax element its own fixed-sized model array, initialized and
 // addressed by its name. Shared contexts use explicit aliases below.
 macro_rules! contexts {
-    ($($name:ident : $n:literal => $values:expr;)*) => {
+    ($(#[wire($($metadata:tt)*)] $name:ident : $n:literal => $values:expr;)*) => {
         #[derive(WireSchema)]
         #[wire(id = "hevc_cabac_decision", spec = media_standards::H265_V11, semantics = "9.3")]
-        $(#[wire_transient($name)])*
+        $(#[wire_transient($name, $($metadata)*)])*
         struct Decision;
 
         #[derive(Clone, Debug, PartialEq, Eq)]
