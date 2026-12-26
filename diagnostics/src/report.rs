@@ -1,4 +1,9 @@
-use std::{error::Error, fmt, io, sync::Arc};
+use std::{
+    error::Error,
+    fmt, io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crate::{Context, ContextError, Field, Reason, Value};
 
@@ -160,22 +165,44 @@ impl fmt::Display for DiagnosticReport {
     }
 }
 
-/// A per-owner counter for a single class of recurring failures. Logging at
-/// powers of two preserves the first failure and bounds the event rate without
-/// timers or shared state. Counters live as long as the operation or session.
+/// A per-owner counter for a single class of recurring failures. Use
+/// `record` for lifetime sampling, or `record_at` for long-lived I/O loops.
+/// Neither path reads a clock, schedules a timer or shares mutable state.
 #[derive(Debug, Default)]
-pub struct FailureCount(u64);
+pub struct FailureCount {
+    total: u64,
+    // Only the windowed path needs an epoch. Derive its count from the
+    // lifetime total so rollover never discards the cumulative volume.
+    window: Option<(Instant, u64)>,
+}
 
 impl FailureCount {
-    /// Count every occurrence. Return the cumulative count when a log is due.
+    /// Sample occurrences 1, 2, 4, 8, ... for the owner's lifetime.
     #[must_use]
     pub fn record(&mut self) -> Option<u64> {
-        self.0 = self.0.saturating_add(1);
-        self.0.is_power_of_two().then_some(self.0)
+        self.total = self.total.saturating_add(1);
+        self.total.is_power_of_two().then_some(self.total)
+    }
+
+    /// Sample occurrences 1, 2, 4, 8, ... within each one-minute window,
+    /// returning the lifetime total. The first failure after an idle period
+    /// starts a new window. A stale observation cannot rewind that window.
+    #[must_use]
+    pub fn record_at(&mut self, now: Instant) -> Option<u64> {
+        const WINDOW: Duration = Duration::from_secs(60);
+        let (start, before) = self.window.get_or_insert((now, self.total));
+        if now.saturating_duration_since(*start) >= WINDOW {
+            *start = now;
+            *before = self.total;
+        }
+        self.total = self.total.saturating_add(1);
+        (self.total - *before)
+            .is_power_of_two()
+            .then_some(self.total)
     }
 
     pub fn total(&self) -> u64 {
-        self.0
+        self.total
     }
 }
 

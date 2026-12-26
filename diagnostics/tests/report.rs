@@ -335,3 +335,22 @@ fn errors_cross_threads_and_leaf_constructors_can_forward_the_caller() {
             .contains(&format!("wire.eof at {location}"))
     );
 }
+
+#[test]
+fn recurring_io_failures_restart_sampling_without_losing_the_total() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut failures = yams_diagnostics::FailureCount::default();
+    let burst: Vec<_> = (0..10).filter_map(|_| failures.record_at(start)).collect();
+    assert_eq!(burst, [1, 2, 4, 8]);
+    assert_eq!(failures.record_at(start + Duration::from_secs(59)), None);
+    let next = start + Duration::from_secs(60);
+    assert_eq!(failures.record_at(next), Some(12));
+    assert_eq!(failures.record_at(start), Some(13));
+    assert_eq!(failures.record_at(next), None);
+    assert_eq!(
+        failures.record_at(next + Duration::from_secs(600)),
+        Some(15)
+    );
+    assert_eq!(failures.total(), 15);
+}
