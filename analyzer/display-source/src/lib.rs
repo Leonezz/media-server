@@ -10,9 +10,11 @@ use analyzer_playback::MAX_ANALYSIS_RECORDS;
 use bytes::Bytes;
 
 mod description;
+mod framed;
 mod h26x;
 mod limits;
 pub use description::{Description, RequiredOutput};
+pub use framed::{FrameProfile, FrameSample, Framed420};
 pub use h26x::{H26x420, H26xProfile, prefer_native_cold_still};
 
 use limits::MAX_SAMPLE;
@@ -165,7 +167,7 @@ impl<'a> Request<'a> {
                 };
                 decode_start?
             }
-            codecs::AV1_ID | codecs::VP9_ID | codecs::PRORES_ID => {
+            codecs::AV1_ID | codecs::VP8_ID | codecs::VP9_ID | codecs::PRORES_ID => {
                 // Multiple internal actions are fine, multiple outputs are not.
                 let index = session.presentation();
                 let mut displays = index.displays_for_record(target);

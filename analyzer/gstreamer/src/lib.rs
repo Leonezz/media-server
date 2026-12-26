@@ -24,7 +24,23 @@ use yams_diagnostics::{Diagnostic, log_failure};
 use error::Failure;
 use window::Batch;
 
-type Images = HashMap<FrameId, DisplaySurface>;
+/// Each retained display has one outcome after a complete drain. A
+/// verified identity with ambiguous pixels must not trigger another batch.
+enum DisplayResult {
+    Rendered(DisplaySurface),
+    NativeFallback,
+}
+
+impl DisplayResult {
+    fn surface(self) -> Option<DisplaySurface> {
+        match self {
+            Self::Rendered(surface) => Some(surface),
+            Self::NativeFallback => None,
+        }
+    }
+}
+
+type Images = HashMap<FrameId, DisplayResult>;
 
 pub fn create() -> Box<dyn DisplayBackend> {
     Box::<Renderer>::default()
@@ -65,7 +81,7 @@ impl DisplayBackend for Renderer {
             && cache.bounds == bounds
             && let Some(hit) = cache.images.remove(&record)
         {
-            return (!cancelled()).then_some(hit);
+            return if cancelled() { None } else { hit.surface() };
         }
         self.cache = None;
         if self.cooldown.blocked(key, Instant::now()) {
@@ -74,17 +90,25 @@ impl DisplayBackend for Renderer {
         let batch = Batch::prepare(session, &request, record, cancelled)?;
         match pipeline::decode(batch, bounds, cancelled) {
             Ok(mut images) => {
-                self.cooldown.succeeded(key);
-                let target = images.remove(&record)?;
+                let target = images.remove(&record)?.surface();
                 if cancelled() {
                     return None;
                 }
-                self.cache = Some(Pictures {
-                    key,
-                    bounds,
-                    images,
-                });
-                Some(target)
+                if target.is_some()
+                    || images
+                        .values()
+                        .any(|entry| matches!(entry, DisplayResult::Rendered(_)))
+                {
+                    self.cooldown.succeeded(key);
+                }
+                if !images.is_empty() {
+                    self.cache = Some(Pictures {
+                        key,
+                        bounds,
+                        images,
+                    });
+                }
+                target
             }
             Err(Failure::Cancelled) => None,
             Err(error) => {
