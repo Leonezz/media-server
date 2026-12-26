@@ -97,23 +97,33 @@ async function checkAnalyzerPage(page) {
   await page.locator('.languages summary').click();
   await page.locator('.languages a[hreflang="en"]').click();
   await page.waitForURL(site + 'en/#analyzer');
-  const video = page.locator('#analyzer video');
+  const video = page.locator('#analyzer-film video');
+  const recording = page.locator('#analyzer-three-platforms video');
   assert.equal(await video.evaluate(v => v.readyState), 0);
+  assert.equal(await recording.evaluate(v => v.readyState), 0);
   const tabs = page.locator('#analyzer').getByRole('tab');
-  assert.equal(await tabs.count(), 6);
+  assert.equal(await tabs.count(), 7);
   await video.evaluate(v => { v.muted = true; });
-  await page.locator('.play').click();
-  await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+  await page.locator('#analyzer-film .play').click();
+  await page.waitForFunction(() => document.querySelector('#analyzer-film video').currentTime > 0);
   assert.deepEqual(await video.evaluate(v => [v.duration, v.videoWidth, v.controls]), [36, 1440, true]);
   await page.locator('#analyzer-film a[href="#analyzer-reference"]').click();
   await page.locator('#analyzer-reference').waitFor();
   assert.equal(await video.evaluate(v => v.paused), true);
-  await tabs.nth(1).focus();
+  await page.locator('#tab-reference').focus();
+  await page.keyboard.press('ArrowLeft');
+  await page.waitForURL(site + 'en/#analyzer-three-platforms');
+  await recording.evaluate(v => { v.muted = true; });
+  await page.locator('#analyzer-three-platforms .play').click();
+  await page.waitForFunction(() => document.querySelector('#analyzer-three-platforms video').currentTime > 0);
+  assert.deepEqual(await recording.evaluate(v => [v.duration, v.videoWidth, v.controls]), [48, 2560, true]);
+  await page.locator('#tab-three-platforms').focus();
   await page.keyboard.press('Home');
+  assert.equal(await recording.evaluate(v => v.paused), true);
   assert.equal(await page.locator('#analyzer figure:visible').getAttribute('id'), 'analyzer-film');
   await page.keyboard.press('ArrowLeft');
   assert.equal(await page.locator('#analyzer figure:visible').getAttribute('id'), 'analyzer-export');
-  for (const tab of (await tabs.all()).slice(1)) {
+  for (const tab of (await tabs.all()).slice(2)) {
     await tab.click();
     const id = await tab.getAttribute('aria-controls');
     const panel = page.locator('#analyzer figure:visible');
@@ -126,6 +136,7 @@ async function checkAnalyzerPage(page) {
   await page.waitForURL(site + '#analyzer-export');
   await page.locator('#analyzer-export').waitFor();
   for (const [oldURL, target] of [['analyzer/', '#analyzer'], ['analyzer/#explore', '#analyzer-reference'],
+    ['analyzer/#three-platforms', '#analyzer-three-platforms'],
     ['en/analyzer/#audio', 'en/#analyzer-audio'], ['en/analyzer/#press', 'en/#analyzer-press']]) {
     await page.goto(site + oldURL);
     await page.waitForURL(site + target);

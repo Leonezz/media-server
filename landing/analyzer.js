@@ -1,9 +1,7 @@
-{
-  // Without JavaScript, the film has native controls and both sets of
-  // screenshots and captions remain available as ordinary figures.
-  const section = document.querySelector('#analyzer');
-  const video = section.querySelector('video');
-  const play = section.querySelector('.play');
+// Without JavaScript both films keep native controls and every figure is visible.
+for (const player of document.querySelectorAll('.analyzer-player')) {
+  const video = player.querySelector('video');
+  const play = player.querySelector('.play');
   video.controls = false;
   play.hidden = false;
   play.addEventListener('click', () => {
@@ -23,15 +21,14 @@
 
 for (const list of document.querySelectorAll('.analyzer-tabs')) {
   const section = list.closest('section');
-  const video = section.querySelector('video');
   const tabs = [...list.querySelectorAll('button')];
   const panels = tabs.map(tab => document.getElementById(tab.getAttribute('aria-controls')));
 
   function selectTab(index) {
-    if (index !== 0) video?.pause();
     tabs.forEach((tab, i) => {
       tab.setAttribute('aria-selected', String(i === index));
       tab.tabIndex = i === index ? 0 : -1;
+      if (i !== index) panels[i].querySelector('video')?.pause();
       panels[i].hidden = i !== index;
     });
   }
@@ -57,7 +54,7 @@ for (const list of document.querySelectorAll('.analyzer-tabs')) {
     } else if (section.contains(target) && target.matches('.analyzer-resources details')) {
       target.open = true;
     } else {
-      video?.pause();
+      section.querySelector('figure:not([hidden]) video')?.pause();
     }
   }
 
