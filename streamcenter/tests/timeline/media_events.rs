@@ -151,9 +151,7 @@ async fn timeline_reports_changes_while_unready_and_skips_repeated_frames() {
 #[tokio::test(start_paused = true)]
 async fn non_primary_rid_changes_survive_but_rejected_frames_do_not() {
     observe(async |center, inbox| {
-        let mut request = PublishRequest::new(PublishProtocol::WebRTC, stream());
-        request.track_ids.simulcast_rids = vec!["high".into(), "low".into()];
-        let publisher = center.publish(request).await.unwrap();
+        let publisher = center.publish(simulcast()).await.unwrap();
         for (rid, width) in [
             ("high", 960),
             ("low", 320),
@@ -182,6 +180,180 @@ async fn non_primary_rid_changes_survive_but_rejected_frames_do_not() {
                 (Some(TrackRevision(1)), Some(TrackRevision(2))),
             ]
         );
+    })
+    .await;
+}
+
+fn simulcast() -> PublishRequest {
+    let mut request = PublishRequest::new(PublishProtocol::WebRTC, stream());
+    request.track_ids.simulcast_rids = vec!["high".into(), "low".into()];
+    request
+}
+
+async fn next_tracks(inbox: &mut Inbox) -> media_events::PrimaryTracks {
+    let event = timeout(Duration::from_secs(3), inbox.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let MediaEvent::TracksChanged { tracks, layers, .. } = &*event else {
+        panic!("expected track facts, got {event:?}");
+    };
+    let rid = tracks.primary_rid.as_ref().unwrap().as_str();
+    assert_eq!(tracks.video, layers[rid]);
+    tracks.clone()
+}
+
+async fn end_simulcast(publisher: stream_center::events::Publication, inbox: &mut Inbox) {
+    publisher.close().await.unwrap();
+    assert!(matches!(
+        &*inbox.try_recv().unwrap(),
+        MediaEvent::Closing { .. }
+    ));
+    assert!(matches!(
+        &*inbox.try_recv().unwrap(),
+        MediaEvent::Unpublished { .. }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_primary_uses_the_selected_rids_own_revision() {
+    observe(async |center, inbox| {
+        let publisher = center.publish(simulcast()).await.unwrap();
+        let observer = publisher.observe_tracks();
+        assert!(matches!(
+            &*inbox.try_recv().unwrap(),
+            MediaEvent::Published { .. }
+        ));
+        for (rid, width) in [("high", 960), ("low", 320), ("low", 640)] {
+            publisher
+                .send(config(width).with_video_layer(Some(rid.into())))
+                .await
+                .unwrap();
+            assert_eq!(next_tracks(inbox).await.video_key, None);
+        }
+        publisher
+            .send(video(10, 640, true).with_video_layer(Some("low".into())))
+            .await
+            .unwrap();
+        let tracks = next_tracks(inbox).await;
+        let description = center.describe(&stream()).await.unwrap();
+        assert_eq!(description.selected_layer.as_deref(), Some("low"));
+        assert_eq!(
+            tracks.primary_rid.as_ref().map(LayerId::as_str),
+            Some("low")
+        );
+        assert_eq!(observer.current().unwrap().primary_rid, tracks.primary_rid);
+        assert_eq!(
+            description.snapshot.video.revision(),
+            Some(TrackRevision(2))
+        );
+        assert_eq!(tracks.video, description.snapshot.video);
+        assert_eq!(tracks.video_key, Some(TrackRevision(2)));
+        assert_eq!(observer.current().unwrap().video_key, tracks.video_key);
+        end_simulcast(publisher, inbox).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_primary_never_inherits_the_previous_rids_keyframe() {
+    observe(async |center, inbox| {
+        let publisher = center.publish(simulcast()).await.unwrap();
+        let observer = publisher.observe_tracks();
+        assert!(matches!(
+            &*inbox.try_recv().unwrap(),
+            MediaEvent::Published { .. }
+        ));
+        for (rid, frame, ready) in [
+            ("high", config(960), None),
+            ("high", video(10, 960, true), Some(TrackRevision(1))),
+            ("low", config(320), Some(TrackRevision(1))),
+            ("high", config(160), None),
+            ("low", video(30, 320, true), Some(TrackRevision(1))),
+        ] {
+            publisher
+                .send(frame.with_video_layer(Some(rid.into())))
+                .await
+                .unwrap();
+            let tracks = next_tracks(inbox).await;
+            let description = center.describe(&stream()).await.unwrap();
+            assert_eq!(
+                tracks.primary_rid.as_ref().map(LayerId::as_str),
+                description.selected_layer.as_deref()
+            );
+            assert_eq!(tracks.video, description.snapshot.video);
+            assert_eq!(
+                tracks.video_key, ready,
+                "selected {:?}",
+                description.selected_layer
+            );
+            assert_eq!(observer.current().unwrap().video_key, ready);
+        }
+        end_simulcast(publisher, inbox).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_primary_reports_idle_expiry_and_equal_revision_switches() {
+    observe(async |center, inbox| {
+        let publisher = center.publish(simulcast()).await.unwrap();
+        let observer = publisher.observe_tracks();
+        let published = inbox.try_recv().unwrap();
+        let MediaEvent::Published { tracks, .. } = &*published else {
+            panic!("missing publication")
+        };
+        assert_eq!(
+            tracks.primary_rid.as_ref().map(LayerId::as_str),
+            Some("high")
+        );
+        for (rid, width) in [("high", 960), ("low", 320)] {
+            publisher
+                .send(config(width).with_video_layer(Some(rid.into())))
+                .await
+                .unwrap();
+            next_tracks(inbox).await;
+        }
+        for (input, expected, ready) in [
+            (Some(("low", video(10, 320, true))), "low", true),
+            // With no input, the last active layer stalls. The higher ranked
+            // configuration has never received a usable keyframe.
+            (None, "high", false),
+            (Some(("low", video(20, 320, false))), "low", true),
+            // Same codec, same revision and both ready. Only the RID changes.
+            (Some(("high", video(30, 960, true))), "high", true),
+        ] {
+            if let Some((rid, frame)) = input {
+                publisher
+                    .send(frame.with_video_layer(Some(rid.into())))
+                    .await
+                    .unwrap();
+            }
+            let tracks = next_tracks(inbox).await;
+            assert_eq!(
+                tracks.primary_rid.as_ref().map(LayerId::as_str),
+                Some(expected)
+            );
+            assert_eq!(tracks.video_key, ready.then_some(TrackRevision(1)));
+            let applied = observer.current().unwrap();
+            assert_eq!(applied.primary_rid, tracks.primary_rid);
+            assert_eq!(applied.video_key, tracks.video_key);
+            assert_eq!(
+                center
+                    .describe(&stream())
+                    .await
+                    .unwrap()
+                    .selected_layer
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        publisher
+            .send(video(40, 960, false).with_video_layer(Some("high".into())))
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        end_simulcast(publisher, inbox).await;
     })
     .await;
 }

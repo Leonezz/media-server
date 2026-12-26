@@ -7,7 +7,7 @@ use std::{
 use media_core::delivery::DeliveryError;
 use media_event_dispatch::Reporter;
 use media_events::{PrimaryTracks, SubscriptionEnd};
-use stream_types::{PublicationKey, SubscriptionId};
+use stream_types::{LayerId, PublicationKey, SubscriptionId};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
@@ -110,6 +110,7 @@ impl StreamSource {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         request: PublishRequest,
+        declared: Vec<LayerId>,
         data_receiver: mpsc::Receiver<IngressFrame>,
         data_hub: crate::events::DataChannelHub,
         signal_receiver: mpsc::Receiver<SourceCommand>,
@@ -120,10 +121,7 @@ impl StreamSource {
         reply_bytes: Arc<Semaphore>,
     ) -> Self {
         let (subscriber_control_sender, subscriber_control_receiver) = mpsc::channel(64);
-        let mut timeline = Timeline::new(TrackSnapshot::published(&request.track_ids));
-        timeline
-            .layers
-            .declare(request.track_ids.simulcast_rids.clone());
+        let timeline = Timeline::new(TrackSnapshot::published(&request.track_ids), declared);
         let media = MediaBudget::new(pools.delivery);
         Self {
             key: PublicationKey {
@@ -197,6 +195,7 @@ impl StreamSource {
                 .poll_timeout()
                 .into_iter()
                 .chain(self.feedback.deadline())
+                .chain(self.timeline.selection_deadline)
                 .chain(
                     self.subscribers
                         .values()
@@ -343,7 +342,18 @@ impl StreamSource {
         }
     }
 
+    fn report_tracks(&self) {
+        self.events.tracks_changed(
+            &self.key,
+            self.primary_tracks(),
+            &self.timeline.snapshot.layers,
+        );
+    }
+
     fn on_timer(&mut self, now: Instant) {
+        if self.timeline.expire_primary(now) {
+            self.report_tracks();
+        }
         let mut removed_ids = Vec::new();
         for (&id, handler) in &mut self.subscribers {
             match handler.data_sender.expire(now) {
@@ -377,17 +387,16 @@ impl StreamSource {
                 return Ok(());
             }
         };
-        if update.tracks_changed {
-            self.events.tracks_changed(
-                &self.key,
-                self.primary_tracks(),
-                &self.timeline.snapshot.layers,
-            );
+        if self.timeline.commit(update, now) {
+            self.report_tracks();
         }
         if frame.is_video_key_frame() {
             self.feedback.received(frame.video_layer());
         }
-        if update.primary {
+        if frame
+            .video_layer()
+            .is_none_or(|rid| Some(rid) == self.timeline.primary_rid())
+        {
             self.obs.on_frame_arrived(&frame, now);
         }
         let ingest_q_len = self.data_receiver.len();
@@ -423,7 +432,6 @@ impl StreamSource {
                 &self.key.stream_id,
                 &frame,
                 &self.timeline,
-                &update,
                 now,
                 &mut pending_pli_layers,
             ) {

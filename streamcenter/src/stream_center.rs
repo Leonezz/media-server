@@ -402,14 +402,13 @@ impl StreamCenter {
             let _ = result_sender.send(Err(StreamCenterError::DuplicateStream(stream_id)));
             return;
         }
-        if let Some(rid) = request
-            .track_ids
-            .simulcast_rids
-            .iter()
-            .find(|rid| LayerId::validate(rid).is_err())
-        {
-            let _ = result_sender.send(Err(StreamCenterError::InvalidLayer(rid.clone())));
-            return;
+        let mut declared = Vec::with_capacity(request.track_ids.simulcast_rids.len());
+        for rid in &request.track_ids.simulcast_rids {
+            let Ok(id) = rid.parse::<LayerId>() else {
+                let _ = result_sender.send(Err(StreamCenterError::InvalidLayer(rid.clone())));
+                return;
+            };
+            declared.push(id);
         }
         let Ok(quota) = acquire(&self.publications) else {
             let _ = result_sender.send(Err(StreamCenterError::Busy));
@@ -430,6 +429,7 @@ impl StreamCenter {
         let publisher = (&request.protocol).into();
         let mut source = StreamSource::new(
             request,
+            declared,
             frame_receiver,
             data_hub.clone(),
             signal_receiver,

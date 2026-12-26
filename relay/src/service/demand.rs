@@ -308,7 +308,7 @@ impl Route {
                             {
                                 tokio::select! {
                                     _ = sleep_until(at) => {}
-                                    _ = observer.wait_for(|current| current != ready) => {}
+                                    _ = observer.wait_for(|current| current != &ready) => {}
                                     changed = status.changed() => changed.map_err(|_| DemandError::Closed)?,
                                 }
                                 continue;
