@@ -467,6 +467,27 @@ fn outer_ps_never_overrides_eld_and_unmapped_layouts_cannot_guess_headers() {
 }
 
 #[test]
+fn unsupported_framing_precedes_inner_eld_synthesis_limits() {
+    use crate::raw_data_block::{AacCoreConfig, AacCoreConfigError};
+    // Outer PS, 24-kHz mono ELD, 48-kHz extension, one internal SBR header.
+    let asc = AudioSpecificConfig::parse(&[0xeb, 0x09, 0xfc, 0x70, 0x80, 0, 0, 0]).unwrap();
+    assert!(eld(&asc).ld_sbr.is_some());
+    assert_eq!(
+        AacCoreConfig::try_from(&asc),
+        Err(AacCoreConfigError::Profile)
+    );
+
+    for bytes in [SBR, SURROUND] {
+        let mut protected = AudioSpecificConfig::parse(bytes).unwrap();
+        protected.ep_config.as_mut().unwrap().ep_config = 1;
+        assert_eq!(
+            AacCoreConfig::try_from(&protected),
+            Err(AacCoreConfigError::ErrorProtection)
+        );
+    }
+}
+
+#[test]
 fn other_extensions_block_synthesis_even_with_an_sbr_header() {
     use crate::raw_data_block::{AacCoreConfig, AacCoreConfigError};
     let downscale = AudioSpecificConfig::parse(&[0xf8, 0xe6, 0x40, 0x31, 0x60, 0]).unwrap();
