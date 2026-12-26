@@ -151,7 +151,7 @@ impl TurnServer {
                     let (n,peer)=match received{
                         Ok(pair)=>pair,
                         Err(err) if is_transient_udp_recv_error(&err)=>{
-                            if let Some(count) = recv_failures.record() {
+                            if let Some(count) = recv_failures.record_at(Instant::now()) {
                                 log_failure!(WARN, "turn.udp.recv", &err,
                                     err.diagnostic_or("io.failure"),
                                     "transient TURN UDP recv error ignored", count = count);
@@ -170,7 +170,7 @@ impl TurnServer {
                         UdpDispatchDecision::RemovedClosed|UdpDispatchDecision::NeedsNewSession=>{}
                     }
                     if tasks.len() >= 256 || peers.values().filter(|p| p.ip() == peer.ip()).count() >= 16 {
-                        if let Some(count) = overload.record() {
+                        if let Some(count) = overload.record_at(Instant::now()) {
                             tracing::warn!(operation = "turn.admission", code = "turn.capacity", count,
                                 sessions = tasks.len(), "TURN session limit reached");
                         }
@@ -205,7 +205,7 @@ impl TurnServer {
                             let mut dropped = FailureCount::default();
                             while let Some(message) = out_rx.recv().await {
                                 if let Err(error) = send_udp_reply(&socket, peer, message).await
-                                    && let Some(count) = dropped.record()
+                                    && let Some(count) = dropped.record_at(Instant::now())
                                 {
                                     log_failure!(WARN, "turn.udp.write", &error, error.diagnostic_or("turn.udp"),
                                         "TURN datagram dropped", count = count);
@@ -338,7 +338,7 @@ impl TurnServer {
                     let (n, peer) = match received {
                         Ok(pair) => pair,
                         Err(err) if is_transient_udp_recv_error(&err) => {
-                            if let Some(count) = recv_failures.record() {
+                            if let Some(count) = recv_failures.record_at(Instant::now()) {
                                 log_failure!(WARN, "turn.dtls.recv", &err,
                                     err.diagnostic_or("io.failure"),
                                     "transient TURNS UDP recv error ignored", count = count);
@@ -379,7 +379,7 @@ impl TurnServer {
                             match resolver.current_dtls_certificate() {
                                 Ok(c) => c,
                                 Err(err) => {
-                                    if let Some(count) = dtls_failures.record() {
+                                    if let Some(count) = dtls_failures.record_at(Instant::now()) {
                                         log_failure!(DEBUG, "turn.dtls.cert", &err,
                                             err.diagnostic_or("dtls.config"),
                                             "TURNS DTLS certificate unavailable", count = count);
@@ -408,7 +408,7 @@ impl TurnServer {
                     let out = match slot.dtls.handle_packet(now, &recv_buf[..n]) {
                         Ok(out) => out,
                         Err(err) => {
-                            if let Some(count) = dtls_failures.record() {
+                            if let Some(count) = dtls_failures.record_at(Instant::now()) {
                                 log_failure!(DEBUG, "turn.dtls.packet", &err,
                                     err.diagnostic_or("dtls.packet"),
                                     "TURNS DTLS packet rejected",
@@ -591,7 +591,7 @@ impl TurnServer {
                                 let count = tls_failures
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .record();
+                                    .record_at(Instant::now());
                                 if let Some(count) = count {
                                     log_failure!(
                                         DEBUG,
@@ -651,7 +651,7 @@ fn init_dtls_session(
     match ServerDtlsSession::new(cert, now) {
         Ok(session) => Some(session),
         Err(err) => {
-            if let Some(count) = failures.record() {
+            if let Some(count) = failures.record_at(now) {
                 log_failure!(
                     WARN,
                     "turn.dtls.init",
@@ -690,7 +690,7 @@ fn observe_udp_exit(
     match done {
         Ok((id, result)) => {
             if let Err(error) = result
-                && let Some(count) = failed.record()
+                && let Some(count) = failed.record_at(Instant::now())
             {
                 log_failure!(
                     WARN,

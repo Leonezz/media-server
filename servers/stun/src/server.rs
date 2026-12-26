@@ -1,7 +1,11 @@
 //! Thin single-loop Tokio driver for standalone RFC 8489 STUN Server (UDP & TCP)
 //! backed by Sans-I/O [`StunServerEngine`], [`SharedStunProvider`], and [`StunServerObs`].
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 use futures::{SinkExt, StreamExt};
@@ -122,7 +126,7 @@ impl STUNServer {
                                 Ok(StunDatagramAction::Reply{bytes,error})=>{
                                     match socket.send_to(&bytes, peer).await {
                                         Ok(n) => obs.on_reply(n, error),
-                                        Err(cause) => if let Some(count) = send_failures.record() {
+                                        Err(cause) => if let Some(count) = send_failures.record_at(Instant::now()) {
                                             log_failure!(WARN, "stun.udp.reply", &cause,
                                                 cause.diagnostic_or("io.failure"),
                                                 "STUN reply dropped", count = count, bytes = bytes.len());
@@ -143,7 +147,7 @@ impl STUNServer {
                     let (n,peer)=match recv{
                         Ok(v)=>v,
                         Err(e) if is_transient_udp_recv_error(&e)=>{
-                            if let Some(count) = recv_failures.record() {
+                            if let Some(count) = recv_failures.record_at(Instant::now()) {
                                 log_failure!(WARN, "stun.udp.recv", &e,
                                     e.diagnostic_or("io.failure"),
                                     "transient STUN UDP recv error ignored", count = count);
@@ -186,7 +190,6 @@ impl STUNServer {
         stop: CancellationToken,
     ) -> STUNSessionResult<()> {
         use std::collections::HashMap;
-        use std::time::Instant;
 
         const MAX_DTLS_HANDSHAKES: usize = 64;
         const MAX_DTLS_HANDSHAKES_PER_IP: usize = 8;
@@ -232,7 +235,7 @@ impl STUNServer {
                                             for pkt in out_pkts {
                                                 if let Err(cause) = socket.send_to(&pkt, peer).await {
                                                     sent_ok = false;
-                                                    if let Some(count) = send_failures.record() {
+                                                    if let Some(count) = send_failures.record_at(Instant::now()) {
                                                         log_failure!(WARN, "stun.dtls.reply", &cause,
                                                             cause.diagnostic_or("io.failure"),
                                                             "STUNS DTLS reply dropped", count = count);
@@ -243,7 +246,7 @@ impl STUNServer {
                                                 obs.on_reply(bytes.len(), error);
                                             }
                                         }
-                                        Err(err) => if let Some(count) = dtls_failures.record() {
+                                        Err(err) => if let Some(count) = dtls_failures.record_at(Instant::now()) {
                                             log_failure!(DEBUG, "stun.dtls.encrypt", &err,
                                                 err.diagnostic_or("dtls.write"),
                                                 "STUNS DTLS encrypt failed", count = count);
@@ -301,7 +304,7 @@ impl STUNServer {
                     let (n, peer) = match recv {
                         Ok(v) => v,
                         Err(e) if is_transient_udp_recv_error(&e) => {
-                            if let Some(count) = recv_failures.record() {
+                            if let Some(count) = recv_failures.record_at(Instant::now()) {
                                 log_failure!(WARN, "stun.dtls.recv", &e,
                                     e.diagnostic_or("io.failure"),
                                     "transient STUNS UDP recv error ignored", count = count);
@@ -355,7 +358,7 @@ impl STUNServer {
                             match resolver.current_dtls_certificate() {
                                 Ok(c) => c,
                                 Err(err) => {
-                                    if let Some(count) = dtls_failures.record() {
+                                    if let Some(count) = dtls_failures.record_at(Instant::now()) {
                                         log_failure!(DEBUG, "stun.dtls.cert", &err,
                                             err.diagnostic_or("dtls.config"),
                                             "STUNS DTLS certificate unavailable", count = count);
@@ -371,7 +374,7 @@ impl STUNServer {
                         let session = match ServerDtlsSession::new(cert, now) {
                             Ok(s) => s,
                             Err(err) => {
-                                if let Some(count) = dtls_failures.record() {
+                                if let Some(count) = dtls_failures.record_at(Instant::now()) {
                                     log_failure!(DEBUG, "stun.dtls.init", &err,
                                         err.diagnostic_or("dtls.config"),
                                         "STUNS DTLS init failed", count = count);
@@ -416,7 +419,7 @@ impl STUNServer {
                             }
                             for pkt in out.packets_to_send {
                                 if let Err(cause) = socket.send_to(&pkt, peer).await
-                                    && let Some(count) = send_failures.record()
+                                    && let Some(count) = send_failures.record_at(Instant::now())
                                 {
                                     log_failure!(WARN, "stun.dtls.send", &cause,
                                         cause.diagnostic_or("io.failure"),
@@ -440,7 +443,7 @@ impl STUNServer {
                             }
                         }
                         Err(err) => {
-                            if let Some(count) = dtls_failures.record() {
+                            if let Some(count) = dtls_failures.record_at(Instant::now()) {
                                 log_failure!(DEBUG, "stun.dtls.packet", &err,
                                     err.diagnostic_or("dtls.packet"),
                                     "STUNS DTLS handshake/record rejected",
@@ -506,7 +509,7 @@ impl STUNServer {
                             let count = tls_failures
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .record();
+                                .record_at(Instant::now());
                             if let Some(count) = count {
                                 log_failure!(DEBUG, "stuns.handshake", &error,
                                     error.diagnostic_or("tls.handshake"),

@@ -147,7 +147,7 @@ impl SessionRoute {
         match self.events.try_send(input) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
-                if let Some(count) = self.dropped.record() {
+                if let Some(count) = self.dropped.record_at(Instant::now()) {
                     tracing::warn!(
                         operation = "h3.route",
                         code = "h3.event_queue_full",
@@ -390,7 +390,7 @@ impl PreparedHttp3Server {
                     let (n, src_addr) = match recv {
                         Ok(pair) => pair,
                         Err(err) if is_transient_udp_recv_error(&err) => {
-                            if let Some(count) = recv_failures.record() {
+                            if let Some(count) = recv_failures.record_at(Instant::now()) {
                                 log_failure!(
                                     WARN,
                                     "h3.udp.recv",
@@ -428,7 +428,7 @@ impl PreparedHttp3Server {
                         DatagramEvent::NewConnection(incoming) => {
                             if tasks.len() >= MAX_H3_SESSIONS {
                                 resp_buf.clear();
-                                if let Some(count) = refused.record() {
+                                if let Some(count) = refused.record_at(now) {
                                     tracing::warn!(
                                         operation = "h3.accept",
                                         code = "h3.session_limit",
