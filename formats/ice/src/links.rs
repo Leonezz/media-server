@@ -5,32 +5,37 @@ use wire_codec::{StructSchema, TextCursor, TextInspect, WireCodecError, WireSche
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name="ice_link_header",spec=media_standards::RFC8288,syntax="3")]
-#[wire_transient(comma)]
-#[wire_transient(padding)]
+#[wire_transient(comma, doc = "Comma separating link values.")]
+#[wire_transient(padding, doc = "Optional surrounding whitespace.")]
 #[wire_opaque(ignored, doc = "Invalid or empty link member ignored by the caller.")]
 pub struct IceLinkHeader {
+    /// Link values in field order.
     pub links: Vec<Link>,
 }
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name="link",spec=media_standards::RFC8288,syntax="3.1")]
-#[wire_scope(target)]
-#[wire_transient(open)]
-#[wire_transient(close)]
-#[wire_transient(semicolon)]
-#[wire_transient(padding)]
+#[wire_scope(target, doc = "Link target delimited by angle brackets.")]
+#[wire_transient(open, doc = "Opening angle bracket.")]
+#[wire_transient(close, doc = "Closing angle bracket.")]
+#[wire_transient(semicolon, doc = "Semicolon introducing a target attribute.")]
+#[wire_transient(padding, doc = "Optional surrounding whitespace.")]
 #[wire_opaque(prefix, doc = "Unrecognized input before the link target.")]
 pub struct Link {
+    /// URI reference of the link target.
     pub uri: String,
+    /// Target attributes in source order.
     pub params: Vec<LinkParameter>,
 }
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name="link_parameter",spec=media_standards::RFC8288,syntax="3.4")]
-#[wire_transient(padding)]
-#[wire_transient(equals)]
+#[wire_transient(padding, doc = "Optional surrounding whitespace.")]
+#[wire_transient(equals, doc = "Equals sign before an attribute value.")]
 pub struct LinkParameter {
+    /// Attribute name.
     pub name: String,
+    /// Token or quoted string assigned to the attribute.
     pub value: String,
 }
 

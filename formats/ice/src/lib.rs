@@ -121,12 +121,16 @@ pub enum IceWireTransport {
 #[wire(name = "ice_server", spec = media_standards::RFC9725, syntax = "4.6")]
 #[wire_transient(padding, doc = "Surrounding whitespace.")]
 pub struct IceServerConfig {
+    /// URI of a STUN or TURN server.
     pub url: String,
     #[serde(default)]
+    /// User name for TURN authentication.
     pub username: Option<String>,
     #[serde(default)]
+    /// Credential presented to the relay.
     pub credential: Option<String>,
     #[serde(default)]
+    /// Kind of TURN credential, such as password.
     pub credential_type: Option<String>,
 }
 

@@ -125,18 +125,27 @@ fn invalid(reason: &'static str) -> SipFormatError {
 /// octets also preserves unused arguments when a received word is relayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name="gb_ptz_command", spec=media_standards::GB_T_28181_2022,syntax="Table A.3")]
-#[wire_transient(sync, hex)]
-#[wire_scope(version_byte)]
+#[wire_transient(sync, hex, doc = "Fixed PTZ synchronization byte 0xA5.")]
+#[wire_scope(version_byte, doc = "Protocol version and its check nibble.")]
 #[wire_transient(version, doc = "The supported version is always zero.")]
 #[wire_transient(version_check, doc = "Check nibble of the fixed sync and version.")]
-#[wire_scope(data_three)]
+#[wire_scope(
+    data_three,
+    doc = "Zoom speed and high address bits in the last data octet."
+)]
 #[wire_transient(checksum, hex, doc = "Modulo 256 sum of the first seven bytes.")]
 pub struct GbPtzCommand {
+    /// Low eight bits of the addressed device number.
     address_low: u8,
+    /// Direction, lens or auxiliary operation code.
     command: CommandCode,
+    /// First operation argument, including horizontal speed for a pan.
     data_one: u8,
+    /// Second operation argument, including vertical speed for a tilt.
     data_two: u8,
+    /// Four-bit lens zoom speed.
     zoom_speed: u8,
+    /// High four bits of the device address.
     address_high: u8,
 }
 

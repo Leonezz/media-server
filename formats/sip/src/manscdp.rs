@@ -249,18 +249,31 @@ impl ManscdpMessage {
 #[derive(Default, WireSchema)]
 #[wire(name="manscdp_fields",spec=media_standards::GB_T_28181_2022, syntax="Annex A.2")]
 struct ManscdpScratch {
+    /// Command name qualified by the root element.
     cmd_type: String,
+    /// Serial number correlating a request and its response.
     sn: Option<u32>,
+    /// Device or channel addressed by the command.
     device_id: String,
+    /// Current device status in a keepalive notification.
     status: String,
+    /// Total number of matching catalog entries across all pages.
     sum_num: usize,
+    /// Catalog entries carried by this response.
     items: Vec<CatalogItem>,
+    /// Device manufacturer.
     manufacturer: String,
+    /// Device model designation.
     model: String,
+    /// Device firmware version.
     firmware: String,
+    /// Reported result of the operation.
     result: String,
+    /// Hexadecimal encoding of the eight-byte PTZ command.
     ptz_cmd: Option<SipFormatResult<GbPtzCommand>>,
+    /// Source device of the audio broadcast.
     source_id: String,
+    /// Destination device of the audio broadcast.
     target_id: String,
 }
 

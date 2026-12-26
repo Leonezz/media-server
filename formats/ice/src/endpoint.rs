@@ -58,27 +58,34 @@ pub(super) fn scheme(url: &str) -> Option<Scheme> {
 
 #[derive(WireSchema)]
 #[wire(name = "ice_endpoint", spec = media_standards::RFC7065, syntax = "3.1")]
-#[wire_transient(scheme_separator)]
-#[wire_transient(user_separator)]
-#[wire_transient(credential_separator)]
-#[wire_transient(authority_prefix)]
-#[wire_transient(padding)]
-#[wire_transient(open_bracket)]
-#[wire_transient(close_bracket)]
-#[wire_transient(port_separator)]
-#[wire_transient(query_start)]
-#[wire_transient(separator)]
-#[wire_scope(parameter)]
-#[wire_transient(transport_key)]
-#[wire_transient(equals)]
+#[wire_transient(scheme_separator, doc = "Colon terminating the URI scheme.")]
+#[wire_transient(user_separator, doc = "At sign terminating compact user information.")]
+#[wire_transient(
+    credential_separator,
+    doc = "Colon separating the user name and credential."
+)]
+#[wire_transient(authority_prefix, doc = "Optional double slash preceding the host.")]
+#[wire_transient(padding, doc = "Optional surrounding whitespace.")]
+#[wire_transient(open_bracket, doc = "Opening bracket around an IPv6 literal.")]
+#[wire_transient(close_bracket, doc = "Closing bracket around an IPv6 literal.")]
+#[wire_transient(port_separator, doc = "Colon preceding an explicit service port.")]
+#[wire_transient(query_start, doc = "Question mark introducing the query.")]
+#[wire_transient(separator, doc = "Ampersand separating query parameters.")]
+#[wire_scope(parameter, doc = "One query parameter.")]
+#[wire_transient(transport_key, doc = "Literal name of the transport parameter.")]
+#[wire_transient(equals, doc = "Equals sign between parameter name and value.")]
 #[wire_opaque(
     extension,
     doc = "Unrecognized URI query parameter, retained in the original URL."
 )]
 pub(super) struct Endpoint<'a> {
+    /// STUN or TURN service and its secure variant.
     scheme: Scheme,
+    /// Host name or IP address of the server.
     pub(super) host: &'a str,
+    /// Service port number.
     pub(super) port: u16,
+    /// Transport used to reach the ICE server.
     pub(super) transport: IceWireTransport,
 }
 

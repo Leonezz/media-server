@@ -25,7 +25,9 @@ pub enum SrtStreamMode {
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "srt_stream_extension", spec = media_standards::SRT_DRAFT_01)]
 pub struct SrtStreamExtension {
+    /// Name of the additional access-control parameter.
     key: String,
+    /// Value associated with this parameter.
     value: String,
 }
 
@@ -48,11 +50,17 @@ impl SrtStreamExtension {
 #[wire_transient(comma, doc = "Parameter delimiter.")]
 #[wire_transient(stream, doc = "Only the literal stream resource type is supported.")]
 pub struct SrtStreamId {
+    /// Name of the resource to publish or request.
     pub resource: String,
+    /// Requested access mode for the resource.
     pub mode: SrtStreamMode,
+    /// User name for access to the resource.
     pub username: Option<String>,
+    /// Session identifier assigned by the application.
     pub session_id: Option<String>,
+    /// Virtual host for the requested resource.
     pub host: Option<String>,
+    /// Additional parameters in source order.
     pub extensions: Vec<SrtStreamExtension>,
 }
 

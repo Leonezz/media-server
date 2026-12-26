@@ -22,7 +22,7 @@ pub enum RawParamValue {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "moq_key_value_pair")]
+#[wire(name = "moq_key_value_pair", spec = media_standards::MOQT_23, syntax = "8.3")]
 #[wire_scope(entry, doc = "One ordered key and its parity-dependent value.")]
 #[wire_transient(count, doc = "Number of parameters, present only for counted lists.")]
 #[wire_transient(
@@ -30,7 +30,7 @@ pub enum RawParamValue {
     unit = "bytes",
     doc = "Byte length of the complete properties block."
 )]
-#[wire_scope(properties)]
+#[wire_scope(properties, doc = "Ordered properties associated with one object.")]
 #[wire_transient(
     length,
     unit = "bytes",
@@ -43,6 +43,7 @@ pub enum RawParamValue {
 pub struct RawKeyValuePair {
     /// Encoded key delta, or an absolute type in a FETCH extension.
     pub key: u64,
+    /// Integer for an even absolute key, length-prefixed octets for an odd key.
     pub value: RawParamValue,
 }
 
