@@ -896,6 +896,8 @@ async fn https_h1_h2_and_http3_live_delivery() {
         rtsps: Default::default(),
         webrtc_udp: Default::default(),
         moq: Default::default(),
+        srt: Default::default(),
+        rist: Default::default(),
         monitoring: None,
     };
     let http_srv =
