@@ -16,10 +16,11 @@ use crate::errors::VideoIssue;
 pub(super) fn check(
     session: &AnalysisSession,
     frame: &MediaFrame,
+    input: &HevcAccessUnit<'_>,
     image: &Image,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Option<PictureHashCheck>, VideoIssue> {
-    match compare(session, frame, image, cancelled) {
+    match compare(session, frame, input, image, cancelled) {
         Ok(check) => Ok(check),
         Err(VideoIssue::Cancelled) => Err(VideoIssue::Cancelled),
         Err(issue) => {
@@ -38,11 +39,11 @@ pub(super) fn check(
 fn compare(
     session: &AnalysisSession,
     frame: &MediaFrame,
+    input: &HevcAccessUnit<'_>,
     image: &Image,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Option<PictureHashCheck>, VideoIssue> {
-    let input = HevcAccessUnit::read(session, frame.id)?;
-    let Some((declaration, unit)) = declaration(session, frame, &input, cancelled)? else {
+    let Some((declaration, unit)) = declaration(session, frame, input, cancelled)? else {
         return Ok(None);
     };
     let expected = match declaration {
@@ -130,15 +131,16 @@ fn header(entry: IndexedNal<'_>, suffix: IndexedNal<'_>) -> Result<HevcNaluHeade
 }
 
 fn bind(
-    last: Option<IndexedNal<'_>>,
+    last: Option<(usize, IndexedNal<'_>)>,
+    ordinal: usize,
     entry: IndexedNal<'_>,
     suffix: HevcNaluHeader,
 ) -> Result<(), VideoIssue> {
-    let last = last
+    let (slice_ordinal, last) = last
         .ok_or(BindingError::MissingSlice)
         .ctx(VideoIssue::HevcHash, |e| context(entry, e))?;
     let at_slice = |e: &BindingError| context(entry, e).field("slice_id", last.unit.id.0);
-    if last.position().end > entry.position().start {
+    if ordinal <= slice_ordinal || last.position().end > entry.position().start {
         return Err(BindingError::Order {
             slice_end: last.position().end,
             suffix_start: entry.position().start,
@@ -179,17 +181,22 @@ fn declaration<'a>(
         .picture_references(frame.id)
         .and_then(|p| p.slices.last())
         .map(|s| s.sub_unit_id);
-    let mut last = None;
-    for entry in input.ordered() {
+    // Locate the final VCL independently of the suffix. A premature hash
+    // must report both units, even when the last slice has yet to arrive
+    // in the scan. The scan below diagnoses missing units in source order.
+    let last = last_id.and_then(|id| {
+        input.ordered().enumerate().find_map(|(ordinal, entry)| {
+            let entry = entry.ok()?;
+            (entry.unit.id == id).then_some((ordinal, entry))
+        })
+    });
+    for (ordinal, entry) in input.ordered().enumerate() {
         let entry = entry
             .map_err(|error| BindingError::MissingUnit(error.0))
             .ctx(VideoIssue::HevcSuffix, |e| {
                 frame!("hevc.unit", frame_id = frame.id.0).with_reason(e.diagnostic())
             })?;
         let unit = entry.unit;
-        if Some(unit.id) == last_id {
-            last = Some(entry);
-        }
         if unit.kind != suffix {
             continue;
         }
@@ -224,7 +231,7 @@ fn declaration<'a>(
         if !result.ctx(issue, |e| context(entry, e))? {
             continue;
         }
-        bind(last, entry, header)?;
+        bind(last, ordinal, entry, header)?;
         // A duplicate or an ignored reserved method cannot take ownership
         // of a previously accepted declaration.
         if before != messages.declaration() {

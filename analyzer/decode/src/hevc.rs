@@ -43,6 +43,19 @@ fn required_anchor(picture: &PictureReferences, id: FrameId) -> Result<FrameId, 
     })
 }
 
+// A non-output picture can still be needed for replay or syntax inspection.
+// Reject only direct display requests, before touching the warm cursor.
+fn required_output_anchor(picture: &PictureReferences, id: FrameId) -> Result<FrameId, FrameError> {
+    let anchor = required_anchor(picture, id)?;
+    if picture.output_suppressed() {
+        return Err(
+            VideoIssue::Invalid("HEVC picture is marked for reference use only")
+                .at(id, "hevc.output"),
+        );
+    }
+    Ok(anchor)
+}
+
 /// A continuous decoder would reconstruct the remaining RASLs, whereas a
 /// restart at the target CRA skips them. Do not let a damaged leading picture
 /// become an extra prerequisite just because the previous GOP is cached.
@@ -102,7 +115,7 @@ impl crate::video::PictureDecoder for HevcDecoder {
             }
             .at(target.id, "hevc.index")
         })?;
-        let anchor = required_anchor(picture, target.id)?;
+        let anchor = required_output_anchor(picture, target.id)?;
         if self
             .replay
             .as_deref()
@@ -134,7 +147,7 @@ impl crate::video::PictureDecoder for HevcDecoder {
                 let decoded = decoder.push(session, frame, request, stop)?;
                 if frame.id == target.id {
                     let picture = decoded.ok_or("No HEVC picture for the requested frame")?;
-                    if !picture.output {
+                    if !picture.decoded.output {
                         return Err("HEVC picture is marked for reference use only".into());
                     }
                     result = Some(preview(session, frame, picture, purpose, stop)?);
