@@ -23,7 +23,7 @@ fn event_logs_follow_coalescing_rate_and_storage_decisions() {
         .with_ansi(false)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let mut config = ObservabilityConfig::default();
     config.events.coalesce_window_ms = 60_000;
     let hub = ObservabilityHub::new(config);

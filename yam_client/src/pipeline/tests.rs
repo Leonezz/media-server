@@ -118,7 +118,7 @@ async fn capture_flush_failure_is_reported_once_and_never_masks_the_source_error
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("PRIVATE.jsonl");
     std::fs::write(&path, b"old").unwrap();
@@ -761,7 +761,7 @@ async fn cleanup_timeout_should_not_hide_first_failure() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let cancel = CancellationToken::new();
     let (src_tx, src_rx) = mpsc::channel(1);
     drop(src_tx);

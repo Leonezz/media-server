@@ -3,7 +3,7 @@
 //! view, and each intersection retains its wire address for inspection.
 use std::ops::Range;
 
-use analyzer_core::{FrameId, FrameKind, MediaFrame, SubUnitKind, WirePart};
+use analyzer_core::{FrameId, FrameKind, MediaFrame, WirePart};
 use rust_i18n::t;
 
 use crate::{
@@ -41,9 +41,9 @@ pub enum RecordPartKind {
     ScriptData,
     Payload,
     Stored,
-    NaluLength,
+    PayloadLength,
     Nalu,
-    TruncatedNalu,
+    TruncatedPayload,
     Obu,
     Configuration,
     StartCode,
@@ -220,14 +220,22 @@ impl SessionState {
         // Configuration arrays and damaged samples can have a length field
         // with no indexed NAL body. Preserve any such fields from the trace.
         let trace_lengths = f.kind == FrameKind::Config || f.is_corrupted;
-        if (self.session.format.layout() == analyzer_core::RecordLayout::Tags || trace_lengths)
+        let header = self
+            .session
+            .format
+            .profile
+            .record_syntax
+            .and_then(|grammar| grammar.header)
+            .map(|spec| spec.descriptor().key);
+        if (header.is_some() || trace_lengths)
             && let (Some(view), Some(p)) = (view, projection.as_ref())
         {
             for node in &view.tree.nodes {
-                if node.span.effective_bits == 0
-                    || !(node.name() == "tag_header"
-                        || trace_lengths && node.name() == "nalu_length")
-                {
+                let is_header = header == Some(node.desc.key);
+                let is_length = trace_lengths
+                    && node.desc.semantics.quantity
+                        == Some(wire_codec::FieldQuantity::PayloadBytes);
+                if node.span.effective_bits == 0 || !(is_header || is_length) {
                     continue;
                 }
                 let Some(span) = translate(node.span.byte_range(), |b| p.to_display(b)) else {
@@ -236,13 +244,13 @@ impl SessionState {
                 if !inside(&f.byte_range, &span) {
                     continue;
                 }
-                if node.name() == "tag_header"
+                if is_header
                     && span.start == f.byte_range.start
                     && span.end <= f.payload_range.start
                 {
                     header_end = Some(span.end);
-                } else if node.name() == "nalu_length" && inside(&f.payload_range, &span) {
-                    prefixes.push(RecordPart::media(RecordPartKind::NaluLength, span));
+                } else if is_length && inside(&f.payload_range, &span) {
+                    prefixes.push(RecordPart::media(RecordPartKind::PayloadLength, span));
                 }
             }
         }
@@ -422,6 +430,14 @@ impl SessionState {
                 RecordPart::media(RecordPartKind::Payload, f.payload_range.clone()),
             ];
         }
+        // A complete prefix can exist even if no payload bytes arrived.
+        // The reader owns the shortfall. Damage or an opaque unit alone
+        // cannot establish that any bytes are missing.
+        let short_tail = self.session.length_shortfall(f.id).map(|(prefix, _)| {
+            let tail = prefix.end..data.end;
+            parts.push(RecordPart::media(RecordPartKind::PayloadLength, prefix));
+            tail
+        });
         for id in &f.sub_units {
             let Some(unit) = self.session.sub_unit(*id) else {
                 continue;
@@ -434,14 +450,12 @@ impl SessionState {
             {
                 continue;
             }
-            let profile = self.session.syntax_profile(unit.inspect_target);
-            let truncated = f.is_corrupted
-                && unit.kind == SubUnitKind::RawPayload
-                && profile.payload == analyzer_core::PayloadKind::EbspNal;
             let kind = match self.session.unit_profile(unit.kind).role {
+                _ if short_tail.as_ref() == Some(&unit.byte_range) => {
+                    RecordPartKind::TruncatedPayload
+                }
                 analyzer_core::UnitRole::Nal => RecordPartKind::Nalu,
                 analyzer_core::UnitRole::Obu => RecordPartKind::Obu,
-                _ if truncated => RecordPartKind::TruncatedNalu,
                 _ if f.kind == FrameKind::Config => RecordPartKind::Configuration,
                 _ => RecordPartKind::Payload,
             };
@@ -466,12 +480,8 @@ impl SessionState {
                 let bytes = cursor..part.range.start;
                 let kind = if annex {
                     RecordPartKind::StartCode
-                } else if matches!(
-                    part.kind,
-                    RecordPartKind::Nalu | RecordPartKind::TruncatedNalu
-                ) && width == Some(bytes.len())
-                {
-                    RecordPartKind::NaluLength
+                } else if part.kind == RecordPartKind::Nalu && width == Some(bytes.len()) {
+                    RecordPartKind::PayloadLength
                 } else {
                     other
                 };
@@ -604,6 +614,24 @@ mod tests {
             }
         }
         assert!(deepest >= 2);
+    }
+
+    #[test]
+    fn a_prefix_with_no_payload_is_visible_before_any_tree_is_mounted() {
+        let bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0\
+                      \x09\0\0\x09\0\0\0\0\0\0\0\
+                      \x27\x01\0\0\0\0\0\0\x05\0\0\0\x14";
+        let source =
+            analyzer_inputs::Inputs::from_bytes("empty-tail.flv", bytes.as_slice().into(), None)
+                .unwrap();
+        let (engine, _) = WorkspaceEngine::new(vec![("example".into(), None, source)]);
+        let tab = engine.active_tab();
+        let frame = &tab.session.frames[0];
+        let parts = tab.coded_parts(frame, Vec::new());
+        assert!(frame.sub_units.is_empty());
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].kind, RecordPartKind::PayloadLength);
+        assert_eq!(parts[0].range, frame.payload_range);
     }
 
     #[test]

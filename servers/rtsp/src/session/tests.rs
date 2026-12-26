@@ -603,7 +603,7 @@ async fn bad_announce_is_sampled_and_cannot_commit_a_presentation() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let center = spawn_stream_center();
     let mut client = spawn_rtsp_session(center.clone());
     for i in 0..7 {
@@ -650,7 +650,7 @@ async fn setup_reports_one_sampled_cause_without_committing_or_echoing_parameter
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let center = spawn_stream_center();
     for (extra, expected, reason) in [
         (
@@ -1147,7 +1147,7 @@ async fn describe_bounds_cold_lookahead_and_shares_one_fin_deadline() {
     impl SourceProvider for Stalled {
         fn retain(
             &self,
-            _: &stream_center::events::PublicationKey,
+            _: &stream_types::PublicationKey,
         ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
         {
             panic!("initial playback must acquire by authorized stream")
@@ -1274,11 +1274,11 @@ async fn describe_holds_one_source_through_play_and_cannot_renew_its_grant() {
             Box::pin(async { Ok(id) })
         }
     }
-    struct Source(stream_center::events::PublicationKey, Arc<Semaphore>);
+    struct Source(stream_types::PublicationKey, Arc<Semaphore>);
     impl SourceProvider for Source {
         fn retain(
             &self,
-            _: &stream_center::events::PublicationKey,
+            _: &stream_types::PublicationKey,
         ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
         {
             panic!("initial playback must acquire by authorized stream")
@@ -1642,7 +1642,7 @@ async fn shutdown_during_role_cleanup_keeps_the_session_failure_and_waits_for_re
         .with_max_level(tracing::Level::WARN)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let stop = CancellationToken::new();
     let mut serving = Box::pin(crate::server::serve_session(session, stop.clone()));
     tokio::task::yield_now().await;

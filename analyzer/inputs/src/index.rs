@@ -221,8 +221,8 @@ impl crate::SessionQueries for SessionIndex {
     fn is_text_event(&self, event: &crate::SignalingEvent) -> bool {
         event.protocol == "MSF"
     }
-    fn has_backlinks(&self) -> bool {
-        self.format == crate::formats::FLV
+    fn backlink_width(&self) -> Option<usize> {
+        (self.format == crate::formats::FLV).then_some(flv_formats::file::PreviousTagSize::LEN)
     }
     fn backlink_packet(&self, packet: &crate::PacketRecord) -> bool {
         packet.inspect_target == crate::targets::FLV_TAG
@@ -247,6 +247,12 @@ impl crate::ContainerProjection for SessionIndex {
     }
     fn sample_binding(&self, id: FrameId) -> Option<analyzer_core::SampleBinding> {
         self.container_configs.metadata(id).binding
+    }
+    fn composition_input(&self, id: FrameId) -> Option<crate::CompositionInput> {
+        self.container_configs.flv.composition_input(id)
+    }
+    fn clock_adjustment(&self, id: FrameId) -> Option<&crate::ClockAdjustment> {
+        self.container_configs.flv.clock_adjustment(id)
     }
     fn presentations(&self) -> usize {
         self.container_configs.mp4.presentation_spans.len()
@@ -286,6 +292,9 @@ impl crate::ContainerProjection for SessionIndex {
         f: &crate::MediaFrame,
     ) -> Option<(crate::PacketId, &'static str)> {
         crate::Movie::mp4_sample_box(s, f)
+    }
+    fn framing(&self) -> Option<&analyzer_core::FramingIndex> {
+        self.container_configs.framing.as_ref()
     }
     fn length_width(&self, s: &AnalysisSession, id: FrameId) -> Option<u8> {
         crate::SampleFraming::sample_nalu_length_size(s, id)

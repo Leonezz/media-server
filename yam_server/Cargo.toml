@@ -19,6 +19,7 @@ otlp = ["observability/otlp", "http-server/otlp"]
 yams-diagnostics = { workspace = true, features = ["macros"] }
 tokio = { workspace = true, features = ["net", "rt", "signal", "sync", "time", "macros"] }
 tokio-util = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
 tracing = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
@@ -46,6 +47,8 @@ ice-formats = { workspace = true }
 server-utils = { workspace = true, features = ["playback"] }
 stream-center = { workspace = true }
 stream-relay = { workspace = true }
+media-events = { workspace = true }
+media-event-dispatch = { workspace = true }
 
 stream-types = { workspace = true }
 [dev-dependencies]

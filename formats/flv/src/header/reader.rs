@@ -25,7 +25,16 @@ impl WireInspect for FLVHeader {
             let has_video = b.bit(f.has_video)?;
             Ok((has_audio, has_video))
         })?;
-        let data_offset = c.u32_be(f.data_offset)?;
+        let data_offset = c.try_map_u32_be(f.data_offset, |offset| {
+            if offset < Self::LEN as u32
+                || (offset as usize)
+                    .checked_add(crate::file::PreviousTagSize::LEN)
+                    .is_none()
+            {
+                return Err(FLVError::InvalidDataOffset(offset));
+            }
+            Ok(offset)
+        })?;
         Ok(FLVHeader {
             flv_marker: signature,
             flv_version,

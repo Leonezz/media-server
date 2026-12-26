@@ -48,6 +48,7 @@ impl IvfRecords {
             && !issues.iter().any(|i| i.code == "IVF_INVALID_TIMEBASE")
         {
             issues.push(crate::DiagnosticIssue {
+                evidence: None,
                 id: crate::DiagnosticId(issues.len() as u32),
                 severity: crate::DiagnosticSeverity::Error,
                 code: "IVF_INVALID_TIMEBASE".into(),

@@ -21,6 +21,6 @@ impl WireEncode for FLVHeader {
     }
 
     fn encoded_size_hint(&self) -> usize {
-        9
+        Self::LEN
     }
 }
