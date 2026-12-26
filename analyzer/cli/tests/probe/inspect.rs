@@ -235,6 +235,30 @@ fn ld_mps_keeps_original_bit_coordinates_and_reports_incomplete_smoothing() {
     assert_eq!(slots[0]["value"], 1);
     assert_eq!(slots[1]["value"], 15);
     assert_eq!(slots[1]["span"]["media_bits"], json!([36638, 36642]));
+    assert!(
+        rows.iter()
+            .any(|r| r["name"] == "missing_reference" && r["value"] == true)
+    );
+    let dependent = json_status(
+        &[
+            "inspect",
+            file,
+            "--record",
+            "3",
+            "--layer",
+            "unit",
+            "--deep",
+            "--path",
+            "ott_cld.resolved_set[0].band[2].index",
+            "--require-complete",
+        ],
+        0,
+    );
+    let index = &dependent["data"]["rows"][0];
+    assert_eq!(index["value"], -14);
+    assert_eq!(index["coding"], "Computed");
+    assert_eq!(index["span"]["effective_bits"], 0);
+    assert_eq!(index["span"]["bits"], json!([897, 897]));
 }
 
 #[cfg(feature = "deep-analysis")]

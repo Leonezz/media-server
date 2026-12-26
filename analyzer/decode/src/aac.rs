@@ -344,10 +344,13 @@ pub(super) fn inspect_unit(
                 let reader =
                     RawInspector::try_new(&config)?.with_sbr_startup(SbrStartup::RequireInBand);
                 let mut report = reader.inspect(bytes.clone());
-                if matches!(
-                    report.parsed,
-                    Err(codec_aac::decode::DecodeError::MissingHeader { .. })
-                ) {
+                let replay = match &report.parsed {
+                    Ok(block) => block.needs_spatial_history(),
+                    Err(error) => {
+                        matches!(error, codec_aac::decode::DecodeError::MissingHeader { .. })
+                    }
+                };
+                if replay {
                     let coded = Access::new(session, access.frame, AAC_ID)?.in_coded_order();
                     report = prime_syntax(&coded, &asc, reader, stop)?.inspect(bytes);
                 }
@@ -865,6 +868,36 @@ mod tests {
                         .is_some()
                 );
             }
+            // Last set of each sample, in a time-differential run inspected
+            // in reverse order. The first sample holds CLD without an anchor.
+            let cld = [
+                0, -10, -14, -14, -14, -14, -14, -14, -14, -14, -14, -14, -14, -14, -11, -14, -14,
+                -14, -14, -14, -14, -14, -2, 0, 0, 0,
+            ];
+            let icc = [
+                3, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 5, 5, 5, 5, 5, 5, 5, 5, 3, 3, 3,
+            ];
+            let set = usize::from(first.is_some());
+            let resolved = |name: &str, band: usize| {
+                view.tree
+                    .find_by_path(&format!("{name}.resolved_set[{set}].band[{band}].index"))
+                    .map(|n| {
+                        assert_eq!(n.span.wire_bits(), 0);
+                        n.value.clone()
+                    })
+            };
+            assert_eq!(
+                resolved("ott_cld", 2),
+                (index != 0).then_some(SyntaxValue::Int(cld[index]))
+            );
+            assert_eq!(resolved("ott_icc", 7), Some(SyntaxValue::Int(icc[index])));
+            assert_eq!(
+                view.tree
+                    .find_by_path("ott_cld.resolved_set[0].missing_reference")
+                    .is_some(),
+                index == 0
+            );
+
             let missing = match index {
                 0 => Some(102),
                 10 => Some(845),
@@ -914,6 +947,43 @@ mod tests {
                 find_source::<codec_aac::raw_data_block::AacCoreConfigError>(&err),
                 Some(codec_aac::raw_data_block::AacCoreConfigError::LowDelaySurround)
             ));
+        }
+    }
+
+    #[test]
+    fn spatial_eld_prediction_without_sbr_stops_at_damage_and_the_history_budget() {
+        use wire_codec::SyntaxValue;
+        let config = &[0xf8, 0xe6, 0x20, 0x24, 0x33, 0xd7, 8, 0, 0];
+        let start = &[0xa0, 0x14, 0x0a, 0x93, 0x39, 0x66, 0xdc, 0xec][..];
+        let hold = &[0xa0, 0x14, 0x0a, 0x93, 0x0a, 0][..];
+        let bad = &[0xa0, 0x14, 0x0a, 0x93, 0x39][..];
+        let session = configured_flv(
+            config,
+            [start, hold, bad, hold, start]
+                .into_iter()
+                .chain(std::iter::repeat_n(hold, MAX_ANALYSIS_RECORDS + 1)),
+        );
+        for (id, known) in [
+            (2, true),
+            (4, false),
+            (5 + MAX_ANALYSIS_RECORDS, true),
+            (6 + MAX_ANALYSIS_RECORDS, false),
+        ] {
+            let view = audio::expanded_unit(&session, FrameId(id as u32));
+            let index = view
+                .tree
+                .find_by_path("ott_cld.resolved_set[0].band[3].index");
+            assert_eq!(
+                index.map(|x| x.value.clone()),
+                known.then_some(SyntaxValue::Int(-2)),
+                "record {id}"
+            );
+            assert_eq!(
+                view.tree
+                    .find_by_path("ott_cld.resolved_set[0].missing_reference")
+                    .is_some(),
+                !known
+            );
         }
     }
 

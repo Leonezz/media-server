@@ -1,6 +1,9 @@
 //! Smoothing, optional temporal shaping and downmix gain follow both OTT
 //! vectors. Their alignment anchor is the first bit of the spatial frame.
-use super::{DecodeError, Input, Kind, LdSpatialConfig, ParameterData, Stride, books};
+use super::{
+    BandIndices, DecodeError, Input, Kind, LdSpatialConfig, ParameterData, Stride, books,
+    parameters::Layout,
+};
 use crate::{
     decode::books::ordered::lookup, mpeg4_configuration::eld_specific_config::TemporalShaping,
 };
@@ -32,11 +35,11 @@ impl FrameTail {
         r: &mut Input<'_>,
         config: &LdSpatialConfig,
         start: usize,
-        count: usize,
-        independent: bool,
+        layout: Layout,
+        gain: &BandIndices,
     ) -> Result<Self, DecodeError> {
         let f = &Self::F;
-        let bands = config.bs_freq_res.bands();
+        let Layout { count, bands, .. } = layout;
         let mut smoothing = Vec::with_capacity(count);
         for i in 0..count {
             smoothing
@@ -56,7 +59,7 @@ impl FrameTail {
             };
         let arbitrary_downmix = if stereo.bs_arbitrary_downmix {
             Some(b.scope(f.arbitrary_downmix, |b| {
-                ParameterData::read(b, r, Kind::Cld, count, bands, independent)
+                ParameterData::read(b, r, Kind::Cld, layout, gain)
             })?)
         } else {
             None

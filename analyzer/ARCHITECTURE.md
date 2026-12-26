@@ -1193,9 +1193,15 @@ any following AAC fill. The final AAC byte alignment is separate. Keep
 fragments and replacement headers opaque. If the complete OTT vectors
 leave less than one smoothing mode and only zero padding, retain the
 vectors and report the incomplete tail at its start, even if no bit
-remains. Never infer a smoothing value from AAC alignment. These are
-transmitted parameters. Absolute prediction and stereo synthesis remain
-separate operations.
+remains. Never infer a smoothing value from AAC alignment. RawInspector
+also resolves CLD, ICC and optional downmix-gain indices to fine-scale
+parameter bands. Only the final set of an accepted raw block can update
+the next block. Inspection is read-only. A missing smoothing suffix keeps
+both OTT vectors. A fragment, replacement header, missing payload or
+discontinuity clears the predictors. Replay can recover held and differential
+values even without SBR. Report missing references explicitly at a run
+boundary. Reconstructed indices occupy no input bits and do not enable
+stereo playback.
 
 Use a sample count and sample rate for each duration. Map presentation edits,
 clipped windows and loss intervals back to the original sample indices.
