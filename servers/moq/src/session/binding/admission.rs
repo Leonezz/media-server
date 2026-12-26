@@ -9,7 +9,7 @@ use moq_formats::{
         params::{AuthToken, LocationFilter, MessageParameter},
     },
 };
-use moq_proto::moqt_engine::{MoqtSessionEngine, MoqtSessionEvent, TokenScope};
+use moq_proto::moqt_engine::{DiscoveryEvent, MoqtSessionEngine, MoqtSessionEvent, TokenScope};
 use server_utils::auth::{
     AdmissionService, AuthCredential, AuthError, AuthProtocol, Grant, MoqLocationFilter,
     MoqOperation, MoqTarget, PlayIntent, PublishIntent, RequestMeta, authorize,
@@ -41,10 +41,21 @@ pub(in crate::session) struct Admission {
     fill: Option<MoqOperation>,
 }
 
-struct UpdateParent {
-    track: FullTrackName,
-    publication: PublicationKey,
-    grant: Grant,
+enum UpdateParent {
+    Subscription {
+        track: FullTrackName,
+        publication: PublicationKey,
+        grant: Grant,
+    },
+    Discovery(Grant),
+}
+
+impl UpdateParent {
+    fn grant(&self) -> &Grant {
+        match self {
+            Self::Subscription { grant, .. } | Self::Discovery(grant) => grant,
+        }
+    }
 }
 
 impl Admission {
@@ -74,7 +85,7 @@ impl Admission {
                         .iter()
                         .any(|p| matches!(p, MessageParameter::AuthorizationToken(_)))
                 {
-                    auth.reauthorize_moq_play(&self.meta, &play, &parent.grant)
+                    auth.reauthorize_moq_play(&self.meta, &play, parent.grant())
                         .map_err(denied)?
                 } else {
                     authorize(auth, self.meta.clone(), play.clone(), &self.credential)
@@ -118,7 +129,12 @@ pub(super) fn request(event: &MoqtSessionEvent) -> Option<(RequestId, &[MessageP
         MoqtSessionEvent::TrackStatusRequested { request: r, .. } => {
             Some((r.request_id, &r.parameters))
         }
-        MoqtSessionEvent::SubscriptionUpdated { update, .. } => {
+        MoqtSessionEvent::Discovery(DiscoveryEvent::SubscribeNamespaceRequested {
+            request: r,
+            ..
+        }) => Some((r.request_id, &r.parameters)),
+        MoqtSessionEvent::SubscriptionUpdated { update, .. }
+        | MoqtSessionEvent::Discovery(DiscoveryEvent::DiscoveryUpdated { update, .. }) => {
             Some((update.request_id, &update.parameters))
         }
         _ => None,
@@ -131,6 +147,7 @@ pub(in crate::session) enum Prepared {
     Existing(Option<Arc<SourceLease>>),
     Published(Box<Publication>),
     Status(Box<stream_center::events::StreamDescription>),
+    Observed(Option<stream_center::events::PublicationObservation>),
     Subscribed(Timeline, Option<Arc<SourceLease>>),
 }
 
@@ -178,14 +195,17 @@ impl AdmissionSlot {
 
 fn update_parent(event: &MoqtSessionEvent) -> Option<RequestId> {
     match event {
-        MoqtSessionEvent::SubscriptionUpdated { request_id, .. } => Some(*request_id),
+        MoqtSessionEvent::SubscriptionUpdated { request_id, .. }
+        | MoqtSessionEvent::Discovery(DiscoveryEvent::DiscoveryUpdated { request_id, .. }) => {
+            Some(*request_id)
+        }
         _ => None,
     }
 }
 
 fn active(moqt: &MoqtSessionEngine, id: RequestId, parent: Option<RequestId>) -> bool {
     match parent {
-        Some(parent) => moqt.update_active(parent, id),
+        Some(parent) => moqt.update_active(parent, id) || moqt.discovery_update_active(parent, id),
         None => moqt.peer_request_active(id),
     }
 }
@@ -590,6 +610,12 @@ impl Admission {
         playback: &Playback,
         timelines: &Timelines,
     ) -> RequestResult<Prepared> {
+        if matches!(self.event, MoqtSessionEvent::Discovery(_)) {
+            return super::discovery::observe(&center, &self.stream)
+                .await
+                .map(Prepared::Observed)
+                .map_err(|error| Rejection::subscription(error, "moq.observe"));
+        }
         let endpoint = EndpointInfo::new(self.meta.session_id.clone(), self.meta.peer_addr);
         if matches!(self.scope, TokenScope::Publish(_)) {
             let publication = center
@@ -667,6 +693,32 @@ impl SessionBindings {
                 ))
             };
         let (scope, operation) = match &event {
+            MoqtSessionEvent::Discovery(DiscoveryEvent::SubscribeNamespaceRequested {
+                request,
+                ..
+            }) => (
+                TokenScope::Play(request.namespace_prefix.clone()),
+                MoqOperation::SubscribeNamespace,
+            ),
+            MoqtSessionEvent::Discovery(DiscoveryEvent::DiscoveryUpdated {
+                request_id,
+                update,
+            }) => {
+                let parent = self.discovery.get(*request_id)?;
+                previous = Some(UpdateParent::Discovery(parent.grant.clone()));
+                let prefix = update
+                    .parameters
+                    .iter()
+                    .find_map(|p| match p {
+                        MessageParameter::TrackNamespacePrefix(prefix) => Some(prefix),
+                        _ => None,
+                    })
+                    .unwrap_or(&parent.namespace);
+                (
+                    TokenScope::Play(prefix.clone()),
+                    MoqOperation::SubscribeNamespace,
+                )
+            }
             MoqtSessionEvent::PublishNamespaceRequested { request, .. } => (
                 TokenScope::Publish(request.namespace.clone()),
                 MoqOperation::PublishNamespace,
@@ -697,7 +749,7 @@ impl SessionBindings {
                 let (track, settings) = egress.settings(*request_id).ok_or_else(missing)?;
                 let (scope, target, extra) =
                     subscription_target(track, settings.updated(update), update.fill_parameters())?;
-                previous = Some(UpdateParent {
+                previous = Some(UpdateParent::Subscription {
                     track: track.clone(),
                     publication: egress.timeline.publication().clone(),
                     grant: egress.grant.clone(),
@@ -732,7 +784,11 @@ impl SessionBindings {
             TokenScope::Play(ns) => (ns, RequestErrorCode::DoesNotExist),
             TokenScope::Publish(ns) => (ns, RequestErrorCode::NotSupported),
         };
-        let stream = self.resolve_stream(namespace, code)?;
+        let stream = if matches!(event, MoqtSessionEvent::Discovery(_)) {
+            Self::exact_stream(namespace, RequestErrorCode::NotSupported)?
+        } else {
+            self.resolve_stream(namespace, code)?
+        };
         if self.is_egress_draining() && matches!(scope, TokenScope::Publish(_)) {
             return Err(Rejection::new(
                 RequestErrorCode::GoingAway,
@@ -766,6 +822,9 @@ impl SessionBindings {
     }
 
     fn needs_binding(&self, work: &Admission) -> bool {
+        if matches!(work.event, MoqtSessionEvent::Discovery(_)) {
+            return true;
+        }
         match work.scope {
             TokenScope::Publish(_) => self.bound.is_none(),
             TokenScope::Play(_) => self.egress().is_none(),
@@ -774,6 +833,9 @@ impl SessionBindings {
 
     fn validate(&self, work: &Admission, result: RequestResult<Grant>) -> RequestResult<Grant> {
         let Admission { event, scope, .. } = work;
+        if let MoqtSessionEvent::Discovery(event) = event {
+            return self.discovery.validate(event, result?);
+        }
         let (namespace, existing) = match scope {
             TokenScope::Publish(ns) => (ns, self.ingest().map(|i| &i.grant)),
             TokenScope::Play(ns) => (ns, self.egress().map(|e| &e.grant)),
@@ -800,13 +862,20 @@ impl SessionBindings {
         }
         match event {
             MoqtSessionEvent::SubscriptionUpdated { request_id, .. } => {
-                let parent = work.previous.as_ref().ok_or_else(denied)?;
-                if parent.grant.is_expired()
+                let Some(UpdateParent::Subscription {
+                    track,
+                    publication,
+                    grant,
+                }) = &work.previous
+                else {
+                    return Err(denied());
+                };
+                if grant.is_expired()
                     || !self.egress().is_some_and(|egress| {
-                        egress.timeline.publication() == &parent.publication
+                        egress.timeline.publication() == publication
                             && egress
                                 .settings(*request_id)
-                                .is_some_and(|(name, _)| name == &parent.track)
+                                .is_some_and(|(name, _)| name == track)
                     })
                 {
                     return Err(denied());
@@ -907,7 +976,7 @@ fn credential(params: &[MessageParameter]) -> RequestResult<AuthCredential> {
     Ok(credential)
 }
 
-fn play_intent(stream: StreamIdentifier) -> PlayIntent {
+pub(super) fn play_intent(stream: StreamIdentifier) -> PlayIntent {
     // All tracks share a subscription seeded with the latest GOP. Per-track
     // filters and FETCH ranges are applied to the publication's shared objects.
     PlayIntent {

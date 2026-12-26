@@ -35,6 +35,7 @@ use crate::{
 // Bound the final QUIC acknowledgement wait even if unrelated control
 // traffic keeps the connection alive after the publication has ended.
 const SUBSCRIPTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_NAMESPACE_REQUESTS: usize = 32;
 const UNSUPPORTED_AUDIO: &str = "unsupported audio codec";
 
 pub enum SessionInput {
@@ -140,6 +141,11 @@ impl MoqSessionTask {
                             .egress()
                             .is_some_and(Egress::has_unclaimed_media)
                     {
+                        if self.bindings.keep_discovering().await {
+                            self.drain_until = None;
+                            handoff_until = None;
+                            continue;
+                        }
                         break "upstream_ended";
                     }
                     next_deadline =
@@ -158,7 +164,7 @@ impl MoqSessionTask {
                 }
             };
 
-            let (mut ingest, egress) = self.bindings.receivers();
+            let (mut ingest, egress, discovery) = self.bindings.drivers();
             tokio::select! {
                 _ = async { time::sleep_until(expiry.unwrap()).await }, if expiry.is_some() => {
                     break "grant_expired";
@@ -168,6 +174,11 @@ impl MoqSessionTask {
                         break "server_shutdown";
                     };
                     self.driver.handle_connection_event(Instant::now(), event);
+                }
+                change = discovery.next() => {
+                    if let Some(moqt) = self.driver.moqt_mut() {
+                        self.bindings.on_discovery(moqt, change);
+                    }
                 }
                 result = self.admissions.next() => {
                     if let Some(moqt)=self.driver.moqt_mut(){

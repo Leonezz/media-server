@@ -1,6 +1,9 @@
 //! One publication owns the depackager and the set of announced or requested tracks.
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use moq_adapter::{
     egress::MoqStandardTrackKind,
@@ -89,7 +92,7 @@ pub(super) struct Ingest {
     pub(super) grant: Grant,
     pub(super) publication: Publication,
     depackager: IngestDepackager,
-    namespace_owner: Option<RequestId>,
+    namespace_owners: HashSet<RequestId>,
     tracks: HashMap<RequestId, Track>,
     failed_keyframes: FailureCount,
     failed_subscriptions: FailureCount,
@@ -109,7 +112,7 @@ impl Ingest {
                 engine: MoqIngestEngine::new().with_catalog_namespace(namespace),
                 publication_id,
             },
-            namespace_owner: None,
+            namespace_owners: HashSet::new(),
             tracks: HashMap::new(),
             failed_keyframes: FailureCount::default(),
             failed_subscriptions: FailureCount::default(),
@@ -124,25 +127,31 @@ impl Ingest {
         moqt: &mut MoqtSessionEngine,
         id: RequestId,
     ) -> Result<(), RequestErrorCode> {
-        if self.namespace_owner.is_some() {
-            return Err(RequestErrorCode::NotSupported);
+        // §4.1. Each request has its own lifetime. The namespace and the
+        // upstream catalog subscription belong to their union.
+        if self.namespace_owners.len() >= super::MAX_NAMESPACE_REQUESTS {
+            return Err(RequestErrorCode::ExcessiveLoad);
         }
-        self.namespace_owner = Some(id);
+        self.namespace_owners.insert(id);
         moqt.accept_publish_namespace(id);
-        self.subscribe_catalog(moqt);
+        if self.namespace_owners.len() == 1 {
+            self.subscribe_catalog(moqt);
+        }
         Ok(())
     }
 
     pub(super) fn finished(&self) -> bool {
-        self.namespace_owner.is_none() && self.tracks.is_empty()
+        self.namespace_owners.is_empty() && self.tracks.is_empty()
     }
 
     pub(super) fn cancel(&mut self, moqt: &mut MoqtSessionEngine, id: RequestId) {
-        if self.namespace_owner != Some(id) {
+        if !self.namespace_owners.remove(&id) {
             self.cancel_track(id);
             return;
         }
-        self.namespace_owner = None;
+        if !self.namespace_owners.is_empty() {
+            return;
+        }
         let derived: Vec<_> = self
             .tracks
             .iter()
@@ -201,7 +210,7 @@ impl Ingest {
         // The catalog may have arrived under a grant for the catalog alone.
         // Deliver a previously withheld configuration only after the named
         // track now has its own accepted PUBLISH.
-        if self.namespace_owner.is_none()
+        if self.namespace_owners.is_empty()
             && items.is_empty()
             && let Some(config) = self.depackager.track_config(&request.track)
         {
@@ -321,7 +330,7 @@ impl Ingest {
         name: FullTrackName,
         priority: SubscriberPriority,
     ) {
-        if self.namespace_owner.is_none()
+        if self.namespace_owners.is_empty()
             || name.namespace != self.namespace
             || self.tracks.values().any(|track| track.name == name)
         {
@@ -498,7 +507,7 @@ impl Ingest {
                 moqt.close_session("unauthorized MSF track");
                 break;
             }
-            if self.namespace_owner.is_none() {
+            if self.namespace_owners.is_empty() {
                 let authorized =
                     |name: &FullTrackName| self.tracks.values().any(|track| &track.name == name);
                 // A catalog's aggregate metadata can also announce codecs of

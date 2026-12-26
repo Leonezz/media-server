@@ -200,11 +200,14 @@ async fn setup_does_not_grant_media_or_supply_a_fallback_target() {
 }
 
 #[tokio::test]
-async fn unsupported_discovery_rejects_each_request_without_pinning_the_session() {
+async fn short_discovery_prefixes_are_rejected_without_pinning_the_session() {
     use moq_formats::transport::messages::{SubscribeNamespaceRequest, SubscribeTracksRequest};
 
     let mut session = Session::new().await;
-    let prefix = TrackNamespace::from_yams_stream("live", "a");
+    let prefix = TrackNamespace(vec![
+        Bytes::from_static(b"yams"),
+        Bytes::from_static(b"live"),
+    ]);
     for request in [
         Message::SubscribeNamespace(SubscribeNamespaceRequest {
             request_id: RequestId(0),

@@ -148,6 +148,23 @@ async fn denied_unknown_and_historical_requests_do_not_start_a_source() {
     session.bindings.close().await;
 }
 
+#[tokio::test]
+async fn exact_namespace_discovery_never_acquires_or_retains_a_demand_source() {
+    use moq_formats::transport::messages::SubscribeNamespaceRequest;
+
+    let (source, mut session) = Source::session(AdmissionService::local_development()).await;
+    let (reply, actions) = session
+        .request(Message::SubscribeNamespace(SubscribeNamespaceRequest {
+            request_id: RequestId(0),
+            namespace_prefix: TrackNamespace::from_yams_stream("live", "a"),
+            parameters: vec![],
+        }))
+        .await;
+    assert!(matches!(reply, Message::RequestOk(_)) && actions.is_empty());
+    source.check(0, 0, false);
+    session.bindings.close().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn first_live_alias_waits_for_its_own_track_without_narrowing_the_shared_subscription() {
     use codec_common::audio::AudioCodecCommon;

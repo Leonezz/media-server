@@ -81,8 +81,10 @@ impl Rejection {
 }
 
 mod admission;
+mod discovery;
 pub(super) use admission::Admissions;
 use admission::{Admission, Prepared, request, standard_track};
+use discovery::Discovery;
 
 struct BoundStream {
     publication: PublicationKey,
@@ -109,6 +111,7 @@ pub(super) struct SessionBindings {
     playback: Playback,
     timelines: Timelines,
     bound: Option<BoundStream>,
+    discovery: Discovery,
     // At most one publication can ever be owned by this pinned session.
     closing_publication: tokio::task::JoinSet<()>,
     failures: FailureCount,
@@ -132,6 +135,7 @@ impl SessionBindings {
             timelines,
             obs: None,
             bound: None,
+            discovery: Discovery::default(),
             closing_publication: tokio::task::JoinSet::new(),
             failures: FailureCount::default(),
             rejections: FailureCount::default(),
@@ -174,11 +178,21 @@ impl SessionBindings {
         }
     }
 
-    pub(super) fn receivers(&mut self) -> (Option<&mut Ingest>, Option<&mut Egress>) {
+    pub(super) fn drivers(&mut self) -> (Option<&mut Ingest>, Option<&mut Egress>, &mut Discovery) {
         match self.bound.as_mut() {
-            Some(bound) => (bound.ingest.as_mut(), bound.egress.as_mut()),
-            None => (None, None),
+            Some(bound) => (
+                bound.ingest.as_mut(),
+                bound.egress.as_mut(),
+                &mut self.discovery,
+            ),
+            None => (None, None, &mut self.discovery),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn receivers(&mut self) -> (Option<&mut Ingest>, Option<&mut Egress>) {
+        let (ingest, egress, _) = self.drivers();
+        (ingest, egress)
     }
 
     pub(super) fn dispatch_pending(&mut self, moqt: &mut MoqtSessionEngine) {
@@ -262,6 +276,11 @@ impl SessionBindings {
             );
         }
         if let Some(parent) = parent {
+            if moqt.discovery_update_active(parent, id) {
+                moqt.reject_discovery_update(parent, id, error.code);
+                self.discovery.cancel(parent);
+                return;
+            }
             moqt.reject_update(parent, id, error.code);
             if let Some(egress) = self.bound.as_mut().and_then(|b| b.egress.as_mut()) {
                 egress.cancel(parent);
@@ -284,8 +303,7 @@ impl SessionBindings {
                 }
             }
             MoqtSessionEvent::Discovery(
-                event @ (DiscoveryEvent::SubscribeNamespaceRequested { .. }
-                | DiscoveryEvent::SubscribeTracksRequested { .. }),
+                event @ DiscoveryEvent::SubscribeTracksRequested { .. },
             ) => self.reject(
                 moqt,
                 event.request_id(),
@@ -293,6 +311,7 @@ impl SessionBindings {
                 Rejection::new(RequestErrorCode::NotSupported, "discovery unavailable"),
             ),
             MoqtSessionEvent::RequestCancelled { request_id } => {
+                self.discovery.cancel(request_id);
                 if let Some(bound) = self.bound.as_mut() {
                     if let Some(egress) = bound.egress.as_mut() {
                         egress.cancel(request_id);
@@ -326,6 +345,9 @@ impl SessionBindings {
         grant: Grant,
         resource: Prepared,
     ) -> RequestResult<()> {
+        if matches!(work.event, MoqtSessionEvent::Discovery(_)) {
+            return self.commit_discovery(moqt, work, grant, resource);
+        }
         let Admission { event, .. } = work;
         let (id, _) = request(&event).unwrap();
         match event {
@@ -333,7 +355,7 @@ impl SessionBindings {
                 self.publish(request.namespace, grant, resource, |ingest| {
                     ingest
                         .accept_namespace(moqt, id)
-                        .map_err(|code| Rejection::new(code, "namespace already announced"))
+                        .map_err(|code| Rejection::new(code, "namespace capacity exhausted"))
                 })
             }
             MoqtSessionEvent::PublishRequested { request, .. } => {
@@ -449,7 +471,7 @@ impl SessionBindings {
                 (Some(Egress::new(timeline, grant.clone())), source)
             }
             Prepared::Existing(source) => (None, source),
-            Prepared::Published(_) => unreachable!(),
+            Prepared::Published(_) | Prepared::Observed(_) => unreachable!(),
         };
         let egress = match candidate.as_mut() {
             Some(egress) => egress,
@@ -513,8 +535,7 @@ impl SessionBindings {
         Ok(())
     }
 
-    fn resolve_stream(
-        &self,
+    fn exact_stream(
         namespace: &TrackNamespace,
         error: RequestErrorCode,
     ) -> RequestResult<StreamIdentifier> {
@@ -530,6 +551,15 @@ impl SessionBindings {
                 frame!("moq.namespace").with_reason(reason!("moq.invalid_namespace")),
             )
         })?;
+        Ok(id)
+    }
+
+    fn resolve_stream(
+        &self,
+        namespace: &TrackNamespace,
+        error: RequestErrorCode,
+    ) -> RequestResult<StreamIdentifier> {
+        let id = Self::exact_stream(namespace, error)?;
         if self
             .bound
             .as_ref()
@@ -548,19 +578,27 @@ impl SessionBindings {
         Ok(id)
     }
 
+    // A terminal media request must not close unrelated discovery streams.
+    // Release the finished reader, preserving the media binding's generation.
+    pub(super) async fn keep_discovering(&mut self) -> bool {
+        if self.discovery.is_empty() {
+            return false;
+        }
+        if let Some(egress) = self
+            .bound
+            .as_mut()
+            .and_then(|b| b.egress.take_if(|e| e.is_ended()))
+        {
+            close_reader(egress, &self.session_id).await;
+        }
+        true
+    }
+
     pub(super) async fn close(mut self) {
+        self.discovery.shutdown().await;
         if let Some(bound) = self.bound {
-            if let Some(egress) = bound.egress
-                && let Err(error) = egress.timeline.close().await
-            {
-                log_failure!(
-                    DEBUG,
-                    "moq.unsubscribe",
-                    &error,
-                    error.reason(),
-                    "MoQ subscription close was not confirmed",
-                    session = self.session_id.as_str()
-                );
+            if let Some(egress) = bound.egress {
+                close_reader(egress, &self.session_id).await;
             }
             if let Some(ingest) = bound.ingest {
                 close_publication(ingest.publication, self.session_id).await;
@@ -571,6 +609,19 @@ impl SessionBindings {
                 yams_diagnostics::log_task_exit!("moq.unpublish", &error);
             }
         }
+    }
+}
+
+async fn close_reader(egress: Egress, session: &str) {
+    if let Err(error) = egress.timeline.close().await {
+        log_failure!(
+            DEBUG,
+            "moq.unsubscribe",
+            &error,
+            error.reason(),
+            "MoQ subscription close was not confirmed",
+            session = session
+        );
     }
 }
 

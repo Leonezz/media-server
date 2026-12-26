@@ -1044,6 +1044,7 @@ async fn ingest_rejects_excess_published_tracks() {
 mod admission;
 mod audio;
 mod demand;
+mod discovery;
 mod drain;
 mod ingest;
 mod timeline;
