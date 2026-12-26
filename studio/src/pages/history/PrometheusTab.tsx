@@ -23,7 +23,7 @@ export function PrometheusTab({
   extPromUrl,
   setExtPromUrl,
   onSaveUrls,
-  httpPort,
+  httpBaseUrl,
 }: {
   promText: string;
   parsedFamilies: ParsedMetricFamily[];
@@ -35,7 +35,7 @@ export function PrometheusTab({
   extPromUrl: string;
   setExtPromUrl: (v: string) => void;
   onSaveUrls: () => void;
-  httpPort: number;
+  httpBaseUrl: string;
 }) {
   const [promViewMode, setPromViewMode] = useState<'workbench' | 'visual' | 'raw' | 'config'>(
     hosted ? 'visual' : 'workbench',
@@ -56,19 +56,28 @@ export function PrometheusTab({
   }, [promFilter, promText]);
 
   const prometheusYaml = useMemo(
-    () => `global:
+    () => {
+      let endpoint: URL;
+      try {
+        endpoint = new URL(httpBaseUrl + '/metrics');
+      } catch {
+        return '请先选择有效的管理端点';
+      }
+      return `global:
   scrape_interval: 5s
   evaluation_interval: 5s
 
 scrape_configs:
   - job_name: "yam_server"
-    metrics_path: "/metrics"
+    scheme: ${endpoint.protocol.slice(0, -1)}
+    metrics_path: ${JSON.stringify(endpoint.pathname)}
     static_configs:
-      - targets: ["host.docker.internal:${httpPort}"]
+      - targets: [${JSON.stringify(endpoint.host)}]
         labels:
           service: "yam_server"
-          env: "local"`,
-    [httpPort],
+          env: "local"`;
+    },
+    [httpBaseUrl],
   );
 
   const base = monitoringBaseUrl(extPromUrl);

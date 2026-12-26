@@ -209,7 +209,7 @@ function HistoryView() {
           extPromUrl={prom.value ?? ''}
           setExtPromUrl={prom.setDraft}
           onSaveUrls={prom.save}
-          httpPort={endpoints.httpPort}
+          httpBaseUrl={endpoints.httpBaseUrl}
         />
       </TabsContent>
 
