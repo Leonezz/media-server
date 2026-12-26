@@ -122,6 +122,76 @@ pub(crate) const fn indexed_channels(index: u8) -> Option<u8> {
 }
 
 impl AudioSpecificConfig {
+    /// Logical storage owned by this configuration, excluding the inline struct.
+    pub fn retained_heap_bytes(&self) -> usize {
+        fn pce_bytes(pce: &super::program_config_element::ProgramConfigElement) -> usize {
+            size_of_val(pce.front_channel_elements.as_slice())
+                + size_of_val(pce.side_channel_elements.as_slice())
+                + size_of_val(pce.back_channel_elements.as_slice())
+                + size_of_val(pce.lfe_element_tag_select.as_slice())
+                + size_of_val(pce.assoc_data_element_tag_select.as_slice())
+                + size_of_val(pce.valid_cc_elements.as_slice())
+                + pce.comment_field_data.len()
+        }
+        let specific = match &self.specific_config {
+            SpecificConfig::Ga(ga) => ga.program_config_element.as_ref().map_or(0, pce_bytes),
+            SpecificConfig::SLS(sls) => sls.program_config_element.as_ref().map_or(0, pce_bytes),
+            SpecificConfig::StructuredAudio(sa) => sa.retained_heap_bytes(),
+            SpecificConfig::ELD(eld) => {
+                size_of_val(eld.eld_ext_data.as_slice())
+                    + eld
+                        .eld_ext_data
+                        .iter()
+                        .map(|ext| ext.other_byte.len())
+                        .sum::<usize>()
+                    + eld.ld_sbr.as_ref().map_or(0, |sbr| {
+                        size_of_val(sbr.ld_sbr_header.sbr_headers.as_slice())
+                    })
+            }
+            SpecificConfig::ALS { config, .. } => {
+                config
+                    .chan_pos
+                    .as_ref()
+                    .map_or(0, |v| size_of_val(v.as_slice()))
+                    + config.orig_header.len()
+                    + config.orig_trailer.len()
+                    + config
+                        .ra_unit_size
+                        .as_ref()
+                        .map_or(0, |v| size_of_val(v.as_slice()))
+                    + config.aux_data.as_ref().map_or(0, |a| a.aux_data.len())
+            }
+            SpecificConfig::Celp(_)
+            | SpecificConfig::Hvxc(_)
+            | SpecificConfig::TTS(_)
+            | SpecificConfig::ErrorResilientCelp(_)
+            | SpecificConfig::ErrorResilientHvxc(_)
+            | SpecificConfig::Parametric()
+            | SpecificConfig::SSC(_)
+            | SpecificConfig::Spatial {}
+            | SpecificConfig::Mpeg1_2 { .. }
+            | SpecificConfig::DST(_)
+            | SpecificConfig::SymbolicMusic()
+            | SpecificConfig::Reserved => 0,
+        };
+        let ep = self
+            .ep_config
+            .as_ref()
+            .and_then(|e| e.error_protection_specific_config.as_ref())
+            .map_or(0, |epc| {
+                size_of_val(epc.predefined_sets.as_slice())
+                    + epc
+                        .predefined_sets
+                        .iter()
+                        .map(|set| {
+                            size_of_val(set.class.as_slice())
+                                + set.class_output_order.as_ref().map_or(0, Vec::len)
+                        })
+                        .sum::<usize>()
+            });
+        specific.saturating_add(ep)
+    }
+
     /// Output clock signalled by the ASC, independent of decoder support.
     /// Implicit extensions cannot be inferred until the media is decoded.
     pub fn output_sample_rate(&self) -> Option<u32> {

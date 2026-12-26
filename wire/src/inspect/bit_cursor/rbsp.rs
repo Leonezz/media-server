@@ -181,12 +181,13 @@ impl<B: AsRef<[u8]>> BitRead for OwnedRbspBitReader<B> {
         self.bits_left = 0;
     }
 
-    fn has_bits(&self, mut count: usize) -> bool {
-        if count <= self.bits_left as usize {
-            return true;
-        }
-        count -= self.bits_left as usize;
-        let needed_bytes = count.div_ceil(8);
+    fn has_bits(&self, count: usize) -> bool {
+        self.available_bits_up_to(count) == count
+    }
+
+    fn available_bits_up_to(&self, limit: usize) -> usize {
+        let buffered = self.bits_left as usize;
+        let needed_bytes = limit.saturating_sub(buffered).div_ceil(8);
         let slice = self.ebsp.as_ref();
         let mut idx = self.next_idx;
         let mut z = self.zeros_run;
@@ -205,7 +206,7 @@ impl<B: AsRef<[u8]>> BitRead for OwnedRbspBitReader<B> {
             };
             found += 1;
         }
-        found >= needed_bytes
+        buffered.saturating_add(found.saturating_mul(8)).min(limit)
     }
 }
 
