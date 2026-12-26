@@ -89,7 +89,13 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
   --min-video-frames 1 --min-audio-frames 1 -o capture.flv
 ```
 
-检查 `assertions_passed` 和音视频帧数。体验结束后，先在推流终端按 **Ctrl+C**，再停止服务端。
+检查 `assertions_passed` 和音视频帧数。保持 `live/demo` 推流，还可以通过原生 QUIC 读取最新一组视频。客户端从本机服务端获取证书指纹，用 `TRACK_STATUS` 查询轨道的最大对象位置，独立 FETCH 只读取该组至此位置。指定 `--moq-start GROUP:OBJECT` 可从指定位置开始读取。请求范围存在历史缺口时会报告 FETCH 不完整。
+
+```sh
+./yam_client --moq-server-info http://127.0.0.1:8000 pull moqt://127.0.0.1:4443/moq/live/demo --moq-fetch standalone
+```
+
+体验结束后，先在推流终端按 **Ctrl+C**，再停止服务端。
 
 ### YAMS Analyzer
 
@@ -163,7 +169,9 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 | HTTP-FLV / HTTP-fMP4 | 分发 | 拉流 | 支持 |
 | HLS / MPEG-DASH | 分发 | 拉流 | 支持 |
 
-在[服务端的 Studio 控制台](#yams-studio)中，可以查看 RTMP 和 RTSP 会话、生成客户端命令，通过 WHIP 推流，上传 CMAF 分片 MP4，或经 WebTransport 推拉 MoQ 流。播放器支持 WHEP 选层，以及 HTTP-FLV、HTTP-fMP4、HLS 和 DASH 播放。
+MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC 只接受 TLS ALPN `moqt-23`。通过 HTTP/3（`h3`）使用 WebTransport 第 17 版草案时，双方必须协商可靠流重置（`RESET_STREAM_AT`），并选定 `moqt-23` 作为 WebTransport 应用协议。
+
+在[服务端的 Studio 控制台](#yams-studio)中，可以查看 RTMP 和 RTSP 会话、生成客户端命令，通过 WHIP 推流，上传 CMAF 分片 MP4。推拉 MoQ 流需要浏览器支持上述 WebTransport 特性和相应的 WebCodecs 编码器或解码器。播放器支持 WHEP 选层，以及 HTTP-FLV、HTTP-fMP4、HLS 和 DASH 播放。
 
 **Server 重新封装已编码的媒体帧，不做转码。** HLS 和 DASH 复用同一组 CMAF 分片。能否播放取决于目标协议、容器和播放器是否都支持源编码。以列车样片为例，HTTP-fMP4 可以保留 H.264 和 AAC 两轨。WHEP 音频使用 Opus，因此播放同一来源时只有视频。
 

@@ -525,7 +525,8 @@
           </details>
           <details id="moq" name="protocol">
             <summary><strong>MoQ</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
-            <p data-en="Connect over native QUIC or WebTransport. Studio connects to the WebTransport endpoint below and selects the namespace [‘yams’, ‘live’, ‘demo’].">支持原生 QUIC 和 WebTransport。Studio 连接下方 WebTransport 地址后，通过命名空间 [“yams”, “live”, “demo”] 选择媒体流。</p>
+            <p data-en="YAMS uses MOQT-23 with MSF-02 catalogs and LOC-05 media objects. Native QUIC accepts only the moqt-23 ALPN. WebTransport draft 17 over HTTP/3 (h3) requires reliable stream reset negotiation and selection of moqt-23 as the application protocol.">YAMS 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC 只接受 ALPN moqt-23。通过 HTTP/3（h3）使用 WebTransport 第 17 版草案时，双方必须协商可靠流重置，并选定 moqt-23 作为应用协议。</p>
+            <p data-en="Studio connects to the WebTransport endpoint below and selects the namespace [‘yams’, ‘live’, ‘demo’]. Your browser must also support the stream’s codecs through WebCodecs.">Studio 连接下方 WebTransport 地址，通过命名空间 [“yams”, “live”, “demo”] 选择媒体流。浏览器还需通过 WebCodecs 支持该流使用的编解码器。</p>
             <div class="endpoint"><code>https://127.0.0.1:4443/moq</code></div>
           </details>
         </div>

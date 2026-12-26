@@ -956,6 +956,13 @@ own failure status even when some records were indexed successfully.
 - HTTP-FLV shares [`FlvTagIndexer`](inputs/src/ingest/flv.rs) with file ingest. It reconstructs
   the FLV header and `PreviousTagSize` around accepted tags. RTMP, RTSP and MoQ join
   transport units to media by `TapUnitId` and frame sequence, in either arrival order.
+  The opt-in MOQT-23 tap records control and request stream IDs with the original
+  encoded bytes, including non-minimal vi64 values. The analyzer masks sensitive
+  fields in place and withholds frames it cannot safely classify. Object records
+  carry the request ID, optional track alias, group, optional subgroup, object ID,
+  status and encoded properties. A FETCH or Fill stream identifies the request
+  directly. Catalog objects omit the payload. A separate allowlisted snapshot
+  describes the committed MSF catalog without carrying tokens or keys.
   [`ExportCapability`](core/src/export.rs) distinguishes supported recordings,
   reconstructed FLV and inputs without a playable sample export, including raw live transport.
 - The [parameter timeline](inputs/src/index/parameters.rs) starts each RTSP track
