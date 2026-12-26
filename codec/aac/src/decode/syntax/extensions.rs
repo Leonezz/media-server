@@ -2,8 +2,11 @@
 
 use wire_codec::{BitCursor, InspectLabel, WireSchema};
 
+pub mod spatial;
+
 use super::{DecodeError, Input, RawDataBlock};
 use crate::decode::sbr;
+use crate::mpeg4_configuration::eld_specific_config::LdSpatialConfig;
 
 /// Four-bit MPEG-4 Audio extension_type. Keep unassigned values distinct
 /// when their enclosing FIL element provides an independent length.
@@ -75,6 +78,8 @@ pub struct ExtensionPayload {
     /// Includes the four type bits and excludes final byte alignment.
     #[wire(skip)]
     pub bits: std::ops::Range<usize>,
+    /// MPEG Surround data carried by this particular ER extension.
+    pub ld_spatial: Option<Box<spatial::SpatialData>>,
 }
 
 /// Syntax elements of data_stream_element(), fill_element(), extension_payload(), and dynamic_range_info().
@@ -269,7 +274,7 @@ pub(super) fn fill(
     if count == 15 {
         count = 14 + usize::from(input.read(b, f.esc_count, 8)?);
     }
-    payloads(b, input, count, preceding, block)
+    payloads(b, input, count, Location::Fill(preceding), block)
 }
 
 /// ISO/IEC 14496-3 §4.4.2.3. An ER block has no FIL header or ID_END.
@@ -279,17 +284,24 @@ pub(super) fn ordered_tail(
     b: &mut impl BitCursor,
     input: &mut Input<'_>,
     bits: usize,
+    spatial: Option<&LdSpatialConfig>,
     block: &mut RawDataBlock,
 ) -> Result<(), DecodeError> {
     let count = (bits - input.pos) / 8;
-    payloads(b, input, count, None, block)
+    payloads(b, input, count, Location::Ordered(spatial), block)
+}
+
+#[derive(Clone, Copy)]
+enum Location<'a> {
+    Fill(Option<(u8, bool)>),
+    Ordered(Option<&'a LdSpatialConfig>),
 }
 
 fn payloads(
     b: &mut impl BitCursor,
     input: &mut Input<'_>,
     count: usize,
-    preceding: Option<(u8, bool)>,
+    location: Location<'_>,
     block: &mut RawDataBlock,
 ) -> Result<(), DecodeError> {
     let f = &Fields::F;
@@ -302,8 +314,14 @@ fn payloads(
             let start = input.pos;
             let kind = input.labeled(b, field, 4, &ExtensionType::ALL)?;
             use ExtensionType::*;
-            match kind {
-                FillData => {
+            let mut ld_spatial = None;
+            match (kind, location) {
+                (LowDelaySac, Location::Ordered(Some(config))) => {
+                    ld_spatial = Some(Box::new(b.scope(ExtensionPayload::F.ld_spatial, |b| {
+                        spatial::read(b, input, config)
+                    })?));
+                }
+                (FillData, _) => {
                     let nibble = input.read(b, f.fill_nibble, 4)?;
                     if nibble != 0 {
                         return Err(input.invalid(b, f.fill_nibble, start + 4, nibble));
@@ -319,8 +337,8 @@ fn payloads(
                         })?;
                     }
                 }
-                DynamicRange => b.scope(f.dynamic_range_info, |b| dynamic_range(b, input))?,
-                Sbr | SbrCrc if input.config.low_delay().is_none() => {
+                (DynamicRange, _) => b.scope(f.dynamic_range_info, |b| dynamic_range(b, input))?,
+                (Sbr | SbrCrc, Location::Fill(preceding)) => {
                     let Some((channel, pair)) = preceding.filter(|_| index == 0) else {
                         return Err(input.invalid(b, field, start, kind as u8));
                     };
@@ -336,7 +354,7 @@ fn payloads(
                         return Err(input.invalid(b, field, start, kind as u8));
                     }
                 }
-                _ if input.config.low_delay().is_some() && kind != Fill => {
+                (_, Location::Ordered(_)) if kind != Fill => {
                     return Err(b.field_error(
                         field,
                         DecodeError::Unsupported {
@@ -361,6 +379,7 @@ fn payloads(
             }
             block.extensions.push(ExtensionPayload {
                 extension_type: kind,
+                ld_spatial,
                 bits: start..input.pos,
             });
             Ok(())

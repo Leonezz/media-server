@@ -35,6 +35,7 @@ pub use sbr::{
 };
 pub use syntax::{
     CouplingEvidence, CouplingPoint, CouplingTarget, ExtensionPayload, ExtensionType, RawDataBlock,
+    RawInspector, spatial,
 };
 
 #[derive(Debug, Error)]

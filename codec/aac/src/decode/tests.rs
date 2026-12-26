@@ -3,6 +3,7 @@ mod coupling;
 mod extensions;
 mod ld_sbr;
 mod routing;
+mod spatial;
 
 use std::{collections::VecDeque, f64::consts::PI};
 
@@ -36,6 +37,11 @@ fn finish(mut bits: MsbBitWriter) -> Bytes {
 
 fn check_tree(tree: &SyntaxTree, len: usize) {
     assert!(!tree.is_partial());
+    check_physical_coverage(tree, len);
+}
+
+fn check_physical_coverage(tree: &SyntaxTree, len: usize) {
+    assert!(!tree.output_budget_exhausted && !tree.has_omitted_ranges());
     assert!(tree.diagnostics.is_empty(), "{:?}", tree.diagnostics);
     assert_eq!(tree.root().unwrap().span.byte_range(), 0..len);
     let mut next = vec![None; tree.nodes.len()];
@@ -499,6 +505,7 @@ fn ld_extension_payload_precedes_byte_alignment_without_a_fill_header() {
     assert_eq!(
         frame.extensions,
         [ExtensionPayload {
+            ld_spatial: None,
             extension_type: ExtensionType::FillData,
             bits: 35..51,
         }]
@@ -529,10 +536,12 @@ fn ld_extension_payload_precedes_byte_alignment_without_a_fill_header() {
         multiple.extensions,
         [
             ExtensionPayload {
+                ld_spatial: None,
                 extension_type: ExtensionType::DynamicRange,
                 bits: 41..57
             },
             ExtensionPayload {
+                ld_spatial: None,
                 extension_type: ExtensionType::FillData,
                 bits: 57..73
             },
@@ -762,6 +771,7 @@ fn ld_wire_boundaries_disallow_short_windows_and_preserve_overlap_on_failure() {
     assert_eq!(
         extended.extensions,
         [ExtensionPayload {
+            ld_spatial: None,
             extension_type: ExtensionType::Fill,
             bits: 41..49
         }]
@@ -1217,7 +1227,10 @@ fn eld_pair_header_and_extension_limits_agree_across_entry_points() {
         0xf8, 0xec, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0x6f, 0x2e, 0x10, 0x00, 0x00,
     ])
     .unwrap();
-    assert_eq!(FirstElement::from_config(&extended), None);
+    assert_eq!(
+        FirstElement::from_config(&extended),
+        Some(FirstElement::EldSingle)
+    );
     assert_eq!(
         AacCoreConfig::try_from(&extended),
         Err(AacCoreConfigError::LowDelaySurround)

@@ -1179,6 +1179,13 @@ track properties if one is indeterminate. A mono downmix does not imply
 mono output. Reject unsupported spatial rendering before exposing the
 downmix as playable audio.
 
+The raw AAC syntax reader keeps SBR predictors without allocating synthesis
+filters. On a seek, restore them in coded order inside the same configuration
+and continuity run. For a stereo LD-MPS extension, read the ancillary type,
+segmentation and complete frame timing relative to the original sample.
+Keep the remaining spatial parameters, fragments and replacement headers
+as explicit opaque ranges. The final AAC alignment is outside that range.
+
 Use a sample count and sample rate for each duration. Map presentation edits,
 clipped windows and loss intervals back to the original sample indices.
 Decode in source order within the same track, source generation, configuration

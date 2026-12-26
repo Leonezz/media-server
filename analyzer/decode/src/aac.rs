@@ -8,7 +8,7 @@ use analyzer_inputs::{codecs::AAC_ID, units};
 use analyzer_playback::{AudioPurpose, FrameError, MAX_ANALYSIS_RECORDS};
 use codec_aac::{
     adts::AdtsFrame,
-    decode::{Decoder, SbrStartup},
+    decode::{Decoder, RawInspector, SbrStartup},
     mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
     raw_data_block::AacCoreConfig,
 };
@@ -254,6 +254,23 @@ fn feed(
     })
 }
 
+/// A sample binding can stay the same across an in-band header change.
+/// Only replay an uninterrupted run with the same effective configuration.
+fn predecessor<'a>(
+    access: &Access<'a>,
+    asc: &Bytes,
+    distance: usize,
+) -> Result<Option<Access<'a>>, AudioIssue> {
+    let prior = match access.prior(distance) {
+        Ok(Some(previous)) => previous,
+        Ok(None) | Err(AudioIssue::History(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(config(access.session, prior.frame)
+        .is_ok_and(|c| c == *asc)
+        .then_some(prior))
+}
+
 /// The core defines how many preceding blocks contribute to synthesis. SBR/PS
 /// headers and envelope deltas can depend on a more distant access unit.
 /// Only replay within the same track, configuration and uninterrupted run.
@@ -274,14 +291,9 @@ fn prime(
     let mut extension = decoder.config().has_sbr();
     for distance in 1..=MAX_ANALYSIS_RECORDS {
         check(stop)?;
-        let prior = match access.prior(distance) {
-            Ok(Some(previous)) => previous,
-            Ok(None) | Err(AudioIssue::History(_)) => break,
-            Err(error) => return Err(error),
-        };
-        if !config(access.session, prior.frame).is_ok_and(|c| c == *asc) {
+        let Some(prior) = predecessor(access, asc, distance)? else {
             break;
-        }
+        };
         depth = distance;
         // A later in-band ELD header can be a change or a periodic
         // refresh. Only forward replay can tell which channels reset their
@@ -395,6 +407,48 @@ impl AudioDecoder for AacDecoder {
     }
 }
 
+/// Resolve dependent SBR/PS syntax without running the synthesis filterbanks.
+/// A failed candidate leaves no predictors. A malformed predecessor ends the
+/// search, so no older header can bridge a damaged block.
+fn prime_syntax<'a>(
+    access: &Access<'_>,
+    asc: &Bytes,
+    mut reader: RawInspector<'a>,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<RawInspector<'a>, AudioIssue> {
+    let raw = |prior: &Access<'_>| {
+        prior
+            .bounded_bytes(MAX_PACKET_BYTES)
+            .map_err(|e| e.preroll(prior.frame, "aac.preroll"))
+    };
+    let mut depth = 0;
+    for distance in 1..=MAX_ANALYSIS_RECORDS {
+        check(stop)?;
+        let Some(prior) = predecessor(access, asc, distance)? else {
+            break;
+        };
+        if is_adts(access.session, prior.frame) {
+            break;
+        }
+        match reader.advance(raw(&prior)?) {
+            Err(codec_aac::decode::DecodeError::MissingHeader { .. }) => depth = distance,
+            // An independent packet has already committed its predictors.
+            // A malformed one is a boundary and leaves the reader cold.
+            Ok(()) | Err(_) => break,
+        }
+    }
+    reader = reader.with_sbr_startup(SbrStartup::UseCore);
+    for offset in (1..=depth).rev() {
+        check(stop)?;
+        let prior = access.prior(offset)?.ok_or(AudioIssue::InvalidUnit)?;
+        if reader.advance(raw(&prior)?).is_err() {
+            reader.reset();
+        }
+    }
+    check(stop)?;
+    Ok(reader)
+}
+
 pub(super) fn inspect_unit(
     session: &AnalysisSession,
     unit: &SubUnit,
@@ -414,24 +468,32 @@ pub(super) fn inspect_unit(
                 return Err(AudioIssue::InvalidUnit);
             }
             let asc = config(session, access.frame)?;
-            let decoder = open_decoder(&asc)?.with_sbr_startup(SbrStartup::RequireInBand);
-            // The codec returns transport-relative spans for a complete ADTS
-            // record and raw-block-relative spans for an unframed sample.
-            let inspect = |decoder: &Decoder| {
-                if adts {
-                    let report = decoder.inspect_adts(bytes.clone());
-                    (report.tree, report.parsed.err())
-                } else {
-                    let report = decoder.inspect(bytes.clone());
-                    (report.tree, report.parsed.err())
-                }
-            };
-            let (tree, error) = match inspect(&decoder) {
-                (_, Some(codec_aac::decode::DecodeError::MissingHeader { .. })) => {
+            // ADTS owns the transport-relative CRC and multi-block boundaries.
+            // Raw samples can expose a downmix even without a spatial renderer.
+            let (tree, error) = if adts {
+                let decoder = open_decoder(&asc)?.with_sbr_startup(SbrStartup::RequireInBand);
+                let mut report = decoder.inspect_adts(bytes.clone());
+                if matches!(
+                    report.parsed,
+                    Err(codec_aac::decode::DecodeError::MissingHeader { .. })
+                ) {
                     let coded = Access::new(session, access.frame, AAC_ID)?.in_coded_order();
-                    inspect(&prime(&coded, &asc, stop)?)
+                    report = prime(&coded, &asc, stop)?.inspect_adts(bytes);
                 }
-                report => report,
+                (report.tree, report.parsed.err())
+            } else {
+                let config = AudioSpecificConfig::parse(&asc).diagnose(AudioIssue::ObjectType)?;
+                let reader =
+                    RawInspector::try_new(&config)?.with_sbr_startup(SbrStartup::RequireInBand);
+                let mut report = reader.inspect(bytes.clone());
+                if matches!(
+                    report.parsed,
+                    Err(codec_aac::decode::DecodeError::MissingHeader { .. })
+                ) {
+                    let coded = Access::new(session, access.frame, AAC_ID)?.in_coded_order();
+                    report = prime_syntax(&coded, &asc, reader, stop)?.inspect(bytes);
+                }
+                (report.tree, report.parsed.err())
             };
             let error = error.map(|error| error.to_string());
             Ok((tree, error))
@@ -889,6 +951,69 @@ mod tests {
             tag(i as u32 * 43, 1, block);
         }
         analyzer_inputs::Inputs::from_bytes("aac.flv", flv.into(), None).unwrap()
+    }
+
+    #[test]
+    fn spatial_eld_expands_every_raw_frame_without_admitting_the_downmix_to_playback() {
+        use wire_codec::{BitHit, SyntaxValue};
+        use yams_diagnostics::{DiagnosticReport, find_source};
+        // AudioToolbox aacg 48 kHz stereo. Frame offsets were measured in
+        // the original MP4 samples, before any alignment or byte repacking.
+        let data = include_bytes!("../tests/aac-eld-ld-mps.mp4");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("aacg.mp4", Bytes::from_static(data), None)
+                .unwrap();
+        let offsets = [
+            79, 3752, 763, 757, 668, 803, 883, 693, 663, 682, 774, 659, 782, 830, 2872, 1443, 2659,
+            2283, 907, 877, 755, 1052, 2256, 1156, 615, 58,
+        ];
+        let frames = session
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::Audio)
+            .collect::<Vec<_>>();
+        assert_eq!(frames.len(), offsets.len());
+        for (index, &frame) in frames.iter().enumerate().rev() {
+            let view = audio::expanded_unit(&session, frame.id);
+            let extension = view.tree.find_by_path("extension_type").unwrap();
+            assert_eq!(extension.span.start.to_wire_bits(), offsets[index]);
+            assert_eq!(extension.value, SyntaxValue::UInt(9));
+            let anchor = view.tree.find_by_path("anc_start_stop").unwrap();
+            assert_eq!(
+                view.tree.node_at_bit(anchor.span.start),
+                BitHit::Node(anchor.id)
+            );
+            assert_eq!(anchor.value, SyntaxValue::UInt(3));
+            let first = match index {
+                1 => Some(1),
+                14 => Some(2),
+                16 => Some(10),
+                22 => Some(0),
+                _ => None,
+            };
+            let slot = |i| {
+                view.tree
+                    .find_by_path(&format!("parameter_set[{i}].bs_param_slot"))
+                    .map(|n| n.value.clone())
+            };
+            assert_eq!(slot(0), first.map(SyntaxValue::UInt));
+            assert_eq!(slot(1), first.map(|_| SyntaxValue::UInt(15)));
+            assert!(view.tree.find_by_path("bs_independency_flag").is_some());
+            assert!(
+                view.tree
+                    .find_by_path("ld_sbr_data[0].bs_header_flag")
+                    .is_some()
+            );
+            let err = AacDecoder::default()
+                .decode_audio(&session, frame.id)
+                .unwrap_err();
+            assert!(matches!(err, DecodeError::UnsupportedTrack(_)));
+            assert_eq!(DiagnosticReport::capture(&err).code(), "aac.eld_ld_mps");
+            assert!(matches!(
+                find_source::<codec_aac::raw_data_block::AacCoreConfigError>(&err),
+                Some(codec_aac::raw_data_block::AacCoreConfigError::LowDelaySurround)
+            ));
+        }
     }
 
     #[test]
