@@ -4,6 +4,7 @@ use http_server::{
     config::{MonitoringEndpointsInfo, MoqEndpointInfo, ProtocolEndpointInfo, ServerProtocolsInfo},
     server::HttpServer,
 };
+use media_event_dispatch::StateWriter;
 use media_events::ServerState;
 use observability::ObservabilityHub;
 use rtsp_server::server::RtspServer;
@@ -23,7 +24,9 @@ pub mod cli;
 pub mod config;
 pub mod errors;
 mod relay;
+mod state;
 pub use relay::relay_playback;
+pub use state::ServerReader;
 
 use config::AppConfig;
 use errors::{AppError, AppResult};
@@ -70,7 +73,7 @@ type Services = JoinSet<AppResult<&'static str>>;
 
 // The center must remain available while the protocol tasks close their sessions.
 struct Application {
-    events: media_event_dispatch::Reporter,
+    lifecycle: StateWriter<ServerState>,
     protocols: Services,
     center: Services,
     stop_protocols: CancellationToken,
@@ -153,7 +156,7 @@ impl Startup {
         self.open.cancel();
         Self::wait_for(app, self.running).await?;
         app.discovery.send_replace(info);
-        app.events.server(ServerState::Ready);
+        app.transition(ServerState::Ready);
         Ok(())
     }
     async fn wait_for(
@@ -223,6 +226,7 @@ impl Drop for Application {
 
 impl Application {
     async fn start(mut config: AppConfig, obs_hub: ObservabilityHub) -> AppResult<Self> {
+        let started_at = std::time::SystemTime::now();
         let mut stream_center = StreamCenter::with_observability(obs_hub.clone())
             .with_media_events(config.media_events.clone());
         let tx = stream_center.handle();
@@ -514,7 +518,7 @@ impl Application {
         };
         let shared_capacity = HttpServer::default_capacity();
         let mut app = Self {
-            events: config.media_events,
+            lifecycle: StateWriter::new(ServerState::Starting, config.media_events.clone()),
             protocols: JoinSet::new(),
             center: JoinSet::new(),
             stop_protocols: CancellationToken::new(),
@@ -546,7 +550,21 @@ impl Application {
 
         let relay_count = config.relays.len();
         let relay = (relay_count > 0).then(|| {
-            RelayService::with_media_events(tx.clone(), config.relays, app.events.clone())
+            RelayService::with_media_events(tx.clone(), config.relays, config.media_events)
+        });
+        let listeners = state::listeners(&info, gb28181.as_ref().map(|s| s.bound_sip_port()));
+        let reader = config.state_reader.map(|sender| {
+            (
+                sender,
+                ServerReader {
+                    streams: tx.reader(),
+                    relays: relay.as_ref().map(|service| service.handle().reader()),
+                    instance_id: uuid::Uuid::now_v7(),
+                    started_at,
+                    listeners: listeners.clone(),
+                    lifecycle: app.lifecycle.reader(),
+                },
+            )
         });
         let playback = relay.as_ref().map(relay_playback).unwrap_or_default();
         if let Some(service) = relay {
@@ -734,30 +752,15 @@ impl Application {
             );
         }
         startup.release(&mut app, info).await?;
-        let endpoints = {
-            let info = app.discovery.borrow();
-            [
-                ("HTTP", http.enabled.then_some(http.port)),
-                ("HTTPS", https.enabled.then_some(https.port)),
-                ("HTTP/3", http3.enabled.then_some(http3.port)),
-                ("RTMP", rtmp.enabled.then_some(rtmp.port)),
-                ("RTMPS", rtmps.enabled.then_some(rtmps.port)),
-                ("RTSP", rtsp.enabled.then_some(rtsp.port)),
-                ("RTSPS", rtsps.enabled.then_some(rtsps.port)),
-                (
-                    "WebRTC UDP",
-                    info.webrtc_udp.enabled.then_some(info.webrtc_udp.port),
-                ),
-                ("MoQ UDP", info.moq.enabled.then_some(info.moq.port)),
-                ("SRT UDP", info.srt.enabled.then_some(info.srt.port)),
-                ("RIST UDP", info.rist.enabled.then_some(info.rist.port)),
-            ]
-            .into_iter()
-            .filter_map(|(name, port)| port.map(|port| format!("{name} {port}")))
+        if let Some((sender, reader)) = reader {
+            let _ = sender.send(reader);
+        }
+        let endpoints = listeners
+            .iter()
+            .map(state::announcement)
             .chain((relay_count > 0).then(|| format!("relay jobs {relay_count}")))
             .collect::<Vec<_>>()
-            .join(", ")
-        };
+            .join(", ");
         tracing::info!(%endpoints, "enabled services ready");
         announce_ready(io::stdout().lock(), &endpoints);
         Ok(app)
@@ -778,7 +781,7 @@ impl Application {
         };
 
         self.discovery.send_modify(withdraw);
-        self.events.server(ServerState::Draining);
+        self.transition(ServerState::Draining);
         // Reserve the final second for the center even when a protocol
         // cannot drain. Never wait unboundedly for a cancelled task to join.
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
@@ -821,7 +824,7 @@ impl Application {
                 );
             }
         }
-        self.events.server(if result.is_ok() {
+        self.transition(if result.is_ok() {
             ServerState::Stopped
         } else {
             ServerState::Failed
@@ -957,10 +960,13 @@ mod tests {
         let mut public = local_config();
         public.http_server.config.set_ip("0.0.0.0".parse().unwrap());
         for config in [missing, all_off, no_signaling, public] {
+            let (sender, reader) = tokio::sync::oneshot::channel();
             assert!(matches!(
-                Application::start(config, ObservabilityHub::noop()).await,
+                Application::start(config.with_state_reader(sender), ObservabilityHub::noop())
+                    .await,
                 Err(AppError::InvalidConfig { .. })
             ));
+            assert!(reader.await.is_err());
         }
     }
     #[tokio::test]
@@ -1001,7 +1007,9 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        let app = Application::start(config, ObservabilityHub::noop())
+        let (sender, reader) = tokio::sync::oneshot::channel();
+        drop(reader);
+        let app = Application::start(config.with_state_reader(sender), ObservabilityHub::noop())
             .await
             .unwrap();
         timeout(Duration::from_secs(3), async {
@@ -1019,12 +1027,19 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_application_withdraws_discovery() {
-        let app = Application::start(local_config(), ObservabilityHub::noop())
-            .await
-            .unwrap();
+        let (sender, state) = tokio::sync::oneshot::channel();
+        let app = Application::start(
+            local_config().with_state_reader(sender),
+            ObservabilityHub::noop(),
+        )
+        .await
+        .unwrap();
         let info = app.discovery.subscribe();
+        let reader = state.await.unwrap();
+        assert_eq!(reader.server().unwrap().state.value, ServerState::Ready);
         assert!(info.borrow().http.enabled);
         drop(app);
+        assert!(reader.server().is_none());
         assert!(!info.borrow().http.enabled);
         assert!(info.borrow().moq.cert_sha256_hashes.is_empty());
     }
@@ -1034,16 +1049,68 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let mut config = local_config();
         config.webrtc_server.enable = false;
+        let (sender, state) = tokio::sync::oneshot::channel();
         let config = config
             .with_tcp_listener(config::TcpEndpoint::Http, listener)
-            .unwrap();
-        let app = Application::start(config, ObservabilityHub::noop())
+            .unwrap()
+            .with_state_reader(sender);
+        let mut app = Application::start(config, ObservabilityHub::noop())
             .await
             .unwrap();
         assert_eq!(app.discovery.borrow().http.port, addr.port());
+        let reader = state.await.unwrap();
+        let ready = reader.server().unwrap();
+        assert_eq!(ready.state.revision.0, 1);
+        assert_eq!(ready.state.value, ServerState::Ready);
+        assert!(ready.listeners.iter().any(|entry| entry.protocol
+            == media_events::ListenerProtocol::Http
+            && entry.port.get() == addr.port()));
+        assert!(
+            !ready
+                .listeners
+                .iter()
+                .any(|entry| entry.protocol == media_events::ListenerProtocol::WebRtcUdp)
+        );
+        assert!(reader.relays.is_none());
+        assert!(
+            reader
+                .streams
+                .publications()
+                .await
+                .unwrap()
+                .value
+                .is_empty()
+        );
+        let capacity = reader.streams.capacity().await.unwrap();
+        assert_eq!(capacity.publications.available, capacity.publications.limit);
         let response = request(addr.port(), "POST /webrtc/v1/whip/live/p").await;
         assert!(response.starts_with("HTTP/1.1 404"));
-        app.run_until(async { Ok(()) }).await.unwrap();
+        // Hold one protocol until the read side has observed withdrawal.
+        let draining = app.stop_protocols.clone();
+        let (release, hold) = tokio::sync::oneshot::channel();
+        app.protocols.spawn(async move {
+            hold.await.unwrap();
+            Ok("held protocol")
+        });
+        let (result, ()) = tokio::join!(app.run_until(async { Ok(()) }), async {
+            draining.cancelled().await;
+            let snapshot = reader.server().unwrap();
+            assert_eq!(snapshot.state.revision.0, 2);
+            assert_eq!(snapshot.state.value, ServerState::Draining);
+            assert!(snapshot.listeners.is_empty());
+            release.send(()).unwrap();
+        });
+        result.unwrap();
+        let stopped = reader.server().unwrap();
+        assert_eq!(stopped.instance_id, ready.instance_id);
+        assert_eq!(stopped.started_at, ready.started_at);
+        assert_eq!(stopped.state.revision.0, 3);
+        assert_eq!(stopped.state.value, ServerState::Stopped);
+        assert!(stopped.listeners.is_empty());
+        assert!(matches!(
+            reader.streams.capacity().await,
+            Err(stream_center::errors::StreamCenterError::Closed)
+        ));
         TcpListener::bind(addr).await.unwrap();
         let mismatch = TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
         assert!(
@@ -1063,7 +1130,7 @@ mod tests {
         withdraw(&mut initial);
         let (discovery, read) = watch::channel(initial);
         let app = Application {
-            events: Default::default(),
+            lifecycle: StateWriter::new(ServerState::Starting, Default::default()),
             protocols: JoinSet::new(),
             center: JoinSet::new(),
             stop_protocols: CancellationToken::new(),
@@ -1187,7 +1254,7 @@ mod tests {
         let mut dispatch = media_event_dispatch::Dispatch::new();
         let (tx, inbox) = tokio::sync::mpsc::channel(1);
         let loss = dispatch.register([media_events::EventKind::Server], tx);
-        app.events = dispatch.into_reporter();
+        app.lifecycle = StateWriter::new(ServerState::Starting, dispatch.into_reporter());
         let mut startup = Startup::default();
         startup.spawn(&mut app.protocols, "failed", async {
             Err(io::Error::other("startup failed"))
@@ -1552,10 +1619,18 @@ mod tests {
         let mut dispatch = media_event_dispatch::Dispatch::new();
         let (tx, mut inbox) = tokio::sync::mpsc::channel(32);
         let loss = dispatch.register([EventKind::Server, EventKind::Relay], tx);
-        let config = config.with_media_events(dispatch.into_reporter());
+        let (sender, state) = tokio::sync::oneshot::channel();
+        let config = config
+            .with_media_events(dispatch.into_reporter())
+            .with_state_reader(sender);
         let app = Application::start(config, ObservabilityHub::noop())
             .await
             .unwrap();
+        let reader = state.await.unwrap();
+        let jobs = reader.relays.as_ref().unwrap();
+        assert_eq!(jobs.jobs().value.len(), 2);
+        assert_eq!(jobs.jobs().revision.0, 0);
+        assert!(!jobs.is_closed());
         let port = app.discovery.borrow().http.port;
         let get = || async {
             let text = request(port, "GET /rest/v1/relays").await;
@@ -1614,6 +1689,16 @@ mod tests {
         .await
         .unwrap();
 
+        assert!(jobs.is_closed());
+        assert_eq!(reader.server().unwrap().state.value, ServerState::Stopped);
+        assert_eq!(
+            jobs.watch("camera").unwrap().state().value.phase,
+            JobPhase::Failed
+        );
+        assert_eq!(
+            jobs.watch("distribution").unwrap().state().value.phase,
+            JobPhase::Stopped
+        );
         let mut lifecycle = Vec::new();
         let mut failed = false;
         let mut stopped = false;
@@ -1623,8 +1708,8 @@ mod tests {
                 assert!(!debug.contains(secret));
             }
             match &*event {
-                MediaEvent::Server(state) => lifecycle.push(*state),
-                MediaEvent::RelayChanged { job, state }
+                MediaEvent::Server(state) => lifecycle.push(state.value),
+                MediaEvent::RelayChanged { job, state, .. }
                     if job.id == "camera" && state.phase == JobPhase::Failed =>
                 {
                     assert_eq!(state.last_error, Some("http.status"));
@@ -1632,7 +1717,7 @@ mod tests {
                     assert!(!failed);
                     failed = true;
                 }
-                MediaEvent::RelayChanged { job, state }
+                MediaEvent::RelayChanged { job, state, .. }
                     if job.id == "distribution" && state.phase == JobPhase::Stopped =>
                 {
                     assert!(state.session_id.is_none());
@@ -1764,7 +1849,10 @@ mod tests {
         let mut dispatch = media_event_dispatch::Dispatch::new();
         let (tx, mut inbox) = tokio::sync::mpsc::channel(3);
         let loss = dispatch.register([media_events::EventKind::Server], tx);
-        let config = local_config().with_media_events(dispatch.into_reporter());
+        let (sender, snapshot) = tokio::sync::oneshot::channel();
+        let config = local_config()
+            .with_media_events(dispatch.into_reporter())
+            .with_state_reader(sender);
         let mut app = Application::start(config, ObservabilityHub::noop())
             .await
             .unwrap();
@@ -1782,14 +1870,24 @@ mod tests {
             Err(AppError::UnexpectedExit("test service"))
         ));
         assert!(!state.borrow().rtmp.enabled);
-        for state in [
+        let failed = snapshot.await.unwrap().server().unwrap();
+        assert_eq!(failed.state.value, ServerState::Failed);
+        assert_eq!(failed.state.revision.0, 3);
+        assert!(failed.listeners.is_empty());
+        for (index, state) in [
             ServerState::Ready,
             ServerState::Draining,
             ServerState::Failed,
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(
                 *inbox.try_recv().unwrap(),
-                media_events::MediaEvent::Server(state)
+                media_events::MediaEvent::Server(media_events::Versioned {
+                    revision: media_events::StateRevision(index as u64 + 1),
+                    value: state
+                })
             );
         }
         assert_eq!(loss.pending(), 0);
