@@ -53,7 +53,6 @@ tempfile.workspace = true
 client-utils = { workspace = true, features = ["test-support"] }
 analyzer-decode.workspace = true
 moq-proto.workspace = true
-codec-h264.workspace = true
 http-server.workspace = true
 observability.workspace = true
 server-utils.workspace = true
