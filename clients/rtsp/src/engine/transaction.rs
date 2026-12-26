@@ -124,7 +124,15 @@ impl Transactions {
         Ok(true)
     }
 
-    fn build_authorization_header(&mut self, method: RtspMethod, uri: &Url) -> Option<String> {
+    pub(super) fn build_authorization_header(
+        &mut self,
+        target_uri: &Url,
+        method: RtspMethod,
+        uri: &Url,
+    ) -> Option<String> {
+        if !crate::url::is_same_rtsp_origin(target_uri, uri) {
+            return None;
+        }
         let auth = self.auth.as_ref()?;
         if let Some(ref challenge) = self.cached_challenge
             && let Some((username, password)) = auth.credentials()
@@ -293,7 +301,10 @@ impl RtspClientEngine {
             builder = builder.header(RtspHeader::Session, sid.clone())?;
         }
 
-        if let Some(auth_hdr) = self.transactions.build_authorization_header(method, uri) {
+        if let Some(auth_hdr) =
+            self.transactions
+                .build_authorization_header(&self.target.request_uri, method, uri)
+        {
             builder = builder.header(RtspHeader::Authorization, auth_hdr)?;
         }
 

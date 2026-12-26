@@ -98,6 +98,10 @@ pub struct NegotiatedRtx {
     pub rtx_time_ms: Option<u32>,
 }
 
+/// Maximum simultaneous receive tracks for a single WHIP video media section.
+/// Independent of the SDP byte budget. Each accepted layer owns a reorder window.
+pub const MAX_SIMULCAST_LAYERS: usize = 8;
+
 /// Negotiated Simulcast layer metadata on a WHIP video track.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NegotiatedSimulcastLayer {

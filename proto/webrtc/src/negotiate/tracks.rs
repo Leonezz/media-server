@@ -12,7 +12,7 @@ use webrtc_formats::sdp_extension::{
     rfc8853::Simulcast,
 };
 
-use super::{NegotiatedSimulcastLayer, NegotiatedTrack};
+use super::{MAX_SIMULCAST_LAYERS, NegotiatedSimulcastLayer, NegotiatedTrack};
 
 pub(super) fn remote_msid_semantic(
     sdp: &Sdp,
@@ -103,13 +103,13 @@ pub(super) fn collect_tracks_msid_semantic(
 pub(super) fn extract_simulcast_info(
     media: &SDPMediaDescription,
 ) -> (Vec<Rid>, Option<Simulcast>, Vec<NegotiatedSimulcastLayer>) {
-    let rids: Vec<Rid> = media
+    let mut rids: Vec<Rid> = media
         .attributes
         .iter()
         .filter_map(|a| Rid::try_from_attr(a).ok())
         .filter(|r| r.direction == RidDirection::Send)
         .collect();
-    let simulcast = media
+    let mut simulcast = media
         .attributes
         .iter()
         .find_map(|a| Simulcast::try_from_attr(a).ok());
@@ -138,9 +138,25 @@ pub(super) fn extract_simulcast_info(
         .unwrap_or_default();
 
     let mut layers = Vec::new();
-    if let Some(ref sc) = simulcast {
-        for (idx, alt) in sc.primary_send_layers().into_iter().enumerate() {
-            let rid_meta = rids.iter().find(|r| r.id == alt.rid);
+    if let Some(ref mut sc) = simulcast {
+        // Advertise exactly the slots we registered. Preserve the original slot
+        // index for SIM/FID bindings even when an undeclared RID is skipped.
+        let offered = std::mem::take(&mut sc.send);
+        sc.recv.clear();
+        for (idx, mut slot) in offered.into_iter().take(MAX_SIMULCAST_LAYERS).enumerate() {
+            slot.alternatives.truncate(1);
+            let Some(alt) = slot.alternatives.first() else {
+                continue;
+            };
+            let Some(rid_meta) = rids.iter().find(|r| r.id == alt.rid) else {
+                continue;
+            };
+            if layers
+                .iter()
+                .any(|layer: &NegotiatedSimulcastLayer| layer.rid == alt.rid)
+            {
+                continue;
+            }
             let ssrc = sim_ssrcs.get(idx).copied();
             let rtx_ssrc = ssrc.and_then(|s| {
                 fid_pairs
@@ -155,17 +171,22 @@ pub(super) fn extract_simulcast_info(
             layers.push(NegotiatedSimulcastLayer {
                 rid: alt.rid.clone(),
                 paused: alt.paused,
-                max_width: rid_meta.and_then(Rid::max_width),
-                max_height: rid_meta.and_then(Rid::max_height),
-                max_br: rid_meta.and_then(Rid::max_br),
+                max_width: rid_meta.max_width(),
+                max_height: rid_meta.max_height(),
+                max_br: rid_meta.max_br(),
                 ssrc,
                 rtx_ssrc,
                 fec_ssrc,
             });
+            sc.send.push(slot);
+        }
+        rids.retain(|rid| layers.iter().any(|layer| layer.rid == rid.id));
+        if sc.send.is_empty() {
+            simulcast = None;
         }
     } else if sim_ssrcs.len() >= 2 {
         const DEFAULT_NAMES: [&str; 3] = ["h", "m", "l"];
-        for (idx, &ssrc) in sim_ssrcs.iter().enumerate() {
+        for (idx, &ssrc) in sim_ssrcs.iter().take(MAX_SIMULCAST_LAYERS).enumerate() {
             let rid = DEFAULT_NAMES
                 .get(idx)
                 .map(|s| (*s).to_owned())
@@ -189,6 +210,9 @@ pub(super) fn extract_simulcast_info(
         }
     }
 
+    if simulcast.is_none() {
+        rids.clear();
+    }
     (rids, simulcast, layers)
 }
 

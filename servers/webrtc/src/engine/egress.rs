@@ -187,12 +187,34 @@ impl WhepEgress {
             self.target_layer = None;
             self.layer_switches = 0;
             self.observe_layers(obs, false);
+        } else if negotiated.video_fec.is_none() {
+            self.video_fec_tx = None;
         }
         if negotiated.audio.is_none() {
             self.audio_packetizer = None;
             self.audio_red_tx = None;
             self.audio_dtmf = None;
+        } else {
+            if negotiated.audio_fec.is_none() {
+                self.audio_red_tx = None;
+            }
+            if negotiated
+                .audio
+                .as_ref()
+                .is_none_or(|a| a.telephone_event.is_none())
+            {
+                self.audio_dtmf = None;
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_extension_tx(&self) -> (bool, bool, bool) {
+        (
+            self.video_fec_tx.is_some(),
+            self.audio_red_tx.is_some(),
+            self.audio_dtmf.is_some(),
+        )
     }
 
     fn observe_layers(&self, obs: &WebRtcSessionObs, switched: bool) {
