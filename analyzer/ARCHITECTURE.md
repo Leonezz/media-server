@@ -1166,15 +1166,18 @@ space. Physical source links still lead to the contributing records.
 The [audio probe](playback/src/audio.rs) associates a half-open sample interval
 with named measurements, numeric series and an ordered list of physical bit
 ranges. Keep disjoint fragments distinct. Layer III granules can refer to
-main data in several earlier frames. AC-3 blocks carry channel and coupling
-measurements within a syncframe. Each codec defines its own evidence and maps
+main data in several earlier frames. A reused Layer III scalefactor points
+back to its original bits in granule zero. Coupled AAC SBR shares one grid
+while harmonic flags and reconstructed envelopes follow their own channels.
+AC-3 blocks carry channel and coupling measurements within a syncframe. Each codec defines its own evidence and maps
 it to PCM output indices in `AudioChannels`. Overlapping intervals alone do
 not establish a speaker assignment. Opus uses the decoder's output mapping
 for both routing missing frames and attributing evidence. The CLI, TUI and
 desktop use `AudioAnalysis::region_page` to filter before pagination. Cursors
 count matching rows and indices address the original regions. A sample in a
-gap has no evidence rows. Unknown routing and exhausted capture budgets make
-the result partial. `AudioSynthesis` describes the transform and history that
+gap has no evidence rows. Frame origins remain available separately.
+Unknown routing and exhausted capture budgets make every page of the same
+selection partial. `AudioSynthesis` describes the transform and history that
 can contribute to an exact PCM value when bit tracing stops at coded regions.
 
 A decoded

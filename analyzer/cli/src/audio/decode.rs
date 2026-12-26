@@ -144,7 +144,7 @@ fn measure(q: &Request, a: &AudioAnalysis, report: &mut Report) -> Result<(), Pr
             let page = a.region_page(filter, q.sample, q.page.cursor, q.page.limit as usize);
             if page.partial {
                 report.partial(json!({"code":"partial_audio_attribution",
-                    "truncated":probe.truncated, "synthesized":probe.synthesis.is_some()}));
+                    "truncated":probe.truncated, "synthesized":q.sample.is_some() && probe.synthesis.is_some()}));
             }
             report.data["rows"] = Value::Array(
                 page.indices

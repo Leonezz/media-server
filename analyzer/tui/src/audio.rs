@@ -562,15 +562,11 @@ impl<'a> Evidence<'a> {
             return evidence;
         };
         evidence.limited = probe.fields.len() > MAX_FIELDS;
-        evidence.partial = probe.truncated;
-        if let Some(sample) = view.sample {
-            if view.audio.sample(view.channel, sample).is_none() {
-                return evidence;
-            }
-            let page = view
-                .audio
-                .region_page(Some(view.channel), Some(sample), 0, MAX_REGIONS);
-            evidence.partial = page.partial;
+        let page = view
+            .audio
+            .region_page(Some(view.channel), view.sample, 0, MAX_REGIONS);
+        evidence.partial = page.partial;
+        if view.sample.is_some() {
             evidence.limited |= page.next_cursor.is_some();
             for index in page.indices {
                 let region = &probe.regions[index];

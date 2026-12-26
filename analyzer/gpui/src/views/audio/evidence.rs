@@ -68,7 +68,7 @@ impl Evidence {
             .iter()
             .map(|&i| probe.regions[i].samples.clone())
             .collect();
-        if ranges.is_empty()
+        if probe.regions.is_empty()
             && probe.fields.is_empty()
             && physical_sources(&probe.sources).next().is_none()
         {
@@ -293,10 +293,7 @@ impl Evidence {
             }
             summary = summary.child(strip);
         }
-        if self.sample.is_some()
-            && !self.ranges.is_empty()
-            && !self.ranges.iter().any(|r| self.matches(r))
-        {
+        if self.sample.is_some() && self.selected.is_empty() {
             summary = summary.child(note(t!("audio_no_region")));
         }
         if self.partial {
@@ -348,10 +345,19 @@ impl Evidence {
     // Fields and source fragments that describe the whole time unit remain
     // visible when inspecting an individual channel or a shared spectrum.
     fn regions(&self) -> (Vec<usize>, Vec<usize>) {
-        self.selected
+        // A projection matrix can route hundreds of summaries to one output.
+        // Keep all of them addressable through the existing region selector.
+        const MAX_INLINE_SUMMARIES: usize = 16;
+        let (summaries, measured): (Vec<_>, Vec<_>) = self
+            .selected
             .iter()
             .copied()
-            .partition(|&i| self.probe.regions[i].series.is_empty())
+            .partition(|&i| self.probe.regions[i].series.is_empty());
+        if summaries.len() > MAX_INLINE_SUMMARIES {
+            (Vec::new(), self.selected.clone())
+        } else {
+            (summaries, measured)
+        }
     }
 
     fn region(
@@ -659,6 +665,30 @@ mod tests {
         let next =
             Evidence::new(SourceId::allocate(), FrameId(10), &analysis, 0, Some(512)).unwrap();
         assert_eq!(next.regions(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn unmapped_output_and_large_projection_keep_the_inspector_available() {
+        let mut analysis = frame();
+        let probe = Arc::make_mut(analysis.probe.as_mut().unwrap());
+        let mut region = probe.regions[1].clone();
+        region.channels = analyzer_playback::AudioChannels::Output(0);
+        probe.regions = vec![region; 255];
+        let select = |channel| {
+            Evidence::new(
+                SourceId::allocate(),
+                FrameId(1),
+                &analysis,
+                channel,
+                Some(1),
+            )
+            .unwrap()
+        };
+        let silent = select(1);
+        assert!(silent.selected.is_empty() && silent.ranges.is_empty());
+        let active = select(0);
+        assert_eq!(active.ranges.len(), 1);
+        assert_eq!(active.regions(), (Vec::new(), (0..255).collect()));
     }
 
     #[test]

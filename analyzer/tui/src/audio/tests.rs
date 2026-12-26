@@ -170,7 +170,7 @@ fn real_aac_uses_independent_channel_sample_and_fft_axes() {
 }
 
 #[test]
-fn gaps_have_neither_a_fake_zero_nor_an_origin() {
+fn gaps_retain_frame_origins_without_a_fake_zero_or_sample_regions() {
     assert_eq!(pcm_level(0.), "+0.0000000");
     assert_eq!(pcm_level(-1e-9), "-1.00000e-9");
     let (mut engine, mut result) = aac();
@@ -194,7 +194,19 @@ fn gaps_have_neither_a_fake_zero_nor_an_origin() {
     let detail = screen(&mut ui, tab, Some(&result), true, 40, 24);
     assert!(detail.contains("PCM[1] — gap"), "{detail}");
     assert!(detail.contains("No continuous run for FFT"), "{detail}");
-    assert_eq!(ui.key(Enter, tab, Some(&result), false), None);
+    let Ok(view) = ui.view(tab, Some(&result)) else {
+        panic!("AAC")
+    };
+    let evidence = Evidence::new(&view);
+    assert!(evidence.partial && evidence.regions.is_empty());
+    assert!(!evidence.origins.is_empty());
+    assert!(evidence.origins.iter().all(|item| item.kind == "Frame"));
+    assert_eq!(
+        ui.key(Enter, tab, Some(&result), false),
+        Some(AppCommand::RevealAudioSource(
+            evidence.origins[0].origin.clone()
+        ))
+    );
 }
 
 #[test]

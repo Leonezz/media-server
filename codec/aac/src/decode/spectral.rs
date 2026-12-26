@@ -2,8 +2,8 @@
 //! 14496-3 §§4.6.1–2, 4.6.8–9 and 4.6.13.
 
 use super::{
-    ChannelEvidence, CouplingEvidence, CouplingPoint, DecodeError, RawDataBlock, TnsFilter,
-    filterbank::Overlap,
+    ChannelEvidence, CouplingEvidence, CouplingPoint, DecodeError, RawDataBlock, StereoBand,
+    TnsFilter, filterbank::Overlap,
 };
 
 /// PNS specifies noise energy and correlation, leaving the random generator
@@ -164,7 +164,8 @@ fn inverse_quantize(channel: &mut ChannelEvidence, noise: &mut Noise) {
                 noise.fill(output, band.gain);
             }
             14 | 15 => {
-                let invert = band.mid_side && channel.ms_mask_present == 1;
+                band.stereo = StereoBand::Intensity;
+                let invert = band.ms_used && channel.ms_mask_present == 1;
                 let out_of_phase = (band.codebook == 14) ^ invert;
                 band.gain = if out_of_phase { -1. } else { 1. } * (-scale).exp2();
             }
@@ -186,22 +187,20 @@ fn stereo(left: &mut ChannelEvidence, right: &mut ChannelEvidence) {
     for (l, r) in left.bands.iter_mut().zip(&mut right.bands) {
         let mid = &mut left.spectrum[l.lines.clone()];
         let side = &mut right.spectrum[r.lines.clone()];
-        let selected = r.mid_side;
-        let ms = selected && !l.noise && !r.noise && !r.intensity;
-        // The transmitted mask can mean phase inversion or noise
-        // correlation. Report M/S only where the transform was applied.
-        l.mid_side = ms;
-        r.mid_side = ms;
-        if r.intensity {
+        if r.stereo == StereoBand::Intensity {
             for (x, y) in mid.iter().zip(side) {
                 *y = *x * r.gain;
             }
-        } else if selected && l.noise && r.noise {
+        } else if r.ms_used && l.noise && r.noise {
+            l.stereo = StereoBand::CorrelatedNoise;
+            r.stereo = StereoBand::CorrelatedNoise;
             let ratio = r.gain / l.gain;
             for (x, y) in mid.iter().zip(side) {
                 *y = *x * ratio;
             }
-        } else if ms {
+        } else if r.ms_used && !l.noise && !r.noise {
+            l.stereo = StereoBand::MidSide;
+            r.stereo = StereoBand::MidSide;
             for (x, y) in mid.iter_mut().zip(side) {
                 (*x, *y) = (*x + *y, *x - *y);
             }

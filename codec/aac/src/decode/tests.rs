@@ -349,20 +349,39 @@ fn same_stereo_mask_drives_three_distinct_reconstruction_tools() {
             assert_eq!(ch.tag, 2);
             assert!(ch.common_window);
             assert_eq!(ch.header_bits, 0..22);
-            assert_eq!(ch.bands[0].mid_side, right == 1);
-            assert_eq!(ch.bands[0].intensity, i == 1 && right >= 14);
+            assert!(ch.bands[0].ms_used);
+            assert_eq!(
+                ch.bands[0].stereo,
+                match (right, i) {
+                    (1, _) => StereoBand::MidSide,
+                    (_, 1) => StereoBand::Intensity,
+                    _ => StereoBand::Independent,
+                }
+            );
             assert_eq!(ch.spectrum[0], 2f32.powi(20) * expected[i]);
         }
         assert_eq!(out.channels[0].bits.end, out.channels[1].bits.start);
     }
     let mut decoder = Decoder::new(config(2, false));
+    let independent = Decoder::new(config(2, false))
+        .decode(pair(13, 13, 0))
+        .unwrap();
+    assert!(
+        independent
+            .channels
+            .iter()
+            .all(|ch| ch.bands[0].stereo == StereoBand::Independent)
+    );
     let bytes = pair(13, 13, 1);
     let mut expected = Vec::new();
     for _ in 0..6 {
         let out = decoder.decode(bytes.clone()).unwrap();
         let l = &out.channels[0];
         let r = &out.channels[1];
-        assert!(l.bands[0].noise && !l.bands[0].mid_side);
+        for channel in [l, r] {
+            assert!(channel.bands[0].noise);
+            assert_eq!(channel.bands[0].stereo, StereoBand::CorrelatedNoise);
+        }
         assert!((l.bands[0].energy / 2f32.powi(45) - 1.).abs() < 1e-5);
         assert!(
             l.spectrum

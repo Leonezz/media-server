@@ -92,6 +92,9 @@ pub struct BandEvidence {
     /// Range in the 576 Huffman lines, before short-window reordering.
     pub lines: Range<usize>,
     pub scalefactor: u8,
+    /// Transmitted bits in main_data, including the original granule for
+    /// MPEG-1 scfsi reuse. Empty for implicit values.
+    pub scalefactor_bits: Range<usize>,
     /// Amplitude multiplier applied during requantization, before stereo.
     pub gain: f32,
     /// Sum of squares of reconstructed lines after stereo, before antialias.
@@ -113,6 +116,31 @@ pub struct ChannelEvidence {
     /// Half-open bit range in [`DecodedFrame::main_data`].
     pub main_data_bits: Range<usize>,
     pub bands: Vec<BandEvidence>,
+}
+
+impl ChannelEvidence {
+    /// Contiguous runs of scalefactors copied from granule zero. Do not
+    /// include skipped partitions or the earlier granule's Huffman data.
+    pub fn reused_scalefactor_bits(&self) -> Vec<Range<usize>> {
+        let mut runs: Vec<Range<usize>> = Vec::new();
+        if self.granule == 0 {
+            return runs;
+        }
+        for band in &self.bands {
+            let bits = &band.scalefactor_bits;
+            if bits.is_empty() || bits.end > self.main_data_bits.start {
+                continue;
+            }
+            if let Some(last) = runs.last_mut()
+                && last.end == bits.start
+            {
+                last.end = bits.end;
+            } else {
+                runs.push(bits.clone());
+            }
+        }
+        runs
+    }
 }
 
 #[derive(Debug)]

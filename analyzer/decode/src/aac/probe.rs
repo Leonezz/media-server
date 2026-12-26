@@ -7,7 +7,7 @@ use analyzer_playback::{
 use codec_aac::{
     decode::{
         AdtsBlock, BandEvidence, ChannelEvidence, CouplingPoint, DecodedFrame, OutputProfile,
-        WindowSequence,
+        StereoBand, WindowSequence,
     },
     raw_data_block::{LcConfig, RawDataBlockPrefix},
 };
@@ -18,7 +18,7 @@ pub(super) fn layout(config: LcConfig, output: usize) -> Result<ChannelLayout, A
     use codec_aac::raw_data_block::Speaker as Position;
 
     if config.channels() == 1 && output == 2 {
-        // Parametric stereo expands a mono core after SBR.
+        // Mono SBR can warm both output filters before PS is signalled.
         return Ok(ChannelLayout::stereo());
     }
     if config.channels() != output {
@@ -93,12 +93,20 @@ fn spectra(ch: &ChannelEvidence) -> Vec<AudioSeries> {
     }
     if ch.ms_mask_present != 0 {
         series.push(band("Mid/side stereo", "flag", |b| {
-            u8::from(b.mid_side).into()
+            u8::from(b.stereo == StereoBand::MidSide).into()
         }));
     }
-    if bands.iter().any(|b| b.intensity) {
+    if bands.iter().any(|b| b.stereo == StereoBand::Intensity) {
         series.push(band("Intensity stereo", "flag", |b| {
-            u8::from(b.intensity).into()
+            u8::from(b.stereo == StereoBand::Intensity).into()
+        }));
+    }
+    if bands
+        .iter()
+        .any(|b| b.stereo == StereoBand::CorrelatedNoise)
+    {
+        series.push(band("Correlated noise substitution", "flag", |b| {
+            u8::from(b.stereo == StereoBand::CorrelatedNoise).into()
         }));
     }
     if bands.iter().any(|b| b.noise) {
@@ -176,10 +184,17 @@ pub(super) fn build(
     let n = decoded.pcm.len() / layout.len();
     let core = self::layout(config, config.channels())?;
     let has_sbr = decoded.profile != OutputProfile::Lc;
-    let ps = decoded.profile == OutputProfile::HeV2;
+    // A pending SBR header also warms two output filters on a mono core.
+    // Only an active PS decoder justifies attributing this to PS.
+    let expanded = core.len() == 1 && layout.len() == 2;
     let output = |channel| {
-        if ps {
-            AudioChannels::routed(0..layout.len(), AudioSharing::ParametricStereo)
+        if expanded {
+            let reason = if decoded.profile == OutputProfile::HeV2 {
+                AudioSharing::ParametricStereo
+            } else {
+                AudioSharing::ChannelMapping
+            };
+            AudioChannels::routed(0..layout.len(), reason)
         } else {
             AudioChannels::Output(channel)
         }
@@ -195,29 +210,39 @@ pub(super) fn build(
         else {
             continue;
         };
-        let bands = || left.bands.iter().chain(&right.bands);
-        let Some(reason) =
-            AudioSharing::stereo(bands().any(|b| b.mid_side), bands().any(|b| b.intensity))
-        else {
-            continue;
+        // Speaker order can differ from the order of the transmitted streams.
+        let (left, right) = if left.bits.start < right.bits.start {
+            (left, right)
+        } else {
+            (right, left)
         };
-        let mut sources = origins(left.header_bits.clone())?;
-        sources.extend(origins(left.bits.clone())?);
-        sources.extend(origins(right.bits.clone())?);
-        stereo.push(AudioRegion {
-            channels: AudioChannels::routed(
-                [usize::from(left.channel), usize::from(right.channel)],
-                reason,
-            ),
-            label: format!("{} {} · {}", left.element, left.tag, reason.label()),
-            samples: 0..n,
-            sources,
-            fields: vec![(
-                "Contribution",
-                "Pair header and both coded channel streams".into(),
-            )],
-            series: Vec::new(),
-        });
+        let uses = |tool| right.bands.iter().any(|b| b.stereo == tool);
+        let ms = uses(StereoBand::MidSide);
+        let joint = AudioSharing::stereo(ms, uses(StereoBand::Intensity));
+        let pns = uses(StereoBand::CorrelatedNoise).then_some(AudioSharing::CorrelatedNoise);
+        for reason in [joint, pns].into_iter().flatten() {
+            // Only M/S mixes both spectra into both outputs. Intensity and
+            // correlated PNS reconstruct the right from the left.
+            let mut sources = origins(left.header_bits.clone())?;
+            sources.extend(origins(left.bits.clone())?);
+            let contribution = if ms && reason != AudioSharing::CorrelatedNoise {
+                sources.extend(origins(right.bits.clone())?);
+                "Pair header and both coded channel streams"
+            } else {
+                "Pair header and left coded channel stream"
+            };
+            stereo.push(AudioRegion {
+                channels: AudioChannels::routed(
+                    [usize::from(left.channel), usize::from(right.channel)],
+                    reason,
+                ),
+                label: format!("{} {} · {}", left.element, left.tag, reason.label()),
+                samples: 0..n,
+                sources,
+                fields: vec![("Contribution", contribution.into())],
+                series: Vec::new(),
+            });
+        }
     }
     for ch in decoded.channels {
         let channel = usize::from(ch.channel);
@@ -275,7 +300,11 @@ pub(super) fn build(
                 ),
                 (
                     "Intensity bands",
-                    ch.bands.iter().filter(|b| b.intensity).count().to_string(),
+                    ch.bands
+                        .iter()
+                        .filter(|b| b.stereo == StereoBand::Intensity)
+                        .count()
+                        .to_string(),
                 ),
                 ("TNS filters", ch.tns_filters.len().to_string()),
                 ("Pulses", ch.pulses.to_string()),
@@ -347,7 +376,7 @@ pub(super) fn build(
             series.push(plot("Prior overlap", "Core sample", "FS", source.overlap));
         }
         regions.push(AudioRegion {
-            channels: if ps {
+            channels: if expanded {
                 output(0)
             } else {
                 AudioChannels::routed(
@@ -380,7 +409,7 @@ pub(super) fn build(
             sources.extend(origins(target.bits)?);
             let per_band = target.gains.len() > 1;
             regions.push(AudioRegion {
-                channels: if ps {
+                channels: if expanded {
                     output(0)
                 } else {
                     AudioChannels::routed(
@@ -420,7 +449,7 @@ pub(super) fn build(
         }
     }
     for pending in decoded.pending_sbr {
-        let channels = if ps {
+        let channels = if expanded {
             output(0)
         } else {
             AudioChannels::routed(
@@ -450,43 +479,43 @@ pub(super) fn build(
     let slot = 32 * n / config.samples_per_frame();
     let interval =
         |slots: &std::ops::Range<usize>| (slots.start * slot).min(n)..(slots.end * slot).min(n);
-    // A coupled FIL describes level and balance for the entire pair.
-    // Keep the reconstructed envelopes scoped to their actual outputs.
-    let routes = decoded
-        .sbr
-        .iter()
-        .map(|ext| {
-            if ps || !ext.coupled {
-                output(usize::from(ext.channel))
-            } else {
-                AudioChannels::routed(
-                    decoded
-                        .sbr
-                        .iter()
-                        .filter(|other| other.bits == ext.bits)
-                        .map(|other| usize::from(other.channel)),
-                    AudioSharing::BandReplication,
-                )
+    // One coupled FIL shares the grid and inverse filtering. Harmonics
+    // and the reconstructed envelope energy still belong to each output.
+    let qmf_hz = config.sample_rate() as f32 / 64.;
+    let edges = |name, axis, bands: &[u8]| {
+        plot(
+            name,
+            axis,
+            "Hz",
+            bands.iter().map(|&b| f32::from(b) * qmf_hz).collect(),
+        )
+    };
+    for ext in &decoded.sbr {
+        let channel = usize::from(ext.channel);
+        let (channels, speaker) = if ext.coupled {
+            let other = decoded
+                .sbr
+                .iter()
+                .find(|other| {
+                    other.coupled && other.bits == ext.bits && other.channel != ext.channel
+                })
+                .ok_or(AudioIssue::Configuration)?;
+            if other.channel < ext.channel {
+                continue;
             }
-        })
-        .collect::<Vec<_>>();
-    for (ext, channels) in decoded.sbr.into_iter().zip(routes) {
-        let speaker = core.label(usize::from(ext.channel));
-        let extension_sources = origins(ext.bits)?;
-        let qmf_hz = config.sample_rate() as f32 / 64.;
-        let edges = |name, axis, bands: &[u8]| {
-            plot(
-                name,
-                axis,
-                "Hz",
-                bands.iter().map(|&b| f32::from(b) * qmf_hz).collect(),
+            let peer = usize::from(other.channel);
+            (
+                AudioChannels::routed([channel, peer], AudioSharing::BandReplication),
+                format!("{} + {}", core.label(channel), core.label(peer)),
             )
+        } else {
+            (output(channel), core.label(channel))
         };
         regions.push(AudioRegion {
             channels,
             label: format!("SBR · {speaker}"),
             samples: 0..n,
-            sources: extension_sources.clone(),
+            sources: origins(ext.bits.clone())?,
             fields: vec![
                 (
                     "Header",
@@ -514,16 +543,28 @@ pub(super) fn build(
                     "mode",
                     ext.inverse_filter.iter().copied().map(f32::from).collect(),
                 ),
-                plot(
-                    "Harmonic addition",
-                    "High band",
-                    "flag",
-                    ext.harmonic
-                        .iter()
-                        .map(|&x| f32::from(u8::from(x)))
-                        .collect(),
-                ),
             ],
+        });
+    }
+    for ext in decoded.sbr {
+        let channel = usize::from(ext.channel);
+        let speaker = core.label(channel);
+        let extension_sources = origins(ext.bits)?;
+        regions.push(AudioRegion {
+            channels: output(channel),
+            label: format!("SBR harmonics · {speaker}"),
+            samples: 0..n,
+            sources: extension_sources.clone(),
+            fields: Vec::new(),
+            series: vec![plot(
+                "Harmonic addition",
+                "High band",
+                "flag",
+                ext.harmonic
+                    .into_iter()
+                    .map(|x| f32::from(u8::from(x)))
+                    .collect(),
+            )],
         });
         for (i, e) in ext.envelopes.into_iter().enumerate() {
             let samples = interval(&e.slots);

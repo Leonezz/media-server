@@ -145,6 +145,7 @@ pub struct AudioSeries {
 pub enum AudioSharing {
     MidSide,
     Intensity,
+    CorrelatedNoise,
     JointStereo,
     Coupling,
     Rematrix,
@@ -169,6 +170,7 @@ impl AudioSharing {
         match self {
             Self::MidSide => "Mid/side stereo",
             Self::Intensity => "Intensity stereo",
+            Self::CorrelatedNoise => "Correlated noise substitution",
             Self::JointStereo => "Mid/side and intensity stereo",
             Self::Coupling => "Channel coupling",
             Self::Rematrix => "Stereo rematrixing",
@@ -328,6 +330,11 @@ impl crate::AudioAnalysis {
         page.partial = probe.truncated || (sample.is_some() && probe.synthesis.is_some());
         let mut skipped = 0;
         for (index, region) in probe.regions.iter().enumerate() {
+            // Completeness describes the whole selection. A later invalid or
+            // unresolved region must also mark earlier pages partial.
+            if page.partial && page.next_cursor.is_some() {
+                break;
+            }
             if region.samples.is_empty()
                 || region.samples.end > self.samples_per_channel
                 || !region.channels.valid_for(count)
@@ -345,9 +352,8 @@ impl crate::AudioAnalysis {
                 skipped += 1;
             } else if page.indices.len() < limit {
                 page.indices.push(index);
-            } else {
+            } else if page.next_cursor.is_none() {
                 page.next_cursor = cursor.checked_add(page.indices.len());
-                break;
             }
         }
         page
@@ -424,6 +430,25 @@ mod tests {
         let gap = a.region_page(Some(0), Some(2), 0, 1);
         assert!(gap.indices.is_empty() && gap.partial);
         assert!(a.region_page(Some(0), Some(4), 0, 1).indices.is_empty());
+    }
+
+    #[test]
+    fn partial_status_applies_to_the_entire_selection_even_on_the_first_page() {
+        for last in [AudioChannels::Unknown, AudioChannels::Output(99)] {
+            let mut regions = vec![region(AudioChannels::Output(0)); 3];
+            regions.push(region(last));
+            let analysis = analysis(regions);
+            for (channel, sample) in [(Some(0), None), (None, Some(0))] {
+                let first = analysis.region_page(channel, sample, 0, 1);
+                assert_eq!(first.indices, [0]);
+                assert_eq!(first.next_cursor, Some(1));
+                assert!(first.partial);
+                let second = analysis.region_page(channel, sample, 1, 1);
+                assert_eq!(second.indices, [1]);
+                assert_eq!(second.next_cursor, Some(2));
+                assert!(second.partial);
+            }
+        }
     }
 
     #[test]

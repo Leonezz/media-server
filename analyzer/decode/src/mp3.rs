@@ -12,7 +12,7 @@ use analyzer_playback::{
 use codec_common::audio::AudioConfig;
 use codec_mp3::{
     BlockType, ChannelMode, Mp3Config, Mp3Frame, Window,
-    decode::{BandEvidence, DecodedFrame, Decoder, SourceSegment},
+    decode::{BandEvidence, ChannelEvidence, DecodedFrame, Decoder, SourceSegment},
 };
 use wire_codec::{InspectFocus, WireDecode, WireInspect};
 
@@ -137,6 +137,16 @@ fn probe(
     output: &DecodedFrame,
     layout: &ChannelLayout,
 ) -> Result<AudioProbe, AudioIssue> {
+    let channel_origins = |ch: &ChannelEvidence| -> Result<_, AudioIssue> {
+        let mut sources = Vec::new();
+        let mut reused = 0;
+        for bits in ch.reused_scalefactor_bits() {
+            reused += bits.len();
+            sources.extend(origins(access, &output.sources, bits)?);
+        }
+        sources.extend(origins(access, &output.sources, ch.main_data_bits.clone())?);
+        Ok((sources, reused))
+    };
     let mut regions = Vec::with_capacity(output.channels.len());
     let mut end = 0;
     for ch in &output.channels {
@@ -179,6 +189,7 @@ fn probe(
                 u8::from(b.intensity).into()
             }));
         }
+        let (sources, reused) = channel_origins(ch)?;
         regions.push(AudioRegion {
             channels: AudioChannels::Output(usize::from(ch.channel)),
             label: format!(
@@ -191,13 +202,14 @@ fn probe(
                 ("Window", window.into()),
                 ("part2_3_length", format!("{} bits", g.part2_3_length)),
                 ("Scalefactors", format!("{} bits", ch.part2_bits)),
+                ("Reused scalefactors", format!("{reused} bits")),
                 ("Huffman data", format!("{} bits", ch.huffman_bits)),
                 ("Stuffing", format!("{} bits", ch.stuffing_bits)),
                 ("global_gain", g.global_gain.to_string()),
                 ("big_values", g.big_values.to_string()),
                 ("Nonzero lines", ch.nonzero_lines.to_string()),
             ],
-            sources: origins(access, &output.sources, ch.main_data_bits.clone())?,
+            sources,
             series: plots,
         });
     }
@@ -215,7 +227,8 @@ fn probe(
             let start = usize::from(pair[0].granule) * 576;
             let mut sources = Vec::new();
             for ch in pair {
-                sources.extend(origins(access, &output.sources, ch.main_data_bits.clone())?);
+                let (origins, _) = channel_origins(ch)?;
+                sources.extend(origins);
             }
             regions.push(AudioRegion {
                 channels: AudioChannels::routed(

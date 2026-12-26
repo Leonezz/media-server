@@ -543,13 +543,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn declared_sbr_distinguishes_a_cold_start_from_an_inherited_header_on_seek() {
-        let bytes = include_bytes!("test_he_aac.aac");
-        let adts =
-            analyzer_inputs::Inputs::from_bytes("he.aac", Bytes::from_static(bytes), None).unwrap();
-        // Carry the existing six raw blocks in FLV with an explicit 24 -> 48 kHz
-        // ASC. Prepend a dependent block to simulate joining mid-stream.
+    fn configured_flv<'a>(
+        asc: &[u8],
+        blocks: impl IntoIterator<Item = &'a [u8]>,
+    ) -> AnalysisSession {
         let mut flv = b"FLV\x01\x04\0\0\0\x09\0\0\0\0".to_vec();
         let mut tag = |time: u32, kind: u8, payload: &[u8]| {
             let len = payload.len() as u32 + 2;
@@ -560,14 +557,149 @@ mod tests {
             flv.extend_from_slice(payload);
             flv.extend_from_slice(&(len + 11).to_be_bytes());
         };
-        tag(0, 0, &[0x13, 0x10, 0x56, 0xe5, 0x98]);
-        for (i, frame) in std::iter::once(&adts.frames[1])
-            .chain(adts.frames.iter())
-            .enumerate()
-        {
-            tag(i as u32 * 43, 1, &bytes[frame.payload_range.clone()]);
+        tag(0, 0, asc);
+        for (i, block) in blocks.into_iter().enumerate() {
+            tag(i as u32 * 43, 1, block);
         }
-        let session = analyzer_inputs::Inputs::from_bytes("he.flv", flv.into(), None).unwrap();
+        analyzer_inputs::Inputs::from_bytes("aac.flv", flv.into(), None).unwrap()
+    }
+
+    #[test]
+    fn pair_sources_follow_the_direction_of_stereo_reconstruction() {
+        use analyzer_playback::{AudioChannels, AudioSharing};
+        // One common-window band. The pairs carry intensity, correlated PNS,
+        // independent PNS and mid/side respectively.
+        for (data, expected, both_streams) in [
+            (
+                [0x25, 0x00, 0x4e, 0xd0, 0x42, 0x10, 0xb0, 0xe0, 0x87].as_slice(),
+                Some(AudioSharing::Intensity),
+                false,
+            ),
+            (
+                [
+                    0x25, 0x00, 0x4e, 0xd3, 0x43, 0x00, 0x16, 0x1a, 0x18, 0x00, 0xe0,
+                ]
+                .as_slice(),
+                Some(AudioSharing::CorrelatedNoise),
+                false,
+            ),
+            (
+                [
+                    0x25, 0x00, 0x4a, 0xd3, 0x43, 0x00, 0x16, 0x1a, 0x18, 0x00, 0xe0,
+                ]
+                .as_slice(),
+                None,
+                false,
+            ),
+            (
+                [0x25, 0x00, 0x4e, 0xd0, 0x42, 0x10, 0xb0, 0x10, 0x84, 0x38].as_slice(),
+                Some(AudioSharing::MidSide),
+                true,
+            ),
+        ] {
+            let session = configured_flv(&[0x11, 0x90], [data]);
+            let chunk = decode(&session, FrameId(1));
+            let probe = chunk.probe.unwrap();
+            let own = |i| {
+                &probe
+                    .regions
+                    .iter()
+                    .find(|r| r.channels == AudioChannels::Output(i))
+                    .unwrap()
+                    .sources
+            };
+            let mut shared = probe
+                .regions
+                .iter()
+                .filter(|r| r.channels.sharing().is_some());
+            let pair = shared.next();
+            assert_eq!(pair.and_then(|r| r.channels.sharing()), expected);
+            assert!(shared.next().is_none());
+            if let Some(pair) = pair {
+                assert!(pair.sources.iter().any(|s| s == own(0).last().unwrap()));
+                assert_eq!(
+                    pair.sources.iter().any(|s| s == own(1).last().unwrap()),
+                    both_streams
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coupled_sbr_shares_the_grid_but_keeps_harmonics_per_output() {
+        use analyzer_playback::{AudioChannels, AudioSharing};
+        // AudioToolbox, a 22.05 kHz core and one coupled SBR extension.
+        let block = [
+            0x21, 0x20, 0x03, 0x40, 0x68, 0x1b, 0x77, 0xdb, 0x00, 0x84, 0x00, 0x00, 0x00, 0x00,
+            0x0d, 0x18, 0x00, 0x0c, 0x00, 0x38,
+        ];
+        let session = configured_flv(&[0x13, 0x90], [block.as_slice()]);
+        let analysis = decode(&session, FrameId(1)).analysis();
+        let probe = analysis.probe.as_ref().unwrap();
+        for channel in 0..2 {
+            let page = analysis.region_page(Some(channel), Some(0), 0, 32);
+            let plots = |name| {
+                page.indices
+                    .iter()
+                    .map(|&i| &probe.regions[i])
+                    .filter(move |r| r.series.iter().any(|s| s.label == name))
+            };
+            let mut grids = plots("High-resolution grid");
+            assert_eq!(
+                grids.next().unwrap().channels.sharing(),
+                Some(AudioSharing::BandReplication)
+            );
+            assert!(grids.next().is_none());
+            let mut harmonics = plots("Harmonic addition");
+            assert_eq!(
+                harmonics.next().unwrap().channels,
+                AudioChannels::Output(channel)
+            );
+            assert!(harmonics.next().is_none());
+        }
+    }
+
+    #[test]
+    fn mono_core_pending_ps_routes_to_both_actual_outputs() {
+        use analyzer_playback::AudioSharing;
+        let bytes = include_bytes!("test_he_aac_v2.aac");
+        let adts =
+            analyzer_inputs::Inputs::from_bytes("ps.aac", Bytes::from_static(bytes), None).unwrap();
+        let mut block = bytes[adts.frames[0].payload_range.clone()].to_vec();
+        block[5] &= !0x80; // Clear bs_header_flag to simulate joining before the first header.
+        let session = configured_flv(&[0x2b, 0x09, 0x88, 0], [block.as_slice()]);
+        let chunk = decode(&session, FrameId(1));
+        assert_eq!(chunk.layout.len(), 2);
+        let analysis = chunk.analysis();
+        let probe = analysis.probe.as_ref().unwrap();
+        assert!(probe.fields.contains(&("Object type", "HE-AAC".into())));
+        for channel in 0..2 {
+            let page = analysis.region_page(Some(channel), Some(0), 0, 16);
+            for label in ["SCE ", "SBR ·"] {
+                assert!(
+                    page.indices.iter().any(|&i| {
+                        let r = &probe.regions[i];
+                        r.label.starts_with(label)
+                            && r.channels.sharing() == Some(AudioSharing::ChannelMapping)
+                    }),
+                    "missing {label} on output {channel}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn declared_sbr_distinguishes_a_cold_start_from_an_inherited_header_on_seek() {
+        let bytes = include_bytes!("test_he_aac.aac");
+        let adts =
+            analyzer_inputs::Inputs::from_bytes("he.aac", Bytes::from_static(bytes), None).unwrap();
+        // Prepend a dependent block to simulate joining mid-stream.
+        let session = configured_flv(
+            &[0x13, 0x10, 0x56, 0xe5, 0x98],
+            std::iter::once(&adts.frames[1])
+                .chain(adts.frames.iter())
+                .map(|frame| &bytes[frame.payload_range.clone()]),
+        );
         let mut cursor = AacDecoder::default();
         let verify = |cursor: &mut AacDecoder, id| {
             cursor.decode_request(&session, FrameId(id), AudioPurpose::Verify, &mut || false)
