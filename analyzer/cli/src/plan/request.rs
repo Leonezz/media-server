@@ -155,7 +155,7 @@ impl Spec {
                 continue;
             }
             let text = match key.as_str() {
-                "xy" | "select" | "check" => strings(value, ",")?,
+                "xy" | "display-xy" | "select" | "check" => strings(value, ",")?,
                 "records" => strings(value, "..")?,
                 _ => scalar(value)?,
             };

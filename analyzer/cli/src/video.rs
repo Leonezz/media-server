@@ -32,9 +32,9 @@ pub enum Operation {
     Motion,
     /// Inspect indexed candidates or bounded, verified reference usage.
     Refs,
-    /// Read preview and native component measurements at --xy.
+    /// Read preview and native component measurements at --xy or --display-xy.
     Pixel,
-    /// Follow verified prediction inputs at --xy.
+    /// Follow verified prediction inputs at --xy or --display-xy.
     Trace,
     /// Measure 64 bins per visible plane at the source and preview scales.
     Histogram,

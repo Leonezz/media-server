@@ -755,3 +755,77 @@ fn hevc_display_points_replay_the_physical_field_and_its_chroma_grid() {
         }
     }
 }
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn hevc_decode_clock_targets_physical_fields_and_unpaired_records_allow_native_queries() {
+    let file = "../decode/tests/field-bff.mp4";
+    // The second coded record is the second field of the next output
+    // pair. DTS names that input. PTS names its presentation owner.
+    for (clock, time, expected) in [("dts", "41667us", 2), ("pts", "208334us", 3)] {
+        let syntax = report(&[
+            "inspect", file, "--clock", clock, "--time", time, "--layer", "unit",
+        ]);
+        assert_eq!(syntax["selection"]["anchor"]["Frame"], expected);
+        let native = report(&[
+            "video", "pixel", file, "--clock", clock, "--time", time, "--xy", "20,45",
+        ]);
+        assert_eq!(native["selection"]["record"], expected);
+    }
+    let mapped = report(&[
+        "video",
+        "pixel",
+        file,
+        "--clock",
+        "dts",
+        "--time",
+        "41667us",
+        "--display-xy",
+        "20,90",
+        "--component",
+        "cb",
+    ]);
+    assert_eq!(mapped["selection"]["record"], 2);
+    assert_eq!(mapped["selection"]["xy"], json!([20, 45]));
+    assert_eq!(
+        mapped["data"]["samples"]["display_component_xy"],
+        json!([10, 44])
+    );
+    let opposite = report(&[
+        "video",
+        "pixel",
+        file,
+        "--clock",
+        "dts",
+        "--time",
+        "41667us",
+        "--display-xy",
+        "20,91",
+    ]);
+    assert_eq!(opposite["selection"]["record"], 3);
+
+    // The first field now has an unknown pic_struct, so there is no
+    // reliable phase. Its coded pixels remain individually accessible.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unpaired.mp4");
+    let mut bytes = std::fs::read(file).unwrap();
+    assert_eq!(bytes[52], 0x21);
+    bytes[52] = 0xd1;
+    std::fs::write(&path, bytes).unwrap();
+    let file = path.to_str().unwrap();
+    probe(
+        &[
+            "video",
+            "pixel",
+            file,
+            "--record",
+            "1",
+            "--display-xy",
+            "20,90",
+        ],
+        4,
+    );
+    let raw = report(&["video", "pixel", file, "--record", "1", "--xy", "20,45"]);
+    assert_eq!(raw["selection"]["record"], 1);
+    assert!(raw["selection"].get("display_xy").is_none());
+}
