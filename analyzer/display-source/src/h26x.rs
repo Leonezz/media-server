@@ -6,7 +6,7 @@ use analyzer_inputs::{DecoderParameters, Movie, codecs};
 use bytes::Bytes;
 use codec_h264::{
     slice::{AvcParameterSets, SliceHeader},
-    sps::Sps,
+    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
 use wire_codec::WireEncode;
 
@@ -65,6 +65,22 @@ fn avc_slice(
     let parameters = session.avc_parameter_sets(first)?;
     let (header, sps) = parameters.parse_slice(&nal).ok()?;
     Some((header, sps, parameters))
+}
+
+pub(super) fn avc_gbr8_size(session: &AnalysisSession, id: FrameId) -> Option<[u16; 2]> {
+    let (_, sps, _) = avc_slice(session, id)?;
+    if !sps.frame_mbs_only()
+        || sps.get_chroma_format_idc()? != ChromaFormatIdc::Chroma444
+        || sps.separate_colour_planes()
+        || sps.get_bit_depth_luma_minus8()? != 0
+        || sps.get_bit_depth_chroma_minus8()? != 0
+    {
+        return None;
+    }
+    Some([
+        sps.get_video_width().try_into().ok()?,
+        sps.get_video_height().try_into().ok()?,
+    ])
 }
 
 fn hevc_pps_id(session: &AnalysisSession, id: FrameId) -> Option<u8> {

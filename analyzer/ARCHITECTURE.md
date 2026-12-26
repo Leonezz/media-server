@@ -848,7 +848,12 @@ The selected PPS ID fences changes within one binding. Decline a replay
 that needs a different chain or lacks the required parameter sets.
 GStreamer continues to use the declared codec record and stream format.
 The backend accepts 8- or 10-bit bi-planar images for AVC, HEVC,
-AV1 and VP9. For ProRes, match the FourCC and picture header. Request
+AV1 and VP9. For progressive 8-bit AVC 4:4:4 with full-range Identity
+signalled in the picture, require matching dimensions and a full-range
+`444f` surface. Plane zero carries G and plane one carries B and R.
+A generic `444f` surface or a container tag alone cannot prove this layout.
+Decline conflicting declarations and independently coded colour planes.
+For ProRes, match the FourCC and picture header. Request
 10-bit 4:2:2 or 16-bit 4:4:4 surfaces and require a separate full-range
 alpha plane when signalled. Complete body-only records in CoreMedia's
 buffer. Hold all Core Video texture views until Metal completes the

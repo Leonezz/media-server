@@ -1,4 +1,4 @@
-//! Negotiate the decoded Y and CbCr planes and validate their geometry.
+//! Negotiate the decoded component planes and validate their geometry.
 //! No base-address lock or CPU access to the decoder's storage is needed.
 use objc2_core_foundation::{CFArray, CFNumber, CFRetained};
 use objc2_core_video::{
@@ -8,7 +8,7 @@ use objc2_core_video::{
 };
 use objc2_metal::MTLPixelFormat;
 
-use analyzer_playback::{ColorConversion, DisplayMapping, display::DisplayBounds};
+use analyzer_playback::{ColorConversion, DisplayMapping, YuvMatrix, display::DisplayBounds};
 
 use analyzer_display_source::{RequiredOutput, valid_size};
 
@@ -23,6 +23,7 @@ pub(super) struct Format {
 }
 
 impl Format {
+    pub const F444: Self = Self::new(b"444f", 8, true, [0, 0]);
     pub const X422: Self = Self::new(b"x422", 10, false, [1, 0]);
     pub const SV44: Self = Self::new(b"sv44", 16, false, [0, 0]);
     pub const S4AS: Self = Self::new(b"s4as", 16, false, [0, 0]);
@@ -51,7 +52,7 @@ const FORMATS: [Format; 12] = [
     Format::new(b"x444", 10, false, [0, 0]),
     Format::new(b"xf44", 10, true, [0, 0]),
     Format::new(b"444v", 8, false, [0, 0]),
-    Format::new(b"444f", 8, true, [0, 0]),
+    Format::F444,
 ];
 
 /// Some codecs require a particular depth or a separate alpha plane.
@@ -66,6 +67,7 @@ impl From<RequiredOutput> for Output {
     fn from(output: RequiredOutput) -> Self {
         match output {
             RequiredOutput::Native => Self::Native,
+            RequiredOutput::Gbr8(size) => Self::Exact(Format::F444, size),
             RequiredOutput::Yuv422(size) => Self::Exact(Format::X422, size),
             RequiredOutput::Yuv444(size) => Self::Exact(Format::SV44, size),
             RequiredOutput::Yuva444(size) => Self::Exact(Format::S4AS, size),
@@ -103,6 +105,14 @@ pub(super) struct Plane {
     pub width: usize,
     pub height: usize,
     pub format: MTLPixelFormat,
+}
+
+/// Layout of the texture components, mirrored by the preview kernel.
+#[repr(u32)]
+enum Components {
+    Yuv = 0,
+    Yuva = 1,
+    Gbr = 2,
 }
 
 /// Four 16-byte vectors, in the order used by the preview kernel.
@@ -194,8 +204,26 @@ impl Surface {
         } else {
             [MTLPixelFormat::R16Unorm, MTLPixelFormat::RG16Unorm]
         };
-        let (kr, kb) = matrix.luma_weights().ok_or(Failure::Color)?;
-        let chroma_coefficients = matrix.chroma_coefficients().ok_or(Failure::Color)?;
+        let (components, chroma_coefficients, luma) = match (output, matrix) {
+            // The generic 444f format can also carry ordinary YUV. Only the
+            // active SPS and exact output contract establish G, B, R order.
+            (Output::Exact(Format::F444, _), YuvMatrix::Identity) if !color.conflicting() => {
+                (Components::Gbr, [0; 4], [0.; 4])
+            }
+            (Output::Exact(Format::F444, _), _) | (_, YuvMatrix::Identity) => {
+                return Err(Failure::Color);
+            }
+            _ => {
+                let (kr, kb) = matrix.luma_weights().ok_or(Failure::Color)?;
+                let coefficients = matrix.chroma_coefficients().ok_or(Failure::Color)?;
+                let components = if alpha {
+                    Components::Yuva
+                } else {
+                    Components::Yuv
+                };
+                (components, coefficients, [kr, kb, 0., 0.])
+            }
+        };
         Ok(Self {
             planes: [
                 Plane {
@@ -216,9 +244,9 @@ impl Surface {
             }),
             program: Program {
                 output: [w, h, f.depth, mapping],
-                input: [sx, sy, u32::from(f.full), u32::from(alpha)],
+                input: [sx, sy, u32::from(f.full), components as u32],
                 chroma: chroma_coefficients,
-                luma: [kr, kb, 0., 0.],
+                luma,
             },
         })
     }
@@ -294,6 +322,49 @@ mod tests {
         ));
         assert!(matches!(
             Output::Native.resolve(Format::S4AS.code),
+            Err(Failure::PixelFormat)
+        ));
+    }
+
+    #[test]
+    fn identity_cannot_be_inferred_from_a_surface_or_a_matrix_alone() {
+        let full = VideoColor::new(1, 13, 0, true);
+        let yuv = VideoColor::new(1, 13, 1, true);
+        let output = Output::from(RequiredOutput::Gbr8([65, 49]));
+        let planes = [(65, 49); 2];
+        let check = |out, code, color, planes: &[(usize, usize)]| {
+            Surface::checked(
+                out,
+                u32::from_be_bytes(code),
+                (65, 49),
+                planes,
+                ColorConversion::new(color, DefaultMatrix::Bt709),
+                DisplayBounds::new(24, 24),
+            )
+        };
+        let gbr = check(output, *b"444f", full, &planes).unwrap();
+        assert_eq!(gbr.program.input, [0, 0, 1, Components::Gbr as u32]);
+        assert!(gbr.alpha.is_none());
+        let ordinary = check(Output::Native, *b"444f", yuv, &planes).unwrap();
+        assert_eq!(ordinary.program.input[3], Components::Yuv as u32);
+        for (out, color) in [(Output::Native, full), (output, yuv)] {
+            assert!(matches!(
+                check(out, *b"444f", color, &planes),
+                Err(Failure::Color)
+            ));
+        }
+        for code in [*b"444v", *b"420f", *b"xf44", *b"BGRA"] {
+            assert!(matches!(
+                check(output, code, full, &planes),
+                Err(Failure::PixelFormat)
+            ));
+        }
+        assert!(matches!(
+            check(output, *b"444f", full, &[(65, 49), (64, 49)]),
+            Err(Failure::Dimensions)
+        ));
+        assert!(matches!(
+            check(output, *b"444f", full, &planes[..1]),
             Err(Failure::PixelFormat)
         ));
     }

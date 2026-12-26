@@ -672,3 +672,35 @@ fn active_mp4_parameters_follow_the_picture_without_rewriting_the_source() {
         assert!(Request::for_active_parameters(&session, ids[0]).is_some());
     }
 }
+
+#[test]
+fn identity_requires_coded_full_range_and_matching_container_signal() {
+    let bytes = include_bytes!("support/avc-gbr.mp4").as_slice();
+    let session = Inputs::from_bytes("gbr.mp4", bytes.into(), None).unwrap();
+    let ids: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 4);
+    for &id in &ids {
+        let request = Request::for_active_parameters(&session, id).unwrap();
+        assert_eq!(request.required_output(), RequiredOutput::Gbr8([256, 128]));
+        assert_eq!(
+            request.color().matrix(),
+            analyzer_playback::YuvMatrix::Identity
+        );
+        assert!(request.h26x_420().is_none());
+        assert!(request.plan(None, &mut || false).is_some());
+    }
+    // Change only nclx. A disagreement must not be hidden by the priority
+    // given to the coded signal when resolving native preview colours.
+    let nclx = bytes.windows(4).position(|w| w == b"nclx").unwrap();
+    for (field, value) in [(9, 1), (10, 0)] {
+        let mut conflict = bytes.to_vec();
+        conflict[nclx + field] = value;
+        let other = Inputs::from_bytes("conflict.mp4", conflict.into(), None).unwrap();
+        assert!(Request::for_active_parameters(&other, ids[0]).is_none());
+    }
+}

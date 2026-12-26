@@ -7,6 +7,7 @@ use analyzer_inputs::{
 
 use bytes::Bytes;
 use codec_prores::{Alpha, Chroma, Framing, ProResFrame};
+use wire_codec::cicp::CicpMatrixCoefficients;
 
 use super::ActiveParameters;
 
@@ -15,9 +16,36 @@ use super::ActiveParameters;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequiredOutput {
     Native,
+    /// Eight-bit full-range G and interleaved B, R at the coded sampling.
+    Gbr8([u16; 2]),
     Yuv422([u16; 2]),
     Yuv444([u16; 2]),
     Yuva444([u16; 2]),
+}
+
+impl RequiredOutput {
+    pub(super) fn resolve(
+        session: &AnalysisSession,
+        frame: &MediaFrame,
+        color: analyzer_playback::ColorConversion,
+        prores: Option<ProRes>,
+    ) -> Option<Self> {
+        let identity = Some(u16::from(CicpMatrixCoefficients::Identity.as_u8()));
+        let coded = color.coded();
+        if coded.matrix != identity && color.container().is_none_or(|v| v.matrix != identity) {
+            return Some(prores.map_or(Self::Native, |p| p.output));
+        }
+        // A sample entry alone cannot establish the order of the coded
+        // components. Require positive evidence from the active AVC picture.
+        if frame.codec != codecs::AVC
+            || coded.matrix != identity
+            || coded.full_range != Some(true)
+            || color.conflicting()
+        {
+            return None;
+        }
+        super::h26x::avc_gbr8_size(session, frame.id).map(Self::Gbr8)
+    }
 }
 
 pub(super) const MAX_ENTRY: usize = 1 << 20;

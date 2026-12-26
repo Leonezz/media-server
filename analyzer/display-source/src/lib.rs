@@ -197,6 +197,7 @@ impl<'a> Request<'a> {
         } else {
             None
         };
+        let color = Self::resolve_color(session, target, format, prores)?;
         let key = Configuration {
             initialization: description.initialization(),
             source: session.source_id,
@@ -204,14 +205,14 @@ impl<'a> Request<'a> {
             track: frame.track_id,
             binding,
             format,
-            output: prores.map_or(RequiredOutput::Native, |p| p.output),
+            output: RequiredOutput::resolve(session, frame, color, prores)?,
         };
         Some(Self {
             session,
             key,
             description,
             anchor,
-            color: Self::resolve_color(session, target, format, prores)?,
+            color,
             prores,
             target,
         })
