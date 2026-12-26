@@ -519,6 +519,30 @@ mod tests {
     }
 
     #[test]
+    fn impossible_map_length_fails_before_marker_and_preserves_its_cause() {
+        let mut depkt = PsRtpDepacketizer::new(42);
+        let mut frames = Vec::new();
+        let invalid = [0, 0, 1, stream_id::PROGRAM_STREAM_MAP, 0xff, 0xff];
+        depkt
+            .push_packet(&fragment(0, 0, false, &invalid[..5]), &mut frames)
+            .unwrap();
+        assert!(matches!(
+            depkt.push_packet(&fragment(1, 0, false, &invalid[5..]), &mut frames),
+            Err(MpegPsAdapterError::Format(
+                mpegps_formats::MpegPsFormatError::InvalidPsmLength { len: 65535 }
+            ))
+        ));
+        assert!(frames.is_empty());
+        depkt
+            .push_packet(&fragment(2, 0, true, &h264_pack()), &mut frames)
+            .unwrap();
+        assert!(matches!(
+            frames.as_slice(),
+            [MediaFrame::VideoConfig { .. }, MediaFrame::Video { .. }]
+        ));
+    }
+
+    #[test]
     fn recovery_needs_a_valid_pack_even_when_the_next_header_is_split() {
         use mpegps_formats::PsPackHeader;
         let pack = h264_pack();
