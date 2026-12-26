@@ -202,6 +202,11 @@ impl MoqtSessionEngine {
             done.stream_count,
             deadline,
         );
+        // PUBLISH_DONE is the last publisher message. Updates sent
+        // concurrently may never have reached the publisher before it
+        // discarded the subscription. Their missing OKs are not a failed
+        // request FIN (§§6.4.2.2, 9.9). Keep the counted data streams alive.
+        self.discard_unanswered_updates(id);
         self.complete_inbound(id);
     }
 

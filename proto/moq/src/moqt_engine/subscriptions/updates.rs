@@ -178,6 +178,14 @@ impl MoqtSessionEngine {
             });
     }
 
+    /// A publisher ending its track must first resolve updates received
+    /// before shutdown, including one still awaiting authorization (§9.5).
+    pub fn has_pending_update(&self, id: RequestId) -> bool {
+        self.subscriptions
+            .get(&id)
+            .is_some_and(|sub| matches!(sub.phase, Phase::Active(_)) && !sub.received.is_empty())
+    }
+
     pub fn update_active(&self, id: RequestId, update_id: RequestId) -> bool {
         self.subscriptions.get(&id).is_some_and(|s| {
             matches!(s.phase, Phase::Active(_))
@@ -270,13 +278,19 @@ impl MoqtSessionEngine {
                 .push(MoqtSessionEvent::RequestCancelled { request_id: id });
         } else {
             sub.phase = Phase::AwaitingDone(alias);
-            // A single error can reject multiple queued updates. Do not
-            // cancel a fill already granted by an earlier successful update.
-            let pending = std::mem::take(&mut sub.sent);
-            for (key, fill) in pending {
-                if fill.is_some() {
-                    self.cancel_fill(key);
-                }
+            self.discard_unanswered_updates(id);
+        }
+    }
+
+    /// Only updates that never received an OK lose their provisional fill.
+    /// Previously accepted fills still count toward PUBLISH_DONE (§9.9).
+    pub(super) fn discard_unanswered_updates(&mut self, id: RequestId) {
+        let Some(sub) = self.subscriptions.get_mut(&id) else {
+            return;
+        };
+        for (key, fill) in std::mem::take(&mut sub.sent) {
+            if fill.is_some() {
+                self.cancel_fill(key);
             }
         }
     }

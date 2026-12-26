@@ -677,3 +677,50 @@ fn track_status_never_permits_updates_even_after_a_terminal_response() {
         assert_close(&mut server, SessionErrorCode::UnexpectedMessage);
     }
 }
+
+#[test]
+fn diagnostics_never_include_raw_frames_redirects_or_media() {
+    let bytes = Bytes::from_static(b"PRIVATE_CREDENTIAL");
+    let mut client = start_client();
+    let stream_id = control_stream(Side::Client);
+    client.record_tx_trace(stream_id, "SETUP", &bytes);
+    client
+        .pending_actions
+        .push(MoqtTransportAction::WriteStream {
+            stream_id,
+            bytes: bytes.clone(),
+            fin: true,
+        });
+    client
+        .pending_events
+        .push(MoqtSessionEvent::GoawayReceived {
+            new_session_uri: "https://PRIVATE_HOST.test/?token=PRIVATE_TOKEN".into(),
+            timeout: None,
+        });
+    client
+        .pending_events
+        .push(MoqtSessionEvent::InboundFetchObject {
+            request_id: RequestId(2),
+            track: track(),
+            record: FetchObjectRecord::Object {
+                group_id: GroupId(7),
+                subgroup_id: None,
+                object_id: ObjectId(0),
+                publisher_priority: Default::default(),
+                properties: vec![],
+                payload: Bytes::from_static(b"PRIVATE_MEDIA"),
+            },
+            raw_properties: Bytes::from_static(b"PRIVATE_METADATA"),
+        });
+    assert_eq!(client.wire_traces.last().unwrap().raw_bytes, bytes);
+    let diagnostic = format!(
+        "{client:?} {:?} {:?}",
+        client.wire_traces, client.pending_actions
+    );
+    assert!(!diagnostic.contains("PRIVATE"), "{diagnostic}");
+    let poll = client.poll();
+    let diagnostic = format!("{poll:?}");
+    assert!(!diagnostic.contains("PRIVATE"), "{diagnostic}");
+    assert!(diagnostic.contains("InboundFetchObject"));
+    assert!(diagnostic.contains("GroupId(7)"));
+}

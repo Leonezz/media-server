@@ -35,6 +35,9 @@ mod control;
 pub use auth::TokenScope;
 use control::SessionControl;
 mod data_streams;
+mod debug;
+mod discovery;
+pub use discovery::DiscoveryEvent;
 mod fetch;
 mod local_requests;
 mod peer_requests;
@@ -50,7 +53,7 @@ use peer_requests::{PeerRequestIds, PeerStream};
 const SUBSCRIBE_REPLY_PRIORITY: i32 = i32::MAX;
 
 /// Raw control/request message trace captured only when `record_wire_traces` is enabled.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MoqtControlTrace {
     pub is_tx: bool,
     pub stream_id: u64,
@@ -79,7 +82,7 @@ pub enum OutboundUniContext {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum MoqtTransportAction {
     /// Request caller to allocate a new QUIC bidirectional stream and associate it with `request_id`.
     OpenBiRequestStream {
@@ -133,8 +136,9 @@ pub enum MoqtTransportAction {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum MoqtSessionEvent {
+    Discovery(DiscoveryEvent),
     SetupCompleted {
         version: MoqtVersion,
     },
@@ -346,7 +350,6 @@ impl Default for MoqtEngineConfig {
 
 /// Pure synchronous deterministic MOQT draft-23 session state machine,
 /// operating symmetrically in either [`MoqEndpointRole::Server`] or [`MoqEndpointRole::Client`] mode.
-#[derive(Debug)]
 pub struct MoqtSessionEngine {
     role: MoqEndpointRole,
     cfg: MoqtEngineConfig,
@@ -364,6 +367,7 @@ pub struct MoqtSessionEngine {
     inbound_fetches: HashMap<RequestId, InboundFetch>,
 
     subscriptions: HashMap<RequestId, Subscription>,
+    discovery: discovery::Discovery,
     outbound_fetches: HashMap<RequestId, OutboundFetch>,
     delivery: OutboundDelivery,
     now: Instant,
@@ -468,6 +472,7 @@ impl MoqtSessionEngine {
             local: LocalRequests::new(role),
             inbound_fetches: HashMap::new(),
             subscriptions: HashMap::new(),
+            discovery: discovery::Discovery::default(),
             outbound_fetches: HashMap::new(),
             delivery: OutboundDelivery::default(),
             now,
@@ -658,6 +663,7 @@ impl MoqtSessionEngine {
                 MoqtSessionEvent::PublishRequested { request, .. } => request.request_id,
                 MoqtSessionEvent::SubscribeRequested { request, .. } => request.request_id,
                 MoqtSessionEvent::FetchRequested { request, .. } => request.request_id,
+                MoqtSessionEvent::Discovery(d) if d.requires_peer_request() => d.request_id(),
                 MoqtSessionEvent::TrackStatusRequested { request, .. } => request.request_id,
                 MoqtSessionEvent::SubscriptionUpdated { request_id, .. } => {
                     return !self.closed
@@ -704,6 +710,7 @@ impl MoqtSessionEngine {
         self.control.close();
         self.local.clear();
         self.subscriptions.clear();
+        self.discovery = discovery::Discovery::default();
         self.outbound_fetches.clear();
         self.peer_req_streams.clear();
         self.peer_req_id_to_stream.clear();
@@ -730,10 +737,7 @@ fn decode_request_messages(
 ) -> Result<Vec<RequestStreamMessage>, MoqFormatError> {
     buf.extend_from_slice(data);
     let mut messages = Vec::new();
-    loop {
-        let Some(len) = RequestStreamMessage::peek_frame_len(buf)? else {
-            break;
-        };
+    while let Some(len) = RequestStreamMessage::peek_frame_len(buf)? {
         if buf.len() < len {
             break;
         }

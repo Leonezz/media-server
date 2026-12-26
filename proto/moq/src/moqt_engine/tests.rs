@@ -2,6 +2,7 @@
 //! unidirectional stream 0 for SETUP and the rest for data.
 mod control;
 mod delivery;
+mod discovery;
 mod fetch;
 mod requests;
 

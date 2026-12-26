@@ -12,8 +12,9 @@ use moq_formats::{
         error_codes::{RequestErrorCode, SessionErrorCode, StreamResetErrorCode},
         kvp::RawKeyValuePair,
         messages::{
-            MSG_FETCH, MSG_PUBLISH, MSG_PUBLISH_NAMESPACE, MSG_SUBSCRIBE, MSG_TRACK_STATUS,
-            RequestErrorMessage, RequestOkMessage, RequestStreamMessage, SubscribeOkMessage,
+            MSG_FETCH, MSG_PUBLISH, MSG_PUBLISH_NAMESPACE, MSG_SUBSCRIBE, MSG_SUBSCRIBE_NAMESPACE,
+            MSG_SUBSCRIBE_TRACKS, MSG_TRACK_STATUS, RequestErrorMessage, RequestOkMessage,
+            RequestStreamMessage, SubscribeOkMessage,
         },
         params::{MessageParameter, TrackPropertySummary},
     },
@@ -23,8 +24,8 @@ use tokio_util::bytes::BytesMut;
 use wire_codec::WireEncode;
 
 use super::{
-    MAX_PENDING_STREAMS, MoqtSessionEngine, MoqtSessionEvent, MoqtTransportAction, TokenScope,
-    decode_request_messages, subscriptions::Role,
+    DiscoveryEvent, MAX_PENDING_STREAMS, MoqtSessionEngine, MoqtSessionEvent, MoqtTransportAction,
+    TokenScope, decode_request_messages, subscriptions::Role,
 };
 use crate::{errors::MoqProtoError, underlay_engine::MoqEndpointRole};
 
@@ -140,7 +141,7 @@ impl MoqtSessionEngine {
         true
     }
 
-    fn accept_peer_stream(&mut self, sid: StreamId, msg: RequestStreamMessage) -> bool {
+    pub(super) fn accept_peer_stream(&mut self, sid: StreamId, msg: RequestStreamMessage) -> bool {
         if !self.write_response(sid, msg, false) {
             return false;
         }
@@ -152,6 +153,7 @@ impl MoqtSessionEngine {
     }
 
     pub(super) fn finish_peer_request(&mut self, id: RequestId) {
+        self.close_discovery(id);
         let Some(sid) = self.peer_req_id_to_stream.remove(&id) else {
             return;
         };
@@ -370,7 +372,7 @@ impl MoqtSessionEngine {
             if self.closed {
                 return;
             }
-            let Some(stream) = self.peer_req_streams.get(&sid) else {
+            let Some(stream) = self.peer_req_streams.get_mut(&sid) else {
                 return;
             };
             let Some((id, kind)) = stream.binding else {
@@ -383,6 +385,17 @@ impl MoqtSessionEngine {
                     SessionErrorCode::ProtocolViolation,
                     "GOAWAY from request initiator",
                 );
+            }
+            if matches!(kind, MSG_SUBSCRIBE_NAMESPACE | MSG_SUBSCRIBE_TRACKS)
+                && let RequestStreamMessage::RequestUpdate(update) = &msg
+                && let Some(prefix) = update.parameters.iter().find_map(|p| match p {
+                    MessageParameter::TrackNamespacePrefix(prefix) => Some(prefix),
+                    _ => None,
+                })
+            {
+                // Preserve the last prefix in wire order for token aliases
+                // on updates racing a rejected or retired discovery.
+                stream.update_scope = Some(TokenScope::Play(prefix.clone()));
             }
             if stage == PeerStage::Done {
                 // The peer may have sent updates before seeing our rejection.
@@ -406,6 +419,11 @@ impl MoqtSessionEngine {
                 continue;
             }
             match msg {
+                RequestStreamMessage::RequestUpdate(update)
+                    if matches!(kind, MSG_SUBSCRIBE_NAMESPACE | MSG_SUBSCRIBE_TRACKS) =>
+                {
+                    self.receive_discovery_update(id, update);
+                }
                 RequestStreamMessage::RequestUpdate(update)
                     if matches!(kind, MSG_SUBSCRIBE | MSG_PUBLISH) =>
                 {
@@ -554,6 +572,9 @@ impl MoqtSessionEngine {
                 }
             }
             RequestStreamMessage::Publish(request) => {
+                if !self.validate_publish_parent(&request) {
+                    return;
+                }
                 if self
                     .inbound_alias_to_track
                     .get(&request.track_alias)
@@ -641,13 +662,19 @@ impl MoqtSessionEngine {
                 stream_id: sid,
                 request,
             },
-            RequestStreamMessage::SubscribeNamespace(_)
-            | RequestStreamMessage::SubscribeTracks(_) => {
-                return self.reject_request(
-                    id,
-                    RequestErrorCode::NotSupported,
-                    "discovery not available",
-                );
+            RequestStreamMessage::SubscribeNamespace(request) => {
+                self.begin_peer_discovery(id, MSG_SUBSCRIBE_NAMESPACE, &request.namespace_prefix);
+                MoqtSessionEvent::Discovery(DiscoveryEvent::SubscribeNamespaceRequested {
+                    stream_id: sid,
+                    request,
+                })
+            }
+            RequestStreamMessage::SubscribeTracks(request) => {
+                self.begin_peer_discovery(id, MSG_SUBSCRIBE_TRACKS, &request.namespace_prefix);
+                MoqtSessionEvent::Discovery(DiscoveryEvent::SubscribeTracksRequested {
+                    stream_id: sid,
+                    request,
+                })
             }
             _ => {
                 return self

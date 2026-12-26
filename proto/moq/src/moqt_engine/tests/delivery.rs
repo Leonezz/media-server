@@ -64,6 +64,62 @@ fn response_fin_does_not_discard_a_late_counted_subgroup() {
 }
 
 #[test]
+fn done_overtaking_an_update_discards_only_unacknowledged_fills() {
+    for split_fin in [false, true] {
+        let (mut client, _, id, stream, alias) = subscribed();
+        let update = client
+            .send_request_update(
+                id,
+                vec![MessageParameter::FillParameters(vec![
+                    MessageParameter::LocationFilter(LocationFilter::RelativeStart { groups: 1 }),
+                ])],
+            )
+            .unwrap()
+            .unwrap();
+        client.drain_actions();
+        assert!(client.inbound_fetches.contains_key(&update));
+        client.handle_bi_stream_data(stream, &[0x0b, 3, 2, 1, 0], !split_fin);
+        if split_fin {
+            client.handle_bi_stream_data(stream, &[], true);
+        }
+        let waiting = client.poll();
+        assert!(waiting.events.is_empty(), "{waiting:?}");
+        assert!(waiting.next_timeout.is_some());
+        assert!(!client.has_outgoing_updates(id));
+        assert!(!client.inbound_fetches.contains_key(&update));
+        assert!(client.send_request_update(id, vec![]).unwrap().is_none());
+        client.handle_uni_stream_data(
+            data_stream(Side::Server, 0),
+            &encode_subgroup_wire(alias, 8),
+            true,
+        );
+        assert!(matches!(client.poll().events.as_slice(), [
+            MoqtSessionEvent::InboundObject { request_id: object, .. },
+            MoqtSessionEvent::PublishDone { request_id: done, status_code: PublishDoneCode::TrackEnded, stream_count: 1 }
+        ] if *object == id && *done == id));
+        assert!(client.next_timeout().is_none());
+    }
+}
+
+#[test]
+fn fin_without_required_done_still_fails_the_updated_subscription() {
+    let (mut client, _, id, stream, _) = subscribed();
+    assert!(
+        client
+            .send_request_update(id, vec![MessageParameter::Paused(true)])
+            .unwrap()
+            .is_some()
+    );
+    client.drain_actions();
+    client.handle_bi_stream_data(stream, &[], true);
+    assert!(matches!(client.poll().events.as_slice(), [
+        MoqtSessionEvent::RequestRejected {request_id, error_code: RequestErrorCode::InternalError, ..}
+    ] if *request_id == id));
+    assert!(!client.is_closed());
+    assert!(!client.has_outgoing_updates(id));
+}
+
+#[test]
 fn an_unknown_stream_count_has_a_bounded_post_done_lifetime() {
     let (mut client, _, id, stream, alias) = subscribed();
     // The count is the vi64 value 2^64-1, distinct from QUIC's maximum.

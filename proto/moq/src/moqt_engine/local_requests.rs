@@ -10,8 +10,9 @@ use moq_formats::{
         kvp::RawKeyValuePair,
         messages::{
             FetchRequest, MSG_FETCH, MSG_PUBLISH, MSG_PUBLISH_NAMESPACE, MSG_SUBSCRIBE,
-            MSG_TRACK_STATUS, PublishNamespaceRequest, PublishRequest, RequestStreamMessage,
-            RequestUpdateMessage, SubscribeRequest, TrackStatusRequest,
+            MSG_SUBSCRIBE_NAMESPACE, MSG_SUBSCRIBE_TRACKS, MSG_TRACK_STATUS,
+            PublishNamespaceRequest, PublishRequest, RequestStreamMessage, RequestUpdateMessage,
+            SubscribeRequest, TrackStatusRequest,
         },
         params::{GroupOrder, LocationFilter, MessageParameter, TrackPropertySummary},
     },
@@ -76,6 +77,7 @@ enum RequestState {
     Announcing(TrackNamespace),
     Fetching(GroupOrder),
     AwaitingStatus,
+    Discovering(u64),
     Accepted,
     Published,
     Done,
@@ -91,6 +93,7 @@ impl RequestState {
             Self::Announcing(_) => Some(MSG_PUBLISH_NAMESPACE),
             Self::Fetching(_) => Some(MSG_FETCH),
             Self::AwaitingStatus => Some(MSG_TRACK_STATUS),
+            Self::Discovering(kind) => Some(*kind),
             _ => None,
         }
     }
@@ -189,7 +192,10 @@ impl LocalRequests {
 }
 
 impl MoqtSessionEngine {
-    fn queue_local_bi_request(&mut self, msg: RequestStreamMessage) -> MoqProtoResult<RequestId> {
+    pub(super) fn queue_local_bi_request(
+        &mut self,
+        msg: RequestStreamMessage,
+    ) -> MoqProtoResult<RequestId> {
         if !self.control.accepting() {
             return Err(MoqProtoError::Protocol(
                 "MOQT session not accepting requests",
@@ -223,6 +229,12 @@ impl MoqtSessionEngine {
                 RequestState::Publishing(req.track, req.track_alias)
             }
             RequestStreamMessage::TrackStatus(_) => RequestState::AwaitingStatus,
+            RequestStreamMessage::SubscribeNamespace(_) => {
+                RequestState::Discovering(MSG_SUBSCRIBE_NAMESPACE)
+            }
+            RequestStreamMessage::SubscribeTracks(_) => {
+                RequestState::Discovering(MSG_SUBSCRIBE_TRACKS)
+            }
             RequestStreamMessage::Fetch(req) => {
                 let order = req.group_order();
                 self.register_fetch(id, req.track, None, order)?;
@@ -350,10 +362,14 @@ impl MoqtSessionEngine {
         request_id: RequestId,
         parameters: Vec<MessageParameter>,
     ) -> MoqProtoResult<Option<RequestId>> {
-        let Some((stream_id, request_type)) = self.update_target(request_id) else {
+        let discovery = self.discovery.is_local(request_id);
+        let Some((stream_id, request_type)) = self
+            .update_target(request_id)
+            .or_else(|| self.discovery_update_target(request_id))
+        else {
             return Ok(None);
         };
-        if !self.update_credit(request_id) {
+        if !discovery && !self.update_credit(request_id) {
             return Ok(None);
         }
         let id = self.local.next_id()?;
@@ -369,8 +385,13 @@ impl MoqtSessionEngine {
         let RequestStreamMessage::RequestUpdate(update) = msg else {
             unreachable!()
         };
-        self.commit_update(request_id, &update)?;
-        self.local.next = id.next_id().ok_or(MoqProtoError::RequestUnavailable)?;
+        let next = id.next_id().ok_or(MoqProtoError::RequestUnavailable)?;
+        if discovery {
+            self.commit_discovery_update(request_id, &update)?;
+        } else {
+            self.commit_update(request_id, &update)?;
+        }
+        self.local.next = next;
         self.requests_tx += 1;
         self.record_tx_trace(stream_id, "REQUEST_UPDATE", &bytes);
         self.pending_actions.push(MoqtTransportAction::WriteStream {
@@ -446,6 +467,7 @@ impl MoqtSessionEngine {
             parameters,
             track_properties,
         });
+        self.validate_outbound_publish_parent(&req)?;
         self.queue_local_bi_request(req)
     }
 
@@ -596,6 +618,12 @@ impl MoqtSessionEngine {
                 continue;
             }
             if let RequestStreamMessage::Goaway(goaway) = msg {
+                if matches!(req.state, RequestState::Discovering(_)) {
+                    return self.fail_session(
+                        SessionErrorCode::UnexpectedMessage,
+                        "GOAWAY before discovery response",
+                    );
+                }
                 if req.goaway {
                     return self.fail_session(
                         SessionErrorCode::UnexpectedMessage,
@@ -615,8 +643,14 @@ impl MoqtSessionEngine {
                 continue;
             }
             let response_to = req.state.awaiting_response();
+            if response_to.is_none() && self.discovery.is_local(id) {
+                self.discovery_response(id, msg);
+                continue;
+            }
             match (msg, &mut req.state) {
-                (RequestStreamMessage::RequestError(err), _) if response_to.is_some() => {
+                (RequestStreamMessage::RequestError(err), _)
+                    if let Some(request_type) = response_to =>
+                {
                     if self.role == MoqEndpointRole::Server
                         && err
                             .redirect()
@@ -627,7 +661,7 @@ impl MoqtSessionEngine {
                             "client REDIRECT with URI",
                         );
                     }
-                    if let Err(error) = err.validate_for(response_to.unwrap()) {
+                    if let Err(error) = err.validate_for(request_type) {
                         return self.fail_decode(error, "moq.request_error");
                     }
                     self.fail_request(
@@ -688,8 +722,9 @@ impl MoqtSessionEngine {
                     self.replay_pending_uni_streams_for_alias(alias);
                     self.evict_subgroups(None);
                 }
-                (RequestStreamMessage::RequestOk(ok), state) if response_to.is_some() => {
-                    let request_type = response_to.unwrap();
+                (RequestStreamMessage::RequestOk(ok), state)
+                    if let Some(request_type) = response_to =>
+                {
                     if let Err(error) = ok.validate_for(request_type) {
                         return self.fail_decode(error, "moq.request_ok");
                     }
@@ -712,6 +747,10 @@ impl MoqtSessionEngine {
                     }
                     let largest_object = ok.largest_object();
                     match state {
+                        RequestState::Discovering(_) => {
+                            *state = RequestState::Accepted;
+                            self.accept_local_discovery(id);
+                        }
                         RequestState::Fetching(order) => {
                             self.pending_events.push(MoqtSessionEvent::FetchAccepted {
                                 request_id: id,
@@ -808,6 +847,7 @@ impl MoqtSessionEngine {
         if req.state.awaiting_response().is_some()
             || matches!(req.state, RequestState::Subscribe { accepted: true, .. })
             || self.has_outgoing_updates(id)
+            || self.discovery.has_outgoing_updates(id)
         {
             // §6.4.2.2. Failure to send a required response fails just this request.
             self.reject_reset_request(id);
@@ -818,6 +858,7 @@ impl MoqtSessionEngine {
             // The publisher still owes PUBLISH_DONE in the opposite direction.
             return;
         }
+        self.close_discovery(id);
         let req = self.local.remove(id).expect("bound request");
         if !matches!(req.state, RequestState::CancelledSubscribe { .. }) {
             self.send_fin(stream_id);

@@ -224,6 +224,7 @@ impl MoqtSessionEngine {
     /// The retained alias indicates a late stream. Do not rebind it to a
     /// different request or consume that request's bounded pre-alias budget.
     pub(super) fn retire_request(&mut self, id: RequestId) {
+        self.close_discovery(id);
         if let Some(sub) = self.subscriptions.remove(&id)
             && let Some(alias) = sub.phase.alias()
         {
