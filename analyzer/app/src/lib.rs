@@ -542,6 +542,7 @@ mod tests {
             .enumerate()
         {
             diagnostics.push(DiagnosticIssue {
+                evidence: None,
                 id: DiagnosticId(index as u32),
                 code: format!("test-{index}"),
                 severity: DiagnosticSeverity::Warning,

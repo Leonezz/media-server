@@ -97,6 +97,7 @@ pub(super) fn issue(
 ) {
     let issues = &mut draft.container_configs.mp4.issues;
     issues.push(DiagnosticIssue {
+        evidence: None,
         id: DiagnosticId(issues.len() as u32),
         severity: if matches!(
             code,

@@ -1,8 +1,10 @@
+mod explanation;
 mod transport;
 mod unit;
 use crate::{
     AnalysisSession, AnalyzerResult, ByteBacking, InspectTarget, LineageNode, PayloadKind,
 };
+pub use explanation::{CompositionClock, FieldExplanation, FieldMeasurement};
 use std::fmt::Write;
 use tokio_util::bytes::Bytes;
 pub use transport::TransportPayload;
@@ -26,9 +28,8 @@ pub struct InspectView {
     pub raw_bytes: Bytes,
     pub tree: SyntaxTree,
     pub error_message: Option<String>,
-    source: crate::SourceId,
+    snapshot: crate::SnapshotRef,
     source_frame: Option<crate::FrameId>,
-    revision: u64,
     expansion: Option<&'static dyn NodeExpansion>,
     transport: Option<TransportPayload>,
     // A completed page belongs to the indexed unit, independent of arena ids.
@@ -183,7 +184,7 @@ impl InspectView {
     /// A background inspection is for one exact snapshot. Even a new
     /// revision of the same stream may have changed the indexed selection.
     pub fn belongs_to(&self, session: &AnalysisSession) -> bool {
-        self.source == session.source_id && self.revision == session.revision
+        self.snapshot == session.snapshot_ref()
     }
 
     /// An attached tree already owns its grammar and coordinates. Do not
@@ -192,9 +193,8 @@ impl InspectView {
         self.tree.get(node)?;
         let decoded = self.tree.attachments_for(node).nth(index)?;
         Some(Self {
-            source: self.source,
+            snapshot: self.snapshot,
             source_frame: None,
-            revision: self.revision,
             target: InspectTarget::named("DecodedSyntax"),
             label: decoded.label.to_owned(),
             profile: SyntaxProfile {
@@ -237,9 +237,8 @@ impl InspectView {
         }
 
         let mut view = InspectView {
-            source: session.source_id,
+            snapshot: session.snapshot_ref(),
             source_frame: None,
-            revision: session.revision,
             blocked_ranges: Default::default(),
             unit_pages: Default::default(),
             expansion: session
@@ -555,7 +554,7 @@ impl InspectView {
         session: &AnalysisSession,
         request: Expansion<'_>,
     ) -> Result<bool, ExpansionError> {
-        if self.source != session.source_id {
+        if self.snapshot.source_id != session.source_id {
             return Err(ExpansionError::SourceMismatch);
         }
         let Some(provider) = self.expansion else {

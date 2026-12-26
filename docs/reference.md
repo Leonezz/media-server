@@ -346,6 +346,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 | `query` 对象 | 可查内容 |
 | --- | --- |
 | `tracks`、`records`、`configs`、`units` | 轨道、记录、配置代次和编码单元。`records` 的 `--where` 与 `--select` 共用桌面端字段注册表。动态语法路径有歧义时用 `syntax.unit[N].字段` 限定。跨页重组的编码单元用 `source_ranges` 列出各段字节，`range` 为 `null` |
+| `framing` | FLV 中 AVC、HEVC 样本的长度字段宽度、配置采纳记录和读取结果。用 `--declared-by` 反查实际使用某次声明的样本 |
 | `packets`、`transport`、`signaling` | 包与记录的关联、传输及信令元数据。传输事件使用独立编号。查询不输出报文正文 |
 | `pictures`、`displays` | 分别按重建和显示顺序列出，保留隐藏图像和重显示来源。需要轨道提供显示索引，例如 VP9 超帧。H.264 的参考关系可通过 `inspect` 查看 |
 | `gops`、`timing`、`issues` | 视频 GOP、时间轴与诊断事件。时间窗口命中任一成员就返回整组 GOP。到达时钟只使用真实采集时间，记录取最早关联包 |
@@ -373,6 +374,22 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 - 仓库的命令行打包流程启用深度分析。旧版本请先检查可用命令。源码构建时使用 `cargo build --release -p analyzer-cli --features deep-analysis` 启用解码器。用 `capabilities` 查构建能力，再运行 `./target/release/yams-probe inspect landing/media/analyzer/train-passage.mp4 --record 453 --layer all --deep --format json`。深读需要从有效配置和参考图像恢复状态。按字节重新定位可载入对应的算术编码页。一次请求至多检查 128 个层内对象，执行 32 次单元读取，达到限制后保留已取得的字段和覆盖信息。
 - 查询算术编码分区时，`--deep --path` 可通过首个语法页上同类分组的定义重读指定编号。上例的宏块 1620 包含像素 (326, 325)，样本层与单元层的 `media_bits` 均为 `[24389079, 24389097)`。将路径改为 `macroblock[1620].mb_origin_y` 可取到值 320。用单引号保护方括号，避免 Shell 展开。
 - `--cursor` 只对已载入的节点翻页。算术编码的折叠范围按符号计数，无法直接当作宏块序号。显式指定字节时优先定位该字节。若其他范围仍被折叠，即使找到目标，整棵树的 `coverage.complete` 仍为 `false`。按 `coverage.matched_nodes` 检查命中数。`compare fields --deep` 和计划中的 `inspect` 也遵循这套规则。
+
+#### 从诊断核对原始字段和生效配置
+
+```bash
+./yams-probe query issues --demo --record 11 --format json
+./yams-probe inspect --demo --record 11 --layer frame --path nalu_length --explain --format json
+./yams-probe query framing --demo --record 1 --format json
+./yams-probe query framing --demo --declared-by 1 --limit 5 --format json
+```
+
+`inspect --explain` 为当前页的每个字段返回定义标识、说明、匹配的值表条目和可用的标准版次与条款。不同语法里的同名字段有独立标识。标准引用说明定义的出处，执行了哪些检查以实际诊断为准。自由文本值保持脱敏。桌面端与终端选中字段时使用相同的定义。
+
+- 在第一条结果中取 `issue` 编号，用 `inspect --demo --issue 编号 --explain --format json` 查看对应的 `data.evidence`。记录 #11 的两条诊断各有依据。时间戳检查使用同轨的 #9 和 #11，视频 DTS 从 99 ms 回退到 90 ms。长度检查使用记录 #1 的配置、当前记录边界和长度前缀。两者都无法单独证明网络丢包或解码画面受损。
+- `fields` 列出检查直接引用的字段。成功定位时，`occurrence.media_bits` 是媒体源上的半开位区间。无法唯一定位时标明 `unavailable` 或 `ambiguous`，并将检查标记为 `partial`。`input_records` 按记录号列出本次核对的媒体区间及 SHA-256，范围仅限这些记录。进程内的 `source.snapshot` 标识同一来源的一次发布，跨进程核对还需比较内容和位置。
+- `framing.binding` 记录读取器实际采用的宽度，`declared` 指向生效记录，`fallback` 表示读取器默认值。相同宽度的重复声明有独立记录。被拒绝的配置保留在 `last_rejection`，不会获得使用者。尚未记录此类决策的输入返回退出码 4。
+- `shortfall` 区分声明量、可用量与计算出的缺口。示例中的 4 字节前缀完整，声明 64 字节，正文只剩 4 字节，缺少 60 字节。前缀本身不完整时没有声明值，见 `failures.terminal`。`prefix.wire_rx` 只列出核验过的接收片段，跨 HTTP 分块时各段独立。离线样本的 `wire_coverage` 为 `unavailable`。
 
 #### 解码、参考关系和像素追踪
 
@@ -490,6 +507,10 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 - 默认抓取 5 秒，输出 Stream Doctor 报告。`--plan` 在连接前检查计划，在停止并处理完尾部数据后执行一次，默认输出 JSON。计划中引用的轨道和记录必须与实际直播匹配。JSON 的 `capture` 对象给出结束原因、预算和完整性。
 - `--follow` 使用 NDJSON，每条事件带有 `yams.capture.v1`。先发送 `start`，快照变化时发送 `snapshot` 摘要，最后发送同一版本的 `report` 和 `end`。首版标记 `initial`，只有索引确认保留先前所有记录时才标记 `append` 并附上 `base_revision`。`replace` 表示先前索引已失效。单独指定 `--format ndjson` 只提供最终快照和报告。
 - 正常结束原因为 `eof` 或 `duration`。默认上限为 64 MiB 或 200000 条记录，`--max-bytes` 和 `--max-records` 可调整。预算包括排队数据、协议记录和重组成本，可能高于媒体大小。到达上限保留已接收的前缀，标记 `limit` 和 `partial`，指定 `--require-complete` 时退出 5。Ctrl+C 会先结束抓取并输出已有快照，再以 130 退出。拉流失败返回 1。
+
+每次发布的 `snapshot` 与 `boundary` 一起冻结。JSON 的 `capture.boundary` 和 NDJSON 的 `snapshot`、`end` 事件包含已计费的 `usage`、接收事件数 `accepted_inputs`、首次拒收 `first_rejected` 和最终状态 `end`。一个事件可以占多条预算记录。首次拒收只记录类别、成本和触发的上限，其成本未计入用量。若拒收的是 HTTP 分块分隔符，保留的分块可能看起来被截断，此时不能断定对端漏发了分隔符。即使没有新媒体，结束状态也可以单独形成一个新版本。
+
+拉流失败时，`capture.boundary.end` 为 `failed`。如果已接收的数据足以建立索引，仍可从最终报告中读取诊断和查询结果。例如，HTTP-FLV 的长度前缀跨越两个分块，客户端因后续正文不足而停止时，`query.framing` 仍可返回两段已核验的范围。自动化调用方应分别检查进程退出码、采集状态及每项查询的覆盖情况。
 
 #### 输入与诊断边界
 

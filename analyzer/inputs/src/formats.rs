@@ -2,11 +2,23 @@
 //! media session, including when no preview backend was installed.
 use analyzer_core::{
     Clocks, ConfigurationUpdate, FormatProfile, InputFormat, RecordBoundary, RecordLayout,
+    RecordSyntax,
 };
+use flv_formats::tag::{FLVTag, flv_tag_header::FLVTagHeader};
+
 pub const FLV: InputFormat = InputFormat::new(
     "Flv",
     &FormatProfile {
         layout: RecordLayout::Tags,
+        record_syntax: Some(&RecordSyntax {
+            target: crate::targets::FLV_TAG,
+            header: Some(FLVTag::F.tag_header),
+            body_length: Some(FLVTagHeader::F.data_size),
+            decode_clock: &[
+                FLVTagHeader::F.timestamp_low24,
+                FLVTagHeader::F.timestamp_extended,
+            ],
+        }),
         boundary: RecordBoundary::AccessUnit,
         extension: Some("flv"),
         container_fields: &["tag_type"],

@@ -13,8 +13,11 @@ pub use client_utils::http::redact_url;
 use drivers::{Driver, Pull};
 pub use recording::{open_recording, open_recording_observed, recording_manifest_extensions};
 
-pub use analyzer_core::LiveProtocol;
-use analyzer_core::{AnalysisSession, InputFormat};
+use analyzer_core::{
+    AnalysisSession, CaptureBoundary, CaptureEnd, CaptureInput, CaptureLimit, CaptureRejection,
+    InputFormat,
+};
+pub use analyzer_core::{CaptureLimits, CaptureUsage, LiveProtocol};
 use analyzer_inputs::VideoInput;
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
@@ -167,32 +170,6 @@ impl LiveStatus {
     }
 }
 
-/// A capture keeps an immutable prefix. Stop at a limit rather than recycling IDs
-/// that may still be selected in the workbench or referenced in a report.
-#[derive(Debug, Clone, Copy)]
-pub struct CaptureLimits {
-    pub max_bytes: usize,
-    pub max_records: usize,
-}
-
-impl Default for CaptureLimits {
-    fn default() -> Self {
-        Self {
-            max_bytes: 64 * 1024 * 1024,
-            max_records: 200_000,
-        }
-    }
-}
-
-/// Budget counters cover queued input and the retained prefix. Protocol
-/// metadata and reassembly also count, so these are not transport throughput.
-#[derive(Debug, Clone, Copy)]
-pub struct CaptureUsage {
-    pub bytes: usize,
-    pub records: usize,
-    pub limits: CaptureLimits,
-}
-
 /// Fixed at connection time so a capture never starts or stops recording
 /// HTTP messages halfway through a chunk.
 #[derive(Debug, Clone, Default)]
@@ -218,15 +195,40 @@ enum Input {
 }
 
 impl Input {
+    // Classify only a rejected admission. In particular, never retain the
+    // manifest, headers, participant identifiers, or a partial media buffer.
+    fn category(&self) -> CaptureInput {
+        match self {
+            Self::Tap(_, TapEvent::TransportUnit { .. }) => CaptureInput::Transport,
+            Self::Tap(_, TapEvent::Signaling(_)) => CaptureInput::Signaling,
+            Self::Tap(_, TapEvent::Handshake(_)) => CaptureInput::Handshake,
+            Self::Tap(_, TapEvent::Qos(_)) => CaptureInput::Qos,
+            Self::HttpBody(_, kind, _) => match kind {
+                HttpBodyKind::Body => CaptureInput::HttpBody,
+                HttpBodyKind::ChunkSize { .. } => CaptureInput::ChunkSize,
+                HttpBodyKind::ChunkData => CaptureInput::ChunkData,
+                HttpBodyKind::ChunkDelimiter => CaptureInput::ChunkDelimiter,
+                HttpBodyKind::Trailers => CaptureInput::Trailers,
+                HttpBodyKind::IncompleteChunk => CaptureInput::IncompleteChunk,
+            },
+            Self::HttpMedia(_) => CaptureInput::MediaWindow,
+            Self::HttpBox(..) => CaptureInput::Box,
+            Self::HttpTsPacket(..) => CaptureInput::TsPacket,
+            Self::Manifest(..) => CaptureInput::Manifest,
+            Self::Frame(_) => CaptureInput::Frame,
+        }
+    }
+
     // A file recording has no network arrival clock. Its reader supplies
     // the same instant for all events, preserving the encoded media clock.
-    fn apply(self, accumulator: &mut LiveSessionAccumulator, recorded_at: Option<Instant>) -> bool {
+    fn apply(self, accumulator: &mut LiveSessionAccumulator, recorded_at: Option<Instant>) {
         match self {
             Self::Tap(now, event) => accumulator.push_tap_event(recorded_at.unwrap_or(now), event),
-            Self::HttpBody(now, kind, raw) => return accumulator.push_http_body(now, kind, raw),
+            Self::HttpBody(now, kind, raw) => {
+                accumulator.push_http_body(now, kind, raw);
+            }
             Self::HttpMedia(window) => {
                 accumulator.begin_http_media(window);
-                return false;
             }
             Self::HttpBox(now, id, kind, len, position) => {
                 accumulator.push_http_box(now, id, kind, len, position)
@@ -248,7 +250,6 @@ impl Input {
             }
             Self::Frame(frame) => accumulator.push_media_frame(frame),
         }
-        true
     }
 
     /// Bound both payload bytes and metadata (including fan-out and fragments).
@@ -306,16 +307,37 @@ struct Inbox {
     bytes: usize,
     records: usize,
     paused: bool,
-    outcome: Option<Result<(), Arc<CaptureFailure>>>,
-    full: bool,
+    outcome: Option<Result<CaptureEnd, Arc<CaptureFailure>>>,
+    accepted_inputs: usize,
+    first_rejected: Option<CaptureRejection>,
 }
 
 impl Inbox {
+    fn boundary(&self, limits: CaptureLimits) -> CaptureBoundary {
+        let end = self.outcome.as_ref().map(|outcome| match outcome {
+            Ok(end) => *end,
+            Err(error) => match error.as_ref() {
+                CaptureFailure::Limit { .. } => CaptureEnd::Limit,
+                _ => CaptureEnd::Failed,
+            },
+        });
+        CaptureBoundary {
+            usage: CaptureUsage {
+                bytes: self.bytes,
+                records: self.records,
+                limits,
+            },
+            accepted_inputs: self.accepted_inputs,
+            first_rejected: self.first_rejected,
+            end,
+        }
+    }
+
     fn status(&self) -> LiveStatus {
         let (frames, packets, bytes) = (self.frames, self.packets, self.bytes);
         match &self.outcome {
             Some(Err(error)) => LiveStatus::Failed(error.issue()),
-            Some(Ok(())) => LiveStatus::Stopped {
+            Some(Ok(_)) => LiveStatus::Stopped {
                 frames,
                 packets,
                 bytes,
@@ -357,7 +379,8 @@ impl Feed {
                 records: 0,
                 outcome: None,
                 paused: false,
-                full: false,
+                accepted_inputs: 0,
+                first_rejected: None,
             }),
             limits,
             format,
@@ -386,24 +409,35 @@ impl Feed {
             }
             _ => input.cost(),
         };
-        let count = count.saturating_add(samples);
+        let attempted_records = count.checked_add(samples);
         let mut inbox = self.inbox.lock().unwrap();
-        if inbox.full || inbox.outcome.is_some() {
+        if inbox.first_rejected.is_some() || inbox.outcome.is_some() {
             return false;
         }
-        if inbox
+        let next_bytes = inbox
             .bytes
             .checked_add(bytes)
-            .is_none_or(|v| v > self.limits.max_bytes)
-            || inbox
-                .records
-                .checked_add(count)
-                .is_none_or(|v| v > self.limits.max_records)
-        {
-            inbox.full = true;
+            .filter(|&v| v <= self.limits.max_bytes);
+        let next_records = attempted_records
+            .and_then(|n| inbox.records.checked_add(n))
+            .filter(|&v| v <= self.limits.max_records);
+        let (Some(next_bytes), Some(next_records)) = (next_bytes, next_records) else {
+            let exceeded = if next_bytes.is_some() {
+                CaptureLimit::Records
+            } else if next_records.is_some() {
+                CaptureLimit::Bytes
+            } else {
+                CaptureLimit::Both
+            };
+            inbox.first_rejected = Some(CaptureRejection {
+                input: input.category(),
+                exceeded,
+                bytes,
+                records: attempted_records,
+            });
             self.stop.notify_one();
             return false;
-        }
+        };
         match &input {
             Input::Frame(_) => inbox.frames += 1,
             Input::HttpBox(..)
@@ -416,17 +450,18 @@ impl Feed {
             }
             _ => {}
         }
-        inbox.bytes += bytes;
-        inbox.records += count;
+        inbox.bytes = next_bytes;
+        inbox.records = next_records;
+        inbox.accepted_inputs += 1;
         inbox.pending.push(input);
         true
     }
 
-    fn finish(&self, result: Result<(), CaptureFailure>) {
+    fn finish(&self, result: Result<CaptureEnd, CaptureFailure>) {
         let mut inbox = self.inbox.lock().unwrap();
         // Once a limit closes the sink, its own SinkClosed error must not
         // replace the actual reason the immutable prefix ended.
-        let secondary = if inbox.full {
+        let secondary = if inbox.first_rejected.is_some() {
             inbox.outcome = Some(Err(Arc::new(CaptureFailure::Limit {
                 max_bytes: self.limits.max_bytes,
                 max_records: self.limits.max_records,
@@ -662,7 +697,6 @@ impl futures::Sink<SequencedMediaFrame> for CaptureWriter {
 struct Publisher {
     accumulator: LiveSessionAccumulator,
     cached: Option<Arc<AnalysisSession>>,
-    finalized: bool,
 }
 
 pub struct LiveCaptureHandle {
@@ -767,7 +801,6 @@ impl LiveCaptureHandle {
             publisher: Mutex::new(Publisher {
                 accumulator,
                 cached: None,
-                finalized: false,
             }),
         });
         let rt = runtime().ctx(LiveCaptureError::Runtime, |error| {
@@ -790,11 +823,7 @@ impl LiveCaptureHandle {
 
     pub fn usage(&self) -> CaptureUsage {
         let inbox = self.feed.inbox.lock().unwrap();
-        CaptureUsage {
-            bytes: inbox.bytes,
-            records: inbox.records,
-            limits: self.feed.limits,
-        }
+        inbox.boundary(self.feed.limits).usage
     }
 
     pub fn status(&self) -> LiveStatus {
@@ -838,45 +867,31 @@ impl LiveCaptureHandle {
         respect_pause: bool,
     ) -> analyzer_core::AnalyzerResult<Option<Arc<AnalysisSession>>> {
         let mut publisher = self.publisher.lock().unwrap();
-        let (pending, terminal) = {
+        let (pending, boundary) = {
             let mut inbox = self.feed.inbox.lock().unwrap();
-            let terminal = inbox.outcome.is_some();
-            if respect_pause && inbox.paused && !terminal {
+            if respect_pause && inbox.paused && inbox.outcome.is_none() {
                 return Ok(None);
             }
-            (std::mem::take(&mut inbox.pending), terminal)
+            // The counters and the inputs they paid for form one immutable
+            // cut. New admissions during indexing belong to the next revision.
+            (
+                std::mem::take(&mut inbox.pending),
+                inbox.boundary(self.feed.limits),
+            )
         };
-        let mut changed = false;
-        for item in pending {
-            changed |= item.apply(&mut publisher.accumulator, None);
+        if pending.is_empty()
+            && let Some(cached) = &publisher.cached
+            && cached.capture == Some(boundary)
+        {
+            return Ok(Some(cached.clone()));
         }
-        // A previous poll can have drained all pending fragments before the
-        // terminal status arrives, including a stop or capture limit.
-        if terminal {
-            changed |= publisher.accumulator.finish_http();
-            if !publisher.finalized {
-                let session = if changed || publisher.cached.is_none() {
-                    publisher.cached = None;
-                    Some(publisher.accumulator.snapshot_final()?)
-                } else {
-                    publisher.accumulator.finish_if_changed()?
-                };
-                publisher.finalized = true;
-                if let Some(session) = session {
-                    let session = Arc::new(session);
-                    publisher.cached = Some(session.clone());
-                    return Ok(Some(session));
-                }
-                return Ok(publisher.cached.clone());
-            }
-        }
-        if !changed && let Some(session) = &publisher.cached {
-            return Ok(Some(session.clone()));
-        }
-        // Pending inputs have already been drained. A failed append must
-        // invalidate the cache even when the next poll has no new input.
+        // Invalidate before draining. A failed append must be retried even
+        // when no more events arrive. The terminal cut flushes exactly once.
         publisher.cached = None;
-        let session = Arc::new(publisher.accumulator.snapshot()?);
+        for item in pending {
+            item.apply(&mut publisher.accumulator, None);
+        }
+        let session = Arc::new(publisher.accumulator.snapshot_capture(boundary)?);
         publisher.cached = Some(session.clone());
         Ok(Some(session))
     }
@@ -904,7 +919,7 @@ impl LiveCaptureHandle {
             .wait_timeout_while(inbox, timeout, |i| i.outcome.is_none())
             .unwrap();
         match &inbox.outcome {
-            Some(Ok(())) => Ok(()),
+            Some(Ok(_)) => Ok(()),
             Some(Err(error)) => Err(LiveCaptureError::Session(error.clone())),
             None => Err(LiveCaptureError::StopTimeout),
         }
@@ -935,11 +950,12 @@ async fn supervise(
     mut worker: tokio::task::JoinHandle<Result<(), CaptureFailure>>,
     control: mpsc::Sender<ClientControl>,
 ) {
-    let mut forced = false;
+    let mut completion = CaptureEnd::Completed;
     let exit = tokio::select! {
         biased;
         exit = &mut worker => exit,
         _ = feed.stop.notified() => {
+            completion = CaptureEnd::StopRequested;
             // Include queue admission in the grace period. During setup the
             // worker may not yet poll control, or may already have exited.
             let graceful = async {
@@ -952,7 +968,7 @@ async fn supervise(
             match tokio::time::timeout(STOP_GRACE, graceful).await {
                 Ok(exit) => exit,
                 Err(error) => {
-                    forced = true;
+                    completion = CaptureEnd::ForcedStop;
                     worker.abort();
                     log_failure!(WARN, "capture.stop", &error, reason!("capture.force_stop"),
                         "Capture exceeded its shutdown grace period", protocol = protocol.label());
@@ -962,8 +978,13 @@ async fn supervise(
         },
     };
     let result = match exit {
-        Ok(result) => result,
-        Err(join) if forced && join.is_cancelled() => Ok(()),
+        // abort() may race with a clean return. The join result is the only
+        // evidence that the worker was actually cancelled.
+        Ok(result) => result.map(|()| match completion {
+            CaptureEnd::ForcedStop => CaptureEnd::StopRequested,
+            end => end,
+        }),
+        Err(join) if completion == CaptureEnd::ForcedStop && join.is_cancelled() => Ok(completion),
         Err(join) => Err(join).ctx(CaptureFailure::Worker, |error| {
             let reason = if error.is_cancelled() {
                 reason!("task.cancelled")
@@ -1017,7 +1038,6 @@ mod tests {
             publisher: Mutex::new(Publisher {
                 accumulator: LiveSessionAccumulator::new("test", analyzer_inputs::formats::FLV),
                 cached: None,
-                finalized: false,
             }),
             control_tx,
         };
@@ -1039,6 +1059,10 @@ mod tests {
         )
         .await;
         assert!(matches!(handle.status(), LiveStatus::Failed(_)));
+        assert_eq!(
+            handle.snapshot().unwrap().capture.unwrap().end,
+            Some(CaptureEnd::Failed)
+        );
         let error = handle.stop_and_wait(Duration::ZERO).unwrap_err();
         assert!(
             find_source::<tokio::task::JoinError>(&error)
@@ -1081,11 +1105,14 @@ mod tests {
             };
             let feed = Feed::new(analyzer_inputs::formats::FLV, limits, 13);
             assert!(!feed.try_push(Input::HttpMedia(0..2)));
-            feed.finish(capture_result(
-                Err::<(), _>(HttpFlvClientError::ClientUtils(source)),
-                CaptureFailure::HttpFlv,
-                false,
-            ));
+            feed.finish(
+                capture_result(
+                    Err::<(), _>(HttpFlvClientError::ClientUtils(source)),
+                    CaptureFailure::HttpFlv,
+                    false,
+                )
+                .map(|()| CaptureEnd::Completed),
+            );
             assert!(matches!(
                 feed.inbox.lock().unwrap().status(),
                 LiveStatus::Failed(CaptureIssue::Limit { .. })
@@ -1128,6 +1155,10 @@ mod tests {
         assert!(worker_exit.is_finished());
         handle.stop_and_wait(Duration::ZERO).unwrap();
         assert!(matches!(handle.status(), LiveStatus::Stopped { .. }));
+        assert_eq!(
+            handle.snapshot().unwrap().capture.unwrap().end,
+            Some(CaptureEnd::ForcedStop)
+        );
         let output = logs.contents();
         assert_eq!(
             output.matches("operation=\"capture.stop\"").count(),
@@ -1346,22 +1377,68 @@ mod tests {
         );
         writer.on_http_body(now, HttpBodyKind::Body, Bytes::from_static(b"FLV"));
         let inbox = feed.inbox.lock().unwrap();
-        assert!(!inbox.full);
+        assert!(inbox.first_rejected.is_none());
         assert!(inbox.pending.is_empty());
         assert_eq!((inbox.bytes, inbox.records), (13, 0));
     }
 
     #[test]
+    fn only_the_terminal_cut_can_publish_while_paused() {
+        let (handle, _) = test_handle();
+        let idle = handle.snapshot().unwrap();
+        let before = idle.capture.unwrap();
+        assert_eq!(before.end, None);
+        assert_eq!(before.accepted_inputs, 0);
+        handle.set_paused(true);
+        assert!(!handle.feed.try_push_with_samples(
+            Input::HttpBody(
+                Instant::now(),
+                HttpBodyKind::ChunkData,
+                Bytes::from_static(b"PRIVATE")
+            ),
+            usize::MAX,
+        ));
+        assert!(handle.snapshot_if_changed(idle.revision).unwrap().is_none());
+        handle.feed.finish(Ok(CaptureEnd::StopRequested));
+        let (revision, terminal) = handle.snapshot_if_changed(idle.revision).unwrap().unwrap();
+        let boundary = terminal.capture.unwrap();
+        assert_eq!(boundary.usage, before.usage);
+        assert_eq!(boundary.accepted_inputs, 0);
+        assert_eq!(boundary.end, Some(CaptureEnd::Limit));
+        assert_eq!(boundary.first_rejected.unwrap().records, None);
+        assert_eq!(
+            boundary.first_rejected.unwrap().exceeded,
+            CaptureLimit::Records
+        );
+        assert_eq!(idle.capture.unwrap().first_rejected, None);
+        assert_eq!(terminal.source_id, idle.source_id);
+        assert!(handle.snapshot_if_changed(revision).unwrap().is_none());
+    }
+
+    #[test]
     fn http_framing_and_payload_share_the_same_ordered_capture_budget() {
-        for limits in [
-            CaptureLimits {
-                max_bytes: 13 + 3 + 4,
-                ..Default::default()
-            },
-            CaptureLimits {
-                max_records: 2,
-                ..Default::default()
-            },
+        for (limits, exceeded) in [
+            (
+                CaptureLimits {
+                    max_bytes: 13 + 3 + 4,
+                    ..Default::default()
+                },
+                CaptureLimit::Bytes,
+            ),
+            (
+                CaptureLimits {
+                    max_records: 2,
+                    ..Default::default()
+                },
+                CaptureLimit::Records,
+            ),
+            (
+                CaptureLimits {
+                    max_bytes: 20,
+                    max_records: 2,
+                },
+                CaptureLimit::Both,
+            ),
         ] {
             let feed = Arc::new(Feed::new(analyzer_inputs::formats::FLV, limits, 13));
             let mut writer = CaptureWriter(feed.clone());
@@ -1377,8 +1454,16 @@ mod tests {
                 HttpBodyKind::ChunkDelimiter,
                 Bytes::from_static(b"\r\n"),
             );
+            // A later rejected event must not replace the original cause.
+            writer.on_http_body(now, HttpBodyKind::Trailers, Bytes::from_static(b"PRIVATE"));
             let inbox = feed.inbox.lock().unwrap();
-            assert!(inbox.full);
+            let rejection = CaptureRejection {
+                input: CaptureInput::ChunkDelimiter,
+                bytes: 2,
+                records: Some(1),
+                exceeded,
+            };
+            assert_eq!(inbox.first_rejected, Some(rejection));
             assert_eq!(inbox.bytes, 20);
             assert_eq!((inbox.frames, inbox.packets), (0, 0));
             assert!(matches!(
@@ -1402,18 +1487,37 @@ mod tests {
                         analyzer_inputs::formats::FLV,
                     ),
                     cached: None,
-                    finalized: false,
                 }),
                 control_tx: mpsc::channel(1).0,
             };
             let prefix = handle.snapshot().unwrap();
             assert!(prefix.transport.is_empty());
-            feed.finish(Ok(()));
+            let boundary = prefix.capture.unwrap();
+            assert_eq!(boundary.accepted_inputs, 2);
+            assert_eq!(
+                boundary.usage,
+                CaptureUsage {
+                    bytes: 20,
+                    records: 2,
+                    limits
+                }
+            );
+            assert_eq!(boundary.first_rejected, Some(rejection));
+            assert_eq!(boundary.end, None);
+            feed.finish(Ok(CaptureEnd::Completed));
             let (revision, terminal) = handle
                 .snapshot_if_changed(prefix.revision)
                 .unwrap()
                 .unwrap();
             assert_eq!(terminal.transport.len(), 1);
+            assert_eq!(
+                terminal.capture,
+                Some(CaptureBoundary {
+                    end: Some(CaptureEnd::Limit),
+                    ..boundary
+                })
+            );
+            assert_eq!(prefix.capture.unwrap().end, None);
             assert!(terminal.transport[0].summary.contains("truncated"));
             assert_eq!(
                 terminal.transport[0].wire.as_ref().unwrap().bytes.as_ref(),
@@ -1704,12 +1808,18 @@ mod tests {
                     },
                 );
                 let inbox = feed.inbox.lock().unwrap();
-                assert_eq!(inbox.full, max_records < 4);
-                assert_eq!(inbox.pending.len(), usize::from(!inbox.full));
-                assert_eq!(inbox.records, if inbox.full { 0 } else { 4 });
+                assert_eq!(inbox.first_rejected.is_some(), max_records < 4);
+                assert_eq!(
+                    inbox.pending.len(),
+                    usize::from(inbox.first_rejected.is_none())
+                );
+                assert_eq!(
+                    inbox.records,
+                    if inbox.first_rejected.is_some() { 0 } else { 4 }
+                );
                 assert_eq!(
                     inbox.bytes,
-                    if strip && !inbox.full {
+                    if strip && inbox.first_rejected.is_none() {
                         payload.len()
                     } else {
                         0
@@ -1820,7 +1930,6 @@ mod tests {
             publisher: Mutex::new(Publisher {
                 accumulator: acc,
                 cached: None,
-                finalized: false,
             }),
             control_tx: mpsc::channel(1).0,
         };
@@ -1832,7 +1941,7 @@ mod tests {
                 .all(|d| d.code != "PTS_DISCONTINUITY"),
             "buffered video frames must wait for reorder window or terminal flush"
         );
-        feed.finish(Ok(()));
+        feed.finish(Ok(CaptureEnd::Completed));
         let (revision, terminal) = handle
             .snapshot_if_changed(prefix.revision)
             .unwrap()

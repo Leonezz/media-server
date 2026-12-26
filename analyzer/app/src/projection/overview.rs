@@ -3,8 +3,9 @@
 use std::borrow::Cow;
 
 use analyzer_core::{
-    DiagnosticGroup, DiagnosticSeverity, EntityAnchor, FrameId, FrameKind, MediaTrack,
-    SessionOrigin, SessionSummary, TrackCapabilityReason, TrackGopStats, TrackKind, WireDirection,
+    DiagnosticEvidence, DiagnosticGroup, DiagnosticSeverity, EntityAnchor, FrameId, FrameKind,
+    MediaTrack, SessionOrigin, SessionSummary, TrackCapabilityReason, TrackGopStats, TrackKind,
+    WireDirection,
 };
 use rust_i18n::t;
 
@@ -369,6 +370,12 @@ impl SessionState {
                 }
             })
             .collect();
+        let evidence_for = |group: &DiagnosticGroup| {
+            session
+                .diagnostics
+                .get(group.worst_issue_id.0 as usize)?
+                .evidence
+        };
         let issue_groups: Vec<OverviewIssueGroup> = session
             .diagnostic_groups()
             .iter()
@@ -384,11 +391,13 @@ impl SessionState {
                 let open_worst = if group.count > 1 {
                     open_occurrences.clone()
                 } else {
-                    match (group.code.as_str(), group.worst_frame_id) {
-                        ("DTS_ROLLBACK", Some(frame)) if session.has_decode_clock() => {
+                    match (evidence_for(&group), group.worst_frame_id) {
+                        (Some(DiagnosticEvidence::DecodeOrder { .. }), Some(frame))
+                            if session.has_decode_clock() =>
+                        {
                             AppCommand::TraceDecodeTime(frame)
                         }
-                        ("CORRUPTED_FRAME", Some(frame)) => {
+                        (Some(DiagnosticEvidence::RecordIntegrity), Some(frame)) => {
                             AppCommand::TraceFrame { frame, http: false }
                         }
                         _ => AppCommand::OpenInView {
@@ -412,7 +421,7 @@ impl SessionState {
         let advisory_group_count = issue_groups.len() - actionable_group_count;
         let evidence = issue_groups
             .iter()
-            .filter(|item| matches!(item.group.code.as_str(), "CORRUPTED_FRAME" | "DTS_ROLLBACK"))
+            .filter(|item| evidence_for(&item.group).is_some())
             .find_map(|item| item.group.worst_frame_id);
         let actionable_count = session.summary.actionable_count();
         let advisory_count = session.summary.info_count;
@@ -565,10 +574,42 @@ impl SessionState {
                 command: AppCommand::TraceFrame { frame, http: true },
             });
         }
+        if let Some(index) = session.framing() {
+            let mut link = |record, label| {
+                actions.push(EvidenceAction {
+                    label,
+                    command: AppCommand::OpenInView {
+                        view: AnalysisView::Bitstream,
+                        anchor: EntityAnchor::Frame(record),
+                    },
+                })
+            };
+            if let Some(context) = index.widths.resolve(frame) {
+                if let Some(source) = context.declaration {
+                    link(
+                        source.record,
+                        t!("evidence_declaration", frame = source.record.0).into_owned(),
+                    );
+                }
+                if let Some(rejected) = context.last_rejection {
+                    link(
+                        rejected.record,
+                        t!("evidence_rejected", frame = rejected.record.0).into_owned(),
+                    );
+                }
+            } else if let Some(users) = index.widths.users(frame)
+                && let Some(&first) = users.first()
+            {
+                link(
+                    first,
+                    t!("evidence_first_use", frame = first.0, count = users.len()).into_owned(),
+                );
+            }
+        }
         if self.analysis_view != AnalysisView::Timing {
             let rollback = session
                 .frame_diagnostics(frame)
-                .any(|d| d.code == "DTS_ROLLBACK");
+                .any(|d| matches!(d.evidence, Some(DiagnosticEvidence::DecodeOrder { .. })));
             actions.push(EvidenceAction {
                 label: if rollback {
                     t!("guide_dts_regression")
@@ -767,6 +808,36 @@ mod tests {
             engine.active_tab().transport_view,
             TransportView::NotCaptured
         );
+    }
+
+    #[test]
+    fn framing_links_navigate_both_ways_and_return_to_the_original_selection() {
+        use crate::WorkspaceEngine;
+        let session = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("demo".into(), None, session)]);
+        engine.reduce(AppCommand::TraceFrame {
+            frame: FrameId(11),
+            http: false,
+        });
+        let original = engine.active_tab().current_position();
+        for (frame, destination) in [(FrameId(11), FrameId(1)), (FrameId(1), FrameId(3))] {
+            let link = AppCommand::OpenInView {
+                view: AnalysisView::Bitstream,
+                anchor: EntityAnchor::Frame(destination),
+            };
+            assert!(
+                engine
+                    .active_tab()
+                    .evidence_actions(frame)
+                    .iter()
+                    .any(|a| a.command == link)
+            );
+            engine.reduce(link);
+            assert_eq!(engine.active_tab().inspected_frame(), Some(destination));
+        }
+        engine.reduce(AppCommand::NavigateBack);
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), original);
     }
 
     #[test]

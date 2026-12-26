@@ -2155,10 +2155,17 @@ impl LiveSessionAccumulator {
         self.builder.snapshot_final(source, &mut self.draft)
     }
 
-    pub fn finish_if_changed(&mut self) -> analyzer_core::AnalyzerResult<Option<AnalysisSession>> {
-        let source = self.prepare_snapshot();
-        self.builder
-            .finish_diagnostics_if_changed(source, &mut self.draft)
+    pub(crate) fn snapshot_capture(
+        &mut self,
+        boundary: analyzer_core::CaptureBoundary,
+    ) -> analyzer_core::AnalyzerResult<AnalysisSession> {
+        self.draft.capture = Some(boundary);
+        if boundary.end.is_some() {
+            self.finish_http();
+            self.snapshot_final()
+        } else {
+            self.snapshot()
+        }
     }
 }
 

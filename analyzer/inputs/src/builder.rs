@@ -81,7 +81,8 @@ impl SessionBuilder {
     }
 
     fn matches_published(s: &AnalysisSession, source: &ByteSource, draft: &IngestDraft) -> bool {
-        s.container_header_range == draft.container_header_range
+        s.capture == draft.capture
+            && s.container_header_range == draft.container_header_range
             && s.tracks == draft.tracks
             && s.frames.len() == draft.frames.len()
             && s.packets.len() == draft.packets.len()

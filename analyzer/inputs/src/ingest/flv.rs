@@ -3,6 +3,7 @@ mod audio;
 pub(crate) use audio::classify_audio_header;
 
 use crate::index::BuiltinSession;
+use analyzer_core::StateVersion;
 use std::ops::Range;
 
 use crate::video;
@@ -33,33 +34,31 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FlvConfig {
-    avcc_len_size: u8,
-    hvcc_len_size: u8,
+    avcc: StateVersion<u8>,
+    hvcc: StateVersion<u8>,
     pub audio_mapping: crate::audio::Declaration,
 }
 
 impl FlvConfig {
-    fn set_nalu_length_size(&mut self, codec: VideoCodecCommon, width: u8) {
+    fn length_state(&mut self, codec: VideoCodecCommon) -> Option<&mut StateVersion<u8>> {
         match codec {
-            VideoCodecCommon::AVC => self.avcc_len_size = width,
-            VideoCodecCommon::HEVC => self.hvcc_len_size = width,
-            _ => {}
-        }
-    }
-    pub(crate) fn nalu_length_size(&self, codec: VideoCodecCommon) -> Option<u8> {
-        match codec {
-            VideoCodecCommon::AVC => Some(self.avcc_len_size),
-            VideoCodecCommon::HEVC => Some(self.hvcc_len_size),
+            VideoCodecCommon::AVC => Some(&mut self.avcc),
+            VideoCodecCommon::HEVC => Some(&mut self.hvcc),
             _ => None,
         }
+    }
+
+    pub(crate) fn nalu_length_size(mut self, codec: VideoCodecCommon) -> Option<u8> {
+        self.length_state(codec).map(|slot| slot.value)
     }
 }
 
 impl Default for FlvConfig {
     fn default() -> Self {
         Self {
-            avcc_len_size: 4,
-            hvcc_len_size: 4,
+            // Reader policy until the first accepted configuration on this track.
+            avcc: StateVersion::fallback(4),
+            hvcc: StateVersion::fallback(4),
             audio_mapping: None,
         }
     }
@@ -500,12 +499,23 @@ fn process_decoded_flv_tag(
                 );
                 frame_kind = result.kind;
                 frame_corrupted = result.damaged;
-                if is_seq_hdr && !frame_corrupted && binding.is_some() {
-                    if let (Some(width), Some(common)) =
-                        (result.length_size, binding.and_then(|b| b.common))
-                    {
-                        config.set_nalu_length_size(common, width);
+                if let Some(read) = result.prefix
+                    && let Some(slot) = binding.and_then(|b| config.length_state(b.common?))
+                {
+                    let framing = draft.container_configs.framing.get_or_insert_default();
+                    match read {
+                        video::PrefixRead::Declaration { field, width } => {
+                            // A rejected configuration can invalidate decoder state
+                            // without changing the length used for subsequent samples.
+                            let accepted = width.filter(|_| is_seq_hdr && !frame_corrupted);
+                            framing.widths.declare(frame_id, field, slot, accepted);
+                        }
+                        video::PrefixRead::Sample { field, failures } => {
+                            framing.record_sample(frame_id, field, *slot, failures);
+                        }
                     }
+                }
+                if is_seq_hdr && !frame_corrupted && binding.is_some() {
                     let track = &mut draft.tracks[track_id.0 as usize];
                     if let Some((w, h)) = result.dimensions {
                         track.width = Some(w);
@@ -811,6 +821,10 @@ mod tests {
         for frame in &local.frames {
             let offset = frame.byte_range.start;
             assert_eq!(live.flv_config_at(offset), local.flv_config_at(offset));
+            assert_eq!(
+                serde_json::to_value(live.framing_evidence(frame.id)).unwrap(),
+                serde_json::to_value(local.framing_evidence(frame.id)).unwrap(),
+            );
             let metadata = |s: &crate::AnalysisSession| {
                 s.queries().container().unwrap().is_video_metadata(frame.id)
             };
@@ -829,6 +843,234 @@ mod tests {
             local.presentation().displays()
         );
         local
+    }
+
+    #[test]
+    fn framing_tracks_actual_reads_repeated_and_rejected_declarations() {
+        use crate::SampleFraming;
+        use analyzer_core::{
+            EntityAnchor, EvidenceFields, EvidenceRole, FieldResolution, StateDecision, StateOrigin,
+        };
+        let mut avcc = [
+            1, 0x42, 0, 0x1e, 0xff, 0xe1, 0, 8, 0x67, 0x42, 0, 0x1e, 0xda, 5, 7, 0xe4, 1, 0, 4,
+            0x68, 0xce, 0x3c, 0x80,
+        ];
+        let config = tag_bytes(9, &[b"\x17\0\0\0\0", &avcc]);
+        let sample = tag_bytes(9, &[b"\x27\x01\0\0\0\0\0\0\x02\x09\xf0"]);
+        avcc[4] = 0xfd;
+        let session = video_file_and_capture(&[
+            sample.clone(),
+            config.clone(),
+            sample.clone(),
+            config,
+            audio_tag(b"\xaf\0\x11\x88"),
+            sample.clone(),
+            tag_bytes(9, &[b"\x17\0\0\0\0\x01"]), // failed avcC
+            sample,
+            tag_bytes(9, &[b"\x17\0\0\0\0", &avcc]),
+            tag_bytes(9, &[b"\x27\x01\0\0\0\0\x02\x09\xf0"]),
+            tag_bytes(9, &[b"\x27\x01\0\0\0"]), // no payload, no prefix read
+        ]);
+        let history = &session.framing().unwrap().widths;
+        let binding = |id| history.binding(FrameId(id)).unwrap();
+        let change = |id| history.change(FrameId(id)).unwrap();
+        let users = |id| {
+            history
+                .users(FrameId(id))
+                .unwrap()
+                .iter()
+                .map(|id| id.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(binding(0).state, StateVersion::fallback(4));
+        assert_eq!(change(1).decision, StateDecision::Declared);
+        assert_eq!(change(3).decision, StateDecision::Repeated);
+        assert_eq!(change(6).decision, StateDecision::Rejected);
+        assert_eq!(change(8).decision, StateDecision::Replaced);
+        assert_eq!(
+            binding(7).state.origin,
+            StateOrigin::Declared { record: FrameId(3) }
+        );
+        assert_eq!(binding(7).state.last_attempt, Some(FrameId(6)));
+        assert_eq!(binding(7).state.value, 4);
+        let evidence = EvidenceFields::new(&session, EntityAnchor::Frame(FrameId(7))).finish();
+        assert_eq!(
+            evidence
+                .input_records
+                .iter()
+                .map(|r| r.record.0)
+                .collect::<Vec<_>>(),
+            [3, 6, 7]
+        );
+        assert!(evidence.fields.iter().any(|f| f.record == FrameId(3)
+            && f.role == EvidenceRole::Declaration
+            && matches!(&f.resolution, FieldResolution::Observed(o) if o.value == Some(3))));
+        assert!(evidence.fields.iter().any(|f| f.record == FrameId(6)
+            && f.role == EvidenceRole::RejectedDeclaration
+            && matches!(f.resolution, FieldResolution::Unavailable)));
+        assert_eq!(evidence.unresolved_fields(), 1);
+        assert_eq!(session.sample_nalu_length_size(FrameId(9)), Some(2));
+        assert_eq!(
+            binding(9).state.origin,
+            StateOrigin::Declared { record: FrameId(8) }
+        );
+        assert_eq!(users(1), [2]);
+        assert_eq!(users(3), [5, 7]);
+        assert!(users(6).is_empty());
+        assert_eq!(users(8), [9]);
+        for absent in [1, 3, 4, 6, 8, 10] {
+            assert!(history.binding(FrameId(absent)).is_none());
+        }
+        assert!(history.users(FrameId(2)).is_none());
+        assert_eq!(
+            change(1).field,
+            codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::F
+                .length_size_minus_one
+                .descriptor()
+                .key
+        );
+        assert_eq!(
+            binding(2).field,
+            codec_h264::avcc::AvccNaluStream::F
+                .nalu_length
+                .descriptor()
+                .key
+        );
+    }
+
+    #[test]
+    fn enhanced_hevc_binds_its_own_two_byte_prefix_without_requiring_a_decoder() {
+        use analyzer_core::{EntityAnchor, EvidenceFields, EvidenceRole, FieldResolution};
+        use codec_hevc::hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream};
+
+        // The hvcC header declares lengthSizeMinusOne = 1. A single PPS
+        // array suffices for framing, even without a playable configuration.
+        let hvcc = [
+            1, 1, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 90, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0x0d,
+            1, 0xa2, 0, 1, 0, 3, 0x44, 1, 0xc0,
+        ];
+        let session = video_file_and_capture(&[
+            tag_bytes(9, &[b"\x90hvc1", &hvcc]),
+            tag_bytes(9, &[b"\xa3hvc1", b"\0\x08\x26\x01\x0a"]),
+        ]);
+        let sample = FrameId(1);
+        let bound = session.framing().unwrap().widths.resolve(sample).unwrap();
+        assert_eq!(bound.binding.state.value, 2);
+        assert_eq!(bound.declaration.unwrap().record, FrameId(0));
+        let evidence = EvidenceFields::new(&session, EntityAnchor::Frame(sample)).finish();
+        assert_eq!(evidence.unresolved_fields(), 0);
+        for (role, field, expected) in [
+            (
+                EvidenceRole::Declaration,
+                HevcDecoderConfigurationRecord::F.length_size,
+                1,
+            ),
+            (
+                EvidenceRole::PayloadLength,
+                HvccNaluStream::F.nalu_length,
+                8,
+            ),
+        ] {
+            let entry = evidence.fields.iter().find(|f| f.role == role).unwrap();
+            assert_eq!(entry.field, field.descriptor().key);
+            assert!(
+                matches!(&entry.resolution, FieldResolution::Observed(o) if o.value == Some(expected))
+            );
+        }
+        let shortfall = session.payload_shortfall(sample).unwrap();
+        assert_eq!(shortfall.prefix.media.len(), 2);
+        assert_eq!(shortfall.lengths.available_bytes.value, 3);
+        assert_eq!(shortfall.lengths.missing_bytes.value, 5);
+    }
+
+    #[test]
+    fn evidence_rebinds_only_matching_media_and_ignores_foreign_views() {
+        use analyzer_core::{
+            EntityAnchor, EvidenceFields, EvidenceRole, FieldResolution, RecordFingerprint,
+            inspect_lineage_node,
+        };
+        let bytes = crate::demo::build_demo_flv_bytes();
+        let open = |data| crate::Inputs::from_bytes("same.flv", data, None).unwrap();
+        let first = open(bytes.clone());
+        let reopened = open(bytes.clone());
+        let id = FrameId(11);
+        let mut changed = bytes.to_vec();
+        changed[first.frames[id.0 as usize].payload_range.start + 3] = 63;
+        let other = open(Bytes::from(changed));
+        let anchor = EntityAnchor::Frame(id);
+        let lineage = other.resolve_lineage(anchor);
+        let root = lineage
+            .slots
+            .iter()
+            .flat_map(|slot| &slot.siblings)
+            .find(|n| n.target == crate::targets::FLV_TAG)
+            .unwrap();
+        let foreign = inspect_lineage_node(&other, root).unwrap();
+        let mut fields = EvidenceFields::new(&first, anchor);
+        fields.observe(id, &foreign);
+        let evidence = fields.finish();
+        assert_ne!(first.snapshot_ref(), other.snapshot_ref());
+        assert!(foreign.damaged_length(&first, id).is_none());
+        assert_eq!(evidence.input_records.len(), 2);
+        let saved = serde_json::to_vec(&evidence.input_records).unwrap();
+        let restored: Vec<RecordFingerprint> = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored, evidence.input_records);
+        assert!(restored.iter().all(|input| input.matches(&reopened)));
+        assert!(restored[0].matches(&other));
+        assert!(!restored[1].matches(&other));
+        let length = evidence
+            .fields
+            .iter()
+            .find(|f| f.role == EvidenceRole::PayloadLength)
+            .unwrap();
+        assert!(matches!(&length.resolution, FieldResolution::Observed(o) if o.value == Some(64)));
+    }
+
+    #[test]
+    fn framing_never_invents_a_value_for_a_short_prefix_or_loses_empty_units() {
+        use analyzer_core::{
+            EntityAnchor, EvidenceFields, EvidenceRole, FieldResolution, LengthFailure,
+            MappingCoverage,
+        };
+        let header = b"\x27\x01\0\0\0";
+        let session = video_file_and_capture(&[
+            tag_bytes(9, &[header, b"\0\0\x01"]),
+            tag_bytes(9, &[header, b"\0\0\0\x05"]),
+            tag_bytes(9, &[header, b"\0\0\0\0\0\0\0\0\0\0\0\x03\x41"]),
+        ]);
+        let index = session.framing().unwrap();
+        assert_eq!(
+            index.failures(FrameId(0)).unwrap().terminal,
+            Some(LengthFailure::IncompletePrefix {
+                prefix: 0..3,
+                expected: 4
+            })
+        );
+        assert!(session.payload_shortfall(FrameId(0)).is_none());
+        let evidence = EvidenceFields::new(&session, EntityAnchor::Frame(FrameId(0))).finish();
+        let field = evidence
+            .fields
+            .iter()
+            .find(|f| f.role == EvidenceRole::PayloadLength)
+            .unwrap();
+        assert!(
+            matches!(&field.resolution, FieldResolution::Truncated(o) if o.value.is_none()),
+            "{field:?}"
+        );
+        let empty = session.payload_shortfall(FrameId(1)).unwrap();
+        assert_eq!(empty.lengths.available_bytes.value, 0);
+        assert_eq!(empty.lengths.missing_bytes.value, 5);
+        assert_eq!(empty.prefix.wire_coverage, MappingCoverage::Unavailable);
+        assert!(empty.prefix.wire_rx.is_empty());
+        let failure = index.failures(FrameId(2)).unwrap();
+        assert_eq!(failure.first_empty, Some(0..4));
+        assert_eq!(failure.empty_count, 2);
+        let tail = session.payload_shortfall(FrameId(2)).unwrap();
+        let start = session.frames[2].payload_range.start;
+        assert_eq!(tail.prefix.media, start + 8..start + 12);
+        assert_eq!(tail.lengths.declared_bytes.value, 3);
+        assert_eq!(tail.lengths.available_bytes.value, 1);
+        assert_eq!(tail.lengths.missing_bytes.value, 2);
     }
 
     #[test]
@@ -964,6 +1206,20 @@ mod tests {
         assert_ne!(s.frames[3].track_id, s.frames[4].track_id);
         assert_eq!(s.sample_nalu_length_size(FrameId(2)), Some(2));
         assert_eq!(s.sample_nalu_length_size(FrameId(4)), Some(4));
+        let history = &s.framing().unwrap().widths;
+        assert_eq!(
+            history.binding(FrameId(4)).unwrap().state,
+            StateVersion::fallback(4)
+        );
+        assert_eq!(
+            history
+                .users(FrameId(0))
+                .unwrap()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            [FrameId(2)]
+        );
         assert!(s.avc_parameter_sets(s.frames[2].sub_units[0]).is_some());
         assert!(s.avc_parameter_sets(s.frames[4].sub_units[0]).is_none());
     }

@@ -233,6 +233,33 @@ flowchart TD
    lineage. An unqualified path must identify a unique field. Use
    `syntax.unit[1].nal_unit_type` to select a particular unit when a record contains several.
 
+### Field definitions and decision evidence
+
+The CLI, TUI and desktop ask [`FieldExplanation`](core/src/inspect/explanation.rs)
+for the declaring schema, applicable value entry and versioned citations. A
+quantity is explicit grammar metadata. The same name, unit or numeric value
+does not establish a relationship. Only the reader can bind a record to a
+configuration. A citation alone says nothing about which checks ran.
+
+- [`StateHistory`](core/src/context.rs) records accepted, repeated, replaced
+  and rejected declarations. A binding is appended only when a consumer
+  reads the value. The FLV reader tracks AVC and HEVC sample prefix widths
+  independently of decoder readiness. A fallback has no declaration record.
+  Reverse lookups use immutable lists of actual consumers.
+- The collector freezes [admission costs and the first rejection](core/src/capture.rs)
+  under the same lock as the accepted batch. Publication and indexing happen
+  after that lock is released. A terminal update can advance the revision even
+  when no new bytes were accepted. The boundary carries no raw event data.
+- [`EvidenceFields`](core/src/evidence/fields.rs) follows typed diagnostic
+  inputs and the reader's `RecordSyntax` handles. It reuses matching views,
+  inspecting only missing direct dependencies on demand. It retains evidence
+  for missing or ambiguous fields and hashes only inspected media records.
+  Record fingerprints do not identify an entire input or transport session.
+  A length shortfall needs a complete prefix and a bounded payload. Wire
+  coverage is independent and uses verified intersections in receive order.
+  Decode order uses the two records compared by the rule, even with audio
+  or configuration changes interleaved. Neither check diagnoses network loss.
+
 ### Identity, byte ranges and time
 
 - **Identity.** Each builder assigns one `SourceId` to all its snapshots. A revision

@@ -661,17 +661,27 @@ mod tests {
     }
 
     #[test]
-    fn explicit_stop_ends_an_idle_tab_even_without_a_new_revision() {
+    fn explicit_stop_publishes_the_terminal_boundary_even_when_idle() {
         let (mut live, mut engine, _socket) = connect(true, CaptureLimits::default());
         let handle = Arc::downgrade(&live.worker.as_ref().unwrap().handle);
-        let revision = engine.active_tab().session.revision;
+        let prefix = engine.active_tab().session.clone();
         engine.reduce(AppCommand::StopLiveCapture);
         live.stop();
         assert!(!live.done());
         let event = next(&mut live, &engine).unwrap();
         assert!(matches!(event, AppEvent::LiveEnded { .. }));
         engine.apply_event(event);
-        assert_eq!(engine.active_tab().session.revision, revision);
+        let stopped = &engine.active_tab().session;
+        assert_eq!(stopped.revision, prefix.revision + 1);
+        assert_eq!(prefix.capture.unwrap().end, None);
+        assert_eq!(
+            stopped.capture.unwrap().end,
+            Some(analyzer_core::CaptureEnd::StopRequested)
+        );
+        assert_eq!(
+            prefix.capture.unwrap().usage,
+            stopped.capture.unwrap().usage
+        );
         assert!(!engine.active_tab().live.is_live);
         assert!(live.done() && live.status().contains("Stopped"));
         assert!(handle.upgrade().is_none());

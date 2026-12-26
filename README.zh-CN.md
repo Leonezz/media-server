@@ -131,6 +131,8 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 原始样片包含 927 条记录和 6 个关键帧，诊断结果为零错误、零警告。导出片段从关键帧 #310 开始。想看看时间戳异常如何呈现，可以运行 `./yams-probe doctor --demo --format json`。内置测试样本故意让时间戳回退，报告中会出现 `DTS_ROLLBACK`。
 
+内置样本的记录 #11 还有一处独立的长度异常。运行 `./yams-probe inspect --demo --record 11 --layer frame --path nalu_length --explain --format json`，可以看到字段声明了 64 字节，样本正文只剩 4 字节。运行 `./yams-probe query framing --demo --declared-by 1`，可反查哪些样本使用了记录 #1 声明的长度字段宽度。
+
 可按记录检查[可用的分析能力](docs/reference.md#从命令行查询索引)。打包流程与下方的源码构建命令同时启用 `tui` 和 `deep-analysis`。旧版二进制请先用 `./yams-probe --help` 检查可用命令。源码构建时两个特性可以独立选择，只启用 `tui` 仍能浏览记录、检查语法和导出报告。
 
 ```sh

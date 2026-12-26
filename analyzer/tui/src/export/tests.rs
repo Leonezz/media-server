@@ -193,6 +193,10 @@ fn a_partial_report_keeps_its_session_and_revision_across_same_named_tabs() {
 
 #[test]
 fn reports_keep_capture_hosts_out_of_both_formats_after_stop() {
+    use analyzer_core::{
+        CaptureBoundary, CaptureEnd, CaptureInput, CaptureLimit, CaptureLimits, CaptureRejection,
+        CaptureUsage,
+    };
     let dir = tempfile::tempdir().unwrap();
     for (ext, live) in [("json", true), ("md", true), ("json", false), ("md", false)] {
         let mut app = engine();
@@ -204,6 +208,24 @@ fn reports_keep_capture_hosts_out_of_both_formats_after_stop() {
         let session = Arc::make_mut(&mut tab.session);
         session.name = "http://PRIVATE.example:8181".into();
         session.origin = analyzer_core::SessionOrigin::Reconstructed;
+        session.capture = Some(CaptureBoundary {
+            usage: CaptureUsage {
+                bytes: 1024,
+                records: 15,
+                limits: CaptureLimits {
+                    max_bytes: 4096,
+                    max_records: 15,
+                },
+            },
+            accepted_inputs: 10,
+            first_rejected: Some(CaptureRejection {
+                input: CaptureInput::ChunkDelimiter,
+                exceeded: CaptureLimit::Records,
+                bytes: 2,
+                records: Some(1),
+            }),
+            end: (!live).then_some(CaptureEnd::Limit),
+        });
         let original = tab.session.name.clone();
         let path = dir.path().join(format!("report-{live}.{ext}"));
         let mut export = Export::default();
@@ -218,6 +240,21 @@ fn reports_keep_capture_hosts_out_of_both_formats_after_stop() {
         assert!(report.contains("HTTP-FLV capture"));
         assert!(!report.contains("PRIVATE") && !report.contains(":8181"));
         assert!(report.contains("DTS_ROLLBACK"));
+        if ext == "json" {
+            let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+            assert_eq!(
+                report["capture"]["boundary"],
+                serde_json::to_value(tab.session.capture).unwrap()
+            );
+            assert_eq!(
+                report["capture"]["snapshot"],
+                serde_json::to_value(tab.session.snapshot_ref()).unwrap()
+            );
+        } else {
+            assert!(report.contains("retained 10 inputs"));
+            assert!(report.contains("ChunkDelimiter"));
+            assert_eq!(report.contains("Capture ended"), !live);
+        }
         assert_eq!(tab.session.name, original);
     }
 }

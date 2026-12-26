@@ -283,7 +283,7 @@ pub fn open_recording_observed(
             let result = pull.as_mut().poll(cx);
             let (pending, phase) = {
                 let mut inbox = feed.inbox.lock().unwrap();
-                if inbox.full {
+                if inbox.first_rejected.is_some() {
                     return std::task::Poll::Ready(Err(invalid(
                         "recording exceeds the local playlist indexing budget",
                     )

@@ -164,27 +164,9 @@ impl SessionState {
 
     /// Resolve the parser's actual length field. Do not assume four-byte
     /// prefixes, a fixed FLV header size or a particular fixture frame ID.
-    pub fn damaged_length(&self) -> Option<(NodeId, u64, usize)> {
+    pub fn damaged_length(&self) -> Option<(NodeId, analyzer_core::LengthEvidence)> {
         let view = self.inspect_view.as_ref()?;
-        let ByteBacking::StreamSlice { layer_range, .. } = &view.backing else {
-            return None;
-        };
-        let frame = self.session.frame(self.inspected_frame()?)?;
-        if !frame.is_corrupted {
-            return None;
-        }
-        view.tree.nodes.iter().find_map(|node| {
-            if node.name() != "nalu_length" {
-                return None;
-            }
-            let wire_codec::SyntaxValue::UInt(declared) = node.value else {
-                return None;
-            };
-            let start = layer_range.start.checked_add(node.span.byte_range().end)?;
-            let available = frame.payload_range.end.checked_sub(start)?;
-            (start >= frame.payload_range.start && declared > available as u64)
-                .then_some((node.id, declared, available))
-        })
+        view.damaged_length(&self.session, self.inspected_frame()?)
     }
 
     pub(crate) fn trace_frame(
@@ -841,8 +823,10 @@ mod tests {
         let frame = split_frame(&tab, start);
         let before = tab.current_position();
         tab.trace_frame(frame, false);
-        let (field, declared, left) = tab.damaged_length().unwrap();
-        assert_eq!((declared, left), (64, 4));
+        let (field, lengths) = tab.damaged_length().unwrap();
+        assert_eq!(lengths.declared_bytes.value, 64);
+        assert_eq!(lengths.available_bytes.value, 4);
+        assert_eq!(lengths.missing_bytes.value, 60);
         assert_eq!(tab.selection.selected_node_id, Some(field));
         tab.navigate_back();
         assert_eq!(tab.current_position(), before);

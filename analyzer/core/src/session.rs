@@ -21,6 +21,22 @@ pub enum SessionOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct SourceId(u64);
 
+/// Exact in-process identity. A source ID is not a content fingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+pub struct SnapshotRef {
+    pub source_id: SourceId,
+    pub revision: u64,
+}
+
+impl AnalysisSession {
+    pub fn snapshot_ref(&self) -> SnapshotRef {
+        SnapshotRef {
+            source_id: self.source_id,
+            revision: self.revision,
+        }
+    }
+}
+
 impl SourceId {
     pub fn allocate() -> Self {
         static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
@@ -30,6 +46,7 @@ impl SourceId {
 
 #[derive(Debug, Clone, Default)]
 pub struct Records<C = ()> {
+    pub capture: Option<CaptureBoundary>,
     pub container_configs: C,
     pub frame_times: imbl::HashMap<crate::FrameId, crate::FrameTime>,
     pub container_header_range: Option<Range<usize>>,
@@ -207,6 +224,7 @@ impl Publication {
             source_id: self.source_id,
             revision: self.revision,
             origin: self.origin,
+            capture: draft.capture,
             has_packet_arrivals: self.has_packet_arrivals,
             name: source.display_name().to_owned(),
             source,
@@ -275,6 +293,9 @@ pub trait ContainerProjection {
         _s: &AnalysisSession,
         _f: &MediaFrame,
     ) -> Option<(PacketId, &'static str)> {
+        None
+    }
+    fn framing(&self) -> Option<&FramingIndex> {
         None
     }
     fn length_width(&self, _s: &AnalysisSession, _id: FrameId) -> Option<u8> {
@@ -357,6 +378,9 @@ impl AnalysisSession {
 
     pub fn enclosing_packet(&self, frame: &MediaFrame) -> Option<(PacketId, &'static str)> {
         self.queries().container()?.enclosing_packet(self, frame)
+    }
+    pub fn framing(&self) -> Option<&FramingIndex> {
+        self.queries().container()?.framing()
     }
     pub fn sample_length_width(&self, id: FrameId) -> Option<u8> {
         self.queries().container()?.length_width(self, id)

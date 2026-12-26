@@ -316,6 +316,17 @@ pub enum CitationPolicy {
     Local,
 }
 
+/// What a complete scalar measures. Independent of its spelling, display
+/// radix, and storage role. A declaration does not prove the bytes exist
+/// or that the corresponding clock is available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FieldQuantity {
+    /// Declared byte count of the following payload, excluding framing.
+    PayloadBytes,
+    /// Signed difference between presentation and decode time in milliseconds.
+    CompositionOffsetMs,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Semantics {
     pub summary: Option<&'static str>,
@@ -324,6 +335,7 @@ pub struct Semantics {
     pub citation_policy: CitationPolicy,
     pub refs: &'static [SpecRef],
     pub values: Option<&'static ValueTable>,
+    pub quantity: Option<FieldQuantity>,
 }
 
 impl Semantics {
@@ -333,6 +345,7 @@ impl Semantics {
         citation_policy: CitationPolicy::Inherit,
         refs: &[],
         values: None,
+        quantity: None,
     };
 }
 

@@ -116,8 +116,9 @@
           <div class="command"><pre><code>./yams-probe doctor --demo --format json</code></pre></div>
           <details>
             <summary data-en="Inspect a timestamp error in the CLI test sample">用命令行测试样本检查时间戳错误</summary>
-            <p data-en="In the CLI sample, video DTS falls from 99 to 90 ms. The report flags DTS_ROLLBACK. Inspect the AVC configuration in frame 1 below.">命令行样本中的视频 DTS 从 99 毫秒退到 90 毫秒，报告中会出现 DTS_ROLLBACK。用以下命令查看第 1 号帧的 AVC 配置。</p>
-            <div class="command"><pre><code>./yams-probe inspect --demo --frame 1 --layer 1</code></pre></div>
+            <p data-en="Video DTS falls from 99 to 90 ms. Record #11 also declares 64 bytes of NAL data but has only four. Inspect the length field and its source, then list the samples using the configuration from record #1.">视频 DTS 从 99 毫秒退到 90 毫秒。记录 #11 还声明了 64 字节的 NAL 数据，正文却只剩 4 字节。先核对长度字段和来源，再反查使用记录 #1 配置的样本。</p>
+            <div class="command"><pre><code>./yams-probe inspect --demo --record 11 --layer frame --path nalu_length --explain --format json
+./yams-probe query framing --demo --declared-by 1 --limit 5</code></pre></div>
           </details>
           <div class="tool-links">
             <a class="text-link" href="#download-probe"><span data-en="Get yams-probe">下载 yams-probe</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>

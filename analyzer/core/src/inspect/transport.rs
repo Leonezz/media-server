@@ -53,7 +53,7 @@ impl InspectView {
         else {
             return false;
         };
-        if self.source != session.source_id {
+        if self.snapshot.source_id != session.source_id {
             return false;
         }
         let packets = session.transport_packet_range(transport_id);
@@ -143,7 +143,7 @@ impl InspectView {
         let Some(payload) = &mut self.transport else {
             return false;
         };
-        if self.source != session.source_id || payload.expanded.contains(&node) {
+        if self.snapshot.source_id != session.source_id || payload.expanded.contains(&node) {
             return false;
         }
         let Some(packet) = session.packet(id) else {

@@ -90,7 +90,7 @@ mod tests {
         assert_eq!(t!("action_overview", locale = "de"), "Overview");
         assert_eq!(t!("action_overview", locale = "zh-CN"), "概览");
         for locale in ["en", "zh-CN"] {
-            let text = t!("guide_chunk_size_help", locale = locale, hex = 2017_u32 : {:X}, bytes = 2017_u32);
+            let text = t!("guide_payload_length_help", locale = locale, hex = 2017_u32 : {:X}, bytes = 2017_u32);
             assert!(text.contains("0x7E1") && text.contains("2017 B"));
         }
     }

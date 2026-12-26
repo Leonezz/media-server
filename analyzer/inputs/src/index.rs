@@ -287,6 +287,9 @@ impl crate::ContainerProjection for SessionIndex {
     ) -> Option<(crate::PacketId, &'static str)> {
         crate::Movie::mp4_sample_box(s, f)
     }
+    fn framing(&self) -> Option<&analyzer_core::FramingIndex> {
+        self.container_configs.framing.as_ref()
+    }
     fn length_width(&self, s: &AnalysisSession, id: FrameId) -> Option<u8> {
         crate::SampleFraming::sample_nalu_length_size(s, id)
     }

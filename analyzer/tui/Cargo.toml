@@ -28,4 +28,5 @@ signal-hook.workspace = true
 [dev-dependencies]
 analyzer-decode.workspace = true
 analyzer-inputs = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
 tempfile.workspace = true

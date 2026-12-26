@@ -12,22 +12,30 @@ use super::*;
 
 enum Response {
     Flv,
+    SplitPrefix,
     HoldOpen,
     Split(mpsc::Receiver<()>),
     Rejected,
 }
 
 fn with_stream<T>(response: Response, run: impl FnOnce(&str) -> T) -> T {
-    let input = Inputs::from_bytes("sample.flv", demo::build_demo_flv_bytes(), None).unwrap();
-    let bytes = export_sample_bytes(
-        &input,
-        ExportRange {
-            start_frame: 0,
-            end_frame: 9,
-            snap_to_gop_idr: false,
-        },
-    )
-    .unwrap();
+    let source = demo::build_demo_flv_bytes();
+    let input = Inputs::from_bytes("sample.flv", source.clone(), None).unwrap();
+    let split_prefix =
+        matches!(response, Response::SplitPrefix).then(|| input.frames[11].payload_range.start + 2);
+    let bytes = if split_prefix.is_some() {
+        source
+    } else {
+        export_sample_bytes(
+            &input,
+            ExportRange {
+                start_frame: 0,
+                end_frame: 9,
+                snap_to_gop_idr: false,
+            },
+        )
+        .unwrap()
+    };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!(
         "http://{}/PRIVATE.flv?token=PRIVATE",
@@ -35,7 +43,9 @@ fn with_stream<T>(response: Response, run: impl FnOnce(&str) -> T) -> T {
     );
     listener.set_nonblocking(true).unwrap();
     let server = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        // Allow a cold-started probe time to load before accepting. The
+        // connected stream and the actual capture keep independent deadlines.
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -64,6 +74,17 @@ fn with_stream<T>(response: Response, run: impl FnOnce(&str) -> T) -> T {
                     b"HTTP/1.1 404 PRIVATE\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .unwrap();
+            return;
+        }
+        if let Some(split) = split_prefix {
+            assert_eq!(&bytes[split - 2..split + 2], &[0, 0, 0, 64]);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+            for chunk in [&bytes[..split], &bytes[split..]] {
+                write!(stream, "{:X}\r\n", chunk.len()).unwrap();
+                stream.write_all(chunk).unwrap();
+                stream.write_all(b"\r\n").unwrap();
+            }
+            stream.write_all(b"0\r\n\r\n").unwrap();
             return;
         }
         let hold = matches!(response, Response::HoldOpen);
@@ -108,6 +129,9 @@ fn events(body: &str) -> Vec<Value> {
     let mut last = None;
     for event in &events[1..events.len() - 2] {
         assert_eq!(event["event"], "snapshot");
+        assert_eq!(event["usage"], event["boundary"]["usage"]);
+        assert_eq!(event["snapshot"]["revision"], event["revision"]);
+        assert_eq!(event["snapshot"]["source_id"], end["snapshot"]["source_id"]);
         let revision = event["revision"].as_u64().unwrap();
         assert!(last.is_none_or(|n| n < revision));
         if event["mode"] == "append" {
@@ -118,6 +142,8 @@ fn events(body: &str) -> Vec<Value> {
         last = Some(revision);
     }
     assert_eq!(last, end["revision"].as_u64());
+    assert_eq!(events[events.len() - 3]["boundary"], end["boundary"]);
+    assert!(end["boundary"]["end"].is_string());
     events
 }
 
@@ -137,7 +163,8 @@ fn follow_flushes_revisions_and_runs_one_plan_on_the_final_prefix() {
             json!({"version":1,"queries":[
                 {"id":"meta","command":"info"},
                 {"id":"rows","command":"query.records"},
-                {"id":"wire","command":"inspect","domain":"tx","offset":0}
+                {"id":"wire","command":"inspect","domain":"tx","offset":0,"explain":true},
+                {"id":"bindings","command":"query.framing","limit":2}
             ]})
             .to_string(),
             0,
@@ -146,16 +173,83 @@ fn follow_flushes_revisions_and_runs_one_plan_on_the_final_prefix() {
     let events = events(&body);
     let last = events.last().unwrap();
     assert_eq!(last["reason"], "eof");
+    assert_eq!(last["boundary"]["end"], "completed");
+    assert!(last["boundary"]["first_rejected"].is_null());
     assert_eq!(last["coverage"]["complete"], true);
     let report = &events[events.len() - 2]["data"];
     assert_eq!(report["source"]["revision"], last["revision"]);
     assert_eq!(report["schema"], "yams.run.v1");
+    let wire = &report["data"]["rows"][2]["result"];
+    assert_eq!(wire["source"]["capture"], last["boundary"]);
+    assert_eq!(wire["source"]["snapshot"], last["snapshot"]);
+    assert!(wire["data"]["rows"][0]["explanation"]["key"].is_string());
+    let framing = &report["data"]["rows"][3]["result"];
+    assert_eq!(framing["source"]["snapshot"], last["snapshot"]);
+    assert_eq!(framing["data"]["rows"].as_array().unwrap().len(), 2);
     assert_eq!(
         report["data"]["rows"][1]["result"]["data"]["rows"]
             .as_array()
             .unwrap()
             .len(),
         10
+    );
+}
+
+#[test]
+fn failed_capture_retains_a_split_prefix_and_its_declaration() {
+    let body = with_stream(Response::SplitPrefix, |url| {
+        plan::from_stdin(
+            &["capture", url, "--protocol", "httpflv", "--plan", "-"],
+            json!({"version":1,"queries":[
+                {"id":"origin","command":"query.framing","record":11,"declared_by":1},
+                {"id":"field","command":"inspect","record":11,"layer":"all","path":"nalu_length","explain":true}
+            ]}).to_string(),
+            // The pull client rejects the malformed sample. The tap has
+            // already received the two chunks, so the evidence survives.
+            1,
+        )
+    });
+    let report: Value = serde_json::from_str(&body).unwrap();
+    let rows = &report["data"]["rows"];
+    let origin = &rows[0]["result"];
+    let field = &rows[1]["result"];
+    assert_eq!(report["capture"]["boundary"]["end"], "failed");
+    assert!(report["capture"]["boundary"]["first_rejected"].is_null());
+    assert_eq!(origin["status"], "ok");
+    assert_eq!(field["status"], "partial");
+    assert_eq!(origin["source"]["snapshot"], report["capture"]["snapshot"]);
+    assert_eq!(field["source"]["capture"], report["capture"]["boundary"]);
+    let framing = &origin["data"]["rows"][0]["framing"];
+    assert_eq!(field["data"]["evidence"]["framing"], *framing);
+    assert_eq!(framing["declaration"]["record"], 1);
+    assert_eq!(framing["shortfall"]["missing_bytes"]["value"], 60);
+    let prefix = &framing["shortfall"]["prefix"];
+    assert_eq!(prefix["wire_coverage"], "exact");
+    let segments = prefix["wire_rx"].as_array().unwrap();
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0]["media"]["start"], prefix["media"]["start"]);
+    assert_eq!(segments[0]["media"]["end"], segments[1]["media"]["start"]);
+    assert_eq!(segments[1]["media"]["end"], prefix["media"]["end"]);
+    for segment in segments {
+        let wire = &segment["wire"];
+        assert_eq!(
+            wire["end"].as_u64().unwrap() - wire["start"].as_u64().unwrap(),
+            2
+        );
+    }
+    assert!(
+        segments[0]["wire"]["end"].as_u64().unwrap()
+            < segments[1]["wire"]["start"].as_u64().unwrap()
+    );
+    assert!(
+        field["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |row| row["explanation"]["key"] == framing["binding"]["value"]["field"]
+                    && row["explanation"]["quantity"] == "PayloadBytes"
+            )
     );
 }
 
@@ -181,6 +275,9 @@ fn capture_limits_keep_a_partial_report_and_honor_strict_mode() {
         assert!(result["diagnostics"].is_array());
         let cap = &result["capture"];
         assert_eq!(cap["reason"], "limit");
+        assert_eq!(cap["boundary"]["end"], "limit");
+        assert_eq!(cap["boundary"]["first_rejected"]["exceeded"], "records");
+        assert_eq!(cap["usage"], cap["boundary"]["usage"]);
         assert_eq!(cap["status"], "partial");
         assert!(cap["usage"]["records"].as_u64().unwrap() <= 3);
         assert_eq!(cap["coverage"]["complete"], false);
