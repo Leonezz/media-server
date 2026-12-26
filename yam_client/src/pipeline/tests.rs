@@ -960,7 +960,7 @@ fn protocol_pull_and_push_reject_invalid_timeouts_upfront() {
                 ice_restart_after: None,
                 ice_restart_rebind: false,
                 moq_underlay: MoqUnderlayChoice::Auto,
-                moq_fetch: None,
+                moq: Default::default(),
                 ordered,
             };
             let err =
@@ -1129,7 +1129,7 @@ async fn command_entrypoints_and_pump_reject_invalid_durations_without_leaking_r
                     ice_restart_after: None,
                     ice_restart_rebind: false,
                     moq_underlay: MoqUnderlayChoice::Auto,
-                    moq_fetch: None,
+                    moq: Default::default(),
                     assertions: PullAssertions::default(),
                 },
             )

@@ -239,7 +239,7 @@ impl InspectView {
             .queries()
             .inspector()
             .map_or(profile.payload, |i| i.payload_kind(target, &raw_bytes));
-        if matches!(backing, ByteBacking::Redacted { .. }) {
+        if matches!(backing, ByteBacking::Redacted { .. }) && target == InspectTarget::RawBytes {
             payload_kind = PayloadKind::TextUtf8;
         } else if payload_kind == PayloadKind::Binary && !tree.ebsp_escapes.is_empty() {
             payload_kind = PayloadKind::EbspNal;

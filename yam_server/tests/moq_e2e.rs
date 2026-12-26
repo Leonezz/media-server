@@ -6,7 +6,7 @@ use std::{
 
 use client_utils::{
     sink::{ClientControl, frame_channel},
-    tap::{MemoryTap, TapEvent, TapSignalingEvent},
+    tap::{MemoryTap, TapDir, TapEvent, TapSignalingEvent, TapTransportKind},
 };
 use codec_common::{
     FrameType, MediaFrameTimestamp,
@@ -23,8 +23,13 @@ use http_server::{
 };
 use moq_client::client::{MoqClient, MoqClientConfig};
 use moq_formats::{
+    loc::{LocHeaderView, LocObjectProperties},
     msf::MsfCatalogDocument,
     primitives::{GroupId, Location, ObjectId},
+    transport::{
+        data_streams::FetchObjectRecord,
+        params::{GroupOrder, LocationFilter},
+    },
 };
 use moq_server::{config::MoqServerConfig, server::MoqServer};
 use observability::ObservabilityHub;
@@ -41,6 +46,7 @@ use tokio::{
     time::{interval, timeout},
 };
 use tokio_util::bytes::Bytes;
+use wire_codec::WireDecode;
 
 #[path = "common/h264.rs"]
 mod h264;
@@ -52,6 +58,112 @@ use services_owner::ServiceTasks;
 
 #[path = "common/http.rs"]
 mod http;
+
+#[path = "moq_e2e/imquic.rs"]
+mod imquic;
+
+/// IMQUIC_EXAMPLES=/path/to/imquic/examples cargo test -p yam_server --test moq_e2e \
+///     imquic_native_quic -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "requires imquic 134ccba examples, FFmpeg (libx264 and libopus) and ffprobe"]
+async fn imquic_native_quic() {
+    timeout(Duration::from_secs(75), imquic::run())
+        .await
+        .expect("imquic interop deadline");
+}
+
+// Catalog payloads are redacted by the tap. Keep the exact media bytes and LOC
+// property bytes, independently of the aliases chosen on each connection.
+fn tapped_media(tap: &MemoryTap) -> Vec<(Location, Bytes, Bytes)> {
+    tap.snapshot()
+        .into_iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::TransportUnit {
+                kind:
+                    TapTransportKind::MoqObject {
+                        group_id,
+                        object_id,
+                        loc_header,
+                        ..
+                    },
+                payload,
+                ..
+            } if !payload.is_empty() => Some((
+                Location {
+                    group: GroupId(group_id),
+                    object: ObjectId(object_id),
+                },
+                loc_header,
+                payload,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn assert_video_fetch(config: MoqClientConfig, url: &str, tap: &MemoryTap, count: usize) {
+    let published = tapped_media(tap);
+    let start = published
+        .iter()
+        .rev()
+        .find_map(|(loc, header, _)| {
+            let properties = LocObjectProperties::decode_exact(header.clone()).unwrap();
+            LocHeaderView::from_object_properties(&properties.properties)
+                .unwrap()
+                .video_config
+                .map(|_| *loc)
+        })
+        .expect("random access point in the relay cache");
+    let end = Location {
+        object: ObjectId(start.object.0 + count as u64 - 1),
+        ..start
+    };
+    let client = MoqClient::new(config);
+    let batch = timeout(
+        Duration::from_secs(5),
+        client.fetch(
+            url,
+            "video",
+            LocationFilter::AbsoluteRange { start, end },
+            GroupOrder::Ascending,
+        ),
+    )
+    .await
+    .expect("standalone FETCH deadline")
+    .unwrap();
+    batch.decode_result.unwrap();
+    assert_eq!(batch.objects.len(), count);
+    assert_eq!(
+        batch
+            .frame_prefix
+            .iter()
+            .filter(|entry| matches!(entry.frame, MediaFrame::Video { .. }))
+            .count(),
+        count
+    );
+    for (offset, item) in batch.objects.iter().enumerate() {
+        let FetchObjectRecord::Object {
+            group_id,
+            object_id,
+            payload,
+            ..
+        } = &item.record
+        else {
+            panic!("standalone FETCH missing a video object");
+        };
+        let location = Location {
+            group: *group_id,
+            object: *object_id,
+        };
+        assert_eq!(location.group, start.group);
+        assert_eq!(location.object.0, start.object.0 + offset as u64);
+        assert!(
+            published
+                .iter()
+                .any(|(loc, _, data)| *loc == location && data == payload)
+        );
+    }
+}
 
 async fn http_get_json(port: u16, path: &str) -> serde_json::Value {
     use client_utils::http::{HttpMethod, HttpRequest};
@@ -146,7 +258,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
     let raw_quic_url = format!("moqt://127.0.0.1:{moq_port}/moq/live/moq_e2e");
     let wt_url = format!("https://127.0.0.1:{moq_port}/moq/live/moq_e2e");
 
-    // 2. Connect Native QUIC (`ALPN: moqt`) Publisher via `MoqClient`
+    // 2. Connect Native QUIC (`ALPN: moqt-23`) Publisher via `MoqClient`
     let pub_client = MoqClient::new(
         MoqClientConfig::default().with_pinned_sha256_hashes(vec![cert_hash.clone()]),
     );
@@ -328,13 +440,16 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
     assert!(flv_got_vcfg && flv_got_video >= 2 && flv_got_audio >= 1);
     assert!(wt_got_vcfg && wt_got_video >= 1 && wt_got_audio >= 1);
 
-    // Verify decoded MSF Catalog snapshot captured by subscriber's `MemoryTap` contains `avc1.*` + `initData`
+    // Verify decoded MSF Catalog snapshot captured by subscriber's `MemoryTap` references an object-scoped video configuration
     let tap_events = sub_tap.snapshot();
     let found_catalog = tap_events.iter().any(|(_, ev)| match ev {
         TapEvent::Signaling(TapSignalingEvent::MsfCatalog { raw_json, .. }) => matches!(
             MsfCatalogDocument::from_json_slice(raw_json),
             Ok(MsfCatalogDocument::Snapshot(cat))
-                if cat.tracks.iter().any(|t| t.name == "video" && t.init_data.is_some())
+                if cat.is_complete.is_none() && cat.tracks.iter().any(|t| t.name == "video" && matches!(
+                    cat.init_source(t),
+                    Ok(Some(moq_formats::msf::MsfInitSource::ObjectProperty(moq_formats::loc::LocProperty::ID_VIDEO_CONFIG)))
+                ))
         ),
         _ => false,
     });
@@ -361,81 +476,15 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
             && n["snapshot"]["stream_id"] == "live/moq_e2e"
     }));
 
-    // 5. Issue standalone `MoqClient::fetch` over WebTransport for video Group 0..=5 while publisher ticks
-    let pump_tx = pub_tx.clone();
-    let pump_sps = sps_nal.clone();
-    let pump_pps = pps_nal.clone();
-    let pump_idr = idr_nal.clone();
-    let pump_task = tokio::spawn(async move {
-        let mut tick = interval(Duration::from_millis(20));
-        loop {
-            tick.tick().await;
-            if pump_tx
-                .send(MediaFrame::Video {
-                    frame_info: VideoFrameInfo::new(
-                        VideoCodecCommon::AVC,
-                        FrameType::KeyFrame,
-                        MediaFrameTimestamp::with_timestamp_ms(ts_ms),
-                    ),
-                    payload: VideoFrameUnit::H264 {
-                        nal_units: vec![pump_sps.clone(), pump_pps.clone(), pump_idr.clone()],
-                    },
-                })
-                .await
-                .is_err()
-            {
-                break;
-            }
-            if pump_tx
-                .send(MediaFrame::Audio {
-                    frame_info: AudioFrameInfo::new(
-                        AudioCodecCommon::OPUS,
-                        FrameType::CodedFrames,
-                        SampleRate::Hz48000,
-                        SampleFormat::S16,
-                        ChannelLayout::Stereo,
-                        ts_ms * 1_000_000,
-                    ),
-                    payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
-                })
-                .await
-                .is_err()
-            {
-                break;
-            }
-            ts_ms += 33;
-        }
-    });
-
-    let fetch_client =
-        MoqClient::new(MoqClientConfig::default().with_pinned_sha256_hashes(vec![cert_hash]));
-    let fetch_batch = timeout(
-        Duration::from_secs(4),
-        fetch_client.fetch(
-            &wt_url,
-            "video",
-            Location {
-                group: GroupId(0),
-                object: ObjectId(0),
-            },
-            Location {
-                group: GroupId(10),
-                object: ObjectId(10),
-            },
-        ),
+    // 5. A standalone FETCH uses the publisher's existing object identities. Select a
+    // live random access point, then compare the same inclusive endpoint byte-for-byte.
+    assert_video_fetch(
+        MoqClientConfig::default().with_pinned_sha256_hashes(vec![cert_hash]),
+        &wt_url,
+        &sub_tap,
+        1,
     )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(
-        !fetch_batch.objects.is_empty() && fetch_batch.decode_result.is_ok(),
-        "expected standalone WebTransport FETCH to retrieve cached video objects"
-    );
-
-    pump_task.abort();
-    if let Err(error) = pump_task.await {
-        assert!(error.is_cancelled());
-    }
+    .await;
     sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
     timeout(Duration::from_secs(3), pull_task)
         .await
@@ -677,8 +726,6 @@ async fn run_rtmp_to_moq_bridge(exit: BridgeExit) {
 
 #[tokio::test]
 async fn test_moq_short_one_gop_publish_namespace_delivers_second_rtt_media_e2e() {
-    use client_utils::tap::{TapDir, TapTransportKind};
-
     let stream_center = StreamCenter::new();
     let sc_tx = stream_center.handle();
     let mut tasks = ServiceTasks::new(stream_center);

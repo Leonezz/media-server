@@ -253,8 +253,16 @@ impl Job {
                 }
                 break;
             }
-            let delay = backoff.next();
-            let until = Instant::now() + delay;
+            let delay = backoff.next().max(
+                error
+                    .as_ref()
+                    .map_or(std::time::Duration::ZERO, RelayError::minimum_backoff),
+            );
+            let Some(until) = Instant::now().checked_add(delay) else {
+                // A peer-provided retry time can exceed the local clock range.
+                // Retrying early would violate the requested minimum.
+                return WorkerExit::Failed("relay.retry_overflow");
+            };
             let code = error.as_ref().map(|e| status_code(e, "relay.retry"));
             self.status.update(|s| {
                 s.phase = JobPhase::Backoff;

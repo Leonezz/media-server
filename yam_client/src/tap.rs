@@ -6,9 +6,13 @@ use std::{
 };
 
 use bytes::Bytes;
-use client_utils::tap::{HttpBodyKind, NoopTap, TapEvent, WireTap};
+use client_utils::tap::{
+    HttpBodyKind, NoopTap, TapDir, TapEvent, TapSignalingEvent, TapTransportKind, WireTap,
+};
+use moq_formats::transport::{messages::RequestStreamMessage, params::MessageParameter};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
+use wire_codec::WireDecode;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
@@ -21,6 +25,98 @@ struct TapRecord {
     unix_ms: u64,
     elapsed_ms: u64,
     event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moq: Option<serde_json::Value>,
+}
+
+fn direction_name(direction: TapDir) -> &'static str {
+    match direction {
+        TapDir::Tx => "tx",
+        TapDir::Rx => "rx",
+    }
+}
+
+impl TapRecord {
+    /// The in-process tap can inspect original bytes. A persistent diagnostic
+    /// log only needs routing and delivery facts, never tokens or media.
+    fn new(unix_ms: u64, elapsed_ms: u64, event: TapEvent) -> Self {
+        let (name, fields) = match event {
+            TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                direction,
+                stream_id,
+                msg_kind,
+                raw_bytes,
+            }) => {
+                // Parse the exact frame, including non-minimal vi64 widths.
+                // Failed parsing must never fall back to Debug of the raw bytes.
+                let message = RequestStreamMessage::decode_exact(raw_bytes.clone()).ok();
+                let request_id = message
+                    .as_ref()
+                    .and_then(|msg| msg.request_id())
+                    .map(|id| id.0);
+                let fill = message.as_ref().is_some_and(|msg| {
+                    msg.parameters()
+                        .iter()
+                        .any(|p| matches!(p, MessageParameter::FillParameters(_)))
+                });
+                (
+                    "MoqtControl",
+                    serde_json::json!({
+                        "direction": direction_name(direction), "stream_id": stream_id,
+                        "message": msg_kind, "wire_bytes": raw_bytes.len(),
+                        "request_id": request_id, "fill": fill,
+                    }),
+                )
+            }
+            TapEvent::Signaling(TapSignalingEvent::MsfCatalog {
+                direction,
+                raw_json,
+                ..
+            }) => (
+                "MsfCatalog",
+                serde_json::json!({
+                    "direction": direction_name(direction), "snapshot_bytes": raw_json.len(),
+                }),
+            ),
+            TapEvent::TransportUnit {
+                id,
+                direction,
+                payload,
+                kind:
+                    TapTransportKind::MoqObject {
+                        request_id,
+                        track_alias,
+                        group_id,
+                        subgroup_id,
+                        object_id,
+                        status,
+                        loc_header,
+                    },
+            } => (
+                "MoqObject",
+                serde_json::json!({
+                    "direction": direction_name(direction), "unit_id": id.0,
+                    "request_id": request_id, "track_alias": track_alias, "group_id": group_id,
+                    "subgroup_id": subgroup_id, "object_id": object_id, "status": status,
+                    "property_bytes": loc_header.len(), "payload_bytes": payload.len(),
+                }),
+            ),
+            event => {
+                return Self {
+                    unix_ms,
+                    elapsed_ms,
+                    event: format!("{event:?}"),
+                    moq: None,
+                };
+            }
+        };
+        Self {
+            unix_ms,
+            elapsed_ms,
+            event: name.into(),
+            moq: Some(fields),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -51,11 +147,7 @@ impl WireTap for JsonlTap {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         let elapsed_ms = now.saturating_duration_since(self.start).as_millis() as u64;
-        let rec = TapRecord {
-            unix_ms,
-            elapsed_ms,
-            event: format!("{event:?}"),
-        };
+        let rec = TapRecord::new(unix_ms, elapsed_ms, event);
         // serde_json's From conversion restores the original I/O error,
         // including its OS code, rather than wrapping it as ErrorKind::Other.
         let result = serde_json::to_writer(&mut capture.file.writer, &rec)
@@ -172,5 +264,58 @@ impl WireTap for ClientTap {
         if let Self::Jsonl(t) = self {
             t.on_http_body(now, kind, raw);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use client_utils::tap::TapUnitId;
+
+    #[test]
+    fn moq_jsonl_keeps_ids_but_no_control_catalog_or_media_bytes() {
+        let private = Bytes::from_static(b"PRIVATE_MOQ_WIRE");
+        let events = [
+            TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                direction: TapDir::Tx,
+                stream_id: 2,
+                msg_kind: "SETUP",
+                raw_bytes: private.clone(),
+            }),
+            TapEvent::Signaling(TapSignalingEvent::MsfCatalog {
+                direction: TapDir::Rx,
+                namespace: "PRIVATE_SCOPE".into(),
+                raw_json: private.clone(),
+            }),
+            TapEvent::TransportUnit {
+                direction: TapDir::Rx,
+                id: TapUnitId(91),
+                kind: TapTransportKind::MoqObject {
+                    request_id: u64::MAX - 1,
+                    track_alias: Some(1 << 62),
+                    group_id: u64::MAX,
+                    subgroup_id: Some(3),
+                    object_id: 88,
+                    status: 0,
+                    loc_header: private.clone(),
+                },
+                payload: private,
+            },
+            TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                direction: TapDir::Rx,
+                stream_id: 4,
+                msg_kind: "REQUEST_UPDATE",
+                raw_bytes: Bytes::from_static(&[2, 2, 6, 0]),
+            }),
+        ];
+        let records =
+            events.map(|event| serde_json::to_value(TapRecord::new(1, 2, event)).unwrap());
+        assert!(!serde_json::to_string(&records).unwrap().contains("PRIVATE"));
+        assert_eq!(records[0]["moq"]["wire_bytes"], 16);
+        assert_eq!(records[1]["moq"]["direction"], "rx");
+        assert_eq!(records[2]["moq"]["request_id"], u64::MAX - 1);
+        assert_eq!(records[2]["moq"]["track_alias"], 1_u64 << 62);
+        assert_eq!(records[2]["moq"]["group_id"], u64::MAX);
+        assert_eq!(records[3]["moq"]["request_id"], 6);
     }
 }

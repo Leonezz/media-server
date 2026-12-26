@@ -310,9 +310,10 @@ pub enum MoqPublishModeChoice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MoqFetchModeChoice {
     Standalone,
-    Relative,
-    Absolute,
 }
+
+mod moq;
+pub use moq::{MoqFillChoice, MoqGroupOrderChoice, MoqPullArgs, MoqPullPlan};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum VideoCodecExpect {
@@ -595,9 +596,8 @@ pub struct PullArgs {
     #[arg(long, value_enum, default_value_t = MoqUnderlayChoice::Auto)]
     pub moq_underlay: MoqUnderlayChoice,
 
-    /// Issue a MoQ FETCH (standalone or in-session relative/absolute joining)
-    #[arg(long, value_enum)]
-    pub moq_fetch: Option<MoqFetchModeChoice>,
+    #[command(flatten)]
+    pub moq: MoqPullArgs,
 }
 
 debug_options!(

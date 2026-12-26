@@ -8,9 +8,8 @@ use yams_diagnostics::{ResultExt, frame};
 use crate::{
     cli::{
         AudioCodecExpect, GlobalOpts, IcePolicyChoice, MatrixArgs, MatrixEgress, MatrixIngest,
-        MoqFetchModeChoice, MoqPublishModeChoice, MoqUnderlayChoice, PullAssertions,
-        RtspTransportMode, SimulcastSpec, SyntheticArgs, TimedLayerSwitch, VideoCodecExpect,
-        WhepModeChoice,
+        MoqPublishModeChoice, MoqPullPlan, MoqUnderlayChoice, PullAssertions, RtspTransportMode,
+        SimulcastSpec, SyntheticArgs, TimedLayerSwitch, VideoCodecExpect, WhepModeChoice,
     },
     errors::{ClientError, ClientResult},
     pipeline::{
@@ -338,7 +337,7 @@ async fn run_ingest_group(
             ice_restart_after: None,
             ice_restart_rebind: false,
             moq_underlay: MoqUnderlayChoice::Auto,
-            moq_fetch: None,
+            moq: Default::default(),
             ordered: false,
         };
 
@@ -550,7 +549,7 @@ async fn run_simulcast_case(
         ice_restart_after: None,
         ice_restart_rebind: false,
         moq_underlay: MoqUnderlayChoice::Auto,
-        moq_fetch: None,
+        moq: Default::default(),
         ordered: false,
     };
     let pull_res =
@@ -744,7 +743,7 @@ async fn run_whep_control_advanced_case(
         ice_restart_after,
         ice_restart_rebind,
         moq_underlay: MoqUnderlayChoice::Auto,
-        moq_fetch: None,
+        moq: Default::default(),
         ordered: false,
     };
     let pull_res =
@@ -899,7 +898,11 @@ async fn run_moq_fetch_case(
         ice_restart_after: None,
         ice_restart_rebind: false,
         moq_underlay: MoqUnderlayChoice::Webtransport,
-        moq_fetch: Some(MoqFetchModeChoice::Standalone),
+        moq: MoqPullPlan::Standalone {
+            track: moq_formats::primitives::FullTrackName::VIDEO_TRACK_NAME.into(),
+            filter: moq_formats::transport::params::LocationFilter::None,
+            order: moq_formats::transport::params::GroupOrder::Ascending,
+        },
         ordered: false,
     };
     let pull_res =
