@@ -174,7 +174,7 @@ fn contextual_reads_follow_all_registered_backends_and_reuse_the_page() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
-fn ld_mps_keeps_original_bit_coordinates_and_reports_unparsed_spatial_parameters() {
+fn ld_mps_keeps_original_bit_coordinates_and_reports_incomplete_smoothing() {
     let file = "../decode/tests/aac-eld-ld-mps.mp4";
     let read = |record: &str| {
         json_status(
@@ -192,7 +192,7 @@ fn ld_mps_keeps_original_bit_coordinates_and_reports_unparsed_spatial_parameters
         )
     };
     let first = read("1");
-    assert_eq!(first["diagnostics"][0]["code"], "opaque_payload");
+    assert_eq!(first["diagnostics"][0]["code"], "syntax_diagnostic");
     let tree = &first["data"]["trees"][0];
     assert_eq!(tree["opaque_ranges"], 1);
     assert_eq!(tree["omitted_ranges"], 0);
@@ -203,7 +203,18 @@ fn ld_mps_keeps_original_bit_coordinates_and_reports_unparsed_spatial_parameters
     assert_eq!(segment["span"]["media_bits"], json!([32853, 32855]));
     let raw = rows.iter().find(|r| r["opaque"] == true).unwrap();
     assert_eq!(raw["name"], "spatial_payload");
-    assert_eq!(raw["span"]["bits"], json!([90, 103]));
+    assert_eq!(raw["span"]["bits"], json!([102, 103]));
+    // With zero remaining bits no opaque range can stand in for the diagnostic.
+    let empty = read("13");
+    assert_eq!(empty["diagnostics"][0]["code"], "syntax_diagnostic");
+    assert_eq!(empty["data"]["trees"][0]["opaque_ranges"], 0);
+    let modes = rows
+        .iter()
+        .filter(|r| r["name"] == "bs_data_mode")
+        .collect::<Vec<_>>();
+    assert_eq!(modes.len(), 2);
+    assert_eq!(modes[0]["span"]["bits"], json!([90, 92]));
+    assert_eq!(modes[1]["span"]["bits"], json!([92, 94]));
     let variable = json_status(
         &[
             "inspect",
@@ -217,7 +228,7 @@ fn ld_mps_keeps_original_bit_coordinates_and_reports_unparsed_spatial_parameters
             "bs_param_slot",
             "--require-complete",
         ],
-        5,
+        0,
     );
     let slots = variable["data"]["rows"].as_array().unwrap();
     assert_eq!(slots.len(), 2);

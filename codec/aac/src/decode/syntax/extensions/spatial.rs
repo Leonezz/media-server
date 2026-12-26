@@ -1,6 +1,17 @@
 //! EXT_LDSAC_DATA in an ER raw_data_block(). Offsets stay relative to the
 //! original AAC sample even when the data starts in the middle of an octet.
+mod books;
+mod entropy;
+mod parameters;
+mod shaping;
+
+pub use shaping::{FrameTail, ShapeRun, SmoothMode, Smoothing, TemporalData};
+
+pub use entropy::{Differential, Direction, Pair, PairSymbol, Scheme, Single, Vector};
+pub use parameters::{DataMode, Encoding, Group, ParameterData, Pcm, Stride};
+
 use super::{DecodeError, Input, LdSpatialConfig};
+use parameters::Kind;
 use std::ops::Range;
 use wire_codec::{BitCursor, InspectLabel, WireSchema};
 
@@ -39,7 +50,7 @@ pub enum Framing {
 #[wire(spec = media_standards::ISO_23003_2_2018, syntax = "Annex B", semantics = "Annex B")]
 #[wire_opaque(
     spatial_payload,
-    doc = "Spatial parameters and alignment, or data awaiting reassembly or a new configuration."
+    doc = "Bits awaiting reassembly, a new configuration or additional syntax."
 )]
 pub struct SpatialData {
     /// Content of the ancillary data block.
@@ -49,22 +60,32 @@ pub struct SpatialData {
     #[wire(values=Segment)]
     pub anc_start_stop: Segment,
     /// A complete spatial frame using the sample-bound configuration.
-    pub spatial_frame: Option<FrameHeader>,
-    /// Remaining spatial-layer bits, including its own alignment. An
-    /// in-band header or fragment requires separate configuration or reassembly.
+    pub spatial_frame: Option<SpatialFrame>,
+    /// Unresolved spatial-layer bits. A complete parse ends before the
+    /// next AAC extension, even when the frame starts mid-octet.
     #[wire(skip)]
     pub spatial_payload: Range<usize>,
 }
 
-/// Framing, parameter timing and independence of a low-delay spatial frame.
+/// The complete OTT payload ended without room for a smoothing mode.
+/// Retain this condition separately from a normal frame with smoothing off.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("incomplete LD-MPS bs_smooth_mode at bit {bit} ({remaining} bits remain)")]
+pub struct MissingSmoothing {
+    pub bit: usize,
+    pub remaining: u8,
+}
+
+/// Framing and transmitted spatial parameters. Decoding a time delta
+/// does not imply that the previous frame's absolute parameters are known.
 #[derive(Clone, Debug, Eq, PartialEq, WireSchema)]
-#[wire(spec = media_standards::ISO_23003_2_2018, syntax = "Annex B", semantics = "Annex B")]
+#[wire(id="ld_mps_frame",spec = media_standards::ISO_23003_2_2018, syntax = "Annex B", semantics = "Annex B")]
 #[wire_transient(
     bs_num_param_sets,
     doc = "Number of LD parameter sets minus one, derived from the slot count."
 )]
 #[wire_scope(parameter_set, doc = "One explicitly timed parameter set.")]
-pub struct FrameHeader {
+pub struct SpatialFrame {
     /// Fixed divisions of the spatial frame or explicit time slots.
     #[wire(values=Framing)]
     pub bs_framing_type: Framing,
@@ -72,6 +93,12 @@ pub struct FrameHeader {
     pub bs_param_slot: Vec<u8>,
     /// Whether parameter decoding is independent of prior spatial frames.
     pub bs_independency_flag: bool,
+    /// Channel level differences of the one-to-two box.
+    pub ott_cld: ParameterData,
+    /// Inter-channel correlations of the same box.
+    pub ott_icc: ParameterData,
+    /// Smoothing, optional temporal shaping and downmix gain.
+    pub tail: Result<FrameTail, MissingSmoothing>,
 }
 
 pub(super) fn read(
@@ -90,17 +117,21 @@ pub(super) fn read(
     use Segment::*;
     let anc_start_stop =
         input.labeled(b, f.anc_start_stop, 2, &[Continue, Stop, Start, Complete])?;
+    input.reserve(b, f.spatial_payload, 1)?;
     let spatial_frame = if (anc_type, anc_start_stop) == (Frame, Complete) {
-        Some(b.scope(f.spatial_frame, |b| FrameHeader::read(b, input, config))?)
+        Some(b.scope(f.spatial_frame, |b| SpatialFrame::read(b, input, config))?)
     } else {
         None
     };
-    // A segment must carry data. In particular, the last frame-header
-    // bit cannot double as the first bit of an OTT parameter set.
-    input.reserve(b, f.spatial_payload, 1)?;
-    let spatial_payload = input.pos..input.limit;
-    b.bit_range(f.spatial_payload, spatial_payload.len() as u32)?;
-    input.pos = spatial_payload.end;
+    let complete = spatial_frame
+        .as_ref()
+        .is_some_and(|frame| frame.tail.is_ok())
+        && config.additional.other_byte.is_empty();
+    let spatial_payload = input.pos..if complete { input.pos } else { input.limit };
+    if !spatial_payload.is_empty() {
+        b.bit_range(f.spatial_payload, spatial_payload.len() as u32)?;
+        input.pos = spatial_payload.end;
+    }
     Ok(SpatialData {
         anc_type,
         anc_start_stop,
@@ -109,12 +140,13 @@ pub(super) fn read(
     })
 }
 
-impl FrameHeader {
+impl SpatialFrame {
     fn read(
         b: &mut impl BitCursor,
         input: &mut Input<'_>,
         config: &LdSpatialConfig,
     ) -> Result<Self, DecodeError> {
+        let start = input.pos;
         let f = &Self::F;
         let bs_framing_type = input.labeled(
             b,
@@ -151,10 +183,38 @@ impl FrameHeader {
             bs_param_slot.push(slot);
         }
         let bs_independency_flag = input.flag(b, f.bs_independency_flag)?;
+        let bands = config.bs_freq_res.bands();
+        let count = bs_param_slot.len();
+        let ott_cld = b.scope(f.ott_cld, |b| {
+            ParameterData::read(b, input, Kind::Cld, count, bands, bs_independency_flag)
+        })?;
+        let ott_icc = b.scope(f.ott_icc, |b| {
+            ParameterData::read(b, input, Kind::Icc, count, bands, bs_independency_flag)
+        })?;
+        // Some AudioToolbox frames end with zero or one padding bit here.
+        // Keep the decoded OTT and SBR predictors. The failed scope records
+        // the exact missing field even when no bits remain to mark opaque.
+        // Never borrow an AAC alignment bit or infer a smoothing value.
+        let remaining = input.limit - input.pos;
+        let tail = if remaining == 0 || (remaining == 1 && input.lookahead() >> 31 == 0) {
+            b.scope(f.tail, |_| {
+                Err(MissingSmoothing {
+                    bit: input.pos,
+                    remaining: remaining as u8,
+                })
+            })
+        } else {
+            Ok(b.scope(f.tail, |b| {
+                FrameTail::read(b, input, config, start, count, bs_independency_flag)
+            })?)
+        };
         Ok(Self {
             bs_framing_type,
             bs_param_slot,
             bs_independency_flag,
+            ott_cld,
+            ott_icc,
+            tail,
         })
     }
 }

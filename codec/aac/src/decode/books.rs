@@ -2,6 +2,9 @@
 //! ISO/IEC 13818-7:2004 A.1–A.12). Represent the prefix codes canonically
 //! by a length histogram and a permutation of the tuple indices. Codewords
 //! are consecutive within each length, so no explicit bit patterns are needed.
+//! Non-canonical extension codes use the ordered representation instead.
+
+pub(super) mod ordered;
 
 pub(super) struct Book {
     counts: &'static [u16],
