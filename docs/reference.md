@@ -217,7 +217,7 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 - 实时订阅默认请求 `--moq-fill relative:1`。以订阅确认时的最大对象位置为界，Fill 读取该组已发布的部分，实时数据从边界之后开始。可选 `off`、`relative:N` 或 `absolute:GROUP:OBJECT`。取消 Fill 后可继续接收直播。
 - 独立 FETCH 默认选择 `video`。省略两个边界时，客户端用目录订阅固定当前时间线，查询目标轨道的 `TRACK_STATUS`，再从最大位置所在组的对象 0 读取至该位置。无最大位置时报告 `moq.fetch_no_largest_object`。目录订阅、状态查询与历史读取各自鉴权。
 - `--moq-start GROUP:OBJECT` 与 `--moq-end GROUP:OBJECT` 均包含端点。只给终点时从 `0:0` 开始，只给起点时读取至最新位置。显式请求 `0:0` 可能覆盖更早的发布代次。已驱逐的前缀用 `Gone` 表示，独立读取会保留可用记录并报告 `moq.fetch_incomplete`。可用 `--moq-group-order ascending|descending` 选择组顺序，组内对象始终升序。
-- 服务端只观察获准的精确发布路径。派生轨道在独立鉴权和 `PUBLISH_OK` 之后交付，每会话最多 32 路，待确认最长 5 秒。跨协议 Relay 对媒体帧解封装并重新封装，未提供通用 MOQT Relay 的逐对象透明转发。
+- 服务端只观察获准的精确发布路径。派生轨道单独鉴权，收到对 `PUBLISH` 的 `REQUEST_OK` 后才开始交付，每会话最多 32 路，待确认最长 5 秒。跨协议 Relay 对媒体帧解封装并重新封装，未提供通用 MOQT Relay 的逐对象透明转发。
 - Studio 还要求浏览器支持 WebTransport 应用协议协商与 `RESET_STREAM_AT`。仅有 `WebTransport` API 无法确认这些能力。协商失败时可能在发送 CONNECT 及检查 Origin 之前结束连接。
 
 普通 WHIP 输出根据实际配置和样本探测轨道。元数据只能提供线索。收到首个样本后，伴随轨道的探测窗口最长为 40 毫秒，按实际投递时间计算。同一文件用 `--pace asap` 和 `--pace realtime` 可能得到不同结果。

@@ -28,7 +28,7 @@ static void accepted(imquic_connection *c, uint64_t id, imquic_moq_request_param
         g_atomic_int_set(&state, -1);
         return;
     }
-    printf("PUBLISH_OK request=%" PRIu64 "\n", id);
+    printf("REQUEST_OK for PUBLISH request=%" PRIu64 "\n", id);
     g_atomic_int_inc(&state);
 }
 

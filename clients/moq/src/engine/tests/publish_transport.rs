@@ -216,7 +216,7 @@ async fn local_datagram_rejection_stops_publication_and_preserves_the_quic_cause
 }
 
 #[tokio::test]
-async fn delayed_publish_ok_does_not_evict_queued_complete_gops() {
+async fn delayed_publish_acceptance_does_not_evict_queued_complete_gops() {
     let mut link = QuicLink::before_setup(MoqPublishMode::PublishTracks).await;
     link.complete_setup();
     link.push_config();
@@ -1013,7 +1013,7 @@ async fn multi_track_pending_accept_preserves_per_track_object_order() {
         .unwrap();
 
     // Read both PUBLISH requests ("video" and "audio"), accept "video" first while
-    // holding back "audio" PUBLISH_OK, then push Audio(1) while "audio" is still PendingAccept!
+    // holding back REQUEST_OK for audio. Push Audio(1) while audio is still PendingAccept.
     link.exchange();
     let video_bi = link.peer.streams().accept(Dir::Bi).unwrap();
     let RequestStreamMessage::Publish(video_req) =
@@ -1265,7 +1265,7 @@ async fn publish_tracks_waits_for_catalog_accept_and_sends_catalog_before_media(
     link.exchange();
     assert!(
         link.peer.streams().accept(Dir::Uni).is_none(),
-        "media must not transmit before catalog PUBLISH_OK"
+        "media must not transmit before REQUEST_OK for the catalog publication"
     );
 
     // Now accept "catalog" (and "video" so drain can FIN all open subgroups) and verify
@@ -1347,7 +1347,7 @@ async fn frames_published_counts_only_submitted_media_objects() {
     link.accept_publish();
     assert_eq!(link.client.frames_published(), 0);
 
-    // Queue 2 video frames and 1 audio frame before PUBLISH_OK arrives.
+    // Queue 2 video frames and 1 audio frame before REQUEST_OK arrives.
     link.client.push_frame(link.now, &keyframe(0, 512)).unwrap();
     link.client
         .push_frame(link.now, &keyframe(33, 512))
@@ -1369,7 +1369,7 @@ async fn frames_published_counts_only_submitted_media_objects() {
         )
         .unwrap();
     link.exchange();
-    // Neither track has received PUBLISH_OK yet -> zero frames published.
+    // Neither track has received REQUEST_OK yet -> zero frames published.
     assert_eq!(link.client.frames_published(), 0);
 
     let video_bi = link.peer.streams().accept(Dir::Bi).unwrap();

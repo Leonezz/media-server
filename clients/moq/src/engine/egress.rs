@@ -418,7 +418,7 @@ impl<T: WireTap> MoqClientEngine<T> {
     }
 
     /// Give the transport a turn to open and FIN each queued GOP before
-    /// starting the next. Otherwise a delayed PUBLISH_OK can evict complete
+    /// starting the next. Otherwise a delayed REQUEST_OK can evict complete
     /// groups even when QUIC has room for all of them.
     pub(super) fn replay_accepted(&mut self, now: Instant) -> bool {
         if !self.setup_completed
@@ -493,7 +493,7 @@ impl<T: WireTap> MoqClientEngine<T> {
     }
 
     /// Unique `Video` and `Audio` media objects actually submitted to outbound MOQT streams or
-    /// datagrams (excludes `Catalog` updates and frames still buffered awaiting `PUBLISH_OK` or a
+    /// datagrams (excludes `Catalog` updates and frames still buffered awaiting `REQUEST_OK` or a
     /// peer `SUBSCRIBE`).
     pub fn frames_published(&self) -> u64 {
         self.publisher.frames_published

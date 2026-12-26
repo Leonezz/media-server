@@ -274,7 +274,7 @@ async fn push_and_fetch_timeout_at_setup_deadline_when_server_sends_setup_but_wi
                 .with_pinned_sha256_hashes(resolver.hashes_handle().current_sha256_hashes())
         });
 
-        // Peer replies with SETUP immediately, then withholds REQUEST_OK / FETCH_OK!
+        // Peer replies with SETUP immediately, then withholds REQUEST_OK.
         let peer = async {
             let mut endpoint = Endpoint::new(
                 Arc::new(EndpointConfig::default()),

@@ -223,7 +223,7 @@ otlp_enable = false
         stage, history = barrier()
         assert stage == "HISTORY"
         assert "SETUP ALPN=moqt-23" in log("sender")
-        assert log("sender").count("PUBLISH_OK request=") == 3
+        assert log("sender").count("REQUEST_OK for PUBLISH request=") == 3
         subscriber = demo("sub", build, "sub", "-N catalog -N video -N audio -t hex -f ascending -j 0")
         wait_for(
             "initial catalog and history",

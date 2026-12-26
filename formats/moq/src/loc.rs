@@ -428,7 +428,7 @@ impl WireEncode for LocObjectProperties {
     }
 }
 
-/// Decode the endpoint's view of PUBLISH, SUBSCRIBE_OK, or FETCH_OK
+/// Decode the endpoint's view of PUBLISH, SUBSCRIBE_OK, or REQUEST_OK
 /// properties. The transport retains the original pairs for forwarding.
 pub fn decode_track_properties(
     properties: &[RawKeyValuePair],

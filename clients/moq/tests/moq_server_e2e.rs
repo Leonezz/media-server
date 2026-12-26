@@ -593,7 +593,7 @@ async fn queued_oversized_audio_datagram_fails_push_on_both_transports() {
         tx.send(config).await.unwrap();
         tx.send(audio).await.unwrap();
         drop(tx);
-        // EOF may arrive before PUBLISH_OK releases the queued object.
+        // EOF may arrive before REQUEST_OK releases the queued object.
         let error = timeout(Duration::from_secs(10), client.push(&url, rx, None))
             .await
             .expect("publication did not terminate")

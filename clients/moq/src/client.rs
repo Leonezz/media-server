@@ -51,7 +51,7 @@ impl MoqSessionMode {
 /// - `frames_published`: unique `Video` and `Audio` media objects actually submitted to outbound
 ///   MOQT streams or datagrams (excludes MSF `catalog` updates, rejected input, frames dropped
 ///   while paused or without an active `PublishNamespace` subscriber, and
-///   frames still queued awaiting `PUBLISH_OK` when interrupted by `Stop` or cancellation).
+///   frames still queued awaiting `REQUEST_OK` when interrupted by `Stop` or cancellation).
 /// - `bytes_received` / `bytes_sent`: actual QUIC/UDP wire datagram bytes read from or written to
 ///   the session socket across both Raw QUIC and WebTransport/HTTP/3 (includes handshake, control
 ///   and catalog streams, LOC object headers/payloads, ACKs, and terminal `CONNECTION_CLOSE`).

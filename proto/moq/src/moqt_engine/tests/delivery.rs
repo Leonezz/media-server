@@ -330,7 +330,7 @@ fn published() -> (MoqtSessionEngine, MoqtSessionEngine, RequestId, StreamId) {
         fin: false,
     } = subscriber.drain_actions().pop().unwrap()
     else {
-        panic!("missing PUBLISH_OK")
+        panic!("missing REQUEST_OK for PUBLISH")
     };
     assert_eq!(sid, stream_id);
     publisher.handle_bi_stream_data(sid, &bytes, false);

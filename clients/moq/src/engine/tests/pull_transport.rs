@@ -1088,7 +1088,7 @@ async fn latest_group_bounds_catalog_and_status_waits_and_cancels_before_fetch()
 }
 
 #[tokio::test]
-async fn fetch_data_fin_waits_for_fetch_ok() {
+async fn fetch_data_fin_waits_for_request_ok() {
     let mut link = QuicLink::before_setup_mode(MoqSessionMode::PullFetch {
         track_name: "catalog".to_owned(),
         range: MoqFetchRange::Absolute(LocationFilter::None),
@@ -1628,7 +1628,7 @@ async fn push_and_pull_fetch_remain_in_pending_setup_until_initial_admission() {
         );
     }
 
-    // 2. PullFetch: pending_setup stays Some until FETCH_OK + catalog SUBSCRIBE_OK
+    // 2. PullFetch: pending_setup stays Some until REQUEST_OK for FETCH and SUBSCRIBE_OK for the catalog
     {
         let mut link = QuicLink::before_setup_mode(MoqSessionMode::PullFetch {
             track_name: "video".to_owned(),

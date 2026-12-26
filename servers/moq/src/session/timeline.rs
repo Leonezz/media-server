@@ -245,7 +245,7 @@ impl Timeline {
     }
 
     // Pending PUBLISHes retain a cursor, never a copy of every Fill payload.
-    // A delayed PUBLISH_OK reads this exact range, including any newly gone prefix.
+    // A delayed REQUEST_OK reads this exact range, including any newly gone prefix.
     pub(super) fn reader_at(&self, snapshot: &Snapshot) -> Self {
         Self {
             shared: self.shared.clone(),

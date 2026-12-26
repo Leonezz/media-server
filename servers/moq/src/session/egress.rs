@@ -33,7 +33,7 @@ pub(super) fn needs_source(filter: LocationFilter) -> bool {
     )
 }
 
-// Both SUBSCRIBE_OK and PUBLISH_OK establish exactly one outbound alias.
+// Each accepted SUBSCRIBE or PUBLISH owns exactly one outbound alias.
 // The awaiting PUBLISH holds only its coordinates until the peer accepts.
 pub(super) struct TrackStart {
     pub(super) id: RequestId,

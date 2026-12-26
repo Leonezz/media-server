@@ -374,7 +374,7 @@ async fn publish_negotiation_deadline_queue_bound_and_publish_namespace_drain() 
                         drv.handle_connection_event(now, rev);
                     }
                 }
-                // Complete SETUP only — withhold PUBLISH_OK / REQUEST_OK initially!
+                // Complete SETUP and withhold REQUEST_OK until the first drain attempt.
                 while let Some(tx) = drv.poll_transmit(now, 1, &mut tx_buf) {
                     moved = true;
                     cli.handle_datagram(now, srv_addr, BytesMut::from(&tx_buf[..tx.size]));

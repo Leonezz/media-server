@@ -1,6 +1,6 @@
 //! Independent QUIC relay and subscriber from meetecho/imquic at
 //! 134ccba28182456d3a2ee999b3b73733da76f2cb. All traffic stays on loopback.
-//! The demos use the native publish-namespace flow. Their PUBLISH_OK echoes
+//! The demos use the native publish-namespace flow. Their REQUEST_OK for PUBLISH echoes
 //! LARGEST_OBJECT even though MOQT-23 §9.19.17 disallows it on that response.
 
 use std::{

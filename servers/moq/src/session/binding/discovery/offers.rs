@@ -1,5 +1,5 @@
 //! SUBSCRIBE_TRACKS is a discovery request. Only a separately authorized
-//! child can register a reader, and only PUBLISH_OK transfers it to delivery.
+//! child can register a reader, and only REQUEST_OK transfers it to delivery.
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::poll_fn,

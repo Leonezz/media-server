@@ -172,10 +172,10 @@ async fn concurrent_readers_share_coordinates_and_late_joiners_fill_only_to_the_
     assert!(a.0 > cut);
     let previous = a.0;
     first.bindings.close().await;
-    let (Message::RequestOk(fetch_ok), actions) = second.request(fetch(2, "a")).await else {
+    let (Message::RequestOk(fetch_response), actions) = second.request(fetch(2, "a")).await else {
         panic!("failed standalone fetch")
     };
-    assert_eq!(fetch_ok.largest_object(), Some(previous));
+    assert_eq!(fetch_response.largest_object(), Some(previous));
     assert_eq!(
         fetched(&actions, RequestId(2)),
         [(cut, live.payload), (previous, a.1.payload)]

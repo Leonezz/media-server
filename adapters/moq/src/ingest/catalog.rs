@@ -181,7 +181,7 @@ impl MoqIngestEngine {
             .transpose()?)
     }
 
-    /// Apply properties carried by PUBLISH, SUBSCRIBE_OK or FETCH_OK. They can
+    /// Apply properties carried by PUBLISH, SUBSCRIBE_OK or REQUEST_OK. They can
     /// arrive on either side of the independent catalog and may complete a
     /// previously unresolved Track initialization. Reject before committing.
     pub fn set_track_properties(
