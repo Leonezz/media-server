@@ -2,8 +2,7 @@ use std::path::Path;
 
 use codec_aac::adts::AdtsHeader;
 use codec_av1::obu::{Av1ObuHeader, Av1ObuType};
-use codec_h26x::annexb::start_code_len;
-use codec_hevc::nalu::HevcNaluType;
+use codec_common::video::reader::AnnexBCodec;
 use wire_codec::{ByteReader, WireDecode};
 
 use crate::{AnalyzerResult, ByteSource, IndexObserver, formats::*, ingest::*};
@@ -13,13 +12,6 @@ pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> InputFormat {
     readers().detect(bytes, path)
 }
 
-fn annex_b(bytes: &[u8], hevc: bool) -> bool {
-    let prefix = start_code_len(bytes);
-    prefix != 0
-        && bytes
-            .get(prefix)
-            .is_some_and(|b| HevcNaluType::is_parameter_set_header(*b) == hevc)
-}
 fn av1_obu(bytes: &[u8]) -> bool {
     // The EBML header ID begins with a valid sized FrameHeader OBU prefix.
     // Disambiguate only the heuristic. Explicit OBU inputs still reach the parser.
@@ -121,14 +113,14 @@ pub fn readers() -> Readers<'static, IngestDraft> {
             ..FormatReader::new(WEBVTT, |s, _| signaling::ingest_webvtt(s))
         },
         FormatReader {
-            heuristic: |b| annex_b(b, false),
+            heuristic: |b| AnnexBCodec::Avc.has_sequence_header(b),
             extension: |e| matches!(e, "h264" | "264" | "avc"),
             ..FormatReader::new(AVC_ANNEX_B, |s, o| {
                 annexb::ingest_annexb_observed(s, false, o)
             })
         },
         FormatReader {
-            heuristic: |b| annex_b(b, true),
+            heuristic: |b| AnnexBCodec::Hevc.has_sequence_header(b),
             extension: |e| matches!(e, "h265" | "265" | "hevc"),
             ..FormatReader::new(HEVC_ANNEX_B, |s, o| {
                 annexb::ingest_annexb_observed(s, true, o)

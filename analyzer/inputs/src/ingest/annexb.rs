@@ -25,8 +25,8 @@ pub(super) fn ingest_annexb_observed(
         return Err(AnalyzerError::EmptyInput("Annex-B"));
     }
 
-    let nalu_ranges = find_annexb_nalu_ranges(bytes);
-    if nalu_ranges.is_empty() {
+    let mut nalu_ranges = find_annexb_nalu_ranges(bytes).peekable();
+    if nalu_ranges.peek().is_none() {
         return Err(AnalyzerError::MissingNalUnits { bytes: bytes.len() });
     }
 
@@ -292,7 +292,7 @@ mod tests {
     const AUD: &[u8] = &[9, 0x10];
     const SEI: &[u8] = &[6, 6, 1, 0xc4, 0x80];
 
-    fn stream(format: InputFormat, units: &[&[u8]]) -> AnalysisSession {
+    fn framed(units: &[&[u8]]) -> Bytes {
         let mut raw = Vec::new();
         for (i, unit) in units.iter().enumerate() {
             if i % 2 == 0 {
@@ -301,15 +301,66 @@ mod tests {
             raw.extend_from_slice(&[0, 0, 1]);
             raw.extend_from_slice(unit);
         }
-        crate::Inputs::from_source(ByteSource::from_bytes("slices", Bytes::from(raw)), format)
-            .unwrap()
+        Bytes::from(raw)
+    }
+
+    fn stream(format: InputFormat, units: &[&[u8]]) -> AnalysisSession {
+        crate::Inputs::from_source(ByteSource::from_bytes("slices", framed(units)), format).unwrap()
+    }
+
+    #[test]
+    fn unlabelled_streams_need_an_unambiguous_sequence_header() {
+        use crate::{
+            formats::{AVC_ANNEX_B, HEVC_ANNEX_B},
+            ingest::detect::detect_format,
+        };
+
+        let hevc_aud: &[u8] = &[0x46, 1, 0x10];
+        for (format, nals) in [
+            (AVC_ANNEX_B, [AUD, SEI, SPS, PPS, IDR_0]),
+            (
+                HEVC_ANNEX_B,
+                [hevc_aud, &[0x4e, 1, 0x80], HEVC_SPS, HEVC_PPS, HEVC_IDR0],
+            ),
+        ] {
+            let input = framed(&nals);
+            assert_eq!(detect_format(&input, None), format);
+            assert_eq!(detect_format(&[&[0, 0][..], &input].concat(), None), format);
+            let session = crate::Inputs::from_bytes("capture.bin", input, None).unwrap();
+            assert_eq!(session.format, format);
+            assert_eq!(session.tracks[0].width, session.tracks[0].height);
+            assert!(session.tracks[0].width.is_some());
+        }
+        for nals in [
+            &[SPS, HEVC_SPS][..],
+            &[AUD, IDR_0],
+            &[hevc_aud, HEVC_IDR0],
+            &[&SPS[..4]],
+            &[&HEVC_SPS[..4]],
+            &[&[0xb3, 0x14, 0x00, 0xc0, 0x23]], // MPEG-2 sequence header
+            &[&[0xb0, 0x32, 0x02]],             // AVS3 sequence header
+            &[&[0x00, 0x79, 0, 0x0d]],          // VVC SPS
+        ] {
+            assert_eq!(detect_format(&framed(nals), None), InputFormat::UNKNOWN);
+        }
+        let mut invalid = HEVC_SPS.to_vec();
+        invalid[1] = 0;
+        assert_eq!(
+            detect_format(&framed(&[&invalid]), None),
+            InputFormat::UNKNOWN
+        );
+        assert_eq!(detect_format(SPS, None), InputFormat::UNKNOWN);
+        let partial = framed(&[hevc_aud, HEVC_IDR0]);
+        assert_eq!(
+            detect_format(&partial, Some(std::path::Path::new("partial.h265"))),
+            HEVC_ANNEX_B
+        );
     }
 
     #[test]
     fn field_pairs_keep_intervening_headers_and_each_slice_in_source_order() {
         let bytes = include_bytes!("../../../../codec/h264/tests/fixtures/paff-fields-cabac.264");
         let mut units: Vec<_> = find_annexb_nalu_ranges(bytes)
-            .into_iter()
             .map(|(_, r)| &bytes[r])
             .collect();
         let first = units.iter().position(|n| n[0] & 31 == 5).unwrap();

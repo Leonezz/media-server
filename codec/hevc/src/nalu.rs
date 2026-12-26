@@ -128,11 +128,6 @@ impl HevcNaluType {
         Self::from_6bits(first >> 1)
     }
 
-    /// Match a parameter-set prefix before a second NAL header byte is available.
-    pub const fn is_parameter_set_header(first: u8) -> bool {
-        first & 0x80 == 0 && Self::from_header_byte(first).is_parameter_set()
-    }
-
     pub const fn from_6bits(val: u8) -> Self {
         match val & 0x3F {
             0 => Self::TrailN,
