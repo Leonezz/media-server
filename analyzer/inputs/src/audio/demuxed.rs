@@ -56,6 +56,10 @@ impl DemuxedRecord {
 }
 
 impl DemuxedAudio {
+    pub(crate) fn configuration(&self) -> Option<FrameId> {
+        self.latest
+    }
+
     pub fn configure(
         &mut self,
         draft: &mut IngestDraft,

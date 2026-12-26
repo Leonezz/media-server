@@ -225,16 +225,21 @@ pub struct DemuxedTsPacket {
     pub arrival_time_stamp: Option<u32>,
 }
 
-/// PSI event emitted whenever a PAT or PMT section commits.
+/// A complete, CRC-checked PSI section. Future tables and other programs
+/// are observable too. Only the demuxer decides which layout is committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PsiEvent {
     Pat {
+        /// The selected program lost or replaced its PMT PID.
+        invalidated_map: bool,
         section: PatSection,
         raw: Bytes,
         packet_seq: u64,
         slices: Vec<PacketSliceRef>,
     },
     Pmt {
+        /// Selection made for this section. None for an uncommitted table.
+        committed: Option<MpegTsStreamInfo>,
         pid: Pid,
         section: PmtSection,
         raw: Bytes,
@@ -1166,6 +1171,7 @@ impl MpegTsStreamDemuxEngine {
             .ctx(MpegTsAdapterError::DecodePsi, |e| {
                 frame!("mpegts.pat.decode", packet_seq).with_reason(e.diagnostic())
             })?;
+        let had_map = self.stream_info.is_some();
         if section.current_next_indicator {
             let chosen = match self.selected_program {
                 Some(wanted) => section
@@ -1199,6 +1205,7 @@ impl MpegTsStreamDemuxEngine {
             }
         }
         on_psi(&PsiEvent::Pat {
+            invalidated_map: had_map && self.stream_info.is_none(),
             section,
             raw,
             packet_seq,
@@ -1225,12 +1232,12 @@ impl MpegTsStreamDemuxEngine {
             PmtSection::decode_exact(raw.clone()).ctx(MpegTsAdapterError::DecodePsi, |e| {
                 frame!("mpegts.pmt.decode", pid = pid.get(), packet_seq).with_reason(e.diagnostic())
             })?;
-        if section.current_next_indicator
+        let committed = if section.current_next_indicator
             && self
                 .selected_program
                 .is_none_or(|p| p == section.program_number)
         {
-            self.pcr_pid = Some(section.pcr_pid);
+            let mut declarations = HashMap::new();
             let mut next_streams = HashMap::new();
             let mut video_pid = None;
             let mut audio_pid = None;
@@ -1238,6 +1245,17 @@ impl MpegTsStreamDemuxEngine {
             let mut audio_codec = None;
 
             for st in &section.streams {
+                // One PID has one elementary stream in this program. Do not
+                // commit two incompatible codec bindings for the same PID.
+                if let Some(previous) = declarations.insert(st.elementary_pid, st) {
+                    if previous != st {
+                        return Err(MpegTsAdapterError::ConflictingElementaryPid {
+                            program: section.program_number,
+                            pid: st.elementary_pid.get(),
+                        });
+                    }
+                    continue;
+                }
                 if let Some(codec) = StreamCodec::from_pmt_stream(st) {
                     if codec.is_video() && video_pid.is_none() {
                         next_streams.insert(st.elementary_pid.get(), codec);
@@ -1268,19 +1286,25 @@ impl MpegTsStreamDemuxEngine {
                     self.cc_trackers.remove(es_pid);
                 }
             }
+            self.pcr_pid = Some(section.pcr_pid);
             self.unsupported_pmt_seen = next_streams.is_empty() && !section.streams.is_empty();
             self.streams = next_streams;
             self.retain_active_pid_state();
-            self.stream_info = Some(MpegTsStreamInfo {
+            let info = MpegTsStreamInfo {
                 program_number: section.program_number,
                 pcr_pid: Some(section.pcr_pid),
                 video_pid,
                 audio_pid,
                 video_codec,
                 audio_codec,
-            });
-        }
+            };
+            self.stream_info = Some(info.clone());
+            Some(info)
+        } else {
+            None
+        };
         on_psi(&PsiEvent::Pmt {
+            committed,
             pid,
             section,
             raw,

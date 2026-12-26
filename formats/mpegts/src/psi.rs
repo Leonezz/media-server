@@ -28,6 +28,8 @@ pub mod stream_type {
     pub const PRIVATE_SECTIONS: u8 = 0x05;
     pub const PES_PRIVATE_DATA: u8 = 0x06;
     pub const AAC_ADTS: u8 = 0x0F;
+    /// ISO/IEC 14496-2 Visual (ISO/IEC 13818-1 stream_type).
+    pub const MPEG4_VIDEO: u8 = 0x10;
     pub const AAC_LATM: u8 = 0x11;
     pub const TIMED_METADATA: u8 = 0x15;
     pub const AVC: u8 = 0x1B;
@@ -548,6 +550,16 @@ impl PmtStream {
                         || d.descriptor_tag == descriptor_tag::AC3_ATSC
                         || d.registration_format_identifier() == Some(*b"AC-3")
                 }))
+    }
+
+    /// ATSC stream type or DVB enhanced AC-3 descriptor on a private PES.
+    pub fn is_eac3(&self) -> bool {
+        self.stream_type == stream_type::EAC3_ATSC
+            || (self.stream_type == stream_type::PES_PRIVATE_DATA
+                && self
+                    .descriptors
+                    .iter()
+                    .any(|d| d.descriptor_tag == descriptor_tag::EAC3_DVB))
     }
 
     pub fn opus_channel_config_code(&self) -> Option<u8> {
