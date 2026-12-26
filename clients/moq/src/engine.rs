@@ -17,8 +17,8 @@ use std::{
 use client_utils::{
     sink::SequencedMediaFrame,
     tap::{
-        NoopTap, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSequencer, TapSignalingEvent,
-        TapTransportKind, TapUnitId, WireTap,
+        NoopTap, TapDir, TapEvent, TapHandshakeEvent, TapMoqDelivery, TapQosEvent, TapSequencer,
+        TapSignalingEvent, TapTransportKind, TapUnitId, WireTap,
     },
 };
 use media_core::MediaFrame;
@@ -895,14 +895,23 @@ impl<T: WireTap> MoqClientEngine<T> {
                     object: object_id,
                 };
                 let subgroup = (!from_datagram).then_some(subgroup_id);
+                let delivery = if from_datagram {
+                    TapMoqDelivery::Datagram {
+                        track_alias: track_alias.0,
+                    }
+                } else {
+                    TapMoqDelivery::Subgroup {
+                        track_alias: track_alias.0,
+                        subgroup_id: subgroup_id.0,
+                    }
+                };
                 let property_bytes = raw_properties.len();
                 let unit_id = self.tap_received(
                     now,
                     &track,
                     request_id,
-                    Some(track_alias),
+                    delivery,
                     location,
-                    subgroup,
                     status,
                     raw_properties,
                     &payload,
@@ -1176,9 +1185,8 @@ impl<T: WireTap> MoqClientEngine<T> {
         now: Instant,
         track: &FullTrackName,
         request_id: RequestId,
-        alias: Option<TrackAlias>,
+        delivery: TapMoqDelivery,
         location: Location,
-        subgroup: Option<SubgroupId>,
         status: ObjectStatus,
         raw_properties: Bytes,
         payload: &Bytes,
@@ -1194,9 +1202,8 @@ impl<T: WireTap> MoqClientEngine<T> {
                 direction: TapDir::Rx,
                 kind: TapTransportKind::MoqObject {
                     request_id: request_id.0,
-                    track_alias: alias.map(|a| a.0),
+                    delivery,
                     group_id: location.group.0,
-                    subgroup_id: subgroup.map(|s| s.0),
                     object_id: location.object.0,
                     status: status.to_wire() as u8,
                     loc_header: raw_properties,

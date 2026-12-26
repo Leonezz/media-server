@@ -7,7 +7,8 @@ use std::{
 
 use bytes::Bytes;
 use client_utils::tap::{
-    HttpBodyKind, NoopTap, TapDir, TapEvent, TapSignalingEvent, TapTransportKind, WireTap,
+    HttpBodyKind, NoopTap, TapDir, TapEvent, TapMoqDelivery, TapSignalingEvent, TapTransportKind,
+    WireTap,
 };
 use moq_formats::transport::{messages::RequestStreamMessage, params::MessageParameter};
 use serde::Serialize;
@@ -85,22 +86,36 @@ impl TapRecord {
                 kind:
                     TapTransportKind::MoqObject {
                         request_id,
-                        track_alias,
+                        delivery,
                         group_id,
-                        subgroup_id,
                         object_id,
                         status,
                         loc_header,
                     },
-            } => (
-                "MoqObject",
-                serde_json::json!({
-                    "direction": direction_name(direction), "unit_id": id.0,
-                    "request_id": request_id, "track_alias": track_alias, "group_id": group_id,
-                    "subgroup_id": subgroup_id, "object_id": object_id, "status": status,
-                    "property_bytes": loc_header.len(), "payload_bytes": payload.len(),
-                }),
-            ),
+            } => {
+                let (route, track_alias, subscription_id) = match delivery {
+                    TapMoqDelivery::Subgroup { track_alias, .. } => {
+                        ("subgroup", Some(track_alias), None)
+                    }
+                    TapMoqDelivery::Datagram { track_alias } => {
+                        ("datagram", Some(track_alias), None)
+                    }
+                    TapMoqDelivery::Fetch { .. } => ("fetch", None, None),
+                    TapMoqDelivery::Fill {
+                        subscription_id, ..
+                    } => ("fill", None, Some(subscription_id)),
+                };
+                (
+                    "MoqObject",
+                    serde_json::json!({
+                        "direction": direction_name(direction), "unit_id": id.0,
+                        "delivery": route, "subscription_id": subscription_id,
+                        "request_id": request_id, "track_alias": track_alias, "group_id": group_id,
+                        "subgroup_id": delivery.subgroup_id(), "object_id": object_id, "status": status,
+                        "property_bytes": loc_header.len(), "payload_bytes": payload.len(),
+                    }),
+                )
+            }
             event => {
                 return Self {
                     unix_ms,
@@ -292,9 +307,11 @@ mod tests {
                 id: TapUnitId(91),
                 kind: TapTransportKind::MoqObject {
                     request_id: u64::MAX - 1,
-                    track_alias: Some(1 << 62),
+                    delivery: TapMoqDelivery::Subgroup {
+                        track_alias: 1 << 62,
+                        subgroup_id: 3,
+                    },
                     group_id: u64::MAX,
-                    subgroup_id: Some(3),
                     object_id: 88,
                     status: 0,
                     loc_header: private.clone(),
@@ -314,8 +331,64 @@ mod tests {
         assert_eq!(records[0]["moq"]["wire_bytes"], 16);
         assert_eq!(records[1]["moq"]["direction"], "rx");
         assert_eq!(records[2]["moq"]["request_id"], u64::MAX - 1);
+        assert_eq!(records[2]["moq"]["delivery"], "subgroup");
         assert_eq!(records[2]["moq"]["track_alias"], 1_u64 << 62);
+        assert_eq!(records[2]["moq"]["subgroup_id"], 3);
+        assert_eq!(
+            records[2]["moq"].get("subscription_id"),
+            Some(&serde_json::Value::Null)
+        );
         assert_eq!(records[2]["moq"]["group_id"], u64::MAX);
         assert_eq!(records[3]["moq"]["request_id"], 6);
+    }
+
+    #[test]
+    fn moq_jsonl_distinguishes_datagram_fetch_and_update_fill_without_a_subgroup() {
+        for (delivery, route, alias, owner) in [
+            (
+                TapMoqDelivery::Datagram { track_alias: 9 },
+                "datagram",
+                Some(9),
+                None,
+            ),
+            (
+                TapMoqDelivery::Fetch { subgroup_id: None },
+                "fetch",
+                None,
+                None,
+            ),
+            (
+                TapMoqDelivery::Fill {
+                    subscription_id: 2,
+                    subgroup_id: None,
+                },
+                "fill",
+                None,
+                Some(2),
+            ),
+        ] {
+            let event = TapEvent::TransportUnit {
+                id: TapUnitId(5),
+                direction: TapDir::Tx,
+                kind: TapTransportKind::MoqObject {
+                    request_id: 6,
+                    delivery,
+                    group_id: 1,
+                    object_id: 0,
+                    status: 0,
+                    loc_header: Bytes::new(),
+                },
+                payload: Bytes::new(),
+            };
+            let record = TapRecord::new(1, 2, event).moq.unwrap();
+            assert_eq!(record["delivery"], route);
+            assert_eq!(record["request_id"], 6);
+            assert_eq!(record.get("track_alias"), Some(&serde_json::json!(alias)));
+            assert_eq!(
+                record.get("subscription_id"),
+                Some(&serde_json::json!(owner))
+            );
+            assert_eq!(record.get("subgroup_id"), Some(&serde_json::Value::Null));
+        }
     }
 }

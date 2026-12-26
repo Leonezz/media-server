@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use client_utils::tap::{TapDir, TapEvent, TapQosEvent, TapTransportKind, WireTap};
+use client_utils::tap::{TapDir, TapEvent, TapMoqDelivery, TapQosEvent, TapTransportKind, WireTap};
 use media_core::MediaFrame;
 use moq_adapter::egress::{
     MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject, SubscriptionRange,
@@ -15,7 +15,7 @@ use moq_adapter::egress::{
 };
 use moq_formats::{
     loc::LocObjectProperties,
-    primitives::{FullTrackName, Location, RequestId, TrackAlias},
+    primitives::{FullTrackName, Location, RequestId, SubgroupId, TrackAlias},
     transport::{
         data_streams::ObjectStatus,
         params::{GroupOrder, LocationFilter, MessageParameter},
@@ -89,9 +89,46 @@ impl PeerTrackSubscription {
 // the subscription's handoff using its own FETCH_HEADER request ID.
 #[derive(Clone, Copy)]
 enum Transmission {
-    Live { alias: TrackAlias },
-    Fill { owner: TrackAlias },
-    Fetch,
+    Subgroup {
+        alias: TrackAlias,
+    },
+    Datagram {
+        alias: TrackAlias,
+    },
+    Fill {
+        owner: TrackAlias,
+        subscription: RequestId,
+        subgroup: Option<SubgroupId>,
+    },
+    Fetch {
+        subgroup: Option<SubgroupId>,
+    },
+}
+
+impl Transmission {
+    fn delivery(self) -> TapMoqDelivery {
+        match self {
+            Self::Subgroup { alias } => TapMoqDelivery::Subgroup {
+                track_alias: alias.0,
+                // send_subgroup_object opens streams with SubgroupIdMode::Zero.
+                subgroup_id: 0,
+            },
+            Self::Datagram { alias } => TapMoqDelivery::Datagram {
+                track_alias: alias.0,
+            },
+            Self::Fill {
+                subscription,
+                subgroup,
+                ..
+            } => TapMoqDelivery::Fill {
+                subscription_id: subscription.0,
+                subgroup_id: subgroup.map(|id| id.0),
+            },
+            Self::Fetch { subgroup } => TapMoqDelivery::Fetch {
+                subgroup_id: subgroup.map(|id| id.0),
+            },
+        }
+    }
 }
 
 enum Namespace {
@@ -883,15 +920,21 @@ impl<T: WireTap> MoqClientEngine<T> {
         obj: &PackagedMoqObject,
     ) {
         let alias = sub.track_alias;
-        let use_datagram = self.uses_datagrams(obj.track);
-
-        let accepted = self.driver.moqt_mut().map(|moqt| {
-            if use_datagram {
-                moqt.send_datagram_object(alias, obj)
-            } else {
-                moqt.send_subgroup_object(alias, obj, sub.settings.order)
-            }
-        });
+        let (transmission, accepted) = if self.uses_datagrams(obj.track) {
+            (
+                Transmission::Datagram { alias },
+                self.driver
+                    .moqt_mut()
+                    .map(|moqt| moqt.send_datagram_object(alias, obj)),
+            )
+        } else {
+            (
+                Transmission::Subgroup { alias },
+                self.driver
+                    .moqt_mut()
+                    .map(|moqt| moqt.send_subgroup_object(alias, obj, sub.settings.order)),
+            )
+        };
         match accepted {
             Some(Ok(true)) => {}
             Some(Err(error)) => {
@@ -903,7 +946,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 return;
             }
         }
-        self.record_transmission(now, sub.request_id, Transmission::Live { alias }, obj);
+        self.record_transmission(now, sub.request_id, transmission, obj);
     }
 
     fn record_transmission(
@@ -914,7 +957,10 @@ impl<T: WireTap> MoqClientEngine<T> {
         obj: &PackagedMoqObject,
     ) {
         let location = obj.location();
-        if let Transmission::Live { alias: owner } | Transmission::Fill { owner } = transmission {
+        if let Transmission::Subgroup { alias: owner }
+        | Transmission::Datagram { alias: owner }
+        | Transmission::Fill { owner, .. } = transmission
+        {
             self.publisher
                 .submitted
                 .entry(owner)
@@ -946,10 +992,6 @@ impl<T: WireTap> MoqClientEngine<T> {
                     return;
                 }
             };
-            let alias = match transmission {
-                Transmission::Live { alias } => Some(alias.0),
-                Transmission::Fill { .. } | Transmission::Fetch => None,
-            };
             let unit_id = self.tap_seq.next_unit_id();
             self.tap.on_event(
                 now,
@@ -958,9 +1000,8 @@ impl<T: WireTap> MoqClientEngine<T> {
                     direction: TapDir::Tx,
                     kind: TapTransportKind::MoqObject {
                         request_id: request_id.0,
-                        track_alias: alias,
+                        delivery: transmission.delivery(),
                         group_id: obj.group_id.0,
-                        subgroup_id: (!self.uses_datagrams(obj.track)).then_some(0),
                         object_id: obj.object_id.0,
                         status: ObjectStatus::Normal.to_wire() as u8,
                         loc_header,

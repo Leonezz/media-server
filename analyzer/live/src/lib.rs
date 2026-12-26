@@ -51,8 +51,8 @@ mod tests {
     use client_utils::{
         sink::SequencedMediaFrame,
         tap::{
-            HttpBodyKind, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
-            TapTransportKind, TapUnitId,
+            HttpBodyKind, TapDir, TapEvent, TapHandshakeEvent, TapMoqDelivery, TapQosEvent,
+            TapSignalingEvent, TapTransportKind, TapUnitId,
         },
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1893,13 +1893,60 @@ mod tests {
     }
 
     #[test]
-    fn moq_object_preserves_fetch_and_datagram_identity_and_exact_loc_bytes() {
+    fn moq_object_preserves_delivery_identity_and_exact_loc_bytes() {
         let mut acc = accumulator::LiveSessionAccumulator::new("live", InputFormat::UNKNOWN);
         let now = Instant::now();
         let loc = Bytes::from_static(&[8, 0xcf, 0x42, 0x40, 8, 0x80, 1]);
-        for (id, alias, subgroup, object_id, loc_header) in [
-            (10, None, Some(0), u64::MAX, loc.clone()),
-            (11, Some(u64::MAX), None, 5, Bytes::new()),
+        for (id, delivery, object_id, loc_header) in [
+            (
+                10,
+                TapMoqDelivery::Fetch {
+                    subgroup_id: Some(0),
+                },
+                u64::MAX,
+                loc.clone(),
+            ),
+            (
+                11,
+                TapMoqDelivery::Datagram {
+                    track_alias: u64::MAX,
+                },
+                5,
+                Bytes::new(),
+            ),
+            (
+                12,
+                TapMoqDelivery::Fetch { subgroup_id: None },
+                6,
+                Bytes::new(),
+            ),
+            (
+                13,
+                TapMoqDelivery::Fill {
+                    subscription_id: 2,
+                    subgroup_id: None,
+                },
+                7,
+                Bytes::new(),
+            ),
+            (
+                14,
+                TapMoqDelivery::Fill {
+                    subscription_id: 2,
+                    subgroup_id: Some(1),
+                },
+                8,
+                Bytes::new(),
+            ),
+            (
+                15,
+                TapMoqDelivery::Subgroup {
+                    track_alias: 4,
+                    subgroup_id: 2,
+                },
+                9,
+                Bytes::new(),
+            ),
         ] {
             acc.push_tap_event(
                 now,
@@ -1908,9 +1955,8 @@ mod tests {
                     direction: TapDir::Rx,
                     kind: TapTransportKind::MoqObject {
                         request_id: u64::MAX - 1,
-                        track_alias: alias,
+                        delivery,
                         group_id: 6,
-                        subgroup_id: subgroup,
                         object_id,
                         status: 0,
                         loc_header,
@@ -1922,7 +1968,7 @@ mod tests {
         acc.push_media_frame(media(11));
         acc.push_tap_event(now, lineage(11, &[10], 0));
         let session = acc.snapshot().unwrap();
-        assert_eq!(session.packets.len(), 2);
+        assert_eq!(session.packets.len(), 6);
         assert_eq!(session.packets[0].frame_id, Some(FrameId(0)));
         assert_eq!(session.frames[0].packet_ids, [PacketId(0)]);
         assert_eq!(session.packets[0].seq, None);
@@ -1937,6 +1983,15 @@ mod tests {
                 .summary
                 .contains("alias=18446744073709551615 group=6 datagram object=5")
         );
+        for (packet, expected) in session.packets.iter().skip(2).zip([
+            "FETCH group=6 subgroup=none object=6",
+            "request=18446744073709551614 Fill subscription=2 group=6 subgroup=none object=7",
+            "Fill subscription=2 group=6 subgroup=1 object=8",
+            "alias=4 group=6 subgroup=2 object=9",
+        ]) {
+            assert!(packet.summary.contains(expected), "{}", packet.summary);
+            assert!(!packet.summary.contains("datagram"));
+        }
         assert_eq!(session.transport.len(), 1);
         let event = &session.transport[0];
         assert!(event.byte_range.is_empty());

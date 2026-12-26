@@ -1410,9 +1410,11 @@ mod tests {
                 direction: TapDir::Rx,
                 kind: TapTransportKind::MoqObject {
                     request_id: 8,
-                    track_alias: Some(3),
+                    delivery: client_utils::tap::TapMoqDelivery::Subgroup {
+                        track_alias: 3,
+                        subgroup_id: 0,
+                    },
                     group_id: 0,
-                    subgroup_id: Some(0),
                     object_id: 1,
                     status: 0,
                     loc_header: Bytes::from_static(&[16, 1]),

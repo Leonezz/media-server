@@ -7,7 +7,7 @@
 //!    W3C `serverCertificateHashes` SHA-256 pinning and full `WireTap` telemetry (`QuicEstablished`,
 //!    `MoqtControl`, `MsfCatalog`, `MoqObject`, and 1:1 `FrameLineage`).
 //! 2. `MoqPublishMode::PublishNamespace` (`PUBLISH_NAMESPACE` -> server-initiated odd-`RequestId`
-//!    `SUBSCRIBE`s) + unreliable `OBJECT_DATAGRAM` audio delivery (`subgroup_id == None`) +
+//!    `SUBSCRIBE`s) + unreliable `OBJECT_DATAGRAM` audio delivery +
 //!    subscriber `ClientControl::RequestKeyFrame` (`REQUEST_UPDATE` `NewGroupRequest`).
 //! 3. Absolute and latest-group history (`TRACK_STATUS`, `FETCH`, `REQUEST_OK` and `FETCH_HEADER`)
 //!    and MOQT `AuthToken` authentication (`RequestErrorCode::Unauthorized` rejection
@@ -26,8 +26,8 @@ use client_utils::{
     errors::ClientUtilsError,
     sink::{ClientControl, SequencedMediaFrame, frame_channel},
     tap::{
-        MemoryTap, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
-        TapTransportKind,
+        MemoryTap, TapDir, TapEvent, TapHandshakeEvent, TapMoqDelivery, TapQosEvent,
+        TapSignalingEvent, TapTransportKind,
     },
 };
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
@@ -557,7 +557,11 @@ async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
             TapEvent::TransportUnit {
                 direction: TapDir::Rx,
                 kind: TapTransportKind::MoqObject {
-                    subgroup_id: Some(0),
+                    delivery: TapMoqDelivery::Subgroup { subgroup_id: 0, .. }
+                        | TapMoqDelivery::Fill {
+                            subgroup_id: Some(0),
+                            ..
+                        },
                     ..
                 },
                 ..
@@ -666,7 +670,20 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
                 let Some(item) = maybe_item else { break; };
                 match item.frame {
                     MediaFrame::Video { .. } => got_video = true,
-                    MediaFrame::Audio { .. } => got_audio = true,
+                    MediaFrame::Audio { payload, .. } => {
+                        // The initial Fill can also have no subgroup. Wait for
+                        // an Opus packet actually sent as an OBJECT_DATAGRAM.
+                        got_audio |= pub_tap.snapshot().iter().any(|(_, event)| matches!(
+                            event,
+                            TapEvent::TransportUnit {
+                                direction: TapDir::Tx,
+                                kind: TapTransportKind::MoqObject {
+                                    delivery: TapMoqDelivery::Datagram { .. }, ..
+                                },
+                                payload: bytes, ..
+                            } if *bytes == payload
+                        ));
+                    }
                     _ => {}
                 }
             }
@@ -704,7 +721,7 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
         .unwrap()
         .unwrap();
 
-    // Verify publisher emitted PUBLISH_NAMESPACE + OBJECT_DATAGRAM (`subgroup_id: None`)
+    // Verify publisher emitted PUBLISH_NAMESPACE.
     let pub_events = pub_tap.snapshot();
     assert!(pub_events.iter().any(|(_, e)| matches!(
         e,
@@ -713,17 +730,6 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
             msg_kind: "PUBLISH_NAMESPACE",
             ..
         })
-    )));
-    assert!(pub_events.iter().any(|(_, e)| matches!(
-        e,
-        TapEvent::TransportUnit {
-            direction: TapDir::Tx,
-            kind: TapTransportKind::MoqObject {
-                subgroup_id: None,
-                ..
-            },
-            ..
-        }
     )));
 
     // Verify subscriber transmitted REQUEST_UPDATE on RequestKeyFrame
@@ -855,7 +861,7 @@ fn assert_latest_group_wire(
             .any(|(_, event)| matches!(event, TapEvent::TransportUnit {
         direction: TapDir::Rx,
         kind: TapTransportKind::MoqObject {
-            request_id, track_alias: None, group_id, object_id, ..
+            request_id, delivery: TapMoqDelivery::Fetch { .. }, group_id, object_id, ..
         }, payload, ..
     } if *request_id == fetch.request_id.0 && *group_id == end.group.0 && *object_id == end.object.0
         && payload.is_empty() == (name == "catalog")))

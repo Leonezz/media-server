@@ -388,7 +388,7 @@ async fn queued_publisher_uses_independent_request_streams_and_typed_track_prope
     assert!(tap.iter().any(|(_, event)| matches!(event,
         TapEvent::TransportUnit {
             direction: TapDir::Tx,
-            kind: TapTransportKind::MoqObject { request_id: 0, track_alias: Some(_), .. },
+            kind: TapTransportKind::MoqObject { request_id: 0, delivery: TapMoqDelivery::Subgroup { subgroup_id: 0, .. }, .. },
             payload, ..
         } if payload.is_empty()
     )));
@@ -519,7 +519,11 @@ async fn track_status_and_update_use_one_snapshot_for_pause_fill_and_new_group()
                 kind:
                     TapTransportKind::MoqObject {
                         request_id: 7,
-                        track_alias: None,
+                        delivery:
+                            TapMoqDelivery::Fill {
+                                subscription_id: 3,
+                                subgroup_id: Some(0),
+                            },
                         group_id,
                         ..
                     },
@@ -715,6 +719,17 @@ async fn datagram_audio_has_no_subgroup_in_fetch_fill_or_wiretap() {
     );
     link.exchange();
     assert!(link.peer.datagrams().recv().is_some());
+    let subscription_id = request.request_id.0;
+    assert!(link.client.tap().snapshot().iter().any(|(_, event)| matches!(
+        event,
+        TapEvent::TransportUnit {
+            direction: TapDir::Tx,
+            kind: TapTransportKind::MoqObject {
+                request_id, delivery: TapMoqDelivery::Datagram { track_alias }, ..
+            },
+            payload: bytes, ..
+        } if *request_id == subscription_id && *track_alias == request.track_alias.0 && *bytes == payload
+    )));
 
     let fetch = link.peer.streams().open(Dir::Bi).unwrap();
     for (stream, request) in [
@@ -736,11 +751,21 @@ async fn datagram_audio_has_no_subgroup_in_fetch_fill_or_wiretap() {
             }),
         ),
     ] {
-        let id = if stream == fetch {
-            RequestId::SERVER_INITIAL
+        let (id, expected) = if stream == fetch {
+            (
+                RequestId::SERVER_INITIAL,
+                TapMoqDelivery::Fetch { subgroup_id: None },
+            )
         } else {
-            RequestId(3)
+            (
+                RequestId(3),
+                TapMoqDelivery::Fill {
+                    subscription_id,
+                    subgroup_id: None,
+                },
+            )
         };
+        assert_ne!(id.0, subscription_id);
         link.write(stream, request.encode_to_bytes().unwrap());
         link.exchange();
         assert!(matches!(
@@ -760,11 +785,11 @@ async fn datagram_audio_has_no_subgroup_in_fetch_fill_or_wiretap() {
             TapEvent::TransportUnit {
                 direction: TapDir::Tx,
                 kind: TapTransportKind::MoqObject {
-                    request_id, track_alias: None, subgroup_id: None, ..
+                    request_id, delivery, ..
                 },
                 payload: bytes,
                 ..
-            } if *request_id == id.0 && *bytes == payload))
+            } if *request_id == id.0 && *delivery == expected && *bytes == payload))
         );
     }
     assert_eq!(link.client.frames_published(), 1);

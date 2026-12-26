@@ -22,7 +22,8 @@ use client_utils::{
     sink::SequencedMediaFrame,
     tap::{
         HttpBodyKind, ManifestKind, TapBoxPosition, TapDir, TapEvent, TapHandshakeEvent,
-        TapQosEvent, TapSampleSource, TapSignalingEvent, TapTransportKind, TapUnitId,
+        TapMoqDelivery, TapQosEvent, TapSampleSource, TapSignalingEvent, TapTransportKind,
+        TapUnitId,
     },
 };
 use flv_formats::{file, header::FLVHeader, tag::flv_tag_header::FLVTagType};
@@ -1110,17 +1111,29 @@ impl LiveSessionAccumulator {
                     ),
                     TapTransportKind::MoqObject {
                         request_id,
-                        track_alias,
+                        delivery,
                         group_id,
-                        subgroup_id,
                         object_id,
                         status,
                         loc_header,
                     } => {
-                        let route = track_alias
-                            .map_or_else(|| "FETCH".to_owned(), |a| format!("alias={a}"));
-                        let mode = subgroup_id
-                            .map_or_else(|| "datagram".to_owned(), |s| format!("subgroup={s}"));
+                        let route = match delivery {
+                            TapMoqDelivery::Subgroup { track_alias, .. }
+                            | TapMoqDelivery::Datagram { track_alias } => {
+                                format!("alias={track_alias}")
+                            }
+                            TapMoqDelivery::Fetch { .. } => "FETCH".to_owned(),
+                            TapMoqDelivery::Fill {
+                                subscription_id, ..
+                            } => format!("Fill subscription={subscription_id}"),
+                        };
+                        let mode = match delivery {
+                            TapMoqDelivery::Datagram { .. } => "datagram".to_owned(),
+                            _ => delivery.subgroup_id().map_or_else(
+                                || "subgroup=none".to_owned(),
+                                |id| format!("subgroup={id}"),
+                            ),
+                        };
                         let summary = format!(
                             "MOQT request={request_id} {route} group={group_id} {mode} object={object_id} status={status}"
                         );

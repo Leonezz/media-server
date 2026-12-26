@@ -1280,7 +1280,15 @@ async fn history_range_indicators_retain_the_raw_suffix_and_report_the_first_los
             kind: FetchRangeKind::TimedOut,
             end: loc(2),
         },
-        video_record(0, 3, make_synthetic_vp8_keyframe()),
+        // A datagram-origin object is still carried here by standalone FETCH.
+        FetchObjectRecord::Object {
+            group_id: GroupId(0),
+            subgroup_id: None,
+            object_id: ObjectId(3),
+            publisher_priority: Default::default(),
+            properties: vec![LocProperty::Timestamp(99_000)],
+            payload: make_synthetic_vp8_keyframe(),
+        },
         FetchObjectRecord::EndOfGroup,
     ];
     link.write(stream, fetch_records(&records));
@@ -1294,6 +1302,38 @@ async fn history_range_indicators_retain_the_raw_suffix_and_report_the_first_los
     for (actual, expected) in batch.objects.iter().zip(&records) {
         assert_eq!(&actual.record, expected);
     }
+    let tapped: Vec<_> = link
+        .client
+        .tap()
+        .snapshot()
+        .into_iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::TransportUnit {
+                direction: TapDir::Rx,
+                kind:
+                    TapTransportKind::MoqObject {
+                        request_id,
+                        object_id,
+                        delivery,
+                        ..
+                    },
+                ..
+            } if request_id == req.request_id.0 => Some((object_id, delivery)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tapped,
+        [
+            (
+                0,
+                TapMoqDelivery::Fetch {
+                    subgroup_id: Some(0)
+                }
+            ),
+            (3, TapMoqDelivery::Fetch { subgroup_id: None }),
+        ]
+    );
     assert_eq!(
         batch
             .frame_prefix
@@ -1725,14 +1765,15 @@ async fn initial_fill_splices_at_one_snapshot_across_both_reply_and_fin_orders()
         let tap = link.client.tap().snapshot();
         assert!(tap.iter().any(|(_, event)| matches!(event, TapEvent::TransportUnit {
             direction: TapDir::Rx, kind: TapTransportKind::MoqObject {
-                request_id, track_alias: None, group_id: 0, object_id: 0, subgroup_id: Some(0), loc_header, ..
+                request_id, delivery: TapMoqDelivery::Fill { subscription_id, subgroup_id: Some(0) },
+                group_id: 0, object_id: 0, loc_header, ..
             }, payload, ..
-        } if *request_id == id.0 && payload == &make_synthetic_vp8_keyframe() && !loc_header.is_empty())));
+        } if *request_id == id.0 && *subscription_id == id.0 && payload == &make_synthetic_vp8_keyframe() && !loc_header.is_empty())));
         assert!(
             tap.iter()
                 .any(|(_, event)| matches!(event, TapEvent::TransportUnit {
             direction: TapDir::Rx, kind: TapTransportKind::MoqObject {
-                request_id, track_alias: Some(2), group_id: 1, ..
+                request_id, delivery: TapMoqDelivery::Subgroup { track_alias: 2, subgroup_id: 0 }, group_id: 1, ..
             }, ..
         } if *request_id == id.0))
         );
@@ -1805,8 +1846,11 @@ async fn wiretap_keeps_nonminimal_property_bytes_for_both_subgroups_and_fills() 
         }),
     );
     let fill = link.open_fill(id);
-    // Explicit FETCH Group ID 1, Object ID 0 and publisher priority 3.
-    send(&mut link, fill, &[0x3c, 1, 0, 3]);
+    // Explicit FETCH Group ID 1, Object ID 0 and priority 3. The datagram
+    // flag removes the subgroup ID without changing the delivery to DATAGRAM.
+    send(&mut link, fill, &[0x7c, 1, 0, 3]);
+    let subscription_id = link.client.video_subscribe_request_id().unwrap().0;
+    assert_ne!(id.0, subscription_id);
     let observed: Vec<_> = link
         .client
         .tap()
@@ -1818,24 +1862,77 @@ async fn wiretap_keeps_nonminimal_property_bytes_for_both_subgroups_and_fills() 
                 kind:
                     TapTransportKind::MoqObject {
                         request_id,
-                        track_alias,
+                        delivery,
                         loc_header,
                         ..
                     },
                 payload: data,
                 ..
-            } if data == payload => Some((request_id, track_alias, loc_header)),
+            } if data == payload => Some((request_id, delivery, loc_header)),
             _ => None,
         })
         .collect();
     assert_eq!(
         observed,
         [
-            (2, Some(2), Bytes::from_static(BODY)),
-            (id.0, None, Bytes::from_static(BODY))
+            (
+                subscription_id,
+                TapMoqDelivery::Subgroup {
+                    track_alias: 2,
+                    subgroup_id: 0
+                },
+                Bytes::from_static(BODY)
+            ),
+            (
+                id.0,
+                TapMoqDelivery::Fill {
+                    subscription_id,
+                    subgroup_id: None
+                },
+                Bytes::from_static(BODY)
+            )
         ]
     );
     assert!(link.client.protocol_failure().is_none());
+}
+
+#[tokio::test]
+async fn wiretap_marks_live_datagrams_with_their_wire_alias() {
+    use moq_formats::transport::data_streams::ObjectDatagram;
+
+    let mut link = QuicLink::subscribed_video().await;
+    let id = link.client.video_subscribe_request_id().unwrap();
+    let datagram = ObjectDatagram {
+        track_alias: TrackAlias(2),
+        group_id: GroupId(0),
+        object_id: Some(ObjectId(0)),
+        publisher_priority: Some(PublisherPriority(3)),
+        end_of_group: false,
+        properties: vec![LocProperty::Timestamp(0)],
+        status: ObjectStatus::Normal,
+        payload: make_synthetic_vp8_keyframe(),
+    };
+    link.peer
+        .datagrams()
+        .send(datagram.encode_to_bytes().unwrap(), true)
+        .unwrap();
+    link.exchange();
+    assert!(
+        link.client
+            .tap()
+            .snapshot()
+            .iter()
+            .any(|(_, event)| matches!(
+                event,
+                TapEvent::TransportUnit {
+                    direction: TapDir::Rx,
+                    kind: TapTransportKind::MoqObject {
+                        request_id, delivery: TapMoqDelivery::Datagram { track_alias: 2 }, ..
+                    },
+                    payload, ..
+                } if *request_id == id.0 && *payload == datagram.payload
+            ))
+    );
 }
 
 #[tokio::test]
@@ -2060,8 +2157,10 @@ async fn catalog_fill_is_projected_and_namespace_scoped_credentials_never_follow
         events
             .iter()
             .any(|(_, e)| matches!(e, TapEvent::TransportUnit {
-        kind: TapTransportKind::MoqObject { request_id, track_alias: None, .. }, payload, ..
-    } if *request_id == id.0 && payload.is_empty()))
+        kind: TapTransportKind::MoqObject {
+            request_id, delivery: TapMoqDelivery::Fill { subscription_id, subgroup_id: Some(0) }, ..
+        }, payload, ..
+    } if *request_id == id.0 && *subscription_id == id.0 && payload.is_empty()))
     );
     assert!(events.iter().any(|(_, e)| matches!(e, TapEvent::Signaling(
         TapSignalingEvent::MsfCatalog { direction: TapDir::Rx, raw_json, .. }

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use client_utils::tap::{TapUnitId, WireTap};
+use client_utils::tap::{TapMoqDelivery, TapUnitId, WireTap};
 use moq_adapter::egress::SubscriptionRange;
 use moq_formats::{
     loc::LocProperty,
@@ -495,16 +495,23 @@ impl<T: WireTap> MoqClientEngine<T> {
                 .saturating_add(payload.len())
                 .saturating_add(raw_properties.len())
                 .saturating_add(size_of_val(properties.as_slice()));
+            let subgroup_id = subgroup_id.map(|s| s.0);
+            let delivery = match request.kind {
+                ReadKind::History => TapMoqDelivery::Fetch { subgroup_id },
+                ReadKind::Fill { subscription } => TapMoqDelivery::Fill {
+                    subscription_id: subscription.0,
+                    subgroup_id,
+                },
+            };
             self.tap_received(
                 now,
                 &track,
                 id,
-                None,
+                delivery,
                 Location {
                     group: *group_id,
                     object: *object_id,
                 },
-                *subgroup_id,
                 ObjectStatus::Normal,
                 raw_properties,
                 payload,

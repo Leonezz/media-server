@@ -266,6 +266,8 @@ impl<T: WireTap> MoqClientEngine<T> {
                 id,
                 Transmission::Fill {
                     owner: sub.track_alias,
+                    subscription: sub.request_id,
+                    subgroup: window.subgroup_id(),
                 },
                 order,
                 window.objects(),
@@ -317,7 +319,9 @@ impl<T: WireTap> MoqClientEngine<T> {
             self.record_read(
                 now,
                 id,
-                Transmission::Fetch,
+                Transmission::Fetch {
+                    subgroup: window.subgroup_id(),
+                },
                 req.group_order(),
                 window.objects(),
             );
