@@ -1144,7 +1144,7 @@ async fn slow_subscriber_eviction_and_normal_disconnect_emit_distinct_events() {
         .await
         .unwrap();
 
-    let events_for = |kind: &str, sub_id: crate::events::SubscriptionId| {
+    let events_for = |kind: &str, sub_id: stream_types::SubscriptionId| {
         let id = sub_id.to_string();
         hub.read_events(&EventQuery::default())
             .events

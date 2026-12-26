@@ -14,10 +14,8 @@ use tokio_util::sync::CancellationToken;
 use observability::ObservabilityHub;
 use server_utils::auth::{AuthProtocol, AuthorizedRequest, PlayIntent};
 use server_utils::playback::{Playback, SourceLease};
-use stream_center::{
-    errors::StreamCenterError, events::PublicationKey, stream_center::StreamCenterHandle,
-};
-use stream_types::StreamIdentifier;
+use stream_center::{errors::StreamCenterError, stream_center::StreamCenterHandle};
+use stream_types::{PublicationKey, StreamIdentifier};
 use yams_diagnostics::{ContextError, frame, log_failure, log_task_exit, reason};
 
 use super::{
@@ -668,7 +666,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stalled_center_worker_subscribe_timeout_logs_once_without_duplicate_response_log() {
         use axum::response::IntoResponse;
-        use stream_center::{events::PublicationId, stream_center::StreamCenter};
+        use stream_center::stream_center::StreamCenter;
+        use stream_types::PublicationId;
         use yams_diagnostics::find_source;
 
         let _center = StreamCenter::new();

@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, net::SocketAddr, num::NonZeroUsize};
 use thiserror::Error;
 
+mod identity;
+pub use identity::{PublicationId, PublicationKey, SubscriptionId, TrackRevision, TrackState};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum InvalidStreamValue {
     #[error("invalid stream path segment")]

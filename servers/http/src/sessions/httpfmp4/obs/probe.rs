@@ -2,11 +2,8 @@ use std::{sync::atomic::Ordering, time::Instant};
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::{ObservabilityHub, VideoProgress};
-use stream_center::{
-    events::{PublicationKey, SubscriptionId},
-    gop::MediaFrame,
-};
-use stream_types::StreamIdentifier;
+use stream_center::gop::MediaFrame;
+use stream_types::{PublicationKey, StreamIdentifier, SubscriptionId};
 
 use crate::sessions::SessionGuard;
 

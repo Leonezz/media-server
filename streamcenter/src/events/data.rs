@@ -10,7 +10,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::bytes::Bytes;
 
-use super::SubscriptionId;
+use stream_types::SubscriptionId;
 
 pub const MAX_DATA_MESSAGE_BYTES: usize = 16 * 1024;
 pub const MAX_DATA_LABEL_BYTES: usize = 256;
@@ -248,8 +248,8 @@ mod tests {
     #[test]
     fn sidecar_enforces_size_rate_and_slow_subscriber_policies() {
         let hub = DataChannelHub::new();
-        let id_drop = SubscriptionId::new();
-        let id_close = SubscriptionId::new();
+        let id_drop = SubscriptionId::from(uuid::Uuid::now_v7());
+        let id_close = SubscriptionId::from(uuid::Uuid::now_v7());
         let mut rx_drop = hub.subscribe(id_drop, SlowDataSubscriberPolicy::DropNewest);
         let rx_close = hub.subscribe(id_close, SlowDataSubscriberPolicy::CloseSubscription);
         let now = Instant::now();
@@ -299,7 +299,7 @@ mod tests {
     #[test]
     fn sidecar_caps_label_protocol_and_charges_them_to_byte_budgets() {
         let hub = DataChannelHub::new();
-        let id = SubscriptionId::new();
+        let id = SubscriptionId::from(uuid::Uuid::now_v7());
         let _rx = hub.subscribe(id, SlowDataSubscriberPolicy::DropNewest);
         let now = Instant::now();
 

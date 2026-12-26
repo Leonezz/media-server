@@ -1,0 +1,13 @@
+[package]
+name = "media-events"
+description = "Typed media lifecycle facts shared by producers and consumers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+codec-identity = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+stream-types = { workspace = true }
+uuid = { workspace = true }

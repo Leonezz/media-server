@@ -2,7 +2,8 @@ use std::{sync::atomic::Ordering, time::Instant};
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::{ObservabilityHub, VideoProgress};
-use stream_center::{events::SubscriptionId, gop::MediaFrame};
+use stream_center::gop::MediaFrame;
+use stream_types::SubscriptionId;
 
 use crate::sessions::SessionGuard;
 
@@ -33,7 +34,7 @@ impl HttpFlvSessionObs {
 
     pub fn on_connected(
         &self,
-        publication: &stream_center::events::PublicationKey,
+        publication: &stream_types::PublicationKey,
         subscribe_id: SubscriptionId,
         has_video: bool,
         has_audio: bool,

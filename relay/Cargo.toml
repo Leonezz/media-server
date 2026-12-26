@@ -16,7 +16,7 @@ tokio = { workspace = true, features = ["macros", "sync", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 
 client-utils = { workspace = true, features = ["media-sink"] }
@@ -26,6 +26,7 @@ hls-client = { workspace = true }
 httpflv-client = { workspace = true }
 httpfmp4-client = { workspace = true }
 media-core = { workspace = true }
+media-events = { workspace = true }
 moq-client = { workspace = true }
 moq-formats = { workspace = true }
 moq-proto = { workspace = true }

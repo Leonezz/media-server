@@ -6,11 +6,12 @@ use crate::{
     errors::{StreamCenterError, StreamCenterResult},
     events::{
         Registration, ResourceOwner, StreamDescription, SubscribeCondition, SubscribeRequest,
-        Subscription, SubscriptionId, TrackState,
+        Subscription,
     },
     stream_center::{CleanupTicket, Dispatch},
 };
 use std::sync::{Arc, Weak};
+use stream_types::{SubscriptionId, TrackState};
 
 impl StreamSource {
     pub(super) fn describe(
@@ -111,7 +112,7 @@ impl StreamSource {
             &self.media,
             now,
         )?;
-        let id = SubscriptionId::new();
+        let id = SubscriptionId::from(uuid::Uuid::now_v7());
         let registration = Registration {
             key,
             id,

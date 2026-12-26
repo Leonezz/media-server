@@ -2,7 +2,10 @@ use std::{
     sync::Weak,
     task::{Context, Poll},
 };
-use stream_types::{EndpointInfo, PlaybackOptions, PublicAttributes, StreamIdentifier};
+use stream_types::{
+    EndpointInfo, PlaybackOptions, PublicAttributes, PublicationId, PublicationKey,
+    StreamIdentifier, SubscriptionId, TrackState,
+};
 
 use super::{
     DataChannelHub, IngressSender, NegotiationSnapshot, PublishDataError, ResourceLifetime,
@@ -24,8 +27,8 @@ use crate::{
 };
 
 use super::{
-    AppliedTracks, LayerSelectionResult, PrimaryCodecs, PublicationId, PublicationKey,
-    StreamTrackIds, SubscribeCondition, SubscriptionId, TrackSnapshot, TrackState,
+    AppliedTracks, LayerSelectionResult, PrimaryCodecs, StreamTrackIds, SubscribeCondition,
+    TrackSnapshot,
 };
 
 type Center = Weak<Dispatch>;
@@ -625,7 +628,7 @@ mod tests {
         // Simulate data_rx closure (as happens under SlowDataSubscriberPolicy::CloseSubscription).
         let hub = DataChannelHub::new();
         let closed_rx = hub.subscribe(
-            SubscriptionId::new(),
+            SubscriptionId::from(uuid::Uuid::now_v7()),
             SlowDataSubscriberPolicy::CloseSubscription,
         );
         hub.close();

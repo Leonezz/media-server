@@ -3,8 +3,8 @@
 use std::{collections::BTreeMap, sync::OnceLock};
 
 use observability::{EventLevel, NodeGuard, ObservabilityHub};
-use stream_center::events::{PublicationKey, Subscription};
-use stream_types::{PlaybackOptions, TrackSelection};
+use stream_center::events::Subscription;
+use stream_types::{PlaybackOptions, PublicationKey, TrackSelection};
 
 use super::{
     super::{CmafCursor, CmafPackagerHandle, handle::PackagerExit, window::WindowUpdate},
