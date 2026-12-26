@@ -90,7 +90,8 @@ fn validate_ws_request_target(url: &Url) -> ClientUtilsResult<String> {
     Ok(target)
 }
 
-fn format_host_header(url: &Url, host: &str) -> ClientUtilsResult<String> {
+fn format_host_header(url: &Url) -> ClientUtilsResult<String> {
+    let host = &url[url::Position::BeforeHost..url::Position::AfterHost];
     let host_hdr = match url.port() {
         Some(p) => format!("{host}:{p}"),
         None => host.to_owned(),
@@ -211,11 +212,32 @@ impl WsClientConnection {
         tap: &mut T,
         control_rx: &mut Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> ClientUtilsResult<Self> {
-        let host = url
-            .host_str()
+        let secure = match url.scheme() {
+            "wss" => true,
+            "ws" => false,
+            _ => return Err(ClientUtilsError::InvalidUrl("expected ws or wss".into())),
+        };
+        if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+            return Err(ClientUtilsError::InvalidUrl(
+                "invalid WebSocket authority or fragment".into(),
+            ));
+        }
+        if !secure
+            && (http_cfg.auth.is_some()
+                || extra_headers.iter().any(|(name, _)| {
+                    ["authorization", "proxy-authorization", "cookie"]
+                        .iter()
+                        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+                }))
+        {
+            return Err(ClientUtilsError::InvalidUrl(
+                "WebSocket credentials require wss".into(),
+            ));
+        }
+        let host = crate::dial::url_dial_host(url)
             .ok_or_else(|| ClientUtilsError::InvalidUrl("missing host".into()))?;
         let target = validate_ws_request_target(url)?;
-        let host_hdr = format_host_header(url, host)?;
+        let host_hdr = format_host_header(url)?;
 
         let mut seen = HashSet::new();
         let mut auth_header: Option<String> = None;
@@ -253,10 +275,8 @@ impl WsClientConnection {
         let ws_key = STANDARD.encode(key_raw);
         let expected_accept = compute_websocket_accept(&ws_key)?;
 
-        let tls = (url.scheme() == "wss").then_some(&http_cfg.tls);
-        let port = url
-            .port()
-            .unwrap_or(if url.scheme() == "wss" { 443 } else { 80 });
+        let tls = secure.then_some(&http_cfg.tls);
+        let port = url.port().unwrap_or(if secure { 443 } else { 80 });
         let dialer = Dialer::new(http_cfg.connect_timeout, tls);
         let connected = session
             .setup(control_rx, dialer.connect(host, port, tap))
@@ -433,6 +453,54 @@ async fn write_all_stream(stream: &mut TransportStream, data: &[u8]) -> ClientUt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv6_socket_and_host_header_use_correct_syntax() {
+        let url = Url::parse("wss://[2001:db8::1]:8443/live").unwrap();
+        assert_eq!(crate::dial::url_dial_host(&url), Some("2001:db8::1"));
+        assert_eq!(format_host_header(&url).unwrap(), "[2001:db8::1]:8443");
+    }
+
+    #[tokio::test]
+    async fn plaintext_credentials_are_rejected_before_dial() {
+        let url = Url::parse("ws://[::1]:1/live").unwrap();
+        for (auth, headers) in [
+            (
+                Some(ClientAuth::UsernamePassword {
+                    username: "user".into(),
+                    password: "pwd".into(),
+                }),
+                vec![],
+            ),
+            (
+                Some(ClientAuth::Bearer {
+                    token: "token".into(),
+                }),
+                vec![],
+            ),
+            (
+                None,
+                vec![("AuThOrIzAtIoN".to_owned(), "Basic value".to_owned())],
+            ),
+            (None, vec![("Cookie".to_owned(), "id=value".to_owned())]),
+        ] {
+            let config = HttpClientConfig {
+                auth,
+                ..Default::default()
+            };
+            let result = WsClientConnection::connect(
+                &url,
+                &config,
+                &SessionOptions::default(),
+                Duration::from_secs(1),
+                &headers,
+                &mut crate::tap::NoopTap,
+                &mut None,
+            )
+            .await;
+            assert!(matches!(result, Err(ClientUtilsError::InvalidUrl(_))));
+        }
+    }
 
     #[test]
     fn handshake_header_and_upgrade_validation_rejects_crlf_duplicates_and_missing_tokens() {

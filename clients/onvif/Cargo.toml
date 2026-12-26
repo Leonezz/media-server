@@ -26,4 +26,5 @@ uuid = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
 yams-diagnostics = { workspace = true, features = ["test-support"] }

@@ -81,8 +81,7 @@ impl RtmpTargetUrl {
                 "userinfo and fragments are not supported",
             ));
         }
-        let host = url
-            .host_str()
+        let host = client_utils::dial::url_dial_host(url)
             .ok_or(RtmpClientError::InvalidUrl("URL missing host"))?
             .to_owned();
         let default_port = if is_tls {
@@ -106,11 +105,7 @@ impl RtmpTargetUrl {
         }
 
         let scheme = url.scheme();
-        let host_authority = if url.port().is_some() || port != default_port {
-            format!("{host}:{port}")
-        } else {
-            host.clone()
-        };
+        let host_authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
         let tc_url = format!("{scheme}://{host_authority}/{app}");
 
         Ok(Self {
@@ -145,6 +140,18 @@ impl RtmpTargetUrl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv6_dial_host_and_tc_url_have_distinct_authorities() {
+        for (raw, expected) in [
+            ("rtmp://[::1]/live/feed", "rtmp://[::1]/live"),
+            ("rtmps://[::1]:1443/live/feed", "rtmps://[::1]:1443/live"),
+        ] {
+            let target = RtmpTargetUrl::parse(raw).unwrap();
+            assert_eq!(target.host, "::1");
+            assert_eq!(target.tc_url, expected);
+        }
+    }
 
     #[test]
     fn parses_targets_without_copying_query_into_tc_url_or_diagnostics() {

@@ -16,6 +16,15 @@ pub use server::{
     MAX_REGISTERED_DEVICES, OutboundSipMessage, RegisteredDevice,
 };
 
+/// URI host and Via sent-by use a bracketed IPv6 literal. SDP carries the bare address.
+fn sip_host(host: &str) -> std::borrow::Cow<'_, str> {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]").into()
+    } else {
+        host.into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -66,6 +75,7 @@ mod tests {
                 password: "secret123".to_owned(),
                 server_id: srv_id,
                 server_domain: "3402000000".to_owned(),
+                expected_media_ip: "127.0.0.1".parse().unwrap(),
                 local_host: "127.0.0.1".to_owned(),
                 local_port: 5061,
                 transport: "UDP".to_owned(),
@@ -327,6 +337,7 @@ mod tests {
             password: String::new(),
             server_id: srv_id,
             server_domain: "3402000000".to_owned(),
+            expected_media_ip: "127.0.0.1".parse().unwrap(),
             local_host: "127.0.0.1".to_owned(),
             local_port: 5061,
             transport: "UDP".to_owned(),
@@ -413,12 +424,26 @@ mod tests {
         assert!(srv.dialog(&dlg.call_id).is_some());
 
         // Verify TcpActive device requests BindPassiveListener and completes with passive port.
-        let dev_evs = dev.handle_message(inv.message).unwrap();
+        let dev_evs = dev.handle_message(inv.message.clone()).unwrap();
         assert!(matches!(
             dev_evs[0],
             Gb28181DeviceEvent::BindPassiveListener { .. }
         ));
+        assert!(dev.handle_message(inv.message.clone()).unwrap().is_empty());
+        assert!(dev.complete_passive_invite("stale", 41_235).is_err());
         let ok_msg = dev.complete_passive_invite(&dlg.call_id, 41_234).unwrap();
+        let mut next = inv.message.clone();
+        next.headers
+            .iter_mut()
+            .find(|h| h.name == "Call-ID")
+            .unwrap()
+            .value = "different-call".to_owned();
+        assert!(matches!(dev.handle_message(next).unwrap().as_slice(),
+            [Gb28181DeviceEvent::Send(msg)] if matches!(msg.start_line, sip_formats::SipStartLine::Response {status_code:486,..})));
+        assert!(
+            matches!(dev.handle_message(inv.message).unwrap().as_slice(),
+            [Gb28181DeviceEvent::Send(msg)] if msg.body == ok_msg.body)
+        );
         assert!(ok_msg.body.contains("a=setup:passive"));
         assert!(ok_msg.body.contains("m=video 41234 TCP/RTP/AVP 96"));
 
@@ -439,6 +464,7 @@ mod tests {
                 password: "wrong".to_owned(),
                 server_id: srv_id.clone(),
                 server_domain: "3402000000".to_owned(),
+                expected_media_ip: "127.0.0.1".parse().unwrap(),
                 local_host: "127.0.0.1".to_owned(),
                 local_port: 5061,
                 transport: "UDP".to_owned(),
@@ -651,6 +677,7 @@ mod tests {
             password: "TOP_SECRET_PASSWORD_XYZ".to_owned(),
             server_id: srv_id,
             server_domain: "3402000000".to_owned(),
+            expected_media_ip: "127.0.0.1".parse().unwrap(),
             local_host: "127.0.0.1".to_owned(),
             local_port: 5061,
             transport: "UDP".to_owned(),
@@ -691,6 +718,7 @@ mod tests {
             password: "pw".to_owned(),
             server_id: srv_id.clone(),
             server_domain: "3402000000".to_owned(),
+            expected_media_ip: "127.0.0.1".parse().unwrap(),
             local_host: "127.0.0.1".to_owned(),
             local_port: 5061,
             transport: "UDP".to_owned(),
@@ -787,7 +815,20 @@ mod tests {
         .with_header("Call-ID", "active-call-1")
         .with_header("CSeq", "1 INVITE")
         .with_body("Application/SDP", sdp.try_to_wire_string().unwrap());
+        let mut wrong_host = invite.clone();
+        wrong_host.body = wrong_host.body.replace("127.0.0.1", "192.0.2.7");
+        let rejected = dev.handle_message(wrong_host).unwrap();
+        assert!(
+            matches!(rejected.as_slice(), [Gb28181DeviceEvent::Send(msg)]
+            if matches!(msg.start_line, SipStartLine::Response { status_code: 488, .. }))
+        );
         dev.handle_message(invite).unwrap();
+        let stale_ack = SipMessage::request(
+            SipMethod::Ack,
+            SipUri::parse("sip:34020000001320000001@127.0.0.1:5061").unwrap(),
+        )
+        .with_header("Call-ID", "previous-call");
+        assert!(dev.handle_message(stale_ack).unwrap().is_empty());
 
         let bad_bye = SipMessage::request(
             SipMethod::Bye,

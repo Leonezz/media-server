@@ -78,10 +78,13 @@ impl RistTargetUrl {
         if url.scheme() != "rist" {
             return Err(RistProtoError::InvalidUrl("scheme must be rist://"));
         }
-        let host = url
-            .host_str()
+        let host = match url
+            .host()
             .ok_or(RistProtoError::InvalidUrl("missing host"))?
-            .to_owned();
+        {
+            url::Host::Ipv6(address) => address.to_string(),
+            other => other.to_string(),
+        };
         let port = url
             .port()
             .ok_or(RistProtoError::InvalidUrl("missing port"))?;

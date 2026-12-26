@@ -65,6 +65,16 @@ impl Gb28181ServerConfig {
                 "keepalive_timeout and nonce_ttl must be positive",
             ));
         }
+        if let Some(ip) = self.announced_media_ip
+            && (ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_ipv4() != self.address.is_ipv4()
+                || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()))
+        {
+            return Err(Gb28181ServerError::InvalidConfig(
+                "announced_media_ip must be a unicast address in the listener address family",
+            ));
+        }
         if self.address.is_unspecified() && self.announced_media_ip.is_none() {
             return Err(Gb28181ServerError::InvalidConfig(
                 "announced_media_ip must be explicitly set when binding an unspecified address",
@@ -112,6 +122,10 @@ mod tests {
         };
         assert!(cfg.validate().is_err());
 
+        for ip in ["0.0.0.0", "224.0.0.5", "255.255.255.255", "::1"] {
+            cfg.announced_media_ip = Some(ip.parse().unwrap());
+            assert!(cfg.validate().is_err(), "{ip}");
+        }
         cfg.announced_media_ip = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)));
         assert!(cfg.validate().is_ok());
         assert_eq!(

@@ -322,21 +322,7 @@ impl Gb28181ServerEngine {
 
         if expires_secs == 0 {
             self.devices.remove(&device_id);
-            let stale_calls: Vec<String> = self
-                .dialogs
-                .iter()
-                .filter(|(_, d)| d.device_id == device_id)
-                .map(|(cid, _)| cid.clone())
-                .collect();
-            for cid in stale_calls {
-                if let Some(dlg) = self.dialogs.remove(&cid) {
-                    events.push(Gb28181ServerEvent::MediaDialogClosed {
-                        call_id: dlg.call_id,
-                        device_id: dlg.device_id,
-                        channel_id: dlg.channel_id,
-                    });
-                }
-            }
+            self.close_device_dialogs(&device_id, &mut events);
             events.push(Gb28181ServerEvent::DeviceUnregistered { device_id });
             return Ok(events);
         }
@@ -345,6 +331,11 @@ impl Gb28181ServerEngine {
             return Err(SipProtoError::DeviceLimitReached {
                 limit: MAX_REGISTERED_DEVICES,
             });
+        }
+        if self.devices.get(&device_id).is_some_and(|old| {
+            old.contact_addr != peer || !old.transport.eq_ignore_ascii_case(transport)
+        }) {
+            self.close_device_dialogs(&device_id, &mut events);
         }
         // Always bind to observed transport socket address for NAT safety.
         self.devices.insert(
@@ -366,6 +357,45 @@ impl Gb28181ServerEngine {
             transport: transport.to_ascii_uppercase(),
         });
         Ok(events)
+    }
+
+    fn close_device_dialogs(
+        &mut self,
+        device_id: &GbDeviceId,
+        events: &mut Vec<Gb28181ServerEvent>,
+    ) {
+        let stale_calls: Vec<String> = self
+            .dialogs
+            .iter()
+            .filter(|(_, d)| &d.device_id == device_id)
+            .map(|(cid, _)| cid.clone())
+            .collect();
+        for cid in stale_calls {
+            if let Some(dlg) = self.dialogs.remove(&cid) {
+                events.push(Gb28181ServerEvent::MediaDialogClosed {
+                    call_id: dlg.call_id,
+                    device_id: dlg.device_id,
+                    channel_id: dlg.channel_id,
+                });
+            }
+        }
+    }
+
+    /// Called only for the TCP generation which owns the current route.
+    pub fn disconnect_tcp(&mut self, peer: SocketAddr) -> Vec<Gb28181ServerEvent> {
+        let devices: Vec<_> = self
+            .devices
+            .values()
+            .filter(|d| d.contact_addr == peer && d.transport.eq_ignore_ascii_case("TCP"))
+            .map(|d| d.device_id.clone())
+            .collect();
+        let mut events = Vec::new();
+        for device_id in devices {
+            self.devices.remove(&device_id);
+            self.close_device_dialogs(&device_id, &mut events);
+            events.push(Gb28181ServerEvent::DeviceUnregistered { device_id });
+        }
+        events
     }
 
     fn is_registered_peer(
@@ -611,12 +641,7 @@ impl Gb28181ServerEngine {
         dialog.remote_sdp = Some(remote_sdp.clone());
         dialog.established = true;
 
-        let ack_uri = SipUri::parse(&format!(
-            "sip:{}@{}:{}",
-            dialog.channel_id,
-            dialog.peer_addr.ip(),
-            dialog.peer_addr.port()
-        ))?;
+        let ack_uri = SipUri::parse(&format!("sip:{}@{}", dialog.channel_id, dialog.peer_addr))?;
         let to_hdr = match &dialog.to_tag {
             Some(tag) => format!("<sip:{}@{}>;tag={tag}", dialog.channel_id, self.cfg.domain),
             None => format!("<sip:{}@{}>", dialog.channel_id, self.cfg.domain),
@@ -626,7 +651,10 @@ impl Gb28181ServerEngine {
                 "Via",
                 format!(
                     "SIP/2.0/{} {}:{};branch=z9hG4bK-ack-{}",
-                    dialog.transport, self.cfg.sip_host, self.cfg.sip_port, dialog.invite_cseq
+                    dialog.transport,
+                    crate::sip_host(&self.cfg.sip_host),
+                    self.cfg.sip_port,
+                    dialog.invite_cseq
                 ),
             )
             .with_header(
@@ -688,18 +716,15 @@ impl Gb28181ServerEngine {
             .clone();
         let cseq = self.alloc_cseq();
         let xml = body.to_xml()?;
-        let uri = SipUri::parse(&format!(
-            "sip:{}@{}:{}",
-            device_id,
-            dev.contact_addr.ip(),
-            dev.contact_addr.port()
-        ))?;
+        let uri = SipUri::parse(&format!("sip:{}@{}", device_id, dev.contact_addr))?;
         let msg = SipMessage::request(SipMethod::Message, uri)
             .with_header(
                 "Via",
                 format!(
                     "SIP/2.0/{} {}:{};branch=z9hG4bK-msg-{cseq}",
-                    dev.transport, self.cfg.sip_host, self.cfg.sip_port
+                    dev.transport,
+                    crate::sip_host(&self.cfg.sip_host),
+                    self.cfg.sip_port
                 ),
             )
             .with_header(
@@ -801,18 +826,15 @@ impl Gb28181ServerEngine {
             ssrc.clone(),
             false,
         );
-        let uri = SipUri::parse(&format!(
-            "sip:{}@{}:{}",
-            channel_id,
-            dev.contact_addr.ip(),
-            dev.contact_addr.port()
-        ))?;
+        let uri = SipUri::parse(&format!("sip:{}@{}", channel_id, dev.contact_addr))?;
         let msg = SipMessage::request(SipMethod::Invite, uri)
             .with_header(
                 "Via",
                 format!(
                     "SIP/2.0/{} {}:{};branch=z9hG4bK-inv-{cseq}",
-                    dev.transport, self.cfg.sip_host, self.cfg.sip_port
+                    dev.transport,
+                    crate::sip_host(&self.cfg.sip_host),
+                    self.cfg.sip_port
                 ),
             )
             .with_header(
@@ -833,7 +855,9 @@ impl Gb28181ServerEngine {
                 "Contact",
                 format!(
                     "<sip:{}@{}:{}>",
-                    self.cfg.server_id, self.cfg.sip_host, self.cfg.sip_port
+                    self.cfg.server_id,
+                    crate::sip_host(&self.cfg.sip_host),
+                    self.cfg.sip_port
                 ),
             )
             .with_header("Max-Forwards", "70")
@@ -871,12 +895,7 @@ impl Gb28181ServerEngine {
             .remove(call_id)
             .ok_or(SipProtoError::UnknownDialog)?;
         let cseq = self.alloc_cseq();
-        let uri = SipUri::parse(&format!(
-            "sip:{}@{}:{}",
-            dialog.channel_id,
-            dialog.peer_addr.ip(),
-            dialog.peer_addr.port()
-        ))?;
+        let uri = SipUri::parse(&format!("sip:{}@{}", dialog.channel_id, dialog.peer_addr))?;
         let to_hdr = match &dialog.to_tag {
             Some(tag) => format!("<sip:{}@{}>;tag={tag}", dialog.channel_id, self.cfg.domain),
             None => format!("<sip:{}@{}>", dialog.channel_id, self.cfg.domain),
@@ -886,7 +905,9 @@ impl Gb28181ServerEngine {
                 "Via",
                 format!(
                     "SIP/2.0/{} {}:{};branch=z9hG4bK-bye-{cseq}",
-                    dialog.transport, self.cfg.sip_host, self.cfg.sip_port
+                    dialog.transport,
+                    crate::sip_host(&self.cfg.sip_host),
+                    self.cfg.sip_port
                 ),
             )
             .with_header(
@@ -919,21 +940,7 @@ impl Gb28181ServerEngine {
         let mut events = Vec::new();
         for id in expired {
             self.devices.remove(&id);
-            let stale_calls: Vec<String> = self
-                .dialogs
-                .iter()
-                .filter(|(_, dlg)| dlg.device_id == id)
-                .map(|(cid, _)| cid.clone())
-                .collect();
-            for cid in stale_calls {
-                if let Some(dlg) = self.dialogs.remove(&cid) {
-                    events.push(Gb28181ServerEvent::MediaDialogClosed {
-                        call_id: dlg.call_id,
-                        device_id: dlg.device_id,
-                        channel_id: dlg.channel_id,
-                    });
-                }
-            }
+            self.close_device_dialogs(&id, &mut events);
             events.push(Gb28181ServerEvent::DeviceExpired { device_id: id });
         }
         let timed_out_invites: Vec<String> = self
