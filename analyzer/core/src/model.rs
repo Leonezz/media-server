@@ -334,6 +334,12 @@ pub enum TrackCapabilityReason {
     InvalidDecoderConfig {
         code: String,
     },
+    /// A systems layer declares a stream_type that the adapter cannot demux.
+    UnsupportedElementaryStream {
+        stream_type: u8,
+    },
+    /// No current declaration or verified in-band codec evidence.
+    UnidentifiedElementaryStream,
     SkippedByPlaybackSelection,
     EmptyTrack,
     NoMediaFragmentsYet,
@@ -405,6 +411,10 @@ impl TrackCapabilityReason {
             Self::InvalidDecoderConfig { code } => {
                 format!("Invalid decoder configuration ({code})")
             }
+            Self::UnsupportedElementaryStream { stream_type } => {
+                format!("Unsupported elementary stream type 0x{stream_type:02X}")
+            }
+            Self::UnidentifiedElementaryStream => "Unidentified elementary stream".to_owned(),
             Self::SkippedByPlaybackSelection => "Skipped by playback selection".to_owned(),
             Self::EmptyTrack => "No samples declared".to_owned(),
             Self::NoMediaFragmentsYet => "Init only; no media fragments yet".to_owned(),

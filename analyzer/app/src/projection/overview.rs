@@ -106,6 +106,14 @@ pub fn format_track_capability_reason(reason: &TrackCapabilityReason) -> String 
         TrackCapabilityReason::InvalidDecoderConfig { code } => {
             t!("overview_track_reason_invalid_config", code = code).into_owned()
         }
+        TrackCapabilityReason::UnsupportedElementaryStream { stream_type } => t!(
+            "overview_track_reason_stream_type",
+            stream_type = format!("0x{stream_type:02X}")
+        )
+        .into_owned(),
+        TrackCapabilityReason::UnidentifiedElementaryStream => {
+            t!("overview_track_reason_unidentified_es").into_owned()
+        }
         TrackCapabilityReason::SkippedByPlaybackSelection => {
             t!("overview_track_reason_skipped").into_owned()
         }

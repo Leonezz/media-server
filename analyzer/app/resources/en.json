@@ -1299,6 +1299,8 @@
   "overview_track_reason_invalid_config": "Invalid decoder configuration (%{code})",
   "overview_track_reason_no_decoder": "No preview decoder for %{codec}",
   "overview_track_reason_no_fragments": "Init only · no media fragments yet",
+  "overview_track_reason_stream_type": "Unsupported elementary stream type %{stream_type}",
+  "overview_track_reason_unidentified_es": "Unidentified elementary stream",
   "overview_track_reason_skipped": "Skipped by playback selection",
   "overview_track_reason_unknown_handler": "Unsupported handler %{handler}",
   "overview_track_reason_unsupported_aac_channels": "AAC preview does not support channelConfiguration %{configuration}",
