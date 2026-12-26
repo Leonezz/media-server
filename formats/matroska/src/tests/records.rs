@@ -140,7 +140,12 @@ fn header_versions_and_nondefault_scale_do_not_change_track_ticks() {
         check(&info).value,
         Value::Info(Info {
             timestamp_scale: 1000,
-            duration: Some(3.5)
+            duration: Some(3.5),
+            title: None,
+            muxing_app: None,
+            writing_app: None,
+            date_utc: None,
+            segment_uuid: None,
         })
     );
     let track=element(&[0xae],b"\xd7\x81\x01\x73\xc5\x81\x02\x83\x81\x02\x86\x86A_OPUS\x23\x31\x4f\x84\x3f\0\0\0\x56\xaa\x82\x11\x80\x9c\x80\xe1\x88\xb5\x84\x47\x3b\x80\0\x9f\x80");
@@ -194,7 +199,20 @@ fn wrapped_tracks_and_block_additions_have_separate_data_ranges() {
     let Value::Track(t) = check(&element(&[0xae], &track)).value else {
         panic!()
     };
-    assert_eq!(&track[t.content_encodings.unwrap()], &wrappers);
+    let encodings = t.content_encodings.unwrap();
+    assert_eq!(&track[encodings.range], &wrappers);
+    assert_eq!(encodings.items.len(), 2);
+    let comp = encodings.items[0].compression.as_ref().unwrap();
+    assert_eq!(comp.algorithm, CompressionAlgorithm::HeaderStripping);
+    assert_eq!(&track[comp.settings.clone().unwrap()], b"!");
+    let second = &encodings.items[1];
+    assert_eq!(second.order, 1);
+    assert_eq!(second.kind, EncodingType::Encryption);
+    assert_eq!(second.scope.bits(), EncodingScope::FRAMES);
+    let enc = second.encryption.as_ref().unwrap();
+    assert_eq!(enc.algorithm, EncryptionAlgorithm::Aes);
+    assert_eq!(enc.cipher_mode, Some(CipherMode::Ctr));
+    assert_eq!(&track[enc.key_id.clone().unwrap()], b"X");
     let additions = element(
         &[0x75, 0xa1],
         b"\xa6\x86\xee\x81\x02\xa5\x81!\xa6\x83\xa5\x81?",
@@ -331,5 +349,163 @@ fn invalid_nesting_and_bounds_never_borrow_from_a_sibling() {
     ] {
         let doc = element(&[0x1a, 0x45, 0xdf, 0xa3], bad);
         assert_eq!(error(doc.into()).offset, 0);
+    }
+}
+
+#[test]
+fn document_and_segment_keep_values_previously_consumed_as_annotations() {
+    let header = element(
+        &[0x1a, 0x45, 0xdf, 0xa3],
+        b"\x42\x86\x81\x02\x42\xf7\x81\x01\x42\xf2\x81\x04\x42\xf3\x81\x06\x42\x82\x84webm",
+    );
+    let Value::Header(doc) = check(&header).value else {
+        panic!()
+    };
+    assert_eq!(
+        (
+            doc.ebml_version,
+            doc.ebml_read_version,
+            doc.ebml_max_id_length,
+            doc.size_limit.0
+        ),
+        (2, 1, 4, 6)
+    );
+    let body = [
+        element(&[0x7b, 0xa9], "片名".as_bytes()),
+        element(&[0x4d, 0x80], b"mux"),
+        element(&[0x57, 0x41], b"app"),
+        element(&[0x44, 0x61], &(-123_i64).to_be_bytes()),
+        element(&[0x73, 0xa4], &[7; 16]),
+    ]
+    .concat();
+    let info_id = [0x15, 0x49, 0xa9, 0x66];
+    let raw = element(&info_id, &body);
+    let Value::Info(info) = check(&raw).value else {
+        panic!()
+    };
+    assert_eq!(info.title.as_deref(), Some("片名"));
+    assert_eq!(info.muxing_app.as_deref(), Some("mux"));
+    assert_eq!(info.writing_app.as_deref(), Some("app"));
+    assert_eq!(info.date_utc, Some(-123));
+    assert_eq!(info.segment_uuid, Some([7; 16]));
+    let r = Record::inspect_bytes_with(Bytes::from(raw.clone()), SizeLimit::default());
+    let field = r.tree.find_by_path("body.child[3].value.date_utc").unwrap();
+    assert_eq!(&raw[field.span.byte_range()], &(-123_i64).to_be_bytes());
+    assert_eq!(r.tree.node_at_bit(field.span.start), BitHit::Node(field.id));
+    let dup = element(
+        &info_id,
+        &[body, element(&[0x7b, 0xa9], b"second")].concat(),
+    );
+    assert!(matches!(
+        Record::decode_with_exact(dup.as_slice(), SizeLimit::default()),
+        Err(MatroskaError::Duplicate { id: 0x7ba9 })
+    ));
+    assert!(matches!(
+        Record::inspect_bytes_with(Bytes::from(dup), SizeLimit::default()).parsed,
+        Err(MatroskaError::Duplicate { id: 0x7ba9 })
+    ));
+}
+
+#[test]
+fn track_languages_and_nested_extensions_retain_distinct_source_ranges() {
+    let head = b"\xd7\x81\x01\x73\xc5\x81\x02\x83\x81\x01\x86\x85V_VP9";
+    let video = element(
+        &[0xe0],
+        b"\xbf\x84\x01\x02\x03\x04\xb0\x81\x10\xba\x81\x09\x41\x42\x83abc",
+    );
+    let body = [
+        head.as_slice(),
+        b"\x22\xb5\x9d\x85zh-CN\x22\xb5\x9c\x83chi",
+        &video,
+        b"\x41\x43\x83abc",
+    ]
+    .concat();
+    let raw = element(&[0xae], &body);
+    let record = check(&raw);
+    let Value::Track(track) = record.value else {
+        panic!()
+    };
+    assert_eq!(track.language.as_deref(), Some("chi"));
+    assert_eq!(track.language_bcp47.as_deref(), Some("zh-CN"));
+    assert_eq!(track.effective_language(), Some("zh-CN"));
+    assert_eq!(record.extras.len(), 3);
+    assert_eq!(record.extras[0].crc32, Some(0x04030201));
+    for (item, id) in record.extras[1..].iter().zip([0x4142, 0x4143]) {
+        assert_eq!(item.header.id, id);
+        assert_eq!(&body[item.value.clone()], b"abc");
+    }
+    assert!(record.extras[1].value.end < record.extras[2].value.start);
+    let r = Record::inspect_bytes_with(Bytes::from(raw), SizeLimit::default());
+    let n = r
+        .tree
+        .find_by_path("body.child[6].value.video.child[3].value.extension")
+        .unwrap();
+    assert_eq!(
+        n.span.byte_range().start,
+        record.header_len + record.extras[1].value.start
+    );
+}
+
+#[test]
+fn transformations_check_nested_duplicates_and_late_discriminators() {
+    let head = b"\xd7\x81\x01\x73\xc5\x81\x02\x83\x81\x01\x86\x85V_VP9";
+    let track = |entries: &[u8]| {
+        element(
+            &[0xae],
+            &[head.as_slice(), &element(&[0x6d, 0x80], entries)].concat(),
+        )
+    };
+    let encoding = |body: &[u8]| element(&[0x62, 0x40], body);
+    let late =
+        encoding(b"\x50\x35\x8b\x47\xe7\x84\x47\xe8\x81\x02\x47\xe1\x81\x05\x50\x33\x81\x01");
+    let Value::Track(t) = check(&track(&late)).value else {
+        panic!()
+    };
+    let entry = t.content_encodings.unwrap().items.remove(0);
+    assert_eq!(entry.encryption.unwrap().cipher_mode, Some(CipherMode::Cbc));
+    let compressed = encoding(b"\x50\x34\x80");
+    for entries in [
+        [compressed.clone(), compressed].concat(),
+        encoding(b"\x50\x34\x88\x42\x54\x81\x03\x42\x54\x81\x00"),
+        encoding(b"\x50\x33\x81\x01"),
+        encoding(b"\x50\x35\x87\x47\xe7\x84\x47\xe8\x81\x01\x50\x33\x81\x01"),
+        encoding(b"\x50\x35\x8b\x47\xe7\x84\x47\xe8\x81\x00\x47\xe1\x81\x05\x50\x33\x81\x01"),
+    ] {
+        let raw = track(&entries);
+        let err = Record::decode_with_exact(raw.as_slice(), SizeLimit::default()).unwrap_err();
+        let inspected = Record::inspect_bytes_with(Bytes::from(raw), SizeLimit::default())
+            .parsed
+            .unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&err),
+            std::mem::discriminant(&inspected)
+        );
+    }
+}
+
+#[test]
+fn extensions_are_bounded_across_sibling_masters() {
+    fn master(id: u8, data: &[u8]) -> Vec<u8> {
+        let size = u16::try_from(data.len()).unwrap();
+        assert!(size < 0x3fff);
+        [&[id][..], &(0x4000 | size).to_be_bytes(), data].concat()
+    }
+    let ext = b"\x41\x42\x80".repeat(2049);
+    let video = master(
+        0xe0,
+        &[b"\xb0\x81\x01\xba\x81\x01".as_slice(), &ext].concat(),
+    );
+    let audio = master(0xe1, &ext);
+    let track = master(0xae, &[video, audio].concat());
+    let plain = Record::decode_with_exact(track.as_slice(), SizeLimit::default()).unwrap_err();
+    let report = Record::inspect_bytes_with(Bytes::from(track), SizeLimit::default());
+    for error in [plain, report.parsed.unwrap_err()] {
+        assert!(matches!(
+            error,
+            MatroskaError::Limit {
+                what: "supplemental elements per record",
+                limit: 4096
+            }
+        ));
     }
 }
