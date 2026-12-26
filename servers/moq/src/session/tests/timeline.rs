@@ -40,7 +40,7 @@ impl Service {
     }
 }
 
-fn live_object(actions: &[Action]) -> (Location, SubgroupObjectRecord) {
+pub(super) fn live_object(actions: &[Action]) -> (Location, SubgroupObjectRecord) {
     let bytes = actions
         .iter()
         .find_map(|action| match action {

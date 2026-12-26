@@ -747,7 +747,7 @@ impl MoqtSessionEngine {
     }
 }
 
-fn publish_parent(request: &PublishRequest) -> Option<RequestId> {
+pub(super) fn publish_parent(request: &PublishRequest) -> Option<RequestId> {
     request
         .parameters
         .iter()

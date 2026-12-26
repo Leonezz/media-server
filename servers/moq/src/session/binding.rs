@@ -1,16 +1,16 @@
 //! Resolve, authorize and pin the first successful stream for this connection.
 //! A session may publish and subscribe to the same stream, with independent tracks.
 
-use std::{net::SocketAddr, time::Instant};
+use std::{net::SocketAddr, sync::Arc, time::Instant};
 
 use moq_adapter::{egress::MoqStandardTrackKind, errors::MoqAdapterError};
 use moq_formats::{
     primitives::{RequestId, TrackNamespace},
     transport::error_codes::{PublishDoneCode, RequestErrorCode},
 };
-use moq_proto::moqt_engine::{DiscoveryEvent, MoqtSessionEngine, MoqtSessionEvent};
+use moq_proto::moqt_engine::{MoqtSessionEngine, MoqtSessionEvent};
 use server_utils::auth::{AdmissionService, AuthError, Grant};
-use server_utils::playback::Playback;
+use server_utils::playback::{Playback, SourceLease};
 use stream_center::{errors::StreamCenterError, stream_center::StreamCenterHandle};
 use stream_types::{PublicationKey, StreamIdentifier};
 use uuid::Uuid;
@@ -168,6 +168,27 @@ impl SessionBindings {
         self.bound.as_ref()?.egress.as_ref()
     }
 
+    fn egress_for(&self, id: RequestId) -> Option<&Egress> {
+        self.discovery
+            .child(id)
+            .or_else(|| self.egress().filter(|e| e.is_subscribed(id)))
+    }
+
+    pub(super) fn derived_readers(&self) -> impl Iterator<Item = &Egress> {
+        self.discovery.readers()
+    }
+
+    // Multiple aliases over one generation represent one live interest. A
+    // passive discovery or pending PUBLISH never dials or retains a source.
+    fn retained_source(&self, key: &PublicationKey) -> Option<Arc<SourceLease>> {
+        self.egress()
+            .into_iter()
+            .chain(self.derived_readers())
+            .filter_map(Egress::retained_source)
+            .find(|source| source.key() == key)
+            .cloned()
+    }
+
     pub(super) fn is_egress_draining(&self) -> bool {
         self.egress().is_some_and(Egress::is_ended)
     }
@@ -278,10 +299,11 @@ impl SessionBindings {
         if let Some(parent) = parent {
             if moqt.discovery_update_active(parent, id) {
                 moqt.reject_discovery_update(parent, id, error.code);
-                self.discovery.cancel(parent);
+                self.discovery.cancel(moqt, parent);
                 return;
             }
             moqt.reject_update(parent, id, error.code);
+            self.discovery.cancel(moqt, parent);
             if let Some(egress) = self.bound.as_mut().and_then(|b| b.egress.as_mut()) {
                 egress.cancel(parent);
             }
@@ -302,16 +324,17 @@ impl SessionBindings {
                     obs.on_setup_completed(now, version.to_string());
                 }
             }
-            MoqtSessionEvent::Discovery(
-                event @ DiscoveryEvent::SubscribeTracksRequested { .. },
-            ) => self.reject(
-                moqt,
-                event.request_id(),
-                None,
-                Rejection::new(RequestErrorCode::NotSupported, "discovery unavailable"),
-            ),
+            MoqtSessionEvent::PublishAccepted {
+                request_id,
+                track,
+                track_alias,
+            } => {
+                self.accept_offer(moqt, request_id, track, track_alias);
+            }
+            MoqtSessionEvent::RequestRejected { request_id, .. }
+                if self.discovery.rejected(request_id) => {}
             MoqtSessionEvent::RequestCancelled { request_id } => {
-                self.discovery.cancel(request_id);
+                self.discovery.cancel(moqt, request_id);
                 if let Some(bound) = self.bound.as_mut() {
                     if let Some(egress) = bound.egress.as_mut() {
                         egress.cancel(request_id);
@@ -366,6 +389,28 @@ impl SessionBindings {
                         .accept_track(moqt, now, request, properties)
                         .map_err(|code| Rejection::new(code, "cannot accept published track"))
                 })
+            }
+            MoqtSessionEvent::SubscriptionUpdated { request_id, update }
+                if self.discovery.child(request_id).is_some() =>
+            {
+                self.discovery
+                    .with_child(request_id, |reader| {
+                        reader.dispatch_pending(moqt, self.obs.as_ref());
+                        if reader.grant.is_expired() || grant.is_expired() {
+                            return Err(Rejection::new(
+                                RequestErrorCode::ExpiredAuthToken,
+                                "authorization expired",
+                            ));
+                        }
+                        if reader
+                            .update(moqt, request_id, update)
+                            .map_err(|code| Rejection::new(code, "invalid publication update"))?
+                        {
+                            restrict_expiry(&mut reader.grant, &grant);
+                        }
+                        Ok(())
+                    })
+                    .expect("active child")
             }
             event => self.play(moqt, grant, resource, event),
         }
@@ -595,7 +640,7 @@ impl SessionBindings {
     }
 
     pub(super) async fn close(mut self) {
-        self.discovery.shutdown().await;
+        self.discovery.shutdown(&self.session_id).await;
         if let Some(bound) = self.bound {
             if let Some(egress) = bound.egress {
                 close_reader(egress, &self.session_id).await;

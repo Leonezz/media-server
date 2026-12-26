@@ -19,9 +19,7 @@ fn subscribed() -> (
         )
         .unwrap();
     let stream = open(&mut client, &mut server, id);
-    let alias = server
-        .accept_subscribe(id, &track(), MoqStandardTrackKind::Video, None, vec![])
-        .unwrap();
+    let alias = server.accept_subscribe(id, &track(), None, vec![]).unwrap();
     let MoqtTransportAction::WriteStream {
         stream_id,
         bytes,
@@ -323,10 +321,7 @@ fn a_failed_update_blocks_new_updates_while_the_terminal_message_is_in_flight() 
 
 fn published() -> (MoqtSessionEngine, MoqtSessionEngine, RequestId, StreamId) {
     let (mut publisher, mut subscriber) = pair();
-    let alias = TrackAlias(7);
-    let id = publisher
-        .send_publish(track(), alias, vec![], vec![])
-        .unwrap();
+    let (id, alias) = publisher.send_publish(track(), vec![], vec![]).unwrap();
     let sid = open(&mut publisher, &mut subscriber, id);
     subscriber.accept_publish(id, track(), alias);
     let MoqtTransportAction::WriteStream {

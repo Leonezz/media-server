@@ -204,7 +204,6 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                         moqt.accept_subscribe(
                             request.request_id,
                             &request.track,
-                            kind,
                             largest,
                             kind.track_properties(true),
                         )
@@ -509,17 +508,7 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
                         && let Some(moqt) = srv_drv.moqt_mut()
                     {
                         let alias = moqt
-                            .accept_subscribe(
-                                request.request_id,
-                                &request.track,
-                                if request.track.name == FullTrackName::CATALOG_TRACK_NAME {
-                                    MoqStandardTrackKind::Catalog
-                                } else {
-                                    MoqStandardTrackKind::Video
-                                },
-                                None,
-                                Vec::new(),
-                            )
+                            .accept_subscribe(request.request_id, &request.track, None, Vec::new())
                             .unwrap();
                         if request.track.name == FullTrackName::CATALOG_TRACK_NAME {
                             moqt.send_subgroup_object(alias, &cat_obj, GroupOrder::Ascending)

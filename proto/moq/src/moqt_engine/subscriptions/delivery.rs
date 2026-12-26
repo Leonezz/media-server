@@ -43,10 +43,7 @@ impl MoqtSessionEngine {
     fn stream_owner(&self, key: StreamKey) -> Option<RequestId> {
         match key {
             StreamKey::Fill(id) => self.outbound_fetches.get(&id)?.subscription,
-            StreamKey::Subgroup(key) => self.subscriptions.iter().find_map(|(&id, sub)| {
-                (sub.role == Role::Publisher && sub.phase.alias() == Some(key.track_alias))
-                    .then_some(id)
-            }),
+            StreamKey::Subgroup(key) => self.egress_owner(key.track_alias),
         }
     }
 

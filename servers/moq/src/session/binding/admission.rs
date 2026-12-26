@@ -133,6 +133,10 @@ pub(super) fn request(event: &MoqtSessionEvent) -> Option<(RequestId, &[MessageP
             request: r,
             ..
         }) => Some((r.request_id, &r.parameters)),
+        MoqtSessionEvent::Discovery(DiscoveryEvent::SubscribeTracksRequested {
+            request: r,
+            ..
+        }) => Some((r.request_id, &r.parameters)),
         MoqtSessionEvent::SubscriptionUpdated { update, .. }
         | MoqtSessionEvent::Discovery(DiscoveryEvent::DiscoveryUpdated { update, .. }) => {
             Some((update.request_id, &update.parameters))
@@ -239,6 +243,14 @@ impl Admissions {
     // Only the exclusive center preparation and provisional generation
     // constrain completion. Token cache operations ran at message receipt.
     fn can_finish(&self, work: &Admission) -> bool {
+        // These requests use an observation or an existing alias. Neither
+        // competes for the direct stream's provisional generation.
+        if matches!(
+            work.event,
+            MoqtSessionEvent::Discovery(_) | MoqtSessionEvent::SubscriptionUpdated { .. }
+        ) {
+            return true;
+        }
         if self.preparing.is_some() {
             return false;
         }
@@ -423,7 +435,7 @@ impl Admissions {
                         lease: Arc::downgrade(source),
                         provisional: bindings.bound.is_none(),
                     };
-                } else {
+                } else if !matches!(work.event, MoqtSessionEvent::Discovery(_)) {
                     self.preparing = Some(id);
                 }
                 let center = bindings.center.clone();
@@ -482,6 +494,12 @@ impl Admissions {
                     None
                 } else if let Some(source) = self.selected.lease.upgrade() {
                     Some(source)
+                } else if let Some(held) = bindings
+                    .bound
+                    .as_ref()
+                    .and_then(|b| bindings.retained_source(&b.publication))
+                {
+                    Some(held)
                 } else if let Some(egress) = bindings.egress() {
                     egress
                         .live_source(&bindings.playback)
@@ -649,49 +667,61 @@ impl Admission {
         };
         request.endpoint = endpoint;
         request.attributes = grant.attributes.clone();
-        let subscription = playback
-            .register(&center, request)
-            .await
-            .map_err(|err| Rejection::subscription(err, "moq.subscribe"))?;
         let TokenScope::Play(namespace) = &self.scope else {
             unreachable!("only a playback request can register a subscription")
         };
-        let timeline = timelines
-            .attach(subscription, namespace)
-            .await
-            .map_err(|err| Rejection::subscription(err, "moq.initial_snapshot"))?;
+        let timeline = register_reader(playback, &center, request, timelines, namespace).await?;
         Ok(Prepared::Subscribed(timeline, source))
     }
+}
+
+pub(super) async fn register_reader(
+    playback: &Playback,
+    center: &StreamCenterHandle,
+    request: SubscribeRequest,
+    timelines: &Timelines,
+    namespace: &TrackNamespace,
+) -> RequestResult<Timeline> {
+    let subscription = playback
+        .register(center, request)
+        .await
+        .map_err(|err| Rejection::subscription(err, "moq.subscribe"))?;
+    timelines
+        .attach(subscription, namespace)
+        .await
+        .map_err(|err| Rejection::subscription(err, "moq.initial_snapshot"))
+}
+
+pub(super) fn subscription_target(
+    track: &FullTrackName,
+    settings: SubscriptionSettings,
+    parameters: Option<&[MessageParameter]>,
+) -> RequestResult<(TokenScope, MoqOperation, Option<MoqOperation>)> {
+    let name = profile_name(track)?.to_owned();
+    let filter = policy_filter(settings.filter)?;
+    let fill = settings
+        .fill(parameters)
+        .map(|f| {
+            Ok::<_, Rejection>(MoqOperation::Fill {
+                track: name.clone(),
+                filter: policy_filter(f.filter)?,
+            })
+        })
+        .transpose()?;
+    Ok::<_, Rejection>((
+        TokenScope::Play(track.namespace.clone()),
+        MoqOperation::Subscribe {
+            track: name,
+            filter,
+        },
+        fill,
+    ))
 }
 
 impl SessionBindings {
     fn prepare(&self, event: MoqtSessionEvent) -> RequestResult<Admission> {
         let mut previous = None;
         let mut fill = None;
-        let subscription_target =
-            |track: &FullTrackName,
-             settings: SubscriptionSettings,
-             parameters: Option<&[MessageParameter]>| {
-                let name = profile_name(track)?.to_owned();
-                let filter = policy_filter(settings.filter)?;
-                let fill = settings
-                    .fill(parameters)
-                    .map(|f| {
-                        Ok::<_, Rejection>(MoqOperation::Fill {
-                            track: name.clone(),
-                            filter: policy_filter(f.filter)?,
-                        })
-                    })
-                    .transpose()?;
-                Ok::<_, Rejection>((
-                    TokenScope::Play(track.namespace.clone()),
-                    MoqOperation::Subscribe {
-                        track: name,
-                        filter,
-                    },
-                    fill,
-                ))
-            };
         let (scope, operation) = match &event {
             MoqtSessionEvent::Discovery(DiscoveryEvent::SubscribeNamespaceRequested {
                 request,
@@ -699,6 +729,13 @@ impl SessionBindings {
             }) => (
                 TokenScope::Play(request.namespace_prefix.clone()),
                 MoqOperation::SubscribeNamespace,
+            ),
+            MoqtSessionEvent::Discovery(DiscoveryEvent::SubscribeTracksRequested {
+                request,
+                ..
+            }) => (
+                TokenScope::Play(request.namespace_prefix.clone()),
+                MoqOperation::SubscribeTracks,
             ),
             MoqtSessionEvent::Discovery(DiscoveryEvent::DiscoveryUpdated {
                 request_id,
@@ -714,10 +751,7 @@ impl SessionBindings {
                         _ => None,
                     })
                     .unwrap_or(&parent.namespace);
-                (
-                    TokenScope::Play(prefix.clone()),
-                    MoqOperation::SubscribeNamespace,
-                )
+                (TokenScope::Play(prefix.clone()), parent.operation())
             }
             MoqtSessionEvent::PublishNamespaceRequested { request, .. } => (
                 TokenScope::Publish(request.namespace.clone()),
@@ -745,7 +779,7 @@ impl SessionBindings {
                         "subscription no longer active",
                     )
                 };
-                let egress = self.egress().ok_or_else(missing)?;
+                let egress = self.egress_for(*request_id).ok_or_else(missing)?;
                 let (track, settings) = egress.settings(*request_id).ok_or_else(missing)?;
                 let (scope, target, extra) =
                     subscription_target(track, settings.updated(update), update.fill_parameters())?;
@@ -784,7 +818,10 @@ impl SessionBindings {
             TokenScope::Play(ns) => (ns, RequestErrorCode::DoesNotExist),
             TokenScope::Publish(ns) => (ns, RequestErrorCode::NotSupported),
         };
-        let stream = if matches!(event, MoqtSessionEvent::Discovery(_)) {
+        let stream = if matches!(
+            event,
+            MoqtSessionEvent::Discovery(_) | MoqtSessionEvent::SubscriptionUpdated { .. }
+        ) {
             Self::exact_stream(namespace, RequestErrorCode::NotSupported)?
         } else {
             self.resolve_stream(namespace, code)?
@@ -825,6 +862,9 @@ impl SessionBindings {
         if matches!(work.event, MoqtSessionEvent::Discovery(_)) {
             return true;
         }
+        if matches!(work.event, MoqtSessionEvent::SubscriptionUpdated { .. }) {
+            return false;
+        }
         match work.scope {
             TokenScope::Publish(_) => self.bound.is_none(),
             TokenScope::Play(_) => self.egress().is_none(),
@@ -836,11 +876,16 @@ impl SessionBindings {
         if let MoqtSessionEvent::Discovery(event) = event {
             return self.discovery.validate(event, result?);
         }
-        let (namespace, existing) = match scope {
-            TokenScope::Publish(ns) => (ns, self.ingest().map(|i| &i.grant)),
-            TokenScope::Play(ns) => (ns, self.egress().map(|e| &e.grant)),
+        let existing = if let MoqtSessionEvent::SubscriptionUpdated { request_id, .. } = event {
+            self.egress_for(*request_id).map(|e| &e.grant)
+        } else {
+            let (namespace, existing) = match scope {
+                TokenScope::Publish(ns) => (ns, self.ingest().map(|i| &i.grant)),
+                TokenScope::Play(ns) => (ns, self.egress().map(|e| &e.grant)),
+            };
+            self.resolve_stream(namespace, RequestErrorCode::NotSupported)?;
+            existing
         };
-        self.resolve_stream(namespace, RequestErrorCode::NotSupported)?;
         if self.is_egress_draining()
             && (matches!(scope, TokenScope::Publish(_)) || self.needs_binding(work))
         {
@@ -871,7 +916,7 @@ impl SessionBindings {
                     return Err(denied());
                 };
                 if grant.is_expired()
-                    || !self.egress().is_some_and(|egress| {
+                    || !self.egress_for(*request_id).is_some_and(|egress| {
                         egress.timeline.publication() == publication
                             && egress
                                 .settings(*request_id)

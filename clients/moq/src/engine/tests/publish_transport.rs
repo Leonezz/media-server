@@ -50,8 +50,8 @@ impl QuicLink {
     }
 
     fn push_config(&mut self) {
-        // Keep the catalog stable across the second video frame. Otherwise
-        // measuring its framerate adds a catalog stream among the video GOPs.
+        // Supply the frame rate up front so measuring the video cadence
+        // does not add a catalog stream among the video GOPs.
         self.client
             .push_frame(
                 self.now,
@@ -1511,8 +1511,8 @@ async fn frames_published_counts_only_submitted_media_objects() {
         panic!("expected first subscription");
     };
     let mut aliases = vec![first.track_alias];
-    // A second subscription replays the open group from zero. The default
-    // two-group budget cannot admit a third simultaneous video stream.
+    // The second subscription fills the current group. A third one joins
+    // live even when the per-alias video window is only two groups.
     for (req_id, params) in [
         (
             RequestId(5),
@@ -1539,19 +1539,11 @@ async fn frames_published_counts_only_submitted_media_objects() {
         );
         announce.exchange();
         let reply = RequestStreamMessage::decode_exact(announce.received(sub_bi)).unwrap();
-        match (req_id, reply) {
-            (RequestId(5), RequestStreamMessage::SubscribeOk(ok)) => {
-                assert_ne!(ok.track_alias, first.track_alias);
-                aliases.push(ok.track_alias);
-            }
-            (RequestId(7), RequestStreamMessage::RequestError(error)) => {
-                assert_eq!(
-                    error.error_code,
-                    moq_formats::transport::error_codes::RequestErrorCode::NotSupported
-                );
-            }
-            other => panic!("unexpected overlapping subscription response: {other:?}"),
-        }
+        let RequestStreamMessage::SubscribeOk(ok) = reply else {
+            panic!("unexpected subscription response for {req_id:?}: {reply:?}");
+        };
+        assert!(!aliases.contains(&ok.track_alias));
+        aliases.push(ok.track_alias);
         assert_eq!(announce.client.frames_published(), 3);
     }
     // Replaying the current GOP for another subscription must leave live delivery usable.
@@ -1561,7 +1553,7 @@ async fn frames_published_counts_only_submitted_media_objects() {
         .unwrap();
     announce.exchange();
     assert_eq!(announce.client.frames_published(), 4);
-    // Only the open-ended subscription covers the next GOP.
+    // Both open-ended subscriptions cover the next GOP, counted once as a source frame.
     announce
         .client
         .push_frame(announce.now, &keyframe(132, 512))
@@ -1585,8 +1577,10 @@ async fn frames_published_counts_only_submitted_media_objects() {
         }
         streams.push((header.track_alias, header.group_id, objects));
     }
-    assert_eq!(streams.len(), 3);
-    assert!(streams.contains(&(first.track_alias, GroupId(1), vec![ObjectId(0)])));
+    assert_eq!(streams.len(), 5);
+    for alias in [aliases[0], aliases[2]] {
+        assert!(streams.contains(&(alias, GroupId(1), vec![ObjectId(0)])));
+    }
     // Only object 3 was published live. All earlier records arrived on
     // separate FETCH streams and must never reappear in these subgroups.
     for alias in aliases {

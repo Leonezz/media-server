@@ -222,13 +222,7 @@ fn initial_and_updated_fill_streams_use_distinct_request_ids() {
         .unwrap();
     let sid = open(&mut client, &mut server, subscription);
     server
-        .accept_subscribe(
-            subscription,
-            &track(),
-            MoqStandardTrackKind::Video,
-            Some(Location::ZERO),
-            vec![],
-        )
+        .accept_subscribe(subscription, &track(), Some(Location::ZERO), vec![])
         .unwrap();
     let MoqtTransportAction::WriteStream { bytes, fin, .. } = server.poll().actions.pop().unwrap()
     else {

@@ -244,6 +244,28 @@ impl Timeline {
         }
     }
 
+    // Pending PUBLISHes retain a cursor, never a copy of every Fill payload.
+    // A delayed PUBLISH_OK reads this exact range, including any newly gone prefix.
+    pub(super) fn reader_at(&self, snapshot: &Snapshot) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            changed: self.shared.wake.clone(),
+            next: snapshot.next,
+        }
+    }
+
+    pub(super) fn resume_fill(
+        &self,
+        kind: MoqStandardTrackKind,
+        filter: LocationFilter,
+        snapshot: &mut Snapshot,
+    ) {
+        if let Some((start, end)) = SubscriptionRange::fill(filter, snapshot.largest) {
+            let window = self.shared.window.lock().unwrap();
+            snapshot.history = Some(window.history(kind, start, end));
+        }
+    }
+
     pub(super) fn publication(&self) -> &PublicationKey {
         &self.shared.key.publication
     }
@@ -315,14 +337,7 @@ impl Timeline {
             ),
             Selection::Fill(filter) => SubscriptionRange::fill(filter, largest),
         };
-        let history = bounds.map(|(start, end)| {
-            let history = clock.fetch_window(kind, start, end);
-            if window.end == Some(PublishDoneCode::TrackEnded) && largest == Some(end) {
-                history.with_track_end(end)
-            } else {
-                history
-            }
-        });
+        let history = bounds.map(|(start, end)| window.history(kind, start, end));
         Ok(Snapshot {
             largest,
             next: window.next,
@@ -330,16 +345,28 @@ impl Timeline {
         })
     }
 
+    fn has_batch(&self) -> bool {
+        let window = self.shared.window.lock().unwrap();
+        window.next != self.next || window.end.is_some()
+    }
+
     pub(super) async fn ready(&mut self) {
-        loop {
-            {
-                let window = self.shared.window.lock().unwrap();
-                if window.next != self.next || window.end.is_some() {
-                    return;
-                }
-            }
+        while !self.has_batch() {
             if self.changed.changed().await.is_err() {
                 return;
+            }
+        }
+    }
+
+    // One cheap, rearmable notification per independent child cursor. Arm
+    // before reading the window so concurrent appends cannot go unnoticed.
+    pub(super) fn notification(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut changes = self.changed.clone();
+        changes.mark_unchanged();
+        let ready = self.has_batch();
+        async move {
+            if !ready {
+                let _ = changes.changed().await;
             }
         }
     }
@@ -446,6 +473,17 @@ struct Window {
 }
 
 impl Window {
+    fn history(&self, kind: MoqStandardTrackKind, start: Location, end: Location) -> FetchWindow {
+        let history = self.packager.fetch_window(kind, start, end);
+        if self.end == Some(PublishDoneCode::TrackEnded)
+            && self.packager.largest_location(kind) == Some(end)
+        {
+            history.with_track_end(end)
+        } else {
+            history
+        }
+    }
+
     fn new(subscription: &Subscription, start: GroupId, group_end: u64) -> Self {
         Self {
             packager: MoqEgressEngine::with_initial_group(CACHED_GROUPS, start),

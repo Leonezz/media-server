@@ -1019,6 +1019,18 @@ impl QuicMoqConnectionDriver {
                             initial_bytes,
                         });
                         self.try_open_queued_bi_streams(now);
+                        if self.close_reason.is_none()
+                            && self
+                                .pending_bi_opens
+                                .back()
+                                .is_some_and(|p| p.request_id == request_id)
+                            && self
+                                .moqt
+                                .as_mut()
+                                .is_some_and(|m| m.skip_blocked_publish(request_id))
+                        {
+                            self.pending_bi_opens.pop_back();
+                        }
                     }
                     MoqtTransportAction::OpenUniDataStream {
                         context,

@@ -106,7 +106,6 @@ pub(super) struct Publisher {
     queued_bytes: usize,
     produced: HashSet<MoqStandardTrackKind>,
     tracks: HashMap<MoqStandardTrackKind, PublishTrackState>,
-    next_alias: u64,
     namespace: Namespace,
     // The transport owns each stream after submission, independently of the
     // SUBSCRIBE lifetime. A late STOP still belongs to the submitted alias.
@@ -127,7 +126,6 @@ impl Publisher {
             queued_bytes: 0,
             produced: HashSet::new(),
             tracks: HashMap::new(),
-            next_alias: 1,
             namespace: Namespace::Idle,
             submitted: HashMap::new(),
             published_video: BTreeSet::new(),
@@ -722,26 +720,19 @@ impl<T: WireTap> MoqClientEngine<T> {
         if self.publisher.tracks.contains_key(&track_kind) {
             return Ok(());
         }
-        let alias = TrackAlias(self.publisher.next_alias);
         let full_track = FullTrackName::new(self.namespace.clone(), track_kind.track_name());
         let largest = self.publisher.packager.largest_location(track_kind);
         let mut parameters = self.auth_params();
         if let Some(largest) = largest {
             parameters.push(MessageParameter::LargestObject(largest));
         }
-        let request_id = self
+        let (request_id, alias) = self
             .driver
             .moqt_mut()
             .ok_or(PublishFailure::RequestUnavailable)?
-            .send_publish(
-                full_track,
-                alias,
-                parameters,
-                track_kind.track_properties(true),
-            )
+            .send_publish(full_track, parameters, track_kind.track_properties(true))
             .map_err(PublishFailure::request)?;
 
-        self.publisher.next_alias += 1;
         self.publisher.tracks.insert(
             track_kind,
             PublishTrackState::PendingAccept {

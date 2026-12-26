@@ -17,7 +17,7 @@ use super::{
 };
 
 #[derive(Clone)]
-struct Source {
+pub(super) struct Source {
     key: Arc<OnceLock<PublicationKey>>,
     owner: Arc<Semaphore>,
     acquired: Arc<OnceLock<TrackSelection>>,
@@ -26,7 +26,7 @@ struct Source {
 }
 
 impl Source {
-    async fn session(auth: AdmissionService) -> (Self, Session) {
+    pub(super) async fn session(auth: AdmissionService) -> (Self, Session) {
         let source = Self {
             key: Arc::default(),
             owner: Arc::new(Semaphore::new(1)),
@@ -38,7 +38,7 @@ impl Source {
         (source, session)
     }
 
-    async fn publish(&self, session: &Session) -> Publication {
+    pub(super) async fn publish(&self, session: &Session) -> Publication {
         let stream = StreamIdentifier::new("live".into(), "a".into()).unwrap();
         let publisher = session
             .center
@@ -49,7 +49,7 @@ impl Source {
         publisher
     }
 
-    fn check(&self, starts: usize, retained: usize, active: bool) {
+    pub(super) fn check(&self, starts: usize, retained: usize, active: bool) {
         assert_eq!(usize::from(self.acquired.get().is_some()), starts);
         assert_eq!(self.retentions.load(Ordering::SeqCst), retained);
         assert_eq!(self.owner.available_permits(), usize::from(!active));

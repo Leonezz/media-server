@@ -285,13 +285,7 @@ fn a_lost_fill_reset_preserves_the_subscription_and_later_live_object() {
                 if let MoqtSessionEvent::SubscribeRequested { request, .. } = event {
                     assert_eq!(request.request_id, id);
                     let moqt = server.driver().moqt_mut().unwrap();
-                    alias = moqt.accept_subscribe(
-                        id,
-                        &track,
-                        MoqStandardTrackKind::Video,
-                        Some(Location::ZERO),
-                        vec![],
-                    );
+                    alias = moqt.accept_subscribe(id, &track, Some(Location::ZERO), vec![]);
                     assert!(alias.is_some());
                     moqt.abort_fill(id);
                 }

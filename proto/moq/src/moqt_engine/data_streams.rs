@@ -217,6 +217,9 @@ impl MoqtSessionEngine {
         });
         if unfinished {
             if self.stopped_subgroups.len() >= super::MAX_PENDING_STREAMS {
+                self.compact_egress_aliases();
+            }
+            if self.stopped_subgroups.len() >= super::MAX_PENDING_STREAMS {
                 self.fail_session(
                     SessionErrorCode::InternalError,
                     "too many stopped subgroups",
@@ -598,6 +601,11 @@ impl MoqtSessionEngine {
         }
 
         if !self.outbound_subgroups.contains_key(&key) {
+            // Reclaimed aliases stay retired even after their individual
+            // STOP_SENDING markers have been compacted.
+            if track_alias.0 < self.next_egress_alias && self.egress_owner(track_alias).is_none() {
+                return Ok(false);
+            }
             let prio = compute_quic_stream_priority(obj.track, obj.group_id, group_order);
             let hdr = SubgroupHeader {
                 track_alias,
@@ -628,20 +636,29 @@ impl MoqtSessionEngine {
                     })?;
             }
 
-            // Congestion protection: drop oldest unfinished video group before opening a new one
-            if obj.track == MoqStandardTrackKind::Video {
-                if self.evict_stale_video_groups {
-                    while self.active_video_group_order.len()
-                        >= self.cfg.max_pending_video_groups.get()
-                    {
-                        if let Some(oldest_key) = self.active_video_group_order.pop_front()
-                            && self.abort_outbound_subgroup(oldest_key)
-                        {
-                            self.groups_reset_dropped += 1;
-                        }
+            // Each reader owns a different replay cursor. Eviction on one
+            // alias must never truncate a group on another subscription.
+            if obj.track == MoqStandardTrackKind::Video && self.evict_stale_video_groups {
+                while let Some(&oldest) = self
+                    .active_video_groups
+                    .get(&track_alias)
+                    .filter(|groups| groups.len() >= self.cfg.max_pending_video_groups.get())
+                    .and_then(|groups| groups.front())
+                {
+                    if !self.abort_outbound_subgroup(oldest) {
+                        return Err(MoqProtoError::Protocol("missing outbound video subgroup"));
                     }
+                    self.groups_reset_dropped += 1;
                 }
-                self.active_video_group_order.push_back(key);
+            }
+            if self.outbound_subgroups.len() >= super::MAX_PENDING_STREAMS {
+                return Err(MoqProtoError::RequestUnavailable);
+            }
+            if obj.track == MoqStandardTrackKind::Video {
+                self.active_video_groups
+                    .entry(track_alias)
+                    .or_default()
+                    .push_back(key);
             }
 
             // Catalog opens already carry FIN. Keep them cancellable until
@@ -937,7 +954,12 @@ impl MoqtSessionEngine {
         {
             self.uni_stream_to_subgroup.remove(&sid);
         }
-        self.active_video_group_order.retain(|k| k != key);
+        if let Some(groups) = self.active_video_groups.get_mut(&key.track_alias) {
+            groups.retain(|k| k != key);
+            if groups.is_empty() {
+                self.active_video_groups.remove(&key.track_alias);
+            }
+        }
     }
 }
 
@@ -1343,7 +1365,7 @@ mod tests {
                 server.cancel_outbound_subgroups(alias);
                 assert!(server.uni_stream_to_subgroup.is_empty());
                 assert!(server.outbound_subgroups.is_empty());
-                assert!(server.active_video_group_order.is_empty());
+                assert!(server.active_video_groups.is_empty());
                 let actions = server.drain_actions();
                 if flushed {
                     assert!(actions.is_empty());

@@ -421,13 +421,7 @@ fn same_stream_alias_updates_are_resolved_on_receipt_and_replied_to_in_order() {
     );
     assert!(pending.actions.is_empty());
     server
-        .accept_subscribe(
-            RequestId(0),
-            &track(),
-            MoqStandardTrackKind::Video,
-            None,
-            vec![],
-        )
+        .accept_subscribe(RequestId(0), &track(), None, vec![])
         .unwrap();
     let ready = server.poll();
     assert!(

@@ -6,6 +6,8 @@ use stream_center::events::Publication;
 
 use super::*;
 
+mod tracks;
+
 fn discovery(id: u64, name: &str, parameters: Vec<MessageParameter>) -> Message {
     Message::SubscribeNamespace(SubscribeNamespaceRequest {
         request_id: RequestId(id),

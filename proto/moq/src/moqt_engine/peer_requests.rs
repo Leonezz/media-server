@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 /// Minimum backoff for peer requests rejected by transient local pressure.
 const TRANSIENT_RETRY_MS: u64 = 1_000;
 
-use moq_adapter::egress::MoqStandardTrackKind;
 use moq_formats::{
     primitives::{FullTrackName, Location, RequestId, TrackAlias, TrackNamespace},
     transport::{
@@ -235,44 +234,17 @@ impl MoqtSessionEngine {
         &mut self,
         id: RequestId,
         track: &FullTrackName,
-        kind: MoqStandardTrackKind,
         largest: Option<Location>,
         track_properties: Vec<RawKeyValuePair>,
     ) -> Option<TrackAlias> {
         let sid = self.pending_peer_stream(id, MSG_SUBSCRIBE)?;
-        let aliases = self
-            .egress_track_aliases
-            .get(track)
-            .map_or(&[][..], Vec::as_slice);
-        let reusable = aliases.iter().position(|&(owner, alias)| {
-            owner.is_client_initiated() == id.is_client_initiated()
-                && !self.subscriptions.contains_key(&owner)
-                && !self
-                    .outbound_subgroups
-                    .keys()
-                    .any(|key| key.track_alias == alias)
-                && !self
-                    .stopped_subgroups
-                    .iter()
-                    .any(|key| key.track_alias == alias)
-        });
-        let alias = if let Some(index) = reusable {
-            aliases[index].1
-        } else {
-            let limit = if kind == MoqStandardTrackKind::Video {
-                self.cfg.max_pending_video_groups.get()
-            } else {
-                MAX_PENDING_STREAMS
-            };
-            if aliases.len() >= limit || self.next_egress_alias == u64::MAX {
-                self.reject_request(
-                    id,
-                    RequestErrorCode::NotSupported,
-                    "subscription capacity reached",
-                );
-                return None;
-            }
-            TrackAlias(self.next_egress_alias)
+        let Ok(alias) = self.plan_egress_alias(id, track) else {
+            self.reject_request(
+                id,
+                RequestErrorCode::Unavailable,
+                "subscription capacity reached",
+            );
+            return None;
         };
         let summary = match TrackPropertySummary::parse(&track_properties) {
             Ok(p) if !p.malformed => p,
@@ -302,13 +274,7 @@ impl MoqtSessionEngine {
         if !self.accept_peer_stream(sid, msg) {
             return None;
         }
-        let aliases = self.egress_track_aliases.entry(track.clone()).or_default();
-        if let Some(index) = reusable {
-            aliases[index].0 = id;
-        } else {
-            aliases.push((id, alias));
-            self.next_egress_alias += 1;
-        }
+        self.bind_egress_alias(id, track, alias);
         self.establish_subscription(id, alias, largest, &summary);
         Some(alias)
     }

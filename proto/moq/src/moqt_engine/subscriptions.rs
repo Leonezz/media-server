@@ -1,6 +1,7 @@
 //! Ownership shared by subscriptions established with SUBSCRIBE or PUBLISH.
 //! An update uses the original stream and a new ID. A fill keeps that ID for
 //! its entire lifetime, even after the update response releases its credit.
+mod aliases;
 mod delivery;
 mod updates;
 
@@ -225,12 +226,13 @@ impl MoqtSessionEngine {
     /// different request or consume that request's bounded pre-alias budget.
     pub(super) fn retire_request(&mut self, id: RequestId) {
         self.close_discovery(id);
-        if let Some(sub) = self.subscriptions.remove(&id)
-            && let Some(alias) = sub.phase.alias()
-        {
-            match sub.role {
-                Role::Subscriber => self.retire_inbound_alias(id, alias),
-                Role::Publisher => self.cancel_outbound_subgroups(alias),
+        if let Some(sub) = self.subscriptions.remove(&id) {
+            match (sub.role, sub.phase.alias()) {
+                (Role::Subscriber, Some(alias)) => self.retire_inbound_alias(id, alias),
+                (Role::Publisher, Some(alias)) => self.cancel_outbound_subgroups(alias),
+                // A queued PUBLISH reserved its alias before the peer replied.
+                (Role::Publisher, None) => self.forget_pending_alias(id, &sub.track),
+                (Role::Subscriber, None) => {}
             }
         }
         let fetches: Vec<_> = self

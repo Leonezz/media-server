@@ -160,7 +160,7 @@ fn response_fin_without_acceptance_fails_every_local_request_kind() {
                 GroupOrder::Ascending,
                 vec![],
             ),
-            "PUBLISH" => client.send_publish(track(), TrackAlias(1), vec![], vec![]),
+            "PUBLISH" => client.send_publish(track(), vec![], vec![]).map(|p| p.0),
             "TRACK_STATUS" => client.send_track_status(track(), vec![]),
             _ => client.send_publish_namespace(track().namespace, vec![]),
         }
@@ -219,9 +219,7 @@ fn cancel_before_stream_credit_drops_pending_opens_and_traces() {
         .unwrap();
     client.cancel_request(id);
     assert!(client.poll().actions.is_empty());
-    let id = client
-        .send_publish(track(), TrackAlias(9), vec![], vec![])
-        .unwrap();
+    let (id, _) = client.send_publish(track(), vec![], vec![]).unwrap();
     let _queued_by_driver = client.poll();
     client.cancel_request(id);
     client.register_opened_bi_stream(id, StreamId::new(Side::Client, Dir::Bi, 1));
@@ -230,13 +228,59 @@ fn cancel_before_stream_credit_drops_pending_opens_and_traces() {
 }
 
 #[test]
+fn pending_publishes_and_accepted_subscriptions_share_the_alias_allocator() {
+    let (mut client, mut server) = pair();
+    server.cfg.max_pending_video_groups = std::num::NonZeroUsize::MIN;
+    let (publish, first) = server.send_publish(track(), vec![], vec![]).unwrap();
+    let (another, second) = server.send_publish(track(), vec![], vec![]).unwrap();
+    assert_ne!(first, second);
+    let mut allocated = std::collections::HashSet::from([first, second]);
+    for _ in 0..2 {
+        let id = client
+            .send_server_subscribe(track(), Default::default())
+            .unwrap();
+        deliver_request(&mut client, &mut server, id, false);
+        let alias = server.accept_subscribe(id, &track(), None, vec![]).unwrap();
+        assert!(allocated.insert(alias));
+    }
+    assert!(server.awaiting_request_stream(publish));
+    assert!(server.awaiting_request_stream(another));
+}
+
+#[test]
+fn established_publish_reports_one_cancellation_for_reset_and_stop_in_either_order() {
+    for reset_first in [false, true] {
+        let (mut publisher, mut subscriber) = pair();
+        let (id, alias) = publisher.send_publish(track(), vec![], vec![]).unwrap();
+        let sid = open(&mut publisher, &mut subscriber, id);
+        subscriber.accept_publish(id, track(), alias);
+        publisher.handle_bi_stream_data(sid, &[7, 1, 0], false);
+        assert!(matches!(
+            publisher.poll().events.as_slice(),
+            [MoqtSessionEvent::PublishAccepted { .. }]
+        ));
+        for reset in [reset_first, !reset_first] {
+            if reset {
+                publisher.handle_stream_reset(sid, StreamResetErrorCode::Cancelled);
+            } else {
+                publisher.notify_stream_stopped(sid);
+            }
+        }
+        assert_eq!(
+            publisher.drain_events(),
+            [MoqtSessionEvent::RequestCancelled { request_id: id }]
+        );
+        assert!(!publisher.subscriptions.contains_key(&id));
+        assert!(!publisher.is_closed());
+    }
+}
+
+#[test]
 fn cancelling_publish_closes_once_and_ignores_late_acceptance() {
     let (mut client, mut server) = pair();
-    let id = client
-        .send_publish(track(), TrackAlias(9), vec![], vec![])
-        .unwrap();
+    let (id, alias) = client.send_publish(track(), vec![], vec![]).unwrap();
     let sid = open(&mut client, &mut server, id);
-    server.accept_publish(id, track(), TrackAlias(9));
+    server.accept_publish(id, track(), alias);
     let MoqtTransportAction::WriteStream { bytes: reply, .. } =
         server.poll().actions.pop().unwrap()
     else {
@@ -260,7 +304,7 @@ fn cancelling_publish_closes_once_and_ignores_late_acceptance() {
         MoqtSessionEvent::RequestCancelled { request_id }
     ] if *request_id == id));
     // A delayed callback cannot turn this retired request into a duplicate alias error.
-    server.accept_publish(id, track(), TrackAlias(9));
+    server.accept_publish(id, track(), alias);
     assert!(server.poll().actions.is_empty());
     client.handle_bi_stream_data(sid, &reply, true);
     let late = client.poll();
@@ -316,9 +360,7 @@ fn independent_request_streams_correlate_ok_and_error_without_response_ids() {
         .send_publish_namespace(track().namespace, vec![])
         .unwrap();
     let stream_a = open(&mut client, &mut server, first);
-    let second = client
-        .send_publish(track(), TrackAlias(1), vec![], vec![])
-        .unwrap();
+    let (second, _) = client.send_publish(track(), vec![], vec![]).unwrap();
     let stream_b = open(&mut client, &mut server, second);
     assert_eq!((first, second), (RequestId(0), RequestId(2)));
     client.handle_bi_stream_data(stream_b, &[7, 1, 0], false);
@@ -383,13 +425,7 @@ fn in_flight_updates_have_fresh_ids_and_fifo_responses_on_the_original_stream() 
     let sid = open(&mut client, &mut server, id);
     let props = vec![RawKeyValuePair::even(TrackPropertySummary::DYNAMIC_GROUPS, 1).unwrap()];
     server
-        .accept_subscribe(
-            id,
-            &track(),
-            MoqStandardTrackKind::Video,
-            Some(Location::ZERO),
-            props.clone(),
-        )
+        .accept_subscribe(id, &track(), Some(Location::ZERO), props.clone())
         .unwrap();
     let MoqtTransportAction::WriteStream { bytes, fin, .. } = server.poll().actions.pop().unwrap()
     else {

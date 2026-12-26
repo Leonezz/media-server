@@ -33,6 +33,18 @@ pub(super) fn needs_source(filter: LocationFilter) -> bool {
     )
 }
 
+// Both SUBSCRIBE_OK and PUBLISH_OK establish exactly one outbound alias.
+// The awaiting PUBLISH holds only its coordinates until the peer accepts.
+pub(super) struct TrackStart {
+    pub(super) id: RequestId,
+    pub(super) name: FullTrackName,
+    pub(super) kind: MoqStandardTrackKind,
+    pub(super) alias: TrackAlias,
+    pub(super) settings: SubscriptionSettings,
+    pub(super) fill: Option<FillSettings>,
+    pub(super) snapshot: Snapshot,
+}
+
 struct SubscriberTrack {
     request_id: RequestId,
     name: FullTrackName,
@@ -129,8 +141,6 @@ impl Egress {
     pub(super) fn finish(&mut self, moqt: &mut MoqtSessionEngine, code: PublishDoneCode) {
         if self.end.is_none() {
             self.source = None;
-            moqt.set_evict_stale_video_groups(false);
-            moqt.finish_all_subgroups();
         } else if self.tracks.is_empty() {
             return;
         }
@@ -156,6 +166,10 @@ impl Egress {
             && [MoqStandardTrackKind::Video, MoqStandardTrackKind::Audio]
                 .into_iter()
                 .any(|kind| !self.claimed.contains(&kind) && self.timeline.largest(kind).is_some())
+    }
+
+    pub(super) fn retained_source(&self) -> Option<&Arc<SourceLease>> {
+        self.source.as_ref()
     }
 
     // A session first bound by FETCH can only retain this exact generation.
@@ -205,18 +219,45 @@ impl Egress {
         let Some(alias) = moqt.accept_subscribe(
             id,
             &request.track,
-            kind,
             largest,
             kind.track_properties(request.include_properties()),
         ) else {
             return Ok(false);
         };
+        self.start(
+            moqt,
+            TrackStart {
+                id,
+                name: request.track,
+                kind,
+                alias,
+                settings,
+                fill,
+                snapshot,
+            },
+        );
+        if !self.is_ended() {
+            self.maybe_keyframe(kind, largest, &request.parameters);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn start(&mut self, moqt: &mut MoqtSessionEngine, start: TrackStart) {
+        let TrackStart {
+            id,
+            name,
+            kind,
+            alias,
+            settings,
+            fill,
+            snapshot,
+        } = start;
         let mut track = SubscriberTrack {
             request_id: id,
-            name: request.track,
+            name,
             kind,
             settings,
-            range: SubscriptionRange::new(settings.filter, largest),
+            range: SubscriptionRange::new(settings.filter, snapshot.largest),
             from: snapshot.next,
             alias,
             groups: 0,
@@ -232,10 +273,7 @@ impl Egress {
         if let Some(code) = self.end {
             // A subscriber may have pipelined updates before SUBSCRIBE_OK.
             self.finish_ready(moqt, code);
-        } else {
-            self.maybe_keyframe(kind, largest, &request.parameters);
         }
-        Ok(true)
     }
 
     pub(super) fn update(
@@ -326,7 +364,6 @@ impl Egress {
         Ok(true)
     }
 
-    #[cfg(test)]
     pub(super) fn is_subscribed(&self, id: RequestId) -> bool {
         self.settings(id).is_some()
     }
@@ -400,10 +437,13 @@ impl Egress {
                     }
                 }
                 Delivery::Media(MoqEgressEvent::GroupEnded { track, group_id }) => {
-                    moqt.finish_track_group(
-                        &FullTrackName::new(self.timeline.namespace().clone(), track.track_name()),
-                        *group_id,
-                    );
+                    // A different reader may still be sending this group on
+                    // an alias for the same full name (or an older generation).
+                    for sub in &self.tracks {
+                        if sub.kind == *track {
+                            moqt.finish_subgroup(sub.alias, *group_id);
+                        }
+                    }
                 }
                 Delivery::Media(MoqEgressEvent::Object(obj)) => {
                     let mut bytes = 0;

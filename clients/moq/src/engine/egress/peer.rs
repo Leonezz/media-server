@@ -141,7 +141,6 @@ impl<T: WireTap> MoqClientEngine<T> {
             moqt.accept_subscribe(
                 id,
                 &req.track,
-                kind,
                 largest,
                 kind.track_properties(req.include_properties()),
             )

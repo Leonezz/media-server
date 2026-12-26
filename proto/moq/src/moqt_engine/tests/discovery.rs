@@ -286,6 +286,42 @@ fn complete_names_must_satisfy_both_byte_and_tuple_limits() {
 }
 
 #[test]
+fn skipped_child_cannot_reappear_when_stream_credit_returns() {
+    let (mut client, mut server) = pair();
+    let parent = client
+        .send_subscribe_tracks(track().namespace, vec![])
+        .unwrap();
+    let sid = established(&mut client, &mut server, parent);
+    let skipped = FullTrackName::new(track().namespace, "t");
+    let (id, _) = server
+        .send_publish(
+            skipped.clone(),
+            vec![MessageParameter::SubscribeTracksId(parent)],
+            vec![],
+        )
+        .unwrap();
+    assert!(server.skip_blocked_publish(id));
+    assert!(!server.skip_blocked_publish(id));
+    assert!(!server.awaiting_request_stream(id));
+    assert_eq!(
+        server.drain_events(),
+        [MoqtSessionEvent::RequestCancelled { request_id: id }]
+    );
+    assert_eq!(transfer(&mut server, &mut client, sid), SKIPPED);
+    assert_eq!(
+        client.drain_events(),
+        [Event(D::PublishSkipped {
+            request_id: parent,
+            track: skipped
+        })]
+    );
+    assert!(server.peer_request_active(parent));
+    let (direct, _) = server.send_publish(track(), vec![], vec![]).unwrap();
+    assert!(!server.skip_blocked_publish(direct));
+    assert!(server.awaiting_request_stream(direct));
+}
+
+#[test]
 fn derived_publish_can_beat_discovery_ok_and_survive_parent_cancellation() {
     let (mut client, mut server) = pair();
     let parent = client
@@ -296,30 +332,18 @@ fn derived_publish_can_beat_discovery_ok_and_survive_parent_cancellation() {
         Event(D::SubscribeTracksRequested {stream_id,request})
     ] if *stream_id == sid && request.request_id == parent));
     let parameters = || vec![MessageParameter::SubscribeTracksId(parent)];
-    let alias = TrackAlias(1);
-    assert!(
-        server
-            .send_publish(track(), alias, parameters(), vec![])
-            .is_err()
-    );
+    assert!(server.send_publish(track(), parameters(), vec![]).is_err());
     assert!(server.accept_discovery(parent));
     let skipped = FullTrackName::new(track().namespace, "t");
     assert!(server.send_publish_skipped(parent, &skipped));
     assert!(!server.send_namespace(parent, &track().namespace, vec![]));
     assert!(
         server
-            .send_publish(
-                FullTrackName::new(ns(b"wrong"), "t"),
-                alias,
-                parameters(),
-                vec![]
-            )
+            .send_publish(FullTrackName::new(ns(b"wrong"), "t"), parameters(), vec![])
             .is_err()
     );
-    let child = server
-        .send_publish(track(), alias, parameters(), vec![])
-        .unwrap();
-    assert_eq!(child, RequestId(1));
+    let (child, alias) = server.send_publish(track(), parameters(), vec![]).unwrap();
+    assert_eq!((child, alias), (RequestId(1), TrackAlias(1)));
     let mut actions = server.drain_actions();
     let MoqtTransportAction::OpenBiRequestStream {
         request_id,
@@ -374,11 +398,7 @@ fn derived_publish_can_beat_discovery_ok_and_survive_parent_cancellation() {
     assert!(client.peer_request_active(child));
     assert!(server.local.contains(child));
     assert!(!server.send_publish_skipped(parent, &track()));
-    assert!(
-        server
-            .send_publish(track(), TrackAlias(2), parameters(), vec![])
-            .is_err()
-    );
+    assert!(server.send_publish(track(), parameters(), vec![]).is_err());
 }
 
 #[test]
@@ -617,7 +637,6 @@ fn server_initiated_discovery_supports_zero_prefix_and_the_original_id_after_upd
         client
             .send_publish(
                 name.clone(),
-                TrackAlias(8),
                 vec![MessageParameter::SubscribeTracksId(next)],
                 vec![]
             )
@@ -625,12 +644,7 @@ fn server_initiated_discovery_supports_zero_prefix_and_the_original_id_after_upd
     );
     assert!(
         client
-            .send_publish(
-                name,
-                TrackAlias(8),
-                vec![MessageParameter::SubscribeTracksId(id)],
-                vec![]
-            )
+            .send_publish(name, vec![MessageParameter::SubscribeTracksId(id)], vec![])
             .is_ok()
     );
 }

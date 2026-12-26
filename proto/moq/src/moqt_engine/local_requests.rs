@@ -73,7 +73,11 @@ enum RequestState {
     CancelledSubscribe {
         track: FullTrackName,
     },
-    Publishing(FullTrackName, TrackAlias),
+    Publishing {
+        track: FullTrackName,
+        alias: TrackAlias,
+        parent: Option<RequestId>,
+    },
     Announcing(TrackNamespace),
     Fetching(GroupOrder),
     AwaitingStatus,
@@ -89,7 +93,7 @@ impl RequestState {
             Self::Subscribe {
                 accepted: false, ..
             } => Some(MSG_SUBSCRIBE),
-            Self::Publishing(..) => Some(MSG_PUBLISH),
+            Self::Publishing { .. } => Some(MSG_PUBLISH),
             Self::Announcing(_) => Some(MSG_PUBLISH_NAMESPACE),
             Self::Fetching(_) => Some(MSG_FETCH),
             Self::AwaitingStatus => Some(MSG_TRACK_STATUS),
@@ -226,7 +230,12 @@ impl MoqtSessionEngine {
                 let summary = TrackPropertySummary::parse(&req.track_properties)?;
                 self.begin_subscription(id, req.track.clone(), &req.parameters, Role::Publisher)?;
                 self.set_publish_properties(id, req.largest_object(), &summary);
-                RequestState::Publishing(req.track, req.track_alias)
+                self.bind_egress_alias(id, &req.track, req.track_alias);
+                RequestState::Publishing {
+                    parent: super::discovery::publish_parent(&req),
+                    track: req.track,
+                    alias: req.track_alias,
+                }
             }
             RequestStreamMessage::TrackStatus(_) => RequestState::AwaitingStatus,
             RequestStreamMessage::SubscribeNamespace(_) => {
@@ -437,7 +446,7 @@ impl MoqtSessionEngine {
         }))
     }
 
-    /// Initiate a client `PUBLISH_NAMESPACE` announcement.
+    /// Initiate a `PUBLISH_NAMESPACE` announcement.
     pub fn send_publish_namespace(
         &mut self,
         namespace: TrackNamespace,
@@ -452,23 +461,54 @@ impl MoqtSessionEngine {
         self.queue_local_bi_request(req)
     }
 
-    /// Initiate a client `PUBLISH` request announcing a specific track and outbound `TrackAlias`.
+    /// Reserve the alias on the same session-wide timeline as SUBSCRIBE_OK.
+    /// A PUBLISH can be in flight when the peer opens another subscription.
     pub fn send_publish(
         &mut self,
         track: FullTrackName,
-        track_alias: TrackAlias,
         parameters: Vec<MessageParameter>,
         track_properties: Vec<RawKeyValuePair>,
-    ) -> MoqProtoResult<RequestId> {
+    ) -> MoqProtoResult<(RequestId, TrackAlias)> {
+        let request_id = self.local.next_id()?;
+        let track_alias = self.plan_egress_alias(request_id, &track)?;
         let req = RequestStreamMessage::Publish(PublishRequest {
-            request_id: self.local.next_id()?,
+            request_id,
             track,
             track_alias,
             parameters,
             track_properties,
         });
         self.validate_outbound_publish_parent(&req)?;
-        self.queue_local_bi_request(req)
+        let id = self.queue_local_bi_request(req)?;
+        Ok((id, track_alias))
+    }
+
+    /// §3.6.3. A derived PUBLISH cannot wait in the normal request queue
+    /// when the subscriber has supplied no bidirectional stream credit.
+    pub(crate) fn skip_blocked_publish(&mut self, id: RequestId) -> bool {
+        let Some(LocalRequest {
+            stream_id: None,
+            state:
+                RequestState::Publishing {
+                    track,
+                    parent: Some(parent),
+                    ..
+                },
+            ..
+        }) = self.local.by_id.get(&id)
+        else {
+            return false;
+        };
+        let (parent, track) = (*parent, track.clone());
+        self.send_publish_skipped(parent, &track);
+        self.peer_cancelled_publish(id);
+        true
+    }
+
+    fn peer_cancelled_publish(&mut self, id: RequestId) {
+        self.cancel_request(id);
+        self.pending_events
+            .push(MoqtSessionEvent::RequestCancelled { request_id: id });
     }
 
     /// §6.4.2.3. A request queued for stream credit can be withdrawn locally.
@@ -510,13 +550,13 @@ impl MoqtSessionEngine {
 
     pub(super) fn reset_local_stream(&mut self, stream_id: StreamId) {
         if let Some(&id) = self.local.by_stream.get(&stream_id) {
-            if matches!(
-                self.local.by_id.get(&id).map(|req| &req.state),
-                Some(RequestState::CancelledSubscribe { .. } | RequestState::Done)
-            ) {
-                self.local.remove(id);
-            } else {
-                self.reject_reset_request(id);
+            match self.local.by_id.get(&id).map(|req| &req.state) {
+                Some(RequestState::CancelledSubscribe { .. } | RequestState::Done) => {
+                    self.local.remove(id);
+                }
+                Some(RequestState::Published) => self.peer_cancelled_publish(id),
+                Some(_) => self.reject_reset_request(id),
+                None => {}
             }
         }
     }
@@ -769,14 +809,8 @@ impl MoqtSessionEngine {
                                 });
                             *state = RequestState::Accepted;
                         }
-                        RequestState::Publishing(track, alias) => {
+                        RequestState::Publishing { track, alias, .. } => {
                             let alias = *alias;
-                            self.egress_track_aliases
-                                .entry(track.clone())
-                                .or_default()
-                                .push((id, alias));
-                            self.next_egress_alias =
-                                self.next_egress_alias.max(alias.0.saturating_add(1));
                             self.pending_events.push(MoqtSessionEvent::PublishAccepted {
                                 request_id: id,
                                 track: track.clone(),

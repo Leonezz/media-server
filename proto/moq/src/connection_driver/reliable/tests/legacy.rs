@@ -258,13 +258,7 @@ fn raw_peer_can_attribute_failed_fill_and_keep_receiving_live_without_reset_at()
             if let MoqtSessionEvent::SubscribeRequested { request, .. } = event {
                 assert_eq!(request.request_id, request_id);
                 let moqt = server.driver().moqt_mut().unwrap();
-                alias = moqt.accept_subscribe(
-                    request_id,
-                    &track,
-                    MoqStandardTrackKind::Video,
-                    Some(Location::ZERO),
-                    vec![],
-                );
+                alias = moqt.accept_subscribe(request_id, &track, Some(Location::ZERO), vec![]);
                 assert!(alias.is_some());
                 moqt.abort_fill(request_id);
             }

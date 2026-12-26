@@ -55,17 +55,41 @@ async fn overlapping_video_subscriptions_fill_on_fetch_and_cancel_independently(
         "history must never also be sent on SUBGROUP"
     );
 
-    let (reply, actions) = session.request(subscribe(4, "a", "video")).await;
-    assert!(
-        matches!(reply, Message::RequestError(err) if err.error_code == RequestErrorCode::NotSupported)
+    // Per-alias video group retention does not cap the number of subscribers.
+    let (Message::SubscribeOk(third), actions) = session.request(subscribe(4, "a", "video")).await
+    else {
+        panic!("expected a third independent alias")
+    };
+    assert_ne!(third.track_alias, first.track_alias);
+    assert_ne!(third.track_alias, second.track_alias);
+    assert_eq!(third.largest_object(), Some(cut));
+    assert_eq!(
+        fetched(&actions, RequestId(4)),
+        [(cut, vp8_sample(b"first"))]
     );
-    assert!(actions.is_empty());
+    session.engine.handle_stream_reset(
+        request_stream(RequestId(4)),
+        StreamResetErrorCode::Cancelled,
+    );
+    for event in session.engine.poll().events {
+        session
+            .bindings
+            .handle_event(&mut session.engine, Instant::now(), event)
+            .await;
+    }
     assert!(
         !session
             .bindings
             .egress()
             .unwrap()
             .is_subscribed(RequestId(4))
+    );
+    assert!(
+        session
+            .bindings
+            .egress()
+            .unwrap()
+            .is_subscribed(RequestId(2))
     );
 
     session.engine.handle_stream_reset(

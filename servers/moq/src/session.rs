@@ -36,6 +36,7 @@ use crate::{
 // traffic keeps the connection alive after the publication has ended.
 const SUBSCRIPTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_NAMESPACE_REQUESTS: usize = 32;
+const MAX_DERIVED_SUBSCRIPTIONS: usize = 32;
 const UNSUPPORTED_AUDIO: &str = "unsupported audio codec";
 
 pub enum SessionInput {
@@ -126,7 +127,12 @@ impl MoqSessionTask {
                 next_deadline = Some(
                     next_deadline.map_or(deadline.into_std(), |dl| dl.min(deadline.into_std())),
                 );
-                if !self.driver.has_pending_delivery() && self.admissions.is_idle() {
+                // Active child streams have their own lifetimes and can keep
+                // the connection's delivery queue nonempty indefinitely.
+                if self.admissions.is_idle()
+                    && (!self.driver.has_pending_delivery()
+                        || self.bindings.derived_readers().next().is_some())
+                {
                     // A catalog ACK can precede the track requests it enabled.
                     // Give the peer one bounded opportunity to claim the
                     // remaining tracks. Repeated requests cannot restart it.
@@ -398,13 +404,17 @@ impl MoqSessionTask {
 
         let mut tracks = Vec::new();
         let mut namespaces = Vec::new();
-        let mut active_subs = 0usize;
         let mut active_pubs = 0usize;
 
-        if let Some(egress) = self.bindings.egress() {
-            tracks.extend(egress.snapshots());
-            active_subs = tracks.len();
+        for reader in self
+            .bindings
+            .egress()
+            .into_iter()
+            .chain(self.bindings.derived_readers())
+        {
+            tracks.extend(reader.snapshots());
         }
+        let active_subs = tracks.len();
         if let Some(ingest) = self.bindings.ingest() {
             namespaces.push(ingest.namespace.to_string());
             tracks.extend(ingest.snapshots());
