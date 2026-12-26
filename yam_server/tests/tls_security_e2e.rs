@@ -898,6 +898,7 @@ async fn https_h1_h2_and_http3_live_delivery() {
         moq: Default::default(),
         srt: Default::default(),
         rist: Default::default(),
+        gb28181: Default::default(),
         monitoring: None,
     };
     let http_srv =
@@ -981,6 +982,12 @@ async fn https_h1_h2_and_http3_live_delivery() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["https"]["enabled"], true);
     assert_eq!(json["http3"]["enabled"], true);
+    assert_eq!(json["http"]["enabled"], false);
+    assert_eq!(
+        json["http_media"]["playback"],
+        serde_json::json!(["httpflv", "httpfmp4", "hls", "dash"])
+    );
+    assert_eq!(json["http_media"]["publish"], serde_json::json!(["cmaf"]));
 
     // 3. HTTP-FLV & HLS live playback over HTTPS/H2.
     let (mut flv_sink, mut flv_rx) = frame_channel(64);

@@ -43,20 +43,25 @@ fn main() {
             process::exit(1);
         });
 
-    runtime.block_on(async_main(config));
+    let outcome = std::thread::scope(|scope| runtime.block_on(async_main(config, scope)));
+    if outcome.is_err() {
+        process::exit(1);
+    }
 }
 
-async fn async_main(config: yam_server::config::AppConfig) {
-    let otlp = observability::OtlpRuntime::start(config.otlp().clone())
+async fn async_main<'scope>(
+    config: yam_server::config::AppConfig,
+    scope: &'scope std::thread::Scope<'scope, '_>,
+) -> Result<(), ()> {
+    let otlp = observability::OtlpRuntime::start(scope, config.otlp().clone())
         .await
-        .unwrap_or_else(|error| {
+        .map_err(|error| {
             let report =
                 DiagnosticReport::capture(&error).with_fallback(error.diagnostic_or("otlp.start"));
             crate::logger::stderr(format_args!(
                 "telemetry initialization failed: {error} ({report})"
             ));
-            process::exit(1);
-        });
+        })?;
     if let Err(err) = setup_logger_with_observability(config.logger(), &otlp) {
         crate::logger::stderr(format_args!(
             "logger initialization failed: {}",
@@ -69,7 +74,7 @@ async fn async_main(config: yam_server::config::AppConfig) {
                 "telemetry rollback failed: {error} ({report})"
             ));
         }
-        process::exit(1);
+        return Err(());
     }
 
     let obs_hub = ObservabilityHub::with_defaults();
@@ -98,14 +103,12 @@ async fn async_main(config: yam_server::config::AppConfig) {
             "Telemetry shutdown failed"
         );
     }
-    if outcome.is_err() {
-        process::exit(1);
-    }
+    outcome.map(|_| ()).map_err(|_| ())
 }
 
 fn setup_logger_with_observability(
     config: &yam_server::config::LoggerSection,
-    _otlp: &observability::OtlpRuntime,
+    _otlp: &observability::OtlpRuntime<'_>,
 ) -> Result<(), LoggerError> {
     use tracing_subscriber::{EnvFilter, Layer, filter::filter_fn, layer::SubscriberExt};
     let log_writer = tracing_appender::rolling::RollingFileAppender::builder()
@@ -141,30 +144,43 @@ fn setup_logger_with_observability(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn log_directory_failure_retains_io_source_without_revealing_the_path() {
-        let telemetry = observability::OtlpRuntime::start(observability::OtlpConfig {
-            enabled: false,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let config = yam_server::config::LoggerSection {
-            dir: std::env::current_exe().unwrap().join("PRIVATE"),
-            level: tracing::Level::INFO,
-        };
-        let error = setup_logger_with_observability(&config, &telemetry).unwrap_err();
-        assert!(matches!(error, LoggerError::Open(_)));
-        assert!(
-            yams_diagnostics::find_source::<tracing_appender::rolling::InitError>(&error).is_some()
-        );
-        assert!(yams_diagnostics::find_source::<std::io::Error>(&error).is_some());
-        let message = error.public_message();
-        assert!(
-            message.contains("io.") && message.contains("media_server.rs:"),
-            "{message}"
-        );
-        assert!(!format!("{message} {error:?}").contains("PRIVATE"));
-        telemetry.shutdown().await.unwrap();
+    #[test]
+    fn log_directory_failure_retains_io_source_without_revealing_the_path() {
+        std::thread::scope(|scope| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let telemetry = observability::OtlpRuntime::start(
+                        scope,
+                        observability::OtlpConfig {
+                            enabled: false,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let config = yam_server::config::LoggerSection {
+                        dir: std::env::current_exe().unwrap().join("PRIVATE"),
+                        level: tracing::Level::INFO,
+                    };
+                    let error = setup_logger_with_observability(&config, &telemetry).unwrap_err();
+                    assert!(matches!(error, LoggerError::Open(_)));
+                    assert!(
+                        yams_diagnostics::find_source::<tracing_appender::rolling::InitError>(
+                            &error
+                        )
+                        .is_some()
+                    );
+                    assert!(yams_diagnostics::find_source::<std::io::Error>(&error).is_some());
+                    let message = error.public_message();
+                    assert!(
+                        message.contains("io.") && message.contains("media_server.rs:"),
+                        "{message}"
+                    );
+                    assert!(!format!("{message} {error:?}").contains("PRIVATE"));
+                    telemetry.shutdown().await.unwrap();
+                })
+        });
     }
 }

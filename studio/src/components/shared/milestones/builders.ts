@@ -16,6 +16,7 @@ import {
   buildHttpFlvMilestones,
   buildRtmpMilestones,
   buildRtspMilestones,
+  buildTransportMilestones,
   buildWebRtcMilestones,
 } from './protocol-builders.ts';
 
@@ -92,13 +93,15 @@ export function buildMilestoneSteps(params: {
   const closedAt = report.lifecycle.state === 'closed' ? report.lifecycle.closed_unix_ms : undefined;
   const streamSnap = parentStream?.snapshot;
 
+  const datagram = report.meta.kind === 'srt_session' || report.meta.kind === 'rist_session';
+  const datagramViewer = datagram && (report.snapshot as { role?: string } | null)?.role === 'play';
   const firstVideoEv = findFirstEvent(
     mergedEvents,
-    (e) => e.kind === 'session.first_video_frame' || e.kind === 'stream.first_video_frame',
+    (e) => e.kind === 'session.first_video_frame' || (!datagramViewer && e.kind === 'stream.first_video_frame'),
   );
   const firstAudioEv = findFirstEvent(
     mergedEvents,
-    (e) => e.kind === 'session.first_audio_frame' || e.kind === 'stream.first_audio_frame',
+    (e) => e.kind === 'session.first_audio_frame' || (!datagramViewer && e.kind === 'stream.first_audio_frame'),
   );
 
   const resolveFirstVideoMs = (
@@ -112,11 +115,11 @@ export function buildMilestoneSteps(params: {
           : firstVideoEv.timestamp_unix_ms - t0;
       return { done: true, relMs: rel, atUnixMs: firstVideoEv.timestamp_unix_ms };
     }
-    if (!isPublisher && subscriberSnap?.first_video_ms !== undefined) {
+    if (!isPublisher && typeof subscriberSnap?.first_video_ms === 'number') {
       return {
         done: true,
         relMs: subscriberSnap.first_video_ms,
-        atUnixMs: t0 + subscriberSnap.first_video_ms,
+        atUnixMs: datagram ? undefined : t0 + subscriberSnap.first_video_ms,
       };
     }
     if (isPublisher && streamSnap?.first_video_frame_ms !== undefined) {
@@ -141,11 +144,11 @@ export function buildMilestoneSteps(params: {
           : firstAudioEv.timestamp_unix_ms - t0;
       return { done: true, relMs: rel, atUnixMs: firstAudioEv.timestamp_unix_ms };
     }
-    if (!isPublisher && subscriberSnap?.first_audio_ms !== undefined) {
+    if (!isPublisher && typeof subscriberSnap?.first_audio_ms === 'number') {
       return {
         done: true,
         relMs: subscriberSnap.first_audio_ms,
-        atUnixMs: t0 + subscriberSnap.first_audio_ms,
+        atUnixMs: datagram ? undefined : t0 + subscriberSnap.first_audio_ms,
       };
     }
     if (isPublisher && streamSnap?.first_audio_frame_ms !== undefined) {
@@ -176,6 +179,10 @@ export function buildMilestoneSteps(params: {
       return buildWebRtcMilestones(ctx);
     case 'rtmp_session':
       return buildRtmpMilestones(ctx);
+    case 'srt_session':
+    case 'rist_session':
+    case 'gb28181_session':
+      return buildTransportMilestones(ctx);
     case 'rtsp_session':
       return buildRtspMilestones(ctx);
     case 'httpflv_session':

@@ -200,7 +200,9 @@ async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
         preferred_media_transport: transport,
         ..Default::default()
     };
+    let hub = observability::ObservabilityHub::with_defaults();
     let gb = Gb28181Server::new(gb_cfg, tx.clone(), auth)
+        .with_observability(hub.clone())
         .prepare()
         .await
         .unwrap();
@@ -277,6 +279,27 @@ async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
     })
     .await
     .unwrap();
+    let rows = hub.list_nodes(Some("gb28181_session"), false);
+    assert_eq!(rows.len(), 1);
+    let node = &rows[0];
+    assert_eq!(node.snapshot["stream_id"], stream_id.to_string());
+    assert_eq!(
+        node.snapshot["publication_id"],
+        sub.publication().id.to_string()
+    );
+    assert_eq!(node.snapshot["established"], true);
+    assert_eq!(node.snapshot["role"], "publish");
+    assert!(!node.meta.key.is_empty());
+    let detail = hub
+        .get_node(Some("gb28181_session"), &node.meta.key, false)
+        .unwrap();
+    assert!(
+        detail
+            .recent_events
+            .iter()
+            .any(|event| event.kind == "gb28181.dialog_established")
+    );
+    assert!(!node.snapshot.to_string().contains("gb-secret"));
     assert!(got_video);
     sub.close().await.unwrap();
 
@@ -354,6 +377,15 @@ async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
         .await
         .unwrap();
     ctrl.stop_live(re_info.call_id).await.unwrap();
+    let archived = hub
+        .get_node(Some("gb28181_session"), &node.meta.key, true)
+        .unwrap();
+    assert_eq!(archived.meta.instance_id, node.meta.instance_id);
+    assert_eq!(archived.snapshot["established"], true);
+    assert!(matches!(
+        archived.lifecycle,
+        observability::NodeLifecycle::Closed { .. }
+    ));
 
     sender_stop.cancel();
     dev_stop.cancel();

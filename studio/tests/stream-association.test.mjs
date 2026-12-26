@@ -11,13 +11,13 @@ import {
 } from '../src/domains/association.ts';
 
 import { ringSeriesStore } from '../src/core/ring-series.ts';
-import { projectNode } from '../src/domains/telemetry.ts';
+import { domainFor, projectNode, summarizeSessions } from '../src/domains/telemetry.ts';
 import { buildMilestoneSteps, mergeEntityEvents } from '../src/components/shared/milestones/builders.ts';
 import {
   buildTimelineBundle, summarizeEventTag, timelineSessions,
 } from '../src/components/stream/timeline/timeline-series.ts';
 import {
-  summarizePlaySession, summarizeWindow,
+  summarizePlaySession, summarizePublisher, summarizeWindow,
 } from '../src/components/stream/topology/summarizers.ts';
 
 const key = 'live/camera';
@@ -387,4 +387,82 @@ test('a session ID reused by a different runtime or an unrelated event never fol
   assert.equal(resolve({ ...signal, instance_id: 'r.wrong' }), undefined);
   assert.equal(resolve({ ...signal, stream: 'other/name' }), undefined);
   assert.equal(resolve({ ...signal, kind: 'stream.published' }), undefined);
+});
+
+test('SRT and RIST counters are transport facts, not measured loss, bitrate or first media', () => {
+  const hub = stream('new');
+  const all = [];
+  for (const [kind, facts, label] of [
+    ['srt_session', { encrypted: true, latency_ms: 120, dropped_too_late: 0 }, 'SRT'],
+    ['rist_session', { profile: 'main', packets_rexmit: 8, packets_repaired: 5 }, 'RIST'],
+  ]) {
+    const snapshot = { stream_id: key, publication_id: 'new', role: 'play', peer_addr: '[::1]:6543', packets_rx: 4, packets_tx: 31, ...facts };
+    const node = report(kind, 'pull-new', snapshot);
+    all.push(node);
+    assert.equal(domainFor(kind).label, label);
+    const projection = projectNode(node);
+    assert.equal(projection.role, 'play');
+    assert.equal(projection.outKbps, undefined);
+    assert.equal(projection.lossPct, undefined);
+    assert.equal(projection.metrics.packets_tx, 31);
+    assert.ok(belongsToPublication(node, hub));
+    assert.ok(!belongsToPublication(node, stream('old')));
+    const sub = { protocol: label.toLowerCase(), send_failures: 0, video_frames_sent: 0, audio_frames_sent: 0 };
+    const card = summarizePlaySession(sub, node);
+    assert.equal(card.status, 'ok');
+    assert.equal(card.badge, label + ' 拉流');
+    assert.equal(card.peerAddr, snapshot.peer_addr);
+    const milestones = () => buildMilestoneSteps({ report: node, mergedEvents: [], subscriberSnap: sub });
+    assert.equal(milestones().find(s => s.id === 'first-video').status, 'pending');
+    sub.video_frames_sent = 1;
+    sub.audio_frames_sent = 1;
+    assert.equal(milestones().find(s => s.id === 'first-video').status, 'pending');
+    assert.equal(milestones().find(s => s.id === 'first-audio').status, 'pending');
+    const upstreamOnly = buildMilestoneSteps({ report: node, mergedEvents: [
+      { kind: 'stream.first_video_frame', timestamp_unix_ms: 1, fields: {} },
+    ], subscriberSnap: sub });
+    assert.equal(upstreamOnly.find(s => s.id === 'first-video').status, 'pending');
+    sub.first_audio_ms = 0;
+    assert.equal(milestones().find(s => s.id === 'first-audio').relMs, 0);
+    sub.first_video_ms = 33;
+    assert.equal(milestones().find(s => s.id === 'first-video').atUnixMs, undefined);
+    const archived = report(kind, 'former-sub', snapshot, true);
+    const detached = stream('new');
+    detached.snapshot.topology.subscribers = [];
+    detached.recent_events = [];
+    assert.ok(belongsToPublication(archived, detached));
+    assert.ok(!belongsToPublication(archived, stream('old')));
+    assert.equal(milestones().find(s => s.id === 'first-video').relMs, 33);
+    const publish = report(kind, 'pub-new', { ...snapshot, role: 'publish' });
+    assert.equal(projectNode(publish).role, 'publish');
+    const upstream = summarizePublisher({
+      ...hub.snapshot, video_bitrate_kbps: 50, audio_bitrate_kbps: 64,
+      video_fps: 25, audio_fps: 43, gop_and_sync: {},
+    }, publish, false);
+    assert.ok(upstream.subtitle.includes(label));
+    assert.equal(summarizeEventTag({ kind: label.toLowerCase() + '.closed' }).color, '#94a3b8');
+  }
+  assert.equal(summarizeSessions(null, all).sessionCount, 2);
+});
+
+test('GB28181 media milestones follow the matching publication and negotiated transport', () => {
+  const hub = stream('new');
+  const node = report('gb28181_session', 'pub-new', {
+    role: 'publish', stream_id: key, publication_id: 'old', peer_addr: 'localhost:5060',
+    transport: 'tcp-passive', established: false, ssrc: null,
+  });
+  assert.equal(belongsToPublication(node, hub), false);
+  node.snapshot.publication_id = 'new';
+  assert.equal(belongsToPublication(node, hub), true);
+  assert.equal(projectNode(node).role, 'publish');
+  const milestones = () => buildMilestoneSteps({ report: node, mergedEvents: [], parentStream: hub });
+  assert.equal(milestones().find(s => s.id === 'media-negotiation').status, 'pending');
+  node.snapshot.established = true;
+  node.snapshot.ssrc = 444;
+  assert.equal(milestones().find(s => s.id === 'media-negotiation').status, 'done');
+  assert.equal(milestones().find(s => s.id === 'first-video').status, 'pending');
+  hub.snapshot.video_frames_total = 1;
+  assert.equal(milestones().find(s => s.id === 'first-video').status, 'done');
+  assert.ok(summarizeEventTag({ kind: 'gb28181.device_registered' }).text.includes('注册'));
+  assert.ok(summarizeEventTag({ kind: 'gb28181.dialog_closed' }).text.includes('关闭'));
 });

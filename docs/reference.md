@@ -551,6 +551,10 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 [示例配置](../config/config.example.ini) 的 HTTP 服务监听 `127.0.0.1:8000`，统一承载直播分发、WebRTC 信令与可观测性 API。
 
+只启用 HTTPS 或 HTTP/3 时，`server-info.http_media` 仍列出实际支持的媒体协议。Studio 沿用所选管理端点的协议、主机、端口和代理路径前缀。`gb28181.port` 是实际绑定的 SIP 端口。SRT、RIST 与 GB/T 28181 会话分别使用 `srt_session`、`rist_session` 和 `gb28181_session`，绑定发布后用 `publication_id` 区分同名流的不同代次。订阅确认前该值可为空。
+
+RTSP 组播要求启用普通 RTSP 监听器，禁止使用 `local-development` 准入模式。RTSPS 的组播 SETUP 返回 461。只开启 RTSPS 时请关闭 `rtsp_server.multicast.enable`。
+
 | 分类 | 方法与路径 | 说明 |
 | :--- | :--- | :--- |
 | **HTTP-FLV 拉流** | `GET /live_stream/v1/{app}/{stream}.flv` | 使用路径中的应用名和流名，末尾的 `.flv` 路由后缀只去除一次 |

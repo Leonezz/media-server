@@ -554,3 +554,35 @@ export interface CmafPackagerSnapshot {
   failure_reason?: string;
   delivery: Pick<HttpOutputs, 'hls' | 'dash'>;
 }
+
+interface DatagramSessionSnapshot {
+  publication_id: string | null;
+  peer_addr: string;
+  role: 'publish' | 'play';
+  packets_rx: number;
+  packets_tx: number;
+}
+
+export interface SrtSessionSnapshot extends DatagramSessionSnapshot {
+  stream_id: string | null;
+  encrypted: boolean;
+  latency_ms: number;
+  dropped_too_late: number;
+}
+
+export interface RistSessionSnapshot extends DatagramSessionSnapshot {
+  stream_id?: string;
+  profile: string;
+  packets_rexmit: number;
+  packets_repaired: number;
+}
+
+export interface Gb28181SessionSnapshot {
+  peer_addr: string;
+  stream_id: string;
+  publication_id: string;
+  role: 'publish';
+  transport: 'udp' | 'tcp-active' | 'tcp-passive';
+  established: boolean;
+  ssrc: number | null;
+}

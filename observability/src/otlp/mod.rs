@@ -20,11 +20,14 @@ pub use config::{InvalidEndpoint, OtlpConfig, OtlpEndpoint};
 pub use layer::OtlpRuntime;
 
 #[cfg(not(feature = "otlp"))]
-pub struct OtlpRuntime;
+pub struct OtlpRuntime<'scope>(std::marker::PhantomData<&'scope ()>);
 #[cfg(not(feature = "otlp"))]
-impl OtlpRuntime {
-    pub async fn start(_: OtlpConfig) -> crate::ObservabilityResult<Self> {
-        Ok(Self)
+impl<'scope> OtlpRuntime<'scope> {
+    pub async fn start(
+        _: &'scope std::thread::Scope<'scope, '_>,
+        _: OtlpConfig,
+    ) -> crate::ObservabilityResult<Self> {
+        Ok(Self(std::marker::PhantomData))
     }
     pub fn stats(&self) -> Option<TraceExportStats> {
         None

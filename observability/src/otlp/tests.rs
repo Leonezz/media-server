@@ -97,7 +97,7 @@ fn emit() {
     let _span = tracing::info_span!(target:"yams.span","approved_probe").entered();
 }
 
-fn with_layer(telemetry: &OtlpRuntime, work: impl FnOnce()) {
+fn with_layer(telemetry: &OtlpRuntime<'_>, work: impl FnOnce()) {
     let subscriber = tracing_subscriber::registry().with(telemetry.layer());
     tracing::subscriber::with_default(subscriber, work);
 }
@@ -105,26 +105,29 @@ fn with_layer(telemetry: &OtlpRuntime, work: impl FnOnce()) {
 #[test]
 fn shutdown_flushes_real_spans_with_parentage_and_links_using_distinct_trace_ids() {
     let (config, worker) = collector(1, |_, stream| reply(stream, "200 OK", &[]));
-    runtime().block_on(async {
-        let telemetry = OtlpRuntime::start(config).await.unwrap();
-        with_layer(&telemetry, || {
-            let publication = {
-                let _offer = tracing::info_span!(target:"yams.span","whip.offer").entered();
-                let _register = tracing::info_span!(target:"yams.span","stream.publish").entered();
-                let context = crate::PublicationTrace::capture();
-                let _private = tracing::info_span!("hidden_context").entered();
-                tracing::warn!("hidden_event");
-                thread::sleep(Duration::from_millis(5));
-                context
-            };
-            for _ in 0..2 {
-                let _offer = tracing::info_span!(target:"yams.span","whep.offer").entered();
-                let _subscribe =
-                    tracing::info_span!(target:"yams.span","stream.subscribe").entered();
-                publication.clone().link_current();
-            }
-        });
-        telemetry.shutdown().await.unwrap();
+    thread::scope(|scope| {
+        runtime().block_on(async {
+            let telemetry = OtlpRuntime::start(scope, config).await.unwrap();
+            with_layer(&telemetry, || {
+                let publication = {
+                    let _offer = tracing::info_span!(target:"yams.span","whip.offer").entered();
+                    let _register =
+                        tracing::info_span!(target:"yams.span","stream.publish").entered();
+                    let context = crate::PublicationTrace::capture();
+                    let _private = tracing::info_span!("hidden_context").entered();
+                    tracing::warn!("hidden_event");
+                    thread::sleep(Duration::from_millis(5));
+                    context
+                };
+                for _ in 0..2 {
+                    let _offer = tracing::info_span!(target:"yams.span","whep.offer").entered();
+                    let _subscribe =
+                        tracing::info_span!(target:"yams.span","stream.subscribe").entered();
+                    publication.clone().link_current();
+                }
+            });
+            telemetry.shutdown().await.unwrap();
+        })
     });
     let spans = worker.join().unwrap();
     assert_eq!(spans.len(), 6);
@@ -180,25 +183,28 @@ fn collector_rejection_and_partial_success_are_accounted_without_poisoning_subse
         ),
         _ => reply(stream, "200 OK", &[]),
     });
-    let stats = runtime().block_on(async {
-        let telemetry = OtlpRuntime::start_with_limits(config, 16, 2, Duration::from_secs(2))
-            .await
-            .unwrap();
-        let counts = telemetry.0.as_ref().unwrap().1.clone();
-        // Flush between attempts so each reply applies to exactly two spans.
-        // The SDK snapshots each drain target before taking the next two.
-        for _ in 0..5 {
-            with_layer(&telemetry, || {
-                emit();
-                emit();
-            });
-            let provider = telemetry.0.as_ref().unwrap().0.clone();
-            let _ = tokio::task::spawn_blocking(move || provider.force_flush())
-                .await
-                .unwrap();
-        }
-        telemetry.shutdown().await.unwrap();
-        counts.snapshot()
+    let stats = thread::scope(|scope| {
+        runtime().block_on(async {
+            let telemetry =
+                OtlpRuntime::start_with_limits(scope, config, 16, 2, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+            let counts = telemetry.0.as_ref().unwrap().counts.clone();
+            // Flush between attempts so each reply applies to exactly two spans.
+            // The SDK snapshots each drain target before taking the next two.
+            for _ in 0..5 {
+                with_layer(&telemetry, || {
+                    emit();
+                    emit();
+                });
+                let provider = telemetry.0.as_ref().unwrap().provider.clone();
+                let _ = tokio::task::spawn_blocking(move || provider.force_flush())
+                    .await
+                    .unwrap();
+            }
+            telemetry.shutdown().await.unwrap();
+            counts.snapshot()
+        })
     });
     assert_eq!(worker.join().unwrap().len(), 10);
     assert_eq!(
@@ -290,47 +296,80 @@ fn dropping_runtime_releases_the_caller_before_collectors_finish() {
             .expect("caller blocked in provider drop");
         reply(stream, "200 OK", &[]);
     });
-    runtime().block_on(async {
-        let telemetry = OtlpRuntime::start(config).await.unwrap();
-        with_layer(&telemetry, emit);
-        drop(telemetry);
-        released.send(()).unwrap();
+    thread::scope(|scope| {
+        runtime().block_on(async {
+            let telemetry = OtlpRuntime::start(scope, config).await.unwrap();
+            with_layer(&telemetry, emit);
+            drop(telemetry);
+            released.send(()).unwrap();
+        })
     });
     assert_eq!(worker.join().unwrap().len(), 1);
 }
 
 #[test]
-fn already_stopped_provider_preserves_the_typed_sdk_error_without_endpoint_text() {
-    runtime().block_on(async {
-        let config = OtlpConfig {
-            endpoint: crate::OtlpEndpoint::from_traces("http://127.0.0.1:1/PRIVATE?auth=PRIVATE")
-                .unwrap(),
-            ..Default::default()
-        };
-        let telemetry = OtlpRuntime::start(config).await.unwrap();
-        let provider = telemetry.0.as_ref().unwrap().0.clone();
-        tokio::task::spawn_blocking(move || provider.shutdown())
-            .await
-            .unwrap()
-            .unwrap();
-        let error = telemetry.shutdown().await.unwrap_err();
-        assert!(matches!(error, ObservabilityError::OtlpShutdown(_)));
-        assert!(matches!(
-            yams_diagnostics::find_source::<OTelSdkError>(&error),
-            Some(OTelSdkError::AlreadyShutdown)
-        ));
-        let report = yams_diagnostics::DiagnosticReport::capture(&error);
-        assert_eq!(report.code(), "otlp.already_shutdown");
-        assert!(!format!("{error:?} {error} {report}").contains("PRIVATE"));
+fn host_scope_joins_drain_even_when_the_starting_executor_is_gone() {
+    let (released, wait) = std::sync::mpsc::channel();
+    let (config, worker) = collector(1, move |_, stream| {
+        wait.recv_timeout(WAIT)
+            .expect("blocked dropping on the replacement executor");
+        reply(stream, "200 OK", &[]);
+    });
+    let counts = thread::scope(|scope| {
+        let host = runtime();
+        let telemetry = host.block_on(OtlpRuntime::start(scope, config)).unwrap();
+        let counts = telemetry.0.as_ref().unwrap().counts.clone();
+        with_layer(&telemetry, emit);
+        drop(host);
+        runtime().block_on(async {
+            drop(telemetry);
+            released.send(()).unwrap();
+        });
+        counts
+    });
+    assert_eq!(counts.snapshot().accepted, 1);
+    assert_eq!(worker.join().unwrap().len(), 1);
+}
 
-        let disabled = OtlpRuntime::start(OtlpConfig {
-            enabled: false,
-            ..Default::default()
+#[test]
+fn already_stopped_provider_preserves_the_typed_sdk_error_without_endpoint_text() {
+    thread::scope(|scope| {
+        runtime().block_on(async {
+            let config = OtlpConfig {
+                endpoint: crate::OtlpEndpoint::from_traces(
+                    "http://127.0.0.1:1/PRIVATE?auth=PRIVATE",
+                )
+                .unwrap(),
+                ..Default::default()
+            };
+            let telemetry = OtlpRuntime::start(scope, config).await.unwrap();
+            let provider = telemetry.0.as_ref().unwrap().provider.clone();
+            tokio::task::spawn_blocking(move || provider.shutdown())
+                .await
+                .unwrap()
+                .unwrap();
+            let error = telemetry.shutdown().await.unwrap_err();
+            assert!(matches!(error, ObservabilityError::OtlpShutdown(_)));
+            assert!(matches!(
+                yams_diagnostics::find_source::<OTelSdkError>(&error),
+                Some(OTelSdkError::AlreadyShutdown)
+            ));
+            let report = yams_diagnostics::DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "otlp.already_shutdown");
+            assert!(!format!("{error:?} {error} {report}").contains("PRIVATE"));
+
+            let disabled = OtlpRuntime::start(
+                scope,
+                OtlpConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(disabled.stats().is_none());
+            disabled.shutdown().await.unwrap();
         })
-        .await
-        .unwrap();
-        assert!(disabled.stats().is_none());
-        disabled.shutdown().await.unwrap();
     });
 }
 
@@ -340,14 +379,17 @@ fn unresponsive_collector_is_bounded_by_http_timeout() {
         thread::sleep(Duration::from_millis(500));
         drop(stream);
     });
-    let stats = runtime().block_on(async {
-        let telemetry = OtlpRuntime::start_with_limits(config, 2, 1, Duration::from_millis(150))
-            .await
-            .unwrap();
-        let counts = telemetry.0.as_ref().unwrap().1.clone();
-        with_layer(&telemetry, emit);
-        telemetry.shutdown().await.unwrap();
-        counts.snapshot()
+    let stats = thread::scope(|scope| {
+        runtime().block_on(async {
+            let telemetry =
+                OtlpRuntime::start_with_limits(scope, config, 2, 1, Duration::from_millis(150))
+                    .await
+                    .unwrap();
+            let counts = telemetry.0.as_ref().unwrap().counts.clone();
+            with_layer(&telemetry, emit);
+            telemetry.shutdown().await.unwrap();
+            counts.snapshot()
+        })
     });
     assert_eq!(worker.join().unwrap().len(), 1);
     assert_eq!(
@@ -371,30 +413,32 @@ fn blocked_exporter_drops_overflow_without_waiting_or_losing_the_admitted_tail()
         }
         reply(stream, "200 OK", &[]);
     });
-    let stats = runtime().block_on(async {
-        let telemetry = OtlpRuntime::start_with_limits(config, 2, 1, WAIT)
-            .await
-            .unwrap();
-        let counts = telemetry.0.as_ref().unwrap().1.clone();
-        with_layer(&telemetry, || {
-            emit();
-            waiting.recv_timeout(WAIT).unwrap();
-            // The collector cannot release a slot until all these calls return.
-            for _ in 0..64 {
+    let stats = thread::scope(|scope| {
+        runtime().block_on(async {
+            let telemetry = OtlpRuntime::start_with_limits(scope, config, 2, 1, WAIT)
+                .await
+                .unwrap();
+            let counts = telemetry.0.as_ref().unwrap().counts.clone();
+            with_layer(&telemetry, || {
                 emit();
-            }
-            assert_eq!(
-                telemetry.stats().unwrap(),
-                TraceExportStats {
-                    queued: 2,
-                    dropped: 62,
-                    ..Default::default()
+                waiting.recv_timeout(WAIT).unwrap();
+                // The collector cannot release a slot until all these calls return.
+                for _ in 0..64 {
+                    emit();
                 }
-            );
-            release.send(()).unwrap();
-        });
-        telemetry.shutdown().await.unwrap();
-        counts.snapshot()
+                assert_eq!(
+                    telemetry.stats().unwrap(),
+                    TraceExportStats {
+                        queued: 2,
+                        dropped: 62,
+                        ..Default::default()
+                    }
+                );
+                release.send(()).unwrap();
+            });
+            telemetry.shutdown().await.unwrap();
+            counts.snapshot()
+        })
     });
     assert_eq!(worker.join().unwrap().len(), 3);
     assert_eq!(

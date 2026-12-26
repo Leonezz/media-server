@@ -8,8 +8,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RistSessionSnapshot {
     pub peer_addr: String,
+    pub stream_id: String,
     pub profile: &'static str,
     pub role: &'static str,
+    pub publication_id: Option<String>,
     pub packets_rx: u64,
     pub packets_tx: u64,
     pub packets_rexmit: u64,
@@ -19,8 +21,10 @@ pub struct RistSessionSnapshot {
 #[derive(Debug)]
 pub struct RistSessionNode {
     pub peer_addr: String,
+    pub stream_id: String,
     pub profile: &'static str,
     pub role: &'static str,
+    pub publication_id: observability::StateCell<stream_types::PublicationId>,
     pub packets_rx: std::sync::atomic::AtomicU64,
     pub packets_tx: std::sync::atomic::AtomicU64,
     pub packets_rexmit: std::sync::atomic::AtomicU64,
@@ -35,8 +39,10 @@ impl Introspectable for RistSessionNode {
         use std::sync::atomic::Ordering::Relaxed;
         RistSessionSnapshot {
             peer_addr: self.peer_addr.clone(),
+            stream_id: self.stream_id.clone(),
             profile: self.profile,
             role: self.role,
+            publication_id: self.publication_id.get_cloned().map(|id| id.to_string()),
             packets_rx: self.packets_rx.load(Relaxed),
             packets_tx: self.packets_tx.load(Relaxed),
             packets_rexmit: self.packets_rexmit.load(Relaxed),
@@ -47,7 +53,7 @@ impl Introspectable for RistSessionNode {
 
 pub struct RistSessionObs {
     node: Option<Arc<RistSessionNode>>,
-    _guard: Option<NodeGuard<RistSessionNode>>,
+    guard: Option<NodeGuard<RistSessionNode>>,
     packets_rexmit: std::sync::atomic::AtomicU64,
     packets_repaired: std::sync::atomic::AtomicU64,
     profile: &'static str,
@@ -59,6 +65,7 @@ impl RistSessionObs {
         hub: Option<&ObservabilityHub>,
         session_id: &str,
         peer_addr: SocketAddr,
+        stream: &stream_types::StreamIdentifier,
         profile: &'static str,
         role: &'static str,
     ) -> Self {
@@ -68,15 +75,17 @@ impl RistSessionObs {
             "role" => role
         )
         .increment(1.0);
-        let (node, _guard) = match hub {
+        let (node, guard) = match hub.filter(|hub| hub.is_active()) {
             Some(hub) => {
                 let mut labels = BTreeMap::new();
                 labels.insert("profile".to_owned(), profile.to_owned());
                 labels.insert("role".to_owned(), role.to_owned());
                 let n = RistSessionNode {
                     peer_addr: peer_addr.to_string(),
+                    stream_id: stream.to_string(),
                     profile,
                     role,
+                    publication_id: observability::StateCell::new(),
                     packets_rx: std::sync::atomic::AtomicU64::new(0),
                     packets_tx: std::sync::atomic::AtomicU64::new(0),
                     packets_rexmit: std::sync::atomic::AtomicU64::new(0),
@@ -84,18 +93,30 @@ impl RistSessionObs {
                 };
                 let guard = hub.register(session_id, labels, n);
                 let arc = guard.arc();
-                guard.activate("rist", "session", "rist.closed", None);
+                guard.activate("rist", role, "rist.closed", Some(&arc.stream_id));
                 (Some(arc), Some(guard))
             }
             None => (None, None),
         };
         Self {
             node,
-            _guard,
+            guard,
             packets_rexmit: std::sync::atomic::AtomicU64::new(0),
             packets_repaired: std::sync::atomic::AtomicU64::new(0),
             profile,
             role,
+        }
+    }
+
+    pub(crate) fn bind_publication(&self, id: stream_types::PublicationId) {
+        if let Some(node) = &self.node {
+            node.publication_id.set(id);
+        }
+    }
+
+    pub(crate) fn close(mut self, reason: &'static str) {
+        if let Some(guard) = self.guard.take() {
+            guard.close_with(reason);
         }
     }
 
@@ -144,5 +165,31 @@ impl Drop for RistSessionObs {
             "role" => self.role
         )
         .decrement(1.0);
+    }
+}
+
+#[test]
+fn both_session_roles_report_the_authorized_stream_and_release_the_same_instance() {
+    let hub = ObservabilityHub::with_defaults();
+    let stream = stream_types::StreamIdentifier::new("live".into(), "camera".into()).unwrap();
+    for role in ["play", "publish"] {
+        let session = RistSessionObs::register(
+            Some(&hub),
+            role,
+            "127.0.0.1:5050".parse().unwrap(),
+            &stream,
+            "main",
+            role,
+        );
+        let id = stream_types::PublicationId::from(uuid::Uuid::now_v7());
+        session.bind_publication(id);
+        session.record_rx();
+        session.close("ended");
+        let report = hub.get_node(Some("rist_session"), role, true).unwrap();
+        assert_eq!(report.snapshot["packets_rx"], 1);
+        assert_eq!(report.snapshot["publication_id"], id.to_string());
+        assert_eq!(report.snapshot["stream_id"], stream.to_string());
+        assert_eq!(report.snapshot["role"], role);
+        assert!(hub.get_node(Some("rist_session"), role, false).is_none());
     }
 }

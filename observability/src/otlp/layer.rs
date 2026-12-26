@@ -24,7 +24,7 @@ use tracing_subscriber::{Layer, Registry, filter::filter_fn};
 use yams_diagnostics::{Diagnostic, FailureCount, Reason, ResultExt, frame, log_failure, reason};
 
 use super::{OtlpConfig, TraceExportStats};
-use crate::errors::{ObservabilityError, ObservabilityResult, worker_reason};
+use crate::errors::{ObservabilityError, ObservabilityResult};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -282,15 +282,29 @@ impl Export for MonitoredExporter {
     }
 }
 
-/// No global provider is installed. The host attaches this layer to its subscriber.
-pub struct OtlpRuntime(Option<(SdkTracerProvider, Arc<Counts>)>);
+/// The host scope owns the worker even if startup or shutdown is cancelled.
+/// No global provider is installed. The host attaches the layer to its subscriber.
+#[must_use = "await shutdown to observe the final export result"]
+pub struct OtlpRuntime<'scope>(Option<ExportControl<'scope>>);
 
-impl OtlpRuntime {
-    pub async fn start(config: OtlpConfig) -> ObservabilityResult<Self> {
-        Self::start_with_limits(config, 2048, 128, Duration::from_secs(3)).await
+struct ExportControl<'scope> {
+    provider: SdkTracerProvider,
+    counts: Arc<Counts>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    done: tokio::sync::oneshot::Receiver<ObservabilityResult<()>>,
+    _worker: std::thread::ScopedJoinHandle<'scope, ()>,
+}
+
+impl<'scope> OtlpRuntime<'scope> {
+    pub async fn start(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        config: OtlpConfig,
+    ) -> ObservabilityResult<Self> {
+        Self::start_with_limits(scope, config, 2048, 128, Duration::from_secs(3)).await
     }
 
     async fn start_with_limits(
+        scope: &'scope std::thread::Scope<'scope, '_>,
         config: OtlpConfig,
         capacity: usize,
         batch_size: usize,
@@ -299,99 +313,153 @@ impl OtlpRuntime {
         if !config.enabled {
             return Ok(Self(None));
         }
-        tokio::task::spawn_blocking(move || {
-            let counts = Arc::<Counts>::default();
-            let client = reqwest::blocking::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(timeout)
-                .build()
-                .ctx(ObservabilityError::OtlpClient, |_| {
-                    frame!("otlp.http_client", timeout_ms = timeout.as_millis() as u64)
-                        .with_reason(reason!("otlp.http_client"))
-                })?;
-            let exporter = SpanExporter::builder()
-                .with_http()
-                .with_http_client(MonitoredHttp {
-                    client,
-                    counts: counts.clone(),
-                })
-                .with_endpoint(config.endpoint.0.to_string())
-                .with_timeout(timeout)
-                // One bounded attempt per batch. Backoff and retry belong at
-                // the local collector, never on the media service's queue.
-                .with_retry_policy(RetryPolicy::disabled())
-                .build()
-                .ctx(ObservabilityError::OtlpExporter, |error| {
-                    let reason = match error {
-                        opentelemetry_otlp::ExporterBuildError::InvalidConfiguration(_) => {
-                            reason!("otlp.config")
-                        }
-                        opentelemetry_otlp::ExporterBuildError::InternalFailure(_) => {
-                            reason!("otlp.exporter")
-                        }
-                    };
-                    frame!("otlp.exporter", capacity, batch_size).with_reason(reason)
-                })?;
-            let batch = BatchConfigBuilder::default()
-                .with_max_queue_size(capacity)
-                .with_max_export_batch_size(batch_size)
-                .with_scheduled_delay(Duration::from_secs(1))
-                .build();
-            let processor = BatchSpanProcessor::builder(MonitoredExporter {
-                inner: exporter,
-                counts: counts.clone(),
+        let (ready_tx, ready) = tokio::sync::oneshot::channel();
+        let (stop, stopping) = tokio::sync::oneshot::channel();
+        let (complete, done) = tokio::sync::oneshot::channel();
+        let worker = std::thread::Builder::new()
+            .name("yams-otlp".into())
+            .spawn_scoped(scope, move || {
+                let (provider, counts) = match build_provider(config, capacity, batch_size, timeout)
+                {
+                    Ok(parts) => parts,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                // Retain the last live provider here. Losing either the startup
+                // receiver or the stop sender requests the same bounded drain.
+                if ready_tx
+                    .send(Ok((provider.clone(), counts.clone())))
+                    .is_ok()
+                {
+                    let _ = stopping.blocking_recv();
+                }
+                let result = shutdown_provider(provider, &counts);
+                if result.is_err() {
+                    record_shutdown_failure();
+                }
+                if let Err(Err(error)) = complete.send(result) {
+                    log_failure!(
+                        WARN,
+                        "otlp.drop",
+                        &error,
+                        error.diagnostic_or("otlp.shutdown"),
+                        "OTLP shutdown failed after owner drop"
+                    );
+                }
             })
-            .with_batch_config(batch)
-            .build();
-            let provider = SdkTracerProvider::builder()
-                .with_span_processor(BoundedProcessor {
-                    inner: processor,
-                    counts: counts.clone(),
-                    capacity,
-                })
-                .with_resource(
-                    Resource::builder_empty()
-                        .with_service_name(config.service_name)
-                        .build(),
-                )
-                .build();
-            Ok(Self(Some((provider, counts))))
-        })
-        .await
-        .ctx(ObservabilityError::OtlpStartupWorker, |error| {
-            frame!("otlp.start_worker").with_reason(worker_reason(error))
-        })?
+            .ctx(ObservabilityError::OtlpStartupWorker, |_| {
+                frame!("otlp.start_worker").with_reason(reason!("otlp.start_worker"))
+            })?;
+        let (provider, counts) = ready
+            .await
+            .ctx(ObservabilityError::OtlpStartupWorker, |_| {
+                frame!("otlp.start_worker").with_reason(reason!("task.cancelled"))
+            })??;
+        Ok(Self(Some(ExportControl {
+            provider,
+            counts,
+            stop,
+            done,
+            _worker: worker,
+        })))
     }
 
     pub fn stats(&self) -> Option<TraceExportStats> {
-        self.0.as_ref().map(|(_, counts)| counts.snapshot())
+        self.0.as_ref().map(|control| control.counts.snapshot())
     }
 
     /// Only explicitly approved spans can reach the collector. Diagnostic events,
     /// including raw media captures and endpoint attributes, are never exported.
-    pub fn layer(&self) -> Option<impl Layer<Registry> + Send + Sync + 'static> {
-        self.0.as_ref().map(|(p, _)| {
+    pub fn layer(&self) -> Option<impl Layer<Registry> + Send + Sync + 'static + use<>> {
+        self.0.as_ref().map(|control| {
             tracing_opentelemetry::layer()
-                .with_tracer(p.tracer("yams"))
+                .with_tracer(control.provider.tracer("yams"))
                 .with_location(false)
                 .with_filter(filter_fn(|m| m.is_span() && m.target() == "yams.span"))
         })
     }
 
-    /// Drain off the async runtime. The host decides how to report a secondary
-    /// telemetry failure without replacing its application exit status.
-    pub async fn shutdown(mut self) -> ObservabilityResult<()> {
-        let Some((provider, counts)) = self.0.take() else {
+    /// A dropped sender requests the same drain. The host scope joins the
+    /// worker after the async entry point returns, outside any Tokio executor.
+    pub async fn shutdown(self) -> ObservabilityResult<()> {
+        let Some(control) = self.0 else {
             return Ok(());
         };
-        tokio::task::spawn_blocking(move || shutdown_provider(provider, &counts))
+        let _ = control.stop.send(());
+        control
+            .done
             .await
-            .ctx(ObservabilityError::OtlpShutdownWorker, |error| {
-                frame!("otlp.shutdown_worker").with_reason(worker_reason(error))
+            .ctx(ObservabilityError::OtlpShutdownWorker, |_| {
+                frame!("otlp.shutdown_worker").with_reason(reason!("task.cancelled"))
             })
-            .and_then(|result| result)
-            .inspect_err(|_| record_shutdown_failure())
+            .inspect_err(|_| record_shutdown_failure())?
     }
+}
+
+fn build_provider(
+    config: OtlpConfig,
+    capacity: usize,
+    batch_size: usize,
+    timeout: Duration,
+) -> ObservabilityResult<(SdkTracerProvider, Arc<Counts>)> {
+    let counts = Arc::<Counts>::default();
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .ctx(ObservabilityError::OtlpClient, |_| {
+            frame!("otlp.http_client", timeout_ms = timeout.as_millis() as u64)
+                .with_reason(reason!("otlp.http_client"))
+        })?;
+    let exporter = SpanExporter::builder()
+        .with_http()
+        .with_http_client(MonitoredHttp {
+            client,
+            counts: counts.clone(),
+        })
+        .with_endpoint(config.endpoint.0.to_string())
+        .with_timeout(timeout)
+        // One bounded attempt per batch. Backoff and retry belong at
+        // the local collector, never on the media service's queue.
+        .with_retry_policy(RetryPolicy::disabled())
+        .build()
+        .ctx(ObservabilityError::OtlpExporter, |error| {
+            let reason = match error {
+                opentelemetry_otlp::ExporterBuildError::InvalidConfiguration(_) => {
+                    reason!("otlp.config")
+                }
+                opentelemetry_otlp::ExporterBuildError::InternalFailure(_) => {
+                    reason!("otlp.exporter")
+                }
+            };
+            frame!("otlp.exporter", capacity, batch_size).with_reason(reason)
+        })?;
+    let batch = BatchConfigBuilder::default()
+        .with_max_queue_size(capacity)
+        .with_max_export_batch_size(batch_size)
+        .with_scheduled_delay(Duration::from_secs(1))
+        .build();
+    let processor = BatchSpanProcessor::builder(MonitoredExporter {
+        inner: exporter,
+        counts: counts.clone(),
+    })
+    .with_batch_config(batch)
+    .build();
+    let provider = SdkTracerProvider::builder()
+        .with_span_processor(BoundedProcessor {
+            inner: processor,
+            counts: counts.clone(),
+            capacity,
+        })
+        .with_resource(
+            Resource::builder_empty()
+                .with_service_name(config.service_name)
+                .build(),
+        )
+        .build();
+    Ok((provider, counts))
 }
 
 fn record_shutdown_failure() {
@@ -416,39 +484,6 @@ fn shutdown_provider(provider: SdkTracerProvider, counts: &Counts) -> Observabil
             .with_reason(reason)
         },
     )
-}
-
-impl Drop for OtlpRuntime {
-    fn drop(&mut self) {
-        if let Some((provider, counts)) = self.0.take() {
-            // SDK shutdown is synchronous, including the provider's Drop.
-            // Cancellation can drop this object on a Tokio worker or outside a runtime.
-            if let Err(error) = std::thread::Builder::new()
-                .name("yams-otlp-shutdown".into())
-                .spawn(move || {
-                    if let Err(error) = shutdown_provider(provider, &counts) {
-                        record_shutdown_failure();
-                        log_failure!(
-                            WARN,
-                            "otlp.drop",
-                            &error,
-                            error.diagnostic_or("otlp.shutdown"),
-                            "OTLP shutdown failed after owner drop"
-                        );
-                    }
-                })
-            {
-                record_shutdown_failure();
-                log_failure!(
-                    WARN,
-                    "otlp.drop_worker",
-                    &error,
-                    error.diagnostic_or("otlp.shutdown_worker"),
-                    "Could not start OTLP shutdown worker"
-                );
-            }
-        }
-    }
 }
 
 #[cfg(test)]

@@ -247,13 +247,19 @@ impl AppConfig {
             ));
         };
         let service = access.clone();
-        if self.rtsp_server.enable
+        if (self.rtsp_server.enable || self.rtsps_server.enable)
             && self.rtsp_multicast.is_some()
             && service.is_local_development()
         {
             return Err(invalid(
                 "rtsp_server.multicast.enable",
                 "local-development mode forbids RTSP multicast output",
+            ));
+        }
+        if !self.rtsp_server.enable && self.rtsps_server.enable && self.rtsp_multicast.is_some() {
+            return Err(invalid(
+                "rtsp_server.multicast.enable",
+                "multicast requires a plain RTSP listener, RTSPS rejects multicast SETUP",
             ));
         }
         let tcp = [
