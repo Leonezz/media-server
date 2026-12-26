@@ -148,10 +148,15 @@ pub struct TemporalGroupEntry {
     pub temporal_group_spatial_switching_up_point_flag: bool,
     /// Distances to reference pictures in the same spatial layer.
     #[wire(unit = "frames")]
-    pub temporal_group_ref_pic_diff: Vec<u8>,
+    temporal_group_ref_pic_diff: Vec<u8>,
 }
 
 impl TemporalGroupEntry {
+    /// Up to seven distances, as signalled by temporal_group_ref_cnt.
+    pub fn reference_distances(&self) -> &[u8] {
+        &self.temporal_group_ref_pic_diff
+    }
+
     fn read(b: &mut impl BitCursor, index: u8) -> Av1CodecResult<Self> {
         let f = Self::F;
         let temporal_group_temporal_id =

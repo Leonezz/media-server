@@ -662,7 +662,7 @@ mod tests {
         assert!(group[0].temporal_group_temporal_switching_up_point_flag);
         assert!(group[0].temporal_group_spatial_switching_up_point_flag);
         assert_eq!(group[1].temporal_group_temporal_id.get(), 1);
-        assert_eq!(group[1].temporal_group_ref_pic_diff, [1, 2]);
+        assert_eq!(group[1].reference_distances(), [1, 2]);
         check_field(
             &report.tree,
             "spatial_layer_dimensions[1].spatial_layer_max_height",
@@ -963,7 +963,7 @@ mod tests {
         };
         let entries = sc.structure().unwrap().temporal_group().unwrap();
         assert_eq!(entries.len(), 255);
-        assert_eq!(entries[254].temporal_group_ref_pic_diff.len(), 7);
+        assert_eq!(entries[254].reference_distances().len(), 7);
         let single = Av1Obu::inspect_slice(&obu);
         assert!(single.parsed.is_ok() && !single.tree.is_partial());
         let count = wire_codec::SyntaxTree::MAX_NODES / single.tree.nodes.len() + 2;
