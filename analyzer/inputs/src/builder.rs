@@ -313,23 +313,31 @@ impl SessionBuilder {
             .as_ref()
             .filter(|s| Self::can_extend(s, &source, draft));
         let revision = self.revision;
-        let index = match self.index_records(&source, draft, base, observer, finalize) {
-            Ok(index) => index,
-            Err(error) => {
-                // A provider can reject the append before the doctor runs.
-                // Cancellation after diagnostics requires replay on the next
-                // attempt, but a failed attempt never publishes a revision.
-                if self.revision != revision {
-                    self.revision = revision;
-                    self.reset_diagnostics();
-                } else {
-                    self.published = previous;
+        let (index, stable_frames) =
+            match self.index_records(&source, draft, base, observer, finalize) {
+                Ok(index) => index,
+                Err(error) => {
+                    // A provider can reject the append before the doctor runs.
+                    // Cancellation after diagnostics requires replay on the next
+                    // attempt, but a failed attempt never publishes a revision.
+                    if self.revision != revision {
+                        self.revision = revision;
+                        self.reset_diagnostics();
+                    } else {
+                        self.published = previous;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
         let (diagnostics, stable) = self.build_diagnostics(draft, base);
-        let session = self.publish(source, draft.clone(), index, diagnostics, base, stable);
+        let session = self.publish(
+            source,
+            draft.clone(),
+            index,
+            diagnostics,
+            base,
+            stable && stable_frames,
+        );
         self.published = Some(session.clone());
         Ok(session)
     }
@@ -349,7 +357,7 @@ impl SessionBuilder {
         mut draft: IngestDraft,
         diagnostics: SnapshotVec<DiagnosticIssue>,
     ) -> crate::AnalyzerResult<AnalysisSession> {
-        let index = self.index_records(&source, &mut draft, None, &mut (), true)?;
+        let (index, _) = self.index_records(&source, &mut draft, None, &mut (), true)?;
         Ok(self.publish(source, draft, index, diagnostics, None, false))
     }
 
@@ -363,9 +371,17 @@ impl SessionBuilder {
         let base = previous
             .as_ref()
             .filter(|s| Self::can_extend(s, &source, &draft));
-        let index = self.index_records(&source, &mut draft, base, observer, true)?;
+        let (index, stable_frames) =
+            self.index_records(&source, &mut draft, base, observer, true)?;
         let (diagnostics, stable) = self.build_diagnostics(&draft, base);
-        Ok(self.publish(source, draft, index, diagnostics, base, stable))
+        Ok(self.publish(
+            source,
+            draft,
+            index,
+            diagnostics,
+            base,
+            stable && stable_frames,
+        ))
     }
 
     fn index_records(
@@ -375,7 +391,7 @@ impl SessionBuilder {
         base: Option<&AnalysisSession>,
         observer: &mut dyn crate::IndexObserver,
         finalize: bool,
-    ) -> crate::AnalyzerResult<SessionIndex> {
+    ) -> crate::AnalyzerResult<(SessionIndex, bool)> {
         let mut index = SessionIndex::build_media(
             self.format,
             self.has_packet_arrivals(),
@@ -390,12 +406,16 @@ impl SessionBuilder {
             index.analyzers.finish(&mut index.navigation.presentation);
         }
         let diagnosed = self.frames_seen;
+        let mut stable_frames = true;
         self.advance(source, draft, &index, finalize);
         if let Some(old) = base {
             for i in diagnosed..self.frames_seen.min(old.frames.len()) {
-                index
-                    .export
-                    .reconcile_damage(&old.frames[i], &draft.frames[i]);
+                let (before, after) = (&old.frames[i], &draft.frames[i]);
+                // A pending suffix can gain propagated damage without a
+                // new issue or a new presentation decision on this track.
+                stable_frames &= before.is_corrupted == after.is_corrupted
+                    && before.is_error_propagated == after.is_error_propagated;
+                index.export.reconcile_damage(before, after);
             }
         }
         // The doctor sets is_error_propagated. Full export blocks and
@@ -412,7 +432,7 @@ impl SessionBuilder {
                 draft.container_configs.mp4.frames.get(&frame.id),
             );
         }
-        Ok(index)
+        Ok((index, stable_frames))
     }
 
     fn publish(
@@ -495,6 +515,71 @@ fn link_issue(mut issue: DiagnosticIssue, draft: &IngestDraft) -> DiagnosticIssu
 mod tests {
     use super::*;
     use crate::{FrameId, formats::MP4, ingest::ingest_source};
+
+    #[test]
+    fn hevc_releasing_a_pending_field_republishes_silent_damage_on_another_track() {
+        use crate::{FrameKind, TrackId};
+        let bytes = include_bytes!("../../decode/tests/field-tff.mp4");
+        let source = ByteSource::from_bytes("fields.mp4", bytes.as_slice().into());
+        let mut draft = ingest_source(&source, MP4).unwrap();
+        let _ = draft.frames.split_off(8);
+        // A damaged GOP on the other track straddles record 6 (POC 5).
+        // It has already produced its only issue at the broken keyframe.
+        let mut other = draft.tracks[0].clone();
+        other.id = TrackId(1);
+        draft.tracks.push(other);
+        for i in [4, 7] {
+            draft.frames[i].track_id = TrackId(1);
+        }
+        draft.frames[4].kind = FrameKind::VideoKey;
+        draft.frames[4].is_corrupted = true;
+        let mut builder = SessionBuilder::new(MP4, SessionOrigin::Recording);
+        let before = builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
+        assert_eq!(builder.frames_seen, 6);
+        assert!(!before.frames[7].is_error_propagated);
+        let after = builder.snapshot_final(source, &mut draft).unwrap();
+        assert_eq!(builder.frames_seen, 8);
+        assert!(after.frames[7].is_error_propagated);
+        assert!(!before.frames[7].is_error_propagated);
+        assert!(
+            after.diagnostics.iter().eq(before.diagnostics.iter()),
+            "{:?}",
+            after.diagnostics
+        );
+        assert_eq!(after.append_base_revision(), None);
+    }
+
+    #[test]
+    fn hevc_dormant_track_releases_pending_diagnostics_at_the_capture_bound() {
+        use crate::{FrameKind, TrackId};
+        let bytes = include_bytes!("../../decode/tests/field-tff.mp4");
+        let source = ByteSource::from_bytes("fields.mp4", bytes.as_slice().into());
+        let mut draft = ingest_source(&source, MP4).unwrap();
+        let _ = draft.frames.split_off(3);
+        let mut other = draft.tracks[0].clone();
+        other.id = TrackId(1);
+        draft.tracks.push(other);
+        let mut signal = draft.frames[0].clone();
+        signal.track_id = TrackId(1);
+        signal.kind = FrameKind::Signaling;
+        signal.packet_ids.clear();
+        signal.sub_units.clear();
+        let mut builder = SessionBuilder::new(MP4, SessionOrigin::Recording);
+        for count in [2 + 511, 2 + 512] {
+            while draft.frames.len() < count {
+                signal.index = draft.frames.len();
+                signal.id = FrameId(signal.index as u32);
+                draft.frames.push(signal.clone());
+            }
+            let snapshot = builder
+                .snapshot_appended(source.clone(), &mut draft)
+                .unwrap();
+            assert_eq!(builder.frames_seen, if count == 513 { 2 } else { count });
+            assert_eq!(snapshot.presentation().has_display(FrameId(2)), None);
+        }
+    }
 
     #[test]
     fn hevc_late_first_field_delays_only_the_unsettled_diagnostic_suffix() {
