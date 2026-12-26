@@ -78,9 +78,14 @@ impl PsRtpPacketizer {
 pub struct PsRtpDepacketizer {
     demuxer: MpegPsDemuxer,
     expected_seq: Option<u16>,
-    last_timestamp: Option<u32>,
-    awaiting_pack_start: bool,
+    assembly: Assembly,
     dropped_packets: u64,
+}
+
+enum Assembly {
+    Start,
+    Receiving(u32),
+    AwaitPack,
 }
 
 impl Default for PsRtpDepacketizer {
@@ -94,8 +99,7 @@ impl PsRtpDepacketizer {
         Self {
             demuxer: MpegPsDemuxer::new(),
             expected_seq: None,
-            last_timestamp: None,
-            awaiting_pack_start: false,
+            assembly: Assembly::Start,
             dropped_packets: 0,
         }
     }
@@ -104,48 +108,56 @@ impl PsRtpDepacketizer {
         self.dropped_packets
     }
 
+    /// Append committed frames even if a later record in this packet fails.
+    /// After a failure resume only at a new pack, just as after packet loss.
     pub fn push_packet(
         &mut self,
         packet: &RtpTrivialPacket,
-    ) -> MpegPsAdapterResult<Vec<MediaFrame>> {
+        out: &mut Vec<MediaFrame>,
+    ) -> MpegPsAdapterResult<()> {
         let seq = packet.header.sequence_number;
-        let ts = packet.header.timestamp;
-        let marker = packet.header.marker;
-        let payload = packet.payload.as_ref();
-
-        if let Some(expected) = self.expected_seq
-            && seq != expected
-        {
-            self.demuxer.reset_partial();
-            self.awaiting_pack_start = true;
+        if self.expected_seq.is_some_and(|expected| expected != seq) {
+            self.resynchronize();
             self.dropped_packets = self.dropped_packets.saturating_add(1);
         }
         self.expected_seq = Some(seq.wrapping_add(1));
-
-        let mut out = Vec::new();
-        if let Some(prev_ts) = self.last_timestamp
-            && prev_ts != ts
-            && !self.awaiting_pack_start
-        {
-            out.extend(self.demuxer.finish_access_unit()?);
+        let result = self.assemble(packet, out);
+        if result.is_err() {
+            self.resynchronize();
         }
-        self.last_timestamp = Some(ts);
+        result
+    }
 
-        if self.awaiting_pack_start {
-            if let Some(pos) = find_pack_header(payload) {
-                self.awaiting_pack_start = false;
-                out.extend(self.demuxer.push(&payload[pos..])?);
-            } else {
-                return Ok(out);
+    fn resynchronize(&mut self) {
+        self.demuxer.reset_partial();
+        self.assembly = Assembly::AwaitPack;
+    }
+
+    fn assemble(
+        &mut self,
+        packet: &RtpTrivialPacket,
+        out: &mut Vec<MediaFrame>,
+    ) -> MpegPsAdapterResult<()> {
+        let ts = packet.header.timestamp;
+        let mut payload = packet.payload.as_ref();
+        match self.assembly {
+            Assembly::AwaitPack => {
+                let Some(pos) = find_pack_header(payload) else {
+                    return Ok(());
+                };
+                payload = &payload[pos..];
             }
-        } else {
-            out.extend(self.demuxer.push(payload)?);
+            Assembly::Receiving(previous) if previous != ts => {
+                out.extend(self.demuxer.finish_access_unit()?);
+            }
+            Assembly::Start | Assembly::Receiving(_) => {}
         }
-
-        if marker {
+        self.assembly = Assembly::Receiving(ts);
+        self.demuxer.push(payload, out)?;
+        if packet.header.marker {
             out.extend(self.demuxer.finish_access_unit()?);
         }
-        Ok(out)
+        Ok(())
     }
 
     pub fn flush_eof(&mut self) -> MpegPsAdapterResult<Vec<MediaFrame>> {
@@ -335,9 +347,9 @@ mod tests {
             })
             .unwrap();
 
-        all.extend(demuxer.push(&key_pack).unwrap());
-        all.extend(demuxer.push(&audio_pack).unwrap());
-        all.extend(demuxer.push(&p_pack).unwrap());
+        demuxer.push(&key_pack, &mut all).unwrap();
+        demuxer.push(&audio_pack, &mut all).unwrap();
+        demuxer.push(&p_pack, &mut all).unwrap();
         all.extend(demuxer.flush_eof().unwrap());
 
         assert!(
@@ -369,6 +381,66 @@ mod tests {
             all.iter()
                 .any(|f| matches!(f, MediaFrame::Audio { payload, .. } if payload.len() == 160))
         );
+    }
+
+    #[test]
+    fn timestamp_boundary_commits_before_a_bad_packet_and_waits_for_a_clean_pack() {
+        use mpegps_formats::{PsPesPacket, PtsDtsFlags};
+        let mut muxer = MpegPsMuxer::new();
+        muxer.mux_frame(&make_h264_config()).unwrap();
+        let pack = muxer
+            .mux_frame(&MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_ms(0),
+                ),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vec![NalUnit::decode_exact(Bytes::from_static(H264_IDR)).unwrap()],
+                },
+            })
+            .unwrap();
+        let bad = PsPesPacket {
+            stream_id: stream_id::AUDIO_MIN,
+            pes_packet_length: 0,
+            pts_dts_flags: PtsDtsFlags::None,
+            pts: None,
+            dts: None,
+            payload: Bytes::from_static(&[0xff, 0xf1, 0x4c, 0x80, 0, 0xff, 0xfc]),
+        }
+        .encode_to_bytes()
+        .unwrap();
+        let mut packetizer = PsRtpPacketizer::try_new(96, 42, 0, 1200).unwrap();
+        let mut packet = |data: &Bytes, timestamp| {
+            let mut packets = packetizer.packetize(data, timestamp).unwrap();
+            assert_eq!(packets.len(), 1);
+            packets.pop().unwrap()
+        };
+        let mut demux = PsRtpDepacketizer::new();
+        let mut frames = Vec::new();
+        let mut first = packet(&pack, 0);
+        first.header.marker = false;
+        demux.push_packet(&first, &mut frames).unwrap();
+        assert!(frames.is_empty());
+        // The new timestamp completes the older picture. The broken PES
+        // and any buffered suffix of this packet cannot enter the next AU.
+        let broken = [bad.as_ref(), &pack].concat().into();
+        assert!(matches!(
+            demux.push_packet(&packet(&broken, 3600), &mut frames),
+            Err(MpegPsAdapterError::CorruptAdts { .. })
+        ));
+        assert!(matches!(
+            frames.as_slice(),
+            [MediaFrame::VideoConfig { .. }, MediaFrame::Video { .. }]
+        ));
+        frames.clear();
+        demux.push_packet(&packet(&bad, 3600), &mut frames).unwrap();
+        assert!(frames.is_empty());
+        demux
+            .push_packet(&packet(&pack, 7200), &mut frames)
+            .unwrap();
+        assert!(matches!(frames.as_slice(), [MediaFrame::Video { .. }]));
+        assert_eq!(demux.dropped_packets(), 0);
     }
 
     #[test]
@@ -411,14 +483,14 @@ mod tests {
         let mut depkt = PsRtpDepacketizer::new();
         let mut frames = Vec::new();
         // Drop middle packet of pack1 to simulate RTP loss.
-        frames.extend(depkt.push_packet(&p1[0]).unwrap());
-        frames.extend(depkt.push_packet(p1.last().unwrap()).unwrap());
+        depkt.push_packet(&p1[0], &mut frames).unwrap();
+        depkt.push_packet(p1.last().unwrap(), &mut frames).unwrap();
         assert_eq!(depkt.dropped_packets(), 1);
         // No corrupted video frame should be emitted for pack1.
         assert!(!frames.iter().any(|f| matches!(f, MediaFrame::Video { .. })));
 
         for p in &p2 {
-            frames.extend(depkt.push_packet(p).unwrap());
+            depkt.push_packet(p, &mut frames).unwrap();
         }
         let videos: Vec<_> = frames
             .iter()
@@ -518,8 +590,9 @@ mod tests {
             })
             .unwrap();
         let mut demuxer = MpegPsDemuxer::new();
-        let mut out = demuxer.push(&vp).unwrap();
-        out.extend(demuxer.push(&ap).unwrap());
+        let mut out = Vec::new();
+        demuxer.push(&vp, &mut out).unwrap();
+        demuxer.push(&ap, &mut out).unwrap();
         out.extend(demuxer.flush_eof().unwrap());
         assert!(out.iter().any(|f| matches!(f, MediaFrame::VideoConfig { config, .. } if matches!(config.as_ref(), VideoConfig::Hevc(_)))));
         assert!(out.iter().any(|f| matches!(f, MediaFrame::Video { frame_info, .. } if frame_info.codec_id == VideoCodecCommon::HEVC)));
@@ -561,8 +634,9 @@ mod tests {
             })
             .unwrap();
         let mut demuxer = MpegPsDemuxer::new();
-        let mut out = demuxer.push(&vp).unwrap();
-        out.extend(demuxer.push(&ap).unwrap());
+        let mut out = Vec::new();
+        demuxer.push(&vp, &mut out).unwrap();
+        demuxer.push(&ap, &mut out).unwrap();
         out.extend(demuxer.flush_eof().unwrap());
         assert!(out.iter().any(|f| matches!(f, MediaFrame::AudioConfig { config, .. } if matches!(config.as_ref(), AudioConfig::AAC(_)))));
         assert!(out.iter().any(|f| matches!(f, MediaFrame::Audio { frame_info, payload } if frame_info.codec_id == AudioCodecCommon::AAC && payload.len() == 6)));

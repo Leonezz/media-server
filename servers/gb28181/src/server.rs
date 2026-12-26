@@ -10,7 +10,8 @@ use std::{
 };
 
 use bytes::BytesMut;
-use mpegps_adapter::{PsRtpDepacketizer, Rfc4571Framer};
+use media_core::MediaFrame;
+use mpegps_adapter::{MpegPsAdapterError, PsRtpDepacketizer, Rfc4571Framer};
 use observability::ObservabilityHub;
 use rtp_formats::packet::RtpTrivialPacket;
 use server_utils::auth::{
@@ -946,7 +947,7 @@ async fn run_media_receiver(
     call_id: String,
     stop: CancellationToken,
 ) {
-    let mut depkt = PsRtpDepacketizer::new();
+    let mut ingest = PsIngest::default();
     let mut peer_ip_filter = expected_peer_ip;
     let grant_sleep = async {
         match grant_expires_at {
@@ -984,7 +985,7 @@ async fn run_media_receiver(
                             if from.ip() != peer_ip_filter {
                                 continue;
                             }
-                            if !forward_rtp_packet(&buf[..len], expected_ssrc, &mut depkt, &publication).await {
+                            if !forward_rtp_packet(&buf[..len], expected_ssrc, &mut ingest, &publication).await {
                                 break;
                             }
                         }
@@ -1044,7 +1045,7 @@ async fn run_media_receiver(
                     drive_tcp_media_stream(
                         stream,
                         expected_ssrc,
-                        &mut depkt,
+                        &mut ingest,
                         &publication,
                         &call_id,
                         &stop,
@@ -1092,7 +1093,7 @@ async fn run_media_receiver(
                     drive_tcp_media_stream(
                         stream,
                         expected_ssrc,
-                        &mut depkt,
+                        &mut ingest,
                         &publication,
                         &call_id,
                         &stop,
@@ -1104,11 +1105,22 @@ async fn run_media_receiver(
         }
     }
 
-    if let Ok(tail) = depkt.flush_eof() {
-        for frame in tail {
-            if publication.send(frame).await.is_err() {
-                break;
+    match ingest.depacketizer.flush_eof() {
+        Ok(tail) => {
+            for frame in tail {
+                if publication.send(frame).await.is_err() {
+                    break;
+                }
             }
+        }
+        Err(error) => {
+            log_failure!(
+                DEBUG,
+                "gb28181.media.eof",
+                &error,
+                error.diagnostic_or("gb28181.media_eof"),
+                "Invalid final PS access unit"
+            );
         }
     }
     if let Err(error) = publication.close().await {
@@ -1184,7 +1196,7 @@ async fn accept_tcp_passive_peer(
 async fn drive_tcp_media_stream(
     mut stream: TcpStream,
     expected_ssrc: u32,
-    depkt: &mut PsRtpDepacketizer,
+    ingest: &mut PsIngest,
     publication: &stream_center::events::Publication,
     call_id: &str,
     stop: &CancellationToken,
@@ -1206,7 +1218,7 @@ async fn drive_tcp_media_stream(
                     Ok(packets) => {
                         let mut keep = true;
                         for pkt in packets {
-                            if !forward_rtp_packet(&pkt, expected_ssrc, depkt, publication).await {
+                            if !forward_rtp_packet(&pkt, expected_ssrc, ingest, publication).await {
                                 keep = false;
                                 break;
                             }
@@ -1233,22 +1245,49 @@ async fn drive_tcp_media_stream(
     }
 }
 
+/// One per publication. UDP and both TCP modes share the same SSRC gate,
+/// depacketizer and rate-limited diagnostics.
+#[derive(Default)]
+struct PsIngest {
+    depacketizer: PsRtpDepacketizer,
+    failures: FailureCount,
+}
+
+impl PsIngest {
+    fn receive(&mut self, raw: &[u8], expected_ssrc: u32) -> Vec<MediaFrame> {
+        let mut frames = Vec::new();
+        let result = RtpTrivialPacket::decode_exact(raw)
+            .map_err(MpegPsAdapterError::from)
+            .and_then(|packet| {
+                if expected_ssrc != 0 && packet.header.ssrc != expected_ssrc {
+                    return Ok(());
+                }
+                self.depacketizer.push_packet(&packet, &mut frames)
+            });
+        if let Err(error) = result
+            && let Some(count) = self.failures.record()
+        {
+            log_failure!(
+                DEBUG,
+                "gb28181.media.packet",
+                &error,
+                error.diagnostic_or("gb28181.media_packet"),
+                "Invalid PS-RTP packet",
+                count = count
+            );
+        }
+        // A later corrupt record does not undo prior configuration or media.
+        frames
+    }
+}
+
 async fn forward_rtp_packet(
     raw: &[u8],
     expected_ssrc: u32,
-    depkt: &mut PsRtpDepacketizer,
+    ingest: &mut PsIngest,
     publication: &stream_center::events::Publication,
 ) -> bool {
-    let Ok(pkt) = RtpTrivialPacket::decode_exact(raw) else {
-        return true;
-    };
-    if expected_ssrc != 0 && pkt.header.ssrc != expected_ssrc {
-        return true;
-    }
-    let Ok(frames) = depkt.push_packet(&pkt) else {
-        return true;
-    };
-    for frame in frames {
+    for frame in ingest.receive(raw, expected_ssrc) {
         if publication.send(frame).await.is_err() {
             return false;
         }
@@ -1364,6 +1403,31 @@ async fn run_tcp_sip_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_rtp_keeps_the_audio_prefix_and_counts_only_accepted_packet_errors() {
+        use mpegps_adapter::PsRtpPacketizer;
+        use wire_codec::WireEncode;
+
+        // Two PES records. The second ADTS frame has no payload.
+        let records = bytes::Bytes::from_static(&[
+            0, 0, 1, 0xc0, 0, 11, 0x80, 0, 0, 0xff, 0xf1, 0x4c, 0x80, 1, 0x1f, 0xfc, 0x21, 0, 0, 1,
+            0xc0, 0, 10, 0x80, 0, 0, 0xff, 0xf1, 0x4c, 0x80, 0, 0xff, 0xfc,
+        ]);
+        let mut packetizer = PsRtpPacketizer::try_new(96, 42, 0, 1200).unwrap();
+        let packet = packetizer.packetize(&records, 0).unwrap()[0]
+            .encode_to_bytes()
+            .unwrap();
+        let mut ingest = PsIngest::default();
+        assert!(ingest.receive(&packet, 41).is_empty());
+        assert_eq!(ingest.failures.total(), 0);
+        assert!(matches!(ingest.receive(&packet, 42).as_slice(),
+            [MediaFrame::AudioConfig { .. }, MediaFrame::Audio { payload, .. }]
+            if payload.as_ref() == [0x21]));
+        assert_eq!(ingest.failures.total(), 1);
+        assert!(ingest.receive(&[], 42).is_empty());
+        assert_eq!(ingest.failures.total(), 2);
+    }
 
     #[tokio::test]
     async fn tcp_passive_rejects_unauthorized_peer_and_waits_for_established_ssrc() {
