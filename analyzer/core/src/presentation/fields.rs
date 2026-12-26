@@ -51,59 +51,118 @@ impl FieldPair {
         if id == self.first {
             return Some(self.first_parity.rows());
         }
-        (id == self.second).then(|| match self.first_parity {
+        (id == self.second).then_some(match self.first_parity {
             FieldParity::Top => SampleRows::BottomField,
             FieldParity::Bottom => SampleRows::TopField,
         })
     }
 }
 
+/// An identified neighbour could not participate in the same display.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldMismatch {
+    Discontinuity,
+    Configuration,
+    Timing,
+    Parity,
+    Duplicate,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum FieldDecision {
+    Weave(FieldPair),
+    Separate([FrameId; 2], FieldMismatch),
+}
+
+impl FieldDecision {
+    fn sources(self) -> [FrameId; 2] {
+        match self {
+            Self::Weave(pair) => [pair.first, pair.second],
+            Self::Separate(sources, _) => sources,
+        }
+    }
+}
+
 impl PresentationIndex {
-    pub fn field_pair(&self, record: FrameId) -> Option<FieldPair> {
-        self.field_pairs
-            .get(*self.pair_by_source.get(&record)?)
+    fn field_decision(&self, record: FrameId) -> Option<FieldDecision> {
+        self.field_decisions
+            .get(*self.field_by_source.get(&record)?)
             .copied()
     }
 
-    /// A codec supplies order and supporting evidence. Commit both reverse
-    /// links and the display decision together, never rewriting a source.
-    pub fn pair_fields(
+    pub fn field_pair(&self, record: FrameId) -> Option<FieldPair> {
+        match self.field_decision(record)? {
+            FieldDecision::Weave(pair) => Some(pair),
+            FieldDecision::Separate(..) => None,
+        }
+    }
+
+    pub fn field_mismatch(&self, record: FrameId) -> Option<FieldMismatch> {
+        match self.field_decision(record)? {
+            FieldDecision::Weave(_) => None,
+            FieldDecision::Separate(_, reason) => Some(reason),
+        }
+    }
+
+    /// The analyzer resolves neighbours while observing the later coded
+    /// sample. Commit the decision and both reverse links together.
+    pub fn resolve_fields(
         &mut self,
         first: FrameId,
         second: FrameId,
         first_parity: FieldParity,
-        basis: Pairing,
-    ) -> Option<FieldPair> {
-        if first == second
-            || [first, second].into_iter().any(|id| {
-                self.records.get(id.0 as usize).is_none()
-                    || self.has_display(id).is_some()
-                    || self.pair_by_source.contains_key(&id)
-            })
-        {
-            return None;
-        }
-        let pair = FieldPair {
-            first,
-            second,
-            first_parity,
-            basis,
+        basis: Result<Pairing, FieldMismatch>,
+    ) {
+        let (Some(a), Some(b)) = (
+            self.sample_for_record(first),
+            self.sample_for_record(second),
+        ) else {
+            return;
         };
-        let index = self.field_pairs.len();
-        self.field_pairs.push(pair);
-        self.pair_by_source.insert(first, index);
-        self.pair_by_source.insert(second, index);
-        self.records[first.0 as usize].has_display = Some(true);
-        self.suppress_output(second);
-        Some(pair)
+        if first == second
+            || a.track != b.track
+            || Some(first.max(second).0 as usize) != self.records.len().checked_sub(1)
+            || [first, second]
+                .into_iter()
+                .any(|id| self.has_display(id).is_some() || self.field_by_source.contains_key(&id))
+        {
+            return;
+        }
+        let basis = if a.epoch != b.epoch {
+            Err(FieldMismatch::Discontinuity)
+        } else if a.description != b.description || a.configuration != b.configuration {
+            Err(FieldMismatch::Configuration)
+        } else {
+            basis
+        };
+        let decision = match basis {
+            Ok(basis) => {
+                self.records[first.0 as usize].has_display = Some(true);
+                self.suppress_output(second);
+                FieldDecision::Weave(FieldPair {
+                    first,
+                    second,
+                    first_parity,
+                    basis,
+                })
+            }
+            Err(reason) => FieldDecision::Separate([first, second], reason),
+        };
+        let index = self.field_decisions.len();
+        self.field_decisions.push(decision);
+        for id in [first, second] {
+            self.field_by_source.insert(id, index);
+        }
     }
 
     pub(crate) fn field_prefix_unchanged(&self, after: &Self) -> bool {
         after
-            .field_pairs
-            .range(self.field_pairs.len()..)
-            .all(|pair| {
-                [pair.first, pair.second]
+            .field_decisions
+            .range(self.field_decisions.len()..)
+            .all(|decision| {
+                decision
+                    .sources()
                     .into_iter()
                     .all(|id| id.0 as usize >= self.records.len())
             })

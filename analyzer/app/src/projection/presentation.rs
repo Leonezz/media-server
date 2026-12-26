@@ -470,6 +470,19 @@ mod tests {
                     session.presentation_at_or_before(track, session.frame(second).unwrap().pts_ms),
                     Some(first)
                 );
+                assert_eq!(
+                    session.nearest_presentation(track, session.frame(second).unwrap().pts_ms),
+                    Some(first)
+                );
+                for step in [-1, 1] {
+                    let expected = i
+                        .checked_add_signed(step)
+                        .and_then(|index| pairs.get(index))
+                        .map(|p| FrameId(p.0));
+                    for id in [first, second] {
+                        assert_eq!(session.step_presentation(id, step, |_| true), expected);
+                    }
+                }
                 assert_eq!(lane.covering(at).unwrap().id, first);
                 assert_eq!(lane.covering(other).unwrap().id, first);
                 assert_eq!(

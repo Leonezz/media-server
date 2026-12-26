@@ -3001,6 +3001,56 @@ fn hevc_field_planes_match_ffmpeg_by_output_poc() {
             );
         }
         assert!(seen.into_iter().all(|v| v));
+
+        // The oracle's scanline order follows the fixture, independently
+        // of the analyzer's pairing, row mapping and RGB conversion.
+        let bottom_first = usize::from(name == "field-bff.mp4");
+        let mut displayed = 0;
+        for record in session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        {
+            let poc = usize::try_from(session.picture_references(record.id).unwrap().poc).unwrap();
+            if poc % 2 != 0 {
+                assert!(!decoder.supports_thumbnail(&session, record.id));
+                continue;
+            }
+            assert!(decoder.supports_thumbnail(&session, record.id));
+            let DecodeState::Ready(woven) = decoder.decode_thumbnail(&session, record.id, || false)
+            else {
+                panic!("missing display {name} POC {poc}");
+            };
+            assert_eq!((woven.width(), woven.height()), (128, 128));
+            assert!(woven.picture_hash.is_none());
+            assert!(woven.blocks.is_none());
+            let mut offset = poc * SAMPLES;
+            for (component, (width, height)) in
+                Component::ALL
+                    .into_iter()
+                    .zip([(128, 64), (64, 32), (64, 32)])
+            {
+                let mut samples = woven.planes.samples(component);
+                for row in 0..2 * height {
+                    let field = (row % 2) ^ bottom_first;
+                    let start = offset + field * SAMPLES + row / 2 * width;
+                    assert!(
+                        samples
+                            .by_ref()
+                            .take(width)
+                            .eq(reference.stdout[start..start + width]
+                                .iter()
+                                .copied()
+                                .map(u16::from)),
+                        "{name} POC {poc} {component:?} row {row}"
+                    );
+                }
+                assert!(samples.next().is_none());
+                offset += width * height;
+            }
+            displayed += 1;
+        }
+        assert_eq!(displayed, 6);
     }
 }
 

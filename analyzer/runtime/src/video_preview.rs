@@ -199,7 +199,13 @@ mod tests {
                 let second = raw.decode_cancellable(&session, pair.second(), || false);
                 let pixels = [first, second].map(|s| s.frame().unwrap().to_bgra(ChannelView::Rgb));
                 assert_eq!(image.dimensions(), (128, 128));
-                for (row, bytes) in image.as_raw().chunks_exact(128 * 4).enumerate() {
+                for (row, bytes) in image
+                    .as_raw()
+                    .as_chunks::<{ 128 * 4 }>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
                     let index = usize::from(row % 2 == usize::from(top_first));
                     let start = row / 2 * 128 * 4;
                     assert_eq!(

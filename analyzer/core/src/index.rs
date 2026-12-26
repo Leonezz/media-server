@@ -202,7 +202,6 @@ impl Navigation {
             add(header, EntityAnchor::ContainerHeader);
         }
 
-        let previous_pairs = index.presentation.field_pairs.len();
         for frame in draft.frames.range(base.map_or(0, |s| s.frames.len())..) {
             if frame.index.is_multiple_of(128) {
                 observer.checkpoint(crate::IndexPhase::Linking {
@@ -212,6 +211,16 @@ impl Navigation {
             }
 
             let policy = observe(&mut index.presentation, frame)?;
+            // A reordered partner can already have a standalone timestamp
+            // in an earlier snapshot. Only edit this version of the index.
+            if let Some(pair) = index.presentation.field_pair(frame.id)
+                && pair.first() == frame.id
+            {
+                let other = &draft.frames[pair.second().0 as usize];
+                index
+                    .by_pts
+                    .remove(&(other.track_id, other.pts_ms, other.id));
+            }
             if let Some(header) = policy.recovered_key {
                 index
                     .clean_keys
@@ -276,14 +285,6 @@ impl Navigation {
                 };
                 entries.entry(frame.track_id).or_default().push(frame.id);
             }
-        }
-        // Reordering can deliver the later display field first, even in a
-        // previous immutable snapshot. Remove its standalone PTS only now.
-        for pair in index.presentation.field_pairs.range(previous_pairs..) {
-            let other = &draft.frames[pair.second().0 as usize];
-            index
-                .by_pts
-                .remove(&(other.track_id, other.pts_ms, other.id));
         }
         for packet in draft.packets.range(base.map_or(0, |s| s.packets.len())..) {
             if packet.index.is_multiple_of(128) {
@@ -598,7 +599,15 @@ impl AnalysisSession {
             .into_iter()
             .chain(pts.get_next(&key))
             .filter(|(t, _, _)| *t == track)
-            .min_by_key(|(_, ts, _)| ts.abs_diff(pts_ms))
+            .min_by_key(|(_, ts, id)| {
+                let distance = ts.abs_diff(pts_ms);
+                self.presentation()
+                    .field_pair(*id)
+                    .and_then(|pair| self.frame(pair.second()))
+                    .map_or(distance, |second| {
+                        distance.min(second.pts_ms.abs_diff(pts_ms))
+                    })
+            })
             .map(|(_, _, id)| *id)
     }
 
@@ -611,6 +620,10 @@ impl AnalysisSession {
         mut visible: impl FnMut(FrameId) -> bool,
     ) -> Option<FrameId> {
         use std::ops::Bound::{Excluded, Included};
+        let from = self
+            .presentation()
+            .field_pair(from)
+            .map_or(from, |pair| pair.first());
         let frame = self.frame(from)?;
         let track = frame.track_id;
         let key = (track, frame.pts_ms, from);

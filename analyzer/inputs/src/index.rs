@@ -108,11 +108,8 @@ impl SessionIndex {
                         crate::ingest::UnitInput::draft(source, draft, frame),
                     )
                 });
-                let time = draft
-                    .frame_times
-                    .get(&frame.id)
-                    .copied()
-                    .or_else(|| configs.media_time(format, frame));
+                let source_time = draft.frame_times.get(&frame.id).copied();
+                let time = source_time.or_else(|| configs.media_time(format, frame));
                 let output = if metadata.suppress_output {
                     crate::RecordOutput::Suppressed
                 } else if let Some(start) = time.filter(|t| format.has_pts(Some(t))) {
@@ -140,7 +137,7 @@ impl SessionIndex {
                 } = index.analyzers.observe(record, presentation)?;
                 let dts_us = metadata.decode_us.unwrap_or_else(|| {
                     if frame.kind == FrameKind::Audio
-                        && let Some(time) = time
+                        && let Some(time) = source_time
                     {
                         return time.micros();
                     }
@@ -150,7 +147,7 @@ impl SessionIndex {
                     recovered_key,
                     decode_us: format.has_dts().then_some(dts_us),
                     clock_period: record.epoch,
-                    presentation: format.has_pts(time.as_ref()),
+                    presentation: format.has_pts(source_time.as_ref()),
                     configuration,
                     fragmented: fragmented(format, frame),
                 })

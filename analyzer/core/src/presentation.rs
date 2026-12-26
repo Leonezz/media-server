@@ -2,7 +2,7 @@
 //! the occurrence that presents it have different lifetimes. No decoded
 //! pixels, decoder handles or codec-specific state live in this index.
 mod fields;
-pub use fields::{FieldPair, Pairing};
+pub use fields::{FieldMismatch, FieldPair, Pairing};
 
 use std::ops::Range;
 
@@ -147,8 +147,8 @@ pub struct PresentationIndex {
     actions: SnapshotVec<DecodeAction>,
     pictures: SnapshotVec<Picture>,
     displays: SnapshotVec<DisplayEvent>,
-    pub(crate) field_pairs: SnapshotVec<FieldPair>,
-    pair_by_source: imbl::HashMap<FrameId, usize>,
+    field_decisions: SnapshotVec<fields::FieldDecision>,
+    field_by_source: imbl::HashMap<FrameId, usize>,
     // Only repeat presentations need a reverse entry. The immediate display
     // is already on the reconstruction action.
     repeats: imbl::HashMap<PictureId, SnapshotVec<DisplayEventId>>,
