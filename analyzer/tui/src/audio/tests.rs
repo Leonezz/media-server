@@ -199,6 +199,8 @@ fn gaps_retain_frame_origins_without_a_fake_zero_or_sample_regions() {
     };
     let evidence = Evidence::new(&view);
     assert!(evidence.partial && evidence.regions.is_empty());
+    assert!(view.audio.probe.as_ref().unwrap().synthesis.is_some());
+    assert!(evidence.synthesis.is_none());
     assert!(!evidence.origins.is_empty());
     assert!(evidence.origins.iter().all(|item| item.kind == "Frame"));
     assert_eq!(

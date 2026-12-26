@@ -5,7 +5,7 @@ use std::{ops::Range, sync::Arc};
 
 use analyzer_app::{AnalysisView, AppCommand, AudioScope, StageDataKind};
 use analyzer_core::{FrameId, SourceId};
-use analyzer_playback::{AudioAnalysis, AudioOrigin, AudioProbe};
+use analyzer_playback::{AudioAnalysis, AudioOrigin, AudioProbe, AudioSynthesis};
 use gpui::{
     App, Div, InteractiveElement, IntoElement, ParentElement, RenderOnce,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _,
@@ -37,6 +37,7 @@ struct Evidence {
     visible: Vec<usize>,
     selected: Vec<usize>,
     partial: bool,
+    synthesis: Option<AudioSynthesis>,
     sample: Option<usize>,
     ranges: Vec<Range<usize>>,
     samples: usize,
@@ -76,22 +77,23 @@ impl Evidence {
         }
         ranges.sort_unstable_by_key(|r| (r.start, r.end));
         ranges.dedup();
-        let (selected, partial) = if sample.is_some() {
+        let (selected, partial, synthesis) = if sample.is_some() {
             let page = analysis.region_page(Some(channel), sample, 0, limit);
-            (page.indices, page.partial)
+            (page.indices, page.partial, page.synthesis)
         } else {
             let first = visible
                 .iter()
                 .copied()
                 .filter(|&i| ranges.first() == Some(&probe.regions[i].samples))
                 .collect();
-            (first, frame_page.partial)
+            (first, frame_page.partial, frame_page.synthesis)
         };
         Some(Self {
             channel,
             visible,
             selected,
             partial,
+            synthesis,
             source,
             frame,
             probe,
@@ -141,6 +143,39 @@ impl Evidence {
             .any(|&i| &self.probe.regions[i].samples == range)
     }
 
+    fn empty_message(&self) -> Option<String> {
+        if !self.selected.is_empty() {
+            None
+        } else if self.sample.is_some() {
+            Some(t!("audio_no_region").into_owned())
+        } else if !self.probe.regions.is_empty() {
+            Some(t!("audio_no_channel_region").into_owned())
+        } else {
+            None
+        }
+    }
+
+    // Projection can route hundreds of regions to one time unit. Keep
+    // the accessible name short; the picker still exposes every region.
+    fn unit_labels(&self, range: &Range<usize>) -> String {
+        const MAX_LABELS: usize = 4;
+        let mut labels = self
+            .visible
+            .iter()
+            .map(|&i| &self.probe.regions[i])
+            .filter(|r| &r.samples == range)
+            .map(|r| r.label.as_str());
+        let prefix = labels
+            .by_ref()
+            .take(MAX_LABELS)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        match labels.count() {
+            0 => prefix,
+            more => format!("{prefix} … (+{more})"),
+        }
+    }
+
     fn same_selection(&self, other: &Self) -> bool {
         self.source == other.source
             && self.frame == other.frame
@@ -181,14 +216,7 @@ impl Evidence {
             let last = range.end - 1;
             let svc = services.clone();
             let evidence = self.clone();
-            let labels = self
-                .visible
-                .iter()
-                .map(|&i| &self.probe.regions[i])
-                .filter(|r| &r.samples == range)
-                .map(|r| r.label.as_str())
-                .collect::<Vec<_>>()
-                .join(" · ");
+            let labels = self.unit_labels(range);
             let caption = format!(
                 "{labels} · {}",
                 t!("audio_jump_samples", first = start, last = last)
@@ -293,15 +321,13 @@ impl Evidence {
             }
             summary = summary.child(strip);
         }
-        if self.sample.is_some() && self.selected.is_empty() {
-            summary = summary.child(note(t!("audio_no_region")));
+        if let Some(message) = self.empty_message() {
+            summary = summary.child(note(message));
         }
         if self.partial {
             summary = summary.child(note(t!("audio_partial_attribution")));
         }
-        if self.sample.is_some()
-            && let Some(synthesis) = self.probe.synthesis
-        {
+        if let Some(synthesis) = self.synthesis {
             summary = summary
                 .child(note(synthesis.transform))
                 .child(note(synthesis.history));
@@ -674,21 +700,39 @@ mod tests {
         let mut region = probe.regions[1].clone();
         region.channels = analyzer_playback::AudioChannels::Output(0);
         probe.regions = vec![region; 255];
-        let select = |channel| {
-            Evidence::new(
-                SourceId::allocate(),
-                FrameId(1),
-                &analysis,
-                channel,
-                Some(1),
-            )
-            .unwrap()
+        let select = |channel, sample| {
+            Evidence::new(SourceId::allocate(), FrameId(1), &analysis, channel, sample).unwrap()
         };
-        let silent = select(1);
-        assert!(silent.selected.is_empty() && silent.ranges.is_empty());
-        let active = select(0);
-        assert_eq!(active.ranges.len(), 1);
-        assert_eq!(active.regions(), (Vec::new(), (0..255).collect()));
+        for sample in [None, Some(1)] {
+            let silent = select(1, sample);
+            assert!(silent.selected.is_empty() && silent.ranges.is_empty());
+            assert!(silent.empty_message().is_some());
+            let active = select(0, sample);
+            assert!(active.empty_message().is_none());
+            assert_eq!(active.ranges.len(), 1);
+            assert_eq!(active.regions(), (Vec::new(), (0..255).collect()));
+            assert_eq!(
+                active.unit_labels(&active.ranges[0]),
+                "left · left · left · left … (+251)"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_gap_does_not_claim_synthesis_or_show_a_neighboring_region() {
+        let mut analysis = frame();
+        analysis.gaps = std::iter::once(1..2).collect();
+        Arc::make_mut(analysis.probe.as_mut().unwrap()).synthesis = Some(AudioSynthesis {
+            transform: "Transform",
+            history: "Previous frame",
+        });
+        let select = |sample| {
+            Evidence::new(SourceId::allocate(), FrameId(1), &analysis, 0, Some(sample)).unwrap()
+        };
+        let gap = select(1);
+        assert!(gap.synthesis.is_none() && gap.empty_message().is_some());
+        let zero = select(0);
+        assert!(zero.synthesis.is_some() && zero.empty_message().is_none());
     }
 
     #[test]

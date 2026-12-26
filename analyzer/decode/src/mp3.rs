@@ -239,7 +239,7 @@ fn probe(
                 label: format!("Granule {} · {}", pair[0].granule, reason.label()),
                 fields: vec![(
                     "Contribution",
-                    "Both coded spectra feed the stereo reconstruction".into(),
+                    "Both coded channels contribute to stereo reconstruction".into(),
                 )],
                 sources,
                 series: Vec::new(),

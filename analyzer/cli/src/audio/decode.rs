@@ -144,7 +144,7 @@ fn measure(q: &Request, a: &AudioAnalysis, report: &mut Report) -> Result<(), Pr
             let page = a.region_page(filter, q.sample, q.page.cursor, q.page.limit as usize);
             if page.partial {
                 report.partial(json!({"code":"partial_audio_attribution",
-                    "truncated":probe.truncated, "synthesized":q.sample.is_some() && probe.synthesis.is_some()}));
+                    "truncated":probe.truncated, "synthesized":page.synthesis.is_some()}));
             }
             report.data["rows"] = Value::Array(
                 page.indices
@@ -153,10 +153,15 @@ fn measure(q: &Request, a: &AudioAnalysis, report: &mut Report) -> Result<(), Pr
                     .collect(),
             );
             report.data["next_cursor"] = json!(page.next_cursor);
+            let synthesis = if q.sample.is_some() {
+                page.synthesis
+            } else {
+                probe.synthesis
+            };
             report.data["probe"] = json!({"title":probe.title,"fields":probe.fields,
                 "sources":sources(&probe.sources),"region_count":probe.regions.len(),
                 "truncated":probe.truncated,
-                "synthesis":probe.synthesis.map(|s| json!({"transform":s.transform,"history":s.history}))});
+                "synthesis":synthesis.map(|s| json!({"transform":s.transform,"history":s.history}))});
         } else {
             report.partial(json!({"code":"not_captured","operation":"audio_regions"}));
         }

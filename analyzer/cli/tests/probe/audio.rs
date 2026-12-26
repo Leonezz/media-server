@@ -83,6 +83,47 @@ fn native_audio_sample_regions_retain_untrimmed_coordinates_and_bit_ranges() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn opus_gap_has_no_synthesized_sample_in_a_partially_decodable_packet() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("gap.flv");
+    let flv = include_bytes!("../../../decode/src/test_opus.flv");
+    // Keep the sequence header and the first enhanced audio tag. Switch
+    // that packet to two VBR frames, with an empty frame before the original.
+    let mut packet = flv[..308].to_vec();
+    assert_eq!(&packet[64..69], b"Opus\xfc");
+    packet[68] = 0xfe;
+    packet.insert(69, 0);
+    packet[55] += 1;
+    packet.extend_from_slice(&257u32.to_be_bytes());
+    std::fs::write(&input, packet).unwrap();
+    for (index, measured) in [("0", false), ("960", true)] {
+        let r = report(&[
+            "audio",
+            "sample",
+            input.to_str().unwrap(),
+            "--record",
+            "1",
+            "--channel",
+            "0",
+            "--sample",
+            index,
+        ]);
+        assert_eq!(r["data"]["samples_per_channel"], 1920, "{r}");
+        assert_eq!(r["data"]["value"].is_number(), measured);
+        assert_eq!(r["data"]["probe"]["synthesis"].is_object(), measured);
+        assert_eq!(r["data"]["rows"].as_array().unwrap().is_empty(), !measured);
+        let diagnostics = r["diagnostics"].as_array().unwrap();
+        assert!(diagnostics.iter().any(|d| d["code"] == "missing_samples"));
+        let attribution = diagnostics
+            .iter()
+            .find(|d| d["code"] == "partial_audio_attribution")
+            .unwrap();
+        assert_eq!(attribution["synthesized"], measured, "{r}");
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn sample_pages_keep_the_output_shared_contributions_and_physical_indices() {
     let sample = |id: &str, channel: &str, cursor: &str, limit: &str| {
         report(&[

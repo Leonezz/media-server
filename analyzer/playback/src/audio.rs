@@ -297,6 +297,8 @@ pub struct AudioProbe {
 pub struct AudioRegionPage {
     pub indices: Vec<usize>,
     pub next_cursor: Option<usize>,
+    /// Transform and history apply only to a measured sample, never a gap.
+    pub synthesis: Option<AudioSynthesis>,
     /// The provider omitted details, routing is unknown, or the selected
     /// sample has no measured PCM. Layered synthesis is not a one-bit trace.
     pub partial: bool,
@@ -327,7 +329,8 @@ impl crate::AudioAnalysis {
             page.partial = true;
             return page;
         }
-        page.partial = probe.truncated || (sample.is_some() && probe.synthesis.is_some());
+        page.synthesis = sample.and(probe.synthesis);
+        page.partial = probe.truncated || page.synthesis.is_some();
         let mut skipped = 0;
         for (index, region) in probe.regions.iter().enumerate() {
             // Completeness describes the whole selection. A later invalid or
@@ -448,6 +451,24 @@ mod tests {
                 assert_eq!(second.next_cursor, Some(2));
                 assert!(second.partial);
             }
+        }
+    }
+
+    #[test]
+    fn only_measured_samples_have_synthesis_evidence() {
+        let mut a = analysis(vec![region(AudioChannels::Global)]);
+        let synthesis = AudioSynthesis {
+            transform: "Transform",
+            history: "Prior state",
+        };
+        Arc::make_mut(a.probe.as_mut().unwrap()).synthesis = Some(synthesis);
+        let zero = a.region_page(Some(0), Some(0), 0, 1);
+        assert_eq!(zero.synthesis, Some(synthesis));
+        assert!(zero.partial);
+        for sample in [Some(2), Some(4), None] {
+            let page = a.region_page(Some(0), sample, 0, 1);
+            assert_eq!(page.synthesis, None);
+            assert_eq!(page.partial, sample.is_some());
         }
     }
 

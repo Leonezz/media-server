@@ -155,6 +155,7 @@
   "audio_no_pcm": "PCM unavailable",
   "audio_no_peak": "No distinct peak",
   "audio_partial_attribution": "Sample attribution is partial. Some routing, transform or history details cannot be traced exactly.",
+  "audio_no_channel_region": "No coding measurements are mapped to this output channel.",
   "audio_no_region": "This sample has no coding measurements.",
   "audio_no_samples": "%{frame} · No decoded samples to measure",
   "audio_no_spectrum": "No valid spectrum for this frame",

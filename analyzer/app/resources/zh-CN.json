@@ -155,6 +155,7 @@
   "audio_no_pcm": "PCM 不可用",
   "audio_no_peak": "无明显峰值",
   "audio_partial_attribution": "采样归因不完整，部分声道、变换或历史状态无法精确回溯。",
+  "audio_no_channel_region": "没有映射到此输出声道的编码测量数据。",
   "audio_no_region": "此采样没有对应的编码测量数据。",
   "audio_no_samples": "%{frame} · 此处无解码样本，无法测量",
   "audio_no_spectrum": "当前帧没有有效频谱",

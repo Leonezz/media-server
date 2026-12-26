@@ -14,7 +14,8 @@ use ratatui::{
 use analyzer_app::{AppCommand, AudioPlot, SessionState, StageDataKind};
 use analyzer_core::{EntityAnchor, SourceId, TrackKind};
 use analyzer_playback::{
-    AudioAnalysis, AudioOrigin, AudioRegion, ChannelAnalysis, DecodeError, frame::measured_ranges,
+    AudioAnalysis, AudioOrigin, AudioRegion, AudioSynthesis, ChannelAnalysis, DecodeError,
+    frame::measured_ranges,
 };
 use analyzer_runtime::{
     context::bin_samples,
@@ -497,9 +498,7 @@ impl Audio {
             if evidence.partial {
                 rows.push(Line::styled("Partial sample attribution", WARNING));
             }
-            if view.sample.is_some()
-                && let Some(synthesis) = probe.synthesis
-            {
+            if let Some(synthesis) = evidence.synthesis {
                 rows.push(label(synthesis.transform).into());
                 rows.push(label(synthesis.history).into());
             }
@@ -552,6 +551,7 @@ struct Evidence<'a> {
     origins: Vec<Origin<'a>>,
     regions: Vec<&'a AudioRegion>,
     partial: bool,
+    synthesis: Option<AudioSynthesis>,
     limited: bool,
 }
 
@@ -566,6 +566,7 @@ impl<'a> Evidence<'a> {
             .audio
             .region_page(Some(view.channel), view.sample, 0, MAX_REGIONS);
         evidence.partial = page.partial;
+        evidence.synthesis = page.synthesis;
         if view.sample.is_some() {
             evidence.limited |= page.next_cursor.is_some();
             for index in page.indices {
