@@ -387,6 +387,12 @@ fn mpa_offset_errors_do_not_poison_dynamic_pt_or_config_changes() {
     ));
     let wrong_pt = rx.push_rtp(now, part(14, 2, 1, 0, data.clone())).unwrap();
     assert!(wrong_pt.frames.is_empty());
+    let [sample] = wrong_pt.diagnostics.samples() else {
+        panic!("missing payload rejection sample")
+    };
+    assert_eq!(sample.context.operation(), "rtp.ingest");
+    assert_eq!(sample.report.code(), "rtp.unexpected_payload_type");
+    assert_eq!(sample.count, 2);
     assert!(matches!(
         wrong_pt.rejected_packets[0].1,
         RtpError::UnexpectedPayloadType {

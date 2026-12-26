@@ -27,9 +27,9 @@ use mp4_formats::{
     fourcc::FourCC,
 };
 use wire_codec::{NaluPackaging, WireDecode};
-use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
+use yams_diagnostics::{Diagnostic, DiagnosticReport, ResultExt, frame};
 
-use super::{Mp4DemuxConfig, Mp4FileInfo};
+use super::{Ac3BitrateCorrection, Mp4DemuxConfig, Mp4FileInfo, SkippedTracks};
 use crate::{
     cenc::{CencKey, CencKeyRing, CencTrackInfo, decrypt_sample},
     errors::{Mp4AdapterError, Mp4AdapterResult},
@@ -52,6 +52,7 @@ use crate::{
 // self-describing audio sample uses copy-on-write so rejection can roll back.
 #[derive(Clone)]
 struct SelectedTrack {
+    last_ac3_correction: Option<Ac3BitrateCorrection>,
     descriptions: Arc<[Option<DecodedTrackConfig>]>,
     cenc: Arc<[Option<CencTrackInfo>]>,
     cenc_keys: Arc<[Option<CencKey>]>,
@@ -219,6 +220,7 @@ impl SelectedTrack {
             )
         );
         Self {
+            last_ac3_correction: None,
             descriptions: descriptions.into(),
             cenc: cenc.into(),
             cenc_keys: cenc_keys.into(),
@@ -360,13 +362,11 @@ impl SelectedTrack {
                 {
                     return Err(mismatch());
                 }
-                tracing::warn!(
-                    operation = "mp4.confirm_audio",
-                    track_id = self.frag.track_id,
-                    declared_bps = declared.bit_rate(),
-                    actual_bps = frame.bit_rate(),
-                    "AC-3 bitrate differs from dac3, using sync frame"
-                );
+                self.last_ac3_correction = Some(Ac3BitrateCorrection {
+                    track_id: self.frag.track_id,
+                    declared_bps: declared.bit_rate(),
+                    actual_bps: frame.bit_rate(),
+                });
             }
             (DecodedTrackConfig::Audio { config, .. }, _)
                 if config.same_decoder_config(&actual) =>
@@ -662,6 +662,7 @@ impl TrackSelection {
 
 #[derive(Clone, Default)]
 pub(crate) struct DemuxTracks {
+    skipped_tracks: Option<Arc<SkippedTracks>>,
     video: TrackSelection,
     audio: TrackSelection,
     subtitle: Option<SelectedTrack>,
@@ -810,19 +811,15 @@ impl DemuxTracks {
         if video.active.is_none() && audio.active.is_none() && subtitle.is_none() {
             return Err(failures.first.unwrap_or(Mp4AdapterError::NoSupportedTracks));
         }
-        if let Some(error) = failures.first {
-            log_failure!(
-                WARN,
-                "mp4.select_tracks",
-                &error,
-                error.diagnostic_or("mp4.decode_track"),
-                "skipped undecodable MP4 tracks",
-                skipped = failures.count,
-                has_video = video.active.is_some(),
-                has_audio = audio.active.is_some()
-            );
-        }
+        let skipped_tracks = failures.first.map(|error| {
+            Arc::new(SkippedTracks {
+                count: failures.count,
+                first_failure: DiagnosticReport::capture(&error)
+                    .with_fallback(error.diagnostic_or("mp4.decode_track")),
+            })
+        });
         Ok(Self {
+            skipped_tracks,
             video,
             audio,
             subtitle,
@@ -957,6 +954,13 @@ impl DemuxTracks {
             (duration_ns > 0).then_some(duration_ns as f64 / 1_000_000_000.0),
         );
         let info = Mp4FileInfo {
+            skipped_tracks: self.skipped_tracks.clone(),
+            skipped_essential_groups: Vec::new(),
+            last_ac3_correction: self
+                .audio
+                .active
+                .as_ref()
+                .and_then(|t| t.last_ac3_correction),
             major_brand,
             duration_ns,
             is_fragmented,
@@ -1040,6 +1044,17 @@ impl DemuxTracks {
         )
     }
 
+    pub(super) fn record_audio_correction(&self, info: &mut Mp4FileInfo) {
+        if let Some(correction) = self
+            .audio
+            .active
+            .as_ref()
+            .and_then(|t| t.last_ac3_correction)
+        {
+            info.last_ac3_correction = Some(correction);
+        }
+    }
+
     pub(super) fn record_sample(&self, info: &mut Mp4FileInfo, fs: FragmentSample) {
         match fs.kind {
             FragmentTrackKind::Video => {
@@ -1047,6 +1062,7 @@ impl DemuxTracks {
                 info.has_b_frames |= fs.sample.clock.composition_offset != 0;
             }
             FragmentTrackKind::Audio => {
+                self.record_audio_correction(info);
                 // The decoder checked the index before committing this sample.
                 // The active slot may already refer to a later sample in the mdat.
                 let slot = (fs.sample.sample_description_index - 1) as usize;
@@ -1179,13 +1195,8 @@ impl DemuxTracks {
                     grouping_type,
                 });
             }
-            tracing::warn!(
-                operation = "mp4.select_tracks",
-                code = "mp4.unsupported_essential_group",
-                track_id,
-                grouping_type = grouping_type.to_be_u32(),
-                "skipping MP4 track requiring unsupported sample processing"
-            );
+            info.skipped_essential_groups
+                .push((track_id, grouping_type));
         }
         Ok(())
     }

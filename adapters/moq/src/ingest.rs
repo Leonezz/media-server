@@ -26,7 +26,10 @@ use moq_formats::{
     primitives::{FullTrackName, GroupId, Location, ObjectId},
 };
 use wire_codec::WireDecode;
-use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
+use yams_diagnostics::{
+    Diagnostic, DiagnosticReport, DiagnosticSamples, FailureCount, ResultExt, SampleLevel, frame,
+    reason,
+};
 
 use crate::{
     codec_bridge::{
@@ -120,6 +123,7 @@ pub struct MoqIngestEngine {
     /// Objects expired on paths that cannot report to the owner directly
     /// (catalog application, per-object housekeeping). Drained by `expire_pending`.
     unreported_expired: usize,
+    diagnostics: DiagnosticSamples,
 }
 
 impl Default for MoqIngestEngine {
@@ -135,6 +139,11 @@ impl Default for MoqIngestEngine {
 impl MoqIngestEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Take diagnostic samples once, independently of delivered frames.
+    pub fn take_diagnostics(&mut self) -> DiagnosticSamples {
+        std::mem::take(&mut self.diagnostics)
     }
 
     pub fn with_pending_limits(
@@ -155,6 +164,7 @@ impl MoqIngestEngine {
             expected_tracks: HashMap::new(),
             retired_tracks: VecDeque::new(),
             unreported_expired: 0,
+            diagnostics: DiagnosticSamples::default(),
         }
     }
 
@@ -288,6 +298,7 @@ impl MoqIngestEngine {
         self.expected_tracks.clear();
         self.retired_tracks.clear();
         self.unreported_expired = 0;
+        self.diagnostics = DiagnosticSamples::default();
         dropped
     }
 
@@ -527,6 +538,9 @@ impl MoqIngestEngine {
             candidate.expected_tracks.remove(name);
         }
         candidate.catalog = Some(snap);
+        // All fallible catalog validation has finished. Transfer undrained
+        // samples at commit, so a rejected replacement leaves the old batch intact.
+        candidate.diagnostics = self.take_diagnostics();
         let mut dropped = FailureCount::default();
         let mut non_media = 0usize;
         for item in self.pre_catalog_queue.drain(..) {
@@ -549,15 +563,15 @@ impl MoqIngestEngine {
                     Ok(frames) => out.extend(frames),
                     Err(error) => {
                         if let Some(count) = dropped.record() {
-                            log_failure!(
-                                WARN,
-                                "moq.replay_early_object",
-                                &error,
-                                error.reason(),
-                                "invalid early MoQ object dropped",
-                                group_id = item.group_id.0,
-                                object_id = item.object_id.0,
-                                dropped = count
+                            candidate.diagnostics.record(
+                                SampleLevel::Warning,
+                                frame!(
+                                    "moq.replay_early_object",
+                                    group_id = item.group_id.0,
+                                    object_id = item.object_id.0
+                                ),
+                                DiagnosticReport::capture(&error).with_fallback(error.reason()),
+                                count,
                             );
                         }
                     }
@@ -570,23 +584,24 @@ impl MoqIngestEngine {
                     group: item.group_id.0,
                     object: item.object_id.0,
                 };
-                log_failure!(
-                    WARN,
-                    "moq.replay_early_object",
-                    &error,
-                    error.reason(),
-                    "invalid early MoQ object dropped",
-                    group_id = item.group_id.0,
-                    object_id = item.object_id.0,
-                    dropped = count
+                candidate.diagnostics.record(
+                    SampleLevel::Warning,
+                    frame!(
+                        "moq.replay_early_object",
+                        group_id = item.group_id.0,
+                        object_id = item.object_id.0
+                    ),
+                    DiagnosticReport::capture(&error).with_fallback(error.reason()),
+                    count,
                 );
             }
         }
         if non_media > 0 {
-            tracing::debug!(
-                operation = "moq.replay_early_object",
-                dropped = non_media,
-                "early objects for declared non-media tracks discarded"
+            candidate.diagnostics.record(
+                SampleLevel::Detail,
+                frame!("moq.replay_early_object", dropped = non_media),
+                DiagnosticReport::from_reason(reason!("moq.non_media")),
+                non_media as u64,
             );
         }
         *self = candidate;
@@ -989,10 +1004,11 @@ impl MoqIngestEngine {
             // Earlier objects lacked a decoder configuration and cannot precede it.
             let dropped = self.drop_pending_objects_for_track(track_name);
             if dropped > 0 {
-                tracing::debug!(
-                    operation = "moq.ingest.promote_track",
-                    dropped,
-                    "undecodable early objects discarded before inline video configuration"
+                self.diagnostics.record(
+                    SampleLevel::Detail,
+                    frame!("moq.ingest.promote_track", dropped = dropped),
+                    DiagnosticReport::from_reason(reason!("moq.before_configuration")),
+                    dropped as u64,
                 );
             }
         }

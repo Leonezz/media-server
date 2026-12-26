@@ -405,6 +405,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 )
                 .with_reason(e.reason())
             });
+        yams_diagnostics::log_samples!(self.ingest.take_diagnostics());
         match result {
             Ok(frames) => {
                 for frame in frames {

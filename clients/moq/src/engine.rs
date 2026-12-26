@@ -920,7 +920,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         } else {
             ObjectFailure::Subscription
         };
-        match self
+        let result = self
             .ingest
             .on_media_object_at(now, name, group_id, object_id, &properties, payload)
             .ctx(wrap, |e| {
@@ -934,7 +934,9 @@ impl<T: WireTap> MoqClientEngine<T> {
                     datagram = from_datagram
                 )
                 .with_reason(e.reason())
-            }) {
+            });
+        yams_diagnostics::log_samples!(self.ingest.take_diagnostics());
+        match result {
             Ok(frames) => {
                 if is_catalog {
                     self.catalog_updated(now, unit_id);

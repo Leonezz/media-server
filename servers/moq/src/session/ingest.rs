@@ -294,6 +294,7 @@ impl Ingest {
         let result = self
             .depackager
             .on_media_object_at(now, name, group_id, object_id, properties, payload);
+        yams_diagnostics::log_samples!(self.depackager.take_diagnostics());
         if is_catalog {
             self.expire_pending(now);
         }

@@ -365,12 +365,11 @@ fn automatic_selection_tries_each_bad_track_once_then_uses_a_disabled_fallback()
     let demux = Mp4Demuxer::open(Cursor::new(&init), Mp4DemuxConfig::default()).unwrap();
     assert_eq!(demux.file_info().video_track_id, Some(3));
     assert_eq!(demux.file_info().audio_track_id, Some(2));
-    let output = logs.contents();
-    assert_eq!(output.matches("mp4.select_tracks").count(), 1, "{output}");
-    assert!(
-        output.contains("h264.config_version") && output.contains("skipped=1"),
-        "{output}"
-    );
+    let skipped = demux.file_info().skipped_tracks.as_ref().unwrap();
+    assert_eq!(skipped.count, 1);
+    assert_eq!(skipped.first_failure.code(), "h264.config_version");
+    let output = skipped.first_failure.to_string();
+    assert!(!logs.contents().contains("mp4.select_tracks"));
     assert!(!output.contains("PRIVATE"));
 }
 
