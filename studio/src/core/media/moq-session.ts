@@ -409,6 +409,8 @@ export async function startMoqSession<T extends object>(
     if (drain && !signal.aborted) {
       // Explicit publisher stops get a bounded graceful drain. Cancellation,
       // setup failure and network failure always use immediate reclamation.
+      // The caller now stops capture. The session owns the remaining writes.
+      opts.signal?.removeEventListener('abort', cancel);
       timer = setTimeout(() => controller.abort(), MAX_CLOSE_MS);
       try { await Promise.race([drain(), interrupted]); }
       catch (cause) { controller.abort(cause); }

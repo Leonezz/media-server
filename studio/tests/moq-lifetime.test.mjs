@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { useStudioStore } from '../src/core/store.ts';
+import { publishFromBrowser, useBrowserPublishStore } from '../src/components/drawer/browser-publish-store.ts';
 import { AccessError } from '../src/core/api-client.ts';
 import { HttpError } from '../src/core/request-error.ts';
 import { startMoqPlay } from '../src/core/media/moq-play-client.ts';
@@ -647,6 +648,67 @@ test('publisher emits object-property init, answers an update on the same bidi a
   assert.equal(calls.closes, 1);
   assert.deepEqual(calls.errors, []);
 });
+
+for (const action of ['finish', 'change target', 'cancel setup']) {
+  test('browser publisher ownership on ' + action, async t => {
+    const { calls, profile, requests, unis, entered } = fixture(t, {
+      publishing: true, stall: action === 'cancel setup' ? 1 : undefined,
+    });
+    const camera = new MediaStream('video');
+    let endCamera;
+    globalThis.MediaStreamTrackProcessor = class {
+      readable = new ReadableStream({ start(controller) { endCamera = () => controller.close(); } });
+    };
+    camera.getVideoTracks()[0].stop = () => { calls.tracks++; endCamera?.(); };
+    t.mock.getter(globalThis, 'navigator', () => ({ mediaDevices: { getUserMedia: async () => camera } }));
+    const previous = useStudioStore.getState();
+    const pub = useBrowserPublishStore.getState;
+    t.after(async () => {
+      await pub().stopCurrent();
+      useStudioStore.setState(previous);
+    });
+    const opening = publishFromBrowser({ ...publish, sourceKind: 'camera', label: 'MoQ' },
+      (mediaStream, onStateChange, signal) => startMoqPublish({
+        ...publish, mediaStream, onStateChange, signal, onError: profile.onError,
+      }));
+    if (action === 'cancel setup') {
+      await entered.promise;
+      await pub().finishCurrent();
+      assert.equal(await opening, false);
+      assert.equal(requests.size, 1);
+    } else {
+      assert.equal(await opening, true);
+      assert.equal(pub().active, true);
+      calls.output({ type: 'key', timestamp: 10, byteLength: 1, copyTo(bytes) { bytes[0] = 5; } },
+        { decoderConfig: { codec: 'avc1.42001f', description: Uint8Array.of(1, 66, 0, 31).buffer } });
+      await setImmediate();
+      assert.equal(unis.length, 3);
+      if (action === 'finish') {
+        const draining = pub().finishCurrent();
+        assert.equal(calls.tracks, 1, 'stop capture synchronously');
+        assert.equal(calls.closes, 0, 'retain the connection for the final records');
+        await draining;
+        const terminal = subgroupReader(concatBytes(...unis[3]));
+        const object = await terminal.readSubgroupObject(await terminal.readUniHeader());
+        assert.deepEqual(JSON.parse(new TextDecoder().decode(object.payload)),
+          { version: 'draft-02', isComplete: true, tracks: [] });
+        assert.deepEqual([...requests.get(2).at(-1)], [11, 3, 2, 1, 0]);
+        assert.deepEqual([...requests.get(1).at(-1)], [11, 3, 2, 2, 0]);
+      } else {
+        useStudioStore.setState({ generation: previous.generation + 1 });
+        assert.equal(calls.closes, 1, 'changing target immediately closes the old connection');
+        await setImmediate();
+        assert.equal(unis.length, 3, 'no more writes to the former target');
+      }
+    }
+    if (action !== 'finish') for (const writes of requests.values()) assert.equal(writes.length, 1);
+    assert.equal(pub().active, false);
+    assert.equal(pub().connecting, false);
+    assert.equal(calls.closes, 1);
+    assert.equal(calls.tracks, 1);
+    assert.deepEqual(calls.errors, []);
+  });
+}
 
 test('PUBLISH_DONE waits for the announced fill and subgroup even after the final catalog', async t => {
   const { calls, profile, replies, group, fill, videoReady } = fixture(t, { limits: { 2: [5, 0] } });

@@ -125,6 +125,7 @@ export interface MoqPublishOptions extends StreamTarget {
 }
 
 export interface MoqPublishHandle {
+  readonly drainOnStop: true;
   stop: () => Promise<void>;
 }
 
@@ -492,11 +493,11 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
     signal.addEventListener('abort', () => { void trackReader.cancel().catch(() => {}); }, { once: true });
     void (async () => {
       try {
-        while (!signal.aborted) {
+        while (!signal.aborted && !stopping) {
           const { value: frame, done } = await trackReader.read();
           if (done || !frame) break;
           try {
-            if (signal.aborted || vEncoder.encodeQueueSize >= 3) continue;
+            if (signal.aborted || stopping || vEncoder.encodeQueueSize >= 3) continue;
             const rawCapturePtsUs = Math.max(
               0,
               Math.round(performance.now() * 1000 - captureOriginPerfUs),
@@ -511,9 +512,9 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
             frame.close();
           }
         }
-        session.fail('moqVideoEnded');
+        if (!stopping) session.fail('moqVideoEnded');
       } catch (cause) {
-        session.fail('moqVideoCapture', cause);
+        if (!stopping) session.fail('moqVideoCapture', cause);
       }
     })();
   } else {
@@ -528,7 +529,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
     await helperVideo.play();
     signal.throwIfAborted();
     const videoPumpTimer = window.setInterval(() => {
-      if (signal.aborted || helperVideo.readyState < 2) return;
+      if (signal.aborted || stopping || helperVideo.readyState < 2) return;
       const rawTsUs = Math.max(0, Math.round(performance.now() * 1000 - captureOriginPerfUs));
       const tsUs = Math.max(lastVideoPtsUs + 1, rawTsUs);
       lastVideoPtsUs = tsUs;
@@ -660,7 +661,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
           } finally { ad.close(); }
         }
       } catch (cause) {
-        session.fail('moqAudioCapture', cause);
+        if (!stopping) session.fail('moqAudioCapture', cause);
       }
     })();
   }
@@ -677,5 +678,5 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
   });
 
   opts.onStateChange?.('MoQ 推流中');
-  return {};
+  return { drainOnStop: true as const };
 }

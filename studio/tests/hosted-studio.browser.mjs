@@ -12,7 +12,7 @@ export const pagesOrigin = 'https://yams.zhuwenq.cc';
 // preflight. Keep the endpoint, pin and browser permission identical for both
 // origins so the second handshake exercises the server's origin policy.
 async function checkWebTransport(browser, base, moq) {
-  assert.ok(moq.enabled && moq.cert_sha256_hashes.length);
+  assert.ok(moq?.enabled && moq.cert_sha256_hashes?.length, 'MoQ endpoint and certificate pins required');
   const endpoint = new URL(moq.webtransport_path, base);
   endpoint.protocol = 'https:';
   endpoint.port = String(moq.port);
@@ -22,7 +22,8 @@ async function checkWebTransport(browser, base, moq) {
       await page.context().grantPermissions(['local-network-access'], { origin });
       await page.route(origin + '/**', route => route.fulfill({ contentType: 'text/html', body: '<title>MoQ</title>' }));
       await page.goto(origin + '/');
-      const connected = await page.evaluate(async ({ url, hashes }) => {
+      const result = await page.evaluate(async ({ url, hashes }) => {
+        if (!globalThis.WebTransport || !('protocol' in WebTransport.prototype)) return 'unsupported';
         const serverCertificateHashes = hashes.map(hex => ({
           algorithm: 'sha-256', value: Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16)),
         }));
@@ -30,14 +31,14 @@ async function checkWebTransport(browser, base, moq) {
         void transport.closed.catch(() => {});
         try {
           return await Promise.race([
-            transport.ready.then(() => transport.protocol === 'moqt-23', () => false),
+            transport.ready.then(() => transport.protocol === 'moqt-23' ? 'moqt-23' : 'mismatch', () => 'rejected'),
             new Promise((_, reject) => setTimeout(() => reject(new Error('CONNECT timeout')), 10000)),
           ]);
         } finally {
           transport.close();
         }
       }, { url: endpoint.href, hashes: moq.cert_sha256_hashes });
-      assert.equal(connected, origin === pagesOrigin, origin);
+      assert.equal(result, origin === pagesOrigin ? 'moqt-23' : 'rejected', `WebTransport handshake for ${origin}`);
     } finally {
       await page.close();
     }
@@ -74,6 +75,157 @@ const site = pagesOrigin + '/media-server/';
 function servePage(route) {
   const path = new URL(route.request().url()).pathname.slice('/media-server/'.length);
   return route.fulfill({ path: join('dist/pages', path, path.endsWith('/') || path === '' ? 'index.html' : '') });
+}
+
+// Separate browser contexts keep the publisher's local preview and its audio
+// graph out of the measurements. Only the built Pages assets are intercepted.
+async function connectStudio(page, base, hash) {
+  await page.context().grantPermissions(['local-network-access'], { origin: pagesOrigin });
+  await page.route(site + '**', servePage);
+  await page.goto(site + 'studio/' + hash);
+  const missing = await page.evaluate(() => [
+    'MediaStreamTrackProcessor', 'AudioContext', 'AudioEncoder', 'AudioDecoder', 'VideoEncoder', 'VideoDecoder',
+  ].filter(name => typeof globalThis[name] !== 'function'));
+  assert.deepEqual(missing, [], 'Browser must support live MoQ capture and decoding');
+  await page.locator('#server-origin').fill(base);
+  await page.getByRole('button', { name: '连接服务器' }).click();
+  await page.locator('#server-origin').waitFor({ state: 'hidden' });
+}
+
+async function liveTracks(page) {
+  return page.waitForFunction(() => {
+    for (const video of document.querySelectorAll('video')) {
+      const stream = video.srcObject;
+      if (stream instanceof MediaStream && stream.getAudioTracks().length && stream.getVideoTracks().length &&
+          stream.getTracks().every(track => track.readyState === 'live')) {
+        // Keep the original tracks to check stop even after srcObject is cleared.
+        return stream.getTracks();
+      }
+    }
+    return false;
+  });
+}
+
+// The player creates an initially black canvas and an audio destination even
+// before the first decoded samples. Look for the test source's actual bars and
+// 1 kHz sync tone on the received stream, with no connection to the speakers.
+async function measureMoqOutput(tracks) {
+  return tracks.evaluate(async tracks => {
+    const video = [...document.querySelectorAll('video')].find(v => v.srcObject?.getTracks().includes(tracks[0]));
+    const audio = new AudioContext({ sampleRate: 48000 });
+    const source = audio.createMediaStreamSource(video.srcObject);
+    const analyser = audio.createAnalyser();
+    analyser.smoothingTimeConstant = 0;
+    analyser.fftSize = 4096;
+    source.connect(analyser);
+    const spectrum = new Float32Array(analyser.frequencyBinCount);
+    const canvas = document.createElement('canvas');
+    canvas.width = 7;
+    canvas.height = 1;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const start = video.currentTime;
+    const sample = { frames: 0, elapsed: 0, bars: false, tone: false, playing: false };
+    let callback;
+    const presented = () => {
+      sample.frames++;
+      callback = video.requestVideoFrameCallback(presented);
+    };
+    const end = performance.now() + 12000;
+    try {
+      callback = video.requestVideoFrameCallback(presented);
+      void audio.resume().catch(() => {});
+      while (performance.now() < end && tracks.every(track => track.readyState === 'live')) {
+        if (video.error || !video.srcObject) break;
+        sample.elapsed = video.currentTime - start;
+        sample.playing = !video.paused && video.readyState >= 2 && video.videoWidth === 640 && video.videoHeight === 360;
+        if (sample.playing && !sample.bars) {
+          ctx.drawImage(video, 0, 54, 640, 1, 0, 0, 7, 1);
+          const pixels = ctx.getImageData(0, 0, 7, 1).data;
+          sample.bars = pixels[4] > 150 && pixels[5] > 125 && pixels[6] < 100 &&
+            pixels[8] < 130 && pixels[9] > 125 && pixels[10] > 140;
+        }
+        if (!sample.tone && audio.state === 'running') {
+          analyser.getFloatFrequencyData(spectrum);
+          const peak = spectrum.reduce((best, value, i) => value > spectrum[best] ? i : best, 0);
+          const hz = peak * audio.sampleRate / analyser.fftSize;
+          sample.tone = spectrum[peak] > -55 && Math.abs(hz - 1000) < 60;
+        }
+        if (sample.playing && sample.bars && sample.tone && sample.frames > 5 && sample.elapsed > .4) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      return sample;
+    } finally {
+      if (callback !== undefined) video.cancelVideoFrameCallback(callback);
+      source.disconnect();
+      await audio.close();
+    }
+  });
+}
+
+// STUDIO_CHROME_CHANNEL=chrome npm --prefix studio run test:browser -- --moq
+export async function testHostedMoq(browser, base, api, sleepUntil) {
+  await checkWebTransport(browser, base, (await api('server-info')).moq);
+  const key = 'live/moq_browser';
+  const stream = async () => (await api('streams')).find(n =>
+    n.meta.key === key && n.lifecycle.state === 'active')?.snapshot;
+  const sessions = async () => (await api('sessions')).filter(n =>
+    n.meta.kind === 'moq_session' && n.lifecycle.state === 'active' && n.snapshot.stream_id === key
+  ).map(n => n.snapshot);
+  const ready = (s, role) => s.role === role && s.control.setup_completed &&
+    s.transport.underlay === 'webtransport' && s.transport.alpn === 'h3' &&
+    s.transport.negotiated_version === 'draft-ietf-moq-transport-23' &&
+    ['catalog', 'video', 'audio'].every(name => s.tracks.some(t =>
+      t.name === name && t.direction === (role === 'publish' ? 'inbound' : 'outbound') &&
+      (name === 'catalog' || t.objects_total > 0)));
+  const stopped = tracks => tracks.evaluate(list => list.every(track => track.readyState === 'ended'));
+  const publisher = await browser.newPage({ viewport: { width: 1440, height: 940 } });
+  const subscriber = await browser.newPage({ viewport: { width: 1440, height: 940 } });
+  let errors = 0;
+  for (const page of [publisher, subscriber]) page.on('pageerror', () => { errors++; });
+  try {
+    await connectStudio(publisher, base, '#/');
+    await publisher.getByRole('button', { name: '推流 / 拉流', exact: true }).click();
+    const dialog = publisher.getByRole('dialog');
+    await dialog.getByRole('button', { name: 'MoQ 推流', exact: true }).click();
+    await dialog.getByRole('button', { name: /测试源/ }).click();
+    await dialog.getByRole('textbox').nth(1).fill('moq_browser');
+    await dialog.locator('select:has(option[value="360p15"])').selectOption('360p15');
+    await dialog.locator('select:has(option[value="h264"])').selectOption('h264');
+    await dialog.locator('select:has(option[value="opus"])').selectOption('opus');
+    await dialog.getByRole('button', { name: '开始 MoQ 推流' }).click();
+    const local = await liveTracks(publisher);
+    await sleepUntil(async () => {
+      const snapshot = await stream();
+      return snapshot?.video_frames_total > 5 && snapshot.audio_frames_total > 5 &&
+        Number.isFinite(snapshot.first_keyframe_ms) && (await sessions()).some(s => ready(s, 'publish'));
+    }, 'MOQT-23 publication, catalog, H.264 and Opus');
+
+    await connectStudio(subscriber, base, '#/streams/' + key);
+    await subscriber.bringToFront();
+    await subscriber.getByRole('button', { name: '播放 MoQ', exact: true }).click();
+    const remote = await liveTracks(subscriber);
+    const output = await measureMoqOutput(remote);
+    assert.ok(output.playing && output.bars && output.tone && output.frames > 5 && output.elapsed > .4,
+      'Expected moving color bars and decoded Opus sync tone: ' + JSON.stringify(output));
+    await sleepUntil(async () => {
+      const active = await sessions();
+      return active.length === 2 && active.some(s => ready(s, 'publish')) && active.some(s => ready(s, 'play'));
+    }, 'simultaneous MOQT-23 publisher and player');
+
+    await subscriber.getByTitle('停止该路播放').click();
+    await sleepUntil(async () => {
+      const active = await sessions();
+      return active.length === 1 && ready(active[0], 'publish') && await stopped(remote) &&
+        (await stream())?.topology.subscribers.length === 0;
+    }, 'subscriber tracks and server subscription released before publisher');
+    await dialog.getByRole('button', { name: '停止 MoQ 推流' }).click();
+    await sleepUntil(async () => await stopped(local) && !(await stream()) && !(await sessions()).length,
+      'publisher tracks, publication and MOQT sessions released');
+    assert.equal(errors, 0, 'unexpected page errors');
+    console.log('Hosted Studio moqt-23 publish/play/stop passed', output);
+  } finally {
+    await Promise.all([subscriber.close(), publisher.close()]);
+  }
 }
 
 // The media checks can run before all native installers have landed. Run the
