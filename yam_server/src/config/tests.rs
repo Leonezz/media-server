@@ -1564,3 +1564,30 @@ bogus = 1
         err.public_message()
     );
 }
+
+#[test]
+fn monitoring_urls_reject_unsafe_schemes_and_embedded_credentials() {
+    for (flag, env_key) in [
+        ("--prometheus-url", "YAM_PROMETHEUS_URL"),
+        ("--grafana-url", "YAM_GRAFANA_URL"),
+        ("--grafana-embed-url", "YAM_GRAFANA_EMBED_URL"),
+        ("--jaeger-url", "YAM_JAEGER_URL"),
+    ] {
+        for bad in [
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "http://admin:secret@127.0.0.1:3000",
+        ] {
+            let err = rejected(load(&[flag, bad], &[]));
+            assert!(
+                !err.public_message().contains("secret"),
+                "{env_key} leaked credential: {}",
+                err.public_message()
+            );
+        }
+        let ok = load(&[flag, "https://obs.example.com/panel?kiosk=1"], &[]);
+        assert!(ok.is_ok(), "{env_key} rejected valid https URL");
+        let empty = load(&[flag, ""], &[]);
+        assert!(empty.is_ok(), "{env_key} rejected empty value");
+    }
+}

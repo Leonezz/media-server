@@ -4,6 +4,7 @@ import { Download, ExternalLink, RotateCcw, Tag, ZoomIn } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { hosted } from '@/core/hosted';
 import { ringSeriesStore } from '@/core/ring-series';
+import { sanitizeExternalHttpUrl } from '@/core/url-safety';
 import { useStudioStore } from '@/core/store';
 import { cn, formatTimeClock, shortId } from '@/lib/utils';
 import { eventOwner, nodeKey } from '@/domains/association';
@@ -237,8 +238,11 @@ export function StreamTimeline({
     URL.revokeObjectURL(url);
   };
 
-  const grafanaBaseUrl =
-    hosted ? '' : localStorage.getItem('yams_ext_grafana_url') || serverInfo?.monitoring?.grafana_url || '';
+  const grafanaBaseUrl = hosted
+    ? ''
+    : sanitizeExternalHttpUrl(
+        localStorage.getItem('yams_ext_grafana_url') || serverInfo?.monitoring?.grafana_url || '',
+      );
   const grafanaLink = useMemo(() => {
     if (!grafanaBaseUrl) return null;
     const fromMs = Math.round(visibleSpan.minSec * 1000);

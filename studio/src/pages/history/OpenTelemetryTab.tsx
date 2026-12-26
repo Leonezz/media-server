@@ -3,6 +3,7 @@ import { ExternalLink, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { fetchJaegerTraces } from '@/core/api-client';
 import { noJaegerTraces, requestErrorText } from '@/core/request-error';
+import { sanitizeExternalHttpUrl } from '@/core/url-safety';
 import { cn, formatTimeClock } from '@/lib/utils';
 import type { JaegerSpanView, JaegerTraceView } from './prom-utils';
 
@@ -86,7 +87,8 @@ export function OpenTelemetryTab({
   );
 
   const resolvedJaegerIframeUrl = useMemo(() => {
-    const base = extJaegerUrl.trim().replace(/\/+$/, '');
+    const base = sanitizeExternalHttpUrl(extJaegerUrl).replace(/\/+$/, '');
+    if (!base) return '';
     return `${base}/search?service=${encodeURIComponent(otelService)}&lookback=1h&limit=20&uiEmbed=v0`;
   }, [extJaegerUrl, otelService]);
 
@@ -150,24 +152,37 @@ export function OpenTelemetryTab({
               Jaeger UI 内嵌 (?uiEmbed=v0)
             </button>
           </div>
-          <a
-            href={resolvedJaegerIframeUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="h-7 px-2.5 rounded border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 flex items-center gap-1 text-xs"
-          >
-            <span>Jaeger</span>
-            <ExternalLink className="w-3 h-3" />
-          </a>
+          {resolvedJaegerIframeUrl ? (
+            <a
+              href={resolvedJaegerIframeUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="h-7 px-2.5 rounded border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 flex items-center gap-1 text-xs"
+            >
+              <span>Jaeger</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          ) : (
+            <span className="h-7 px-2.5 rounded border border-zinc-800 bg-zinc-950 text-zinc-500 flex items-center gap-1 text-xs">
+              <span>Jaeger</span>
+              <ExternalLink className="w-3 h-3" />
+            </span>
+          )}
         </div>
       </div>
 
       {otelMode === 'jaeger_iframe' ? (
-        <iframe
-          src={resolvedJaegerIframeUrl}
-          title="Jaeger OpenTelemetry Embedded UI"
-          className="flex-1 w-full min-h-0 rounded-xl border border-zinc-800 bg-zinc-950"
-        />
+        resolvedJaegerIframeUrl ? (
+          <iframe
+            src={resolvedJaegerIframeUrl}
+            title="Jaeger OpenTelemetry Embedded UI"
+            className="flex-1 w-full min-h-0 rounded-xl border border-zinc-800 bg-zinc-950"
+          />
+        ) : (
+          <div className="flex-1 w-full min-h-0 rounded-xl border border-zinc-800 bg-zinc-950 flex items-center justify-center text-xs text-zinc-500 px-6 text-center">
+            请输入有效的 http:// 或 https:// Jaeger 地址（不允许内嵌凭据或其他协议）
+          </div>
+        )
       ) : (
         <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-3 min-h-0">
           <div className="lg:col-span-4 rounded-xl bg-[#111114] border border-zinc-800/90 overflow-y-auto p-2.5 space-y-1.5">

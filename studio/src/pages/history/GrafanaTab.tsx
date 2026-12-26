@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { Check, ExternalLink } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
+import { sanitizeExternalHttpUrl } from '@/core/url-safety';
 
 export function GrafanaTab({
   extGrafanaUrl,
@@ -18,8 +19,11 @@ export function GrafanaTab({
   onSaveUrls: () => void;
 }) {
   const resolvedGrafanaIframeUrl = useMemo(() => {
-    if (extGrafanaEmbedUrl.trim()) return extGrafanaEmbedUrl.trim();
-    return `${extGrafanaUrl.trim().replace(/\/+$/, '')}/d/yams-overview/yams-media-server?orgId=1&kiosk&theme=dark&refresh=5s`;
+    const embed = extGrafanaEmbedUrl.trim();
+    if (embed) return sanitizeExternalHttpUrl(embed);
+    const base = sanitizeExternalHttpUrl(extGrafanaUrl);
+    if (!base) return '';
+    return `${base.replace(/\/+$/, '')}/d/yams-overview/yams-media-server?orgId=1&kiosk&theme=dark&refresh=5s`;
   }, [extGrafanaEmbedUrl, extGrafanaUrl]);
 
   return (
@@ -47,23 +51,36 @@ export function GrafanaTab({
             {savedFlag ? <Check className="w-3 h-3" /> : null}
             <span>{savedFlag ? '已保存' : '保存地址'}</span>
           </Button>
-          <a
-            href={resolvedGrafanaIframeUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="h-7 px-2.5 rounded border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 flex items-center gap-1 text-xs"
-          >
-            <span>新窗口打开</span>
-            <ExternalLink className="w-3 h-3" />
-          </a>
+          {resolvedGrafanaIframeUrl ? (
+            <a
+              href={resolvedGrafanaIframeUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="h-7 px-2.5 rounded border border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 flex items-center gap-1 text-xs"
+            >
+              <span>新窗口打开</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          ) : (
+            <span className="h-7 px-2.5 rounded border border-zinc-800 bg-zinc-950 text-zinc-500 flex items-center gap-1 text-xs">
+              <span>新窗口打开</span>
+              <ExternalLink className="w-3 h-3" />
+            </span>
+          )}
         </div>
       </div>
 
-      <iframe
-        src={resolvedGrafanaIframeUrl}
-        title="Grafana Embedded Dashboard"
-        className="flex-1 w-full min-h-0 rounded-xl border border-zinc-800 bg-zinc-950"
-      />
+      {resolvedGrafanaIframeUrl ? (
+        <iframe
+          src={resolvedGrafanaIframeUrl}
+          title="Grafana Embedded Dashboard"
+          className="flex-1 w-full min-h-0 rounded-xl border border-zinc-800 bg-zinc-950"
+        />
+      ) : (
+        <div className="flex-1 w-full min-h-0 rounded-xl border border-zinc-800 bg-zinc-950 flex items-center justify-center text-xs text-zinc-500 px-6 text-center">
+          请输入有效的 http:// 或 https:// Grafana 地址（不允许内嵌凭据或其他协议）
+        </div>
+      )}
     </div>
   );
 }

@@ -1193,22 +1193,53 @@ impl RawAppConfig {
         } else {
             defaults.endpoint
         };
+        let prometheus_url =
+            self.monitoring_url("observability.prometheus_url", "http://127.0.0.1:9090")?;
+        let grafana_url =
+            self.monitoring_url("observability.grafana_url", "http://127.0.0.1:3000")?;
+        let grafana_embed_url = self.monitoring_url(
+            "observability.grafana_embed_url",
+            "http://127.0.0.1:3000/d/yams-overview/yams-media-server?orgId=1&kiosk",
+        )?;
+        let jaeger_url =
+            self.monitoring_url("observability.jaeger_url", "http://127.0.0.1:16686")?;
         Ok(ObservabilitySection {
             otlp: OtlpConfig {
                 enabled: self.get("observability.otlp_enable", defaults.enabled)?,
                 endpoint,
                 service_name: self.get("observability.service_name", defaults.service_name)?,
             },
-            prometheus_url: self.get(
-                "observability.prometheus_url",
-                "http://127.0.0.1:9090".into(),
-            )?,
-            grafana_url: self.get("observability.grafana_url", "http://127.0.0.1:3000".into())?,
-            grafana_embed_url: self.get(
-                "observability.grafana_embed_url",
-                "http://127.0.0.1:3000/d/yams-overview/yams-media-server?orgId=1&kiosk".into(),
-            )?,
-            jaeger_url: self.get("observability.jaeger_url", "http://127.0.0.1:16686".into())?,
+            prometheus_url,
+            grafana_url,
+            grafana_embed_url,
+            jaeger_url,
         })
+    }
+
+    fn monitoring_url(&self, field: &'static str, default: &str) -> AppResult<String> {
+        let raw: String = self.get(field, default.to_owned())?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        let parsed = url::Url::parse(trimmed).map_err(|error| {
+            self.invalid_value(
+                field,
+                "expected an http:// or https:// URL without embedded credentials",
+                error,
+                reason!("config.monitoring_url"),
+            )
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(self.error(
+                field,
+                "expected an http:// or https:// URL without embedded credentials",
+            ));
+        }
+        Ok(trimmed.to_owned())
     }
 }

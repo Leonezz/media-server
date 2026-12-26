@@ -7,6 +7,7 @@ import { downloadBlob } from '@/components/shared/profiler/firefox-bridge';
 import { resolveEndpoints } from '@/core/api-client';
 import { hosted } from '@/core/hosted';
 import { requestErrorText } from '@/core/request-error';
+import { sanitizeExternalHttpUrl } from '@/core/url-safety';
 import { useStudioStore } from '@/core/store';
 import { useActiveApiClient } from '@/core/telemetry-poller';
 import { ClosedArchiveTab } from './history/ClosedArchiveTab';
@@ -57,30 +58,38 @@ function HistoryView() {
 
   const [extPromUrl, setExtPromUrl] = useState(
     () => hosted ? '' :
-      localStorage.getItem('yams_ext_prom_url') ||
-      serverInfo?.monitoring?.prometheus_url ||
-      (import.meta as any).env?.VITE_PROMETHEUS_URL ||
-      'http://127.0.0.1:9090',
+      sanitizeExternalHttpUrl(
+        localStorage.getItem('yams_ext_prom_url') ||
+        serverInfo?.monitoring?.prometheus_url ||
+        (import.meta as any).env?.VITE_PROMETHEUS_URL ||
+        'http://127.0.0.1:9090',
+      ),
   );
   const [extGrafanaUrl, setExtGrafanaUrl] = useState(
     () => hosted ? '' :
-      localStorage.getItem('yams_ext_grafana_url') ||
-      serverInfo?.monitoring?.grafana_url ||
-      (import.meta as any).env?.VITE_GRAFANA_URL ||
-      'http://127.0.0.1:3000',
+      sanitizeExternalHttpUrl(
+        localStorage.getItem('yams_ext_grafana_url') ||
+        serverInfo?.monitoring?.grafana_url ||
+        (import.meta as any).env?.VITE_GRAFANA_URL ||
+        'http://127.0.0.1:3000',
+      ),
   );
   const [extGrafanaEmbedUrl, setExtGrafanaEmbedUrl] = useState(
     () => hosted ? '' :
-      localStorage.getItem('yams_ext_grafana_embed') ||
-      serverInfo?.monitoring?.grafana_embed_url ||
-      '',
+      sanitizeExternalHttpUrl(
+        localStorage.getItem('yams_ext_grafana_embed') ||
+        serverInfo?.monitoring?.grafana_embed_url ||
+        '',
+      ),
   );
   const [extJaegerUrl, setExtJaegerUrl] = useState(
     () => hosted ? '' :
-      localStorage.getItem('yams_ext_jaeger_url') ||
-      serverInfo?.monitoring?.jaeger_url ||
-      (import.meta as any).env?.VITE_JAEGER_URL ||
-      'http://127.0.0.1:16686',
+      sanitizeExternalHttpUrl(
+        localStorage.getItem('yams_ext_jaeger_url') ||
+        serverInfo?.monitoring?.jaeger_url ||
+        (import.meta as any).env?.VITE_JAEGER_URL ||
+        'http://127.0.0.1:16686',
+      ),
   );
   const [otelService, setOtelService] = useState(
     () => serverInfo?.monitoring?.service_name || 'yam_server',
@@ -90,16 +99,16 @@ function HistoryView() {
     const mon = serverInfo?.monitoring;
     if (hosted || !mon) return;
     if (!localStorage.getItem('yams_ext_prom_url') && mon.prometheus_url) {
-      setExtPromUrl(mon.prometheus_url);
+      setExtPromUrl(sanitizeExternalHttpUrl(mon.prometheus_url));
     }
     if (!localStorage.getItem('yams_ext_grafana_url') && mon.grafana_url) {
-      setExtGrafanaUrl(mon.grafana_url);
+      setExtGrafanaUrl(sanitizeExternalHttpUrl(mon.grafana_url));
     }
     if (!localStorage.getItem('yams_ext_grafana_embed') && mon.grafana_embed_url) {
-      setExtGrafanaEmbedUrl(mon.grafana_embed_url);
+      setExtGrafanaEmbedUrl(sanitizeExternalHttpUrl(mon.grafana_embed_url));
     }
     if (!localStorage.getItem('yams_ext_jaeger_url') && mon.jaeger_url) {
-      setExtJaegerUrl(mon.jaeger_url);
+      setExtJaegerUrl(sanitizeExternalHttpUrl(mon.jaeger_url));
     }
     if (mon.service_name) {
       setOtelService(mon.service_name);
@@ -142,10 +151,18 @@ function HistoryView() {
   }, [promFilter, promText]);
 
   const saveExternalUrls = () => {
-    localStorage.setItem('yams_ext_prom_url', extPromUrl.trim());
-    localStorage.setItem('yams_ext_grafana_url', extGrafanaUrl.trim());
-    localStorage.setItem('yams_ext_grafana_embed', extGrafanaEmbedUrl.trim());
-    localStorage.setItem('yams_ext_jaeger_url', extJaegerUrl.trim());
+    const cleanProm = sanitizeExternalHttpUrl(extPromUrl);
+    const cleanGrafana = sanitizeExternalHttpUrl(extGrafanaUrl);
+    const cleanGrafanaEmbed = sanitizeExternalHttpUrl(extGrafanaEmbedUrl);
+    const cleanJaeger = sanitizeExternalHttpUrl(extJaegerUrl);
+    setExtPromUrl(cleanProm);
+    setExtGrafanaUrl(cleanGrafana);
+    setExtGrafanaEmbedUrl(cleanGrafanaEmbed);
+    setExtJaegerUrl(cleanJaeger);
+    localStorage.setItem('yams_ext_prom_url', cleanProm);
+    localStorage.setItem('yams_ext_grafana_url', cleanGrafana);
+    localStorage.setItem('yams_ext_grafana_embed', cleanGrafanaEmbed);
+    localStorage.setItem('yams_ext_jaeger_url', cleanJaeger);
     setSavedFlag(true);
     window.setTimeout(() => setSavedFlag(false), 1500);
   };
