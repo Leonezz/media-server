@@ -22,7 +22,7 @@ use stream_types::StreamIdentifier;
 use crate::{
     errors::{HttpServerError, HttpServerResult},
     server::HttpServerContext,
-    sessions::{PlaybackLifetime, vod::is_safe_vod_name},
+    sessions::{GrantDeadline, PlaybackLifetime, vod::is_safe_vod_name},
 };
 
 use super::media::{admit, single_header};
@@ -203,6 +203,40 @@ async fn read_chunk<R: AsyncRead + Unpin>(reader: &mut Take<R>) -> io::Result<Op
     Ok(Some(Bytes::from(buf)))
 }
 
+// Headers have already been accepted when the body is polled. Disk errors
+// cannot reach HttpServerError::into_response from here, so report them once
+// at the read boundary and let the transport terminate the incomplete body.
+fn vod_body<R: AsyncRead + Unpin + Send + 'static>(
+    limited: Take<R>,
+    expires_at: Option<tokio::time::Instant>,
+) -> Body {
+    Body::from_stream(futures::stream::try_unfold(
+        (limited, GrantDeadline::new(expires_at)),
+        |(mut reader, mut expiry)| async move {
+            if reader.limit() == 0 {
+                return Ok::<_, HttpServerError>(None);
+            }
+            let chunk = expiry
+                .run(read_chunk(&mut reader))
+                .await
+                .ok_or(StatusCode::FORBIDDEN)?
+                .ctx(HttpServerError::VodFile, |e| {
+                    frame!("vod.read", remaining = reader.limit()).with_reason(e.diagnostic())
+                })
+                .inspect_err(|error| {
+                    yams_diagnostics::log_failure!(
+                        ERROR,
+                        "http.vod_body",
+                        error,
+                        error.reason(),
+                        "VOD response body terminated"
+                    );
+                })?;
+            Ok(chunk.map(|chunk| (chunk, (reader, expiry))))
+        },
+    ))
+}
+
 pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
     vod_req: VodRequest,
@@ -281,31 +315,11 @@ pub(crate) async fn serve(
             })?;
     }
     let expires_at = vod_req.request.grant().expires_at;
-    let limited = file.take(len);
-    let stream =
-        futures::stream::try_unfold((limited, expires_at), |(mut reader, deadline)| async move {
-            if reader.limit() == 0 {
-                return Ok::<_, HttpServerError>(None);
-            }
-            let read = read_chunk(&mut reader);
-            let result = match deadline {
-                Some(at) => tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(at) => Err(io::ErrorKind::TimedOut.into()),
-                    result = read => result,
-                },
-                None => read.await,
-            };
-            let chunk = result.ctx(HttpServerError::VodFile, |e| {
-                frame!("vod.read", remaining = reader.limit()).with_reason(e.diagnostic())
-            })?;
-            Ok(chunk.map(|chunk| (chunk, (reader, deadline))))
-        });
+    let body = vod_body(file.take(len), expires_at);
     let lifetime = PlaybackLifetime {
         expires_at,
         shutdown: None,
     };
-    let body = Body::from_stream(stream);
     Ok((status, Extension(lifetime), resp_headers, body).into_response())
 }
 
@@ -340,6 +354,82 @@ mod tests {
             read_chunk(&mut short).await.unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
+    }
+
+    #[tokio::test]
+    async fn committed_body_reports_a_truncated_file_once_and_distinguishes_expiry() {
+        use http_body_util::BodyExt;
+
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PRIVATE_VOD_FILE");
+        std::fs::write(&path, b"abc").unwrap();
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let response = Response::new(vod_body(file.take(3), None));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(1)
+            .unwrap();
+        let mut body = response.into_body();
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            &b"a"[..]
+        );
+        let error = body.frame().await.unwrap().unwrap_err();
+        let source = yams_diagnostics::find_source::<io::Error>(&error).unwrap();
+        assert_eq!(source.kind(), io::ErrorKind::UnexpectedEof);
+        let mut expired = vod_body(b"abc".as_slice().take(3), Some(tokio::time::Instant::now()));
+        let err = expired.frame().await.unwrap().unwrap_err();
+        assert_eq!(
+            yams_diagnostics::find_source::<HttpServerError>(&err)
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let report = logs.contents();
+        assert_eq!(
+            report.matches("VOD response body terminated").count(),
+            1,
+            "{report}"
+        );
+        assert!(
+            report.contains("io.unexpected_eof") && report.contains("remaining"),
+            "{report}"
+        );
+        assert!(!report.contains("PRIVATE_VOD_FILE"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_keeps_the_original_grant_deadline_after_the_first_chunk() {
+        use http_body_util::BodyExt;
+        use tokio::io::AsyncWriteExt;
+
+        let (mut tx, rx) = tokio::io::duplex(8);
+        let expiry = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut body = vod_body(rx.take(2), Some(expiry));
+        tx.write_all(b"a").await.unwrap();
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            &b"a"[..]
+        );
+        // The file is still open but the next read is pending.
+        let error = body.frame().await.unwrap().unwrap_err();
+        assert!(tokio::time::Instant::now() >= expiry);
+        assert_eq!(
+            yams_diagnostics::find_source::<HttpServerError>(&error)
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(body.frame().await.is_none());
     }
 
     #[test]

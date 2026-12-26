@@ -1193,13 +1193,14 @@ impl<'a> PsIngest<'a> {
 
     fn receive(&mut self, raw: &[u8], expected_ssrc: u32) -> Vec<MediaFrame> {
         let mut frames = Vec::new();
-        let result = (|| -> Result<(), MpegPsAdapterError> {
-            let packet = RtpTrivialPacket::decode_exact(raw)?;
-            if expected_ssrc != 0 && packet.header.ssrc != expected_ssrc {
-                return Ok(());
-            }
-            self.depacketizer.push_packet(&packet, &mut frames)
-        })();
+        let result = RtpTrivialPacket::decode_exact(raw)
+            .map_err(MpegPsAdapterError::from)
+            .and_then(|packet| {
+                if expected_ssrc != 0 && packet.header.ssrc != expected_ssrc {
+                    return Ok(());
+                }
+                self.depacketizer.push_packet(&packet, &mut frames)
+            });
         if let Err(error) = result
             && let Some(count) = self.failures.record_at(Instant::now())
         {

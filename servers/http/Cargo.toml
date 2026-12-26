@@ -61,6 +61,7 @@ wire-codec = { workspace = true }
 ws-formats = { workspace = true }
 
 [dev-dependencies]
+tempfile.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 yams-diagnostics = { workspace = true, features = ["test-support"] }
