@@ -69,6 +69,10 @@ pub enum MoqLocationFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoqOperation {
     PublishNamespace,
+    /// Observe the exact authorized YAMS namespace without starting a source.
+    SubscribeNamespace,
+    /// Request per-track publication offers. Every child needs its own grant.
+    SubscribeTracks,
     Publish {
         track: String,
     },

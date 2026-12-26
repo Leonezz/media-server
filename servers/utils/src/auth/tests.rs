@@ -185,6 +185,47 @@ async fn public_moq_playback_checks_history_separately_from_live_delivery() {
     );
 }
 
+#[tokio::test]
+async fn moq_discovery_requires_an_explicit_decision_for_the_exact_stream() {
+    let play = PlayIntent {
+        stream: StreamIdentifier::new("live".into(), "allowed".into()).unwrap(),
+        options: Default::default(),
+    };
+    let public = AdmissionService::public_playback(vec![play.clone()]).unwrap();
+    let service = AdmissionService::new(Arc::new(Policy), Arc::new(Policy));
+    for operation in [
+        MoqOperation::SubscribeNamespace,
+        MoqOperation::SubscribeTracks,
+    ] {
+        let target = moq_play_target(operation);
+        assert!(
+            authorize(&public, target.clone(), play.clone(), &AuthCredential::None)
+                .await
+                .is_err()
+        );
+        let authorized = authorize(
+            &service,
+            target.clone(),
+            play.clone(),
+            &AuthCredential::Bearer("NEVER_LOG".into()),
+        )
+        .await
+        .unwrap();
+        let granted = service
+            .reauthorize_moq_play(&target, &play, authorized.grant())
+            .unwrap();
+        assert_eq!(granted.subject, authorized.grant().subject);
+        assert_eq!(granted.attributes, authorized.grant().attributes);
+        let mut wider = target;
+        wider.moq.as_mut().unwrap().namespace.pop();
+        assert!(
+            service
+                .reauthorize_moq_play(&wider, &play, &granted)
+                .is_err()
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn moq_update_keeps_subject_and_deadline_and_rechecks_target() {
     let auth = AdmissionService::new(Arc::new(Policy), Arc::new(Policy));

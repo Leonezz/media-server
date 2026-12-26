@@ -214,7 +214,12 @@ impl AdmissionService {
         if meta.protocol != AuthProtocol::Moq
             || !matches!(
                 meta.moq.as_ref().map(|m| &m.operation),
-                Some(MoqOperation::Subscribe { .. } | MoqOperation::Fill { .. })
+                Some(
+                    MoqOperation::Subscribe { .. }
+                        | MoqOperation::Fill { .. }
+                        | MoqOperation::SubscribeNamespace
+                        | MoqOperation::SubscribeTracks
+                )
             )
         {
             return Err(AuthError::forbidden("invalid MoQ update target"));
@@ -625,6 +630,8 @@ fn validate_moq_target(target: Option<&MoqTarget>, action: Action<'_>) -> Result
                 namespace,
                 operation:
                     MoqOperation::Subscribe { .. }
+                    | MoqOperation::SubscribeNamespace
+                    | MoqOperation::SubscribeTracks
                     | MoqOperation::Fetch { .. }
                     | MoqOperation::Fill { .. }
                     | MoqOperation::TrackStatus { .. },

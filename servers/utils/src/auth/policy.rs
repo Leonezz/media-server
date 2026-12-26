@@ -83,7 +83,13 @@ impl AccessPolicy for PublicPlayback {
             }
             Action::Play(_)
                 if match input.meta.moq.as_ref().map(|m| &m.operation) {
-                    Some(MoqOperation::Fetch { .. }) => true,
+                    // A public playback URL grants neither discovery nor
+                    // enumeration of tracks and past publications.
+                    Some(
+                        MoqOperation::Fetch { .. }
+                        | MoqOperation::SubscribeNamespace
+                        | MoqOperation::SubscribeTracks,
+                    ) => true,
                     Some(MoqOperation::Fill { filter, .. }) => {
                         !matches!(filter, MoqLocationFilter::RelativeStart { groups: 1 })
                     }

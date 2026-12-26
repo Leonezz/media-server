@@ -1324,6 +1324,136 @@ async fn slow_subscriber_eviction_and_normal_disconnect_emit_distinct_events() {
 }
 
 #[tokio::test]
+async fn observing_one_generation_never_claims_source_or_cleanup_capacity() {
+    let mut center = StreamCenter::with_limits(
+        ObservabilityHub::noop(),
+        CenterLimits {
+            center_requests: 1,
+            source_requests: 1,
+            subscriptions: 1,
+            subscriptions_per_source: 1,
+            publications: 1,
+            outstanding_replies: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = source_id("observe");
+    let handle = center.handle();
+    let arrival = handle.publication_arrival(&id).unwrap();
+    let mut lookup = std::pin::pin!(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    // The missing reply is still in flight. Publication must wake an
+    // already armed listener even before the first poll of that listener.
+    let publisher = local_publish(&mut center, &id);
+    assert!(lookup.await.unwrap().is_none());
+    tokio::time::timeout(Duration::from_secs(1), arrival)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Source commands cannot reserve any more slots. A registry lookup
+    // still completes, but it occupies its ordinary bounded reply slot.
+    let held = acquire(&center.streams[&id].ordinary).unwrap();
+    let mut lookup = std::pin::pin!(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert!(matches!(
+        handle.observe_publication(&id).await,
+        Err(StreamCenterError::Busy)
+    ));
+    let observation = lookup.await.unwrap().unwrap();
+    assert_eq!(&observation.key, publisher.key());
+    assert!(!format!("{observation:?}").contains(id.stream_name()));
+    assert!(observation.lifetime.is_active());
+    assert_eq!(center.subscriptions.available_permits(), 1);
+    assert_eq!(center.streams[&id].subscriptions.available_permits(), 1);
+    drop(held);
+
+    // The ordinary slot is full. Close still takes its prepaid slot and
+    // makes the generation inactive before the registry handles Stop.
+    let mut lookup = std::pin::pin!(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    let mut closing = std::pin::pin!(publisher.close());
+    assert!(futures::poll!(&mut closing).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert_eq!(center.streams[&id].phase, PublicationPhase::Active);
+    assert!(lookup.await.unwrap().is_none());
+    assert!(!observation.lifetime.is_active());
+    let stop = center.event_receiver.try_recv().unwrap();
+    center.process_event(stop);
+    assert_eq!(center.streams[&id].phase, PublicationPhase::Closing);
+    assert!(
+        process_read(&mut center, handle.observe_publication(&id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    center.finish_source(joined, false).unwrap();
+    assert_eq!(center.publications.available_permits(), 1);
+    closing.await.unwrap();
+    observation.lifetime.released().await.unwrap();
+
+    // Keep the observer alive across name reuse. Even an unjoined EOF
+    // must not expose a stale registry entry as a new discovery result.
+    let replacement = local_publish(&mut center, &id);
+    assert_ne!(replacement.key(), &observation.key);
+    assert!(observation.tracks.current().is_none());
+    drop(replacement);
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    assert!(
+        process_read(&mut center, handle.observe_publication(&id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    center.finish_source(joined, false).unwrap();
+    center.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn observation_uses_bounded_registry_admission_and_shutdown_rejects_unread_work() {
+    let mut center = StreamCenter::with_limits(
+        ObservabilityHub::noop(),
+        CenterLimits {
+            center_requests: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handle = center.handle();
+    assert!(matches!(
+        handle
+            .observe_publication(&source_id(&"x".repeat(1025)))
+            .await,
+        Err(StreamCenterError::RequestTooLarge)
+    ));
+    let id = source_id("observation-quota");
+    let mut cancelled = Box::pin(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    drop(cancelled);
+    assert!(matches!(
+        handle.observe_publication(&id).await,
+        Err(StreamCenterError::Busy)
+    ));
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    let mut pending = std::pin::pin!(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut pending).is_pending());
+    center.shutdown().await.unwrap();
+    assert!(matches!(pending.await, Err(StreamCenterError::Closed)));
+    assert!(matches!(
+        handle.observe_publication(&id).await,
+        Err(StreamCenterError::Closed)
+    ));
+}
+
+#[tokio::test]
 async fn wait_for_current_rechecks_a_publish_racing_the_missing_reply() {
     let mut center = StreamCenter::new();
     let tx = center.handle();

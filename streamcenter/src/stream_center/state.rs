@@ -2,7 +2,9 @@
 //! reads sample committed source views without sending commands to every source.
 use std::sync::Arc;
 
-use media_events::{Capacity, PublicationInfo, StreamCapacity, SubscriptionInfo, Versioned};
+use media_events::{
+    Capacity, PublicationInfo, PublicationPhase, StreamCapacity, SubscriptionInfo, Versioned,
+};
 use stream_types::{PublicationKey, StreamIdentifier};
 use tokio::sync::Semaphore;
 
@@ -10,7 +12,10 @@ use super::{
     Charged, Dispatch, MEDIA_POOL_BYTES, StreamCenter, StreamCenterEvent, StreamCenterHandle,
     StreamSourceHandles, charge_reply, charge_rows, request, requests::TRACK_SNAPSHOT_BYTES,
 };
-use crate::errors::{StreamCenterError, StreamCenterResult};
+use crate::{
+    errors::{StreamCenterError, StreamCenterResult},
+    events::PublicationObservation,
+};
 
 #[derive(Clone, Debug)]
 pub struct StreamCenterReader(Arc<Dispatch>);
@@ -72,6 +77,31 @@ impl StreamCenterReader {
 }
 
 impl StreamCenter {
+    pub(super) fn current_publication(
+        &self,
+        stream_id: StreamIdentifier,
+    ) -> Option<PublicationObservation> {
+        let stream = self.streams.get(&stream_id)?;
+        // Unlike directory reads, discovery excludes draining generations.
+        // An explicit close can precede its queued Stop, and an EOF can
+        // terminate the source before the registry joins its task.
+        if stream.phase != PublicationPhase::Active
+            || !stream.ticket.lifetime.is_active()
+            || stream.signal_sender.is_closed()
+        {
+            return None;
+        }
+        Some(PublicationObservation {
+            key: PublicationKey {
+                stream_id,
+                id: stream.publication_id,
+            },
+            tracks: stream.tracks.clone(),
+            lifetime: stream.ticket.lifetime.clone(),
+            publisher: stream.publisher_session.clone(),
+        })
+    }
+
     fn info(&self, id: &StreamIdentifier, stream: &StreamSourceHandles) -> PublicationInfo {
         PublicationInfo {
             key: PublicationKey {
