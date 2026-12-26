@@ -27,10 +27,10 @@ use quinn_proto::{
     WriteError,
 };
 use rustls::{ServerConfig as RustlsServerConfig, server::ResolvesServerCert};
-use server_utils::tls::ValidatedCertBundle;
+use server_utils::{tls::ValidatedCertBundle, udp::is_transient_udp_recv_error};
 use tokio::{
     net::UdpSocket,
-    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::{AbortHandle, JoinSet},
     time,
 };
@@ -40,7 +40,7 @@ use tokio_util::{
 };
 use tower::ServiceExt as _;
 use wire_codec::{ByteReader, ByteWriter, WireEncode};
-use yams_diagnostics::{ContextError, FailureCount, frame, reason};
+use yams_diagnostics::{ContextError, Diagnostic, FailureCount, frame, log_failure, reason};
 
 use crate::{
     errors::{HttpServerError, HttpServerResult},
@@ -68,6 +68,7 @@ const H3_REQUEST_CHUNK_BYTES: usize = 16 * 1024;
 const H3_REQUEST_BODY_QUEUE_CAP: usize = 4;
 const H3_RESPONSE_CHUNK_BYTES: usize = 64 * 1024;
 const SESSION_CHANNEL_CAP: usize = 512;
+const ENDPOINT_FEEDBACK_CHANNEL_CAP: usize = MAX_H3_SESSIONS;
 const STREAM_RESP_CHANNEL_CAP: usize = 64;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -75,6 +76,60 @@ struct EndpointFeedback {
     handle: ConnectionHandle,
     generation: tokio::task::Id,
     event: EndpointEvent,
+    reply: oneshot::Sender<Option<Box<ConnectionEvent>>>,
+}
+
+enum FeedbackResult {
+    Resume(Option<Box<ConnectionEvent>>),
+    Finished,
+}
+
+// Only UDP datagrams may be dropped on overload. Each task keeps at most one
+// endpoint exchange alive across select! rounds, including the return channel
+// for connection ID updates. Never pop the next event before this one completes.
+async fn exchange_feedback(
+    tx: &mpsc::Sender<EndpointFeedback>,
+    handle: ConnectionHandle,
+    generation: tokio::task::Id,
+    event: EndpointEvent,
+) -> FeedbackResult {
+    let drained = event.is_drained();
+    let (reply, response) = oneshot::channel();
+    if tx
+        .send(EndpointFeedback {
+            handle,
+            generation,
+            event,
+            reply,
+        })
+        .await
+        .is_err()
+    {
+        return FeedbackResult::Finished;
+    }
+    match response.await {
+        Ok(event) if !drained => FeedbackResult::Resume(event),
+        _ => FeedbackResult::Finished,
+    }
+}
+
+fn handle_feedback(
+    endpoint: &mut Endpoint,
+    sessions: &mut HashMap<ConnectionHandle, SessionRoute>,
+    fb: EndpointFeedback,
+) {
+    if sessions
+        .get(&fb.handle)
+        .is_none_or(|route| route.task.id() != fb.generation)
+    {
+        return;
+    }
+    let drained = fb.event.is_drained();
+    let response = endpoint.handle_event(fb.handle, fb.event);
+    if drained {
+        sessions.remove(&fb.handle);
+    }
+    let _ = fb.reply.send(response.map(Box::new));
 }
 
 enum SessionInput {
@@ -316,13 +371,14 @@ impl PreparedHttp3Server {
             true,
             None,
         );
-        let (ep_tx, mut ep_rx) = mpsc::channel::<EndpointFeedback>(SESSION_CHANNEL_CAP);
+        let (ep_tx, mut ep_rx) = mpsc::channel::<EndpointFeedback>(ENDPOINT_FEEDBACK_CHANNEL_CAP);
         let mut tasks = JoinSet::new();
         let mut sessions: HashMap<ConnectionHandle, SessionRoute> = HashMap::new();
         let conn_shutdown = CancellationToken::new();
         let mut recv_buf = vec![0u8; 65536];
         let mut resp_buf = Vec::with_capacity(4096);
         let mut refused = FailureCount::default();
+        let mut recv_failures = FailureCount::default();
 
         loop {
             tokio::select! {
@@ -333,7 +389,19 @@ impl PreparedHttp3Server {
                 recv = self.socket.recv_from(&mut recv_buf) => {
                     let (n, src_addr) = match recv {
                         Ok(pair) => pair,
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(err) if is_transient_udp_recv_error(&err) => {
+                            if let Some(count) = recv_failures.record() {
+                                log_failure!(
+                                    WARN,
+                                    "h3.udp.recv",
+                                    &err,
+                                    err.diagnostic_or("io.failure"),
+                                    "transient HTTP/3 UDP recv error ignored",
+                                    count = count
+                                );
+                            }
+                            continue;
+                        }
                         Err(err) => return Err(err.into()),
                     };
                     let now = Instant::now();
@@ -398,37 +466,24 @@ impl PreparedHttp3Server {
                         }
                     }
                 }
-                Some(fb) = ep_rx.recv() => {
-                    let Some(route) = sessions.get(&fb.handle).filter(|r| r.task.id() == fb.generation) else {
-                        continue;
-                    };
-                    let drained = fb.event.is_drained();
-                    if let Some(ev) = endpoint.handle_event(fb.handle, fb.event) {
-                        route.events.try_send(SessionInput::ConnectionEvent(Box::new(ev))).ok();
-                    }
-                    if drained {
-                        sessions.remove(&fb.handle);
-                    }
-                }
+                Some(fb) = ep_rx.recv() => handle_feedback(&mut endpoint, &mut sessions, fb),
             }
         }
 
         conn_shutdown.cancel();
         let drain_deadline = time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
         while !tasks.is_empty() {
-            match time::timeout_at(drain_deadline, tasks.join_next()).await {
-                Ok(Some(Ok(()))) => {}
-                Ok(Some(Err(err))) => yams_diagnostics::log_task_exit!("h3.session", &err),
-                Ok(None) => break,
-                Err(_) => {
+            tokio::select! {
+                biased;
+                _ = time::sleep_until(drain_deadline) => {
                     tasks.abort_all();
-                    while let Some(res) = tasks.join_next().await {
-                        if let Err(err) = res {
-                            yams_diagnostics::log_task_exit!("h3.session", &err);
-                        }
+                    while let Some(result) = tasks.join_next_with_id().await {
+                        reap_session(&mut endpoint, &mut sessions, result);
                     }
                     break;
                 }
+                Some(result) = tasks.join_next_with_id() => reap_session(&mut endpoint, &mut sessions, result),
+                Some(fb) = ep_rx.recv() => handle_feedback(&mut endpoint, &mut sessions, fb),
             }
         }
         Ok(())
@@ -899,6 +954,7 @@ async fn run_h3_connection(
     let mut active_handlers: HashMap<StreamId, ActiveStreamHandler> = HashMap::new();
     let mut sent_goaway = false;
     let mut drain_until: Option<time::Instant> = None;
+    let mut feedback = None;
 
     loop {
         let now = Instant::now();
@@ -956,22 +1012,12 @@ async fn run_h3_connection(
             tx_buf.clear();
         }
 
-        // Forward EndpointEvents back to endpoint task.
-        let mut drained = false;
-        while let Some(ep_ev) = conn.poll_endpoint_events() {
-            if ep_ev.is_drained() {
-                drained = true;
-            }
-            let _ = ep_tx
-                .send(EndpointFeedback {
-                    handle,
-                    generation,
-                    event: ep_ev,
-                })
-                .await;
-        }
-        if drained {
-            break;
+        if feedback.is_none()
+            && let Some(event) = conn.poll_endpoint_events()
+        {
+            feedback = Some(Box::pin(exchange_feedback(
+                &ep_tx, handle, generation, event,
+            )));
         }
 
         if let Some(deadline) = drain_until
@@ -986,11 +1032,7 @@ async fn run_h3_connection(
         }
 
         let quic_deadline = conn.poll_timeout().map(time::Instant::from_std);
-        let wake_deadline = match (quic_deadline, drain_until) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        let wake_deadline = [quic_deadline, drain_until].into_iter().flatten().min();
 
         let demand_fut = body_demand.notified();
         tokio::pin!(demand_fut);
@@ -1061,7 +1103,15 @@ async fn run_h3_connection(
                     );
                 }
             }
-            Some(input) = ev_rx.recv() => {
+            result = async { feedback.as_mut().expect("guarded feedback").await }, if feedback.is_some() => {
+                feedback = None;
+                match result {
+                    FeedbackResult::Resume(Some(event)) => conn.handle_event(*event),
+                    FeedbackResult::Resume(None) => {}
+                    FeedbackResult::Finished => break,
+                }
+            }
+            Some(input) = ev_rx.recv(), if feedback.is_none() => {
                 match input {
                     SessionInput::ConnectionEvent(ev) => conn.handle_event(*ev),
                 }
@@ -1846,6 +1896,49 @@ const _: StatusCode = StatusCode::OK;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn saturated_feedback_resumes_in_order_and_waits_for_drained_ack() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let generation = tokio::spawn(async {}).id();
+        let (reply, _response) = oneshot::channel();
+        tx.try_send(EndpointFeedback {
+            handle: ConnectionHandle(1),
+            generation,
+            event: EndpointEvent::drained(),
+            reply,
+        })
+        .unwrap();
+        let mut pending = Box::pin(exchange_feedback(
+            &tx,
+            ConnectionHandle(2),
+            generation,
+            EndpointEvent::drained(),
+        ));
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert_eq!(rx.recv().await.unwrap().handle, ConnectionHandle(1));
+        assert!(futures::poll!(&mut pending).is_pending());
+        let next = rx.recv().await.unwrap();
+        assert_eq!(next.handle, ConnectionHandle(2));
+        assert_eq!(next.generation, generation);
+        assert!(next.event.is_drained());
+        assert!(futures::poll!(&mut pending).is_pending());
+        next.reply.send(None).unwrap();
+        assert!(matches!(pending.await, FeedbackResult::Finished));
+        assert!(rx.try_recv().is_err());
+
+        drop(rx);
+        assert!(matches!(
+            exchange_feedback(
+                &tx,
+                ConnectionHandle(3),
+                generation,
+                EndpointEvent::drained()
+            )
+            .await,
+            FeedbackResult::Finished
+        ));
+    }
 
     #[test]
     fn write_error_blocked_preserves_pending_bytes_and_fin() {

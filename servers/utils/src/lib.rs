@@ -8,3 +8,4 @@ pub mod playback;
 pub mod tcp;
 #[cfg(feature = "tls-server")]
 pub mod tls;
+pub mod udp;

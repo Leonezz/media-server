@@ -14,6 +14,7 @@ use server_utils::{
     auth::SharedStunProvider,
     dtls::{ServerDtlsSession, validate_dtls_certificate},
     tls::{DynamicServerCertResolver, ServerTlsAcceptor},
+    udp::is_transient_udp_recv_error,
 };
 use stun_server::auth::StunAuthenticator;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -129,6 +130,7 @@ impl TurnServer {
         let mut tasks = JoinSet::new();
         let mut failed_sessions = FailureCount::default();
         let mut overload = FailureCount::default();
+        let mut recv_failures = FailureCount::default();
         let mut generation = HashMap::<SocketAddr, Id>::new();
         let mut peers = HashMap::<Id, SocketAddr>::new();
         let mut recv_buf = vec![0u8; 65536];
@@ -146,7 +148,18 @@ impl TurnServer {
                 }
                 _=cleanup.tick()=>self.reservations.expire(Instant::now()),
                 received=socket.recv_from(&mut recv_buf)=>{
-                    let (n,peer)=match received{Ok(pair)=>pair,Err(err)=>break Err(err.into())};
+                    let (n,peer)=match received{
+                        Ok(pair)=>pair,
+                        Err(err) if is_transient_udp_recv_error(&err)=>{
+                            if let Some(count) = recv_failures.record() {
+                                log_failure!(WARN, "turn.udp.recv", &err,
+                                    err.diagnostic_or("io.failure"),
+                                    "transient TURN UDP recv error ignored", count = count);
+                            }
+                            continue;
+                        }
+                        Err(err)=>break Err(err.into()),
+                    };
                     let Ok(msg)=Message::decode(&recv_buf[..n]) else{continue};
                     match try_dispatch_existing(&mut sessions,peer,&msg){
                         UdpDispatchDecision::Delivered=>continue,
@@ -249,6 +262,7 @@ impl TurnServer {
         let (dtls_out_tx, mut dtls_out_rx) = mpsc::channel::<(SocketAddr, Message)>(256);
         let mut failed_sessions = FailureCount::default();
         let mut dtls_failures = FailureCount::default();
+        let mut recv_failures = FailureCount::default();
         let mut recv_buf = vec![0u8; 65536];
         let mut cleanup = tokio::time::interval(Duration::from_secs(1));
 
@@ -323,6 +337,14 @@ impl TurnServer {
                 received = socket.recv_from(&mut recv_buf) => {
                     let (n, peer) = match received {
                         Ok(pair) => pair,
+                        Err(err) if is_transient_udp_recv_error(&err) => {
+                            if let Some(count) = recv_failures.record() {
+                                log_failure!(WARN, "turn.dtls.recv", &err,
+                                    err.diagnostic_or("io.failure"),
+                                    "transient TURNS UDP recv error ignored", count = count);
+                            }
+                            continue;
+                        }
                         Err(err) => break Err(err.into()),
                     };
                     let now = Instant::now();
