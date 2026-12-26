@@ -381,11 +381,10 @@ export function CpuProfilerPanel() {
                   <span>单击任意横条放大子树 · 左上 Reset Zoom 复位 · 右上 Search 正则高亮</span>
                   <a
                     href={svgBlobUrl}
-                    target="_blank"
-                    rel="noreferrer"
+                    download="yams-cpu-flamegraph.svg"
                     className="text-sky-400 hover:underline flex items-center gap-1 shrink-0"
                   >
-                    <span>新标签原尺寸打开</span>
+                    <span>下载原尺寸 SVG</span>
                     <ExternalLink className="w-3 h-3" />
                   </a>
                 </div>
@@ -413,6 +412,7 @@ export function CpuProfilerPanel() {
                     key={svgBlobUrl}
                     title="YAMS Full-Width Interactive CPU Flamegraph"
                     src={svgBlobUrl}
+                    sandbox="allow-scripts"
                     className={cn(
                       'w-full rounded-lg border border-zinc-800 bg-[#eeeeee]',
                       fullscreen ? 'flex-1 min-h-0' : 'h-[680px]',

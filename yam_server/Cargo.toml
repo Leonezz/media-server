@@ -25,6 +25,7 @@ thiserror = { workspace = true }
 config = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+url = { workspace = true }
 
 client-utils = { workspace = true, default-features = false }
 observability = { workspace = true }
@@ -58,7 +59,6 @@ bytes = { workspace = true }
 base64 = { workspace = true }
 dimpl = { workspace = true }
 time = { workspace = true }
-url = { workspace = true }
 utils = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
