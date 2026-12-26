@@ -408,8 +408,9 @@ impl AudioDecoder for AacDecoder {
 }
 
 /// Resolve dependent SBR/PS syntax without running the synthesis filterbanks.
-/// A failed candidate leaves no predictors. A malformed predecessor ends the
-/// search, so no older header can bridge a damaged block.
+/// A malformed block breaks prediction. For LD-SBR, each element can
+/// change grids at a different time. As in PCM pre-roll, decode that
+/// history forward once within the continuous record budget.
 fn prime_syntax<'a>(
     access: &Access<'_>,
     asc: &Bytes,
@@ -429,6 +430,10 @@ fn prime_syntax<'a>(
         };
         if is_adts(access.session, prior.frame) {
             break;
+        }
+        if reader.has_ld_sbr() {
+            depth = distance;
+            continue;
         }
         match reader.advance(raw(&prior)?) {
             Err(codec_aac::decode::DecodeError::MissingHeader { .. }) => depth = distance,

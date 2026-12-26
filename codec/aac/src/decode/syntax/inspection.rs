@@ -58,6 +58,13 @@ impl<'a> RawInspector<'a> {
         self
     }
 
+    /// ELD can override each element's configuration header independently.
+    /// Recover those predictors in order instead of trying every block
+    /// backwards in search of a single global header.
+    pub fn has_ld_sbr(&self) -> bool {
+        self.frame.core.has_ld_sbr()
+    }
+
     /// Commit the syntax history only after an entire block parsed.
     pub fn advance(&mut self, bytes: Bytes) -> Result<(), DecodeError> {
         let block = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
