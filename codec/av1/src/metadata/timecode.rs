@@ -92,13 +92,13 @@ pub struct Timecode {
     #[wire(values = CountingType)]
     pub counting_type: CountingType,
     /// A short timestamp can also explicitly carry all three components.
-    pub full_timestamp_flag: bool,
+    full_timestamp_flag: bool,
     /// Discontinuity with respect to the preceding clock timestamp.
     pub discontinuity_flag: bool,
     /// One or more frame number values were skipped.
     pub cnt_dropped_flag: bool,
     /// Frame number within the current second.
-    pub n_frames: u16,
+    n_frames: u16,
     /// Seconds explicitly present in this OBU.
     seconds_value: Option<u8>,
     /// Minutes explicitly present in this OBU.
@@ -114,6 +114,15 @@ pub struct Timecode {
 }
 
 impl Timecode {
+    /// Distinguishes the full syntax from a short timestamp carrying all fields.
+    pub fn full_timestamp(&self) -> bool {
+        self.full_timestamp_flag
+    }
+
+    pub fn frame_number(&self) -> u16 {
+        self.n_frames
+    }
+
     pub fn hours(&self) -> Option<u8> {
         self.hours_value
     }

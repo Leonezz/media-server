@@ -691,16 +691,9 @@ mod tests {
             8,
             2,
         );
-        assert_eq!(
-            report
-                .tree
-                .find_by_path("scalability_mode_idc")
-                .unwrap()
-                .value_info()
-                .unwrap()
-                .label,
-            "SCALABILITY_SS"
-        );
+        let field = report.tree.find_by_path("scalability_mode_idc").unwrap();
+        assert_eq!(field.value_info().unwrap().label, "SCALABILITY_SS");
+        assert_eq!(field.meaning.as_deref(), Some("SCALABILITY_SS"));
     }
 
     #[test]
@@ -718,6 +711,10 @@ mod tests {
             assert_eq!(data.mode(), mode);
             assert!(data.structure().is_none());
             let field = report.tree.find_by_path("scalability_mode_idc").unwrap();
+            assert_eq!(
+                field.meaning.as_deref(),
+                Some(field.value_info().unwrap().label)
+            );
             assert_eq!(
                 field.value_info().unwrap().status == wire_codec::ValueStatus::Reserved,
                 code >= 29
@@ -744,6 +741,38 @@ mod tests {
     }
 
     #[test]
+    fn scalability_ignores_reserved_bits_without_hiding_following_fields() {
+        let expected = inspect(Bytes::from_static(LAYERS)).parsed.unwrap();
+        for bits in 1..=7 {
+            let mut raw = LAYERS.to_vec();
+            raw[2] |= bits;
+            let report = inspect(raw.into());
+            assert_eq!(report.parsed.unwrap(), expected);
+            check_field(
+                &report.tree,
+                "scalability_structure_reserved_3bits",
+                21,
+                3,
+                u64::from(bits),
+            );
+            check_field(
+                &report.tree,
+                "temporal_group[1].reference[1].temporal_group_ref_pic_diff",
+                144,
+                8,
+                2,
+            );
+        }
+        // A temporal unit can contain a hidden frame before the shown
+        // frame of the same layer. Metadata alone cannot rule this out.
+        assert!(
+            inspect(Bytes::from_static(&[3, 14, 0x10, 0, 0x80]))
+                .parsed
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn timecode_retains_presence_flags_and_unsigned_offset_widths() {
         for code in 0..32 {
             assert_eq!(u8::from(CountingType::try_from(code).unwrap()), code);
@@ -759,8 +788,8 @@ mod tests {
         };
         let full = timecode(FULL);
         assert_eq!(full.counting_type, CountingType::Continuous);
-        assert!(full.full_timestamp_flag && full.discontinuity_flag && !full.cnt_dropped_flag);
-        assert_eq!(full.n_frames, 7);
+        assert!(full.full_timestamp() && full.discontinuity_flag && !full.cnt_dropped_flag);
+        assert_eq!(full.frame_number(), 7);
         assert_eq!(
             (full.hours(), full.minutes(), full.seconds()),
             (Some(21), Some(59), Some(58))
@@ -779,13 +808,13 @@ mod tests {
             (short.hours(), short.minutes(), short.seconds()),
             (None, None, Some(58))
         );
-        assert!(!short.full_timestamp_flag && short.offset().is_none());
+        assert!(!short.full_timestamp() && short.offset().is_none());
         let tree = inspect(Bytes::from_static(SHORT)).tree;
         assert!(tree.find_by_path("minutes_flag").is_some());
         assert!(tree.find_by_path("hours_flag").is_none());
         assert!(tree.find_by_path("time_offset_value").is_none());
         let all = timecode(SHORT_ALL);
-        assert!(!all.full_timestamp_flag);
+        assert!(!all.full_timestamp());
         assert_eq!(all.hours(), Some(21));
         assert_eq!(all.offset(), full.offset());
         assert_eq!(timecode(&[5, 0, 0, 1]).seconds(), None);
@@ -885,11 +914,8 @@ mod tests {
     #[test]
     fn malformed_metadata_is_attributed_to_the_exact_field() {
         for (raw, name, offset) in [
-            (
-                &[3, 14, 1, 0x80][..],
-                "scalability_structure_reserved_3bits",
-                21,
-            ),
+            (&[3, 14, 0x50, 1, 0, 0x80][..], "spatial_layer_ref_id", 24),
+            (&[3, 14, 0x90, 255, 2, 0, 0x80], "spatial_layer_ref_id", 32),
             (&[3, 14, 0x10, 1, 0x80], "spatial_layer_ref_id", 24),
             (&[3, 14, 8, 1, 0x20, 0x80], "temporal_group_temporal_id", 32),
             (&[5, 0x0e, 3, 0xf9, 0xdd, 0x4b, 0xf8], "seconds_value", 25),

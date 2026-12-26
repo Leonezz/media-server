@@ -100,7 +100,9 @@ impl Scalability {
 
     pub(super) fn read(b: &mut impl BitCursor) -> Av1CodecResult<Self> {
         let f = Self::F;
-        let scalability_mode_idc = ScalabilityMode::from(b.u8_bits(f.scalability_mode_idc, 8)?);
+        let scalability_mode_idc = b.try_map_bits(f.scalability_mode_idc, 8, |value| {
+            Ok::<_, Av1CodecError>(ScalabilityMode::from(value as u8))
+        })?;
         let scalability_structure = (scalability_mode_idc == ScalabilityMode::Explicit)
             .then(|| b.scope(f.scalability_structure, ScalabilityStructure::read))
             .transpose()?;
@@ -236,14 +238,9 @@ impl ScalabilityStructure {
         let dimensions = b.bit(f.spatial_layer_dimensions_present_flag)?;
         let descriptions = b.bit(f.spatial_layer_description_present_flag)?;
         let temporal = b.bit(f.temporal_group_description_present_flag)?;
-        b.try_map_bits(f.scalability_structure_reserved_3bits, 3, |value| {
-            (value == 0)
-                .then_some(value)
-                .ok_or(Av1CodecError::InvalidMetadataField {
-                    field: "scalability_structure_reserved_3bits",
-                    value,
-                })
-        })?;
+        // §6.7.6 requires encoders to write zero and decoders to ignore
+        // these bits. Keep their physical value in the inspection tree.
+        b.u8_bits(f.scalability_structure_reserved_3bits, 3)?;
         let count = spatial_layers_cnt_minus_1 + 1;
         let mut spatial_layer_dimensions = dimensions.then(|| Vec::with_capacity(count.into()));
         if let Some(sizes) = &mut spatial_layer_dimensions {
@@ -264,7 +261,9 @@ impl ScalabilityStructure {
                 references.push(b.scope_indexed(f.spatial_layer_description, i.into(), |b| {
                     b.try_map_bits(f.spatial_layer_ref_id, 8, |value| match value {
                         NO_REFERENCE => Ok(SpatialDependency::Independent),
-                        id if id < u64::from(count) => Ok(SpatialDependency::Reference(
+                        // §7.5 orders spatial IDs within a temporal unit. An
+                        // earlier hidden frame can still have the same ID.
+                        id if id <= u64::from(i) => Ok(SpatialDependency::Reference(
                             Av1SpatialId::try_new(id as u8)?,
                         )),
                         _ => Err(Av1CodecError::InvalidMetadataField {
