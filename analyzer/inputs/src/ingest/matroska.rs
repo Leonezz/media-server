@@ -3,7 +3,6 @@
 //! and access units to the Analyzer's existing codec providers.
 mod catalog;
 mod sample;
-pub use sample::requires_separate_alpha;
 pub(crate) use sample::video_framing;
 #[cfg(test)]
 mod tests;
@@ -67,6 +66,22 @@ struct Declaration {
     start: usize,
 }
 
+/// A binding failure is local to this block. Its color bitstream and the
+/// original BlockAdditions remain available for independent inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VpxAlphaError {
+    #[error("Unknown Matroska AlphaMode {0}")]
+    Mode(u64),
+    #[error("Cannot bind one alpha packet to multiple laced frames")]
+    Laced,
+    #[error("Missing VPx alpha BlockAdditional")]
+    Missing,
+    #[error("Multiple VPx alpha BlockAdditional elements")]
+    Duplicate,
+    #[error("Empty VPx alpha BlockAdditional")]
+    Empty,
+}
+
 /// Physical block metadata remains available independently of the
 /// keyframe and display decisions made by a codec.
 #[derive(Clone, Debug)]
@@ -82,11 +97,19 @@ pub struct MatroskaSample {
     pub duration_ns: Option<u64>,
     pub discard_padding_ns: i64,
     pub length_size: Option<u8>,
+    // Keep the common case (no external alpha) to a single pointer.
+    alpha: Option<Box<std::result::Result<Range<usize>, VpxAlphaError>>>,
     prores: Option<mp4_formats::boxes::ProResSampleEntryKind>,
     pub(crate) audible: Option<crate::audio::recorded::Audible>,
 }
 
 impl MatroskaSample {
+    /// Absolute source bytes of the independently coded VP8/VP9 alpha
+    /// packet. Never extend the color access unit over EBML or other IDs.
+    pub fn vpx_alpha(&self) -> std::result::Result<Option<Range<usize>>, VpxAlphaError> {
+        self.alpha.as_deref().cloned().transpose()
+    }
+
     /// The track's validated FourCC at this block, including CodecState.
     pub fn prores_format(&self) -> Option<[u8; 4]> {
         Some(self.prores?.fourcc().0)

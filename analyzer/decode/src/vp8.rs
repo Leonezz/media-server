@@ -22,14 +22,17 @@ use crate::{
     errors::VideoIssue,
     replay::{PictureTarget, Replay, ReplayGoal, Seek, start},
     video::{DecodePurpose, PictureDecoder},
+    vpx,
 };
 
 mod blocks;
 use blocks::Observation;
 
+type Streams = vpx::Streams<Decoder<PictureId>, Decoder<()>>;
+
 #[derive(Default)]
 pub(crate) struct Vp8Decoder {
-    replay: Option<Box<Replay<Decoder<PictureId>>>>,
+    replay: Option<Box<Replay<Streams>>>,
 }
 
 pub(super) fn inspect_unit(
@@ -61,7 +64,8 @@ pub(super) fn inspect_unit(
 
 impl PictureDecoder for Vp8Decoder {
     fn supports_thumbnail(&self, session: &AnalysisSession, id: FrameId) -> bool {
-        session.presentation().has_display(id) == Some(true)
+        vpx::available(session, id)
+            && session.presentation().has_display(id) == Some(true)
             && start(session, id).is_some()
             && session
                 .frame(id)
@@ -145,7 +149,7 @@ impl Vp8Decoder {
         session: &AnalysisSession,
         target: &MediaFrame,
         request: Request,
-        cancelled: impl FnMut() -> bool,
+        mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<Output, FrameError> {
         let seek = Seek {
@@ -160,7 +164,13 @@ impl Vp8Decoder {
             }),
         };
         let mut output = Output::None;
-        seek.run(
+        let plan = vpx::plan(&seek, &mut cancelled, |bytes| {
+            let header = codec_vp8::frame::Vp8FrameHeader::inspect(&bytes)
+                .map_err(codec_vp8::decode::DecodeError::from)?;
+            Ok(header.is_keyframe())
+        })?;
+        seek.run_from(
+            plan,
             &mut self.replay,
             cancelled,
             blocked,
@@ -174,7 +184,7 @@ impl Vp8Decoder {
     }
 
     fn push(
-        decoder: &mut Decoder<PictureId>,
+        streams: &mut Streams,
         s: &AnalysisSession,
         record: &MediaFrame,
         selected: Option<Request>,
@@ -217,12 +227,35 @@ impl Vp8Decoder {
         let decoded = Decoded::decode_with_exact(
             bytes,
             FrameRequest {
-                decoder,
+                decoder: &mut streams.color,
                 origin: picture,
                 capture,
                 cancelled,
             },
         )?;
+        let alpha = streams
+            .alpha(s, id, |decoder, bytes| {
+                let opacity = Decoded::decode_with_exact(
+                    bytes,
+                    FrameRequest {
+                        decoder,
+                        origin: (),
+                        capture: CaptureMode::None,
+                        cancelled,
+                    },
+                )?;
+                match (&decoded.picture, &opacity.picture) {
+                    (None, None) => {}
+                    (Some(color), Some(alpha))
+                        if color.width == alpha.width && color.height == alpha.height => {}
+                    (Some(_), Some(_)) => {
+                        return Err("VP8 alpha dimensions disagree with the color picture".into());
+                    }
+                    _ => return Err("VP8 alpha visibility disagrees with the color picture".into()),
+                }
+                Ok(opacity.picture)
+            })?
+            .flatten();
         if selected == Some(Request::References) {
             let mut references = Vec::new();
             for (previous, used) in decoded
@@ -271,6 +304,7 @@ impl Vp8Decoder {
         Ok(Output::Display(display(
             record,
             &pixels,
+            alpha.as_deref(),
             observation,
             cancelled,
         )?))
@@ -280,6 +314,7 @@ impl Vp8Decoder {
 fn display(
     record: &MediaFrame,
     picture: &Picture,
+    alpha: Option<&Picture>,
     observation: Option<Observation>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<DecodedVideoFrame, VideoIssue> {
@@ -288,8 +323,12 @@ fn display(
         analyzer_playback::PlaneLayout::Yuv420,
         8,
         |c| picture.visible([Component::Y, Component::U, Component::V][c as usize]),
-        cancelled,
+        &mut *cancelled,
     )?;
+    let planes = match alpha {
+        Some(a) => vpx::attach(planes, a.visible(Component::Y), cancelled)?,
+        None => planes,
+    };
     Ok(DecodedVideoFrame {
         planes,
         blocks: observation.map(BlockMap::new),

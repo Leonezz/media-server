@@ -506,6 +506,8 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 [Matroska / WebM](../analyzer/inputs/src/ingest/matroska.rs) 按轨道和块建立索引，支持 AVC、HEVC、VP8、VP9、AV1、ProRes、AAC、Opus、MP3、AC-3 和 E-AC-3 的原始样本。实际预览还取决于配置、样本和解码器能力。用 `yams-probe info recording.mkv --verbose --format json` 可查看轨道号、CodecID、配置状态和预览限制。字幕、未知编码和带内容变换的轨道保留声明及字节范围，可继续检查其他轨道。隐藏帧和负时间视频帧保留在记录中，按时间播放时跳过。
 
+WebM 的 VP8、VP9 轨道声明 `AlphaMode=1` 时，原生解码会读取同一块内 `BlockAddID=1` 的独立 8 位透明度码流。用 `video pixel` 查看原始透明度，`video frame -o image.png` 导出 RGBA 图像。缩略图与预览使用同一透明度，硬解后端跳过这类轨道。如果附加数据缺失、重复、损坏，或尺寸和显示数量不匹配，解码会指出失败的记录。一个块中多个打包帧的透明度归属和高位深透明度暂不支持。
+
 [Ogg](../analyzer/inputs/src/ingest/ogg.rs) 可以查看页、跨页包、逻辑流和 Opus 头，按 48 kHz 的采样位置裁掉预跳过和尾部填充。链式文件的每一段都建立独立轨道。Vorbis、FLAC 等其他映射只提供包和轨道信息。记录必须从逻辑流起始页开始。校验失败、缺页、续包不完整或包超过 16 MiB 时会报错。缺少结束标记但包完整时可打开，`info --verbose --format json` 中的 `eos_page` 为空。
 
 本地读取和裁剪导出有各自的格式限制。ProRes 和 E-AC-3 轨道可在分析器中查看和解码，暂不支持写回 MP4 裁剪片段或通过服务器转推。

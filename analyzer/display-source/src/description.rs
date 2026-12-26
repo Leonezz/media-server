@@ -87,7 +87,7 @@ impl Description {
         let video = session.matroska_track(frame.track_id)?.video?;
         let width = i32::try_from(video.width).ok()?;
         let height = i32::try_from(video.height).ok()?;
-        if video.alpha_mode != 0 || !super::valid_size(width, height) {
+        if !video.alpha_mode.is_none() || !super::valid_size(width, height) {
             return None;
         }
         if frame.codec == codecs::PRORES {

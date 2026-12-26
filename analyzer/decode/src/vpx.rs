@@ -1,0 +1,138 @@
+//! WebM assigns alpha to a physical VPx block. The two bitstreams use
+//! independent references, but a checkpoint must advance both or neither.
+use analyzer_core::{AnalysisSession, FrameId};
+use analyzer_inputs::MatroskaSession;
+use analyzer_playback::{FrameError, MAX_ANALYSIS_RECORDS, VideoPlanes};
+use tokio_util::bytes::Bytes;
+
+use crate::{
+    errors::VideoIssue,
+    replay::{Configuration, ReplayPlan, Seek, start},
+};
+
+// Bound independently encoded input before a fragmented source can join
+// it. Each codec additionally enforces its own decoded surface budget.
+const MAX_ALPHA_PACKET_BYTES: usize = 64 << 20;
+
+#[derive(Default)]
+pub(super) struct Streams<C, A> {
+    pub color: C,
+    alpha: Option<Box<A>>,
+}
+
+fn packet(s: &AnalysisSession, id: FrameId) -> Result<Option<Bytes>, VideoIssue> {
+    let Some(sample) = s.matroska_sample(id) else {
+        return Ok(None);
+    };
+    let Some(range) = sample.vpx_alpha()? else {
+        return Ok(None);
+    };
+    if range.len() > MAX_ALPHA_PACKET_BYTES {
+        return Err(VideoIssue::Invalid("VPx alpha packet exceeds the input budget").alpha());
+    }
+    s.source
+        .slice_bytes(range)
+        .map(Some)
+        .map_err(|e| VideoIssue::from(e).alpha())
+}
+
+pub(super) fn available(s: &AnalysisSession, id: FrameId) -> bool {
+    s.matroska_sample(id).is_none_or(|sample| {
+        sample
+            .vpx_alpha()
+            .is_ok_and(|range| range.is_none_or(|r| r.len() <= MAX_ALPHA_PACKET_BYTES))
+    })
+}
+
+impl<C, A: Default> Streams<C, A> {
+    /// No alpha decoder or auxiliary allocation for ordinary opaque video.
+    /// The caller must consume even a hidden picture to update prediction.
+    pub fn alpha<T>(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+        decode: impl FnOnce(&mut A, Bytes) -> Result<T, VideoIssue>,
+    ) -> Result<Option<T>, VideoIssue> {
+        let Some(bytes) = packet(s, id)? else {
+            if self.alpha.is_some() {
+                return Err(analyzer_inputs::VpxAlphaError::Missing.into());
+            }
+            return Ok(None);
+        };
+        decode(self.alpha.get_or_insert_default(), bytes)
+            .map(Some)
+            .map_err(VideoIssue::alpha)
+    }
+}
+
+/// A color key may still have an inter-coded alpha plane. Walk earlier
+/// restart candidates on this track only. Seek validates the chosen anchor,
+/// configuration, interval, cancellation and record budget before replay.
+pub(super) fn plan<D>(
+    seek: &Seek<'_>,
+    cancelled: &mut dyn FnMut() -> bool,
+    independent: impl Fn(Bytes) -> Result<bool, VideoIssue>,
+) -> Result<ReplayPlan<D>, FrameError> {
+    let s = seek.session;
+    let target = seek.target;
+    let mut plan = ReplayPlan {
+        configuration: Configuration::Fixed,
+        anchor: None,
+        fork: None,
+    };
+    if s.matroska_sample(target.id)
+        .is_none_or(|sample| matches!(sample.vpx_alpha(), Ok(None)))
+    {
+        return Ok(plan);
+    }
+    let Some(mut key) = start(s, target.id) else {
+        return Ok(plan);
+    };
+    let track = s.track_frames(target.track_id);
+    loop {
+        if cancelled() {
+            return Err(VideoIssue::Cancelled.at(key, "picture.seek"));
+        }
+        let Some(bytes) = packet(s, key).map_err(|e| e.at(key, "webm.alpha"))? else {
+            return Ok(plan);
+        };
+        if independent(bytes).map_err(|e| e.alpha().at(key, "webm.alpha"))? {
+            return Ok(plan);
+        }
+        let pos = track.partition_point(|&id| id < key);
+        let Some(previous) = pos.checked_sub(1).and_then(|index| track.get(index)) else {
+            return Ok(plan);
+        };
+        let Some(earlier) = start(s, *previous).filter(|&id| id < key) else {
+            return Ok(plan);
+        };
+        let first = track.partition_point(|&id| id < earlier);
+        if track
+            .get(first.saturating_add(MAX_ANALYSIS_RECORDS))
+            .is_some_and(|&end| end <= target.id)
+        {
+            return Err(FrameError::replay_limit(target.id));
+        }
+        key = earlier;
+        plan.anchor = Some(key);
+    }
+}
+
+/// Alpha uses full-range Y codes directly, without range expansion,
+/// transfer functions or conversion through the color preview.
+pub(super) fn attach<'a, T: Copy + Into<u16> + 'a>(
+    planes: VideoPlanes,
+    rows: impl Iterator<Item = &'a [T]>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<VideoPlanes, VideoIssue> {
+    let mut values = Vec::new();
+    for row in rows {
+        if cancelled() {
+            return Err(VideoIssue::Cancelled);
+        }
+        values.extend(row.iter().copied().map(Into::into));
+    }
+    planes
+        .with_alpha(8, values, cancelled)
+        .map_err(|e| VideoIssue::from(e).alpha())
+}

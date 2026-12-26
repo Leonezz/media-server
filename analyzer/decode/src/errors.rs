@@ -24,8 +24,13 @@ pub(crate) enum VideoIssue {
     Corrupted,
     #[error("Error propagated from a damaged reference in GOP #{0}")]
     Propagated(u32),
-    #[error("Preview requires a separate alpha bitstream. Bitstream inspection is available.")]
-    SeparateAlpha,
+    #[error("{0}")]
+    AlphaBinding(#[from] analyzer_inputs::VpxAlphaError),
+    #[error("WebM alpha plane could not be decoded ({source})")]
+    SeparateAlpha {
+        #[source]
+        source: Box<Self>,
+    },
     #[error("No picture decoder for {codec} {kind}. Bitstream inspection is available.")]
     Unsupported { codec: String, kind: &'static str },
     #[context(from = analyzer_playback::PlaneError, diagnostic)]
@@ -76,6 +81,12 @@ pub(crate) enum VideoIssue {
 }
 
 impl VideoIssue {
+    pub(crate) fn alpha(self) -> Self {
+        Self::SeparateAlpha {
+            source: Box::new(self),
+        }
+    }
+
     pub(crate) fn in_record(self, id: FrameId) -> Self {
         Self::InRecord {
             id,
@@ -137,6 +148,10 @@ impl VideoIssue {
         if let Self::InRecord { id, source } = self {
             return source.at(id, stage);
         }
+        let stage = match self {
+            Self::AlphaBinding(_) | Self::SeparateAlpha { .. } => "webm.alpha",
+            _ => stage,
+        };
         let context =
             frame!("decode.video", frame_id = frame.0, stage).with_reason(self.diagnostic());
         FrameError::new(
@@ -163,7 +178,7 @@ impl Diagnostic for VideoIssue {
             Self::Corrupted => reason!("video.corrupted"),
             Self::Propagated(gop) => reason!("video.propagated", gop = *gop),
             Self::Unsupported { .. } => reason!("video.unsupported"),
-            Self::SeparateAlpha => reason!("video.separate_alpha"),
+            Self::SeparateAlpha { .. } | Self::AlphaBinding(_) => reason!("video.separate_alpha"),
             Self::Planes(source) => source.diagnostic_or("video.planes"),
             Self::Data(source) => source.diagnostic_or("video.data"),
             Self::Index(source) => source.diagnostic_or("video.index"),

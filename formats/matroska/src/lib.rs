@@ -17,7 +17,7 @@ pub use element::ElementHeader;
 pub use error::MatroskaError;
 pub use reader::{Located, ReadError, Reader};
 pub use record::{Frames, Record, Value};
-pub use track::{Audio, Colour, Track, Video};
+pub use track::{AlphaMode, Audio, Colour, OtherAlphaMode, Track, Video};
 pub use wrappers::Addition;
 
 type Result<T> = std::result::Result<T, MatroskaError>;

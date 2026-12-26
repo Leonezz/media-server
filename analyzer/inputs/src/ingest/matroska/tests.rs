@@ -456,6 +456,44 @@ fn preroll_and_invisible_blocks_stay_decodable_but_are_skipped_on_the_presentati
 }
 
 #[test]
+fn vpx_alpha_binding_is_per_block_and_does_not_change_the_color_access_unit() {
+    use crate::VpxAlphaError;
+    let more = element(&[0xa6], b"\xa5\x81!");
+    let duplicate = element(&[0xa6], b"\xee\x81\x01\xa5\x81?");
+    let additions = element(&[0x75, 0xa1], &[more, duplicate].concat());
+    let color = element(&[0xa1], b"\x81\0\0\0picture");
+    let group = element(&[0xa0], &[color, additions].concat());
+    let lace = block(b"\x81\0\x02\x84\x01ABCDEF");
+    for (mode, expected) in [
+        (0, Ok(None)),
+        (1, Err(VpxAlphaError::Duplicate)),
+        (2, Err(VpxAlphaError::Mode(2))),
+    ] {
+        let video = element(
+            &[0xe0],
+            &[0xb0, 0x81, 64, 0xba, 0x81, 64, 0x53, 0xc0, 0x81, mode],
+        );
+        let t = tracks(&entry(1, 1, b"V_VP9", &video));
+        let s = open(&[&t, CLUSTER, b"\xe7\x80", &group, &lace]).unwrap();
+        assert_eq!(s.frames.len(), 3);
+        let first = &s.frames[0];
+        assert_eq!(
+            s.source.slice(first.payload_range.clone()).unwrap(),
+            b"picture"
+        );
+        assert_eq!(s.matroska_sample(first.id).unwrap().vpx_alpha(), expected);
+        if mode == 1 {
+            for id in [FrameId(1), FrameId(2)] {
+                assert_eq!(
+                    s.matroska_sample(id).unwrap().vpx_alpha(),
+                    Err(VpxAlphaError::Laced)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn colour_declarations_preserve_the_difference_between_explicit_and_matrix_defined_range() {
     for (value, expected) in [(0, None), (1, Some(false)), (2, Some(true)), (3, None)] {
         let mut video = b"\xb0\x81\x40\xba\x81\x40".to_vec();

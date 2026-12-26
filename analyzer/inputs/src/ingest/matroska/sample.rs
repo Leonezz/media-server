@@ -3,7 +3,7 @@
 //! back to the single physical packet that carried it.
 use std::collections::HashMap;
 
-use matroska_formats::{Frames, Lacing};
+use matroska_formats::{Addition, AlphaMode, Frames, Lacing};
 use mp4_formats::{boxes::ProResSampleEntryKind, fourcc::FourCC};
 
 use crate::{
@@ -93,15 +93,38 @@ fn has_config(codec: &CodecKind) -> bool {
     )
 }
 
-fn separate_alpha(track: &Track) -> bool {
-    track.video.is_some_and(|v| v.alpha_mode != 0)
-        && matches!(track.codec_id.as_str(), "V_VP8" | "V_VP9")
+// Matroska Codec Mappings V_VP8 and V_VP9 use the codec-defined ID.
+fn alpha_mode(track: &Track) -> AlphaMode {
+    if matches!(track.codec_id.as_str(), "V_VP8" | "V_VP9") && track.content_encodings.is_none() {
+        track
+            .video
+            .map(|video| video.alpha_mode)
+            .unwrap_or_default()
+    } else {
+        AlphaMode::None
+    }
 }
 
-/// The VPx base picture alone cannot represent an alpha stream carried
-/// in BlockAdditional. Syntax and packet access remain independent.
-pub fn requires_separate_alpha(session: &AnalysisSession, id: TrackId) -> bool {
-    session.matroska_track(id).is_some_and(separate_alpha)
+fn alpha_packet(
+    mode: AlphaMode,
+    data: &Frames,
+    start: usize,
+) -> std::result::Result<Range<usize>, VpxAlphaError> {
+    if mode != AlphaMode::Present {
+        return Err(VpxAlphaError::Mode(mode.into()));
+    }
+    if data.block.frames.len() != 1 {
+        return Err(VpxAlphaError::Laced);
+    }
+    let mut packets = data.additions.iter().filter(|a| a.id == Addition::CODEC_ID);
+    let first = packets.next().ok_or(VpxAlphaError::Missing)?;
+    if packets.next().is_some() {
+        return Err(VpxAlphaError::Duplicate);
+    }
+    if first.data.is_empty() {
+        return Err(VpxAlphaError::Empty);
+    }
+    Ok(absolute(start, first.data.clone()))
 }
 
 fn describe(id: TrackId, codec: CodecKind, t: &Track) -> MediaTrack {
@@ -162,11 +185,11 @@ pub(super) fn prepare(
             Some(TrackCapabilityReason::NoPreviewDecoder {
                 codec: codec.clone(),
             })
-        } else if separate_alpha(track) {
+        } else if matches!(alpha_mode(track), AlphaMode::Unassigned(_)) {
             Some(TrackCapabilityReason::PreviewLimit(
                 analyzer_core::model::PreviewLimit::new(
-                    crate::Key::literal("separate_alpha"),
-                    "Preview requires a separate alpha bitstream",
+                    crate::Key::literal("matroska_alpha_mode"),
+                    "Unknown Matroska AlphaMode",
                 ),
             ))
         } else {
@@ -268,6 +291,8 @@ impl State {
             return Err(Fault::Lacing(track.number));
         }
         let delay_ns = track.codec_delay_ns;
+        let mode = alpha_mode(track);
+        let alpha = (!mode.is_none()).then(|| alpha_packet(mode, &data, start));
         let mut clock = BlockClock::new(cluster, scale, track, &data)?;
         if let Some(r) = data.codec_state.clone() {
             let range = absolute(start, r);
@@ -323,6 +348,7 @@ impl State {
             }
             let sample = MatroskaSample {
                 audible: unit.audible,
+                alpha: alpha.clone().map(Box::new),
                 cluster_timestamp: cluster,
                 relative_timestamp: data.block.timestamp,
                 lace_index: index as u8,
