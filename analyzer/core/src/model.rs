@@ -199,8 +199,24 @@ impl DiagnosticSeverity {
     }
 }
 
+/// Inputs selected by the diagnosing rule. A diagnostic on the same frame
+/// does not automatically share its evidence. Resolve record references
+/// against the snapshot carrying this issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DiagnosticEvidence {
+    RecordIntegrity,
+    DecodeOrder {
+        previous: FrameId,
+        previous_us: i64,
+        current_us: i64,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticIssue {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<DiagnosticEvidence>,
     pub id: DiagnosticId,
     pub code: String,
     pub severity: DiagnosticSeverity,
@@ -952,6 +968,8 @@ pub struct AnalysisSession {
     // number alone must never extend the decoder's cache lifetime.
     pub(crate) stable_revisions: Range<u64>,
     pub origin: SessionOrigin,
+    /// Only a live collector can supply admission and termination evidence.
+    pub capture: Option<crate::CaptureBoundary>,
     /// Only capture timestamps are arrival measurements. File demuxers may
     /// populate packet time from the media clock for ordering.
     pub has_packet_arrivals: bool,

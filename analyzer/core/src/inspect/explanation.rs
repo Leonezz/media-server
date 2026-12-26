@@ -1,0 +1,265 @@
+//! Resolve a field on demand. Only schema text can leave the reader here.
+//! A parser annotation, diagnostic, or even a successful text-table lookup
+//! could disclose input that the structured inspector deliberately redacts.
+use wire_codec::{FieldQuantity, NodeId, NodeSemantics, NodeStatus, SyntaxNode, SyntaxValue};
+
+use super::InspectView;
+use crate::{AnalysisSession, BoundState, ByteBacking, FrameId, LengthEvidence};
+
+/// A scalar explicitly identified by its declaring grammar. No unit or
+/// relationship can be inferred from a display name or a coincident value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldMeasurement {
+    PayloadBytes(u64),
+    CompositionOffsetMs(i64),
+}
+
+/// Indexed times that agree with the signed offset on this occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct CompositionClock {
+    pub dts_ms: i64,
+    pub offset_ms: i64,
+    pub pts_ms: i64,
+}
+
+impl InspectView {
+    /// The selected occurrence must be in the record that consumed this
+    /// binding. Equal field names or scalar values are insufficient.
+    pub fn prefix_context<'a>(
+        &self,
+        session: &'a AnalysisSession,
+        id: FrameId,
+        field: NodeId,
+    ) -> Option<BoundState<'a, u8>> {
+        let node = self.tree.get(field)?;
+        if node.desc.semantics.quantity != Some(FieldQuantity::PayloadBytes) {
+            return None;
+        }
+        let context = session.framing()?.widths.resolve(id)?;
+        let payload = &session.frame(id)?.payload_range;
+        let occurrence = self.media_occurrence(session, id, node)?;
+        (node.desc.key == context.binding.field
+            && payload.start <= occurrence.start
+            && occurrence.end <= payload.end)
+            .then_some(context)
+    }
+
+    fn media_occurrence(
+        &self,
+        session: &AnalysisSession,
+        id: FrameId,
+        node: &SyntaxNode,
+    ) -> Option<std::ops::Range<usize>> {
+        let range = node.span.byte_range();
+        // A short field can still identify the binding the reader used.
+        // Only the scalar measurement itself requires a complete read.
+        if !self.can_explain_in(session) || range.is_empty() || range.end > self.raw_bytes.len() {
+            return None;
+        }
+        match &self.backing {
+            ByteBacking::StreamSlice { layer_range, .. } if range.end <= layer_range.len() => {
+                Some(layer_range.start + range.start..layer_range.start + range.end)
+            }
+            ByteBacking::Transport { .. } => self.mounted_media_range(session, id, node),
+            _ => None,
+        }
+    }
+
+    /// A clock requires the occurrence the reader used in this snapshot or
+    /// its certified stable prefix. Equal offsets in other tracks do not bind.
+    pub fn composition_clock(
+        &self,
+        session: &AnalysisSession,
+        id: FrameId,
+        field: NodeId,
+    ) -> Option<CompositionClock> {
+        let node = self.tree.get(field)?;
+        let FieldMeasurement::CompositionOffsetMs(offset_ms) =
+            FieldExplanation::new(node).measurement?
+        else {
+            return None;
+        };
+        let frame = session.frame(id)?;
+        let input = session.queries().container()?.composition_input(id)?;
+        let media = self.media_occurrence(session, id, node)?;
+        if input.record != id
+            || input.track != frame.track_id
+            || node.desc.key != input.field.descriptor().key
+            || node.span.start.bit != 0
+            || node.span.end.bit != 0
+            || media.start < frame.byte_range.start
+            || media.end > frame.byte_range.end
+            || media.end != input.media_end
+            || frame.cts_ms != offset_ms
+        {
+            return None;
+        }
+        let dts = session.decode_time_us(id)?;
+        let pts = session.presentation_time_us(id)?;
+        if dts % 1000 != 0 || dts.checked_add(offset_ms.checked_mul(1000)?)? != pts {
+            return None;
+        }
+        Some(CompositionClock {
+            dts_ms: dts / 1000,
+            offset_ms,
+            pts_ms: pts / 1000,
+        })
+    }
+
+    /// Bind the reader's shortfall to the actual prefix occurrence. A length
+    /// elsewhere in this tree (including a parameter set) cannot stand in.
+    pub fn damaged_length(
+        &self,
+        session: &AnalysisSession,
+        id: FrameId,
+    ) -> Option<(NodeId, LengthEvidence)> {
+        let (prefix, lengths) = session.length_shortfall(id)?;
+        let declared = lengths.declared_bytes.value as u64;
+        let binding = session.framing().and_then(|index| index.widths.binding(id));
+        let node = self.tree.nodes.iter().find(|node| {
+            node.desc.semantics.quantity == Some(FieldQuantity::PayloadBytes)
+                && node.span.start.bit == 0
+                && node.span.end.bit == 0
+                && binding.is_none_or(|b| b.field == node.desc.key)
+                && FieldExplanation::new(node).measurement
+                    == Some(FieldMeasurement::PayloadBytes(declared))
+                && self.media_occurrence(session, id, node).as_ref() == Some(&prefix)
+        })?;
+        Some((node.id, lengths))
+    }
+}
+
+/// Static knowledge and a typed reading, independent of tree paths and arena
+/// indices. Source positions remain on the occurrence in the selected tree.
+#[derive(Debug, Clone, Copy)]
+pub struct FieldExplanation {
+    pub definition: NodeSemantics,
+    pub measurement: Option<FieldMeasurement>,
+}
+
+impl FieldExplanation {
+    pub fn new(node: &SyntaxNode) -> Self {
+        let definition = if matches!(node.value, SyntaxValue::Text(_)) {
+            node.desc.resolve(None)
+        } else {
+            node.semantics()
+        };
+        let measurement = match (
+            node.status,
+            definition.field.semantics.quantity,
+            &node.value,
+        ) {
+            (NodeStatus::Ok, Some(FieldQuantity::PayloadBytes), SyntaxValue::UInt(n)) => {
+                Some(FieldMeasurement::PayloadBytes(*n))
+            }
+            (NodeStatus::Ok, Some(FieldQuantity::CompositionOffsetMs), SyntaxValue::Int(n)) => {
+                Some(FieldMeasurement::CompositionOffsetMs(*n))
+            }
+            _ => None,
+        };
+        Self {
+            definition,
+            measurement,
+        }
+    }
+
+    /// Compact presentation shared by the terminal and the workbench.
+    pub fn description(&self) -> String {
+        let semantics = self.definition.field.semantics;
+        let mut text = String::new();
+        if let Some(value) = self.definition.value {
+            text.push_str(value.label);
+            if let Some(summary) = value.summary {
+                text.push_str(" · ");
+                text.push_str(summary);
+            }
+        }
+        for part in [semantics.summary, semantics.note].into_iter().flatten() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(part);
+        }
+        text
+    }
+
+    /// Most specific citation for a compact view. All roles and origins are
+    /// separately available via `definition.sources()`.
+    pub fn citation(&self) -> Option<String> {
+        let reference = self.definition.refs().next()?;
+        Some(format!(
+            "{} ({})",
+            reference.citation(),
+            reference.spec.edition
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_codec::{BitCoding, BitSpan, FieldSpec, InspectLabel, NodeId, WireSchema};
+
+    #[derive(WireSchema)]
+    #[wire_transient(count, quantity = PayloadBytes, doc = "Number of payload bytes.")]
+    struct Block;
+
+    #[derive(WireSchema)]
+    #[wire_transient(count)]
+    #[wire_transient(chunk_size)]
+    #[wire_transient(secret, values = TextCode)]
+    struct Other;
+
+    #[derive(InspectLabel)]
+    #[inspect(table = "example.sensitive")]
+    enum TextCode {
+        #[inspect(value = "private-text")]
+        PrivateLabel,
+    }
+
+    fn field(field: FieldSpec, value: SyntaxValue) -> SyntaxNode {
+        SyntaxNode {
+            id: NodeId(0),
+            parent: None,
+            depth: 0,
+            desc: field.descriptor(),
+            index: None,
+            span: BitSpan::from_byte_range(0, 1),
+            coding: BitCoding::BytesBe(1),
+            value,
+            meaning: Some("reader detail".into()),
+            status: NodeStatus::Ok,
+        }
+    }
+
+    #[test]
+    fn only_a_complete_declared_measurement_has_a_typed_reading() {
+        let mut node = field(Block::F.count, SyntaxValue::UInt(0));
+        assert_eq!(
+            FieldExplanation::new(&node).measurement,
+            Some(FieldMeasurement::PayloadBytes(0))
+        );
+        for status in [NodeStatus::Invalid, NodeStatus::Truncated] {
+            node.status = status;
+            let result = FieldExplanation::new(&node);
+            assert_eq!(result.measurement, None);
+            assert_eq!(result.description(), "Number of payload bytes.");
+        }
+        for field_spec in [Other::F.count, Other::F.chunk_size] {
+            let result = FieldExplanation::new(&field(field_spec, SyntaxValue::UInt(0)));
+            assert_eq!(result.measurement, None);
+            assert_ne!(result.definition.field.key, node.desc.key);
+            assert!(result.description().is_empty() && result.citation().is_none());
+        }
+    }
+
+    #[test]
+    fn redaction_also_suppresses_value_specific_metadata() {
+        let node = field(Other::F.secret, SyntaxValue::Text("private-text".into()));
+        assert_eq!(node.value_info(), TextCode::PrivateLabel.value_info());
+        assert!(node.value_info().is_some());
+        let result = FieldExplanation::new(&node);
+        assert!(result.definition.value.is_none());
+        assert!(result.description().is_empty());
+    }
+}

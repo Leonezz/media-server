@@ -8,9 +8,19 @@ use crate::{
     stores::AppServices,
 };
 use analyzer_app::{AnalysisView, AppCommand, OverviewIssueGroup, SessionState};
-use analyzer_core::{EntityAnchor, FrameId};
+use analyzer_core::{DiagnosticEvidence, EntityAnchor, FrameId};
 use gpui::{Div, ParentElement as _, Styled as _, assets::IconName, div, px};
 use rust_i18n::t;
+
+fn localized_title<'a>(code: &str, fallback: &'a str) -> Cow<'a, str> {
+    let key = format!("evidence_title_{code}");
+    let title = t!(key.as_str());
+    if title == key {
+        Cow::Borrowed(fallback)
+    } else {
+        Cow::Owned(title.into_owned())
+    }
+}
 
 /// The diagnostics list and the summary share the same indexed evidence.
 /// Never derive sizes, frame IDs or timestamps from the parser's error text.
@@ -18,50 +28,36 @@ pub fn describe<'a>(
     session: &analyzer_core::AnalysisSession,
     issue: &'a analyzer_core::DiagnosticIssue,
 ) -> (Cow<'a, str>, String) {
-    if issue.code == "CORRUPTED_FRAME"
-        && let Some((declared, present)) =
-            issue.frame_id.and_then(|id| session.truncated_length(id))
+    if issue.evidence == Some(DiagnosticEvidence::RecordIntegrity)
+        && let Some((_, lengths)) = issue.frame_id.and_then(|id| session.length_shortfall(id))
     {
         return (
-            t!("evidence_nal"),
+            t!("evidence_shortfall"),
             t!(
-                "evidence_nal_help",
-                declared = declared,
-                available = present,
-                missing = declared - present as u64
+                "evidence_shortfall_help",
+                declared = lengths.declared_bytes.value,
+                available = lengths.available_bytes.value,
+                missing = lengths.missing_bytes.value
             )
             .into_owned(),
         );
     }
-    let title = match issue.code.as_str() {
-        "DTS_ROLLBACK" => t!("evidence_dts"),
-        "PTS_DISCONTINUITY" => t!("evidence_pts"),
-        "CORRUPTED_FRAME" => t!("evidence_damaged"),
-        "MISSING_DECODER_CONFIG" => t!("evidence_no_config"),
-        "MISSING_REFERENCE" => t!("evidence_no_ref"),
-        "AV_SYNC_DRIFT" => t!("evidence_av_drift"),
-        "RTP_SEQ_GAP" => t!("evidence_sequence"),
-        "RTP_OUT_OF_ORDER" => t!("evidence_out_of_order"),
-        "RTP_DUP_SEQ" => t!("evidence_duplicate"),
-        _ => issue.title.as_str().into(),
-    };
-    if issue.code == "DTS_ROLLBACK"
-        && let Some(frame) = issue.frame_id.and_then(|id| session.frame(id))
-        && let Some(prev) = analyzer_app::previous_media(session, frame.id)
-        && let Some(then) = prev.dts
-        && let Some(now) =
-            analyzer_app::TimingPoint::new(session, frame.id).and_then(|point| point.dts)
-        && then > now
+    let title = localized_title(&issue.code, &issue.title);
+    if let Some(DiagnosticEvidence::DecodeOrder {
+        previous,
+        previous_us,
+        current_us,
+    }) = issue.evidence
     {
         use analyzer_app::format_micros as ms;
         return (
             title,
             t!(
                 "evidence_regression",
-                record = prev.id.0,
-                previous = ms(then),
-                current = ms(now),
-                delta = ms(then.saturating_sub(now))
+                record = previous.0,
+                previous = ms(previous_us),
+                current = ms(current_us),
+                delta = ms(previous_us.saturating_sub(current_us))
             )
             .into_owned(),
         );
@@ -107,18 +103,7 @@ pub fn describe_group(
         return (title, detail, worst_pos);
     }
 
-    let title = match group.code.as_str() {
-        "CORRUPTED_FRAME" => t!("evidence_damaged"),
-        "DTS_ROLLBACK" => t!("evidence_dts"),
-        "PTS_DISCONTINUITY" => t!("evidence_pts"),
-        "MISSING_DECODER_CONFIG" => t!("evidence_no_config"),
-        "MISSING_REFERENCE" => t!("evidence_no_ref"),
-        "AV_SYNC_DRIFT" => t!("evidence_av_drift"),
-        "RTP_SEQ_GAP" => t!("evidence_sequence"),
-        "RTP_OUT_OF_ORDER" => t!("evidence_out_of_order"),
-        "RTP_DUP_SEQ" => t!("evidence_duplicate"),
-        _ => group.title.as_str().into(),
-    };
+    let title = localized_title(&group.code, &group.title);
 
     let mut parts = Vec::new();
     if let Some(scope) = scope_label {
@@ -260,6 +245,12 @@ mod tests {
     use analyzer_inputs::{
         ByteSource, FrameKind, MediaFrame, SessionBuilder, SessionOrigin, TrackId, demo, ingest,
     };
+
+    #[test]
+    fn an_untranslated_issue_keeps_its_original_title() {
+        let fallback = String::from("Title supplied by the diagnostic");
+        assert_eq!(localized_title("UNKNOWN_TEST_CODE", &fallback), fallback);
+    }
 
     #[test]
     fn describes_grouped_pts_discontinuity_and_single_dts_rollback() {

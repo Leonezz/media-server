@@ -202,6 +202,7 @@ pub(super) struct Metadata {
     policy: Option<Ident>,
     note: Option<String>,
     values: Option<Path>,
+    quantity: Option<Ident>,
 }
 
 impl Metadata {
@@ -215,6 +216,13 @@ impl Metadata {
             }
             Meta::NameValue(nv) if nv.path.is_ident("values") => {
                 set(&mut self.values, path(&nv.value)?, meta)?;
+            }
+            Meta::NameValue(nv) if nv.path.is_ident("quantity") => {
+                set(
+                    &mut self.quantity,
+                    path(&nv.value)?.require_ident()?.clone(),
+                    meta,
+                )?;
             }
             _ => return self.refs.parse(meta),
         }
@@ -231,6 +239,12 @@ impl Metadata {
     }
 
     pub fn validate(&self, doc: Option<&str>, is_root: bool) -> syn::Result<()> {
+        if is_root && let Some(quantity) = &self.quantity {
+            return Err(Error::new_spanned(
+                quantity,
+                "a quantity describes a scalar field",
+            ));
+        }
         let Some(policy) = &self.policy else {
             return Ok(());
         };
@@ -266,6 +280,11 @@ impl Metadata {
         };
         let summary = option(doc);
         let note = option(self.note.as_ref());
+        let quantity = option(
+            self.quantity
+                .as_ref()
+                .map(|q| quote!(::wire_codec::FieldQuantity::#q)),
+        );
         let refs = self.refs.tokens(parent, "Semantics")?;
         let values = option(
             self.values
@@ -275,7 +294,7 @@ impl Metadata {
         Ok(quote! {
             &::wire_codec::Semantics {
                 citation_policy: ::wire_codec::CitationPolicy::#policy,
-                summary: #summary, note: #note, refs: #refs, values: #values,
+                summary: #summary, note: #note, refs: #refs, values: #values, quantity: #quantity,
             }
         })
     }

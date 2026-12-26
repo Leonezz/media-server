@@ -670,7 +670,7 @@ fn split_and_complete_mdat_expand_in_place_and_preserve_the_selected_sample() {
             .into_iter()
             .filter(|lane| lane.layer == SyntaxLayer::Codec)
             .flat_map(|lane| lane.parts)
-            .filter(|part| part.kind == RecordPartKind::NaluLength)
+            .filter(|part| part.kind == RecordPartKind::PayloadLength)
             .map(|part| part.range)
             .collect::<Vec<_>>()
     };

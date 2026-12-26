@@ -603,12 +603,12 @@ fn inspect_flv_payload(
 ) -> Option<(SyntaxTree, Option<String>)> {
     Some(match body {
         FLVTagBody::Video { header, body } => {
-            let (codec, kind, _, sequence, _) = classify_video_header(&header, bindings);
-            if kind == FrameKind::Signaling || (!sequence && body.is_empty()) {
+            let video = classify_video_header(&header, bindings);
+            if video.kind == FrameKind::Signaling || (!video.is_seq_hdr && body.is_empty()) {
                 return None;
             }
-            let binding = bindings.get(&codec)?;
-            if sequence {
+            let binding = bindings.get(&video.codec)?;
+            if video.is_seq_hdr {
                 (binding.configuration.as_ref()?.trace)(body, parameters)
             } else {
                 (binding.sample)(

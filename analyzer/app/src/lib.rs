@@ -542,6 +542,7 @@ mod tests {
             .enumerate()
         {
             diagnostics.push(DiagnosticIssue {
+                evidence: None,
                 id: DiagnosticId(index as u32),
                 code: format!("test-{index}"),
                 severity: DiagnosticSeverity::Warning,
@@ -1627,8 +1628,27 @@ mod tests {
             }
         ));
         let view = tab.inspect_view.clone().unwrap();
-        let node = view.tree.nodes.last().unwrap().id;
-        engine.reduce(AppCommand::SelectSyntaxNode(node));
+        let field = tab
+            .session
+            .framing()
+            .unwrap()
+            .widths
+            .binding(fid)
+            .unwrap()
+            .field;
+        let prefix = view
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.desc.key == field)
+            .unwrap();
+        engine.reduce(AppCommand::SelectBit(wire_codec::BitPos::new(
+            prefix.span.start.byte,
+            3,
+        )));
+        let pin = engine.active_tab().current_position().field.unwrap();
+        assert_eq!(pin.bit, Some(3));
+        assert!(engine.active_tab().prefix_context(prefix.id).is_none());
 
         draft.packets[pid.0 as usize].frame_id = Some(fid);
         draft.frames[fid.0 as usize].packet_ids.push(pid);
@@ -1644,11 +1664,14 @@ mod tests {
             Some(fid)
         );
         assert!(matches!(tab.stage_data, StageDataKind::Video { frame_id, .. } if frame_id == fid));
-        assert_eq!(tab.selection.selected_node_id, Some(node));
-        assert!(std::sync::Arc::ptr_eq(
-            tab.inspect_view.as_ref().unwrap(),
-            &view
-        ));
+        let refreshed = tab.inspect_view.as_ref().unwrap();
+        assert!(refreshed.belongs_to(&tab.session));
+        assert!(view.prefix_context(&tab.session, fid, prefix.id).is_none());
+        assert_eq!(tab.current_position().field.as_ref(), Some(&pin));
+        assert!(
+            tab.prefix_context(tab.selection.selected_node_id.unwrap())
+                .is_some()
+        );
         assert!(effects.iter().any(|e| matches!(e,
             AppEffect::Scroll(ScrollRequest {target: ScrollTarget::TimelineFrame(target), ..}) if *target == fid)));
         let old = DecodeSummary {
@@ -1677,7 +1700,7 @@ mod tests {
         let tab = engine.active_tab();
         assert!(tab.decode_summary.is_none());
         assert_eq!(tab.pending_decode_frame, Some(fid));
-        assert_eq!(tab.selection.selected_node_id, Some(node));
+        assert_eq!(tab.current_position().field.as_ref(), Some(&pin));
         assert!(!tab.live.following);
     }
 

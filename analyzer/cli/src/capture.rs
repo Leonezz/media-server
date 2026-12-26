@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use analyzer_core::{AnalysisSession, SourceId};
+use analyzer_core::{AnalysisSession, SnapshotRef};
 use analyzer_live::{
     CaptureFailure, CaptureLimits, CaptureOptions, LiveCaptureError, LiveCaptureHandle,
     LiveProtocol,
@@ -206,16 +206,11 @@ impl Request {
 struct Monitor<'a, W> {
     handle: &'a LiveCaptureHandle,
     out: &'a mut W,
-    last: Option<(SourceId, u64)>,
+    last: Option<SnapshotRef>,
     format: Format,
 }
 
 impl<W: Write> Monitor<'_, W> {
-    fn usage(&self) -> Value {
-        let u = self.handle.usage();
-        json!({"bytes":u.bytes,"records":u.records,"max_bytes":u.limits.max_bytes,"max_records":u.limits.max_records})
-    }
-
     fn emit(&mut self, mut event: Value) -> Result<(), ProbeError> {
         event["schema"] = "yams.capture.v1".into();
         writeln!(self.out, "{event}")?;
@@ -224,21 +219,22 @@ impl<W: Write> Monitor<'_, W> {
     }
 
     fn snapshot(&mut self, s: &AnalysisSession) -> Result<(), ProbeError> {
-        if self.last == Some((s.source_id, s.revision)) {
+        if self.last == Some(s.snapshot_ref()) {
             return Ok(());
         }
         let (mode, base) = match self.last {
             None => ("initial", None),
-            Some((id, rev)) if id == s.source_id && s.extends_revision(rev) => {
-                ("append", Some(rev))
+            Some(last) if last.source_id == s.source_id && s.extends_revision(last.revision) => {
+                ("append", Some(last.revision))
             }
             Some(_) => ("replace", None),
         };
         self.emit(
             json!({"event":"snapshot","revision":s.revision,"base_revision":base,
-            "mode":mode,"summary":s.summary,"usage":self.usage()}),
+            "mode":mode,"summary":s.summary,"usage":s.capture.map(|b| b.usage),
+            "snapshot":s.snapshot_ref(),"boundary":s.capture}),
         )?;
-        self.last = Some((s.source_id, s.revision));
+        self.last = Some(s.snapshot_ref());
         Ok(())
     }
 
@@ -263,7 +259,7 @@ impl<W: Write> Monitor<'_, W> {
             }
             if first && self.format == Format::Ndjson {
                 self.emit(json!({"event":"start","source":self.handle.display_name(),
-                    "protocol":self.handle.protocol.id,"usage":self.usage()}))?;
+                    "protocol":self.handle.protocol.id,"usage":self.handle.usage()}))?;
             }
             first = false;
             if self.handle.status().is_terminal() {
@@ -275,7 +271,7 @@ impl<W: Write> Monitor<'_, W> {
             if follow
                 && let Some((_, session)) = self
                     .handle
-                    .snapshot_if_changed(self.last.map_or(0, |(_, rev)| rev))?
+                    .snapshot_if_changed(self.last.map_or(0, |last| last.revision))?
             {
                 self.snapshot(&session)?;
             }
@@ -309,7 +305,8 @@ impl<W: Write> Monitor<'_, W> {
             "partial"
         };
         let mut end = json!({"revision":session.revision,"reason":reason.label(),"status":status,
-            "exit_code":error.as_ref().map_or(0,ProbeError::status),"usage":self.usage(),
+            "exit_code":error.as_ref().map_or(0,ProbeError::status),"usage":session.capture.map(|b| b.usage),
+            "snapshot":session.snapshot_ref(),"boundary":session.capture,
             "coverage":{"complete":complete}});
         if let Some(error) = &error {
             end["error"] = error.public_message().into();

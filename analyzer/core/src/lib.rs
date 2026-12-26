@@ -6,6 +6,16 @@ pub use analysis::{
 };
 mod session;
 pub use session::*;
+mod context;
+pub use context::{
+    BoundState, FramingIndex, LengthFailure, LengthFailures, StateBinding, StateChange,
+    StateDecision, StateHistory, StateOrigin, StateVersion,
+};
+mod capture;
+pub use capture::{
+    CaptureBoundary, CaptureEnd, CaptureInput, CaptureLimit, CaptureLimits, CaptureRejection,
+    CaptureUsage,
+};
 mod identity;
 pub use identity::{CodecId, InvalidKey, Key};
 mod index;
@@ -20,6 +30,12 @@ pub use index::{Navigation, RecordPolicy};
 pub use indexing::{IndexObserver, IndexPhase, RecordingReader};
 pub mod detect;
 pub mod errors;
+mod evidence;
+pub use evidence::{
+    Basis, EvidenceFields, EvidenceRole, Fact, FieldEvidence, FieldOccurrence, FieldResolution,
+    FramingEvidence, InspectionEvidence, IssueInputs, LengthEvidence, MappingCoverage,
+    PayloadShortfall, PrefixEvidence, RecordFingerprint,
+};
 pub mod export;
 pub mod filter;
 pub mod inspect;
@@ -33,7 +49,7 @@ pub use snapshot::SnapshotVec;
 
 pub use detect::{
     Clocks, ConfigurationUpdate, FormatProfile, InputFormat, LiveProtocol, RecordBoundary,
-    RecordLayout,
+    RecordLayout, RecordSyntax,
 };
 pub use errors::{AnalyzerError, AnalyzerResult};
 pub use export::{
@@ -42,21 +58,21 @@ pub use export::{
 };
 pub use filter::{FilterExpr, FilterMode, QuickFilter};
 pub use inspect::{
-    CoverageSummary, DecodeState, Expansion, ExpansionError, InspectView, RecordRole,
-    SyntaxProfile, UnitProfile, UnitRole, format_syntax_tree_text, format_view_text,
-    inspect_lineage_node,
+    CompositionClock, CoverageSummary, DecodeState, Expansion, ExpansionError, FieldExplanation,
+    FieldMeasurement, InspectView, RecordRole, SyntaxProfile, UnitProfile, UnitRole,
+    format_syntax_tree_text, format_view_text, inspect_lineage_node,
 };
 pub use lineage::{
     ByteBacking, EntityAnchor, LayerRole, LineageNode, LineageSlot, LineageStack, PayloadKind,
 };
 pub use model::{
-    AnalysisSession, ClockDomain, CodecKind, DiagnosticGroup, DiagnosticGroupKey, DiagnosticId,
-    DiagnosticIssue, DiagnosticOccurrence, DiagnosticSeverity, FrameId, FrameKind, InspectTarget,
-    MediaFrame, MediaTrack, PacketId, PacketRecord, SessionSummary, SignalingEvent,
-    SignalingEvidence, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackCapabilities,
-    TrackCapabilityReason, TrackContainerInfo, TrackFlags, TrackGopStats, TrackId, TrackKind,
-    TransportEvent, TransportId, WireLayout, WireMediaMapping, WirePart, WireRecord,
-    format_duration_range_ms,
+    AnalysisSession, ClockDomain, CodecKind, DiagnosticEvidence, DiagnosticGroup,
+    DiagnosticGroupKey, DiagnosticId, DiagnosticIssue, DiagnosticOccurrence, DiagnosticSeverity,
+    FrameId, FrameKind, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord,
+    SessionSummary, SignalingEvent, SignalingEvidence, SignalingId, SubUnit, SubUnitId,
+    SubUnitKind, TrackCapabilities, TrackCapabilityReason, TrackContainerInfo, TrackFlags,
+    TrackGopStats, TrackId, TrackKind, TransportEvent, TransportId, WireLayout, WireMediaMapping,
+    WirePart, WireRecord, format_duration_range_ms,
 };
 pub use schema::{
     FieldCategory, FieldDescriptor, FieldRegistry, FieldSuggestion, FieldValue, FieldValueType,

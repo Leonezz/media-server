@@ -260,11 +260,19 @@ pub struct DoctorReport<'a> {
     #[serde(skip)]
     pub source: &'a AnalysisSession,
     session: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture: Option<CaptureReport>,
     pub summary: crate::SessionSummary,
     diagnostic_counts: DoctorDiagnosticCounts,
     tracks: &'a [crate::MediaTrack],
     pub diagnostic_groups: std::borrow::Cow<'a, [crate::DiagnosticGroup]>,
     pub diagnostics: crate::SnapshotVec<crate::DiagnosticIssue>,
+}
+
+#[derive(Serialize)]
+struct CaptureReport {
+    snapshot: crate::SnapshotRef,
+    boundary: crate::CaptureBoundary,
 }
 
 pub fn export_doctor_json(session: &AnalysisSession) -> AnalyzerResult<String> {
@@ -280,6 +288,10 @@ impl<'a> DoctorReport<'a> {
         Self {
             source: session,
             session: &session.name,
+            capture: session.capture.map(|boundary| CaptureReport {
+                snapshot: session.snapshot_ref(),
+                boundary,
+            }),
             summary: session.summary.clone(),
             diagnostic_counts: DoctorDiagnosticCounts {
                 total_events: session.diagnostics.len(),
@@ -361,6 +373,32 @@ impl<'a> DoctorReport<'a> {
             groups.len(),
         );
 
+        if let Some(capture) = &self.capture {
+            let boundary = capture.boundary;
+            let usage = boundary.usage;
+            let _ = writeln!(out, "## Capture\n");
+            let _ = writeln!(
+                out,
+                "Revision {} retained {} inputs. The budget covers {} of {} bytes and {} of {} records.",
+                capture.snapshot.revision,
+                boundary.accepted_inputs,
+                usage.bytes,
+                usage.limits.max_bytes,
+                usage.records,
+                usage.limits.max_records
+            );
+            if let Some(rejected) = boundary.first_rejected {
+                let _ = writeln!(
+                    out,
+                    "The collector first rejected {:?} at the {:?} limit. Its cost is excluded.",
+                    rejected.input, rejected.exceeded
+                );
+            }
+            if let Some(end) = boundary.end {
+                let _ = writeln!(out, "Capture ended with status {end:?}.");
+            }
+            out.push('\n');
+        }
         let _ = writeln!(out, "## Tracks");
         for track in &session.tracks {
             let track_num = track.id.0;

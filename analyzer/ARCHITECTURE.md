@@ -233,6 +233,40 @@ flowchart TD
    lineage. An unqualified path must identify a unique field. Use
    `syntax.unit[1].nal_unit_type` to select a particular unit when a record contains several.
 
+### Field definitions and decision evidence
+
+The CLI, TUI and desktop ask [`FieldExplanation`](core/src/inspect/explanation.rs)
+for the declaring schema, applicable value entry and versioned citations. A
+quantity is explicit grammar metadata. The same name, unit or numeric value
+does not establish a relationship. Only the reader can bind a record to a
+configuration. A citation alone says nothing about which checks ran.
+
+- [`StateHistory`](core/src/context.rs) records accepted, repeated, replaced
+  and rejected declarations. A binding is appended only when a consumer
+  reads the value. The FLV reader tracks AVC and HEVC sample prefix widths
+  independently of decoder readiness. A fallback has no declaration record.
+  Reverse lookups use immutable lists of actual consumers. Inspecting a
+  declaration follows its `before.origin` once to fingerprint the previous
+  effective input, even across rejected attempts. Inspecting a sample follows
+  only the binding and the last rejection relevant to that read.
+- The collector freezes [admission costs and the first rejection](core/src/capture.rs)
+  under the same lock as the accepted batch. Publication and indexing happen
+  after that lock is released. A terminal update can advance the revision even
+  when no new bytes were accepted. The boundary carries no raw event data.
+- [`EvidenceFields`](core/src/evidence/fields.rs) follows typed diagnostic
+  inputs and the reader's `RecordSyntax` handles. It reuses matching views,
+  inspecting only missing direct dependencies on demand. It retains evidence
+  for missing or ambiguous fields and hashes only inspected media records.
+  Record fingerprints do not identify an entire input or transport session.
+  A length shortfall needs a complete prefix and a bounded payload. Wire
+  coverage is independent and uses verified intersections in receive order.
+  Decode order uses the two records compared by the rule, even with audio
+  or configuration changes interleaved. The FLV reader also records any
+  nanosecond modifier and the preceding access units that advance a sample's
+  clock inside a tag. A composition offset receives a presentation clock
+  only when the reader identified the exact input field for that record.
+  Neither check diagnoses network loss.
+
 ### Identity, byte ranges and time
 
 - **Identity.** Each builder assigns one `SourceId` to all its snapshots. A revision
@@ -292,6 +326,10 @@ zero is a valid first instant. A recording with no arrival clock leaves that
 instant unknown. Signaling holds protocol control messages. The shared [byte projection](app/src/projection/bytes.rs)
 maps a local syntax offset to display coordinates and back. A four-byte length
 split across chunks highlights two disjoint wire spans, leaving the framing intact.
+For a complete packet mounted in a chunk, the inspector follows the field's
+verified packet ancestor back to the selected record and maps its local span
+to media bytes. A split packet already opens in media coordinates. Both paths
+use the same field bindings. Decoded attachments keep their own byte domains.
 
 [PacketBranch](app/src/session_state/inspection.rs) keeps the enclosing tree
 while opening the complete packet under its payload fragment. The child has
@@ -930,6 +968,7 @@ already on screen. Each layer checks what it can reuse.
 | [Core publication](inputs/src/builder.rs) | The producer calls `mark_prefix_changed()` for late links and `reset_diagnostics()` to replay rules after late loss. A new issue linked to an old row also invalidates the projection prefix. Replacing or evicting history requires a new builder. |
 | [Tab preparation](app/src/session_state/live.rs) | `LiveSnapshotBase` uses the last **applied** snapshot and current query. An inline append requires the same source, `append_base_revision() == Some(12)` and at most 1,024 new records across frames, packets, sub-units, signaling and issues. Otherwise the worker prepares a full projection for the new revision. |
 | [Tab application](app/src/session_state/live.rs) | The adapter checks the capture handle. The tab rejects foreign sources, stale revisions and mismatched append bases. On append, [`TimelineModel`](app/src/projection/timeline.rs) finalizes provisional durations and `FilterState` evaluates the new frames. If the query changed during a full rebuild, the current query wins. `LiveEnded` can finalize the tab even with no new bytes. |
+| [Pinned inspection](core/src/inspect.rs) | A tree can read field context from a later revision of the same source when the producer certifies the intervening prefix as stable. A replay rebuilds the tree and restores the selected field by position. Background results and evidence exports still require an exact snapshot match. |
 | [View caches](gpui/src/stores/mod.rs) | `PanelCache<T>` retains entries by tab and prunes closed tabs. `ViewRevision` checks source, snapshot and filter history. A panel can reuse rows across several updates if the prefix stayed stable. Timeline reuse also requires the same dimension and categories. |
 
 ## GPUI composition

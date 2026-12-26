@@ -135,6 +135,8 @@ Run the [CLI](https://yams.zhuwenq.cc/en/#download-probe) beside the original sa
 
 The original clip has 927 records and six keyframes. The report shows zero errors and warnings. The export starts at keyframe #310. To see an intentional timestamp regression, run `./yams-probe doctor --demo --format json` and look for `DTS_ROLLBACK`.
 
+To trace the separate length error in demo record #11, run `./yams-probe inspect --demo --record 11 --layer frame --path nalu_length --explain --format json`. The field declares 64 bytes and the sample contains four. Use `./yams-probe query framing --demo --declared-by 1` to list samples that used the prefix width from record #1.
+
 Check the [available analysis commands](docs/reference.md#从命令行查询索引) on a specific record. The packaging workflow and the source build below enable both `tui` and `deep-analysis`. Check `./yams-probe --help` for features in an older binary. With `--features tui` alone you can browse records, inspect syntax and export reports without the decoders.
 
 ```sh

@@ -36,7 +36,11 @@ pub enum LengthPrefixedNalu {
     /// Zero length, including the exact range of the offending prefix.
     Empty(Range<usize>),
     /// Available NAL bytes, possibly empty if only the length was received.
-    Truncated(Range<usize>),
+    Truncated {
+        prefix: Range<usize>,
+        declared: usize,
+        available: Range<usize>,
+    },
     /// Remaining bytes of an incomplete length prefix.
     TruncatedPrefix(Range<usize>),
     /// The configured length width is outside 1..=4 bytes.
@@ -63,7 +67,11 @@ pub fn length_prefixed_nalus(data: &[u8], width: u8) -> impl Iterator<Item = Len
             }
             Err(_) => LengthPrefixedNalu::Empty(prefix..start),
             Ok(len) if reader.advance(len).is_err() => {
-                return Some(LengthPrefixedNalu::Truncated(start..data.len()));
+                return Some(LengthPrefixedNalu::Truncated {
+                    prefix: prefix..start,
+                    declared: len,
+                    available: start..data.len(),
+                });
             }
             Ok(len) => LengthPrefixedNalu::Complete(start..start + len),
         };
@@ -809,8 +817,21 @@ mod tests {
         assert!(
             length_prefixed_nalus(&[0, 1, 0x65, 0], 2).eq([Complete(2..3), TruncatedPrefix(3..4)])
         );
-        assert!(length_prefixed_nalus(&[1, 0x65, 2], 1).eq([Complete(1..2), Truncated(3..3)]));
-        assert!(length_prefixed_nalus(&[0xff, 0xff, 0xff, 0xff, 0x41], 4).eq([Truncated(4..5)]));
+        assert!(length_prefixed_nalus(&[1, 0x65, 2], 1).eq([
+            Complete(1..2),
+            Truncated {
+                prefix: 2..3,
+                declared: 2,
+                available: 3..3
+            }
+        ]));
+        assert!(
+            length_prefixed_nalus(&[0xff, 0xff, 0xff, 0xff, 0x41], 4).eq([Truncated {
+                prefix: 0..4,
+                declared: u32::MAX as usize,
+                available: 4..5
+            }])
+        );
         for width in [0, 5, u8::MAX] {
             assert!(length_prefixed_nalus(&[0, 1], width).eq([InvalidWidth(width)]));
         }

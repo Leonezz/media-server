@@ -345,7 +345,16 @@ fn index_sample(packet: Packet<'_>, hevc: bool) -> Outcome {
             } else {
                 FrameKind::VideoDelta
             };
-            Outcome::new(kind, sample.damaged)
+            let mut result = Outcome::new(kind, sample.damaged);
+            result.prefix = Some(PrefixRead::Sample {
+                field: if hevc {
+                    HvccNaluStream::F.nalu_length
+                } else {
+                    AvccNaluStream::F.nalu_length
+                },
+                failures: sample.failures,
+            });
+            result
         }
         Framing::Unit | Framing::Sample(None) => Outcome::new(packet.kind, true),
     }
@@ -366,9 +375,16 @@ impl AccessUnits for Avc {
             packet.children,
         );
         let mut result = Outcome::new(packet.kind, false);
-        match AvcDecoderConfigurationRecord::decode_exact(packet.bytes) {
+        let decoded = AvcDecoderConfigurationRecord::decode_exact(packet.bytes);
+        result.prefix = Some(PrefixRead::Declaration {
+            field: AvcDecoderConfigurationRecord::F.length_size_minus_one,
+            width: decoded
+                .as_ref()
+                .ok()
+                .map(|cfg| cfg.length_size_minus_one + 1),
+        });
+        match decoded {
             Ok(cfg) => {
-                result.length_size = Some(cfg.length_size_minus_one + 1);
                 result.dimensions = cfg
                     .primary_sps()
                     .map(|sps| (sps.get_video_width() as u32, sps.get_video_height() as u32));
@@ -388,9 +404,13 @@ impl AccessUnits for Hevc {
         }
         packet.append(u::HEVC_DECODER_CONFIG, t::HEVC_HVCC_CONFIG, "hvcC");
         let mut result = Outcome::new(packet.kind, false);
-        match HevcDecoderConfigurationRecord::decode_exact(packet.bytes) {
+        let decoded = HevcDecoderConfigurationRecord::decode_exact(packet.bytes);
+        result.prefix = Some(PrefixRead::Declaration {
+            field: HevcDecoderConfigurationRecord::F.length_size,
+            width: decoded.as_ref().ok().map(|cfg| cfg.length_size.byte_len()),
+        });
+        match decoded {
             Ok(cfg) => {
-                result.length_size = Some(cfg.length_size.byte_len());
                 result.preview_limit = match VideoConfig::try_from(cfg) {
                     Ok(config) => hevc_limit(&config),
                     Err(_) => Some(TrackCapabilityReason::InvalidDecoderConfig {

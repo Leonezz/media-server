@@ -1,6 +1,431 @@
 use super::*;
 
 #[test]
+fn explanations_follow_the_declaring_schema_across_mounts_and_pages() {
+    let args = [
+        "inspect",
+        TRAIN,
+        "--record",
+        "453",
+        "--layer",
+        "all",
+        "--path",
+        "slice_header.slice_type",
+    ];
+    let plain = report(&args);
+    let mut args = args.to_vec();
+    args.push("--explain");
+    let explained = report(&args);
+    let rows = explained["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["explanation"], rows[1]["explanation"]);
+    assert_ne!(rows[0]["span"]["bits"], rows[1]["span"]["bits"]);
+    assert_eq!(explained["coverage"], plain["coverage"]);
+    let definition = &rows[0]["explanation"];
+    assert!(definition["key"].as_str().unwrap().ends_with(".slice_type"));
+    assert!(definition["owner"].is_string() && definition["summary"].is_string());
+    let sources = definition["sources"].as_array().unwrap();
+    assert!(sources.iter().any(|s| s["document"] == "ITU-T H.264"
+        && s["edition"].is_string()
+        && s["clause"].is_string()
+        && s["origin"].is_string()));
+    for (index, row) in rows.iter().enumerate() {
+        let mut stripped = row.clone();
+        stripped.as_object_mut().unwrap().remove("explanation");
+        assert_eq!(stripped, plain["data"]["rows"][index]);
+    }
+    args.extend(["--cursor", "1", "--limit", "1", "--format", "ndjson"]);
+    let events: Vec<Value> = probe(&args, 0)
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["data"], rows[1]);
+    assert!(events[1]["next_cursor"].is_null());
+    assert_eq!(events[1]["selection"]["explain"], true);
+}
+
+#[test]
+fn equal_field_names_do_not_transfer_the_sample_width_to_configuration_arrays() {
+    let lengths = |record| {
+        report(&[
+            "inspect",
+            "--demo",
+            "--record",
+            record,
+            "--layer",
+            "frame",
+            "--path",
+            "nalu_length",
+            "--explain",
+        ])
+    };
+    let config = lengths("1");
+    let sample = lengths("11");
+    let prefix = &sample["data"]["rows"][0];
+    assert_eq!(prefix["span"]["effective_bits"], 32);
+    let width = &prefix["explanation"]["prefix_width"];
+    assert_eq!(width["value"], 4);
+    assert_eq!(width["origin"]["record"], 1);
+    let arrays = config["data"]["rows"].as_array().unwrap();
+    assert_eq!(arrays.len(), 2);
+    for length in arrays {
+        assert_eq!(length["name"], prefix["name"]);
+        assert_ne!(length["explanation"]["key"], prefix["explanation"]["key"]);
+        assert_eq!(length["span"]["effective_bits"], 16);
+        assert!(length["explanation"].get("prefix_width").is_none());
+    }
+}
+
+#[test]
+fn nested_text_keeps_citations_and_coordinates_readable() {
+    let result = probe(
+        &[
+            "inspect",
+            "--demo",
+            "--record",
+            "11",
+            "--layer",
+            "frame",
+            "--path",
+            "nalu_length",
+            "--explain",
+        ],
+        0,
+    );
+    assert!(result.lines().any(|line| line.trim() == "explanation"));
+    assert!(result.lines().any(|line| line.trim() == "sources"));
+    assert!(result.contains("media_bits  [21624,21656]"));
+    assert!(!result.contains("explanation={"));
+    let users = probe(
+        &[
+            "query",
+            "framing",
+            "--demo",
+            "--declared-by",
+            "1",
+            "--limit",
+            "1",
+        ],
+        0,
+    );
+    assert!(users.lines().any(|line| line.trim() == "framing"));
+    assert!(!users.contains("framing={"));
+}
+
+#[test]
+fn inspection_keeps_the_time_and_integrity_inputs_of_one_record_separate() {
+    let issues = report(&["query", "issues", "--demo", "--record", "11"]);
+    let explanation = |code| {
+        let issue = issues["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["code"] == code)
+            .unwrap();
+        let id = issue["issue"].to_string();
+        let inspected = report(&[
+            "inspect",
+            "--demo",
+            "--issue",
+            &id,
+            "--explain",
+            "--limit",
+            "1",
+        ]);
+        let evidence = &inspected["data"]["evidence"];
+        assert_eq!(evidence["issue"]["inputs"], issue["evidence"]);
+        assert_eq!(evidence["issue"]["record"], 11);
+        evidence.clone()
+    };
+    let clock = explanation("DTS_ROLLBACK");
+    assert_eq!(clock["issue"]["inputs"]["previous_us"], 99_000);
+    assert_eq!(clock["issue"]["inputs"]["current_us"], 90_000);
+    assert!(clock.get("framing").is_none());
+    let fields = clock["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 4);
+    for (role, record, ms) in [("previous_clock", 9, 99), ("current_clock", 11, 90)] {
+        let parts = fields
+            .iter()
+            .filter(|f| f["role"] == role)
+            .collect::<Vec<_>>();
+        assert_eq!(parts.len(), 2);
+        assert!(
+            parts
+                .iter()
+                .all(|f| f["record"] == record && f["status"] == "observed")
+        );
+        assert_eq!(parts[0]["occurrence"]["value"], ms);
+        assert_eq!(parts[1]["occurrence"]["value"], 0);
+    }
+    let damage = explanation("CORRUPTED_FRAME");
+    let framing = &damage["framing"];
+    let fields = damage["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 3);
+    let field = |role: &str| fields.iter().find(|field| field["role"] == role).unwrap();
+    let declaration = field("declaration");
+    assert_eq!(declaration["record"], 1);
+    assert_eq!(declaration["field"], framing["declaration"]["field"]);
+    assert_eq!(declaration["occurrence"]["value"], 3);
+    assert_eq!(declaration["occurrence"]["media_bits"], json!([494, 496]));
+    assert_eq!(field("record_length")["occurrence"]["value"], 13);
+    assert_eq!(field("payload_length")["status"], "observed");
+    assert_eq!(field("payload_length")["occurrence"]["value"], 64);
+    assert_eq!(
+        field("payload_length")["occurrence"]["media_bits"],
+        json!([21624, 21656])
+    );
+    assert_eq!(framing["payload_media"], json!(2703..2711));
+    assert_eq!(framing["binding"]["value"]["state"]["origin"]["record"], 1);
+    assert_eq!(framing["declaration"]["record"], 1);
+    let tail = &framing["shortfall"];
+    assert_eq!(
+        tail["declared_bytes"],
+        json!({"basis":"declared","value":64})
+    );
+    assert_eq!(
+        tail["available_bytes"],
+        json!({"basis":"observed","value":4})
+    );
+    assert_eq!(tail["missing_bytes"], json!({"basis":"derived","value":60}));
+    assert_eq!(tail["prefix"]["wire_coverage"], "unavailable");
+    assert_eq!(tail["prefix"]["wire_rx"], json!([]));
+    let report = report(&[
+        "inspect",
+        "--demo",
+        "--record",
+        "3",
+        "--layer",
+        "all",
+        "--path",
+        "composition_time",
+        "--explain",
+    ]);
+    assert!(
+        report["data"]["rows"].as_array().unwrap().iter().any(
+            |row| row["explanation"]["clock"] == json!({"dts_ms":0,"offset_ms":33,"pts_ms":33})
+        )
+    );
+}
+
+mod flv_evidence {
+    use super::*;
+
+    // Independent wire vectors for single-stream files. The flags and tag
+    // type describe the outer FLV envelope, the test supplies each body.
+    const VIDEO: (u8, u8) = (0x01, 9);
+    const AUDIO: (u8, u8) = (0x04, 8);
+
+    fn explain(
+        (flags, kind): (u8, u8),
+        tags: &[(u32, &[u8])],
+        selector: &[&str],
+        expected_exit: i32,
+    ) -> Value {
+        let mut bytes = b"FLV\x01".to_vec();
+        bytes.push(flags);
+        bytes.extend_from_slice(b"\0\0\0\x09\0\0\0\0");
+        for (ms, body) in tags {
+            let len = u32::try_from(body.len()).unwrap();
+            assert!(len <= 0xff_ffff);
+            bytes.push(kind);
+            bytes.extend_from_slice(&len.to_be_bytes()[1..]);
+            bytes.extend_from_slice(&ms.rotate_left(8).to_be_bytes());
+            bytes.extend_from_slice(&[0; 3]);
+            bytes.extend_from_slice(body);
+            bytes.extend_from_slice(&(len + 11).to_be_bytes());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input.flv");
+        std::fs::write(&file, bytes).unwrap();
+        let mut args = vec![
+            "inspect",
+            file.to_str().unwrap(),
+            "--explain",
+            "--require-complete",
+        ];
+        args.extend_from_slice(selector);
+        let mut result = json_status(&args, expected_exit);
+        assert_eq!(result["coverage"]["complete"], expected_exit == 0);
+        result["data"].take()
+    }
+
+    #[test]
+    fn matching_offsets_cannot_bind_an_unselected_track_to_the_aggregate_clock() {
+        let selector = [
+            "--record",
+            "0",
+            "--layer",
+            "all",
+            "--path",
+            "composition_time",
+        ];
+        for second in [0, 33] {
+            let mut body = b"\xa6\x11avc1\x01\0\0\x05\0\0\0\x09\xf0\x02\0\0\x05\0\0".to_vec();
+            body.extend_from_slice(&[second, 0x09, 0xf0]);
+            let data = explain(VIDEO, &[(100, &body)], &selector, 0);
+            let rows = data["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            for (row, offset) in rows.iter().zip([0, second]) {
+                assert_eq!(row["value"], offset);
+                assert!(row["explanation"]["summary"].is_string());
+                assert!(row["explanation"].get("clock").is_none());
+            }
+        }
+        let single = explain(
+            VIDEO,
+            &[(100, b"\xa1avc1\0\0\0\0\0\0\x02\x09\xf0")],
+            &selector,
+            0,
+        );
+        assert_eq!(
+            single["rows"][0]["explanation"]["clock"],
+            json!({"dts_ms":100,"offset_ms":0,"pts_ms":100})
+        );
+    }
+
+    #[test]
+    fn truncated_prefix_retains_the_reader_width_without_a_declared_length() {
+        let data = explain(
+            VIDEO,
+            &[(100, b"\x27\x01\0\0\0\0\0\x01")],
+            &["--record", "0", "--layer", "all", "--path", "nalu_length"],
+            5,
+        );
+        let prefix = &data["rows"][0];
+        assert_eq!(prefix["status"], "Truncated");
+        assert_eq!(prefix["span"]["effective_bits"], 24);
+        assert!(prefix["value"].is_null());
+        assert_eq!(prefix["explanation"]["prefix_width"]["value"], 4);
+        assert!(data["evidence"]["framing"]["shortfall"].is_null());
+    }
+
+    #[test]
+    fn declaration_fingerprints_cover_both_sides_of_the_comparison() {
+        let config = b"\x17\0\0\0\0\x01\x42\0\x1e\xff\xe1\0\x08\x67\x42\0\x1e\xda\x05\x07\xe4\x01\0\x04\x68\xce\x3c\x80";
+        let inspect = |width_byte| {
+            let mut first = *config;
+            first[9] = width_byte;
+            explain(
+                VIDEO,
+                &[(0, &first), (0, config)],
+                &["--record", "1", "--limit", "1"],
+                0,
+            )["evidence"]
+                .take()
+        };
+        let repeated = inspect(0xff);
+        let replaced = inspect(0xfd);
+        for (evidence, decision, value) in [(&repeated, "repeated", 3), (&replaced, "replaced", 1)]
+        {
+            assert_eq!(evidence["framing"]["change"]["decision"], decision);
+            let inputs = evidence["input_records"].as_array().unwrap();
+            assert_eq!(inputs.len(), 2);
+            assert_eq!(inputs[0]["record"], 0);
+            assert_eq!(inputs[1]["record"], 1);
+            let previous = evidence["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["role"] == "previous_declaration")
+                .unwrap();
+            assert_eq!(previous["record"], 0);
+            assert_eq!(previous["occurrence"]["media_bits"], json!([270, 272]));
+            assert_eq!(previous["occurrence"]["value"], value);
+        }
+        assert_ne!(
+            repeated["input_records"][0]["sha256"],
+            replaced["input_records"][0]["sha256"]
+        );
+        assert_eq!(repeated["input_records"][1], replaced["input_records"][1]);
+    }
+
+    // One 48 kHz MPEG-1 Layer III frame has 1152 samples (24 ms).
+    fn mp3_frame() -> [u8; 480] {
+        let mut mp3 = [0; 480];
+        mp3[..4].copy_from_slice(b"\xff\xfb\xa4\x44");
+        mp3
+    }
+
+    #[test]
+    fn rollback_includes_intra_tag_samples_and_submillisecond_modifiers() {
+        let mp3 = mp3_frame();
+        let pair = [b"\x20".as_slice(), &mp3, &mp3].concat();
+        let one = [b"\x20".as_slice(), &mp3].concat();
+        let selector = ["--issue", "0", "--limit", "1"];
+        let data = explain(AUDIO, &[(22, &pair), (32, &one)], &selector, 0);
+        let evidence = &data["evidence"];
+        assert_eq!(evidence["issue"]["inputs"]["previous_us"], 46_000);
+        assert_eq!(evidence["issue"]["inputs"]["current_us"], 32_000);
+        assert_eq!(
+            evidence["clock_adjustments"],
+            json!([{
+                "record":1, "base_ms":22, "sample_offset":{
+                    "media":25..505, "elapsed_samples":1152, "sample_rate_hz":48000, "offset_ns":24_000_000
+                }
+            }])
+        );
+
+        let enhanced = |ns: u32| {
+            [
+                b"\x97\x02".as_slice(),
+                &ns.to_be_bytes()[1..],
+                b"\x01.mp3",
+                &mp3,
+            ]
+            .concat()
+        };
+        let data = explain(
+            AUDIO,
+            &[(100, &enhanced(700_000)), (100, &enhanced(100_000))],
+            &selector,
+            0,
+        );
+        let evidence = &data["evidence"];
+        for (index, role, ns, input) in [
+            (0, "previous_clock", 700_000, "previous_us"),
+            (1, "current_clock", 100_000, "current_us"),
+        ] {
+            assert_eq!(evidence["issue"]["inputs"][input], 100_000 + ns / 1000);
+            assert_eq!(
+                evidence["clock_adjustments"][index],
+                json!({"record":index, "base_ms":100, "modifier_ns":ns})
+            );
+            assert!(
+                evidence["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|field| field["record"] == index
+                        && field["role"] == role
+                        && field["status"] == "observed"
+                        && field["occurrence"]["value"] == ns)
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_clock_inputs_are_ambiguous_even_when_their_values_match() {
+        let mp3 = mp3_frame();
+        let repeated = [b"\x97\x02\0\0\x01\x07\x02\0\0\x01\x01.mp3".as_slice(), &mp3].concat();
+        let single = [b"\x97\x02\0\0\0\x01.mp3".as_slice(), &mp3].concat();
+        let data = explain(
+            AUDIO,
+            &[(21, &repeated), (20, &single)],
+            &["--issue", "0", "--limit", "1"],
+            5,
+        );
+        let fields = data["evidence"]["fields"].as_array().unwrap();
+        assert!(
+            fields
+                .iter()
+                .any(|field| field["role"] == "previous_clock" && field["status"] == "ambiguous")
+        );
+        assert_eq!(data["evidence"]["clock_adjustments"][1]["modifier_ns"], 0);
+    }
+}
+
+#[test]
 fn physical_bit_hit_and_two_local_paths_refer_to_the_same_field() {
     let hit = report(&["inspect", TRAIN, "--offset", "0x2E7BEB", "--bit", "1"]);
     let node = &hit["data"]["rows"][0];

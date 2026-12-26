@@ -42,6 +42,17 @@ pub enum ConfigurationUpdate {
     Merge,
 }
 
+/// A reader may identify physical inputs to a record's indexed facts.
+/// Only use this for a single, contiguous grammar rooted at the record.
+/// Other layouts can supply independent lineage without claiming a match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RecordSyntax {
+    pub target: crate::InspectTarget,
+    pub header: Option<wire_codec::FieldSpec>,
+    pub body_length: Option<wire_codec::FieldSpec>,
+    pub decode_clock: &'static [wire_codec::FieldSpec],
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FormatProfile {
     pub label: &'static str,
@@ -51,6 +62,7 @@ pub struct FormatProfile {
     pub clocks: Clocks,
     pub boundary: RecordBoundary,
     pub configuration_update: ConfigurationUpdate,
+    pub record_syntax: Option<&'static RecordSyntax>,
     pub container_fields: &'static [&'static str],
     pub decode_fields: &'static [&'static str],
     pub presentation_fields: &'static [&'static str],
@@ -66,6 +78,7 @@ impl FormatProfile {
             clocks: Clocks::Both,
             boundary: RecordBoundary::Unit,
             configuration_update: ConfigurationUpdate::Replace,
+            record_syntax: None,
             container_fields: &[],
             decode_fields: &[],
             presentation_fields: &[],

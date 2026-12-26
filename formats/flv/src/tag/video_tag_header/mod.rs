@@ -211,7 +211,7 @@ pub struct LegacyVideoTagHeader {
     #[wire(values = VideoCommand)]
     pub video_command: Option<VideoCommand>,
     /// Signed 24-bit difference between presentation and decoding timestamps.
-    #[wire(unit = "ms")]
+    #[wire(unit = "ms", quantity = CompositionOffsetMs)]
     pub composition_time: Option<i32>,
 }
 

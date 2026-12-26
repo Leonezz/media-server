@@ -1,5 +1,4 @@
 use crate::Movie;
-use crate::ingest::flv::FlvSession;
 
 use codec_h26x::{LengthPrefixedNalu, length_prefixed_nalus};
 use codec_h264::{
@@ -71,6 +70,7 @@ pub struct ContainerConfigs {
     pub(crate) annex_b: Option<Box<crate::TrackCapabilities>>,
     pub(crate) video_metadata: imbl::HashSet<FrameId>,
     pub(crate) flv: flv::FlvConfigs,
+    pub(crate) framing: Option<analyzer_core::FramingIndex>,
     pub(crate) elementary: audio::Runs,
     pub(crate) adts: adts::Index,
     pub(crate) audio_configs: imbl::HashMap<FrameId, crate::audio::IndexedAudioConfig>,
@@ -235,6 +235,7 @@ fn avc_nalu_label(ty: NALUType, len: usize) -> String {
 pub(crate) struct NaluSample {
     pub damaged: bool,
     pub hevc: HevcAccessUnitHeaders,
+    pub failures: analyzer_core::LengthFailures,
 }
 
 impl NaluSample {
@@ -338,17 +339,8 @@ impl SampleFraming for crate::AnalysisSession {
     /// Width of the NAL length prefix in this coded sample. Parameter sets in
     /// configuration records have their own lengths, independent of this width.
     fn sample_nalu_length_size(&self, id: FrameId) -> Option<u8> {
-        let frame = self.frame(id)?;
         match self.format {
-            crate::formats::FLV
-                if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) =>
-            {
-                self.flv_config_at(frame.byte_range.start).nalu_length_size(
-                    crate::video::Bindings::from_session(self)
-                        .get(&frame.codec)?
-                        .common?,
-                )
-            }
+            crate::formats::FLV => Some(self.framing()?.widths.binding(id)?.state.value),
             // A failed payload still uses the width of its validated
             // description. Configuration records have no sample clock.
             crate::formats::MATROSKA => {
@@ -365,6 +357,17 @@ impl SampleFraming for crate::AnalysisSession {
     /// independent of the active inspector and of the size of a coded picture.
     /// A damaged sample or incomplete prefix alone is not evidence of a short NAL.
     fn truncated_nalu_size(&self, id: FrameId) -> Option<(u64, usize)> {
+        if let Some(index) = self.framing() {
+            let analyzer_core::LengthFailure::ShortPayload {
+                declared,
+                available,
+                ..
+            } = index.failures(id)?.terminal.as_ref()?
+            else {
+                return None;
+            };
+            return Some((*declared as u64, available.len()));
+        }
         let f = self.frame(id)?;
         if !f.is_corrupted {
             return None;
@@ -406,15 +409,36 @@ pub(crate) fn split_length_prefixed_sub_units(
         let complete = matches!(unit, LengthPrefixedNalu::Complete(_));
         let range = match unit {
             LengthPrefixedNalu::Complete(range) => range,
-            LengthPrefixedNalu::Empty(_) => {
+            LengthPrefixedNalu::Empty(prefix) => {
+                sample.failures.first_empty.get_or_insert(prefix);
+                sample.failures.empty_count += 1;
                 sample.damaged = true;
                 continue;
             }
-            LengthPrefixedNalu::Truncated(range) => {
+            LengthPrefixedNalu::Truncated {
+                prefix,
+                declared,
+                available,
+            } => {
+                sample.failures.terminal = Some(analyzer_core::LengthFailure::ShortPayload {
+                    prefix,
+                    declared,
+                    available: available.clone(),
+                });
                 sample.damaged = true;
-                range
+                available
             }
-            LengthPrefixedNalu::TruncatedPrefix(_) | LengthPrefixedNalu::InvalidWidth(_) => {
+            LengthPrefixedNalu::TruncatedPrefix(prefix) => {
+                sample.failures.terminal = Some(analyzer_core::LengthFailure::IncompletePrefix {
+                    prefix,
+                    expected: len_size,
+                });
+                sample.damaged = true;
+                break;
+            }
+            LengthPrefixedNalu::InvalidWidth(width) => {
+                sample.failures.terminal =
+                    Some(analyzer_core::LengthFailure::InvalidWidth { width });
                 sample.damaged = true;
                 break;
             }

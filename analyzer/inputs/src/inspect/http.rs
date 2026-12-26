@@ -11,7 +11,7 @@ use wire_codec::{
 use crate::{HttpPartKind, InspectTarget};
 
 #[derive(WireSchema)]
-#[wire(name = "http")]
+#[wire(name = "http", spec = media_standards::RFC9112, syntax = "2.1")]
 #[wire_scope(request_line)]
 #[wire_scope(status_line)]
 #[wire_scope(header)]
@@ -27,14 +27,26 @@ use crate::{HttpPartKind, InspectTarget};
 #[wire_transient(colon)]
 #[wire_transient(whitespace)]
 #[wire_transient(value)]
-#[wire_transient(crlf)]
+#[wire_transient(crlf, doc = "Carriage return and line feed terminating an HTTP line.")]
 #[wire_transient(headers_end)]
 #[wire_transient(trailers_end)]
-#[wire_transient(chunk_size, hex)]
+#[wire_transient(
+    chunk_size, hex, quantity = PayloadBytes, unit = "bytes", syntax = "7.1",
+    doc = "Hexadecimal number of chunk data octets, excluding the size line, extensions and delimiters.",
+    note = "Zero ends the chunk sequence. Trailers can follow."
+)]
 #[wire_transient(semicolon)]
 #[wire_transient(equals)]
-#[wire_transient(chunk_data)]
-#[wire_transient(chunk_delimiter)]
+#[wire_transient(
+    chunk_data,
+    syntax = "7.1",
+    doc = "Chunk data, independent of media packet boundaries."
+)]
+#[wire_transient(
+    chunk_delimiter,
+    syntax = "7.1",
+    doc = "CRLF following the chunk data, outside the payload."
+)]
 #[wire_transient(body)]
 #[wire_transient(packet)]
 #[wire_transient(unparsed)]

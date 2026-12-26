@@ -350,6 +350,7 @@ fn to_screaming_snake_case(s: &str) -> String {
 ///     and fields sharing a display name in one definition with explicit `id` values.
 ///   - `#[wire(spec = path::SPEC, syntax = "5.1", semantics = "5.2")]`
 ///   - Fields and roots may declare `clause`, `constraint`, `note` or `values = MyEnum`.
+///     A scalar field may declare a shared measure such as `quantity = PayloadBytes`.
 ///     Use `reference(spec = path::OTHER, clause = "4", role = semantics)`
 ///     for another document. A bare spec cites the complete document.
 ///   - Use `local` with a summary for a project-defined grouping or diagnostic.

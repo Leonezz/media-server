@@ -60,6 +60,15 @@ fn signed_tag_times_preserve_raw_ticks_and_offsets_across_zero() {
     assert_eq!(session.packets[0].arrival_us, -1_500);
     assert_eq!(session.frame_time(FrameId(0)).unwrap().micros(), -1_500);
     assert_eq!(session.frame_time(FrameId(1)).unwrap().micros(), 30_500);
+    let clock = session
+        .queries()
+        .container()
+        .unwrap()
+        .clock_adjustment(FrameId(1))
+        .unwrap();
+    assert_eq!(clock.base_ms, -2);
+    assert_eq!(clock.modifier_ns.unwrap().value, 500_000);
+    assert_eq!(clock.sample_offset.as_ref().unwrap().offset_ns, 32_000_000);
 }
 
 #[test]
@@ -81,6 +90,10 @@ fn legacy_and_enhanced_mp3_share_the_physical_tag_and_the_sample_clock() {
     assert_eq!(live.sub_units, local.sub_units);
     assert_eq!(live.packets, local.packets);
     assert_eq!(live.frame_times, local.frame_times);
+    assert_eq!(
+        live.container_configs.flv.adjustments,
+        local.container_configs.flv.adjustments
+    );
 
     let session = Inputs::from_bytes("audio.flv", data, None).unwrap();
     assert_eq!(
@@ -186,6 +199,97 @@ fn ac3_signaling_modex_and_both_syncframes_keep_distinct_owners() {
 }
 
 #[test]
+fn rollback_uses_both_the_modifier_and_the_verified_sample_prefix() {
+    use crate::{DiagnosticEvidence, EntityAnchor, EvidenceFields, EvidenceRole, FieldResolution};
+
+    let frame = mp3([0xff, 0xfb, 0xa4, 0x44], 480);
+    let source = file(&[
+        tag(100, &[b"\x97\x02\x0a\xae\x60\x01.mp3", &frame, &frame]),
+        tag(100, &[b"\x97\x02\x01\x86\xa0\x01.mp3", &frame]),
+    ]);
+    let session = Inputs::from_bytes("audio.flv", source, None).unwrap();
+    let issue = session
+        .diagnostics
+        .iter()
+        .find(|d| matches!(d.evidence, Some(DiagnosticEvidence::DecodeOrder { .. })))
+        .unwrap();
+    assert_eq!(
+        issue.evidence,
+        Some(DiagnosticEvidence::DecodeOrder {
+            previous: FrameId(1),
+            previous_us: 124_700,
+            current_us: 100_100,
+        })
+    );
+    let evidence = EvidenceFields::new(&session, EntityAnchor::Issue(issue.id)).finish();
+    assert_eq!(evidence.unresolved_fields(), 0);
+    let [previous, current] = &evidence.clock_adjustments[..] else {
+        panic!("both tags carry a modifier")
+    };
+    assert_eq!(previous.record, FrameId(1));
+    assert_eq!(previous.base_ms, 100);
+    assert_eq!(previous.modifier_ns.unwrap().value, 700_000);
+    assert_eq!(
+        previous.sample_offset,
+        Some(SampleOffset {
+            media: 34..514,
+            elapsed_samples: 1152,
+            sample_rate_hz: 48_000,
+            offset_ns: 24_000_000,
+        })
+    );
+    assert_eq!(current.record, FrameId(2));
+    assert_eq!(current.modifier_ns.unwrap().value, 100_000);
+    assert!(current.sample_offset.is_none());
+    let fields = evidence
+        .fields
+        .iter()
+        .filter(|item| item.field == ExAudioTagHeader::F.timestamp_nano.descriptor().key)
+        .collect::<Vec<_>>();
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].role, EvidenceRole::PreviousClock);
+    assert!(
+        matches!(&fields[0].resolution, FieldResolution::Observed(o) if o.media_bits == [26 * 8, 29 * 8] && o.value == Some(700_000))
+    );
+    assert_eq!(fields[1].role, EvidenceRole::CurrentClock);
+    assert!(
+        matches!(&fields[1].resolution, FieldResolution::Observed(o) if o.value == Some(100_000))
+    );
+}
+
+#[test]
+fn repeated_modifiers_do_not_claim_a_unique_source_even_with_identical_values() {
+    use crate::{DiagnosticEvidence, EntityAnchor, EvidenceFields, EvidenceRole, FieldResolution};
+
+    let frame = mp3([0xff, 0xfb, 0xa4, 0x44], 480);
+    let session = Inputs::from_bytes(
+        "audio.flv",
+        file(&[
+            tag(21, &[b"\x97\x02\0\0\x01\x07\x02\0\0\x01\x01.mp3", &frame]),
+            tag(20, &[b"\x97\x02\0\0\0\x01.mp3", &frame]),
+        ]),
+        None,
+    )
+    .unwrap();
+    let issue = session
+        .diagnostics
+        .iter()
+        .find(|d| matches!(d.evidence, Some(DiagnosticEvidence::DecodeOrder { .. })))
+        .unwrap();
+    let evidence = EvidenceFields::new(&session, EntityAnchor::Issue(issue.id)).finish();
+    assert_eq!(evidence.unresolved_fields(), 1);
+    assert_eq!(evidence.clock_adjustments[1].modifier_ns.unwrap().value, 0);
+    assert!(
+        evidence
+            .fields
+            .iter()
+            .any(|f| f.role == EvidenceRole::PreviousClock
+                && f.field == ExAudioTagHeader::F.timestamp_nano.descriptor().key
+                && matches!(f.resolution, FieldResolution::Ambiguous))
+    );
+}
+
+#[test]
 fn fractional_mp3_time_is_derived_from_cumulative_samples() {
     let mpeg = mp3([0xff, 0xfb, 0x90, 0x04], 417);
     let tags = [
@@ -195,8 +299,10 @@ fn fractional_mp3_time_is_derived_from_cumulative_samples() {
     let session = Inputs::from_bytes("audio.flv", file(&tags), None).unwrap();
     assert_eq!(session.packets[0].extra_frame_ids.len(), 255);
     assert_eq!(session.frames.len(), 257);
+    let reader = session.queries().container().unwrap();
     for i in [0, 256] {
         assert_eq!(session.frame_time(FrameId(i)).unwrap().denominator, 1000);
+        assert!(reader.clock_adjustment(FrameId(i)).is_none());
     }
     for i in [1, 2, 4, 117, 255] {
         let time = session.frame_time(FrameId(i)).unwrap();
@@ -205,6 +311,35 @@ fn fractional_mp3_time_is_derived_from_cumulative_samples() {
             time.ticks,
             5_000_000 + u64::from(i) * 1152 * 1_000_000_000 / 44_100
         );
+        let adjustment = reader.clock_adjustment(FrameId(i)).unwrap();
+        assert!(adjustment.modifier_ns.is_none());
+        let offset = adjustment.sample_offset.as_ref().unwrap();
+        assert_eq!(offset.elapsed_samples, u64::from(i) * 1152);
+        assert_eq!(offset.sample_rate_hz, 44_100);
+        assert_eq!(offset.offset_ns, time.ticks - 5_000_000);
+        assert_eq!(offset.media, 25..25 + 417 * i as usize);
+    }
+}
+
+#[test]
+fn clock_offsets_restart_at_each_tag_with_its_verified_rate() {
+    let high = mp3([0xff, 0xfb, 0xa4, 0x44], 480);
+    let low = mp3([0xff, 0xf3, 0x84, 0xc0], 192);
+    let tags = [
+        tag(0, &[b"\x2f", &high, &high]),
+        tag(48, &[b"\x91.mp3", &low, &low]),
+    ];
+    let session = Inputs::from_bytes("audio.flv", file(&tags), None).unwrap();
+    let reader = session.queries().container().unwrap();
+    for (id, samples, rate) in [(1, 1152, 48_000), (3, 576, 24_000)] {
+        let first = &session.frames[id - 1];
+        assert!(reader.clock_adjustment(first.id).is_none());
+        let current = reader.clock_adjustment(session.frames[id].id).unwrap();
+        let offset = current.sample_offset.as_ref().unwrap();
+        assert_eq!(offset.media, first.payload_range);
+        assert_eq!(offset.elapsed_samples, samples);
+        assert_eq!(offset.sample_rate_hz, rate);
+        assert_eq!(offset.offset_ns, 24_000_000);
     }
 }
 

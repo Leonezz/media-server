@@ -266,6 +266,31 @@ impl Outline {
                 lineage(tab, area.width as usize)
             });
         }
+        if area.height >= 7
+            && let Some(view) = &tab.inspect_view
+            && let Some(node) = tab
+                .selection
+                .selected_node_id
+                .and_then(|id| view.tree.get(id))
+            && !matches!(
+                node.value,
+                wire_codec::SyntaxValue::OmittedRange { .. } | wire_codec::SyntaxValue::Incomplete
+            )
+        {
+            if area.height >= 9
+                && let Some(context) = tab.prefix_context(node.id)
+            {
+                lines.push(Line::styled(clean(&context), DIM));
+            }
+            let reading = analyzer_core::FieldExplanation::new(node);
+            let description = reading.description();
+            if !description.is_empty() {
+                lines.push(Line::styled(clean(&description), DIM));
+            }
+            if let Some(source) = reading.citation() {
+                lines.push(Line::styled(clean(&source), ACCENT));
+            }
+        }
         self.page = area.height as usize - lines.len();
         let at = self.cursor.unwrap_or(0);
         self.first = self

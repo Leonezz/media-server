@@ -21,6 +21,22 @@ pub enum SessionOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct SourceId(u64);
 
+/// Exact in-process identity. A source ID is not a content fingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+pub struct SnapshotRef {
+    pub source_id: SourceId,
+    pub revision: u64,
+}
+
+impl AnalysisSession {
+    pub fn snapshot_ref(&self) -> SnapshotRef {
+        SnapshotRef {
+            source_id: self.source_id,
+            revision: self.revision,
+        }
+    }
+}
+
 impl SourceId {
     pub fn allocate() -> Self {
         static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
@@ -30,6 +46,7 @@ impl SourceId {
 
 #[derive(Debug, Clone, Default)]
 pub struct Records<C = ()> {
+    pub capture: Option<CaptureBoundary>,
     pub container_configs: C,
     pub frame_times: imbl::HashMap<crate::FrameId, crate::FrameTime>,
     pub container_header_range: Option<Range<usize>>,
@@ -207,6 +224,7 @@ impl Publication {
             source_id: self.source_id,
             revision: self.revision,
             origin: self.origin,
+            capture: draft.capture,
             has_packet_arrivals: self.has_packet_arrivals,
             name: source.display_name().to_owned(),
             source,
@@ -236,6 +254,47 @@ pub struct SampleBinding {
     pub discontinuity: Option<u64>,
 }
 
+/// The definition and exclusive media-byte end of the composition field
+/// selected by the reader. The wire occurrence supplies its start and width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompositionInput {
+    pub record: FrameId,
+    pub track: TrackId,
+    pub field: wire_codec::FieldSpec,
+    pub media_end: usize,
+}
+
+/// A physical modifier selected by the reader, including an explicit zero.
+/// The corresponding field evidence carries its identity and coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub struct ClockModifier {
+    #[serde(skip)]
+    pub field: wire_codec::FieldSpec,
+    pub value: u32,
+}
+
+/// Preceding access units within one record and their cumulative sample clock.
+/// The offset is the one used by the demuxer, before conversion to microseconds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SampleOffset {
+    pub media: Range<usize>,
+    pub elapsed_samples: u64,
+    pub sample_rate_hz: u32,
+    pub offset_ns: u64,
+}
+
+/// Additional inputs when the record timestamp alone did not determine DTS.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ClockAdjustment {
+    pub record: FrameId,
+    pub base_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modifier_ns: Option<ClockModifier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_offset: Option<SampleOffset>,
+}
+
 /// Optional per-sample facts. Presence means a reader has evidence for
 /// the value. An unknown duration stays unknown even for a known codec.
 pub trait ContainerProjection {
@@ -249,6 +308,13 @@ pub trait ContainerProjection {
         false
     }
     fn sample_binding(&self, _id: FrameId) -> Option<SampleBinding> {
+        None
+    }
+    /// The exact physical field consumed to compute this frame's presentation time.
+    fn composition_input(&self, _id: FrameId) -> Option<CompositionInput> {
+        None
+    }
+    fn clock_adjustment(&self, _id: FrameId) -> Option<&ClockAdjustment> {
         None
     }
     fn presentations(&self) -> usize {
@@ -275,6 +341,9 @@ pub trait ContainerProjection {
         _s: &AnalysisSession,
         _f: &MediaFrame,
     ) -> Option<(PacketId, &'static str)> {
+        None
+    }
+    fn framing(&self) -> Option<&FramingIndex> {
         None
     }
     fn length_width(&self, _s: &AnalysisSession, _id: FrameId) -> Option<u8> {
@@ -357,6 +426,9 @@ impl AnalysisSession {
 
     pub fn enclosing_packet(&self, frame: &MediaFrame) -> Option<(PacketId, &'static str)> {
         self.queries().container()?.enclosing_packet(self, frame)
+    }
+    pub fn framing(&self) -> Option<&FramingIndex> {
+        self.queries().container()?.framing()
     }
     pub fn sample_length_width(&self, id: FrameId) -> Option<u8> {
         self.queries().container()?.length_width(self, id)
