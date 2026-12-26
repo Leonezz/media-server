@@ -2,7 +2,10 @@
 use std::sync::Arc;
 
 use media_event_dispatch::Dispatch;
-use media_events::{Consumer, EventKind, MediaEvent, PublicationEnd, Publisher, SubscriptionEnd};
+use media_events::{
+    Consumer, EventKind, MediaEvent, PublicationEnd, PublicationPhase, Publisher, StateRevision,
+    SubscriptionEnd,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use super::*;
@@ -39,6 +42,10 @@ fn stream() -> StreamIdentifier {
 #[tokio::test(start_paused = true)]
 async fn commits_are_scoped_to_one_generation_and_omit_custom_text() {
     observe(async |center, inbox| {
+        let reader = center.reader();
+        let empty = reader.publications().await.unwrap();
+        assert_eq!(empty.revision, StateRevision(0));
+        assert!(empty.value.is_empty());
         let mut request = PublishRequest::new(PublishProtocol::Custom("private".into()), stream());
         request.endpoint = EndpointInfo::new(Some("private-session".into()), None);
         request.track_ids.announced_video_codec = Some(VideoCodecCommon::VP8);
@@ -46,14 +53,20 @@ async fn commits_are_scoped_to_one_generation_and_omit_custom_text() {
         let publisher = center.publish(request).await.unwrap();
         let key = publisher.key().clone();
         let published = inbox.try_recv().unwrap();
-        let MediaEvent::Published { key: actual, publisher: Publisher::Other, tracks } = &*published else {
+        let MediaEvent::Published { key: actual, publisher: Publisher::Other, tracks, catalog_revision: StateRevision(1), .. } = &*published else {
             panic!("missing committed publication");
         };
         assert_eq!(actual, &key);
         assert_eq!(tracks.video.codec(), Some(VideoCodecCommon::VP8));
         assert_eq!(tracks.audio, TrackState::Absent);
         assert_eq!(tracks.video_key, None);
-        assert!(!format!("{published:?}").contains("private"));
+        let current = reader.publication(&key).await.unwrap();
+        assert_eq!(current.revision, StateRevision(1));
+        assert_eq!(current.value.phase, PublicationPhase::Active);
+        assert_eq!(current.value.publisher, Publisher::Other);
+        assert_eq!(&current.value.source.value.tracks, tracks);
+        assert_eq!(current.value.source.revision, StateRevision(0));
+        assert!(!format!("{published:?}{current:?}").contains("private"));
 
         assert!(center.publish(PublishRequest::new(PublishProtocol::RTMP, stream())).await.is_err());
         let mut invalid = PublishRequest::new(PublishProtocol::WebRTC, StreamIdentifier::new("live".into(), "bad".into()).unwrap());
@@ -65,23 +78,38 @@ async fn commits_are_scoped_to_one_generation_and_omit_custom_text() {
         let last = center.subscribe(SubscribeRequest::current(PlayProtocol::Custom("private".into()), stream(), Default::default())).await.unwrap();
         for (sub, consumer, count) in [(&first, Consumer::CmafPackager, 1), (&last, Consumer::Other, 2)] {
             assert_eq!(*inbox.try_recv().unwrap(), MediaEvent::Subscribed {
-                key: key.clone(), id: sub.id(), consumer, count,
+                state_revision: StateRevision(count as u64), key: key.clone(), id: sub.id(), consumer, count,
             });
         }
+        let subs = reader.subscriptions(&key).await.unwrap();
+        let view = reader.publication(&key).await.unwrap();
+        assert_eq!(view.revision, StateRevision(1));
+        assert_eq!(view.value.source.revision, StateRevision(2));
+        assert_eq!(view.value.source.revision, subs.revision);
+        assert_eq!(view.value.source.value.subscriptions, subs.value.len());
+        assert!(subs.value.iter().any(|s| s.id == last.id() && s.consumer == Consumer::Other));
+        assert!(subs.value.iter().any(|s| s.id == first.id() && s.consumer == Consumer::CmafPackager));
+        assert!(!format!("{subs:?}{view:?}").contains("private"));
         let id = first.id();
         first.close().await.unwrap();
         assert_eq!(*inbox.try_recv().unwrap(), MediaEvent::Unsubscribed {
-            key: key.clone(), id, reason: SubscriptionEnd::Released, count: 1,
+            state_revision: StateRevision(3), key: key.clone(), id, reason: SubscriptionEnd::Released, count: 1,
         });
         publisher.close().await.unwrap();
-        assert_eq!(*inbox.try_recv().unwrap(), MediaEvent::Closing { key: key.clone() });
+        assert_eq!(*inbox.try_recv().unwrap(), MediaEvent::Closing { catalog_revision: StateRevision(2), key: key.clone() });
         assert_eq!(*inbox.try_recv().unwrap(), MediaEvent::Unpublished {
-            key: key.clone(), reason: PublicationEnd::Unpublished,
+            catalog_revision: StateRevision(3), key: key.clone(), reason: PublicationEnd::Unpublished,
         });
 
         let replacement = center.publish(PublishRequest::new(PublishProtocol::RTMP, stream())).await.unwrap();
         assert_ne!(replacement.key(), &key);
         assert!(matches!(&*inbox.try_recv().unwrap(), MediaEvent::Published { key, publisher: Publisher::Rtmp, .. } if key == replacement.key()));
+        assert!(matches!(reader.publication(&key).await, Err(stream_center::errors::StreamCenterError::PublicationChanged)));
+        assert!(matches!(reader.subscriptions(&key).await, Err(stream_center::errors::StreamCenterError::PublicationChanged)));
+        let fresh = reader.publication(replacement.key()).await.unwrap();
+        assert_eq!(fresh.revision, StateRevision(4));
+        assert_eq!(fresh.value.source.revision, StateRevision(0));
+        assert_eq!(fresh.value.source.value.subscriptions, 0);
         drop(last);
         assert_eq!(center.describe(&stream()).await.unwrap().subscriber_count, 0);
         let next = replacement.key().clone();
@@ -89,7 +117,7 @@ async fn commits_are_scoped_to_one_generation_and_omit_custom_text() {
         drop(replacement);
         released.released().await.unwrap();
         assert_eq!(*inbox.try_recv().unwrap(), MediaEvent::Unpublished {
-            key: next, reason: PublicationEnd::SourceEnded,
+            catalog_revision: StateRevision(5), key: next, reason: PublicationEnd::SourceEnded,
         });
     }).await;
 }
@@ -120,17 +148,31 @@ async fn timeline_reports_changes_while_unready_and_skips_repeated_frames() {
         }
         publisher.send(config(960)).await.unwrap();
         observer.wait_for(|s| s.video_key.is_none()).await.unwrap();
-        for (revision, ready) in [(1, None), (2, None), (2, Some(TrackRevision(2))), (3, None)] {
+        let view = center.reader().publication(&key).await.unwrap();
+        assert_eq!(view.revision, StateRevision(1));
+        assert_eq!(view.value.source.revision, StateRevision(4));
+        assert_eq!(
+            view.value.source.value.tracks.video.revision(),
+            Some(TrackRevision(3))
+        );
+        assert_eq!(view.value.source.value.tracks.video_key, None);
+        for (index, (revision, ready)) in
+            [(1, None), (2, None), (2, Some(TrackRevision(2))), (3, None)]
+                .into_iter()
+                .enumerate()
+        {
             let event = inbox.try_recv().unwrap();
             let MediaEvent::TracksChanged {
                 key: actual,
                 tracks,
                 layers,
+                state_revision,
             } = &*event
             else {
                 panic!("expected track facts");
             };
             assert_eq!(actual, &key);
+            assert_eq!(state_revision.0, index as u64 + 1);
             assert!(layers.is_empty());
             assert_eq!(tracks.video.revision(), Some(TrackRevision(revision)));
             assert_eq!(tracks.video_key, ready);
@@ -152,6 +194,8 @@ async fn timeline_reports_changes_while_unready_and_skips_repeated_frames() {
 async fn non_primary_rid_changes_survive_but_rejected_frames_do_not() {
     observe(async |center, inbox| {
         let publisher = center.publish(simulcast()).await.unwrap();
+        // This changes the fallback cache, not the exposed primary or RID map.
+        publisher.send(config(480)).await.unwrap();
         for (rid, width) in [
             ("high", 960),
             ("low", 320),
@@ -404,6 +448,7 @@ async fn drop_and_eviction_each_report_the_actual_post_removal_count() {
                 id,
                 reason,
                 count,
+                ..
             } = &*event
             {
                 assert_eq!(actual, &key);
@@ -419,4 +464,96 @@ async fn drop_and_eviction_each_report_the_actual_post_removal_count() {
         );
     })
     .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_inbox_recovers_from_owner_views_without_replaying_events() {
+    let mut dispatch = Dispatch::new();
+    let (tx, mut inbox) = mpsc::channel(1);
+    let mut loss = dispatch.register(
+        [
+            EventKind::Publication,
+            EventKind::Tracks,
+            EventKind::Subscription,
+        ],
+        tx,
+    );
+    let mut center = StreamCenter::new().with_media_events(dispatch.into_reporter());
+    let handle = center.handle();
+    let reader = handle.reader();
+    let (stop, signal) = oneshot::channel();
+    let (finished, ()) = tokio::join!(center.run_until(async { signal.await.unwrap() }), async {
+        let publication = handle.publish(simulcast()).await.unwrap();
+        let key = publication.key().clone();
+        let initial = reader.publication(&key).await.unwrap();
+        assert_eq!(initial.value.source.value.layers.len(), 2);
+        assert_eq!(initial.value.source.revision, StateRevision(0));
+        let sub = handle
+            .subscribe(SubscribeRequest::current(
+                PlayProtocol::RTMP,
+                stream(),
+                Default::default(),
+            ))
+            .await
+            .unwrap();
+        publication
+            .send(config(960).with_video_layer(Some("high".into())))
+            .await
+            .unwrap();
+        publication
+            .send(video(1, 960, true).with_video_layer(Some("high".into())))
+            .await
+            .unwrap();
+        publication
+            .observe_tracks()
+            .wait_for(|s| s.video_key.is_some())
+            .await
+            .unwrap();
+        let directory = reader.publications().await.unwrap();
+        let entry = &directory.value[0];
+        assert_eq!(entry.key, key);
+        assert_eq!(entry.source.value.subscriptions, 1);
+        assert_eq!(
+            entry.source.value.layers["high"].revision(),
+            Some(TrackRevision(1))
+        );
+        assert_eq!(entry.source.value.tracks.video_key, Some(TrackRevision(1)));
+        assert_eq!(entry.source.revision.0, loss.take());
+        assert_eq!(
+            reader.subscriptions(&key).await.unwrap().revision,
+            entry.source.revision
+        );
+        let MediaEvent::Published {
+            catalog_revision,
+            layers,
+            started_at,
+            ..
+        } = &*inbox.try_recv().unwrap()
+        else {
+            panic!("only the original announcement should fit");
+        };
+        assert_eq!(catalog_revision, &directory.revision);
+        assert_eq!(started_at, &entry.started_at);
+        assert!(Arc::ptr_eq(layers, &initial.value.source.value.layers));
+        assert_eq!(layers["high"].revision(), None);
+        drop(sub);
+        // The source list is a FIFO barrier even for Drop, which has no ack.
+        let after = reader.subscriptions(&key).await.unwrap();
+        assert!(after.value.is_empty());
+        assert_eq!(after.revision.0, entry.source.revision.0 + 1);
+        let current = reader.publication(&key).await.unwrap();
+        assert_eq!(current.value.source.revision, after.revision);
+        assert_eq!(current.value.source.value.subscriptions, 0);
+        assert!(Arc::ptr_eq(
+            &entry.source.value.layers,
+            &current.value.source.value.layers
+        ));
+        publication.close().await.unwrap();
+        assert_eq!(loss.take(), 2);
+        let empty = reader.publications().await.unwrap();
+        assert!(empty.value.is_empty());
+        assert_eq!(empty.revision, StateRevision(3));
+        stop.send(()).unwrap();
+    });
+    finished.unwrap();
 }

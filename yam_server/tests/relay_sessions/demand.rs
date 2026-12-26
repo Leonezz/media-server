@@ -334,7 +334,7 @@ async fn first_viewers_share_one_dial_and_idle_reentry_pins_the_right_generation
             // must clear both the attempt and its generation from the view.
             let mut transitions = Vec::new();
             while let Ok(event) = inbox.try_recv() {
-                let MediaEvent::RelayChanged { job, state } = &*event else {
+                let MediaEvent::RelayChanged { job, state, .. } = &*event else {
                     panic!("configured job removed");
                 };
                 assert_eq!(job.revision, monitor.revision);

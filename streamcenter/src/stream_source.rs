@@ -5,8 +5,8 @@ use std::{
 };
 
 use media_core::delivery::DeliveryError;
-use media_event_dispatch::Reporter;
-use media_events::{PrimaryTracks, SubscriptionEnd};
+use media_event_dispatch::{Reporter, StateReader, StateWriter};
+use media_events::{SourceState, SubscriptionEnd};
 use stream_types::{LayerId, PublicationKey, SubscriptionId};
 use tokio::sync::{Semaphore, mpsc};
 
@@ -84,7 +84,7 @@ pub enum PlayProtocol {
 #[derive(Debug)]
 pub(crate) struct StreamSource {
     key: PublicationKey,
-    events: Reporter,
+    state: StateWriter<SourceState>,
     pub(crate) publish_start_time: SystemTime,
 
     request: PublishRequest,
@@ -128,7 +128,14 @@ impl StreamSource {
                 stream_id: request.stream_id.clone(),
                 id: timeline.snapshot.publication_id,
             },
-            events,
+            state: StateWriter::new(
+                SourceState {
+                    tracks: timeline.primary_tracks(),
+                    layers: Arc::new(timeline.snapshot.layers.clone()),
+                    subscriptions: 0,
+                },
+                events,
+            ),
             request,
             sequence: 0,
             clean_exit: false,
@@ -160,8 +167,8 @@ impl StreamSource {
         &self.key
     }
 
-    pub(crate) fn primary_tracks(&self) -> PrimaryTracks {
-        self.timeline.primary_tracks()
+    pub(crate) fn state_reader(&self) -> StateReader<SourceState> {
+        self.state.reader()
     }
 
     fn handle_select_layer(
@@ -211,6 +218,11 @@ impl StreamSource {
                         break;
                     }
                     None=>return Err(StreamCenterError::Closed),
+                    Some(SourceCommand::Subscriptions { responder, _permit }) => {
+                        if !responder.is_closed() {
+                            let _ = responder.send(self.subscription_list());
+                        }
+                    }
                     Some(SourceCommand::Describe{preferred_layer,responder,_permit})=>{
                         if !responder.is_closed(){
                             let _=responder.send(self.describe(preferred_layer.as_deref()));
@@ -307,8 +319,9 @@ impl StreamSource {
             Some(DeliveryError::Overloaded) => SubscriptionEnd::Overloaded,
             Some(DeliveryError::RecoveryTimeout) => SubscriptionEnd::RecoveryTimeout,
         };
-        self.events
-            .unsubscribed(&self.key, id, reason, self.subscribers.len());
+        self.commit_subscriptions(|commit, count| {
+            commit.unsubscribed(&self.key, id, reason, count)
+        });
         Some(handler)
     }
 
@@ -342,17 +355,9 @@ impl StreamSource {
         }
     }
 
-    fn report_tracks(&self) {
-        self.events.tracks_changed(
-            &self.key,
-            self.primary_tracks(),
-            &self.timeline.snapshot.layers,
-        );
-    }
-
     fn on_timer(&mut self, now: Instant) {
         if self.timeline.expire_primary(now) {
-            self.report_tracks();
+            self.commit_tracks();
         }
         let mut removed_ids = Vec::new();
         for (&id, handler) in &mut self.subscribers {
@@ -388,7 +393,7 @@ impl StreamSource {
             }
         };
         if self.timeline.commit(update, now) {
-            self.report_tracks();
+            self.commit_tracks();
         }
         if frame.is_video_key_frame() {
             self.feedback.received(frame.video_layer());

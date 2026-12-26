@@ -8,7 +8,7 @@ use crate::{
         Registration, ResourceOwner, StreamDescription, SubscribeCondition, SubscribeRequest,
         Subscription,
     },
-    stream_center::{CleanupTicket, Dispatch},
+    stream_center::{Charged, CleanupTicket, Dispatch, charge_reply},
 };
 use std::sync::{Arc, Weak};
 use stream_types::{SubscriptionId, TrackState};
@@ -17,7 +17,7 @@ impl StreamSource {
     pub(super) fn describe(
         &self,
         preferred_layer: Option<&str>,
-    ) -> StreamCenterResult<(StreamDescription, tokio::sync::OwnedSemaphorePermit)> {
+    ) -> StreamCenterResult<Charged<StreamDescription>> {
         let view = self
             .timeline
             .select(preferred_layer, tokio::time::Instant::now().into_std())?;
@@ -26,13 +26,7 @@ impl StreamSource {
         let bytes = (64 * 1024usize)
             .saturating_add(view.video.video_config_bytes())
             .saturating_add(view.shared.audio_config_bytes());
-        let charge = self
-            .reply_bytes
-            .clone()
-            .try_acquire_many_owned(
-                u32::try_from(bytes).map_err(|_| StreamCenterError::RequestTooLarge)?,
-            )
-            .map_err(|_| StreamCenterError::Busy)?;
+        let charge = charge_reply(&self.reply_bytes, bytes)?;
         let snapshot = view.snapshot();
         Ok((
             StreamDescription {
@@ -149,12 +143,9 @@ impl StreamSource {
         };
         self.subscribers.insert(id, handler);
         let joined = &self.subscribers[&id];
-        self.events.subscribed(
-            &self.key,
-            id,
-            (&joined.play_protocol).into(),
-            self.subscribers.len(),
-        );
+        self.commit_subscriptions(|commit, count| {
+            commit.subscribed(&self.key, id, (&joined.play_protocol).into(), count)
+        });
         self.obs.on_subscriber_joined(
             id,
             &joined.play_protocol,
