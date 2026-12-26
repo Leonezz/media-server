@@ -6,6 +6,7 @@ import {
   type InlineSeriesDef,
 } from '@/components/shared/TelemetryWidgets';
 import { fetchPrometheusRange } from '@/core/api-client';
+import { monitoringBaseUrl } from '@/core/url-safety';
 import { hosted } from '@/core/hosted';
 import { requestErrorText } from '@/core/request-error';
 import { cn } from '@/lib/utils';
@@ -70,11 +71,12 @@ scrape_configs:
     [httpPort],
   );
 
+  const base = monitoringBaseUrl(extPromUrl);
   const runPromQlQuery = async () => {
+    if (!base || promQueryBusy) return;
     setPromQueryBusy(true);
     setPromQueryErr(null);
     try {
-      const base = extPromUrl.trim().replace(/\/+$/, '');
       const endSec = Math.floor(Date.now() / 1000);
       const startSec = endSec - promRangeMin * 60;
       const stepSec = Math.max(5, Math.floor((promRangeMin * 60) / 180));
@@ -186,7 +188,8 @@ scrape_configs:
                 onChange={(e) => setExtPromUrl(e.target.value)}
                 className="h-7 w-52 px-2 rounded bg-zinc-950 border border-zinc-800 text-zinc-200"
               />
-              <Button size="xs" variant="outline" onClick={onSaveUrls}>
+              {!base && <span role="alert" className="text-amber-400">请输入有效的 Prometheus 地址</span>}
+              <Button size="xs" variant="outline" disabled={!base} onClick={onSaveUrls}>
                 保存
               </Button>
             </div>
@@ -232,7 +235,7 @@ scrape_configs:
               onKeyDown={(e) => e.key === 'Enter' && void runPromQlQuery()}
               className="flex-1 h-8 px-3 rounded bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 mono-num focus:outline-none focus:border-sky-500"
             />
-            <Button size="sm" variant="primary" onClick={() => void runPromQlQuery()}>
+            <Button size="sm" variant="primary" disabled={!base || promQueryBusy} onClick={() => void runPromQlQuery()}>
               <Play className="w-3.5 h-3.5" />
               <span>{promQueryBusy ? '查询中…' : '执行查询'}</span>
             </Button>
