@@ -2,8 +2,8 @@ use std::{num::NonZeroU64, str::FromStr, time::Duration};
 
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{
-    ByteReader, ByteWriter, NodeStatus, RefRole, WireDecode, WireEncode, WireEncodeWith,
-    WireInspect, WireInspectWith,
+    ByteReader, ByteWriter, NodeStatus, RefRole, WireDecode, WireDecodeWith, WireEncode,
+    WireEncodeWith, WireInspect, WireInspectWith,
 };
 
 use crate::{
@@ -38,6 +38,68 @@ use crate::{
         qpack::{HeaderField, decode_qpack_headers},
     },
 };
+
+// Hand-written draft-23 wire inputs shared with Studio. Decimal strings keep
+// the full unsigned domain exact in both serde_json and JavaScript.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InteropVectors {
+    vi64: Vec<(String, Vec<u8>)>,
+    non_minimal_vi64: Vec<(String, Vec<u8>)>,
+    pub(crate) setup: Vec<u8>,
+    pub(crate) studio_setup: Vec<u8>,
+    pub(crate) setup_max: Vec<u8>,
+    pub(crate) setup_size_trailing: Vec<u8>,
+    pub(crate) truncated_setup: Vec<Vec<u8>>,
+    pub(crate) goaway: Vec<u8>,
+    missing_goaway_timeout: Vec<u8>,
+    pub(crate) subscribe: Vec<u8>,
+    pub(crate) publish: Vec<u8>,
+    pub(crate) fill_update: Vec<u8>,
+    pub(crate) subscribe_ok: Vec<u8>,
+    pub(crate) non_minimal_subscribe_ok: Vec<u8>,
+    pub(crate) request_ok: Vec<u8>,
+    pub(crate) request_error: Vec<u8>,
+    pub(crate) publish_done: Vec<u8>,
+    pub(crate) invalid_subscribe_ok: Vec<u8>,
+    pub(crate) oversized_request: Vec<u8>,
+    pub(crate) truncated_request: Vec<u8>,
+    subgroup_header: Vec<u8>,
+    subgroup_object: Vec<u8>,
+    status_with_properties: Vec<u8>,
+    invalid_subgroups: Vec<Vec<u8>>,
+    fetch_object: Vec<u8>,
+    pub(crate) fetch_header: Vec<u8>,
+    pub(crate) fetch_records: [Vec<u8>; 7],
+    immutable_datagram: Vec<u8>,
+    invalid_datagram_status: Vec<u8>,
+}
+
+pub(crate) static INTEROP: std::sync::LazyLock<InteropVectors> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../studio/tests/fixtures/moqt-23.json")).unwrap()
+});
+
+#[test]
+fn shared_vi64_boundaries_include_all_nine_widths_and_non_minimal_inputs() {
+    for (number, raw) in &INTEROP.vi64 {
+        let mut output = BytesMut::new();
+        ByteWriter::new(&mut output).write_vi64(number.parse().unwrap());
+        assert_eq!(output.as_ref(), raw, "{number}");
+    }
+    for (number, raw) in INTEROP.vi64.iter().chain(&INTEROP.non_minimal_vi64) {
+        let value = number.parse::<u64>().unwrap();
+        for cut in 0..raw.len() {
+            let (prefix, suffix) = raw.split_at(cut);
+            let mut truncated = ByteReader::from_slice(prefix);
+            assert_eq!(truncated.try_read_vi64(), None);
+            assert_eq!(truncated.remaining(), cut);
+            let mut input = ByteReader::new(crate::transport::SplitBytes(prefix, suffix));
+            assert_eq!(input.peek_vi64().unwrap(), (value, raw.len()));
+            assert_eq!(input.read_vi64().unwrap(), value);
+            assert_eq!(input.remaining(), 0);
+        }
+    }
+}
 
 #[test]
 fn field_errors_keep_the_wire_location_and_drop_untrusted_text() {
@@ -587,7 +649,7 @@ fn control_framing_and_goaway_timeout_cite_the_same_draft() {
 
     // A SETUP containing only MAX_CONTROL_MESSAGE_SIZE. The odd key
     // length-delimits the encoded vi64 in the option value.
-    let report = ControlStreamMessage::inspect_slice(&[0xaf, 0, 5, 9, 3, 0xc0, 0xff, 0xff]);
+    let report = ControlStreamMessage::inspect_slice(&INTEROP.setup_max);
     assert!(report.parsed.is_ok());
     let limit = report
         .tree
@@ -867,11 +929,11 @@ fn goaway_always_carries_a_timeout() {
         new_session_uri: String::new(),
         timeout: None,
     });
-    let bytes = [0x10, 2, 0, 0];
-    assert_eq!(msg.encode_to_bytes().unwrap()[..], bytes);
-    assert_eq!(ControlStreamMessage::decode_exact(&bytes[..]).unwrap(), msg);
+    let bytes = INTEROP.goaway.as_slice();
+    assert_eq!(msg.encode_to_bytes().unwrap().as_ref(), bytes);
+    assert_eq!(ControlStreamMessage::decode_exact(bytes).unwrap(), msg);
     assert!(
-        ControlStreamMessage::inspect_slice(&[0x10, 1, 0])
+        ControlStreamMessage::inspect_slice(&INTEROP.missing_goaway_timeout)
             .parsed
             .is_err()
     );
@@ -915,13 +977,13 @@ fn namespace_and_track_elements_are_bounded_opaque_bytes() {
 #[test]
 fn subgroup_first_object_and_vi64_keep_their_wire_boundaries() {
     // First Object | Default Priority | SUBGROUP. Alias 64 fits in one octet.
-    let bytes = [0x70, 0x40, 0x80, 0x80];
-    let report = UniStreamHeader::inspect_slice(&bytes);
+    let bytes = INTEROP.subgroup_header.as_slice();
+    let report = UniStreamHeader::inspect_slice(bytes);
     let header = report.parsed.unwrap();
     assert!(
         matches!(header, UniStreamHeader::Subgroup(h) if h.first_object && h.track_alias == TrackAlias(64) && h.group_id == GroupId(128))
     );
-    assert_eq!(header.encode_to_bytes().unwrap()[..], bytes);
+    assert_eq!(header.encode_to_bytes().unwrap().as_ref(), bytes);
     for cut in 0..bytes.len() {
         let mut buf = BytesMut::from(&bytes[..cut]);
         assert!(UniStreamHeader::try_decode(&mut buf).unwrap().is_none());
@@ -956,8 +1018,8 @@ fn subgroup_and_fetch_share_property_deltas_and_vi64() {
         LocProperty::Timestamp(128),
     ];
     // Both layouts encode keys 8 then 16 as 8 followed by a delta of 8.
-    let subgroup = [0, 5, 8, 64, 8, 0x80, 0x80, 1, b'x'];
-    let record = SubgroupObjectRecord::inspect_slice_with(&subgroup, true)
+    let subgroup = INTEROP.subgroup_object.as_slice();
+    let record = SubgroupObjectRecord::inspect_slice_with(subgroup, true)
         .parsed
         .unwrap();
     assert_eq!(record.properties, properties);
@@ -965,20 +1027,21 @@ fn subgroup_and_fetch_share_property_deltas_and_vi64() {
     record
         .encode_with(&mut ByteWriter::new(&mut buf), true)
         .unwrap();
-    assert_eq!(&buf[..], &subgroup);
-    let fetch = [0x3c, 1, 2, 64, 5, 8, 64, 8, 0x80, 0x80, 1, b'x'];
+    assert_eq!(&buf[..], subgroup);
+    assert_eq!(record.payload.as_ref(), b"x");
+    let fetch = INTEROP.fetch_object.as_slice();
     let mut state = FetchStreamState::new(GroupOrder::Ascending);
-    let record = FetchObjectRecord::inspect_slice_with(&fetch, &state)
+    let record = FetchObjectRecord::inspect_slice_with(fetch, &state)
         .parsed
         .unwrap();
-    assert!(
-        matches!(&record, FetchObjectRecord::Object { properties: actual, .. } if *actual == properties)
-    );
+    assert!(matches!(&record, FetchObjectRecord::Object {
+            group_id: GroupId(1), object_id: ObjectId(2), properties: actual, payload, ..
+        } if *actual == properties && payload.as_ref() == b"x"));
     let mut buf = BytesMut::new();
     state
         .encode(&record, &mut ByteWriter::new(&mut buf))
         .unwrap();
-    assert_eq!(&buf[..], &fetch);
+    assert_eq!(&buf[..], fetch);
 
     let mut raw = vec![16, 0xff];
     raw.extend_from_slice(&u64::MAX.to_be_bytes());
@@ -999,8 +1062,35 @@ fn subgroup_and_fetch_share_property_deltas_and_vi64() {
 }
 
 #[test]
+fn shared_datagram_preserves_immutable_bytes_and_resolves_the_nested_timestamp() {
+    let raw = INTEROP.immutable_datagram.as_slice();
+    let packet = ObjectDatagram::decode_exact(raw).unwrap();
+    assert_eq!(ObjectDatagram::inspect_slice(raw).parsed.unwrap(), packet);
+    assert_eq!(packet.track_alias, TrackAlias(u64::MAX));
+    assert_eq!(packet.group_id, GroupId(1));
+    assert_eq!(packet.object_id, Some(ObjectId(0)));
+    assert_eq!(packet.payload.as_ref(), b"c");
+    let view = LocHeaderView::from_object_properties(&packet.properties).unwrap();
+    assert_eq!(view.timestamp, Some(5));
+    assert_eq!(packet.encode_to_bytes().unwrap().as_ref(), raw);
+}
+
+#[test]
+fn shared_invalid_and_truncated_subgroups_fail_at_the_record_boundary() {
+    for raw in &INTEROP.invalid_subgroups {
+        let plain = SubgroupObjectRecord::decode_with_exact(raw.as_slice(), true).unwrap_err();
+        let report = SubgroupObjectRecord::inspect_slice_with(raw, true);
+        assert_eq!(
+            plain.session_error_code(),
+            report.parsed.unwrap_err().session_error_code(),
+            "{raw:02x?}"
+        );
+    }
+}
+
+#[test]
 fn object_status_errors_point_to_the_field_and_keep_the_session_code() {
-    let report = ObjectDatagram::inspect_slice(&[0x2c, 1, 2, 1]);
+    let report = ObjectDatagram::inspect_slice(&INTEROP.invalid_datagram_status);
     assert_eq!(
         report.parsed.unwrap_err().session_error_code().to_code(),
         0x202
@@ -1028,7 +1118,7 @@ fn object_status_errors_point_to_the_field_and_keep_the_session_code() {
         NodeStatus::Invalid
     );
     // End markers cannot carry properties, even on a stream that supports them.
-    let report = SubgroupObjectRecord::inspect_slice_with(&[0, 2, 16, 1, 0, 3], true);
+    let report = SubgroupObjectRecord::inspect_slice_with(&INTEROP.status_with_properties, true);
     assert_eq!(
         report.parsed.unwrap_err().session_error_code().to_code(),
         0x202

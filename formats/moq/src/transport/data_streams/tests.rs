@@ -146,6 +146,46 @@ fn vectors(order: GroupOrder, entries: &[(&[u8], FetchObjectRecord)]) {
 }
 
 #[test]
+fn shared_fetch_preserves_empty_payloads_prior_subgroups_and_range_boundaries() {
+    use crate::tests::INTEROP;
+
+    let header = UniStreamHeader::Fetch(FetchHeader {
+        request_id: RequestId(128),
+    });
+    assert_eq!(
+        UniStreamHeader::decode_exact(INTEROP.fetch_header.as_slice()).unwrap(),
+        header
+    );
+    assert_eq!(
+        header.encode_to_bytes().unwrap().as_ref(),
+        INTEROP.fetch_header.as_slice()
+    );
+    let [first, empty, unknown, skipped, group_end, next, track_end] = &INTEROP.fetch_records;
+    vectors(
+        GroupOrder::Ascending,
+        &[
+            (
+                first,
+                FetchObjectRecord::Object {
+                    group_id: GroupId(42),
+                    subgroup_id: Some(SubgroupId(2)),
+                    object_id: ObjectId(7),
+                    publisher_priority: PublisherPriority(128),
+                    properties: vec![LocProperty::Timestamp(10)],
+                    payload: Bytes::from_static(b"X"),
+                },
+            ),
+            (empty, object(42, Some(2), 8, 128, b"")),
+            (unknown, gap(FetchRangeKind::Unknown, 42, 10)),
+            (skipped, object(42, Some(3), 13, 128, b"Y")),
+            (group_end, FetchObjectRecord::EndOfGroup),
+            (next, object(43, Some(0), 0, 128, b"Z")),
+            (track_end, FetchObjectRecord::EndOfTrack),
+        ],
+    );
+}
+
+#[test]
 fn ascending_fetch_uses_distinct_delta_biases_and_keeps_the_last_actual_fields() {
     vectors(
         GroupOrder::Ascending,

@@ -11,6 +11,7 @@ use crate::{
     primitives::{
         GroupId, Location, ObjectId, PublisherPriority, RequestId, SubscriberPriority, TrackAlias,
     },
+    tests::INTEROP,
     transport::{
         error_codes::{PublishDoneCode, RequestErrorCode, SessionErrorCode, StreamResetErrorCode},
         kvp::RawKeyValuePair,
@@ -71,7 +72,7 @@ fn check_request(raw: &[u8]) -> RequestStreamMessage {
             message
         );
     }
-    let extended = Bytes::from([raw, &[0x7, 1, 0]].concat());
+    let extended = Bytes::from([raw, INTEROP.request_ok.as_slice()].concat());
     assert_eq!(
         RequestStreamMessage::peek_frame_len(&extended).unwrap(),
         Some(raw.len())
@@ -81,7 +82,7 @@ fn check_request(raw: &[u8]) -> RequestStreamMessage {
     assert_eq!(report.parsed.unwrap(), parsed);
     assert_eq!(parsed, message);
     assert_eq!(suffix, rest);
-    assert_eq!(&rest[..], &[0x7, 1, 0]);
+    assert_eq!(rest.as_ref(), INTEROP.request_ok.as_slice());
     assert!(RequestStreamMessage::decode_exact(extended.clone()).is_err());
     assert!(
         RequestStreamMessage::inspect_slice(&extended)
@@ -104,7 +105,9 @@ fn invalid_request(raw: &[u8], expected: SessionErrorCode) {
 #[test]
 fn setup_options_are_delta_kvps_bounded_by_the_entire_frame() {
     for raw in [
-        &[0xaf, 0, 0][..],
+        INTEROP.setup.as_slice(),
+        INTEROP.studio_setup.as_slice(),
+        INTEROP.setup_max.as_slice(),
         &[0xaf, 0, 3, 7, 1, 0xff],
         &[0xaf, 0, 9, 6, 1, 2, 2, 1, 3, 0xc0, 0xff, 0xff],
         &[0xaf, 0, 11, 1, 2, b'/', b'a', 4, 2, b'a', b'b', 2, 1, b'v'],
@@ -141,6 +144,10 @@ fn setup_options_are_delta_kvps_bounded_by_the_entire_frame() {
         assert_eq!(setup.max_auth_token_cache_size(), 0);
         assert_eq!(setup.max_request_updates(), if raw[2] == 9 { 2 } else { 0 });
         assert_eq!(setup.max_filter_ranges(), if raw[2] == 9 { 1 } else { 0 });
+        if raw == INTEROP.studio_setup {
+            assert_eq!(setup.implementation(), Some("yams-studio-web/0.1.0"));
+            assert!(setup.path().is_none() && setup.authority().is_none());
+        }
         if raw[2] == 3 {
             assert_eq!(setup.implementation(), None);
             assert!(matches!(setup.options.as_slice(), [
@@ -152,6 +159,16 @@ fn setup_options_are_delta_kvps_bounded_by_the_entire_frame() {
             assert_eq!(setup.authority(), Some("ab"));
             assert_eq!(setup.implementation(), Some("v"));
         }
+    }
+    for raw in &INTEROP.truncated_setup {
+        let mut pending = BytesMut::from(raw.as_slice());
+        assert_eq!(
+            ControlStreamMessage::try_decode(&mut pending).unwrap(),
+            None
+        );
+        assert_eq!(pending.as_ref(), raw);
+        assert!(ControlStreamMessage::decode_exact(raw.as_slice()).is_err());
+        assert!(ControlStreamMessage::inspect_slice(raw).parsed.is_err());
     }
     // Unknown options MUST be ignored even when repeated.
     let raw = [0xaf, 0, 4, 2, 1, 0, 2];
@@ -170,7 +187,7 @@ fn setup_options_are_delta_kvps_bounded_by_the_entire_frame() {
             SessionErrorCode::MalformedKeyValue,
         ),
         (
-            &[0xaf, 0, 6, 9, 4, 0xc0, 0xff, 0xff, 0],
+            INTEROP.setup_size_trailing.as_slice(),
             SessionErrorCode::MalformedKeyValue,
         ),
         (&[0xaf, 0, 4, 8, 1, 0, 2], SessionErrorCode::InvalidField),
@@ -445,17 +462,104 @@ fn parameter_widths_and_defaults_follow_their_defining_messages() {
 }
 
 #[test]
+fn studio_requests_keep_priority_octets_distinct_from_vi64_ids_and_nested_filters() {
+    use crate::primitives::{FullTrackName, TrackNamespace};
+    use MessageParameter as P;
+
+    let track = FullTrackName::new(
+        TrackNamespace::new(vec![Bytes::from_static(b"a")]).unwrap(),
+        "b",
+    );
+    let fill = P::FillParameters(vec![P::LocationFilter(LocationFilter::RelativeStart {
+        groups: 1,
+    })]);
+    let RequestStreamMessage::Subscribe(sub) = check_request(&INTEROP.subscribe) else {
+        panic!()
+    };
+    assert_eq!(sub.request_id, RequestId(128));
+    assert_eq!(sub.track, track);
+    assert_eq!(
+        sub.parameters,
+        [
+            P::SubscriberPriority(SubscriberPriority(128)),
+            P::LocationFilter(LocationFilter::NextObject),
+            P::GroupOrder(GroupOrder::Ascending),
+            fill.clone(),
+        ]
+    );
+    let RequestStreamMessage::Publish(publish) = check_request(&INTEROP.publish) else {
+        panic!()
+    };
+    assert_eq!(publish.request_id, RequestId(128));
+    assert_eq!(publish.track, track);
+    assert_eq!(publish.track_alias, TrackAlias(64));
+    assert!(publish.parameters.is_empty() && publish.track_properties.is_empty());
+
+    let RequestStreamMessage::RequestUpdate(update) = check_request(&INTEROP.fill_update) else {
+        panic!()
+    };
+    assert_eq!(update.request_id, RequestId(2));
+    assert_eq!(
+        update.parameters,
+        [P::LocationFilter(LocationFilter::NextObject), fill]
+    );
+    update.validate_for(MSG_SUBSCRIBE).unwrap();
+}
+
+#[test]
+fn shared_frame_lengths_are_consumed_at_their_encoded_width_and_bounded_before_buffering() {
+    let wire = &*INTEROP;
+    let mut stream = BytesMut::from(wire.non_minimal_subscribe_ok.as_slice());
+    stream.extend_from_slice(&wire.request_ok);
+    let response = RequestStreamMessage::try_decode(&mut stream)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stream.as_ref(), wire.request_ok.as_slice());
+    assert_eq!(
+        response.encode_to_bytes().unwrap().as_ref(),
+        wire.subscribe_ok.as_slice()
+    );
+    assert!(matches!(
+        response,
+        RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
+            track_alias: TrackAlias(64),
+            ..
+        })
+    ));
+    invalid_request(
+        &wire.invalid_subscribe_ok,
+        SessionErrorCode::InvalidParameter,
+    );
+    invalid_request(
+        &wire.oversized_request,
+        SessionErrorCode::FieldLengthExceeded,
+    );
+    let mut pending = BytesMut::from(wire.truncated_request.as_slice());
+    assert_eq!(
+        RequestStreamMessage::try_decode(&mut pending).unwrap(),
+        None
+    );
+    assert_eq!(pending.as_ref(), wire.truncated_request.as_slice());
+    assert!(RequestStreamMessage::decode_exact(wire.truncated_request.as_slice()).is_err());
+    assert!(
+        RequestStreamMessage::inspect_slice(&wire.truncated_request)
+            .parsed
+            .is_err()
+    );
+}
+
+#[test]
 fn responses_and_notifications_are_correlated_only_by_stream() {
     for (raw, expected) in [
-        (&[4, 2, 64, 0][..], MSG_SUBSCRIBE_OK),
-        (&[7, 1, 0], MSG_REQUEST_OK),
-        (&[5, 3, 0x10, 0, 0], MSG_REQUEST_ERROR),
+        (INTEROP.subscribe_ok.as_slice(), MSG_SUBSCRIBE_OK),
+        (INTEROP.request_ok.as_slice(), MSG_REQUEST_OK),
+        (INTEROP.request_error.as_slice(), MSG_REQUEST_ERROR),
         (&[8, 4, 1, 1, b'a', 0], MSG_NAMESPACE),
         (&[0x0e, 1, 0], MSG_NAMESPACE_DONE),
         (&[0x0f, 3, 0, 1, b't'], MSG_PUBLISH_SKIPPED),
-        (&[0x0b, 3, 2, 0, 0], MSG_PUBLISH_DONE),
+        (INTEROP.publish_done.as_slice(), MSG_PUBLISH_DONE),
         (&[0x22, 4, 1, 9, 3, 7], MSG_PUBLISH_STATE_NOTIFY),
-        (&[0x10, 2, 0, 0], MSG_GOAWAY),
+        (INTEROP.goaway.as_slice(), MSG_GOAWAY),
     ] {
         let msg = check_request(raw);
         assert_eq!(msg.request_id(), None);
@@ -465,7 +569,7 @@ fn responses_and_notifications_are_correlated_only_by_stream() {
     for kind in [0x18, 0x1e] {
         invalid_request(&[kind, 0], SessionErrorCode::UnexpectedMessage);
     }
-    invalid_request(&[0xaf, 0, 0], SessionErrorCode::UnexpectedMessage);
+    invalid_request(&INTEROP.setup, SessionErrorCode::UnexpectedMessage);
     invalid_request(&[0x0b, 4, 2, 0, 0, 1], SessionErrorCode::MalformedMessage);
 }
 
