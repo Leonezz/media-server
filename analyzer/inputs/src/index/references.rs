@@ -1,6 +1,8 @@
 //! Project codec-owned picture state into stable session IDs in decoding
 //! order. Appended snapshots share completed pictures and fork each track's DPB.
 
+mod timing;
+
 use super::parameters::{ParameterTimeline, VideoParameters};
 use crate::index::parameters::ParameterQuery;
 use crate::{
@@ -19,6 +21,24 @@ use codec_hevc::{
 use imbl::HashMap;
 use std::sync::Arc;
 use yams_diagnostics::Diagnostic;
+
+/// A record-local view. Projected bytes are authoritative for reassembled
+/// NALs. Both prefix SEI and VCL use the same lookup.
+#[derive(Clone, Copy)]
+struct PictureInput<'a> {
+    frame: &'a MediaFrame,
+    units: &'a SnapshotVec<SubUnit>,
+    source: &'a ByteSource,
+    projected: Option<&'a [crate::SourceUnit]>,
+}
+
+impl PictureInput<'_> {
+    fn projection(&self, unit: &SubUnit) -> Option<&crate::SourceUnit> {
+        self.projected?
+            .iter()
+            .find(|entry| entry.unit == Some(unit.id))
+    }
+}
 
 fn hevc_header(source: &ByteSource, unit: &SubUnit) -> Option<HevcNaluHeader> {
     let range = &unit.byte_range;
@@ -149,6 +169,9 @@ impl ReferenceIndex {
                     let Ok(ty) = HevcNaluType::try_from_u8(nal_type) else {
                         continue;
                     };
+                    if !ty.is_vcl() && !matches!(ty, HevcNaluType::EosNut | HevcNaluType::EobNut) {
+                        continue;
+                    }
                     // Enhancement-layer slices and end markers do not advance
                     // the base-layer DPB. Leave malformed headers to the parser.
                     let header = projected
@@ -176,7 +199,13 @@ impl ReferenceIndex {
                 .tracks
                 .entry(track)
                 .or_insert_with(|| Tracker::new(&frame.codec));
-            let result = tracker.push(frame, &slices, source, projected, parameters);
+            let input = PictureInput {
+                frame,
+                source,
+                projected,
+                units,
+            };
+            let result = tracker.push(input, &slices, parameters);
             if result.is_err() {
                 self.tracks.remove(&track);
             }
@@ -258,12 +287,11 @@ impl Tracker {
 
     fn push(
         &mut self,
-        frame: &MediaFrame,
+        input: PictureInput<'_>,
         units: &[&SubUnit],
-        source: &ByteSource,
-        projected: Option<&[crate::SourceUnit]>,
         parameters: Option<&ParameterTimeline>,
     ) -> Result<PictureReferences, ReferenceError> {
+        let PictureInput { frame, source, .. } = input;
         if matches!(self, Self::Hevc(..)) != (frame.codec == crate::codecs::HEVC) {
             *self = Self::new(&frame.codec);
         }
@@ -272,13 +300,13 @@ impl Tracker {
         // discard any partial picture and its tracker before publishing it.
         let mut read_failure = None;
         let data = units.iter().map_while(|unit| {
+            let projection = input.projection(unit);
             let params = parameters.map_or(&VideoParameters::Missing, |timeline| {
-                timeline.at_frame(unit.frame_id, unit.byte_range.start)
+                let before = projection.map_or(unit.byte_range.start, |p| p.before);
+                timeline.at_frame(unit.frame_id, before)
             });
-            let loaded = match projected
-                .and_then(|list| list.iter().find(|entry| entry.unit == Some(unit.id)))
-            {
-                Some(entry) => entry.backing.source_bytes(source),
+            let loaded = match projection {
+                Some(p) => p.backing.source_bytes(source),
                 None => source.slice_bytes(unit.byte_range.clone()),
             };
             match loaded {
@@ -425,6 +453,8 @@ impl Tracker {
                         pps_id: picture.pps_id,
                         decode_start: picture.decode_start.map(FrameId),
                         temporal_id: picture.temporal_id,
+                        output: picture.output,
+                        timing: input.timing(units[0].id, picture.timing, picture.temporal_id),
                         skipped_rasl: picture.skipped_rasl,
                         rps,
                     },

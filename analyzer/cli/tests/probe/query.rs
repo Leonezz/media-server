@@ -484,3 +484,25 @@ fn discovery_distinguishes_an_installed_provider_from_a_decodable_record() {
     assert!(source.contains("not_applicable"));
     assert!(!source.contains("vp9"));
 }
+
+#[test]
+fn hevc_field_timing_preserves_the_prefix_location_and_output_flag() {
+    for (path, parity) in [
+        ("../decode/tests/field-tff.mp4", "top"),
+        ("../decode/tests/field-bff.mp4", "bottom"),
+    ] {
+        let capabilities = report(&["capabilities", path, "--record", "1"]);
+        let record = &capabilities["data"]["record"];
+        assert_eq!(record["pic_output_flag"], true);
+        let timing = &record["picture_timing"];
+        assert_eq!(timing["status"], "signalled");
+        assert_eq!(timing["field_sequence"], true);
+        assert_eq!(timing["source_scan"], "interlaced");
+        assert_eq!(timing["duplicate"], false);
+        assert_eq!(timing["structure"]["kind"], "field");
+        assert_eq!(timing["structure"]["parity"], parity);
+        assert_eq!(timing["structure"]["association"], "unspecified");
+        assert!(timing["unit_id"].is_u64());
+        assert_eq!(timing["unit_bits"], serde_json::json!([32, 39]));
+    }
+}

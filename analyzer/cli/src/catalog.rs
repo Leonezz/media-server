@@ -318,6 +318,39 @@ fn installed_codecs(filter: Option<&str>) -> Vec<Value> {
         .collect()
 }
 
+fn picture_timing(timing: &analyzer_core::PictureTiming) -> Value {
+    use analyzer_core::TimingIndication;
+    use yams_diagnostics::Diagnostic;
+
+    let mut value = json!({"field_sequence":timing.field_sequence});
+    let status = match &timing.indication {
+        TimingIndication::NotSignalled => "not_signalled",
+        TimingIndication::Missing => "missing",
+        TimingIndication::Failed(error) => {
+            value["reason"] = json!(error.diagnostic_or("references.hevc_timing").code());
+            "failed"
+        }
+        TimingIndication::Signalled(signal) => {
+            value["structure"] = json!(signal.structure);
+            value["source_scan"] = json!(signal.scan);
+            value["duplicate"] = json!(signal.duplicate);
+            value["unit_id"] = json!(signal.unit);
+            // Always local to the NAL, including when it spans several packets.
+            value["unit_bits"] = json!([
+                signal.span.start.to_wire_bits(),
+                signal.span.end.to_wire_bits()
+            ]);
+            if timing.structure().is_some() {
+                "signalled"
+            } else {
+                "inconsistent"
+            }
+        }
+    };
+    value["status"] = status.into();
+    value
+}
+
 fn record_capabilities(s: &AnalysisSession, f: &MediaFrame) -> Value {
     let deep = record_status(s, f, Operation::DeepSyntax);
     let mut record = json!({
@@ -347,7 +380,14 @@ fn record_capabilities(s: &AnalysisSession, f: &MediaFrame) -> Value {
     if let Some(owner) = s.presentation().continuation_of(f) {
         record["continuation_of"] = json!(owner);
     }
-    record["has_candidate_lists"] = s.picture_references(f.id).is_some().into();
+    let picture = s.picture_references(f.id);
+    record["has_candidate_lists"] = picture.is_some().into();
+    if let Some(analyzer_core::PictureDetails::ReferenceSet { output, timing, .. }) =
+        picture.map(|p| &p.details)
+    {
+        record["pic_output_flag"] = json!(output);
+        record["picture_timing"] = picture_timing(timing);
+    }
     record
 }
 

@@ -50,6 +50,10 @@ pub struct Picture {
     pub poc: i64,
     /// VUI of the SPS used by this picture's first slice.
     pub video_signal: Option<codec_h26x::VideoSignal>,
+    /// Active SPS syntax for this picture's prefix SEI.
+    pub timing: crate::timing::TimingContext,
+    /// pic_output_flag from the first independent slice, inferred true when absent.
+    pub output: bool,
     pub temporal_id: u8,
     /// Reference status within this temporal sub-layer. A higher temporal
     /// sub-layer can still reference a sub-layer non-reference picture.
@@ -145,6 +149,11 @@ impl PictureTracker {
             .as_ref()
             .filter(|_| first.address == 0)
             .ok_or_else(|| invalid("missing first HEVC slice segment"))?;
+        let output = first
+            .coding
+            .as_ref()
+            .ok_or_else(|| invalid("missing HEVC picture output flag"))?
+            .output;
         let ty = first.nal_type;
         let tid = first.temporal_id;
         let sps = &first.sps;
@@ -300,6 +309,8 @@ impl PictureTracker {
         }
         Ok(Picture {
             video_signal: sps.vui.video_signal,
+            timing: crate::timing::TimingContext::from_sps(sps),
+            output,
             pps_id: first.pps_id,
             decode_start: if ty.is_rasl() {
                 seq.previous_irap
@@ -375,6 +386,30 @@ mod tests {
 
     fn push(t: &mut PictureTracker, id: u32, s: SliceSegment) -> Picture {
         t.push(id, [Ok(s)]).unwrap()
+    }
+
+    #[test]
+    fn a_non_output_picture_still_fills_a_reference_slot_and_all_slices_must_agree() {
+        let mut idr = segment(IdrNLp, 0, &[]);
+        idr.coding.as_mut().unwrap().output = false;
+        let mut tracker = PictureTracker::default();
+        assert!(!push(&mut tracker, 0, idr.clone()).output);
+        let next = push(&mut tracker, 1, segment(TrailR, 1, &[(-1, true)]));
+        assert!(next.output);
+        assert_eq!(next.slices[0].lists[0], [Some(0)]);
+        let mut another = idr.clone();
+        another.address = 1;
+        assert!(
+            PictureTracker::default()
+                .push(0, [Ok(idr.clone()), Ok(another.clone())])
+                .is_ok()
+        );
+        another.coding.as_mut().unwrap().output = true;
+        assert!(
+            PictureTracker::default()
+                .push(0, [Ok(idr), Ok(another)])
+                .is_err()
+        );
     }
 
     #[test]

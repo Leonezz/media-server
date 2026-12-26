@@ -88,6 +88,8 @@ fn verify(
         pps_id,
         decode_start,
         temporal_id,
+        output,
+        timing,
         skipped_rasl,
         rps,
     } = &index.details
@@ -98,6 +100,8 @@ fn verify(
         || picture.pps_id != *pps_id
         || picture.decode_start.map(FrameId) != *decode_start
         || picture.temporal_id != *temporal_id
+        || picture.output != *output
+        || picture.timing.field_sequence() != timing.field_sequence
         || picture.skipped_rasl != *skipped_rasl
         || index.is_reference != picture.is_reference
         || index.slices.len() != picture.slices.len()

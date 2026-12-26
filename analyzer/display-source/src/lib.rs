@@ -158,12 +158,20 @@ impl<'a> Request<'a> {
         let anchor = match frame.codec.id()? {
             codecs::AVC_ID => session.nearest_keyframe_before(target)?,
             codecs::HEVC_ID => {
-                let PictureDetails::ReferenceSet { decode_start, .. } =
-                    session.picture_references(target)?.details
+                let PictureDetails::ReferenceSet {
+                    decode_start,
+                    output: true,
+                    timing,
+                    ..
+                } = &session.picture_references(target)?.details
                 else {
                     return None;
                 };
-                decode_start?
+                // The hardware display contract requires one whole picture per output.
+                if timing.field_sequence {
+                    return None;
+                }
+                (*decode_start)?
             }
             codecs::AV1_ID | codecs::VP9_ID | codecs::PRORES_ID => {
                 // Multiple internal actions are fine, multiple outputs are not.
@@ -321,7 +329,13 @@ impl<'a> Request<'a> {
                         return None;
                     }
                     let picture = session.picture_references(id)?;
-                    let PictureDetails::ReferenceSet { decode_start, .. } = picture.details else {
+                    let PictureDetails::ReferenceSet {
+                        decode_start,
+                        output,
+                        ref timing,
+                        ..
+                    } = picture.details
+                    else {
                         return None;
                     };
                     // A cold CRA skips leading RASLs that require an earlier GOP.
@@ -331,6 +345,8 @@ impl<'a> Request<'a> {
                         continue;
                     }
                     if picture.skipped_rasl()
+                        || !output
+                        || timing.field_sequence
                         || decode_start.is_none()
                         || !references_available(picture, start, id)
                     {

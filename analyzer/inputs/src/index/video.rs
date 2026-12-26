@@ -233,14 +233,20 @@ impl VideoAnalyzer for NalVideo {
         // A container key flag remains visible on the source record. An
         // active reference to an earlier picture rules out a cold restart.
         let id = record.frame.id;
-        if graph.restart(id) == Restart::Candidate
-            && self
-                .lists
-                .references
-                .picture(id)
-                .is_some_and(|picture| picture.slots().flatten().any(|&source| source < id))
-        {
-            graph.set_restart(id, Restart::Dependent);
+        if let Some(picture) = self.lists.references.picture(id) {
+            if picture.skipped_rasl()
+                || matches!(
+                    picture.details,
+                    crate::PictureDetails::ReferenceSet { output: false, .. }
+                )
+            {
+                graph.no_display(id);
+            }
+            if graph.restart(id) == Restart::Candidate
+                && picture.slots().flatten().any(|&source| source < id)
+            {
+                graph.set_restart(id, Restart::Dependent);
+            }
         }
         Ok(recovered)
     }

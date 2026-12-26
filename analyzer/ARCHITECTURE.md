@@ -255,6 +255,13 @@ flowchart TD
   base layer limits preview even if a later picture is self-contained.
   Enhancement-only samples keep their physical records and contribute no
   base-layer presentation.
+  The [picture timing index](inputs/src/index/references/timing.rs) uses the
+  first base-layer slice's active SPS for prefix SEI. Preserve the declared
+  structure, scan type, duplication and seven-bit NAL-local span separately
+  from the sequence's field coding flag. A missing, conflicting or malformed
+  declaration supplies no pairing evidence. Keep each HEVC field's POC, RPS,
+  time and decoded picture hash independent. A suppressed output can still
+  be a reference. Hardware display requires a whole progressive picture.
 - **Packet links.** `MediaFrame.packet_ids` covers fragmentation. In the reverse direction,
   `PacketRecord::all_frame_ids()` yields `frame_id` and `extra_frame_ids` to cover aggregation.
   Use [`frame_spans`](core/src/index.rs) for original byte ranges. A single enclosing range

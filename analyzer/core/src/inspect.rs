@@ -163,6 +163,18 @@ impl ByteBacking {
         }
     }
 
+    /// Length in the projected byte domain, before a possibly chunked
+    /// source range is gathered. An enclosing packet can be much larger.
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::StreamSlice { layer_range, .. } => layer_range.len(),
+            Self::Reassembled { bytes, .. }
+            | Self::Decoded { bytes }
+            | Self::Redacted { bytes }
+            | Self::Transport { bytes, .. } => bytes.len(),
+        }
+    }
+
     pub fn bytes(&self, session: &AnalysisSession) -> AnalyzerResult<Bytes> {
         self.source_bytes(&session.source)
     }
