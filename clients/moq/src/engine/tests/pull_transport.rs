@@ -133,6 +133,10 @@ impl QuicLink {
     }
 
     fn resubscribe_video(&mut self) -> (StreamId, RequestId) {
+        self.resubscribe_video_with_id(RequestId(4))
+    }
+
+    fn resubscribe_video_with_id(&mut self, expected: RequestId) -> (StreamId, RequestId) {
         self.client.select_video_track(self.now, "missing");
         self.client.select_video_track(self.now, "video");
         self.exchange();
@@ -143,7 +147,7 @@ impl QuicLink {
             panic!("expected a second video SUBSCRIBE");
         };
         assert_eq!(req.track.name, "video");
-        assert_eq!(req.request_id, RequestId(4));
+        assert_eq!(req.request_id, expected);
         (bi, req.request_id)
     }
 
@@ -212,6 +216,42 @@ impl QuicLink {
         self.peer.send_stream(request).finish().unwrap();
         assert!(self.send_to_client());
         self.exchange();
+    }
+}
+
+#[tokio::test]
+async fn joining_fetch_uses_the_acknowledged_media_request_on_the_wire() {
+    use crate::engine::JoiningFetch;
+    for start in [
+        JoiningFetch::Relative { start_offset: 1 },
+        JoiningFetch::Absolute {
+            start_group: GroupId(0),
+        },
+    ] {
+        let mut link = QuicLink::with_video_catalog(RequestId(64)).await;
+        let (video, id) = link.video_subscription();
+        link.client.arm_joining_fetch(start);
+        assert!(link.client.joining_fetch_mode(start).is_none());
+        link.accept_video(video, id);
+        let expected = match start {
+            JoiningFetch::Relative { .. } => FetchMode::RelativeJoining {
+                joining_request_id: id,
+                joining_start_offset: 1,
+            },
+            JoiningFetch::Absolute { .. } => FetchMode::AbsoluteJoining {
+                joining_request_id: id,
+                joining_start_group: GroupId(0),
+            },
+        };
+        link.exchange();
+        let stream = link.peer.streams().accept(Dir::Bi).unwrap();
+        let RequestStreamMessage::Fetch(request) =
+            RequestStreamMessage::decode_exact(link.received(stream)).unwrap()
+        else {
+            panic!("expected joining FETCH")
+        };
+        assert_ne!(request.request_id, id);
+        assert_eq!(request.mode, expected);
     }
 }
 
@@ -1230,4 +1270,154 @@ async fn push_and_pull_fetch_remain_in_pending_setup_until_initial_admission() {
         link.exchange();
         assert!(link.client.pending_setup().is_none());
     }
+}
+
+#[tokio::test]
+async fn joining_fetch_splices_overlap_once_even_with_early_live_and_reordered_fin() {
+    use crate::engine::JoiningFetch;
+    for (early_ok, empty) in [(true, false), (false, false), (false, true)] {
+        let mut link = QuicLink::with_video_catalog(RequestId(64)).await;
+        let (video, id) = link.video_subscription();
+        link.client
+            .arm_joining_fetch(JoiningFetch::Relative { start_offset: 1 });
+        link.send_keyframe(2);
+        link.accept_video(video, id);
+        let bi = link.peer.streams().accept(Dir::Bi).unwrap();
+        let RequestStreamMessage::Fetch(fetch) =
+            RequestStreamMessage::decode_exact(link.received(bi)).unwrap()
+        else {
+            panic!("expected joining FETCH")
+        };
+        let request_id = fetch.request_id;
+        let accept = |link: &mut QuicLink| {
+            link.write(
+                bi,
+                RequestStreamMessage::FetchOk(FetchOkMessage {
+                    request_id,
+                    group_order: GroupOrder::Ascending,
+                    end_of_track: false,
+                    end_location: Location {
+                        group: GroupId(2),
+                        object: ObjectId(0),
+                    },
+                    parameters: Vec::new(),
+                })
+                .encode_to_bytes()
+                .unwrap(),
+            );
+            link.peer.send_stream(bi).finish().unwrap();
+            link.exchange();
+        };
+        if early_ok {
+            accept(&mut link);
+        }
+        link.send_keyframe(4);
+        link.send_keyframe(3);
+        let events = link.client.poll_events();
+        assert!(
+            !events.iter().any(
+                |e| matches!(e, MoqClientEngineEvent::Frame(f) if f.frame.is_video_key_frame())
+            ),
+            "{events:?}"
+        );
+        let data = link.peer.streams().open(Dir::Uni).unwrap();
+        link.write(
+            data,
+            UniStreamHeader::Fetch(FetchHeader { request_id })
+                .encode_to_bytes()
+                .unwrap(),
+        );
+        if !empty {
+            for group in 1..=2 {
+                link.write(
+                    data,
+                    FetchObjectRecord {
+                        group_id: GroupId(group),
+                        subgroup_id: SubgroupId(0),
+                        object_id: ObjectId(0),
+                        publisher_priority: Default::default(),
+                        properties: vec![LocProperty::Timestamp(group * 33_000)],
+                        status: ObjectStatus::Normal,
+                        payload: make_synthetic_vp8_keyframe(),
+                    }
+                    .encode_to_bytes()
+                    .unwrap(),
+                );
+            }
+        }
+        link.exchange();
+        let mut events = link.client.poll_events();
+        if early_ok && !empty {
+            assert!(
+                events.iter().any(
+                    |e| matches!(e, MoqClientEngineEvent::Frame(f) if f.frame.is_video_key_frame())
+                ),
+                "FETCH_OK must allow historical delivery before FIN"
+            );
+        } else {
+            assert!(events.is_empty());
+        }
+        link.peer.send_stream(data).finish().unwrap();
+        link.exchange();
+        if !early_ok {
+            assert!(link.client.poll_events().is_empty());
+            accept(&mut link);
+        }
+        link.send_keyframe(2);
+        events.extend(link.client.poll_events());
+        let times: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                MoqClientEngineEvent::Frame(f) if f.frame.is_video_key_frame() => {
+                    Some(f.frame.get_presentation_timestamp_ns())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(times.len(), if empty { 3 } else { 4 }, "{events:?}");
+        assert!(times.windows(2).all(|w| w[0] < w[1]), "{times:?}");
+        assert!(link.client.can_accept_clean_upstream_eof(), "{events:?}");
+    }
+}
+
+#[tokio::test]
+async fn late_join_rejection_cannot_terminate_a_replacement_subscription() {
+    use crate::engine::JoiningFetch;
+    let mut link = QuicLink::with_video_catalog(RequestId(64)).await;
+    let (video, id) = link.video_subscription();
+    link.client
+        .arm_joining_fetch(JoiningFetch::Relative { start_offset: 1 });
+    link.accept_video(video, id);
+    let stream = link.peer.streams().accept(Dir::Bi).unwrap();
+    let RequestStreamMessage::Fetch(fetch) =
+        RequestStreamMessage::decode_exact(link.received(stream)).unwrap()
+    else {
+        panic!("expected joining FETCH")
+    };
+    let _ = link.client.poll_events();
+    let (bi, replacement) = link.resubscribe_video_with_id(RequestId(6));
+    link.accept_video(bi, replacement);
+    link.client.process_moqt_event(
+        link.now,
+        MoqtSessionEvent::RequestRejected {
+            request_id: fetch.request_id,
+            error_code: RequestErrorCode::TrackDoesNotExist,
+            reason_bytes: 0,
+        },
+    );
+    link.send_keyframe(2);
+    let events = link.client.poll_events();
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, MoqClientEngineEvent::RequestRejected { .. })),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(
+            |ev| matches!(ev, MoqClientEngineEvent::Frame(item) if item.frame.is_video_key_frame())
+        ),
+        "{events:?}"
+    );
+    assert!(link.client.can_accept_clean_upstream_eof());
 }

@@ -271,6 +271,32 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_releases_early_packets_only_up_to_the_first_gap() {
+        let now = Instant::now();
+        let mut r = TsbpdReceiver::new(
+            32,
+            Duration::from_secs(1),
+            true,
+            SeqNumber::new(100).unwrap(),
+        );
+        for (seq, payload) in [(100, b"a"), (101, b"b"), (103, b"d")] {
+            r.insert(
+                SeqNumber::new(seq).unwrap(),
+                seq,
+                Bytes::from_static(payload),
+                now,
+            )
+            .unwrap();
+        }
+        assert!(r.poll_deliver(now).is_empty());
+        assert_eq!(
+            r.finish().into_iter().collect::<Vec<_>>(),
+            [Bytes::from_static(b"a"), Bytes::from_static(b"b")]
+        );
+        assert!(r.finish().is_empty());
+    }
+
+    #[test]
     fn tsbpd_dropreq_tombstones_byte_budget_and_ts_wrap_never_livelock() {
         let t0 = Instant::now();
         let mut r = TsbpdReceiver::new(
@@ -770,6 +796,46 @@ mod tests {
         );
         assert_eq!(caller.state(), SrtState::Connected);
         assert_eq!(caller.idle_deadline(), deadline);
+    }
+
+    #[test]
+    fn shutdown_distinguishes_contiguous_eof_from_unrecovered_loss() {
+        let now = Instant::now();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for gap in [false, true] {
+            let (mut sender, mut receiver) = connect_pair(
+                SrtSessionConfig::caller(101, ip, ip),
+                SrtSessionConfig::listener(202, ip, ip),
+                100,
+                now,
+            );
+            for payload in [b"a", b"b", b"c"] {
+                let SrtAction::SendPacket(packet) = sender
+                    .send_payload(Bytes::from_static(payload), now)
+                    .unwrap()
+                    .remove(0)
+                else {
+                    panic!("expected a data packet")
+                };
+                if !gap || payload != b"b" {
+                    receiver.on_packet(packet, now).unwrap();
+                }
+            }
+            let SrtAction::SendPacket(fin) = sender.close(now).remove(0) else {
+                panic!("expected shutdown")
+            };
+            let actions = receiver.on_packet(fin, now).unwrap();
+            assert!(matches!(actions.last(), Some(SrtAction::Closed(None))));
+            let prefix: Vec<_> = actions
+                .into_iter()
+                .filter_map(|a| match a {
+                    SrtAction::DeliverPayload(bytes) => Some(bytes[0]),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(prefix, if gap { &b"a"[..] } else { &b"abc"[..] });
+            assert_eq!(receiver.has_receive_gap(), gap);
+        }
     }
 
     #[test]

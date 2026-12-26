@@ -31,53 +31,70 @@ pub async fn app_run(
     config: AppConfig,
     stop: impl Future<Output = io::Result<()>>,
 ) -> AppResult<Option<SocketAddr>> {
-    config.validate()?;
+    let target = config.validated_target()?;
     tokio::select! {
         biased;
         signal = stop => signal.ctx(AppError::Signal, |error| frame!("stun.signal").with_reason(error.diagnostic())).map(|()| None),
-        result = query(&config) => result.map(Some),
+        result = query(&config, target) => result.map(Some),
     }
 }
 
 const MAX_CA_PEM_BYTES: u64 = 1024 * 1024;
 
-fn parse_target(raw: &str, force_tls: bool) -> (String, bool, Option<String>) {
+const DEFAULT_STUN_PORT: u16 = 3478;
+const DEFAULT_STUNS_PORT: u16 = 5349;
+
+struct Target {
+    host: String,
+    port: u16,
+    tls: bool,
+}
+
+fn parse_target(raw: &str, force_tls: bool) -> AppResult<Target> {
     let trimmed = raw.trim();
-    let (scheme, body) = match trimmed.split_once(':') {
-        Some((s, b)) if s.eq_ignore_ascii_case("stuns") => (Some(true), b),
-        Some((s, b)) if s.eq_ignore_ascii_case("stun") => (Some(false), b),
-        _ => (None, trimmed),
+    let (scheme_tls, body) = match trimmed.split_once(':') {
+        Some((s, b)) if s.eq_ignore_ascii_case("stuns") => (true, b),
+        Some((s, b)) if s.eq_ignore_ascii_case("stun") => (false, b),
+        _ => (false, trimmed),
     };
-    let tls = force_tls || scheme.unwrap_or(false);
-    let authority = body
-        .split_once('?')
-        .map_or(body, |(h, _)| h)
-        .trim_start_matches("//");
-    let host_port = if let Some(rest) = authority.strip_prefix('[') {
-        if let Some((ip, suffix)) = rest.split_once(']') {
-            let port = suffix
-                .strip_prefix(':')
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(if tls { 5349 } else { 3478 });
-            (format!("[{ip}]:{port}"), ip.to_owned())
-        } else {
-            (authority.to_owned(), authority.to_owned())
-        }
-    } else if let Some((h, p)) = authority.rsplit_once(':')
-        && p.parse::<u16>().is_ok()
-    {
-        (format!("{h}:{p}"), h.to_owned())
-    } else if scheme.is_some() {
-        let port = if tls { 5349 } else { 3478 };
-        (format!("{authority}:{port}"), authority.to_owned())
+    let tls = force_tls || scheme_tls;
+    let authority = body.split_once('?').map_or(body, |(host, _)| host);
+    let authority = authority.strip_prefix("//").unwrap_or(authority);
+    let (host, explicit_port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (ip, suffix) = rest.split_once(']').ok_or(AppError::InvalidServer)?;
+        ip.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| AppError::InvalidServer)?;
+        let port = match suffix {
+            "" => None,
+            suffix => Some(suffix.strip_prefix(':').ok_or(AppError::InvalidServer)?),
+        };
+        (ip, port)
     } else {
-        (authority.to_owned(), authority.to_owned())
+        let (host, port) = authority
+            .split_once(':')
+            .map_or((authority, None), |(host, port)| (host, Some(port)));
+        if host.is_empty()
+            || host.contains(['[', ']', '/', '#', '@'])
+            || host.contains(char::is_whitespace)
+        {
+            return Err(AppError::InvalidServer);
+        }
+        (host, port)
     };
-    (
-        host_port.0,
+    let port = match explicit_port {
+        None if tls => DEFAULT_STUNS_PORT,
+        None => DEFAULT_STUN_PORT,
+        Some(value) if value.bytes().all(|b| b.is_ascii_digit()) => value
+            .parse::<std::num::NonZeroU16>()
+            .map_err(|_| AppError::InvalidServer)?
+            .get(),
+        Some(_) => return Err(AppError::InvalidServer),
+    };
+    Ok(Target {
+        host: host.to_owned(),
+        port,
         tls,
-        (!host_port.1.is_empty()).then_some(host_port.1),
-    )
+    })
 }
 
 fn load_ca_roots(path: &Path) -> AppResult<Arc<RootCertStore>> {
@@ -128,19 +145,17 @@ fn build_tls_config(config: &AppConfig) -> AppResult<ClientTlsConfig> {
     }
 }
 
-async fn query(config: &AppConfig) -> AppResult<SocketAddr> {
-    let (target, use_tls, parsed_host) = parse_target(&config.server, config.tls);
-    let addrs = tokio::net::lookup_host(&target)
+async fn query(config: &AppConfig, target: Target) -> AppResult<SocketAddr> {
+    let addrs = tokio::net::lookup_host((target.host.as_str(), target.port))
         .await
         .ctx(AppError::Resolve, |error| {
             frame!("stun.resolve").with_reason(error.diagnostic())
         })?;
-    let tls = if use_tls {
+    let tls = if target.tls {
         let name = config
             .server_name
             .clone()
-            .or(parsed_host)
-            .unwrap_or_default();
+            .unwrap_or_else(|| target.host.clone());
         Some((name, build_tls_config(config)?))
     } else {
         None
@@ -254,6 +269,40 @@ fn mapped_address(response: &Message) -> AppResult<SocketAddr> {
 mod tests {
     use super::*;
     use utils::net::protocol::Protocol;
+
+    #[test]
+    fn defaults_apply_only_when_stun_port_is_omitted() {
+        for bad in [
+            "stun:host:",
+            "stun:host:0",
+            "host:65536",
+            "host:+10",
+            "stuns:[::1]:x",
+            "stun:[::1]:",
+            "[::1]extra",
+            "[::1",
+            "name:abc",
+            "::1",
+            "stun::3478",
+        ] {
+            assert!(
+                matches!(parse_target(bad, false), Err(AppError::InvalidServer)),
+                "{bad}"
+            );
+        }
+        for (raw, host, port, tls) in [
+            ("stun:host", "host", 3478, false),
+            ("stuns://[::1]?transport=tcp", "::1", 5349, true),
+            ("[::1]:3479", "::1", 3479, false),
+            ("localhost:3478", "localhost", 3478, false),
+        ] {
+            let parsed = parse_target(raw, false).unwrap();
+            assert_eq!(
+                (parsed.host.as_str(), parsed.port, parsed.tls),
+                (host, port, tls)
+            );
+        }
+    }
 
     fn config() -> AppConfig {
         AppConfig {

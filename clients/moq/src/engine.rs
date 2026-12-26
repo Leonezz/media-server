@@ -90,6 +90,14 @@ pub enum MoqSessionMode {
     },
 }
 
+/// Initial history requested alongside a live subscription. The request ID
+/// is bound only after the server acknowledges the selected media track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoiningFetch {
+    Relative { start_offset: u64 },
+    Absolute { start_group: GroupId },
+}
+
 /// Raw object record retrieved via MOQT `FETCH`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedMoqObject {
@@ -199,6 +207,7 @@ pub struct MoqClientEngine<T: WireTap = NoopTap> {
     ingest: MoqIngestEngine,
     catalog: CatalogSelection,
     fetches: Fetches,
+    joining_fetch: Option<JoiningFetch>,
     publisher: Publisher,
 
     tap: T,
@@ -273,6 +282,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             ingest: MoqIngestEngine::new(),
             catalog,
             fetches,
+            joining_fetch: None,
             publisher: Publisher::new(),
             tap,
             tap_seq: TapSequencer::new(),
@@ -339,6 +349,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             && self.ingest.catalog().is_some()
             && !self.catalog.has_missing_selection()
             && !self.catalog.interrupted()
+            && self.joining_fetch.is_none()
             && !self.fetches.pending()
             && self
                 .driver
@@ -732,6 +743,28 @@ impl<T: WireTap> MoqClientEngine<T> {
                 if !self.catalog.accepts_object(name, request_id, track_alias) {
                     return;
                 }
+                let location = Location {
+                    group: group_id,
+                    object: object_id,
+                };
+                if self.catalog.covered_by_fetch(name, location) {
+                    return;
+                }
+                if let Some(fetch) = self.fetches.joining_for(request_id) {
+                    let live = fetch::LiveObject {
+                        location,
+                        subgroup_id,
+                        status,
+                        properties,
+                        payload,
+                        from_datagram,
+                    };
+                    if let Err(reason) = self.fetches.hold_live(fetch, live) {
+                        self.cancel_all_fetches();
+                        self.fail_protocol(reason);
+                    }
+                    return;
+                }
                 self.on_inbound_object(
                     now,
                     name,
@@ -772,8 +805,12 @@ impl<T: WireTap> MoqClientEngine<T> {
             MoqtSessionEvent::FetchStreamFinished { request_id } => {
                 self.finish_fetch(now, request_id);
             }
-            MoqtSessionEvent::FetchAccepted { request_id, .. } => {
-                self.accept_fetch(now, request_id);
+            MoqtSessionEvent::FetchAccepted {
+                request_id,
+                group_order,
+                ..
+            } => {
+                self.accept_fetch(now, request_id, group_order);
             }
             MoqtSessionEvent::SubscriberRequestedNewGroup { .. } => {
                 self.pending_events
@@ -787,8 +824,15 @@ impl<T: WireTap> MoqClientEngine<T> {
                 error_code,
                 ..
             } => {
-                self.fetches.remove(request_id);
-                self.catalog.rejected(request_id);
+                let fetched = self.fetches.remove(request_id);
+                let subscribed = self.catalog.rejected(request_id);
+                if matches!(self.mode, MoqSessionMode::PullSubscribe { .. })
+                    && !fetched
+                    && !subscribed
+                {
+                    // The subscription and its join were retired earlier in this batch.
+                    return;
+                }
                 self.protocol_failure.get_or_insert("request rejected");
                 self.pending_events
                     .push(MoqClientEngineEvent::RequestRejected {
@@ -812,6 +856,9 @@ impl<T: WireTap> MoqClientEngine<T> {
                     self.pending_events
                         .push(MoqClientEngineEvent::VideoTrack { active: true });
                 }
+                // The transport replays previously unknown aliases in this very
+                // batch. Arm the splice before any of those objects can arrive.
+                self.start_joining_fetch(now);
             }
             MoqtSessionEvent::PublishNamespaceRequested { .. }
             | MoqtSessionEvent::PublishRequested { .. } => {}
@@ -877,7 +924,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         properties: Vec<LocProperty>,
         payload: Bytes,
         from_datagram: bool,
-    ) {
+    ) -> bool {
         let is_catalog = name == FullTrackName::CATALOG_TRACK_NAME;
         let unit_id = if T::ENABLED {
             if is_catalog && !payload.is_empty() {
@@ -912,8 +959,9 @@ impl<T: WireTap> MoqClientEngine<T> {
         };
 
         if status != ObjectStatus::Normal {
-            return;
+            return false;
         }
+        let mut emitted = false;
         let bytes = payload.len();
         let wrap = if is_catalog {
             ObjectFailure::Catalog
@@ -956,6 +1004,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                     }
                     self.catalog
                         .observe_media(name, track_alias, group_id, &item.frame);
+                    emitted = true;
                     self.emit_pull_frame(now, item.frame, unit_id);
                 }
                 if is_catalog {
@@ -964,6 +1013,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             }
             Err(error) => self.reject_object(error, name, group_id),
         }
+        emitted
     }
 
     fn emit_sequenced_frame_item(

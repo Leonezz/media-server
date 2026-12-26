@@ -225,6 +225,19 @@ impl SrtSessionEngine {
         self.state
     }
 
+    /// Switch the established stream to its read-idle budget without
+    /// extending the last packet's receive timestamp.
+    pub fn set_idle_timeout(&mut self, timeout: Duration) {
+        self.cfg.idle_timeout = timeout;
+    }
+
+    /// At peer shutdown every contiguous payload has already been released.
+    /// Any remaining packet is separated from that prefix by a receive gap.
+    pub fn has_receive_gap(&self) -> bool {
+        self.recv_buf.has_missing()
+            || (self.state == SrtState::Closed && self.recv_buf.buffered_packets() != 0)
+    }
+
     pub fn local_socket_id(&self) -> u32 {
         self.cfg.local_socket_id
     }
@@ -816,7 +829,13 @@ impl SrtSessionEngine {
             SrtControlCif::Shutdown => {
                 self.last_recv_at = now;
                 self.state = SrtState::Closed;
-                Ok(vec![SrtAction::Closed(None)])
+                Ok(self
+                    .recv_buf
+                    .finish()
+                    .into_iter()
+                    .map(SrtAction::DeliverPayload)
+                    .chain(std::iter::once(SrtAction::Closed(None)))
+                    .collect())
             }
             SrtControlCif::KmReq(km) => {
                 self.last_recv_at = now;

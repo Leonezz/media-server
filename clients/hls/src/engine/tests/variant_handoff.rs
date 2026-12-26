@@ -1598,3 +1598,55 @@ fn discontinuity_waits_for_the_other_live_snapshot_even_after_an_unchanged_reloa
         }
     }
 }
+
+#[test]
+fn subtitle_group_changes_only_on_committed_variant_and_can_restart_at_zero() {
+    let master = Url::parse("https://example.org/master.m3u8").unwrap();
+    let body = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s1",NAME="English",LANGUAGE="en",URI="text.m3u8?rendition=one"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s2",NAME="English",LANGUAGE="en",URI="text.m3u8?rendition=two"
+#EXT-X-STREAM-INF:BANDWIDTH=500,SUBTITLES="s1"
+layers/low/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=700,SUBTITLES="s2"
+layers/high/index.m3u8
+"#;
+    let mut engine = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    )
+    .with_pull_subtitles(true);
+    engine
+        .schedule_playlist_for(Primary, &master, body)
+        .unwrap();
+    let HlsAction::FetchPlaylist { url, .. } = engine.next_action() else {
+        panic!("low")
+    };
+    engine
+        .schedule_playlist_for(Primary, &url, &playlist(VOD))
+        .unwrap();
+    let old = engine.take_pending_subtitle_playlist().unwrap();
+    assert_eq!(old.query(), Some("rendition=one"));
+    let subtitles = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n0.vtt\n#EXT-X-ENDLIST\n";
+    engine.schedule_subtitle_playlist(&old, subtitles).unwrap();
+    assert_eq!(engine.take_pending_subtitle_segment().unwrap().0, 0);
+    engine.note_subtitle_segment_fetched(0);
+
+    assert!(engine.set_preferred_layer(Some("high".into())));
+    assert!(engine.take_pending_subtitle_playlist().is_none());
+    assert!(engine.set_preferred_layer(Some("low".into())));
+    engine.schedule_subtitle_playlist(&old, subtitles).unwrap();
+    assert!(engine.take_pending_subtitle_segment().is_none());
+
+    assert!(engine.set_preferred_layer(Some("high".into())));
+    let HlsAction::FetchPlaylist { url, .. } = engine.next_action() else {
+        panic!("candidate")
+    };
+    engine
+        .schedule_playlist_for(Primary, &url, &playlist(VOD))
+        .unwrap();
+    let new = engine.take_pending_subtitle_playlist().unwrap();
+    assert_eq!(new.query(), Some("rendition=two"));
+    engine.schedule_subtitle_playlist(&new, subtitles).unwrap();
+    assert_eq!(engine.take_pending_subtitle_segment().unwrap().0, 0);
+}

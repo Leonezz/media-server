@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -12,7 +12,7 @@ use moq_formats::{
     codec_id::WebCodecsCodec,
     msf::{MsfCatalog, MsfTrack, MsfTrackRole},
     primitives::{
-        FullTrackName, GroupId, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
+        FullTrackName, GroupId, Location, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
     },
     transport::params::{GroupOrder, MessageParameter, SubscriptionFilter},
 };
@@ -30,6 +30,7 @@ struct SelectedTrack {
     response_by: Option<Instant>,
     order: GroupOrder,
     boundary: Option<GroupId>,
+    spliced: BTreeSet<Location>,
     interrupted: bool,
 }
 
@@ -95,12 +96,15 @@ impl CatalogSelection {
             .min()
     }
 
-    pub(super) fn rejected(&mut self, id: RequestId) {
+    pub(super) fn rejected(&mut self, id: RequestId) -> bool {
         if self.request_id == Some(id) {
             self.request_id = None;
             self.catalog_response_by = None;
+            return true;
         }
+        let before = self.subscriptions.len();
         self.subscriptions.retain(|_, track| track.id != id);
+        before != self.subscriptions.len()
     }
 
     pub(super) fn video_requests(&self) -> impl Iterator<Item = RequestId> + '_ {
@@ -136,6 +140,35 @@ impl CatalogSelection {
         self.subscriptions
             .get(name)
             .is_some_and(|track| track.id == id && track.alias == Some(alias))
+    }
+
+    pub(super) fn accepted_parent(&self, id: RequestId) -> Option<(String, TrackAlias)> {
+        let (name, track) = self
+            .subscriptions
+            .iter()
+            .find(|(_, track)| track.id == id)?;
+        Some((name.clone(), track.alias?))
+    }
+
+    pub(super) fn mark_fetched(&mut self, name: &str, location: Location) {
+        if let Some(track) = self.subscriptions.get_mut(name) {
+            // Remember actual deliveries, including holes in sparse FETCH
+            // responses. An advertised range cannot stand in for received data.
+            track.spliced.insert(location);
+            if track.spliced.len() > super::MAX_PENDING_ACCEPT_EVENTS {
+                if track.order == GroupOrder::Descending {
+                    track.spliced.pop_last();
+                } else {
+                    track.spliced.pop_first();
+                }
+            }
+        }
+    }
+
+    pub(super) fn covered_by_fetch(&self, name: &str, location: Location) -> bool {
+        self.subscriptions
+            .get(name)
+            .is_some_and(|s| s.spliced.contains(&location))
     }
 
     /// The engine has already checked the active subscription or FETCH.
@@ -259,6 +292,7 @@ impl CatalogSelection {
                     response_by: Some(response_by),
                     order: group_order,
                     boundary: None,
+                    spliced: BTreeSet::new(),
                     interrupted: false,
                 },
             );
@@ -352,6 +386,35 @@ impl CatalogSelection {
 }
 
 impl<T: WireTap> MoqClientEngine<T> {
+    /// Join the selected video subscription, or the first audio subscription
+    /// for an audio-only catalog. Never use a catalog or retired request ID.
+    pub(crate) fn joining_fetch_mode(
+        &self,
+        start: super::JoiningFetch,
+    ) -> Option<moq_formats::transport::messages::FetchMode> {
+        use moq_formats::transport::messages::FetchMode;
+        if self.catalog.has_missing_selection() {
+            return None;
+        }
+        let track = self
+            .catalog
+            .subscriptions
+            .values()
+            .min_by_key(|track| (!track.video, track.id.0))?;
+        track.alias?;
+        let joining_request_id = track.id;
+        Some(match start {
+            super::JoiningFetch::Relative { start_offset } => FetchMode::RelativeJoining {
+                joining_request_id,
+                joining_start_offset: start_offset,
+            },
+            super::JoiningFetch::Absolute { start_group } => FetchMode::AbsoluteJoining {
+                joining_request_id,
+                joining_start_group: start_group,
+            },
+        })
+    }
+
     pub(super) fn subscribe_catalog(&mut self, now: Instant) -> MoqProtoResult<()> {
         let response_by =
             now.checked_add(self.catalog.response_timeout)
@@ -440,6 +503,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         for frame in self.catalog.config_changes(&self.mode, cat, &self.ingest) {
             self.emit_pull_frame(now, frame, unit_id);
         }
+        self.cancel_retired_joins();
     }
 }
 

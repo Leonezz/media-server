@@ -23,9 +23,9 @@ pub fn spawn_flv_file_sink(
     mode: FlvOutputMode,
     cancel: CancellationToken,
 ) -> MediaSinkHandle {
-    spawn_recording(path, cancel, move |writer, mut rx, stop| {
+    spawn_recording(path, cancel, move |stage, mut rx, stop| {
         write_flv(
-            writer,
+            stage.writer()?,
             std::iter::from_fn(|| rx.blocking_recv()),
             mode,
             &stop,

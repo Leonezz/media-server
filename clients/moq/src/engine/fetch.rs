@@ -7,8 +7,8 @@ use client_utils::tap::{TapDir, TapEvent, TapSignalingEvent, TapTransportKind, W
 use moq_formats::{
     loc::LocProperty,
     primitives::{
-        FullTrackName, GroupId, ObjectId, PublisherPriority, RequestId, SubgroupId,
-        SubscriberPriority,
+        FullTrackName, GroupId, Location, ObjectId, PublisherPriority, RequestId, SubgroupId,
+        SubscriberPriority, TrackAlias,
     },
     transport::{
         data_streams::ObjectStatus, kvp::RawParamValue, messages::FetchMode, params::GroupOrder,
@@ -23,10 +23,29 @@ use super::{
     ObjectFailure, encode_loc_header_bytes,
 };
 
+pub(super) struct LiveObject {
+    pub(super) location: Location,
+    pub(super) subgroup_id: SubgroupId,
+    pub(super) status: ObjectStatus,
+    pub(super) properties: Vec<LocProperty>,
+    pub(super) payload: Bytes,
+    pub(super) from_datagram: bool,
+}
+
+struct Joining {
+    subscription: RequestId,
+    alias: TrackAlias,
+    order: GroupOrder,
+    live: Vec<LiveObject>,
+    live_bytes: usize,
+}
+
 /// FETCH_OK, data FIN and the catalog can race on different streams.
 /// Only the application owns delivery. Hold early objects here, independently
 /// for each request, until both authorization and decoding context are ready.
 struct FetchRequest {
+    track_name: String,
+    joining: Option<Joining>,
     response_by: Option<Instant>,
     complete_by: Option<Instant>,
     needs_catalog: bool,
@@ -67,17 +86,61 @@ impl Fetches {
             .min()
     }
 
-    pub(super) fn remove(&mut self, id: RequestId) {
-        self.requests.remove(&id);
+    pub(super) fn remove(&mut self, id: RequestId) -> bool {
+        self.requests.remove(&id).is_some()
     }
 
     pub(super) fn drain_ids(&mut self) -> Vec<RequestId> {
         self.requests.drain().map(|(id, _)| id).collect()
     }
 
+    pub(super) fn joining_for(&self, subscription: RequestId) -> Option<RequestId> {
+        self.requests.iter().find_map(|(&id, req)| {
+            req.joining
+                .as_ref()
+                .filter(|j| j.subscription == subscription)
+                .map(|_| id)
+        })
+    }
+
+    pub(super) fn hold_live(
+        &mut self,
+        id: RequestId,
+        object: LiveObject,
+    ) -> Result<(), &'static str> {
+        let (request, bytes) = self.reserve(
+            id,
+            object.payload.len().saturating_add(size_of::<LiveObject>()),
+            &object.properties,
+        )?;
+        let join = request.joining.as_mut().ok_or("missing joining FETCH")?;
+        join.live_bytes += bytes;
+        join.live.push(object);
+        Ok(())
+    }
+
     fn buffer(&mut self, id: RequestId, object: FetchedMoqObject) -> Result<(), &'static str> {
-        let mut size = object.payload.len().saturating_add(object.track_name.len());
-        for property in &object.properties {
+        let size = object
+            .payload
+            .len()
+            .saturating_add(object.track_name.len())
+            .saturating_add(size_of::<FetchedMoqObject>());
+        self.reserve(id, size, &object.properties)?
+            .0
+            .early
+            .push(object);
+        Ok(())
+    }
+
+    // One budget for both sides of every splice, including objects that
+    // arrived before FETCH_OK or before the historical stream's FIN.
+    fn reserve(
+        &mut self,
+        id: RequestId,
+        mut size: usize,
+        properties: &[LocProperty],
+    ) -> Result<(&mut FetchRequest, usize), &'static str> {
+        for property in properties {
             size = size.saturating_add(size_of::<LocProperty>());
             if let RawParamValue::Bytes(bytes) = property
                 .to_raw()
@@ -91,19 +154,52 @@ impl Fetches {
         let mut objects = 1;
         for request in self.requests.values() {
             total = total.saturating_add(request.bytes);
-            objects += request.early.len();
+            objects += request.early.len() + request.joining.as_ref().map_or(0, |j| j.live.len());
         }
         if total > super::MAX_PENDING_ACCEPT_BYTES || objects > super::MAX_PENDING_ACCEPT_EVENTS {
             return Err("unconfirmed FETCH payload limit exceeded");
         }
         let request = self.requests.get_mut(&id).ok_or("unknown FETCH request")?;
         request.bytes += size;
-        request.early.push(object);
-        Ok(())
+        Ok((request, size))
     }
 }
 
 impl<T: WireTap> MoqClientEngine<T> {
+    pub(crate) fn arm_joining_fetch(&mut self, start: super::JoiningFetch) {
+        if matches!(self.mode, MoqSessionMode::PullSubscribe { .. }) {
+            self.joining_fetch = Some(start);
+        }
+    }
+
+    pub(super) fn start_joining_fetch(&mut self, now: Instant) {
+        if let MoqSessionMode::PullSubscribe { group_order, .. } = self.mode
+            && let Some(start) = self.joining_fetch
+            && let Some(mode) = self.joining_fetch_mode(start)
+        {
+            self.joining_fetch = None;
+            if let Err(error) = self.queue_fetch(now, mode, group_order, false) {
+                self.fail_protocol_error(error);
+            }
+        }
+    }
+
+    pub(super) fn cancel_retired_joins(&mut self) {
+        self.fetches.requests.retain(|&id, request| {
+            if let Some(join) = &request.joining
+                && !self
+                    .catalog
+                    .accepts_object(&request.track_name, join.subscription, join.alias)
+            {
+                if let Some(moqt) = self.driver.moqt_mut() {
+                    moqt.cancel_request(id);
+                }
+                return false;
+            }
+            true
+        });
+    }
+
     pub(super) fn start_fetch(&mut self, now: Instant) -> MoqProtoResult<()> {
         let MoqSessionMode::PullFetch {
             track_name,
@@ -146,6 +242,42 @@ impl<T: WireTap> MoqClientEngine<T> {
                 "too many outstanding FETCH requests",
             ));
         }
+        let (track_name, joining) =
+            match &mode {
+                FetchMode::Standalone { track, .. } => (
+                    track
+                        .name_str()
+                        .ok_or(MoqProtoError::Protocol("non-text track on MSF FETCH"))?
+                        .to_owned(),
+                    None,
+                ),
+                FetchMode::RelativeJoining {
+                    joining_request_id, ..
+                }
+                | FetchMode::AbsoluteJoining {
+                    joining_request_id, ..
+                } => {
+                    let subscription = *joining_request_id;
+                    let (name, alias) = self.catalog.accepted_parent(subscription).ok_or(
+                        MoqProtoError::Protocol("joining FETCH requires an accepted subscription"),
+                    )?;
+                    if self.fetches.joining_for(subscription).is_some() {
+                        return Err(MoqProtoError::Protocol(
+                            "joining FETCH already pending on this subscription",
+                        ));
+                    }
+                    (
+                        name,
+                        Some(Joining {
+                            subscription,
+                            alias,
+                            order,
+                            live: Vec::new(),
+                            live_bytes: 0,
+                        }),
+                    )
+                }
+            };
         let response_by = now
             .checked_add(self.fetches.response_timeout)
             .ok_or(MoqProtoError::Protocol("FETCH response timeout overflow"))?;
@@ -158,6 +290,8 @@ impl<T: WireTap> MoqClientEngine<T> {
         self.fetches.requests.insert(
             id,
             FetchRequest {
+                track_name,
+                joining,
                 response_by: Some(response_by),
                 complete_by: None,
                 needs_catalog,
@@ -215,19 +349,17 @@ impl<T: WireTap> MoqClientEngine<T> {
         properties: Vec<LocProperty>,
         payload: Bytes,
     ) {
-        let track_name = match track {
-            Some(track) => {
-                let Some(name) = track.name_str() else {
-                    self.fail_protocol("non-text track on MSF FETCH");
-                    return;
-                };
-                name.to_owned()
-            }
-            None => match &self.mode {
-                MoqSessionMode::PullFetch { track_name, .. } => track_name.clone(),
-                _ => FullTrackName::VIDEO_TRACK_NAME.to_owned(),
-            },
+        let Some(request) = self.fetches.requests.get(&request_id) else {
+            return;
         };
+        if let Some(track) = track
+            && (track.namespace != self.namespace || track.name_str() != Some(&request.track_name))
+        {
+            self.cancel_all_fetches();
+            self.fail_protocol("FETCH data disagrees with the requested track");
+            return;
+        }
+        let track_name = request.track_name.clone();
 
         let fetched = FetchedMoqObject {
             track_name,
@@ -264,10 +396,13 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
     }
 
-    pub(super) fn accept_fetch(&mut self, now: Instant, request_id: RequestId) {
+    pub(super) fn accept_fetch(&mut self, now: Instant, request_id: RequestId, order: GroupOrder) {
         let timeout = self.fetches.response_timeout;
         if let Some(request) = self.fetches.requests.get_mut(&request_id) {
             request.response_by = None;
+            if let Some(join) = &mut request.joining {
+                join.order = order;
+            }
             let Some(complete_by) = now.checked_add(timeout) else {
                 self.cancel_all_fetches();
                 self.fail_protocol("FETCH stream timeout overflow");
@@ -314,12 +449,56 @@ impl<T: WireTap> MoqClientEngine<T> {
             return;
         }
         let finished = request.finished;
-        request.bytes = 0;
+        request.bytes = request.joining.as_ref().map_or(0, |join| join.live_bytes);
+        // The historical stream is already ordered. Release its accepted
+        // prefix immediately, leaving only live objects waiting for FIN.
         for object in std::mem::take(&mut request.early) {
             self.decode_fetched_object(now, id, object);
         }
         if finished {
-            self.fetches.requests.remove(&id);
+            let Some(request) = self.fetches.requests.remove(&id) else {
+                return;
+            };
+            if let Some(mut join) = request.joining {
+                let name = &request.track_name;
+                if !self
+                    .catalog
+                    .accepts_object(name, join.subscription, join.alias)
+                {
+                    return;
+                }
+                // Subgroup streams can overtake each other. Group order never
+                // reverses the object order within a single group.
+                join.live.sort_by_key(|object| {
+                    let group = object.location.group.0;
+                    (
+                        if join.order == GroupOrder::Descending {
+                            !group
+                        } else {
+                            group
+                        },
+                        object.location.object,
+                    )
+                });
+                for live in join.live {
+                    if !self.catalog.covered_by_fetch(name, live.location)
+                        && self.on_inbound_object(
+                            now,
+                            name,
+                            join.alias,
+                            live.location.group,
+                            live.subgroup_id,
+                            live.location.object,
+                            live.status,
+                            live.properties,
+                            live.payload,
+                            live.from_datagram,
+                        )
+                    {
+                        self.catalog.mark_fetched(name, live.location);
+                    }
+                }
+            }
             if let Some(batch) = self.fetches.batch.take() {
                 if let Some(moqt) = self.driver.moqt_mut() {
                     self.catalog.cancel(moqt);
@@ -337,6 +516,19 @@ impl<T: WireTap> MoqClientEngine<T> {
         fetched: FetchedMoqObject,
     ) {
         let standalone = self.fetches.batch.is_some();
+        let parent = self
+            .fetches
+            .requests
+            .get(&request_id)
+            .and_then(|r| r.joining.as_ref())
+            .map(|join| join.alias);
+        let location = Location {
+            group: fetched.group_id,
+            object: fetched.object_id,
+        };
+        if parent.is_some() && self.catalog.covered_by_fetch(&fetched.track_name, location) {
+            return;
+        }
         let unit_id = if T::ENABLED {
             if standalone
                 && fetched.track_name == FullTrackName::CATALOG_TRACK_NAME
@@ -408,6 +600,15 @@ impl<T: WireTap> MoqClientEngine<T> {
         match result {
             Ok(frames) => {
                 for frame in frames {
+                    if let Some(alias) = parent {
+                        self.catalog.observe_media(
+                            &fetched.track_name,
+                            alias,
+                            fetched.group_id,
+                            &frame.frame,
+                        );
+                        self.catalog.mark_fetched(&fetched.track_name, location);
+                    }
                     self.emit_pull_frame(now, frame.frame, unit_id);
                 }
             }

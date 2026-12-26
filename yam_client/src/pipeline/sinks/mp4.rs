@@ -102,8 +102,8 @@ fn finish(
 }
 
 pub fn spawn_mp4_file_sink(path: PathBuf, cancel: CancellationToken) -> MediaSinkHandle {
-    spawn_recording(path, cancel, move |writer, rx, stop| {
-        let mut muxer = Mp4Muxer::new(writer);
+    spawn_recording(path, cancel, move |stage, rx, stop| {
+        let mut muxer = Mp4Muxer::new(stage.writer()?);
         let frames = write_frames(rx, |frame| muxer.write_frame(frame))?;
         finish("mp4-file", frames, &stop, || muxer.finish())
     })
@@ -122,8 +122,8 @@ fn write_fmp4(
 
 pub fn spawn_fmp4_sink(path: PathBuf, cancel: CancellationToken) -> MediaSinkHandle {
     if path != Path::new("-") {
-        return spawn_recording(path, cancel, move |writer, rx, stop| {
-            write_fmp4(writer, rx, &stop, "fmp4-file")
+        return spawn_recording(path, cancel, move |stage, rx, stop| {
+            write_fmp4(stage.writer()?, rx, &stop, "fmp4-file")
         });
     }
     let (tx, rx) = mpsc::channel(128);

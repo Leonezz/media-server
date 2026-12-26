@@ -877,3 +877,44 @@ fn dash_subtitle_scope_period_reset_and_segment_base_static_interleave() {
         .unwrap();
     assert!(e.subtitle.is_none());
 }
+
+#[test]
+fn subtitle_reload_keeps_long_dvr_prefix_and_resets_on_rendition_change() {
+    let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_pull_subtitles(true);
+    let url = Url::parse("https://example.org/subtitles.mpd").unwrap();
+    let mpd = r#"<MPD type="static" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" mediaPresentationDuration="PT1025S">
+        <Period id="p0" start="PT0S">
+            <AdaptationSet id="1" contentType="video" mimeType="video/mp4">
+                <Representation id="v" bandwidth="500000">
+                    <SegmentTemplate timescale="1" duration="1025" initialization="init.mp4" media="v_$Number$.m4s"/>
+                </Representation>
+            </AdaptationSet>
+            <AdaptationSet id="2" contentType="text" mimeType="application/mp4" codecs="wvtt">
+                <Representation id="sub" bandwidth="4000">
+                    <SegmentTemplate timescale="1" duration="1" startNumber="1" initialization="sub.mp4" media="s_$Number$.m4s"/>
+                </Representation>
+            </AdaptationSet>
+        </Period>
+    </MPD>"#;
+    engine.schedule_manifest_at(&url, mpd, 0).unwrap();
+    engine.schedule_manifest_at(&url, mpd, 0).unwrap();
+    let (init, _, init_url) = engine.take_pending_subtitle_fetch().unwrap();
+    assert!(init);
+    engine.note_subtitle_init_fetched(&init_url);
+    for expected in 1..=1025 {
+        let (init, number, _) = engine.take_pending_subtitle_fetch().unwrap();
+        assert!(!init);
+        assert_eq!(number, expected);
+        engine.note_subtitle_segment_fetched(number);
+    }
+    for _ in 0..2 {
+        engine.schedule_manifest_at(&url, mpd, 0).unwrap();
+        assert!(engine.take_pending_subtitle_fetch().is_none());
+    }
+    engine
+        .schedule_manifest_at(&url, &mpd.replace("id=\"sub\"", "id=\"other\""), 0)
+        .unwrap();
+    assert!(engine.take_pending_subtitle_fetch().unwrap().0);
+    assert_eq!(engine.take_pending_subtitle_fetch().unwrap().1, 1);
+}
