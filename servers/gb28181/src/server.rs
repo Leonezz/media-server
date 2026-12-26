@@ -358,6 +358,14 @@ pub struct PreparedGb28181Server {
     runtime: SipRuntime,
 }
 
+#[derive(Default)]
+struct SipFailures {
+    handle: FailureCount,
+    catalog_query: FailureCount,
+    catalog_limit: FailureCount,
+    auto_invite: FailureCount,
+}
+
 struct SipRuntime {
     cfg: Gb28181ServerConfig,
     center: StreamCenterHandle,
@@ -449,7 +457,8 @@ impl SipRuntime {
         let mut catalog_waiters: CatalogWaiterMap = HashMap::new();
         let mut next_generation = 1u64;
         let mut udp_parse_failures = FailureCount::default();
-        let mut sip_handle_failures = FailureCount::default();
+        let mut udp_recv_failures = FailureCount::default();
+        let mut sip_failures = SipFailures::default();
         let mut sip_send_failures = FailureCount::default();
 
         let mut udp_buf = vec![0u8; 64 * 1024];
@@ -473,20 +482,9 @@ impl SipRuntime {
                 _ = timeout_tick.tick() => {
                     let now = Instant::now();
                     let expired = engine.poll_timeouts(now);
-                    for ev in expired {
-                        match ev {
-                            Gb28181ServerEvent::MediaDialogClosed { call_id, .. } => {
-                                stop_media_task(&call_id, &mut media_tasks, &mut stream_calls).await;
-                            }
-                            Gb28181ServerEvent::DeviceExpired { device_id } => {
-                                if events_sink.enabled() {
-                                    observability::obs_event!(events_sink, Info, "gb28181", "gb28181.device_expired");
-                                }
-                                tracing::info!(%device_id, "GB/T 28181 device registration expired");
-                            }
-                            _ => {}
-                        }
-                    }
+                    Self::settle_sip_events(
+                        expired, &events_sink, &mut media_tasks, &mut stream_calls, &mut catalog_waiters,
+                    ).await;
                     // Evict timed-out catalog waiters so entries cannot accumulate.
                     let timed_out_keys: Vec<(GbDeviceId, u32)> = catalog_waiters
                         .iter()
@@ -530,13 +528,13 @@ impl SipRuntime {
                                         &mut catalog_waiters,
                                         &media_exit_tx,
                                         &mut next_generation,
-                                        &mut sip_handle_failures,
+                                        &mut sip_failures,
                                         &mut sip_send_failures,
                                         &shutdown,
                                     ).await;
                                 }
                                 Err(error) => {
-                                    if let Some(count) = udp_parse_failures.record() {
+                                    if let Some(count) = udp_parse_failures.record_at(Instant::now()) {
                                         log_failure!(
                                             DEBUG,
                                             "gb28181.udp.parse",
@@ -550,7 +548,7 @@ impl SipRuntime {
                             }
                         }
                         Err(error) => {
-                            if let Some(count) = udp_parse_failures.record() {
+                            if let Some(count) = udp_recv_failures.record_at(Instant::now()) {
                                 log_failure!(WARN, "gb28181.udp.recv", &error, reason!("gb28181.udp_recv"), "UDP SIP recv failed", count = count);
                             }
                         }
@@ -577,7 +575,7 @@ impl SipRuntime {
                                 &mut catalog_waiters,
                                 &media_exit_tx,
                                 &mut next_generation,
-                                &mut sip_handle_failures,
+                                &mut sip_failures,
                                 &mut sip_send_failures,
                                 &shutdown,
                             ).await;
@@ -585,15 +583,9 @@ impl SipRuntime {
                         }
                     };
                     if let Some(peer) = ended {
-                        for ev in engine.disconnect_tcp(peer) {
-                            match ev {
-                                Gb28181ServerEvent::MediaDialogClosed { call_id, .. } =>
-                                    stop_media_task(&call_id, &mut media_tasks, &mut stream_calls).await,
-                                Gb28181ServerEvent::DeviceUnregistered { device_id } =>
-                                    catalog_waiters.retain(|(id, _), _| *id != device_id),
-                                _ => {}
-                            }
-                        }
+                        Self::settle_sip_events(
+                            engine.disconnect_tcp(peer), &events_sink, &mut media_tasks, &mut stream_calls, &mut catalog_waiters,
+                        ).await;
                     }
                 }
                 Some(cmd) = self.ctrl_rx.recv() => {
@@ -644,7 +636,7 @@ impl SipRuntime {
         catalog_waiters: &mut CatalogWaiterMap,
         media_exit_tx: &mpsc::Sender<(String, u64)>,
         next_generation: &mut u64,
-        sip_handle_failures: &mut FailureCount,
+        sip_failures: &mut SipFailures,
         sip_send_failures: &mut FailureCount,
         shutdown: &CancellationToken,
     ) {
@@ -658,7 +650,7 @@ impl SipRuntime {
         ) {
             Ok(ev) => ev,
             Err(error) => {
-                if let Some(count) = sip_handle_failures.record() {
+                if let Some(count) = sip_failures.handle.record_at(Instant::now()) {
                     log_failure!(
                         WARN,
                         "gb28181.sip.handle",
@@ -697,13 +689,18 @@ impl SipRuntime {
                                 .await;
                             }
                             Err(error) => {
-                                log_failure!(
-                                    WARN,
-                                    "gb28181.catalog_query",
-                                    &error,
-                                    error.diagnostic_or("sip.catalog_query"),
-                                    "failed to build catalog query"
-                                );
+                                if let Some(count) =
+                                    sip_failures.catalog_query.record_at(Instant::now())
+                                {
+                                    log_failure!(
+                                        WARN,
+                                        "gb28181.catalog_query",
+                                        &error,
+                                        error.diagnostic_or("sip.catalog_query"),
+                                        "failed to build catalog query",
+                                        count = count
+                                    );
+                                }
                             }
                         }
                     }
@@ -720,11 +717,16 @@ impl SipRuntime {
                         let mut invited = 0usize;
                         for item in items {
                             if invited >= MAX_AUTO_INVITES_PER_CATALOG {
-                                tracing::warn!(
-                                    %device_id,
-                                    limit = MAX_AUTO_INVITES_PER_CATALOG,
-                                    "capped auto-invite channels for single catalog response"
-                                );
+                                if let Some(count) =
+                                    sip_failures.catalog_limit.record_at(Instant::now())
+                                {
+                                    tracing::warn!(
+                                                                       %device_id,
+                                    count,
+                                                                       limit = MAX_AUTO_INVITES_PER_CATALOG,
+                                                                       "capped auto-invite channels for single catalog response"
+                                                                   );
+                                }
                                 break;
                             }
                             if item.status.eq_ignore_ascii_case("ON")
@@ -754,13 +756,16 @@ impl SipRuntime {
                                         shutdown,
                                     )
                                     .await
+                                    && let Some(count) =
+                                        sip_failures.auto_invite.record_at(Instant::now())
                                 {
                                     log_failure!(
                                         WARN,
                                         "gb28181.auto_invite",
                                         &error,
                                         error.diagnostic_or("gb28181.auto_invite"),
-                                        "GB/T 28181 auto-invite failed"
+                                        "GB/T 28181 auto-invite failed",
+                                        count = count
                                     );
                                 }
                             }
@@ -792,6 +797,36 @@ impl SipRuntime {
                         }));
                     }
                 }
+                ev @ (Gb28181ServerEvent::MediaDialogClosed { .. }
+                | Gb28181ServerEvent::DeviceExpired { .. }
+                | Gb28181ServerEvent::DeviceUnregistered { .. }) => {
+                    Self::settle_sip_events(
+                        [ev],
+                        &events_sink,
+                        media_tasks,
+                        stream_calls,
+                        catalog_waiters,
+                    )
+                    .await;
+                }
+                Gb28181ServerEvent::Keepalive { .. }
+                | Gb28181ServerEvent::DeviceInfoUpdated { .. }
+                | Gb28181ServerEvent::BroadcastAck { .. } => {}
+            }
+        }
+    }
+
+    // A BYE, timeout or TCP disconnect may end the same dialog or registration.
+    // Release its resources and emit each transition in the engine's order.
+    async fn settle_sip_events(
+        events: impl IntoIterator<Item = Gb28181ServerEvent>,
+        events_sink: &observability::EventSink,
+        media_tasks: &mut HashMap<String, MediaTaskEntry>,
+        stream_calls: &mut HashMap<StreamIdentifier, String>,
+        catalog_waiters: &mut CatalogWaiterMap,
+    ) {
+        for event in events {
+            match event {
                 Gb28181ServerEvent::MediaDialogClosed { call_id, .. } => {
                     if events_sink.enabled() {
                         observability::obs_event!(
@@ -812,6 +847,7 @@ impl SipRuntime {
                             "gb28181.device_expired"
                         );
                     }
+                    catalog_waiters.retain(|(id, _), _| *id != device_id);
                     tracing::info!(%device_id, "GB/T 28181 device registration expired");
                 }
                 Gb28181ServerEvent::DeviceUnregistered { device_id } => {
@@ -823,11 +859,10 @@ impl SipRuntime {
                             "gb28181.device_unregistered"
                         );
                     }
+                    catalog_waiters.retain(|(id, _), _| *id != device_id);
                     tracing::info!(%device_id, "GB/T 28181 device unregistered");
                 }
-                Gb28181ServerEvent::Keepalive { .. }
-                | Gb28181ServerEvent::DeviceInfoUpdated { .. }
-                | Gb28181ServerEvent::BroadcastAck { .. } => {}
+                _ => {}
             }
         }
     }
@@ -1405,7 +1440,7 @@ async fn send_sip_logged(
     failures: &mut FailureCount,
 ) {
     if let Err(error) = send_sip(udp, tcp_peers, out).await
-        && let Some(count) = failures.record()
+        && let Some(count) = failures.record_at(Instant::now())
     {
         log_failure!(
             WARN,
@@ -1479,6 +1514,51 @@ async fn run_tcp_sip_conn(
 #[cfg(test)]
 mod tcp_peer_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn registration_end_releases_only_its_waiters_and_preserves_event_order() {
+        let hub = ObservabilityHub::with_defaults();
+        let expired = GbDeviceId::try_new("34020000001180000001").unwrap();
+        let removed = GbDeviceId::try_new("34020000001180000002").unwrap();
+        let active = GbDeviceId::try_new("34020000001180000003").unwrap();
+        let (tx_expired, rx_expired) = oneshot::channel();
+        let (tx_removed, rx_removed) = oneshot::channel();
+        let (tx_active, mut rx_active) = oneshot::channel();
+        let mut waiters = CatalogWaiterMap::from([
+            ((expired.clone(), 1), (Instant::now(), tx_expired)),
+            ((removed.clone(), 1), (Instant::now(), tx_removed)),
+            ((active.clone(), 1), (Instant::now(), tx_active)),
+        ]);
+        SipRuntime::settle_sip_events(
+            [
+                Gb28181ServerEvent::DeviceUnregistered { device_id: removed },
+                Gb28181ServerEvent::DeviceExpired { device_id: expired },
+            ],
+            &hub.events(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut waiters,
+        )
+        .await;
+        assert_eq!(waiters.len(), 1);
+        assert!(waiters.contains_key(&(active, 1)));
+        assert!(rx_expired.await.is_err());
+        assert!(rx_removed.await.is_err());
+        assert_eq!(
+            rx_active.try_recv().unwrap_err(),
+            oneshot::error::TryRecvError::Empty
+        );
+        let page = hub.read_events(&observability::EventQuery::default());
+        let kinds: Vec<_> = page
+            .events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["gb28181.device_unregistered", "gb28181.device_expired"]
+        );
+    }
 
     #[test]
     fn late_tcp_cleanup_and_queued_input_cannot_replace_a_new_socket() {

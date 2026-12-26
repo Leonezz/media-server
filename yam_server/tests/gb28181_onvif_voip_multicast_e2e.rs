@@ -483,7 +483,25 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // ANNOUNCE can register a publisher before its audio configuration
+        // reaches the source. DESCRIBE needs the same confirmed track as PLAY.
+        let stream = StreamIdentifier::new("voip".to_owned(), name.to_owned()).unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                match tx.describe(&stream).await {
+                    Ok(desc) if desc.has_audio && desc.audio_config.is_some() => break,
+                    Ok(_) | Err(stream_center::errors::StreamCenterError::StreamNotFound(_)) => {}
+                    Err(error) => panic!("describing {name} failed: {error}"),
+                }
+                assert!(
+                    !push_task.is_finished(),
+                    "RTSP push ended before {name} was ready"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("RTSP audio configuration not ready for {name}"));
 
         let (mut rsink, mut rrx) = frame_channel(16);
         let rurl = rtsp_url.clone();
