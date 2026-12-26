@@ -715,8 +715,37 @@ async fn ws_connect_raw(port: u16, path: &str, bearer: Option<&str>) -> (u16, Tc
 async fn ws_flv_ws_fmp4_auth_permit_release_and_webrtc_ws_signaling() {
     let hub = ObservabilityHub::with_defaults();
     let auth = AdmissionService::new(Arc::new(StaticBearerAuth), Arc::new(StaticBearerAuth));
-    let svc = services::start_authorized(hub, services::config(), auth, |h| h).await;
+    let mut svc = services::start_authorized(hub, services::config(), auth.clone(), |h| h).await;
     let port = svc.port;
+
+    // Exercise the authenticated media clients through a real TLS upgrade.
+    // Keep plain WS for the independent raw server-handshake checks.
+    let acceptor =
+        server_utils::tls::ServerTlsConfig::new(server_utils::tls::CertificateSource::Ephemeral)
+            .with_alpn(vec![b"http/1.1".to_vec()])
+            .prepare()
+            .await
+            .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(
+            acceptor
+                .resolver()
+                .current_dtls_certificate()
+                .unwrap()
+                .certificate
+                .into(),
+        )
+        .unwrap();
+    let tls = client_utils::tls::ClientTlsConfig::with_roots(Arc::new(roots));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let secure_port = listener.local_addr().unwrap().port();
+    let wss = http_server::server::HttpServer::try_new(listener, svc.center.clone(), None, auth)
+        .unwrap()
+        .with_tls(acceptor);
+    svc.tasks.start(|stop| wss.run_until(stop));
 
     let stream_id = StreamIdentifier::new("live".into(), "cam".into()).unwrap();
     let publisher = svc
@@ -735,15 +764,19 @@ async fn ws_flv_ws_fmp4_auth_permit_release_and_webrtc_ws_signaling() {
     let (code_fmp4_unauth, _, _) = ws_connect_raw(port, "/ws/v1/fmp4/live/cam.mp4", None).await;
     assert_eq!(code_fmp4_unauth, 401);
 
-    // 2. Authenticated HttpFlvClient over ws:// + WireTap WebSocketFrame check.
+    // 2. Authenticated HttpFlvClient over wss:// + WireTap WebSocketFrame check.
     let mut flv_cfg = HttpFlvClientConfig::default();
+    flv_cfg.http.tls = tls.clone();
     flv_cfg.http.auth = Some(ClientAuth::Bearer {
         token: "valid-token".into(),
     });
     let flv_tap = MemoryTap::new();
     let (mut flv_sink, mut flv_frames) = frame_channel(32);
     let (flv_ctrl_tx, mut flv_ctrl_rx) = mpsc::channel(2);
-    let flv_url = Url::parse(&format!("ws://127.0.0.1:{port}/ws/v1/flv/live/cam.flv")).unwrap();
+    let flv_url = Url::parse(&format!(
+        "wss://127.0.0.1:{secure_port}/ws/v1/flv/live/cam.flv"
+    ))
+    .unwrap();
     let flv_tap_clone = flv_tap.clone();
     let flv_task = tokio::spawn(async move {
         HttpFlvClient::<client_utils::http::DefaultHttpBackend>::new(flv_cfg)
@@ -776,15 +809,19 @@ async fn ws_flv_ws_fmp4_auth_permit_release_and_webrtc_ws_signaling() {
         "expected WebSocketFrame tap event on WS-FLV"
     );
 
-    // 3. Authenticated HttpFmp4Client over ws:// + WireTap WebSocketFrame check.
+    // 3. Authenticated HttpFmp4Client over wss:// + WireTap WebSocketFrame check.
     let mut fmp4_cfg = HttpFmp4ClientConfig::default();
+    fmp4_cfg.http.tls = tls;
     fmp4_cfg.http.auth = Some(ClientAuth::Bearer {
         token: "valid-token".into(),
     });
     let fmp4_tap = MemoryTap::new();
     let (mut fmp4_sink, mut fmp4_frames) = frame_channel(32);
     let (fmp4_ctrl_tx, mut fmp4_ctrl_rx) = mpsc::channel(2);
-    let fmp4_url = Url::parse(&format!("ws://127.0.0.1:{port}/ws/v1/fmp4/live/cam.mp4")).unwrap();
+    let fmp4_url = Url::parse(&format!(
+        "wss://127.0.0.1:{secure_port}/ws/v1/fmp4/live/cam.mp4"
+    ))
+    .unwrap();
     let fmp4_tap_clone = fmp4_tap.clone();
     let fmp4_task = tokio::spawn(async move {
         HttpFmp4Client::<client_utils::http::DefaultHttpBackend>::new(fmp4_cfg)
