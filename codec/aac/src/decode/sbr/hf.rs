@@ -70,14 +70,13 @@ pub(super) struct Adjustment {
 }
 
 impl Adjustment {
-    pub fn process(
+    fn prepare(
         &mut self,
-        low: &[Row],
         slots: usize,
         packet: &Packet,
         previous: Option<&Packet>,
         frame_index: u64,
-    ) -> Vec<Row> {
+    ) {
         let reset = previous.is_none_or(|prev| {
             let (a, b) = (packet.settings, prev.settings);
             a.bs_start_freq != b.bs_start_freq
@@ -102,6 +101,36 @@ impl Adjustment {
             let old = previous.and_then(|p| p.invf.get(i)).copied().unwrap_or(0);
             self.bw[i] = chirp(old, mode, self.bw[i]);
         }
+    }
+
+    /// Only predictors, harmonic activity and phase survive a distant
+    /// ELD seek. Its grid spans every slot, so the number of noise cells
+    /// consumed does not depend on the decoded spectrum.
+    pub(super) fn advance_low_delay(
+        &mut self,
+        slots: usize,
+        packet: &Packet,
+        previous: Option<&Packet>,
+        frame_index: u64,
+    ) {
+        debug_assert!(packet.grid.ld.is_some());
+        self.prepare(slots, packet, previous, frame_index);
+        self.previous_tones = self.tones(packet, packet.grid.high.len() - 1);
+        self.noise_index = (self.noise_index + slots * packet.bands.range().len()) % NOISE.len();
+        self.phase = (self.phase + slots) & 3;
+        self.curves.clear();
+        self.tail.clear();
+    }
+
+    pub fn process(
+        &mut self,
+        low: &[Row],
+        slots: usize,
+        packet: &Packet,
+        previous: Option<&Packet>,
+        frame_index: u64,
+    ) -> Vec<Row> {
+        self.prepare(slots, packet, previous, frame_index);
         let mut rows = self.generate(low, packet);
         let previous_attack = previous.is_some_and(|p| p.grid.attack == Some(p.grid.high.len()));
         let mut last_tones = 0;

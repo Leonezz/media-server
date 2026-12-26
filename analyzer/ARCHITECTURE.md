@@ -1157,9 +1157,12 @@ payloads after the core and before the ER tail, including a separate CRC
 when signalled. A payload can replace its configuration header. Keep the
 updated grid, predictors and complex low-delay filterbank state in the same
 decoder transaction. For a seek, first recover any in-band changes to the
-ASC frequency tables within the continuous history budget. A fresh header
-can still depend on earlier envelope deltas. The block ordinal restores the
-phase of a stable low-delay grid. A frame has 15 or 16 analysis slots at the core
+ASC frequency tables within the last 512 continuous records. A fresh header
+can still depend on earlier envelope deltas. Replay older records in order
+for predictors, grid resets and phase. Warm the synthesis banks on the last
+32 blocks. At the history limit start with the ASC and the block ordinal
+for the initial grid. A prior override outside this window cannot be recovered
+until it is signalled again. A frame has 15 or 16 analysis slots at the core
 clock and emits 32 or 64 samples per slot. The LFE passes through the banks
 without a replication payload. Report source bits per coded element.
 

@@ -147,7 +147,8 @@ fn surround_layout_reads_the_three_full_range_elements_once_and_skips_lfe() {
 #[test]
 fn crc_excludes_the_eld_tail_and_failure_keeps_the_previous_predictors() {
     // CRC-10 = 0x0ba over bits [34,70). No FIL extension type or alignment.
-    let mut protected = decoder(&[0xf8, 0xe6, 0x31, 0x68, 0x80, 0xbc, 0]);
+    const PROTECTED: &[u8] = &[0xf8, 0xe6, 0x31, 0x68, 0x80, 0xbc, 0];
+    let mut protected = decoder(PROTECTED);
     let bytes = Bytes::from_static(&[0xa0, 0x14, 0x0a, 0x2e, 0x81, 0x80, 0, 1, 0xc0]);
     let mut reference = decoder(MONO);
     for index in 0..2 {
@@ -175,6 +176,30 @@ fn crc_excludes_the_eld_tail_and_failure_keeps_the_previous_predictors() {
         assert_eq!(report.tree.diagnostics[0].span, node.span);
         assert_eq!(protected.frame_index, index + 1);
     }
+    let mut seek = decoder(PROTECTED);
+    let mut corrupt = bytes.to_vec();
+    corrupt[3] ^= 0x80;
+    let distant = Decoder::SBR_WARMUP + 1;
+    seek.preroll(bytes.clone(), distant + 1).unwrap();
+    assert!(matches!(
+        seek.preroll(corrupt.into(), distant),
+        Err(DecodeError::Checksum { bit: 24, .. })
+    ));
+    assert_eq!(seek.frame_index, 1);
+    assert!(seek.history.is_empty());
+    assert_eq!(seek.sbr.len(), 1);
+    for distance in (1..=distant).rev() {
+        seek.preroll(bytes.clone(), distance).unwrap();
+        assert_eq!(seek.history.is_empty(), distance > Decoder::SBR_WARMUP);
+        if distance <= Decoder::SBR_WARMUP {
+            protected.decode_pcm(bytes.clone()).unwrap();
+        }
+    }
+    assert_eq!(seek.frame_index, protected.frame_index);
+    assert_eq!(
+        seek.decode_pcm(bytes.clone()).unwrap(),
+        protected.decode_pcm(bytes).unwrap()
+    );
 }
 
 #[test]

@@ -270,7 +270,7 @@ fn prime(
     // A new SBR header resets the transmitted tables, but neither the
     // QMF synthesis delay nor the PS decorrelator. Warm those filters
     // before the selected interval even when a fresh header is nearby.
-    const EXTENSION_HISTORY: usize = 32;
+    let eld_sbr = decoder.config().has_ld_sbr();
     let mut extension = decoder.config().has_sbr();
     for distance in 1..=MAX_ANALYSIS_RECORDS {
         check(stop)?;
@@ -283,14 +283,20 @@ fn prime(
             break;
         }
         depth = distance;
-        if depth < decoder.config().core_preroll() || (extension && depth < EXTENSION_HISTORY) {
+        // A later in-band ELD header can be a change or a periodic
+        // refresh. Only forward replay can tell which channels reset their
+        // noise phase. Do not trial-decode headerless blocks backwards.
+        if eld_sbr
+            || depth < decoder.config().core_preroll()
+            || (extension && depth < Decoder::SBR_WARMUP)
+        {
             continue;
         }
         let sample = Sample::read(&prior).map_err(|e| e.preroll(prior.frame, "aac.preroll"))?;
         decoder.set_frame_index(ordinal(access.session, prior.frame));
         match sample.pcm(&mut decoder) {
             Ok(_)
-                if depth < EXTENSION_HISTORY
+                if depth < Decoder::SBR_WARMUP
                     && (decoder.sample_rate() != decoder.config().sample_rate()
                         || decoder.channels() != decoder.config().channels()) =>
             {
@@ -314,19 +320,23 @@ fn prime(
         }
     }
     decoder = decoder.with_sbr_startup(SbrStartup::UseCore);
-    if !found_start && decoder.config().has_sbr() && !decoder.config().has_ld_sbr() {
+    if !found_start && decoder.config().has_sbr() && !eld_sbr {
         // A cold HE-AAC join can warm its filters on core samples alone.
         // For ELD, replay from the continuous run boundary within the
         // history budget. Different elements may replace their ASC headers
         // on different frames. An arbitrary 32-block cut loses those updates.
-        depth = depth.min(EXTENSION_HISTORY);
+        depth = depth.min(Decoder::SBR_WARMUP);
     }
     for distance in (1..=depth).rev() {
         check(stop)?;
         let prior = access.prior(distance)?.ok_or(AudioIssue::InvalidUnit)?;
         let sample = Sample::read(&prior).map_err(|e| e.preroll(prior.frame, "aac.preroll"))?;
         decoder.set_frame_index(ordinal(access.session, prior.frame));
-        if sample.pcm(&mut decoder).is_err() {
+        let result = match sample {
+            Sample::Raw(bytes) => decoder.preroll(bytes, distance),
+            Sample::Adts(bytes) => decoder.decode_adts_pcm(bytes).map(drop),
+        };
+        if result.is_err() {
             decoder.reset();
         }
     }
@@ -933,6 +943,7 @@ mod tests {
                     .find_map(|r| r.fields.iter().find(|(field, _)| *field == "Header"))
                     .map(|(_, value)| value.clone())
             };
+            assert_eq!(header(&expected).as_deref(), Some("Inherited"));
             assert_eq!(header(&seek), header(&expected));
             let view = audio::expanded_unit(&session, FrameId(id));
             assert!(
@@ -941,6 +952,69 @@ mod tests {
                     .is_some()
             );
         }
+    }
+
+    #[test]
+    fn eld_midstream_grid_change_restores_noise_on_seek() {
+        // FDK-AAC 2.0.3, two 512-sample channels. The first 128 bits
+        // precede EXT_FILL_DATA. This prefix uses the ASC grid. AudioToolbox
+        // replaces it five frames into the same FLV configuration.
+        let prefix: &[u8] = &[
+            0x14, 0xa0, 2, 0xa8, 0, 0xa0, 0x31, 0x80, 0, 0, 0, 0, 0, 0, 0xe1, 0xc0,
+        ];
+        let asc = &[0xf8, 0xe6, 0x41, 0x32, 0xe0, 0x9e, 0];
+        let original = low_delay_streams()
+            .find(|s| s.profile == EldSbr && s.n == 512)
+            .unwrap()
+            .session;
+        let packets = original
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::Audio)
+            .map(|frame| original.sample_bytes(frame, MAX_PACKET_BYTES).unwrap())
+            .collect::<Vec<_>>();
+        let session = configured_flv(
+            asc,
+            std::iter::repeat_n(prefix, 5).chain(packets.iter().map(Bytes::as_ref)),
+        );
+        let mut stream = AacDecoder::default();
+        let mut peak = 0f32;
+        for id in 1..=packets.len() as u32 + 5 {
+            let expected = stream
+                .decode_request(&session, FrameId(id), AudioPurpose::Verify, &mut || false)
+                .unwrap();
+            if id < 38 {
+                continue;
+            }
+            let seek = AacDecoder::default()
+                .decode_request(&session, FrameId(id), AudioPurpose::Verify, &mut || false)
+                .unwrap();
+            assert_eq!(seek.samples.len(), expected.samples.len());
+            for (a, b) in seek.samples.iter().zip(expected.samples) {
+                peak = peak.max((a - b).abs());
+            }
+        }
+        assert!(peak < 1e-5, "peak deviation {peak}");
+    }
+
+    #[test]
+    fn eld_untrimmed_full_length_edit_keeps_all_samples_at_a_different_clock() {
+        let mut bytes = include_bytes!("../tests/aac-eld-sbr-512.mp4").to_vec();
+        let edit = bytes.windows(4).position(|x| x == b"elst").unwrap();
+        // Version 0, one entry. Both movie and media clocks are 48 kHz.
+        assert_eq!(&bytes[edit + 4..edit + 12], &[0, 0, 0, 0, 0, 0, 0, 1]);
+        bytes[edit + 12..edit + 16].copy_from_slice(&(49_u32 * 512).to_be_bytes());
+        bytes[edit + 16..edit + 20].copy_from_slice(&0_u32.to_be_bytes());
+        let session =
+            analyzer_inputs::Inputs::from_bytes("identity.mp4", bytes.into(), None).unwrap();
+        let first = session
+            .frames
+            .iter()
+            .find(|frame| frame.kind == FrameKind::Audio)
+            .unwrap();
+        let records = session.queries().container().unwrap();
+        assert_eq!(records.audible_samples(first.id, 48_000), Some(0..512));
+        assert_eq!(records.audible_samples(first.id, 24_000), Some(0..256));
     }
 
     #[test]

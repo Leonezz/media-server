@@ -219,11 +219,16 @@ impl Mp4Records {
             .get(&(sample.init, sample.source.track_id))
             .and_then(|e| e.for_audio(config.into()))
         {
-            return clip_samples(
-                sample.clock()?,
-                output_rate,
-                decoded_window(edit.audio_interval(output_rate), config, output_rate),
-            );
+            // The index already resolved whether this is an effective trim.
+            // A full-length identity elst still has an interval, but must
+            // not acquire a synthesis delay when the caller changes clocks.
+            let interval = edit.audio_interval(output_rate);
+            let window = if sample.presentation.is_some() {
+                decoded_window(interval, config, output_rate)
+            } else {
+                interval
+            };
+            return clip_samples(sample.clock()?, output_rate, window);
         }
         audible_samples(
             sample.clock()?,

@@ -209,6 +209,11 @@ impl<'a> History<'a> {
 }
 
 impl Channel {
+    pub(super) fn discard_filterbanks(&mut self) {
+        self.analysis = qmf::Analysis::default();
+        self.synthesis = qmf::Synthesis::default();
+    }
+
     pub(super) fn has_ps(&self) -> bool {
         self.ps_active
     }
@@ -222,6 +227,26 @@ pub(super) struct Output {
     pub channels: Vec<Channel>,
     pub evidence: Vec<SbrEvidence>,
     pub pcm: Vec<f32>,
+}
+
+/// The ordered ELD reader has already supplied one packet per full-range
+/// channel. LFE has no high-band predictor. Leave both QMF banks cold.
+pub(super) fn advance_low_delay(
+    channels: &mut Vec<Channel>,
+    packets: Vec<Packet>,
+    config: super::AacCoreConfig,
+    frame_index: u64,
+) {
+    debug_assert!(config.has_ld_sbr());
+    let slots = config.samples_per_frame() / 32;
+    channels.resize_with(config.channels(), Channel::default);
+    for packet in packets {
+        let channel = &mut channels[usize::from(packet.channel)];
+        channel
+            .adjustment
+            .advance_low_delay(slots, &packet, channel.last.as_ref(), frame_index);
+        channel.last = Some(packet);
+    }
 }
 
 pub(super) fn render(
