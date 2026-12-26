@@ -43,6 +43,19 @@ fn required_anchor(picture: &PictureReferences, id: FrameId) -> Result<FrameId, 
     })
 }
 
+// A non-output picture can still be needed for replay or syntax inspection.
+// Reject only direct display requests, before touching the warm cursor.
+fn required_output_anchor(picture: &PictureReferences, id: FrameId) -> Result<FrameId, FrameError> {
+    let anchor = required_anchor(picture, id)?;
+    if picture.output_suppressed() {
+        return Err(
+            VideoIssue::Invalid("HEVC picture is marked for reference use only")
+                .at(id, "hevc.output"),
+        );
+    }
+    Ok(anchor)
+}
+
 /// A continuous decoder would reconstruct the remaining RASLs, whereas a
 /// restart at the target CRA skips them. Do not let a damaged leading picture
 /// become an extra prerequisite just because the previous GOP is cached.
@@ -121,7 +134,7 @@ impl crate::video::PictureDecoder for HevcDecoder {
                 }
                 .at(id, "hevc.index")
             })?;
-            required_anchor(picture, id)
+            required_output_anchor(picture, id)
         };
         let mut anchor = start(target.id)?;
         if other != target.id {
@@ -160,18 +173,18 @@ impl crate::video::PictureDecoder for HevcDecoder {
                 let decoded = decoder.push(session, frame, request, stop)?;
                 if selected {
                     let picture = decoded.ok_or("No HEVC picture for the requested frame")?;
-                    if !picture.output {
+                    if !picture.decoded.output {
                         return Err("HEVC picture is marked for reference use only".into());
                     }
                     if let Some(pair) = pair {
                         if frame.id == observe_from {
-                            earlier = Some(picture.image);
+                            earlier = Some(picture.decoded.image);
                         } else {
                             let saved = earlier.take().ok_or("Missing first decoded HEVC field")?;
                             let fields = if observe_from == pair.first() {
-                                [&*saved, &*picture.image]
+                                [&*saved, &*picture.decoded.image]
                             } else {
-                                [&*picture.image, &*saved]
+                                [&*picture.decoded.image, &*saved]
                             };
                             result = Some(reconstruct::weave(target, pair, fields, stop)?);
                         }

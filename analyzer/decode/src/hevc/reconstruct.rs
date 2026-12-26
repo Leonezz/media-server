@@ -9,7 +9,7 @@ use analyzer_core::{
     model::{BlockRect, PictureGeometry},
     presentation::FieldPair,
 };
-use analyzer_inputs::DecoderParameters;
+use analyzer_inputs::{DecoderParameters, HevcAccessUnit};
 use analyzer_playback::{DecodePurpose, DecodedVideoFrame, PlaneLayout, VideoPlanes};
 use codec_hevc::{
     decode::{
@@ -47,13 +47,20 @@ pub(super) struct Reconstructor {
     poc_shift: i64,
 }
 
+/// A projection is local to this reconstruction. No source buffers or
+/// reassembly state enter the decoder's reusable reference cache.
+pub(super) struct Reconstructed<'a> {
+    pub decoded: DecodedPicture,
+    input: HevcAccessUnit<'a>,
+}
+
 fn segments<'a>(
     session: &'a AnalysisSession,
     id: FrameId,
     picture: &PictureReferences,
+    input: &HevcAccessUnit<'_>,
 ) -> Result<Vec<Segment<'a>>, VideoIssue> {
     let frame = session.frame(id).ok_or("Missing HEVC frame")?;
-    let input = analyzer_inputs::HevcAccessUnit::read(session, id)?;
     let mut units = input.ordered();
     let mut segments = Vec::with_capacity(picture.slices.len());
     for slice in &picture.slices {
@@ -167,13 +174,13 @@ fn verify(
 }
 
 impl Reconstructor {
-    pub fn push(
+    pub(super) fn push<'a>(
         &mut self,
-        session: &AnalysisSession,
+        session: &'a AnalysisSession,
         frame: &MediaFrame,
         request: Request<'_>,
         cancelled: &mut dyn FnMut() -> bool,
-    ) -> Result<Option<DecodedPicture>, VideoIssue> {
+    ) -> Result<Option<Reconstructed<'a>>, VideoIssue> {
         let id = frame.id;
         if matches!(frame.kind, FrameKind::Config | FrameKind::Signaling) {
             return Ok(None);
@@ -185,7 +192,8 @@ impl Reconstructor {
             // A standalone parameter set, delimiter or SEI updates no pixels.
             return Ok(None);
         };
-        let segments = segments(session, id, picture)?;
+        let input = HevcAccessUnit::read(session, id)?;
+        let segments = segments(session, id, picture, &input)?;
         // EOS/EOB close the preceding sequence outside the VCL units we
         // feed this decoder. The index accounts for these layer-specific
         // markers. A CRA following one is a fresh access point even during
@@ -246,7 +254,7 @@ impl Reconstructor {
         if let Some(probe) = probe {
             probe.finish(&decoded, &segments)?;
         }
-        Ok(Some(decoded))
+        Ok(Some(Reconstructed { decoded, input }))
     }
 }
 
@@ -334,7 +342,7 @@ fn visible_planes(
 pub(super) fn preview(
     session: &AnalysisSession,
     frame: &MediaFrame,
-    decoded: DecodedPicture,
+    Reconstructed { decoded, input }: Reconstructed<'_>,
     purpose: DecodePurpose,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<DecodedVideoFrame, VideoIssue> {
@@ -342,7 +350,7 @@ pub(super) fn preview(
     let picture_hash = match purpose {
         DecodePurpose::Thumbnail => None,
         DecodePurpose::Analysis | DecodePurpose::Preview(_) => {
-            super::hash::check(session, frame, &image, cancelled)?
+            super::hash::check(session, frame, &input, &image, cancelled)?
         }
     };
     let depth = image.bit_depth;
@@ -402,6 +410,7 @@ mod tests {
             )
             .unwrap()
             .unwrap()
+            .decoded
     }
 
     #[test]
@@ -441,7 +450,8 @@ mod tests {
                 rps[0].used = !rps[0].used;
             }
         });
-        assert!(segments(&session, ids[0], index).is_err());
+        let input = HevcAccessUnit::read(&session, ids[0]).unwrap();
+        assert!(segments(&session, ids[0], index, &input).is_err());
     }
 
     #[test]

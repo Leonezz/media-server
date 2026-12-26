@@ -2202,21 +2202,45 @@ fn picture_hash_must_follow_all_the_slices_and_report_its_own_location() {
     // Annex B closes the access unit at its suffix. Exercise an inconsistent
     // index by attributing the existing suffix to the following picture.
     let suffix = session.frames[ids[0].0 as usize].sub_units.pop().unwrap();
-    session.sub_units[suffix.0 as usize].frame_id = ids[1];
-    session.frames[ids[1].0 as usize].sub_units.push(suffix);
-    let mut cursor = analyzer_decode::playback().video();
-    let DecodeState::Ready(frame) = cursor.decode_frame(&session, ids[1]) else {
-        panic!("suffix placement must not suppress the preview");
-    };
-    let Some(PictureHashCheck::Invalid(reason)) = frame.picture_hash else {
-        panic!("expected an invalid binding, got {:?}", frame.picture_hash);
-    };
-    let unit = session.sub_unit(suffix).unwrap();
-    let report = suffix_diagnostic(&reason, unit);
-    assert_eq!(report.code(), "hevc.hash_order");
-    assert!(report.reason().unwrap().fields().iter().any(
-        |f| f.key == "suffix_start" && f.value == Value::Unsigned(unit.byte_range.start as u64)
-    ));
+    let tail = session.frames[ids[1].0 as usize].sub_units.len();
+    // Check NAL order alone, byte order alone, then both together.
+    for (id, slot) in [(ids[0], 0), (ids[1], tail), (ids[1], 0)] {
+        session.sub_units[suffix.0 as usize].frame_id = id;
+        let last = session
+            .picture_references(id)
+            .unwrap()
+            .slices
+            .last()
+            .unwrap()
+            .sub_unit_id;
+        session.frames[id.0 as usize].sub_units.insert(slot, suffix);
+        let mut cursor = analyzer_decode::playback().video();
+        let DecodeState::Ready(frame) = cursor.decode_frame(&session, id) else {
+            panic!("suffix placement must not suppress the preview");
+        };
+        let Some(PictureHashCheck::Invalid(reason)) = frame.picture_hash else {
+            panic!("expected an invalid binding, got {:?}", frame.picture_hash);
+        };
+        let unit = session.sub_unit(suffix).unwrap();
+        let report = suffix_diagnostic(&reason, unit);
+        assert_eq!(report.code(), "hevc.hash_order");
+        assert!(
+            report
+                .reason()
+                .unwrap()
+                .fields()
+                .iter()
+                .any(|f| f.key == "suffix_start"
+                    && f.value == Value::Unsigned(unit.byte_range.start as u64))
+        );
+        assert!(report.frames().iter().any(|context| {
+            context
+                .fields()
+                .iter()
+                .any(|f| f.key == "slice_id" && f.value == Value::Unsigned(last.0.into()))
+        }));
+        session.frames[id.0 as usize].sub_units.remove(slot);
+    }
 }
 
 #[test]
@@ -3136,4 +3160,63 @@ fn hevc_ts_fragments_bind_timing_slice_inspection_and_hash_to_the_same_picture()
             ..
         })
     ));
+}
+
+#[test]
+fn hidden_hevc_reference_never_consumes_a_warm_display_cursor() {
+    // weighted.h265 remuxed to hvc1, enabling output_flag_present_flag in
+    // the PPS and inserting pic_output_flag = [1,0,1] before the POC syntax.
+    // Unchanged CABAC data. FFmpeg emits pictures 0 and 2 bit-exactly.
+    let session = analyzer_inputs::Inputs::from_bytes(
+        "hidden.mp4",
+        include_bytes!("weighted-hidden.mp4").as_slice().into(),
+        None,
+    )
+    .unwrap();
+    let [first, hidden, last] = [1, 2, 3].map(FrameId);
+    assert!(
+        session
+            .picture_references(hidden)
+            .unwrap()
+            .output_suppressed()
+    );
+    assert!(
+        session
+            .picture_references(last)
+            .unwrap()
+            .slots()
+            .any(|slot| *slot == Some(hidden))
+    );
+    let mut cursor = analyzer_decode::playback().video();
+    assert!(matches!(
+        cursor.decode_frame(&session, first),
+        DecodeState::Ready(_)
+    ));
+    let DecodeState::Undecodable { missing_prereq, .. } = cursor.decode_frame(&session, hidden)
+    else {
+        panic!("reference without output must not produce a preview")
+    };
+    assert_eq!(missing_prereq.frame_id(), hidden);
+    assert_eq!(missing_prereq.stage(), "hevc.output");
+    let mut warm = 0;
+    let DecodeState::Ready(frame) = cursor.decode_cancellable(&session, last, || {
+        warm += 1;
+        false
+    }) else {
+        panic!("dependent must reconstruct its hidden reference")
+    };
+    let mut cold = 0;
+    let fresh = analyzer_decode::playback()
+        .video()
+        .decode_cancellable(&session, last, || {
+            cold += 1;
+            false
+        });
+    assert!(warm < cold, "warm={warm} cold={cold}");
+    assert_eq!(fresh.frame(), Some(&frame));
+    let (original, ids) = stream(WEIGHTED);
+    let reference = analyzer_decode::playback()
+        .video()
+        .decode_frame(&original, ids[2]);
+    assert_eq!(frame.planes, reference.frame().unwrap().planes);
 }
