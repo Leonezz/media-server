@@ -159,7 +159,7 @@ enum SipTransport {
 
 impl SipTransport {
     async fn send(&mut self, msg: &SipMessage) -> Gb28181ClientResult<()> {
-        let raw = msg.to_wire_string();
+        let raw = msg.try_to_wire_string()?;
         match self {
             Self::Udp(sock, peer) => {
                 sock.send_to(raw.as_bytes(), *peer).await?;

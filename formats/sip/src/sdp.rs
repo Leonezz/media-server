@@ -89,7 +89,23 @@ impl Gb28181Sdp {
             .transpose()
     }
 
-    pub fn to_wire_string(&self) -> String {
+    pub fn try_to_wire_string(&self) -> SipFormatResult<String> {
+        let ctl = crate::message::contains_ctl;
+        if ctl(&self.owner_id) {
+            return Err(SipFormatError::InvalidSdpField { field: "o" });
+        }
+        if ctl(&self.session_name) {
+            return Err(SipFormatError::InvalidSdpField { field: "s" });
+        }
+        if ctl(&self.connection_ip) {
+            return Err(SipFormatError::InvalidSdpField { field: "c" });
+        }
+        if self.ssrc.as_deref().is_some_and(ctl) {
+            return Err(SipFormatError::InvalidSdpField { field: "y" });
+        }
+        if self.format_desc.as_deref().is_some_and(ctl) {
+            return Err(SipFormatError::InvalidSdpField { field: "f" });
+        }
         let mut s = String::with_capacity(256);
         s.push_str("v=0\r\n");
         s.push_str(&format!(
@@ -128,7 +144,7 @@ impl Gb28181Sdp {
         if let Some(ref f) = self.format_desc {
             s.push_str(&format!("f={f}\r\n"));
         }
-        s
+        Ok(s)
     }
 
     pub fn parse(input: &str) -> SipFormatResult<Self> {
@@ -154,11 +170,17 @@ impl TextInspect for Gb28181Sdp {
         let mut format_desc = None;
         let mut idx = 0u32;
 
+        if c.remaining_str().ends_with('\r') {
+            return Err(SipFormatError::InvalidSdpField { field: "line" });
+        }
         while let Some(line) = c.next_line() {
             if line.is_empty() {
                 continue;
             }
             c.scope_str_indexed(f.line, idx, line, |lc| {
+                if crate::message::contains_ctl(line) {
+                    return Err(SipFormatError::InvalidSdpField { field: "line" });
+                }
                 if let Some(v) = line.strip_prefix("s=") {
                     lc.record_str(f.line_prefix, &line[..2]);
                     lc.record_str(f.line_value, v);

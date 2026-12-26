@@ -58,7 +58,7 @@ mod tests {
             .with_header("Call-ID", "c1")
             .with_header("CSeq", "1 MESSAGE")
             .with_body("Application/MANSCDP+xml", "<Notify/>");
-        let wire = msg.to_wire_string();
+        let wire = msg.try_to_wire_string().unwrap();
         assert_eq!(
             extract_sip_frame(&wire.as_bytes()[..12]).unwrap(),
             SipFrameStatus::NeedMoreData
@@ -134,7 +134,7 @@ mod tests {
             "0100000001",
             false,
         );
-        let sdp_text = sdp.to_wire_string();
+        let sdp_text = sdp.try_to_wire_string().unwrap();
         let sdp_report = Gb28181Sdp::inspect_text(&sdp_text);
         let parsed = sdp_report.parsed.unwrap();
         assert_eq!(parsed.transport, GbMediaTransport::TcpPassive);
@@ -250,5 +250,83 @@ mod tests {
         assert_eq!(id.center_code(), "34020000");
         assert!(GbDeviceId::try_new("3402000000132").is_err());
         assert!(GbDeviceId::try_new("3402000000132000000A").is_err());
+    }
+
+    #[test]
+    fn rejects_bare_lf_missing_tcp_content_length_and_crlf_injection() {
+        let bare_lflf =
+            "INVITE sip:a@127.0.0.1 SIP/2.0\r\nX-Test: foo\n\nContent-Length: 0\r\n\r\n";
+        assert!(matches!(
+            extract_sip_frame(bare_lflf.as_bytes()),
+            Err(SipFormatError::InvalidHeader { header: "CRLF" })
+        ));
+        assert!(matches!(
+            SipMessage::parse_text(bare_lflf),
+            Err(SipFormatError::InvalidHeader { header: "CRLF" })
+        ));
+
+        let bare_lf_cl = "SIP/2.0 200 OK\r\nX-Test: a\nContent-Length: 99\r\n\r\n";
+        assert!(matches!(
+            extract_sip_frame(bare_lf_cl.as_bytes()),
+            Err(SipFormatError::InvalidHeader { header: "CRLF" })
+        ));
+        assert!(matches!(
+            SipMessage::parse_text(bare_lf_cl),
+            Err(SipFormatError::InvalidHeader { header: "CRLF" })
+        ));
+
+        let bare_cr = "SIP/2.0 200 OK\r\nX-Test: a\rb\r\nContent-Length: 0\r\n\r\n";
+        assert!(matches!(
+            extract_sip_frame(bare_cr.as_bytes()),
+            Err(SipFormatError::InvalidHeader { header: "CRLF" })
+        ));
+        assert!(matches!(
+            SipMessage::parse_text(bare_cr),
+            Err(SipFormatError::InvalidHeader { header: "CRLF" })
+        ));
+
+        let no_cl = "SIP/2.0 200 OK\r\nCall-ID: c1\r\n\r\n";
+        assert!(matches!(
+            extract_sip_frame(no_cl.as_bytes()),
+            Err(SipFormatError::MissingHeader {
+                header: "Content-Length"
+            })
+        ));
+
+        assert!(SipHeader::try_new("X-Test", "ok\r\nInjected: 1").is_err());
+        assert!(SipUri::parse("sip:user%0d%0aInjected@127.0.0.1:5060").is_err());
+        assert!(SipUri::parse("sip:user\r\n@127.0.0.1:5060").is_err());
+        let mut sdp = Gb28181Sdp::new_live(
+            "34020000002000000001",
+            "127.0.0.1",
+            30_000,
+            GbMediaTransport::Udp,
+            "0100000001",
+            false,
+        );
+        sdp.session_name = "Play\r\na=evil:1".to_owned();
+        assert!(sdp.try_to_wire_string().is_err());
+        let bad_msg = SipMessage::response(200, "OK\r\nX-Evil: 1");
+        assert!(bad_msg.try_to_wire_string().is_err());
+        for line in ["s=one\rtwo", "f=one\0two", "o=\0 first", "a=one\rtwo"] {
+            let body = format!("c=IN IP4 127.0.0.1\r\n{line}\r\n");
+            assert!(Gb28181Sdp::parse(&body).is_err());
+            assert!(Gb28181Sdp::inspect_text(&body).parsed.is_err());
+        }
+        let mut uri = SipUri::parse("sip:user@example.org").unwrap();
+        uri.params = "transport=tcp\r\n".into();
+        assert!(
+            SipMessage::request(SipMethod::Invite, uri)
+                .try_to_wire_string()
+                .is_err()
+        );
+        let response = SipMessage::response(200, "OK").with_header("l", "9");
+        assert!(response.try_to_wire_string().is_err());
+        let replaced = response
+            .with_body("text/plain", "abc")
+            .try_to_wire_string()
+            .unwrap();
+        assert_eq!(replaced.matches("Content-Length:").count(), 1);
+        assert!(!replaced.contains("\r\nl:"));
     }
 }

@@ -484,7 +484,7 @@ impl Gb28181DeviceEngine {
                     self.cfg.channel_id, self.cfg.local_host, self.cfg.local_port
                 ),
             )
-            .with_body("Application/SDP", answer.to_wire_string());
+            .with_body("Application/SDP", answer.try_to_wire_string()?);
         Ok(vec![Gb28181DeviceEvent::Send(ok)])
     }
 
@@ -525,7 +525,7 @@ impl Gb28181DeviceEngine {
                     self.cfg.channel_id, self.cfg.local_host, self.cfg.local_port
                 ),
             )
-            .with_body("Application/SDP", answer.to_wire_string()))
+            .with_body("Application/SDP", answer.try_to_wire_string()?))
     }
 }
 
