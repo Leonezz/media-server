@@ -58,11 +58,20 @@ pub(super) fn read_reason<C: ByteCursor>(
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "moqt_redirect", spec = media_standards::MOQT_23, syntax = "9.4.2.1")]
-#[wire_transient(connect_uri_len, unit = "bytes")]
-#[wire_transient(track_name_len, unit = "bytes")]
+#[wire_transient(
+    connect_uri_len,
+    doc = "Byte length of the redirect URI. Zero reuses the current URI.",
+    unit = "bytes"
+)]
+#[wire_transient(
+    track_name_len,
+    doc = "Byte length of the redirect track name, zero for a namespace redirect.",
+    unit = "bytes"
+)]
 pub struct Redirect {
     /// Empty means reuse the current session URI.
     pub connect_uri: String,
+    /// Replacement namespace or namespace prefix for the redirected request.
     #[wire(syntax = "8.7")]
     pub namespace: TrackNamespace,
     /// Empty, and only empty, for a namespace-scoped redirect.
@@ -205,15 +214,23 @@ impl ErrorDetail {
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "request_error", spec = media_standards::MOQT_23, syntax = "9.4.1")]
-#[wire_transient(reason_len, unit = "bytes", syntax = "8.5")]
+#[wire_transient(
+    reason_len,
+    doc = "Number of UTF-8 bytes in the following reason phrase.",
+    unit = "bytes",
+    syntax = "8.5"
+)]
 pub struct RequestErrorMessage {
+    /// Machine-readable reason the request was rejected.
     #[wire(values = RequestErrorCode, syntax = "12.3")]
     pub error_code: RequestErrorCode,
     /// Encoded as milliseconds plus one. Zero on the wire discourages retry.
     #[wire(name = "retry_interval", unit = "ms")]
     pub retry_interval_ms: Option<u64>,
+    /// UTF-8 text explaining the rejection to a human reader.
     #[wire(name = "reason", syntax = "8.5")]
     pub reason_phrase: String,
+    /// Additional error information permitted for this code, in key order.
     #[wire(syntax = "9.4.2")]
     pub details: Vec<ErrorDetail>,
 }

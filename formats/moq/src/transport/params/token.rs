@@ -38,13 +38,16 @@ impl std::fmt::Debug for AuthToken {
 #[derive(WireSchema)]
 #[wire(name = "token_reference", spec = media_standards::MOQT_23, syntax = "8.9")]
 struct TokenReference {
+    /// Session-scoped index used to register, reference or delete a token.
     alias: u64,
 }
 
 #[derive(WireSchema)]
 #[wire(name = "token_value", spec = media_standards::MOQT_23, syntax = "8.9")]
 struct TokenValue {
+    /// Format identifier for the following authorization token.
     token_type: u64,
+    /// Opaque token octets extending to the end of this option or parameter.
     token_value: Bytes,
 }
 

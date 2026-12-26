@@ -113,9 +113,16 @@ pub fn write_wt_bi_header(session_id: u64, writer: &mut ByteWriter<'_>) -> MoqFo
 
 /// RFC 9297 §2.1. The largest Quarter Stream ID is 2^60 - 1.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "webtransport_datagram", spec = media_standards::RFC9297, syntax = "2.1")]
+#[wire(
+    name = "webtransport_datagram",
+    spec = media_standards::RFC9297,
+    syntax = "2.1",
+    reference(spec = media_standards::WEBTRANSPORT_HTTP3_17, clause = "4.5", role = semantics)
+)]
 pub struct WebTransportDatagram {
+    /// Stream ID of the CONNECT request that established this session, divided by four.
     pub quarter_stream_id: u64,
+    /// Unmodified WebTransport datagram bytes following the Quarter Stream ID.
     pub payload: Bytes,
 }
 

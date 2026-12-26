@@ -745,7 +745,10 @@ fn unidirectional_headers_inherit_only_the_selected_layout() {
             .refs()
             .map(|r| r.citation())
             .collect::<Vec<_>>(),
-        ["draft-ietf-moq-transport §11.4.1"]
+        [
+            "draft-ietf-moq-transport §11.4.1",
+            "draft-ietf-moq-transport §3.4",
+        ]
     );
 }
 
@@ -1123,7 +1126,7 @@ fn object_properties_and_status_distinguish_fetch_and_subgroup_layouts() {
         sg_prop_cites,
         [
             "draft-ietf-moq-transport §11.1.2",
-            "draft-ietf-moq-loc",
+            "draft-ietf-moq-loc §2.3",
             "draft-ietf-moq-transport §11.3.1",
         ]
     );
@@ -1155,17 +1158,15 @@ fn object_properties_and_status_distinguish_fetch_and_subgroup_layouts() {
     let fetch_obj_report = FetchObjectRecord::inspect_slice_with(&fetch_obj_bytes, &state);
     assert_eq!(fetch_obj_report.parsed.unwrap(), fetch_obj);
     let group = fetch_obj_report.tree.find_by_path("group_id").unwrap();
-    assert!(
-        group
-            .semantics()
-            .refs()
-            .copied()
-            .eq([media_standards::MOQT_23.reference(RefRole::Syntax, Some("11.4.1"))])
-    );
+    assert!(group.semantics().refs().copied().eq([
+        media_standards::MOQT_23.reference(RefRole::Semantics, Some("11.4.1.1")),
+        media_standards::MOQT_23.reference(RefRole::Semantics, Some("11.4.2.1")),
+        media_standards::MOQT_23.reference(RefRole::Syntax, Some("11.4.1")),
+    ]));
     let props = fetch_obj_report.tree.find_by_path("properties").unwrap();
     assert!(props.semantics().refs().copied().eq([
         media_standards::MOQT_23.reference(RefRole::Syntax, Some("11.1.2")),
-        media_standards::LOC_05.reference(RefRole::Semantics, None),
+        media_standards::LOC_05.reference(RefRole::Semantics, Some("2.3")),
         media_standards::MOQT_23.reference(RefRole::Syntax, Some("11.4.1")),
     ]));
     assert!(fetch_obj_report.tree.find_by_path("status").is_none());

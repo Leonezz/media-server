@@ -21,6 +21,7 @@ use super::{
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "setup", spec = media_standards::MOQT_23, syntax = "9.1")]
 pub struct SetupMessage {
+    /// Sender options for this session, ending at the SETUP message boundary.
     pub options: Vec<SetupOption>,
 }
 
@@ -89,8 +90,13 @@ impl SetupMessage {
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "goaway", spec = media_standards::MOQT_23, syntax = "9.2")]
-#[wire_transient(new_session_uri_len, unit = "bytes")]
+#[wire_transient(
+    new_session_uri_len,
+    doc = "Byte length of the optional replacement session URI.",
+    unit = "bytes"
+)]
 pub struct GoawayMessage {
+    /// Replacement session URI, or an empty string when no replacement is offered.
     pub new_session_uri: String,
     /// A zero on the wire means the sender requests no specific timeout.
     #[wire(unit = "ms")]

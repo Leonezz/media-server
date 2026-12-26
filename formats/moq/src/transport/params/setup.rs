@@ -18,6 +18,7 @@ use crate::{
 #[derive(WireSchema)]
 #[wire(name = "moqt_control_limit", spec = media_standards::MOQT_23, syntax = "9.1.8")]
 struct ControlLimit {
+    /// Maximum control message size accepted by the endpoint, in bytes.
     #[wire(unit = "bytes")]
     max_control_message_size: u64,
 }

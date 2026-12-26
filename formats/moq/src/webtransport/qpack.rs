@@ -11,7 +11,9 @@ use super::{MAX_FIELD_SECTION_SIZE, framing};
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "field_line", spec = media_standards::RFC9204, syntax = "4.5")]
 pub struct HeaderField {
+    /// HTTP field name supplied by a table reference or a literal string.
     pub name: String,
+    /// HTTP field value supplied by an indexed entry or a literal string.
     pub value: String,
 }
 
@@ -157,10 +159,20 @@ pub fn decode_qpack_headers<B: Buf + Clone>(
 
 #[derive(WireSchema)]
 #[wire(name = "qpack_section_prefix", spec = media_standards::RFC9204, syntax = "4.5.1")]
-#[wire_scope(base, doc = "Signed Delta Base prefix.")]
+#[wire_scope(
+    base,
+    syntax = "4.5.1.2",
+    doc = "Sign bit and seven-bit integer prefix used to reconstruct the Base."
+)]
 struct FieldSectionPrefix {
+    /// Encoded Required Insert Count, zero when the section has no dynamic references.
+    #[wire(syntax = "4.5.1.1")]
     required_insert_count: u64,
+    /// Set when the Base is less than the Required Insert Count.
+    #[wire(syntax = "4.5.1.2")]
     negative: bool,
+    /// Distance from the Required Insert Count to the Base, minus one for a negative sign.
+    #[wire(syntax = "4.5.1.2")]
     delta_base: u64,
 }
 
@@ -201,6 +213,8 @@ impl FieldSectionPrefix {
 #[derive(WireSchema)]
 #[wire(name = "static_reference", spec = media_standards::RFC9204, syntax = "4.5.2")]
 struct StaticReference {
+    /// Zero-based static table index for a complete field line or just its name.
+    #[wire(syntax = "4.5.4", semantics = "3.1")]
     index: u64,
 }
 
@@ -221,14 +235,22 @@ impl StaticReference {
 #[derive(WireSchema)]
 #[wire(name = "literal", spec = media_standards::RFC9204, syntax = "4.5.6")]
 struct LiteralName {
+    /// Set when the literal name uses the HPACK Huffman code.
+    #[wire(semantics = "4.1.2")]
     huffman: bool,
+    /// Encoded name length in octets, starting with a three-bit integer prefix.
+    #[wire(unit = "bytes")]
     length: u64,
 }
 
 #[derive(WireSchema)]
 #[wire(name = "value_prefix", spec = media_standards::RFC9204, syntax = "4.5")]
 struct ValuePrefix {
+    /// Set when the literal value uses the HPACK Huffman code.
+    #[wire(syntax = "4.1.2")]
     huffman: bool,
+    /// Encoded value length in octets, starting with a seven-bit integer prefix.
+    #[wire(syntax = "4.1.2", unit = "bytes")]
     length: u64,
 }
 
@@ -240,11 +262,30 @@ enum FieldSource {
 
 #[derive(WireSchema)]
 #[wire(name = "qpack_field_prefix", spec = media_standards::RFC9204, syntax = "4.5")]
-#[wire_transient(indexed, doc = "Indexed field line discriminator.")]
-#[wire_transient(name_reference, doc = "Literal with name reference discriminator.")]
-#[wire_transient(literal_name, doc = "Literal name discriminator.")]
-#[wire_transient(static_table, doc = "Required static table flag for stateless QPACK.")]
+#[wire_transient(
+    indexed,
+    syntax = "4.5.2",
+    doc = "A leading one selects an indexed field line."
+)]
+#[wire_transient(
+    name_reference,
+    syntax = "4.5.4",
+    doc = "A one after the leading zero selects a literal value with a referenced name."
+)]
+#[wire_transient(
+    literal_name,
+    syntax = "4.5.6",
+    doc = "A one after two leading zeros selects a literal name and value."
+)]
+#[wire_transient(
+    static_table,
+    syntax = "4.5.2",
+    semantics = "4.5.4",
+    doc = "A set T bit selects the static table for an indexed field or name reference."
+)]
 struct FieldLine {
+    /// A set N bit requires intermediaries to forward this field line as a literal.
+    #[wire(semantics = "4.5.4")]
     never_index: bool,
     #[wire(skip)]
     source: FieldSource,

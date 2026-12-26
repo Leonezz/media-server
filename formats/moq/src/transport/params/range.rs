@@ -24,9 +24,11 @@ pub struct FilterRange {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "moqt_range_filter", spec = media_standards::MOQT_23, syntax = "3.3.2", syntax = "8.6")]
 pub struct RangeFilter {
+    /// Identifier grouping filters that must all match within the same filter set.
     pub set_id: u8,
     /// Present only for object and track property filters.
     pub property_type: Option<u64>,
+    /// Ordered, inclusive value ranges expressed as deltas from the preceding boundary.
     pub ranges: Vec<FilterRange>,
 }
 

@@ -267,6 +267,7 @@ impl Scope {
     doc = "Length for tokens and range filters only."
 )]
 struct ParameterEntry {
+    /// Parameter value decoded using the resolved type and the scope of the enclosing message.
     value: MessageParameter,
 }
 

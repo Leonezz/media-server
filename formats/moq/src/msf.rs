@@ -105,7 +105,9 @@ impl fmt::Debug for MsfInitSource {
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "msf_init_data", spec = media_standards::MSF_02, syntax = "5.1.7")]
 pub struct MsfInitData {
+    /// Catalog-unique identifier referenced by a track's initRef.
     pub id: String,
+    /// Base64 initialization bytes or a hexadecimal property type, selected by the source type.
     #[wire(rename = "data")]
     pub source: MsfInitSource,
 }
@@ -139,19 +141,25 @@ impl Serialize for MsfInitData {
 #[serde(rename_all = "camelCase")]
 #[wire(name = "msf_snapshot", spec = media_standards::MSF_02, syntax = "5.1")]
 pub struct MsfCatalog {
+    /// MSF version string governing the catalog syntax.
     #[wire(semantics = "5.1.1")]
     pub version: MsfVersion,
+    /// Wallclock time when the publisher generated this snapshot, in milliseconds since the Unix epoch.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[wire(rename = "generatedAt", semantics = "5.1.2")]
+    #[wire(rename = "generatedAt", unit = "ms", semantics = "5.1.2", reference(spec = media_standards::MSF_02, clause = "11.6", role = semantics))]
     pub generated_at: Option<u64>,
+    /// A true value commits the publisher to adding no more tracks or objects.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[wire(rename = "isComplete", semantics = "5.1.3")]
     pub is_complete: Option<bool>,
+    /// Tracks offered to subscribers by the publisher.
     #[wire(semantics = "5.1.4")]
     pub tracks: Vec<MsfTrack>,
+    /// Tracks on which the subscriber can publish data in the reverse direction.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[wire(rename = "publishTracks", semantics = "5.1.5")]
     pub publish_tracks: Vec<MsfTrack>,
+    /// Initialization sources shared by tracks through their initRef identifiers.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[wire(rename = "initDataList", semantics = "5.1.7")]
     pub init_data_list: Vec<MsfInitData>,
@@ -160,12 +168,14 @@ pub struct MsfCatalog {
 #[derive(Clone, PartialEq, Eq, Serialize, WireSchema)]
 #[wire(name = "msf_remove", spec = media_standards::MSF_02, syntax = "5.1.6")]
 pub struct MsfTrackRemoveRef {
+    /// Namespace of the track to remove, defaulting to the catalog namespace.
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "track::namespace_json"
     )]
     #[wire(semantics = "5.2.2")]
     pub namespace: Option<Vec<String>>,
+    /// Name of the track to remove within that namespace.
     #[wire(semantics = "5.2.3")]
     pub name: String,
 }
@@ -204,8 +214,10 @@ pub enum MsfOperation {
 #[serde(rename_all = "camelCase")]
 #[wire(name = "msf_delta", spec = media_standards::MSF_02, syntax = "5.3")]
 pub struct MsfCatalogDelta {
-    #[wire(rename = "generatedAt", semantics = "5.1.2")]
+    /// Wallclock time when the publisher generated this delta, in milliseconds since the Unix epoch.
+    #[wire(rename = "generatedAt", unit = "ms", semantics = "5.1.2", reference(spec = media_standards::MSF_02, clause = "11.6", role = semantics))]
     pub generated_at: u64,
+    /// Track operations applied in order to the preceding catalog state.
     #[wire(rename = "deltaUpdate", semantics = "5.1.6")]
     pub delta_update: Vec<MsfOperation>,
 }

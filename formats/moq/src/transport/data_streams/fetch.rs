@@ -425,26 +425,45 @@ impl Subgroup {
     unit = "bytes",
     doc = "Payload length. An empty FETCH object ends at this field."
 )]
-#[wire_computed(group_id, doc = "Group ID resolved using the stream's group order.")]
-#[wire_computed(object_id, doc = "Absolute Object ID within the group.")]
+#[wire_computed(
+    group_id,
+    semantics = "11.4.1.1",
+    reference(spec = media_standards::MOQT_23, clause = "11.4.2.1", role = semantics),
+    doc = "Absolute Group ID of the object or range endpoint, resolved in the requested group order."
+)]
+#[wire_computed(
+    object_id,
+    semantics = "11.4.1.1",
+    reference(spec = media_standards::MOQT_23, clause = "11.4.2.1", role = semantics),
+    doc = "Absolute Object ID of the object or range endpoint within its group."
+)]
 #[wire_computed(
     resolved_subgroup_id,
-    doc = "Subgroup ID after applying the serialization mode."
+    semantics = "11.4.1.1",
+    reference(spec = media_standards::MOQT_23, clause = "11.4.2.2", role = semantics),
+    doc = "Subgroup ID after applying the serialization mode, absent for datagram delivery."
 )]
-#[wire_computed(resolved_priority, doc = "Publisher priority after inheritance.")]
+#[wire_computed(
+    resolved_priority,
+    semantics = "11.4.1.1",
+    reference(spec = media_standards::MOQT_23, clause = "11.4.2.2", role = semantics),
+    doc = "Publisher priority carried by this object or inherited from the preceding object."
+)]
 struct ObjectWire<'a> {
     /// Group ID delta, or the absolute ID for the first entry.
     #[wire(syntax = "11.4.1.1", reference(spec = media_standards::MOQT_23, clause = "11.4.2.1", role = syntax))]
     group_id_delta: Option<u64>,
     /// Explicit Subgroup ID, only for mode 3 without the Datagram bit.
+    #[wire(syntax = "11.4.1.1")]
     subgroup_id: Subgroup,
     /// Object ID delta, or the absolute ID at the start of a group.
     #[wire(syntax = "11.4.1.1", reference(spec = media_standards::MOQT_23, clause = "11.4.2.1", role = syntax))]
     object_id_delta: Option<u64>,
-    /// Explicit publisher priority.
+    /// Publisher priority octet present when the Priority flag is set.
+    #[wire(syntax = "11.4.1.1")]
     publisher_priority: Option<PublisherPriority>,
-    /// Delta-encoded object properties.
-    #[wire(syntax = "11.1.2", reference(spec = media_standards::LOC_05, role = semantics))]
+    /// Object properties with delta-coded keys, including any LOC metadata.
+    #[wire(syntax = "11.1.2", reference(spec = media_standards::LOC_05, clause = "2.3", role = semantics))]
     properties: &'a [LocProperty],
     /// Unmodified object payload.
     payload: &'a [u8],

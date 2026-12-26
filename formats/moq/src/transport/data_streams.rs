@@ -177,8 +177,8 @@ impl WireEncode for SubgroupHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, WireSchema)]
 #[wire(name = "fetch_header", spec = media_standards::MOQT_23, syntax = "11.4.1")]
 pub struct FetchHeader {
-    /// Request ID correlating this stream to its FETCH request.
-    #[wire(direct_only, syntax = "11.4.1")]
+    /// ID of the FETCH request, the subscription requesting an initial fill, or the update requesting a later fill.
+    #[wire(direct_only, syntax = "11.4.1", semantics = "3.4")]
     pub request_id: RequestId,
 }
 
@@ -407,8 +407,8 @@ impl ObjectStatus {
 pub struct SubgroupObjectRecord {
     /// Delta relative to `prev_object_id + 1` (or absolute `ObjectId` for the first object on stream).
     pub object_id_delta: u64,
-    /// Delta-encoded Key-Value-Pair object properties block (such as LOC properties).
-    #[wire(syntax = "11.1.2", reference(spec = media_standards::LOC_05, role = semantics))]
+    /// Object properties with delta-coded keys, including any LOC metadata.
+    #[wire(syntax = "11.1.2", reference(spec = media_standards::LOC_05, clause = "2.3", role = semantics))]
     pub properties: Vec<LocProperty>,
     /// Object status code encoded when `payload_len` is zero.
     #[wire(semantics = "11.1.1", values = ObjectStatus)]
@@ -751,8 +751,8 @@ pub struct ObjectDatagram {
     pub publisher_priority: Option<PublisherPriority>,
     /// This datagram carries the last object in the group.
     pub end_of_group: bool,
-    /// Length-prefixed object properties block (present when Properties bit 0x01 is set).
-    #[wire(syntax = "11.1.2", reference(spec = media_standards::LOC_05, role = semantics))]
+    /// Object properties with delta-coded keys, present when the Properties flag is set.
+    #[wire(syntax = "11.1.2", reference(spec = media_standards::LOC_05, clause = "2.3", role = semantics))]
     pub properties: Vec<LocProperty>,
     /// Object status code (present instead of payload when Status bit 0x20 is set).
     #[wire(semantics = "11.1.1", values = ObjectStatus)]

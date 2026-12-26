@@ -385,8 +385,15 @@ impl LocProperty {
 /// An already delimited Object Properties body, as retained by WireTap.
 /// The length belongs to the enclosing MOQT record.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name="loc_object_properties",spec=media_standards::LOC_05,syntax="2.3",reference(spec=media_standards::MOQT_23,clause="8.3",role=syntax))]
+#[wire(
+    name = "loc_object_properties",
+    spec = media_standards::LOC_05,
+    semantics = "2.3",
+    reference(spec = media_standards::MOQT_23, clause = "8.3", role = syntax),
+    reference(spec = media_standards::MOQT_23, clause = "11.1.2", role = syntax)
+)]
 pub struct LocObjectProperties {
+    /// Delta-coded property list carrying timing, decoder configuration and other metadata for one object.
     pub properties: Vec<LocProperty>,
 }
 
