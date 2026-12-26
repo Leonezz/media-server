@@ -502,6 +502,8 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 | [直播地址](../analyzer/live/src/capture.rs) | HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP、MoQ。直播抓取与本地文件解析的输入范围不同 |
 | [命令行](../analyzer/cli/src/main.rs) | `info` 查看输入，`capabilities` 检查可用能力，`query` 查询索引，`inspect` 追踪语法，`video` 和 `audio` 查看解码数据，`compare` 比较两侧数据，`run` 批量分析，`doctor` 诊断，`capture` 抓取，`extract` 检查并写出片段。使用 `--help` 查看参数 |
 
+没有明确格式提示时，H.264 / HEVC Annex B 裸流探测只在开头 64 KiB、最多 32 个 NAL 单元内查找可解析的序列参数集（SPS）。两种编码都匹配或都缺少依据时保留未知格式。截取的片段如果只有切片，可以用 `.h264` 或 `.h265` 扩展名指定解析器，画面重建仍需要有效参数集。
+
 从 `master` 构建的桌面版支持在视频和音频视图中分别选轨。视频单画面下按空格可静音预览，暂停后检查当前画面。没有时间戳的输入按记录顺序每秒预览 10 张画面。在音频视图按空格则可试听选区。
 
 [Matroska / WebM](../analyzer/inputs/src/ingest/matroska.rs) 按轨道和块建立索引，支持 AVC、HEVC、VP8、VP9、AV1、ProRes、AAC、Opus、MP3、AC-3 和 E-AC-3 的原始样本。实际预览还取决于配置、样本和解码器能力。用 `yams-probe info recording.mkv --verbose --format json` 可查看轨道号、CodecID、配置状态和预览限制。字幕、未知编码和带内容变换的轨道保留声明及字节范围，可继续检查其他轨道。隐藏帧和负时间视频帧保留在记录中，按时间播放时跳过。

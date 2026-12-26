@@ -15,6 +15,7 @@ use references::RefLimits;
 pub use references::{Mmco, PredictionWeights, RefMarking, RefModification, Weight};
 use wire_codec::{
     BitCursor, FieldSpec, InspectLabel, InspectReport, SyntaxValue, WireSchema,
+    ebsp::invalid_escape,
     inspect::{OwnedRbspBitReader, TracedBitSource},
     inspect_rbsp,
 };
@@ -29,19 +30,6 @@ use crate::{
 
 fn invalid(message: impl Into<String>) -> H264CodecError {
     H264CodecError::SyntaxError(message.into())
-}
-
-// Return the first malformed start-code emulation sequence. Only inspect
-// parameter sets or the bounded header prefix, never scan the coded picture.
-pub(crate) fn invalid_escape(body: &[u8]) -> Option<usize> {
-    let mut zeros = 0;
-    for (i, &v) in body.iter().enumerate() {
-        if zeros == 2 && (v < 3 || (v == 3 && body.get(i + 1).is_none_or(|&next| next > 3))) {
-            return Some(i);
-        }
-        zeros = if v == 0 { zeros + 1 } else { 0 };
-    }
-    None
 }
 
 fn invalid_header_escape(body: &[u8], end: usize) -> Option<usize> {

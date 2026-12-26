@@ -47,6 +47,14 @@ pub enum NalPlacement {
 pub struct AnnexB;
 
 impl AnnexB {
+    /// Allow leading_zero_8bits before the first start code, but no junk or bare NAL.
+    pub fn has_prefix(mut data: &[u8]) -> bool {
+        while let [0, 0, 0, 0, ..] = data {
+            data = &data[1..];
+        }
+        start_code_len(data) != 0
+    }
+
     /// The NAL excludes Annex B framing at both ends. Keep bare NALs as-is.
     pub fn payload_range(packet: &[u8]) -> Range<usize> {
         let start = start_code_len(packet);
@@ -89,32 +97,44 @@ pub fn start_code_len(data: &[u8]) -> usize {
 
 /// Return (packet, NAL) ranges in source coordinates. The packet includes the
 /// start code and any trailing_zero_8bits, so export retains the original wire bytes.
-pub fn find_annexb_nalu_ranges(data: &[u8]) -> Vec<(Range<usize>, Range<usize>)> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    let mut active_sc = None;
-    let mut record = |packet: Range<usize>| {
-        let payload = AnnexB::payload_range(&data[packet.clone()]);
-        let nalu = packet.start + payload.start..packet.start + payload.end;
-        out.push((packet, nalu));
-    };
-
-    while i + 3 <= data.len() {
-        let len = start_code_len(&data[i..]);
-        if len > 0 {
-            if let Some(start) = active_sc {
-                record(start..i);
+/// Scanning is lazy so probes can stop before indexing an entire recording.
+/// Without a start code the input is treated as one bare NAL, as for explicit
+/// elementary stream input. Callers inferring framing must check the prefix.
+pub fn find_annexb_nalu_ranges(data: &[u8]) -> impl Iterator<Item = (Range<usize>, Range<usize>)> {
+    let mut offset = 0;
+    let mut starts = std::iter::from_fn(move || {
+        while offset + 3 <= data.len() {
+            let start = offset;
+            let len = start_code_len(&data[start..]);
+            offset += len.max(1);
+            if len != 0 {
+                return Some(start);
             }
-            active_sc = Some(i);
-            i += len;
-        } else {
-            i += 1;
         }
-    }
+        None
+    });
+    let mut next = starts.next().or_else(|| (!data.is_empty()).then_some(0));
+    std::iter::from_fn(move || {
+        let start = next?;
+        next = starts.next();
+        let packet = start..next.unwrap_or(data.len());
+        let payload = AnnexB::payload_range(&data[packet.clone()]);
+        Some((packet, start + payload.start..start + payload.end))
+    })
+}
 
-    if !data.is_empty() {
-        record(active_sc.unwrap_or(0)..data.len());
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    out
+    #[test]
+    fn packet_and_payload_ranges_preserve_framing_and_bare_units() {
+        let ranges = |data: &[u8]| find_annexb_nalu_ranges(data).collect::<Vec<_>>();
+        assert_eq!(ranges(&[]), []);
+        assert_eq!(ranges(&[9, 0x10, 0]), [(0..3, 0..3)]);
+        assert_eq!(
+            ranges(&[9, 0, 0, 0, 1, 6, 0, 0, 3, 1, 0, 0, 0, 0, 1, 0, 0, 1, 9, 0]),
+            [(1..11, 5..10), (11..15, 15..15), (15..20, 18..19)]
+        );
+    }
 }
