@@ -237,26 +237,14 @@ impl Fields {
             return None;
         }
         let previous = self.0.remove(&track);
-        let current = layout(record, parameters).zip(graph.sample_for_record(frame.id).copied());
-        let Some((coding, mut sample)) = current else {
+        let current = layout(record, parameters).zip(graph.sample_for_decode(frame.id));
+        let Some((coding, sample)) = current else {
             if let Some(open) = previous {
                 open.reject(references, graph);
             }
             references.observe(frame, None, record.units, record.source, None, parameters);
             return None;
         };
-        // The physical sample names the configuration at entry. A prior
-        // in-band action in this same sample can already have replaced it.
-        if let Some(config) = graph
-            .actions_for_record(frame.id)
-            .rev()
-            .find_map(|a| match a.kind {
-                ActionKind::Configure(id) => Some(id),
-                _ => None,
-            })
-        {
-            sample.configuration = Some(config);
-        }
         let generation = record.description.map(|d| d.generation);
         if let Some(open) = previous {
             if let Coding::Field(next) = &coding

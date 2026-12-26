@@ -3220,3 +3220,65 @@ fn hidden_hevc_reference_never_consumes_a_warm_display_cursor() {
         .decode_frame(&original, ids[2]);
     assert_eq!(frame.planes, reference.frame().unwrap().planes);
 }
+
+#[test]
+fn hev1_configuration_is_effective_inside_the_first_paired_sample() {
+    // Reuse the original PPS, sent in the first sample. Make the old hvcC
+    // version distinct by toggling constrained_intra_pred_flag. Single
+    // chunk, unchanged offset, all subsequent samples keep their contents.
+    let base = include_bytes!("field-tff.mp4");
+    let mut bytes = base.to_vec();
+    assert_eq!(&base[7591..7595], b"hvc1");
+    bytes[7591..7595].copy_from_slice(b"hev1");
+    bytes[7779] &= 0x7f; // PPS array no longer complete.
+    bytes[7787] ^= 0x08;
+    let pps = &base[7784..7791];
+    let added = 4 + pps.len() as u32;
+    for offset in [36, 8076] {
+        // mdat size, stsz[0]
+        let size = u32::from_be_bytes(base[offset..offset + 4].try_into().unwrap());
+        bytes[offset..offset + 4].copy_from_slice(&(size + added).to_be_bytes());
+    }
+    bytes.splice(
+        44..44,
+        (pps.len() as u32)
+            .to_be_bytes()
+            .into_iter()
+            .chain(pps.iter().copied()),
+    );
+    let session = analyzer_inputs::Inputs::from_bytes("fields.mp4", bytes.into(), None).unwrap();
+    let graph = session.presentation();
+    let first = session
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap()
+        .id;
+    let physical = graph.sample_for_record(first).unwrap();
+    let active = graph.sample_for_decode(first).unwrap();
+    assert_ne!(physical.configuration, active.configuration);
+    let pair = graph.field_pair(first).unwrap_or_else(|| {
+        panic!(
+            "missing pair at {first:?}: {:?}",
+            graph.field_mismatch(first)
+        )
+    });
+    assert_eq!(
+        graph
+            .sample_for_decode(pair.second())
+            .unwrap()
+            .configuration,
+        active.configuration
+    );
+    let mut decoder = analyzer_decode::playback().video();
+    let DecodeState::Ready(woven) = decoder.decode_thumbnail(&session, first, || false) else {
+        panic!("expected both fields with the in-band PPS");
+    };
+    let expected =
+        analyzer_inputs::Inputs::from_bytes("original.mp4", base.as_slice().into(), None).unwrap();
+    let baseline =
+        analyzer_decode::playback()
+            .video()
+            .decode_thumbnail(&expected, FrameId(1), || false);
+    assert_eq!(woven.planes, baseline.frame().unwrap().planes);
+}

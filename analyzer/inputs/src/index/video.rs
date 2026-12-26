@@ -246,13 +246,19 @@ impl VideoAnalyzer for NalVideo {
         }
         Ok(recovered)
     }
-    fn pending_start(&self, _: &PresentationIndex) -> Option<usize> {
-        self.lists.fields.pending_start()
+    fn pending_start(&self, graph: &PresentationIndex) -> Option<usize> {
+        self.lists
+            .fields
+            .pending_start()
+            .into_iter()
+            .chain(self.field_order.pending_start(graph))
+            .min()
     }
     fn prefix_unchanged(&self, before: &PresentationIndex, after: &PresentationIndex) -> bool {
         self.lists.fields.prefix_unchanged(before, after)
     }
     fn finish(&mut self, graph: &mut PresentationIndex) {
+        self.field_order = hevc_fields::FieldOrder::default();
         self.lists.fields.finish(&mut self.lists.references, graph)
     }
     fn references(&self) -> Option<&dyn ReferenceLists> {

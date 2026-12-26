@@ -77,10 +77,11 @@ fn display_duration(
     if first_us <= 0 || frame.kind == FrameKind::Audio {
         return None;
     }
-    let last = session
+    let pair = session
         .presentation()
         .field_pair(frame.id)
-        .filter(|p| p.first() == frame.id)
+        .filter(|p| p.first() == frame.id);
+    let last = pair
         .map(|p| p.second())
         .or_else(|| session.picture_continuation(frame.id))?;
     let next = session.frame(last)?;
@@ -88,7 +89,15 @@ fn display_duration(
     let offset = second
         .checked_micros()?
         .checked_sub(start.checked_micros()?)?;
-    if start.domain != second.domain || !(0..=first_us).contains(&offset) {
+    let continuous = if pair.is_some() {
+        analyzer_core::presentation::FieldPair::adjacent_starts(
+            u64::try_from(offset).ok()?,
+            first_us as u64,
+        )
+    } else {
+        (0..=first_us).contains(&offset)
+    };
+    if start.domain != second.domain || !continuous {
         return None;
     }
     let end = offset.checked_add(declared_duration(session, next)?)?;
@@ -485,6 +494,16 @@ mod tests {
                 }
                 assert_eq!(lane.covering(at).unwrap().id, first);
                 assert_eq!(lane.covering(other).unwrap().id, first);
+                // A nanosecond clock can truncate a field duration to 41666
+                // while the two separately truncated starts are 41667 apart.
+                let frame = session.frame(first).unwrap();
+                let time = session.frame_time(first).unwrap();
+                let duration = declared_duration(&session, session.frame(second).unwrap()).unwrap();
+                assert_eq!(
+                    display_duration(&session, frame, time, 41_666),
+                    Some(other - at + duration)
+                );
+                assert_eq!(display_duration(&session, frame, time, 41_664), None);
                 assert_eq!(
                     lane.covering((2 * i as i64 + 4) * 1_000_000 / 24 - 1)
                         .unwrap()

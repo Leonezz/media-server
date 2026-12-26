@@ -268,8 +268,13 @@ flowchart TD
   be a reference. Exclude non-output pictures and skipped RASLs from the
   display decode check, retaining their syntax and reference lists.
   The [field matcher](inputs/src/index/video/hevc_fields.rs) buffers at
-  most 16 pending fields per track in POC order. Match explicit complementary
-  neighbours, or infer phase at a random-access reset with known parity,
+  most 16 pending fields per track in POC order, with a span of at most 512
+  recording records across tracks. The doctor waits only for second fields
+  which could still lose an independent display. Expiry and finalization
+  release that prefix. Resolve in-band configuration before comparing fields.
+  Repeated metadata preserves the reference tracker's active sequence.
+  Bare Annex B requires explicit association and never acquires synthetic
+  container samples. Match explicit complementary neighbours, or infer phase at a random-access reset with known parity,
   consecutive POCs and continuous sample times. Preserve repeat indications,
   reject cross-configuration and discontinuous pairs, and leave unresolved
   fields independent. The first field in output order owns the display. Each

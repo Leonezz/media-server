@@ -1,6 +1,6 @@
 //! A display may weave two independently reconstructed field pictures.
 //! Both remain addressable from the original clock, reference and byte maps.
-use super::PresentationIndex;
+use super::{PresentationIndex, RecordSource};
 use crate::{FieldParity, FrameId, model::SampleRows};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -21,6 +21,12 @@ pub struct FieldPair {
 }
 
 impl FieldPair {
+    /// Separately rounded timestamps and durations can differ by one
+    /// microsecond, including when the container truncates durations.
+    pub fn adjacent_starts(delta_us: u64, duration_us: u64) -> bool {
+        delta_us != 0 && duration_us != 0 && duration_us.abs_diff(delta_us) <= 1
+    }
+
     /// The first field in presentation order owns the display occurrence.
     pub fn first(self) -> FrameId {
         self.first
@@ -106,7 +112,7 @@ impl PresentationIndex {
     }
 
     /// The analyzer resolves neighbours while observing the later coded
-    /// sample. Commit the decision and both reverse links together.
+    /// record. Commit the decision and both reverse links together.
     pub fn resolve_fields(
         &mut self,
         first: FrameId,
@@ -114,14 +120,7 @@ impl PresentationIndex {
         first_parity: FieldParity,
         basis: Result<Pairing, FieldMismatch>,
     ) {
-        let (Some(a), Some(b)) = (
-            self.sample_for_record(first),
-            self.sample_for_record(second),
-        ) else {
-            return;
-        };
         if first == second
-            || a.track != b.track
             || Some(first.max(second).0 as usize) != self.records.len().checked_sub(1)
             || [first, second]
                 .into_iter()
@@ -129,12 +128,33 @@ impl PresentationIndex {
         {
             return;
         }
-        let basis = if a.epoch != b.epoch {
-            Err(FieldMismatch::Discontinuity)
-        } else if a.description != b.description || a.configuration != b.configuration {
-            Err(FieldMismatch::Configuration)
-        } else {
-            basis
+        let source = |id: FrameId| self.records[id.0 as usize].source;
+        let basis = match (source(first), source(second)) {
+            // Bare access units have no container clock or configuration.
+            // Only the codec can positively identify a partner in that case.
+            (RecordSource::Unit(a), RecordSource::Unit(b)) if a == b => match basis {
+                Ok(Pairing::Consecutive) => Err(FieldMismatch::Timing),
+                other => other,
+            },
+            (RecordSource::Sample(_), RecordSource::Sample(_)) => {
+                let (Some(a), Some(b)) = (
+                    self.sample_for_decode(first),
+                    self.sample_for_decode(second),
+                ) else {
+                    return;
+                };
+                if a.track != b.track {
+                    return;
+                }
+                if a.epoch != b.epoch {
+                    Err(FieldMismatch::Discontinuity)
+                } else if a.description != b.description || a.configuration != b.configuration {
+                    Err(FieldMismatch::Configuration)
+                } else {
+                    basis
+                }
+            }
+            _ => return,
         };
         let decision = match basis {
             Ok(basis) => {

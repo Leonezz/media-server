@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use analyzer_core::{
     DisplayStructure, FieldAssociation, FieldParity, FrameId, FrameKind, PictureReferences,
     RecordContext, RecordOutput, TimingIndication, TrackId,
-    presentation::{FieldMismatch, Pairing, PresentationIndex},
+    presentation::{FieldMismatch, FieldPair, Pairing, PresentationIndex},
 };
 use imbl::HashMap;
 
@@ -14,6 +14,10 @@ use super::{Lists, references};
 // H.265 A.4.2 bounds MaxDpbSize by 16. Do not let missing partners turn
 // the reorder window into a second, unbounded history of the track.
 const MAX_PENDING_FIELDS: usize = 16;
+
+// Capture-wide bound, including other tracks. A missing partner on a
+// dormant video track must not hold live diagnostics indefinitely.
+const MAX_FIELD_RECORD_SPAN: usize = 512;
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct FieldOrder(HashMap<TrackId, Window>);
@@ -41,7 +45,7 @@ impl Field {
         graph: &PresentationIndex,
     ) -> Option<Self> {
         let frame = record.frame;
-        if !record.sample
+        if (!record.sample && !record.format.uses_start_codes())
             || record.projected.is_some_and(|p| p.is_err())
             || record.output == RecordOutput::Suppressed
             || frame.is_corrupted
@@ -101,10 +105,8 @@ impl Field {
                     .and_then(|us| u64::try_from(us).ok())
                     .filter(|&us| us > 0)
                     .ok_or(FieldMismatch::Timing)?;
-                // Absolute timestamps and durations can round in opposing
-                // directions at a fractional microsecond boundary.
                 if match duration_us {
-                    Some(us) => us == 0 || us.abs_diff(delta) > 1,
+                    Some(us) => !FieldPair::adjacent_starts(delta, us),
                     None => !explicit,
                 } {
                     return Err(FieldMismatch::Timing);
@@ -135,13 +137,19 @@ impl Window {
         let next = poc.checked_add(1)?;
         let (start, parity) = self.origin?;
         let offset = poc.checked_sub(start)?;
-        if offset < 0 || (offset % 2 == 0) != (parity == field.parity) {
+        // Output RADLs can precede the IRAP in POC order. The reset
+        // already cut off the previous sequence, so use signed phase.
+        let first = offset.rem_euclid(2) == 0;
+        if first != (parity == field.parity) {
             return None;
         }
-        Some(if offset % 2 == 0 { next } else { previous })
+        Some(if first { next } else { previous })
     }
 
     fn insert(&mut self, poc: i64, field: Field) -> Option<(Field, Field)> {
+        self.pending.retain(|_, other| {
+            (field.id.0.saturating_sub(other.id.0) as usize) < MAX_FIELD_RECORD_SPAN
+        });
         if let Some(other_poc) = self.companion(poc, field)
             && let Some(&other) = self.pending.get(&other_poc)
             && self.companion(other_poc, other) == Some(poc)
@@ -163,6 +171,22 @@ impl Window {
 }
 
 impl FieldOrder {
+    pub(super) fn pending_start(&self, graph: &PresentationIndex) -> Option<usize> {
+        // Only a second field arriving before its first can become hidden.
+        // Once the span expires a future insertion cannot claim it.
+        self.0
+            .values()
+            .flat_map(|window| {
+                window.pending.iter().filter_map(|(&poc, &field)| {
+                    let start = field.id.0 as usize;
+                    (window.companion(poc, field)? < poc
+                        && graph.record_count().saturating_sub(start) < MAX_FIELD_RECORD_SPAN)
+                        .then_some(start)
+                })
+            })
+            .min()
+    }
+
     pub(super) fn observe(
         &mut self,
         record: RecordContext<'_>,
@@ -171,10 +195,24 @@ impl FieldOrder {
     ) {
         let frame = record.frame;
         let track = frame.track_id;
-        let Some(picture) = lists.references.picture(frame.id) else {
+        if let Some(picture) = lists.references.picture(frame.id) {
+            self.observe_picture(record, picture, lists, graph);
+        }
+        // A VCL carrying EOS may still close a pair. Only the reference
+        // tracker decides whether metadata or a new header ended the sequence.
+        if !lists.references.tracking(track) {
             self.0.remove(&track);
-            return;
-        };
+        }
+    }
+
+    fn observe_picture(
+        &mut self,
+        record: RecordContext<'_>,
+        picture: &PictureReferences,
+        lists: &Lists,
+        graph: &mut PresentationIndex,
+    ) {
+        let track = record.frame.track_id;
         let reset = picture.dpb.marking.is_random_access_reset();
         if reset || !picture.timing().is_some_and(|timing| timing.field_sequence) {
             self.0.remove(&track);
@@ -351,6 +389,93 @@ mod tests {
             assert_eq!(before.has_display(second), None);
             assert!(before.field_pair(second).is_none());
         }
+    }
+
+    #[test]
+    fn hevc_explicit_annex_b_pairs_survive_repeated_parameters_but_not_eos() {
+        use crate::formats::HEVC_ANNEX_B;
+        // Decode order 0,3,2. The bottom field arrives before the top one.
+        // No sample descriptions, no synthetic PTS and no inferred cadence.
+        for (explicit, eos) in [(true, false), (false, false), (true, true)] {
+            let mut data = Vec::new();
+            let mut nal = |bytes: &[u8]| {
+                data.extend_from_slice(&[0, 0, 0, 1]);
+                data.extend_from_slice(bytes);
+            };
+            for range in [
+                7709..7733,
+                7738..7779,
+                7784..7791,
+                48..54,
+                58..1313,
+                1317..1335,
+            ] {
+                nal(&BASE[range]);
+            }
+            let timing = |value| [0x4e, 1, 1, 1, value, 0x80];
+            nal(&timing(if explicit { 0xa1 } else { 0x21 }));
+            nal(&BASE[1356..2334]);
+            nal(&BASE[2338..2356]);
+            if eos {
+                nal(&[0x48, 1]);
+            }
+            nal(&BASE[7784..7791]);
+            nal(&timing(if explicit { 0xb1 } else { 0x11 }));
+            nal(&BASE[2377..2659]);
+            nal(&BASE[2663..2681]);
+            let session = Inputs::from_source(
+                crate::ByteSource::from_bytes("raw.h265", data.into()),
+                HEVC_ANNEX_B,
+            )
+            .unwrap();
+            let ids: Vec<_> = session
+                .frames
+                .iter()
+                .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+                .map(|f| f.id)
+                .collect();
+            assert_eq!(ids.len(), 3);
+            let graph = session.presentation();
+            assert!(graph.samples().is_empty());
+            let pair = graph.field_pair(ids[1]);
+            assert_eq!(
+                pair.is_some(),
+                explicit && !eos,
+                "{explicit} {eos}: {:?}",
+                graph.field_mismatch(ids[1])
+            );
+            if let Some(pair) = pair {
+                assert_eq!(
+                    (pair.first(), pair.second(), pair.basis()),
+                    (ids[2], ids[1], Pairing::Signalled)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hevc_radl_phase_is_signed_and_expired_records_cannot_pair() {
+        let field = |id, parity| Field {
+            id: FrameId(id),
+            parity,
+            association: FieldAssociation::Unspecified,
+            output: RecordOutput::Unclocked,
+            duplicate: false,
+            generation: None,
+        };
+        let mut window = Window {
+            origin: Some((0, FieldParity::Top)),
+            ..Window::default()
+        };
+        assert!(window.insert(-1, field(1, FieldParity::Bottom)).is_none());
+        let (first, second) = window.insert(-2, field(2, FieldParity::Top)).unwrap();
+        assert_eq!((first.id, second.id), (FrameId(2), FrameId(1)));
+        assert!(window.insert(3, field(3, FieldParity::Bottom)).is_none());
+        assert!(
+            window
+                .insert(2, field(3 + MAX_FIELD_RECORD_SPAN as u32, FieldParity::Top))
+                .is_none()
+        );
     }
 
     #[test]

@@ -317,15 +317,16 @@ impl TrackAnalyzers {
             FrameKind::VideoDelta => Restart::Dependent,
             _ => Restart::Unknown,
         };
-        graph.begin(frame.id, restart);
         if record.sample {
-            graph.add_sample(
+            graph.begin_sample(
                 frame.id,
                 frame.track_id,
+                restart,
                 record.epoch,
                 record.description.map(|d| d.index),
-                None,
             );
+        } else {
+            graph.begin_unit(frame.id, frame.track_id, restart);
         }
         let selected = frame
             .codec

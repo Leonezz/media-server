@@ -77,14 +77,12 @@ mod tests {
     fn producer_assigns_distinct_trigger_picture_and_display_ids() {
         let mut graph = PresentationIndex::default();
         let track = TrackId(3);
-        graph.begin(FrameId(0), Restart::Dependent);
-        graph.add_sample(FrameId(0), track, Some(2), Some(1), None);
+        graph.begin_sample(FrameId(0), track, Restart::Dependent, Some(2), Some(1));
         let hidden = graph.reconstruct(FrameId(0), track, None, SubUnitId(0), None, false);
         let frozen = graph.clone();
         graph.extend(hidden.producer, SubUnitId(1));
         for n in 1..=2 {
-            graph.begin(FrameId(n), Restart::Dependent);
-            graph.add_sample(FrameId(n), track, Some(2), Some(1), None);
+            graph.begin_sample(FrameId(n), track, Restart::Dependent, Some(2), Some(1));
             let show = graph.push(
                 FrameId(n),
                 track,

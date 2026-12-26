@@ -490,3 +490,59 @@ fn link_issue(mut issue: DiagnosticIssue, draft: &IngestDraft) -> DiagnosticIssu
     }
     issue
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FrameId, formats::MP4, ingest::ingest_source};
+
+    #[test]
+    fn hevc_late_first_field_delays_only_the_unsettled_diagnostic_suffix() {
+        let bytes = include_bytes!("../../decode/tests/field-tff.mp4");
+        let source = ByteSource::from_bytes("fields.mp4", bytes.as_slice().into());
+        let full = ingest_source(&source, MP4).unwrap();
+        let mut draft = full.clone();
+        let mut tail = draft.frames.split_off(3).into_iter();
+        let mut builder = SessionBuilder::new(MP4, SessionOrigin::Recording);
+        let before = builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
+        // Record 2 (POC 3) can still lose its display when POC 2 arrives.
+        assert_eq!(builder.frames_seen, 2);
+        assert_eq!(before.presentation().has_display(FrameId(2)), None);
+        draft.frames.push(tail.next().unwrap());
+        let after = builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
+        assert_eq!(builder.frames_seen, 4);
+        assert_eq!(after.presentation().has_display(FrameId(2)), Some(false));
+        assert_eq!(before.presentation().has_display(FrameId(2)), None);
+        assert_eq!(after.append_base_revision(), None);
+        for frame in tail {
+            draft.frames.push(frame);
+            builder
+                .snapshot_appended(source.clone(), &mut draft)
+                .unwrap();
+        }
+        let done = builder.snapshot_final(source.clone(), &mut draft).unwrap();
+        assert_eq!(builder.frames_seen, full.frames.len());
+        let once = SessionBuilder::new(MP4, SessionOrigin::Recording)
+            .finish(source.clone(), full.clone())
+            .unwrap();
+        assert!(done.diagnostics.iter().eq(once.diagnostics.iter()));
+        for frame in done.frames.iter() {
+            assert_eq!(
+                done.presentation().field_pair(frame.id),
+                once.presentation().field_pair(frame.id)
+            );
+        }
+        // A capture can end between the two fields in decode order.
+        let mut cut = full;
+        let _ = cut.frames.split_off(3);
+        let mut builder = SessionBuilder::new(MP4, SessionOrigin::Recording);
+        builder.snapshot_appended(source.clone(), &mut cut).unwrap();
+        let end = builder.snapshot_final(source, &mut cut).unwrap();
+        assert_eq!(builder.frames_seen, 3);
+        assert_eq!(end.presentation().has_display(FrameId(2)), None);
+    }
+}

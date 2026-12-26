@@ -130,9 +130,24 @@ pub enum Restart {
     Candidate,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy)]
+enum RecordSource {
+    Unit(TrackId),
+    Sample(SampleId),
+}
+
+impl RecordSource {
+    fn sample(self) -> Option<SampleId> {
+        match self {
+            Self::Unit(_) => None,
+            Self::Sample(id) => Some(id),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct RecordLinks {
-    sample: Option<SampleId>,
+    source: RecordSource,
     actions: Range<usize>,
     restart: Restart,
     has_display: Option<bool>,
@@ -199,7 +214,28 @@ impl PresentationIndex {
     }
 
     pub fn sample_for_record(&self, record: FrameId) -> Option<&Sample> {
-        self.sample(self.records.get(record.0 as usize)?.sample?)
+        self.sample(self.records.get(record.0 as usize)?.source.sample()?)
+    }
+
+    /// Configuration in force at the first coded action. NAL samples can
+    /// activate a replacement without emitting a reconstruction action.
+    /// The physical sample itself retains its state at entry.
+    pub fn sample_for_decode(&self, record: FrameId) -> Option<Sample> {
+        let mut sample = *self.sample_for_record(record)?;
+        for action in self.actions_for_record(record) {
+            match action.kind {
+                ActionKind::Configure(id) => sample.configuration = Some(id),
+                _ => {
+                    sample.configuration = action.configuration;
+                    break;
+                }
+            }
+        }
+        Some(sample)
+    }
+
+    pub fn record_count(&self) -> usize {
+        self.records.len()
     }
 
     pub fn restart(&self, record: FrameId) -> Restart {
@@ -283,10 +319,14 @@ impl PresentationIndex {
         self.actions.range(range)
     }
 
-    pub fn begin(&mut self, record: FrameId, restart: Restart) {
+    pub(crate) fn begin_unit(&mut self, record: FrameId, track: TrackId, restart: Restart) {
+        self.begin(record, RecordSource::Unit(track), restart);
+    }
+
+    fn begin(&mut self, record: FrameId, source: RecordSource, restart: Restart) {
         debug_assert_eq!(record.0 as usize, self.records.len());
         self.records.push(RecordLinks {
-            sample: None,
+            source,
             actions: self.actions.len()..self.actions.len(),
             restart,
             has_display: None,
@@ -304,13 +344,13 @@ impl PresentationIndex {
         *current = value;
     }
 
-    pub fn add_sample(
+    pub fn begin_sample(
         &mut self,
         record: FrameId,
         track: TrackId,
+        restart: Restart,
         epoch: Option<u64>,
         description: Option<u32>,
-        configuration: Option<ConfigurationId>,
     ) {
         let id = SampleId(self.samples.len() as u32);
         self.samples.push(Sample {
@@ -319,9 +359,9 @@ impl PresentationIndex {
             track,
             epoch,
             description,
-            configuration,
+            configuration: None,
         });
-        self.records[record.0 as usize].sample = Some(id);
+        self.begin(record, RecordSource::Sample(id), restart);
     }
 
     /// A sample exists before its first action, even if the codec is unknown.
@@ -330,7 +370,11 @@ impl PresentationIndex {
         record: FrameId,
         configuration: Option<ConfigurationId>,
     ) {
-        if let Some(sample) = self.records.get(record.0 as usize).and_then(|r| r.sample) {
+        if let Some(sample) = self
+            .records
+            .get(record.0 as usize)
+            .and_then(|r| r.source.sample())
+        {
             self.samples[sample.0 as usize].configuration = configuration;
         }
     }
@@ -365,7 +409,7 @@ impl PresentationIndex {
             track,
             configuration,
             kind,
-            sample: links.sample,
+            sample: links.source.sample(),
             units,
             display: None,
         });
