@@ -130,11 +130,13 @@ pub struct LdSbr {
     pub ld_sbr_sampling_rate: bool,
     /// In-band LD-SBR payloads include CRC protection.
     pub ld_sbr_crc_flag: bool,
-    /// One frequency configuration per non-LFE channel element.
+    /// LD-SBR frequency configurations in coded element order.
     pub ld_sbr_header: Vec<SbrHeader>,
 }
 
 impl LdSbr {
+    // ld_sbr_header() has its own layout table. In particular the GA
+    // element order of 22.2 (index 13) cannot determine an ELD header count.
     fn header_count(layout: u8) -> AACCodecResult<usize> {
         match layout {
             1 | 2 => Ok(1),
@@ -240,32 +242,40 @@ struct ExtensionBudget {
 }
 
 impl ExtensionBudget {
+    /// These checks depend only on the discriminator. Report conflicts
+    /// before attempting to read another field from a truncated record.
+    fn check_kind(&self, kind: ExtensionType) -> AACCodecResult<()> {
+        if self.count == MAX_EXTENSIONS {
+            return Err(AACCodecError::InvalidSyntax(
+                "ELD configuration extension count exceeded",
+            ));
+        }
+        match kind {
+            // The reduced-delay and LD-MPS configurations require
+            // different filterbank time alignment.
+            ExtensionType::Surround | ExtensionType::Downscale if self.mode.is_some() => {
+                Err(AACCodecError::InvalidSyntax(
+                    "duplicate or incompatible ELD configuration extension",
+                ))
+            }
+            ExtensionType::Reserved(code) if !(4..=15).contains(&code) => Err(
+                AACCodecError::InvalidSyntax("invalid reserved ELD extension type"),
+            ),
+            _ => Ok(()),
+        }
+    }
+
     fn consume(&mut self, kind: ExtensionType, length: usize) -> AACCodecResult<()> {
-        if self.count == MAX_EXTENSIONS
-            || length > MAX_LENGTH
-            || length > MAX_EXTENSION_BYTES - self.bytes
-        {
+        if length > MAX_LENGTH || length > MAX_EXTENSION_BYTES - self.bytes {
             return Err(AACCodecError::InvalidSyntax(
                 "ELD configuration extension budget exceeded",
             ));
         }
         match kind {
+            ExtensionType::Surround if length >= 2 => self.mode = Some(kind),
+            ExtensionType::Downscale if matches!(length, 1 | 4) => self.mode = Some(kind),
             ExtensionType::Surround | ExtensionType::Downscale => {
-                if self.mode.is_some() {
-                    return Err(AACCodecError::InvalidSyntax(
-                        "duplicate or incompatible ELD configuration extension",
-                    ));
-                }
-                match kind {
-                    ExtensionType::Surround if length >= 2 => self.mode = Some(kind),
-                    ExtensionType::Downscale if matches!(length, 1 | 4) => self.mode = Some(kind),
-                    _ => return Err(AACCodecError::InvalidSyntax("invalid ELD extension length")),
-                }
-            }
-            ExtensionType::Reserved(code) if !(4..=15).contains(&code) => {
-                return Err(AACCodecError::InvalidSyntax(
-                    "invalid reserved ELD extension type",
-                ));
+                return Err(AACCodecError::InvalidSyntax("invalid ELD extension length"));
             }
             _ => {}
         }

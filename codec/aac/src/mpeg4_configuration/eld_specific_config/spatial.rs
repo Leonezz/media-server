@@ -26,6 +26,22 @@ pub enum SpatialTree {
 }
 
 impl SpatialTree {
+    /// Even when the spatial layer owns the remaining syntax, a known
+    /// tree cannot consist of just the common two-octet header.
+    fn check_tail(self, octets: usize) -> AACCodecResult<()> {
+        let minimum = match self {
+            Self::Tree212 => 2,
+            Self::Reserved(_) => 0,
+            _ => 1,
+        };
+        if octets < minimum {
+            return Err(AACCodecError::InvalidSyntax(
+                "LD-MPS tree configuration exceeds extension length",
+            ));
+        }
+        Ok(())
+    }
+
     /// (input channels, rendered channels) for the declared spatial tree.
     pub fn channels(self) -> Option<(u8, u8)> {
         Some(match self {
@@ -216,15 +232,11 @@ impl LdSpatialConfig {
             b.try_map_bits(f.bs_freq_res, 3, |v| SpatialResolution::try_from(v as u8))?;
         let bs_tree_config =
             b.try_map_bits(f.bs_tree_config, 4, |v| SpatialTree::try_from(v as u8))?;
+        bs_tree_config
+            .check_tail(rest)
+            .map_err(|e| b.field_error(f.bs_tree_config, e))?;
         let stereo = if bs_tree_config == SpatialTree::Tree212 {
-            rest = rest.checked_sub(2).ok_or_else(|| {
-                b.field_error(
-                    f.bs_tree_config,
-                    AACCodecError::InvalidSyntax(
-                        "LD-MPS stereo configuration exceeds extension length",
-                    ),
-                )
-            })?;
+            rest -= 2;
             Some(b.scope(f.stereo, StereoConfig::read)?)
         } else {
             None
@@ -241,13 +253,16 @@ impl LdSpatialConfig {
         })
     }
 
+    fn tail_len(&self) -> usize {
+        2 * usize::from(self.stereo.is_some()) + self.additional.other_byte.len()
+    }
+
     pub(super) fn byte_len(&self) -> usize {
-        2 + 3 * usize::from(self.bs_sampling_frequency.is_some())
-            + 2 * usize::from(self.stereo.is_some())
-            + self.additional.other_byte.len()
+        2 + 3 * usize::from(self.bs_sampling_frequency.is_some()) + self.tail_len()
     }
 
     pub(super) fn write(&self, w: &mut (impl BitWrite + ?Sized)) -> AACCodecResult<()> {
+        self.bs_tree_config.check_tail(self.tail_len())?;
         write_frequency(
             w,
             self.bs_sampling_frequency_index,

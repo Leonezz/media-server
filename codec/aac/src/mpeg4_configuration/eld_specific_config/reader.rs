@@ -39,17 +39,23 @@ impl BitInspectWith<u8> for ELDSpecificConfig {
                 if kind == ExtensionType::End {
                     return Ok::<_, AACCodecError>(None);
                 }
-                let mut length = usize::from(b.u8_bits(f.eld_ext_len, 4)?);
+                budget
+                    .check_kind(kind)
+                    .map_err(|e| b.field_error(f.eld_ext_type, e))?;
+                let mut field = f.eld_ext_len;
+                let mut length = usize::from(b.u8_bits(field, 4)?);
                 if length == LENGTH_ESCAPE {
-                    let extra = usize::from(b.u8_bits(f.eld_ext_len_add, 8)?);
+                    field = f.eld_ext_len_add;
+                    let extra = usize::from(b.u8_bits(field, 8)?);
                     length += extra;
                     if extra == ADDITIONAL_ESCAPE {
-                        length += usize::from(b.u16_bits(f.eld_ext_len_add_add, 16)?);
+                        field = f.eld_ext_len_add_add;
+                        length += usize::from(b.u16_bits(field, 16)?);
                     }
                 }
                 budget
                     .consume(kind, length)
-                    .map_err(|e| b.field_error(f.eld_ext_len, e))?;
+                    .map_err(|e| b.field_error(field, e))?;
                 let data = match kind {
                     ExtensionType::End => unreachable!("termination handled above"),
                     ExtensionType::Saoc => EldExtData::Saoc(ExtensionBytes::read(b, length)?),

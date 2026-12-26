@@ -11,6 +11,7 @@ impl BitEncode for ELDSpecificConfig {
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> AACCodecResult<()> {
         let mut budget = ExtensionBudget::default();
         for record in &self.eld_ext_data {
+            budget.check_kind(record.kind())?;
             budget.consume(record.kind(), record.byte_len())?;
         }
         writer.write_bit(self.frame_length_flag);

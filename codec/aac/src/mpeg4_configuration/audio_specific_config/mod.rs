@@ -127,6 +127,9 @@ impl AudioSpecificConfig {
     pub fn output_sample_rate(&self) -> Option<u32> {
         let core = self.core_sample_rate()?;
         if let SpecificConfig::ELD(eld) = &self.specific_config {
+            if self.signals_outer_extension() {
+                return None;
+            }
             return eld.output_rate(core);
         }
         let Some((index, explicit)) = self.sbr_frequency() else {
@@ -173,12 +176,22 @@ impl AudioSpecificConfig {
         }
     }
 
+    /// Hierarchical and sync extensions of the general audio syntax
+    /// cannot be applied to a low-delay core.
+    pub(crate) fn signals_outer_extension(&self) -> bool {
+        self.sbr_frequency().is_some() || self.signals_ps() == Some(true)
+    }
+
     /// Declared output channels after parametric stereo or low-delay MPEG Surround.
     pub fn output_channels(&self) -> Option<u8> {
         let core = self.core_channels()?;
-        if let SpecificConfig::ELD(eld) = &self.specific_config
-            && let Some(spatial) = eld.spatial()
-        {
+        if let SpecificConfig::ELD(eld) = &self.specific_config {
+            if self.signals_outer_extension() {
+                return None;
+            }
+            let Some(spatial) = eld.spatial() else {
+                return Some(core);
+            };
             let (downmix, output) = spatial.tree().channels()?;
             return (downmix == core && spatial.sample_rate()? == self.output_sample_rate()?)
                 .then_some(output);

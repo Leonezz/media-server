@@ -55,7 +55,7 @@ pub(super) fn layout(
     if asc.ep_config.as_ref().map(|e| e.ep_config) != Some(0) {
         return Err(AacCoreConfigError::ErrorProtection);
     }
-    if asc.sbr_frequency().is_some() || asc.signals_ps() == Some(true) {
+    if asc.signals_outer_extension() {
         return Err(AacCoreConfigError::Profile);
     }
     let layout = asc.channel_configuration;

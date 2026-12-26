@@ -260,17 +260,6 @@ fn unaligned_extensions_roundtrip_at_both_length_escapes() {
         },
     }];
     assert!(asc.to_bytes().is_err());
-    let mut data = vec![0xf8, 0xe6, 0x40];
-    data.extend(std::iter::repeat_n(0xe0, MAX_EXTENSIONS + 1));
-    data.push(0);
-    let error = AudioSpecificConfig::decode_exact(data.as_slice()).unwrap_err();
-    assert_eq!(
-        AudioSpecificConfig::inspect_slice(&data)
-            .parsed
-            .unwrap_err()
-            .to_string(),
-        error.to_string()
-    );
 }
 
 #[test]
@@ -335,5 +324,160 @@ fn invalid_spatial_fields_keep_the_same_failure_position_and_prefix() {
         assert_eq!((node.span.start, node.span.end), (pos(start), pos(end)));
         assert!(report.tree.find_by_path("bs_frame_length").is_some());
         assert!(report.tree.find_by_path("ep_config_val").is_none());
+    }
+}
+
+fn invalid_field(data: &[u8], path: &str, start: usize, width: usize) {
+    let error = AudioSpecificConfig::decode_exact(data).unwrap_err();
+    let report = AudioSpecificConfig::inspect_slice(data);
+    assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+    let node = report
+        .tree
+        .find_by_path(path)
+        .unwrap_or_else(|| panic!("missing {path}"));
+    assert_eq!(node.status, NodeStatus::Invalid, "{path}");
+    assert_eq!(
+        (node.span.start, node.span.end),
+        (pos(start), pos(start + width)),
+        "{path}"
+    );
+}
+
+#[test]
+fn extension_errors_report_the_first_decisive_field() {
+    // Include a duplicate which ends immediately after the discriminator.
+    for end in [0x30, 0x20] {
+        invalid_field(
+            &[0xf8, 0xe6, 0x40, 0x31, 0x60, end],
+            "eld_extension[1].eld_ext_type",
+            40,
+            4,
+        );
+    }
+    for end in [0x20, 0x30] {
+        invalid_field(
+            &[0xf8, 0xe6, 0x20, 0x24, 0x37, 0x97, 0x08, 0, end],
+            "eld_extension[1].eld_ext_type",
+            64,
+            4,
+        );
+    }
+    for (length, field, start, width) in [
+        (0x21, "eld_ext_len", 28, 4),
+        (0x32, "eld_ext_len", 28, 4),
+        (0x3f, "eld_ext_len_add", 32, 8),
+    ] {
+        invalid_field(&[0xf8, 0xe6, 0x40, length, 0, 0], field, start, width);
+    }
+    invalid_field(
+        &[0xf8, 0xe6, 0x40, 0x3f, 0xff, 0, 1],
+        "eld_ext_len_add_add",
+        40,
+        16,
+    );
+    let mut many = vec![0xf8, 0xe6, 0x40];
+    many.extend(std::iter::repeat_n(0xe0, MAX_EXTENSIONS + 1));
+    invalid_field(
+        &many,
+        &format!("eld_extension[{MAX_EXTENSIONS}].eld_ext_type"),
+        24 + MAX_EXTENSIONS * 8,
+        4,
+    );
+    let mut budget = ExtensionBudget::default();
+    for _ in 0..MAX_EXTENSION_BYTES / MAX_LENGTH {
+        budget.consume(ExtensionType::Saoc, MAX_LENGTH).unwrap();
+    }
+    let rest = MAX_EXTENSION_BYTES % MAX_LENGTH;
+    assert!(budget.consume(ExtensionType::Saoc, rest + 1).is_err());
+    budget.consume(ExtensionType::Saoc, rest).unwrap();
+    assert!(budget.consume(ExtensionType::Saoc, 1).is_err());
+}
+
+#[test]
+fn spatial_tree_payload_and_escaped_frequency_remain_bounded() {
+    invalid_field(
+        &[0xf8, 0xec, 0x21, 0xbd, 0x80, 0x9e, 0x44, 0x6f, 0x20, 0],
+        "bs_tree_config",
+        67,
+        4,
+    );
+    invalid_field(
+        &[0xf8, 0xe6, 0x20, 0x24, 0xf0, 0, 0xbb, 0x80, 0x97, 0],
+        "bs_sampling_frequency_index",
+        32,
+        4,
+    );
+    invalid_field(
+        &[
+            0xf8, 0xe6, 0x20, 0x25, 0xf0, 0x0b, 0xb8, 0x07, 0x97, 0x08, 0,
+        ],
+        "bs_tree_config",
+        68,
+        4,
+    );
+    // 48 kHz via an escape, a 2-1-2 tree with envelope shaping, then
+    // five alignment bits and one additional spatial-layer octet.
+    let bytes = [
+        0xf8, 0xe6, 0x20, 0x28, 0xf0, 0x0b, 0xb8, 0x07, 0x97, 0x0a, 0x20, 0xa5, 0,
+    ];
+    let report = AudioSpecificConfig::inspect_slice(&bytes);
+    let asc = report.parsed.unwrap();
+    let spatial = eld(&asc).spatial().unwrap();
+    assert_eq!(spatial.sample_rate(), Some(48_000));
+    assert_eq!(spatial.stereo().unwrap().bs_env_quant_mode, Some(true));
+    assert_eq!(spatial.additional.other_byte, [0xa5]);
+    assert_eq!(asc.to_bytes().unwrap().as_ref(), bytes);
+    for (key, start, end) in [
+        ("bs_sampling_frequency", 36, 60),
+        ("bs_env_quant_mode", 82, 83),
+        ("byte_alignment", 83, 88),
+    ] {
+        let n = report.tree.find_by_path(key).unwrap();
+        assert_eq!((n.span.start, n.span.end), (pos(start), pos(end)));
+    }
+    assert_coverage(&report.tree);
+    let bytes = [0xf8, 0xe6, 0x20, 0x24, 0x37, 0x90, 0x01, 0x80, 0];
+    let mut asc = AudioSpecificConfig::parse(&bytes).unwrap();
+    assert_eq!(asc.output_channels(), Some(6));
+    assert_eq!(asc.to_bytes().unwrap().as_ref(), bytes);
+    let EldExtData::Surround(spatial) = &mut eld_mut(&mut asc).eld_ext_data[0] else {
+        panic!()
+    };
+    assert_eq!(spatial.additional.other_byte, [1, 0x80]);
+    spatial.additional.other_byte.clear();
+    assert!(asc.to_bytes().is_err());
+}
+
+#[test]
+fn outer_ps_never_overrides_eld_and_unmapped_layouts_cannot_guess_headers() {
+    let asc = AudioSpecificConfig::parse(&[0xeb, 0x09, 0xfc, 0x70, 0]).unwrap();
+    assert_eq!(asc.core_channels(), Some(1));
+    assert_eq!(asc.output_sample_rate(), None);
+    assert_eq!(asc.output_channels(), None);
+    assert_eq!(asc.output_samples_per_frame(), None);
+    for layout in [0, 8, 9, 10, 13, 15] {
+        let mut bytes = SBR.to_vec();
+        bytes[1] = 0xe6 | layout >> 3;
+        bytes[2] = (layout << 5) | 1;
+        invalid_field(&bytes, "ld_sbr_present_flag", 23, 1);
+        let mut asc = AudioSpecificConfig::parse(SBR).unwrap();
+        asc.channel_configuration = layout;
+        assert!(asc.to_bytes().is_err());
+    }
+}
+
+#[test]
+fn other_extensions_block_synthesis_even_with_an_sbr_header() {
+    use crate::raw_data_block::{AacCoreConfig, AacCoreConfigError};
+    let downscale = AudioSpecificConfig::parse(&[0xf8, 0xe6, 0x40, 0x31, 0x60, 0]).unwrap();
+    let mut with_sbr = AudioSpecificConfig::parse(SBR).unwrap();
+    eld_mut(&mut with_sbr)
+        .eld_ext_data
+        .clone_from(&eld(&downscale).eld_ext_data);
+    for asc in [downscale, with_sbr] {
+        assert_eq!(
+            AacCoreConfig::try_from(&asc),
+            Err(AacCoreConfigError::EldExtension)
+        );
     }
 }
