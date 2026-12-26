@@ -771,6 +771,49 @@ async fn datagram_audio_has_no_subgroup_in_fetch_fill_or_wiretap() {
 }
 
 #[tokio::test]
+async fn idle_publisher_expires_history_but_reports_the_last_assigned_location() {
+    use moq_adapter::egress::MAX_CACHED_MEDIA_AGE;
+    use moq_formats::transport::messages::FetchRequest;
+
+    let mut link = QuicLink::announced_video(1).await;
+    let deadline = link.client.publisher.deadline().expect("media timer armed");
+    assert_eq!(link.client.next_deadline(None), Some(deadline));
+    assert!(deadline <= link.now + MAX_CACHED_MEDIA_AGE);
+    link.client.drive(deadline - Duration::from_nanos(1));
+    assert_eq!(link.client.publisher.deadline(), Some(deadline));
+    link.now = deadline;
+    link.client.drive(link.now);
+    assert_eq!(link.client.publisher.deadline(), None);
+    assert_eq!(link.client.next_deadline(None), None);
+
+    let fetch = link.peer.streams().open(Dir::Bi).unwrap();
+    link.write(
+        fetch,
+        RequestStreamMessage::Fetch(FetchRequest {
+            request_id: RequestId::SERVER_INITIAL,
+            track: FullTrackName::new(link.client.namespace.clone(), "video"),
+            parameters: Vec::new(),
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    );
+    link.exchange();
+    assert!(matches!(
+        RequestStreamMessage::decode_exact(link.received(fetch)).unwrap(),
+        RequestStreamMessage::RequestOk(ok) if ok.largest_object() == Some(Location::ZERO)
+    ));
+    assert!(matches!(
+        link.received_fetch(RequestId::SERVER_INITIAL, GroupOrder::Ascending)
+            .as_slice(),
+        [FetchObjectRecord::EndOfRange {
+            kind: FetchRangeKind::Gone,
+            end: Location::ZERO
+        }]
+    ));
+    assert_eq!(link.client.frames_published(), 0);
+}
+
+#[tokio::test]
 async fn evicted_prefix_is_gone_and_retained_history_precedes_live_delivery() {
     use moq_formats::transport::messages::FetchRequest;
     let mut link = QuicLink::announced_video(6).await;

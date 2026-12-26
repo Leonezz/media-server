@@ -96,11 +96,14 @@ impl QuicLink {
 
         let mut egress = MoqEgressEngine::new(2);
         let _ = egress
-            .push_frame(&MediaFrame::VideoConfig {
-                timestamp_nano: 0,
-                config: Box::new(VideoConfig::Vp8(Default::default())),
-                layer_id: None,
-            })
+            .push_frame(
+                link.now,
+                &MediaFrame::VideoConfig {
+                    timestamp_nano: 0,
+                    config: Box::new(VideoConfig::Vp8(Default::default())),
+                    layer_id: None,
+                },
+            )
             .unwrap();
         let cat_obj = egress
             .latest_cached_group(MoqStandardTrackKind::Catalog)

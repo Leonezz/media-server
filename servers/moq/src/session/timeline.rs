@@ -11,7 +11,8 @@ use std::{
 use moq_adapter::{
     codec_bridge::supports_audio_codec,
     egress::{
-        FetchWindow, MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, SubscriptionRange,
+        FetchWindow, MAX_CACHED_MEDIA_AGE, MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind,
+        SubscriptionRange,
     },
     errors::MoqAdapterError,
 };
@@ -225,6 +226,7 @@ pub(super) struct Event {
     pub(super) serial: u64,
     pub(super) content: Delivery,
     pub(super) ingested_at: Option<Instant>,
+    queued_at: Instant,
     pub(super) video: Option<CodedVideoTiming>,
     bytes: usize,
 }
@@ -261,7 +263,7 @@ impl Timeline {
         snapshot: &mut Snapshot,
     ) {
         if let Some((start, end)) = SubscriptionRange::fill(filter, snapshot.largest) {
-            let window = self.shared.window.lock().unwrap();
+            let mut window = self.shared.window.lock().unwrap();
             snapshot.history = Some(window.history(kind, start, end));
         }
     }
@@ -323,7 +325,7 @@ impl Timeline {
         kind: MoqStandardTrackKind,
         selection: Selection,
     ) -> Result<Snapshot, RequestErrorCode> {
-        let window = self.shared.window.lock().unwrap();
+        let mut window = self.shared.window.lock().unwrap();
         if window.end == Some(PublishDoneCode::InternalError) {
             return Err(RequestErrorCode::InternalError);
         }
@@ -372,7 +374,8 @@ impl Timeline {
     }
 
     pub(super) fn batch(&mut self) -> Batch {
-        let window = self.shared.window.lock().unwrap();
+        let mut window = self.shared.window.lock().unwrap();
+        window.expire();
         let start = window.next - window.events.len() as u64;
         if self.next < start {
             self.next = window.next;
@@ -399,6 +402,11 @@ impl Timeline {
                 .then_some(PublishDoneCode::InternalError)
         };
         Batch { events, end }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cache_deadline(&self) -> Option<Instant> {
+        self.shared.window.lock().unwrap().deadline()
     }
 
     #[cfg(test)]
@@ -473,7 +481,33 @@ struct Window {
 }
 
 impl Window {
-    fn history(&self, kind: MoqStandardTrackKind, start: Location, end: Location) -> FetchWindow {
+    fn deadline(&self) -> Option<Instant> {
+        self.packager
+            .media_deadline()
+            .into_iter()
+            .chain(
+                self.events
+                    .front()
+                    .and_then(|e| e.queued_at.checked_add(MAX_CACHED_MEDIA_AGE)),
+            )
+            .min()
+    }
+
+    fn expire(&mut self) {
+        let now = tokio::time::Instant::now().into_std();
+        self.packager.expire_media(now);
+        self.trim_events(now);
+    }
+
+    fn history(
+        &mut self,
+        kind: MoqStandardTrackKind,
+        start: Location,
+        end: Location,
+    ) -> FetchWindow {
+        // Take the expiry decision inside the snapshot lock. A reader can
+        // reach this boundary before the timer task gets its next turn.
+        self.expire();
         let history = self.packager.fetch_window(kind, start, end);
         if self.end == Some(PublishDoneCode::TrackEnded)
             && self.packager.largest_location(kind) == Some(end)
@@ -501,7 +535,8 @@ impl Window {
         if self.end.is_some() {
             return;
         }
-        let events = match self.packager.push_frame(&frame) {
+        let now = tokio::time::Instant::now().into_std();
+        let events = match self.packager.push_frame(now, &frame) {
             Ok(events) => {
                 if frame.is_video() {
                     self.tracks.video = Availability::Available;
@@ -516,12 +551,13 @@ impl Window {
                 }
                 self.tracks.audio = Availability::Unsupported;
                 self.append(
+                    now,
                     Delivery::AudioWithdrawn {
                         has_video: self.tracks.video == Availability::Available,
                     },
                     &frame,
                 );
-                match self.packager.withdraw_audio() {
+                match self.packager.withdraw_audio(now) {
                     Ok(events) => events,
                     Err(error) => {
                         log_failure!(
@@ -559,11 +595,11 @@ impl Window {
                 self.end = Some(PublishDoneCode::InternalError);
                 return;
             }
-            self.append(Delivery::Media(event), &frame);
+            self.append(now, Delivery::Media(event), &frame);
         }
     }
 
-    fn append(&mut self, content: Delivery, frame: &MediaFrame) {
+    fn append(&mut self, now: Instant, content: Delivery, frame: &MediaFrame) {
         let bytes = match &content {
             Delivery::Media(MoqEgressEvent::Object(obj)) => {
                 // Includes any codec-specific backing allocations retained by LOC.
@@ -574,6 +610,7 @@ impl Window {
         let event = Event {
             serial: self.next,
             ingested_at: frame.ingested_at(),
+            queued_at: now,
             video: frame.coded_video_timing(),
             content,
             bytes,
@@ -581,10 +618,40 @@ impl Window {
         self.next += 1;
         self.events.push_back(Arc::new(event));
         self.retained = self.retained.saturating_add(bytes);
-        while self.events.len() > MAX_EVENTS || self.retained > MAX_EVENT_BYTES {
+        self.trim_events(now);
+    }
+
+    fn trim_events(&mut self, now: Instant) {
+        while self.events.len() > MAX_EVENTS
+            || self.retained > MAX_EVENT_BYTES
+            || self
+                .events
+                .front()
+                .is_some_and(|e| now.saturating_duration_since(e.queued_at) >= MAX_CACHED_MEDIA_AGE)
+        {
             let expired = self.events.pop_front().unwrap();
             self.retained -= expired.bytes;
         }
+    }
+}
+
+// Only the producer inserts objects. While it waits, the oldest deadline
+// can only move later, including when a reader prunes an expired prefix.
+async fn expire_until_empty(window: &Mutex<Window>) {
+    loop {
+        let Some(deadline) = window.lock().unwrap().deadline() else {
+            return;
+        };
+        tokio::time::sleep_until(deadline.into()).await;
+        window.lock().unwrap().expire();
+    }
+}
+
+async fn wait_with_expiry<F: Future>(window: &Mutex<Window>, operation: F) -> F::Output {
+    tokio::pin!(operation);
+    tokio::select! {
+        result = &mut operation => result,
+        () = expire_until_empty(window) => operation.await,
     }
 }
 
@@ -646,7 +713,7 @@ async fn produce(
     });
     drop(owner);
     changed.send_replace(true);
-    let Ok(mut subscription) = claimed.await else {
+    let Ok(mut subscription) = wait_with_expiry(&window, claimed).await else {
         return;
     };
     let mut failures = FailureCount::default();
@@ -665,7 +732,7 @@ async fn produce(
                         subscription_id = tracing::field::display(subscription.id()));
                 }
             }
-            result = subscription.recv_many(&mut batch, DELIVERY_BATCH) => {
+            result = wait_with_expiry(&window, subscription.recv_many(&mut batch, DELIVERY_BATCH)) => {
                 let ended = {
                     let mut w = window.lock().unwrap();
                     match result {
@@ -692,6 +759,12 @@ async fn produce(
         }
     }
     close_subscription(subscription).await;
+    // Ended generations may still serve late FETCH requests. The cache
+    // must not keep the center subscription or the last session alive.
+    tokio::select! {
+        () = changed.closed() => {},
+        () = expire_until_empty(&window) => {},
+    }
 }
 
 async fn close_subscription(subscription: Subscription) {

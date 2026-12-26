@@ -1,6 +1,9 @@
 //! One contiguous, bounded tail per published track. Losing the start of
 //! a GOP invalidates full-group bootstrap but leaves its tail fetchable.
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use moq_formats::{
     codec_id::WebCodecsCodec,
@@ -11,6 +14,9 @@ use moq_formats::{
 
 use super::{MoqStandardTrackKind, PackagedMoqObject};
 
+/// Each media object remains eligible for replay for at most this much
+/// monotonic time. Media timestamps and subsequent reads never refresh it.
+pub const MAX_CACHED_MEDIA_AGE: Duration = Duration::from_secs(30);
 const MAX_CACHED_OBJECTS: usize = 4096;
 const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
 
@@ -107,9 +113,25 @@ impl PackagedMoqObject {
     }
 }
 
+/// Only the history queue owns expiration metadata. Neither the live object
+/// nor an already frozen FETCH response carries a reference to this queue.
+#[derive(Debug)]
+struct CachedObject {
+    object: PackagedMoqObject,
+    expires_at: Option<Instant>,
+}
+
+impl CachedObject {
+    fn retained_bytes(&self) -> usize {
+        self.object
+            .retained_bytes()
+            .saturating_add(size_of::<Self>() - size_of::<PackagedMoqObject>())
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct TrackCache {
-    objects: VecDeque<PackagedMoqObject>,
+    objects: VecDeque<CachedObject>,
     groups: usize,
     bytes: usize,
     max_groups: usize,
@@ -130,7 +152,7 @@ impl TrackCache {
     }
 
     pub(super) fn last(&self) -> Option<&PackagedMoqObject> {
-        self.objects.back()
+        self.objects.back().map(|entry| &entry.object)
     }
 
     pub(super) fn largest(&self) -> Option<Location> {
@@ -138,47 +160,91 @@ impl TrackCache {
     }
 
     pub(super) fn retained(&self) -> Option<(Location, Location)> {
-        Some((self.objects.front()?.location(), self.last()?.location()))
+        Some((
+            self.objects.front()?.object.location(),
+            self.last()?.location(),
+        ))
     }
 
     pub(super) fn evicted_through(&self) -> Option<Location> {
         self.evicted
     }
 
-    pub(super) fn push(&mut self, object: &PackagedMoqObject) {
-        self.push_bounded(object, MAX_CACHED_OBJECTS, MAX_CACHED_BYTES);
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.objects.front()?.expires_at
     }
 
-    fn push_bounded(&mut self, object: &PackagedMoqObject, max_objects: usize, max_bytes: usize) {
+    pub(super) fn expire(&mut self, now: Instant) {
+        while self.deadline().is_some_and(|deadline| now >= deadline) {
+            self.evict_front();
+        }
+    }
+
+    pub(super) fn push_catalog(&mut self, object: &PackagedMoqObject) {
+        debug_assert_eq!(object.track, MoqStandardTrackKind::Catalog);
+        self.push_bounded(object, None, 1, MAX_CACHED_BYTES);
+    }
+
+    pub(super) fn push_media(&mut self, now: Instant, object: &PackagedMoqObject) {
+        debug_assert_ne!(object.track, MoqStandardTrackKind::Catalog);
+        let Some(deadline) = now.checked_add(MAX_CACHED_MEDIA_AGE) else {
+            // An unschedulable object may still go live. Its entire prefix
+            // must be Gone to avoid a hole in the contiguous retained tail.
+            self.withdraw();
+            self.largest = Some(object.location());
+            self.evicted = self.largest;
+            return;
+        };
+        // A regressing driver clock must not move an older object's deadline
+        // or put the new object ahead of the queue head in expiration order.
+        let last = self.objects.back().and_then(|entry| entry.expires_at);
+        let deadline = last.map_or(deadline, |last| last.max(deadline));
+        self.push_bounded(object, Some(deadline), MAX_CACHED_OBJECTS, MAX_CACHED_BYTES);
+    }
+
+    fn push_bounded(
+        &mut self,
+        object: &PackagedMoqObject,
+        expires_at: Option<Instant>,
+        max_objects: usize,
+        max_bytes: usize,
+    ) {
         debug_assert!(self.largest.is_none_or(|last| object.location() > last));
         self.largest = Some(object.location());
-        let object = object.clone();
-        self.bytes = self.bytes.saturating_add(object.retained_bytes());
         if self
             .last()
             .is_none_or(|prev| prev.group_id != object.group_id)
         {
             self.groups += 1;
         }
-        self.objects.push_back(object);
+        let entry = CachedObject {
+            object: object.clone(),
+            expires_at,
+        };
+        self.bytes = self.bytes.saturating_add(entry.retained_bytes());
+        self.objects.push_back(entry);
         while self.groups > self.max_groups
             || self.objects.len() > max_objects
             || self.bytes > max_bytes
         {
-            let old = self
-                .objects
-                .pop_front()
-                .expect("a nonempty cache exceeded a limit");
-            if self
-                .objects
-                .front()
-                .is_none_or(|next| next.group_id != old.group_id)
-            {
-                self.groups -= 1;
-            }
-            self.bytes = self.bytes.saturating_sub(old.retained_bytes());
-            self.evicted = Some(old.location());
+            self.evict_front();
         }
+    }
+
+    fn evict_front(&mut self) {
+        let old = self
+            .objects
+            .pop_front()
+            .expect("nonempty cache for eviction");
+        if self
+            .objects
+            .front()
+            .is_none_or(|next| next.object.group_id != old.object.group_id)
+        {
+            self.groups -= 1;
+        }
+        self.bytes = self.bytes.saturating_sub(old.retained_bytes());
+        self.evicted = Some(old.object.location());
     }
 
     pub(super) fn withdraw(&mut self) {
@@ -213,9 +279,11 @@ impl TrackCache {
             .filter(|past| start <= *past)
             .map(|past| (start, past.min(end)));
         if let Some(last) = window.objects.last() {
-            let after = self.objects.partition_point(|o| o.location() <= end);
+            let after = self
+                .objects
+                .partition_point(|entry| entry.object.location() <= end);
             let closed = match self.objects.get(after) {
-                Some(next) => next.group_id != last.group_id,
+                Some(next) => next.object.group_id != last.group_id,
                 None => {
                     last.track == MoqStandardTrackKind::Catalog || open_group != Some(last.group_id)
                 }
@@ -235,11 +303,14 @@ impl TrackCache {
         }
         let from = self
             .objects
-            .partition_point(|object| object.location() < start);
+            .partition_point(|entry| entry.object.location() < start);
         let to = self
             .objects
-            .partition_point(|object| object.location() <= end);
-        self.objects.range(from..to).cloned().collect()
+            .partition_point(|entry| entry.object.location() <= end);
+        self.objects
+            .range(from..to)
+            .map(|entry| entry.object.clone())
+            .collect()
     }
 
     pub(super) fn complete_last_group(&self) -> Vec<PackagedMoqObject> {
@@ -248,11 +319,14 @@ impl TrackCache {
         };
         let from = self
             .objects
-            .partition_point(|object| object.group_id < last.group_id);
-        if self.objects[from].object_id != ObjectId(0) {
+            .partition_point(|entry| entry.object.group_id < last.group_id);
+        if self.objects[from].object.object_id != ObjectId(0) {
             return Vec::new();
         }
-        self.objects.range(from..).cloned().collect()
+        self.objects
+            .range(from..)
+            .map(|entry| entry.object.clone())
+            .collect()
     }
 }
 
@@ -278,14 +352,38 @@ mod tests {
     }
 
     #[test]
+    fn clock_regression_neither_extends_a_deadline_nor_hides_older_entries() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(2);
+        let [a, b, c] = [sample(1, 0), sample(1, 1), sample(2, 0)];
+        let mut cache = TrackCache::new(2);
+        cache.push_media(now, &a);
+        cache.push_media(later, &b);
+        cache.push_media(now, &c);
+        assert_eq!(cache.deadline(), Some(now + MAX_CACHED_MEDIA_AGE));
+        cache.expire(now + MAX_CACHED_MEDIA_AGE);
+        assert_eq!(cache.retained(), Some((b.location(), c.location())));
+        assert_eq!(cache.deadline(), Some(later + MAX_CACHED_MEDIA_AGE));
+        cache.expire(now);
+        assert_eq!(cache.deadline(), Some(later + MAX_CACHED_MEDIA_AGE));
+        cache.expire(later + MAX_CACHED_MEDIA_AGE);
+        assert_eq!((cache.groups, cache.bytes), (0, 0));
+        assert_eq!(cache.deadline(), None);
+        assert_eq!(cache.evicted_through(), Some(c.location()));
+    }
+
+    #[test]
     fn bounded_tail_reports_eviction_without_replaying_a_partial_group() {
+        let now = Instant::now();
+        let deadline = Some(now + MAX_CACHED_MEDIA_AGE);
         let mut cache = TrackCache::new(2);
         let a = sample(1, 0);
         let b = sample(1, 1);
         let c = sample(1, 2);
-        let limit = a.retained_bytes() * 2;
+        let bytes = a.retained_bytes() + size_of::<Option<Instant>>();
+        let limit = bytes * 2;
         for item in [&a, &b, &c] {
-            cache.push_bounded(item, 100, limit);
+            cache.push_bounded(item, deadline, 100, limit);
         }
         assert_eq!(cache.evicted_through(), Some(a.location()));
         assert_eq!(cache.retained(), Some((b.location(), c.location())));
@@ -296,18 +394,19 @@ mod tests {
         assert!(cache.complete_last_group().is_empty());
         assert!(cache.range(c.location(), a.location()).is_empty());
         let d = sample(2, 0);
-        cache.push_bounded(&d, 2, usize::MAX);
+        cache.push_bounded(&d, deadline, 2, usize::MAX);
         assert_eq!(cache.evicted_through(), Some(b.location()));
         assert_eq!(
             cache.complete_last_group().as_slice(),
             std::slice::from_ref(&d)
         );
         let e = sample(3, 0);
-        cache.push(&e);
+        cache.push_media(now, &e);
         assert_eq!(cache.evicted_through(), Some(c.location()));
         assert_eq!(cache.retained(), Some((d.location(), e.location())));
         let f = sample(3, 1);
-        cache.push_bounded(&f, 10, f.retained_bytes() - 1);
+        // The payload and properties alone fit, the queued deadline does not.
+        cache.push_bounded(&f, deadline, 10, f.retained_bytes());
         assert_eq!(cache.retained(), None);
         assert_eq!(cache.largest(), Some(f.location()));
         assert_eq!(cache.evicted_through(), Some(f.location()));
@@ -319,9 +418,10 @@ mod tests {
     #[test]
     fn window_freezes_clipped_evictions_and_proven_group_boundaries() {
         let mut cache = TrackCache::new(3);
+        let deadline = Some(Instant::now() + MAX_CACHED_MEDIA_AGE);
         let [a, b, c, d] = [sample(5, 0), sample(5, 1), sample(6, 0), sample(6, 1)];
         for obj in [&a, &b, &c, &d] {
-            cache.push_bounded(obj, 3, usize::MAX);
+            cache.push_bounded(obj, deadline, 3, usize::MAX);
         }
         let snapshot = |start, end| cache.window(start, end, GroupId(5), Some(GroupId(6)));
         let old = snapshot(Location::ZERO, a.location());
@@ -347,7 +447,7 @@ mod tests {
     fn prior_generation_is_gone_even_before_the_first_new_eviction() {
         let mut cache = TrackCache::new(1);
         let a = sample(3, 0);
-        cache.push(&a);
+        cache.push_media(Instant::now(), &a);
         let window = cache.window(Location::ZERO, a.location(), GroupId(3), None);
         assert_eq!(
             window.gone(),

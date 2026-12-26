@@ -170,13 +170,17 @@ mod tests {
 
     #[test]
     fn independent_catalog_cadence_and_object_initialization_survive_late_join() {
+        let now = std::time::Instant::now();
         let mut sender = MoqEgressEngine::with_initial_group(1, GroupId(42));
         sender
-            .push_frame(&MediaFrame::VideoConfig {
-                timestamp_nano: 0,
-                layer_id: None,
-                config: Box::new(make_test_video_config()),
-            })
+            .push_frame(
+                now,
+                &MediaFrame::VideoConfig {
+                    timestamp_nano: 0,
+                    layer_id: None,
+                    config: Box::new(make_test_video_config()),
+                },
+            )
             .unwrap();
         let video = MoqStandardTrackKind::Video;
         let catalog = MoqStandardTrackKind::Catalog;
@@ -204,7 +208,7 @@ mod tests {
                 frame: Bytes::from_static(b"mismatched"),
             };
         }
-        assert!(sender.push_frame(&mismatched).is_err());
+        assert!(sender.push_frame(now, &mismatched).is_err());
         assert_eq!(sender.largest_location(video), None);
         let before = extract(sender.latest_catalog_object().unwrap());
         assert_eq!(before.tracks[0].role, None);
@@ -219,13 +223,13 @@ mod tests {
                 nal_units: vec![NalUnit::decode_exact(TEST_NON_IDR_NALU).unwrap()],
             },
         };
-        assert!(sender.push_frame(&delta).is_err());
+        assert!(sender.push_frame(now, &delta).is_err());
         assert_eq!(sender.largest_location(video), None);
-        sender.push_frame(&test_avc_keyframe()).unwrap();
-        sender.push_frame(&delta).unwrap();
+        sender.push_frame(now, &test_avc_keyframe()).unwrap();
+        sender.push_frame(now, &delta).unwrap();
         delta.set_decode_timestamp_ms(80);
         delta.set_presentation_timestamp_ms(80);
-        sender.push_frame(&delta).unwrap();
+        sender.push_frame(now, &delta).unwrap();
         assert_eq!(
             sender.latest_catalog_object().unwrap().group_id,
             GroupId(42)
@@ -256,7 +260,7 @@ mod tests {
             unreachable!()
         };
         frame_info.timestamp = MediaFrameTimestamp::with_timestamp_ms(120);
-        sender.push_frame(&next).unwrap();
+        sender.push_frame(now, &next).unwrap();
         let current = sender.latest_catalog_object().unwrap();
         assert_eq!(current.group_id, GroupId(43));
         assert_eq!(
@@ -320,24 +324,31 @@ mod tests {
         // FFmpeg low-delay MP4 with Opus and -use_editlist 0. The first
         // interval is 42.5 ms, followed by 148 intervals of 40 ms.
         for declared in [None, Some(f64::NAN), Some(60_000. / 2401.)] {
+            let now = std::time::Instant::now();
             let mut engine = MoqEgressEngine::default();
             if let Some(rate) = declared {
                 engine
-                    .push_frame(&MediaFrame::Metadata {
-                        timestamp_nano: 0,
-                        metadata: Box::new(media_core::StreamMetadata {
-                            frame_rate: Some(rate),
-                            ..Default::default()
-                        }),
-                    })
+                    .push_frame(
+                        now,
+                        &MediaFrame::Metadata {
+                            timestamp_nano: 0,
+                            metadata: Box::new(media_core::StreamMetadata {
+                                frame_rate: Some(rate),
+                                ..Default::default()
+                            }),
+                        },
+                    )
                     .unwrap();
             }
             engine
-                .push_frame(&MediaFrame::VideoConfig {
-                    timestamp_nano: 0,
-                    layer_id: None,
-                    config: Box::new(make_test_video_config()),
-                })
+                .push_frame(
+                    now,
+                    &MediaFrame::VideoConfig {
+                        timestamp_nano: 0,
+                        layer_id: None,
+                        config: Box::new(make_test_video_config()),
+                    },
+                )
                 .unwrap();
             let mut frame = test_avc_keyframe();
             let explicit = declared.filter(|fps| fps.is_finite());
@@ -351,7 +362,7 @@ mod tests {
                 let pts = (i ^ 1) * 40_000_000;
                 frame.set_decode_timestamp_ns(dts);
                 frame.set_presentation_timestamp_ns(pts);
-                let events = engine.push_frame(&frame).unwrap();
+                let events = engine.push_frame(now, &frame).unwrap();
                 assert!(events.iter().any(|event| matches!(event,
                     MoqEgressEvent::Object(obj) if obj.track == MoqStandardTrackKind::Video
                         && obj.properties.contains(&LocProperty::Timestamp(pts / 1000))
@@ -376,18 +387,22 @@ mod tests {
 
     #[test]
     fn exhausted_group_is_not_reused_or_closed_twice() {
+        let now = std::time::Instant::now();
         let mut engine = MoqEgressEngine::with_initial_group(1, GroupId(u64::MAX));
         engine
-            .push_frame(&MediaFrame::VideoConfig {
-                timestamp_nano: 0,
-                layer_id: None,
-                config: Box::new(make_test_video_config()),
-            })
+            .push_frame(
+                now,
+                &MediaFrame::VideoConfig {
+                    timestamp_nano: 0,
+                    layer_id: None,
+                    config: Box::new(make_test_video_config()),
+                },
+            )
             .unwrap();
-        engine.push_frame(&test_avc_keyframe()).unwrap();
+        engine.push_frame(now, &test_avc_keyframe()).unwrap();
         let before = engine.latest_cached_group(MoqStandardTrackKind::Video);
         assert!(matches!(
-            engine.push_frame(&test_avc_keyframe()),
+            engine.push_frame(now, &test_avc_keyframe()),
             Err(crate::errors::MoqAdapterError::LocationExhausted)
         ));
         assert_eq!(
@@ -398,6 +413,7 @@ mod tests {
 
     #[test]
     fn catalog_references_four_byte_object_initialization_without_mutating_source() {
+        let now = std::time::Instant::now();
         let mut egress = MoqEgressEngine::default();
         for width in [1u8, 2, 4] {
             let mut config = make_test_video_config();
@@ -413,7 +429,7 @@ mod tests {
                 layer_id: None,
                 config: Box::new(config),
             };
-            egress.push_frame(&frame).unwrap();
+            egress.push_frame(now, &frame).unwrap();
             let cat = egress.latest_catalog_object().unwrap();
             let MsfCatalogDocument::Snapshot(cat) =
                 MsfCatalogDocument::from_json_slice(&cat.payload).unwrap()
@@ -425,7 +441,7 @@ mod tests {
                 Some(MsfInitSource::ObjectProperty(LocProperty::ID_VIDEO_CONFIG))
             ));
             assert_eq!(cat.is_complete, None);
-            let events = egress.push_frame(&test_avc_keyframe()).unwrap();
+            let events = egress.push_frame(now, &test_avc_keyframe()).unwrap();
             let Some(MoqEgressEvent::Object(obj)) = events.last() else {
                 unreachable!()
             };
@@ -454,6 +470,7 @@ mod tests {
 
     #[test]
     fn audio_groups_are_never_reused_when_video_arrives_late() {
+        let now = std::time::Instant::now();
         let mut egress = MoqEgressEngine::new(4);
         let audio = MediaFrame::Audio {
             frame_info: AudioFrameInfo::new(
@@ -467,18 +484,21 @@ mod tests {
             payload: Bytes::from_static(&[0x84, 0xff, 0xfe]),
         };
         for _ in 0..51 {
-            egress.push_frame(&audio).unwrap();
+            egress.push_frame(now, &audio).unwrap();
         }
         egress
-            .push_frame(&MediaFrame::VideoConfig {
-                timestamp_nano: 0,
-                layer_id: None,
-                config: Box::new(make_test_video_config()),
-            })
+            .push_frame(
+                now,
+                &MediaFrame::VideoConfig {
+                    timestamp_nano: 0,
+                    layer_id: None,
+                    config: Box::new(make_test_video_config()),
+                },
+            )
             .unwrap();
         let mut endings = vec![];
         for index in 0..3 {
-            for event in egress.push_frame(&test_avc_keyframe()).unwrap() {
+            for event in egress.push_frame(now, &test_avc_keyframe()).unwrap() {
                 if let MoqEgressEvent::GroupEnded {
                     track: MoqStandardTrackKind::Audio,
                     group_id,
@@ -490,7 +510,7 @@ mod tests {
             }
         }
         assert_eq!(endings, [1]);
-        egress.push_frame(&audio).unwrap();
+        egress.push_frame(now, &audio).unwrap();
         let objects = egress.fetch_window(
             MoqStandardTrackKind::Audio,
             Location {
@@ -514,6 +534,7 @@ mod tests {
 
     #[test]
     fn conflicting_parameter_sets_do_not_install_an_unannounced_codec() {
+        let now = std::time::Instant::now();
         let mut engine = MoqEgressEngine::default();
         let mut bad = make_test_video_config();
         let VideoConfig::H264(cfg) = &mut bad else {
@@ -522,15 +543,18 @@ mod tests {
         cfg.sps.as_mut().unwrap().seq_parameter_set_id += 1;
         assert!(
             engine
-                .push_frame(&MediaFrame::VideoConfig {
-                    timestamp_nano: 0,
-                    layer_id: None,
-                    config: Box::new(bad),
-                })
+                .push_frame(
+                    now,
+                    &MediaFrame::VideoConfig {
+                        timestamp_nano: 0,
+                        layer_id: None,
+                        config: Box::new(bad),
+                    }
+                )
                 .is_err()
         );
         assert!(engine.latest_catalog_object().is_none());
-        assert!(engine.push_frame(&test_avc_keyframe()).is_err());
+        assert!(engine.push_frame(now, &test_avc_keyframe()).is_err());
     }
 
     #[test]
@@ -686,6 +710,7 @@ mod tests {
 
     #[test]
     fn test_egress_to_ingest_roundtrip_gop_boundaries_and_fetch_cache() {
+        let now = std::time::Instant::now();
         let mut egress = MoqEgressEngine::new(2);
         let mut ingest = MoqIngestEngine::new();
 
@@ -757,7 +782,7 @@ mod tests {
 
         let mut egress_events = Vec::new();
         for f in &input_frames {
-            egress_events.extend(egress.push_frame(f).unwrap());
+            egress_events.extend(egress.push_frame(now, f).unwrap());
         }
 
         // Verify FETCH range query on Group 0..=1
@@ -894,19 +919,20 @@ mod tests {
             ),
             payload: Bytes::from_static(b"audio"),
         };
+        let now = std::time::Instant::now();
         let mut engine = MoqEgressEngine::default();
         let kind = MoqStandardTrackKind::Audio;
         for group in [GroupId(0), GroupId(1)] {
             let catalog = engine.latest_catalog_object().cloned();
             assert!(matches!(
-                engine.push_frame(&sample),
+                engine.push_frame(now, &sample),
                 Err(MoqAdapterError::UnsupportedCodec("missing_audio_config"))
             ));
             assert_eq!(engine.latest_catalog_object(), catalog.as_ref());
             assert!(engine.largest_location(kind).is_none());
             assert!(engine.final_cached_group(kind).is_empty());
-            engine.push_frame(&config).unwrap();
-            engine.push_frame(&sample).unwrap();
+            engine.push_frame(now, &config).unwrap();
+            engine.push_frame(now, &sample).unwrap();
             let expected = Location {
                 group,
                 object: ObjectId(0),
@@ -919,7 +945,7 @@ mod tests {
                     .len(),
                 1
             );
-            engine.withdraw_audio().unwrap();
+            engine.withdraw_audio(now).unwrap();
         }
     }
 
@@ -972,9 +998,10 @@ mod tests {
             AudioConfig::Mp3(Mp3Config::try_new(MpegVersion::Mpeg1, 48000, 2).unwrap()),
             AudioConfig::Ac3(Ac3Config::try_new(0, 8, 0, 7, true, 10).unwrap()),
         ] {
+            let now = std::time::Instant::now();
             let mut engine = MoqEgressEngine::default();
             assert!(matches!(
-                engine.push_frame(&MediaFrame::audio_config(0, cfg).unwrap()),
+                engine.push_frame(now, &MediaFrame::audio_config(0, cfg).unwrap()),
                 Err(MoqAdapterError::UnsupportedAudioCodec)
             ));
             assert!(engine.latest_catalog_object().is_none());
@@ -1903,6 +1930,7 @@ mod tests {
 
     #[test]
     fn corrupt_video_does_not_install_inferred_catalog_or_start_a_group() {
+        let now = std::time::Instant::now();
         let mut egress = MoqEgressEngine::default();
         for (codec, payload, code) in [
             (
@@ -1928,14 +1956,17 @@ mod tests {
             ),
         ] {
             let error = egress
-                .push_frame(&MediaFrame::Video {
-                    frame_info: VideoFrameInfo::new(
-                        codec,
-                        FrameType::KeyFrame,
-                        MediaFrameTimestamp::with_timestamp_ms(7),
-                    ),
-                    payload,
-                })
+                .push_frame(
+                    now,
+                    &MediaFrame::Video {
+                        frame_info: VideoFrameInfo::new(
+                            codec,
+                            FrameType::KeyFrame,
+                            MediaFrameTimestamp::with_timestamp_ms(7),
+                        ),
+                        payload,
+                    },
+                )
                 .unwrap_err();
             assert_eq!(error.reason().code(), code);
             assert!(egress.latest_catalog_object().is_none());
@@ -1969,6 +2000,7 @@ mod tests {
 
     #[test]
     fn test_moq_vp8_egress_and_ingest_roundtrip() {
+        let now = std::time::Instant::now();
         let mut egress = MoqEgressEngine::new(2);
         let mut ingest = MoqIngestEngine::new();
 
@@ -1981,30 +2013,36 @@ mod tests {
         let mut events = Vec::new();
         events.extend(
             egress
-                .push_frame(&MediaFrame::Video {
-                    frame_info: VideoFrameInfo::new(
-                        VideoCodecCommon::VP8,
-                        FrameType::KeyFrame,
-                        MediaFrameTimestamp::with_timestamp_nano(0),
-                    ),
-                    payload: VideoFrameUnit::Vp8 {
-                        frame: vp8_kf.clone(),
+                .push_frame(
+                    now,
+                    &MediaFrame::Video {
+                        frame_info: VideoFrameInfo::new(
+                            VideoCodecCommon::VP8,
+                            FrameType::KeyFrame,
+                            MediaFrameTimestamp::with_timestamp_nano(0),
+                        ),
+                        payload: VideoFrameUnit::Vp8 {
+                            frame: vp8_kf.clone(),
+                        },
                     },
-                })
+                )
                 .unwrap(),
         );
         events.extend(
             egress
-                .push_frame(&MediaFrame::Video {
-                    frame_info: VideoFrameInfo::new(
-                        VideoCodecCommon::VP8,
-                        FrameType::CodedFrames,
-                        MediaFrameTimestamp::with_timestamp_nano(33_333_000),
-                    ),
-                    payload: VideoFrameUnit::Vp8 {
-                        frame: vp8_inter.clone(),
+                .push_frame(
+                    now,
+                    &MediaFrame::Video {
+                        frame_info: VideoFrameInfo::new(
+                            VideoCodecCommon::VP8,
+                            FrameType::CodedFrames,
+                            MediaFrameTimestamp::with_timestamp_nano(33_333_000),
+                        ),
+                        payload: VideoFrameUnit::Vp8 {
+                            frame: vp8_inter.clone(),
+                        },
                     },
-                })
+                )
                 .unwrap(),
         );
 
@@ -2051,6 +2089,7 @@ mod tests {
             Vp9IntraFrameInfo, Vp9Profile,
         };
 
+        let now = std::time::Instant::now();
         let mut egress = MoqEgressEngine::new(2);
         let mut ingest = MoqIngestEngine::new();
 
@@ -2077,14 +2116,17 @@ mod tests {
         let vp9_kf = Bytes::from(kf_hdr.encode_prefix_with_tail(&[0x11, 0x22]).unwrap());
 
         let events = egress
-            .push_frame(&MediaFrame::Video {
-                frame_info: VideoFrameInfo::new(
-                    VideoCodecCommon::VP9,
-                    FrameType::KeyFrame,
-                    MediaFrameTimestamp::with_timestamp_nano(0),
-                ),
-                payload: VideoFrameUnit::Vp9 { frame: vp9_kf },
-            })
+            .push_frame(
+                now,
+                &MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::VP9,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_nano(0),
+                    ),
+                    payload: VideoFrameUnit::Vp9 { frame: vp9_kf },
+                },
+            )
             .unwrap();
 
         let mut out_frames = Vec::new();
@@ -2294,6 +2336,7 @@ mod tests {
             Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]),
         );
 
+        let now = std::time::Instant::now();
         let mut egress = MoqEgressEngine::new(2);
         let mut ingest = MoqIngestEngine::new();
         let mut out_frames = Vec::new();
@@ -2314,7 +2357,7 @@ mod tests {
                 },
             },
         ] {
-            for ev in egress.push_frame(&in_frame).unwrap() {
+            for ev in egress.push_frame(now, &in_frame).unwrap() {
                 if let MoqEgressEvent::Object(obj) = ev {
                     out_frames.extend(
                         ingest
@@ -2378,6 +2421,7 @@ mod tests {
             ),
         ]);
 
+        let now = std::time::Instant::now();
         let mut egress = MoqEgressEngine::new(2);
         let mut ingest = MoqIngestEngine::new();
         let mut out_frames = Vec::new();
@@ -2396,7 +2440,7 @@ mod tests {
                 payload: VideoFrameUnit::Av1 { frame: kf_sample },
             },
         ] {
-            for ev in egress.push_frame(&in_frame).unwrap() {
+            for ev in egress.push_frame(now, &in_frame).unwrap() {
                 if let MoqEgressEvent::Object(obj) = ev {
                     out_frames.extend(
                         ingest

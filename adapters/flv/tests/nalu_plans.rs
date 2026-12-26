@@ -207,8 +207,9 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
             assert_eq!(split(body.clone(), width), expected);
             let decoded = wire(tag, &mut demux);
             assert_eq!(bytes(&decoded), expected);
+            let now = std::time::Instant::now();
             let mut sender = MoqEgressEngine::default();
-            sender.push_frame(&config).unwrap();
+            sender.push_frame(now, &config).unwrap();
             let catalog = sender.latest_catalog_object().unwrap().payload.clone();
             let MsfCatalogDocument::Snapshot(snapshot) =
                 MsfCatalogDocument::from_json_slice(&catalog).unwrap()
@@ -219,7 +220,7 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
                 snapshot.init_source(&snapshot.tracks[0]).unwrap(),
                 Some(MsfInitSource::ObjectProperty(LocProperty::ID_VIDEO_CONFIG))
             ));
-            let events = sender.push_frame(&decoded).unwrap();
+            let events = sender.push_frame(now, &decoded).unwrap();
             let Some(MoqEgressEvent::Object(obj)) = events.last() else {
                 panic!()
             };
@@ -408,12 +409,13 @@ fn failed_hevc_synthesis_cannot_replace_a_working_flv_or_moq_configuration() {
     use yams_diagnostics::{DiagnosticReport, find_source};
 
     let mut mux = FlvMuxState::default();
+    let now = std::time::Instant::now();
     let mut moq = MoqEgressEngine::new(2);
     let good = config(VideoCodecCommon::HEVC, 1);
     mux.mux(&good, FlvMuxOptions::enhanced(true))
         .unwrap()
         .unwrap();
-    moq.push_frame(&good).unwrap();
+    moq.push_frame(now, &good).unwrap();
     let catalog = moq.latest_catalog_object().unwrap().payload.clone();
     let mut bad = good.clone();
     let MediaFrame::VideoConfig { config, .. } = &mut bad else {
@@ -425,7 +427,7 @@ fn failed_hevc_synthesis_cannot_replace_a_working_flv_or_moq_configuration() {
     parsed.hvcc = None;
     parsed.sps.as_mut().unwrap().bit_depth_luma = HevcBitDepth::try_new(16).unwrap();
     let flv_error = mux.mux(&bad, FlvMuxOptions::enhanced(true)).unwrap_err();
-    let moq_error = moq.push_frame(&bad).unwrap_err();
+    let moq_error = moq.push_frame(now, &bad).unwrap_err();
     for error in [&flv_error as &(dyn std::error::Error + 'static), &moq_error] {
         assert!(matches!(
             find_source::<HevcCodecError>(error),

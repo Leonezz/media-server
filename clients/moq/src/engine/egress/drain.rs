@@ -63,7 +63,7 @@ impl Publisher {
         )
     }
 
-    pub(in crate::engine) fn handoff_deadline(&self) -> Option<Instant> {
+    pub(super) fn handoff_deadline(&self) -> Option<Instant> {
         match &self.drain.as_ref()?.phase {
             Phase::Handoff(until) if self.failure.is_none() => *until,
             _ => None,

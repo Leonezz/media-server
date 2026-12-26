@@ -89,47 +89,59 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
 
         let mut srv_egress = MoqEgressEngine::new(2);
         let _ = srv_egress
-            .push_frame(&MediaFrame::VideoConfig {
-                timestamp_nano: 0,
-                config: Box::new(VideoConfig::Vp8(Default::default())),
-                layer_id: None,
-            })
-            .unwrap();
-        let _ = srv_egress
-            .push_frame(&MediaFrame::AudioConfig {
-                timestamp_nano: 0,
-                audio_format: AudioFormat {
-                    sample_rate: SampleRate::Hz48000,
-                    sample_format: SampleFormat::S16,
-                    channels: ChannelLayout::Stereo,
+            .push_frame(
+                now,
+                &MediaFrame::VideoConfig {
+                    timestamp_nano: 0,
+                    config: Box::new(VideoConfig::Vp8(Default::default())),
+                    layer_id: None,
                 },
-                config: Box::new(AudioConfig::Opus(OpusConfig::default())),
-            })
+            )
             .unwrap();
         let _ = srv_egress
-            .push_frame(&MediaFrame::Video {
-                frame_info: codec_common::video::VideoFrameInfo::new(
-                    codec_common::video::VideoCodecCommon::VP8,
-                    FrameType::KeyFrame,
-                    codec_common::MediaFrameTimestamp::with_timestamp_nano(0),
-                ),
-                payload: codec_common::video::VideoFrameUnit::Vp8 {
-                    frame: make_synthetic_vp8_keyframe(),
+            .push_frame(
+                now,
+                &MediaFrame::AudioConfig {
+                    timestamp_nano: 0,
+                    audio_format: AudioFormat {
+                        sample_rate: SampleRate::Hz48000,
+                        sample_format: SampleFormat::S16,
+                        channels: ChannelLayout::Stereo,
+                    },
+                    config: Box::new(AudioConfig::Opus(OpusConfig::default())),
                 },
-            })
+            )
             .unwrap();
         let _ = srv_egress
-            .push_frame(&MediaFrame::Audio {
-                frame_info: AudioFrameInfo::new(
-                    AudioCodecCommon::OPUS,
-                    FrameType::CodedFrames,
-                    SampleRate::Hz48000,
-                    SampleFormat::S16,
-                    ChannelLayout::Stereo,
-                    20_000_000,
-                ),
-                payload: Bytes::from_static(b"\x84\xff\xfe"),
-            })
+            .push_frame(
+                now,
+                &MediaFrame::Video {
+                    frame_info: codec_common::video::VideoFrameInfo::new(
+                        codec_common::video::VideoCodecCommon::VP8,
+                        FrameType::KeyFrame,
+                        codec_common::MediaFrameTimestamp::with_timestamp_nano(0),
+                    ),
+                    payload: codec_common::video::VideoFrameUnit::Vp8 {
+                        frame: make_synthetic_vp8_keyframe(),
+                    },
+                },
+            )
+            .unwrap();
+        let _ = srv_egress
+            .push_frame(
+                now,
+                &MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::OPUS,
+                        FrameType::CodedFrames,
+                        SampleRate::Hz48000,
+                        SampleFormat::S16,
+                        ChannelLayout::Stereo,
+                        20_000_000,
+                    ),
+                    payload: Bytes::from_static(b"\x84\xff\xfe"),
+                },
+            )
             .unwrap();
 
         let mut tx_buf = Vec::with_capacity(65536);

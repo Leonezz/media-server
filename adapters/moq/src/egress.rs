@@ -1,10 +1,10 @@
 mod cache;
 mod range;
 
-pub use cache::FetchWindow;
+pub use cache::{FetchWindow, MAX_CACHED_MEDIA_AGE};
 pub use range::{FillSettings, SubscriptionRange, SubscriptionSettings};
 
-use std::{collections::VecDeque, num::NonZeroU64};
+use std::{collections::VecDeque, num::NonZeroU64, time::Instant};
 
 use cache::TrackCache;
 
@@ -360,6 +360,23 @@ impl MoqEgressEngine {
         }
     }
 
+    /// Drop only expired media history. A quiet publisher still owns its
+    /// latest catalog, open group counters and last published locations.
+    pub fn expire_media(&mut self, now: Instant) {
+        self.video_cache.expire(now);
+        self.audio_cache.expire(now);
+    }
+
+    /// Earliest history expiry across both media tracks. Wake the owner at
+    /// this instant even if the publisher has stopped supplying frames.
+    pub fn media_deadline(&self) -> Option<Instant> {
+        self.video_cache
+            .deadline()
+            .into_iter()
+            .chain(self.audio_cache.deadline())
+            .min()
+    }
+
     pub fn latest_catalog_object(&self) -> Option<&PackagedMoqObject> {
         self.catalog_cache.last()
     }
@@ -378,7 +395,7 @@ impl MoqEgressEngine {
     }
 
     /// Inclusive first and last retained locations. The first group may have
-    /// lost its prefix to the byte or object limit.
+    /// lost its prefix to the age, byte or object limit.
     pub fn cached_range(&self, track: MoqStandardTrackKind) -> Option<(Location, Location)> {
         self.cache(track).retained()
     }
@@ -425,7 +442,8 @@ impl MoqEgressEngine {
 
     /// Stop advertising a retired audio configuration. Existing video locations
     /// stay intact and a future audio track starts in a fresh group.
-    pub fn withdraw_audio(&mut self) -> MoqAdapterResult<Vec<MoqEgressEvent>> {
+    pub fn withdraw_audio(&mut self, now: Instant) -> MoqAdapterResult<Vec<MoqEgressEvent>> {
+        self.expire_media(now);
         self.check_audio_boundary()?;
         let mut events = self.update_catalog(|c| {
             c.audio_config = None;
@@ -457,7 +475,12 @@ impl MoqEgressEngine {
     }
 
     /// Convert an incoming [`MediaFrame`] from `StreamCenter` into zero or more [`MoqEgressEvent`]s.
-    pub fn push_frame(&mut self, frame: &MediaFrame) -> MoqAdapterResult<Vec<MoqEgressEvent>> {
+    pub fn push_frame(
+        &mut self,
+        now: Instant,
+        frame: &MediaFrame,
+    ) -> MoqAdapterResult<Vec<MoqEgressEvent>> {
+        self.expire_media(now);
         let mut out = Vec::new();
 
         match frame {
@@ -638,7 +661,7 @@ impl MoqEgressEngine {
                     payload: avcc_bytes,
                     is_keyframe: is_key,
                 };
-                self.video_cache.push(&obj);
+                self.video_cache.push_media(now, &obj);
                 out.push(MoqEgressEvent::Object(obj));
             }
             MediaFrame::Audio {
@@ -724,7 +747,7 @@ impl MoqEgressEngine {
                     payload: payload.clone(),
                     is_keyframe: true,
                 };
-                self.audio_cache.push(&obj);
+                self.audio_cache.push_media(now, &obj);
                 out.push(MoqEgressEvent::Object(obj));
             }
         }
@@ -825,7 +848,7 @@ impl MoqEgressEngine {
             payload,
             is_keyframe: true,
         };
-        self.catalog_cache.push(&obj);
+        self.catalog_cache.push_catalog(&obj);
         events.push(MoqEgressEvent::Object(obj));
         Ok(events)
     }
@@ -833,7 +856,16 @@ impl MoqEgressEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
+        video::{VideoCodecCommon, VideoFrameInfo},
+    };
+
     use super::*;
+    use MoqStandardTrackKind::{Audio, Catalog, Video};
 
     #[test]
     fn cadence_averages_variable_frames_and_limits_rate_changes_to_media_seconds() {
@@ -883,16 +915,8 @@ mod tests {
         assert_eq!(pts_micros(u64::MAX), 18_446_744_073_709_552);
     }
 
-    #[test]
-    fn audio_group_closed_by_video_keyframe_is_fetchable_but_not_live() {
-        use codec_common::{
-            FrameType, MediaFrameTimestamp,
-            audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
-            video::{VideoCodecCommon, VideoFrameInfo},
-        };
-        let mut egress = MoqEgressEngine::default();
-        let kind = MoqStandardTrackKind::Audio;
-        let audio = |ns| MediaFrame::Audio {
+    fn audio(ns: u64) -> MediaFrame {
+        MediaFrame::Audio {
             frame_info: AudioFrameInfo::new(
                 AudioCodecCommon::OPUS,
                 FrameType::CodedFrames,
@@ -902,22 +926,112 @@ mod tests {
                 ns,
             ),
             payload: Bytes::from_static(b"audio"),
+        }
+    }
+
+    fn keyframe() -> MediaFrame {
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(10),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(&[0x30, 0, 0, 0x9d, 1, 0x2a, 64, 0, 64, 0, 0]),
+            },
+        }
+    }
+
+    #[test]
+    fn quiet_media_expires_at_each_track_deadline_without_expiring_the_catalog() {
+        let start = Instant::now();
+        let second = start + Duration::from_secs(4);
+        let due = start + Duration::from_secs(30);
+        let mut egress = MoqEgressEngine::default();
+        assert_eq!(egress.media_deadline(), None);
+        egress.push_frame(start, &audio(0)).unwrap();
+        egress.push_frame(second, &keyframe()).unwrap();
+        let catalog = egress.latest_catalog_object().unwrap().clone();
+        let history = egress.fetch_window(Audio, Location::ZERO, Location::ZERO);
+        assert!(history.ends_group(GroupId(0)));
+        assert_eq!(egress.media_deadline(), Some(due));
+        egress.expire_media(due - Duration::from_nanos(1));
+        assert_eq!(egress.final_cached_group(Audio), history.objects());
+        egress.expire_media(due);
+        assert_eq!(egress.cached_range(Audio), None);
+        assert_eq!(egress.media_deadline(), Some(second + MAX_CACHED_MEDIA_AGE));
+        assert_eq!(egress.latest_cached_group(Video).len(), 1);
+        egress.expire_media(second + MAX_CACHED_MEDIA_AGE);
+        for kind in [Audio, Video] {
+            assert_eq!(egress.cached_range(kind), None);
+            assert_eq!(egress.largest_location(kind), Some(Location::ZERO));
+            assert_eq!(egress.evicted_through(kind), Some(Location::ZERO));
+            let gone = egress.fetch_window(kind, Location::ZERO, Location::ZERO);
+            assert_eq!(gone.gone(), Some((Location::ZERO, Location::ZERO)));
+            assert!(gone.objects().is_empty());
+        }
+        assert_eq!(history.gone(), None);
+        assert_eq!(history.objects().len(), 1);
+        assert!(history.ends_group(GroupId(0)));
+        assert_eq!(egress.media_deadline(), None);
+        assert_eq!(egress.latest_cached_group(Catalog), [catalog]);
+    }
+
+    #[test]
+    fn push_expires_only_the_old_prefix_of_an_open_group() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(7);
+        let mut egress = MoqEgressEngine::default();
+        // The same media timestamp can appear repeatedly during replay.
+        egress.push_frame(start, &audio(0)).unwrap();
+        egress.push_frame(later, &audio(0)).unwrap();
+        let first = egress.latest_cached_group(Audio);
+        let second = first[1].location();
+        egress
+            .push_frame(start + MAX_CACHED_MEDIA_AGE, &audio(0))
+            .unwrap();
+        let last = Location {
+            group: GroupId(0),
+            object: ObjectId(2),
         };
-        egress.push_frame(&audio(0)).unwrap();
+        assert_eq!(egress.cached_range(Audio), Some((second, last)));
+        assert_eq!(egress.media_deadline(), Some(later + MAX_CACHED_MEDIA_AGE));
+        assert!(egress.latest_cached_group(Audio).is_empty());
+        assert!(egress.final_cached_group(Audio).is_empty());
+        let window = egress.fetch_window(Audio, Location::ZERO, last);
+        assert_eq!(window.gone(), Some((Location::ZERO, Location::ZERO)));
+        assert_eq!(window.objects()[0], first[1]);
+        assert_eq!(window.objects()[1].location(), last);
+        egress.expire_media(later + MAX_CACHED_MEDIA_AGE);
+        assert_eq!(egress.cached_range(Audio), Some((last, last)));
+        assert_eq!(window.objects().len(), 2);
+    }
+
+    #[test]
+    fn withdrawing_audio_also_retires_overdue_video_history() {
+        let start = Instant::now();
+        let mut egress = MoqEgressEngine::default();
+        egress.push_frame(start, &keyframe()).unwrap();
+        egress
+            .push_frame(start + Duration::from_secs(1), &audio(0))
+            .unwrap();
+        assert_eq!(egress.media_deadline(), Some(start + MAX_CACHED_MEDIA_AGE));
+        egress.withdraw_audio(start + MAX_CACHED_MEDIA_AGE).unwrap();
+        assert_eq!(egress.media_deadline(), None);
+        assert_eq!(egress.evicted_through(Video), Some(Location::ZERO));
+        assert_eq!(egress.largest_location(Video), Some(Location::ZERO));
+        assert!(egress.latest_catalog_object().is_some());
+    }
+
+    #[test]
+    fn audio_group_closed_by_video_keyframe_is_fetchable_but_not_live() {
+        let now = Instant::now();
+        let mut egress = MoqEgressEngine::default();
+        let kind = MoqStandardTrackKind::Audio;
+        egress.push_frame(now, &audio(0)).unwrap();
         let first = egress.latest_cached_group(kind);
         assert_eq!(first.len(), 1);
-        let events = egress
-            .push_frame(&MediaFrame::Video {
-                frame_info: VideoFrameInfo::new(
-                    VideoCodecCommon::VP8,
-                    FrameType::KeyFrame,
-                    MediaFrameTimestamp::with_timestamp_ms(10),
-                ),
-                payload: VideoFrameUnit::Vp8 {
-                    frame: Bytes::from_static(&[0x30, 0, 0, 0x9d, 1, 0x2a, 64, 0, 64, 0, 0]),
-                },
-            })
-            .unwrap();
+        let events = egress.push_frame(now, &keyframe()).unwrap();
         assert!(events.contains(&MoqEgressEvent::GroupEnded {
             track: kind,
             group_id: GroupId(0)
@@ -930,7 +1044,7 @@ mod tests {
                 .objects(),
             first
         );
-        egress.push_frame(&audio(20_000_000)).unwrap();
+        egress.push_frame(now, &audio(20_000_000)).unwrap();
         assert_eq!(egress.latest_cached_group(kind)[0].group_id, GroupId(1));
     }
 }

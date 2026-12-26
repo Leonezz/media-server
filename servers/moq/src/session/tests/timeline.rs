@@ -299,6 +299,65 @@ async fn timeline_capacity_is_bounded_and_the_last_reader_releases_the_owner() {
     service.timelines.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn idle_timeline_expires_history_and_lagging_cursors_without_a_new_frame() {
+    let service = Service::new(2);
+    let publisher = service.publish("a").await;
+    let mut active = service.open().await;
+    let mut stalled = service.open().await;
+    for reader in [&mut active, &mut stalled] {
+        assert!(matches!(
+            reader.request(subscribe(0, "a", "video")).await.0,
+            Message::SubscribeOk(_)
+        ));
+    }
+
+    publisher.send(vp8(0, b"first")).await.unwrap();
+    let (last, _) = next_video(&mut active).await;
+    let deadline = active
+        .bindings
+        .egress()
+        .unwrap()
+        .timeline
+        .cache_deadline()
+        .unwrap();
+    // Do not poll a reader or ask for history until the owner's own timer fires.
+    tokio::time::sleep_until((deadline + Duration::from_millis(2)).into()).await;
+    assert_eq!(
+        active.bindings.egress().unwrap().timeline.cache_deadline(),
+        None
+    );
+    let (reply, actions) = active.request(fetch(2, "a")).await;
+    assert!(matches!(reply, Message::RequestOk(ok) if ok.largest_object() == Some(last)));
+    assert!(matches!(
+        fetch_records(&actions, RequestId(2)).as_slice(),
+        [FetchObjectRecord::EndOfRange { kind: FetchRangeKind::Gone, end }] if *end == last
+    ));
+    let (reply, catalog) = active.request(fetch_track(4, "a", "catalog")).await;
+    assert!(matches!(reply, Message::RequestOk(_)));
+    assert_eq!(fetched(&catalog, RequestId(4)).len(), 1);
+    stalled.bindings.dispatch_pending(&mut stalled.engine);
+    assert!(
+        stalled
+            .engine
+            .poll()
+            .actions
+            .iter()
+            .any(|action| matches!(action,
+        Action::WriteStream { bytes, fin: true, .. }
+            if matches!(Message::decode_exact(bytes.clone()).unwrap(), Message::PublishDone(done)
+                if done.status_code == PublishDoneCode::TooFarBehind)))
+    );
+    publisher.send(vp8(33, b"resumed")).await.unwrap();
+    let (next, sample) = next_video(&mut active).await;
+    assert!(next > last);
+    assert_eq!(sample.payload, vp8_sample(b"resumed"));
+    stalled.bindings.close().await;
+    active.bindings.close().await;
+    publisher.close().await.unwrap();
+    service.timelines.shutdown().await;
+}
+
 #[tokio::test]
 async fn evicted_history_marks_gone_and_preserves_the_tail_and_live_subscription() {
     let service = Service::new(3);

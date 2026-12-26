@@ -463,7 +463,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
         transport
             .into_iter()
-            .chain(self.publisher.handoff_deadline())
+            .chain(self.publisher.deadline())
             .chain(self.catalog.deadline())
             .chain(self.fetches.deadline())
             .min()
@@ -605,6 +605,8 @@ impl<T: WireTap> MoqClientEngine<T> {
     /// Advance all internal Sans-I/O state machines until quiescent and return the earliest timer deadline.
     pub fn drive(&mut self, now: Instant) -> Option<Instant> {
         self.check_pull_deadlines(now);
+        // Expiry wins a tie with FETCH or Fill, even on a quiet publisher.
+        self.publisher.expire_media(now);
         let mut next_timeout;
         loop {
             let poll = self.driver.drive(now);

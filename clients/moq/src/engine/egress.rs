@@ -137,6 +137,17 @@ impl Publisher {
         }
     }
 
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.handoff_deadline()
+            .into_iter()
+            .chain(self.packager.media_deadline())
+            .min()
+    }
+
+    pub(super) fn expire_media(&mut self, now: Instant) {
+        self.packager.expire_media(now);
+    }
+
     pub(super) fn record_published_media(
         &mut self,
         track: MoqStandardTrackKind,
@@ -507,7 +518,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         if self.publisher.drain.is_some() {
             return Err(PublishFailure::InputClosed.into());
         }
-        let mut events = self.publisher.packager.push_frame(frame)?;
+        let mut events = self.publisher.packager.push_frame(now, frame)?;
         let publish_tracks = matches!(
             self.mode,
             MoqSessionMode::Push {
