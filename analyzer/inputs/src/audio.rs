@@ -177,7 +177,7 @@ const RAW_DATA_BLOCK: Syntax = Syntax {
     ],
     contextual: Some(|_, node| RawDataBlockUnit::is_contextual(node)),
     trace: |bytes, layout| match layout {
-        PacketLayout::AacLd(first) => {
+        PacketLayout::AacLowDelay(first) => {
             let report = low_delay::BlockPrefix::inspect_bytes_with(bytes, first);
             (report.tree, report.parsed.err().map(|e| e.to_string()))
         }
@@ -345,7 +345,7 @@ pub(crate) enum PacketLayout {
         streams: NonZeroU8,
         channels: u16,
     },
-    AacLd(low_delay::FirstElement),
+    AacLowDelay(low_delay::FirstElement),
 }
 
 impl PacketLayout {
@@ -360,7 +360,7 @@ impl PacketLayout {
         if RawDataBlockPrefix::matches_config(asc) {
             Some(Self::Single)
         } else {
-            low_delay::FirstElement::from_config(asc).map(Self::AacLd)
+            low_delay::FirstElement::from_config(asc).map(Self::AacLowDelay)
         }
     }
 

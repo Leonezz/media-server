@@ -1182,6 +1182,8 @@ fn eld_pair_header_and_extension_limits_agree_across_entry_points() {
     for report in [&prefix.tree, &tree] {
         check_tree(report, data.len());
         let mask = report.find_by_path("ms_mask_present").unwrap();
+        assert_eq!(mask.meaning.as_deref(), Some("All"));
+        assert_eq!(mask.value_info().unwrap().label, "All");
         assert_eq!(mask.span.start, BitPos::new(0, 6));
         assert_eq!(mask.span.end, BitPos::new(1, 0));
         assert_eq!(report.node_at_bit(BitPos::new(0, 6)), BitHit::Node(mask.id));

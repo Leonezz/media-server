@@ -356,9 +356,15 @@ impl WindowInfo {
     ) -> Result<Self, DecodeError> {
         let mut info = Self::read(b, input, config)?;
         let f = &Fields::F;
-        let raw = input.read(b, f.ms_mask_present, 2)?;
-        info.ms_mode = MsMask::try_from(raw)
-            .map_err(|_| input.invalid(b, f.ms_mask_present, input.pos - 2, raw))?;
+        input.reserve(b, f.ms_mask_present, 2)?;
+        info.ms_mode = b.try_map_bits(f.ms_mask_present, 2, |value| {
+            MsMask::try_from(value as u8).map_err(|_| DecodeError::Invalid {
+                field: f.ms_mask_present.descriptor().name,
+                bit: input.pos,
+                value: value as i64,
+            })
+        })?;
+        input.pos += 2;
         if info.ms_mode == MsMask::PerBand {
             for i in 0..info.groups.len() * info.max_sfb {
                 let flag = b.scope_indexed(f.ms_mask, i as u32, |b| input.flag(b, f.ms_used))?;
