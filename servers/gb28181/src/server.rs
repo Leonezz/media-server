@@ -257,6 +257,27 @@ async fn bind_sip_pair(ip: IpAddr, port: u16) -> Gb28181ServerResult<(TcpListene
     )))
 }
 
+// A normal stop joins the receiver. Dropping its owner at any await
+// point aborts the task, including while a normal stop is pending.
+struct MediaTask {
+    stop: CancellationToken,
+    handle: tokio_util::task::AbortOnDropHandle<()>,
+}
+
+impl MediaTask {
+    fn new(stop: CancellationToken, handle: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            stop,
+            handle: tokio_util::task::AbortOnDropHandle::new(handle),
+        }
+    }
+
+    async fn shutdown(self) -> Result<(), tokio::task::JoinError> {
+        self.stop.cancel();
+        self.handle.await
+    }
+}
+
 #[derive(Debug, Clone)]
 struct MediaEstablished {
     remote_ip: IpAddr,
@@ -267,9 +288,8 @@ struct MediaEstablished {
 struct MediaTaskEntry {
     generation: u64,
     stream_id: StreamIdentifier,
-    stop: CancellationToken,
     established_tx: watch::Sender<Option<MediaEstablished>>,
-    handle: tokio_util::task::AbortOnDropHandle<()>,
+    task: MediaTask,
 }
 
 type TcpPeerMap = Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<String>>>>;
@@ -380,7 +400,7 @@ impl PreparedGb28181Server {
                     // Reap any finished media tasks even if the exit channel saturated.
                     let finished: Vec<String> = media_tasks
                         .iter()
-                        .filter(|(_, entry)| entry.handle.is_finished())
+                        .filter(|(_, entry)| entry.task.handle.is_finished())
                         .map(|(cid, _)| cid.clone())
                         .collect();
                     for call_id in finished {
@@ -906,9 +926,8 @@ impl PreparedGb28181Server {
             MediaTaskEntry {
                 generation,
                 stream_id: stream_id.clone(),
-                stop,
                 established_tx,
-                handle: tokio_util::task::AbortOnDropHandle::new(handle),
+                task: MediaTask::new(stop, handle),
             },
         );
         stream_calls.insert(stream_id.clone(), dialog.call_id.clone());
@@ -1239,8 +1258,7 @@ async fn stop_media_task(
         if stream_calls.get(&entry.stream_id).map(String::as_str) == Some(call_id) {
             stream_calls.remove(&entry.stream_id);
         }
-        entry.stop.cancel();
-        if let Err(error) = entry.handle.await {
+        if let Err(error) = entry.task.shutdown().await {
             tracing::warn!(
                 call_id,
                 cancelled = error.is_cancelled(),
@@ -1394,7 +1412,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_media_entry_aborts_a_blocked_receiver_without_external_cancellation() {
+    async fn dropping_media_task_aborts_a_blocked_receiver_without_external_cancellation() {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let (ready, started) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(async move {
@@ -1403,15 +1421,9 @@ mod tests {
             std::future::pending::<()>().await;
         });
         let stop = CancellationToken::new();
-        let entry = MediaTaskEntry {
-            generation: 1,
-            stream_id: StreamIdentifier::new("gb28181".to_owned(), "test".to_owned()).unwrap(),
-            stop: stop.clone(),
-            established_tx: watch::channel(None).0,
-            handle: tokio_util::task::AbortOnDropHandle::new(handle),
-        };
+        let task = MediaTask::new(stop.clone(), handle);
         started.await.unwrap();
-        drop(entry);
+        drop(task);
         assert!(
             tokio::time::timeout(Duration::from_secs(1), rx)
                 .await
