@@ -346,7 +346,9 @@ impl RistSockets {
                 .encode(&mut ByteWriter::new(&mut buf))?;
             let raw = buf.freeze();
             self.rtp_or_gre.send_to(&raw, peer).await?;
-            emit_gre_tap(tap, seq, Instant::now(), TapDir::Tx, raw);
+            if T::ENABLED {
+                emit_gre_tap(tap, seq, Instant::now(), TapDir::Tx, raw);
+            }
         }
         Ok(())
     }
@@ -367,19 +369,22 @@ impl RistSockets {
         loop {
             let (n, peer) = socket.recv_from(&mut buf).await?;
             let raw = Bytes::copy_from_slice(&buf[..n]);
-            if !is_valid_rist_handshake(profile, raw.clone()) {
+            let captured = T::ENABLED.then(|| raw.clone());
+            if !is_valid_rist_handshake(profile, raw) {
                 continue;
             }
             match profile {
                 RistProfile::Main => {
-                    emit_gre_tap(tap, seq, Instant::now(), TapDir::Rx, raw);
+                    if let Some(raw) = captured {
+                        emit_gre_tap(tap, seq, Instant::now(), TapDir::Rx, raw);
+                    }
                     return Ok(peer);
                 }
                 RistProfile::Simple => {
                     let Some(port) = peer.port().checked_sub(1).filter(|port| *port != 0) else {
                         continue;
                     };
-                    if T::ENABLED {
+                    if let Some(raw) = captured {
                         emit_rtcp_tap(
                             tap,
                             seq,
@@ -480,7 +485,11 @@ impl<T: WireTap> RistClient<T> {
             mut peer_rtcp,
         } = sockets;
         let local_addr = rtp_or_gre.local_addr()?;
-        let rtcp_local = rtcp.as_ref().map(UdpSocket::local_addr).transpose()?;
+        let rtcp_local = if T::ENABLED {
+            rtcp.as_ref().map(UdpSocket::local_addr).transpose()?
+        } else {
+            None
+        };
 
         let mut delivery = DeliveryDriver::new(sink, session.delivery, false)?;
         let mut ts = DatagramTsDelivery::new(self.config.demux);
@@ -515,11 +524,11 @@ impl<T: WireTap> RistClient<T> {
                         let raw = Bytes::copy_from_slice(&buf_rtp[..n]);
                         let res = match target.profile {
                             RistProfile::Main => {
-                                emit_gre_tap(&mut self.tap, &mut tap_seq, now, TapDir::Rx, raw.clone());
+                                if T::ENABLED { emit_gre_tap(&mut self.tap, &mut tap_seq, now, TapDir::Rx, raw.clone()); }
                                 engine.on_gre_datagram(raw, now)
                             }
                             RistProfile::Simple => {
-                                emit_rtp_tap(&mut self.tap, &mut tap_seq, now, TapDir::Rx, local_addr, from, raw.clone());
+                                if T::ENABLED { emit_rtp_tap(&mut self.tap, &mut tap_seq, now, TapDir::Rx, local_addr, from, raw.clone()); }
                                 engine.on_rtp_datagram(raw, now)
                             }
                         };
@@ -595,13 +604,14 @@ impl<T: WireTap> RistClient<T> {
                         RistAction::SendGre(b) => {
                             if let Some(peer) = peer_rtp {
                                 match rtp_or_gre.send_to(&b, peer).await {
-                                    Ok(_) => emit_gre_tap(
+                                    Ok(_) if T::ENABLED => emit_gre_tap(
                                         &mut self.tap,
                                         &mut tap_seq,
                                         Instant::now(),
                                         TapDir::Tx,
                                         b,
                                     ),
+                                    Ok(_) => {}
                                     Err(err) => {
                                         if let Some(count) = send_failures.record() {
                                             tracing::debug!(
@@ -618,7 +628,7 @@ impl<T: WireTap> RistClient<T> {
                         RistAction::SendRtp(b) => {
                             if let Some(peer) = peer_rtp {
                                 match rtp_or_gre.send_to(&b, peer).await {
-                                    Ok(_) => emit_rtp_tap(
+                                    Ok(_) if T::ENABLED => emit_rtp_tap(
                                         &mut self.tap,
                                         &mut tap_seq,
                                         Instant::now(),
@@ -627,6 +637,7 @@ impl<T: WireTap> RistClient<T> {
                                         peer,
                                         b,
                                     ),
+                                    Ok(_) => {}
                                     Err(err) => {
                                         if let Some(count) = send_failures.record() {
                                             tracing::debug!(
@@ -817,25 +828,29 @@ impl<T: WireTap> RistPushSession<T> {
             match act {
                 RistAction::SendGre(b) => {
                     self.rtp_or_gre.send_to(&b, self.peer_rtp).await?;
-                    emit_gre_tap(
-                        &mut self.tap,
-                        &mut self.tap_seq,
-                        Instant::now(),
-                        TapDir::Tx,
-                        b,
-                    );
+                    if T::ENABLED {
+                        emit_gre_tap(
+                            &mut self.tap,
+                            &mut self.tap_seq,
+                            Instant::now(),
+                            TapDir::Tx,
+                            b,
+                        );
+                    }
                 }
                 RistAction::SendRtp(b) => {
                     self.rtp_or_gre.send_to(&b, self.peer_rtp).await?;
-                    emit_rtp_tap(
-                        &mut self.tap,
-                        &mut self.tap_seq,
-                        Instant::now(),
-                        TapDir::Tx,
-                        self.local_addr,
-                        self.peer_rtp,
-                        b,
-                    );
+                    if T::ENABLED {
+                        emit_rtp_tap(
+                            &mut self.tap,
+                            &mut self.tap_seq,
+                            Instant::now(),
+                            TapDir::Tx,
+                            self.local_addr,
+                            self.peer_rtp,
+                            b,
+                        );
+                    }
                 }
                 RistAction::SendRtcp(b) => {
                     if let (Some(s), Some(p)) = (&self.rtcp, self.peer_rtcp) {

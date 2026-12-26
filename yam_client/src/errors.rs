@@ -67,6 +67,10 @@ pub enum ClientError {
     #[context]
     #[error("could not write packet capture")]
     TapWrite,
+    #[error("packet capture queue full, recording abandoned")]
+    TapOverflow,
+    #[error("packet capture writer stopped unexpectedly")]
+    TapWriterStopped,
     #[context]
     #[error("could not finalize packet capture")]
     TapFinish,
@@ -333,6 +337,8 @@ impl ClientError {
             return error.diagnostic_or("client.io");
         }
         match self {
+            Self::TapOverflow => reason!("client.tap_overflow"),
+            Self::TapWriterStopped => reason!("client.tap_writer_stopped"),
             Self::Rtmp(rtmp_client::errors::RtmpClientError::ReadIdleTimeout(_)) => {
                 reason!("client.read_timeout")
             }

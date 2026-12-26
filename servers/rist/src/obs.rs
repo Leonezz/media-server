@@ -47,7 +47,7 @@ impl Introspectable for RistSessionNode {
 
 pub struct RistSessionObs {
     node: Option<Arc<RistSessionNode>>,
-    _guard: Option<NodeGuard<RistSessionNode>>,
+    guard: Option<NodeGuard<RistSessionNode>>,
     packets_rexmit: std::sync::atomic::AtomicU64,
     packets_repaired: std::sync::atomic::AtomicU64,
     profile: &'static str,
@@ -68,7 +68,7 @@ impl RistSessionObs {
             "role" => role
         )
         .increment(1.0);
-        let (node, _guard) = match hub {
+        let (node, guard) = match hub.filter(|hub| hub.is_active()) {
             Some(hub) => {
                 let mut labels = BTreeMap::new();
                 labels.insert("profile".to_owned(), profile.to_owned());
@@ -91,7 +91,7 @@ impl RistSessionObs {
         };
         Self {
             node,
-            _guard,
+            guard,
             packets_rexmit: std::sync::atomic::AtomicU64::new(0),
             packets_repaired: std::sync::atomic::AtomicU64::new(0),
             profile,
@@ -115,6 +115,12 @@ impl RistSessionObs {
         }
         observability::counter!("yams_rist_packets_tx_total", "profile" => self.profile)
             .increment(1);
+    }
+
+    pub(crate) fn close(mut self, reason: &'static str) {
+        if let Some(guard) = self.guard.take() {
+            guard.close_with(reason);
+        }
     }
 
     pub fn sync_engine_counters(&self, rexmit: u64, repaired: u64) {

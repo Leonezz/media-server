@@ -89,7 +89,8 @@ pub struct GlobalOpts {
     #[arg(long, global = true, default_value = "warn")]
     pub log_level: String,
 
-    /// Write WireTap protocol events as JSONL (push, pull and pipe only)
+    /// Write redacted WireTap summaries as JSONL (push, pull and pipe).
+    /// Only enabled protocol hooks contribute. Raw headers and payloads are excluded.
     #[arg(long, global = true, value_name = "PATH")]
     pub tap_out: Option<PathBuf>,
 

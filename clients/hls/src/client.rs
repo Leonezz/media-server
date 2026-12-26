@@ -14,6 +14,7 @@ use client_utils::{
     tap::{NoopTap, WireTap},
 };
 use hls_formats::types::ByteRange;
+use httpfmp4_client::errors::HttpFmp4ClientError;
 use httpfmp4_client::segmented::{
     ByteSliceRange, ManifestFetchOutcome, SegmentKind, SegmentSource, SegmentStreamOutcome,
     SegmentedConfig, SegmentedDriver,
@@ -262,11 +263,10 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         let outcome = match driver
                             .manifest_with_interrupt(&url, blocking, blocking.is_some() || is_probe)
                             .await
-                            .map_err(HlsClientError::from)
                         {
-                            Err(HlsClientError::UnexpectedHttpStatus { status: 404 | 410 })
-                                if is_probe =>
-                            {
+                            Err(HttpFmp4ClientError::UnexpectedHttpStatus {
+                                status: 404 | 410,
+                            }) if is_probe => {
                                 engine.abandon_variant_probe(role);
                                 continue;
                             }
@@ -373,7 +373,6 @@ async fn flush_hls_sidecars<R: SegmentSource<T>, T: WireTap, S: FrameSink>(
         match driver
             .fetch_text(&sub_url, "application/vnd.apple.mpegurl, */*")
             .await
-            .map_err(HlsClientError::from)
         {
             Ok(ManifestFetchOutcome::Ok { final_url, body }) => {
                 engine.schedule_subtitle_playlist(&final_url, playlist_text(&body)?)?;
@@ -383,16 +382,12 @@ async fn flush_hls_sidecars<R: SegmentSource<T>, T: WireTap, S: FrameSink>(
                 ManifestFetchOutcome::BlockingReloadRejected
                 | ManifestFetchOutcome::LayerSwitchInterrupted,
             )
-            | Err(HlsClientError::UnexpectedHttpStatus { status: 404 | 410 }) => {}
-            Err(err) => return Err(err),
+            | Err(HttpFmp4ClientError::UnexpectedHttpStatus { status: 404 | 410 }) => {}
+            Err(err) => return Err(err.into()),
         }
     }
     while let Some((seq, vtt_url)) = engine.take_pending_subtitle_segment() {
-        match driver
-            .fetch_text(&vtt_url, "text/vtt, */*")
-            .await
-            .map_err(HlsClientError::from)
-        {
+        match driver.fetch_text(&vtt_url, "text/vtt, */*").await {
             Ok(ManifestFetchOutcome::Ok { body, .. }) => {
                 engine.schedule_subtitle_vtt(seq, playlist_text(&body)?)?;
             }
@@ -401,10 +396,10 @@ async fn flush_hls_sidecars<R: SegmentSource<T>, T: WireTap, S: FrameSink>(
                 ManifestFetchOutcome::BlockingReloadRejected
                 | ManifestFetchOutcome::LayerSwitchInterrupted,
             )
-            | Err(HlsClientError::UnexpectedHttpStatus { status: 404 | 410 }) => {
+            | Err(HttpFmp4ClientError::UnexpectedHttpStatus { status: 404 | 410 }) => {
                 engine.note_subtitle_segment_fetched(seq);
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into()),
         }
     }
     while let Some(frame) = engine.take_pending_metadata() {

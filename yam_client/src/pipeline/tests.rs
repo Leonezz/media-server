@@ -5,6 +5,7 @@ use crate::{
         sinks::{mp4::spawn_mp4_file_sink, stats::spawn_stats_sink},
         sources::synthetic::spawn_synthetic_source,
     },
+    tap::ClientTap,
 };
 
 #[tokio::test(start_paused = true)]
@@ -44,6 +45,9 @@ async fn scheduled_controls_stay_with_the_session_on_error_backpressure_and_drop
 }
 
 fn capture_gap(tap: &mut ClientTap) {
+    let ClientTap::Jsonl(tap) = tap else {
+        panic!("missing capture")
+    };
     use client_utils::tap::{TapEvent, TapQosEvent, WireTap};
 
     tap.on_event(
@@ -61,8 +65,8 @@ async fn capture_write_failure_stops_a_live_source_and_keeps_the_original_record
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("PRIVATE.jsonl");
     std::fs::write(&path, b"old").unwrap();
-    let mut tap = ClientTap::read_only(&path, 1);
-    let supervisor = tap.clone();
+    let supervisor = TapRecording::read_only(&path, 1);
+    let mut tap = supervisor.producer();
     let cancel = CancellationToken::new();
     let stop = cancel.child_token();
     let worker_stop = stop.clone();
@@ -123,8 +127,8 @@ async fn capture_flush_failure_is_reported_once_and_never_masks_the_source_error
     let path = dir.path().join("PRIVATE.jsonl");
     std::fs::write(&path, b"old").unwrap();
     for fail_source in [false, true] {
-        let mut tap = ClientTap::read_only(&path, 4096);
-        capture_gap(&mut tap);
+        let tap = TapRecording::read_only(&path, 4096);
+        capture_gap(&mut tap.producer());
         let cancel = CancellationToken::new();
         let (tx, rx) = mpsc::channel(1);
         drop(tx);
@@ -228,8 +232,12 @@ fn queued_recordings_and_capture_require_a_live_commit_owner() {
             staged.writer.write_all(b"new media").unwrap();
             let recording =
                 SinkCompletion::Prepared(staged.finish().unwrap(), SinkReport::default());
-            let mut tap = ClientTap::stage(Some(&capture)).unwrap();
-            capture_gap(&mut tap);
+            let tap = crate::tap::PreparedTap::stage(Some(&capture))
+                .unwrap()
+                .start()
+                .unwrap();
+            capture_gap(&mut tap.producer());
+            let tap = tap.finish().await.unwrap();
 
             // Occupy the only blocking thread so the commit is definitely
             // queued when we drop the future or choose to keep waiting.
