@@ -93,13 +93,73 @@ jobs:
           set -euo pipefail
           check_deps() {
             local graph
-            graph=$(cargo tree -p "$1" "${@:3}" --edges normal --prefix none --format '{p}')
+            # Ignore the root package itself. Normal dependencies exclude fixtures.
+            graph=$(cargo tree -p "$1" "${@:3}" --edges normal --prefix none --format '{p}' | tail -n +2)
             if [[ "$graph" =~ (^|[[:space:]])($2)[[:space:]]v ]]; then
               echo "Unexpected dependency in $1: ${BASH_REMATCH[2]}"
               exit 1
             fi
           }
           MIN_TARGET="target/min-features"
+          # Resolve each root separately. A workspace build can hide both a
+          # missing minimum dependency and a feature enabled by a sibling.
+          members=$(cargo metadata --format-version 1 --no-deps | jq -er '
+            .workspace_root as $root | .workspace_members as $ids |
+            [.packages[] | select(.id as $id | $ids | index($id)) |
+              [.name, (.manifest_path | ltrimstr($root + "/"))]] |
+            if length != ($ids | length) then error("missing workspace member")
+            else sort[] | @tsv end')
+          hosts='yams|yam_client|yam_server|stun_client|stun_server|turn_server'
+          analyzers='analyzer-[a-z0-9-]+'
+          center='stream-center|stream-relay'
+          endpoints='server-utils|client-utils|[a-z0-9-]+-(client|server)|webrtc-signaling'
+          domain="$hosts|$analyzers|$center|$endpoints|webrtc-transport|yams-net"
+          pure="$domain|tokio|tokio-util"
+          while IFS=$'\t' read -r package manifest; do
+            case "$manifest" in
+              diagnostics/*) denied="$pure|tracing|observability|wire-codec" ;;
+              wire/*|media-standards/*|rate-meter/*|utils/*)
+                denied="$pure|codec-[a-z0-9-]+|[a-z0-9-]+-formats|media-core" ;;
+              codec/*) denied="$pure|media-core|[a-z0-9-]+-adapter" ;;
+              formats/flv/*|formats/moq/*) denied="$pure|media-core" ;;
+              formats/*) denied="$pure|media-core|codec-[a-z0-9-]+" ;;
+              adapters/*|media-core/*) denied="$pure" ;;
+              proto/moq/*) denied="$pure|rustls-native-certs" ;;
+              proto/*) denied="$pure|media-core" ;;
+              stream-types/*) denied="$pure|media-core|codec-[a-z0-9-]+" ;;
+              # Events name codecs via codec-identity. Only the dispatch queue needs Tokio.
+              media-events/*) denied="$pure|media-core|codec-common|wire-codec|tracing|observability|getrandom|rand|[a-z0-9-]+-formats" ;;
+              media-event-dispatch/*) denied="$domain|media-core|codec-common|wire-codec|tracing|observability|[a-z0-9-]+-formats" ;;
+              transport/net/*) denied="$hosts|$center|$analyzers|$endpoints|dimpl|p256|rcgen|media-core" ;;
+              transport/*) denied="$hosts|$center|$analyzers|$endpoints" ;;
+              observability/*) denied="$domain|tokio|tracing|arc-swap|metrics|pprof" ;;
+              streamcenter/*) denied="$hosts|$analyzers|$endpoints|stream-relay" ;;
+              relay/*) denied="$hosts|$analyzers|server-utils|[a-z0-9-]+-server" ;;
+              clients/*|stun_client/*|yam_client/*)
+                denied="$hosts|$analyzers|$center|server-utils|[a-z0-9-]+-server" ;;
+              servers/*|stun_server/*|turn_server/*)
+                denied="$hosts|$analyzers|stream-relay|client-utils|[a-z0-9-]+-client" ;;
+              analyzer/*) denied="$hosts|$center|server-utils|[a-z0-9-]+-server" ;;
+              debug_tools/*) denied="$domain" ;;
+              Cargo.toml|yam_server/*) denied="$analyzers" ;;
+              *) echo "No dependency policy for $package ($manifest)" >&2; exit 1 ;;
+            esac
+            echo "Minimum features for $package ($manifest)"
+            check_deps "$package" "$denied" --no-default-features
+            cargo check --target-dir "$MIN_TARGET" -p "$package" --no-default-features
+          done <<< "$members"
+
+          # Keep opt-in transport framing and RTP projections buildable on their own.
+          for package in wire-codec flv-formats rtp-formats rtsp-formats stun-formats turn-formats; do
+            cargo check --target-dir "$MIN_TARGET" -p "$package" --no-default-features --features framed
+          done
+          for feature in media-types codecs; do
+            check_deps rtp-formats "$pure|media-core" --no-default-features --features "$feature"
+            cargo check --target-dir "$MIN_TARGET" -p rtp-formats --no-default-features --features "$feature"
+          done
+          check_deps webrtc-proto 'tracing|observability|[a-z0-9-]+-adapter'
+          check_deps rtp-session 'codec-[a-z0-9-]+|tracing|observability|sdp-formats'
+          check_deps rist-proto 'codec-[a-z0-9-]+|tracing|observability|sdp-formats'
           check_deps yams-diagnostics 'tokio|tracing|observability|stream-center|wire-codec'
           check_deps yams-diagnostics 'yams-diagnostics-macros|tokio|tracing|observability|stream-center|wire-codec' --no-default-features
           cargo test --target-dir "$MIN_TARGET" -p yams-diagnostics --no-default-features
@@ -142,7 +202,6 @@ jobs:
           for package in http-server rtmp-server rtsp-server webrtc-server moq-server srt-server rist-server gb28181-server; do
             check_deps "$package" 'stream-relay|rtmp-client|rtsp-client|httpflv-client|httpfmp4-client|mpegts-client|hls-client|dash-client|cmaf-client|webrtc-client|moq-client|srt-client|rist-client|gb28181-client|onvif-client'
           done
-          cargo check --target-dir "$MIN_TARGET" -p stream-relay --no-default-features
           cargo check -p stream-relay
           check_deps stun-server 'webrtc-proto|turn-client|stream-center|codec-common'
           check_deps moq-proto 'rustls-native-certs|stream-center'
@@ -227,18 +286,11 @@ jobs:
           for package in flv-adapter rtp-adapter moq-adapter mp4-adapter mpegts-adapter mpegps-adapter webrtc-proto; do
             check_deps "$package" 'stream-center'
           done
-          for package in httpflv-client httpfmp4-client mpegts-client cmaf-client hls-client dash-client webrtc-client srt-client rist-client; do
-            cargo check --target-dir "$MIN_TARGET" -p "$package" --no-default-features
-          done
           check_deps srt-proto 'tokio|tokio-util|stream-center|media-core|server-utils|client-utils|analyzer-[a-z-]+'
           cargo test --target-dir "$MIN_TARGET" -p srt-proto
-          # `rtp-formats` (tokio-util) and `rtp-session -> observability` (tokio) carry
-          # those crates transitively today; still forbid all higher-level dependencies.
-          check_deps rist-proto 'stream-center|media-core|server-utils|client-utils|analyzer-[a-z-]+'
+          check_deps rist-proto 'tokio|tokio-util|stream-center|media-core|server-utils|client-utils|analyzer-[a-z-]+'
           cargo test --target-dir "$MIN_TARGET" -p rist-proto
           check_deps client-utils 'dimpl|p256|rcgen' --no-default-features
-          cargo check --target-dir "$MIN_TARGET" -p client-utils --no-default-features
-          cargo check --target-dir "$MIN_TARGET" -p server-utils --no-default-features
           for package in rtp-session webrtc-proto httpflv-client httpfmp4-client mpegts-client cmaf-client hls-client dash-client webrtc-client srt-client rist-client; do
             cargo check -p "$package"
           done
