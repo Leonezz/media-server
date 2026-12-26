@@ -147,7 +147,7 @@ pub fn build_video_msf_track(
     track.width = width_override.or_else(|| dimensions.map(|(w, _)| w));
     track.height = height_override.or_else(|| dimensions.map(|(_, h)| h));
     // A LOC "video" role requires a frame rate. The codec identifies the
-    // media type while the publisher is waiting for two distinct timestamps.
+    // media type while the publisher measures a stable frame interval.
     if let Some(fps) = framerate.filter(|fps| fps.is_finite() && *fps > 0.) {
         track.framerate = Some(fps);
         track.role = Some(MsfTrackRole::Video);

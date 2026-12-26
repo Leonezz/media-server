@@ -141,6 +141,8 @@ pub enum MoqEgressEvent {
     Object(PackagedMoqObject),
 }
 
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
 /// Rolling media-time admission, independent of QUIC send scheduling and
 /// the speed of replay. Charge non-monotone DTS to the current high-water
 /// mark. Bound the queue even for tiny packets and a stalled source clock.
@@ -173,7 +175,7 @@ impl MediaWindow {
         let mut expired = 0;
         let mut retained = self.bytes;
         for &(at, n) in &self.samples {
-            if timestamp - at < 1_000_000_000 {
+            if timestamp - at < NANOS_PER_SECOND {
                 break;
             }
             expired += 1;
@@ -195,6 +197,68 @@ impl MediaWindow {
         self.samples.drain(..charge.expired);
         self.samples.push_back((charge.timestamp, charge.bytes));
         self.bytes = charge.total;
+    }
+}
+
+/// Estimate a missing MSF frame rate from decode order. Reordered PTS
+/// belongs to the LOC object and does not measure the encoder cadence.
+#[derive(Clone, Copy, Default)]
+struct VideoCadence {
+    last_dts: Option<u64>,
+    last_interval: u64,
+    intervals: u32,
+    elapsed: u64,
+    shortest: u64,
+    longest: u64,
+}
+
+impl VideoCadence {
+    const MIN_INTERVALS: u32 = 3;
+    // Small timing variations should not open a new catalog group.
+    const RELATIVE_TOLERANCE: f64 = 0.02;
+
+    fn restart(&mut self, dts: u64) {
+        *self = Self {
+            last_dts: Some(dts),
+            shortest: u64::MAX,
+            ..Self::default()
+        };
+    }
+
+    fn observe(&mut self, dts: u64, previous_fps: Option<f64>) -> Option<f64> {
+        let Some(interval) = self.last_dts.and_then(|last| dts.checked_sub(last)) else {
+            self.restart(dts);
+            return None;
+        };
+        if interval == 0 {
+            return None;
+        }
+        self.last_dts = Some(dts);
+        let last = std::mem::replace(&mut self.last_interval, interval);
+        self.intervals += 1;
+        // Positive deltas telescope to the span between the first and last DTS.
+        self.elapsed += interval;
+        self.shortest = self.shortest.min(interval);
+        self.longest = self.longest.max(interval);
+
+        // An edit list or muxer offset can stretch the very first interval.
+        // Publish early only when the next two agree. For variable rates
+        // and all subsequent measurements, sample at least a media second.
+        let startup = previous_fps.is_none()
+            && self.intervals == Self::MIN_INTERVALS
+            && interval.abs_diff(last) as f64 <= interval as f64 * Self::RELATIVE_TOLERANCE;
+        if self.intervals < Self::MIN_INTERVALS || (!startup && self.elapsed < NANOS_PER_SECOND) {
+            return None;
+        }
+
+        // Drop one short and one long interval. This gives the median at
+        // startup and a trimmed mean over a longer sample with variable frame times.
+        let span = self.elapsed - self.shortest - self.longest;
+        let fps = f64::from(self.intervals - 2) * NANOS_PER_SECOND as f64 / span as f64;
+        self.restart(dts);
+        previous_fps
+            .is_none_or(|old| (fps - old).abs() > old * Self::RELATIVE_TOLERANCE)
+            .then_some(fps)
     }
 }
 
@@ -243,7 +307,7 @@ pub struct MoqEgressEngine {
     video_next_obj: ObjectId,
     video_window: MediaWindow,
     audio_window: MediaWindow,
-    first_video_dts: Option<u64>,
+    video_cadence: VideoCadence,
     need_video_keyframe: bool,
     video_cache: TrackCache,
 
@@ -287,7 +351,7 @@ impl MoqEgressEngine {
             video_next_obj: ObjectId(0),
             video_window: MediaWindow::default(),
             audio_window: MediaWindow::default(),
-            first_video_dts: None,
+            video_cadence: VideoCadence::default(),
             need_video_keyframe: true,
             video_cache: TrackCache::new(max_cached_groups),
             audio_group: None,
@@ -411,7 +475,7 @@ impl MoqEgressEngine {
                         c.video_config = Some((**config).clone());
                         c.measured_fps = None;
                     })?);
-                    self.first_video_dts = None;
+                    self.video_cadence = VideoCadence::default();
                     self.need_video_keyframe = true;
                 }
             }
@@ -501,10 +565,8 @@ impl MoqEgressEngine {
                 let charge =
                     self.video_window
                         .prepare(dts, avcc_bytes.len(), VIDEO_BYTES_PER_SECOND)?;
-                let measured = self
-                    .first_video_dts
-                    .filter(|first| *first < dts && self.config.measured_fps.is_none())
-                    .map(|first| 1_000_000_000. / (dts - first) as f64);
+                let mut cadence = self.video_cadence;
+                let measured = cadence.observe(dts, self.config.measured_fps);
                 if inferred.is_some() || measured.is_some() {
                     out.extend(self.update_catalog(|cfg| {
                         if let Some(video) = inferred {
@@ -515,7 +577,7 @@ impl MoqEgressEngine {
                         }
                     })?);
                 }
-                self.first_video_dts.get_or_insert(dts);
+                self.video_cadence = cadence;
                 self.video_window.commit(charge);
                 self.need_video_keyframe = false;
                 // Align audio group boundary with new video GOP
@@ -772,6 +834,38 @@ impl MoqEgressEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cadence_averages_variable_frames_and_limits_rate_changes_to_media_seconds() {
+        let mut cadence = VideoCadence::default();
+        let mut dts = 0;
+        assert_eq!(cadence.observe(dts, None), None);
+        // Alternating 25 and 75 ms averages 20 fps. The first interval
+        // and the median of the first three would both suggest 40 fps.
+        for i in 1..=20 {
+            dts += if i % 2 == 0 { 75_000_000 } else { 25_000_000 };
+            assert_eq!(cadence.observe(dts, None), (i == 20).then_some(20.));
+        }
+        // A short/long jitter pair and sub-percent variation should
+        // leave the catalog group unchanged.
+        for duration in [10_000_000, 90_000_000].into_iter().chain([50_200_000; 18]) {
+            dts += duration;
+            assert_eq!(cadence.observe(dts, Some(20.)), None);
+        }
+        for i in 1..=25 {
+            dts += 40_000_000;
+            assert_eq!(cadence.observe(dts, Some(20.)), (i == 25).then_some(25.));
+        }
+    }
+
+    #[test]
+    fn cadence_ignores_duplicates_and_restarts_on_clock_regression() {
+        let mut cadence = VideoCadence::default();
+        for ms in [100, 140, 180, 0, 40, 40, 80] {
+            assert_eq!(cadence.observe(ms * 1_000_000, None), None);
+        }
+        assert_eq!(cadence.observe(120_000_000, None), Some(25.));
+    }
 
     #[test]
     fn media_window_keeps_a_rolling_second_and_rejects_without_advancing() {

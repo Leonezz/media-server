@@ -209,7 +209,7 @@ mod tests {
         let before = extract(sender.latest_catalog_object().unwrap());
         assert_eq!(before.tracks[0].role, None);
         assert_eq!(before.tracks[0].framerate, None);
-        let delta = MediaFrame::Video {
+        let mut delta = MediaFrame::Video {
             frame_info: VideoFrameInfo::new(
                 VideoCodecCommon::AVC,
                 FrameType::CodedFrames,
@@ -223,8 +223,15 @@ mod tests {
         assert_eq!(sender.largest_location(video), None);
         sender.push_frame(&test_avc_keyframe()).unwrap();
         sender.push_frame(&delta).unwrap();
+        delta.set_decode_timestamp_ms(80);
+        delta.set_presentation_timestamp_ms(80);
+        sender.push_frame(&delta).unwrap();
+        assert_eq!(
+            sender.latest_catalog_object().unwrap().group_id,
+            GroupId(42)
+        );
         let initial = sender.latest_cached_group(video);
-        assert_eq!(initial.len(), 2);
+        assert_eq!(initial.len(), 3);
         assert!(initial.iter().all(|obj| {
             obj.properties.iter().any(
                 |p| matches!(p,LocProperty::Timescale(n) if n.get()==LOC_MICROSECOND_TIMESCALE),
@@ -248,7 +255,7 @@ mod tests {
         let MediaFrame::Video { frame_info, .. } = &mut next else {
             unreachable!()
         };
-        frame_info.timestamp = MediaFrameTimestamp::with_timestamp_nano(80_000_000);
+        frame_info.timestamp = MediaFrameTimestamp::with_timestamp_ms(120);
         sender.push_frame(&next).unwrap();
         let current = sender.latest_catalog_object().unwrap();
         assert_eq!(current.group_id, GroupId(43));
@@ -264,7 +271,10 @@ mod tests {
         assert_eq!(updated.tracks[0].framerate, Some(25.));
         let late = sender.latest_cached_group(video);
         assert_eq!(late.len(), 1);
-        assert_eq!(sender.evicted_through(video), Some(initial[1].location()));
+        assert_eq!(
+            sender.evicted_through(video),
+            Some(initial.last().unwrap().location())
+        );
         assert_eq!(
             sender.cached_range(video),
             Some((late[0].location(), late[0].location()))
@@ -303,6 +313,65 @@ mod tests {
                 }
             ]
         ));
+    }
+
+    #[test]
+    fn catalog_prefers_metadata_and_ignores_a_stretched_first_video_interval() {
+        // FFmpeg low-delay MP4 with Opus and -use_editlist 0. The first
+        // interval is 42.5 ms, followed by 148 intervals of 40 ms.
+        for declared in [None, Some(f64::NAN), Some(60_000. / 2401.)] {
+            let mut engine = MoqEgressEngine::default();
+            if let Some(rate) = declared {
+                engine
+                    .push_frame(&MediaFrame::Metadata {
+                        timestamp_nano: 0,
+                        metadata: Box::new(media_core::StreamMetadata {
+                            frame_rate: Some(rate),
+                            ..Default::default()
+                        }),
+                    })
+                    .unwrap();
+            }
+            engine
+                .push_frame(&MediaFrame::VideoConfig {
+                    timestamp_nano: 0,
+                    layer_id: None,
+                    config: Box::new(make_test_video_config()),
+                })
+                .unwrap();
+            let mut frame = test_avc_keyframe();
+            let explicit = declared.filter(|fps| fps.is_finite());
+            for i in 0..150 {
+                let dts = if i == 0 {
+                    0
+                } else {
+                    2_500_000 + i * 40_000_000
+                };
+                // Also exercise reordered PTS: LOC must retain presentation time.
+                let pts = (i ^ 1) * 40_000_000;
+                frame.set_decode_timestamp_ns(dts);
+                frame.set_presentation_timestamp_ns(pts);
+                let events = engine.push_frame(&frame).unwrap();
+                assert!(events.iter().any(|event| matches!(event,
+                    MoqEgressEvent::Object(obj) if obj.track == MoqStandardTrackKind::Video
+                        && obj.properties.contains(&LocProperty::Timestamp(pts / 1000))
+                )));
+                let current = engine.latest_catalog_object().unwrap();
+                // No transient 23.5294 snapshot and no per-frame catalog churn.
+                assert_eq!(
+                    current.group_id,
+                    GroupId(u64::from(explicit.is_none() && i >= 3))
+                );
+            }
+            let MsfCatalogDocument::Snapshot(catalog) = MsfCatalogDocument::from_json_slice(
+                &engine.latest_catalog_object().unwrap().payload,
+            )
+            .unwrap() else {
+                panic!()
+            };
+            let fps = catalog.tracks[0].framerate.unwrap();
+            assert!((fps - explicit.unwrap_or(25.)).abs() < 1e-10);
+        }
     }
 
     #[test]
