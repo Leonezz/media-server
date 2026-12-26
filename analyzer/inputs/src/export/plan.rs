@@ -78,18 +78,7 @@ impl ExportIndex {
             }
             return;
         }
-        if !matches!(
-            format,
-            crate::formats::FLV
-                | crate::formats::IVF
-                | crate::formats::ADTS
-                | crate::formats::MP3
-                | crate::formats::AC3
-                | crate::formats::EAC3
-                | crate::formats::AVC_ANNEX_B
-                | crate::formats::HEVC_ANNEX_B
-                | crate::formats::AV1_OBU
-        ) {
+        if !super::uses_block_index(format) {
             return;
         }
         let r = &frame.byte_range;
@@ -126,6 +115,9 @@ impl ExportIndex {
             {
                 track.update_damage(new);
             }
+            return;
+        }
+        if !super::uses_block_index(format) {
             return;
         }
         let adjust = |totals: &mut Totals| {
@@ -639,6 +631,31 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn delayed_damage_skips_unindexed_transport_records() {
+        let bytes = include_bytes!("../../../decode/tests/field-fragments.ts");
+        let session =
+            crate::Inputs::from_bytes("fields.ts", bytes.as_slice().into(), None).unwrap();
+        assert_eq!(session.format, crate::formats::MPEG_TS);
+        let mut record = session.frames[1].clone();
+        record.is_corrupted = false;
+        record.is_error_propagated = false;
+        for format in [session.format, crate::formats::RTSP] {
+            let mut export = ExportIndex::default();
+            for i in 0..=BLOCK {
+                record.index = i;
+                record.id = FrameId(i as u32);
+                export.push(format, &session.source, &record, None);
+            }
+            let mut late = record.clone();
+            late.is_error_propagated = true;
+            export.reconcile_damage(format, &record, &late);
+            assert_eq!(export.totals.damaged, 0);
+            export.reconcile_damage(format, &late, &record);
+            assert!(export.blocks.is_empty());
         }
     }
 
