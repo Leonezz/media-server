@@ -527,7 +527,13 @@ impl PreparedGb28181Server {
         shutdown: &CancellationToken,
     ) {
         let events_sink = self.obs.events();
-        let events = match engine.handle_message(Instant::now(), peer, transport, msg) {
+        let events = match engine.handle_message(
+            Instant::now(),
+            std::time::SystemTime::now(),
+            peer,
+            transport,
+            msg,
+        ) {
             Ok(ev) => ev,
             Err(error) => {
                 if let Some(count) = sip_handle_failures.record() {

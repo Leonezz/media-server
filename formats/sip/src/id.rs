@@ -160,10 +160,6 @@ impl SipUri {
         {
             return Err(SipFormatError::InvalidUri);
         }
-        Ok(self.to_wire_string())
-    }
-
-    pub fn to_wire_string(&self) -> String {
         let mut out = String::new();
         out.push_str(&self.scheme);
         out.push(':');
@@ -186,7 +182,7 @@ impl SipUri {
             out.push(';');
             out.push_str(&self.params);
         }
-        out
+        Ok(out)
     }
 
     /// Safe representation omitting userinfo passwords and query strings.
@@ -215,7 +211,10 @@ impl fmt::Debug for SipUri {
 
 impl fmt::Display for SipUri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_wire_string())
+        match self.try_to_wire_string() {
+            Ok(uri) => f.write_str(&uri),
+            Err(_) => f.write_str("<invalid SIP URI>"),
+        }
     }
 }
 

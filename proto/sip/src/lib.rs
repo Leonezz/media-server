@@ -78,7 +78,9 @@ mod tests {
 
             // REGISTER -> 401 -> REGISTER(Digest) -> 200 OK
             let r1 = dev.build_register(None, None).unwrap();
-            let ev1 = srv.handle_message(now, peer, "UDP", r1).unwrap();
+            let ev1 = srv
+                .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", r1)
+                .unwrap();
             let challenge = match &ev1[0] {
                 Gb28181ServerEvent::Send(o) => o.message.clone(),
                 other => panic!("expected 401 Send, got {other:?}"),
@@ -88,7 +90,9 @@ mod tests {
                 Gb28181DeviceEvent::Send(m) => m.clone(),
                 other => panic!("expected auth REGISTER, got {other:?}"),
             };
-            let ev2 = srv.handle_message(now, peer, "UDP", r2).unwrap();
+            let ev2 = srv
+                .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", r2)
+                .unwrap();
             let ok = match &ev2[0] {
                 Gb28181ServerEvent::Send(o) => o.message.clone(),
                 other => panic!("expected 200 OK, got {other:?}"),
@@ -106,7 +110,9 @@ mod tests {
                 Gb28181DeviceEvent::Send(m) => m.clone(),
                 other => panic!("expected catalog response, got {other:?}"),
             };
-            let srv_cat = srv.handle_message(now, peer, "UDP", cat_resp).unwrap();
+            let srv_cat = srv
+                .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", cat_resp)
+                .unwrap();
             assert!(srv_cat.iter().any(|e| matches!(e, Gb28181ServerEvent::CatalogUpdated { items, .. } if items.len() == 1)));
 
             // PTZ command
@@ -138,7 +144,9 @@ mod tests {
                 Gb28181DeviceEvent::Send(m) => m.clone(),
                 other => panic!("expected 200 OK SDP, got {other:?}"),
             };
-            let srv_ack_ev = srv.handle_message(now, peer, "UDP", inv_ok).unwrap();
+            let srv_ack_ev = srv
+                .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", inv_ok)
+                .unwrap();
             let ack = match &srv_ack_ev[0] {
                 Gb28181ServerEvent::Send(o) => o.message.clone(),
                 other => panic!("expected ACK, got {other:?}"),
@@ -332,12 +340,15 @@ mod tests {
 
         // Register device.
         let reg = dev.build_register(None, None).unwrap();
-        srv.handle_message(now, real_peer, "UDP", reg).unwrap();
+        srv.handle_message(now, std::time::UNIX_EPOCH, real_peer, "UDP", reg)
+            .unwrap();
         assert_eq!(srv.device(&dev_id).unwrap().contact_addr, real_peer);
 
         // Spoofed keepalive from evil_peer must not mutate contact_addr or emit Keepalive.
         let ka = dev.build_keepalive().unwrap();
-        let evs = srv.handle_message(now, evil_peer, "UDP", ka).unwrap();
+        let evs = srv
+            .handle_message(now, std::time::UNIX_EPOCH, evil_peer, "UDP", ka)
+            .unwrap();
         assert!(
             !evs.iter()
                 .any(|e| matches!(e, Gb28181ServerEvent::Keepalive { .. }))
@@ -358,7 +369,9 @@ mod tests {
             "Application/MANSCDP+xml",
             "<Response><CmdType>Catalog</CmdType><SN>1</SN><DeviceID>34020000009990000001</DeviceID><SumNum>0</SumNum><DeviceList Num=\"0\"></DeviceList></Response>",
         );
-        let cat_evs = srv.handle_message(now, evil_peer, "UDP", cat_msg).unwrap();
+        let cat_evs = srv
+            .handle_message(now, std::time::UNIX_EPOCH, evil_peer, "UDP", cat_msg)
+            .unwrap();
         assert!(
             !cat_evs
                 .iter()
@@ -390,7 +403,7 @@ mod tests {
         .with_header("Call-ID", dlg.call_id.clone())
         .with_header("CSeq", "99 BYE");
         let bye_evs = srv
-            .handle_message(now, evil_peer, "UDP", spoof_bye)
+            .handle_message(now, std::time::UNIX_EPOCH, evil_peer, "UDP", spoof_bye)
             .unwrap();
         assert!(
             !bye_evs
@@ -773,7 +786,7 @@ mod tests {
         .with_header("To", format!("<sip:{ch_id}@3402000000>"))
         .with_header("Call-ID", "active-call-1")
         .with_header("CSeq", "1 INVITE")
-        .with_body("Application/SDP", sdp.to_wire_string());
+        .with_body("Application/SDP", sdp.try_to_wire_string().unwrap());
         dev.handle_message(invite).unwrap();
 
         let bad_bye = SipMessage::request(
@@ -836,7 +849,9 @@ mod tests {
         };
 
         // 1. Unauthenticated REGISTER must receive 401 with Capability challenge and never register.
-        let evs = srv.handle_message(now, peer, "UDP", base_reg()).unwrap();
+        let evs = srv
+            .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", base_reg())
+            .unwrap();
         assert!(srv.device(&dev_id).is_none());
         let challenge_hdr = match &evs[0] {
             Gb28181ServerEvent::Send(out) => {
@@ -861,6 +876,7 @@ mod tests {
         let evs_digest = srv
             .handle_message(
                 now,
+                std::time::UNIX_EPOCH,
                 peer,
                 "UDP",
                 base_reg().with_header("Authorization", fake_digest),
@@ -878,6 +894,7 @@ mod tests {
         let evs_bad = srv
             .handle_message(
                 now,
+                std::time::UNIX_EPOCH,
                 peer,
                 "UDP",
                 base_reg().with_header("Authorization", bad_sig),
@@ -891,7 +908,9 @@ mod tests {
         ));
 
         // 4. Valid GB 35114 signature registers device with authenticated=true and real Date header.
-        let evs_ch2 = srv.handle_message(now, peer, "UDP", base_reg()).unwrap();
+        let evs_ch2 = srv
+            .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", base_reg())
+            .unwrap();
         let ch2 = match &evs_ch2[0] {
             Gb28181ServerEvent::Send(out) => {
                 out.message.header("WWW-Authenticate").unwrap().to_owned()
@@ -904,6 +923,7 @@ mod tests {
         let evs_ok = srv
             .handle_message(
                 now,
+                std::time::UNIX_EPOCH,
                 peer,
                 "UDP",
                 base_reg().with_header("Authorization", good_sig),
@@ -924,11 +944,13 @@ mod tests {
             }
             other => panic!("expected 200 OK, got {other:?}"),
         };
-        assert_ne!(date_hdr, "2026-01-01T00:00:00.000");
+        assert_eq!(date_hdr, "1970-01-01T00:00:00.000");
         assert_eq!(date_hdr.len(), 23);
         assert_eq!(
-            crate::server::format_gb_date_at(std::time::UNIX_EPOCH),
-            "1970-01-01T00:00:00.000"
+            crate::server::format_gb_date_at(
+                std::time::UNIX_EPOCH + std::time::Duration::from_millis(951_782_400_123)
+            ),
+            "2000-02-29T00:00:00.123"
         );
     }
 }

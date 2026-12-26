@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use sip_formats::{
@@ -205,13 +205,14 @@ impl Gb28181ServerEngine {
     pub fn handle_message(
         &mut self,
         now: Instant,
+        wall_now: SystemTime,
         peer: SocketAddr,
         transport: &str,
         msg: SipMessage,
     ) -> SipProtoResult<Vec<Gb28181ServerEvent>> {
         match &msg.start_line {
             SipStartLine::Request { method, .. } => match method {
-                SipMethod::Register => self.handle_register(now, peer, transport, &msg),
+                SipMethod::Register => self.handle_register(now, wall_now, peer, transport, &msg),
                 SipMethod::Message => self.handle_manscdp_message(now, peer, transport, &msg),
                 SipMethod::Bye => self.handle_bye(peer, transport, &msg),
                 _ => Ok(vec![Gb28181ServerEvent::Send(OutboundSipMessage {
@@ -229,6 +230,7 @@ impl Gb28181ServerEngine {
     fn handle_register(
         &mut self,
         now: Instant,
+        wall_now: SystemTime,
         peer: SocketAddr,
         transport: &str,
         msg: &SipMessage,
@@ -261,7 +263,7 @@ impl Gb28181ServerEngine {
                 }
                 Some(auth) => {
                     let request_uri = match &msg.start_line {
-                        SipStartLine::Request { uri, .. } => uri.to_string(),
+                        SipStartLine::Request { uri, .. } => uri.try_to_wire_string()?,
                         SipStartLine::Response { .. } => {
                             return Err(SipProtoError::InvalidState {
                                 action: "REGISTER expected request line",
@@ -308,7 +310,7 @@ impl Gb28181ServerEngine {
         }
 
         let expires_secs = msg.expires().unwrap_or(3600);
-        let date = format_gb_date();
+        let date = format_gb_date_at(wall_now);
         let resp = reply_to(msg, 200, "OK")
             .with_header("Date", date)
             .with_header("Expires", expires_secs.to_string());
@@ -835,7 +837,7 @@ impl Gb28181ServerEngine {
                 ),
             )
             .with_header("Max-Forwards", "70")
-            .with_body("Application/SDP", sdp.to_wire_string());
+            .with_body("Application/SDP", sdp.try_to_wire_string()?);
 
         let dialog = ActiveInviteDialog {
             call_id: call_id.clone(),
@@ -969,10 +971,6 @@ fn reply_to(req: &SipMessage, status: u16, reason: &str) -> SipMessage {
         }
     }
     resp
-}
-
-fn format_gb_date() -> String {
-    format_gb_date_at(std::time::SystemTime::now())
 }
 
 pub(crate) fn format_gb_date_at(wall_now: std::time::SystemTime) -> String {
