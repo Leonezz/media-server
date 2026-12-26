@@ -223,6 +223,16 @@ impl Attempt {
         }
     }
 
+    /// Identity travels with the center request. A cancelled claim can still
+    /// commit and be released without ever starting a client connection.
+    pub(crate) fn session(&self, protocol: crate::Protocol) -> media_events::relay::Session {
+        media_events::relay::Session {
+            id: self.id,
+            job_revision: self.status.as_deref().map(StatusWriter::revision),
+            protocol,
+        }
+    }
+
     pub(crate) fn connecting(&mut self) {
         // An inactive local source may have waited arbitrarily long.
         self.deadline = Instant::now() + MEDIA_IDLE;

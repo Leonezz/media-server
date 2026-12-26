@@ -89,11 +89,12 @@ async fn push_follows_republication_and_a_blocked_sibling_has_its_own_lifetime()
                 assert_eq!(key, first.key());
                 assert_eq!(*count, expected);
                 assert_eq!(attempt.protocol, Protocol::Rtmp);
-                attempt.id
+                (attempt.id, attempt.job_revision)
             });
-            assert_ne!(sessions[0], sessions[1]);
-            assert!(sessions.contains(&active.session_id.unwrap()));
-            assert!(sessions.contains(&slow.snapshot().session_id.unwrap()));
+            assert_ne!(sessions[0].0, sessions[1].0);
+            assert_ne!(good.revision, slow.revision);
+            assert!(sessions.contains(&(active.session_id.unwrap(), Some(good.revision))));
+            assert!(sessions.contains(&(slow.snapshot().session_id.unwrap(), Some(slow.revision))));
             drop((stalled, blocked));
             let backoff = wait(&mut slow, JobPhase::Backoff).await;
             assert!(backoff.last_error.is_some() && backoff.retry_at.is_some());
@@ -122,6 +123,7 @@ async fn push_follows_republication_and_a_blocked_sibling_has_its_own_lifetime()
                     && Some(attempt.id) == active.session_id
                 {
                     assert_eq!(key, second.key());
+                    assert_eq!(attempt.job_revision, Some(good.revision));
                     matches += 1;
                 }
             }

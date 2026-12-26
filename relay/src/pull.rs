@@ -69,10 +69,7 @@ impl Pull {
                 return Err(RelayError::EmptySource);
             };
             let mut request = PublishRequest::new(
-                PublishProtocol::Relay(media_events::relay::Session {
-                    id: attempt.id,
-                    protocol: self.protocol(),
-                }),
+                PublishProtocol::Relay(attempt.session(self.protocol())),
                 self.local.clone(),
             );
             request.endpoint = attempt.endpoint();

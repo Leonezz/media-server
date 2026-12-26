@@ -68,6 +68,9 @@ pub enum JobPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Session {
     pub id: Uuid,
+    /// Stable across retries of a supervised job, including claims that are
+    /// cancelled before connecting. Standalone transfers have no job.
+    pub job_revision: Option<Uuid>,
     pub protocol: Protocol,
 }
 

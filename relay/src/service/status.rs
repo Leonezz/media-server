@@ -37,6 +37,10 @@ impl StatusWriter {
         })
     }
 
+    pub(crate) fn revision(&self) -> Uuid {
+        self.identity.revision
+    }
+
     pub(super) fn subscribe(&self) -> watch::Receiver<JobStatus> {
         self.view.subscribe()
     }

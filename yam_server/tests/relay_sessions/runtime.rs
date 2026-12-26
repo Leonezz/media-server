@@ -43,6 +43,7 @@ fn assert_pull_lifecycle(
                 assert_eq!(key.stream_id, monitor.local);
                 assert_eq!(key.id, publication);
                 assert_eq!(attempt.id, session);
+                assert_eq!(attempt.job_revision, Some(monitor.revision));
                 assert_eq!(attempt.protocol, Protocol::Rtmp);
                 published += 1;
             }
@@ -78,6 +79,95 @@ fn assert_pull_lifecycle(
 
 fn deadline() -> Instant {
     Instant::now() + LIMIT
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_push_claim_remains_attributable_without_counting_a_dial() {
+    use media_events::Consumer;
+    use stream_center::test_support;
+
+    let mut dispatch = Dispatch::new();
+    let (tx, mut inbox) = tokio::sync::mpsc::channel(16);
+    let loss = dispatch.register([EventKind::Subscription, EventKind::Relay], tx);
+    let events = dispatch.into_reporter();
+    let node = Node::with_media_events(events.clone());
+    let source = node.publish("in").await;
+    let (proxy, mut requests) = test_support::channel();
+    let push = Push::try_new(stream("in"), "rtmp://127.0.0.1:1/live/out").unwrap();
+    let plan = RelayPlan::try_new(vec![("edge".into(), Transfer::Push(push))]).unwrap();
+    let service = RelayService::with_media_events(proxy, plan, events);
+    let handle = service.handle();
+    let mut monitor = service.watch("edge").unwrap();
+    let revision = monitor.revision;
+    let shutdown = CancellationToken::new();
+    let check = async {
+        let request = requests.recv().await.unwrap();
+        assert_eq!(monitor.snapshot().phase, JobPhase::Waiting);
+        // Hold the submitted command until cancellation has won the race.
+        let (stopped, ()) = tokio::join!(handle.stop("edge", revision, deadline()), async {
+            monitor
+                .wait_for(|s| s.phase == JobPhase::Releasing)
+                .await
+                .unwrap();
+            test_support::forward(&node.center, request).unwrap();
+        });
+        let stopped = stopped.unwrap().snapshot();
+        assert_eq!(stopped.phase, JobPhase::Stopped);
+        assert_eq!(stopped.attempts, 0);
+        assert_eq!(
+            node.center
+                .describe(&stream("in"))
+                .await
+                .unwrap()
+                .subscriber_count,
+            0
+        );
+        let mut phases = Vec::new();
+        let mut subscribed = None;
+        let mut released = None;
+        while let Ok(event) = inbox.try_recv() {
+            match &*event {
+                MediaEvent::RelayChanged { job, state } => {
+                    assert_eq!(job.revision, revision);
+                    assert!(state.session_id.is_none());
+                    phases.push(state.phase);
+                }
+                MediaEvent::Subscribed {
+                    key,
+                    id,
+                    consumer: Consumer::RelayPush(attempt),
+                    count,
+                } => {
+                    assert_eq!(key, source.key());
+                    assert_eq!(*count, 1);
+                    assert_eq!(attempt.job_revision, Some(revision));
+                    assert_eq!(attempt.protocol, Protocol::Rtmp);
+                    assert!(subscribed.replace(*id).is_none());
+                }
+                MediaEvent::Unsubscribed { key, id, count, .. } => {
+                    assert_eq!(key, source.key());
+                    assert_eq!(*count, 0);
+                    assert_eq!(subscribed, Some(*id));
+                    assert!(released.replace(*id).is_none());
+                }
+                _ => panic!("unexpected event {event:?}"),
+            }
+        }
+        use JobPhase::*;
+        assert_eq!(phases, [Pending, Waiting, Releasing, Stopped]);
+        assert!(subscribed.is_some());
+        assert_eq!(subscribed, released);
+        assert_eq!(loss.pending(), 0);
+        shutdown.cancel();
+    };
+    let (result, ()) = timeout(LIMIT, async {
+        tokio::join!(service.run_until(shutdown.clone()), check)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    source.close().await.unwrap();
+    node.tasks.shutdown().await;
 }
 
 #[tokio::test]
