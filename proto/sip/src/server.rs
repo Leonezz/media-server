@@ -82,6 +82,7 @@ pub struct RegisteredDevice {
     pub device_id: GbDeviceId,
     pub contact_addr: SocketAddr,
     pub transport: String,
+    pub authenticated: bool,
     pub registered_at: Instant,
     pub last_keepalive: Instant,
     pub expires_at: Instant,
@@ -238,10 +239,18 @@ impl Gb28181ServerEngine {
         })?;
         let device_id = GbDeviceId::try_new(user)?;
 
-        if let Some(ref password) = self.cfg.shared_password {
+        let requires_auth =
+            self.cfg.shared_password.is_some() || self.cfg.gb35114_verifier.is_some();
+        if requires_auth {
+            let gb35114_only =
+                self.cfg.shared_password.is_none() && self.cfg.gb35114_verifier.is_some();
             match msg.authorization()? {
                 None => {
-                    let challenge = self.digest.issue_challenge(now, false);
+                    let challenge = if gb35114_only {
+                        self.digest.issue_gb35114_challenge(now)
+                    } else {
+                        self.digest.issue_challenge(now, false)
+                    };
                     let resp = reply_to(msg, 401, "Unauthorized")
                         .with_header("WWW-Authenticate", challenge);
                     return Ok(vec![Gb28181ServerEvent::Send(OutboundSipMessage {
@@ -265,11 +274,10 @@ impl Gb28181ServerEngine {
                         &request_uri,
                         &msg.body,
                         device_id.as_str(),
-                        password,
+                        self.cfg.shared_password.as_deref(),
                         &auth,
                     ) {
                         let stale = matches!(err, SipProtoError::NonceExpired);
-                        let challenge = self.digest.issue_challenge(now, stale);
                         let status = if matches!(err, SipProtoError::Gb35114Rejected) {
                             403
                         } else {
@@ -282,6 +290,11 @@ impl Gb28181ServerEngine {
                         };
                         let mut resp = reply_to(msg, status, reason);
                         if status == 401 {
+                            let challenge = if gb35114_only {
+                                self.digest.issue_gb35114_challenge(now)
+                            } else {
+                                self.digest.issue_challenge(now, stale)
+                            };
                             resp = resp.with_header("WWW-Authenticate", challenge);
                         }
                         return Ok(vec![Gb28181ServerEvent::Send(OutboundSipMessage {
@@ -338,6 +351,7 @@ impl Gb28181ServerEngine {
                 device_id: device_id.clone(),
                 contact_addr: peer,
                 transport: transport.to_ascii_uppercase(),
+                authenticated: requires_auth,
                 registered_at: now,
                 last_keepalive: now,
                 expires_at: now + Duration::from_secs(u64::from(expires_secs)),
@@ -958,5 +972,30 @@ fn reply_to(req: &SipMessage, status: u16, reason: &str) -> SipMessage {
 }
 
 fn format_gb_date() -> String {
-    "2026-01-01T00:00:00.000".to_owned()
+    format_gb_date_at(std::time::SystemTime::now())
+}
+
+pub(crate) fn format_gb_date_at(wall_now: std::time::SystemTime) -> String {
+    let dur = wall_now
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = (total_secs / 86_400) as i64;
+    let sod = total_secs % 86_400;
+    let hour = sod / 3_600;
+    let minute = (sod % 3_600) / 60;
+    let second = sod % 60;
+    // Howard Hinnant civil_from_days (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}")
 }

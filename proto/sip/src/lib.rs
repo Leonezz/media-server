@@ -188,7 +188,7 @@ mod tests {
                 "sip:3402000000",
                 "",
                 "34020000001320000001",
-                "right",
+                Some("right"),
                 &bad
             )
             .is_err()
@@ -215,7 +215,7 @@ mod tests {
                 "sip:3402000000",
                 "",
                 "34020000001320000001",
-                "right",
+                Some("right"),
                 &ok1
             )
             .is_ok()
@@ -227,7 +227,7 @@ mod tests {
                 "sip:3402000000",
                 "",
                 "34020000001320000001",
-                "right",
+                Some("right"),
                 &ok1
             )
             .is_err()
@@ -242,7 +242,7 @@ mod tests {
                 "sip:3402000000",
                 "",
                 "34020000001320000001",
-                "right",
+                Some("right"),
                 &ok1
             ),
             Err(SipProtoError::NonceExpired)
@@ -261,7 +261,7 @@ mod tests {
                 "sip:3402000000",
                 "",
                 "34020000001320000001",
-                "right",
+                Some("right"),
                 &gb_ok
             )
             .is_ok()
@@ -274,7 +274,7 @@ mod tests {
                 "sip:3402000000",
                 "",
                 "34020000001320000001",
-                "right",
+                Some("right"),
                 &gb_ok
             ),
             Err(SipProtoError::AuthFailed { .. })
@@ -293,7 +293,7 @@ mod tests {
                 "sip:3402000000",
                 "",
                 "34020000001320000001",
-                "right",
+                Some("right"),
                 &gb_bad
             ),
             Err(SipProtoError::Gb35114Rejected)
@@ -535,7 +535,7 @@ mod tests {
                 req_uri,
                 "",
                 user,
-                "secret",
+                Some("secret"),
                 &algo_downgrade
             ),
             Err(SipProtoError::AuthFailed { .. })
@@ -547,7 +547,15 @@ mod tests {
         ))
         .unwrap();
         assert!(matches!(
-            mgr.verify(now, "REGISTER", req_uri, "", user, "secret", &algo_omitted),
+            mgr.verify(
+                now,
+                "REGISTER",
+                req_uri,
+                "",
+                user,
+                Some("secret"),
+                &algo_omitted
+            ),
             Err(SipProtoError::AuthFailed { .. })
         ));
 
@@ -570,7 +578,15 @@ mod tests {
         ))
         .unwrap();
         assert!(matches!(
-            mgr.verify(now, "REGISTER", req_uri, "", user, "secret", &qop_downgrade),
+            mgr.verify(
+                now,
+                "REGISTER",
+                req_uri,
+                "",
+                user,
+                Some("secret"),
+                &qop_downgrade
+            ),
             Err(SipProtoError::AuthFailed { .. })
         ));
 
@@ -587,7 +603,15 @@ mod tests {
         .unwrap();
         let wrong_uri = SipAuthHeader::parse(&wrong_uri_hdr).unwrap();
         assert!(matches!(
-            mgr.verify(now, "REGISTER", req_uri, "", user, "secret", &wrong_uri),
+            mgr.verify(
+                now,
+                "REGISTER",
+                req_uri,
+                "",
+                user,
+                Some("secret"),
+                &wrong_uri
+            ),
             Err(SipProtoError::AuthFailed { .. })
         ));
 
@@ -597,7 +621,7 @@ mod tests {
                 .unwrap();
         let valid = SipAuthHeader::parse(&valid_hdr).unwrap();
         assert!(
-            mgr.verify(now, "REGISTER", req_uri, "", user, "secret", &valid)
+            mgr.verify(now, "REGISTER", req_uri, "", user, Some("secret"), &valid)
                 .is_ok()
         );
     }
@@ -786,5 +810,125 @@ mod tests {
         assert!(ok_bye_evs.iter().any(
             |e| matches!(e, Gb28181DeviceEvent::StopMedia { call_id } if call_id == "active-call-1")
         ));
+    }
+
+    #[test]
+    fn gb35114_only_mode_requires_challenge_and_blocks_digest_bypass() {
+        use sip_formats::{SipStartLine, SipUri};
+        let now = Instant::now();
+        let srv_id = GbDeviceId::try_new("34020000002000000001").unwrap();
+        let dev_id = GbDeviceId::try_new("34020000001180000001").unwrap();
+        let peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
+        let mut cfg =
+            Gb28181ServerEngineConfig::new(srv_id.clone(), "3402000000", "127.0.0.1", 5060);
+        cfg.shared_password = None;
+        cfg.gb35114_verifier = Some(Arc::new(TestGb35114Verifier));
+        let mut srv = Gb28181ServerEngine::new(cfg);
+
+        let reg_uri = SipUri::parse(&format!("sip:{srv_id}@3402000000")).unwrap();
+        let base_reg = || {
+            SipMessage::request(SipMethod::Register, reg_uri.clone())
+                .with_header("Via", "SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-gb1")
+                .with_header("From", format!("<sip:{dev_id}@3402000000>;tag=t1"))
+                .with_header("To", format!("<sip:{dev_id}@3402000000>"))
+                .with_header("Call-ID", "gb35114-reg-1")
+                .with_header("CSeq", "1 REGISTER")
+        };
+
+        // 1. Unauthenticated REGISTER must receive 401 with Capability challenge and never register.
+        let evs = srv.handle_message(now, peer, "UDP", base_reg()).unwrap();
+        assert!(srv.device(&dev_id).is_none());
+        let challenge_hdr = match &evs[0] {
+            Gb28181ServerEvent::Send(out) => {
+                assert!(matches!(
+                    out.message.start_line,
+                    SipStartLine::Response {
+                        status_code: 401,
+                        ..
+                    }
+                ));
+                out.message.header("WWW-Authenticate").unwrap().to_owned()
+            }
+            other => panic!("expected 401 challenge, got {other:?}"),
+        };
+        assert!(challenge_hdr.starts_with("Capability "));
+        let nonce = SipAuthHeader::parse(&challenge_hdr).unwrap().nonce.unwrap();
+
+        // 2. Forged Digest with empty password must be rejected (401).
+        let fake_digest = format!(
+            "Digest username=\"{dev_id}\", realm=\"3402000000\", nonce=\"{nonce}\", uri=\"{reg_uri}\", response=\"0000\", algorithm=MD5, qop=auth, nc=00000001, cnonce=\"abc\""
+        );
+        let evs_digest = srv
+            .handle_message(
+                now,
+                peer,
+                "UDP",
+                base_reg().with_header("Authorization", fake_digest),
+            )
+            .unwrap();
+        assert!(srv.device(&dev_id).is_none());
+        assert!(matches!(
+            &evs_digest[0],
+            Gb28181ServerEvent::Send(out)
+                if matches!(out.message.start_line, SipStartLine::Response { status_code: 401, .. })
+        ));
+
+        // 3. Invalid GB 35114 signature must return 403 and keep device unregistered.
+        let bad_sig = format!("Capability algorithm=SM2, nonce=\"{nonce}\", signature=\"bad\"");
+        let evs_bad = srv
+            .handle_message(
+                now,
+                peer,
+                "UDP",
+                base_reg().with_header("Authorization", bad_sig),
+            )
+            .unwrap();
+        assert!(srv.device(&dev_id).is_none());
+        assert!(matches!(
+            &evs_bad[0],
+            Gb28181ServerEvent::Send(out)
+                if matches!(out.message.start_line, SipStartLine::Response { status_code: 403, .. })
+        ));
+
+        // 4. Valid GB 35114 signature registers device with authenticated=true and real Date header.
+        let evs_ch2 = srv.handle_message(now, peer, "UDP", base_reg()).unwrap();
+        let ch2 = match &evs_ch2[0] {
+            Gb28181ServerEvent::Send(out) => {
+                out.message.header("WWW-Authenticate").unwrap().to_owned()
+            }
+            other => panic!("expected 401 challenge, got {other:?}"),
+        };
+        let nonce2 = SipAuthHeader::parse(&ch2).unwrap().nonce.unwrap();
+        let good_sig =
+            format!("Capability algorithm=SM2, nonce=\"{nonce2}\", signature=\"valid-sm2-sig\"");
+        let evs_ok = srv
+            .handle_message(
+                now,
+                peer,
+                "UDP",
+                base_reg().with_header("Authorization", good_sig),
+            )
+            .unwrap();
+        let dev = srv.device(&dev_id).expect("device should be registered");
+        assert!(dev.authenticated);
+        let date_hdr = match &evs_ok[0] {
+            Gb28181ServerEvent::Send(out) => {
+                assert!(matches!(
+                    out.message.start_line,
+                    SipStartLine::Response {
+                        status_code: 200,
+                        ..
+                    }
+                ));
+                out.message.header("Date").unwrap().to_owned()
+            }
+            other => panic!("expected 200 OK, got {other:?}"),
+        };
+        assert_ne!(date_hdr, "2026-01-01T00:00:00.000");
+        assert_eq!(date_hdr.len(), 23);
+        assert_eq!(
+            crate::server::format_gb_date_at(std::time::UNIX_EPOCH),
+            "1970-01-01T00:00:00.000"
+        );
     }
 }

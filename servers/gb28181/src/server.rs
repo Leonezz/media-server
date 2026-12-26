@@ -824,7 +824,7 @@ impl PreparedGb28181Server {
         };
         let auth_req = if let Some(ref cred) = self.cfg.publish_credential {
             authorize(&self.auth, meta, intent, cred).await?
-        } else if self.cfg.shared_password.is_some() || self.cfg.gb35114_verifier.is_some() {
+        } else if dev.authenticated {
             self.auth.authorize_gb28181_publish(
                 meta,
                 intent,
@@ -1295,7 +1295,7 @@ async fn send_sip(
     tcp_peers: &TcpPeerMap,
     out: &OutboundSipMessage,
 ) -> Gb28181ServerResult<()> {
-    let raw = out.message.to_wire_string();
+    let raw = out.message.try_to_wire_string()?;
     if out.transport.eq_ignore_ascii_case("TCP") {
         let mut peers = tcp_peers.lock().await;
         if let Some(tx) = peers.get(&out.peer) {

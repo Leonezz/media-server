@@ -89,6 +89,26 @@ impl Gb28181Sdp {
             .transpose()
     }
 
+    pub fn try_to_wire_string(&self) -> SipFormatResult<String> {
+        let ctl = crate::message::contains_ctl;
+        if ctl(&self.owner_id) {
+            return Err(SipFormatError::InvalidSdpField { field: "o" });
+        }
+        if ctl(&self.session_name) {
+            return Err(SipFormatError::InvalidSdpField { field: "s" });
+        }
+        if ctl(&self.connection_ip) {
+            return Err(SipFormatError::InvalidSdpField { field: "c" });
+        }
+        if self.ssrc.as_deref().is_some_and(ctl) {
+            return Err(SipFormatError::InvalidSdpField { field: "y" });
+        }
+        if self.format_desc.as_deref().is_some_and(ctl) {
+            return Err(SipFormatError::InvalidSdpField { field: "f" });
+        }
+        Ok(self.to_wire_string())
+    }
+
     pub fn to_wire_string(&self) -> String {
         let mut s = String::with_capacity(256);
         s.push_str("v=0\r\n");

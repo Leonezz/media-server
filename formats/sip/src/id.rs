@@ -103,6 +103,9 @@ pub struct SipUri {
 
 impl SipUri {
     pub fn parse(raw: &str) -> SipFormatResult<Self> {
+        if crate::message::contains_ctl(raw) {
+            return Err(SipFormatError::InvalidUri);
+        }
         let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>');
         let (scheme, rest) = trimmed.split_once(':').ok_or(SipFormatError::InvalidUri)?;
         let scheme_lower = scheme.to_ascii_lowercase();
@@ -125,7 +128,7 @@ impl SipUri {
                     .decode_utf8()
                     .map_err(|_| SipFormatError::InvalidUri)?
                     .into_owned();
-                if decoded.is_empty() {
+                if decoded.is_empty() || crate::message::contains_ctl(&decoded) {
                     return Err(SipFormatError::InvalidUri);
                 }
                 (Some(decoded), pw, hp)
@@ -144,6 +147,20 @@ impl SipUri {
             port,
             params,
         })
+    }
+
+    pub fn try_to_wire_string(&self) -> SipFormatResult<String> {
+        if crate::message::contains_ctl(&self.scheme)
+            || self
+                .user
+                .as_deref()
+                .is_some_and(crate::message::contains_ctl)
+            || crate::message::contains_ctl(&self.host)
+            || crate::message::contains_ctl(&self.params)
+        {
+            return Err(SipFormatError::InvalidUri);
+        }
+        Ok(self.to_wire_string())
     }
 
     pub fn to_wire_string(&self) -> String {

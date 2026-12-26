@@ -66,12 +66,47 @@ pub struct SipHeader {
     pub value: String,
 }
 
+pub(crate) fn contains_ctl(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+pub(crate) fn validate_header_crlf(header_bytes: &[u8]) -> SipFormatResult<()> {
+    let mut i = 0;
+    while i < header_bytes.len() {
+        match header_bytes[i] {
+            b'\r' => {
+                if header_bytes.get(i + 1) != Some(&b'\n') {
+                    return Err(SipFormatError::InvalidHeader { header: "CRLF" });
+                }
+                i += 2;
+            }
+            b'\n' => {
+                return Err(SipFormatError::InvalidHeader { header: "CRLF" });
+            }
+            0 => {
+                return Err(SipFormatError::InvalidHeader { header: "NUL" });
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
 impl SipHeader {
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             value: value.into(),
         }
+    }
+
+    pub fn try_new(name: impl Into<String>, value: impl Into<String>) -> SipFormatResult<Self> {
+        let name = name.into();
+        let value = value.into();
+        if name.trim().is_empty() || contains_ctl(&name) || contains_ctl(&value) {
+            return Err(SipFormatError::InvalidHeader { header: "line" });
+        }
+        Ok(Self { name, value })
     }
 }
 
@@ -595,6 +630,15 @@ impl SipMessage {
         self
     }
 
+    pub fn try_with_header(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> SipFormatResult<Self> {
+        self.headers.push(SipHeader::try_new(name, value)?);
+        Ok(self)
+    }
+
     pub fn with_body(mut self, content_type: &str, body: impl Into<String>) -> Self {
         let body = body.into();
         self.headers.retain(|h| {
@@ -734,6 +778,31 @@ impl SipMessage {
         out
     }
 
+    /// Encode this SIP message while rejecting CR/LF/NUL control characters in start-line, URI, or headers.
+    pub fn try_to_wire_string(&self) -> SipFormatResult<String> {
+        match &self.start_line {
+            SipStartLine::Request { uri, version, .. } => {
+                if contains_ctl(version) {
+                    return Err(SipFormatError::InvalidStartLine);
+                }
+                let _ = uri.try_to_wire_string()?;
+            }
+            SipStartLine::Response {
+                version, reason, ..
+            } => {
+                if contains_ctl(version) || contains_ctl(reason) {
+                    return Err(SipFormatError::InvalidStartLine);
+                }
+            }
+        }
+        for h in &self.headers {
+            if h.name.trim().is_empty() || contains_ctl(&h.name) || contains_ctl(&h.value) {
+                return Err(SipFormatError::InvalidHeader { header: "line" });
+            }
+        }
+        Ok(self.to_wire_string())
+    }
+
     pub fn decode_text<'a, C: TextCursor<'a>>(c: &mut C, input: &'a str) -> SipFormatResult<Self> {
         let f = &Self::F;
         let sep_pos = input
@@ -744,6 +813,7 @@ impl SipMessage {
                 limit: MAX_SIP_HEADER_BYTES,
             });
         }
+        validate_header_crlf(&input.as_bytes()[..sep_pos])?;
         let start_offset = c.current_offset();
         let start_raw = c.next_line().ok_or(SipFormatError::InvalidStartLine)?;
         c.record_str(f.start_line, start_raw);
@@ -902,8 +972,9 @@ pub fn extract_sip_frame(buf: &[u8]) -> SipFormatResult<SipFrameStatus> {
             limit: MAX_SIP_HEADER_BYTES,
         });
     }
-    let header_str =
-        std::str::from_utf8(&buf[..sep_pos]).map_err(|_| SipFormatError::InvalidUtf8)?;
+    let header_bytes = &buf[..sep_pos];
+    validate_header_crlf(header_bytes)?;
+    let header_str = std::str::from_utf8(header_bytes).map_err(|_| SipFormatError::InvalidUtf8)?;
     let mut content_length: Option<usize> = None;
     for (idx, line) in header_str.split("\r\n").skip(1).enumerate() {
         if idx >= MAX_SIP_HEADERS {
@@ -937,7 +1008,10 @@ pub fn extract_sip_frame(buf: &[u8]) -> SipFormatResult<SipFrameStatus> {
             }
         }
     }
-    let total = sep_pos + 4 + content_length.unwrap_or(0);
+    let cl = content_length.ok_or(SipFormatError::MissingHeader {
+        header: "Content-Length",
+    })?;
+    let total = sep_pos + 4 + cl;
     if buf.len() < total {
         Ok(SipFrameStatus::NeedMoreData)
     } else {
