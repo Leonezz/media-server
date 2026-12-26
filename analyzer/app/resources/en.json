@@ -628,6 +628,7 @@
   "failure_report": "Could not generate the diagnostic report",
   "failure_resource_range": "Byte range exceeds the local resource",
   "failure_root": "A resource is outside the selected manifest directory",
+  "failure_mpegts_pid": "No elementary stream is selected for MPEG-TS PID %{pid}",
   "failure_sample_codec": "Sample codec does not match MP4 track #%{track}",
   "failure_sample_range": "Sample in packet #%{packet} extends beyond its ISO BMFF box",
   "failure_sample_source": "Missing or inconsistent MP4 source box for track #%{track}",

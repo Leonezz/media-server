@@ -628,6 +628,7 @@
   "failure_report": "无法生成诊断报告",
   "failure_resource_range": "字节范围超出本地资源长度",
   "failure_root": "引用的资源不在所选清单的目录内",
+  "failure_mpegts_pid": "MPEG-TS PID %{pid} 没有对应的选中轨道",
   "failure_sample_codec": "样本编码与 MP4 轨道 #%{track} 的声明不一致",
   "failure_sample_range": "包 #%{packet} 的样本超出 ISO BMFF box 的范围",
   "failure_sample_source": "轨道 #%{track} 的 MP4 来源 box 缺失或不一致",
