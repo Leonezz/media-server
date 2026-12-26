@@ -11,4 +11,6 @@ analyzer-core.workspace = true
 analyzer-inputs.workspace = true
 analyzer-playback.workspace = true
 bytes.workspace = true
+codec-h264.workspace = true
 codec-prores.workspace = true
+wire-codec.workspace = true

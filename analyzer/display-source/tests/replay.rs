@@ -541,3 +541,134 @@ fn split_fields_require_native_weaving_and_have_no_second_display() {
         assert_eq!((pairs, continuations), (expected, expected));
     }
 }
+
+// Two pictures per GOP, encoded from solid red, blue and green with
+// x264 / x265 Main 10. Toggle weightp under the same PPS ID, then resize.
+// Both clips carry repeated headers and use a single sample description.
+#[test]
+fn active_mp4_parameters_follow_the_picture_without_rewriting_the_source() {
+    use analyzer_display_source::ParameterSets;
+    use analyzer_inputs::{Movie, MovieInventory};
+
+    for (tag, bytes) in [
+        (
+            b"avc3",
+            include_bytes!("support/avc3-changes.mp4").as_slice(),
+        ),
+        (
+            b"hev1",
+            include_bytes!("support/hev1-changes.mp4").as_slice(),
+        ),
+    ] {
+        let mut session = Inputs::from_bytes("changes.mp4", bytes.into(), None).unwrap();
+        let ids: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|frame| matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(ids.len(), 6);
+        let mut position = None;
+        let mut keys = Vec::new();
+        let mut parameters = Vec::new();
+        for (index, &id) in ids.iter().enumerate() {
+            let frame = session.frame(id).unwrap();
+            let binding = session.sample_binding(frame);
+            let config = session.frame(binding.configuration.unwrap()).unwrap();
+            let record = session.mp4_record(config.id).unwrap();
+            assert_eq!(record.is_in_band_configuration(), index >= 2);
+            assert_eq!(config.payload_range.is_empty(), index >= 2);
+            let request = Request::for_active_parameters(&session, id).unwrap();
+            assert_eq!(&request.format(), tag);
+            let Description::Parameters(active) = request.description() else {
+                panic!("expected active parameter sets");
+            };
+            assert_eq!(active.length_size(), 4);
+            parameters.push(match active.sets() {
+                ParameterSets::Avc(nalus) if tag == b"avc3" => nalus.to_vec(),
+                ParameterSets::Hevc(nalus) if tag == b"hev1" => nalus.to_vec(),
+                _ => panic!("wrong parameter chain"),
+            });
+            keys.push(request.key());
+            let replay = request.plan(position, &mut || false).unwrap();
+            assert_eq!(replay.resume, index % 2 == 1);
+            assert_eq!(replay.samples.len(), 1);
+            let sample = &replay.samples[0];
+            let stored = session.mp4_record(id).unwrap();
+            assert_eq!(sample.pts, i64::try_from(stored.pts_ns).unwrap());
+            assert_eq!(sample.dts, Some(i64::try_from(stored.dts_ns).unwrap()));
+            assert_eq!(sample.bytes, &bytes[frame.payload_range.clone()]);
+            assert_eq!(
+                sample.bytes.as_ptr(),
+                bytes[frame.payload_range.clone()].as_ptr()
+            );
+            assert!(sample.prefix.is_none());
+            position = Some(replay.position);
+            // A backend taking the original codec record still gets that
+            // record and the same access unit. Never pass it a stale entry.
+            if index < 2 {
+                let original = Request::new(&session, id).unwrap();
+                let entry = session.mp4_description(id).unwrap();
+                assert!(
+                    matches!(original.description(), Description::Iso(b) if b == &bytes[entry.range.clone()])
+                );
+                assert_eq!(
+                    original.h26x_420().unwrap().initialization,
+                    &bytes[config.payload_range.clone()]
+                );
+                assert_eq!(
+                    original
+                        .plan(None, &mut || false)
+                        .unwrap()
+                        .samples
+                        .last()
+                        .unwrap()
+                        .bytes,
+                    sample.bytes
+                );
+            } else {
+                assert!(Request::new(&session, id).is_none());
+            }
+        }
+        for n in [0, 2, 4] {
+            assert_eq!(keys[n], keys[n + 1]);
+            assert_eq!(parameters[n], parameters[n + 1]);
+        }
+        assert_ne!(keys[0], keys[2]);
+        assert_ne!(keys[2], keys[4]);
+        let pps = parameters[0].len() - 1;
+        assert_eq!(parameters[0][..pps], parameters[2][..pps]);
+        assert_ne!(parameters[0][pps], parameters[2][pps]);
+        assert_ne!(parameters[2][pps - 1], parameters[4][pps - 1]);
+
+        let previous = Request::for_active_parameters(&session, ids[3]).unwrap();
+        let seek = previous.plan(position, &mut || false).unwrap();
+        assert!(!seek.resume);
+        assert_eq!(
+            seek.samples.iter().map(|s| s.id).collect::<Vec<_>>(),
+            ids[2..4]
+        );
+        let config = session
+            .sample_binding(session.frame(ids[3]).unwrap())
+            .configuration
+            .unwrap();
+        let initial = session
+            .sample_binding(session.frame(ids[0]).unwrap())
+            .configuration
+            .unwrap();
+        let initial_range = session.frame(initial).unwrap().payload_range.clone();
+        assert!(!initial_range.is_empty());
+        // Only a derived record may lack a physical range, and a derived
+        // configuration cannot borrow another record's contiguous bytes.
+        session.frames[config.0 as usize].payload_range = initial_range.clone();
+        assert!(Request::for_active_parameters(&session, ids[3]).is_none());
+        session.frames[config.0 as usize].payload_range = 0..0;
+        session.frames[initial.0 as usize].payload_range = 0..0;
+        assert!(Request::for_active_parameters(&session, ids[0]).is_none());
+        assert!(Request::for_active_parameters(&session, ids[3]).is_some());
+        session.frames[initial.0 as usize].payload_range = initial_range;
+        session.frames[config.0 as usize].is_corrupted = true;
+        assert!(Request::for_active_parameters(&session, ids[3]).is_none());
+        assert!(Request::for_active_parameters(&session, ids[0]).is_some());
+    }
+}

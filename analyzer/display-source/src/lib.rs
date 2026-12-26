@@ -13,7 +13,8 @@ mod description;
 mod h26x;
 mod limits;
 pub use description::{Description, RequiredOutput};
-pub use h26x::{H26x420, H26xProfile, prefer_native_cold_still};
+use description::{InBand, Initialization};
+pub use h26x::{ActiveParameters, H26x420, H26xProfile, ParameterSets, prefer_native_cold_still};
 
 use limits::MAX_SAMPLE;
 pub use limits::{MAX_REPLAY_BYTES, REPLAY_TIMEOUT, ReplayCooldown};
@@ -25,7 +26,7 @@ pub struct Configuration {
     revision: u64,
     track: TrackId,
     binding: SampleBinding,
-    derived_at: Option<FrameId>,
+    initialization: Initialization,
     format: [u8; 4],
     output: RequiredOutput,
 }
@@ -147,6 +148,16 @@ impl<'a> Request<'a> {
     }
 
     pub fn new(session: &'a AnalysisSession, target: FrameId) -> Option<Self> {
+        Self::prepare(session, target, InBand::SampleEntry)
+    }
+
+    /// Keep stored samples and timestamps, but initialize avc3/hev1 from
+    /// the active PPS and its dependencies instead of the original entry.
+    pub fn for_active_parameters(session: &'a AnalysisSession, target: FrameId) -> Option<Self> {
+        Self::prepare(session, target, InBand::Active)
+    }
+
+    fn prepare(session: &'a AnalysisSession, target: FrameId, in_band: InBand) -> Option<Self> {
         let frame = session.frame(target)?;
         if !intact(frame)
             || frame.payload_range.len() > MAX_SAMPLE
@@ -180,14 +191,14 @@ impl<'a> Request<'a> {
             }
             _ => return None,
         };
-        let (format, description) = Description::resolve(session, frame, binding, anchor)?;
+        let (format, description) = Description::resolve(session, frame, binding, anchor, in_band)?;
         let prores = if frame.codec == codecs::PRORES {
             Some(description.prores(session, frame, format)?)
         } else {
             None
         };
         let key = Configuration {
-            derived_at: description.derived(),
+            initialization: description.initialization(),
             source: session.source_id,
             revision: session.revision,
             track: frame.track_id,
@@ -226,11 +237,15 @@ impl<'a> Request<'a> {
         // A skipped leading picture consumed a record but no input bytes.
         let count = following.min(remaining_records);
         let end = next.saturating_add(count).min(ids.len());
+        let in_band = match self.description {
+            Description::Parameters(_) => InBand::Active,
+            _ => InBand::SampleEntry,
+        };
         for &id in ids.range(next..end) {
             if cancelled() {
                 return None;
             }
-            let Some(request) = Self::new(self.session, id) else {
+            let Some(request) = Self::prepare(self.session, id, in_band) else {
                 break;
             };
             if request.key != self.key || request.anchor != self.anchor {
@@ -356,6 +371,12 @@ impl<'a> Request<'a> {
                 return None;
             }
             remaining = remaining.checked_sub(len)?;
+            if let Description::Parameters(parameters) = &self.description
+                && id != self.target
+                && !parameters.covers(session, id)
+            {
+                return None;
+            }
             samples.push(Sample {
                 id,
                 bytes: session

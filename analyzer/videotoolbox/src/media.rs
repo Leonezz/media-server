@@ -7,12 +7,13 @@ use objc2_core_media::{
     CMBlockBuffer, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMVideoFormatDescription,
     CMVideoFormatDescriptionCreate,
     CMVideoFormatDescriptionCreateFromBigEndianImageDescriptionData,
-    CMVideoFormatDescriptionGetDimensions,
+    CMVideoFormatDescriptionCreateFromH264ParameterSets,
+    CMVideoFormatDescriptionCreateFromHEVCParameterSets, CMVideoFormatDescriptionGetDimensions,
     kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
     kCMImageDescriptionFlavor_ISOFamily, kCMTimeInvalid,
 };
 
-use analyzer_display_source::{Description, Request, Sample, valid_size};
+use analyzer_display_source::{Description, ParameterSets, Request, Sample, valid_size};
 
 use super::{Failure, surface::Output};
 
@@ -36,6 +37,50 @@ pub(super) fn format(
 ) -> Result<CFRetained<CMVideoFormatDescription>, Failure> {
     let mut raw = ptr::null();
     let status = match request.description() {
+        Description::Parameters(active) => {
+            let width = i32::from(active.length_size());
+            // The original length-prefixed samples remain unchanged. Only
+            // the device initialization is specific to the selected PPS.
+            match active.sets() {
+                ParameterSets::Avc(nalus) => {
+                    let pointers = nalus
+                        .each_ref()
+                        .map(|n| NonNull::from(n.as_ref()).cast::<u8>());
+                    let sizes = nalus.each_ref().map(|n| n.len());
+                    // SAFETY: Both arrays and their nonempty SPS and PPS
+                    // NALs stay live until CoreMedia has copied them.
+                    unsafe {
+                        CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                            None,
+                            nalus.len(),
+                            NonNull::from(&pointers).cast(),
+                            NonNull::from(&sizes).cast(),
+                            width,
+                            NonNull::from(&mut raw),
+                        )
+                    }
+                }
+                ParameterSets::Hevc(nalus) => {
+                    let pointers = nalus
+                        .each_ref()
+                        .map(|n| NonNull::from(n.as_ref()).cast::<u8>());
+                    let sizes = nalus.each_ref().map(|n| n.len());
+                    // SAFETY: Both arrays and their nonempty VPS, SPS and
+                    // PPS stay live through the call. No extensions escape.
+                    unsafe {
+                        CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                            None,
+                            nalus.len(),
+                            NonNull::from(&pointers).cast(),
+                            NonNull::from(&sizes).cast(),
+                            width,
+                            None,
+                            NonNull::from(&mut raw),
+                        )
+                    }
+                }
+            }
+        }
         Description::Iso(entry) => {
             // SAFETY: The nonempty stsd range lives through this call.
             // CoreMedia copies the immutable sample entry into its own description.

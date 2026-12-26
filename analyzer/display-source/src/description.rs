@@ -8,6 +8,8 @@ use analyzer_inputs::{
 use bytes::Bytes;
 use codec_prores::{Alpha, Chroma, Framing, ProResFrame};
 
+use super::ActiveParameters;
+
 /// A fixed plane layout also fixes the visible extent. Reject a backend
 /// that drops alpha or silently changes the expected chroma sampling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +21,21 @@ pub enum RequiredOutput {
 }
 
 pub(super) const MAX_ENTRY: usize = 1 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Initialization {
+    Declared,
+    Restart(FrameId),
+    ActivePps(u8),
+}
+
+/// Some backends accept the original sample entry, others need a single
+/// active parameter chain. Only avc3 and hev1 allow the latter substitution.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InBand {
+    SampleEntry,
+    Active,
+}
 
 fn configuration<'a>(
     session: &'a AnalysisSession,
@@ -39,6 +56,8 @@ fn configuration<'a>(
 /// intact in each case. Matroska has no ISO sample-entry header.
 pub enum Description {
     Iso(Bytes),
+    /// MP4 decoder initialization selected at the first slice of the target.
+    Parameters(ActiveParameters),
     /// Matroska V_PRORES has a FourCC, without an initialization atom.
     Bare {
         width: i32,
@@ -69,16 +88,39 @@ impl Description {
         frame: &MediaFrame,
         binding: SampleBinding,
         anchor: FrameId,
+        in_band: InBand,
     ) -> Option<([u8; 4], Self)> {
         if let Some(description) = session.mp4_description(frame.id) {
             if description.status != Mp4DescriptionStatus::Supported
                 || description.codec != frame.codec
                 || !(1..=MAX_ENTRY).contains(&description.range.len())
-                || (frame.codec != codecs::PRORES
-                    && description.record.as_ref()?
-                        != &configuration(session, frame, binding)?.payload_range)
             {
                 return None;
+            }
+            if frame.codec != codecs::PRORES {
+                let config = configuration(session, frame, binding)?;
+                let declared = description.record.as_ref()? == &config.payload_range;
+                if in_band == InBand::Active && matches!(&description.format, b"avc3" | b"hev1") {
+                    let record = session.mp4_record(config.id)?;
+                    let valid_source = if record.is_in_band_configuration() {
+                        config.payload_range.is_empty()
+                    } else {
+                        declared
+                    };
+                    if !valid_source
+                        || session.sample_binding(config) != binding
+                        || record.status != Mp4DescriptionStatus::Supported
+                    {
+                        return None;
+                    }
+                    return Some((
+                        description.format,
+                        Self::Parameters(ActiveParameters::resolve(session, frame.id)?),
+                    ));
+                }
+                if !declared {
+                    return None;
+                }
             }
             let entry = session.source.slice_bytes(description.range.clone()).ok()?;
             return Some((description.format, Self::Iso(entry)));
@@ -181,10 +223,13 @@ impl Description {
         })
     }
 
-    pub(super) fn derived(&self) -> Option<FrameId> {
+    pub(super) fn initialization(&self) -> Initialization {
         match self {
-            Self::Private { derived, .. } => *derived,
-            Self::Iso(_) | Self::Bare { .. } => None,
+            Self::Private {
+                derived: Some(id), ..
+            } => Initialization::Restart(*id),
+            Self::Parameters(parameters) => Initialization::ActivePps(parameters.pps_id),
+            _ => Initialization::Declared,
         }
     }
 
@@ -194,7 +239,7 @@ impl Description {
         id: FrameId,
     ) -> Option<(i64, Option<i64>)> {
         match self {
-            Self::Iso(_) => {
+            Self::Iso(_) | Self::Parameters(_) => {
                 let record = session.mp4_record(id)?;
                 if record.status != Mp4DescriptionStatus::Supported || record.clock().is_none() {
                     return None;

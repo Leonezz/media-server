@@ -1,9 +1,14 @@
 //! A length-prefixed hardware access unit needs the exact active description,
 //! coded sampling and visible dimensions. Keep the codec lookups here.
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, PictureDetails};
-use analyzer_inputs::{DecoderParameters, codecs};
+use analyzer_inputs::{DecoderParameters, Movie, codecs};
 
 use bytes::Bytes;
+use codec_h264::{
+    slice::{AvcParameterSets, SliceHeader},
+    sps::Sps,
+};
+use wire_codec::WireEncode;
 
 use crate::{Request, description::MAX_ENTRY, limits::MAX_SAMPLE, valid_size};
 
@@ -32,6 +37,111 @@ pub struct H26x420 {
     pub profile: H26xProfile,
 }
 
+/// Original EBSPs in decoder order, with NAL headers but no length prefixes.
+/// A missing VPS cannot be substituted with another layer's VPS.
+pub enum ParameterSets {
+    Avc([Bytes; 2]),
+    Hevc([Bytes; 3]),
+}
+
+/// One slice-selected chain from the bound configuration. The length width
+/// continues to describe the original samples, including in-band updates.
+pub struct ActiveParameters {
+    pub(super) pps_id: u8,
+    length_size: u8,
+    sets: ParameterSets,
+}
+
+fn avc_slice(
+    session: &AnalysisSession,
+    id: FrameId,
+) -> Option<(SliceHeader, &Sps, &AvcParameterSets)> {
+    let first = session.picture_references(id)?.slices.first()?.sub_unit_id;
+    let range = &session.sub_unit(first)?.byte_range;
+    if range.len() > MAX_SAMPLE {
+        return None;
+    }
+    let nal = session.source.slice_bytes(range.clone()).ok()?;
+    let parameters = session.avc_parameter_sets(first)?;
+    let (header, sps) = parameters.parse_slice(&nal).ok()?;
+    Some((header, sps, parameters))
+}
+
+fn hevc_pps_id(session: &AnalysisSession, id: FrameId) -> Option<u8> {
+    match session.picture_references(id)?.details {
+        PictureDetails::ReferenceSet { pps_id, .. } => Some(pps_id),
+        _ => None,
+    }
+}
+
+impl ActiveParameters {
+    pub fn length_size(&self) -> u8 {
+        self.length_size
+    }
+
+    pub fn sets(&self) -> &ParameterSets {
+        &self.sets
+    }
+
+    pub(super) fn resolve(session: &AnalysisSession, id: FrameId) -> Option<Self> {
+        let length_size = session.mp4_nalu_length_size(id)?;
+        if !matches!(length_size, 1 | 2 | 4) {
+            return None;
+        }
+        let (pps_id, sets) = match session.frame(id)?.codec.id()? {
+            codecs::AVC_ID => {
+                let (header, _, parameters) = avc_slice(session, id)?;
+                let pps_id = header.pic_parameter_set_id;
+                let [sps, pps] = parameters.decoder_nalus(pps_id)?;
+                (
+                    pps_id,
+                    ParameterSets::Avc([sps.encode_to_bytes().ok()?, pps.encode_to_bytes().ok()?]),
+                )
+            }
+            codecs::HEVC_ID => {
+                let pps_id = hevc_pps_id(session, id)?;
+                let selected = session.hevc_decoder_parameters(id)?;
+                if !selected.single_layer_configuration {
+                    return None;
+                }
+                let vps = selected.vps?;
+                if vps
+                    .encoded_len()
+                    .checked_add(selected.sps.encoded_len())?
+                    .checked_add(selected.pps.encoded_len())?
+                    > MAX_ENTRY
+                {
+                    return None;
+                }
+                (
+                    pps_id,
+                    ParameterSets::Hevc([
+                        vps.encode_to_bytes().ok()?,
+                        selected.sps.encode_to_bytes().ok()?,
+                        selected.pps.encode_to_bytes().ok()?,
+                    ]),
+                )
+            }
+            _ => return None,
+        };
+        Some(Self {
+            pps_id,
+            length_size,
+            sets,
+        })
+    }
+
+    // The binding fences replacements under the same ID. A single record
+    // can also declare multiple PPS IDs and select different ones per GOP.
+    pub(super) fn covers(&self, session: &AnalysisSession, id: FrameId) -> bool {
+        let selected = match self.sets {
+            ParameterSets::Avc(_) => avc_slice(session, id).map(|(h, _, _)| h.pic_parameter_set_id),
+            ParameterSets::Hevc(_) => hevc_pps_id(session, id),
+        };
+        selected == Some(self.pps_id)
+    }
+}
+
 struct Picture {
     size: [u32; 2],
     independent: bool,
@@ -45,13 +155,7 @@ impl Picture {
         let picture = session.picture_references(id)?;
         match frame.codec.id()? {
             codecs::AVC_ID => {
-                let first = picture.slices.first()?.sub_unit_id;
-                let range = &session.sub_unit(first)?.byte_range;
-                if range.len() > MAX_SAMPLE {
-                    return None;
-                }
-                let nal = session.source.slice_bytes(range.clone()).ok()?;
-                let (header, sps) = session.avc_parameter_sets(first)?.parse_slice(&nal).ok()?;
+                let (header, sps, _) = avc_slice(session, id)?;
                 // With no high-profile fields AVC infers 4:2:0 at eight bits.
                 let luma = sps.get_bit_depth_luma_minus8().unwrap_or(0);
                 let chroma = sps.get_bit_depth_chroma_minus8().unwrap_or(0);
