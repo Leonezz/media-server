@@ -227,6 +227,10 @@ impl<R: BitRead + ?Sized> BitRead for BitReadCursor<'_, R> {
         self.0.has_bits(count)
     }
 
+    fn available_bits_up_to(&self, limit: usize) -> usize {
+        self.0.available_bits_up_to(limit)
+    }
+
     #[inline(always)]
     fn read_bytes_vec(&mut self, len: usize) -> WireCodecResult<Vec<u8>> {
         self.0.read_bytes_vec(len)

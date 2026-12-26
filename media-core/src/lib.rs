@@ -144,7 +144,7 @@ impl MediaFrame {
             Self::AudioConfig { config, .. } => {
                 size_of::<AudioConfig>()
                     + match config.as_ref() {
-                        AudioConfig::AAC(c) => size_of_val(c.as_ref()) + aac_config_heap_bytes(c),
+                        AudioConfig::AAC(c) => size_of_val(c.as_ref()) + c.retained_heap_bytes(),
                         AudioConfig::Mp3(_)
                         | AudioConfig::Ac3(_)
                         | AudioConfig::G711(_)
@@ -486,69 +486,30 @@ pub struct StreamMetadata {
     pub dtmf: Option<DtmfEventInfo>,
 }
 
-fn aac_config_heap_bytes(
-    cfg: &codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
-) -> usize {
-    use codec_aac::mpeg4_configuration::audio_specific_config::SpecificConfig;
-    let specific = match &cfg.specific_config {
-        SpecificConfig::Ga(ga) => ga.program_config_element.as_ref().map_or(0, |pce| {
-            size_of_val(pce.front_channel_elements.as_slice())
-                + size_of_val(pce.side_channel_elements.as_slice())
-                + size_of_val(pce.back_channel_elements.as_slice())
-                + size_of_val(pce.lfe_element_tag_select.as_slice())
-                + size_of_val(pce.assoc_data_element_tag_select.as_slice())
-                + size_of_val(pce.valid_cc_elements.as_slice())
-                + pce.comment_field_data.len()
-        }),
-        SpecificConfig::ELD(eld) => {
-            size_of_val(eld.eld_ext_data.as_slice())
-                + eld
-                    .eld_ext_data
-                    .iter()
-                    .map(|ext| ext.other_byte.len())
-                    .sum::<usize>()
-                + eld.ld_sbr.as_ref().map_or(0, |sbr| {
-                    size_of_val(sbr.ld_sbr_header.sbr_headers.as_slice())
-                })
-        }
-        SpecificConfig::ALS { config, .. } => {
-            config
-                .chan_pos
-                .as_ref()
-                .map_or(0, |v| size_of_val(v.as_slice()))
-                + config.orig_header.len()
-                + config.orig_trailer.len()
-                + config
-                    .ra_unit_size
-                    .as_ref()
-                    .map_or(0, |v| size_of_val(v.as_slice()))
-                + config.aux_data.as_ref().map_or(0, |a| a.aux_data.len())
-        }
-        _ => 0,
-    };
-    let ep = cfg
-        .ep_config
-        .as_ref()
-        .and_then(|e| e.error_protection_specific_config.as_ref())
-        .map_or(0, |epc| {
-            size_of_val(epc.predefined_sets.as_slice())
-                + epc
-                    .predefined_sets
-                    .iter()
-                    .map(|set| {
-                        size_of_val(set.class.as_slice())
-                            + set.class_output_order.as_ref().map_or(0, Vec::len)
-                    })
-                    .sum::<usize>()
-        });
-    specific.saturating_add(ep)
-}
-
 #[cfg(test)]
 mod retained_tests {
     use super::*;
     use codec_common::audio::OpusConfig;
     use codec_opus::head::OpusChannelMapping;
+
+    #[test]
+    fn aac_structured_audio_charges_symbol_names_in_addition_to_the_asc() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        let retained = |len: u8| {
+            // AOT 15, one symbol table, one name consisting of repeated ASCII 'A'.
+            let mut raw = vec![0x7a, 0x15, 0, 1, (len << 4) | 4];
+            raw.extend(std::iter::repeat_n(0x14, usize::from(len - 1)));
+            raw.push(0x10);
+            let cfg = AudioConfig::AAC(Box::new(AudioSpecificConfig::parse(&raw).unwrap()));
+            MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: cfg.audio_format().unwrap(),
+                config: Box::new(cfg),
+            }
+            .retained_bytes()
+        };
+        assert_eq!(retained(15) - retained(1), 14);
+    }
 
     #[test]
     fn reserved_opus_mapping_is_charged_by_payload_length() {

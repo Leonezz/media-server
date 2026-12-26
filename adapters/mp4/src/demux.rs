@@ -602,6 +602,15 @@ fn read_sample_bytes(
 
 const READ_BOX_CHUNK_BYTES: usize = 64 * 1024;
 
+fn read_chunk(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 pub(crate) fn read_box_payload<R: Read>(
     reader: &mut R,
     box_type: FourCC,
@@ -620,7 +629,7 @@ pub(crate) fn read_box_payload<R: Read>(
     let mut remaining = len;
     while remaining > 0 {
         let want = remaining.min(chunk.len());
-        let n = reader.read(&mut chunk[..want])?;
+        let n = read_chunk(reader, &mut chunk[..want])?;
         if n == 0 {
             return Err(Mp4AdapterError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -641,7 +650,10 @@ pub(crate) fn read_bounded_to_end<R: Read>(
     let mut out = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
-        let n = reader.read(&mut chunk)?;
+        // Probe at most one byte beyond the budget, including at an exact boundary.
+        let remaining = max_bytes.saturating_sub(out.len() as u64);
+        let want = remaining.saturating_add(1).min(chunk.len() as u64) as usize;
+        let n = read_chunk(reader, &mut chunk[..want])?;
         if n == 0 {
             break;
         }
@@ -664,13 +676,13 @@ pub(crate) fn discard_box_payload<R: Read>(
     match payload_len {
         Some(mut rem) => {
             while rem > 0 {
-                let to_read = (rem as usize).min(scratch.len());
+                let to_read = rem.min(scratch.len() as u64) as usize;
                 reader.read_exact(&mut scratch[..to_read])?;
                 rem -= to_read as u64;
             }
         }
         None => loop {
-            let n = reader.read(&mut scratch)?;
+            let n = read_chunk(reader, &mut scratch)?;
             if n == 0 {
                 break;
             }

@@ -291,6 +291,10 @@ impl<S: TracedBitSource> BitRead for InspectBitReader<S> {
     fn has_bits(&self, count: usize) -> bool {
         self.source.has_bits(count)
     }
+
+    fn available_bits_up_to(&self, limit: usize) -> usize {
+        self.source.available_bits_up_to(limit)
+    }
 }
 
 impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {

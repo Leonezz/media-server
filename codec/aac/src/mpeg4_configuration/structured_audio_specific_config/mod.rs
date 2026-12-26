@@ -32,7 +32,66 @@ pub enum StructuredAudioSpecificConfigChunk {
     Sym(SymbolTable),
 }
 
+impl StructuredAudioSpecificConfig {
+    pub(super) fn retained_heap_bytes(&self) -> usize {
+        size_of_val(self.chunks.as_slice())
+            + self
+                .chunks
+                .iter()
+                .map(StructuredAudioSpecificConfigChunk::retained_heap_bytes)
+                .sum::<usize>()
+    }
+}
+
 impl StructuredAudioSpecificConfigChunk {
+    fn retained_heap_bytes(&self) -> usize {
+        use orch_file::OrchTokenContent;
+        use score_file::Event;
+
+        match self {
+            Self::Orc(file) => {
+                size_of_val(file.data.as_slice())
+                    + file
+                        .data
+                        .iter()
+                        .map(|token| match &token.content {
+                            OrchTokenContent::String(text) => text.data.len(),
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+            }
+            Self::Score(file) => {
+                size_of_val(file.data.as_slice())
+                    + file
+                        .data
+                        .iter()
+                        .map(|line| match &line.event {
+                            Event::Inst(event) => size_of_val(event.pf.as_slice()),
+                            Event::Table(table) => table.content.as_ref().map_or(0, |content| {
+                                content.ft.as_deref().map_or(0, size_of_val)
+                                    + content.pf.as_deref().map_or(0, size_of_val)
+                            }),
+                            Event::Control(_) | Event::End() | Event::Tempo { .. } => 0,
+                        })
+                        .sum::<usize>()
+            }
+            Self::SMF(file) => file.data.len(),
+            Self::SampleBank(bank) => bank.data.len(),
+            Self::Samp(sample) => {
+                sample.float_sample_data.as_deref().map_or(0, size_of_val)
+                    + sample.sample_data.as_deref().map_or(0, size_of_val)
+            }
+            Self::Sym(table) => {
+                size_of_val(table.data.as_slice())
+                    + table
+                        .data
+                        .iter()
+                        .map(|symbol| symbol.name.len())
+                        .sum::<usize>()
+            }
+        }
+    }
+
     pub fn chunk_type(&self) -> u8 {
         match self {
             Self::Orc(_) => 0b000,

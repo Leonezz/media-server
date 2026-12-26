@@ -211,6 +211,35 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn box_reads_resume_after_interruption_without_crossing_the_record() {
+        struct Choppy(bool, Cursor<Vec<u8>>);
+        impl Read for Choppy {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 = !self.0;
+                if self.0 {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    let len = buf.len().min(1);
+                    self.1.read(&mut buf[..len])
+                }
+            }
+        }
+        let mut reader = Choppy(false, Cursor::new(vec![1, 2, 3, 4, 5]));
+        assert_eq!(
+            read_box_payload(&mut reader, FourCC::MOOF, 2)
+                .unwrap()
+                .as_ref(),
+            [1, 2]
+        );
+        assert_eq!(
+            read_bounded_to_end(&mut reader, FourCC::MDAT, 3)
+                .unwrap()
+                .as_ref(),
+            [3, 4, 5]
+        );
+    }
+
+    #[test]
     fn read_box_payload_rejects_short_eof_without_giant_preallocation() {
         let mut reader = Cursor::new(Vec::<u8>::new());
         let err = read_box_payload(&mut reader, FourCC::MOOF, 500 * 1024 * 1024).unwrap_err();
@@ -222,6 +251,7 @@ mod tests {
         let mut reader = Cursor::new(vec![0u8; 64]);
         let err = read_bounded_to_end(&mut reader, FourCC::MDAT, 32).unwrap_err();
         assert!(matches!(err, Mp4AdapterError::InvalidFragment(_)));
+        assert_eq!(reader.position(), 33);
         let mut ok_reader = Cursor::new(vec![7u8; 32]);
         let ok = read_bounded_to_end(&mut ok_reader, FourCC::MDAT, 32).unwrap();
         assert_eq!(ok.len(), 32);

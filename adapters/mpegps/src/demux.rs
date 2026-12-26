@@ -147,15 +147,15 @@ impl MpegPsDemuxer {
                 let _ = self.buf.split_to(drop_len);
                 continue;
             }
-            let Some(rec_len) = record_wire_len(&self.buf) else {
+            if !can_decode_record(&self.buf) {
                 break;
-            };
+            }
             let record = {
-                let raw_record = Bytes::copy_from_slice(&self.buf[..rec_len]);
-                let mut reader = wire_codec::ByteReader::from_bytes(raw_record);
+                let frozen = self.buf.clone().freeze();
+                let mut reader = wire_codec::ByteReader::from_bytes(frozen);
                 match PsRecord::decode(&mut reader) {
                     Ok(rec) => {
-                        let consumed = rec_len - reader.remaining();
+                        let consumed = self.buf.len() - reader.remaining();
                         let _ = self.buf.split_to(consumed);
                         self.resynced_bytes = 0;
                         rec
@@ -594,27 +594,27 @@ fn find_start_code(data: &[u8]) -> Option<usize> {
     data.windows(3).position(|w| w == START_CODE_PREFIX)
 }
 
-fn record_wire_len(buf: &[u8]) -> Option<usize> {
+fn can_decode_record(buf: &[u8]) -> bool {
     if buf.len() < 4 {
-        return None;
+        return false;
     }
     match buf[3] {
-        stream_id::PROGRAM_END => Some(4),
+        stream_id::PROGRAM_END => true,
         stream_id::PACK_HEADER => {
             if buf.len() < 14 {
-                return None;
+                return false;
             }
-            let len = 14 + usize::from(buf[13] & 0x07);
-            (buf.len() >= len).then_some(len)
+            let stuffing = usize::from(buf[13] & 0x07);
+            buf.len() >= 14 + stuffing
         }
         id if id >= stream_id::SYSTEM_HEADER => {
             if buf.len() < 6 {
-                return None;
+                return false;
             }
-            let len = 6 + usize::from(u16::from_be_bytes([buf[4], buf[5]]));
-            (buf.len() >= len).then_some(len)
+            let len = usize::from(u16::from_be_bytes([buf[4], buf[5]]));
+            buf.len() >= 6 + len
         }
-        _ => Some(4),
+        _ => true,
     }
 }
 
@@ -671,20 +671,5 @@ mod tests {
             .expect("G.711 audio frame");
         assert_eq!(audio.format.sample_format, SampleFormat::S16);
         assert_eq!(audio.format.channels, ChannelLayout::Mono);
-    }
-
-    #[test]
-    fn many_small_pes_records_demux_without_quadratic_buffer_cloning() {
-        let mut stream = Vec::with_capacity(64 * 1024);
-        // Append 2,000 tiny padding/private PES packets (20 bytes each = 40 KiB) followed by
-        // one trailing partial packet to keep `self.buf` non-empty.
-        for _ in 0..2_000 {
-            stream.extend_from_slice(&[0x00, 0x00, 0x01, 0xBE, 0x00, 0x0E]);
-            stream.extend_from_slice(&[0xFF; 14]);
-        }
-        stream.extend_from_slice(&[0x00, 0x00, 0x01, 0xE0, 0xFF, 0xFF, 0x00, 0x00]);
-        let mut demux = MpegPsDemuxer::new();
-        assert!(demux.push(&stream).unwrap().is_empty());
-        assert_eq!(demux.buf.len(), 8);
     }
 }

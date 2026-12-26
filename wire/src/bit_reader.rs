@@ -22,12 +22,32 @@ pub trait BitRead {
 
     fn has_bits(&self, count: usize) -> bool;
 
+    /// Count logical bits up to a limit without consuming any input.
+    /// Readers that scan escaped input override this to make one pass.
+    fn available_bits_up_to(&self, limit: usize) -> usize {
+        if self.has_bits(limit) {
+            return limit;
+        }
+        let (mut low, mut high) = (0, limit);
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if self.has_bits(mid) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+
     fn read_bytes_vec(&mut self, len: usize) -> WireCodecResult<Vec<u8>> {
-        let needed_bits = len
-            .checked_mul(8)
-            .ok_or_else(|| WireCodecError::eof_bits(usize::MAX, 0))?;
-        if !self.has_bits(needed_bits) {
-            return Err(WireCodecError::eof_bits(needed_bits, 0));
+        let needed_bits = len.checked_mul(8).ok_or(WireCodecError::LengthOverflow {
+            value: len,
+            max: usize::MAX / 8,
+        })?;
+        let available = self.available_bits_up_to(needed_bits);
+        if available < needed_bits {
+            return Err(WireCodecError::eof_bits(needed_bits, available));
         }
         let mut out = Vec::with_capacity(len.min(64 * 1024));
         for _ in 0..len {
@@ -519,19 +539,17 @@ impl<'a> BitRead for RbspBitReader<'a> {
         self.bits_left = 0;
     }
 
-    fn has_bits(&self, mut count: usize) -> bool {
-        if count <= self.bits_left as usize {
-            return true;
-        }
-        count -= self.bits_left as usize;
-        let needed_bytes = count.div_ceil(8);
+    fn has_bits(&self, count: usize) -> bool {
+        self.available_bits_up_to(count) == count
+    }
+
+    fn available_bits_up_to(&self, limit: usize) -> usize {
+        let mut available = self.bits_left as usize;
         let mut probe = self.clone();
-        for _ in 0..needed_bytes {
-            if probe.pull_next_rbsp_byte().is_none() {
-                return false;
-            }
+        while available < limit && probe.pull_next_rbsp_byte().is_some() {
+            available = available.saturating_add(8);
         }
-        true
+        available.min(limit)
     }
 }
 
@@ -542,12 +560,34 @@ mod tests {
     #[test]
     fn default_read_bytes_vec_rejects_oversized_length_before_allocating() {
         let data = [0x12u8, 0x34u8];
-        let mut lsb = LsbBitReader::new(&data);
-        assert!(lsb.read_bytes_vec(usize::MAX / 4).is_err());
-        assert!(lsb.read_bytes_vec(64).is_err());
-
-        let mut rbsp = RbspBitReader::new(&data);
-        assert!(rbsp.read_bytes_vec(usize::MAX / 4).is_err());
-        assert!(rbsp.read_bytes_vec(64).is_err());
+        for reader in &mut [
+            &mut LsbBitReader::new(&data) as &mut dyn BitRead,
+            &mut RbspBitReader::new(&data),
+            &mut MsbBitReader::new(&data),
+        ] {
+            assert!(matches!(
+                reader.read_bytes_vec(usize::MAX / 4),
+                Err(WireCodecError::LengthOverflow { .. })
+            ));
+            assert!(matches!(
+                reader.read_bytes_vec(3),
+                Err(WireCodecError::UnexpectedEof {
+                    needed: 24,
+                    remaining: 16,
+                    ..
+                })
+            ));
+            assert_eq!(reader.read_bytes_vec(2).unwrap(), data);
+        }
+        let mut escaped = RbspBitReader::new(&[0, 0, 3, 1]);
+        escaped.read_bit().unwrap();
+        assert!(matches!(
+            escaped.read_bytes_vec(3),
+            Err(WireCodecError::UnexpectedEof {
+                needed: 24,
+                remaining: 23,
+                ..
+            })
+        ));
     }
 }
