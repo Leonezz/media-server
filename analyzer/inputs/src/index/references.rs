@@ -113,6 +113,12 @@ impl ReferenceIndex {
         self.pictures.get(&id)?.as_deref().ok()
     }
 
+    /// Still in the same coded sequence after observing this record.
+    /// Metadata and repeated configuration need not carry a picture.
+    pub(super) fn tracking(&self, track: TrackId) -> bool {
+        self.tracks.contains_key(&track)
+    }
+
     pub(super) fn interrupt(&mut self, track: TrackId) {
         self.tracks.remove(&track);
     }

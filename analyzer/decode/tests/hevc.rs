@@ -3025,6 +3025,56 @@ fn hevc_field_planes_match_ffmpeg_by_output_poc() {
             );
         }
         assert!(seen.into_iter().all(|v| v));
+
+        // The oracle's scanline order follows the fixture, independently
+        // of the analyzer's pairing, row mapping and RGB conversion.
+        let bottom_first = usize::from(name == "field-bff.mp4");
+        let mut displayed = 0;
+        for record in session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        {
+            let poc = usize::try_from(session.picture_references(record.id).unwrap().poc).unwrap();
+            if poc % 2 != 0 {
+                assert!(!decoder.supports_thumbnail(&session, record.id));
+                continue;
+            }
+            assert!(decoder.supports_thumbnail(&session, record.id));
+            let DecodeState::Ready(woven) = decoder.decode_thumbnail(&session, record.id, || false)
+            else {
+                panic!("missing display {name} POC {poc}");
+            };
+            assert_eq!((woven.width(), woven.height()), (128, 128));
+            assert!(woven.picture_hash.is_none());
+            assert!(woven.blocks.is_none());
+            let mut offset = poc * SAMPLES;
+            for (component, (width, height)) in
+                Component::ALL
+                    .into_iter()
+                    .zip([(128, 64), (64, 32), (64, 32)])
+            {
+                let mut samples = woven.planes.samples(component);
+                for row in 0..2 * height {
+                    let field = (row % 2) ^ bottom_first;
+                    let start = offset + field * SAMPLES + row / 2 * width;
+                    assert!(
+                        samples
+                            .by_ref()
+                            .take(width)
+                            .eq(reference.stdout[start..start + width]
+                                .iter()
+                                .copied()
+                                .map(u16::from)),
+                        "{name} POC {poc} {component:?} row {row}"
+                    );
+                }
+                assert!(samples.next().is_none());
+                offset += width * height;
+            }
+            displayed += 1;
+        }
+        assert_eq!(displayed, 6);
     }
 }
 
@@ -3169,4 +3219,205 @@ fn hidden_hevc_reference_never_consumes_a_warm_display_cursor() {
         .video()
         .decode_frame(&original, ids[2]);
     assert_eq!(frame.planes, reference.frame().unwrap().planes);
+}
+
+#[test]
+fn hev1_configuration_is_effective_inside_the_first_paired_sample() {
+    // Reuse the original PPS, sent in the first sample. Make the old hvcC
+    // version distinct by toggling constrained_intra_pred_flag. Single
+    // chunk, unchanged offset, all subsequent samples keep their contents.
+    let base = include_bytes!("field-tff.mp4");
+    let mut bytes = base.to_vec();
+    assert_eq!(&base[7591..7595], b"hvc1");
+    bytes[7591..7595].copy_from_slice(b"hev1");
+    bytes[7779] &= 0x7f; // PPS array no longer complete.
+    bytes[7787] ^= 0x08;
+    let pps = &base[7784..7791];
+    let added = 4 + pps.len() as u32;
+    for offset in [36, 8076] {
+        // mdat size, stsz[0]
+        let size = u32::from_be_bytes(base[offset..offset + 4].try_into().unwrap());
+        bytes[offset..offset + 4].copy_from_slice(&(size + added).to_be_bytes());
+    }
+    bytes.splice(
+        44..44,
+        (pps.len() as u32)
+            .to_be_bytes()
+            .into_iter()
+            .chain(pps.iter().copied()),
+    );
+    let session = analyzer_inputs::Inputs::from_bytes("fields.mp4", bytes.into(), None).unwrap();
+    let graph = session.presentation();
+    let first = session
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap()
+        .id;
+    let physical = graph.sample_for_record(first).unwrap();
+    let active = graph.sample_for_decode(first).unwrap();
+    assert_ne!(physical.configuration, active.configuration);
+    let pair = graph.field_pair(first).unwrap_or_else(|| {
+        panic!(
+            "missing pair at {first:?}: {:?}",
+            graph.field_mismatch(first)
+        )
+    });
+    assert_eq!(
+        graph
+            .sample_for_decode(pair.second())
+            .unwrap()
+            .configuration,
+        active.configuration
+    );
+    let mut decoder = analyzer_decode::playback().video();
+    let DecodeState::Ready(woven) = decoder.decode_thumbnail(&session, first, || false) else {
+        panic!("expected both fields with the in-band PPS");
+    };
+    let expected =
+        analyzer_inputs::Inputs::from_bytes("original.mp4", base.as_slice().into(), None).unwrap();
+    let baseline =
+        analyzer_decode::playback()
+            .video()
+            .decode_thumbnail(&expected, FrameId(1), || false);
+    assert_eq!(woven.planes, baseline.frame().unwrap().planes);
+}
+
+#[test]
+fn hev1_new_generation_splits_fields_even_if_the_active_pps_is_unchanged() {
+    let base = include_bytes!("field-tff.mp4");
+    let mut bytes = base.to_vec();
+    bytes[7591..7595].copy_from_slice(b"hev1");
+    bytes[7779] &= 0x7f;
+    // Same PPS syntax with pps_pic_parameter_set_id = 1. Insert after
+    // the AUD in sample 2 (POC 2). Both fields still activate PPS 0.
+    let pps = [0, 0, 0, 7, 0x44, 1, 0x50, 0x5c, 0xad, 0x08, 0x90];
+    for offset in [36, 8076 + 2 * 4] {
+        let size = u32::from_be_bytes(base[offset..offset + 4].try_into().unwrap());
+        bytes[offset..offset + 4].copy_from_slice(&(size + pps.len() as u32).to_be_bytes());
+    }
+    bytes.splice(2363..2363, pps);
+    let session = analyzer_inputs::Inputs::from_bytes("fields.mp4", bytes.into(), None).unwrap();
+    let graph = session.presentation();
+    let id = |poc| {
+        session
+            .frames
+            .iter()
+            .find(|f| {
+                session
+                    .picture_references(f.id)
+                    .is_some_and(|picture| picture.poc == poc)
+            })
+            .unwrap()
+            .id
+    };
+    let (first, second) = (id(2), id(3));
+    assert_ne!(
+        graph.sample_for_decode(first).unwrap().configuration,
+        graph.sample_for_decode(second).unwrap().configuration
+    );
+    use analyzer_inputs::Movie;
+    assert_ne!(
+        session.mp4_record(first).unwrap().source.generation,
+        session.mp4_record(second).unwrap().source.generation
+    );
+    assert_eq!(
+        graph.field_mismatch(first),
+        Some(analyzer_core::presentation::FieldMismatch::Configuration)
+    );
+    assert!(graph.field_pair(second).is_none());
+}
+
+#[test]
+fn flv_repeated_sequence_header_keeps_reordered_fields_on_the_same_timeline() {
+    let base = include_bytes!("field-tff.mp4");
+    let mut bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+    let mut tag = |time: u8, header: &[u8], payload: &[u8]| {
+        let size = (header.len() + payload.len()) as u32;
+        bytes.push(9);
+        bytes.extend_from_slice(&size.to_be_bytes()[1..]);
+        bytes.extend_from_slice(&[0, 0, time, 0, 0, 0, 0]);
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(payload);
+        bytes.extend_from_slice(&(11 + size).to_be_bytes());
+    };
+    let config = &base[7681..7802];
+    tag(0, b"\x90hvc1", config);
+    tag(0, b"\x93hvc1", &base[44..1335]);
+    // POC 3's bottom field precedes POC 2's top field in decode order.
+    let mut bottom = base[1335..2356].to_vec();
+    let mut top = base[2356..2681].to_vec();
+    bottom[15] = 0xa1;
+    top[15] = 0xb1;
+    tag(42, b"\xa1hvc1\0\0\x53", &bottom);
+    tag(83, b"\x90hvc1", config);
+    tag(83, b"\xa3hvc1", &top);
+    let session = analyzer_inputs::Inputs::from_bytes("fields.flv", bytes.into(), None).unwrap();
+    let graph = session.presentation();
+    let (first, second) = (FrameId(4), FrameId(2));
+    assert_ne!(
+        graph.sample_for_decode(first).unwrap().configuration,
+        graph.sample_for_decode(second).unwrap().configuration
+    );
+    assert_eq!(
+        graph.field_pair(first).map(|p| p.second()),
+        Some(second),
+        "{:?}",
+        graph.field_mismatch(first)
+    );
+    check_woven_field_pair(&session, first);
+}
+
+#[test]
+fn explicit_raw_field_pair_weaves_across_a_repeated_pps_without_a_container_sample() {
+    let base = include_bytes!("field-tff.mp4");
+    let mut bytes = Vec::new();
+    for unit in [
+        &base[7709..7733],
+        &base[7738..7779],
+        &base[7784..7791],
+        &base[48..54],
+        &base[58..1313],
+        &base[1317..1335],
+        &[0x4e, 1, 1, 1, 0xa1, 0x80],
+        &base[1356..2334],
+        &base[2338..2356],
+        &base[7784..7791],
+        &[0x4e, 1, 1, 1, 0xb1, 0x80],
+        &base[2377..2659],
+        &base[2663..2681],
+    ] {
+        bytes.extend_from_slice(&[0, 0, 0, 1]);
+        bytes.extend_from_slice(unit);
+    }
+    let session = analyzer_inputs::Inputs::from_source(
+        ByteSource::from_bytes("fields.h265", bytes.into()),
+        analyzer_inputs::formats::HEVC_ANNEX_B,
+    )
+    .unwrap();
+    let first = session
+        .frames
+        .iter()
+        .find_map(|f| session.presentation().field_pair(f.id))
+        .unwrap()
+        .first();
+    assert!(session.presentation().sample_for_decode(first).is_none());
+    check_woven_field_pair(&session, first);
+}
+
+fn check_woven_field_pair(session: &AnalysisSession, first: FrameId) {
+    let base = include_bytes!("field-tff.mp4");
+    let expected =
+        analyzer_inputs::Inputs::from_bytes("original.mp4", base.as_slice().into(), None).unwrap();
+    let baseline =
+        analyzer_decode::playback()
+            .video()
+            .decode_thumbnail(&expected, FrameId(3), || false);
+    let actual = analyzer_decode::playback()
+        .video()
+        .decode_thumbnail(session, first, || false);
+    let DecodeState::Ready(woven) = actual else {
+        panic!("{actual:?}");
+    };
+    assert_eq!(woven.planes, baseline.frame().unwrap().planes);
 }

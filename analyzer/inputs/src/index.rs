@@ -32,6 +32,42 @@ fn fragmented(format: InputFormat, frame: &crate::MediaFrame) -> bool {
     format.profile.boundary == crate::RecordBoundary::Fragment && frame.packet_ids.len() > 1
 }
 
+impl ContainerConfigs {
+    fn media_time(&self, format: InputFormat, frame: &crate::MediaFrame) -> Option<FrameTime> {
+        if let Some(ns) = self
+            .mp4
+            .frames
+            .get(&frame.id)
+            .map(|r| r.pts_ns)
+            .or_else(|| self.mpegts.frames.get(&frame.id).map(|r| r.pts_ns))
+        {
+            return Some(FrameTime {
+                domain: ClockDomain::MediaPts {
+                    timescale: 1_000_000_000,
+                },
+                ticks: ns,
+                elapsed_ticks: ns.into(),
+                numerator: 1,
+                denominator: 1_000_000_000,
+            });
+        }
+        (format == crate::formats::FLV).then_some(FrameTime {
+            domain: ClockDomain::MediaPts { timescale: 1000 },
+            ticks: u64::from(frame.dts_ms as u32),
+            elapsed_ticks: frame.pts_ms.into(),
+            numerator: 1,
+            denominator: 1000,
+        })
+    }
+
+    fn sample_duration_us(&self, id: FrameId) -> Option<u64> {
+        if let Some(sample) = self.matroska.sample(id) {
+            return sample.duration_ns.map(|ns| ns / 1000);
+        }
+        self.mp4.frames.get(&id)?.duration_us()
+    }
+}
+
 impl SessionIndex {
     /// The same path builds a recording from scratch or extends a frozen live index.
     pub(crate) fn build_media(
@@ -72,6 +108,18 @@ impl SessionIndex {
                         crate::ingest::UnitInput::draft(source, draft, frame),
                     )
                 });
+                let source_time = draft.frame_times.get(&frame.id).copied();
+                let time = source_time.or_else(|| configs.media_time(format, frame));
+                let output = if metadata.suppress_output {
+                    crate::RecordOutput::Suppressed
+                } else if let Some(start) = time.filter(|t| format.has_pts(Some(t))) {
+                    crate::RecordOutput::Timed {
+                        start,
+                        duration_us: configs.sample_duration_us(frame.id),
+                    }
+                } else {
+                    crate::RecordOutput::Unclocked
+                };
                 let record = crate::RecordContext {
                     format,
                     source,
@@ -79,6 +127,7 @@ impl SessionIndex {
                     units: &draft.sub_units,
                     projected: projection.as_ref().map(Result::as_deref),
                     sample,
+                    output,
                     epoch: metadata.binding.and_then(|b| b.discontinuity),
                     description: metadata.description,
                 };
@@ -86,13 +135,9 @@ impl SessionIndex {
                     recovered_key,
                     configuration,
                 } = index.analyzers.observe(record, presentation)?;
-                let time = draft.frame_times.get(&frame.id);
-                if metadata.suppress_output {
-                    presentation.suppress_output(frame.id);
-                }
                 let dts_us = metadata.decode_us.unwrap_or_else(|| {
                     if frame.kind == FrameKind::Audio
-                        && let Some(time) = time
+                        && let Some(time) = source_time
                     {
                         return time.micros();
                     }
@@ -102,7 +147,7 @@ impl SessionIndex {
                     recovered_key,
                     decode_us: format.has_dts().then_some(dts_us),
                     clock_period: record.epoch,
-                    presentation: format.has_pts(time),
+                    presentation: format.has_pts(source_time.as_ref()),
                     configuration,
                     fragmented: fragmented(format, frame),
                 })
@@ -159,36 +204,8 @@ impl crate::SessionQueries for SessionIndex {
             || !self.container_configs.mpegts.frames.is_empty()
     }
     fn frame_time(&self, session: &AnalysisSession, id: FrameId) -> Option<FrameTime> {
-        if let Some(record) = self.container_configs.mp4.frames.get(&id) {
-            return Some(FrameTime {
-                domain: ClockDomain::MediaPts {
-                    timescale: 1_000_000_000,
-                },
-                ticks: record.pts_ns,
-                elapsed_ticks: record.pts_ns.into(),
-                numerator: 1,
-                denominator: 1_000_000_000,
-            });
-        }
-        if let Some(record) = self.container_configs.mpegts.frames.get(&id) {
-            return Some(FrameTime {
-                domain: ClockDomain::MediaPts {
-                    timescale: 1_000_000_000,
-                },
-                ticks: record.pts_ns,
-                elapsed_ticks: record.pts_ns.into(),
-                numerator: 1,
-                denominator: 1_000_000_000,
-            });
-        }
-        let frame = session.frame(id)?;
-        (self.format == crate::formats::FLV).then_some(FrameTime {
-            domain: ClockDomain::MediaPts { timescale: 1000 },
-            ticks: u64::from(frame.dts_ms as u32),
-            elapsed_ticks: frame.pts_ms.into(),
-            numerator: 1,
-            denominator: 1000,
-        })
+        self.container_configs
+            .media_time(self.format, session.frame(id)?)
     }
     fn sample_fragments(&self, id: FrameId) -> Option<&[std::ops::Range<usize>]> {
         if let Some(parts) = self.container_configs.ogg.fragments(id) {
@@ -281,10 +298,7 @@ impl crate::ContainerProjection for SessionIndex {
             .timestamp_resolution_ns(frame)
     }
     fn duration_us(&self, id: FrameId) -> Option<u64> {
-        if let Some(sample) = self.container_configs.matroska.sample(id) {
-            return sample.duration_ns.map(|ns| ns / 1000);
-        }
-        self.container_configs.mp4.frames.get(&id)?.duration_us()
+        self.container_configs.sample_duration_us(id)
     }
     fn enclosing_packet(
         &self,

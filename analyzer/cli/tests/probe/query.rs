@@ -544,6 +544,17 @@ fn hevc_field_timing_preserves_the_prefix_location_and_output_flag() {
         assert_eq!(timing["structure"]["parity"], parity);
         assert_eq!(timing["structure"]["association"], "unspecified");
         assert!(timing["unit_id"].is_u64());
+        let pair = &record["field_presentation"];
+        assert_eq!(
+            pair,
+            &json!({
+                "status":"paired", "basis":"consecutive",
+                "first":1, "first_parity":parity, "first_pts_us":83333,
+                "second":4, "second_pts_us":125000
+            })
+        );
+        let second = report(&["capabilities", path, "--record", "4"]);
+        assert_eq!(second["data"]["record"]["field_presentation"], *pair);
         assert_eq!(timing["unit_bits"], serde_json::json!([32, 39]));
     }
 }

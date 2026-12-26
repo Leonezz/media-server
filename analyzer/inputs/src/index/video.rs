@@ -1,6 +1,7 @@
 //! Install independent timelines, including reference lists only for
 //! algorithms that actually produce them.
 mod fields;
+mod hevc_fields;
 
 use super::{parameters, references};
 use crate::ingest::presentation::{Algorithm, Producers, RecordProducer};
@@ -40,6 +41,7 @@ pub fn record_preview_compatible(
 pub(crate) struct NalVideo {
     configs: Producers<NalConfig>,
     lists: Lists,
+    field_order: hevc_fields::FieldOrder,
     hevc: HashMap<TrackId, Option<crate::TrackCapabilityReason>>,
 }
 
@@ -239,15 +241,24 @@ impl VideoAnalyzer for NalVideo {
                 graph.set_restart(id, Restart::Dependent);
             }
         }
+        if record.frame.codec == crate::codecs::HEVC {
+            self.field_order.observe(record, &self.lists, graph);
+        }
         Ok(recovered)
     }
-    fn pending_start(&self, _: &PresentationIndex) -> Option<usize> {
-        self.lists.fields.pending_start()
+    fn pending_start(&self, graph: &PresentationIndex) -> Option<usize> {
+        self.lists
+            .fields
+            .pending_start()
+            .into_iter()
+            .chain(self.field_order.pending_start(graph))
+            .min()
     }
     fn prefix_unchanged(&self, before: &PresentationIndex, after: &PresentationIndex) -> bool {
         self.lists.fields.prefix_unchanged(before, after)
     }
     fn finish(&mut self, graph: &mut PresentationIndex) {
+        self.field_order = hevc_fields::FieldOrder::default();
         self.lists.fields.finish(&mut self.lists.references, graph)
     }
     fn references(&self) -> Option<&dyn ReferenceLists> {
