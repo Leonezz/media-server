@@ -201,6 +201,8 @@ fn a_short_smoothing_mode_preserves_the_ott_end_and_never_uses_er_alignment() {
     assert_eq!(cursor.remaining(), 0);
     let data = plain.extensions[0].ld_spatial.as_ref().unwrap();
     assert_eq!(data.spatial_payload, 159..159);
+    assert!(report.tree.is_partial());
+    assert!(report.tree.coverage().is_partial());
     let frame = data.spatial_frame.as_ref().unwrap();
     let missing = frame.tail.as_ref().unwrap_err();
     assert_eq!((missing.bit, missing.remaining), (159, 0));
@@ -234,6 +236,81 @@ fn a_short_smoothing_mode_preserves_the_ott_end_and_never_uses_er_alignment() {
         }
     ));
     assert_eq!(report.tree.diagnostics[0].span.start, pos(102));
+}
+
+#[test]
+fn independent_default_supplies_the_second_slots_predictor() {
+    // MODE_212, 23 bands. The first CLD slot resets the predictor. The
+    // only transmitted group belongs to slot 1 and has a direction bit.
+    // FDK-AAC 2.0.3 produces [0,-5] then [0,5] for these two frames.
+    let config = AudioSpecificConfig::parse(ASC).unwrap();
+    let reader = RawInspector::try_new(&config).unwrap();
+    for (tail, direction) in [
+        ([0x93, 0x66, 0x6b, 0xe8, 0x80], Direction::Time),
+        ([0x93, 0x66, 0x60, 0x44, 0x00], Direction::Frequency),
+    ] {
+        let bytes = packet(&tail);
+        let frame = parse(ASC, &tail);
+        assert!(frame.bs_independency_flag);
+        assert_eq!(
+            frame.ott_cld.bs_data_mode,
+            [DataMode::Default, DataMode::New]
+        );
+        let Encoding::Huffman(d) = &frame.ott_cld.groups[0].encoding else {
+            panic!()
+        };
+        let v = &d.vectors[0];
+        assert_eq!(v.diff_type, direction);
+        match direction {
+            Direction::Time => assert_eq!(v.singles[0].delta(), -5),
+            Direction::Frequency => assert_eq!(v.huff_part0, Some(20)),
+        }
+        assert_eq!(
+            frame.ott_icc.bs_data_mode,
+            [DataMode::Default, DataMode::Keep]
+        );
+        let report = reader.inspect(bytes.clone());
+        let mut plain = ByteReader::from_bytes(bytes);
+        assert_eq!(
+            RawDataBlock::decode_wire_with(&mut plain, &reader)
+                .unwrap()
+                .extensions,
+            report.parsed.unwrap().extensions
+        );
+        let bit = report.tree.find_by_path("direction[0].diff_type").unwrap();
+        assert_eq!((bit.span.start, bit.span.end), (pos(99), pos(100)));
+        assert_eq!(bit.value, SyntaxValue::UInt(direction as u64));
+    }
+}
+
+#[test]
+fn a_truncated_prefix_cannot_observe_the_er_alignment_bit() {
+    // Five bits of the CLD initial code remain. The next physical bit
+    // belongs to the enclosing AAC alignment and is outside the extension.
+    let config = AudioSpecificConfig::parse(ASC).unwrap();
+    let mut reader = RawInspector::try_new(&config).unwrap();
+    let mut bytes = packet(&[0x93, 0x39, 0x9b]).to_vec();
+    let mut errors = Vec::new();
+    for alignment in [0, 1] {
+        *bytes.last_mut().unwrap() |= alignment;
+        let data = Bytes::copy_from_slice(&bytes);
+        let report = reader.inspect(data.clone());
+        let error = reader.advance(data).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DecodeError::Invalid {
+                    field: "huff_part0",
+                    bit: 98,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(error.to_string(), report.parsed.unwrap_err().to_string());
+        errors.push((error.to_string(), report.tree.diagnostics));
+    }
+    assert_eq!(errors[0], errors[1]);
 }
 
 #[test]

@@ -782,6 +782,7 @@ mod tests {
         let report = parent.finish(pos, 32, Ok::<_, WireCodecError>(()));
         assert!(report.tree.output_budget_exhausted);
         assert!(report.tree.is_partial());
+        assert_eq!(report.tree.coverage().failed_child, None);
         let budget_diags = report
             .tree
             .diagnostics

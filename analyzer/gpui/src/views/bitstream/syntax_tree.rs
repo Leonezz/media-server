@@ -406,6 +406,7 @@ impl BitstreamView {
             self.render_right_data_pane(view, data_mode, selected_node, reveal_byte, window, cx);
         let tab = self.services.engine.read(cx).active_tab();
         let damage = tab.damaged_length();
+        let coverage = view.coverage_summary();
         let err_msg = damage
             .map(|(_, declared, available)| {
                 t!(
@@ -418,9 +419,22 @@ impl BitstreamView {
             })
             .or_else(|| tab.inspect_error.clone())
             .or_else(|| view.error_message.clone())
+            .or_else(|| {
+                let id = coverage?.coverage.failed_child?;
+                let node = view.tree.get(id)?;
+                Some(
+                    t!(
+                        "bitstream_child_error",
+                        field = view.tree.logical_node_path(id),
+                        bit = node.span.start.to_wire_bits()
+                    )
+                    .into_owned(),
+                )
+            })
             .filter(|_| damage.is_none() || !tab.record_map_open || !tab.can_map_record());
-        // One coverage summary drives every view. A failed parse never claims validation.
-        let partial_msg = view.coverage_summary().map(|summary| {
+        // The error banner already reports a failed nested parse.
+        let ranges = coverage.filter(|s| s.coverage.has_unexpanded_data());
+        let partial_msg = ranges.map(|summary| {
             let entries = summary.coverage.omitted_entries;
             let ranges = summary.coverage.omitted_ranges;
             let opaque = summary.coverage.opaque_ranges;

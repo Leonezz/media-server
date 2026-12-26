@@ -39,11 +39,20 @@ pub(super) struct Input<'a> {
 impl Input<'_> {
     pub(super) fn lookahead(&self) -> u32 {
         let offset = self.pos / 8;
-        u32::from_be_bytes(
+        let word = u32::from_be_bytes(
             self.data[offset..offset + 4]
                 .try_into()
                 .expect("padded input"),
-        ) << (self.pos % 8)
+        ) << (self.pos % 8);
+        // A short prefix must give the same diagnostic regardless of the
+        // following extension or ER alignment. Actual reads still reserve
+        // the full codeword within the current bound.
+        let remaining = self.limit.saturating_sub(self.pos);
+        if remaining >= u32::BITS as usize {
+            word
+        } else {
+            word & !(u32::MAX >> remaining)
+        }
     }
 
     pub(super) fn bits(

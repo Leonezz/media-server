@@ -302,6 +302,7 @@
   "bitstream_notes_count": "Notes · %{count}",
   "bitstream_omitted_entries": "%{count} entries omitted (of %{total})",
   "bitstream_omitted_expanded": "%{count} entries expanded (of %{total})",
+  "bitstream_child_error": "Could not parse %{field} at bit %{bit}. The remaining fields are still available.",
   "bitstream_partial_both": "Partial view: %{entries} entries omitted across %{ranges} range(s) and output budget reached. All decoded entries were validated (not media corruption).",
   "bitstream_partial_both_failed": "Partial view: %{entries} entries omitted across %{ranges} range(s) and output budget reached. Omitted entries precede the parse error above and were validated.",
   "bitstream_partial_budget": "Partial view: inspection output budget reached; trailing syntax nodes omitted. Decode succeeded (not media corruption).",

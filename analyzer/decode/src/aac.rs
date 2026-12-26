@@ -874,6 +874,12 @@ mod tests {
                 25 => Some(81),
                 _ => None,
             };
+            let summary = view.coverage_summary();
+            assert_eq!(summary.is_some(), missing.is_some(), "unit {index}");
+            if let Some(summary) = summary {
+                assert_eq!(summary.decode, analyzer_core::DecodeState::Failed);
+                assert!(summary.line().contains("parse error"));
+            }
             assert_eq!(
                 view.tree.diagnostics.len(),
                 usize::from(missing.is_some()),

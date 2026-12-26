@@ -218,7 +218,10 @@ impl Outline {
             self.rows.len()
         );
         if let Some(view) = &tab.inspect_view {
-            if tab.inspect_error.is_some() || !view.tree.diagnostics.is_empty() {
+            if tab.inspect_error.is_some()
+                || !self.coverage.root_ok
+                || self.coverage.failed_child.is_some()
+            {
                 title += " ! damaged";
             }
             if view.tree.output_budget_exhausted || view.expansion_limited() {

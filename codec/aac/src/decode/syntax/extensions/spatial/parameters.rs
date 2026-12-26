@@ -181,6 +181,8 @@ impl ParameterData {
                         quantizer,
                         n,
                         paired,
+                        // A Default in slot zero already supplied a
+                        // predictor, even for the first coded group.
                         !independent || i > 0,
                     )?)
                 };
