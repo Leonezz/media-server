@@ -676,6 +676,13 @@ mod tests {
         let text = format_track_capability_reason(&TrackCapabilityReason::PreviewLimit(known));
         assert!(text.contains("255") && !text.contains("%{"), "{text}");
 
+        let alpha = PreviewLimit::new(Key::literal("matroska_alpha_mode"), "fallback");
+        let text = format_track_capability_reason(&TrackCapabilityReason::PreviewLimit(alpha));
+        assert!(
+            text.contains("Matroska") && !text.contains("fallback"),
+            "{text}"
+        );
+
         let extension = PreviewLimit::new(Key::literal("custom_limit"), "unsupported mode");
         assert_eq!(
             format_track_capability_reason(&TrackCapabilityReason::PreviewLimit(extension)),

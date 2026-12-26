@@ -94,8 +94,8 @@ fn has_config(codec: &CodecKind) -> bool {
 }
 
 // Matroska Codec Mappings V_VP8 and V_VP9 use the codec-defined ID.
-fn alpha_mode(track: &Track) -> AlphaMode {
-    if matches!(track.codec_id.as_str(), "V_VP8" | "V_VP9") && track.content_encodings.is_none() {
+fn alpha_mode(track: &Track, codec: &CodecKind) -> AlphaMode {
+    if matches!(codec.id(), Some(VP8_ID | VP9_ID)) {
         track
             .video
             .map(|video| video.alpha_mode)
@@ -185,7 +185,7 @@ pub(super) fn prepare(
             Some(TrackCapabilityReason::NoPreviewDecoder {
                 codec: codec.clone(),
             })
-        } else if matches!(alpha_mode(track), AlphaMode::Unassigned(_)) {
+        } else if matches!(alpha_mode(track, &codec), AlphaMode::Unassigned(_)) {
             Some(TrackCapabilityReason::PreviewLimit(
                 analyzer_core::model::PreviewLimit::new(
                     crate::Key::literal("matroska_alpha_mode"),
@@ -291,7 +291,7 @@ impl State {
             return Err(Fault::Lacing(track.number));
         }
         let delay_ns = track.codec_delay_ns;
-        let mode = alpha_mode(track);
+        let mode = alpha_mode(track, &self.codec);
         let alpha = (!mode.is_none()).then(|| alpha_packet(mode, &data, start));
         let mut clock = BlockClock::new(cluster, scale, track, &data)?;
         if let Some(r) = data.codec_state.clone() {

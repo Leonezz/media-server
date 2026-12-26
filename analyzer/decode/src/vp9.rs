@@ -19,7 +19,9 @@ use codec_vp9::{
         Capture, Decoded, Decoder, Frame, FrameRequest, Inspection, ParsedFrame, SyntaxReader,
         SyntaxRequest,
     },
-    header::{Vp9ColorConfig, Vp9Frame, Vp9FrameHeader, Vp9FrameHeaderKind, Vp9Restart},
+    header::{
+        Vp9ColorConfig, Vp9ColorSpace, Vp9Frame, Vp9FrameHeader, Vp9FrameHeaderKind, Vp9Restart,
+    },
     superframe::split_superframe,
 };
 use wire_codec::{WireDecode, WireDecodeWith};
@@ -233,7 +235,7 @@ impl Vp9Decoder {
         };
         let mut output = Output::default();
         let mut observation = None;
-        let plan = vpx::plan(&seek, cancelled, |bytes| {
+        let plan = vpx::plan(&seek, self.replay.as_deref(), blocked, cancelled, |bytes| {
             let first = split_superframe(bytes)
                 .map_err(codec_vp9::decode::DecodeError::from)?
                 .into_iter()
@@ -497,8 +499,10 @@ fn alpha_displays(
                     cancelled: stop,
                 },
             )?;
-            if read.frame.color.bit_depth.as_u8() != 8 {
-                return Err("Unsupported VP9 alpha precision".into());
+            if read.frame.color.bit_depth.as_u8() != 8
+                || read.frame.color.color_space == Vp9ColorSpace::Srgb
+            {
+                return Err("VP9 alpha requires an 8-bit luma plane".into());
             }
             if read.header.shown() {
                 let action = displays.next().ok_or("Extra VP9 alpha display")?;

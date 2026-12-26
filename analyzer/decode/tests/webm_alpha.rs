@@ -36,7 +36,8 @@ fn webm(codec: &[u8], [w, h]: [u8; 2], pairs: &[(&[u8], Option<&[u8]>)]) -> Anal
     data.extend(element(b"\x16\x54\xae\x6b", &element(&[0xae], &entry)));
     data.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
     for (i, &(color, alpha)) in pairs.iter().enumerate() {
-        let mut block = element(&[0xa1], &[&[0x81, 0, i as u8, 0][..], color].concat());
+        let [hi, lo] = i16::try_from(i).unwrap().to_be_bytes();
+        let mut block = element(&[0xa1], &[&[0x81, hi, lo, 0][..], color].concat());
         // Unknown addition first. Alternate explicit and default codec IDs.
         let mut additions = element(&[0xa6], b"\xee\x81\x02\xa5\x81\xfe");
         if let Some(alpha) = alpha {
@@ -215,6 +216,82 @@ fn alpha_errors_are_local_to_the_block_and_cannot_publish_a_checkpoint() {
         rejects(c.decode_frame(&s, FrameId(1)), FrameId(1));
         rejects(c.decode_frame(&s, FrameId(2)), FrameId(1));
         check(&ready(c.decode_frame(&s, FrameId(3))), Y9, Y9);
+    }
+}
+
+#[test]
+fn preview_and_thumbnail_can_cross_a_long_alpha_interval_but_analysis_is_bounded() {
+    use analyzer_playback::MAX_ANALYSIS_RECORDS;
+    let p = packets(VP9);
+    let repeat = &[0x88][..]; // Redisplay reference slot 0.
+    let mut pairs = vec![(repeat, Some(repeat)); MAX_ANALYSIS_RECORDS + 1];
+    pairs[0] = (p[0], Some(p[0]));
+    for i in (64..pairs.len()).step_by(64) {
+        pairs[i].0 = p[0];
+    }
+    let s = webm(b"V_VP9", [128, 98], &pairs);
+    let last = FrameId(MAX_ANALYSIS_RECORDS as u32);
+    assert_eq!(s.nearest_restart_before(last), Some(last));
+    let mut c = playback().video();
+    let before = FrameId(last.0 - 1);
+    check(&ready(c.decode_frame(&s, before)), Y9, Y9);
+    check(&ready(c.decode_frame(&s, last)), Y9, Y9);
+    let (state, blocked) = c.decode_for_scan(&s, last, || false);
+    let DecodeState::Undecodable { missing_prereq, .. } = state else {
+        panic!("analysis must remain bounded")
+    };
+    assert!(missing_prereq.summary().contains("limit"));
+    assert_eq!(blocked, None);
+    let mut cold = playback().video();
+    check(&ready(cold.decode_thumbnail(&s, last, || false)), Y9, Y9);
+}
+
+#[test]
+fn scan_marks_only_a_failing_alpha_prerequisite_as_blocked() {
+    for (codec, size, packets) in [
+        (b"V_VP8", [50, 34], packets(VP8)),
+        (b"V_VP9", [128, 98], packets(VP9)),
+    ] {
+        for bad in [None, Some(&[0xff][..])] {
+            let s = webm(
+                codec,
+                size,
+                &[(packets[0], bad), (packets[1], Some(packets[1]))],
+            );
+            let mut c = playback().video();
+            let (state, blocked) = c.decode_for_scan(&s, FrameId(1), || false);
+            rejects(state, FrameId(0));
+            assert_eq!(blocked, Some(FrameId(0)));
+            let (state, blocked) = c.decode_for_scan(&s, FrameId(0), || false);
+            rejects(state, FrameId(0));
+            assert_eq!(blocked, None);
+            assert_eq!(c.decode_for_scan(&s, FrameId(1), || true).1, None);
+        }
+    }
+}
+
+#[test]
+fn vp9_rgb_green_is_not_an_alpha_luma_plane() {
+    let gbr = packets(include_bytes!("../../../codec/vp9/tests/data/gbr-8.ivf"));
+    let s = webm(b"V_VP9", [35, 29], &[(gbr[0], Some(gbr[0]))]);
+    rejects(playback().video().decode_frame(&s, FrameId(0)), FrameId(0));
+}
+
+#[test]
+fn hidden_vp9_pictures_on_only_one_side_do_not_consume_display_slots() {
+    let p = packets(VP9);
+    let next = &Y9[128 * 98 * 3 / 2..];
+    for (color, alpha, y, a) in [(p[1], &[0x88][..], next, Y9), (&[0x88][..], p[1], Y9, next)] {
+        let s = webm(
+            b"V_VP9",
+            [128, 98],
+            &[(p[0], Some(p[0])), (color, Some(alpha))],
+        );
+        check(
+            &ready(playback().video().decode_frame(&s, FrameId(1))),
+            y,
+            a,
+        );
     }
 }
 

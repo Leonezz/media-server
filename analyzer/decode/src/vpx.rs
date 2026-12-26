@@ -7,7 +7,7 @@ use tokio_util::bytes::Bytes;
 
 use crate::{
     errors::VideoIssue,
-    replay::{Configuration, ReplayPlan, Seek, start},
+    replay::{Configuration, Replay, ReplayPlan, Seek, start},
 };
 
 // Bound independently encoded input before a fragmented source can join
@@ -70,6 +70,8 @@ impl<C, A: Default> Streams<C, A> {
 /// configuration, interval, cancellation and record budget before replay.
 pub(super) fn plan<D>(
     seek: &Seek<'_>,
+    cursor: Option<&Replay<D>>,
+    blocked: &mut Option<FrameId>,
     cancelled: &mut dyn FnMut() -> bool,
     independent: impl Fn(Bytes) -> Result<bool, VideoIssue>,
 ) -> Result<ReplayPlan<D>, FrameError> {
@@ -89,14 +91,35 @@ pub(super) fn plan<D>(
         return Ok(plan);
     };
     let track = s.track_frames(target.track_id);
+    let checkpoint = cursor
+        .filter(|cursor| cursor.precedes(s, target.track_id, seek.observe_from))
+        .map(Replay::record_bounds);
     loop {
         if cancelled() {
             return Err(VideoIssue::Cancelled.at(key, "picture.seek"));
         }
-        let Some(bytes) = packet(s, key).map_err(|e| e.at(key, "webm.alpha"))? else {
+        // A complete checkpoint already proved both streams up to its
+        // last record. Avoid scanning the same keys on every preview.
+        if let Some((anchor, last)) = checkpoint
+            && (anchor..=last).contains(&key)
+        {
+            plan.anchor = Some(anchor);
             return Ok(plan);
-        };
-        if independent(bytes).map_err(|e| e.alpha().at(key, "webm.alpha"))? {
+        }
+        let restart = packet(s, key)
+            .and_then(|packet| {
+                packet
+                    .map(&independent)
+                    .transpose()
+                    .map_err(VideoIssue::alpha)
+            })
+            .map_err(|error| {
+                if key < target.id {
+                    *blocked = Some(key);
+                }
+                error.at(key, "webm.alpha")
+            })?;
+        if restart != Some(false) {
             return Ok(plan);
         }
         let pos = track.partition_point(|&id| id < key);
@@ -107,9 +130,10 @@ pub(super) fn plan<D>(
             return Ok(plan);
         };
         let first = track.partition_point(|&id| id < earlier);
-        if track
-            .get(first.saturating_add(MAX_ANALYSIS_RECORDS))
-            .is_some_and(|&end| end <= target.id)
+        if let Some(through) = seek.goal.bounded_through(target.id)
+            && track
+                .get(first.saturating_add(MAX_ANALYSIS_RECORDS))
+                .is_some_and(|&end| end <= through)
         {
             return Err(FrameError::replay_limit(target.id));
         }
@@ -125,7 +149,11 @@ pub(super) fn attach<'a, T: Copy + Into<u16> + 'a>(
     rows: impl Iterator<Item = &'a [T]>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<VideoPlanes, VideoIssue> {
-    let mut values = Vec::new();
+    let mut values = Vec::with_capacity(
+        planes
+            .samples(analyzer_playback::reconstruction::Component::Y)
+            .len(),
+    );
     for row in rows {
         if cancelled() {
             return Err(VideoIssue::Cancelled);

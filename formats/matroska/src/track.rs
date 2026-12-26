@@ -260,6 +260,7 @@ pub(super) fn track(c: &mut impl ByteCursor, max: u8) -> Result<Track> {
 )]
 #[wire_transient(
     alpha_mode,
+    values = AlphaMode,
     semantics = "5.1.4.1.28.4",
     doc = "Indicates whether supplementary block data can carry an alpha channel."
 )]
@@ -304,7 +305,7 @@ fn video(c: &mut impl ByteCursor, max: u8) -> Result<Video> {
         0x53c0 => once(
             &mut alpha,
             id,
-            AlphaMode::from(unsigned(v, f.alpha_mode, id)?),
+            labeled_uint::<AlphaMode>(v, f.alpha_mode, id)?,
         ),
         0x55b0 => once(&mut signal, id, v.scope(f.colour, |v| colour(v, max))?),
         _ => extension(v),

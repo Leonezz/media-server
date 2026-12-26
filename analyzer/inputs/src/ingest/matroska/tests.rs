@@ -456,6 +456,20 @@ fn preroll_and_invisible_blocks_stay_decodable_but_are_skipped_on_the_presentati
 }
 
 #[test]
+fn vpx_codec_id_on_a_non_video_track_does_not_enable_alpha() {
+    let video = element(
+        &[0xe0],
+        &[0xb0, 0x81, 64, 0xba, 0x81, 64, 0x53, 0xc0, 0x81, 1],
+    );
+    let t = tracks(&entry(1, 2, b"V_VP9", &video));
+    let sample = block(b"\x81\0\0\0opaque");
+    let s = open(&[&t, CLUSTER, b"\xe7\x80", &sample]).unwrap();
+    let frame = &s.frames[0];
+    assert!(frame.codec.id().is_none());
+    assert_eq!(s.matroska_sample(frame.id).unwrap().vpx_alpha(), Ok(None));
+}
+
+#[test]
 fn vpx_alpha_binding_is_per_block_and_does_not_change_the_color_access_unit() {
     use crate::VpxAlphaError;
     let more = element(&[0xa6], b"\xa5\x81!");

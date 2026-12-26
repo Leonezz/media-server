@@ -164,11 +164,17 @@ impl Vp8Decoder {
             }),
         };
         let mut output = Output::None;
-        let plan = vpx::plan(&seek, &mut cancelled, |bytes| {
-            let header = codec_vp8::frame::Vp8FrameHeader::inspect(&bytes)
-                .map_err(codec_vp8::decode::DecodeError::from)?;
-            Ok(header.is_keyframe())
-        })?;
+        let plan = vpx::plan(
+            &seek,
+            self.replay.as_deref(),
+            blocked,
+            &mut cancelled,
+            |bytes| {
+                let header = codec_vp8::frame::Vp8FrameHeader::inspect(&bytes)
+                    .map_err(codec_vp8::decode::DecodeError::from)?;
+                Ok(header.is_keyframe())
+            },
+        )?;
         seek.run_from(
             plan,
             &mut self.replay,

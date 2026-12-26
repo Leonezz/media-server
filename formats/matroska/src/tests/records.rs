@@ -1,7 +1,7 @@
 use super::{coverage, split_at};
 use crate::*;
 use bytes::Bytes;
-use wire_codec::{BitHit, NodeStatus, SyntaxValue, WireDecodeWith, WireInspectWith};
+use wire_codec::{BitHit, InspectLabel, NodeStatus, SyntaxValue, WireDecodeWith, WireInspectWith};
 
 const DOC: &[u8] = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm";
 const SEGMENT: &[u8] = b"\x18\x53\x80\x67\xff";
@@ -136,6 +136,8 @@ fn alpha_modes_preserve_values_and_the_exact_wire_field() {
             .find_by_path("body.child[4].value.video.child[2].value.alpha_mode")
             .unwrap();
         assert_eq!(field.value, SyntaxValue::UInt(code.into()));
+        assert_eq!(field.value_info(), mode.value_info());
+        assert_eq!(field.meaning, mode.inspect_label());
         assert_eq!(field.span.byte_range(), raw.len() - 1..raw.len());
         assert_eq!(
             report.tree.node_at_bit(field.span.start),

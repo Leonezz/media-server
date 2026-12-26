@@ -2,7 +2,7 @@
 //! iterator is shared by headers, tracks, segment info and block groups.
 use std::ops::Range;
 
-use wire_codec::{ByteCursor, FieldSpec, SyntaxValue, WireCodecError, WireSchema};
+use wire_codec::{ByteCursor, FieldSpec, InspectLabel, SyntaxValue, WireCodecError, WireSchema};
 
 use crate::{ElementHeader, MatroskaError as Error, Result};
 
@@ -132,11 +132,33 @@ pub(super) fn uint(
     id: u32,
     valid: impl FnOnce(u64) -> bool,
 ) -> Result<u64> {
+    let value = read_uint(c, field, id, valid)?;
+    c.annotate_field(field, || (SyntaxValue::UInt(value), None));
+    Ok(value)
+}
+
+pub(super) fn labeled_uint<T: From<u64> + InspectLabel>(
+    c: &mut impl ByteCursor,
+    field: FieldSpec,
+    id: u32,
+) -> Result<T> {
+    let raw = read_uint(c, field, id, |_| true)?;
+    let value = T::from(raw);
+    c.annotate_field(field, || (SyntaxValue::UInt(raw), value.inspect_label()));
+    Ok(value)
+}
+
+fn read_uint(
+    c: &mut impl ByteCursor,
+    field: FieldSpec,
+    id: u32,
+    valid: impl FnOnce(u64) -> bool,
+) -> Result<u64> {
     let len = c.remaining();
     if len > 8 {
         return Err(Error::Invalid { id });
     }
-    let value = c.try_map_bytes(field, len, |raw| {
+    c.try_map_bytes(field, len, |raw| {
         let mut b = [0; 8];
         b[8 - len..].copy_from_slice(&raw);
         let n = u64::from_be_bytes(b);
@@ -144,9 +166,7 @@ pub(super) fn uint(
             return Err(Error::Invalid { id });
         }
         Ok(n)
-    })?;
-    c.annotate_field(field, || (SyntaxValue::UInt(value), None));
-    Ok(value)
+    })
 }
 
 pub(super) fn signed(c: &mut impl ByteCursor, field: FieldSpec, id: u32) -> Result<i64> {

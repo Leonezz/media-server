@@ -133,6 +133,18 @@ impl<D> Replay<D> {
     pub(super) fn record_bounds(&self) -> (FrameId, FrameId) {
         (self.key, self.last)
     }
+
+    pub(super) fn precedes(
+        &self,
+        session: &AnalysisSession,
+        track: TrackId,
+        observe_from: FrameId,
+    ) -> bool {
+        self.source == session.source_id
+            && self.track == track
+            && (self.revision == session.revision || session.extends_revision(self.revision))
+            && self.last < observe_from
+    }
 }
 
 pub(super) enum ReplayGoal {
@@ -146,6 +158,18 @@ pub(super) enum ReplayGoal {
     UnitSyntax {
         through: FrameId,
     },
+}
+
+impl ReplayGoal {
+    /// Apply the same analysis window while searching for an anchor and
+    /// when replaying it. Playback and thumbnails remain cancellable.
+    pub(super) fn bounded_through(&self, target: FrameId) -> Option<FrameId> {
+        match self {
+            Self::UnitSyntax { through } => Some(target.max(*through)),
+            Self::Picture(DecodePurpose::Analysis) | Self::BestEffortPreview => Some(target),
+            Self::Picture(_) => None,
+        }
+    }
 }
 
 pub(super) struct Seek<'a> {
@@ -280,18 +304,16 @@ impl Seek<'_> {
             let Some(&limit) = track.get(from.saturating_add(MAX_ANALYSIS_RECORDS)) else {
                 return false;
             };
-            match goal {
-                ReplayGoal::UnitSyntax { through } => target.id.max(through) >= limit,
-                ReplayGoal::Picture(DecodePurpose::Analysis) | ReplayGoal::BestEffortPreview => {
-                    target.id >= limit
-                        || track
-                            .range(first..end)
-                            .flat_map(|&id| session.presentation().actions_for_record(id))
-                            .filter_map(|action| session.action_last_record(action.id))
-                            .any(|id| id >= limit)
-                }
-                ReplayGoal::Picture(_) => false,
-            }
+            let Some(through) = goal.bounded_through(target.id) else {
+                return false;
+            };
+            through >= limit
+                || (!syntax
+                    && track
+                        .range(first..end)
+                        .flat_map(|&id| session.presentation().actions_for_record(id))
+                        .filter_map(|action| session.action_last_record(action.id))
+                        .any(|id| id >= limit))
         };
         if exceeds_budget(first) {
             return Err(FrameError::replay_limit(target.id));
@@ -300,12 +322,7 @@ impl Seek<'_> {
         // Never return partially advanced state to the worker. In particular,
         // a stop inside a multi-picture sample is not a record checkpoint.
         let prior = cursor.take().filter(|r| {
-            if !checkpoint
-                || r.source != session.source_id
-                || r.track != target.track_id
-                || !(r.revision == session.revision || session.extends_revision(r.revision))
-                || r.last >= observe_from
-            {
+            if !checkpoint || !r.precedes(session, target.track_id, observe_from) {
                 return false;
             }
             if r.key == key {
