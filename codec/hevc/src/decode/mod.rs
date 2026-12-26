@@ -25,7 +25,7 @@ use crate::{
     picture::{Picture, PictureTracker, ReferenceTarget, SliceReferences},
     slice::{HevcParameterSets, SliceCoding, SlicePps, SliceSps},
 };
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{BitPos, InspectFocus, SyntaxTree};
 use yams_diagnostics::{Diagnostic, Reason, reason};
 

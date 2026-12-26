@@ -18,7 +18,7 @@ rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-util = { workspace = true, features = ["codec"] }
+tokio-util = { workspace = true, features = ["codec", "rt"] }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
@@ -38,7 +38,7 @@ stun-proto = { workspace = true }
 utils = { workspace = true }
 webrtc-formats = { workspace = true }
 webrtc-proto = { workspace = true }
-wire-codec = { workspace = true }
+wire-codec = { workspace = true, features = ["framed"] }
 
 [dev-dependencies]
 yams-diagnostics = { workspace = true, features = ["test-support"] }

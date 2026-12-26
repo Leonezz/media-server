@@ -1,6 +1,6 @@
 use core::time;
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect};
 
 use super::{C0S0Packet, C1S1Packet, C2S2Packet, Version, errors::HandshakeError};

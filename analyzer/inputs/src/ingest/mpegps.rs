@@ -6,7 +6,7 @@ use std::{collections::HashMap, ops::Range};
 use super::mpeg::{self, MpegUnitSpec};
 use codec_common::video::reader::AnnexBCodec;
 use mpegps_adapter::{MpegPsRecordDemuxer, PsRecordOutput, PsVideoKind};
-use mpegps_formats::{PsRecord, START_CODE_PREFIX, stream_id, stream_type};
+use mpegps_formats::{PES_START_CODE_PREFIX, PsRecord, stream_id, stream_type};
 use tokio_util::bytes::Bytes;
 use wire_codec::{ByteReader, WireDecode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -24,7 +24,7 @@ use crate::{
 
 pub fn looks_like_mpegps(bytes: &[u8]) -> bool {
     bytes.len() >= 14
-        && bytes[..3] == START_CODE_PREFIX
+        && bytes[..3] == PES_START_CODE_PREFIX
         && bytes[3] == stream_id::PACK_HEADER
         && (bytes[4] & 0xC0) == 0x40
 }
@@ -263,7 +263,7 @@ fn new_track(draft: &mut IngestDraft, sid: u8, kind: TrackKind, codec: CodecKind
             codec.short_name()
         ),
         codec,
-        timescale: mpegps_adapter::PS_TIMESCALE as u32,
+        timescale: mpegps_formats::TIMESCALE as u32,
         decoder_config: None,
         width: None,
         height: None,

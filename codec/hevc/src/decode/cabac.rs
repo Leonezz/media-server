@@ -5,7 +5,7 @@
 //! The preload owns the first nine bits. Thereafter, each decoded bin or
 //! bypass suffix owns exactly the physical bits consumed to refill its range.
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     ArithmeticTrace, BitCoding, BitCursor, BitPos, BitRead, FieldSpec, ScopeSpec, SyntaxValue,
     WireCodecError, WireSchema,

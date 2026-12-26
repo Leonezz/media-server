@@ -12,6 +12,7 @@ use codec_common::{
     video::VideoConfig,
 };
 
+use bytes::{Bytes, BytesMut};
 use codec_hevc::nalu::{
     HevcAccessUnitHeaders, HevcLayerId, HevcNalUnit, HevcNaluHeader, HevcNaluType,
     HevcTemporalIdPlus1,
@@ -20,7 +21,6 @@ use codec_hevc::{
     errors::HevcCodecResult,
     params::{HevcPps, HevcSps, HevcVps},
 };
-use tokio_util::bytes::{Bytes, BytesMut};
 use utils::random::{random_u16, random_u32};
 use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 

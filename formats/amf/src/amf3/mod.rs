@@ -1,7 +1,7 @@
 //! @see: [Action Message Format -- AMF 3](https://rtmp.veriskope.com/pdf/amf3-file-format-spec.pdf)
 use core::time;
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{ByteReader, WireDecodeWith, WireSchema};
 
 mod reader;

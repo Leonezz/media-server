@@ -9,13 +9,17 @@ authors.workspace = true
 [lib]
 crate-type = ["lib"]
 
+[features]
+framed = ["dep:tokio-util", "wire-codec/framed"]
+
 [dependencies]
 media-standards = { workspace = true }
 yams-diagnostics = { workspace = true }
 num = { workspace = true }
 thiserror = { workspace = true }
-tokio-util = { workspace = true, features = ["full"] }
+bytes = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"], optional = true }
 url = { workspace = true }
 
 sdp-formats = { workspace = true }
-wire-codec = { workspace = true, features = ["framed"] }
+wire-codec = { workspace = true }

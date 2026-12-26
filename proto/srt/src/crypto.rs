@@ -2,12 +2,8 @@
 //!
 //! Secret material (`Passphrase`, SEK buffers) is redacted in `Debug` and scrubbed on `Drop`.
 
-use std::{
-    fmt,
-    num::NonZeroU32,
-    ptr,
-    sync::atomic::{Ordering, compiler_fence},
-};
+use std::{fmt, num::NonZeroU32};
+use zeroize::{Zeroize, Zeroizing};
 
 use aes::{
     Aes128, Aes192, Aes256,
@@ -27,14 +23,6 @@ use crate::errors::{SrtProtoError, SrtProtoResult};
 const PBKDF2_ITERS: u32 = 2048;
 const KW_DEFAULT_IV: [u8; 8] = [0xA6; 8];
 const GCM_TAG_LEN: usize = 16;
-
-fn scrub_bytes(buf: &mut [u8]) {
-    for b in buf {
-        // SAFETY: `b` is a valid, aligned mutable reference inside `buf`.
-        unsafe { ptr::write_volatile(b, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
-}
 
 /// Generate a cryptographically random non-zero 32-bit SRT socket ID.
 pub fn csprng_socket_id() -> SrtProtoResult<u32> {
@@ -88,7 +76,7 @@ impl fmt::Debug for Passphrase {
 
 impl Drop for Passphrase {
     fn drop(&mut self) {
-        scrub_bytes(&mut self.0);
+        self.0.zeroize();
     }
 }
 
@@ -303,12 +291,12 @@ impl fmt::Debug for HaicryptContext {
 
 impl Drop for HaicryptContext {
     fn drop(&mut self) {
-        scrub_bytes(&mut self.salt);
+        self.salt.zeroize();
         if let Some(ref mut k) = self.even_sek {
-            scrub_bytes(k);
+            k.zeroize();
         }
         if let Some(ref mut k) = self.odd_sek {
-            scrub_bytes(k);
+            k.zeroize();
         }
     }
 }
@@ -365,9 +353,10 @@ impl HaicryptContext {
             _ => None,
         }
         .ok_or(SrtProtoError::Crypto("missing SEK for key slot"))?;
-        let mut kek = derive_kek(passphrase, &self.salt, self.key_len);
-        let wrapped = aes_kw_wrap(&kek, sek);
-        scrub_bytes(&mut kek);
+        let wrapped = {
+            let kek = Zeroizing::new(derive_kek(passphrase, &self.salt, self.key_len));
+            aes_kw_wrap(&kek, sek)
+        };
         let wrapped = wrapped?;
         Ok(KmMessage {
             sign: KM_SIGNATURE,
@@ -390,36 +379,37 @@ impl HaicryptContext {
                 "AES-192-GCM is not supported by aes-gcm",
             ));
         }
-        let mut kek = derive_kek(passphrase, &km.salt.0, km.key_len);
-        let unwrapped = aes_kw_unwrap(&kek, &km.wrapped_keys.0);
-        scrub_bytes(&mut kek);
+        let unwrapped = {
+            let kek = Zeroizing::new(derive_kek(passphrase, &km.salt.0, km.key_len));
+            aes_kw_unwrap(&kek, &km.wrapped_keys.0)
+        };
         let mut raw = unwrapped?;
         let kl = km.key_len.as_bytes();
         let (even_sek, odd_sek, active_key) = match km.key_spec {
             KeySpec::Even => {
                 if raw.len() != kl {
-                    scrub_bytes(&mut raw);
+                    raw.zeroize();
                     return Err(SrtProtoError::Crypto("unexpected even SEK length"));
                 }
                 (Some(raw), None, KeySpec::Even)
             }
             KeySpec::Odd => {
                 if raw.len() != kl {
-                    scrub_bytes(&mut raw);
+                    raw.zeroize();
                     return Err(SrtProtoError::Crypto("unexpected odd SEK length"));
                 }
                 (None, Some(raw), KeySpec::Odd)
             }
             KeySpec::InvalidOrBoth => {
                 if raw.len() != kl * 2 {
-                    scrub_bytes(&mut raw);
+                    raw.zeroize();
                     return Err(SrtProtoError::Crypto("unexpected dual SEK length"));
                 }
                 let odd = raw.split_off(kl);
                 (Some(raw), Some(odd), KeySpec::Even)
             }
             KeySpec::Unencrypted => {
-                scrub_bytes(&mut raw);
+                raw.zeroize();
                 return Err(SrtProtoError::Crypto("KM key_spec cannot be unencrypted"));
             }
         };
@@ -450,19 +440,20 @@ impl HaicryptContext {
         if km.salt.0 != self.salt {
             return Err(SrtProtoError::Crypto("KM refresh salt mismatch"));
         }
-        let mut kek = derive_kek(passphrase, &km.salt.0, km.key_len);
-        let unwrapped = aes_kw_unwrap(&kek, &km.wrapped_keys.0);
-        scrub_bytes(&mut kek);
+        let unwrapped = {
+            let kek = Zeroizing::new(derive_kek(passphrase, &km.salt.0, km.key_len));
+            aes_kw_unwrap(&kek, &km.wrapped_keys.0)
+        };
         let mut raw = unwrapped?;
         let kl = km.key_len.as_bytes();
         match km.key_spec {
             KeySpec::Even => {
                 if raw.len() != kl {
-                    scrub_bytes(&mut raw);
+                    raw.zeroize();
                     return Err(SrtProtoError::Crypto("unexpected even SEK length"));
                 }
                 if let Some(mut old) = self.even_sek.replace(raw) {
-                    scrub_bytes(&mut old);
+                    old.zeroize();
                 }
                 if self.pending_key == Some(KeySpec::Even) {
                     self.pending_key = None;
@@ -471,11 +462,11 @@ impl HaicryptContext {
             }
             KeySpec::Odd => {
                 if raw.len() != kl {
-                    scrub_bytes(&mut raw);
+                    raw.zeroize();
                     return Err(SrtProtoError::Crypto("unexpected odd SEK length"));
                 }
                 if let Some(mut old) = self.odd_sek.replace(raw) {
-                    scrub_bytes(&mut old);
+                    old.zeroize();
                 }
                 if self.pending_key == Some(KeySpec::Odd) {
                     self.pending_key = None;
@@ -484,21 +475,21 @@ impl HaicryptContext {
             }
             KeySpec::InvalidOrBoth => {
                 if raw.len() != kl * 2 {
-                    scrub_bytes(&mut raw);
+                    raw.zeroize();
                     return Err(SrtProtoError::Crypto("unexpected dual SEK length"));
                 }
                 let odd = raw.split_off(kl);
                 if let Some(mut old) = self.even_sek.replace(raw) {
-                    scrub_bytes(&mut old);
+                    old.zeroize();
                 }
                 if let Some(mut old) = self.odd_sek.replace(odd) {
-                    scrub_bytes(&mut old);
+                    old.zeroize();
                 }
                 self.pending_key = None;
                 Ok(())
             }
             KeySpec::Unencrypted => {
-                scrub_bytes(&mut raw);
+                raw.zeroize();
                 Err(SrtProtoError::Crypto("KM key_spec cannot be unencrypted"))
             }
         }
@@ -522,18 +513,18 @@ impl HaicryptContext {
         let next = match self.active_key {
             KeySpec::Even => {
                 if let Some(mut old) = self.odd_sek.replace(sek) {
-                    scrub_bytes(&mut old);
+                    old.zeroize();
                 }
                 KeySpec::Odd
             }
             KeySpec::Odd => {
                 if let Some(mut old) = self.even_sek.replace(sek) {
-                    scrub_bytes(&mut old);
+                    old.zeroize();
                 }
                 KeySpec::Even
             }
             _ => {
-                scrub_bytes(&mut sek);
+                sek.zeroize();
                 return Err(SrtProtoError::Crypto("invalid active key slot"));
             }
         };
@@ -565,7 +556,7 @@ impl HaicryptContext {
             _ => None,
         };
         if let Some(mut old) = slot {
-            scrub_bytes(&mut old);
+            old.zeroize();
         }
     }
 

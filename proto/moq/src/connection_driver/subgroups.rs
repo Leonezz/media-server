@@ -8,9 +8,9 @@ use std::{
     },
 };
 
+use bytes::Bytes;
 use moq_formats::transport::error_codes::StreamResetErrorCode;
 use quinn_proto::{Side, StreamId};
-use tokio_util::bytes::Bytes;
 
 use crate::moqt_engine::OutboundSubgroupKey;
 

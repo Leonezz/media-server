@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{
@@ -9,7 +10,6 @@ use codec_common::{
 use codec_vp8::vpcc::VpCodecConfigurationRecord;
 use flv_formats::tag::{FLVTag, flv_tag_header::FLVTagType};
 use media_core::{MediaFrame, StreamMetadata};
-use tokio_util::bytes::Bytes;
 use wire_codec::{WireDecode, WireEncode};
 use yams_diagnostics::Diagnostic;
 

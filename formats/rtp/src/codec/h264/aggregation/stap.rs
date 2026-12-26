@@ -1,5 +1,5 @@
+use bytes::Buf;
 use codec_h264::nalu::NalUnit;
-use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
     WireSchema,

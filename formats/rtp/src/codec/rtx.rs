@@ -2,7 +2,7 @@
 
 use std::{fmt, str::FromStr};
 
-use tokio_util::bytes::BytesMut;
+use bytes::BytesMut;
 use wire_codec::{
     ByteReader, ByteWriter, StructSchema, TextCursor, TextFieldError, TextInspect, WireSchema,
 };
@@ -164,7 +164,7 @@ pub fn unwrap_rtx_packet(
 mod tests {
     use super::*;
     use crate::header::RtpHeaderBuilder;
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
 
     #[test]
     fn test_rtx_fmtp_parse_and_display() {

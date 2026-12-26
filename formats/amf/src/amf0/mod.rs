@@ -2,7 +2,7 @@
 
 use core::time;
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{ByteReader, WireDecodeWith, WireSchema};
 
 pub use self::reader::Amf0DecodeContext;

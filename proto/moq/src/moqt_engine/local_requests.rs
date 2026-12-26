@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
+use bytes::{Bytes, BytesMut};
 use quinn_proto::StreamId;
-use tokio_util::bytes::{Bytes, BytesMut};
 
 use moq_formats::{
     primitives::{

@@ -66,7 +66,9 @@ repository = "https://github.com/leonezz/media-server"
 [workspace.dependencies]
 bytes = "1"
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
-tokio-util = { version = "0.7.20", features = ["full"] }
+tokio-util = { version = "0.7.20", default-features = false }
+either = "1"
+zeroize = "1.9"
 tracing = { version = "0.1.44", features = ["log"] }
 async-trait = "0.1"
 opentelemetry-http = { version = "0.33", default-features = false, features = ["reqwest-blocking"] }
@@ -213,6 +215,7 @@ matroska-formats = { path = "formats/matroska" }
 ogg-formats = { path = "formats/ogg" }
 moq-formats = { path = "formats/moq" }
 mp4-formats = { path = "formats/mp4" }
+mpeg2-formats = { path = "formats/mpeg2" }
 mpegps-formats = { path = "formats/mpegps" }
 mpegts-formats = { path = "formats/mpegts" }
 onvif-formats = { path = "formats/onvif" }

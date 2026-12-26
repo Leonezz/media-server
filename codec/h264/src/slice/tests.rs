@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     BitEncode, BitHit, BitPos, BitWrite, MsbBitWriter, NodeStatus, WireDecode, WireEncode,
     WireInspect, WireInspectWith,

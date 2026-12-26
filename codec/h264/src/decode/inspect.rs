@@ -7,7 +7,7 @@
 
 use std::{borrow::Cow, fmt};
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     ArithmeticTrace, BitCoding, BitCursor, BitRead, ByteCursor, ComputedSpec, FieldSpec,
     InspectLabel, InspectOptions, InspectReport, RbspBitCursor, ScopeSpec, ScopeTarget,

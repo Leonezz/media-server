@@ -1,7 +1,7 @@
 //! @see: RFC 6184 5.7.2. Multi-Time Aggregation Packets (MTAPs)
 
+use bytes::Buf;
 use codec_h264::nalu::NalUnit;
-use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
     WireSchema,
@@ -261,7 +261,7 @@ impl WireEncode for Mtap24Format {
 mod tests {
     use super::*;
     use crate::codec::h264::{RtpH264NalUnit, aggregation::AggregatedPayload};
-    use tokio_util::bytes::{Bytes, BytesMut};
+    use bytes::{Bytes, BytesMut};
     use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue, WireCodecError};
 
     // RFC 6184 §5.7.2, Figures 12 and 13. Each size starts at the NAL header,

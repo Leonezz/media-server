@@ -1,7 +1,7 @@
 //! RFC 9204 QPACK zero-dynamic-table (`MAX_TABLE_CAPACITY = 0`) encoder/decoder
 //! with RFC 7541 Appendix B canonical Huffman decoding for HTTP/3 Extended CONNECT.
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{ByteReader, ByteWriter};
 
 use crate::errors::{MoqFormatError, MoqFormatResult};

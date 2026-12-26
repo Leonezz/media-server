@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::{Bytes, BytesMut};
 use moq_adapter::egress::MoqStandardTrackKind;
 use moq_formats::{
     errors::MoqFormatError,
@@ -23,7 +24,6 @@ use moq_formats::{
     },
 };
 use quinn_proto::StreamId;
-use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::WireEncode;
 
 use crate::errors::MoqProtoError;

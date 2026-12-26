@@ -2,7 +2,7 @@ pub mod header_names;
 pub mod transport;
 use std::{fmt, str::FromStr};
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use transport::TransportHeader;
 use wire_codec::{ByteReader, WireDecode};
 

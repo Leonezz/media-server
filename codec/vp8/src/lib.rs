@@ -15,7 +15,7 @@ pub mod vpcc;
 
 #[cfg(test)]
 mod tests {
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
     use wire_codec::{
         WireDecode, WireEncode,
         cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},

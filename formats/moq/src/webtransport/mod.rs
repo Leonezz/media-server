@@ -2,10 +2,7 @@
 
 pub mod qpack;
 
-use tokio_util::{
-    bytes::{Buf, Bytes, BytesMut},
-    codec::Decoder,
-};
+use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, FramedWireCodec, StructSchema, WireDecode, WireEncode,
     WireFrame, WireInspect, WireSchema,
@@ -167,7 +164,7 @@ impl H3Frame {
 
     #[inline]
     pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
-        FramedWireCodec::<Self>::new().decode(buf)
+        FramedWireCodec::<Self>::new().decode_frame(buf)
     }
 }
 

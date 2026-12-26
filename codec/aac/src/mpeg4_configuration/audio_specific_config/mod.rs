@@ -1,8 +1,8 @@
 //! @see: Information technology - Coding of audio-visual objects Part 3: Audio
 
 use audio_object_type::AudioObjectType;
+use bytes::{Buf, Bytes};
 use sampling_frequency_index::SamplingFrequencyIndex;
-use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
     BitDecode, BitEncode, ByteCursor, ByteReader, ByteWriter, InspectValues, MsbBitReader,
     MsbBitWriter, RefRole, StructSchema, ValueInfo, ValueKey, ValueStatus, ValueTable, WireDecode,

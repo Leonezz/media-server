@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 use stun_formats::{
     header::{STUN_MAGIC_COOKIE, TransactionId},

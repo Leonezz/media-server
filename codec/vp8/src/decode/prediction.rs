@@ -531,7 +531,7 @@ impl Position {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
 
     #[test]
     fn motion_component_bounds_precede_edge_clipping_and_column_decoding() {

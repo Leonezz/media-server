@@ -3,13 +3,16 @@
 
 use std::fmt;
 
-use tokio_util::{
-    bytes::{Buf, BytesMut},
-    codec::{Decoder, Encoder},
-};
+use bytes::Buf;
+#[cfg(any(test, feature = "framed"))]
+use bytes::BytesMut;
+#[cfg(feature = "framed")]
+use tokio_util::codec::{Decoder, Encoder};
+#[cfg(any(test, feature = "framed"))]
+use wire_codec::FramedWireCodec;
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, FramedWireCodec, StructSchema, WireDecode, WireEncode,
-    WireFrame, WireInspect, WireSchema,
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireFrame,
+    WireInspect, WireSchema,
 };
 
 use crate::{
@@ -147,7 +150,7 @@ impl Message {
             raw[fp_offset + 6],
             raw[fp_offset + 7],
         ]);
-        let computed = utils::crypto::crc::crc32(&raw[..fp_offset]) ^ FINGERPRINT_XOR_MASK;
+        let computed = wire_codec::crc::crc32_ieee(&raw[..fp_offset]) ^ FINGERPRINT_XOR_MASK;
         computed == expected
     }
 
@@ -267,10 +270,12 @@ impl WireFrame for Message {
     }
 }
 
+#[cfg(feature = "framed")]
 /// Stream framing codec for STUN over TCP/TLS, delegating directly to [`FramedWireCodec<Message>`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MessageFramed;
 
+#[cfg(feature = "framed")]
 impl Encoder<Message> for MessageFramed {
     type Error = StunMessageError;
 
@@ -279,6 +284,7 @@ impl Encoder<Message> for MessageFramed {
     }
 }
 
+#[cfg(feature = "framed")]
 impl Decoder for MessageFramed {
     type Error = StunMessageError;
     type Item = Message;
@@ -336,10 +342,10 @@ mod tests {
         let mut prefix = raw[..mi].to_vec();
         prefix[2..4].copy_from_slice(&((mi + 24 - MessageHeader::LEN) as u16).to_be_bytes());
         raw[mi + 4..mi + 24].copy_from_slice(&utils::crypto::hmac::sha1_hmac(b"key", &prefix));
-        let crc = utils::crypto::crc::crc32(&raw[..mi + 24]) ^ FINGERPRINT_XOR_MASK;
+        let crc = wire_codec::crc::crc32_ieee(&raw[..mi + 24]) ^ FINGERPRINT_XOR_MASK;
         raw[mi + 28..].copy_from_slice(&crc.to_be_bytes());
-        let decoded = MessageFramed
-            .decode(&mut BytesMut::from(&raw[..]))
+        let decoded = FramedWireCodec::<Message>::new()
+            .decode_frame(&mut BytesMut::from(&raw[..]))
             .unwrap()
             .unwrap();
         assert_eq!(decoded.encode().unwrap(), raw);

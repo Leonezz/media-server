@@ -2,6 +2,7 @@
 
 use std::{fmt, net::SocketAddr};
 
+use bytes::BytesMut;
 use iana_formats::{
     address_family::{AddressFamily, AddressFamilyStatic, IPv4, IPv6},
     protocol_numbers::Protocol,
@@ -11,7 +12,6 @@ use stun_formats::{
     errors::{StunMessageError, StunMessageResult},
     header::TransactionId,
 };
-use tokio_util::bytes::BytesMut;
 use wire_codec::{ByteReader, ByteWriter};
 
 pub const ATTR_CHANNEL_NUMBER: u16 = 0x000C;

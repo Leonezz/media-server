@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use tokio_util::either::Either;
+use either::Either;
 
 use super::{
     ChunkMessageResult, RtmpChunkMessageBody, RtmpMessageType, RtmpUserMessageBody, Writer, csid,

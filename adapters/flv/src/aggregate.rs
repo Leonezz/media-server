@@ -1,10 +1,10 @@
 //! The FLV sub-tags in one RTMP Aggregate share a timestamp origin.
 
+use bytes::Bytes;
 use flv_formats::{
     errors::FLVResult,
     tag::flv_tag_header::{FLVTagHeader, FLVTagType},
 };
-use tokio_util::bytes::Bytes;
 use wire_codec::{ByteReader, WireDecode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
@@ -103,7 +103,7 @@ fn read_tag(reader: &mut ByteReader) -> FLVResult<(FLVTagHeader, Bytes)> {
 
 #[cfg(test)]
 mod tests {
-    use tokio_util::bytes::BytesMut;
+    use bytes::BytesMut;
     use wire_codec::{ByteWriter, WireEncode};
 
     use super::*;

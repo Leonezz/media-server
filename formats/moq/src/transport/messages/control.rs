@@ -1,10 +1,7 @@
 //! Session-level control stream messages.
 use std::time::Duration;
 
-use tokio_util::{
-    bytes::{Buf, Bytes, BytesMut},
-    codec::Decoder,
-};
+use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, FramedWireCodec, StructSchema, WireDecode, WireEncode,
     WireFrame, WireInspect,
@@ -75,7 +72,7 @@ impl GoawayMessage {
 impl ControlStreamMessage {
     #[inline]
     pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
-        FramedWireCodec::<Self>::new().decode(buf)
+        FramedWireCodec::<Self>::new().decode_frame(buf)
     }
 
     fn decode_payload<C: ByteCursor>(msg_type: u64, payload: &mut C) -> MoqFormatResult<Self> {

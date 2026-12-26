@@ -1,5 +1,5 @@
+use bytes::{Bytes, BytesMut};
 use quinn_proto::StreamId;
-use tokio_util::bytes::{Bytes, BytesMut};
 
 use crate::errors::{MoqProtoError, MoqProtoResult};
 use moq_adapter::egress::{MoqStandardTrackKind, PackagedMoqObject};

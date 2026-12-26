@@ -2,7 +2,7 @@
 
 use std::{fmt, str::FromStr};
 
-use tokio_util::bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, DelimitedFields, StructSchema, TextCursor,
     TextInspect, WireDecode, WireEncode, WireInspect, WireSchema,

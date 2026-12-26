@@ -1,6 +1,7 @@
 use std::str::FromStr;
 
 use base64::Engine;
+use bytes::Bytes;
 use codec_h264::{
     nalu::NalUnit,
     nalu_type::NALUType,
@@ -8,7 +9,6 @@ use codec_h264::{
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
 use itertools::Itertools;
-use tokio_util::bytes::Bytes;
 use wire_codec::{
     DelimitedFields, FieldSpec, InspectLabel, StructSchema, TextCursor, TextInspect, WireDecode,
     WireInspect,

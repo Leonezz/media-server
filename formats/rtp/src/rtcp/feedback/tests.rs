@@ -251,7 +251,7 @@ fn test_twcc_feedback_roundtrip_all_chunk_types_and_padding() {
 #[test]
 fn oversized_feedback_counts_and_invalid_time_leave_output_untouched() {
     use crate::rtcp::compound_packet::RtcpCompoundPacket;
-    use tokio_util::bytes::BytesMut;
+    use bytes::BytesMut;
 
     let mut twcc = RtcpTwccPacket::new(1, 2, 3, 4, 5, Vec::new());
     twcc.statuses = vec![TwccPacketStatus::NotReceived; usize::from(u16::MAX) + 1];

@@ -1,6 +1,6 @@
 use std::{collections::HashMap, mem::size_of_val};
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecodeWith, WireEncode, WireInspect,
     WireInspectWith, WireSchema,

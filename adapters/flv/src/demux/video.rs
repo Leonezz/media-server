@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use codec_av1::av1c::Av1CodecConfigurationRecord;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
@@ -13,7 +14,6 @@ use flv_formats::tag::{
 };
 use media_core::MediaFrame;
 use smallvec::SmallVec;
-use tokio_util::bytes::Bytes;
 use wire_codec::{NaluPackaging, WireDecode};
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};

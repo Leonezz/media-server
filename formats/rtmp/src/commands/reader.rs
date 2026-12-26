@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use amf_formats::{Value, Version};
+use bytes::Buf;
+use either::Either;
 use num::ToPrimitive;
-use tokio_util::{bytes::Buf, either::Either};
 use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith};
 use yams_diagnostics::SourceLocation;
 
@@ -101,8 +102,8 @@ fn optional_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::BytesMut;
     use std::collections::HashMap;
-    use tokio_util::bytes::BytesMut;
     use wire_codec::ByteWriter;
 
     #[test]
@@ -154,7 +155,7 @@ mod tests {
 
     #[test]
     fn vendor_status_survives_inspection_and_reencoding_without_becoming_a_public_code() {
-        use tokio_util::bytes::Bytes;
+        use bytes::Bytes;
         use wire_codec::{BitHit, BitPos, SyntaxValue, WireEncodeWith};
 
         // AMF0 onStatus, transaction 0, null, then {level, code}.
@@ -197,7 +198,7 @@ mod tests {
 
     #[test]
     fn unrecognized_level_is_invalid_in_both_decoders() {
-        use tokio_util::bytes::Bytes;
+        use bytes::Bytes;
 
         let input = Bytes::from_static(
             b"\x02\0\x08onStatus\0\0\0\0\0\0\0\0\0\x05\x03\
@@ -228,7 +229,7 @@ mod tests {
 
     #[test]
     fn transaction_just_below_one_is_not_a_connect_reply() {
-        use tokio_util::bytes::Bytes;
+        use bytes::Bytes;
         use wire_codec::{BitHit, BitPos, SyntaxValue};
 
         // AMF0 _error, the f64 immediately below 1, and an empty command object.

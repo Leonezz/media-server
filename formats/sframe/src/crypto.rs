@@ -12,6 +12,7 @@ use hmac::{Hmac, Mac};
 use ring::hkdf;
 use sha2::Sha256;
 use wire_codec::{ByteWriter, WireDecode, WireEncode};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     errors::{SFrameError, SFrameResult},
@@ -65,13 +66,6 @@ fn xor_nonce(salt: &[u8; 12], counter: u64) -> [u8; 12] {
     nonce
 }
 
-fn scrub_bytes(buf: &mut [u8]) {
-    for b in buf {
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
 /// Zero-on-drop RFC 9605 encryption/decryption context for a single `(cipher_suite, key_id)`.
 pub struct SFrameKeyContext {
     suite: SFrameCipherSuite,
@@ -96,11 +90,9 @@ impl std::fmt::Debug for SFrameKeyContext {
 
 impl Drop for SFrameKeyContext {
     fn drop(&mut self) {
-        scrub_bytes(&mut self.enc_key);
-        scrub_bytes(&mut self.salt);
-        if let Some(auth) = &mut self.auth_key {
-            scrub_bytes(auth);
-        }
+        self.enc_key.zeroize();
+        self.salt.zeroize();
+        self.auth_key.zeroize();
     }
 }
 
@@ -125,30 +117,28 @@ impl SFrameKeyContext {
         } else {
             suite.key_len()
         };
-        let mut sframe_key = vec![0u8; derived_key_len];
+        let mut sframe_key = Zeroizing::new(vec![0u8; derived_key_len]);
         hkdf_expand(
             &sframe_secret,
             &sframe_label(b"SFrame 1.0 Secret key ", key_id, suite),
             &mut sframe_key,
         )?;
+        let mut salt = Zeroizing::new([0u8; 12]);
+        hkdf_expand(
+            &sframe_secret,
+            &sframe_label(b"SFrame 1.0 Secret salt ", key_id, suite),
+            &mut salt[..],
+        )?;
         let enc_key = sframe_key[..suite.key_len()].to_vec();
         let auth_key = suite
             .is_ctr_hmac()
             .then(|| sframe_key[suite.key_len()..].to_vec());
-        scrub_bytes(&mut sframe_key);
-
-        let mut salt = [0u8; 12];
-        hkdf_expand(
-            &sframe_secret,
-            &sframe_label(b"SFrame 1.0 Secret salt ", key_id, suite),
-            &mut salt,
-        )?;
 
         Ok(Self {
             suite,
             key_id,
             enc_key,
-            salt,
+            salt: *salt,
             auth_key,
             next_counter: 0,
             highest_seen: None,

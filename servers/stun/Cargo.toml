@@ -20,7 +20,7 @@ serde = { workspace = true, features = ["derive"] }
 uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 
 dimpl = { workspace = true }
-stun-formats = { workspace = true }
+stun-formats = { workspace = true, features = ["framed"] }
 stun-proto = { workspace = true }
 server-utils = { workspace = true, features = ["tcp-server", "tls-server"] }
 utils = { workspace = true }
