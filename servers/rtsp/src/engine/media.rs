@@ -26,12 +26,22 @@ use crate::{
     obs::{RtspTrackObs, RtspUdpDropReason},
 };
 
+enum PendingPayload {
+    Sample {
+        ingested_at: Option<Instant>,
+        video: Option<CodedVideoTiming>,
+        failed: Arc<std::sync::atomic::AtomicBool>,
+    },
+    Dtmf {
+        dtmf: stream_center::metadata::DtmfEventInfo,
+        timestamp_nano: u64,
+    },
+}
+
 // A receipt spans every packet in the sample, including earlier turns.
 pub(super) struct PendingSample {
     index: usize,
-    ingested_at: Option<Instant>,
-    video: Option<CodedVideoTiming>,
-    failed: Arc<std::sync::atomic::AtomicBool>,
+    payload: PendingPayload,
 }
 
 const DEFAULT_RTSP_RTP_MTU: usize = 1400;
@@ -96,6 +106,7 @@ pub(super) struct RtspTrackState {
     control_uri: String,
     pub(super) media_type: SDPMediaType,
     pub(super) interleaved: Option<(u8, u8)>,
+    pub(super) shared_multicast: bool,
     pub(super) rtp_engine: RtpTrackEngine,
     pub(super) srtp: Option<SrtpContextPair>,
     drops: rtp_session::errors::PacketDrops,
@@ -118,6 +129,41 @@ impl RtspTrackState {
         local_ssrc: u32,
         initial_rtcp_jitter: f64,
     ) -> RtspServerResult<Self> {
+        Self::new_inner(
+            plan,
+            server_transport,
+            anchor,
+            local_ssrc,
+            initial_rtcp_jitter,
+            false,
+        )
+    }
+
+    pub(super) fn new_multicast(
+        plan: &RtspSetupPlan<'_>,
+        server_transport: &TransportHeader,
+        anchor: ClockAnchor,
+        local_ssrc: u32,
+        initial_rtcp_jitter: f64,
+    ) -> RtspServerResult<Self> {
+        Self::new_inner(
+            plan,
+            server_transport,
+            anchor,
+            local_ssrc,
+            initial_rtcp_jitter,
+            true,
+        )
+    }
+
+    fn new_inner(
+        plan: &RtspSetupPlan<'_>,
+        server_transport: &TransportHeader,
+        anchor: ClockAnchor,
+        local_ssrc: u32,
+        initial_rtcp_jitter: f64,
+        shared_multicast: bool,
+    ) -> RtspServerResult<Self> {
         let now = anchor.mono;
         let fmtp = &plan.fmtp;
         let (srtp, mtu) = match plan.srtp {
@@ -133,20 +179,31 @@ impl RtspTrackState {
             None => (None, DEFAULT_RTSP_RTP_MTU),
         };
         let pipeline = if plan.is_record {
-            TrackCodecPipeline::Record(Box::new(RtpIngestTrackEngine::from_sdp(
+            let mut ingest = RtpIngestTrackEngine::from_sdp(
                 plan.media_sdp.media_line.media_type.clone(),
                 &plan.rtpmap,
                 fmtp.as_ref(),
                 DEFAULT_INGEST_REORDER_CAP,
                 DEFAULT_INGEST_MAX_GAP_WAIT,
-            )?))
+            )?;
+            if let Some((te_pt, te_rate)) =
+                rtp_adapter::sdp::RtpTrackSpec::find_telephone_event(&plan.media_sdp)
+                && te_pt != plan.rtpmap.payload_type
+            {
+                ingest = ingest.with_telephone_event_pt(te_pt, te_rate);
+            }
+            TrackCodecPipeline::Record(Box::new(ingest))
         } else {
-            TrackCodecPipeline::Play(RtpEgressTrackEngine::from_sdp(
-                local_ssrc,
-                &plan.rtpmap,
-                fmtp.as_ref(),
-                mtu,
-            )?)
+            let mut egress =
+                RtpEgressTrackEngine::from_sdp(local_ssrc, &plan.rtpmap, fmtp.as_ref(), mtu)?;
+            if matches!(plan.media_sdp.media_line.media_type, SDPMediaType::Audio)
+                && let Some((te_pt, te_rate, te_fmtp)) =
+                    rtp_adapter::sdp::RtpTrackSpec::find_telephone_event_with_fmtp(&plan.media_sdp)
+                && te_pt != plan.rtpmap.payload_type
+            {
+                egress = egress.with_telephone_event_fmtp(te_pt, te_rate, te_fmtp)?;
+            }
+            TrackCodecPipeline::Play(egress)
         };
 
         let clock_rate = match &pipeline {
@@ -192,6 +249,7 @@ impl RtspTrackState {
             } else {
                 None
             },
+            shared_multicast,
             rtp_engine,
             srtp,
             drops: Default::default(),
@@ -260,7 +318,7 @@ impl RtspServerEngine {
         };
 
         for track in &self.tracks {
-            if !track.report_pending {
+            if !track.shared_multicast && !track.report_pending {
                 consider(track.rtp_engine.poll_timeout());
             }
             if let TrackCodecPipeline::Record(ref ingest) = track.pipeline
@@ -287,18 +345,20 @@ impl RtspServerEngine {
         let mut flushed_frames = Vec::new();
 
         for idx in 0..self.tracks.len() {
-            if !self.tracks[idx].report_pending && self.tracks[idx].pli_pending {
-                self.queue_pli(idx, now, rtcp_jitter_factor)?;
-            } else if !self.tracks[idx].report_pending
-                && now >= self.tracks[idx].rtp_engine.poll_timeout()
-            {
-                self.enqueue_report(idx, now, rtcp_jitter_factor, Vec::new())?;
+            if !self.tracks[idx].shared_multicast {
+                if !self.tracks[idx].report_pending && self.tracks[idx].pli_pending {
+                    self.queue_pli(idx, now, rtcp_jitter_factor)?;
+                } else if !self.tracks[idx].report_pending
+                    && now >= self.tracks[idx].rtp_engine.poll_timeout()
+                {
+                    self.enqueue_report(idx, now, rtcp_jitter_factor, Vec::new())?;
+                }
             }
 
             let (inband_updated, mut frames) = match self.tracks[idx].pipeline {
                 TrackCodecPipeline::Record(ref mut ingest) => {
                     let out = ingest.poll_watchdog(now)?;
-                    (out.inband_config_updated, out.into_media_frames())
+                    (out.inband_config_updated, ingest_output_frames(out))
                 }
                 TrackCodecPipeline::Play(_) => (false, Vec::new()),
             };
@@ -328,7 +388,7 @@ impl RtspServerEngine {
                     if out.inband_config_updated {
                         track.track_obs.on_inband_config_updated();
                     }
-                    frames.extend(out.into_media_frames());
+                    frames.extend(ingest_output_frames(out));
                 }
             }
         }
@@ -403,6 +463,32 @@ impl RtspServerEngine {
         }
 
         self.reserve_output(frame.retained_bytes(), false)?;
+        if let MediaFrame::Metadata {
+            timestamp_nano,
+            metadata,
+        } = &frame
+            && let Some(dtmf) = metadata.dtmf
+        {
+            for idx in 0..self.tracks.len() {
+                if self.tracks[idx].is_record()
+                    || !matches!(self.tracks[idx].media_type, SDPMediaType::Audio)
+                {
+                    continue;
+                }
+                if let TrackCodecPipeline::Play(egress) = &self.tracks[idx].pipeline
+                    && egress.dtmf_packet_count(dtmf)?.is_some()
+                {
+                    self.pending_samples.push_back(PendingSample {
+                        index: idx,
+                        payload: PendingPayload::Dtmf {
+                            dtmf,
+                            timestamp_nano: *timestamp_nano,
+                        },
+                    });
+                }
+            }
+            return self.resume_egress(now);
+        }
         let is_video = frame.is_video();
         let is_audio = frame.is_audio();
         let ingested_at = frame.ingested_at();
@@ -434,9 +520,11 @@ impl RtspServerEngine {
                 if egress.has_pending() {
                     self.pending_samples.push_back(PendingSample {
                         index: idx,
-                        ingested_at,
-                        video,
-                        failed: Arc::default(),
+                        payload: PendingPayload::Sample {
+                            ingested_at,
+                            video,
+                            failed: Arc::default(),
+                        },
                     });
                 }
             }
@@ -449,7 +537,24 @@ impl RtspServerEngine {
     }
 
     pub(crate) fn can_resume_egress(&self) -> bool {
-        self.has_pending_sample() && self.can_buffer_batch()
+        let Some(front) = self.pending_samples.front() else {
+            return false;
+        };
+        match front.payload {
+            PendingPayload::Sample { .. } => self.can_buffer_batch(),
+            PendingPayload::Dtmf { dtmf, .. } => {
+                let TrackCodecPipeline::Play(egress) = &self.tracks[front.index].pipeline else {
+                    return false;
+                };
+                match egress.dtmf_packet_count(dtmf) {
+                    Ok(Some(count)) => {
+                        // Each RFC 4733 packet is 16 bytes RTP + 4 bytes interleaved framing.
+                        self.can_buffer_rtp_packets(count, count.saturating_mul(20))
+                    }
+                    Ok(None) | Err(_) => true,
+                }
+            }
+        }
     }
 
     pub fn resume_egress(&mut self, now: Instant) -> RtspServerResult<()> {
@@ -459,25 +564,87 @@ impl RtspServerEngine {
         let Some(sample) = self.pending_samples.pop_front() else {
             return Ok(());
         };
-        let TrackCodecPipeline::Play(egress) = &mut self.tracks[sample.index].pipeline else {
-            unreachable!("playing track owns the pending sample");
-        };
-        let packets = egress.take_transport_batch()?;
-        let more = egress.has_pending();
-        let count = packets.len();
-        for (i, pkt) in packets.into_iter().enumerate() {
-            let raw = pkt.encode_to_bytes()?;
-            let completion = Completion::Rtp {
-                packet: pkt,
-                frame_end: (!more && i + 1 == count).then_some((sample.ingested_at, sample.video)),
-                failed: sample.failed.clone(),
-            };
-            self.enqueue_track_packet(sample.index, now, raw, completion)?;
+        match sample.payload {
+            PendingPayload::Dtmf {
+                dtmf,
+                timestamp_nano,
+            } => {
+                let count = match &self.tracks[sample.index].pipeline {
+                    TrackCodecPipeline::Play(egress) => egress.dtmf_packet_count(dtmf)?,
+                    TrackCodecPipeline::Record(_) => None,
+                };
+                let Some(count) = count else {
+                    return Ok(());
+                };
+                if !self.can_buffer_rtp_packets(count, count.saturating_mul(20)) {
+                    // Preserve strict sequence ordering and avoid mutating next_sequence
+                    // until the entire DTMF burst fits in the bounded output queue.
+                    self.pending_samples.push_front(PendingSample {
+                        index: sample.index,
+                        payload: PendingPayload::Dtmf {
+                            dtmf,
+                            timestamp_nano,
+                        },
+                    });
+                    return Ok(());
+                }
+                let packets = match &mut self.tracks[sample.index].pipeline {
+                    TrackCodecPipeline::Play(egress) => {
+                        egress.packetize_dtmf(dtmf, timestamp_nano)?
+                    }
+                    TrackCodecPipeline::Record(_) => None,
+                };
+                if let Some(packets) = packets {
+                    for pkt in packets {
+                        let raw = pkt.encode_to_bytes()?;
+                        self.enqueue_track_packet(
+                            sample.index,
+                            now,
+                            raw,
+                            Completion::Rtp {
+                                packet: pkt,
+                                frame_end: None,
+                                failed: Arc::default(),
+                            },
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            PendingPayload::Sample {
+                ingested_at,
+                video,
+                failed,
+            } => {
+                let TrackCodecPipeline::Play(egress) = &mut self.tracks[sample.index].pipeline
+                else {
+                    unreachable!("playing track owns the pending sample");
+                };
+                let packets = egress.take_transport_batch()?;
+                let more = egress.has_pending();
+                let count = packets.len();
+                for (i, pkt) in packets.into_iter().enumerate() {
+                    let raw = pkt.encode_to_bytes()?;
+                    let completion = Completion::Rtp {
+                        packet: pkt,
+                        frame_end: (!more && i + 1 == count).then_some((ingested_at, video)),
+                        failed: failed.clone(),
+                    };
+                    self.enqueue_track_packet(sample.index, now, raw, completion)?;
+                }
+                if more {
+                    self.pending_samples.push_front(PendingSample {
+                        index: sample.index,
+                        payload: PendingPayload::Sample {
+                            ingested_at,
+                            video,
+                            failed,
+                        },
+                    });
+                }
+                Ok(())
+            }
         }
-        if more {
-            self.pending_samples.push_back(sample);
-        }
-        Ok(())
     }
 
     pub(super) fn handle_interleaved_packet(
@@ -600,15 +767,27 @@ impl RtspServerEngine {
             if out.inband_config_updated {
                 track.track_obs.on_inband_config_updated();
             }
-            if !out.frames.is_empty() {
+            let frames = ingest_output_frames(out);
+            if !frames.is_empty() {
                 self.events
-                    .push_back(RtspEngineEvent::IngressMediaFrames(out.into_media_frames()));
+                    .push_back(RtspEngineEvent::IngressMediaFrames(frames));
             }
         }
         track.sync_obs(now, false);
         self.peer_activity(now);
         Ok(())
     }
+}
+
+fn ingest_output_frames(out: rtp_adapter::engine::RtpIngestOutput) -> Vec<MediaFrame> {
+    let mut frames = Vec::with_capacity(out.frames.len() + out.dtmf_events.len());
+    frames.extend(out.frames.into_iter().map(|item| item.frame));
+    frames.extend(
+        out.dtmf_events
+            .into_iter()
+            .map(|ev| RtpIngestTrackEngine::dtmf_event_to_frame(ev.event, ev.timestamp_nano)),
+    );
+    frames
 }
 
 fn extract_bandwidth_kbps(media: &SDPMediaDescription) -> Option<u64> {

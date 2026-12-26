@@ -19,6 +19,8 @@ codec-h264 = { workspace = true }
 codec-hevc = { workspace = true }
 codec-aac = { workspace = true }
 codec-ac3 = { workspace = true }
+codec-g711 = { workspace = true }
+codec-g722 = { workspace = true }
 codec-mp3 = { workspace = true }
 codec-opus = { workspace = true }
 codec-vp8 = { workspace = true }

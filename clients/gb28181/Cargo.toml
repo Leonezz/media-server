@@ -1,0 +1,29 @@
+[package]
+name = "gb28181-client"
+description = "GB/T 28181 SIP device/camera client pushing H.264/HEVC + AAC/G.711 PS-RTP over UDP or RFC 4571 TCP"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+bytes = { workspace = true }
+media-core = { workspace = true }
+mpegps-adapter = { workspace = true }
+rtp-formats = { workspace = true }
+sip-formats = { workspace = true }
+sip-proto = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }

@@ -50,6 +50,8 @@ pub enum ProtocolKind {
     Whep,
     MoqRawQuic,
     MoqWebTransport,
+    Gb28181,
+    Onvif,
 }
 
 impl ProtocolKind {
@@ -67,6 +69,8 @@ impl ProtocolKind {
             Self::Rist => scheme == "rist",
             Self::MoqRawQuic => matches!(scheme, "moqt" | "moq" | "quic"),
             Self::MoqWebTransport => matches!(scheme, "https" | "wt"),
+            Self::Gb28181 => scheme == "sip",
+            Self::Onvif => matches!(scheme, "onvif" | "http" | "https"),
         }
     }
 
@@ -84,6 +88,8 @@ impl ProtocolKind {
             Self::Rist => "rist://",
             Self::MoqRawQuic => "moqt://, moq://, or quic://",
             Self::MoqWebTransport => "https:// or wt://",
+            Self::Gb28181 => "sip://",
+            Self::Onvif => "onvif://, http://, or https://",
         }
     }
 }
@@ -107,6 +113,8 @@ impl From<ProtocolChoice> for ProtocolKind {
             ProtocolChoice::Whep => Self::Whep,
             ProtocolChoice::MoqQuic => Self::MoqRawQuic,
             ProtocolChoice::MoqWt => Self::MoqWebTransport,
+            ProtocolChoice::Gb28181 => Self::Gb28181,
+            ProtocolChoice::Onvif => Self::Onvif,
         }
     }
 }
@@ -131,11 +139,12 @@ pub fn validate_protocol_direction(
             | ProtocolKind::RtpTs
             | ProtocolKind::Hls
             | ProtocolKind::Dash
-            | ProtocolKind::Whep,
+            | ProtocolKind::Whep
+            | ProtocolKind::Onvif,
         ) => Err(ClientError::InvalidArgument(format!(
             "protocol {kind:?} is playback/egress-only and cannot be used for push target"
         ))),
-        (Direction::Pull, ProtocolKind::Cmaf | ProtocolKind::Whip) => {
+        (Direction::Pull, ProtocolKind::Cmaf | ProtocolKind::Whip | ProtocolKind::Gb28181) => {
             Err(ClientError::InvalidArgument(format!(
                 "protocol {kind:?} is ingest-only and cannot be used as pull source"
             )))
@@ -176,6 +185,8 @@ fn resolve_kind(
         "rist" => ProtocolKind::Rist,
         "moqt" | "moq" | "quic" => ProtocolKind::MoqRawQuic,
         "wt" => ProtocolKind::MoqWebTransport,
+        "sip" => ProtocolKind::Gb28181,
+        "onvif" => ProtocolKind::Onvif,
         "ws" | "wss" => {
             let path = url.path();
             if path.contains("/ws/v1/flv/") || path.ends_with(".flv") {
@@ -247,6 +258,8 @@ pub(crate) enum Endpoint {
     Whip(String),
     Whep(String),
     Moq(MoqTargetUrl),
+    Gb28181(gb28181_client::Gb28181TargetUrl),
+    Onvif(Url),
 }
 
 impl PreparedTarget {
@@ -283,6 +296,10 @@ impl PreparedTarget {
             ProtocolKind::MoqRawQuic | ProtocolKind::MoqWebTransport => {
                 Endpoint::Moq(MoqTargetUrl::parse(raw)?)
             }
+            ProtocolKind::Gb28181 => {
+                Endpoint::Gb28181(gb28181_client::Gb28181TargetUrl::parse(raw)?)
+            }
+            ProtocolKind::Onvif => Endpoint::Onvif(url),
         };
         Ok(Self { endpoint, display })
     }
@@ -441,6 +458,9 @@ pub fn map_rtsp_transport(
         RtspTransportMode::Udp => rtsp_client::engine::RtspTransportPreference::UdpUnicast,
         RtspTransportMode::UdpFallbackTcp => {
             rtsp_client::engine::RtspTransportPreference::UdpWithTcpFallback
+        }
+        RtspTransportMode::UdpMulticast => {
+            rtsp_client::engine::RtspTransportPreference::UdpMulticast
         }
     }
 }

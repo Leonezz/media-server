@@ -133,7 +133,8 @@ mod media {
         codec::{
             av1::RtpAv1BufferItem, h264::packet::sequencer::RtpH264BufferItem,
             hevc::RtpHevcBufferItem, mpeg4_generic::packet::sequencer::RtpMpeg4GenericBufferItem,
-            opus::RtpOpusBufferItem, vp8::RtpVp8BufferItem, vp9::RtpVp9BufferItem,
+            opus::RtpOpusBufferItem, sample_audio::SampleAudioKind, vp8::RtpVp8BufferItem,
+            vp9::RtpVp9BufferItem,
         },
         errors::RtpError,
     };
@@ -159,6 +160,13 @@ mod media {
             sequence_number: u16,
             config: codec_common::audio::AudioConfig,
             format: codec_common::audio::AudioFormat,
+            payload: tokio_util::bytes::Bytes,
+        },
+        /// Sample-based audio (`PCMU`, `PCMA`, `G722`).
+        SampleAudio {
+            kind: SampleAudioKind,
+            timestamp: u32,
+            sequence_number: u16,
             payload: tokio_util::bytes::Bytes,
         },
     }
@@ -192,6 +200,7 @@ mod media {
                     RtpBufferAudioItem::Inband {
                         packet_timestamp, ..
                     } => *packet_timestamp,
+                    RtpBufferAudioItem::SampleAudio { timestamp, .. } => *timestamp,
                 },
                 Self::Video(video) => match video {
                     RtpBufferVideoItem::H264(h264) => h264.rtp_header.timestamp,
@@ -208,6 +217,9 @@ mod media {
                     RtpBufferAudioItem::AAC(aac) => aac.rtp_header.sequence_number,
                     RtpBufferAudioItem::Opus(opus) => opus.rtp_header.sequence_number,
                     RtpBufferAudioItem::Inband {
+                        sequence_number, ..
+                    } => *sequence_number,
+                    RtpBufferAudioItem::SampleAudio {
                         sequence_number, ..
                     } => *sequence_number,
                 },

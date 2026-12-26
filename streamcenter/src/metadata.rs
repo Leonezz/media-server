@@ -1,1 +1,1 @@
-pub use media_core::StreamMetadata;
+pub use media_core::{DtmfEventInfo, StreamMetadata};

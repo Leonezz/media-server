@@ -21,6 +21,8 @@ codec-aac = { workspace = true, features = ["decode"] }
 codec-opus = { workspace = true, features = ["decode"] }
 codec-mp3 = { workspace = true, features = ["decode"] }
 codec-ac3 = { workspace = true, features = ["decode"] }
+codec-g711 = { workspace = true, features = ["decode"] }
+codec-g722 = { workspace = true, features = ["decode"] }
 
 codec-h26x.workspace = true
 codec-h264 = { workspace = true, features = ["decode"] }

@@ -319,6 +319,20 @@ fn inspect_builtin(
             &slice,
             mp4_formats::boxes::subtitle::WebVttSample::inspect_bytes(slice.clone()),
         ),
+        crate::targets::MPEG_PS_RECORD => from_report(
+            &slice,
+            mpegps_formats::PsRecord::inspect_bytes(slice.clone()),
+        ),
+        crate::targets::SIP_MESSAGE => crate::ingest::mpegps::inspect_sip_bytes(&slice),
+        crate::targets::GB28181_SDP => inspect_text_bytes::<sip_formats::Gb28181Sdp>(&slice),
+        crate::targets::MANSCDP_XML => inspect_text_bytes::<sip_formats::ManscdpMessage>(&slice),
+        crate::targets::RTP_TELEPHONE_EVENT => from_report(
+            &slice,
+            rtp_formats::codec::telephone_event::DtmfEventPayload::inspect_bytes(slice.clone()),
+        ),
+        crate::targets::ONVIF_SOAP => {
+            inspect_text_bytes::<onvif_formats::SoapResponseEnvelope>(&slice)
+        }
         target if let Some(kind) = crate::HttpPartKind::from_target(target) => {
             inspect_http(kind, &slice)
         }

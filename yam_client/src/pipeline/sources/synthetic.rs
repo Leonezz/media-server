@@ -7,11 +7,13 @@ use bytes::Bytes;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{
-        AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
-        SampleFormat, SampleRate,
+        AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, G711Config,
+        G722Config, OpusConfig, SampleFormat, SampleRate,
     },
     video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
 };
+use codec_g711::{linear_to_alaw, linear_to_mulaw};
+use codec_g722::G722Encoder;
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
     nalu::NalUnit,
@@ -44,7 +46,219 @@ use crate::{
 const OPUS_SAMPLE_RATE: u32 = 48_000;
 const OPUS_CHANNELS: usize = 2;
 const OPUS_FRAME_SAMPLES: usize = 960; // 20ms at 48kHz
-const OPUS_FRAME_NS: u64 = 20_000_000;
+const G711_SAMPLE_RATE: u32 = 8_000;
+const G711_FRAME_SAMPLES: usize = 160; // 20ms at 8kHz
+const G722_SAMPLE_RATE: u32 = 16_000;
+const G722_FRAME_SAMPLES: usize = 320; // 20ms at 16kHz
+const AUDIO_FRAME_NS: u64 = 20_000_000;
+
+enum SyntheticAudioEncoder {
+    Opus {
+        encoder: OpusEncoder,
+        pcm: Vec<i16>,
+        out: Box<[u8; 1500]>,
+    },
+    Pcmu {
+        pcm: Vec<i16>,
+        out: Vec<u8>,
+    },
+    Pcma {
+        pcm: Vec<i16>,
+        out: Vec<u8>,
+    },
+    G722 {
+        encoder: Box<G722Encoder>,
+        pcm: Vec<i16>,
+        out: Vec<u8>,
+    },
+}
+
+impl SyntheticAudioEncoder {
+    fn open(choice: SyntheticAudioChoice) -> ClientResult<Option<Self>> {
+        match choice {
+            SyntheticAudioChoice::None => Ok(None),
+            SyntheticAudioChoice::Opus => {
+                let mut encoder =
+                    OpusEncoder::new(OPUS_SAMPLE_RATE, OpusChannels::Stereo, Application::Audio)
+                        .ctx(ClientError::AudioEncoder, |error| {
+                            frame!("client.open_opus", sample_rate = OPUS_SAMPLE_RATE)
+                                .with_reason(reason!("opus.open", status = error.code() as i32))
+                        })?;
+                encoder.set_bitrate(OpusBitrate::Bits(64_000)).ctx(
+                    ClientError::AudioEncoder,
+                    |error| {
+                        frame!("client.configure_opus", bitrate = 64_000)
+                            .with_reason(reason!("opus.configure", status = error.code() as i32))
+                    },
+                )?;
+                Ok(Some(Self::Opus {
+                    encoder,
+                    pcm: vec![0i16; OPUS_FRAME_SAMPLES * OPUS_CHANNELS],
+                    out: Box::new([0u8; 1500]),
+                }))
+            }
+            SyntheticAudioChoice::Pcmu => Ok(Some(Self::Pcmu {
+                pcm: vec![0i16; G711_FRAME_SAMPLES],
+                out: Vec::with_capacity(G711_FRAME_SAMPLES),
+            })),
+            SyntheticAudioChoice::Pcma => Ok(Some(Self::Pcma {
+                pcm: vec![0i16; G711_FRAME_SAMPLES],
+                out: Vec::with_capacity(G711_FRAME_SAMPLES),
+            })),
+            SyntheticAudioChoice::G722 => Ok(Some(Self::G722 {
+                encoder: Box::new(G722Encoder::new()),
+                pcm: vec![0i16; G722_FRAME_SAMPLES],
+                out: Vec::with_capacity(G722_FRAME_SAMPLES / 2),
+            })),
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Opus { .. } => OPUS_SAMPLE_RATE,
+            Self::Pcmu { .. } | Self::Pcma { .. } => G711_SAMPLE_RATE,
+            Self::G722 { .. } => G722_SAMPLE_RATE,
+        }
+    }
+
+    fn config_frame(&self, ts_ns: u64) -> MediaFrame {
+        match self {
+            Self::Opus { .. } => MediaFrame::AudioConfig {
+                timestamp_nano: ts_ns,
+                audio_format: AudioFormat {
+                    sample_rate: SampleRate::Hz48000,
+                    sample_format: SampleFormat::S16,
+                    channels: ChannelLayout::Stereo,
+                },
+                config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+            },
+            Self::Pcmu { .. } => MediaFrame::AudioConfig {
+                timestamp_nano: ts_ns,
+                audio_format: AudioFormat {
+                    sample_rate: SampleRate::Hz8000,
+                    sample_format: SampleFormat::S16,
+                    channels: ChannelLayout::Mono,
+                },
+                config: Box::new(AudioConfig::G711(G711Config::pcmu())),
+            },
+            Self::Pcma { .. } => MediaFrame::AudioConfig {
+                timestamp_nano: ts_ns,
+                audio_format: AudioFormat {
+                    sample_rate: SampleRate::Hz8000,
+                    sample_format: SampleFormat::S16,
+                    channels: ChannelLayout::Mono,
+                },
+                config: Box::new(AudioConfig::G711(G711Config::pcma())),
+            },
+            Self::G722 { .. } => MediaFrame::AudioConfig {
+                timestamp_nano: ts_ns,
+                audio_format: AudioFormat {
+                    sample_rate: SampleRate::Hz16000,
+                    sample_format: SampleFormat::S16,
+                    channels: ChannelLayout::Mono,
+                },
+                config: Box::new(AudioConfig::G722(G722Config::default())),
+            },
+        }
+    }
+
+    fn encode_frame(
+        &mut self,
+        phase: &mut f64,
+        phase_step: f64,
+        ts_ns: u64,
+    ) -> ClientResult<MediaFrame> {
+        match self {
+            Self::Opus { encoder, pcm, out } => {
+                for sample_idx in 0..OPUS_FRAME_SAMPLES {
+                    let s = (phase.sin() * 6_000.0) as i16;
+                    pcm[sample_idx * 2] = s;
+                    pcm[sample_idx * 2 + 1] = s;
+                    *phase = (*phase + phase_step) % TAU;
+                }
+                let encoded_len =
+                    encoder
+                        .encode(pcm, out.as_mut())
+                        .ctx(ClientError::AudioEncoder, |error| {
+                            frame!(
+                                "client.encode_opus",
+                                timestamp_ns = ts_ns,
+                                samples = OPUS_FRAME_SAMPLES
+                            )
+                            .with_reason(reason!("opus.encode", status = error.code() as i32))
+                        })?;
+                Ok(MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::OPUS,
+                        FrameType::CodedFrames,
+                        SampleRate::Hz48000,
+                        SampleFormat::S16,
+                        ChannelLayout::Stereo,
+                        ts_ns,
+                    ),
+                    payload: Bytes::copy_from_slice(&out[..encoded_len]),
+                })
+            }
+            Self::Pcmu { pcm, out } => {
+                out.clear();
+                for sample in pcm.iter_mut() {
+                    *sample = (phase.sin() * 6_000.0) as i16;
+                    out.push(linear_to_mulaw(*sample));
+                    *phase = (*phase + phase_step) % TAU;
+                }
+                Ok(MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::G711MULawLogarithmicPCM,
+                        FrameType::CodedFrames,
+                        SampleRate::Hz8000,
+                        SampleFormat::S16,
+                        ChannelLayout::Mono,
+                        ts_ns,
+                    ),
+                    payload: Bytes::copy_from_slice(out),
+                })
+            }
+            Self::Pcma { pcm, out } => {
+                out.clear();
+                for sample in pcm.iter_mut() {
+                    *sample = (phase.sin() * 6_000.0) as i16;
+                    out.push(linear_to_alaw(*sample));
+                    *phase = (*phase + phase_step) % TAU;
+                }
+                Ok(MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::G711ALawLogarithmicPCM,
+                        FrameType::CodedFrames,
+                        SampleRate::Hz8000,
+                        SampleFormat::S16,
+                        ChannelLayout::Mono,
+                        ts_ns,
+                    ),
+                    payload: Bytes::copy_from_slice(out),
+                })
+            }
+            Self::G722 { encoder, pcm, out } => {
+                out.clear();
+                for sample in pcm.iter_mut() {
+                    *sample = (phase.sin() * 6_000.0) as i16;
+                    *phase = (*phase + phase_step) % TAU;
+                }
+                encoder.encode(pcm, out);
+                Ok(MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::G722,
+                        FrameType::CodedFrames,
+                        SampleRate::Hz16000,
+                        SampleFormat::S16,
+                        ChannelLayout::Mono,
+                        ts_ns,
+                    ),
+                    payload: Bytes::copy_from_slice(out),
+                })
+            }
+        }
+    }
+}
 
 struct LayerEncoder {
     rid: Option<String>,
@@ -282,7 +496,8 @@ pub fn spawn_synthetic_source(
     args: SyntheticArgs,
     cancel: CancellationToken,
 ) -> ClientResult<MediaSourceHandle> {
-    if args.video == SyntheticVideoChoice::None && args.audio == SyntheticAudioChoice::None {
+    let audio_choice = args.audio.unwrap_or(SyntheticAudioChoice::Opus);
+    if args.video == SyntheticVideoChoice::None && audio_choice == SyntheticAudioChoice::None {
         return Err(ClientError::InvalidArgument(
             "synthetic source cannot disable both video and audio".into(),
         ));
@@ -318,21 +533,7 @@ pub fn spawn_synthetic_source(
         )?);
     }
 
-    let mut opus_encoder = if args.audio == SyntheticAudioChoice::Opus {
-        let mut enc = OpusEncoder::new(OPUS_SAMPLE_RATE, OpusChannels::Stereo, Application::Audio)
-            .ctx(ClientError::AudioEncoder, |error| {
-                frame!("client.open_opus", sample_rate = OPUS_SAMPLE_RATE)
-                    .with_reason(reason!("opus.open", status = error.code() as i32))
-            })?;
-        enc.set_bitrate(OpusBitrate::Bits(64_000))
-            .ctx(ClientError::AudioEncoder, |error| {
-                frame!("client.configure_opus", bitrate = 64_000)
-                    .with_reason(reason!("opus.configure", status = error.code() as i32))
-            })?;
-        Some(enc)
-    } else {
-        None
-    };
+    let mut audio_encoder = SyntheticAudioEncoder::open(audio_choice)?;
 
     let (tx, rx) = mpsc::channel(64);
     let (keyframe_tx, mut keyframe_rx) = mpsc::channel::<Option<String>>(16);
@@ -346,15 +547,14 @@ pub fn spawn_synthetic_source(
         let mut next_video_ns = 0u64;
         let mut next_audio_ns = 0u64;
         let mut video_idx = 0u64;
-        let mut audio_idx = 0u64;
-        let mut pcm = vec![0i16; OPUS_FRAME_SAMPLES * OPUS_CHANNELS];
-        let mut opus_out = [0u8; 1500];
         let mut audio_config_emitted = false;
         let mut phase = 0.0f64;
-        let phase_step = TAU * 1_000.0 / f64::from(OPUS_SAMPLE_RATE);
+        let phase_step = audio_encoder
+            .as_ref()
+            .map_or(0.0, |enc| TAU * 1_000.0 / f64::from(enc.sample_rate()));
 
         let has_video = !video_encoders.is_empty();
-        let has_audio = opus_encoder.is_some();
+        let has_audio = audio_encoder.is_some();
 
         loop {
             if cancel.is_cancelled() {
@@ -413,56 +613,19 @@ pub fn spawn_synthetic_source(
                 continue;
             }
 
-            if let Some(enc) = &mut opus_encoder {
+            if let Some(enc) = &mut audio_encoder {
                 if !audio_config_emitted {
-                    let cfg_frame = MediaFrame::AudioConfig {
-                        timestamp_nano: next_audio_ns,
-                        audio_format: AudioFormat {
-                            sample_rate: SampleRate::Hz48000,
-                            sample_format: SampleFormat::S16,
-                            channels: ChannelLayout::Stereo,
-                        },
-                        config: Box::new(AudioConfig::Opus(OpusConfig::default())),
-                    };
-                    if tx.blocking_send(cfg_frame).is_err() {
+                    if tx.blocking_send(enc.config_frame(next_audio_ns)).is_err() {
                         break;
                     }
                     audio_config_emitted = true;
                 }
-                for sample_idx in 0..OPUS_FRAME_SAMPLES {
-                    let s = (phase.sin() * 6_000.0) as i16;
-                    pcm[sample_idx * 2] = s;
-                    pcm[sample_idx * 2 + 1] = s;
-                    phase = (phase + phase_step) % TAU;
-                }
-                let encoded_len =
-                    enc.encode(&pcm, &mut opus_out)
-                        .ctx(ClientError::AudioEncoder, |error| {
-                            frame!(
-                                "client.encode_opus",
-                                timestamp_ns = next_audio_ns,
-                                samples = OPUS_FRAME_SAMPLES
-                            )
-                            .with_reason(reason!("opus.encode", status = error.code() as i32))
-                        })?;
-                let frame = MediaFrame::Audio {
-                    frame_info: AudioFrameInfo::new(
-                        AudioCodecCommon::OPUS,
-                        FrameType::CodedFrames,
-                        SampleRate::Hz48000,
-                        SampleFormat::S16,
-                        ChannelLayout::Stereo,
-                        next_audio_ns,
-                    ),
-                    payload: Bytes::copy_from_slice(&opus_out[..encoded_len]),
-                };
+                let frame = enc.encode_frame(&mut phase, phase_step, next_audio_ns)?;
                 frames_emitted += 1;
                 if tx.blocking_send(frame).is_err() {
                     break;
                 }
-                audio_idx += 1;
-                let _ = audio_idx;
-                next_audio_ns += OPUS_FRAME_NS;
+                next_audio_ns += AUDIO_FRAME_NS;
             }
         }
 
@@ -492,7 +655,7 @@ mod tests {
     async fn video_only_source_advances_without_an_audio_clock() {
         let mut source = spawn_synthetic_source(
             SyntheticArgs {
-                audio: SyntheticAudioChoice::None,
+                audio: Some(SyntheticAudioChoice::None),
                 size: (160, 96),
                 fps: 25,
                 ..Default::default()
@@ -579,5 +742,66 @@ mod tests {
         assert!(video_layers.contains(&Some("l".into())));
         assert!(video_layers.contains(&Some("h".into())));
         assert!(rep.frames_emitted >= 6);
+    }
+
+    #[tokio::test]
+    async fn synthetic_voip_audio_codecs_emit_valid_configs_and_20ms_frames() {
+        for (choice, expected_codec, expected_rate) in [
+            (
+                SyntheticAudioChoice::Pcmu,
+                AudioCodecCommon::G711MULawLogarithmicPCM,
+                SampleRate::Hz8000,
+            ),
+            (
+                SyntheticAudioChoice::Pcma,
+                AudioCodecCommon::G711ALawLogarithmicPCM,
+                SampleRate::Hz8000,
+            ),
+            (
+                SyntheticAudioChoice::G722,
+                AudioCodecCommon::G722,
+                SampleRate::Hz16000,
+            ),
+        ] {
+            let cancel = CancellationToken::new();
+            let mut handle = spawn_synthetic_source(
+                SyntheticArgs {
+                    video: SyntheticVideoChoice::None,
+                    audio: Some(choice),
+                    ..Default::default()
+                },
+                cancel.clone(),
+            )
+            .unwrap();
+            let mut saw_cfg = false;
+            let mut timestamps = Vec::new();
+            while let Some(frame) = handle.rx.recv().await {
+                match frame {
+                    MediaFrame::AudioConfig { audio_format, .. } => {
+                        assert_eq!(audio_format.sample_rate, expected_rate);
+                        assert_eq!(audio_format.channels, ChannelLayout::Mono);
+                        saw_cfg = true;
+                    }
+                    MediaFrame::Audio {
+                        frame_info,
+                        payload,
+                    } => {
+                        assert_eq!(frame_info.codec_id, expected_codec);
+                        assert_eq!(frame_info.format.sample_rate, expected_rate);
+                        assert_eq!(payload.len(), 160);
+                        timestamps.push(frame_info.timestamp_nano);
+                        if timestamps.len() == 3 {
+                            cancel.cancel();
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            handle.rx.close();
+            let _ = handle.task.await.unwrap().unwrap();
+            assert!(saw_cfg, "expected audio config for {choice:?}");
+            assert_eq!(timestamps, [0, 20_000_000, 40_000_000]);
+        }
     }
 }

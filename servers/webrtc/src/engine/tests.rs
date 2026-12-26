@@ -844,11 +844,13 @@ fn whep_egress_multi_packet_flexfec_and_red_ulpfec_fit_mtu_unique_seq_and_recove
                 mid: "0".into(),
                 payload_type: 96,
                 clock_rate: 90_000,
+                channels: None,
                 ssrc: video_ssrc,
                 remote_ssrc: None,
                 codec: RtpVideoCodec::Vp8,
                 fmtp: None,
                 rtx: None,
+                telephone_event: None,
                 msids: vec![],
                 rids: vec![],
                 simulcast: None,
@@ -1029,4 +1031,100 @@ fn whep_egress_multi_packet_flexfec_and_red_ulpfec_fit_mtu_unique_seq_and_recove
             );
         }
     }
+}
+
+#[test]
+fn whip_dtmf_rejects_mismatched_audio_ssrc() {
+    use rtp_formats::codec::telephone_event::DtmfEventPayload;
+
+    let t0 = Instant::now();
+    let srv_cert = ServerCertificate::generate().unwrap();
+    let pub_cert = ServerCertificate::generate().unwrap();
+    let hub = observability::ObservabilityHub::new(observability::ObservabilityConfig::default());
+    let anchor = ClockAnchor::new(t0, UNIX_EPOCH);
+    let offer = format!(
+        "v=0\r\n\
+o=- 1 1 IN IP4 127.0.0.1\r\n\
+s=WhipDtmf\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 0 101\r\n\
+c=IN IP4 127.0.0.1\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=ice-ufrag:pubUfrag\r\n\
+a=ice-pwd:pubPassword123456789012\r\n\
+a=fingerprint:sha-256 {}\r\n\
+a=setup:actpass\r\n\
+a=rtpmap:0 PCMU/8000/1\r\n\
+a=rtpmap:101 telephone-event/8000\r\n\
+a=fmtp:101 0-16\r\n\
+a=ssrc:1001 cname:audio\r\n",
+        pub_cert.sha256_fingerprint
+    );
+    let mut ice = IceAgent::new(t0, IceAgentConfig::default());
+    let neg = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &offer,
+        local_ufrag: ice.local_ufrag(),
+        local_pwd: ice.local_pwd(),
+        cert_fingerprint: &srv_cert.sha256_fingerprint,
+        candidate_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        udp_port: 8080,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: false,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    ice.set_remote_credentials(neg.remote_ufrag.clone(), neg.remote_pwd.clone());
+    let obs = WebRtcSessionObs::register(
+        &hub,
+        "whip-dtmf-ssrc".into(),
+        "live/dtmf".into(),
+        IceMode::Lite,
+        IceRole::Controlled,
+        &neg,
+        &[],
+        8080,
+    );
+    let mut engine = WebRtcPeerEngine::new(
+        "whip-dtmf-ssrc".into(),
+        anchor,
+        ice,
+        srv_cert.dtls_cert.clone(),
+        neg,
+        (Vec::new(), None),
+        obs,
+    )
+    .unwrap();
+    // Drain initial AudioConfig event.
+    while engine.pop_event().is_some() {}
+
+    let make_dtmf = |ssrc: u32, seq: u16, event: u8| {
+        let mut hdr = RtpHeaderBuilder::new(101u8.try_into().unwrap())
+            .ssrc(ssrc)
+            .build();
+        hdr.sequence_number = seq;
+        hdr.timestamp = 8_000;
+        let payload = DtmfEventPayload::new(event, true, 10, 160)
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        RtpTrivialPacket::new(hdr, payload)
+    };
+
+    // Wrong SSRC (2002 != 1001) must be rejected cleanly with zero emitted events.
+    engine.handle_incoming_whip_rtp(t0, make_dtmf(2002, 1, 5));
+    assert!(engine.pop_event().is_none());
+
+    // Matching SSRC (1001) must emit the DTMF metadata frame.
+    engine.handle_incoming_whip_rtp(t0, make_dtmf(1001, 2, 5));
+    assert!(matches!(
+        engine.pop_event(),
+        Some(WebRtcPeerEvent::IngressMediaFrame(MediaFrame::Metadata { metadata, .. }))
+            if metadata.dtmf.is_some_and(|d| d.event == 5 && d.end)
+    ));
 }

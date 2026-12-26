@@ -224,6 +224,9 @@ mod media {
         /// One complete frame, or consecutive complete frames for one aggregate.
         Mpa(Vec<Bytes>),
         Ac3(Vec<Bytes>),
+        Pcmu(Vec<Bytes>),
+        Pcma(Vec<Bytes>),
+        G722(Vec<Bytes>),
     }
 
     #[derive(Debug)]

@@ -493,6 +493,27 @@ impl Binding {
     }
 }
 
+const G711_SAMPLE: Syntax = Syntax {
+    kind: units::G711_FRAME,
+    target: targets::G711_FRAME,
+    label: "G.711 Frame",
+    badge: "G.711",
+    configuration: false,
+    watches: &[],
+    trace: trace::<codec_g711::G711Frame>,
+    contextual: None,
+};
+const G722_SAMPLE: Syntax = Syntax {
+    kind: units::G722_FRAME,
+    target: targets::G722_FRAME,
+    label: "G.722 Frame",
+    badge: "G.722",
+    configuration: false,
+    watches: &[],
+    trace: trace::<codec_g722::G722Frame>,
+    contextual: None,
+};
+
 fn fixed(providers: &mut TrackAnalyzers, binding: &Binding) {
     let framing = binding.framing.expect("fixed-duration audio framing");
     providers
@@ -646,6 +667,78 @@ pub(crate) static BUILTINS: &[Binding] = &[
                 kind: ViewKind::AudioTiming,
             }],
         }),
+    },
+    Binding {
+        independent: Some(|_| Ok(true)),
+        codec: G711_PCMU,
+        common: &[AudioCodecCommon::G711MULawLogarithmicPCM],
+        packet_layout: |_| Some(PacketLayout::default()),
+        sample: Some(&G711_SAMPLE),
+        mp4_config: None,
+        flv: None,
+        install: |set, binding| {
+            set.register_audio(
+                binding.id(),
+                crate::index::audio::SampleAudio {
+                    rate: 8_000,
+                    samples_per_byte: 1,
+                    bitrate: 64_000,
+                    ..Default::default()
+                },
+            )
+            .expect("unique PCMU provider")
+        },
+        demuxed: Some(demuxed::sample_audio),
+        limit: |_| None,
+        framing: None,
+    },
+    Binding {
+        independent: Some(|_| Ok(true)),
+        codec: G711_PCMA,
+        common: &[AudioCodecCommon::G711ALawLogarithmicPCM],
+        packet_layout: |_| Some(PacketLayout::default()),
+        sample: Some(&G711_SAMPLE),
+        mp4_config: None,
+        flv: None,
+        install: |set, binding| {
+            set.register_audio(
+                binding.id(),
+                crate::index::audio::SampleAudio {
+                    rate: 8_000,
+                    samples_per_byte: 1,
+                    bitrate: 64_000,
+                    ..Default::default()
+                },
+            )
+            .expect("unique PCMA provider")
+        },
+        demuxed: Some(demuxed::sample_audio),
+        limit: |_| None,
+        framing: None,
+    },
+    Binding {
+        independent: None,
+        codec: G722,
+        common: &[AudioCodecCommon::G722],
+        packet_layout: |_| Some(PacketLayout::default()),
+        sample: Some(&G722_SAMPLE),
+        mp4_config: None,
+        flv: None,
+        install: |set, binding| {
+            set.register_audio(
+                binding.id(),
+                crate::index::audio::SampleAudio {
+                    rate: 16_000,
+                    samples_per_byte: 2,
+                    bitrate: 64_000,
+                    ..Default::default()
+                },
+            )
+            .expect("unique G.722 provider")
+        },
+        demuxed: Some(demuxed::sample_audio),
+        limit: |_| None,
+        framing: None,
     },
 ];
 

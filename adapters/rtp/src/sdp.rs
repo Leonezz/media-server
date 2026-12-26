@@ -21,11 +21,15 @@ use rtp_formats::{
             packet::sequencer::RtpMpeg4GenericSequencer, parameters::rfc3640::RtpMpeg4Fmtp,
         },
         opus::RtpOpusFmtp,
+        sample_audio::SampleAudioKind,
         vp8::RtpVp8Fmtp,
         vp9::RtpVp9Fmtp,
     },
     errors::RtpError,
-    payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec, rtp_payload_type::MPA_AUDIO},
+    payload_types::{
+        RtpAudioCodec, RtpCodec, RtpVideoCodec,
+        rtp_payload_type::{G722_AUDIO, MPA_AUDIO, PCMA_AUDIO, PCMU_AUDIO},
+    },
 };
 use sdp_formats::{
     attributes::{SDPAttribute, fmtp::FormatParameters, rtpmap::RtpMap},
@@ -96,6 +100,20 @@ impl RtpMediaParameters {
                 Some(ac3.channels()),
                 None,
             ),
+            AudioConfig::G711(g711) => {
+                let codec = match g711.law() {
+                    codec_common::audio::G711Law::MuLaw => RtpAudioCodec::Pcmu,
+                    codec_common::audio::G711Law::ALaw => RtpAudioCodec::Pcma,
+                };
+                (codec, g711.sample_rate(), Some(g711.channels()), None)
+            }
+            AudioConfig::G722(g722) => (
+                RtpAudioCodec::G722,
+                // RFC 3551 §4.5.2 keeps G.722's RTP clock at 8 kHz even though PCM is 16 kHz.
+                g722.rtp_clock_rate(),
+                Some(g722.channels()),
+                None,
+            ),
         };
         let payload_type = codec.default_payload_type();
         Ok(Self {
@@ -156,6 +174,31 @@ impl RtpMediaParameters {
             None => media,
         }
     }
+
+    /// Build a transport-neutral RTP/AVP track description and advertise RFC 4733
+    /// `telephone-event/8000` on audio tracks when the payload type does not collide.
+    pub fn into_rtp_avp_media_with_dtmf(self) -> SdpMediaBuilder {
+        let is_audio = self.media_type == SDPMediaType::Audio;
+        let primary_pt = self.rtpmap.payload_type;
+        let mut media = self.into_rtp_avp_media();
+        let te_pt = rtp_formats::payload_types::rtp_payload_type::TELEPHONE_EVENT_AUDIO;
+        if is_audio && primary_pt != te_pt {
+            media = media
+                .media_format(te_pt.to_string())
+                .rtpmap(RtpMap {
+                    payload_type: te_pt,
+                    encoding_name: iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT.to_owned(),
+                    clock_rate: 8_000,
+                    encoding_params: None,
+                })
+                .fmtp(FormatParameters {
+                    fmt: te_pt,
+                    params: rtp_formats::codec::telephone_event::TelephoneEventFmtp::DEFAULT_DTMF
+                        .to_owned(),
+                });
+        }
+        media
+    }
 }
 
 /// Validated optional FEC payload associations declared in an SDP media section.
@@ -177,28 +220,39 @@ impl RtpTrackSpec {
     /// Skip unknown encodings and prefer the first usable offer. When all
     /// recognized offers fail, keep the first failure in m= preference order.
     pub fn select(media: &SDPMediaDescription) -> RtpAdapterResult<Option<Self>> {
-        // Insert the implicit AVP mapping before the common PT join so m=
-        // preference, duplicate checks and any fmtp:14 remain media-local.
-        let mut with_static;
+        // Insert implicit static RTP/AVP mappings before the common PT join so m=
+        // preference, duplicate checks and any fmtp remain media-local.
+        let with_static;
         let media = if media.media_line.media_type == SDPMediaType::Audio
             && matches!(media.media_line.protocol, SDPMediaProtocol::RtpAvp)
-            && media
-                .media_line
-                .format
-                .iter()
-                .any(|pt| pt.parse() == Ok(MPA_AUDIO))
-            && !media.attributes.iter().any(
-                |attr| matches!(attr, SDPAttribute::RtpMap(map) if map.payload_type == MPA_AUDIO),
-            ) {
-            let mpa = from_static_payload_type(MPA_AUDIO).expect("RFC 3551 PT 14");
-            with_static = media.clone();
-            with_static.attributes.push(SDPAttribute::RtpMap(RtpMap {
-                payload_type: mpa.pt,
-                encoding_name: mpa.encoding_name.to_owned(),
-                clock_rate: u64::from(mpa.clock_rate),
-                encoding_params: None,
-            }));
-            &with_static
+        {
+            let mut cloned = None;
+            for pt in [PCMU_AUDIO, PCMA_AUDIO, G722_AUDIO, MPA_AUDIO] {
+                if media
+                    .media_line
+                    .format
+                    .iter()
+                    .any(|fmt| fmt.parse() == Ok(pt))
+                    && !media.attributes.iter().any(
+                        |attr| matches!(attr, SDPAttribute::RtpMap(map) if map.payload_type == pt),
+                    )
+                    && let Some(info) = from_static_payload_type(pt)
+                {
+                    let target = cloned.get_or_insert_with(|| media.clone());
+                    target.attributes.push(SDPAttribute::RtpMap(RtpMap {
+                        payload_type: info.pt,
+                        encoding_name: info.encoding_name.to_owned(),
+                        clock_rate: u64::from(info.clock_rate),
+                        encoding_params: info.channels.map(u64::from),
+                    }));
+                }
+            }
+            if let Some(updated) = cloned {
+                with_static = updated;
+                &with_static
+            } else {
+                media
+            }
         } else {
             media
         };
@@ -400,6 +454,46 @@ impl RtpTrackSpec {
         Ok(out)
     }
 
+    /// Locate a validated RFC 4733 `telephone-event` payload type inside an audio `m=` section.
+    pub fn find_telephone_event(media: &SDPMediaDescription) -> Option<(u8, u32)> {
+        Self::find_telephone_event_with_fmtp(media).map(|(pt, rate, _)| (pt, rate))
+    }
+
+    /// Locate a validated RFC 4733 `telephone-event` payload type, clock rate, and parsed `fmtp`.
+    pub fn find_telephone_event_with_fmtp(
+        media: &SDPMediaDescription,
+    ) -> Option<(
+        u8,
+        u32,
+        Option<rtp_formats::codec::telephone_event::TelephoneEventFmtp>,
+    )> {
+        if media.media_line.media_type != SDPMediaType::Audio {
+            return None;
+        }
+        let payloads = media.rtp_payloads().ok()?;
+        payloads.into_iter().find_map(|candidate| {
+            let map = candidate.map;
+            if !map
+                .encoding_name
+                .eq_ignore_ascii_case(iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT)
+            {
+                return None;
+            }
+            if map.payload_type > 127 || map.clock_rate == 0 || map.clock_rate > u64::from(u32::MAX)
+            {
+                return None;
+            }
+            let parsed_fmtp = match candidate.fmtp {
+                Some(fmtp) => Some(
+                    <rtp_formats::codec::telephone_event::TelephoneEventFmtp as TextInspect>::parse_text(&fmtp.params)
+                        .ok()?,
+                ),
+                None => None,
+            };
+            Some((map.payload_type, map.clock_rate as u32, parsed_fmtp))
+        })
+    }
+
     pub(crate) fn validate(
         kind: Option<&SDPMediaType>,
         map: &RtpMap,
@@ -436,6 +530,11 @@ pub(crate) enum PreparedPayload {
     },
     Opus(OpusConfig),
     FramedAudio(AudioSpec),
+    SampleAudio {
+        kind: SampleAudioKind,
+        clock_rate: u64,
+        channels: u8,
+    },
 }
 
 impl PreparedPayload {
@@ -527,6 +626,36 @@ impl PreparedPayload {
                             None => OpusConfig::default(),
                         };
                         Ok(Self::Opus(config))
+                    }
+                    RtpAudioCodec::Pcmu | RtpAudioCodec::Pcma | RtpAudioCodec::G722 => {
+                        let (kind, static_pt, max_channels) = match audio {
+                            RtpAudioCodec::Pcmu => (SampleAudioKind::Pcmu, PCMU_AUDIO, 2u8),
+                            RtpAudioCodec::Pcma => (SampleAudioKind::Pcma, PCMA_AUDIO, 2u8),
+                            RtpAudioCodec::G722 => (SampleAudioKind::G722, G722_AUDIO, 1u8),
+                            _ => unreachable!(),
+                        };
+                        if map.payload_type != static_pt
+                            && !is_dynamic_payload_type(map.payload_type)
+                        {
+                            return Err(invalid("payload_type"));
+                        }
+                        if kind == SampleAudioKind::G722 {
+                            if map.clock_rate != 8_000 {
+                                return Err(invalid("clock_rate"));
+                            }
+                        } else if !(8_000..=48_000).contains(&map.clock_rate) {
+                            return Err(invalid("clock_rate"));
+                        }
+                        let channels = match map.encoding_params {
+                            None => 1u8,
+                            Some(n) if (1..=u64::from(max_channels)).contains(&n) => n as u8,
+                            Some(_) => return Err(invalid("channels")),
+                        };
+                        Ok(Self::SampleAudio {
+                            kind,
+                            clock_rate: map.clock_rate,
+                            channels,
+                        })
                     }
                     RtpAudioCodec::Mpeg4Generic => {
                         let f = fmtp.ok_or_else(|| invalid("fmtp"))?;

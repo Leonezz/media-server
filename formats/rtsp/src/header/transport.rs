@@ -489,7 +489,7 @@ impl wire_codec::TextInspect for TransportHeader {
                     result.layers =
                         Some(cursor.parse_uint_str::<u8, _, _>(f.layers, v, |err| {
                             RtspMessageError::InvalidInteger {
-                                field: "transport.port",
+                                field: "transport.layers",
                                 source: err,
                             }
                         })?);
@@ -589,11 +589,14 @@ impl wire_codec::TextInspect for TransportHeader {
                         })?);
                 }
                 "destination" => {
-                    if !v.is_empty() {
-                        result.destination = Some(cursor.try_map_str(f.destination, v, |raw| {
-                            Ok::<_, RtspMessageError>(raw.to_owned())
-                        })?);
+                    if v.is_empty() {
+                        return Err(RtspMessageError::InvalidRtspMessageFormat(
+                            "empty transport destination",
+                        ));
                     }
+                    result.destination = Some(cursor.try_map_str(f.destination, v, |raw| {
+                        Ok::<_, RtspMessageError>(raw.to_owned())
+                    })?);
                 }
                 "append" => {
                     result.append =
@@ -648,6 +651,47 @@ impl FromStr for TransportHeader {
     type Err = RtspMessageError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         <Self as wire_codec::TextInspect>::parse_text(s)
+    }
+}
+
+impl TransportHeader {
+    /// Parse and verify that `destination=` is an IP multicast address when present.
+    pub fn multicast_destination_ip(&self) -> Result<Option<std::net::IpAddr>, RtspMessageError> {
+        let Some(raw) = self.destination.as_deref() else {
+            return Ok(None);
+        };
+        let ip = raw.parse::<std::net::IpAddr>().map_err(|_| {
+            RtspMessageError::InvalidRtspMessageFormat("invalid multicast destination IP")
+        })?;
+        if !ip.is_multicast() {
+            return Err(RtspMessageError::InvalidRtspMessageFormat(
+                "transport destination is not a multicast address",
+            ));
+        }
+        if let std::net::IpAddr::V4(v4) = ip {
+            let octets = v4.octets();
+            if octets[0] == 224 && octets[1] == 0 && octets[2] == 0 {
+                return Err(RtspMessageError::InvalidRtspMessageFormat(
+                    "link-local multicast range 224.0.0.0/24 is not allowed",
+                ));
+            }
+        }
+        Ok(Some(ip))
+    }
+
+    /// Validate an even/odd multicast RTP/RTCP `port=<rtp>-<rtcp>` pair.
+    pub fn validate_multicast_ports(&self) -> Result<(u16, u16), RtspMessageError> {
+        let Some((rtp, rtcp)) = self.port else {
+            return Err(RtspMessageError::InvalidRtspMessageFormat(
+                "missing multicast port pair",
+            ));
+        };
+        if rtp < 1024 || !rtp.is_multiple_of(2) || rtcp != rtp.saturating_add(1) {
+            return Err(RtspMessageError::InvalidRtspMessageFormat(
+                "multicast port pair must be even/odd and >= 1024",
+            ));
+        }
+        Ok((rtp, rtcp))
     }
 }
 
@@ -742,5 +786,25 @@ mod tests {
             .map(|r| r.citation())
             .collect();
         assert_eq!(ssrc_cites, ["RFC 3550 §5.1", "RFC 7826 §18.54"]);
+    }
+
+    #[test]
+    fn multicast_validation_rejects_link_local_and_privileged_ports() {
+        let link_local: TransportHeader =
+            "RTP/AVP;multicast;destination=224.0.0.251;port=20000-20001"
+                .parse()
+                .unwrap();
+        assert!(link_local.multicast_destination_ip().is_err());
+
+        let low_port: TransportHeader = "RTP/AVP;multicast;destination=239.255.1.1;port=500-501"
+            .parse()
+            .unwrap();
+        assert!(low_port.multicast_destination_ip().is_ok());
+        assert!(low_port.validate_multicast_ports().is_err());
+
+        let valid: TransportHeader = "RTP/AVP;multicast;destination=239.255.1.1;port=20000-20001"
+            .parse()
+            .unwrap();
+        assert_eq!(valid.validate_multicast_ports().unwrap(), (20_000, 20_001));
     }
 }

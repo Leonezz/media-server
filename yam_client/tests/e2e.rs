@@ -2649,5 +2649,93 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
     srv.shutdown().await;
 }
 
+#[tokio::test]
+async fn synthetic_gb28181_push_defaults_to_pcmu_and_explicit_opus_fails_closed() {
+    use gb28181_server::{Gb28181Server, Gb28181ServerConfig};
+    use sip_formats::GbDeviceId;
+    use yam_client::cli::SyntheticAudioChoice;
+
+    let center = StreamCenter::new();
+    let tx = center.handle();
+    let mut tasks = ServiceTasks::new(center);
+    let auth = AdmissionService::local_development();
+
+    let server_id = GbDeviceId::try_new("34020000002000000001").unwrap();
+    let device_id = GbDeviceId::try_new("34020000001180000001").unwrap();
+    let channel_id = GbDeviceId::try_new("34020000001320000001").unwrap();
+    let gb = Gb28181Server::new(
+        Gb28181ServerConfig {
+            address: Ipv4Addr::LOCALHOST.into(),
+            sip_port: 0,
+            server_id: server_id.clone(),
+            domain: "3402000000".to_owned(),
+            realm: "3402000000".to_owned(),
+            shared_password: Some("gb-secret".to_owned()),
+            auto_invite_channels: true,
+            ..Default::default()
+        },
+        tx.clone(),
+        auth,
+    )
+    .prepare()
+    .await
+    .unwrap();
+    let sip_port = gb.bound_sip_port();
+    tasks.start(|stop| gb.run_until(stop));
+
+    let target = format!(
+        "sip://{device_id}:gb-secret@127.0.0.1:{sip_port}/{server_id}?transport=udp&channel={channel_id}"
+    );
+    let make_args = |audio: Option<SyntheticAudioChoice>| PushArgs {
+        target: target.clone(),
+        protocol: None,
+        source: PushSourceKind::Synthetic,
+        input: None,
+        loop_input: false,
+        pace: PaceMode::Realtime,
+        video_track: None,
+        audio_track: None,
+        duration: Some(Duration::from_millis(600)),
+        synthetic: SyntheticArgs {
+            audio,
+            size: (160, 96),
+            fps: 15,
+            gop: 15,
+            ..Default::default()
+        },
+        rtsp_transport: RtspTransportMode::Tcp,
+        ice_policy: IcePolicyChoice::UdpAndTcp,
+        ice_servers: Vec::new(),
+        ice_restart_after: None,
+        ice_restart_rebind: false,
+        moq_underlay: MoqUnderlayChoice::Auto,
+        moq_publish_mode: yam_client::cli::MoqPublishModeChoice::Publish,
+    };
+
+    let ok_report = timeout(
+        Duration::from_secs(5),
+        commands::push::execute(GlobalOpts::default(), make_args(None)),
+    )
+    .await
+    .unwrap()
+    .expect("default synthetic GB28181 push should auto-select PCMU and succeed");
+    assert_eq!(ok_report.sinks[0].kind, "gb28181-push");
+    assert!(ok_report.sinks[0].bytes_sent > 0);
+
+    let err = timeout(
+        Duration::from_secs(5),
+        commands::push::execute(
+            GlobalOpts::default(),
+            make_args(Some(SyntheticAudioChoice::Opus)),
+        ),
+    )
+    .await
+    .unwrap()
+    .expect_err("explicit --audio opus must fail closed on GB28181 MPEG-PS");
+    assert_eq!(err.public_message(), "mpegps.unsupported_codec");
+
+    tasks.shutdown().await;
+}
+
 #[path = "e2e/whip.rs"]
 mod whip;

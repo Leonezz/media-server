@@ -1,6 +1,8 @@
 use std::num::NonZeroU64;
 
 pub use codec_ac3::Ac3Config;
+pub use codec_g711::{G711Config, G711Law};
+pub use codec_g722::{G722Config, G722Mode};
 pub use codec_mp3::{Mp3Config, MpegVersion};
 
 use crate::{
@@ -26,6 +28,7 @@ pub enum AudioCodecCommon {
     DeviceSpecific,
     AC3,
     EAC3,
+    G722,
     OPUS,
     FLAC,
 }
@@ -48,6 +51,7 @@ impl AudioCodecCommon {
             Self::DeviceSpecific => "DeviceSpecific",
             Self::AC3 => "AC3",
             Self::EAC3 => "EAC3",
+            Self::G722 => "G722",
             Self::OPUS => "OPUS",
             Self::FLAC => "FLAC",
         }
@@ -466,6 +470,8 @@ pub enum AudioConfig {
     Opus(OpusConfig),
     Mp3(Mp3Config),
     Ac3(Ac3Config),
+    G711(G711Config),
+    G722(G722Config),
 }
 
 impl AudioConfig {
@@ -475,7 +481,7 @@ impl AudioConfig {
         match self {
             Self::Mp3(cfg) => Some(cfg.samples_per_frame()),
             Self::Ac3(cfg) => Some(cfg.samples_per_frame()),
-            Self::AAC(_) | Self::Opus(_) => None,
+            Self::AAC(_) | Self::Opus(_) | Self::G711(_) | Self::G722(_) => None,
         }
     }
 
@@ -495,6 +501,8 @@ impl AudioConfig {
             (Self::Opus(a), Self::Opus(b)) => a == b,
             (Self::Mp3(a), Self::Mp3(b)) => a == b,
             (Self::Ac3(a), Self::Ac3(b)) => a.same_decoder_config(b),
+            (Self::G711(a), Self::G711(b)) => a == b,
+            (Self::G722(a), Self::G722(b)) => a == b,
             (Self::AAC(a), Self::AAC(b)) => {
                 matches!((a.to_bytes(), b.to_bytes()), (Ok(a), Ok(b)) if a == b)
             }
@@ -521,6 +529,16 @@ impl AudioConfig {
                 sample_rate: SampleRate::from_hz(config.sample_rate()),
                 sample_format: SampleFormat::S16,
                 channels: config.into(),
+            }),
+            Self::G711(config) => Ok(AudioFormat {
+                sample_rate: SampleRate::from_hz(config.sample_rate()),
+                sample_format: SampleFormat::S16,
+                channels: ChannelLayout::from_count(config.channels()),
+            }),
+            Self::G722(_) => Ok(AudioFormat {
+                sample_rate: SampleRate::Hz16000,
+                sample_format: SampleFormat::S16,
+                channels: ChannelLayout::Mono,
             }),
         }
     }
@@ -549,6 +567,11 @@ impl From<&AudioConfig> for AudioCodecCommon {
             AudioConfig::Opus(_) => Self::OPUS,
             AudioConfig::Mp3(_) => Self::MP3,
             AudioConfig::Ac3(_) => Self::AC3,
+            AudioConfig::G711(cfg) => match cfg.law() {
+                G711Law::MuLaw => Self::G711MULawLogarithmicPCM,
+                G711Law::ALaw => Self::G711ALawLogarithmicPCM,
+            },
+            AudioConfig::G722(_) => Self::G722,
         }
     }
 }

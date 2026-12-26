@@ -47,6 +47,7 @@ pub enum AuthProtocol {
     Rist,
     Stun,
     Turn,
+    Gb28181,
     Management,
 }
 
@@ -114,6 +115,11 @@ pub struct PlayIntent {
     pub options: PlaybackOptions,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayMulticastIntent {
+    pub stream: StreamIdentifier,
+    pub options: PlaybackOptions,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescribeIntent {
     pub stream: StreamIdentifier,
     pub options: PlaybackOptions,
@@ -168,6 +174,7 @@ pub struct DiscoverIce {
 pub enum Action<'a> {
     Publish(&'a PublishIntent),
     Play(&'a PlayIntent),
+    PlayMulticast(&'a PlayMulticastIntent),
     Describe(&'a DescribeIntent),
     Resource(&'a ResourceIntent),
     DiscoverIce(&'a DiscoverIce),
@@ -191,6 +198,7 @@ macro_rules! intent {
 }
 intent!(PublishIntent, Publish);
 intent!(PlayIntent, Play);
+intent!(PlayMulticastIntent, PlayMulticast);
 intent!(DescribeIntent, Describe);
 intent!(ResourceIntent, Resource);
 intent!(DiscoverIce, DiscoverIce);

@@ -1,0 +1,23 @@
+[package]
+name = "sip-formats"
+description = "RFC 3261 SIP, GB/T 28181 SDP/MANSCDP+XML/PTZ, and GB 35114 header syntax with TextInspect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+bytes = { workspace = true }
+media-standards = { workspace = true }
+percent-encoding = { workspace = true }
+sdp-formats = { workspace = true }
+thiserror = { workspace = true }
+wire-codec = { workspace = true, features = ["xml"] }
+yams-diagnostics = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }

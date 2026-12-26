@@ -101,6 +101,11 @@ pub fn readers() -> Readers<'static, IngestDraft> {
             ..FormatReader::new(MPEG_TS, mpegts::ingest_observed)
         },
         FormatReader {
+            signature: mpegps::looks_like_mpegps,
+            extension: |e| matches!(e, "ps" | "mpg" | "mpeg"),
+            ..FormatReader::new(MPEG_PS, |s, _| mpegps::ingest_mpegps(s))
+        },
+        FormatReader {
             signature: looks_like_rtsp,
             extension: |e| e == "rtsp",
             ..FormatReader::new(RTSP, signaling::ingest_rtsp_observed)

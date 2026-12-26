@@ -33,6 +33,14 @@ use crate::{
     obs::RtspTrackObs,
 };
 
+/// Multicast group allocation parameters applied to a staged `SETUP` response.
+pub struct MulticastSetupParams {
+    pub group_ip: std::net::Ipv4Addr,
+    pub ports: (u16, u16),
+    pub ssrc: u32,
+    pub ttl: u8,
+}
+
 /// A validated request borrows the engine until the transaction ends.
 /// Its channel allocation can never be applied to another presentation.
 pub struct RtspSetupPlan<'a> {
@@ -158,7 +166,13 @@ impl RtspServerEngine {
         }
 
         let is_tcp = profile.is_tcp();
-        let client_ports = if !is_tcp {
+        let is_multicast = matches!(transport.cast, Some(TransportCast::Multicast));
+        if is_multicast && (is_tcp || is_record || self.tls_control || profile.is_savp()) {
+            return Err(RtspServerError::SetupRejected(
+                RtspStatus::UnsupportedTransport,
+            ));
+        }
+        let client_ports = if !is_tcp && !is_multicast {
             let Some(ports) = transport.client_port else {
                 return Err(RtspServerError::SetupRejected(
                     RtspStatus::UnsupportedTransport,
@@ -214,6 +228,16 @@ impl RtspServerEngine {
             ));
         }
 
+        // Forbid mixing unicast and multicast SETUP within one RTSP session.
+        if self
+            .tracks
+            .iter()
+            .any(|t| t.shared_multicast != is_multicast)
+        {
+            return Err(RtspServerError::SetupRejected(
+                RtspStatus::MethodNotValidInThisState,
+            ));
+        }
         let media_is_savp = is_record && media_sdp.media_line.protocol.is_savp();
         if media_is_savp && !profile.is_savp() {
             return Err(RtspServerError::SetupRejected(
@@ -250,6 +274,70 @@ impl RtspServerEngine {
 impl<'a> RtspSetupPlan<'a> {
     pub fn client_ports(&self) -> Option<(u16, u16)> {
         self.client_ports
+    }
+
+    pub fn is_multicast(&self) -> bool {
+        matches!(self.transport.cast, Some(TransportCast::Multicast))
+    }
+
+    pub fn control_uri(&self) -> &str {
+        &self.control_uri
+    }
+
+    /// Build the single multicast track spec corresponding to this `SETUP` request.
+    pub(crate) fn multicast_track_spec(&self) -> crate::multicast::MulticastTrackSpec {
+        crate::multicast::MulticastTrackSpec {
+            control_uri: self.control_uri.clone(),
+            media_type: self.media_sdp.media_line.media_type.clone(),
+            rtpmap: self.rtpmap.clone(),
+            fmtp: self.fmtp.clone(),
+        }
+    }
+
+    /// Stage a multicast `SETUP` response backed by the shared [`crate::multicast::MulticastBroadcaster`].
+    pub fn stage_multicast(
+        self,
+        now: Instant,
+        new_session_id: String,
+        target: MulticastSetupParams,
+        initial_rtcp_jitter: f64,
+    ) -> RtspServerResult<StagedSetup<'a>> {
+        let mut server_transport = self.transport.clone();
+        server_transport.cast = Some(TransportCast::Multicast);
+        server_transport.destination = Some(target.group_ip.to_string());
+        server_transport.port = Some(target.ports);
+        server_transport.ttl = Some(target.ttl);
+        server_transport.ssrc_list = vec![target.ssrc];
+        server_transport.server_port = None;
+        server_transport.client_port = None;
+        server_transport.interleaved = None;
+
+        let track = RtspTrackState::new_multicast(
+            &self,
+            &server_transport,
+            self.engine.anchor.reanchor_at(now),
+            target.ssrc,
+            initial_rtcp_jitter,
+        )?;
+        let sid = self.engine.session_id.as_deref().unwrap_or(&new_session_id);
+        let timeout_secs = super::SESSION_TIMEOUT.as_secs();
+        let response = RtspResponse::builder(RtspStatus::OK)
+            .header(RtspHeader::Transport, format!("{}", server_transport))?
+            .header(RtspHeader::Session, format!("{};timeout={}", sid, timeout_secs))?
+            .header(RtspHeader::AcceptRanges, "npt")?
+            .header(
+                RtspHeader::MediaProperties,
+                "Random Access: No-Seeking, Content Modifications: TimeProgressing, Retention: Time-Duration=0.0",
+            )?
+            .build()?;
+
+        Ok(StagedSetup {
+            engine: self.engine,
+            track,
+            session_id: new_session_id,
+            server_transport,
+            response,
+        })
     }
 
     /// Construct the codec, packet routing and response without installing
@@ -365,7 +453,7 @@ pub fn build_describe_sdp_with_options(
             .ctx(RtspServerError::BuildDescription, |e| {
                 frame!("rtsp.describe_track", media = "audio").with_reason(e.diagnostic())
             })?
-            .into_rtp_avp_media()
+            .into_rtp_avp_media_with_dtmf()
             .attribute_extension(RtspSDPControl::Relative("control=audio".to_owned()));
         if include_sdes_crypto {
             audio = attach_sdes_crypto_offers(audio);

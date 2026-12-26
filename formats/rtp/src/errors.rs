@@ -68,6 +68,12 @@ pub enum RtpError {
     },
     #[error("unsupported MPA parameter {parameter}")]
     UnsupportedMpaParameter { parameter: u32 },
+    #[error("invalid telephone-event parameter {index}: {source}")]
+    TelephoneEventFmtp {
+        index: u32,
+        #[source]
+        source: wire_codec::TextFieldError,
+    },
     #[error("interleaved NAL unit has no decoding order number")]
     MissingDecodeOrderNumber,
     #[error("missing associated payload type in RTX parameters")]
@@ -271,6 +277,9 @@ impl Diagnostic for RtpError {
             Self::UnsupportedMpaParameter { parameter } => {
                 reason!("rtp.unsupported_mpa_parameter", parameter)
             }
+            Self::TelephoneEventFmtp { index, ref source } => source
+                .diagnostic_or("rtp.telephone_event_fmtp")
+                .field("index", index),
             Self::MissingDecodeOrderNumber => reason!("rtp.missing_don"),
             Self::RtxMissingApt { origin } => reason!("rtx.missing_apt").with_origin(origin),
             Self::RtxFmtp {

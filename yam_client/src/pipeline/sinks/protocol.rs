@@ -375,6 +375,24 @@ pub fn spawn_protocol_push_sink(
                     detail: Some(serde_json::json!({ "rexmit_packets": rexmit })),
                 })
             }
+            Endpoint::Gb28181(target) => {
+                let password = target.password.clone().unwrap_or_default();
+                let client_cfg = gb28181_client::Gb28181ClientConfig::from_target(&target, password);
+                let report = gb28181_client::Gb28181DeviceClient::new(client_cfg)
+                    .run(frame_rx, cancel)
+                    .await?;
+                Ok(SinkReport {
+                    kind: "gb28181-push".into(),
+                    target: Some(cfg.target.display),
+                    frames_consumed: report.frames_sent,
+                    bytes_sent: report.bytes_sent,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    stats: None,
+                    detail: Some(serde_json::json!({
+                        "packets_sent": report.packets_sent,
+                    })),
+                })
+            }
             Endpoint::HttpFlv(_)
             | Endpoint::Httpfmp4(_)
             | Endpoint::HttpTs(_)
@@ -382,7 +400,8 @@ pub fn spawn_protocol_push_sink(
             | Endpoint::RtpTs(_)
             | Endpoint::Hls(_)
             | Endpoint::Dash(_)
-            | Endpoint::Whep(_) => Err(ClientError::InvalidArgument(
+            | Endpoint::Whep(_)
+            | Endpoint::Onvif(_) => Err(ClientError::InvalidArgument(
                 "a playback protocol cannot be used as a push sink".into(),
             )),
         }

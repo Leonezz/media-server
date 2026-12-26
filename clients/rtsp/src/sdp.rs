@@ -31,6 +31,7 @@ pub struct RtspTrackDescriptor {
     pub control_raw: Option<String>,
     pub rtpmap: RtpMap,
     pub fmtp: Option<FormatParameters>,
+    pub telephone_event: Option<(u8, u32)>,
     pub bandwidth_kbps: Option<u64>,
     pub crypto: Option<SdpCryptoAttribute>,
     pub remote_ssrcs: Vec<u32>,
@@ -155,12 +156,17 @@ pub fn parse_describe_presentation(
         let crypto = select_supported_sdes_crypto(media)?;
         let remote_ssrcs = extract_media_ssrcs(media);
 
+        let telephone_event = matches!(media.media_line.media_type, SDPMediaType::Audio)
+            .then(|| RtpTrackSpec::find_telephone_event(media))
+            .flatten()
+            .filter(|&(pt, _)| pt != rtpmap.payload_type);
         tracks.push(RtspTrackDescriptor {
             media_type: media.media_line.media_type.clone(),
             setup_url,
             control_raw,
             rtpmap,
             fmtp,
+            telephone_event,
             bandwidth_kbps,
             crypto,
             remote_ssrcs,

@@ -53,6 +53,8 @@ pub enum RtspTransportPreference {
     /// Try UDP unicast first; automatically fall back to TCP Interleaved on `461 Unsupported Transport`
     /// or UDP media arrival timeout.
     UdpWithTcpFallback,
+    /// Join a server-assigned IPv4 multicast RTP/RTCP group (`PLAY` only).
+    UdpMulticast,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +68,12 @@ pub enum RtspNegotiatedTransport {
         local_rtcp: SocketAddr,
         remote_rtp: SocketAddr,
         remote_rtcp: SocketAddr,
+    },
+    UdpMulticast {
+        group_ip: IpAddr,
+        rtp_port: u16,
+        rtcp_port: u16,
+        ttl: Option<u8>,
     },
 }
 
@@ -251,6 +259,12 @@ impl RtspClientEngine {
         anchor: ClockAnchor,
         now: Instant,
     ) -> RtspClientResult<Self> {
+        if config.transport == RtspTransportPreference::UdpMulticast {
+            return Err(RtspClientError::UnsupportedTransport {
+                method: "SETUP",
+                detail: "RTSP multicast publishing is not supported".to_owned(),
+            });
+        }
         if config.srtp == RtspSrtpPolicy::Required && !target.is_tls {
             return Err(RtspClientError::UnsupportedTransport {
                 method: "ANNOUNCE",
@@ -290,7 +304,9 @@ impl RtspClientEngine {
         });
         let use_udp = matches!(
             config.transport,
-            RtspTransportPreference::UdpUnicast | RtspTransportPreference::UdpWithTcpFallback
+            RtspTransportPreference::UdpUnicast
+                | RtspTransportPreference::UdpWithTcpFallback
+                | RtspTransportPreference::UdpMulticast
         );
         Self {
             target,

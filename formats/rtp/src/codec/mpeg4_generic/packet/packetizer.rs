@@ -32,6 +32,7 @@ pub struct RtpMpeg4GenericPacketPacketizer {
 
 impl RtpMpeg4GenericPacketPacketizer {
     pub fn new(mtu: usize, params: RtpMpeg4Fmtp, ssrc: u32) -> Self {
+        let ts_base = random::random_u32();
         Self {
             params,
             rtp_header: RtpHeaderBuilder::new(
@@ -41,13 +42,14 @@ impl RtpMpeg4GenericPacketPacketizer {
                     .expect("static RTP payload type"),
             )
             .ssrc(ssrc)
+            .timestamp(ts_base)
             .sequence_number(random::random_u16())
             .build(),
             access_units: vec![],
             rtp_clockrate: audio_get_rtp_clockrate(AudioCodecCommon::AAC).unwrap(),
             first_frame_timestamp: None,
             last_frame_timestamp: None,
-            rtp_timestamp_base: random::random_u32() as u64,
+            rtp_timestamp_base: u64::from(ts_base),
             mtu,
         }
     }

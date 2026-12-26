@@ -585,6 +585,8 @@ pub(crate) fn audio_default_sample_ticks(config: &AudioConfig) -> u32 {
         AudioConfig::Opus(_) => 960,
         AudioConfig::Mp3(mp3) => mp3.samples_per_frame(),
         AudioConfig::Ac3(ac3) => ac3.samples_per_frame(),
+        AudioConfig::G711(_) => 160,
+        AudioConfig::G722(_) => 320,
     }
 }
 
@@ -703,6 +705,9 @@ pub(crate) fn encode_audio_entry_with_layout(
             },
             NonZeroU32::new(sample_rate_hz).expect("checked AC-3 sample rate"),
             None,
+        )),
+        AudioConfig::G711(_) | AudioConfig::G722(_) => Err(Mp4AdapterError::UnsupportedCodec(
+            "G.711 and G.722 are not supported in MP4/CMAF tracks".into(),
         )),
     }
 }

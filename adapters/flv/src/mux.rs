@@ -339,7 +339,10 @@ impl FlvMuxState {
                 if config.audio_format()? != *audio_format {
                     return Err(FlvAdapterError::AudioConfigMismatch(codec));
                 }
-                if matches!(config.as_ref(), AudioConfig::Mp3(_) | AudioConfig::Ac3(_)) {
+                if matches!(
+                    config.as_ref(),
+                    AudioConfig::Mp3(_) | AudioConfig::Ac3(_) | AudioConfig::G711(_)
+                ) {
                     self.inband_audio = Some(config.as_ref().clone());
                     return Ok(None);
                 }
@@ -481,7 +484,11 @@ fn encode_frame(
                     AudioConfig::AAC(asc) if asc.audio_object_type.is_aac_core() => {
                         asc.to_bytes()?
                     }
-                    AudioConfig::AAC(_) | AudioConfig::Mp3(_) | AudioConfig::Ac3(_) => {
+                    AudioConfig::AAC(_)
+                    | AudioConfig::Mp3(_)
+                    | AudioConfig::Ac3(_)
+                    | AudioConfig::G711(_)
+                    | AudioConfig::G722(_) => {
                         return Err(FlvAdapterError::UnsupportedAudioConfig(frame_info.codec_id));
                     }
                     AudioConfig::Opus(opus) => opus.to_opus_head()?.encode_to_bytes()?,

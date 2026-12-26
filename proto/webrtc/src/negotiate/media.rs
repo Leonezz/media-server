@@ -35,7 +35,7 @@ use webrtc_formats::sdp_extension::{
 use super::{
     NegotiatedAudioFec, NegotiatedDataChannel, NegotiatedExtMap, NegotiatedSimulcastLayer,
     NegotiatedTrack, NegotiatedVideoFec,
-    codec::{OPUS_FMTP, VIDEO_CODECS, default_video_fmtp},
+    codec::{AUDIO_CODECS, OPUS_FMTP, VIDEO_CODECS, default_video_fmtp},
 };
 
 pub(super) fn direction(sdp: &Sdp, media: &SDPMediaDescription) -> MediaDirection {
@@ -175,6 +175,78 @@ impl LocalDescription<'_> {
         }
     }
 
+    /// A WHEP client advertises all supported audio codecs (`Opus`, `PCMU`, `PCMA`, `G722`)
+    /// plus RFC 4733 `telephone-event/8000` in one audio m-line.
+    pub fn audio_offer(
+        &self,
+        mid: &str,
+        extensions: &NegotiatedExtMap,
+        preferred: rtp_formats::payload_types::RtpAudioCodec,
+        audio_fec: Option<NegotiatedAudioFec>,
+    ) -> SdpMediaBuilder {
+        let mut attrs = self.attributes(mid, extensions, MediaDirection::RecvOnly, false);
+        let mut section = active_section(SDPMediaType::Audio, preferred.default_payload_type());
+        for codec in
+            std::iter::once(preferred).chain(AUDIO_CODECS.into_iter().filter(|c| *c != preferred))
+        {
+            let pt = codec.default_payload_type();
+            if codec != preferred {
+                section = section.media_format(pt.to_string());
+            }
+            attrs.push(SDPAttribute::RtpMap(RtpMap {
+                payload_type: pt,
+                encoding_name: codec.as_sdp_name().to_owned(),
+                clock_rate: u64::from(codec.default_clock_rate()),
+                encoding_params: codec.rtp_channels().map(u64::from),
+            }));
+            if codec == rtp_formats::payload_types::RtpAudioCodec::Opus {
+                attrs.push(SDPAttribute::Fmtp(FormatParameters {
+                    fmt: pt,
+                    params: OPUS_FMTP.to_owned(),
+                }));
+            }
+            if extensions.transport_wide_cc.is_some() {
+                attrs.push(RtcpFb::transport_cc(pt).into_attr());
+            }
+        }
+        let dtmf_pt = rtp_formats::payload_types::rtp_payload_type::TELEPHONE_EVENT_AUDIO;
+        section = section.media_format(dtmf_pt.to_string());
+        attrs.push(SDPAttribute::RtpMap(RtpMap {
+            payload_type: dtmf_pt,
+            encoding_name: iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT.to_owned(),
+            clock_rate: 8_000,
+            encoding_params: None,
+        }));
+        attrs.push(SDPAttribute::Fmtp(FormatParameters {
+            fmt: dtmf_pt,
+            params: rtp_formats::codec::telephone_event::TelephoneEventFmtp::DEFAULT_DTMF
+                .to_owned(),
+        }));
+        self.add_candidates(&mut attrs);
+        let mut section = attrs.into_iter().fold(section, SdpMediaBuilder::attribute);
+        if let Some(af) = audio_fec {
+            let opus_pt = rtp_formats::payload_types::RtpAudioCodec::Opus.default_payload_type();
+            let red_fmtp = RedFmtp {
+                encodings: vec![opus_pt, opus_pt],
+            };
+            section = section
+                .media_format(af.red_pt.to_string())
+                .attribute(SDPAttribute::RtpMap(RtpMap {
+                    payload_type: af.red_pt,
+                    encoding_name: SUBTYPE_RED.to_owned(),
+                    clock_rate: u64::from(
+                        rtp_formats::payload_types::RtpAudioCodec::Opus.default_clock_rate(),
+                    ),
+                    encoding_params: Some(2),
+                }))
+                .attribute(SDPAttribute::Fmtp(FormatParameters {
+                    fmt: af.red_pt,
+                    params: red_fmtp.to_string(),
+                }));
+        }
+        section
+    }
+
     pub fn media<C: Into<RtpCodec> + Copy>(
         &self,
         track: &NegotiatedTrack<C>,
@@ -212,15 +284,41 @@ impl LocalDescription<'_> {
                     payload_type: track.payload_type,
                     encoding_name: audio_codec.as_sdp_name().to_owned(),
                     clock_rate: u64::from(track.clock_rate),
-                    encoding_params: audio_codec.rtp_channels().map(u64::from),
+                    encoding_params: track
+                        .channels
+                        .or_else(|| audio_codec.rtp_channels())
+                        .map(u64::from),
                 }));
-                let fmtp_params = track.fmtp.clone().unwrap_or_else(|| OPUS_FMTP.to_owned());
-                attrs.push(SDPAttribute::Fmtp(FormatParameters {
-                    fmt: track.payload_type,
-                    params: fmtp_params,
-                }));
+                let fmtp_params = match (audio_codec, track.fmtp.as_deref()) {
+                    (_, Some(params)) if !params.trim().is_empty() => Some(params.to_owned()),
+                    (rtp_formats::payload_types::RtpAudioCodec::Opus, _) => {
+                        Some(OPUS_FMTP.to_owned())
+                    }
+                    _ => None,
+                };
+                if let Some(params) = fmtp_params {
+                    attrs.push(SDPAttribute::Fmtp(FormatParameters {
+                        fmt: track.payload_type,
+                        params,
+                    }));
+                }
                 if extensions.transport_wide_cc.is_some() {
                     attrs.push(RtcpFb::transport_cc(track.payload_type).into_attr());
+                }
+                if let Some(te) = track.telephone_event {
+                    attrs.push(SDPAttribute::RtpMap(RtpMap {
+                        payload_type: te.payload_type,
+                        encoding_name: iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT
+                            .to_owned(),
+                        clock_rate: u64::from(te.clock_rate),
+                        encoding_params: None,
+                    }));
+                    attrs.push(SDPAttribute::Fmtp(FormatParameters {
+                        fmt: te.payload_type,
+                        params:
+                            rtp_formats::codec::telephone_event::TelephoneEventFmtp::DEFAULT_DTMF
+                                .to_owned(),
+                    }));
                 }
 
                 SDPMediaType::Audio
@@ -236,6 +334,11 @@ impl LocalDescription<'_> {
         let mut section = active_section(media_type, track.payload_type);
         if let Some(rtx) = track.rtx {
             section = section.media_format(rtx.payload_type.to_string());
+        }
+        if matches!(codec, RtpCodec::Audio(_))
+            && let Some(te) = track.telephone_event
+        {
+            section = section.media_format(te.payload_type.to_string());
         }
         attrs.into_iter().fold(section, SdpMediaBuilder::attribute)
     }

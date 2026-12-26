@@ -52,6 +52,19 @@ impl RecvTrack {
                 },
             )));
         }
+        for ev in out.dtmf_events {
+            let frame_seq = tap_seq.next_frame_seq();
+            events.push_back(WebRtcClientEvent::MediaFrame(Box::new(
+                SequencedMediaFrame {
+                    frame_seq,
+                    received_at: now,
+                    frame: rtp_adapter::engine::RtpIngestTrackEngine::dtmf_event_to_frame(
+                        ev.event,
+                        ev.timestamp_nano,
+                    ),
+                },
+            )));
+        }
     }
 }
 
@@ -331,9 +344,11 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             }
             (local, true, need_keyframe)
         } else if let (Some(a), Some(audio)) = (&self.negotiated.audio, &mut rx.audio)
-            && pt == a.payload_type
+            && (pt == a.payload_type || audio.ingest.telephone_event_pt() == Some(pt))
         {
-            audio.remote_ssrc = Some(remote);
+            if pt == a.payload_type {
+                audio.remote_ssrc = Some(remote);
+            }
             (a.ssrc, false, false)
         } else {
             return Ok(());

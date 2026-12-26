@@ -27,7 +27,7 @@ mod respond;
 mod tracks;
 
 pub use answer::{apply_client_offer_answer, apply_whep_answer};
-pub use codec::whip_audio_codec;
+pub use codec::{is_webrtc_audio_codec, whip_audio_codec};
 pub use offer::{
     build_whep_client_offer, build_whep_client_offer_with_extensions, build_whip_client_offer,
     build_whip_client_offer_with_extensions, generate_whep_offer,
@@ -122,16 +122,27 @@ impl fmt::Debug for NegotiatedSimulcastLayer {
     }
 }
 
+/// Negotiated RFC 4733 `telephone-event` payload type attached to an audio track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NegotiatedTelephoneEvent {
+    pub payload_type: u8,
+    pub clock_rate: u32,
+}
+
 #[derive(Clone)]
 pub struct NegotiatedTrack<C = RtpCodec> {
     pub mid: String,
     pub payload_type: u8,
     pub clock_rate: u32,
+    /// Negotiated SDP `rtpmap` channel count (`encoding_params`) for audio tracks.
+    pub channels: Option<u8>,
     pub ssrc: u32,
     pub remote_ssrc: Option<u32>,
     pub codec: C,
     pub fmtp: Option<String>,
     pub rtx: Option<NegotiatedRtx>,
+    /// Negotiated same-`m=audio` RFC 4733 `telephone-event` payload type, if any.
+    pub telephone_event: Option<NegotiatedTelephoneEvent>,
     /// RFC 8830 `a=msid` bindings on this track.
     pub msids: Vec<Msid>,
     /// `a=rid` lines (when Simulcast is negotiated on WHIP).
@@ -169,11 +180,13 @@ impl<C> NegotiatedTrack<C> {
             mid: self.mid,
             payload_type: self.payload_type,
             clock_rate: self.clock_rate,
+            channels: self.channels,
             ssrc: self.ssrc,
             remote_ssrc: self.remote_ssrc,
             codec: f(self.codec),
             fmtp: self.fmtp,
             rtx: self.rtx,
+            telephone_event: self.telephone_event,
             msids: self.msids,
             rids: self.rids,
             simulcast: self.simulcast,
@@ -193,6 +206,8 @@ pub struct WhepMsidConfig {
     pub audio_msids: Vec<Msid>,
     /// Upstream publisher's active video codec (so WHEP negotiates the actual stream codec).
     pub preferred_video_codec: Option<VideoCodecCommon>,
+    /// Upstream publisher's active audio codec (so WHEP negotiates Opus/PCMU/PCMA/G722 directly).
+    pub preferred_audio_codec: Option<codec_common::audio::AudioCodecCommon>,
 }
 
 impl fmt::Debug for WhepMsidConfig {
@@ -201,6 +216,7 @@ impl fmt::Debug for WhepMsidConfig {
             .field("video_msids", &self.video_msids.len())
             .field("audio_msids", &self.audio_msids.len())
             .field("preferred_video_codec", &self.preferred_video_codec)
+            .field("preferred_audio_codec", &self.preferred_audio_codec)
             .finish_non_exhaustive()
     }
 }

@@ -83,6 +83,14 @@ pub mod targets {
     pub const SCTE35_SPLICE_INFO: InspectTarget = InspectTarget::named("Scte35SpliceInfo");
     pub const WEBVTT_DOCUMENT: InspectTarget = InspectTarget::named("WebVttDocument");
     pub const MP4_WEBVTT_SAMPLE: InspectTarget = InspectTarget::named("Mp4WebVttSample");
+    pub const MPEG_PS_RECORD: InspectTarget = InspectTarget::named("MpegPsRecord");
+    pub const SIP_MESSAGE: InspectTarget = InspectTarget::named("SipMessage");
+    pub const GB28181_SDP: InspectTarget = InspectTarget::named("Gb28181Sdp");
+    pub const MANSCDP_XML: InspectTarget = InspectTarget::named("ManscdpXml");
+    pub const RTP_TELEPHONE_EVENT: InspectTarget = InspectTarget::named("RtpTelephoneEvent");
+    pub const ONVIF_SOAP: InspectTarget = InspectTarget::named("OnvifSoap");
+    pub const G711_FRAME: InspectTarget = InspectTarget::named("G711Frame");
+    pub const G722_FRAME: InspectTarget = InspectTarget::named("G722Frame");
 }
 pub mod units {
     use analyzer_core::{Key, SubUnitKind};
@@ -122,6 +130,10 @@ pub mod units {
     pub const MPEGTS_OPUS_HEADER: SubUnitKind = SubUnitKind::named("MpegTsOpusHeader");
     pub const SCTE35_SPLICE_INFO: SubUnitKind = SubUnitKind::named("Scte35SpliceInfo");
     pub const WEBVTT_DOCUMENT: SubUnitKind = SubUnitKind::named("WebVttDocument");
+    pub const MPEG_PS_RECORD: SubUnitKind = SubUnitKind::named("MpegPsRecord");
+    pub const SIP_MESSAGE: SubUnitKind = SubUnitKind::named("SipMessage");
+    pub const G711_FRAME: SubUnitKind = SubUnitKind::named("G711Frame");
+    pub const G722_FRAME: SubUnitKind = SubUnitKind::named("G722Frame");
 }
 
 pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> SyntaxProfile {
@@ -178,6 +190,11 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::SCTE35_SPLICE_INFO
         | crate::targets::WEBVTT_DOCUMENT
         | crate::targets::MP4_WEBVTT_SAMPLE
+        | crate::targets::MPEG_PS_RECORD
+        | crate::targets::SIP_MESSAGE
+        | crate::targets::GB28181_SDP
+        | crate::targets::MANSCDP_XML
+        | crate::targets::ONVIF_SOAP
         | InspectTarget::RawBytes => SyntaxScope::Container,
         _ => SyntaxScope::Codec,
     };
@@ -189,6 +206,10 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::RTSP_RESPONSE
         | crate::targets::SDP_SESSION
         | crate::targets::TRICKLE_ICE_SDPFRAG
+        | crate::targets::SIP_MESSAGE
+        | crate::targets::GB28181_SDP
+        | crate::targets::MANSCDP_XML
+        | crate::targets::ONVIF_SOAP
         | crate::targets::HLS_PLAYLIST
         | crate::targets::DASH_MPD
         | crate::targets::STUN_MESSAGE
@@ -228,6 +249,10 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::RTSP_RESPONSE
         | crate::targets::SDP_SESSION
         | crate::targets::TRICKLE_ICE_SDPFRAG
+        | crate::targets::SIP_MESSAGE
+        | crate::targets::GB28181_SDP
+        | crate::targets::MANSCDP_XML
+        | crate::targets::ONVIF_SOAP
         | crate::targets::HLS_PLAYLIST
         | crate::targets::DASH_MPD
         | crate::targets::WEBVTT_DOCUMENT => PayloadKind::TextUtf8,
@@ -264,6 +289,14 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::RTSP_INTERLEAVED => "RTSP-$",
         crate::targets::SDP_SESSION => "SDP",
         crate::targets::TRICKLE_ICE_SDPFRAG => "ICE-frag",
+        crate::targets::MPEG_PS_RECORD => "MPEG-PS",
+        crate::targets::SIP_MESSAGE => "SIP",
+        crate::targets::GB28181_SDP => "GB-SDP",
+        crate::targets::MANSCDP_XML => "MANSCDP",
+        crate::targets::RTP_TELEPHONE_EVENT => "DTMF",
+        crate::targets::ONVIF_SOAP => "ONVIF",
+        crate::targets::G711_FRAME => "G.711",
+        crate::targets::G722_FRAME => "G.722",
         crate::targets::ISOBMFF_BOX => "BMFF",
         crate::targets::MATROSKA_RECORD => "EBML",
         crate::targets::MATROSKA_SAMPLE | crate::targets::MP4_SAMPLE => "Sample",
@@ -340,6 +373,10 @@ pub(crate) fn unit(video: crate::video::Bindings, kind: SubUnitKind) -> UnitProf
         crate::units::MPEGTS_OPUS_HEADER => ("OpusTS", UnitRole::Configuration),
         crate::units::SCTE35_SPLICE_INFO => ("SCTE35", UnitRole::Control),
         crate::units::WEBVTT_DOCUMENT => ("VTT", UnitRole::Packet),
+        crate::units::MPEG_PS_RECORD => ("PS", UnitRole::Packet),
+        crate::units::SIP_MESSAGE => ("SIP", UnitRole::Packet),
+        crate::units::G711_FRAME => ("G711", UnitRole::Audio),
+        crate::units::G722_FRAME => ("G722", UnitRole::Audio),
         SubUnitKind::RawPayload => ("RAW", UnitRole::Data),
         _ => return UnitProfile::default(),
     };

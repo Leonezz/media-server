@@ -1,0 +1,546 @@
+//! Sans-I/O GB/T 28181 SIP device/client engine.
+
+use std::time::Duration;
+
+use sip_formats::{
+    CatalogItem, Gb28181Sdp, GbDeviceId, GbMediaTransport, GbPtzCommand, ManscdpMessage,
+    SipMessage, SipMethod, SipStartLine, SipUri,
+};
+
+use crate::{
+    digest::build_digest_authorization,
+    errors::{SipProtoError, SipProtoResult},
+};
+
+#[derive(Clone)]
+pub struct Gb28181DeviceConfig {
+    pub device_id: GbDeviceId,
+    pub channel_id: GbDeviceId,
+    pub password: String,
+    pub server_id: GbDeviceId,
+    pub server_domain: String,
+    pub local_host: String,
+    pub local_port: u16,
+    pub transport: String,
+    pub expires_secs: u32,
+    pub keepalive_interval: Duration,
+    pub manufacturer: String,
+    pub model: String,
+}
+
+impl std::fmt::Debug for Gb28181DeviceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gb28181DeviceConfig")
+            .field("device_id", &self.device_id)
+            .field("channel_id", &self.channel_id)
+            .field("password", &"<redacted>")
+            .field("server_id", &self.server_id)
+            .field("server_domain", &self.server_domain)
+            .field("local_host", &self.local_host)
+            .field("local_port", &self.local_port)
+            .field("transport", &self.transport)
+            .field("expires_secs", &self.expires_secs)
+            .field("keepalive_interval", &self.keepalive_interval)
+            .field("manufacturer", &self.manufacturer)
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveDeviceMedia {
+    pub call_id: String,
+    pub remote_ip: String,
+    pub remote_port: u16,
+    pub transport: GbMediaTransport,
+    pub ssrc_u32: u32,
+    pub ssrc_str: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum Gb28181DeviceEvent {
+    Send(SipMessage),
+    Registered,
+    PtzReceived(GbPtzCommand),
+    /// Server offered `TCP/RTP/AVP` `a=setup:active`; driver must bind a passive TCP listener
+    /// and call [`Gb28181DeviceEngine::complete_passive_invite`] with the bound port.
+    BindPassiveListener {
+        call_id: String,
+    },
+    StartMedia(ActiveDeviceMedia),
+    StopMedia {
+        call_id: String,
+    },
+}
+
+struct PendingRegister {
+    call_id: String,
+    cseq: u32,
+    expires: Option<u32>,
+}
+
+pub struct Gb28181DeviceEngine {
+    cfg: Gb28181DeviceConfig,
+    cseq: u32,
+    sn: u32,
+    digest_nc: u32,
+    register_auth_attempts: u8,
+    pending_register: Option<PendingRegister>,
+    registered: bool,
+    pending_media: Option<ActiveDeviceMedia>,
+    pending_passive_invite: Option<SipMessage>,
+    active_call_id: Option<String>,
+    active_to_tag: String,
+    active_from_hdr: String,
+    active_to_hdr: String,
+}
+
+impl Gb28181DeviceEngine {
+    pub fn new(cfg: Gb28181DeviceConfig) -> Self {
+        Self {
+            cfg,
+            cseq: 1,
+            sn: 1,
+            digest_nc: 0,
+            register_auth_attempts: 0,
+            pending_register: None,
+            registered: false,
+            pending_media: None,
+            pending_passive_invite: None,
+            active_call_id: None,
+            active_to_tag: "dev-tag-1".to_owned(),
+            active_from_hdr: String::new(),
+            active_to_hdr: String::new(),
+        }
+    }
+
+    pub fn is_registered(&self) -> bool {
+        self.registered
+    }
+
+    fn next_cseq(&mut self) -> u32 {
+        let c = self.cseq;
+        self.cseq = self.cseq.wrapping_add(1).max(1);
+        c
+    }
+
+    fn next_sn(&mut self) -> u32 {
+        let s = self.sn;
+        self.sn = self.sn.wrapping_add(1).max(1);
+        s
+    }
+
+    pub fn build_register(
+        &mut self,
+        authorization: Option<String>,
+        expires: Option<u32>,
+    ) -> SipProtoResult<SipMessage> {
+        if authorization.is_none() {
+            self.register_auth_attempts = 0;
+        }
+        let cseq = self.next_cseq();
+        let call_id = format!("reg-{}@{}", self.cfg.device_id, self.cfg.local_host);
+        let uri = SipUri::parse(&format!(
+            "sip:{}@{}",
+            self.cfg.server_id, self.cfg.server_domain
+        ))?;
+        let mut msg = SipMessage::request(SipMethod::Register, uri)
+            .with_header(
+                "Via",
+                format!(
+                    "SIP/2.0/{} {}:{};rport;branch=z9hG4bK-reg-{cseq}",
+                    self.cfg.transport, self.cfg.local_host, self.cfg.local_port
+                ),
+            )
+            .with_header(
+                "From",
+                format!(
+                    "<sip:{}@{}>;tag=dev-reg-{cseq}",
+                    self.cfg.device_id, self.cfg.server_domain
+                ),
+            )
+            .with_header(
+                "To",
+                format!("<sip:{}@{}>", self.cfg.device_id, self.cfg.server_domain),
+            )
+            .with_header("Call-ID", call_id.clone())
+            .with_header("CSeq", format!("{cseq} REGISTER"))
+            .with_header(
+                "Contact",
+                format!(
+                    "<sip:{}@{}:{}>",
+                    self.cfg.device_id, self.cfg.local_host, self.cfg.local_port
+                ),
+            )
+            .with_header(
+                "Expires",
+                expires.unwrap_or(self.cfg.expires_secs).to_string(),
+            )
+            .with_header("Max-Forwards", "70");
+        if let Some(auth) = authorization {
+            msg = msg.with_header("Authorization", auth);
+        }
+        self.pending_register = Some(PendingRegister {
+            call_id,
+            cseq,
+            expires,
+        });
+        Ok(msg)
+    }
+
+    pub fn build_keepalive(&mut self) -> SipProtoResult<SipMessage> {
+        let sn = self.next_sn();
+        let body = ManscdpMessage::KeepaliveNotify {
+            sn,
+            device_id: self.cfg.device_id.to_string(),
+            status: "OK".to_owned(),
+        };
+        self.build_manscdp_message(&body)
+    }
+
+    pub fn build_bye(
+        &mut self,
+        server_host: &str,
+        server_port: u16,
+    ) -> SipProtoResult<Option<SipMessage>> {
+        let Some(call_id) = self.active_call_id.take() else {
+            return Ok(None);
+        };
+        self.pending_media = None;
+        let cseq = self.next_cseq();
+        let uri = SipUri::parse(&format!(
+            "sip:{}@{server_host}:{server_port}",
+            self.cfg.server_id
+        ))?;
+        let msg = SipMessage::request(SipMethod::Bye, uri)
+            .with_header(
+                "Via",
+                format!(
+                    "SIP/2.0/{} {}:{};branch=z9hG4bK-dbye-{cseq}",
+                    self.cfg.transport, self.cfg.local_host, self.cfg.local_port
+                ),
+            )
+            .with_header("From", self.active_to_hdr.clone())
+            .with_header("To", self.active_from_hdr.clone())
+            .with_header("Call-ID", call_id)
+            .with_header("CSeq", format!("{cseq} BYE"))
+            .with_header("Max-Forwards", "70");
+        Ok(Some(msg))
+    }
+
+    fn build_manscdp_message(&mut self, body: &ManscdpMessage) -> SipProtoResult<SipMessage> {
+        let cseq = self.next_cseq();
+        let xml = body.to_xml()?;
+        let uri = SipUri::parse(&format!(
+            "sip:{}@{}",
+            self.cfg.server_id, self.cfg.server_domain
+        ))?;
+        Ok(SipMessage::request(SipMethod::Message, uri)
+            .with_header(
+                "Via",
+                format!(
+                    "SIP/2.0/{} {}:{};rport;branch=z9hG4bK-dm-{cseq}",
+                    self.cfg.transport, self.cfg.local_host, self.cfg.local_port
+                ),
+            )
+            .with_header(
+                "From",
+                format!(
+                    "<sip:{}@{}>;tag=dm-{cseq}",
+                    self.cfg.device_id, self.cfg.server_domain
+                ),
+            )
+            .with_header(
+                "To",
+                format!("<sip:{}@{}>", self.cfg.server_id, self.cfg.server_domain),
+            )
+            .with_header("Call-ID", format!("dm-{cseq}@{}", self.cfg.local_host))
+            .with_header("CSeq", format!("{cseq} MESSAGE"))
+            .with_header("Max-Forwards", "70")
+            .with_body("Application/MANSCDP+xml", xml))
+    }
+
+    pub fn handle_message(&mut self, msg: SipMessage) -> SipProtoResult<Vec<Gb28181DeviceEvent>> {
+        match &msg.start_line {
+            SipStartLine::Response { status_code, .. } => {
+                let cseq = msg.cseq()?;
+                if cseq.method == SipMethod::Register {
+                    let Some(pending) = self.pending_register.as_ref() else {
+                        return Ok(Vec::new());
+                    };
+                    if msg.call_id() != Some(pending.call_id.as_str())
+                        || cseq.number != pending.cseq
+                    {
+                        return Ok(Vec::new());
+                    }
+                    let pending_expires = pending.expires;
+                    if *status_code == 401 {
+                        let Some(challenge) = msg.www_authenticate()? else {
+                            return Err(SipProtoError::AuthFailed {
+                                reason: "SIP 401 missing WWW-Authenticate",
+                            });
+                        };
+                        let stale_retry =
+                            challenge.stale == Some(true) && self.register_auth_attempts == 1;
+                        if self.register_auth_attempts > 0 && !stale_retry {
+                            return Err(SipProtoError::AuthFailed {
+                                reason: "SIP REGISTER digest credentials rejected",
+                            });
+                        }
+                        self.register_auth_attempts += 1;
+                        if challenge.stale == Some(true) {
+                            self.digest_nc = 1;
+                        } else {
+                            self.digest_nc = self.digest_nc.wrapping_add(1).max(1);
+                        }
+                        let nc = format!("{:08x}", self.digest_nc);
+                        let mut cnonce_bytes = [0u8; 8];
+                        rand::RngCore::fill_bytes(&mut rand::rng(), &mut cnonce_bytes);
+                        let mut cnonce = String::with_capacity(16);
+                        for b in cnonce_bytes {
+                            use std::fmt::Write;
+                            let _ = write!(&mut cnonce, "{b:02x}");
+                        }
+                        let uri = format!("sip:{}@{}", self.cfg.server_id, self.cfg.server_domain);
+                        let auth = build_digest_authorization(
+                            &challenge,
+                            self.cfg.device_id.as_str(),
+                            &self.cfg.password,
+                            "REGISTER",
+                            &uri,
+                            &nc,
+                            &cnonce,
+                        )?;
+                        let reg = self.build_register(Some(auth), pending_expires)?;
+                        return Ok(vec![Gb28181DeviceEvent::Send(reg)]);
+                    }
+                    if (400..700).contains(status_code) {
+                        self.pending_register = None;
+                        return Err(SipProtoError::AuthFailed {
+                            reason: "SIP REGISTER rejected by server",
+                        });
+                    }
+                    if (200..300).contains(status_code) {
+                        self.register_auth_attempts = 0;
+                        self.pending_register = None;
+                        self.registered = pending_expires != Some(0);
+                        return Ok(vec![Gb28181DeviceEvent::Registered]);
+                    }
+                }
+                Ok(Vec::new())
+            }
+            SipStartLine::Request { method, .. } => match method {
+                SipMethod::Message => self.handle_inbound_manscdp(&msg),
+                SipMethod::Invite => self.handle_inbound_invite(&msg),
+                SipMethod::Ack => {
+                    if let Some(media) = self.pending_media.take() {
+                        Ok(vec![Gb28181DeviceEvent::StartMedia(media)])
+                    } else {
+                        Ok(Vec::new())
+                    }
+                }
+                SipMethod::Bye => {
+                    let call_id = msg.call_id().unwrap_or_default().to_owned();
+                    if self.active_call_id.as_deref() != Some(call_id.as_str()) {
+                        return Ok(vec![Gb28181DeviceEvent::Send(device_reply(
+                            &msg,
+                            481,
+                            "Call/Transaction Does Not Exist",
+                            &self.active_to_tag,
+                        ))]);
+                    }
+                    self.pending_media = None;
+                    self.pending_passive_invite = None;
+                    self.active_call_id = None;
+                    Ok(vec![
+                        Gb28181DeviceEvent::Send(device_reply(
+                            &msg,
+                            200,
+                            "OK",
+                            &self.active_to_tag,
+                        )),
+                        Gb28181DeviceEvent::StopMedia { call_id },
+                    ])
+                }
+                _ => Ok(vec![Gb28181DeviceEvent::Send(device_reply(
+                    &msg,
+                    200,
+                    "OK",
+                    &self.active_to_tag,
+                ))]),
+            },
+        }
+    }
+
+    fn handle_inbound_manscdp(
+        &mut self,
+        msg: &SipMessage,
+    ) -> SipProtoResult<Vec<Gb28181DeviceEvent>> {
+        let mut events = vec![Gb28181DeviceEvent::Send(device_reply(
+            msg,
+            200,
+            "OK",
+            &self.active_to_tag,
+        ))];
+        let parsed = ManscdpMessage::parse(&msg.body)?;
+        match parsed {
+            ManscdpMessage::CatalogQuery { sn, .. } => {
+                let resp = ManscdpMessage::CatalogResponse {
+                    sn,
+                    device_id: self.cfg.device_id.to_string(),
+                    sum_num: 1,
+                    items: vec![CatalogItem {
+                        device_id: self.cfg.channel_id.to_string(),
+                        name: "YAMS Camera".to_owned(),
+                        manufacturer: self.cfg.manufacturer.clone(),
+                        model: self.cfg.model.clone(),
+                        status: "ON".to_owned(),
+                        parental: Some("0".to_owned()),
+                        parent_id: Some(self.cfg.device_id.to_string()),
+                    }],
+                };
+                events.push(Gb28181DeviceEvent::Send(self.build_manscdp_message(&resp)?));
+            }
+            ManscdpMessage::DeviceInfoQuery { sn, .. } => {
+                let resp = ManscdpMessage::DeviceInfoResponse {
+                    sn,
+                    device_id: self.cfg.device_id.to_string(),
+                    manufacturer: self.cfg.manufacturer.clone(),
+                    model: self.cfg.model.clone(),
+                    firmware: "0.1.0".to_owned(),
+                    result: "OK".to_owned(),
+                };
+                events.push(Gb28181DeviceEvent::Send(self.build_manscdp_message(&resp)?));
+            }
+            ManscdpMessage::DeviceControlPtz { ptz_cmd, .. } => {
+                events.push(Gb28181DeviceEvent::PtzReceived(ptz_cmd));
+            }
+            ManscdpMessage::BroadcastNotify { sn, .. } => {
+                let resp = ManscdpMessage::BroadcastResponse {
+                    sn,
+                    device_id: self.cfg.device_id.to_string(),
+                    result: "OK".to_owned(),
+                };
+                events.push(Gb28181DeviceEvent::Send(self.build_manscdp_message(&resp)?));
+            }
+            _ => {}
+        }
+        Ok(events)
+    }
+
+    fn handle_inbound_invite(
+        &mut self,
+        msg: &SipMessage,
+    ) -> SipProtoResult<Vec<Gb28181DeviceEvent>> {
+        let offer = Gb28181Sdp::parse(&msg.body)?;
+        let ssrc_str = offer
+            .ssrc
+            .clone()
+            .unwrap_or_else(|| "0000000001".to_owned());
+        let ssrc_u32 = offer.ssrc_u32()?.unwrap_or(1);
+        let call_id = msg.call_id().ok_or(SipProtoError::InvalidState {
+            action: "INVITE missing Call-ID",
+        })?;
+        let answer_transport = match offer.transport {
+            GbMediaTransport::TcpPassive => GbMediaTransport::TcpActive,
+            GbMediaTransport::TcpActive => GbMediaTransport::TcpPassive,
+            GbMediaTransport::Udp => GbMediaTransport::Udp,
+        };
+        self.active_call_id = Some(call_id.to_owned());
+        self.active_from_hdr = msg.header("From").unwrap_or_default().to_owned();
+        let to_base = msg.header("To").unwrap_or_default();
+        self.active_to_hdr = if to_base.contains(";tag=") {
+            to_base.to_owned()
+        } else {
+            format!("{to_base};tag={}", self.active_to_tag)
+        };
+        self.pending_media = Some(ActiveDeviceMedia {
+            call_id: call_id.to_owned(),
+            remote_ip: offer.connection_ip,
+            remote_port: offer.media_port,
+            transport: answer_transport,
+            ssrc_u32,
+            ssrc_str: ssrc_str.clone(),
+        });
+        if offer.transport == GbMediaTransport::TcpActive {
+            self.pending_passive_invite = Some(msg.clone());
+            return Ok(vec![Gb28181DeviceEvent::BindPassiveListener {
+                call_id: call_id.to_owned(),
+            }]);
+        }
+        let answer = Gb28181Sdp::new_live(
+            self.cfg.channel_id.as_str(),
+            &self.cfg.local_host,
+            0,
+            answer_transport,
+            ssrc_str,
+            true,
+        );
+        let ok = device_reply(msg, 200, "OK", &self.active_to_tag)
+            .with_header(
+                "Contact",
+                format!(
+                    "<sip:{}@{}:{}>",
+                    self.cfg.channel_id, self.cfg.local_host, self.cfg.local_port
+                ),
+            )
+            .with_body("Application/SDP", answer.to_wire_string());
+        Ok(vec![Gb28181DeviceEvent::Send(ok)])
+    }
+
+    /// Complete a pending `TcpActive` offer once the device has bound its passive TCP listener.
+    pub fn complete_passive_invite(
+        &mut self,
+        call_id: &str,
+        local_media_port: u16,
+    ) -> SipProtoResult<SipMessage> {
+        let req = self
+            .pending_passive_invite
+            .take()
+            .filter(|m| m.call_id() == Some(call_id))
+            .ok_or(SipProtoError::InvalidState {
+                action: "no matching pending TcpActive INVITE",
+            })?;
+        let ssrc_str = self
+            .pending_media
+            .as_ref()
+            .filter(|m| m.call_id == call_id)
+            .map(|m| m.ssrc_str.clone())
+            .ok_or(SipProtoError::InvalidState {
+                action: "no pending passive media state",
+            })?;
+        let answer = Gb28181Sdp::new_live(
+            self.cfg.channel_id.as_str(),
+            &self.cfg.local_host,
+            local_media_port,
+            GbMediaTransport::TcpPassive,
+            ssrc_str,
+            true,
+        );
+        Ok(device_reply(&req, 200, "OK", &self.active_to_tag)
+            .with_header(
+                "Contact",
+                format!(
+                    "<sip:{}@{}:{}>",
+                    self.cfg.channel_id, self.cfg.local_host, self.cfg.local_port
+                ),
+            )
+            .with_body("Application/SDP", answer.to_wire_string()))
+    }
+}
+
+fn device_reply(req: &SipMessage, status: u16, reason: &str, to_tag: &str) -> SipMessage {
+    let mut resp = SipMessage::response(status, reason);
+    for name in ["Via", "From", "To", "Call-ID", "CSeq"] {
+        if let Some(val) = req.header(name) {
+            let value =
+                if name.eq_ignore_ascii_case("to") && !val.contains(";tag=") && status >= 200 {
+                    format!("{val};tag={to_tag}")
+                } else {
+                    val.to_owned()
+                };
+            resp = resp.with_header(name, value);
+        }
+    }
+    resp
+}

@@ -50,6 +50,8 @@ pub enum RtpAdapterError {
     InvalidAacRate,
     #[error("expected codec configuration")]
     ExpectedConfiguration,
+    #[error("unsupported telephone-event code {event}")]
+    UnsupportedDtmfEvent { event: u8 },
 }
 
 impl Diagnostic for RtpAdapterError {
@@ -80,6 +82,9 @@ impl Diagnostic for RtpAdapterError {
             Self::BatchTooSmall(bytes) => reason!("rtp.batch_capacity", required = *bytes),
             Self::InvalidAacRate => reason!("rtp.aac_rate"),
             Self::ExpectedConfiguration => reason!("rtp.expected_configuration"),
+            Self::UnsupportedDtmfEvent { event } => {
+                reason!("rtp.unsupported_dtmf_event", event = *event)
+            }
         })
     }
 }

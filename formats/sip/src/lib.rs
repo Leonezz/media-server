@@ -1,0 +1,254 @@
+//! RFC 3261 SIP, GB/T 28181 SDP/MANSCDP+XML/PTZ, and GB 35114 header formats.
+
+pub mod errors;
+pub mod id;
+pub mod manscdp;
+pub mod message;
+pub mod ptz;
+pub mod sdp;
+
+pub use errors::{SipFormatError, SipFormatResult};
+pub use id::{GbDeviceId, SipUri};
+pub use manscdp::{CatalogItem, MANSCDP_MAX_DEPTH, ManscdpMessage};
+pub use message::{
+    MAX_SIP_CONTENT_LENGTH, MAX_SIP_HEADER_BYTES, MAX_SIP_HEADERS, SipAddress, SipAuthHeader,
+    SipCSeq, SipFrameStatus, SipHeader, SipMessage, SipMethod, SipStartLine, SipVia,
+    extract_sip_frame,
+};
+pub use ptz::{GbPtzAction, GbPtzCommand, PTZ_CMD_LEN, PTZ_SYNC_BYTE, ptz_checksum};
+pub use sdp::{Gb28181Sdp, GbMediaTransport};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_codec::TextInspect;
+
+    #[test]
+    fn sip_message_roundtrip_inspect_and_secret_redaction() {
+        let raw = concat!(
+            "REGISTER sip:34020000002000000001@127.0.0.1:5060 SIP/2.0\r\n",
+            "Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-123;rport\r\n",
+            "From: <sip:34020000001320000001@3402000000>;tag=abc\r\n",
+            "To: <sip:34020000001320000001@3402000000>\r\n",
+            "Call-ID: reg-1@127.0.0.1\r\n",
+            "CSeq: 1 REGISTER\r\n",
+            "Authorization: Digest username=\"34020000001320000001\", realm=\"3402000000\", nonce=\"SUPER_SECRET_NONCE\", uri=\"sip:3402000000\", response=\"SECRET_RESPONSE\", algorithm=SHA-256\r\n",
+            "Content-Length: 0\r\n",
+            "\r\n"
+        );
+        let report = SipMessage::inspect_text(raw);
+        let msg = report.parsed.unwrap();
+        assert_eq!(msg.cseq().unwrap().method, SipMethod::Register);
+        assert!(report.tree.find_by_path("start_line").is_some());
+        let dbg = format!("{msg:?}");
+        assert!(!dbg.contains("SUPER_SECRET_NONCE"));
+        assert!(!dbg.contains("SECRET_RESPONSE"));
+        let auth = msg.authorization().unwrap().unwrap();
+        assert!(!format!("{auth:?}").contains("SUPER_SECRET_NONCE"));
+        assert!(!format!("{auth:?}").contains("SECRET_RESPONSE"));
+
+        let uri = SipUri::parse("sip:admin:hunter2@192.168.1.10:5060?token=xyz").unwrap();
+        assert!(!format!("{uri:?}").contains("hunter2"));
+        assert!(!format!("{uri:?}").contains("xyz"));
+    }
+
+    #[test]
+    fn tcp_framing_handles_split_and_oversized_content_length() {
+        let msg = SipMessage::response(200, "OK")
+            .with_header("Call-ID", "c1")
+            .with_header("CSeq", "1 MESSAGE")
+            .with_body("Application/MANSCDP+xml", "<Notify/>");
+        let wire = msg.to_wire_string();
+        assert_eq!(
+            extract_sip_frame(&wire.as_bytes()[..12]).unwrap(),
+            SipFrameStatus::NeedMoreData
+        );
+        assert_eq!(
+            extract_sip_frame(wire.as_bytes()).unwrap(),
+            SipFrameStatus::Frame { len: wire.len() }
+        );
+        let bad = "SIP/2.0 200 OK\r\nContent-Length: 999999\r\n\r\n";
+        assert!(matches!(
+            extract_sip_frame(bad.as_bytes()),
+            Err(SipFormatError::ContentLengthTooLarge { .. })
+        ));
+
+        let conflicting = "SIP/2.0 200 OK\r\nContent-Length: 4\r\nl: 10\r\n\r\nabcd";
+        assert!(matches!(
+            extract_sip_frame(conflicting.as_bytes()),
+            Err(SipFormatError::InvalidHeader {
+                header: "Content-Length"
+            })
+        ));
+        assert!(matches!(
+            SipMessage::parse_text(conflicting),
+            Err(SipFormatError::InvalidHeader {
+                header: "Content-Length"
+            })
+        ));
+
+        let identical = "SIP/2.0 200 OK\r\nContent-Length: 4\r\nl: 4\r\n\r\nabcd";
+        assert_eq!(
+            extract_sip_frame(identical.as_bytes()).unwrap(),
+            SipFrameStatus::Frame {
+                len: identical.len()
+            }
+        );
+        assert_eq!(SipMessage::parse_text(identical).unwrap().body, "abcd");
+    }
+
+    #[test]
+    fn manscdp_ptz_and_gb28181_sdp_roundtrip() {
+        let ptz = GbPtzCommand {
+            address: 1,
+            action: GbPtzAction::PanRight { speed: 0x20 },
+        };
+        assert_eq!(GbPtzCommand::from_hex(&ptz.to_hex()).unwrap(), ptz);
+
+        let cat = ManscdpMessage::CatalogResponse {
+            sn: 42,
+            device_id: "34020000001180000001".to_owned(),
+            sum_num: 1,
+            items: vec![CatalogItem {
+                device_id: "34020000001320000001".to_owned(),
+                name: "Cam & <One>".to_owned(),
+                manufacturer: "YAMS".to_owned(),
+                model: "Test".to_owned(),
+                status: "ON".to_owned(),
+                parental: Some("0".to_owned()),
+                parent_id: None,
+            }],
+        };
+        let xml = cat.to_xml().unwrap();
+        let report = ManscdpMessage::inspect_text(&xml);
+        assert_eq!(report.parsed.unwrap(), cat);
+
+        let dtd = "<!DOCTYPE foo><Notify><CmdType>Keepalive</CmdType><SN>1</SN></Notify>";
+        assert!(ManscdpMessage::parse(dtd).is_err());
+
+        let sdp = Gb28181Sdp::new_live(
+            "34020000002000000001",
+            "127.0.0.1",
+            30_000,
+            GbMediaTransport::TcpPassive,
+            "0100000001",
+            false,
+        );
+        let sdp_text = sdp.to_wire_string();
+        let sdp_report = Gb28181Sdp::inspect_text(&sdp_text);
+        let parsed = sdp_report.parsed.unwrap();
+        assert_eq!(parsed.transport, GbMediaTransport::TcpPassive);
+        assert_eq!(parsed.ssrc_u32().unwrap(), Some(100_000_001));
+
+        // Verify non-overlapping line scopes and exact `y=` span via find_by_path + node_at_bit.
+        let y_pos = sdp_text.find("0100000001").unwrap();
+        let y_node = sdp_report
+            .tree
+            .find_by_path("line[10].ssrc_y")
+            .expect("line[10].ssrc_y should exist");
+        assert_eq!(y_node.span.start.byte as usize, y_pos);
+        assert_eq!(y_node.span.end.byte as usize, y_pos + 10);
+        assert_eq!(
+            sdp_report
+                .tree
+                .node_at_bit(wire_codec::BitPos::from_byte(y_pos + 2)),
+            wire_codec::BitHit::Node(y_node.id)
+        );
+
+        // Verify top-level line spans are strictly ordered without overlap.
+        let root_id = sdp_report.tree.root().expect("root node").id;
+        let root_children: Vec<_> = sdp_report
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.parent == Some(root_id))
+            .collect();
+        for w in root_children.windows(2) {
+            assert!(
+                w[0].span.end.byte <= w[1].span.start.byte,
+                "overlapping SDP sibling spans: {:?} vs {:?}",
+                w[0].span,
+                w[1].span
+            );
+        }
+
+        // Invalid `y=` must produce an Invalid node pinned to the bad token.
+        let bad_sdp = sdp_text.replace("0100000001", "BADSSRC");
+        let bad_report = Gb28181Sdp::inspect_text(&bad_sdp);
+        assert!(bad_report.parsed.is_err());
+        let bad_node = bad_report
+            .tree
+            .find_by_path("line[10].ssrc_y")
+            .expect("invalid y= node must be retained");
+        assert_eq!(bad_node.status, wire_codec::NodeStatus::Invalid);
+    }
+
+    #[test]
+    fn sip_message_and_headers_inspect_spans_and_error_nodes() {
+        let raw = concat!(
+            "INVITE sip:34020000001320000001@127.0.0.1:5060 SIP/2.0\r\n",
+            "Via: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-1\r\n",
+            "CSeq: 7 INVITE\r\n",
+            "Content-Length: 4\r\n",
+            "\r\n",
+            "abcd"
+        );
+        let report = SipMessage::inspect_text(raw);
+        assert!(report.parsed.is_ok());
+        let body_node = report.tree.find_by_path("body").expect("body node");
+        assert_eq!(
+            &raw[body_node.span.start.byte as usize..body_node.span.end.byte as usize],
+            "abcd"
+        );
+        let hdr_node = report
+            .tree
+            .find_by_path("header[1].header_value")
+            .expect("CSeq header value");
+        assert_eq!(
+            &raw[hdr_node.span.start.byte as usize..hdr_node.span.end.byte as usize],
+            "7 INVITE"
+        );
+        assert_eq!(
+            report.tree.node_at_bit(wire_codec::BitPos::from_byte(
+                hdr_node.span.start.byte as usize + 1
+            )),
+            wire_codec::BitHit::Node(hdr_node.id)
+        );
+
+        let via_rep = SipVia::inspect_text("SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bK-9;rport");
+        assert!(via_rep.parsed.is_ok());
+        assert_eq!(
+            via_rep.tree.find_by_path("port").unwrap().span.start.byte,
+            21
+        );
+
+        let cseq_bad = SipCSeq::inspect_text("abc INVITE");
+        assert!(cseq_bad.parsed.is_err());
+        assert_eq!(
+            cseq_bad.tree.find_by_path("number").unwrap().status,
+            wire_codec::NodeStatus::Invalid
+        );
+
+        let addr_rep =
+            SipAddress::inspect_text("\"Cam\" <sip:34020000001320000001@3402000000>;tag=t1");
+        assert!(addr_rep.parsed.is_ok());
+        assert!(addr_rep.tree.find_by_path("uri").is_some());
+        assert!(addr_rep.tree.find_by_path("tag").is_some());
+
+        let auth_rep = SipAuthHeader::inspect_text(
+            "Digest username=\"34020000001320000001\", realm=\"r\", nonce=\"n\", uri=\"u\", response=\"deadbeef\"",
+        );
+        assert!(auth_rep.parsed.is_ok());
+        assert!(auth_rep.tree.find_by_path("scheme").is_some());
+        assert!(auth_rep.tree.find_by_path("param[0]").is_some());
+    }
+
+    #[test]
+    fn gb_device_id_validates_20_digits() {
+        let id = GbDeviceId::try_new("34020000001320000001").unwrap();
+        assert!(id.is_camera());
+        assert_eq!(id.center_code(), "34020000");
+        assert!(GbDeviceId::try_new("3402000000132").is_err());
+        assert!(GbDeviceId::try_new("3402000000132000000A").is_err());
+    }
+}

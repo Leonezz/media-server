@@ -60,6 +60,12 @@ impl sdp_formats::attributes::extension::SdpExtensionInspector for RtpFmtpSdpIns
             expand::<super::flexfec::FlexFecFmtp>(c, params);
             return true;
         }
+        if encoding_name.is_some_and(|name| {
+            name.eq_ignore_ascii_case(iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT)
+        }) {
+            expand::<super::telephone_event::TelephoneEventFmtp>(c, params);
+            return true;
+        }
         // Static MPA also carries fmtp when the sender omits a=rtpmap:14.
         let encoding_name = encoding_name.or_else(|| {
             iana_formats::rtp_parameters::from_static_payload_type(fmt)
@@ -79,7 +85,12 @@ impl sdp_formats::attributes::extension::SdpExtensionInspector for RtpFmtpSdpIns
             RtpCodec::Audio(RtpAudioCodec::Mpa) => {
                 expand::<super::framed_audio::MpaFmtp>(c, params)
             }
-            RtpCodec::Audio(RtpAudioCodec::Ac3) => return false,
+            RtpCodec::Audio(
+                RtpAudioCodec::Ac3
+                | RtpAudioCodec::Pcmu
+                | RtpAudioCodec::Pcma
+                | RtpAudioCodec::G722,
+            ) => return false,
         }
         true
     }

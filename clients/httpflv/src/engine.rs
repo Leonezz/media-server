@@ -585,6 +585,7 @@ mod tests {
                 duration: None,
                 timed_event: None,
                 subtitle: None,
+                dtmf: None,
             }),
         };
 

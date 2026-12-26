@@ -33,6 +33,8 @@ pub struct RtspClientConfig {
     /// After discovering one track, wait this long for evidence of a second.
     /// Known tracks must provide configuration within the five-second probe budget.
     pub publish_probe_timeout: Duration,
+    /// Local IPv4 interface used when joining RTSP UDP multicast groups (`0.0.0.0` = OS default).
+    pub multicast_interface: std::net::Ipv4Addr,
     pub tls: ClientTlsConfig,
     pub engine: RtspClientEngineConfig,
 }
@@ -44,6 +46,7 @@ impl Default for RtspClientConfig {
             connect_timeout: Duration::from_secs(10),
             udp_media_fallback_timeout: Duration::from_secs(3),
             publish_probe_timeout: Duration::from_millis(60),
+            multicast_interface: std::net::Ipv4Addr::UNSPECIFIED,
             tls: ClientTlsConfig::default(),
             engine: RtspClientEngineConfig::default(),
         }

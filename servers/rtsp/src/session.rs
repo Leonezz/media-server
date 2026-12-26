@@ -22,6 +22,7 @@ use yams_diagnostics::{FailureCount, frame};
 use crate::{
     engine::{RtspEngineEvent, RtspServerEngine},
     errors::{Deadline, RtspServerError, RtspServerResult},
+    multicast::{MulticastMemberLease, MulticastRegistry},
     obs::RtspSessionObs,
 };
 
@@ -59,8 +60,11 @@ enum ActiveRtspRole {
         selected_layer: Option<String>,
         description: AuthorizedRequest<DescribeIntent>,
         source: Option<SourceLease>,
+        multicast: Vec<MulticastMemberLease>,
     },
     Playing(LiveSubscription),
+    /// Holds group leases alive for RAII member release and watches upstream close.
+    PlayingMulticast(Vec<MulticastMemberLease>),
 }
 
 // A control deadline or server shutdown can interrupt TEARDOWN or rollback
@@ -103,6 +107,7 @@ pub struct RtspSession<IO = TcpStream> {
     role: ActiveRtspRole,
     release: RoleRelease,
     udp_tracks: UdpTracks,
+    multicast_registry: Option<MulticastRegistry>,
     obs: RtspSessionObs,
     auth: AdmissionService,
     expires_at: Option<tokio::time::Instant>,
@@ -135,6 +140,7 @@ where
             role: ActiveRtspRole::Idle,
             release: RoleRelease::default(),
             udp_tracks: UdpTracks::default(),
+            multicast_registry: None,
             obs,
             auth,
             expires_at: None,
@@ -158,6 +164,11 @@ where
         self.engine.obs_session_id = Some(obs.session_id().to_owned());
         self.engine.response_observer = obs.response_observer();
         self.obs = obs;
+        self
+    }
+
+    pub(crate) fn with_multicast(mut self, registry: MulticastRegistry) -> Self {
+        self.multicast_registry = Some(registry);
         self
     }
 
@@ -425,7 +436,8 @@ where
             }
             ActiveRtspRole::Idle
             | ActiveRtspRole::Announced(_)
-            | ActiveRtspRole::Described { .. } => self.release.resume().await?,
+            | ActiveRtspRole::Described { .. }
+            | ActiveRtspRole::PlayingMulticast(_) => self.release.resume().await?,
         }
         Ok(())
     }
@@ -468,8 +480,26 @@ async fn poll_role_channel(
             Some(ctrl) => RolePollOutcome::PublisherControl(ctrl),
             None => RolePollOutcome::PublicationEnded,
         },
+        ActiveRtspRole::PlayingMulticast(leases) if !leases.is_empty() => {
+            wait_any_multicast_closed(leases).await;
+            RolePollOutcome::PlayBatch(0)
+        }
         _ => std::future::pending().await,
     })
+}
+
+async fn wait_any_multicast_closed(leases: &mut [MulticastMemberLease]) {
+    std::future::poll_fn(|cx| {
+        for lease in leases.iter_mut() {
+            let fut = lease.wait_closed();
+            tokio::pin!(fut);
+            if fut.poll(cx).is_ready() {
+                return std::task::Poll::Ready(());
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await;
 }
 
 async fn sleep_until_opt(deadline: Option<Instant>) {

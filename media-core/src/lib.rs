@@ -145,7 +145,10 @@ impl MediaFrame {
                 size_of::<AudioConfig>()
                     + match config.as_ref() {
                         AudioConfig::AAC(c) => size_of_val(c.as_ref()),
-                        AudioConfig::Mp3(_) | AudioConfig::Ac3(_) => 0,
+                        AudioConfig::Mp3(_)
+                        | AudioConfig::Ac3(_)
+                        | AudioConfig::G711(_)
+                        | AudioConfig::G722(_) => 0,
                         AudioConfig::Opus(c) => c.channel_mapping.as_ref().map_or(0, |mapping| {
                             use codec_opus::head::OpusChannelMapping::*;
                             match mapping {
@@ -443,6 +446,16 @@ pub struct TimedStreamEvent {
     pub message_data: Bytes,
 }
 
+/// RFC 4733 DTMF telephone-event metadata carried on [`StreamMetadata`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DtmfEventInfo {
+    pub event: u8,
+    pub volume_dbm0: u8,
+    pub duration_ticks: u32,
+    pub clock_rate: u32,
+    pub end: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StreamMetadata {
     pub video_codec: Option<VideoCodecCommon>,
@@ -458,6 +471,7 @@ pub struct StreamMetadata {
     pub duration: Option<f64>,
     pub timed_event: Option<TimedStreamEvent>,
     pub subtitle: Option<TimedSubtitleSample>,
+    pub dtmf: Option<DtmfEventInfo>,
 }
 
 #[cfg(test)]

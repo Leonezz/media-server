@@ -23,6 +23,16 @@ struct UdpClientTrackSockets {
     rtp_sock: UdpSocket,
     rtcp_sock: UdpSocket,
     connected: bool,
+    multicast: Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
+}
+
+impl Drop for UdpClientTrackSockets {
+    fn drop(&mut self) {
+        if let Some((group, interface)) = self.multicast {
+            let _ = self.rtp_sock.leave_multicast_v4(group, interface);
+            let _ = self.rtcp_sock.leave_multicast_v4(group, interface);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -41,8 +51,70 @@ impl UdpTracks {
             rtp_sock,
             rtcp_sock,
             connected: false,
+            multicast: None,
         });
         Ok(local)
+    }
+
+    pub(super) fn join_multicast(
+        &mut self,
+        track_index: usize,
+        group: std::net::Ipv4Addr,
+        rtp_port: u16,
+        rtcp_port: u16,
+        interface: std::net::Ipv4Addr,
+    ) -> RtspClientResult<()> {
+        let bind_one = |port: u16, rtcp: bool| -> RtspClientResult<UdpSocket> {
+            let sock = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )
+            .ctx(RtspClientError::Datagram, |error| {
+                frame!("rtsp.mcast.socket", track = track_index, rtcp, port)
+                    .with_reason(error.diagnostic())
+            })?;
+            sock.set_reuse_address(true)
+                .ctx(RtspClientError::Datagram, |error| {
+                    frame!("rtsp.mcast.reuse_addr", track = track_index, rtcp, port)
+                        .with_reason(error.diagnostic())
+                })?;
+            #[cfg(unix)]
+            sock.set_reuse_port(true)
+                .ctx(RtspClientError::Datagram, |error| {
+                    frame!("rtsp.mcast.reuse_port", track = track_index, rtcp, port)
+                        .with_reason(error.diagnostic())
+                })?;
+            sock.set_nonblocking(true)
+                .ctx(RtspClientError::Datagram, |error| {
+                    frame!("rtsp.mcast.nonblocking", track = track_index, rtcp, port)
+                        .with_reason(error.diagnostic())
+                })?;
+            sock.bind(&std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port).into())
+                .ctx(RtspClientError::Datagram, |error| {
+                    frame!("rtsp.mcast.bind", track = track_index, rtcp, port)
+                        .with_reason(error.diagnostic())
+                })?;
+            sock.join_multicast_v4(&group, &interface)
+                .ctx(RtspClientError::Datagram, |error| {
+                    frame!("rtsp.mcast.join", track = track_index, rtcp, port)
+                        .with_reason(error.diagnostic())
+                })?;
+            UdpSocket::from_std(sock.into()).ctx(RtspClientError::Datagram, |error| {
+                frame!("rtsp.mcast.tokio", track = track_index, rtcp, port)
+                    .with_reason(error.diagnostic())
+            })
+        };
+        let rtp_sock = bind_one(rtp_port, false)?;
+        let rtcp_sock = bind_one(rtcp_port, true)?;
+        self.0.push(UdpClientTrackSockets {
+            track_index,
+            rtp_sock,
+            rtcp_sock,
+            connected: true,
+            multicast: Some((group, interface)),
+        });
+        Ok(())
     }
 
     pub(super) fn remove(&mut self, index: usize) {
@@ -121,7 +193,7 @@ impl UdpTracks {
         } else {
             &track.rtp_sock
         };
-        let sent = if track.connected {
+        let sent = if track.connected && track.multicast.is_none() {
             socket.send(&dgram.payload).await
         } else {
             socket.send_to(&dgram.payload, dgram.remote_addr).await

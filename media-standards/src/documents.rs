@@ -29,6 +29,8 @@ documents! {
         Some("https://www.itu.int/rec/T-REC-H.273-202407-I/en")),
     (T35_2000, ItuT, Specification, "ITU-T T.35", "2000-02", "Procedure for the allocation of ITU-T defined codes for non-standard facilities",
         Some("https://www.itu.int/rec/T-REC-T.35-200002-I/en")),
+    (G711_1988, ItuT, Specification, "ITU-T G.711", "1988", "Pulse code modulation (PCM) of voice frequencies", None),
+    (G722_1988, ItuT, Specification, "ITU-T G.722", "1988", "7 kHz audio-coding within 64 kbit/s", None),
     // This edition includes the bit-level cc_data() layout in Table 6.7.
     (ATSC_A53_4_2007, Atsc, Specification, "ATSC A/53 Part 4", "2007", "MPEG-2 Video System Characteristics",
         Some("https://www.atsc.org/wp-content/uploads/2021/04/a_53-Part-1-6-2007.pdf")),
@@ -60,6 +62,7 @@ documents! {
         Some("https://pub.smpte.org/doc/rdd36/20151026-pub/rdd36-2015.pdf")),
     (ISO_11172_3_1993, IsoIec, Specification, "ISO/IEC 11172-3", "1993", "Coding of moving pictures and associated audio for digital storage media at up to about 1,5 Mbit/s — Part 3: Audio",
         Some("https://www.iso.org/standard/22412.html")),
+    (ISO_13818_1_2019, IsoIec, Specification, "ISO/IEC 13818-1", "2019", "Generic coding of moving pictures and associated audio information — Part 1: Systems", None),
     (ISO_13818_1_2022, IsoIec, Specification, "ISO/IEC 13818-1", "2022", "Information technology — Generic coding of moving pictures and associated audio information — Part 1: Systems",
         None),
     (ISO_13818_3_1998, IsoIec, Specification, "ISO/IEC 13818-3", "1998", "Generic coding of moving pictures and associated audio information — Part 3: Audio",
@@ -149,6 +152,10 @@ documents! {
 
     (XML_10_FIFTH, W3c, Specification, "XML 1.0", "REC 2008-11-26", "Extensible Markup Language (XML) 1.0 (Fifth Edition)",
         Some("https://www.w3.org/TR/2008/REC-xml-20081126/")),
+    (SOAP_1_2_PART1, W3c, Specification, "SOAP 1.2 Part 1", "REC 2007-04-27", "SOAP Version 1.2 Part 1: Messaging Framework (Second Edition)", None),
+    (WS_DISCOVERY_1_1, Other("OASIS"), Specification, "WS-Discovery", "1.1", "Web Services Dynamic Discovery (WS-Discovery) Version 1.1", None),
+    (ONVIF_CORE_SPEC, Other("ONVIF"), Specification, "ONVIF Core Specification", "24.12", "ONVIF Core Specification", None),
+    (GB_T_28181_2022, Other("SAMR/SAC"), Specification, "GB/T 28181", "2022", "Public security video surveillance networking system — Information transmission, exchange and control requirements", None),
     (XSD_DATATYPES_10, W3c, Specification, "XML Schema Part 2", "REC 2004-10-28", "XML Schema Part 2: Datatypes Second Edition",
         Some("https://www.w3.org/TR/2004/REC-xmlschema-2-20041028/")),
     (W3C_WEBVTT_2019, W3c, Specification, "WebVTT", "CR 2019-04-04", "WebVTT: The Web Video Text Tracks Format",

@@ -20,13 +20,31 @@ pub(super) const VIDEO_CODECS: [RtpVideoCodec; 5] = [
 ];
 pub(super) const OPUS_FMTP: &str = "minptime=10;useinbandfec=1";
 
-/// WHIP offers and the publisher share a single audio profile. Other RTP
-/// codecs can be used by RTSP without being valid WHIP publication inputs.
+/// WebRTC audio codecs negotiated directly without forced transcoding.
+pub fn is_webrtc_audio_codec(codec: AudioCodecCommon) -> bool {
+    matches!(
+        codec,
+        AudioCodecCommon::OPUS
+            | AudioCodecCommon::G711MULawLogarithmicPCM
+            | AudioCodecCommon::G711ALawLogarithmicPCM
+            | AudioCodecCommon::G722
+    )
+}
+
+pub(super) const AUDIO_CODECS: [RtpAudioCodec; 4] = [
+    RtpAudioCodec::Opus,
+    RtpAudioCodec::Pcmu,
+    RtpAudioCodec::Pcma,
+    RtpAudioCodec::G722,
+];
+
+/// WHIP offers and the publisher share the supported WebRTC audio profile.
+/// Other RTP codecs (e.g. MP3/AC-3/AAC) can be used by RTSP without being valid WHIP inputs.
 pub fn whip_audio_codec(codec: AudioCodecCommon) -> WebRtcProtoResult<RtpAudioCodec> {
-    match codec {
-        AudioCodecCommon::OPUS => Ok(RtpAudioCodec::Opus),
-        _ => Err(WebRtcProtoError::UnsupportedWhipAudio(codec)),
+    if !is_webrtc_audio_codec(codec) {
+        return Err(WebRtcProtoError::UnsupportedWhipAudio(codec));
     }
+    RtpAudioCodec::try_from(codec).map_err(|_| WebRtcProtoError::UnsupportedWhipAudio(codec))
 }
 
 /// Called after considering all the alternatives on an active WHIP m-line.
@@ -36,7 +54,13 @@ pub(super) fn unsupported_whip_audio(
 ) -> Option<AudioCodecCommon> {
     for payload in payloads {
         if let Ok(codec) = payload.map.encoding_name.parse::<RtpAudioCodec>()
-            && codec != RtpAudioCodec::Opus
+            && !matches!(
+                codec,
+                RtpAudioCodec::Opus
+                    | RtpAudioCodec::Pcmu
+                    | RtpAudioCodec::Pcma
+                    | RtpAudioCodec::G722
+            )
         {
             return Some(codec.into());
         }
@@ -136,13 +160,93 @@ pub(super) fn match_video_codec(
         })
 }
 
-pub(super) fn match_opus(payloads: &[RtpPayload<'_>]) -> Option<(u8, Option<String>)> {
+pub(super) type MatchedAudioCodec = (u8, RtpAudioCodec, u32, Option<u8>, Option<String>);
+
+pub(super) fn match_audio_codec(
+    media: &SDPMediaDescription,
+    payloads: &[RtpPayload<'_>],
+    preferred: Option<AudioCodecCommon>,
+) -> Option<MatchedAudioCodec> {
+    let preferred = preferred.and_then(|c| RtpAudioCodec::try_from(c).ok());
+    let mut candidates: Vec<MatchedAudioCodec> = Vec::new();
+    for candidate in payloads {
+        let map = candidate.map;
+        let Ok(codec) = map.encoding_name.parse::<RtpAudioCodec>() else {
+            continue;
+        };
+        let valid = match codec {
+            RtpAudioCodec::Opus => map.clock_rate == 48_000 && map.encoding_params == Some(2),
+            RtpAudioCodec::Pcmu | RtpAudioCodec::Pcma => {
+                (8_000..=48_000).contains(&map.clock_rate)
+                    && map.encoding_params.is_none_or(|n| (1..=2).contains(&n))
+            }
+            RtpAudioCodec::G722 => {
+                map.clock_rate == 8_000 && map.encoding_params.is_none_or(|n| n == 1)
+            }
+            _ => false,
+        };
+        if valid {
+            candidates.push((
+                map.payload_type,
+                codec,
+                map.clock_rate as u32,
+                map.encoding_params.and_then(|n| u8::try_from(n).ok()),
+                candidate.fmtp.map(|f| f.params.clone()),
+            ));
+        }
+    }
+    // RFC 3551 static audio payload types (PCMU=0, PCMA=8, G722=9) may omit a=rtpmap.
+    for fmt in &media.media_line.format {
+        let Ok(pt) = fmt.parse::<u8>() else { continue };
+        if payloads.iter().any(|p| p.map.payload_type == pt) {
+            continue;
+        }
+        let codec = match pt {
+            0 => RtpAudioCodec::Pcmu,
+            8 => RtpAudioCodec::Pcma,
+            9 => RtpAudioCodec::G722,
+            _ => continue,
+        };
+        candidates.push((
+            pt,
+            codec,
+            codec.default_clock_rate(),
+            codec.rtp_channels(),
+            None,
+        ));
+    }
+    candidates
+        .into_iter()
+        .filter(|(_, codec, _, _, _)| preferred.is_none_or(|wanted| wanted == *codec))
+        .min_by_key(|(_, codec, _, _, _)| AUDIO_CODECS.iter().position(|c| c == codec))
+}
+
+pub(super) fn match_telephone_event(
+    payloads: &[RtpPayload<'_>],
+    primary_pt: u8,
+) -> Option<super::NegotiatedTelephoneEvent> {
     payloads.iter().find_map(|candidate| {
         let map = candidate.map;
-        (RtpAudioCodec::Opus.matches_encoding_name(&map.encoding_name)
-            && map.clock_rate == 48_000
-            && map.encoding_params == Some(2))
-        .then(|| (map.payload_type, candidate.fmtp.map(|f| f.params.clone())))
+        if map.payload_type == primary_pt
+            || !map
+                .encoding_name
+                .eq_ignore_ascii_case(iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT)
+        {
+            return None;
+        }
+        if map.payload_type > 127 || map.clock_rate == 0 || map.clock_rate > u64::from(u32::MAX) {
+            return None;
+        }
+        if let Some(fmtp) = candidate.fmtp
+            && <rtp_formats::codec::telephone_event::TelephoneEventFmtp as wire_codec::TextInspect>::parse_text(&fmtp.params)
+                .is_err()
+        {
+            return None;
+        }
+        Some(super::NegotiatedTelephoneEvent {
+            payload_type: map.payload_type,
+            clock_rate: map.clock_rate as u32,
+        })
     })
 }
 

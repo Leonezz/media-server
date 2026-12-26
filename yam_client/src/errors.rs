@@ -130,6 +130,10 @@ pub enum ClientError {
 
     #[error("moq client error: {0}")]
     Moq(#[from] moq_client::errors::MoqClientError),
+    #[error("GB/T 28181 client error: {0}")]
+    Gb28181(#[from] gb28181_client::errors::Gb28181ClientError),
+    #[error("ONVIF client error: {0}")]
+    Onvif(#[from] onvif_client::errors::OnvifClientError),
     #[context]
     #[error("standalone MoQ fetch failed")]
     MoqFetch,
@@ -345,6 +349,8 @@ impl ClientError {
             Self::RistProto(error) => error.diagnostic_or("client.rist_proto"),
             Self::WebRtc(error) => error.diagnostic_or("client.webrtc"),
             Self::Moq(error) => error.diagnostic_or("client.moq"),
+            Self::Gb28181(error) => error.diagnostic_or("client.gb28181"),
+            Self::Onvif(error) => error.diagnostic_or("client.onvif"),
             Self::MoqFetch(error) => error.diagnostic_or("client.moq_fetch"),
             Self::TurnConfig(error) => match error {
                 TurnConfigError::Scheme => reason!("turn.scheme"),

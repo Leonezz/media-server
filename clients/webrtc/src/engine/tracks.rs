@@ -54,6 +54,7 @@ pub(super) struct Publisher {
     pub(super) audio: Option<RtpEgressTrackEngine>,
     pub(super) audio_red_tx: Option<AudioRedSender>,
     pub(super) fec_failures: FailureCount,
+    pub(super) audio_dtmf: Option<rtp_formats::codec::telephone_event::RtpDtmfPacketizer>,
     pub(super) twcc_seq: u16,
     pub(super) frames_published: u64,
 }
@@ -154,17 +155,24 @@ impl TrackSetup<'_> {
                 }
             }
         }
+        let mut ingest = RtpIngestTrackEngine::from_sdp(
+            kind.clone(),
+            &params.map,
+            params.fmtp.as_ref(),
+            capacity,
+            Duration::from_millis(wait_ms),
+        )?;
+        if matches!(kind, SDPMediaType::Audio)
+            && let Some(te) = track.telephone_event
+            && te.payload_type != track.payload_type
+        {
+            ingest = ingest.with_telephone_event_pt(te.payload_type, te.clock_rate);
+        }
         Ok(RecvTrack {
             remote_ssrc: track.remote_ssrc,
             fec_rx: has_fec
                 .then(|| FecReceiver::new(track.remote_ssrc).with_media_pt(track.payload_type)),
-            ingest: RtpIngestTrackEngine::from_sdp(
-                kind,
-                &params.map,
-                params.fmtp.as_ref(),
-                capacity,
-                Duration::from_millis(wait_ms),
-            )?,
+            ingest,
             lineage: TrackLineageRing::default(),
         })
     }
@@ -310,7 +318,7 @@ impl TrackSetup<'_> {
                 add_layer(None, v.ssrc, v.rtx.map(|r| r.ssrc), None)?;
             }
         }
-        let audio = if let Some(track) = &negotiated.audio {
+        let (audio, audio_dtmf) = if let Some(track) = &negotiated.audio {
             let params = RtpTrackSpec::negotiated(
                 track.codec,
                 track.payload_type,
@@ -323,17 +331,27 @@ impl TrackSetup<'_> {
             } else {
                 0
             };
-            Some(params.packetizer(
-                track.ssrc,
-                negotiated.extmap.packetizer_mtu(
-                    mtu.saturating_sub(red_overhead),
-                    &track.mid,
-                    None,
-                    false,
-                )?,
-            )?)
+            let dtmf = track.telephone_event.and_then(|te| {
+                Some(rtp_formats::codec::telephone_event::RtpDtmfPacketizer::new(
+                    track.ssrc,
+                    te.payload_type.try_into().ok()?,
+                    (track.ssrc >> 16) as u16,
+                ))
+            });
+            (
+                Some(params.packetizer(
+                    track.ssrc,
+                    negotiated.extmap.packetizer_mtu(
+                        mtu.saturating_sub(red_overhead),
+                        &track.mid,
+                        None,
+                        false,
+                    )?,
+                )?),
+                dtmf,
+            )
         } else {
-            None
+            (None, None)
         };
         let audio_red_tx =
             if let (Some(af), Some(track)) = (negotiated.audio_fec, &negotiated.audio) {
@@ -352,6 +370,7 @@ impl TrackSetup<'_> {
             audio,
             audio_red_tx,
             fec_failures: FailureCount::default(),
+            audio_dtmf,
             twcc_seq: 1,
             frames_published: 0,
         })

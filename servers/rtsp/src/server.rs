@@ -9,6 +9,7 @@ use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
 use crate::{
     errors::{RtspServerError, RtspServerResult},
+    multicast::{MulticastRegistry, RtspMulticastConfig},
     obs::RtspSessionObs,
     session::RtspSession,
 };
@@ -42,6 +43,7 @@ pub struct RtspServer {
     auth: AdmissionService,
     playback: Playback,
     tls: Option<ServerTlsAcceptor>,
+    multicast: Option<RtspMulticastConfig>,
 }
 
 impl RtspServer {
@@ -57,6 +59,7 @@ impl RtspServer {
             auth,
             playback: Playback::default(),
             tls: None,
+            multicast: None,
         }
     }
 
@@ -75,9 +78,23 @@ impl RtspServer {
         self
     }
 
+    pub fn with_multicast(mut self, config: RtspMulticastConfig) -> Self {
+        self.multicast = Some(config);
+        self
+    }
+
     pub async fn run_until(self, shutdown: CancellationToken) -> RtspServerResult<()> {
         let listener = self.listener;
         self.auth.check_listener(listener.local_addr()?.ip())?;
+        if self.multicast.is_some() && self.auth.is_local_development() {
+            return Err(RtspServerError::MulticastPolicyDenied(
+                "local-development mode forbids RTSP multicast output",
+            ));
+        }
+        let multicast_registry = self.multicast.map(|cfg| {
+            MulticastRegistry::new(cfg, self.center.clone(), shutdown.clone())
+                .with_observability(self.obs_hub.clone())
+        });
         let tls = self.tls;
         let tls_failures = std::sync::Arc::new(std::sync::Mutex::new(FailureCount::default()));
         serve_tcp(listener, shutdown, |tcp_stream, addr, shutdown| {
@@ -88,6 +105,7 @@ impl RtspServer {
             let obs_hub = self.obs_hub.clone();
             let tls = tls.clone();
             let tls_failures = tls_failures.clone();
+            let multicast_registry = multicast_registry.clone();
             async move {
                 match tls {
                     Some(acceptor) => match acceptor.accept(tcp_stream, &shutdown).await {
@@ -119,15 +137,21 @@ impl RtspServer {
                     },
                     None => {
                         let session_obs = RtspSessionObs::register(&obs_hub, addr);
-                        let session = RtspSession::new(center, tcp_stream, addr, auth)
+                        let mut session = RtspSession::new(center, tcp_stream, addr, auth)
                             .with_playback(playback)
                             .with_observability(session_obs);
+                        if let Some(ref registry) = multicast_registry {
+                            session = session.with_multicast(registry.clone());
+                        }
                         serve_session(session, shutdown).await;
                     }
                 }
             }
         })
         .await?;
+        if let Some(registry) = multicast_registry {
+            registry.drain().await;
+        }
         Ok(())
     }
 }

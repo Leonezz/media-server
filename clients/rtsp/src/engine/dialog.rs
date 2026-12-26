@@ -155,7 +155,8 @@ impl RtspClientEngine {
             };
         }
 
-        if self.use_udp && !self.staged_udp_ports.contains_key(&track_index) {
+        let is_multicast = self.config.transport == RtspTransportPreference::UdpMulticast;
+        if self.use_udp && !is_multicast && !self.staged_udp_ports.contains_key(&track_index) {
             self.phase = RtspClientPhase::WaitingUdpPorts { track_index };
             self.events
                 .push_back(RtspClientEvent::NeedUdpPorts { track_index });
@@ -181,10 +182,17 @@ impl RtspClientEngine {
         self.staged_srtp_requests.insert(track_index, use_srtp);
 
         let mut transport = TransportHeader {
-            cast: Some(TransportCast::Unicast),
+            cast: Some(if is_multicast {
+                TransportCast::Multicast
+            } else {
+                TransportCast::Unicast
+            }),
             ..Default::default()
         };
-        if self.use_udp {
+        if is_multicast {
+            transport.profile = Some(TransportProtocol::RtpAvpUdp);
+            transport.mode.push(TransportMode::Play);
+        } else if self.use_udp {
             let (local_rtp, local_rtcp) = self.staged_udp_ports[&track_index];
             transport.profile = Some(if use_srtp {
                 TransportProtocol::RtpSavpfUdp
@@ -202,7 +210,7 @@ impl RtspClientEngine {
             });
             transport.interleaved = Some((rtp_ch, rtcp_ch));
         }
-        if self.role == DialogRole::Publish {
+        if !is_multicast && self.role == DialogRole::Publish {
             transport.mode.push(TransportMode::Record);
         }
 

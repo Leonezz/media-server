@@ -181,6 +181,19 @@ impl ClientTrackState {
                     }
                 }
             }
+            RtspNegotiatedTransport::UdpMulticast {
+                group_ip,
+                rtp_port,
+                rtcp_port,
+                ..
+            } => {
+                let port = if is_rtcp { rtcp_port } else { rtp_port };
+                let addr = SocketAddr::new(group_ip, port);
+                RtpWireTransport::Udp {
+                    local: addr,
+                    remote: addr,
+                }
+            }
         }
     }
 }
@@ -210,7 +223,7 @@ impl RtspClientEngine {
                 _ => None,
             };
             if let Some(out) = flushed
-                && !out.frames.is_empty()
+                && (!out.frames.is_empty() || !out.dtmf_events.is_empty())
             {
                 self.emit_ingested_frames(now, idx, out, tap);
             }
@@ -485,6 +498,22 @@ impl RtspClientEngine {
                 rtp_channel: rtp_ch,
                 rtcp_channel: rtcp_ch,
             }
+        } else if matches!(
+            server_th.cast,
+            Some(rtsp_formats::header::transport::TransportCast::Multicast)
+        ) {
+            let group_ip = server_th.multicast_destination_ip()?.ok_or_else(|| {
+                RtspClientError::Protocol(
+                    "multicast SETUP 200 OK missing destination address".to_owned(),
+                )
+            })?;
+            let (rtp_port, rtcp_port) = server_th.validate_multicast_ports()?;
+            RtspNegotiatedTransport::UdpMulticast {
+                group_ip,
+                rtp_port,
+                rtcp_port,
+                ttl: server_th.ttl,
+            }
         } else {
             let (local_rtp, local_rtcp) = self
                 .staged_udp_ports
@@ -563,7 +592,7 @@ impl RtspClientEngine {
         };
         let pipeline = match self.role {
             DialogRole::Play => {
-                let ingest = RtpIngestTrackEngine::from_sdp(
+                let mut ingest = RtpIngestTrackEngine::from_sdp(
                     descriptor.media_type.clone(),
                     &descriptor.rtpmap,
                     descriptor.fmtp.as_ref(),
@@ -571,6 +600,11 @@ impl RtspClientEngine {
                     self.config.max_gap_wait,
                 )?
                 .with_layer_id(presentation.video_layer_id(track_index));
+                if matches!(descriptor.media_type, SDPMediaType::Audio)
+                    && let Some((te_pt, te_rate)) = descriptor.telephone_event
+                {
+                    ingest = ingest.with_telephone_event_pt(te_pt, te_rate);
+                }
                 ClientTrackPipeline::Ingest(Box::new(ingest))
             }
             DialogRole::Publish => ClientTrackPipeline::Egress(RtpEgressTrackEngine::from_sdp(
@@ -814,7 +848,7 @@ impl RtspClientEngine {
                 track.lineage.record(timestamp, seq, unit_id);
             }
         }
-        if !out.frames.is_empty() {
+        if !out.frames.is_empty() || !out.dtmf_events.is_empty() {
             self.emit_ingested_frames(now, track_index, out, tap);
         }
         Ok(())
@@ -853,6 +887,16 @@ impl RtspClientEngine {
                     frame_seq,
                     received_at: now,
                     frame,
+                }));
+        }
+        for ev in out.dtmf_events {
+            let frame_seq = self.tap_seq.next_frame_seq();
+            self.frames_received = self.frames_received.saturating_add(1);
+            self.events
+                .push_back(RtspClientEvent::MediaFrame(SequencedMediaFrame {
+                    frame_seq,
+                    received_at: now,
+                    frame: RtpIngestTrackEngine::dtmf_event_to_frame(ev.event, ev.timestamp_nano),
                 }));
         }
     }
@@ -934,6 +978,20 @@ impl RtspClientEngine {
                     track_index,
                     is_rtcp,
                     remote_addr: if is_rtcp { remote_rtcp } else { remote_rtp },
+                    payload,
+                });
+            }
+            RtspNegotiatedTransport::UdpMulticast {
+                group_ip,
+                rtp_port,
+                rtcp_port,
+                ..
+            } => {
+                let port = if is_rtcp { rtcp_port } else { rtp_port };
+                self.udp_out.push_back(RtspUdpOutbound {
+                    track_index,
+                    is_rtcp,
+                    remote_addr: SocketAddr::new(group_ip, port),
                     payload,
                 });
             }

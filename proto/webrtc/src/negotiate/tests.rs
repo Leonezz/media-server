@@ -1819,3 +1819,117 @@ fn accepted_media_and_datachannel_attrs_fail_closed_and_unbundled_offer_works() 
     assert_eq!(ans.video.unwrap().mid, "0");
     assert_eq!(ans.audio.unwrap().mid, "1");
 }
+
+#[test]
+fn whep_negotiates_pcmu_pcma_and_g722_without_opus_fmtp_and_accepts_static_pts() {
+    use codec_common::audio::AudioCodecCommon;
+
+    let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let cands = build_client_local_candidates(&ips, Some(9000), false);
+    for (common, rtp_codec, pt, clock) in [
+        (
+            AudioCodecCommon::G711MULawLogarithmicPCM,
+            RtpAudioCodec::Pcmu,
+            0u8,
+            8_000u32,
+        ),
+        (
+            AudioCodecCommon::G711ALawLogarithmicPCM,
+            RtpAudioCodec::Pcma,
+            8u8,
+            8_000u32,
+        ),
+        (AudioCodecCommon::G722, RtpAudioCodec::G722, 9u8, 8_000u32),
+    ] {
+        // 1. WHEP client offer -> server chooses source preferred_audio_codec directly.
+        let mut cli = build_whep_client_offer(WhepClientOfferParams {
+            local_ufrag: "cliU",
+            local_pwd: "cliPassword1234567890123",
+            cert_fingerprint: "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99",
+            local_candidates: &cands,
+            want_video: false,
+            want_audio: true,
+            preferred_video_codec: None,
+            enable_trickle: false,
+        })
+        .unwrap();
+        assert!(cli.local_sdp.contains("telephone-event/8000"));
+        assert!(cli.local_sdp.contains("a=fmtp:126 0-16"));
+
+        let srv = negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhepPlay,
+            offer_sdp: &cli.local_sdp,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword1234567890123",
+            cert_fingerprint: "11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF:11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF",
+            candidate_ips: &ips,
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: false,
+            has_audio: true,
+            whep_msid: WhepMsidConfig {
+                preferred_audio_codec: Some(common),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let srv_a = srv.audio.as_ref().unwrap();
+        assert_eq!(srv_a.codec, rtp_codec);
+        assert_eq!(srv_a.payload_type, pt);
+        assert_eq!(srv_a.clock_rate, clock);
+        assert!(
+            !srv.answer_sdp.contains("useinbandfec"),
+            "non-Opus SDP must not emit Opus fmtp: {}",
+            srv.answer_sdp
+        );
+        apply_client_offer_answer(&mut cli, &srv.answer_sdp).unwrap();
+        assert_eq!(cli.audio.as_ref().unwrap().codec, rtp_codec);
+        assert_eq!(cli.audio.as_ref().unwrap().payload_type, pt);
+
+        // 2. WHEP server offer -> client answer (including static PT without a=rtpmap).
+        let srv_offer = generate_whep_offer(ServerDescriptionParams {
+            local_ufrag: "srvOff",
+            local_pwd: "srvOffPassword1234567890",
+            cert_fingerprint: "11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF:11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF",
+            candidate_ips: &ips,
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: false,
+            has_audio: true,
+            whep_msid: WhepMsidConfig {
+                preferred_audio_codec: Some(common),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert_eq!(srv_offer.audio.as_ref().unwrap().codec, rtp_codec);
+        assert!(!srv_offer.answer_sdp.contains("useinbandfec"));
+
+        let static_offer = format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n\
+             m=audio 9 UDP/TLS/RTP/SAVPF {pt}\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=rtcp-mux\r\n\
+             a=ice-ufrag:ufrg\r\na=ice-pwd:password12345678901234\r\n\
+             a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n\
+             a=setup:actpass\r\na=sendonly\r\n"
+        );
+        let static_srv = negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp: &static_offer,
+            local_ufrag: "srvStatic",
+            local_pwd: "srvStaticPwd123456789012",
+            cert_fingerprint: "11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF:11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF",
+            candidate_ips: &ips,
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: false,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        })
+        .unwrap();
+        assert_eq!(static_srv.audio.as_ref().unwrap().codec, rtp_codec);
+        assert_eq!(static_srv.audio.as_ref().unwrap().payload_type, pt);
+    }
+}
