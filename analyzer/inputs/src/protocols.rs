@@ -65,3 +65,19 @@ pub const MOQ: LiveProtocol = LiveProtocol {
     strip_transport: false,
     request_keyframe: true,
 };
+pub const SRT: LiveProtocol = LiveProtocol {
+    id: Key::literal("srt"),
+    name: "SRT",
+    schemes: &["srt"],
+    format: formats::MPEG_TS,
+    strip_transport: true,
+    request_keyframe: false,
+};
+pub const RIST: LiveProtocol = LiveProtocol {
+    id: Key::literal("rist"),
+    name: "RIST",
+    schemes: &["rist"],
+    format: formats::MPEG_TS,
+    strip_transport: true,
+    request_keyframe: false,
+};

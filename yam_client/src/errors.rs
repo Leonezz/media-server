@@ -109,6 +109,18 @@ pub enum ClientError {
     #[error("rtsp client error: {0}")]
     Rtsp(#[from] rtsp_client::errors::RtspClientError),
 
+    #[error("srt client error: {0}")]
+    Srt(#[from] srt_client::errors::SrtClientError),
+
+    #[error("srt protocol error: {0}")]
+    SrtProto(#[from] srt_proto::SrtProtoError),
+
+    #[error("rist client error: {0}")]
+    Rist(#[from] rist_client::errors::RistClientError),
+
+    #[error("rist protocol error: {0}")]
+    RistProto(#[from] rist_proto::RistProtoError),
+
     #[error("webrtc client error: {0}")]
     WebRtc(#[from] webrtc_client::errors::WebRtcClientError),
 
@@ -323,6 +335,10 @@ impl ClientError {
             Self::Dash(error) => error.diagnostic_or("client.dash"),
             Self::Rtsp(error) => error.diagnostic_or("client.rtsp"),
             Self::Rtmp(error) => error.diagnostic_or("client.rtmp"),
+            Self::Srt(error) => error.diagnostic_or("client.srt"),
+            Self::SrtProto(error) => error.diagnostic_or("client.srt_proto"),
+            Self::Rist(error) => error.diagnostic_or("client.rist"),
+            Self::RistProto(error) => error.diagnostic_or("client.rist_proto"),
             Self::WebRtc(error) => error.diagnostic_or("client.webrtc"),
             Self::Moq(error) => error.diagnostic_or("client.moq"),
             Self::MoqFetch(error) => error.diagnostic_or("client.moq_fetch"),

@@ -1,0 +1,30 @@
+[package]
+name = "srt-server"
+description = "SRT v1.5 UDP ingest and egress server with SYN-cookie, HaiCrypt, AdmissionService, StreamCenter, and ObservabilityHub integration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+media-core = { workspace = true }
+mpegts-adapter = { workspace = true }
+observability = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+server-utils = { workspace = true }
+srt-formats = { workspace = true }
+srt-proto = { workspace = true }
+stream-center = { workspace = true }
+stream-types = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4", "v7"] }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+stream-center = { workspace = true, features = ["test-support"] }

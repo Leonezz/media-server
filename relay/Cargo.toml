@@ -29,8 +29,13 @@ media-core = { workspace = true }
 moq-client = { workspace = true }
 moq-formats = { workspace = true }
 moq-proto = { workspace = true }
+rist-client = { workspace = true }
+rist-proto = { workspace = true }
 rtmp-client = { workspace = true }
 rtsp-client = { workspace = true }
+srt-client = { workspace = true }
+srt-formats = { workspace = true }
+srt-proto = { workspace = true }
 stream-center = { workspace = true }
 stream-types = { workspace = true }
 webrtc-client = { workspace = true }

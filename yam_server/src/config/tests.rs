@@ -1107,6 +1107,44 @@ fn relay_self_dial_identifies_task_and_winning_source_without_disclosing_url() {
 }
 
 #[test]
+fn rist_simple_mode_checks_relay_collision_on_rtcp_port_plus_one() {
+    let raw = r#"[{"id":"rist-loop","direction":"pull","app":"live","stream":"cam","url":"rist://127.0.0.1:5001/live/cam?profile=0"}]"#;
+    let err = load(
+        &[],
+        &[
+            ("YAM_ACCESS_MODE", "local-development"),
+            ("YAM_RIST_ENABLE", "true"),
+            ("YAM_RIST_PROFILE", "simple"),
+            ("YAM_RIST_PORT", "5000"),
+            ("YAM_RELAY_JOBS", raw),
+        ],
+    )
+    .unwrap()
+    .validate()
+    .unwrap_err();
+    let msg = err.public_message();
+    assert!(
+        msg.contains("relay.jobs") && msg.contains("index=0"),
+        "{msg}"
+    );
+
+    // Main profile uses only port 5000, so targeting 5001 is allowed.
+    load(
+        &[],
+        &[
+            ("YAM_ACCESS_MODE", "local-development"),
+            ("YAM_RIST_ENABLE", "true"),
+            ("YAM_RIST_PROFILE", "main"),
+            ("YAM_RIST_PORT", "5000"),
+            ("YAM_RELAY_JOBS", raw),
+        ],
+    )
+    .unwrap()
+    .validate()
+    .unwrap();
+}
+
+#[test]
 fn relay_write_opt_in_is_local_only_and_manual_templates_cannot_target_listeners() {
     let error = rejected(load(
         &[],
@@ -1164,4 +1202,107 @@ fn on_demand_routes_require_a_pull_and_a_bounded_idle_deadline() {
     let push = job.replace("pull", "push");
     let error = rejected(load(&[], &[("YAM_RELAY_JOBS", &push)]));
     assert!(error.public_message().contains("relay.jobs"));
+}
+
+#[test]
+fn srt_and_rist_config_validation_and_passphrase_redaction() {
+    let secret = "very-secret-srt-passphrase";
+    let cfg = load(
+        &[],
+        &[
+            ("YAM_SRT_ENABLE", "true"),
+            ("YAM_SRT_ADDRESS", "127.0.0.1"),
+            ("YAM_SRT_PORT", "9100"),
+            ("YAM_SRT_PASSPHRASE", secret),
+            ("YAM_SRT_PBKEYLEN", "32"),
+            ("YAM_RIST_ENABLE", "true"),
+            ("YAM_RIST_ADDRESS", "127.0.0.1"),
+            ("YAM_RIST_PORT", "9102"),
+            ("YAM_RIST_PROFILE", "simple"),
+            ("YAM_RIST_MODE", "egress"),
+        ],
+    )
+    .unwrap();
+    let srt = cfg.srt().expect("srt enabled");
+    assert_eq!(srt.port, 9100);
+    assert_eq!(srt.key_len, srt_formats::KmKeyLen::Aes256);
+    assert!(srt.require_encryption);
+    assert!(!format!("{srt:?}").contains(secret));
+
+    let rist = cfg.rist().expect("rist enabled");
+    assert_eq!(rist.port, 9102);
+    assert_eq!(rist.profile, rist_proto::RistProfile::Simple);
+    assert_eq!(rist.mode, rist_server::RistServerMode::Egress);
+
+    // Also verify all registered [srt_server] and [rist_server] file keys load cleanly.
+    let path = std::env::temp_dir().join(format!("yam-srt-rist-{}.toml", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"[srt_server]
+enable = true
+address = "127.0.0.1"
+port = 9200
+default_app = "ingest"
+default_stream = "main"
+passphrase = "file-secret-passphrase"
+require_encryption = true
+pbkeylen = 24
+latency_ms = 120
+max_sessions = 16
+idle_timeout_ms = 5000
+tlpktdrop = false
+
+[rist_server]
+enable = true
+address = "127.0.0.1"
+port = 9202
+profile = "main"
+mode = "ingest"
+app = "rist"
+stream = "cam"
+virt_dst_port = 1968
+buffer_ms = 300
+max_sessions = 8
+idle_timeout_ms = 6000
+"#,
+    )
+    .unwrap();
+    let file_cfg = load(&["--config", path.to_str().unwrap()], &[]);
+    let _ = std::fs::remove_file(&path);
+    let file_cfg = file_cfg.unwrap();
+    let file_srt = file_cfg.srt().expect("file srt enabled");
+    assert_eq!(file_srt.port, 9200);
+    assert_eq!(file_srt.default_app, "ingest");
+    assert_eq!(file_srt.default_stream.as_deref(), Some("main"));
+    assert_eq!(file_srt.key_len, srt_formats::KmKeyLen::Aes192);
+    assert_eq!(file_srt.latency_ms, 120);
+    assert_eq!(file_srt.max_sessions, 16);
+    assert_eq!(file_srt.idle_timeout, Duration::from_millis(5000));
+    assert!(!file_srt.tlpktdrop);
+    assert!(!format!("{file_srt:?}").contains("file-secret-passphrase"));
+    let file_rist = file_cfg.rist().expect("file rist enabled");
+    assert_eq!(file_rist.port, 9202);
+    assert_eq!(file_rist.profile, rist_proto::RistProfile::Main);
+    assert_eq!(file_rist.mode, rist_server::RistServerMode::Ingest);
+    assert_eq!(file_rist.app, "rist");
+    assert_eq!(file_rist.stream, "cam");
+    assert_eq!(file_rist.virt_dst_port, 1968);
+    assert_eq!(file_rist.buffer_ms, 300);
+    assert_eq!(file_rist.max_sessions, 8);
+    assert_eq!(file_rist.idle_timeout, Duration::from_millis(6000));
+
+    let bad = rejected(load(
+        &[],
+        &[("YAM_SRT_ENABLE", "true"), ("YAM_SRT_PASSPHRASE", "short")],
+    ));
+    assert!(!bad.public_message().contains("short"));
+
+    let bad_enc = rejected(load(
+        &[],
+        &[
+            ("YAM_SRT_ENABLE", "true"),
+            ("YAM_SRT_REQUIRE_ENCRYPTION", "true"),
+        ],
+    ));
+    assert!(bad_enc.public_message().contains("srt_server"));
 }

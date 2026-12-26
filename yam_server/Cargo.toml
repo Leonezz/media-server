@@ -31,7 +31,12 @@ rtmp-server = { workspace = true }
 http-server = { workspace = true }
 mp4-adapter = { workspace = true }
 moq-server = { workspace = true }
+rist-proto = { workspace = true }
+rist-server = { workspace = true }
 rtsp-server = { workspace = true }
+srt-formats = { workspace = true }
+srt-proto = { workspace = true }
+srt-server = { workspace = true }
 webrtc-server = { workspace = true }
 ice-formats = { workspace = true }
 server-utils = { workspace = true, features = ["playback"] }
@@ -40,6 +45,10 @@ stream-relay = { workspace = true }
 
 stream-types = { workspace = true }
 [dev-dependencies]
+analyzer-core = { workspace = true }
+analyzer-inputs = { workspace = true }
+analyzer-live = { workspace = true }
+bytes = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 stream-center = { workspace = true, features = ["test-support"] }
@@ -51,11 +60,17 @@ codec-h264 = { workspace = true }
 futures = { workspace = true }
 httpflv-client = { workspace = true }
 iana-formats = { workspace = true }
+media-core = { workspace = true }
 moq-client = { workspace = true }
 moq-formats = { workspace = true }
+mpegts-adapter = { workspace = true }
+rist-client = { workspace = true }
+rist-formats = { workspace = true }
 rtp-formats = { workspace = true }
 rtsp-client = { workspace = true }
 rtsp-formats = { workspace = true }
+srt-client = { workspace = true }
+srt-formats = { workspace = true }
 stun-formats = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }

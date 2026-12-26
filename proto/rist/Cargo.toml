@@ -1,0 +1,18 @@
+[package]
+name = "rist-proto"
+description = "Pure Sans-I/O RIST (VSF TR-06-1 Simple / TR-06-2 Main GRE) session engine and URL parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+rist-formats = { workspace = true }
+rtp-formats = { workspace = true }
+rtp-session = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }

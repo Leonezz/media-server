@@ -87,6 +87,20 @@ const DRIVERS: &[Driver] = &[
             Ok(bind(target, moq))
         },
     },
+    Driver {
+        protocol: protocols::SRT,
+        prepare: |raw, _| {
+            let target = srt_proto::SrtTargetUrl::parse(&raw).at(LiveCaptureError::InvalidUrl)?;
+            Ok(bind(target, srt))
+        },
+    },
+    Driver {
+        protocol: protocols::RIST,
+        prepare: |raw, _| {
+            let target = rist_proto::RistTargetUrl::parse(&raw).at(LiveCaptureError::InvalidUrl)?;
+            Ok(bind(target, rist))
+        },
+    },
 ];
 
 async fn http_flv(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
@@ -303,6 +317,60 @@ async fn moq(target: MoqTargetUrl, pull: Pull) -> Result<(), CaptureFailure> {
         .pull_target(target, sink, Some(control_rx))
         .await,
         CaptureFailure::Moq,
+        strip,
+    )
+}
+
+async fn srt(target: srt_proto::SrtTargetUrl, pull: Pull) -> Result<(), CaptureFailure> {
+    let Pull {
+        strip,
+        feed,
+        mut control_rx,
+        ..
+    } = pull;
+    let mut sink = CaptureWriter(feed.clone());
+    let tap = MpegTsOnlyTap {
+        inner: CaptureWriter(feed),
+        strip,
+    };
+    let session = SessionOptions::ordered();
+    let control = Some(&mut control_rx);
+    capture_result(
+        srt_client::SrtClient::new(srt_client::SrtClientConfig {
+            session,
+            ..Default::default()
+        })
+        .with_tap(tap)
+        .pull_target(target, &mut sink, control)
+        .await,
+        CaptureFailure::Srt,
+        strip,
+    )
+}
+
+async fn rist(target: rist_proto::RistTargetUrl, pull: Pull) -> Result<(), CaptureFailure> {
+    let Pull {
+        strip,
+        feed,
+        mut control_rx,
+        ..
+    } = pull;
+    let mut sink = CaptureWriter(feed.clone());
+    let tap = MpegTsOnlyTap {
+        inner: CaptureWriter(feed),
+        strip,
+    };
+    let session = SessionOptions::ordered();
+    let control = Some(&mut control_rx);
+    capture_result(
+        rist_client::RistClient::new(rist_client::RistClientConfig {
+            session,
+            ..Default::default()
+        })
+        .with_tap(tap)
+        .pull_target(target, &mut sink, control)
+        .await,
+        CaptureFailure::Rist,
         strip,
     )
 }

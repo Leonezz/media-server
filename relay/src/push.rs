@@ -180,6 +180,56 @@ impl Push {
                     )
                     .await?;
             }
+            Destination::Srt(target) => {
+                let mut push = srt_client::SrtPushSession::connect(
+                    target.clone(),
+                    srt_client::SrtClientConfig::default(),
+                )
+                .await?;
+                loop {
+                    tokio::select! {
+                        cmd = controls.recv() => {
+                            if matches!(cmd, Some(ClientControl::Stop) | None) {
+                                break;
+                            }
+                        }
+                        maybe = rx.recv() => {
+                            let Some(frame) = maybe else { break; };
+                            push.send_frame(&frame).await?;
+                        }
+                        ready = push.wait_io() => {
+                            ready?;
+                            push.drain_incoming().await?;
+                        }
+                    }
+                }
+                push.finish().await?;
+            }
+            Destination::Rist(target) => {
+                let mut push = rist_client::RistPushSession::connect(
+                    target.clone(),
+                    rist_client::RistClientConfig::default(),
+                )
+                .await?;
+                loop {
+                    tokio::select! {
+                        cmd = controls.recv() => {
+                            if matches!(cmd, Some(ClientControl::Stop) | None) {
+                                break;
+                            }
+                        }
+                        maybe = rx.recv() => {
+                            let Some(frame) = maybe else { break; };
+                            push.send_frame(&frame).await?;
+                        }
+                        ready = push.wait_io() => {
+                            ready?;
+                            push.drain_incoming().await?;
+                        }
+                    }
+                }
+                push.finish().await?;
+            }
         }
         Ok(())
     }

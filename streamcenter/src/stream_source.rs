@@ -56,6 +56,8 @@ pub enum PublishProtocol {
     WebRTC,
     MoQ,
     CmafIngest,
+    SRT,
+    RIST,
     Custom(String),
 }
 
@@ -69,6 +71,8 @@ pub enum PlayProtocol {
     RTSP,
     WebRTC,
     MoQ,
+    SRT,
+    RIST,
     Custom(String),
 }
 

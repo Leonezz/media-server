@@ -99,6 +99,8 @@ pub fn publish_protocol_label(p: &PublishProtocol) -> &str {
         PublishProtocol::WebRTC => "webrtc",
         PublishProtocol::MoQ => "moq",
         PublishProtocol::CmafIngest => "cmaf",
+        PublishProtocol::SRT => "srt",
+        PublishProtocol::RIST => "rist",
         PublishProtocol::Custom(s) => s.as_str(),
     }
 }
@@ -112,6 +114,8 @@ pub fn play_protocol_label(p: &PlayProtocol) -> &str {
         PlayProtocol::RTSP => "rtsp",
         PlayProtocol::WebRTC => "webrtc",
         PlayProtocol::MoQ => "moq",
+        PlayProtocol::SRT => "srt",
+        PlayProtocol::RIST => "rist",
         PlayProtocol::Custom(s) => s.as_str(),
     }
 }

@@ -98,6 +98,10 @@ pub struct ServerProtocolsInfo {
     pub webrtc_udp: ProtocolEndpointInfo,
     #[serde(default)]
     pub moq: MoqEndpointInfo,
+    #[serde(default)]
+    pub srt: ProtocolEndpointInfo,
+    #[serde(default)]
+    pub rist: ProtocolEndpointInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitoring: Option<MonitoringEndpointsInfo>,
 }
@@ -114,6 +118,8 @@ impl ServerProtocolsInfo {
             rtsp: ProtocolEndpointInfo::default(),
             webrtc_udp: ProtocolEndpointInfo::default(),
             moq: MoqEndpointInfo::default(),
+            srt: ProtocolEndpointInfo::default(),
+            rist: ProtocolEndpointInfo::default(),
             monitoring: None,
         }
     }

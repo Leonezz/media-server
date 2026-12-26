@@ -146,6 +146,14 @@ pub enum TapHandshakeEvent {
         local_addr: SocketAddr,
         remote_addr: SocketAddr,
     },
+    SrtEstablished {
+        local_addr: SocketAddr,
+        peer_addr: SocketAddr,
+        socket_id: u32,
+        peer_socket_id: u32,
+        latency_ms: u16,
+        encrypted: bool,
+    },
 }
 
 /// Tier 2: Raw signaling dialog transcripts.
@@ -240,6 +248,17 @@ pub enum TapTransportKind {
         box_type: [u8; 4],
         /// Present for input demuxers. Output muxers report their bytes only.
         position: Option<TapBoxPosition>,
+    },
+    SrtPacket {
+        is_control: bool,
+        seq_or_type: u32,
+        timestamp_us: u32,
+        dst_socket_id: u32,
+    },
+    RistGre {
+        protocol_type: u16,
+        src_port: Option<u16>,
+        dst_port: Option<u16>,
     },
 }
 
@@ -536,6 +555,7 @@ impl TapEvent {
                         + srtp_keying_material.as_ref().map_or(0, Vec::len)
                 }
                 H::QuicEstablished { alpn, .. } => alpn.len(),
+                H::SrtEstablished { .. } => 0,
             },
             Self::Signaling(sig) => match sig {
                 S::HttpRawHead { raw_head, .. } => raw_head.len(),

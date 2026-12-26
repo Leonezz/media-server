@@ -280,6 +280,8 @@ fn inspect_builtin(
             from_report(&slice, OpusAudioHeader::inspect_bytes(slice.clone()))
         }
         crate::targets::RTP_MP2T => from_report(&slice, Mp2tPayload::inspect_bytes(slice.clone())),
+        crate::targets::SRT_PACKET => inspect_srt_packet(&slice),
+        crate::targets::RIST_GRE => inspect_rist_gre(&slice),
         crate::targets::HLS_PLAYLIST => inspect_text_bytes::<HlsPlaylist>(&slice),
         crate::targets::DASH_MPD => inspect_text_bytes::<Mpd>(&slice),
         target if let Some(kind) = crate::HttpPartKind::from_target(target) => {
@@ -323,6 +325,80 @@ fn inspect_builtin(
     }
     Ok(view)
 }
+fn inspect_srt_packet(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
+    let report = srt_formats::SrtPacket::inspect_bytes(slice.clone());
+    let Ok(pkt) = &report.parsed else {
+        return from_report(slice, report);
+    };
+    let mut tree = report.tree;
+    if let srt_formats::SrtPacket::Data(data) = pkt
+        && data.header.encryption == srt_formats::KeySpec::Unencrypted
+        && data.payload.len() >= mpegts_formats::TS_PACKET_LEN
+        && data.payload[0] == mpegts_formats::TS_SYNC_BYTE
+        && let Some(node) = tree.nodes.iter().find(|n| {
+            n.name() == "payload" && n.span.byte_range().start >= srt_formats::SRT_HEADER_LEN
+        })
+    {
+        let parent = node.id;
+        let shift = node.span.start.byte;
+        let (child, err) = trace(Mp2tPayload::inspect_bytes(data.payload.clone()));
+        if let Err(graft_err) = tree.try_graft(
+            parent,
+            wire_codec::Graft::Selected {
+                tree: &child,
+                roots: &[wire_codec::NodeId(0)],
+                byte_shift: shift,
+            },
+        ) {
+            tree.output_budget_exhausted = true;
+            return (slice.clone(), tree, Some(graft_err.to_string()));
+        }
+        return (slice.clone(), tree, err);
+    }
+    let err = report.parsed.err().map(|e| e.to_string());
+    (slice.clone(), tree, err)
+}
+
+fn inspect_rist_gre(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
+    let report = rist_formats::GrePacket::inspect_bytes(slice.clone());
+    let Ok(gre) = &report.parsed else {
+        return from_report(slice, report);
+    };
+    let mut tree = report.tree;
+    if let Some((_src, _dst, inner)) = gre.split_reduced_overhead()
+        && let Some(node) = tree.nodes.iter().find(|n| {
+            n.parent == Some(wire_codec::NodeId(0))
+                && n.desc == rist_formats::GrePacket::F.payload.descriptor()
+        })
+    {
+        let parent = node.id;
+        let shift = node.span.start.byte;
+        let (child, err) = if inner.len() >= 2 && matches!(inner[1], 200..=207) {
+            trace(RtcpCompoundPacket::inspect_bytes_with(
+                inner,
+                RtcpValidationMode::ReducedSize,
+            ))
+        } else {
+            let (_, rtp_tree, rtp_err) = inspect_rtp_packet(&inner);
+            (rtp_tree, rtp_err)
+        };
+        if let Err(graft_err) = tree.try_graft(
+            parent,
+            wire_codec::Graft::Selected {
+                tree: &child,
+                roots: &[wire_codec::NodeId(0)],
+                byte_shift: shift,
+            },
+        ) {
+            tree.output_budget_exhausted = true;
+            return (slice.clone(), tree, Some(graft_err.to_string()));
+        }
+        return (slice.clone(), tree, err);
+    }
+    let err = report.parsed.err().map(|e| e.to_string());
+    (slice.clone(), tree, err)
+}
+
 fn inspect_rtp_packet(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
     let report = RtpTrivialPacket::inspect_bytes(slice.clone());
     let Ok(packet) = &report.parsed else {

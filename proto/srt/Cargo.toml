@@ -1,0 +1,20 @@
+[package]
+name = "srt-proto"
+description = "Pure Sans-I/O SRT v1.5 session engine, HaiCrypt AES-CTR/GCM, SYN-cookie, TSBPD, and URL parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+aes = { workspace = true }
+aes-gcm = { workspace = true }
+bytes = { workspace = true }
+ctr = { workspace = true }
+ring = { workspace = true }
+srt-formats = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }

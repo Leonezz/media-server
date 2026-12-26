@@ -1049,6 +1049,38 @@ impl LiveSessionAccumulator {
                         },
                         format!("TURN Data ({}B)", payload.len()),
                     ),
+                    TapTransportKind::SrtPacket {
+                        is_control,
+                        seq_or_type,
+                        ..
+                    } => (
+                        "SRT".to_owned(),
+                        (!is_control).then_some(seq_or_type),
+                        analyzer_inputs::targets::SRT_PACKET,
+                        if is_control {
+                            format!("SRT Ctrl type={seq_or_type} ({}B)", payload.len())
+                        } else {
+                            format!("SRT Data seq={seq_or_type} ({}B)", payload.len())
+                        },
+                    ),
+                    TapTransportKind::RistGre {
+                        protocol_type,
+                        src_port,
+                        dst_port,
+                    } => (
+                        "RIST-GRE".to_owned(),
+                        None,
+                        analyzer_inputs::targets::RIST_GRE,
+                        match (src_port, dst_port) {
+                            (Some(s), Some(d)) => {
+                                format!(
+                                    "RIST GRE 0x{protocol_type:04x} {s}->{d} ({}B)",
+                                    payload.len()
+                                )
+                            }
+                            _ => format!("RIST GRE 0x{protocol_type:04x} ({}B)", payload.len()),
+                        },
+                    ),
                     TapTransportKind::IsobmffBox { .. } | TapTransportKind::MpegTsPacket { .. } => {
                         unreachable!("indexed above")
                     }
@@ -1121,6 +1153,20 @@ impl LiveSessionAccumulator {
                 "TLS".to_owned(),
                 "HANDSHAKE".to_owned(),
                 format!("TLS {protocol_version} ({cipher_suite})"),
+                None,
+            ),
+            TapHandshakeEvent::SrtEstablished {
+                local_addr,
+                peer_addr,
+                latency_ms,
+                encrypted,
+                ..
+            } => (
+                "SRT".to_owned(),
+                "HANDSHAKE".to_owned(),
+                format!(
+                    "SRT established {local_addr} <-> {peer_addr} (latency={latency_ms}ms encrypted={encrypted})"
+                ),
                 None,
             ),
             TapHandshakeEvent::StunTransaction {

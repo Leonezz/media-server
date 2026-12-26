@@ -69,6 +69,8 @@ pub mod targets {
     pub const MPEGTS_PES_HEADER: InspectTarget = InspectTarget::named("MpegTsPesHeader");
     pub const MPEGTS_OPUS_HEADER: InspectTarget = InspectTarget::named("MpegTsOpusHeader");
     pub const RTP_MP2T: InspectTarget = InspectTarget::named("RtpMp2t");
+    pub const SRT_PACKET: InspectTarget = InspectTarget::named("SrtPacket");
+    pub const RIST_GRE: InspectTarget = InspectTarget::named("RistGre");
     pub const HLS_PLAYLIST: InspectTarget = InspectTarget::named("HlsPlaylist");
     pub const DASH_MPD: InspectTarget = InspectTarget::named("DashMpd");
 }
@@ -128,7 +130,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::RTCP_COMPOUND
         | crate::targets::RTSP_INTERLEAVED
         | crate::targets::TURN_CHANNEL_DATA
-        | crate::targets::STUN_MESSAGE => SyntaxScope::Transport,
+        | crate::targets::STUN_MESSAGE
+        | crate::targets::SRT_PACKET
+        | crate::targets::RIST_GRE => SyntaxScope::Transport,
         crate::targets::ID3V2
         | crate::targets::ID3V1
         | crate::targets::ISOBMFF_BOX
@@ -191,6 +195,8 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::TS204_PACKET => {
             &["pid", "continuity_counter", "payload_unit_start_indicator"]
         }
+        crate::targets::SRT_PACKET => &["seq_number", "control_type"],
+        crate::targets::RIST_GRE => &["protocol_type"],
         _ => &[],
     };
     let payload = match target {
@@ -236,6 +242,8 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::MPEGTS_PES_HEADER => "PES",
         crate::targets::MPEGTS_OPUS_HEADER => "OpusTS",
         crate::targets::RTP_MP2T => "MP2T",
+        crate::targets::SRT_PACKET => "SRT",
+        crate::targets::RIST_GRE => "RIST",
         crate::targets::HLS_PLAYLIST => "HLS",
         crate::targets::DASH_MPD => "DASH",
         targets::HTTP_REQUEST

@@ -181,6 +181,8 @@ fn withdraw(info: &mut ServerProtocolsInfo) {
     info.webrtc_udp.enabled = false;
     info.moq.enabled = false;
     info.moq.cert_sha256_hashes.clear();
+    info.srt.enabled = false;
+    info.rist.enabled = false;
 }
 
 impl Drop for Application {
@@ -260,6 +262,39 @@ impl Application {
             None
         };
 
+        let srt = if let Some(cfg) = config.srt() {
+            let server = srt_server::PreparedSrtServer::bind(
+                cfg.clone(),
+                tx.clone(),
+                auth.clone(),
+                Some(obs_hub.clone()),
+            )
+            .await
+            .map_err(|error| AppError::service("SRT", "prepare", error))?;
+            config.check_relay_listener(RelayListener::Srt(server.local_addr()))?;
+            Some(server)
+        } else {
+            None
+        };
+
+        let rist = if let Some(cfg) = config.rist() {
+            let server = rist_server::PreparedRistServer::bind(
+                cfg.clone(),
+                tx.clone(),
+                auth.clone(),
+                Some(obs_hub.clone()),
+            )
+            .await
+            .map_err(|error| AppError::service("RIST", "prepare", error))?;
+            config.check_relay_listener(RelayListener::Rist(server.local_addr()))?;
+            if let Some(rtcp_addr) = server.rtcp_local_addr() {
+                config.check_relay_listener(RelayListener::Rist(rtcp_addr))?;
+            }
+            Some(server)
+        } else {
+            None
+        };
+
         let hashes = moq.as_ref().map(|s| s.cert_hashes_handle());
         let info = ServerProtocolsInfo {
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -281,6 +316,18 @@ impl Application {
                 cert_sha256_hashes: hashes
                     .as_ref()
                     .map_or_else(Vec::new, |h| h.current_sha256_hashes()),
+            },
+            srt: ProtocolEndpointInfo {
+                enabled: srt.is_some(),
+                port: srt
+                    .as_ref()
+                    .map_or(config.srt_server.config.port, |s| s.bound_port()),
+            },
+            rist: ProtocolEndpointInfo {
+                enabled: rist.is_some(),
+                port: rist
+                    .as_ref()
+                    .map_or(config.rist_server.config.port, |s| s.bound_port()),
             },
             monitoring: Some(MonitoringEndpointsInfo {
                 service_name: config.observability.otlp.service_name,
@@ -380,6 +427,20 @@ impl Application {
                     .run_until(app.stop_protocols.clone()),
             );
         }
+        if let Some(server) = srt {
+            startup.spawn(
+                &mut app.protocols,
+                "SRT",
+                server.run_until(app.stop_protocols.clone()),
+            );
+        }
+        if let Some(server) = rist {
+            startup.spawn(
+                &mut app.protocols,
+                "RIST",
+                server.run_until(app.stop_protocols.clone()),
+            );
+        }
         if let Some(server) = webrtc {
             startup.spawn(
                 &mut app.protocols,
@@ -418,6 +479,8 @@ impl Application {
                     info.webrtc_udp.enabled.then_some(info.webrtc_udp.port),
                 ),
                 ("MoQ UDP", info.moq.enabled.then_some(info.moq.port)),
+                ("SRT UDP", info.srt.enabled.then_some(info.srt.port)),
+                ("RIST UDP", info.rist.enabled.then_some(info.rist.port)),
             ]
             .into_iter()
             .filter_map(|(name, port)| port.map(|port| format!("{name} {port}")))

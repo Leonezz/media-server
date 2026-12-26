@@ -57,13 +57,24 @@ pub enum LiveUrlResolution {
     Invalid,
 }
 
+fn normalize_url_for_parse(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("srt://") {
+        srt_proto::normalize_srt_url(trimmed)
+    } else if trimmed.starts_with("rist://") {
+        rist_proto::normalize_rist_url(trimmed).1
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Resolve a live capture protocol strictly from an explicit selection or a
 /// unique non-HTTP URL scheme. Never inspects HTTP paths or extensions.
 pub fn resolve_protocol(
     raw: &str,
     explicit: Option<LiveProtocol>,
 ) -> LiveCaptureResult<(LiveProtocol, InputFormat)> {
-    let protocol = resolve_driver(&Url::parse(raw)?, explicit)?.protocol;
+    let protocol = resolve_driver(&Url::parse(&normalize_url_for_parse(raw))?, explicit)?.protocol;
     Ok((protocol, protocol.input_format()))
 }
 
@@ -104,7 +115,7 @@ fn resolve_driver(
 /// The same drivers feed the picker and capture admission. Changing a URL
 /// to a unique scheme discards any stale selection from the HTTP picker.
 pub fn resolve_url_for_ui(raw: &str, selected_http: Option<LiveProtocol>) -> LiveUrlResolution {
-    let Ok(parsed) = Url::parse(raw.trim()) else {
+    let Ok(parsed) = Url::parse(&normalize_url_for_parse(raw)) else {
         return LiveUrlResolution::Invalid;
     };
     if !parsed.has_host() {
@@ -485,6 +496,34 @@ impl WireTap for FlvTagsOnly {
     }
 }
 
+/// Forward only MPEG-TS packets, handshakes, and QoS lineage when `strip_transport` is enabled.
+struct MpegTsOnlyTap {
+    inner: CaptureWriter,
+    strip: bool,
+}
+
+impl WireTap for MpegTsOnlyTap {
+    const ENABLED: bool = true;
+
+    fn on_event(&mut self, now: Instant, event: TapEvent) {
+        if self.strip
+            && matches!(
+                &event,
+                TapEvent::TransportUnit {
+                    kind: TapTransportKind::SrtPacket { .. }
+                        | TapTransportKind::RistGre { .. }
+                        | TapTransportKind::Rtp { .. }
+                        | TapTransportKind::Rtcp { .. },
+                    ..
+                }
+            )
+        {
+            return;
+        }
+        self.inner.on_event(now, event);
+    }
+}
+
 /// Retain each media byte once. Full captures share the original HTTP body,
 /// stripped captures retain complete demuxed boxes. A manifest is protocol
 /// signaling in either mode, regardless of URL spelling or HTTP content type.
@@ -691,7 +730,7 @@ impl LiveCaptureHandle {
         options: CaptureOptions,
     ) -> LiveCaptureResult<Arc<Self>> {
         let url = url.into();
-        let parsed_url = Url::parse(&url)?;
+        let parsed_url = Url::parse(&normalize_url_for_parse(&url))?;
         let driver = resolve_driver(&parsed_url, options.protocol)?;
         let protocol = driver.protocol;
         let format = protocol.input_format();

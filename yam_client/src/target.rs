@@ -41,6 +41,8 @@ pub enum ProtocolKind {
     HttpTs,
     UdpTs,
     RtpTs,
+    Srt,
+    Rist,
     Hls,
     Dash,
     Cmaf,
@@ -65,6 +67,8 @@ impl ProtocolKind {
             | Self::Whep => matches!(scheme, "http" | "https"),
             Self::UdpTs => scheme == "udp",
             Self::RtpTs => scheme == "rtp",
+            Self::Srt => scheme == "srt",
+            Self::Rist => scheme == "rist",
             Self::MoqRawQuic => matches!(scheme, "moqt" | "moq" | "quic"),
             Self::MoqWebTransport => matches!(scheme, "https" | "wt"),
         }
@@ -84,6 +88,8 @@ impl ProtocolKind {
             | Self::Whep => "http:// or https://",
             Self::UdpTs => "udp://",
             Self::RtpTs => "rtp://",
+            Self::Srt => "srt://",
+            Self::Rist => "rist://",
             Self::MoqRawQuic => "moqt://, moq://, or quic://",
             Self::MoqWebTransport => "https:// or wt://",
         }
@@ -100,6 +106,8 @@ impl From<ProtocolChoice> for ProtocolKind {
             ProtocolChoice::Httpts => Self::HttpTs,
             ProtocolChoice::Udpts => Self::UdpTs,
             ProtocolChoice::Rtpts => Self::RtpTs,
+            ProtocolChoice::Srt => Self::Srt,
+            ProtocolChoice::Rist => Self::Rist,
             ProtocolChoice::Hls => Self::Hls,
             ProtocolChoice::Dash => Self::Dash,
             ProtocolChoice::Cmaf => Self::Cmaf,
@@ -172,6 +180,8 @@ fn resolve_kind(
         "rtsp" | "rtsps" => ProtocolKind::Rtsp,
         "udp" => ProtocolKind::UdpTs,
         "rtp" => ProtocolKind::RtpTs,
+        "srt" => ProtocolKind::Srt,
+        "rist" => ProtocolKind::Rist,
         "moqt" | "moq" | "quic" => ProtocolKind::MoqRawQuic,
         "wt" => ProtocolKind::MoqWebTransport,
         "http" => {
@@ -222,6 +232,8 @@ pub(crate) enum Endpoint {
     HttpTs(Url),
     UdpTs(Url),
     RtpTs(Url),
+    Srt(srt_proto::SrtTargetUrl),
+    Rist(rist_proto::RistTargetUrl),
     Hls(Url),
     Dash(Url),
     Cmaf(Url),
@@ -236,7 +248,14 @@ impl PreparedTarget {
         explicit: Option<ProtocolKind>,
         direction: Direction,
     ) -> ClientResult<Self> {
-        let url = Url::parse(raw)?;
+        let normalized = if raw.starts_with("srt://") {
+            srt_proto::normalize_srt_url(raw)
+        } else if raw.starts_with("rist://") {
+            rist_proto::normalize_rist_url(raw).1
+        } else {
+            raw.to_owned()
+        };
+        let url = Url::parse(&normalized)?;
         let protocol = resolve_kind(&url, explicit, direction)?;
         let display = redact_url_for_debug(&url);
         let endpoint = match protocol {
@@ -247,6 +266,8 @@ impl PreparedTarget {
             ProtocolKind::HttpTs => Endpoint::HttpTs(url),
             ProtocolKind::UdpTs => Endpoint::UdpTs(url),
             ProtocolKind::RtpTs => Endpoint::RtpTs(url),
+            ProtocolKind::Srt => Endpoint::Srt(srt_proto::SrtTargetUrl::parse(raw)?),
+            ProtocolKind::Rist => Endpoint::Rist(rist_proto::RistTargetUrl::parse(raw)?),
             ProtocolKind::Hls => Endpoint::Hls(url),
             ProtocolKind::Dash => Endpoint::Dash(url),
             ProtocolKind::Cmaf => Endpoint::Cmaf(url),
