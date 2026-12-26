@@ -112,7 +112,6 @@ tracing-subscriber = { workspace = true, features = ["registry"] }
 turn-client = { workspace = true }
 turn-formats = { workspace = true }
 turn-server = { workspace = true }
-url = { workspace = true }
 webrtc-client = { workspace = true }
 webrtc-formats = { workspace = true }
 webrtc-proto = { workspace = true }

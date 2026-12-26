@@ -391,6 +391,9 @@ impl MpegTsMuxer {
                 self.audio = Some(AudioTrackState::Opus(opus.clone()));
                 Ok(())
             }
+            other @ (AudioConfig::G711(_) | AudioConfig::G722(_)) => Err(
+                MpegTsAdapterError::UnsupportedAudioCodec(AudioCodecCommon::from(other)),
+            ),
         }
     }
 

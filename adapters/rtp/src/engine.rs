@@ -1023,7 +1023,8 @@ impl RtpEgressTrackEngine {
     }
 
     /// Reserves the next RTP sequence number on this track's SSRC so interleaved
-    /// payload types (e.g. RFC 4733 `telephone-event` DTMF) share one sequence space.
+    /// auxiliary payload types (e.g. RFC 4733 `telephone-event` DTMF, RFC 2198 RED+ULPFEC)
+    /// share the single monotonic sequence space.
     #[inline]
     pub fn alloc_sequence(&mut self) -> u16 {
         let seq = self.next_sequence;
@@ -1270,14 +1271,6 @@ impl RtpEgressTrackEngine {
         }
         self.sync_packetizer_sequence();
         Ok(packets)
-    }
-
-    /// Allocate the next wire RTP sequence number on this track's SSRC so auxiliary
-    /// packets (e.g., RFC 2198 RED+ULPFEC) share the single monotonic sequence space.
-    pub fn alloc_sequence(&mut self) -> u16 {
-        let seq = self.next_sequence;
-        self.next_sequence = self.next_sequence.wrapping_add(1);
-        seq
     }
 
     #[cfg(test)]

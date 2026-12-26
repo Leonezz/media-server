@@ -1226,3 +1226,56 @@ a=control:streamid=0\r\n";
     assert_eq!(first_after.header.payload_type(), 101);
     assert_eq!(first_after.header.sequence_number, next_seq_before);
 }
+
+#[test]
+fn rtsps_rejects_multicast_setup_across_all_profiles() {
+    let mut engine = RtspServerEngine::new(ClockAnchor::now());
+    engine.set_tls_control(true);
+    let crypto_attr = sdp_formats::attributes::crypto::SdpCryptoAttribute::new(
+        1,
+        "AEAD_AES_128_GCM",
+        vec![0x42; 28],
+    );
+    let sdp: Sdp = format!("{VP8_ANNOUNCE_SDP}a=crypto:{crypto_attr}\r\n")
+        .replace("RTP/AVP", "RTP/SAVPF")
+        .parse()
+        .unwrap();
+    engine
+        .set_presentation(
+            sdp,
+            "rtsps://127.0.0.1:322/live/mcast".parse().unwrap(),
+            RtspDirection::Play,
+        )
+        .unwrap();
+    for transport in [
+        "RTP/AVP;multicast",
+        "RTP/AVP/UDP;multicast",
+        "RTP/AVPF;multicast",
+        "RTP/SAVP;multicast",
+        "RTP/SAVPF;multicast",
+    ] {
+        let req = RtspRequest::builder(
+            RtspMethod::Setup,
+            "rtsps://127.0.0.1:322/live/mcast/streamid=0"
+                .parse::<url::Url>()
+                .unwrap(),
+        )
+        .version(RtspVersion::V1)
+        .header(RtspHeader::CSeq, "1")
+        .unwrap()
+        .header(RtspHeader::Transport, transport)
+        .unwrap()
+        .build()
+        .unwrap();
+        let Err(err) = engine.prepare_setup(&req) else {
+            panic!("RTSPS must reject {transport}");
+        };
+        assert!(
+            matches!(
+                err,
+                crate::errors::RtspServerError::SetupRejected(RtspStatus::UnsupportedTransport)
+            ),
+            "RTSPS must reject {transport} with 461, got {err:?}"
+        );
+    }
+}

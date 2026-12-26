@@ -167,7 +167,7 @@ impl RtspServerEngine {
 
         let is_tcp = profile.is_tcp();
         let is_multicast = matches!(transport.cast, Some(TransportCast::Multicast));
-        if is_multicast && (is_tcp || is_record) {
+        if is_multicast && (is_tcp || is_record || self.tls_control || profile.is_savp()) {
             return Err(RtspServerError::SetupRejected(
                 RtspStatus::UnsupportedTransport,
             ));

@@ -558,7 +558,10 @@ pub fn generate_whep_offer_with_extensions(
         video.as_ref().map(|v| v.ssrc),
         ext,
     );
-    if audio.as_ref().is_some_and(|a| a.codec != RtpAudioCodec::Opus) {
+    if audio
+        .as_ref()
+        .is_some_and(|a| a.codec != RtpAudioCodec::Opus)
+    {
         audio_fec = None;
     }
     let local = LocalDescription {

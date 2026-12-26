@@ -194,12 +194,8 @@ impl RtspTrackState {
             }
             TrackCodecPipeline::Record(Box::new(ingest))
         } else {
-            let mut egress = RtpEgressTrackEngine::from_sdp(
-                local_ssrc,
-                &plan.rtpmap,
-                fmtp.as_ref(),
-                mtu,
-            )?;
+            let mut egress =
+                RtpEgressTrackEngine::from_sdp(local_ssrc, &plan.rtpmap, fmtp.as_ref(), mtu)?;
             if matches!(plan.media_sdp.media_line.media_type, SDPMediaType::Audio)
                 && let Some((te_pt, te_rate, te_fmtp)) =
                     rtp_adapter::sdp::RtpTrackSpec::find_telephone_event_with_fmtp(&plan.media_sdp)
