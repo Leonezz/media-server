@@ -297,8 +297,9 @@ jobs:
       - name: Test cross-platform packages on Windows
         run: >-
           cargo nextest run --profile ci
-          -p yams-diagnostics --features yams-diagnostics/test-support
-          -p observability --features observability/cpu-stats
+          --features yams-diagnostics/test-support,observability/cpu-stats
+          -p yams-diagnostics
+          -p observability
           -p sdp-formats
           -p mp4-adapter
           -p codec-h264
@@ -306,7 +307,9 @@ jobs:
           -p turn-server
           -p webrtc-server
           -p stun_client
-          -p yam_client --lib
-          -p yam_server --lib
           -p analyzer-live
-          -p analyzer-gpui --bins
+          -p analyzer-gpui
+      - name: Test client and server library units on Windows
+        run: cargo nextest run --profile ci -p yam_client -p yam_server --lib
+      - name: Test client recording replacement on Windows
+        run: cargo nextest run --profile ci -p yam_client --test recording_and_redaction
