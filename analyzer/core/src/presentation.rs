@@ -33,6 +33,18 @@ pub struct Sample {
     pub configuration: Option<ConfigurationId>,
 }
 
+impl Sample {
+    /// For codecs resolving parameter sets at each unit, two configuration
+    /// records may name the same active sets. The codec still checks those
+    /// sets. A transition into or out of a configured stream is a boundary.
+    pub fn same_decode_timeline(&self, other: &Self) -> bool {
+        self.track == other.track
+            && self.epoch == other.epoch
+            && self.description == other.description
+            && self.configuration.is_some() == other.configuration.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigurationCause {
     Description,

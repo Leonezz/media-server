@@ -11,12 +11,8 @@ use wire_codec::{InspectFocus, InspectOptions, WireCodecError, WireDecodeWith, W
 
 pub(super) mod region;
 
-fn same_timeline(a: &Sample, b: &Sample) -> bool {
-    a.track == b.track && a.description == b.description && a.epoch == b.epoch
-}
-
 pub(super) fn same_stream(a: &Sample, b: &Sample) -> bool {
-    same_timeline(a, b) && a.configuration == b.configuration
+    a.same_decode_timeline(b) && a.configuration == b.configuration
 }
 
 pub(super) fn start(session: &AnalysisSession, id: FrameId) -> Option<FrameId> {
@@ -155,11 +151,7 @@ pub(super) enum Configuration {
 impl Configuration {
     fn accepts(self, a: Option<Sample>, b: Option<Sample>) -> bool {
         match (self, a, b) {
-            (Self::PerUnit, Some(a), Some(b))
-                if a.configuration.is_some() && b.configuration.is_some() =>
-            {
-                same_timeline(&a, &b)
-            }
+            (Self::PerUnit, Some(a), Some(b)) => a.same_decode_timeline(&b),
             _ => continuous(a, b),
         }
     }

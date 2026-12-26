@@ -112,7 +112,8 @@ impl PresentationIndex {
     }
 
     /// The analyzer resolves neighbours while observing the later coded
-    /// record. Commit the decision and both reverse links together.
+    /// record. The codec checks the active parameter sets for both units.
+    /// Commit the decision and both reverse links together.
     pub fn resolve_fields(
         &mut self,
         first: FrameId,
@@ -148,7 +149,7 @@ impl PresentationIndex {
                 }
                 if a.epoch != b.epoch {
                     Err(FieldMismatch::Discontinuity)
-                } else if a.description != b.description || a.configuration != b.configuration {
+                } else if !a.same_decode_timeline(&b) {
                     Err(FieldMismatch::Configuration)
                 } else {
                     basis
