@@ -30,7 +30,9 @@ use crate::{
 pub use adts::AdtsBlock;
 use filterbank::Overlap;
 pub use sbr::{Envelope, PendingSbr, PsEnvelope, PsEvidence, SbrEvidence, SbrStartup};
-pub use syntax::{CouplingEvidence, CouplingPoint, CouplingTarget, RawDataBlock};
+pub use syntax::{
+    CouplingEvidence, CouplingPoint, CouplingTarget, ExtensionPayload, ExtensionType, RawDataBlock,
+};
 
 #[derive(Debug, Error)]
 pub enum DecodeError {
@@ -207,6 +209,8 @@ pub enum OutputProfile {
 pub struct DecodedFrame {
     pub profile: OutputProfile,
     pub first_element: &'static str,
+    /// Extension types and physical payload positions in stream order.
+    pub extensions: Vec<ExtensionPayload>,
     /// Untrimmed interleaved PCM in normalized sample units. The order is
     /// given by `AacCoreConfig::speakers`, or L/R after parametric stereo.
     pub pcm: Vec<f32>,
@@ -438,6 +442,7 @@ impl Decoder {
             DecodedFrame {
                 profile,
                 first_element,
+                extensions: raw.extensions,
                 pcm,
                 channels,
                 coupling,

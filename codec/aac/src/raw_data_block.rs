@@ -58,6 +58,7 @@ pub enum AacCoreConfigError {
 impl Diagnostic for AacCoreConfigError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
+            // Preserve the public reason keys used by existing probe clients.
             Self::Profile => reason!("aac.lc_profile"),
             Self::Channels(index) => reason!("aac.lc_channels", index),
             Self::SampleRate => reason!("aac.lc_sample_rate"),
@@ -67,45 +68,49 @@ impl Diagnostic for AacCoreConfigError {
     }
 }
 
+/// Check framing before interpreting any packet bits. An unsupported clock
+/// does not by itself change element syntax, but protection and dependent
+/// streams may change which bits belong to the first element.
+fn low_delay_layout(asc: &AudioSpecificConfig) -> Result<u8, AacCoreConfigError> {
+    let SpecificConfig::Ga(ga) = &asc.specific_config else {
+        return Err(AacCoreConfigError::Profile);
+    };
+    if asc.audio_object_type != AudioObjectType::ERAACLD {
+        return Err(AacCoreConfigError::Profile);
+    }
+    if ga.depends_on_core_coder {
+        return Err(AacCoreConfigError::CoreCoder);
+    }
+    if asc.ep_config.as_ref().map(|e| e.ep_config) != Some(0)
+        || ga.extension.as_ref().is_some_and(|ext| {
+            ext.aac_section_data_resilience_flag == Some(true)
+                || ext.aac_scalefactor_data_resilience_flag == Some(true)
+                || ext.aac_spectral_data_resilience_flag == Some(true)
+                || ext.extension_flag3
+        })
+    {
+        return Err(AacCoreConfigError::ErrorProtection);
+    }
+    if asc.sbr_frequency().is_some() || asc.signals_ps() == Some(true) {
+        return Err(AacCoreConfigError::Profile);
+    }
+    let layout = asc.channel_configuration;
+    if !matches!(layout, 1..=7 | 11 | 12) {
+        return Err(AacCoreConfigError::Channels(layout));
+    }
+    Ok(layout)
+}
+
 impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
     type Error = AacCoreConfigError;
 
     fn try_from(asc: &AudioSpecificConfig) -> Result<Self, Self::Error> {
-        let SpecificConfig::Ga(ga) = &asc.specific_config else {
-            return Err(AacCoreConfigError::Profile);
-        };
-        if !matches!(
-            asc.audio_object_type,
-            AudioObjectType::AACLC | AudioObjectType::ERAACLD
-        ) {
-            return Err(AacCoreConfigError::Profile);
-        }
-        if ga.depends_on_core_coder {
-            return Err(AacCoreConfigError::CoreCoder);
-        }
-        let layout = asc.channel_configuration;
         let sample_rate = asc
             .core_sample_rate()
             .filter(|&hz| SamplingFrequencyIndex::get_sampling_frequency_index(hz).is_some())
             .ok_or(AacCoreConfigError::SampleRate)?;
-        if asc.audio_object_type == AudioObjectType::ERAACLD {
-            if asc.ep_config.as_ref().map(|e| e.ep_config) != Some(0)
-                || ga.extension.as_ref().is_some_and(|ext| {
-                    ext.aac_section_data_resilience_flag == Some(true)
-                        || ext.aac_scalefactor_data_resilience_flag == Some(true)
-                        || ext.aac_spectral_data_resilience_flag == Some(true)
-                        || ext.extension_flag3
-                })
-            {
-                return Err(AacCoreConfigError::ErrorProtection);
-            }
-            if asc.sbr_frequency().is_some() || asc.signals_ps() == Some(true) {
-                return Err(AacCoreConfigError::Profile);
-            }
-            // The ER bitstream has a fixed element sequence, no PCE.
-            if !matches!(layout, 1..=7 | 11 | 12) {
-                return Err(AacCoreConfigError::Channels(layout));
-            }
+        if asc.audio_object_type != AudioObjectType::AACLC {
+            let layout = low_delay_layout(asc)?;
             if !matches!(sample_rate, 48000 | 44100 | 32000 | 24000 | 22050) {
                 return Err(AacCoreConfigError::SampleRate);
             }
@@ -120,6 +125,13 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
                 profile: CoreProfile::Ld,
             });
         }
+        let SpecificConfig::Ga(ga) = &asc.specific_config else {
+            return Err(AacCoreConfigError::Profile);
+        };
+        if ga.depends_on_core_coder {
+            return Err(AacCoreConfigError::CoreCoder);
+        }
+        let layout = asc.channel_configuration;
         let routing = if layout == 0 {
             let pce = ga
                 .program_config_element
@@ -375,10 +387,7 @@ pub enum LdFirstElement {
 
 impl LdFirstElement {
     pub fn from_config(asc: &AudioSpecificConfig) -> Option<Self> {
-        if asc.audio_object_type != AudioObjectType::ERAACLD {
-            return None;
-        }
-        match Routing::first_kind(asc.channel_configuration)? {
+        match Routing::first_kind(low_delay_layout(asc).ok()?)? {
             ElementKind::Single => Some(Self::Single),
             ElementKind::Pair => Some(Self::Pair),
             _ => None,

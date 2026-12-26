@@ -5,6 +5,78 @@ use wire_codec::{BitCursor, FieldSpec, WireSchema};
 use super::{DecodeError, Input, RawDataBlock};
 use crate::decode::sbr;
 
+/// Four-bit MPEG-4 Audio extension_type. Keep unassigned values distinct
+/// when their enclosing FIL element provides an independent length.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, wire_codec::InspectLabel)]
+#[inspect(table = "aac.extension_type", spec = media_standards::ISO_14496_3_2019, clause = "4.4.2.7")]
+#[repr(u8)]
+pub enum ExtensionType {
+    #[inspect(value = 0, label = "EXT_FILL")]
+    Fill = 0,
+    #[inspect(value = 1, label = "EXT_FILL_DATA")]
+    FillData = 1,
+    #[inspect(value = 2, label = "EXT_DATA_ELEMENT")]
+    DataElement = 2,
+    #[inspect(value = 3, label = "EXT_DATA_LENGTH")]
+    DataLength = 3,
+    #[inspect(value = 4, label = "EXT_UNI_DRC")]
+    UniDrc = 4,
+    #[inspect(value = 5, label = "Reserved (5)")]
+    Reserved5 = 5,
+    #[inspect(value = 6, label = "Reserved (6)")]
+    Reserved6 = 6,
+    #[inspect(value = 7, label = "Reserved (7)")]
+    Reserved7 = 7,
+    #[inspect(value = 8, label = "Reserved (8)")]
+    Reserved8 = 8,
+    #[inspect(value = 9, label = "EXT_LDSAC_DATA")]
+    LowDelaySac = 9,
+    #[inspect(value = 10, label = "EXT_SAOC_DATA")]
+    Saoc = 10,
+    #[inspect(value = 11, label = "EXT_DYNAMIC_RANGE")]
+    DynamicRange = 11,
+    #[inspect(value = 12, label = "EXT_SAC_DATA")]
+    Sac = 12,
+    #[inspect(value = 13, label = "EXT_SBR_DATA")]
+    Sbr = 13,
+    #[inspect(value = 14, label = "EXT_SBR_DATA_CRC")]
+    SbrCrc = 14,
+    #[inspect(value = 15, label = "Reserved (15)")]
+    Reserved15 = 15,
+}
+
+impl ExtensionType {
+    const ALL: [Self; 16] = [
+        Self::Fill,
+        Self::FillData,
+        Self::DataElement,
+        Self::DataLength,
+        Self::UniDrc,
+        Self::Reserved5,
+        Self::Reserved6,
+        Self::Reserved7,
+        Self::Reserved8,
+        Self::LowDelaySac,
+        Self::Saoc,
+        Self::DynamicRange,
+        Self::Sac,
+        Self::Sbr,
+        Self::SbrCrc,
+        Self::Reserved15,
+    ];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ISO_14496_3_2019, syntax = "4.4.2.7", semantics = "4.5.2")]
+pub struct ExtensionPayload {
+    /// Type of the extension at the start of this bit range.
+    #[wire(values = ExtensionType)]
+    pub extension_type: ExtensionType,
+    /// Includes the four type bits and excludes final byte alignment.
+    #[wire(skip)]
+    pub bits: std::ops::Range<usize>,
+}
+
 /// Syntax elements of data_stream_element(), fill_element(), extension_payload(), and dynamic_range_info().
 #[derive(WireSchema)]
 #[wire(
@@ -39,19 +111,13 @@ use crate::decode::sbr;
 #[wire_scope(
     extension_payload,
     syntax = "4.4.2.7",
-    doc = "Typed extension payload carried inside fill_element()."
+    doc = "Typed extension payload inside fill_element() or at the end of an ER block."
 )]
 #[wire_scope(
     sbr_extension_data,
     syntax = "4.4.2.8",
     semantics = "4.5.2.8",
     doc = "SBR extension payload (EXT_SBR_DATA or EXT_SBR_DATA_CRC) associated with the immediately preceding SCE or CPE."
-)]
-#[wire_transient(
-    extension_type,
-    syntax = "4.4.2.7",
-    note = "1=EXT_FILL_DATA, 11=EXT_DYNAMIC_RANGE, 13=EXT_SBR_DATA, 14=EXT_SBR_DATA_CRC.",
-    doc = "4-bit extension_payload() type discriminator."
 )]
 #[wire_transient(
     fill_nibble,
@@ -203,15 +269,41 @@ pub(super) fn fill(
     if count == 15 {
         count = 14 + usize::from(input.read(b, f.esc_count, 8)?);
     }
+    payloads(b, input, count, preceding, block)
+}
+
+/// ISO/IEC 14496-3 §4.4.2.3. An ER block has no FIL header or ID_END.
+/// Its extension budget is the number of whole octets left *before*
+/// byte_alignment(), starting at the current (possibly unaligned) bit.
+pub(super) fn ordered_tail(
+    b: &mut impl BitCursor,
+    input: &mut Input<'_>,
+    bits: usize,
+    block: &mut RawDataBlock,
+) -> Result<(), DecodeError> {
+    let count = (bits - input.pos) / 8;
+    payloads(b, input, count, None, block)
+}
+
+fn payloads(
+    b: &mut impl BitCursor,
+    input: &mut Input<'_>,
+    count: usize,
+    preceding: Option<(u8, bool)>,
+    block: &mut RawDataBlock,
+) -> Result<(), DecodeError> {
+    let f = &Fields::F;
+    let field = ExtensionPayload::F.extension_type;
     let end = input.pos + count * 8;
     input.limit = end;
     let mut index = 0;
     while input.pos < end {
         b.scope_indexed(f.extension_payload, index, |b| {
             let start = input.pos;
-            let kind = input.read(b, f.extension_type, 4)?;
+            let kind = input.labeled(b, field, 4, &ExtensionType::ALL)?;
+            use ExtensionType::*;
             match kind {
-                1 => {
+                FillData => {
                     let nibble = input.read(b, f.fill_nibble, 4)?;
                     if nibble != 0 {
                         return Err(input.invalid(b, f.fill_nibble, start + 4, nibble));
@@ -227,13 +319,13 @@ pub(super) fn fill(
                         })?;
                     }
                 }
-                11 => b.scope(f.dynamic_range_info, |b| dynamic_range(b, input, end))?,
-                13 | 14 => {
+                DynamicRange => b.scope(f.dynamic_range_info, |b| dynamic_range(b, input, end))?,
+                Sbr | SbrCrc if !input.config.is_low_delay() => {
                     let Some((channel, pair)) = preceding.filter(|_| index == 0) else {
-                        return Err(input.invalid(b, f.extension_type, start, kind));
+                        return Err(input.invalid(b, field, start, kind as u8));
                     };
                     match b.scope(f.sbr_extension_data, |b| {
-                        sbr::read(b, input, channel, pair, kind == 14)
+                        sbr::read(b, input, channel, pair, kind == SbrCrc)
                     })? {
                         sbr::Payload::Decoded(packets) => block.sbr.extend(packets),
                         sbr::Payload::Pending(element) => block.pending_sbr.push(element),
@@ -241,12 +333,22 @@ pub(super) fn fill(
                     // §4.5.2.1.5.2 forbids mixing any other extension with
                     // this SBR payload. Only its own alignment may follow.
                     if input.pos != end {
-                        return Err(input.invalid(b, f.extension_type, start, kind));
+                        return Err(input.invalid(b, field, start, kind as u8));
                     }
                 }
+                _ if input.config.is_low_delay() && kind != Fill => {
+                    return Err(b.field_error(
+                        field,
+                        DecodeError::Unsupported {
+                            tool: "ER AAC extension payload",
+                            bit: start,
+                        },
+                    ));
+                }
                 _ => {
-                    // Unspecified fill data and unrecognized extensions belong
-                    // to this FIL only, even if the next ID starts mid-byte.
+                    // EXT_FILL consumes its remaining budget. An unknown
+                    // extension inside a length-delimited FIL cannot consume
+                    // any of the next element ID, even if not byte-aligned.
                     let mut part = 0;
                     while input.pos < end {
                         let width = (end - input.pos).min(64);
@@ -257,6 +359,10 @@ pub(super) fn fill(
                     }
                 }
             }
+            block.extensions.push(ExtensionPayload {
+                extension_type: kind,
+                bits: start..input.pos,
+            });
             Ok(())
         })?;
         index += 1;
@@ -266,7 +372,7 @@ pub(super) fn fill(
 }
 
 /// The four presence flags occupy the remaining half of the first byte.
-/// All optional groups are whole bytes. Check the declared FIL budget
+/// All optional groups are whole bytes. Check the extension budget
 /// before entering each one, independently of the outer packet size.
 fn dynamic_range(
     b: &mut impl BitCursor,

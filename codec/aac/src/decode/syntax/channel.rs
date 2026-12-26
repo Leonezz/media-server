@@ -80,7 +80,7 @@ struct LowDelayWindow {
 #[wire_transient(
     predictor_data_present,
     constraint = "4.5.2",
-    note = "Must be 0 for AAC-LC.",
+    note = "Must be 0 for AAC-LC. AAC-LD long-term prediction is unsupported.",
     doc = "1-bit flag indicating frequency-domain prediction data follows in non-LC profiles."
 )]
 #[wire_transient(
@@ -218,7 +218,7 @@ struct LowDelayWindow {
 #[wire_transient(
     gain_control_data_present,
     constraint = "4.5.2",
-    note = "Must be 0 for AAC-LC (SSR profile only).",
+    note = "Must be 0 for AAC-LC and AAC-LD (SSR profile only).",
     doc = "1-bit flag indicating SSR gain_control_data() follows."
 )]
 #[wire_scope(

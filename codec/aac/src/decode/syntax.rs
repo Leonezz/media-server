@@ -6,6 +6,7 @@ mod coupling;
 mod extensions;
 
 pub use coupling::{CouplingEvidence, CouplingPoint, CouplingTarget};
+pub use extensions::{ExtensionPayload, ExtensionType};
 
 use std::ops::Range;
 
@@ -146,7 +147,7 @@ struct Element {
 )]
 #[wire_scope(
     element,
-    doc = "One syntactic element (id_syn_ele and its body) in raw_data_block()."
+    doc = "One syntactic element. Its kind is signalled by id_syn_ele or implied by the ER configuration."
 )]
 #[wire_scope(
     single_channel_element,
@@ -210,6 +211,8 @@ struct Element {
 pub struct RawDataBlock {
     #[wire(skip)]
     pub first_element: &'static str,
+    #[wire(skip)]
+    pub extensions: Vec<ExtensionPayload>,
     #[wire(skip)]
     pub(super) channels: Vec<ChannelEvidence>,
     #[wire(skip)]
@@ -307,6 +310,7 @@ impl RawDataBlock {
         };
         let mut block = Self {
             first_element: "",
+            extensions: Vec::new(),
             channels: Vec::with_capacity(config.channels()),
             coupling: Vec::new(),
             sbr: Vec::new(),
@@ -437,6 +441,9 @@ impl RawDataBlock {
             if done {
                 break;
             }
+        }
+        if config.is_low_delay() {
+            extensions::ordered_tail(b, &mut input, bytes * 8, &mut block)?;
         }
         input.align(b)?;
         let limit = 768 * config.channels();

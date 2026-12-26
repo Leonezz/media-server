@@ -742,6 +742,67 @@ mod tests {
     }
 
     #[test]
+    fn ld_first_element_follows_coded_order_across_speaker_reordering() {
+        use analyzer_playback::AudioChannels;
+        // Front centre SCE tag 3, then a common-window front pair tag 2.
+        let data = [0x36, 0x40, 0x00, 0x0a, 0x00, 0x06, 0x40, 0xc8, 0x00];
+        let session = configured_flv(&[0xb9, 0x99, 0x00], [data.as_slice()]);
+        let probe = decode(&session, FrameId(1)).probe.unwrap();
+        let origin = session.sample_ranges(&session.frames[1])[0].start as u64 * 8;
+        assert_eq!(probe.sources.len(), 1);
+        assert_eq!(probe.sources[0].bits, origin..origin + 4);
+        assert!(
+            probe
+                .fields
+                .iter()
+                .any(|(field, value)| *field == "First element" && value == "SCE")
+        );
+        for (channel, bits) in [(0, 26..44), (1, 26..44), (2, 0..4)] {
+            let region = probe
+                .regions
+                .iter()
+                .find(|r| r.channels == AudioChannels::Output(channel))
+                .unwrap();
+            assert_eq!(
+                region.sources[0].bits,
+                origin + bits.start..origin + bits.end
+            );
+        }
+    }
+
+    #[test]
+    fn ld_prediction_preserves_the_unsupported_tool_and_physical_bit() {
+        use yams_diagnostics::{DiagnosticReport, find_source};
+        // The predictor flag is bit 22. A forbidden short window instead
+        // describes a malformed block and must remain a decode failure.
+        for (second, third, unsupported) in [(0x40, 0x06, true), (0x44, 0x04, false)] {
+            let data = [0x0b, second, third, 0x21, 0x08, 0x00];
+            let session = configured_flv(&[0xb9, 0x89, 0x00], [data.as_slice()]);
+            let error = AacDecoder::default()
+                .decode_audio(&session, FrameId(1))
+                .unwrap_err();
+            let source = find_source::<codec_aac::decode::DecodeError>(&error).unwrap();
+            if unsupported {
+                assert!(matches!(error, DecodeError::UnsupportedTrack(_)));
+                assert!(matches!(
+                    source,
+                    codec_aac::decode::DecodeError::Unsupported { bit: 22, .. }
+                ));
+                assert_eq!(
+                    DiagnosticReport::capture(&error).code(),
+                    "aac.unsupported_tool"
+                );
+            } else {
+                assert!(matches!(error, DecodeError::DecoderFailed(_)));
+                assert!(matches!(
+                    source,
+                    codec_aac::decode::DecodeError::Invalid { bit: 13, .. }
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn pair_sources_follow_the_direction_of_stereo_reconstruction() {
         use analyzer_playback::{AudioChannels, AudioSharing};
         // One common-window band. The pairs carry intensity, correlated PNS,

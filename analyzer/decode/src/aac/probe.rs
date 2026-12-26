@@ -188,7 +188,8 @@ pub(super) fn build(
         // The channel layout supplies the kind. No id_syn_ele is coded.
         decoded
             .channels
-            .first()
+            .iter()
+            .min_by_key(|ch| ch.header_bits.start)
             .ok_or(AudioIssue::InvalidUnit)?
             .header_bits
             .clone()
