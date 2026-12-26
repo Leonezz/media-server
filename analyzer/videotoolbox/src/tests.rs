@@ -305,3 +305,47 @@ fn in_band_changes_reopen_at_the_active_pps_and_seek_to_exact_surfaces() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires Metal and hardware AVC High 4:4:4 Predictive"]
+fn metal_preserves_full_range_gbr_on_seek_and_resize() {
+    // Four libx264rgb frames, eight swatches, one column of swatches
+    // rotated per picture. FFmpeg rgb24 and native decode agree exactly.
+    const RGB: [[u8; 3]; 8] = [
+        [0, 0, 0],
+        [255, 255, 255],
+        [255, 0, 0],
+        [0, 255, 0],
+        [0, 0, 255],
+        [127, 127, 127],
+        [1, 254, 3],
+        [233, 17, 98],
+    ];
+    let bytes = include_bytes!("../../display-source/tests/support/avc-gbr.mp4").as_slice();
+    let session = Inputs::from_bytes("gbr.mp4", bytes.into(), None).unwrap();
+    let ids: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 4);
+    let mut cursor = Playback::default().with_display(create).display();
+    for limit in [256, 113, 32] {
+        let bounds = DisplayBounds::new(limit, limit);
+        for i in [0, 1, 2, 3, 1, 3, 0] {
+            let (w, h, bgra) = cursor
+                .render(&session, ids[i], bounds, || false)
+                .expect("hardware display")
+                .into_bgra();
+            assert_eq!((w, h), (limit, limit.div_ceil(2)));
+            for (index, pixel) in bgra.as_chunks::<4>().0.iter().enumerate() {
+                let x = index % w as usize;
+                let column = (2 * x + 1) * RGB.len() / (2 * w as usize);
+                let [r, g, b] = RGB[(column + i) % RGB.len()];
+                assert_eq!(*pixel, [b, g, r, 255], "frame {i}, pixel {index}");
+            }
+        }
+        assert!(cursor.render(&session, ids[1], bounds, || true).is_none());
+    }
+}

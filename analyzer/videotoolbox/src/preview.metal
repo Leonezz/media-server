@@ -1,12 +1,14 @@
-// Native Y and interleaved CbCr textures. Program is mirrored in surface.rs.
+// Native component textures. Program and Components are mirrored in surface.rs.
 // Quantize only once, after display conversion. This kernel never writes any
 // sample, probe or reference back to a decoder.
 #include <metal_stdlib>
 using namespace metal;
 
+enum Components : uint { Yuv = 0, Yuva = 1, Gbr = 2 };
+
 struct Program {
     uint4 output; // width, height, depth, mapping
-    uint4 input;  // horizontal and vertical chroma shift, full range, has alpha
+    uint4 input;  // horizontal and vertical chroma shift, full range, Components
     int4 chroma;  // fixed-point Rv, Gu, Gv, Bu from YuvMatrix
     float4 luma;  // Kr, Kb, reserved, reserved
 };
@@ -104,8 +106,15 @@ kernel void preview(texture2d<float, access::read> y [[texture(0)]],
     // P010 stores the ten significant bits in the upper part of each word.
     float scale = p.output.z == 8 ? 255.f : (p.output.z == 10 ? 65535.f / 64.f : 65535.f);
     float3 code = round(sample * scale);
-    float3 rgb = p.output.w == 0 ? matrix_rgb(int3(code), p) :
-                 to_srgb(nonlinear_rgb(code, p), p.output.w);
-    uchar a = p.input.w ? uchar(round(alpha.read(src).r * 255.f)) : 255;
+    float3 rgb;
+    if (p.input.w == Gbr) {
+        // Identity carries full-range G in plane 0 and B, R in plane 1.
+        float peak = float((1 << p.output.z) - 1);
+        rgb = p.output.w == 0 ? code.zxy : to_srgb(code.zxy / peak, p.output.w);
+    } else {
+        rgb = p.output.w == 0 ? matrix_rgb(int3(code), p) :
+              to_srgb(nonlinear_rgb(code, p), p.output.w);
+    }
+    uchar a = p.input.w == Yuva ? uchar(round(alpha.read(src).r * 255.f)) : 255;
     bgra[dest.y * p.output.x + dest.x] = uchar4(uchar3(clamp(rgb.bgr, 0.f, 255.f)), a);
 }
