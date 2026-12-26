@@ -20,6 +20,7 @@ struct Gop {
     media_frames: VecDeque<Arc<MediaFrame>>,
     bytes: usize,
     video_count: usize,
+    timed_count: usize,
     first_video_dts_nano: u64,
     last_video_dts_nano: u64,
 }
@@ -33,6 +34,8 @@ impl Gop {
             }
             self.last_video_dts_nano = frame.get_decode_timestamp_ns();
             self.video_count += 1;
+        } else if frame.is_timed_metadata() {
+            self.timed_count += 1;
         }
         self.media_frames.push_back(frame);
     }
@@ -49,6 +52,7 @@ pub struct GopQueue {
     header_bytes: [usize; 3],
     evicted_config: [bool; 2],
     video_count: usize,
+    timed_count: usize,
     max_duration_ms: u64,
     max_frame_cnt: u64,
     dropped_gops_cnt: u64,
@@ -71,6 +75,7 @@ impl GopQueue {
             header_bytes: [0; 3],
             evicted_config: [false; 2],
             video_count: 0,
+            timed_count: 0,
             dropped_gops_cnt: 0,
             dropped_video_cnt: 0,
             dropped_audio_cnt: 0,
@@ -122,7 +127,7 @@ impl GopQueue {
     }
 
     pub fn get_audio_frame_cnt(&self) -> usize {
-        self.total_frame_cnt as usize - self.video_count
+        self.total_frame_cnt as usize - self.video_count - self.timed_count
     }
 
     pub(crate) fn audio_config_bytes(&self) -> usize {
@@ -165,7 +170,8 @@ impl GopQueue {
         for gop in &mut self.gops {
             let old = std::mem::take(gop);
             for frame in old.media_frames {
-                if frame.is_video() == video {
+                let drop = (video && frame.is_video()) || (!video && frame.is_audio());
+                if drop {
                     self.total_frame_cnt -= 1;
                     self.bytes -= frame.retained_bytes();
                 } else {
@@ -217,7 +223,12 @@ impl GopQueue {
             self.bytes -= size;
             gop.bytes -= size;
             self.total_frame_cnt -= 1;
-            self.dropped_audio_cnt += 1;
+            if old.is_timed_metadata() {
+                gop.timed_count -= 1;
+                self.timed_count -= 1;
+            } else {
+                self.dropped_audio_cnt += 1;
+            }
             if gop.media_frames.is_empty() {
                 self.gops.pop_front();
             }
@@ -226,8 +237,10 @@ impl GopQueue {
             self.bytes -= gop.bytes;
             self.dropped_gops_cnt += 1;
             self.video_count -= gop.video_count;
+            self.timed_count -= gop.timed_count;
             self.dropped_video_cnt += gop.video_count as u64;
-            self.dropped_audio_cnt += (gop.media_frames.len() - gop.video_count) as u64;
+            self.dropped_audio_cnt +=
+                (gop.media_frames.len() - gop.video_count - gop.timed_count) as u64;
             self.total_frame_cnt -= gop.media_frames.len() as u64;
         }
     }
@@ -257,7 +270,7 @@ impl GopQueue {
             }
             return CacheUpdate::NewConfig;
         }
-        if frame.is_metadata() {
+        if frame.is_metadata() && !frame.is_timed_metadata() {
             self.header_bytes[0] = frame.retained_bytes();
             self.metadata_frame = Some(frame);
             return CacheUpdate::Cached;
@@ -287,6 +300,7 @@ impl GopQueue {
             self.gops.push_back(Gop::default());
         }
         self.video_count += usize::from(frame.is_video());
+        self.timed_count += usize::from(frame.is_timed_metadata());
         self.gops
             .back_mut()
             .expect("GOP created above")
@@ -301,5 +315,92 @@ impl GopQueue {
             .iter()
             .skip(self.gops.len().saturating_sub(count))
             .flat_map(|gop| &gop.media_frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codec_common::{
+        FrameType,
+        audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
+    };
+    use media_core::{StreamMetadata, SubtitleFormat, TimedStreamEvent, TimedSubtitleSample};
+    use tokio_util::bytes::Bytes;
+
+    fn audio_frame(ts_ms: u64) -> MediaFrame {
+        MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::AAC,
+                FrameType::CodedFrames,
+                SampleRate::from_hz(48_000),
+                SampleFormat::F32,
+                ChannelLayout::Stereo,
+                ts_ms * 1_000_000,
+            ),
+            payload: Bytes::from_static(&[1, 2, 3, 4]),
+        }
+    }
+
+    fn timed_event_frame(ts_ms: u64) -> MediaFrame {
+        MediaFrame::Metadata {
+            timestamp_nano: ts_ms * 1_000_000,
+            metadata: Box::new(StreamMetadata {
+                timed_event: Some(TimedStreamEvent {
+                    scheme_id_uri: "urn:scte:scte35:2013:bin".to_owned(),
+                    value: "1".to_owned(),
+                    id: 1,
+                    duration_ns: None,
+                    message_data: Bytes::from_static(&[0xFC, 0x30]),
+                }),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn subtitle_frame(ts_ms: u64) -> MediaFrame {
+        MediaFrame::Metadata {
+            timestamp_nano: ts_ms * 1_000_000,
+            metadata: Box::new(StreamMetadata {
+                subtitle: Some(TimedSubtitleSample {
+                    format: SubtitleFormat::WebVtt,
+                    duration_ns: 2_000_000_000,
+                    cue_id: Some("c1".to_owned()),
+                    settings: None,
+                    language: Some("en".to_owned()),
+                    payload: Bytes::from_static(b"hello"),
+                }),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn gop_queue_accounts_timed_metadata_across_invalidation_and_eviction() {
+        let mut q = GopQueue::new(10_000, 100);
+        q.append_frame(MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Box::new(StreamMetadata::default()),
+        });
+        assert!(q.metadata_frame.is_some());
+        q.append_frame(audio_frame(0));
+        q.append_frame(timed_event_frame(50));
+        q.append_frame(subtitle_frame(100));
+        assert_eq!(q.get_video_frame_cnt(), 0);
+        assert_eq!(q.get_audio_frame_cnt(), 1);
+        assert_eq!(q.timed_count, 2);
+        assert_eq!(q.replay(1).count(), 3);
+
+        // Audio invalidation must preserve timed metadata frames and keep counts accurate.
+        q.invalidate(false);
+        assert_eq!(q.get_audio_frame_cnt(), 0);
+        assert_eq!(q.timed_count, 2);
+        assert_eq!(q.replay(1).count(), 2);
+
+        // Audio-only rolling eviction must decrement timed_count without bumping dropped_audio_cnt.
+        q.evict_oldest();
+        assert_eq!(q.timed_count, 1);
+        assert_eq!(q.get_dropped_audio_cnt(), 0);
+        assert_eq!(q.get_audio_frame_cnt(), 0);
     }
 }

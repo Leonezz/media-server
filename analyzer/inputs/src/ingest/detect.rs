@@ -111,6 +111,11 @@ pub fn readers() -> Readers<'static, IngestDraft> {
             ..FormatReader::new(SDP, |s, _| signaling::ingest_sdp(s))
         },
         FormatReader {
+            signature: looks_like_webvtt,
+            extension: |e| e == "vtt",
+            ..FormatReader::new(WEBVTT, |s, _| signaling::ingest_webvtt(s))
+        },
+        FormatReader {
             heuristic: |b| annex_b(b, false),
             extension: |e| matches!(e, "h264" | "264" | "avc"),
             ..FormatReader::new(AVC_ANNEX_B, |s, o| {
@@ -189,6 +194,15 @@ fn looks_like_sdp(bytes: &[u8]) -> bool {
         return false;
     };
     s.starts_with("v=0\r\n") || s.starts_with("v=0\n")
+}
+
+fn looks_like_webvtt(bytes: &[u8]) -> bool {
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let Some(rest) = trimmed.strip_prefix(b"WEBVTT") else {
+        return false;
+    };
+    rest.first()
+        .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 #[cfg(test)]

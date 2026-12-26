@@ -418,3 +418,462 @@ mod layer_switch;
 mod period_refresh;
 mod recovery;
 mod timeline;
+
+#[test]
+fn encrypted_mpd_fails_fast_event_stream_dedups_and_segment_base_schedules_sidx() {
+    use base64::Engine as _;
+    use mp4_formats::{
+        boxes::{SegmentIndexBox, SegmentIndexReference},
+        fourcc::FourCC,
+        header::{FullBoxHeader, encode_box},
+    };
+
+    let url = Url::parse("http://example.test/manifest.mpd").unwrap();
+    let encrypted_mpd = r#"<MPD type="static" profiles="on-demand" minBufferTime="PT1S">
+      <Period id="p0">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/>
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s"/>
+          <Representation id="v" bandwidth="500"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut enc = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    assert!(matches!(
+        enc.schedule_manifest_at(&url, encrypted_mpd, 0),
+        Err(DashClientError::EncryptedStream)
+    ));
+
+    let payload_b64 = base64::engine::general_purpose::STANDARD.encode(b"\xFC\x30\x11");
+    let event_mpd = format!(
+        r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
+      <Period id="p0" start="PT0S">
+        <EventStream schemeIdUri="urn:scte:scte35:2013:bin" value="1" timescale="1000">
+          <Event id="77" presentationTime="2500" duration="10000">{payload_b64}</Event>
+        </EventStream>
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v" bandwidth="500"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#
+    );
+    let mut ev_eng = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    ev_eng.schedule_manifest_at(&url, &event_mpd, 1000).unwrap();
+    let frame = ev_eng
+        .take_pending_metadata()
+        .expect("expected EventStream metadata");
+    let MediaFrame::Metadata {
+        timestamp_nano,
+        metadata,
+    } = frame
+    else {
+        panic!("expected Metadata frame");
+    };
+    assert_eq!(timestamp_nano, 2_500_000_000);
+    let ev = metadata.timed_event.expect("expected timed_event");
+    assert_eq!(ev.id, 77);
+    assert_eq!(ev.duration_ns, Some(10_000_000_000));
+    assert_eq!(&ev.message_data[..], b"\xFC\x30\x11");
+    assert!(ev_eng.take_pending_metadata().is_none());
+
+    ev_eng.schedule_manifest_at(&url, &event_mpd, 2000).unwrap();
+    assert!(ev_eng.take_pending_metadata().is_none());
+
+    let sidx = encode_box(
+        FourCC::SIDX,
+        &SegmentIndexBox {
+            full_header: FullBoxHeader::new(1, 0),
+            reference_id: 1,
+            timescale: 1000,
+            earliest_presentation_time: 0,
+            first_offset: 0,
+            references: vec![
+                SegmentIndexReference {
+                    reference_type: false,
+                    referenced_size: 120,
+                    subsegment_duration: 1000,
+                    starts_with_sap: true,
+                    sap_type: 1,
+                    sap_delta_time: 0,
+                },
+                SegmentIndexReference {
+                    reference_type: false,
+                    referenced_size: 80,
+                    subsegment_duration: 1000,
+                    starts_with_sap: true,
+                    sap_type: 1,
+                    sap_delta_time: 0,
+                },
+            ],
+        },
+    )
+    .unwrap();
+    let sidx_end = 100 + sidx.len() as u64 - 1;
+    let vod_mpd = format!(
+        r#"<MPD type="static" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT1S">
+      <Period id="p0" start="PT0S">
+        <AdaptationSet id="1" mimeType="video/mp4">
+          <Representation id="r0" bandwidth="500000">
+            <BaseURL>archive.cmfv</BaseURL>
+            <SegmentBase indexRange="100-{sidx_end}" indexRangeExact="true">
+              <Initialization range="0-99"/>
+            </SegmentBase>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#
+    );
+    let mut vod = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    vod.schedule_manifest_at(&url, &vod_mpd, 0).unwrap();
+    assert_eq!(
+        vod.next_action().unwrap(),
+        DashAction::FetchRangedInit {
+            role: DashTrackRole::Primary,
+            url: Url::parse("http://example.test/archive.cmfv").unwrap(),
+            byte_range: ByteSliceRange {
+                offset: 0,
+                length: 100,
+            },
+        }
+    );
+    let DashAction::FetchSegmentIndex {
+        role,
+        url: archive_url,
+        byte_range: idx_br,
+    } = vod.next_action().unwrap()
+    else {
+        panic!("expected FetchSegmentIndex");
+    };
+    vod.schedule_segment_base_index(role, &archive_url, idx_br, &sidx)
+        .unwrap();
+    assert_eq!(
+        vod.next_action().unwrap(),
+        DashAction::FetchRangedSegment {
+            role: DashTrackRole::Primary,
+            url: archive_url.clone(),
+            number: 1,
+            byte_range: ByteSliceRange {
+                offset: sidx_end + 1,
+                length: 120,
+            },
+        }
+    );
+    assert_eq!(
+        vod.next_action().unwrap(),
+        DashAction::FetchRangedSegment {
+            role: DashTrackRole::Primary,
+            url: archive_url,
+            number: 2,
+            byte_range: ByteSliceRange {
+                offset: sidx_end + 1 + 120,
+                length: 80,
+            },
+        }
+    );
+    assert_eq!(vod.next_action().unwrap(), DashAction::Finished);
+}
+
+#[tokio::test]
+async fn segment_base_rejects_http_200_full_file_response() {
+    use crate::client::{DashClient, DashClientConfig};
+    use client_utils::{http::native::NativeHttp1Backend, sink::frame_channel};
+
+    let vod_mpd = br#"<MPD type="static" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT1S">
+      <Period id="p0" start="PT0S">
+        <AdaptationSet id="1" mimeType="video/mp4">
+          <Representation id="r0" bandwidth="500000">
+            <BaseURL>archive.cmfv</BaseURL>
+            <SegmentBase indexRange="10-20" indexRangeExact="true">
+              <Initialization range="0-9"/>
+            </SegmentBase>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/manifest.mpd",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let responses = [
+        ("/manifest.mpd", vod_mpd.as_slice()),
+        ("/archive.cmfv", b"FULL_FILE_INSTEAD_OF_206".as_slice()),
+    ];
+    let server = client_utils::http::serve_get_responses(listener, &responses);
+    let (mut sink, _rx) = frame_channel(8);
+    let client = DashClient::<NativeHttp1Backend>::new(DashClientConfig::default());
+    let ((), res) = tokio::join!(server, client.pull_into_sink(&url, &mut sink));
+    assert!(
+        matches!(
+            res,
+            Err(DashClientError::UnexpectedHttpStatus { status: 200 })
+        ),
+        "expected HTTP 200 rejection on SegmentBase range request, got {res:?}"
+    );
+}
+
+#[test]
+fn dash_subtitle_scope_period_reset_and_segment_base_static_interleave() {
+    use mp4_formats::{
+        boxes::{SegmentIndexBox, SegmentIndexReference},
+        fourcc::FourCC,
+        header::{FullBoxHeader, encode_box},
+    };
+
+    // 1. Dynamic SegmentBase MPD rejected.
+    let dyn_mpd = r#"<MPD type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" availabilityStartTime="2026-01-01T00:00:00Z">
+      <Period id="p0" start="PT0S">
+        <AdaptationSet id="1" mimeType="video/mp4">
+          <Representation id="r0" bandwidth="500000">
+            <BaseURL>live.cmfv</BaseURL>
+            <SegmentBase indexRange="10-20" indexRangeExact="true"/>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let url = Url::parse("http://example.com/manifest.mpd").unwrap();
+    let mut e = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    assert!(matches!(
+        e.schedule_manifest_at(&url, dyn_mpd, 0),
+        Err(DashClientError::InvalidManifest(
+            crate::errors::ManifestError::DynamicSegmentBase
+        ))
+    ));
+
+    // 2. Dual-track static SegmentBase interleaves A/V subsegments by timestamp.
+    let dual_mpd = r#"<MPD type="static" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT1S" mediaPresentationDuration="PT4S">
+      <Period id="p0" start="PT0S">
+        <AdaptationSet id="1" contentType="video" mimeType="video/mp4">
+          <Representation id="v" bandwidth="500000">
+            <BaseURL>v.mp4</BaseURL>
+            <SegmentBase indexRange="0-51" indexRangeExact="true"/>
+          </Representation>
+        </AdaptationSet>
+        <AdaptationSet id="2" contentType="audio" mimeType="audio/mp4">
+          <Representation id="a" bandwidth="64000">
+            <BaseURL>a.mp4</BaseURL>
+            <SegmentBase indexRange="0-51" indexRangeExact="true"/>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut e = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    e.schedule_manifest_at(&url, dual_mpd, 0).unwrap();
+    let mk_sidx = |id: u32, refs: &[(u32, u32)]| {
+        encode_box(
+            FourCC::SIDX,
+            &SegmentIndexBox {
+                full_header: FullBoxHeader::new(0, 0),
+                reference_id: id,
+                timescale: 1_000,
+                earliest_presentation_time: 0,
+                first_offset: 0,
+                references: refs
+                    .iter()
+                    .map(|&(sz, dur)| SegmentIndexReference {
+                        reference_type: false,
+                        referenced_size: sz,
+                        subsegment_duration: dur,
+                        starts_with_sap: true,
+                        sap_type: 1,
+                        sap_delta_time: 0,
+                    })
+                    .collect(),
+            },
+        )
+        .unwrap()
+    };
+    let v_url = Url::parse("http://example.com/v.mp4").unwrap();
+    let a_url = Url::parse("http://example.com/a.mp4").unwrap();
+    let range = ByteSliceRange {
+        offset: 0,
+        length: 52,
+    };
+    // Video starts at 0ms, 2000ms; Audio starts at 0ms, 1000ms, 2000ms.
+    e.schedule_segment_base_index(
+        DashTrackRole::Primary,
+        &v_url,
+        range,
+        &mk_sidx(1, &[(100, 2000), (100, 2000)]),
+    )
+    .unwrap();
+    e.schedule_segment_base_index(
+        DashTrackRole::Audio,
+        &a_url,
+        range,
+        &mk_sidx(2, &[(50, 1000), (50, 1000), (50, 1000)]),
+    )
+    .unwrap();
+    let mut seq = Vec::new();
+    while let Ok(act) = e.next_action() {
+        match act {
+            DashAction::FetchRangedSegment { role, number, .. } => seq.push((role, number)),
+            DashAction::Finished => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seq,
+        vec![
+            (DashTrackRole::Primary, 1), // t=0
+            (DashTrackRole::Audio, 1),   // t=0
+            (DashTrackRole::Audio, 2),   // t=1000
+            (DashTrackRole::Primary, 2), // t=2000
+            (DashTrackRole::Audio, 3),   // t=2000
+        ]
+    );
+
+    // 2b. <SegmentBase> sidx expansion charges against mpd_remaining_budget.
+    let mut over_single = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    let too_many_refs: Vec<(u32, u32)> = vec![(100, 1000); MAX_MANIFEST_EXPANDED_SEGMENTS + 1];
+    let err = over_single
+        .schedule_segment_base_index(
+            DashTrackRole::Primary,
+            &v_url,
+            range,
+            &mk_sidx(1, &too_many_refs),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DashClientError::ManifestBudgetExceeded {
+                limit: MAX_MANIFEST_EXPANDED_SEGMENTS
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(over_single.pending_segment_base_entries.is_empty());
+
+    let mut over_multi = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    over_multi.pending_sidx_count = 2;
+    over_multi
+        .schedule_segment_base_index(
+            DashTrackRole::Primary,
+            &v_url,
+            range,
+            &mk_sidx(1, &vec![(100, 1000); 2_500]),
+        )
+        .unwrap();
+    let err = over_multi
+        .schedule_segment_base_index(
+            DashTrackRole::Audio,
+            &a_url,
+            range,
+            &mk_sidx(2, &vec![(50, 1000); 2_500]),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DashClientError::ManifestBudgetExceeded {
+                limit: MAX_MANIFEST_EXPANDED_SEGMENTS
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(over_multi.pending_segment_base_entries.len(), 2_500);
+    assert_eq!(
+        over_multi.mpd_remaining_budget,
+        MAX_MANIFEST_EXPANDED_SEGMENTS - 2_500
+    );
+
+    // 3. Cross-origin subtitle URL rejected by http_scope.
+    let sub_mpd = r#"<MPD type="static" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
+      <Period id="p0" start="PT0S">
+        <AdaptationSet id="1" contentType="video" mimeType="video/mp4">
+          <Representation id="v" bandwidth="500000">
+            <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s"/>
+          </Representation>
+        </AdaptationSet>
+        <AdaptationSet id="2" contentType="text" mimeType="application/mp4" codecs="wvtt">
+          <Representation id="s" bandwidth="4000">
+            <BaseURL>https://evil.example/sub/</BaseURL>
+            <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="sub_init.mp4" media="sub_$Number$.m4s"/>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let client = client_utils::http::HttpClient::<client_utils::http::DefaultHttpBackend>::new(
+        Default::default(),
+        &url,
+    )
+    .unwrap();
+    let scope = client.scope().clone();
+    let mut e = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    )
+    .with_pull_subtitles(true)
+    .with_http_scope(scope);
+    assert!(e.schedule_manifest_at(&url, sub_mpd, 0).is_err());
+
+    // 4. Period transition clears cached DashSubtitleState.
+    let same_origin_p0 = r#"<MPD type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p0" start="PT0S">
+        <AdaptationSet id="1" contentType="video" mimeType="video/mp4">
+          <Representation id="v" bandwidth="500000">
+            <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s"/>
+          </Representation>
+        </AdaptationSet>
+        <AdaptationSet id="2" contentType="text" mimeType="application/mp4" codecs="wvtt">
+          <Representation id="s" bandwidth="4000">
+            <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="sub_init.mp4" media="sub_$Number$.m4s"/>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let p1_no_sub = r#"<MPD type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p1" start="PT10S">
+        <AdaptationSet id="1" contentType="video" mimeType="video/mp4">
+          <Representation id="v" bandwidth="500000">
+            <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="init1.mp4" media="seg1_$Number$.m4s"/>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut e = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    )
+    .with_pull_subtitles(true);
+    e.schedule_manifest_at(&url, same_origin_p0, 0).unwrap();
+    assert!(e.subtitle.is_some());
+    e.schedule_manifest_at(&url, p1_no_sub, 10_000_000_000)
+        .unwrap();
+    assert!(e.subtitle.is_none());
+}

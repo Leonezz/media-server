@@ -20,6 +20,7 @@ use crate::{
 pub enum FragmentTrackKind {
     Video,
     Audio,
+    Subtitle,
 }
 
 #[derive(Debug, Clone)]
@@ -72,7 +73,36 @@ pub fn resolve_moof_samples(
     audio: Option<&mut TrackFragmentDefaults>,
     all_trex: &[TrackExtendsBox],
 ) -> Mp4AdapterResult<Vec<FragmentSample>> {
-    let mut selected = [video, audio];
+    resolve_moof_samples_with_subtitle(moof, moof_offset, video, audio, None, all_trex)
+}
+
+pub(crate) fn resolve_moof_samples_with_subtitle(
+    moof: &MovieFragmentBox,
+    moof_offset: u64,
+    video: Option<&mut TrackFragmentDefaults>,
+    audio: Option<&mut TrackFragmentDefaults>,
+    subtitle: Option<&mut TrackFragmentDefaults>,
+    all_trex: &[TrackExtendsBox],
+) -> Mp4AdapterResult<Vec<FragmentSample>> {
+    Ok(
+        resolve_moof_samples_indexed(moof, moof_offset, video, audio, subtitle, all_trex)?
+            .into_iter()
+            .map(|(fs, _, _)| fs)
+            .collect(),
+    )
+}
+
+/// Same as [`resolve_moof_samples_with_subtitle`], preserving each sample's originating
+/// `(traf_index, sample_in_traf)` across `dts_ns` sorting so `senc` entries bind 1:1.
+pub(crate) fn resolve_moof_samples_indexed(
+    moof: &MovieFragmentBox,
+    moof_offset: u64,
+    video: Option<&mut TrackFragmentDefaults>,
+    audio: Option<&mut TrackFragmentDefaults>,
+    subtitle: Option<&mut TrackFragmentDefaults>,
+    all_trex: &[TrackExtendsBox],
+) -> Mp4AdapterResult<Vec<(FragmentSample, usize, usize)>> {
+    let mut selected = [video, audio, subtitle];
     for (id, kind) in essential_groups(moof) {
         if let Some(track) = selected.iter_mut().flatten().find(|t| t.track_id == id) {
             track.unsupported_essential_group.get_or_insert(kind);
@@ -91,17 +121,21 @@ pub fn resolve_moof_samples(
     resolve_selected_samples(moof, moof_offset, selected, std::iter::empty(), all_trex)
 }
 
-/// Track selection must account for all essential groups before resolving runs.
+/// Track selection must account for all essential groups before resolving runs,
+/// preserving `(traf_index, sample_in_traf)` across `dts_ns` sorting so `senc` entries bind 1:1.
 pub(crate) fn resolve_selected_samples<'a>(
     moof: &MovieFragmentBox,
     moof_offset: u64,
-    selected: [Option<&'a mut TrackFragmentDefaults>; 2],
+    selected: [Option<&'a mut TrackFragmentDefaults>; 3],
     alternates: impl Iterator<Item = &'a mut TrackFragmentDefaults>,
     all_trex: &[TrackExtendsBox],
-) -> Mp4AdapterResult<Vec<FragmentSample>> {
+) -> Mp4AdapterResult<Vec<(FragmentSample, usize, usize)>> {
     let alternates: HashMap<_, _> = alternates.map(|track| (track.track_id, track)).collect();
     let tracks = || selected.iter().filter_map(Option::as_deref);
     let mut out = Vec::new();
+    let video_id = selected[0].as_ref().map(|v| v.track_id);
+    let audio_id = selected[1].as_ref().map(|a| a.track_id);
+    let sub_id = selected[2].as_ref().map(|s| s.track_id);
     let next = resolve_layout(
         moof,
         moof_offset,
@@ -109,22 +143,27 @@ pub(crate) fn resolve_selected_samples<'a>(
         |id| tracks().find(|t| t.track_id == id),
         |id| alternates.get(&id).map(|t| &**t),
         true,
-        |record| {
-            out.push(FragmentSample {
-                kind: if selected[0]
-                    .as_ref()
-                    .is_some_and(|v| v.track_id == record.track_id)
-                {
-                    FragmentTrackKind::Video
-                } else {
-                    FragmentTrackKind::Audio
+        |record, traf_index, sample_in_traf| {
+            let kind = if video_id == Some(record.track_id) {
+                FragmentTrackKind::Video
+            } else if audio_id == Some(record.track_id) {
+                FragmentTrackKind::Audio
+            } else {
+                debug_assert_eq!(sub_id, Some(record.track_id));
+                FragmentTrackKind::Subtitle
+            };
+            out.push((
+                FragmentSample {
+                    kind,
+                    sample: record.sample,
+                    flags_explicit: record.flags_explicit,
                 },
-                sample: record.sample,
-                flags_explicit: record.flags_explicit,
-            })
+                traf_index,
+                sample_in_traf,
+            ));
         },
     )?;
-    out.sort_by_key(|s| s.sample.dts_ns);
+    out.sort_by_key(|(s, _, _)| s.sample.dts_ns);
     for track in selected
         .into_iter()
         .flatten()
@@ -190,7 +229,7 @@ pub fn index_fragment(
         |id| tracks.get(&id),
         |_| None,
         false,
-        |item| samples.push(item),
+        |item, _, _| samples.push(item),
     )?;
     for (id, ticks) in resolved.advances {
         if let Some(track) = tracks.get_mut(&id) {
@@ -220,7 +259,7 @@ fn resolve_layout<'a>(
     track: impl Fn(u32) -> Option<&'a TrackFragmentDefaults>,
     alternate: impl Fn(u32) -> Option<&'a TrackFragmentDefaults>,
     strict: bool,
-    mut emit: impl FnMut(TrackSample),
+    mut emit: impl FnMut(TrackSample, usize, usize),
 ) -> Mp4AdapterResult<Layout> {
     let mut prev_traf_end = Some(moof_offset);
     let mut layout = Layout::default();
@@ -271,6 +310,7 @@ fn resolve_layout<'a>(
                 .copied()
                 .unwrap_or_else(|| clock.and_then(|t| t.next_dts_ticks))
         });
+        let mut sample_in_traf = 0usize;
         for (run_index, trun) in traf.truns.iter().enumerate() {
             if let Some(rel) = trun.data_offset {
                 cursor = base.and_then(|n| n.checked_add_signed(i64::from(rel)));
@@ -331,22 +371,27 @@ fn resolve_layout<'a>(
                     composition_offset: s.composition_time_offset.unwrap_or(0),
                     duration: duration.expect("checked duration"),
                 };
-                emit(TrackSample {
-                    track_id,
-                    sample: IndexedSample {
-                        clock,
-                        file_offset: start.expect("checked data offset"),
-                        size: size.expect("checked size"),
-                        dts_ns: ticks_to_ns(i128::from(clock.dts), state.timescale)
-                            + state.edit_shift_ns,
-                        pts_ns: ticks_to_ns(clock.pts(), state.timescale) + state.edit_shift_ns,
-                        duration_ns: u_ticks_to_ns(u64::from(clock.duration), state.timescale),
-                        is_sync: flags.unwrap_or_default().is_sync(),
-                        sample_description_index,
+                emit(
+                    TrackSample {
+                        track_id,
+                        sample: IndexedSample {
+                            clock,
+                            file_offset: start.expect("checked data offset"),
+                            size: size.expect("checked size"),
+                            dts_ns: ticks_to_ns(i128::from(clock.dts), state.timescale)
+                                + state.edit_shift_ns,
+                            pts_ns: ticks_to_ns(clock.pts(), state.timescale) + state.edit_shift_ns,
+                            duration_ns: u_ticks_to_ns(u64::from(clock.duration), state.timescale),
+                            is_sync: flags.unwrap_or_default().is_sync(),
+                            sample_description_index,
+                        },
+                        flags_explicit: flags.is_some(),
+                        after_gap: layout.gaps.remove(&track_id),
                     },
-                    flags_explicit: flags.is_some(),
-                    after_gap: layout.gaps.remove(&track_id),
-                });
+                    traf_index,
+                    sample_in_traf,
+                );
+                sample_in_traf += 1;
             }
         }
         if clock.is_some() {

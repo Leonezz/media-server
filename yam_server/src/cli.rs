@@ -81,6 +81,14 @@ pub struct AppCli {
     #[arg(long, value_name = "MS")]
     pub cmaf_part_target_duration_ms: Option<u64>,
 
+    /// Local directory for VOD archives (enables `/vod/v1/` serving)
+    #[arg(long, value_name = "VOD_DIR")]
+    pub vod_root_dir: Option<PathBuf>,
+
+    /// Record completed live CMAF sessions into the local VOD archive directory (`true` / `false`)
+    #[arg(long, value_name = "BOOL")]
+    pub vod_record_live_cmaf: Option<bool>,
+
     /// Override RTSP server listen port
     #[arg(long, value_name = "RTSP_PORT")]
     pub rtsp_port: Option<u16>,

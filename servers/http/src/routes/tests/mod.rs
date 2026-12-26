@@ -121,6 +121,7 @@ fn playback_router(
         auth,
         client_ice_servers: Vec::new(),
         cmaf_packager,
+        vod_archive: None,
         httpfmp4_config: Default::default(),
         httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     })
@@ -142,6 +143,7 @@ pub(super) fn router(
         auth,
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
+        vod_archive: None,
         httpfmp4_config: Default::default(),
         httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     })
@@ -447,6 +449,7 @@ async fn unavailable_optional_ice_authorization_omits_secrets_and_keeps_the_offe
             "PRIVATE_PASS",
         )],
         cmaf_packager: Default::default(),
+        vod_archive: None,
         httpfmp4_config: Default::default(),
         httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     });
@@ -1341,6 +1344,7 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
         auth,
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
+        vod_archive: None,
         httpfmp4_config: Default::default(),
         httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     });

@@ -137,6 +137,9 @@ fn empty_stbl(entry: SampleEntry) -> SampleTableBox {
         sdtp: None,
         sbgp: Vec::new(),
         sgpd: Vec::new(),
+        saiz: Vec::new(),
+        saio: Vec::new(),
+        senc: None,
     }
 }
 

@@ -1,6 +1,7 @@
 //! An MP4 box owns its wire syntax. The session index supplies the sample
 //! boundaries from stbl / trun, which cannot be read from mdat in isolation.
 use crate::Movie;
+use crate::MovieInventory;
 use crate::SampleFraming;
 use std::{borrow::Cow, collections::HashMap, ops::Range};
 
@@ -104,6 +105,79 @@ impl WireInspectWith<&Mp4Record> for Sample {
     }
 }
 
+#[derive(WireSchema)]
+#[wire(name = "cenc_sample_layout")]
+#[wire_computed(scheme)]
+#[wire_computed(iv)]
+#[wire_scope(subsamples)]
+#[wire_transient(clear_bytes)]
+#[wire_transient(protected_bytes)]
+struct CencSampleLayout;
+
+struct CencSampleInspectCtx<'a> {
+    info: Option<&'a mp4_adapter::cenc::CencTrackInfo>,
+    entry: Option<&'a mp4_formats::boxes::cenc::SampleEncryptionEntry>,
+}
+
+fn format_hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("0x");
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+impl WireInspectWith<CencSampleInspectCtx<'_>> for CencSampleLayout {
+    type Error = WireCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        c: &mut C,
+        ctx: CencSampleInspectCtx<'_>,
+    ) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        if let Some(info) = ctx.info {
+            let scheme = info.scheme.dash_value_str();
+            c.computed(f.scheme, || {
+                (SyntaxValue::Text(Cow::Borrowed(scheme)), None)
+            });
+        }
+        let iv_bytes = ctx
+            .entry
+            .filter(|e| !e.iv.is_empty())
+            .map(|e| e.iv.as_ref())
+            .or_else(|| ctx.info.and_then(|i| i.constant_iv.as_deref()));
+        if let Some(iv) = iv_bytes {
+            let hex = format_hex_bytes(iv);
+            c.computed(f.iv, || (SyntaxValue::Text(Cow::Owned(hex)), None));
+        }
+        if let Some(entry) = ctx.entry
+            && !entry.subsamples.is_empty()
+        {
+            for (idx, sub) in entry.subsamples.iter().enumerate() {
+                c.scope_indexed(f.subsamples, idx as u32, |sc| {
+                    let clear_len = usize::from(sub.bytes_of_clear_data).min(sc.remaining());
+                    if clear_len > 0 {
+                        let _ = sc.bytes(f.clear_bytes, clear_len)?;
+                    }
+                    let prot_len = (sub.bytes_of_protected_data as usize).min(sc.remaining());
+                    if prot_len > 0 {
+                        let _ = sc.bytes(f.protected_bytes, prot_len)?;
+                    }
+                    Ok::<_, WireCodecError>(())
+                })?;
+            }
+        }
+        if c.has_remaining() {
+            c.remaining_bytes(f.protected_bytes);
+        }
+        Ok(Self)
+    }
+}
+
 pub(super) fn inspect_sample(
     session: &AnalysisSession,
     frame: Option<FrameId>,
@@ -120,6 +194,26 @@ pub(super) fn inspect_sample(
     let Some(parent) = tree.find_by_path("sample_data").map(|n| n.id) else {
         return (raw, tree, error);
     };
+    if record.status == Mp4DescriptionStatus::Encrypted {
+        let ctx = CencSampleInspectCtx {
+            info: crate::ingest::mp4::cenc_track(session, record.init, record.source.track_id),
+            entry: crate::ingest::mp4::cenc_sample(session, frame.id),
+        };
+        let (subtree, layout_err) =
+            super::trace(CencSampleLayout::inspect_bytes_with(slice.clone(), ctx));
+        tree.mount_subtree(parent, 0, subtree);
+        return (raw, tree, error.or(layout_err));
+    }
+    if session
+        .mp4_description(frame.id)
+        .is_some_and(|d| &d.format == b"wvtt")
+    {
+        let (subtree, vtt_err) = super::trace(
+            mp4_formats::boxes::subtitle::WebVttSample::inspect_bytes(slice.clone()),
+        );
+        tree.mount_subtree(parent, 0, subtree);
+        return (raw, tree, error.or(vtt_err));
+    }
     if frame.kind == FrameKind::Unit && record.status != Mp4DescriptionStatus::Supported {
         return (raw, tree, error);
     }
@@ -279,7 +373,7 @@ pub(super) fn inspect_box(
                     append_samples(&mut tree, id, session, source);
                 }
             }
-            Mp4Box::Moov(_) => {
+            Mp4Box::Moov(moov) => {
                 // Match exact recorded spans, including the descriptor inside esds.
                 // Re-selecting a description does not create another copy in moov.
                 let mut fields: HashMap<_, _> = tree
@@ -298,11 +392,116 @@ pub(super) fn inspect_box(
                         tree.mount_subtree(parent, local.start as u32, view.tree);
                     }
                 }
+                let track_ids: Vec<u32> = moov
+                    .tracks
+                    .iter()
+                    .filter(|t| t.mdia.minf.stbl.senc.is_some())
+                    .map(|t| t.tkhd.track_id)
+                    .collect();
+                enrich_senc_nodes(&mut tree, slice, session, layer_range, &track_ids);
+            }
+            Mp4Box::Moof(moof) => {
+                let track_ids: Vec<u32> = moof
+                    .trafs
+                    .iter()
+                    .filter(|t| t.senc.is_some())
+                    .map(|t| t.tfhd.track_id)
+                    .collect();
+                enrich_senc_nodes(&mut tree, slice, session, layer_range, &track_ids);
+            }
+            Mp4Box::Emsg(emsg) => {
+                if emsg.scheme_id_uri == scte35_formats::SCTE35_SCHEME_ID_URI
+                    && !emsg.message_data.is_empty()
+                    && let Some(node) = tree
+                        .nodes
+                        .iter()
+                        .find(|n| n.name() == "message_data" && !n.span.byte_range().is_empty())
+                {
+                    let parent = node.id;
+                    let start = node.span.byte_range().start;
+                    let report =
+                        scte35_formats::SpliceInfoSection::inspect_bytes(emsg.message_data);
+                    let _ = tree.mount_subtree(parent, start as u32, report.tree);
+                }
             }
             _ => {}
         }
     }
     (slice.clone(), tree, error)
+}
+
+fn enrich_senc_nodes(
+    tree: &mut SyntaxTree,
+    slice: &Bytes,
+    session: &AnalysisSession,
+    layer_range: &Range<usize>,
+    track_ids: &[u32],
+) {
+    if track_ids.is_empty() {
+        return;
+    }
+    let init_id = session
+        .packets
+        .iter()
+        .find(|p| p.byte_range == *layer_range)
+        .and_then(|p| {
+            session
+                .mp4_box_position(p.id)
+                .and_then(|pos| pos.init)
+                .or(Some(p.id))
+        });
+    let senc_nodes: Vec<(NodeId, Range<usize>)> = tree
+        .nodes
+        .iter()
+        .filter(|n| n.name() == "senc")
+        .map(|n| (n.id, n.span.byte_range()))
+        .collect();
+    for ((senc_id, senc_range), &track_id) in senc_nodes.into_iter().zip(track_ids.iter()) {
+        if senc_range.end > slice.len() {
+            continue;
+        }
+        let Some(payload_id) = tree
+            .nodes
+            .iter()
+            .find(|n| n.parent == Some(senc_id) && n.name() == "payload")
+            .map(|n| n.id)
+        else {
+            continue;
+        };
+        let iv_size = init_id
+            .and_then(|init| crate::ingest::mp4::cenc_track(session, init, track_id))
+            .map_or(8, |c| c.per_sample_iv_size);
+        let report = mp4_formats::boxes::cenc::SampleEncryptionBox::inspect_bytes_with(
+            slice.slice(senc_range.clone()),
+            iv_size,
+        );
+        let Some(report_payload_id) = report
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.name() == "payload")
+            .map(|n| n.id)
+        else {
+            continue;
+        };
+        let entry_roots: Vec<NodeId> = report
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.parent == Some(report_payload_id))
+            .map(|n| n.id)
+            .collect();
+        if !entry_roots.is_empty() {
+            let _ = tree.try_graft(
+                payload_id,
+                wire_codec::Graft::Selected {
+                    tree: &report.tree,
+                    roots: &entry_roots,
+                    byte_shift: senc_range.start as u32,
+                },
+            );
+        }
+    }
 }
 
 // One page of sample descriptors, never the full set of access-unit syntax.
@@ -790,6 +989,131 @@ mod tests {
         assert_eq!(
             by_byte.tree.get(hit_id).unwrap().value,
             SyntaxValue::Int(-777)
+        );
+    }
+
+    #[test]
+    fn enrich_senc_nodes_handles_crafted_zero_iv_max_sample_count_without_hanging() {
+        // 16-byte crafted `senc` box: 8-byte header + full_header(0) + sample_count(u32::MAX).
+        let slice = Bytes::from_static(&[
+            0, 0, 0, 16, b's', b'e', b'n', b'c', 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+        ]);
+        let mut draft = crate::ingest::IngestDraft::default();
+        let pkt_id = PacketId(0);
+        draft.packets.push(analyzer_core::PacketRecord {
+            id: pkt_id,
+            index: 0,
+            arrival_us: 0,
+            protocol: "MP4".to_owned(),
+            seq: None,
+            byte_range: 0..16,
+            frame_id: None,
+            extra_frame_ids: Vec::new(),
+            inspect_target: analyzer_core::InspectTarget::RawBytes,
+            summary: "senc".to_owned(),
+        });
+        let cenc = mp4_adapter::cenc::CencTrackInfo {
+            scheme: mp4_adapter::cenc::CencScheme::Cbcs,
+            original_format: mp4_formats::fourcc::FourCC::AVC1,
+            kid: [0x11; 16],
+            is_protected: true,
+            per_sample_iv_size: 0,
+            crypt_byte_block: 1,
+            skip_byte_block: 9,
+            constant_iv: None,
+        };
+        draft
+            .container_configs
+            .mp4
+            .cenc_tracks
+            .insert((pkt_id, 1), cenc);
+        let session = crate::builder::SessionBuilder::new(
+            crate::formats::MP4,
+            analyzer_core::SessionOrigin::Recording,
+        )
+        .finish(
+            analyzer_core::ByteSource::from_bytes("crafted.mp4", slice.clone()),
+            draft,
+        )
+        .unwrap();
+
+        let mut tree = SyntaxTree::default();
+        let root_id = NodeId(0);
+        tree.nodes.push(SyntaxNode {
+            id: root_id,
+            parent: None,
+            depth: 0,
+            desc: &wire_codec::FieldDescriptor {
+                name: "mp4_box",
+                rust_name: "mp4_box",
+                role: wire_codec::FieldRole::Scope,
+                display: wire_codec::DisplayHint::Default,
+                unit: None,
+                key: "test.mp4_box",
+                semantics: &wire_codec::Semantics::NONE,
+                owner: None,
+            },
+            index: None,
+            span: BitSpan::from_byte_range(0, slice.len()),
+            coding: BitCoding::Group,
+            value: SyntaxValue::Group,
+            meaning: None,
+            status: NodeStatus::Ok,
+        });
+        let senc_id = NodeId(1);
+        tree.nodes.push(SyntaxNode {
+            id: senc_id,
+            parent: Some(root_id),
+            depth: 1,
+            desc: &wire_codec::FieldDescriptor {
+                name: "senc",
+                rust_name: "senc",
+                role: wire_codec::FieldRole::Scope,
+                display: wire_codec::DisplayHint::Default,
+                unit: None,
+                key: "test.senc",
+                semantics: &wire_codec::Semantics::NONE,
+                owner: None,
+            },
+            index: None,
+            span: BitSpan::from_byte_range(8, 16),
+            coding: BitCoding::Group,
+            value: SyntaxValue::Group,
+            meaning: None,
+            status: NodeStatus::Ok,
+        });
+        let payload_id = NodeId(2);
+        tree.nodes.push(SyntaxNode {
+            id: payload_id,
+            parent: Some(senc_id),
+            depth: 2,
+            desc: &wire_codec::FieldDescriptor {
+                name: "payload",
+                rust_name: "payload",
+                role: wire_codec::FieldRole::Stored,
+                display: wire_codec::DisplayHint::Default,
+                unit: None,
+                key: "test.senc.payload",
+                semantics: &wire_codec::Semantics::NONE,
+                owner: None,
+            },
+            index: None,
+            span: BitSpan::from_byte_range(16, 16),
+            coding: BitCoding::Blob,
+            value: SyntaxValue::BytesRange { start: 16, len: 0 },
+            meaning: None,
+            status: NodeStatus::Ok,
+        });
+        assert_eq!(
+            crate::ingest::mp4::cenc_track(&session, pkt_id, 1)
+                .unwrap()
+                .per_sample_iv_size,
+            0
+        );
+        enrich_senc_nodes(&mut tree, &slice, &session, &(0..16), &[1]);
+        assert!(
+            !tree.nodes.iter().any(|n| n.parent == Some(payload_id)),
+            "crafted zero-IV u32::MAX senc must not graft entries"
         );
     }
 }

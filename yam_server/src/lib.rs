@@ -478,6 +478,21 @@ impl Application {
                 config.cmaf_packager.clone(),
             )
         });
+        let shared_vod_archive = if http_server.is_some() || https_server.is_some() {
+            let vod_service = if http_server.is_some() {
+                "HTTP"
+            } else {
+                "HTTPS"
+            };
+            config
+                .vod_archive
+                .map(http_server::sessions::vod::VodArchiveManager::try_new)
+                .transpose()
+                .map_err(|error| AppError::service(vod_service, "prepare_vod", error))?
+                .map(Arc::new)
+        } else {
+            None
+        };
         let shared_capacity = HttpServer::default_capacity();
         let mut app = Self {
             protocols: JoinSet::new(),
@@ -633,6 +648,9 @@ impl Application {
                 .with_httpfmp4_config(config.httpfmp4_config)
                 .with_protocols_watch(endpoints.clone())
                 .with_observability(obs_hub.clone());
+            if let Some(vod) = &shared_vod_archive {
+                server = server.with_shared_vod_archive(vod.clone());
+            }
             if let Some(handle) = &hashes {
                 let handle = handle.clone();
                 server = server
@@ -656,6 +674,9 @@ impl Application {
                 .with_httpfmp4_config(config.httpfmp4_config)
                 .with_protocols_watch(endpoints)
                 .with_observability(obs_hub);
+            if let Some(vod) = shared_vod_archive {
+                server = server.with_shared_vod_archive(vod);
+            }
             if let Some(handle) = hashes {
                 server = server
                     .with_moq_cert_hashes_getter(Arc::new(move || handle.current_sha256_hashes()));

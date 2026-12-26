@@ -4,6 +4,11 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use media_core::MediaFrame;
+use mp4_formats::{
+    boxes::EventMessageBox,
+    fourcc::FourCC,
+    header::{FullBoxHeader, encode_box},
+};
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
@@ -146,6 +151,8 @@ pub fn combine_emitted_chunks<'a>(
 pub struct Fmp4StreamMuxEngine {
     config: Fmp4StreamMuxConfig,
     mux: FragmentMux,
+    pending_emsgs: Vec<Bytes>,
+    pending_emsg_bytes: usize,
 }
 
 impl Fmp4StreamMuxEngine {
@@ -174,6 +181,8 @@ impl Fmp4StreamMuxEngine {
                 config.max_fragment_bytes,
                 kind,
             ),
+            pending_emsgs: Vec::new(),
+            pending_emsg_bytes: 0,
         })
     }
 
@@ -209,6 +218,16 @@ impl Fmp4StreamMuxEngine {
                 audio_samples: 0,
                 last_ingested_at: None,
             });
+            self.pending_emsg_bytes = 0;
+            for emsg_bytes in self.pending_emsgs.drain(..) {
+                chunks.push(Fmp4EmittedChunk {
+                    is_init: false,
+                    bytes: emsg_bytes,
+                    video_samples: 0,
+                    audio_samples: 0,
+                    last_ingested_at: None,
+                });
+            }
         }
         for fragment in fragments {
             chunks.push(Fmp4EmittedChunk {
@@ -235,6 +254,67 @@ impl Fmp4StreamMuxEngine {
     /// Push one [`MediaFrame`], reporting exactly which chunks precede and follow its acceptance.
     pub fn push_frame_traced(&mut self, frame: &MediaFrame) -> Mp4AdapterResult<Fmp4MuxPushTrace> {
         let mut trace = Fmp4MuxPushTrace::default();
+        if let MediaFrame::Metadata {
+            timestamp_nano,
+            metadata,
+        } = frame
+            && let Some(ev) = metadata.timed_event.as_ref()
+        {
+            let emsg = EventMessageBox {
+                full_header: FullBoxHeader::new(1, 0),
+                scheme_id_uri: ev.scheme_id_uri.clone(),
+                value: ev.value.clone(),
+                timescale: 1_000,
+                presentation_time: *timestamp_nano / 1_000_000,
+                event_duration: ev.duration_ns.map_or(u32::MAX, |ns| {
+                    (ns / 1_000_000).min(u64::from(u32::MAX)) as u32
+                }),
+                id: ev.id,
+                message_data: ev.message_data.clone(),
+            };
+            if !self.init_emitted() {
+                if self.pending_emsgs.len() >= self.config.max_pending_frames {
+                    return Err(Mp4AdapterError::InvalidFragment(
+                        "pending emsg buffer exceeded max_pending_frames".into(),
+                    ));
+                }
+                if ev.message_data.len()
+                    > self
+                        .config
+                        .max_pending_bytes
+                        .saturating_sub(self.pending_emsg_bytes)
+                {
+                    return Err(Mp4AdapterError::InvalidFragment(
+                        "pending emsg buffer exceeded max_pending_bytes".into(),
+                    ));
+                }
+            }
+            let encoded = encode_box(FourCC::EMSG, &emsg)?;
+            if self.init_emitted() {
+                trace.accepted = true;
+                trace.chunks_after_frame.push(Fmp4EmittedChunk {
+                    is_init: false,
+                    bytes: encoded,
+                    video_samples: 0,
+                    audio_samples: 0,
+                    last_ingested_at: None,
+                });
+            } else {
+                let next_bytes = self
+                    .pending_emsg_bytes
+                    .checked_add(encoded.len())
+                    .filter(|&total| total <= self.config.max_pending_bytes)
+                    .ok_or_else(|| {
+                        Mp4AdapterError::InvalidFragment(
+                            "pending emsg buffer exceeded max_pending_bytes".into(),
+                        )
+                    })?;
+                trace.accepted = true;
+                self.pending_emsg_bytes = next_bytes;
+                self.pending_emsgs.push(encoded);
+            }
+            return Ok(trace);
+        }
         let flush = match self.mux.select(frame)? {
             Input::Ignored => return Ok(trace),
             Input::Configured => {
@@ -413,5 +493,69 @@ impl Fmp4StreamMuxEngine {
     pub fn flush(&mut self) -> Mp4AdapterResult<Option<Bytes>> {
         let chunks = self.flush_traced()?;
         Ok(combine_emitted_chunks(&chunks))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use media_core::{StreamMetadata, TimedStreamEvent};
+
+    fn event_frame(id: u32, payload_len: usize) -> MediaFrame {
+        MediaFrame::Metadata {
+            timestamp_nano: 1_000_000_000,
+            metadata: Box::new(StreamMetadata {
+                timed_event: Some(TimedStreamEvent {
+                    scheme_id_uri: "urn:test:emsg".to_owned(),
+                    value: "1".to_owned(),
+                    id,
+                    duration_ns: Some(1_000_000_000),
+                    message_data: Bytes::from(vec![0xAB; payload_len]),
+                }),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn pending_emsgs_enforce_count_and_byte_budgets_before_init() {
+        let mut by_count = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+            max_pending_frames: 2,
+            max_pending_bytes: 4096,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            by_count
+                .push_frame_traced(&event_frame(1, 8))
+                .unwrap()
+                .accepted
+        );
+        assert!(
+            by_count
+                .push_frame_traced(&event_frame(2, 8))
+                .unwrap()
+                .accepted
+        );
+        let err = by_count.push_frame_traced(&event_frame(3, 8)).unwrap_err();
+        assert!(matches!(err, Mp4AdapterError::InvalidFragment(_)));
+        assert_eq!(by_count.pending_emsgs.len(), 2);
+
+        let mut by_bytes = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+            max_pending_frames: 16,
+            max_pending_bytes: 64,
+            ..Default::default()
+        })
+        .unwrap();
+        let err = by_bytes.push_frame_traced(&event_frame(1, 65)).unwrap_err();
+        assert!(matches!(err, Mp4AdapterError::InvalidFragment(_)));
+        assert_eq!(by_bytes.pending_emsgs.len(), 0);
+        assert_eq!(by_bytes.pending_emsg_bytes, 0);
+
+        // Even when raw message_data fits, encoded box overhead is counted against max_pending_bytes.
+        let err = by_bytes.push_frame_traced(&event_frame(2, 50)).unwrap_err();
+        assert!(matches!(err, Mp4AdapterError::InvalidFragment(_)));
+        assert_eq!(by_bytes.pending_emsgs.len(), 0);
+        assert_eq!(by_bytes.pending_emsg_bytes, 0);
     }
 }

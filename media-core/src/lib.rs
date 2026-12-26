@@ -164,7 +164,18 @@ impl MediaFrame {
                         }),
                     }
             }
-            Self::Metadata { metadata, .. } => size_of_val(metadata.as_ref()),
+            Self::Metadata { metadata, .. } => {
+                size_of_val(metadata.as_ref())
+                    + metadata.timed_event.as_ref().map_or(0, |e| {
+                        e.scheme_id_uri.len() + e.value.len() + e.message_data.len()
+                    })
+                    + metadata.subtitle.as_ref().map_or(0, |s| {
+                        s.cue_id.as_ref().map_or(0, String::len)
+                            + s.settings.as_ref().map_or(0, String::len)
+                            + s.language.as_ref().map_or(0, String::len)
+                            + s.payload.len()
+                    })
+            }
             Self::Audio { payload, .. } => payload.len(),
             Self::Video { payload, .. } => {
                 payload.bytes_cnt(0)
@@ -208,6 +219,15 @@ impl MediaFrame {
     #[inline]
     pub fn is_metadata(&self) -> bool {
         matches!(self, MediaFrame::Metadata { .. })
+    }
+
+    #[inline]
+    pub fn is_timed_metadata(&self) -> bool {
+        matches!(
+            self,
+            MediaFrame::Metadata { metadata, .. }
+                if metadata.timed_event.is_some() || metadata.subtitle.is_some()
+        )
     }
 
     pub fn get_presentation_timestamp_ns(&self) -> u64 {
@@ -395,6 +415,34 @@ impl MediaFrame {
     }
 }
 
+/// Subtitle wire encoding carried inside [`TimedSubtitleSample`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleFormat {
+    WebVtt,
+    TtmlImsc1,
+}
+
+/// Single timed subtitle cue or empty gap sample aligned to presentation time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedSubtitleSample {
+    pub format: SubtitleFormat,
+    pub duration_ns: u64,
+    pub cue_id: Option<String>,
+    pub settings: Option<String>,
+    pub language: Option<String>,
+    pub payload: Bytes,
+}
+
+/// Timed in-band or manifest event (e.g. SCTE-35 `urn:scte:scte35:2013:bin` / `emsg`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedStreamEvent {
+    pub scheme_id_uri: String,
+    pub value: String,
+    pub id: u32,
+    pub duration_ns: Option<u64>,
+    pub message_data: Bytes,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StreamMetadata {
     pub video_codec: Option<VideoCodecCommon>,
@@ -408,6 +456,8 @@ pub struct StreamMetadata {
     pub audio_sample_size: Option<u8>,
     pub audio_channels: Option<u8>,
     pub duration: Option<f64>,
+    pub timed_event: Option<TimedStreamEvent>,
+    pub subtitle: Option<TimedSubtitleSample>,
 }
 
 #[cfg(test)]

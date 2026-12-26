@@ -151,8 +151,36 @@ pub(crate) struct Mp4Records {
     // source ticks across changes of sample description and PCM clock.
     edits: imbl::HashMap<(PacketId, u32), mp4_adapter::timeline::PresentationEdit>,
     pub(crate) presentation_spans: imbl::HashMap<Option<u64>, Range<u64>>,
-    duration_ns: Option<u128>,
+    pub(crate) duration_ns: Option<u128>,
     declared_duration_ns: Option<u128>,
+    pub(crate) cenc_tracks: imbl::HashMap<(PacketId, u32), mp4_adapter::cenc::CencTrackInfo>,
+    pub(crate) cenc_samples:
+        imbl::HashMap<FrameId, mp4_formats::boxes::cenc::SampleEncryptionEntry>,
+}
+
+pub(crate) fn cenc_track(
+    session: &AnalysisSession,
+    init: PacketId,
+    track_id: u32,
+) -> Option<&mp4_adapter::cenc::CencTrackInfo> {
+    session
+        .builtin()?
+        .container_configs
+        .mp4
+        .cenc_tracks
+        .get(&(init, track_id))
+}
+
+pub(crate) fn cenc_sample(
+    session: &AnalysisSession,
+    id: FrameId,
+) -> Option<&mp4_formats::boxes::cenc::SampleEncryptionEntry> {
+    session
+        .builtin()?
+        .container_configs
+        .mp4
+        .cenc_samples
+        .get(&id)
 }
 
 impl Mp4Records {

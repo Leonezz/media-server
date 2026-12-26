@@ -116,6 +116,8 @@ pub fn on_meta_data_to_stream_metadata(meta: &OnMetaData) -> StreamMetadata {
         audio_sample_size: meta.audio_sample_size.and_then(|v| v.to_u8()),
         audio_channels: meta.stereo.map(|s| if s { 2 } else { 1 }),
         duration: meta.duration,
+        timed_event: None,
+        subtitle: None,
     }
 }
 

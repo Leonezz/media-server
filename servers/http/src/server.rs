@@ -44,6 +44,7 @@ pub struct HttpServerContext {
     pub auth: AdmissionService,
     pub client_ice_servers: Vec<IceServerConfig>,
     pub cmaf_packager: CmafPackagerManager,
+    pub vod_archive: Option<Arc<crate::sessions::vod::VodArchiveManager>>,
     pub httpfmp4_config: HttpFmp4SessionConfig,
     pub httpflv_chunk_size: std::num::NonZeroU32,
 }
@@ -92,7 +93,10 @@ async fn limit_request(
         .map_or("", |p| p.as_str());
     let media = Protocol::from_route(route);
     let sse = route == "/rest/v1/events/stream";
-    let streaming = sse || matches!(media, Some(Protocol::Flv | Protocol::Fmp4 | Protocol::Dash));
+    let is_vod = route == "/vod/v1/{app}/{stream}/{file}";
+    let streaming = sse
+        || (is_vod && req.method() == Method::GET)
+        || matches!(media, Some(Protocol::Flv | Protocol::Fmp4 | Protocol::Dash));
     // Axum GET handlers otherwise run the full subscription/profile for HEAD.
     if req.method() == Method::HEAD && (media.is_some() || sse || route == "/debug/pprof/profile") {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
@@ -108,6 +112,7 @@ async fn limit_request(
         }
         (&Method::POST | &Method::PUT, _) if media == Some(Protocol::CmafIngest) => capacity.ingest,
         (&Method::PATCH, _) => capacity.control,
+        (&Method::GET, "/vod/v1/{app}/{stream}/{file}") => capacity.streams,
         (&Method::GET, _) if sse || media.is_some_and(|p| p != Protocol::CmafIngest) => {
             capacity.streams
         }
@@ -172,21 +177,21 @@ async fn limit_request(
         Body::new(LeasedBody {
             stream: Some((body, lease)),
             shutdown: shutdown.map(|stop| Box::pin(stop.cancelled_owned())),
-            dash_segment: media == Some(Protocol::Dash),
+            fail_on_shutdown: media == Some(Protocol::Dash) || is_vod,
         })
     }))
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("server shut down before the DASH segment completed")]
-struct InterruptedDashSegment;
+#[error("server shut down before the response transfer completed")]
+struct InterruptedTransfer;
 
 /// Release the stream and its permit together, even when the caller keeps
 /// the empty wrapper. Poll HTTP frames directly so trailers and hints survive.
 struct LeasedBody {
     stream: Option<(axum::body::Body, tokio::sync::OwnedSemaphorePermit)>,
     shutdown: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
-    dash_segment: bool,
+    fail_on_shutdown: bool,
 }
 impl http_body::Body for LeasedBody {
     type Data = axum::body::Bytes;
@@ -204,11 +209,11 @@ impl http_body::Body for LeasedBody {
             .as_mut()
             .is_some_and(|stop| stop.as_mut().poll(cx).is_ready())
         {
-            // EOF certifies the end of a DASH segment. A partial segment
-            // must fail on the wire even when observability is disabled.
+            // EOF certifies the end of a DASH segment or Content-Length VOD transfer.
+            // A partial transfer must fail on the wire even when observability is disabled.
             Poll::Ready(
-                this.dash_segment
-                    .then(|| Err(axum::Error::new(InterruptedDashSegment))),
+                this.fail_on_shutdown
+                    .then(|| Err(axum::Error::new(InterruptedTransfer))),
             )
         } else {
             Pin::new(&mut *body).poll_frame(cx)
@@ -268,6 +273,7 @@ impl HttpServer {
                 auth,
                 client_ice_servers: Vec::new(),
                 cmaf_packager: CmafPackagerManager::default(),
+                vod_archive: None,
                 httpfmp4_config: HttpFmp4SessionConfig::default(),
                 httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
             },
@@ -310,6 +316,28 @@ impl HttpServer {
 
     pub fn with_cmaf_packager_config(mut self, config: CmafPackagerConfig) -> Self {
         self.context.cmaf_packager = CmafPackagerManager::new(config);
+        if let Some(ref vod) = self.context.vod_archive {
+            self.context.cmaf_packager.set_vod_archive(vod.clone());
+        }
+        self
+    }
+
+    pub fn with_vod_archive(
+        self,
+        config: crate::sessions::vod::VodArchiveConfig,
+    ) -> std::io::Result<Self> {
+        let manager = Arc::new(crate::sessions::vod::VodArchiveManager::try_new(config)?);
+        Ok(self.with_shared_vod_archive(manager))
+    }
+
+    /// Inject a host-owned shared [`VodArchiveManager`] so HTTP, HTTPS, and HTTP/3
+    /// listeners share one disk-usage ledger and recording store.
+    pub fn with_shared_vod_archive(
+        mut self,
+        manager: Arc<crate::sessions::vod::VodArchiveManager>,
+    ) -> Self {
+        self.context.cmaf_packager.set_vod_archive(manager.clone());
+        self.context.vod_archive = Some(manager);
         self
     }
 
@@ -457,6 +485,10 @@ impl HttpServer {
             .route(
                 "/dash/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}",
                 get(routes::dash::serve),
+            )
+            .route(
+                "/vod/v1/{app}/{stream}/{file}",
+                get(routes::vod::serve).head(routes::vod::serve),
             );
         let router = if context.signaling.is_some() {
             router
@@ -1263,6 +1295,7 @@ mod tests {
             auth: AdmissionService::local_development(),
             client_ice_servers: Vec::new(),
             cmaf_packager: packager.clone(),
+            vod_archive: None,
             httpfmp4_config: HttpFmp4SessionConfig::default(),
             httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
         };
@@ -1464,5 +1497,114 @@ mod tests {
 
         drop(resp1);
         assert_eq!(shared.available_streams(), 1);
+    }
+
+    #[tokio::test]
+    async fn leased_body_reports_interrupted_transfer_on_shutdown() {
+        use axum::body::Body;
+        use http_body::Body as _;
+        let body = Body::from_stream(futures::stream::pending::<
+            Result<axum::body::Bytes, std::io::Error>,
+        >());
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().try_acquire_owned().unwrap();
+        let stop = CancellationToken::new();
+        let mut leased = LeasedBody {
+            stream: Some((body, permit)),
+            shutdown: Some(Box::pin(stop.clone().cancelled_owned())),
+            fail_on_shutdown: true,
+        };
+        stop.cancel();
+        let frame = futures::future::poll_fn(|cx| Pin::new(&mut leased).poll_frame(cx)).await;
+        let err = frame
+            .expect("expected error frame instead of clean EOF")
+            .expect_err("expected InterruptedTransfer error");
+        assert!(
+            err.into_inner().is::<InterruptedTransfer>(),
+            "expected InterruptedTransfer source"
+        );
+        assert_eq!(sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_vod_archive_is_served_by_both_http_and_https_routers() {
+        use axum::{body::Body, http::Request};
+        use std::num::NonZeroU64;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "yams-shared-vod-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = TempDirGuard(dir.clone());
+        let stream_dir = dir.join("live").join("demo");
+        std::fs::create_dir_all(&stream_dir).unwrap();
+        std::fs::write(
+            stream_dir.join(crate::sessions::vod::VOD_ARCHIVE_FILENAME),
+            b"0123456789abcdef",
+        )
+        .unwrap();
+
+        let center = stream_center::stream_center::StreamCenter::new();
+        let handle = center.handle();
+        let listener_http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_https = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let packager = CmafPackagerManager::default();
+        let vod_cfg = crate::sessions::vod::VodArchiveConfig::try_new(
+            dir.clone(),
+            NonZeroU64::new(1024).unwrap(),
+            NonZeroU64::new(4096).unwrap(),
+            false,
+        )
+        .unwrap();
+        let vod = Arc::new(crate::sessions::vod::VodArchiveManager::try_new(vod_cfg).unwrap());
+        let http = HttpServer::try_new(
+            listener_http,
+            handle.clone(),
+            None,
+            AdmissionService::local_development(),
+        )
+        .unwrap()
+        .with_shared_cmaf_packager(packager.clone())
+        .with_shared_vod_archive(vod.clone());
+        let https = HttpServer::try_new(
+            listener_https,
+            handle,
+            None,
+            AdmissionService::local_development(),
+        )
+        .unwrap()
+        .with_shared_cmaf_packager(packager)
+        .with_shared_vod_archive(vod);
+
+        assert!(Arc::ptr_eq(
+            http.context().vod_archive.as_ref().unwrap(),
+            https.context().vod_archive.as_ref().unwrap()
+        ));
+        for ctx in [http.context().clone(), https.context().clone()] {
+            let router =
+                HttpServer::build_router(ctx).layer(axum::Extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
+                )));
+            let resp = router
+                .oneshot(
+                    Request::get("/vod/v1/live/demo/archive.cmfv")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
     }
 }

@@ -14,6 +14,7 @@ pub mod sample_group;
 pub mod sample_table;
 pub mod streaming;
 pub mod stsd;
+pub mod subtitle;
 pub mod tkhd;
 pub mod track_ref;
 
@@ -21,7 +22,7 @@ pub use cenc::{
     OriginalFormatBox, ProtectionSchemeInfoBox, ProtectionSystemSpecificHeaderBox,
     SampleAuxiliaryInformationOffsetsBox, SampleAuxiliaryInformationSizesBox, SampleEncryptionBox,
     SampleEncryptionEntry, SampleEncryptionSubsample, SchemeInformationBox, SchemeTypeBox,
-    TrackEncryptionBox,
+    SencEntryInspect, SencSubsampleInspect, TrackEncryptionBox,
 };
 pub use container::{
     FreeSpaceBox, MediaDataBox, MetaBox, ProgressiveDownloadInfoBox, ProgressiveDownloadInfoEntry,
@@ -72,5 +73,6 @@ pub use stsd::{
     PixelAspectRatioBox, ProResSampleEntryKind, QuickTimeImageDescription, SampleDescriptionBox,
     SampleEntry, VisualSampleEntryHeader,
 };
+pub use subtitle::{WebVttCueBox, WebVttSample};
 pub use tkhd::{TrackHeaderBox, TrackHeaderFlags};
 pub use track_ref::{TrackReferenceBox, TrackReferenceTypeBox};

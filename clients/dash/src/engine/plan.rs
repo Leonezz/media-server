@@ -11,7 +11,7 @@ use super::{
     DashAction, DashPullEngine, DashPullMode, DashTrackRole, DashTrackState,
     MAX_MANIFEST_EXPANDED_SEGMENTS, MIN_RELOAD_FLOOR_SECS, TrackSchedule,
     period::PeriodRefresh,
-    selection::{Selection, select_representations_for},
+    selection::{Selection, has_content_protection, select_representations_for},
     timeline::{
         MediaInterval, MediaTime, PeriodClock, PeriodOrigin, expand_available_segments,
         resolve_period_origin,
@@ -99,6 +99,14 @@ impl DashPullEngine {
         }
         for (period_idx, period) in mpd.periods.iter().enumerate() {
             let (primary, audio) = select_representations_for(period, preferred_layer)?;
+            if !self.has_cenc_keys()
+                && (has_content_protection(primary.aset, primary.rep)
+                    || audio
+                        .as_ref()
+                        .is_some_and(|a| has_content_protection(a.aset, a.rep)))
+            {
+                return Err(DashClientError::EncryptedStream);
+            }
             let prior_primary = (active == Some(period_idx))
                 .then_some(self.primary.schedule.extent)
                 .flatten();
@@ -466,7 +474,7 @@ struct PeriodPlan<'a> {
     remaining_budget: &'a mut usize,
 }
 
-fn resolve_representation_base_url(
+pub(super) fn resolve_representation_base_url(
     fetched_url: &Url,
     mpd: &Mpd,
     period: &Period,
@@ -496,7 +504,7 @@ fn same_origin(a: &Url, b: &Url) -> bool {
 }
 
 #[track_caller]
-fn join_preserving_query(base: &Url, rel: &str) -> DashClientResult<Url> {
+pub(super) fn join_preserving_query(base: &Url, rel: &str) -> DashClientResult<Url> {
     let mut joined = base.join(rel)?;
     if base.query().is_none() || !same_origin(base, &joined) {
         return Ok(joined);

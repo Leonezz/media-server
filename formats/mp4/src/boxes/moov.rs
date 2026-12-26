@@ -10,10 +10,12 @@ use crate::{
     boxes::{
         DataInformationBox, EditListBox, HandlerBox, HandlerType, HintMediaHeaderBox,
         MediaHeaderBox, MediaHeaderVariant, MetaBox, MovieExtendsBox, MovieHeaderBox,
-        NullMediaHeaderBox, ProtectionSystemSpecificHeaderBox, SampleDependencyTypeBox,
-        SampleDescriptionBox, SampleGroupDescriptionBox, SampleSizeBox, SampleToChunkBox,
-        SampleToGroupBox, SoundMediaHeaderBox, SubtitleMediaHeaderBox, SyncSampleBox,
-        TimeToSampleBox, TrackHeaderBox, TrackReferenceBox, UserDataBox, VideoMediaHeaderBox,
+        NullMediaHeaderBox, ProtectionSystemSpecificHeaderBox,
+        SampleAuxiliaryInformationOffsetsBox, SampleAuxiliaryInformationSizesBox,
+        SampleDependencyTypeBox, SampleDescriptionBox, SampleEncryptionBox,
+        SampleGroupDescriptionBox, SampleSizeBox, SampleToChunkBox, SampleToGroupBox,
+        SoundMediaHeaderBox, SubtitleMediaHeaderBox, SyncSampleBox, TimeToSampleBox,
+        TrackHeaderBox, TrackReferenceBox, UserDataBox, VideoMediaHeaderBox,
         sample_table::{ChunkOffsetBox, CompactSampleSizeBox, CompositionOffsetBox},
     },
     errors::{Mp4FormatError, Mp4FormatResult},
@@ -128,6 +130,15 @@ pub struct SampleTableBox {
     /// Indexed 'sgpd' child boxes defining payload descriptions for sample groups.
     #[wire(constraint = "10.12.1")]
     pub sgpd: Vec<SampleGroupDescriptionBox>,
+    /// Sample auxiliary information size tables ('saiz') within this sample table.
+    #[wire(syntax = "8.7.8.2")]
+    pub saiz: Vec<SampleAuxiliaryInformationSizesBox>,
+    /// Sample auxiliary information offset tables ('saio') within this sample table.
+    #[wire(syntax = "8.7.9.2")]
+    pub saio: Vec<SampleAuxiliaryInformationOffsetsBox>,
+    /// Optional sample encryption box ('senc') carrying per-sample IVs and subsample maps.
+    #[wire(direct_only, spec = media_standards::ISO_23001_7_2023, syntax = "7.2")]
+    pub senc: Option<SampleEncryptionBox>,
 }
 
 impl WireInspect for SampleTableBox {
@@ -156,6 +167,9 @@ impl SampleTableBox {
         let mut sdtp = None;
         let mut sbgp = Vec::new();
         let mut sgpd = Vec::new();
+        let mut saiz = Vec::new();
+        let mut saio = Vec::new();
+        let mut senc = None;
 
         decode_child_boxes_at(
             c,
@@ -224,6 +238,28 @@ impl SampleTableBox {
                         sub.scope_indexed(f.sgpd, idx, SampleGroupDescriptionBox::decode_wire)?;
                     finish_exact_sub(sub)?;
                     sgpd.push(parsed);
+                } else if t == FourCC::SAIZ {
+                    let idx = saiz.len() as u32;
+                    let parsed = sub.scope_indexed(
+                        f.saiz,
+                        idx,
+                        SampleAuxiliaryInformationSizesBox::decode_wire,
+                    )?;
+                    finish_exact_sub(sub)?;
+                    saiz.push(parsed);
+                } else if t == FourCC::SAIO {
+                    let idx = saio.len() as u32;
+                    let parsed = sub.scope_indexed(
+                        f.saio,
+                        idx,
+                        SampleAuxiliaryInformationOffsetsBox::decode_wire,
+                    )?;
+                    finish_exact_sub(sub)?;
+                    saio.push(parsed);
+                } else if t == FourCC::SENC && senc.is_none() {
+                    let parsed = sub.scope(f.senc, SampleEncryptionBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    senc = Some(parsed);
                 } else {
                     sub.advance(f.unknown_box, sub.remaining())?;
                 }
@@ -263,6 +299,9 @@ impl SampleTableBox {
             sdtp,
             sbgp,
             sgpd,
+            saiz,
+            saio,
+            senc,
         })
     }
 }
@@ -314,6 +353,15 @@ impl WireEncode for SampleTableBox {
             }
             for sgpd in &self.sgpd {
                 writer.write_slice(&encode_box(FourCC::SGPD, sgpd)?);
+            }
+            for saiz in &self.saiz {
+                writer.write_slice(&encode_box(FourCC::SAIZ, saiz)?);
+            }
+            for saio in &self.saio {
+                writer.write_slice(&encode_box(FourCC::SAIO, saio)?);
+            }
+            if let Some(senc) = &self.senc {
+                writer.write_slice(&encode_box(FourCC::SENC, senc)?);
             }
             Ok(())
         })

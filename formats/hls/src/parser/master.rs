@@ -9,10 +9,11 @@ use super::{
 use crate::{
     errors::{HlsFormatError, HlsFormatResult},
     playlist::{HlsPlaylist, MasterPlaylist},
-    types::{MediaRendition, Resolution, VariantStream},
+    types::{EncryptionKey, KeyMethod, MediaRendition, Resolution, VariantStream},
 };
 
 pub(super) enum Tag<'a> {
+    SessionKey,
     Rendition,
     Variant(&'a str),
 }
@@ -22,6 +23,7 @@ pub(super) fn parse<'a>(
     mut preamble: Preamble<'a>,
     mut next: Option<Line<'a>>,
 ) -> HlsFormatResult<MasterPlaylist> {
+    let mut session_keys = Vec::new();
     let mut media = Vec::new();
     let mut variants = Vec::new();
     let f = MasterPlaylist::F;
@@ -34,6 +36,27 @@ pub(super) fn parse<'a>(
             Record::Version(val) => {
                 singleton(c, raw, "#EXT-X-VERSION", preamble.version.is_some())?;
                 preamble.version = Some(uint(c, f.version, val, "#EXT-X-VERSION")?);
+            }
+            Record::Master(Tag::SessionKey) => {
+                let key = c.scope_str_indexed(
+                    f.session_keys,
+                    session_keys.len() as u32,
+                    raw,
+                    EncryptionKey::decode_text,
+                )?;
+                if key.method == KeyMethod::None {
+                    return reject(
+                        c,
+                        HlsPlaylist::F.tag,
+                        raw,
+                        HlsFormatError::InvalidAttribute {
+                            name: "METHOD",
+                            detail: "#EXT-X-SESSION-KEY METHOD must not be NONE",
+                            byte_offset: None,
+                        },
+                    );
+                }
+                session_keys.push(key);
             }
             Record::Master(Tag::Rendition) => {
                 media.push(c.scope_str_indexed(
@@ -84,6 +107,7 @@ pub(super) fn parse<'a>(
     Ok(MasterPlaylist {
         version: preamble.version,
         independent_segments: preamble.independent_segments,
+        session_keys,
         media,
         variants,
     })
@@ -103,6 +127,7 @@ fn variant<'a, C: TextCursor<'a>>(
     let mut resolution = None;
     let mut frame_rate = None;
     let mut audio = None;
+    let mut subtitles = None;
     let mut attrs = Attributes::new(raw, f.unknown_attribute);
 
     while let Some(attr) = attrs.next(c)? {
@@ -126,6 +151,7 @@ fn variant<'a, C: TextCursor<'a>>(
                 frame_rate = Some(positive_float(c, f.frame_rate, attr.value, "FRAME-RATE")?);
             }
             "AUDIO" => audio = Some(attr.quoted(c, f.audio)?),
+            "SUBTITLES" => subtitles = Some(attr.quoted(c, f.subtitles)?),
             _ => {
                 attrs.unknown(c, attr);
             }
@@ -151,6 +177,7 @@ fn variant<'a, C: TextCursor<'a>>(
         resolution,
         frame_rate,
         audio,
+        subtitles,
         uri,
     })
 }

@@ -158,6 +158,8 @@ async fn count_recorded_video_frames(path: &Path) -> u64 {
             pace: PaceMode::Asap,
             video_track_id: None,
             audio_track_id: None,
+            cenc_keys: Default::default(),
+            include_subtitles: false,
         },
         cancel.clone(),
     )

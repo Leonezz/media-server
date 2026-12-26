@@ -216,11 +216,13 @@ rist-formats = { path = "formats/rist" }
 rtmp-formats = { path = "formats/rtmp" }
 rtp-formats = { path = "formats/rtp", default-features = false }
 rtsp-formats = { path = "formats/rtsp" }
+scte35-formats = { path = "formats/scte35" }
 sdp-formats = { path = "formats/sdp" }
 srt-formats = { path = "formats/srt" }
 stun-formats = { path = "formats/stun" }
 turn-formats = { path = "formats/turn" }
 webrtc-formats = { path = "formats/webrtc" }
+webvtt-formats = { path = "formats/webvtt" }
 
 moq-proto = { path = "proto/moq" }
 rist-proto = { path = "proto/rist" }

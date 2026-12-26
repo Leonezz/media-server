@@ -8,9 +8,9 @@ use crate::{
     errors::{DashFormatError, DashFormatResult, NumberError},
     mpd::{MPD_NAMESPACE, Mpd},
     types::{
-        AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, PatternScope, Period,
-        Representation, SegmentTemplate, ServiceDescription, UtcTiming, format_decimal,
-        register_service_id,
+        AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, ContentProtection,
+        EventStream, InbandEventStream, PatternScope, Period, Representation, Role, SegmentBase,
+        SegmentTemplate, ServiceDescription, UtcTiming, format_decimal, register_service_id,
     },
 };
 
@@ -41,6 +41,120 @@ fn check_unsigned_int(context: &'static str, value: u64) -> DashFormatResult<()>
         ));
     }
     Ok(())
+}
+
+fn validate_content_protections(items: &[ContentProtection]) -> DashFormatResult<()> {
+    for cp in items {
+        check_non_empty_xml_str("ContentProtection@schemeIdUri", &cp.scheme_id_uri)?;
+        if let Some(ref v) = cp.value {
+            check_xml_str("ContentProtection@value", v)?;
+        }
+        if let Some(ref kid) = cp.default_kid {
+            check_non_empty_xml_str("ContentProtection@cenc:default_KID", kid)?;
+        }
+        if let Some(ref pssh) = cp.pssh {
+            check_xml_str("ContentProtection/cenc:pssh", pssh)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_roles(roles: &[Role]) -> DashFormatResult<()> {
+    for role in roles {
+        check_non_empty_xml_str("Role@schemeIdUri", &role.scheme_id_uri)?;
+        if let Some(ref v) = role.value {
+            check_xml_str("Role@value", v)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_inband_event_streams(streams: &[InbandEventStream]) -> DashFormatResult<()> {
+    for stream in streams {
+        check_non_empty_xml_str("InbandEventStream@schemeIdUri", &stream.scheme_id_uri)?;
+        if let Some(ref v) = stream.value {
+            check_xml_str("InbandEventStream@value", v)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_event_streams(streams: &[EventStream]) -> DashFormatResult<()> {
+    for es in streams {
+        check_non_empty_xml_str("EventStream@schemeIdUri", &es.scheme_id_uri)?;
+        if let Some(ref v) = es.value {
+            check_xml_str("EventStream@value", v)?;
+        }
+        if let Some(ts) = es.timescale {
+            if ts == 0 {
+                return Err(DashFormatError::number(
+                    "EventStream@timescale",
+                    NumberError::Positive,
+                ));
+            }
+            check_unsigned_int("EventStream@timescale", ts)?;
+        }
+        for ev in &es.events {
+            if let Some(ref id) = ev.id {
+                check_xml_str("Event@id", id)?;
+            }
+            if let Some(ref content) = ev.content {
+                check_xml_str("Event", content)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_segment_base(sb: &SegmentBase) -> DashFormatResult<()> {
+    if let Some(ts) = sb.timescale {
+        if ts == 0 {
+            return Err(DashFormatError::number(
+                "SegmentBase@timescale",
+                NumberError::Positive,
+            ));
+        }
+        check_unsigned_int("SegmentBase@timescale", ts)?;
+    }
+    if let Some(br) = sb.index_range
+        && br.start > br.end
+    {
+        return Err(DashFormatError::InvalidAttribute {
+            name: "indexRange",
+            detail: "byte range start must be <= end",
+            byte_offset: None,
+        });
+    }
+    if let Some(ref init) = sb.initialization {
+        if let Some(ref url) = init.source_url {
+            check_xml_str("Initialization@sourceURL", url)?;
+        }
+        if let Some(br) = init.range
+            && br.start > br.end
+        {
+            return Err(DashFormatError::InvalidAttribute {
+                name: "range",
+                detail: "byte range start must be <= end",
+                byte_offset: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn mpd_uses_cenc(mpd: &Mpd) -> bool {
+    mpd.periods.iter().any(|p| {
+        p.adaptation_sets.iter().any(|a| {
+            a.content_protections
+                .iter()
+                .any(|cp| cp.default_kid.is_some() || cp.pssh.is_some())
+                || a.representations.iter().any(|r| {
+                    r.content_protections
+                        .iter()
+                        .any(|cp| cp.default_kid.is_some() || cp.pssh.is_some())
+                })
+        })
+    })
 }
 
 fn validate_segment_template(
@@ -186,15 +300,22 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
             check_xml_str("Period/BaseURL", base)?;
         }
         let mut period_patterns = PatternScope::default();
+        if let Some(ref sb) = period.segment_base {
+            validate_segment_base(sb)?;
+        }
         if let Some(ref tpl) = period.segment_template {
             validate_segment_template(tpl, &mut period_patterns)?;
         }
+        validate_event_streams(&period.event_streams)?;
         for aset in &period.adaptation_sets {
             if let Some(sap) = aset.start_with_sap {
                 crate::types::validate_start_with_sap(sap)?;
             }
             validate_rates(aset.frame_rate.as_deref(), aset.audio_sampling_rate)?;
             validate_audio_channels(&aset.audio_channel_configurations)?;
+            validate_content_protections(&aset.content_protections)?;
+            validate_roles(&aset.roles)?;
+            validate_inband_event_streams(&aset.inband_event_streams)?;
             if let Some(ref ct) = aset.content_type {
                 check_xml_str("AdaptationSet@contentType", ct.as_str())?;
             }
@@ -211,6 +332,9 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
                 check_xml_str("AdaptationSet/BaseURL", base)?;
             }
             let mut adaptation_patterns = period_patterns.child();
+            if let Some(ref sb) = aset.segment_base {
+                validate_segment_base(sb)?;
+            }
             if let Some(ref tpl) = aset.segment_template {
                 validate_segment_template(tpl, &mut adaptation_patterns)?;
             }
@@ -220,6 +344,8 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
                 check_unsigned_int("Representation@bandwidth", rep.bandwidth)?;
                 validate_rates(rep.frame_rate.as_deref(), rep.audio_sampling_rate)?;
                 validate_audio_channels(&rep.audio_channel_configurations)?;
+                validate_content_protections(&rep.content_protections)?;
+                validate_inband_event_streams(&rep.inband_event_streams)?;
                 if let Some(ref codecs) = rep.codecs {
                     check_xml_str("Representation@codecs", codecs)?;
                 }
@@ -228,6 +354,9 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
                 }
                 if let Some(ref base) = rep.base_url {
                     check_xml_str("Representation/BaseURL", base)?;
+                }
+                if let Some(ref sb) = rep.segment_base {
+                    validate_segment_base(sb)?;
                 }
                 if let Some(ref tpl) = rep.segment_template {
                     validate_segment_template(tpl, &mut adaptation_patterns.child())?;
@@ -247,9 +376,14 @@ pub fn render_mpd(mpd: &Mpd) -> DashFormatResult<String> {
 
 pub(crate) fn write_mpd<W: Write>(out: &mut W, mpd: &Mpd) -> std::fmt::Result {
     out.write_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")?;
+    let cenc_ns = if mpd_uses_cenc(mpd) {
+        " xmlns:cenc=\"urn:mpeg:cenc:2013\""
+    } else {
+        ""
+    };
     write!(
         out,
-        "<MPD xmlns=\"{MPD_NAMESPACE}\" type=\"{}\" profiles=\"",
+        "<MPD xmlns=\"{MPD_NAMESPACE}\"{cenc_ns} type=\"{}\" profiles=\"",
         mpd.mpd_type.as_str()
     )?;
     write_escaped_attribute(out, &mpd.profiles)?;
@@ -362,11 +496,17 @@ fn write_period<W: Write>(out: &mut W, period: &Period) -> std::fmt::Result {
     if let Some(ref base) = period.base_url {
         write_text_elem(out, "    ", "BaseURL", base)?;
     }
+    if let Some(ref sb) = period.segment_base {
+        write_segment_base(out, "    ", sb)?;
+    }
     if let Some(ref tpl) = period.segment_template {
         write_segment_template(out, "    ", tpl)?;
     }
     for sd in &period.service_descriptions {
         write_service_description(out, "    ", sd)?;
+    }
+    for es in &period.event_streams {
+        write_event_stream(out, "    ", es)?;
     }
     for aset in &period.adaptation_sets {
         write_adaptation_set(out, aset)?;
@@ -463,8 +603,14 @@ fn write_adaptation_set<W: Write>(out: &mut W, aset: &AdaptationSet) -> std::fmt
     }
     out.write_str(">\n")?;
     write_audio_channels(out, "      ", &aset.audio_channel_configurations)?;
+    write_content_protections(out, "      ", &aset.content_protections)?;
+    write_roles(out, "      ", &aset.roles)?;
+    write_inband_event_streams(out, "      ", &aset.inband_event_streams)?;
     if let Some(ref base) = aset.base_url {
         write_text_elem(out, "      ", "BaseURL", base)?;
+    }
+    if let Some(ref sb) = aset.segment_base {
+        write_segment_base(out, "      ", sb)?;
     }
     if let Some(ref tpl) = aset.segment_template {
         write_segment_template(out, "      ", tpl)?;
@@ -498,20 +644,165 @@ fn write_representation<W: Write>(out: &mut W, rep: &Representation) -> std::fmt
     write_rates(out, rep.frame_rate.as_deref(), rep.audio_sampling_rate)?;
 
     let has_children = !rep.audio_channel_configurations.is_empty()
+        || !rep.content_protections.is_empty()
+        || !rep.inband_event_streams.is_empty()
         || rep.base_url.is_some()
+        || rep.segment_base.is_some()
         || rep.segment_template.is_some();
     if !has_children {
         return out.write_str("/>\n");
     }
     out.write_str(">\n")?;
     write_audio_channels(out, "        ", &rep.audio_channel_configurations)?;
+    write_content_protections(out, "        ", &rep.content_protections)?;
+    write_inband_event_streams(out, "        ", &rep.inband_event_streams)?;
     if let Some(ref base) = rep.base_url {
         write_text_elem(out, "        ", "BaseURL", base)?;
+    }
+    if let Some(ref sb) = rep.segment_base {
+        write_segment_base(out, "        ", sb)?;
     }
     if let Some(ref tpl) = rep.segment_template {
         write_segment_template(out, "        ", tpl)?;
     }
     out.write_str("      </Representation>\n")
+}
+
+fn write_content_protections<W: Write>(
+    out: &mut W,
+    indent: &str,
+    items: &[ContentProtection],
+) -> std::fmt::Result {
+    for cp in items {
+        write!(out, "{indent}<ContentProtection schemeIdUri=\"")?;
+        write_escaped_attribute(out, &cp.scheme_id_uri)?;
+        out.write_char('"')?;
+        if let Some(ref v) = cp.value {
+            out.write_str(" value=\"")?;
+            write_escaped_attribute(out, v)?;
+            out.write_char('"')?;
+        }
+        if let Some(ref kid) = cp.default_kid {
+            out.write_str(" cenc:default_KID=\"")?;
+            write_escaped_attribute(out, kid)?;
+            out.write_char('"')?;
+        }
+        if let Some(ref pssh) = cp.pssh {
+            out.write_str(">\n")?;
+            write!(out, "{indent}  <cenc:pssh>")?;
+            write_escaped(out, pssh)?;
+            out.write_str("</cenc:pssh>\n")?;
+            writeln!(out, "{indent}</ContentProtection>")?;
+        } else {
+            out.write_str("/>\n")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_roles<W: Write>(out: &mut W, indent: &str, roles: &[Role]) -> std::fmt::Result {
+    for role in roles {
+        write!(out, "{indent}<Role schemeIdUri=\"")?;
+        write_escaped_attribute(out, &role.scheme_id_uri)?;
+        out.write_char('"')?;
+        if let Some(ref v) = role.value {
+            out.write_str(" value=\"")?;
+            write_escaped_attribute(out, v)?;
+            out.write_char('"')?;
+        }
+        out.write_str("/>\n")?;
+    }
+    Ok(())
+}
+
+fn write_inband_event_streams<W: Write>(
+    out: &mut W,
+    indent: &str,
+    streams: &[InbandEventStream],
+) -> std::fmt::Result {
+    for stream in streams {
+        write!(out, "{indent}<InbandEventStream schemeIdUri=\"")?;
+        write_escaped_attribute(out, &stream.scheme_id_uri)?;
+        out.write_char('"')?;
+        if let Some(ref v) = stream.value {
+            out.write_str(" value=\"")?;
+            write_escaped_attribute(out, v)?;
+            out.write_char('"')?;
+        }
+        out.write_str("/>\n")?;
+    }
+    Ok(())
+}
+
+fn write_event_stream<W: Write>(out: &mut W, indent: &str, es: &EventStream) -> std::fmt::Result {
+    write!(out, "{indent}<EventStream schemeIdUri=\"")?;
+    write_escaped_attribute(out, &es.scheme_id_uri)?;
+    out.write_char('"')?;
+    if let Some(ref v) = es.value {
+        out.write_str(" value=\"")?;
+        write_escaped_attribute(out, v)?;
+        out.write_char('"')?;
+    }
+    if let Some(ts) = es.timescale {
+        write!(out, " timescale=\"{ts}\"")?;
+    }
+    if es.events.is_empty() {
+        return out.write_str("/>\n");
+    }
+    out.write_str(">\n")?;
+    for ev in &es.events {
+        write!(out, "{indent}  <Event")?;
+        if let Some(ref id) = ev.id {
+            out.write_str(" id=\"")?;
+            write_escaped_attribute(out, id)?;
+            out.write_char('"')?;
+        }
+        if let Some(pt) = ev.presentation_time {
+            write!(out, " presentationTime=\"{pt}\"")?;
+        }
+        if let Some(dur) = ev.duration {
+            write!(out, " duration=\"{dur}\"")?;
+        }
+        if let Some(ref content) = ev.content {
+            out.write_char('>')?;
+            write_escaped(out, content)?;
+            out.write_str("</Event>\n")?;
+        } else {
+            out.write_str("/>\n")?;
+        }
+    }
+    writeln!(out, "{indent}</EventStream>")
+}
+
+fn write_segment_base<W: Write>(out: &mut W, indent: &str, sb: &SegmentBase) -> std::fmt::Result {
+    write!(out, "{indent}<SegmentBase")?;
+    if let Some(ts) = sb.timescale {
+        write!(out, " timescale=\"{ts}\"")?;
+    }
+    if let Some(pto) = sb.presentation_time_offset {
+        write!(out, " presentationTimeOffset=\"{pto}\"")?;
+    }
+    if let Some(ir) = sb.index_range {
+        write!(out, " indexRange=\"{ir}\"")?;
+    }
+    if let Some(exact) = sb.index_range_exact {
+        write!(out, " indexRangeExact=\"{exact}\"")?;
+    }
+    let Some(ref init) = sb.initialization else {
+        return out.write_str("/>\n");
+    };
+    out.write_str(">\n")?;
+    write!(out, "{indent}  <Initialization")?;
+    if let Some(ref url) = init.source_url {
+        out.write_str(" sourceURL=\"")?;
+        write_escaped(out, url)?;
+        out.write_char('"')?;
+    }
+    if let Some(range) = init.range {
+        write!(out, " range=\"{range}\"")?;
+    }
+    out.write_str("/>\n")?;
+    writeln!(out, "{indent}</SegmentBase>")
 }
 
 fn write_segment_template<W: Write>(

@@ -287,6 +287,17 @@ fn inspect_builtin(
         crate::targets::RIST_GRE => inspect_rist_gre(&slice),
         crate::targets::HLS_PLAYLIST => inspect_text_bytes::<HlsPlaylist>(&slice),
         crate::targets::DASH_MPD => inspect_text_bytes::<Mpd>(&slice),
+        crate::targets::SCTE35_SPLICE_INFO => from_report(
+            &slice,
+            scte35_formats::SpliceInfoSection::inspect_bytes(slice.clone()),
+        ),
+        crate::targets::WEBVTT_DOCUMENT => {
+            inspect_text_bytes::<webvtt_formats::WebVttDocument>(&slice)
+        }
+        crate::targets::MP4_WEBVTT_SAMPLE => from_report(
+            &slice,
+            mp4_formats::boxes::subtitle::WebVttSample::inspect_bytes(slice.clone()),
+        ),
         target if let Some(kind) = crate::HttpPartKind::from_target(target) => {
             inspect_http(kind, &slice)
         }
@@ -825,6 +836,265 @@ mod tests {
                 "missing common_header[0] for {label}"
             );
         }
+    }
+
+    #[test]
+    fn inspects_webvtt_scte35_emsg_encrypted_cenc_and_wvtt_mp4_samples() {
+        use mp4_adapter::cenc::{CencKey, CencProtectionConfig};
+        use mp4_adapter::cmaf::{CmafSegmenter, CmafSegmenterConfig};
+        use mp4_formats::{
+            boxes::{EventMessageBox, subtitle::WebVttSample},
+            fourcc::FourCC,
+            header::encode_box,
+        };
+        use scte35_formats::{SpliceCommand, SpliceInfoSection, SpliceInsert};
+
+        // 1. Standalone WebVTT detection, cue timeline ingest, and TextInspect.
+        let vtt = b"WEBVTT\n\nintro\n00:00:01.000 --> 00:00:03.500\nHello world\n";
+        let fmt = crate::detect_format(vtt, Some(std::path::Path::new("sub.vtt")));
+        assert_eq!(fmt, crate::formats::WEBVTT);
+        let vtt_session =
+            crate::Inputs::from_bytes("sub.vtt", Bytes::from_static(vtt), None).unwrap();
+        assert_eq!(vtt_session.frames.len(), 1);
+        assert_eq!(vtt_session.frames[0].dts_ms, 1000);
+        assert_eq!(vtt_session.frames[0].duration_ms, Some(2500));
+        assert!(!vtt_session.frames[0].is_corrupted);
+        let vtt_view = inspect_target_bytes(
+            &vtt_session,
+            crate::targets::WEBVTT_DOCUMENT,
+            "sub.vtt",
+            ByteBacking::StreamSlice {
+                outer_range: 0..vtt.len(),
+                layer_range: 0..vtt.len(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(vtt_view.error_message, None);
+        assert!(vtt_view.tree.find_by_path("cue[0].payload").is_some());
+
+        // 2. Standalone SCTE-35 target and emsg mount.
+        let section = SpliceInfoSection::new(
+            0,
+            SpliceCommand::SpliceInsert(SpliceInsert {
+                splice_event_id: 99,
+                splice_event_cancel_indicator: false,
+                out_of_network_indicator: true,
+                program_splice_flag: true,
+                duration_flag: false,
+                splice_immediate_flag: true,
+                splice_time: None,
+                components: Vec::new(),
+                break_duration: None,
+                unique_program_id: 1,
+                avail_num: 1,
+                avails_expected: 1,
+            }),
+        );
+        let scte_bytes = section.encode_to_bytes().unwrap();
+        let emsg_bytes = encode_box(
+            FourCC::EMSG,
+            &EventMessageBox {
+                full_header: mp4_formats::header::FullBoxHeader::new(1, 0),
+                timescale: 1000,
+                presentation_time: 2000,
+                event_duration: 5000,
+                id: 99,
+                scheme_id_uri: scte35_formats::SCTE35_SCHEME_ID_URI.to_owned(),
+                value: "1".to_owned(),
+                message_data: scte_bytes.clone(),
+            },
+        )
+        .unwrap();
+        let emsg_session = crate::Inputs::from_assembled(
+            crate::ByteSource::from_bytes("emsg.mp4", emsg_bytes.clone()),
+            crate::formats::MP4,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let emsg_view = inspect_target_bytes(
+            &emsg_session,
+            crate::targets::ISOBMFF_BOX,
+            "emsg",
+            ByteBacking::StreamSlice {
+                outer_range: 0..emsg_bytes.len(),
+                layer_range: 0..emsg_bytes.len(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(emsg_view.error_message, None);
+        assert!(
+            emsg_view
+                .tree
+                .nodes
+                .iter()
+                .any(|n| n.name() == "scte35_splice_info_section"),
+            "expected mounted SCTE-35 tree inside emsg"
+        );
+        let scte_session = crate::Inputs::from_assembled(
+            crate::ByteSource::from_bytes("scte.bin", scte_bytes.clone()),
+            crate::InputFormat::UNKNOWN,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let scte_view = inspect_target_bytes(
+            &scte_session,
+            crate::targets::SCTE35_SPLICE_INFO,
+            "scte35",
+            ByteBacking::StreamSlice {
+                outer_range: 0..scte_bytes.len(),
+                layer_range: 0..scte_bytes.len(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(scte_view.error_message, None);
+        assert!(scte_view.tree.find_by_path("table_id").is_some());
+
+        // 3. Encrypted CENC fMP4: senc entries visible, sample uses cenc_sample_layout with zero false NALU errors.
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+        };
+        use codec_h264::{
+            avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+            nalu::NalUnit,
+            pps::Pps,
+            sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+        };
+        use wire_codec::WireDecode;
+
+        // Real libx264 High profile 128x96 H.264 fixture (matching codec/h264/src/picture.rs).
+        const SPS: &[u8] = &[
+            0x67, 0x64, 0x00, 0x0A, 0xAC, 0xD3, 0x08, 0x36, 0xC0, 0x44, 0x00, 0x00, 0x03, 0x00,
+            0x04, 0x00, 0x00, 0x03, 0x00, 0xC8, 0x3C, 0x48, 0x94, 0xE0,
+        ];
+        const PPS: &[u8] = &[0x68, 0xEA, 0xA3, 0xCB, 0x22, 0xC0];
+        const IDR: &[u8] = &[
+            0x65, 0x88, 0x84, 0x00, 0xCF, 0xCC, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        ];
+        let sps = NalUnit::decode_exact(Bytes::from_static(SPS)).unwrap();
+        let pps = NalUnit::decode_exact(Bytes::from_static(PPS)).unwrap();
+        let avcc = AvcDecoderConfigurationRecord::try_from((
+            &Sps::try_from(&sps).unwrap(),
+            &Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap(),
+        ))
+        .unwrap();
+        let key = CencKey::new([0x11; 16], [0x22; 16]);
+        let mut seg = CmafSegmenter::new(CmafSegmenterConfig {
+            min_segment_duration_ns: 0,
+            part_target_duration_ns: 1_000_000_000,
+            ..Default::default()
+        })
+        .unwrap()
+        .with_cenc(CencProtectionConfig::cenc(key))
+        .unwrap();
+        assert!(
+            seg.push_frame(&media_core::MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(avcc)),
+                layer_id: None,
+            })
+            .unwrap()
+            .is_empty()
+        );
+        let idr = NalUnit::decode_exact(Bytes::from_static(IDR)).unwrap();
+        let mut events = Vec::new();
+        events.extend(
+            seg.push_frame(&media_core::MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_nano(0),
+                ),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vec![idr],
+                },
+            })
+            .unwrap(),
+        );
+        events.extend(seg.finish().unwrap());
+        let mut enc_bytes = Vec::new();
+        for ev in events {
+            match ev {
+                mp4_adapter::cmaf::CmafEvent::Init(i) => enc_bytes.extend_from_slice(&i.bytes),
+                mp4_adapter::cmaf::CmafEvent::Segment(s) => enc_bytes.extend_from_slice(&s.bytes),
+                _ => {}
+            }
+        }
+        let enc_session =
+            crate::Inputs::from_bytes("enc.mp4", Bytes::from(enc_bytes), None).unwrap();
+        assert!(!enc_session.frames.is_empty());
+        let enc_sample = &enc_session.frames[0];
+        assert!(!enc_sample.is_corrupted);
+        let sample_lineage = enc_session.resolve_lineage(EntityAnchor::Frame(enc_sample.id));
+        let sample_view =
+            inspect_lineage_node(&enc_session, sample_lineage.active_node().unwrap()).unwrap();
+        assert_eq!(sample_view.error_message, None);
+        assert!(
+            sample_view
+                .tree
+                .nodes
+                .iter()
+                .any(|n| n.name() == "cenc_sample_layout"),
+            "expected cenc_sample_layout node"
+        );
+        let moof_pkt = enc_session
+            .packets
+            .iter()
+            .find(|p| p.summary.contains("moof"))
+            .expect("expected moof packet");
+        let moof_lineage = enc_session.resolve_lineage(EntityAnchor::Packet(moof_pkt.id));
+        let moof_view =
+            inspect_lineage_node(&enc_session, moof_lineage.active_node().unwrap()).unwrap();
+        assert_eq!(moof_view.error_message, None);
+        assert!(
+            moof_view.tree.nodes.iter().any(|n| n.name() == "iv"),
+            "expected enriched senc iv node inside moof"
+        );
+
+        // 4. WebVTT MP4 sample target inspection.
+        let wvtt_bytes = WebVttSample::cue(Some("c1".into()), None, "Caption text")
+            .encode_to_bytes()
+            .unwrap();
+        let wvtt_session = crate::Inputs::from_assembled(
+            crate::ByteSource::from_bytes("wvtt.bin", wvtt_bytes.clone()),
+            crate::InputFormat::UNKNOWN,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let wvtt_view = inspect_target_bytes(
+            &wvtt_session,
+            crate::targets::MP4_WEBVTT_SAMPLE,
+            "wvtt",
+            ByteBacking::StreamSlice {
+                outer_range: 0..wvtt_bytes.len(),
+                layer_range: 0..wvtt_bytes.len(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(wvtt_view.error_message, None);
+        assert!(
+            wvtt_view.tree.nodes.iter().any(|n| n.name() == "payload"),
+            "expected payload node in WebVttSample"
+        );
     }
 }
 

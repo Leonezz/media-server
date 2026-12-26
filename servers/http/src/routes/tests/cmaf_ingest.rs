@@ -195,6 +195,7 @@ async fn httpfmp4_and_cmaf_ingest_auth_methods_and_conflict() {
         auth: public_auth,
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
+        vod_archive: None,
         httpfmp4_config: Default::default(),
         httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     });
@@ -232,6 +233,7 @@ async fn httpfmp4_and_cmaf_ingest_auth_methods_and_conflict() {
         auth: AdmissionService::local_development(),
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
+        vod_archive: None,
         httpfmp4_config: Default::default(),
         httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     });
@@ -307,6 +309,7 @@ async fn cmaf_ingest_rejects_reinit_moov_and_observability_respects_noop_and_dom
         auth: AdmissionService::local_development(),
         client_ice_servers: Vec::new(),
         cmaf_packager: packager.clone(),
+        vod_archive: None,
         httpfmp4_config: Default::default(),
         httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     });

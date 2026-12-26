@@ -208,6 +208,11 @@ impl HlsPullEngine {
         let continuation = match request {
             MediaRequest::Init => SegmentContinuation::default(),
             MediaRequest::Media(msn) => {
+                let fallback_iv = track
+                    .segment_keys
+                    .get(&msn)
+                    .and_then(|k| k.effective_iv(msn));
+                track.demux.set_fallback_constant_iv(fallback_iv);
                 // A different part grid, a promoted full segment or a previously
                 // advanced audio track can all overlap the same media time.
                 // A request can still return 404. Commit its samples only on

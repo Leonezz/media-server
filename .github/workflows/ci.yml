@@ -109,7 +109,7 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p media-standards --no-default-features
           check_deps wire-codec 'tokio|tokio-util|stream-center' --no-default-features --features xml
           cargo test --target-dir "$MIN_TARGET" -p wire-codec --no-default-features --features xml
-          for package in ivf-formats id3-formats matroska-formats ogg-formats mpegts-formats srt-formats rist-formats; do
+          for package in ivf-formats id3-formats matroska-formats ogg-formats mpegts-formats srt-formats rist-formats scte35-formats webvtt-formats; do
             check_deps "$package" 'codec-[a-z0-9-]+|media-core|stream-center|tokio|tokio-util|analyzer-[a-z-]+' --no-default-features
             cargo test --target-dir "$MIN_TARGET" -p "$package" --no-default-features
           done

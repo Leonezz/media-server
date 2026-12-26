@@ -158,3 +158,13 @@ pub const RTSP: InputFormat = InputFormat::new(
     },
 );
 pub const SDP: InputFormat = InputFormat::new("Sdp", &FormatProfile::new("SDP", "SDP"));
+pub const WEBVTT: InputFormat = InputFormat::new(
+    "WebVtt",
+    &FormatProfile {
+        layout: RecordLayout::Frames,
+        boundary: RecordBoundary::AccessUnit,
+        extension: Some("vtt"),
+        clocks: Clocks::Presentation,
+        ..FormatProfile::new("WebVTT", "VTT")
+    },
+);

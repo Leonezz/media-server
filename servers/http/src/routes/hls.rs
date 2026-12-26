@@ -24,8 +24,13 @@ use super::manifest::{
 use super::media::{Hls, HlsAsset, format_playback_query_suffix};
 
 const MIME_M3U8: &str = "application/vnd.apple.mpegurl";
+const MIME_VTT: &str = "text/vtt; charset=utf-8";
 const PLAYLIST_HEADERS: [(axum::http::HeaderName, &str); 2] = [
     (header::CONTENT_TYPE, MIME_M3U8),
+    (header::CACHE_CONTROL, "private, no-cache, no-store"),
+];
+const VTT_HEADERS: [(axum::http::HeaderName, &str); 2] = [
+    (header::CONTENT_TYPE, MIME_VTT),
     (header::CACHE_CONTROL, "private, no-cache, no-store"),
 ];
 
@@ -53,26 +58,43 @@ pub(crate) async fn serve(
                         .map(|(width, height)| Resolution { width, height }),
                     frame_rate: None,
                     audio: None,
+                    subtitles: None,
                     uri: format!("{base}index.m3u8{query_suffix}"),
                 };
                 let channels = match init.audio_config.as_deref() {
                     Some(AudioConfig::Ac3(cfg)) => Some(cfg.channels()),
                     _ => None,
                 };
+                let session_key = handle.hls_session_key();
+                let subtitle_info = handle.has_subtitles().then(|| {
+                    (
+                        format!("{base}subs.m3u8{query_suffix}"),
+                        handle.subtitle_language(),
+                        handle.subtitle_codec(),
+                    )
+                });
                 Ok((
                     variant,
                     channels,
+                    session_key,
+                    subtitle_info,
                     handle.master_guarantees_independent_segments(),
                 ))
             })
             .await?;
             let mut master = MasterPlaylist {
                 version: Some(7),
-                independent_segments: layers.iter().all(|(_, _, independent)| *independent),
+                independent_segments: layers.iter().all(|(_, _, _, _, independent)| *independent),
+                session_keys: Vec::new(),
                 media: Vec::new(),
                 variants: Vec::with_capacity(layers.len()),
             };
-            for (mut variant, channels, _) in layers {
+            for (mut variant, channels, session_key, subtitle_info, _) in layers {
+                if let Some(key) = session_key
+                    && !master.session_keys.contains(&key)
+                {
+                    master.session_keys.push(key);
+                }
                 if let Some(count) = channels {
                     let group_id = format!("ac3-{count}");
                     if !master.media.iter().any(|r| r.group_id == group_id) {
@@ -83,6 +105,8 @@ pub(crate) async fn serve(
                             language: None,
                             default: true,
                             autoselect: true,
+                            forced: false,
+                            characteristics: None,
                             channels: Some(count.to_string()),
                             // RFC 8216 §4.3.4.2.1: audio is in the variant itself.
                             uri: None,
@@ -90,12 +114,42 @@ pub(crate) async fn serve(
                     }
                     variant.audio = Some(group_id);
                 }
+                if let Some((sub_uri, lang, sub_codec)) = subtitle_info {
+                    if sub_codec == Some("stpp") {
+                        variant.codecs = Some(match variant.codecs.take() {
+                            Some(existing) => {
+                                if existing.split(',').any(|c| c.trim() == "stpp") {
+                                    existing
+                                } else {
+                                    format!("{existing},stpp")
+                                }
+                            }
+                            None => "stpp".to_owned(),
+                        });
+                    }
+                    let group_id = "subs".to_owned();
+                    if !master.media.iter().any(|r| r.group_id == group_id) {
+                        master.media.push(MediaRendition {
+                            media_type: MediaType::Subtitles,
+                            group_id: group_id.clone(),
+                            name: lang.clone().unwrap_or_else(|| "Subtitles".to_owned()),
+                            language: lang,
+                            default: true,
+                            autoselect: true,
+                            forced: false,
+                            characteristics: None,
+                            channels: None,
+                            uri: Some(sub_uri),
+                        });
+                    }
+                    variant.subtitles = Some(group_id);
+                }
                 master.variants.push(variant);
             }
             let body = master.to_m3u8();
             Ok((PLAYLIST_HEADERS, body).into_response())
         }
-        HlsAsset::MediaPlaylist => {
+        HlsAsset::MediaPlaylist | HlsAsset::SubtitlePlaylist => {
             let window = match hls.instance_id.as_deref() {
                 Some(instance_id) => ctx
                     .cmaf_packager
@@ -127,9 +181,16 @@ pub(crate) async fn serve(
                 .then(|| intent.options.preferred_layer())
                 .flatten();
             let query_suffix = format_playback_query_suffix(intent.options.tracks(), query_layer);
-            let playlist = handle
-                .render_hls_media_playlist(&asset_prefix, &query_suffix)
-                .to_m3u8();
+            let playlist = if hls.asset == HlsAsset::SubtitlePlaylist {
+                handle
+                    .render_hls_subtitle_playlist(&asset_prefix, &query_suffix)
+                    .ok_or(StatusCode::NOT_FOUND)?
+                    .to_m3u8()
+            } else {
+                handle
+                    .render_hls_media_playlist(&asset_prefix, &query_suffix)
+                    .to_m3u8()
+            };
             Ok((PLAYLIST_HEADERS, playlist).into_response())
         }
         asset => {
@@ -139,8 +200,18 @@ pub(crate) async fn serve(
                 .resolve_by_instance(&request, instance_id)?;
             let handle = bind_window(window, delivery);
             let grant = request.grant();
+            if let HlsAsset::SubtitleSegment(msn) = asset {
+                handle.wait_ready(grant).await?;
+                let bytes = handle.get_subtitle_vtt(msn, grant)?;
+                return Ok((VTT_HEADERS, bytes).into_response());
+            }
             let bytes = match asset {
                 HlsAsset::InitSegment => handle.get_init(grant).await?.bytes,
+                HlsAsset::SubtitleInitSegment => handle.get_subtitle_init(grant)?,
+                HlsAsset::SubtitleCmafSegment(msn) => {
+                    handle.wait_ready(grant).await?;
+                    handle.get_subtitle_cmaf(msn, grant)?
+                }
                 HlsAsset::MediaSegment(msn) => {
                     handle.wait_ready(grant).await?;
                     handle.get_segment(msn, grant)?
@@ -148,7 +219,10 @@ pub(crate) async fn serve(
                 HlsAsset::PartialSegment(msn, part) => {
                     handle.get_part_blocking(msn, part, grant).await?
                 }
-                HlsAsset::MasterPlaylist | HlsAsset::MediaPlaylist => unreachable!(),
+                HlsAsset::MasterPlaylist
+                | HlsAsset::MediaPlaylist
+                | HlsAsset::SubtitlePlaylist
+                | HlsAsset::SubtitleSegment(_) => unreachable!(),
             };
             Ok((SEGMENT_HEADERS, bytes).into_response())
         }

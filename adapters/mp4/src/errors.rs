@@ -123,6 +123,16 @@ pub enum Mp4AdapterError {
     #[error("invalid MP4 sample table: {0}")]
     InvalidSampleTable(String),
 
+    #[error("track {track_id} is encrypted with scheme '{scheme}' (missing key)")]
+    EncryptedTrack {
+        track_id: u32,
+        scheme: mp4_formats::fourcc::FourCC,
+        kid: [u8; 16],
+    },
+
+    #[error("CENC protection error: {0}")]
+    CencError(String),
+
     #[error(
         "MP4 sample out of bounds (track {track_id}, sample {sample_index}, offset {offset}, size {size}, file_len {file_len})"
     )]
@@ -221,6 +231,19 @@ impl Diagnostic for Mp4AdapterError {
                 reason!("mp4.non_local_data", track_id, index)
             }
             Self::InvalidSampleTable(_) => reason!("mp4.invalid_sample_table"),
+            Self::EncryptedTrack {
+                track_id, scheme, ..
+            } => {
+                let scheme_name = if scheme == mp4_formats::fourcc::FourCC::CENC {
+                    "cenc"
+                } else if scheme == mp4_formats::fourcc::FourCC::CBCS {
+                    "cbcs"
+                } else {
+                    "unknown"
+                };
+                reason!("mp4.encrypted_track", track_id, scheme = scheme_name)
+            }
+            Self::CencError(_) => reason!("mp4.cenc_error"),
             Self::SampleOutOfBounds {
                 track_id,
                 sample_index,

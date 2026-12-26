@@ -26,7 +26,8 @@ crate::cli::debug_options!(
     loop_input,
     pace,
     video_track_id,
-    audio_track_id
+    audio_track_id,
+    include_subtitles
 );
 
 #[derive(Clone)]
@@ -36,6 +37,8 @@ pub struct Mp4SourceConfig {
     pub pace: PaceMode,
     pub video_track_id: Option<u32>,
     pub audio_track_id: Option<u32>,
+    pub cenc_keys: mp4_adapter::cenc::CencKeyRing,
+    pub include_subtitles: bool,
 }
 
 /// Detect recordings and individual CMAF fragments by name or the first box.
@@ -88,6 +91,9 @@ pub fn spawn_mp4_source(
         audio_track_id: cfg.audio_track_id,
         include_video: true,
         include_audio: true,
+        cenc_keys: cfg.cenc_keys,
+        fallback_constant_iv: None,
+        include_subtitles: cfg.include_subtitles,
     };
 
     let initial_demux = if is_stdin {

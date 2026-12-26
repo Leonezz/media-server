@@ -101,7 +101,7 @@ impl<F: FnMut(Fact)> Drop for ObservedBody<F> {
 
 fn body_failure(error: &axum::Error) -> Outcome {
     for err in yams_diagnostics::causes(error) {
-        if err.is::<super::InterruptedDashSegment>() {
+        if err.is::<super::InterruptedTransfer>() {
             return Outcome::Shutdown;
         }
         if let Some(io) = err.downcast_ref::<io::Error>() {

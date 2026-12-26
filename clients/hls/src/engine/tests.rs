@@ -522,3 +522,310 @@ fn discontinuity_reopens_same_init_for_full_and_partial_segments() {
         ));
     }
 }
+
+#[test]
+fn encrypted_hls_playlists_fail_fast_without_keys_and_deduplicate_scte35_dateranges() {
+    use scte35_formats::{SpliceCommand, SpliceInfoSection, SpliceInsert, encode_hex_0x};
+
+    let master_url = Url::parse("http://example.test/master.m3u8").unwrap();
+    let media_url = Url::parse("http://example.test/index.m3u8").unwrap();
+
+    let encrypted_master = "#EXTM3U\n#EXT-X-VERSION:7\n\
+#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES-CTR,URI=\"skd://key1\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=1000000\nindex.m3u8\n";
+    let mut e = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    assert!(matches!(
+        e.schedule_playlist_for(HlsTrackRole::Primary, &master_url, encrypted_master),
+        Err(HlsClientError::EncryptedStream { ref method }) if method == "SAMPLE-AES-CTR"
+    ));
+
+    let encrypted_media = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key2\"\n#EXTINF:2.0,\nseg0.m4s\n#EXT-X-ENDLIST\n";
+    let mut e = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    assert!(matches!(
+        e.schedule_playlist_for(HlsTrackRole::Primary, &media_url, encrypted_media),
+        Err(HlsClientError::EncryptedStream { ref method }) if method == "SAMPLE-AES"
+    ));
+
+    let section = SpliceInfoSection::new(
+        0,
+        SpliceCommand::SpliceInsert(SpliceInsert {
+            splice_event_id: 42,
+            splice_event_cancel_indicator: false,
+            out_of_network_indicator: true,
+            program_splice_flag: true,
+            duration_flag: false,
+            splice_immediate_flag: true,
+            splice_time: None,
+            components: Vec::new(),
+            break_duration: None,
+            unique_program_id: 1,
+            avail_num: 1,
+            avails_expected: 1,
+        }),
+    );
+    let hex = encode_hex_0x(&section.encode_to_bytes().unwrap());
+    let media_with_scte35 = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-DATERANGE:ID=\"ad-42\",CLASS=\"scte35\",START-DATE=\"2026-01-01T00:00:00Z\",PLANNED-DURATION=15.0,SCTE35-OUT={hex}\n\
+#EXTINF:2.0,\nseg0.m4s\n"
+    );
+    let mut e = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    e.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &media_with_scte35)
+        .unwrap();
+    let frame = e.take_pending_metadata().expect("expected SCTE-35 event");
+    let media_core::MediaFrame::Metadata { metadata, .. } = frame else {
+        panic!("expected Metadata frame");
+    };
+    let ev = metadata.timed_event.expect("expected timed_event");
+    assert_eq!(ev.scheme_id_uri, scte35_formats::SCTE35_SCHEME_ID_URI);
+    assert_eq!(ev.id, 42);
+    assert_eq!(ev.duration_ns, Some(15_000_000_000));
+    assert!(e.take_pending_metadata().is_none());
+
+    // Reloading the same playlist must not re-emit `ad-42`.
+    e.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &media_with_scte35)
+        .unwrap();
+    assert!(e.take_pending_metadata().is_none());
+}
+
+#[test]
+fn hls_rejects_aes128_even_with_cenc_keys_derives_event_timestamps_and_forwards_iv() {
+    use scte35_formats::{SpliceInsert, encode_hex_0x};
+
+    let media_url = Url::parse("http://example.com/live/index.m3u8").unwrap();
+    let mut cfg = Fmp4StreamDemuxConfig::default();
+    cfg.demux
+        .cenc_keys
+        .insert(mp4_adapter::cenc::CencKey::new([0x11; 16], [0x22; 16]));
+
+    for method in ["AES-128", "UNKNOWN-SCHEME"] {
+        let m3u8 = format!(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-KEY:METHOD={method},URI=\"https://keys.example/k\"\n\
+#EXTINF:2.0,\nseg0.m4s\n"
+        );
+        let mut e = HlsPullEngine::new(HlsPullMode::StandardSegments, None, cfg.clone());
+        assert!(matches!(
+            e.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &m3u8),
+            Err(HlsClientError::UnsupportedKeyMethod { .. })
+        ));
+    }
+
+    // PDT + START-DATE offset produces non-zero event timestamp; SCTE-35 PTS fallback also works.
+    let section = SpliceInfoSection::new(
+        90_000,
+        SpliceCommand::SpliceInsert(SpliceInsert {
+            splice_event_id: 77,
+            splice_event_cancel_indicator: false,
+            out_of_network_indicator: true,
+            program_splice_flag: true,
+            duration_flag: false,
+            splice_immediate_flag: false,
+            splice_time: Some(scte35_formats::SpliceTime {
+                time_specified_flag: true,
+                pts_time: Some(180_000),
+            }),
+            components: Vec::new(),
+            break_duration: None,
+            unique_program_id: 1,
+            avail_num: 1,
+            avails_expected: 1,
+        }),
+    );
+    let hex = encode_hex_0x(&section.encode_to_bytes().unwrap());
+    let with_pdt = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-DATERANGE:ID=\"ad-pdt\",CLASS=\"scte35\",START-DATE=\"2026-01-01T00:00:05.000Z\",SCTE35-OUT={hex}\n\
+#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00.000Z\n\
+#EXTINF:2.0,\nseg0.m4s\n"
+    );
+    let mut e = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    e.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &with_pdt)
+        .unwrap();
+    let media_core::MediaFrame::Metadata { timestamp_nano, .. } =
+        e.take_pending_metadata().unwrap()
+    else {
+        panic!("expected metadata");
+    };
+    assert_eq!(timestamp_nano, 5_000_000_000);
+
+    let without_pdt = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-DATERANGE:ID=\"ad-pts\",CLASS=\"scte35\",START-DATE=\"2026-01-01T00:00:05.000Z\",SCTE35-OUT={hex}\n\
+#EXTINF:2.0,\nseg0.m4s\n"
+    );
+    let mut e2 = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    e2.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &without_pdt)
+        .unwrap();
+    let media_core::MediaFrame::Metadata { timestamp_nano, .. } =
+        e2.take_pending_metadata().unwrap()
+    else {
+        panic!("expected metadata");
+    };
+    // (180_000 + 90_000) / 90_000 = 3s
+    assert_eq!(timestamp_nano, 3_000_000_000);
+
+    // Forward #EXT-X-KEY IV= into engine demux without error.
+    let with_iv = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"urn:test\",IV=0x0102030405060708090a0b0c0d0e0f10\n\
+#EXTINF:2.0,\nseg0.m4s\n";
+    let mut e3 = HlsPullEngine::new(HlsPullMode::StandardSegments, None, cfg);
+    e3.schedule_playlist_for(HlsTrackRole::Primary, &media_url, with_iv)
+        .unwrap();
+}
+
+#[test]
+fn hls_binds_key_kid_and_iv_per_segment_across_rotation_and_rejects_encrypted_subtitles() {
+    let media_url = Url::parse("https://example.com/live/index.m3u8").unwrap();
+    let mut cfg = Fmp4StreamDemuxConfig::default();
+    let kid1 = [0x11u8; 16];
+    let kid2 = [0x22u8; 16];
+    let kid3 = [0x33u8; 16];
+    let iv1 = [0xA1u8; 16];
+    let iv2 = [0xB2u8; 16];
+    let iv3 = [0xC3u8; 16];
+    cfg.demux
+        .cenc_keys
+        .insert(mp4_adapter::cenc::CencKey::new(kid1, [0x01; 16]));
+    cfg.demux
+        .cenc_keys
+        .insert(mp4_adapter::cenc::CencKey::new(kid2, [0x02; 16]));
+    cfg.demux
+        .cenc_keys
+        .insert(mp4_adapter::cenc::CencKey::new(kid3, [0x03; 16]));
+
+    let rotating = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"urn:mpeg:cenc:kid:{}\",IV=0x{}\n\
+#EXTINF:2.0,\nseg_10.m4s\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"urn:mpeg:cenc:kid:{}\",IV=0x{}\n\
+#EXTINF:2.0,\nseg_11.m4s\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"urn:mpeg:cenc:kid:{}\"\n\
+#EXTINF:2.0,\nseg_12.m4s\n\
+#EXT-X-KEY:METHOD=NONE\n\
+#EXTINF:2.0,\nseg_13.m4s\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"urn:mpeg:cenc:kid:{}\",IV=0x{}\n\
+#EXT-X-PART:DURATION=1.0,URI=\"part_14_0.m4s\",INDEPENDENT=YES\n",
+        mp4_adapter::cenc::format_kid_uuid(&kid1),
+        iv1.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        mp4_adapter::cenc::format_kid_uuid(&kid2),
+        iv2.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        mp4_adapter::cenc::format_kid_uuid(&kid2),
+        mp4_adapter::cenc::format_kid_uuid(&kid3),
+        iv3.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+    );
+    let mut eng = HlsPullEngine::new(HlsPullMode::StandardSegments, None, cfg.clone());
+    eng.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &rotating)
+        .unwrap();
+
+    let keys = &eng.primary.segment_keys;
+    let k10 = keys.get(&10).expect("seg 10 key");
+    assert_eq!(k10.effective_iv(10), Some(iv1));
+
+    let k11 = keys.get(&11).expect("seg 11 key");
+    assert_eq!(k11.effective_iv(11), Some(iv2));
+
+    // Omitted IV on SAMPLE-AES (CBCS) MUST return None (no fabricated MSN IV).
+    let k12 = keys.get(&12).expect("seg 12 key");
+    assert_eq!(k12.effective_iv(12), None);
+
+    // METHOD=NONE clears the active key for seg 13.
+    assert!(!keys.contains_key(&13));
+
+    // Trailing key binds to MSN 14 without clobbering seg 10..12.
+    let k14 = keys.get(&14).expect("trailing msn 14 key");
+    assert_eq!(k14.effective_iv(14), Some(iv3));
+
+    // SAMPLE-AES-CTR (CENC) without IV= also returns None; only AES-128 derives MSN IV.
+    let cenc_no_iv = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:20\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"urn:mpeg:cenc:kid:{}\"\n\
+#EXTINF:2.0,\nseg_20.m4s\n",
+        mp4_adapter::cenc::format_kid_uuid(&kid1),
+    );
+    let mut cenc_eng = HlsPullEngine::new(HlsPullMode::StandardSegments, None, cfg.clone());
+    cenc_eng
+        .schedule_playlist_for(HlsTrackRole::Primary, &media_url, &cenc_no_iv)
+        .unwrap();
+    assert_eq!(
+        cenc_eng
+            .primary
+            .segment_keys
+            .get(&20)
+            .unwrap()
+            .effective_iv(20),
+        None
+    );
+    assert_eq!(
+        SegmentKey {
+            method: KeyMethod::Aes128,
+            explicit_iv: None,
+        }
+        .effective_iv(20),
+        Some(20u128.to_be_bytes())
+    );
+
+    // Declared urn:mpeg:cenc:kid: absent from a non-empty keyring fails closed.
+    let missing_kid = [0x99u8; 16];
+    let unknown_kid_m3u8 = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"urn:mpeg:cenc:kid:{}\"\n\
+#EXTINF:2.0,\nseg_0.m4s\n",
+        mp4_adapter::cenc::format_kid_uuid(&missing_kid),
+    );
+    let mut missing_eng = HlsPullEngine::new(HlsPullMode::StandardSegments, None, cfg.clone());
+    assert!(matches!(
+        missing_eng.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &unknown_kid_m3u8),
+        Err(HlsClientError::EncryptedStream { ref method }) if method == "SAMPLE-AES-CTR"
+    ));
+
+    // Encrypted subtitle playlists must fail closed even when CENC keys are supplied.
+    let sub_url = Url::parse("https://example.com/live/sub.m3u8").unwrap();
+    for (method, expect_encrypted) in [
+        ("SAMPLE-AES-CTR", true),
+        ("SAMPLE-AES", true),
+        ("AES-128", false),
+    ] {
+        let sub_m3u8 = format!(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-KEY:METHOD={method},URI=\"https://keys.example/sub\"\n\
+#EXTINF:2.0,\nsub_0.vtt\n#EXT-X-ENDLIST\n"
+        );
+        let mut sub_eng = HlsPullEngine::new(HlsPullMode::StandardSegments, None, cfg.clone());
+        let err = sub_eng
+            .schedule_subtitle_playlist(&sub_url, &sub_m3u8)
+            .unwrap_err();
+        if expect_encrypted {
+            assert!(
+                matches!(err, HlsClientError::EncryptedStream { method: ref actual } if actual == method),
+                "unexpected error for {method}: {err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, HlsClientError::UnsupportedKeyMethod { method: ref actual } if actual == method),
+                "unexpected error for {method}: {err:?}"
+            );
+        }
+    }
+}

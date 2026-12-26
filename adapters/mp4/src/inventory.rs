@@ -261,6 +261,9 @@ impl Mp4MoovTrackInventory {
             audio_track_id,
             include_video: video_track_id.is_some(),
             include_audio: audio_track_id.is_some(),
+            cenc_keys: crate::cenc::CencKeyRing::default(),
+            fallback_constant_iv: None,
+            include_subtitles: false,
         }
     }
 }
@@ -541,6 +544,8 @@ fn classify_sample_entry_codec(
             Some(other) => Mp4TrackCodec::Unknown(format!("mp4a (OTI 0x{:02X})", u8::from(other))),
             None => Mp4TrackCodec::Unknown("mp4a".to_owned()),
         },
+        SampleEntry::Wvtt { .. } => Mp4TrackCodec::Unknown("wvtt".to_owned()),
+        SampleEntry::Stpp { .. } => Mp4TrackCodec::Unknown("stpp".to_owned()),
         SampleEntry::Encrypted { sinf, .. } => Mp4TrackCodec::Encrypted {
             original_format: sinf.frma.data_format,
         },

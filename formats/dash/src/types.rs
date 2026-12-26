@@ -1151,6 +1151,342 @@ impl fmt::Display for AudioSamplingRate {
     }
 }
 
+/// Content protection descriptor (<ContentProtection>).
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(
+    name = "dash_content_protection",
+    spec = media_standards::ISO_23009_1_2026,
+    semantics = "5.8.5.2"
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <ContentProtection> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child element inside <ContentProtection> skipped and recorded verbatim."
+)]
+pub struct ContentProtection {
+    /// URI identifying the content protection scheme (ContentProtection@schemeIdUri).
+    pub scheme_id_uri: String,
+    /// Optional value qualifier defined by the protection scheme (@value).
+    pub value: Option<String>,
+    /// Default 128-bit key identifier UUID formatted for Common Encryption (@cenc:default_KID).
+    #[wire(reference(spec = media_standards::ISO_23001_7_2023, role = syntax))]
+    pub default_kid: Option<String>,
+    /// Base64-encoded ProtectionSystemSpecificHeaderBox payload (<cenc:pssh>).
+    #[wire(reference(spec = media_standards::ISO_23001_7_2023, role = syntax, clause = "8.1"))]
+    pub pssh: Option<String>,
+}
+
+/// Media content role descriptor (<Role>).
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(
+    name = "dash_role",
+    spec = media_standards::ISO_23009_1_2026,
+    semantics = "5.8.5.5"
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <Role> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child element inside <Role> skipped and recorded verbatim."
+)]
+pub struct Role {
+    /// URI identifying the role scheme (Role@schemeIdUri).
+    pub scheme_id_uri: String,
+    /// Optional role label defined by the scheme (@value).
+    pub value: Option<String>,
+}
+
+/// Timed event instance inside an <EventStream> (<Event>).
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(
+    name = "dash_event",
+    spec = media_standards::ISO_23009_1_2026,
+    semantics = "5.10.2.2"
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <Event> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child element inside <Event> skipped and recorded verbatim."
+)]
+pub struct DashEvent {
+    /// Optional event identifier unique within the event stream (Event@id).
+    pub id: Option<String>,
+    /// Event presentation time in EventStream@timescale units (@presentationTime).
+    pub presentation_time: Option<u64>,
+    /// Optional event duration in EventStream@timescale units (@duration).
+    pub duration: Option<u64>,
+    /// Optional text payload carried inside the <Event> element.
+    pub content: Option<String>,
+}
+
+/// Manifest-delivered timed event stream (<EventStream>).
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(
+    name = "dash_event_stream",
+    spec = media_standards::ISO_23009_1_2026,
+    semantics = "5.10.2.2"
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <EventStream> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child element inside <EventStream> skipped and recorded verbatim."
+)]
+pub struct EventStream {
+    /// URI identifying the event scheme (EventStream@schemeIdUri).
+    pub scheme_id_uri: String,
+    /// Optional scheme-specific value qualifier (@value).
+    pub value: Option<String>,
+    /// Clock ticks per second used for Event presentationTime and duration (@timescale).
+    #[wire(unit = "ticks/s")]
+    pub timescale: Option<u64>,
+    /// Timed <Event> entries carried in this event stream.
+    pub events: Vec<DashEvent>,
+}
+
+/// Declaration of in-band emsg events carried in media segments (<InbandEventStream>).
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(
+    name = "dash_inband_event_stream",
+    spec = media_standards::ISO_23009_1_2026,
+    semantics = "5.10.3.2"
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <InbandEventStream> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child element inside <InbandEventStream> skipped and recorded verbatim."
+)]
+pub struct InbandEventStream {
+    /// URI identifying the in-band event scheme (InbandEventStream@schemeIdUri).
+    pub scheme_id_uri: String,
+    /// Optional scheme-specific value qualifier (@value).
+    pub value: Option<String>,
+}
+
+/// Inclusive HTTP byte range `"start-end"` for DASH byte-range attributes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(
+    name = "dash_byte_range",
+    spec = media_standards::ISO_23009_1_2026,
+    syntax = "5.3.9.2.2"
+)]
+pub struct DashByteRange {
+    /// Inclusive zero-based start byte offset.
+    #[wire(unit = "bytes")]
+    pub start: u64,
+    /// Inclusive zero-based end byte offset, greater than or equal to start.
+    #[wire(unit = "bytes")]
+    pub end: u64,
+}
+
+impl DashByteRange {
+    pub fn try_new(start: u64, end: u64) -> DashFormatResult<Self> {
+        if start > end {
+            return Err(DashFormatError::InvalidAttribute {
+                name: "range",
+                detail: "byte range start must be <= end",
+                byte_offset: None,
+            });
+        }
+        Ok(Self { start, end })
+    }
+
+    pub fn decode_from_cursor<'a, C: TextCursor<'a>>(
+        c: &mut C,
+        raw: &'a str,
+    ) -> DashFormatResult<Self> {
+        let trimmed = raw.trim();
+        let Some((s_str, e_str)) = trimmed.split_once('-') else {
+            return Err(DashFormatError::InvalidAttribute {
+                name: "range",
+                detail: "expected inclusive byte range start-end",
+                byte_offset: c.byte_offset_of(raw),
+            });
+        };
+        let start = c
+            .try_map_uint_str(Self::F.start, s_str, |s| {
+                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(DashFormatError::InvalidAttribute {
+                        name: "range",
+                        detail: "expected unsigned integer byte range start",
+                        byte_offset: None,
+                    });
+                }
+                let v = s
+                    .parse::<u64>()
+                    .map_err(|e| DashFormatError::number("range.start", e))?;
+                Ok((v, v))
+            })
+            .map_err(|e| e.at_byte(c.byte_offset_of(s_str)))?;
+        let end = c
+            .try_map_uint_str(Self::F.end, e_str, |s| {
+                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(DashFormatError::InvalidAttribute {
+                        name: "range",
+                        detail: "expected unsigned integer byte range end",
+                        byte_offset: None,
+                    });
+                }
+                let v = s
+                    .parse::<u64>()
+                    .map_err(|e| DashFormatError::number("range.end", e))?;
+                if start > v {
+                    return Err(DashFormatError::InvalidAttribute {
+                        name: "range",
+                        detail: "byte range start must be <= end",
+                        byte_offset: None,
+                    });
+                }
+                Ok((v, v))
+            })
+            .map_err(|e| e.at_byte(c.byte_offset_of(e_str)))?;
+        Ok(Self { start, end })
+    }
+
+    pub fn parse(raw: &str) -> DashFormatResult<Self> {
+        <Self as TextInspect>::parse_text(raw)
+    }
+}
+
+impl FromStr for DashByteRange {
+    type Err = DashFormatError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TextInspect for DashByteRange {
+    type Error = DashFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let raw = cursor.remaining_str().trim();
+        Self::decode_from_cursor(cursor, raw)
+    }
+}
+
+impl fmt::Display for DashByteRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-{}", self.start, self.end)
+    }
+}
+
+/// Initialization segment URL and optional byte range (<Initialization>).
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(
+    name = "dash_segment_initialization",
+    spec = media_standards::ISO_23009_1_2026,
+    semantics = "5.3.9.2.2"
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <Initialization> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child element inside <Initialization> skipped and recorded verbatim."
+)]
+pub struct SegmentInitialization {
+    /// Optional source URL for the initialization segment (@sourceURL).
+    pub source_url: Option<String>,
+    /// Optional inclusive byte range containing the initialization segment (@range).
+    pub range: Option<DashByteRange>,
+}
+
+/// Base segment timing and byte-range index metadata (<SegmentBase>).
+#[derive(Debug, Clone, Default, PartialEq, Eq, WireSchema)]
+#[wire(
+    name = "dash_segment_base",
+    spec = media_standards::ISO_23009_1_2026,
+    semantics = "5.3.9.2.2"
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized attribute on <SegmentBase> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child element inside <SegmentBase> skipped and recorded verbatim."
+)]
+pub struct SegmentBase {
+    /// Media presentation timescale in ticks per second (@timescale).
+    #[wire(unit = "ticks/s")]
+    pub timescale: Option<u64>,
+    /// Presentation time offset subtracted from media segment timestamps (@presentationTimeOffset).
+    pub presentation_time_offset: Option<u64>,
+    /// Inclusive byte range locating the segment index (sidx) box (@indexRange).
+    pub index_range: Option<DashByteRange>,
+    /// Indicates whether indexRange covers all segment index boxes exactly (@indexRangeExact).
+    pub index_range_exact: Option<bool>,
+    /// Optional initialization segment locator (<Initialization>).
+    pub initialization: Option<SegmentInitialization>,
+}
+
+impl SegmentBase {
+    /// Merge `<SegmentBase>` across `Period -> AdaptationSet -> Representation`.
+    pub fn resolve_hierarchy(
+        period: Option<&Self>,
+        adaptation_set: Option<&Self>,
+        representation: Option<&Self>,
+    ) -> Option<Self> {
+        let mut merged: Option<Self> = None;
+        for level in [period, adaptation_set, representation]
+            .into_iter()
+            .flatten()
+        {
+            match &mut merged {
+                None => merged = Some(level.clone()),
+                Some(acc) => {
+                    if level.timescale.is_some() {
+                        acc.timescale = level.timescale;
+                    }
+                    if level.presentation_time_offset.is_some() {
+                        acc.presentation_time_offset = level.presentation_time_offset;
+                    }
+                    if level.index_range.is_some() {
+                        acc.index_range = level.index_range;
+                    }
+                    if level.index_range_exact.is_some() {
+                        acc.index_range_exact = level.index_range_exact;
+                    }
+                    if level.initialization.is_some() {
+                        acc.initialization.clone_from(&level.initialization);
+                    }
+                }
+            }
+        }
+        merged
+    }
+}
+
 /// Deliverable encoded alternative of a media component (<Representation>).
 #[derive(Debug, Clone, PartialEq, WireSchema)]
 #[wire(
@@ -1212,9 +1548,18 @@ pub struct Representation {
         reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "5.8.5.4")
     )]
     pub audio_channel_configurations: Vec<AudioChannelConfiguration>,
+    /// Content protection descriptors declared on this Representation (<ContentProtection>).
+    #[wire(semantics = "5.8.5.2")]
+    pub content_protections: Vec<ContentProtection>,
+    /// In-band event stream declarations for this Representation (<InbandEventStream>).
+    #[wire(semantics = "5.10.3.2")]
+    pub inband_event_streams: Vec<InbandEventStream>,
     /// Representation-level BaseURL resolved against enclosing BaseURLs (<BaseURL>).
     #[wire(semantics = "5.6")]
     pub base_url: Option<String>,
+    /// Representation-level SegmentBase overriding inherited Period/AdaptationSet values (<SegmentBase>).
+    #[wire(semantics = "5.3.9.2.2")]
+    pub segment_base: Option<SegmentBase>,
     /// Representation-level SegmentTemplate overriding inherited Period/AdaptationSet templates (<SegmentTemplate>).
     #[wire(semantics = "5.3.9.4.2")]
     pub segment_template: Option<SegmentTemplate>,
@@ -1270,6 +1615,15 @@ pub struct AdaptationSet {
         reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "5.8.5.4")
     )]
     pub audio_channel_configurations: Vec<AudioChannelConfiguration>,
+    /// Content protection descriptors inherited by contained Representations (<ContentProtection>).
+    #[wire(semantics = "5.8.5.2")]
+    pub content_protections: Vec<ContentProtection>,
+    /// Media content role descriptors for this AdaptationSet (<Role>).
+    #[wire(semantics = "5.8.5.5")]
+    pub roles: Vec<Role>,
+    /// In-band event stream declarations for this AdaptationSet (<InbandEventStream>).
+    #[wire(semantics = "5.10.3.2")]
+    pub inband_event_streams: Vec<InbandEventStream>,
     /// Indicates whether segment boundaries align across Representations for seamless switching (@segmentAlignment).
     #[wire(note = "Defaults to false when omitted.")]
     pub segment_alignment: Option<bool>,
@@ -1285,6 +1639,9 @@ pub struct AdaptationSet {
     /// AdaptationSet-level BaseURL resolved against enclosing BaseURLs (<BaseURL>).
     #[wire(semantics = "5.6")]
     pub base_url: Option<String>,
+    /// AdaptationSet-level SegmentBase inherited by contained Representations (<SegmentBase>).
+    #[wire(semantics = "5.3.9.2.2")]
+    pub segment_base: Option<SegmentBase>,
     /// AdaptationSet-level SegmentTemplate inherited by contained Representations (<SegmentTemplate>).
     #[wire(semantics = "5.3.9.4.2")]
     pub segment_template: Option<SegmentTemplate>,
@@ -1327,12 +1684,18 @@ pub struct Period {
     /// Period-level BaseURL resolved against MPD-level BaseURL (<BaseURL>).
     #[wire(semantics = "5.6")]
     pub base_url: Option<String>,
+    /// Period-level SegmentBase inherited by AdaptationSets and Representations (<SegmentBase>).
+    #[wire(semantics = "5.3.9.2.2")]
+    pub segment_base: Option<SegmentBase>,
     /// Period-level SegmentTemplate inherited by AdaptationSets and Representations (<SegmentTemplate>).
     #[wire(semantics = "5.3.9.4.2")]
     pub segment_template: Option<SegmentTemplate>,
     /// Service descriptions that override MPD-level descriptions of the same scope for this Period.
     #[wire(rename = "service_description", semantics = "5.3.2.2", reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "Annex K.4.2.1"))]
     pub service_descriptions: Vec<ServiceDescription>,
+    /// Manifest-level timed event streams active during this Period (<EventStream>).
+    #[wire(semantics = "5.10.2.2")]
+    pub event_streams: Vec<EventStream>,
     /// Contained <AdaptationSet> elements.
     #[wire(semantics = "5.3.3.2", reference(spec = media_standards::ISO_23009_1_2026, role = informative, clause = "3.1.3"))]
     pub adaptation_sets: Vec<AdaptationSet>,

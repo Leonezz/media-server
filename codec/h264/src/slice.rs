@@ -53,6 +53,14 @@ impl AvcParameterSets {
     /// Parse the header of one complete type 1 or 5 NAL (no framing) and
     /// borrow its SPS from this snapshot. Never trace or scan the slice data.
     pub fn parse_slice(&self, nal: &[u8]) -> H264CodecResult<(SliceHeader, &Sps)> {
+        self.slice_and_data(nal)
+            .map(|(header, sps, _)| (header, sps))
+    }
+
+    /// Parse the header of one complete type 1 or 5 NAL (no framing) and return
+    /// the physical byte offset immediately after the slice header (including
+    /// the 1-byte NAL header and any emulation-prevention bytes inside the header).
+    pub fn slice_and_data(&self, nal: &[u8]) -> H264CodecResult<(SliceHeader, &Sps, usize)> {
         let (&byte, body) = nal
             .split_first()
             .ok_or_else(|| invalid("empty slice NAL"))?;
@@ -63,7 +71,8 @@ impl AvcParameterSets {
         if let Some(at) = invalid_header_escape(body, end) {
             return Err(invalid(format!("invalid H.264 EBSP escape at byte {at}")));
         }
-        parsed
+        let (parsed, sps) = parsed?;
+        Ok((parsed, sps, 1 + end))
     }
 }
 

@@ -19,7 +19,7 @@ use httpfmp4_client::segmented::{
     SegmentedConfig, SegmentedDriver,
 };
 use media_core::delivery::DeliveryPolicy;
-use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
+use mp4_adapter::{cenc::CencKeyRing, demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 
 use crate::{
     engine::{
@@ -39,6 +39,8 @@ pub struct HlsClientConfig {
     pub preferred_layer: Option<String>,
     pub max_playlist_bytes: usize,
     pub max_segment_bytes: usize,
+    pub cenc_keys: CencKeyRing,
+    pub pull_subtitles: bool,
     pub demux: Fmp4StreamDemuxConfig,
 }
 
@@ -51,6 +53,7 @@ impl fmt::Debug for HlsClientConfig {
             .field("preferred_layer", &self.preferred_layer)
             .field("max_playlist_bytes", &self.max_playlist_bytes)
             .field("max_segment_bytes", &self.max_segment_bytes)
+            .field("pull_subtitles", &self.pull_subtitles)
             .field("demux", &self.demux)
             .finish_non_exhaustive()
     }
@@ -67,6 +70,8 @@ impl Default for HlsClientConfig {
             preferred_layer: None,
             max_playlist_bytes: 2 * 1024 * 1024,
             max_segment_bytes: 32 * 1024 * 1024,
+            cenc_keys: CencKeyRing::default(),
+            pull_subtitles: false,
             demux: Fmp4StreamDemuxConfig::default(),
         }
     }
@@ -173,13 +178,18 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
         };
         let require_complete = matches!(session.delivery, DeliveryPolicy::Ordered { .. });
 
+        let mut demux = self.config.demux;
+        if demux.demux.cenc_keys.is_empty() && !self.config.cenc_keys.is_empty() {
+            demux.demux.cenc_keys = self.config.cenc_keys;
+        }
         let mut engine = HlsPullEngine::for_source(
             mode,
             self.config.preferred_layer.clone(),
-            self.config.demux,
+            demux,
             source.purpose(),
         )
-        .with_require_complete(require_complete);
+        .with_require_complete(require_complete)
+        .with_pull_subtitles(self.config.pull_subtitles);
 
         let config = SegmentedConfig {
             session,
@@ -194,7 +204,17 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
         let (first_url, body) = driver.setup(url).await?;
         engine.schedule_playlist_for(HlsTrackRole::Primary, &first_url, playlist_text(&body)?)?;
         let result: HlsClientResult<()> = async {
+            if engine.has_pending_sidecars()
+                && !Box::pin(flush_hls_sidecars(&mut driver, &mut engine)).await?
+            {
+                return Ok(());
+            }
             while driver.running()? {
+                if engine.has_pending_sidecars()
+                    && !Box::pin(flush_hls_sidecars(&mut driver, &mut engine)).await?
+                {
+                    break;
+                }
                 if let Some(layer) = driver.take_pending_layer() {
                     engine.set_preferred_layer(layer);
                 }
@@ -207,6 +227,9 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         return Err(HlsClientError::MissingPart { msn, part });
                     }
                     HlsAction::Finished => {
+                        if engine.has_pending_sidecars() {
+                            let _ = Box::pin(flush_hls_sidecars(&mut driver, &mut engine)).await?;
+                        }
                         engine.finish_eof()?;
                         break;
                     }
@@ -340,6 +363,57 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
             bytes_received: engine.bytes_received(),
         })
     }
+}
+
+async fn flush_hls_sidecars<R: SegmentSource<T>, T: WireTap, S: FrameSink>(
+    driver: &mut SegmentedDriver<'_, '_, R, T, S>,
+    engine: &mut HlsPullEngine,
+) -> HlsClientResult<bool> {
+    while let Some(sub_url) = engine.take_pending_subtitle_playlist() {
+        match driver
+            .fetch_text(&sub_url, "application/vnd.apple.mpegurl, */*")
+            .await
+            .map_err(HlsClientError::from)
+        {
+            Ok(ManifestFetchOutcome::Ok { final_url, body }) => {
+                engine.schedule_subtitle_playlist(&final_url, playlist_text(&body)?)?;
+            }
+            Ok(ManifestFetchOutcome::Stopped) => return Ok(false),
+            Ok(
+                ManifestFetchOutcome::BlockingReloadRejected
+                | ManifestFetchOutcome::LayerSwitchInterrupted,
+            )
+            | Err(HlsClientError::UnexpectedHttpStatus { status: 404 | 410 }) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    while let Some((seq, vtt_url)) = engine.take_pending_subtitle_segment() {
+        match driver
+            .fetch_text(&vtt_url, "text/vtt, */*")
+            .await
+            .map_err(HlsClientError::from)
+        {
+            Ok(ManifestFetchOutcome::Ok { body, .. }) => {
+                engine.schedule_subtitle_vtt(seq, playlist_text(&body)?)?;
+            }
+            Ok(ManifestFetchOutcome::Stopped) => return Ok(false),
+            Ok(
+                ManifestFetchOutcome::BlockingReloadRejected
+                | ManifestFetchOutcome::LayerSwitchInterrupted,
+            )
+            | Err(HlsClientError::UnexpectedHttpStatus { status: 404 | 410 }) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    while let Some(frame) = engine.take_pending_metadata() {
+        if !driver
+            .offer_metadata(frame, std::time::Instant::now(), engine.sequencer_mut())
+            .await?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn to_byte_slice_range(br: ByteRange) -> ByteSliceRange {

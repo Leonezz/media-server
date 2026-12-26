@@ -75,7 +75,8 @@ debug_options!(
     insecure,
     connect_timeout,
     idle_timeout,
-    no_low_latency
+    no_low_latency,
+    pull_subtitles
 );
 
 #[derive(Clone, Args)]
@@ -131,6 +132,14 @@ pub struct GlobalOpts {
     /// Disable Low-Latency HLS (LL-HLS parts/blocking reload) and LL-DASH CTE mode, pulling standard full segments
     #[arg(long, global = true)]
     pub no_low_latency: bool,
+
+    /// CENC decryption key pair (`<KID_UUID_OR_HEX>:<32_HEX_KEY>`, repeatable)
+    #[arg(long = "cenc-key", global = true, value_name = "KID:KEY_HEX", value_parser = RedactedValue(parse_cenc_key_pair))]
+    pub cenc_keys: Vec<mp4_adapter::cenc::CencKey>,
+
+    /// Pull companion WebVTT/IMSC1 subtitle renditions for HLS/DASH/MP4 inputs
+    #[arg(long, global = true)]
+    pub pull_subtitles: bool,
 }
 
 impl Default for GlobalOpts {
@@ -149,8 +158,34 @@ impl Default for GlobalOpts {
             connect_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(15),
             no_low_latency: false,
+            cenc_keys: Vec::new(),
+            pull_subtitles: false,
         }
     }
+}
+
+fn parse_cenc_key_pair(raw: &str) -> Result<mp4_adapter::cenc::CencKey, String> {
+    let (kid_raw, key_raw) = raw
+        .split_once(':')
+        .ok_or_else(|| "expected KID:KEY_HEX".to_owned())?;
+    let kid = mp4_adapter::cenc::parse_kid_uuid(kid_raw)
+        .map_err(|_| "invalid CENC KID UUID".to_owned())?;
+    let key_str = key_raw.trim();
+    if key_str.len() != 32 || !key_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("CENC key must be 32 hexadecimal digits".to_owned());
+    }
+    let bytes = key_str.as_bytes();
+    let mut key = [0u8; 16];
+    for (i, slot) in key.iter_mut().enumerate() {
+        let hi = (bytes[i * 2] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex digit in CENC key".to_owned())? as u8;
+        let lo = (bytes[i * 2 + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex digit in CENC key".to_owned())? as u8;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(mp4_adapter::cenc::CencKey::new(kid, key))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

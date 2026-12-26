@@ -801,6 +801,9 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
                         sdtp: None,
                         sbgp: Vec::new(),
                         sgpd: Vec::new(),
+                        saiz: Vec::new(),
+                        saio: Vec::new(),
+                        senc: None,
                     },
                 },
             },
@@ -1552,6 +1555,9 @@ fn inspect_full_multi_track_moov_syntax_tree() {
                             sdtp: None,
                             sbgp: Vec::new(),
                             sgpd: Vec::new(),
+                            saiz: Vec::new(),
+                            saio: Vec::new(),
+                            senc: None,
                         },
                     },
                 },
@@ -1608,6 +1614,9 @@ fn inspect_full_multi_track_moov_syntax_tree() {
                             sdtp: None,
                             sbgp: Vec::new(),
                             sgpd: Vec::new(),
+                            saiz: Vec::new(),
+                            saio: Vec::new(),
+                            senc: None,
                         },
                     },
                 },
@@ -3211,6 +3220,9 @@ fn build_oversized_three_track_moov(ctts_count: usize, use_co64: bool) -> (bytes
                         sdtp: None,
                         sbgp: Vec::new(),
                         sgpd: Vec::new(),
+                        saiz: Vec::new(),
+                        saio: Vec::new(),
+                        senc: None,
                     },
                 },
             },
@@ -3306,6 +3318,9 @@ fn build_oversized_three_track_moov(ctts_count: usize, use_co64: bool) -> (bytes
                             sdtp: None,
                             sbgp: Vec::new(),
                             sgpd: Vec::new(),
+                            saiz: Vec::new(),
+                            saio: Vec::new(),
+                            senc: None,
                         },
                     },
                 },
@@ -4246,4 +4261,232 @@ fn fiel_box_localizes_fields_and_cites_quicktime_extension() {
             );
         }
     }
+}
+
+#[test]
+fn subtitle_sample_entries_webvtt_sample_cenc_wrap_and_senc_inspect() {
+    use mp4_formats::boxes::{
+        cenc::{
+            SampleEncryptionBox, SampleEncryptionEntry, SampleEncryptionSubsample,
+            TrackEncryptionBox,
+        },
+        stsd::{AvcSampleEntryKind, SampleDescriptionBox, SampleEntry},
+        subtitle::{WebVttCueBox, WebVttSample},
+    };
+    use wire_codec::WireInspectWith;
+
+    // 1. wvtt and stpp sample entries roundtrip + inspect
+    let stsd = SampleDescriptionBox {
+        full_header: FullBoxHeader::new(0, 0),
+        entries: vec![
+            SampleEntry::Wvtt {
+                data_reference_index: 1,
+                config: "WEBVTT".to_owned(),
+                btrt: None,
+            },
+            SampleEntry::Stpp {
+                data_reference_index: 1,
+                namespace: "http://www.w3.org/ns/ttml".to_owned(),
+                schema_location: String::new(),
+                auxiliary_mime_types: "application/ttml+xml".to_owned(),
+                btrt: None,
+            },
+        ],
+    };
+    let stsd_bytes = stsd.encode_to_bytes().unwrap();
+    let stsd_rep = SampleDescriptionBox::inspect_bytes(stsd_bytes);
+    assert!(stsd_rep.is_ok(), "tree:\n{}", stsd_rep.tree);
+    assert_eq!(stsd_rep.parsed.unwrap(), stsd);
+
+    // 2. WebVttSample vttc (iden/sttg/ctim/payl) and vtte empty cue
+    let vtt_sample = WebVttSample {
+        cues: vec![WebVttCueBox {
+            id: Some("cue-1".to_owned()),
+            settings: Some("align:middle".to_owned()),
+            payload: "Hello subtitle".to_owned(),
+            cue_time: Some("00:00:01.000".to_owned()),
+        }],
+        empty: false,
+    };
+    let vtt_bytes = vtt_sample.encode_to_bytes().unwrap();
+    let vtt_rep = WebVttSample::inspect_bytes(vtt_bytes);
+    assert!(vtt_rep.is_ok(), "tree:\n{}", vtt_rep.tree);
+    assert_eq!(vtt_rep.parsed.unwrap(), vtt_sample);
+    let payl_node = vtt_rep
+        .tree
+        .find_by_path("child_box[0].box_payload.cues[0].child_box[3].box_payload.payload")
+        .unwrap_or_else(|| panic!("missing payload node in:\n{}", vtt_rep.tree));
+    assert_eq!(
+        payl_node.value,
+        SyntaxValue::Text(std::borrow::Cow::Borrowed("Hello subtitle"))
+    );
+
+    let empty_bytes = WebVttSample::empty_cue().encode_to_bytes().unwrap();
+    let empty_rep = WebVttSample::inspect_bytes(empty_bytes);
+    assert!(empty_rep.is_ok());
+    assert!(empty_rep.parsed.unwrap().empty);
+
+    // 3. SampleEntry::into_encrypted & decrypted_inner for Avc + Opus under cenc & cbcs
+    let avc = SampleEntry::Avc {
+        kind: AvcSampleEntryKind::Avc1,
+        visual: VisualSampleEntryHeader::new(1280, 720),
+        avcc: Bytes::from_static(&[1, 100, 0, 31, 0xFF, 0xE0, 0]),
+        pasp: None,
+        btrt: None,
+        visual_ext: VisualSampleExtensions::default(),
+    };
+    let opus = SampleEntry::Opus {
+        audio: AudioSampleEntryHeader::new(2, 48_000),
+        dops: Bytes::from_static(&[0; 11]),
+        btrt: None,
+        chnl: None,
+    };
+    for (entry, scheme, crypt, skip, iv_size, const_iv) in [
+        (&avc, FourCC::CENC, 0u8, 0u8, 8u8, None),
+        (
+            &avc,
+            FourCC::CBCS,
+            1u8,
+            9u8,
+            0u8,
+            Some(Bytes::from_static(&[0x11; 16])),
+        ),
+        (&opus, FourCC::CENC, 0u8, 0u8, 8u8, None),
+        (
+            &opus,
+            FourCC::CBCS,
+            0u8,
+            0u8,
+            0u8,
+            Some(Bytes::from_static(&[0x22; 16])),
+        ),
+    ] {
+        let tenc = TrackEncryptionBox {
+            full_header: FullBoxHeader::new(u8::from(scheme == FourCC::CBCS), 0),
+            default_crypt_byte_block: crypt,
+            default_skip_byte_block: skip,
+            default_is_protected: 1,
+            default_per_sample_iv_size: iv_size,
+            default_kid: [0xAB; 16],
+            default_constant_iv: const_iv,
+        };
+        let wrapped = entry.into_encrypted(scheme, 0x0001_0000, tenc).unwrap();
+        let stsd_enc = SampleDescriptionBox {
+            full_header: FullBoxHeader::new(0, 0),
+            entries: vec![wrapped],
+        };
+        let rep = SampleDescriptionBox::inspect_bytes(stsd_enc.encode_to_bytes().unwrap());
+        assert!(rep.is_ok(), "tree:\n{}", rep.tree);
+        let decoded = &rep.parsed.unwrap().entries[0];
+        assert_eq!(decoded.decrypted_inner().unwrap().as_ref(), Some(entry));
+    }
+
+    // 4. SampleEncryptionBox::inspect_bytes_with path check
+    let senc = SampleEncryptionBox::from_entries(
+        true,
+        &[SampleEncryptionEntry {
+            iv: Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]),
+            subsamples: vec![SampleEncryptionSubsample {
+                bytes_of_clear_data: 5,
+                bytes_of_protected_data: 32,
+            }],
+        }],
+    )
+    .unwrap();
+    let senc_bytes = senc.encode_to_bytes().unwrap();
+    let senc_rep = SampleEncryptionBox::inspect_bytes_with(senc_bytes, 8);
+    assert!(senc_rep.is_ok(), "tree:\n{}", senc_rep.tree);
+    assert_eq!(senc_rep.parsed.unwrap(), senc);
+    assert_eq!(
+        senc_rep
+            .tree
+            .find_by_path("payload.entries[0].iv")
+            .unwrap()
+            .span
+            .byte_range(),
+        8..16
+    );
+    assert_eq!(
+        senc_rep
+            .tree
+            .find_by_path("payload.entries[0].subsamples[0].bytes_of_clear_data")
+            .unwrap()
+            .value,
+        SyntaxValue::UInt(5)
+    );
+}
+
+#[test]
+fn emsg_zero_timescale_schm_strict_utf8_stpp_btrt_and_tkhd_subtitle() {
+    use mp4_formats::boxes::EventMessageBox;
+
+    // emsg timescale == 0 rejected on encode and decode (v0 and v1).
+    for version in [0u8, 1u8] {
+        let bad = EventMessageBox {
+            full_header: FullBoxHeader::new(version, 0),
+            scheme_id_uri: "urn:test".to_owned(),
+            value: "1".to_owned(),
+            timescale: 0,
+            presentation_time: 0,
+            event_duration: 100,
+            id: 1,
+            message_data: Bytes::from_static(b"hi"),
+        };
+        assert!(encode_box(FourCC::EMSG, &bad).is_err());
+
+        let mut valid = bad.clone();
+        valid.timescale = 1_000;
+        let mut raw = valid.encode_to_bytes().unwrap().to_vec();
+        if version == 0 {
+            // Skip FullBox (4) + "urn:test\0" (9) + "1\0" (2) = 15.
+            raw[15..19].copy_from_slice(&0u32.to_be_bytes());
+        } else {
+            // Skip FullBox (4).
+            raw[4..8].copy_from_slice(&0u32.to_be_bytes());
+        }
+        assert!(EventMessageBox::decode_exact(Bytes::from(raw)).is_err());
+    }
+
+    // SchemeTypeBox rejects missing NUL terminator and invalid UTF-8.
+    let mut bad_schm = SchemeTypeBox {
+        full_header: FullBoxHeader::new(0, 1),
+        scheme_type: FourCC::CENC,
+        scheme_version: 0x0001_0000,
+        scheme_uri: Some("https://ok".to_owned()),
+    }
+    .encode_to_bytes()
+    .unwrap()
+    .to_vec();
+    bad_schm.pop(); // remove trailing NUL
+    assert!(SchemeTypeBox::decode_exact(Bytes::from(bad_schm.clone())).is_err());
+    bad_schm.push(0xFF);
+    bad_schm.push(0x00);
+    assert!(SchemeTypeBox::decode_exact(Bytes::from(bad_schm)).is_err());
+
+    // stpp with empty auxiliary_mime_types followed immediately by a 20-byte btrt box.
+    let btrt = BitRateBox {
+        buffer_size_db: 100,
+        max_bitrate: 5_000,
+        avg_bitrate: 4_000,
+    };
+    let mut stpp_payload = Vec::new();
+    stpp_payload.extend_from_slice(&[0u8; 6]); // reserved
+    stpp_payload.extend_from_slice(&1u16.to_be_bytes()); // data_ref_idx
+    stpp_payload.extend_from_slice(b"http://www.w3.org/ns/ttml\0");
+    stpp_payload.extend_from_slice(b"\0");
+    stpp_payload.extend_from_slice(&encode_box(FourCC::BTRT, &btrt).unwrap());
+    use wire_codec::WireInspectWith;
+    let mut reader = wire_codec::ByteReader::new(Bytes::from(stpp_payload));
+    let decoded = SampleEntry::decode_wire_with(&mut reader, (FourCC::STPP, 0)).unwrap();
+    assert!(matches!(
+        decoded,
+        SampleEntry::Stpp {
+            ref auxiliary_mime_types,
+            btrt: Some(_),
+            ..
+        } if auxiliary_mime_types.is_empty()
+    ));
+
+    // TrackHeaderBox::default_subtitle has volume == 0.
+    assert_eq!(TrackHeaderBox::default_subtitle(3, 0).volume, 0);
 }

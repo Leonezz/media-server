@@ -3,12 +3,12 @@ use std::{collections::VecDeque, time::Duration};
 
 use super::{
     HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, MIN_RELOAD_DELAY, PendingReload,
-    PlaylistProgress, Step, segments::SegmentPlan, strip_hls_query, with_ll_hls_query,
+    PlaylistProgress, SegmentKey, Step, segments::SegmentPlan, strip_hls_query, with_ll_hls_query,
 };
 use crate::errors::{HlsClientError, HlsClientResult, PlaylistError};
 use hls_formats::{
     playlist::MediaPlaylist,
-    types::{PartialSegment, PreloadHintType},
+    types::{KeyMethod, PartialSegment, PreloadHintType},
 };
 use httpfmp4_client::segmented::reload_duration;
 use url::Url;
@@ -211,6 +211,43 @@ impl HlsTrackState {
         }
 
         self.last_media = Some((fetched_url.clone(), media.clone()));
+
+        // Bind each segment's effective `#EXT-X-KEY` (method + explicit IV)
+        // in playlist order so key rotation never overwrites earlier segments.
+        self.segment_keys.retain(|&seq, _| seq >= min_window_msn);
+        let mut active_key: Option<SegmentKey> = None;
+        for seg in &media.segments {
+            for key in &seg.keys {
+                active_key = if key.method == KeyMethod::None {
+                    None
+                } else {
+                    Some(SegmentKey {
+                        method: key.method.clone(),
+                        explicit_iv: key.iv,
+                    })
+                };
+            }
+            if let Some(ref key) = active_key {
+                self.segment_keys.insert(seg.sequence, key.clone());
+            } else {
+                self.segment_keys.remove(&seg.sequence);
+            }
+        }
+        for key in &media.trailing_keys {
+            active_key = if key.method == KeyMethod::None {
+                None
+            } else {
+                Some(SegmentKey {
+                    method: key.method.clone(),
+                    explicit_iv: key.iv,
+                })
+            };
+        }
+        if let Some(ref key) = active_key {
+            self.segment_keys.insert(trailing_msn, key.clone());
+        } else {
+            self.segment_keys.remove(&trailing_msn);
+        }
 
         let mut new_actions: Vec<Step> = Vec::new();
         self.end_list_seen = media.end_list;

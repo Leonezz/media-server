@@ -18,7 +18,7 @@ pub(super) fn resolve_master_targets(
     let variant = select_variant(master, layer)?;
     let primary_url = resolve_hls_url(master_url, &variant.uri)?;
     let audio_url = if let Some(ref group_id) = variant.audio
-        && let Some(rendition) = select_audio_rendition(master, group_id)
+        && let Some(rendition) = select_rendition(master, MediaType::Audio, group_id)
         && let Some(ref uri) = rendition.uri
     {
         let resolved = resolve_hls_url(master_url, uri)?;
@@ -27,6 +27,46 @@ pub(super) fn resolve_master_targets(
         None
     };
     Ok((primary_url, audio_url))
+}
+
+pub(super) fn resolve_subtitle_rendition(
+    layer: Option<&str>,
+    master_url: &Url,
+    master: &MasterPlaylist,
+) -> HlsClientResult<Option<(Url, Option<String>)>> {
+    let group = select_variant(master, layer)
+        .ok()
+        .and_then(|v| v.subtitles.as_deref());
+    let rendition = group
+        .and_then(|group_id| select_rendition(master, MediaType::Subtitles, group_id))
+        .or_else(|| {
+            let mut candidates = master
+                .media
+                .iter()
+                .filter(|r| r.media_type == MediaType::Subtitles && r.uri.is_some());
+            let first = candidates.next()?;
+            if first.default {
+                return Some(first);
+            }
+            let mut auto = first.autoselect.then_some(first);
+            for r in candidates {
+                if r.default {
+                    return Some(r);
+                }
+                if auto.is_none() && r.autoselect {
+                    auto = Some(r);
+                }
+            }
+            Some(auto.unwrap_or(first))
+        });
+    let Some(rendition) = rendition else {
+        return Ok(None);
+    };
+    let Some(ref uri) = rendition.uri else {
+        return Ok(None);
+    };
+    let resolved = resolve_hls_url(master_url, uri)?;
+    Ok(Some((resolved, rendition.language.clone())))
 }
 
 fn select_variant<'a>(
@@ -53,14 +93,15 @@ fn select_variant<'a>(
         .unwrap_or(&master.variants[0]))
 }
 
-fn select_audio_rendition<'a>(
+fn select_rendition<'a>(
     master: &'a MasterPlaylist,
+    media_type: MediaType,
     group_id: &str,
 ) -> Option<&'a MediaRendition> {
     let mut candidates = master
         .media
         .iter()
-        .filter(|r| r.media_type == MediaType::Audio && r.group_id == group_id);
+        .filter(|r| r.media_type == media_type && r.group_id == group_id);
     let first = candidates.next()?;
     if first.default {
         return Some(first);

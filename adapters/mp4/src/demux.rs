@@ -47,6 +47,9 @@ pub struct Mp4DemuxConfig {
     pub audio_track_id: Option<u32>,
     pub include_video: bool,
     pub include_audio: bool,
+    pub cenc_keys: crate::cenc::CencKeyRing,
+    pub fallback_constant_iv: Option<[u8; 16]>,
+    pub include_subtitles: bool,
 }
 
 impl Default for Mp4DemuxConfig {
@@ -56,6 +59,9 @@ impl Default for Mp4DemuxConfig {
             audio_track_id: None,
             include_video: true,
             include_audio: true,
+            cenc_keys: crate::cenc::CencKeyRing::default(),
+            fallback_constant_iv: None,
+            include_subtitles: false,
         }
     }
 }
@@ -119,7 +125,10 @@ pub struct Mp4Demuxer<R> {
     audio_cursor: usize,
     fragment_cursor: usize,
     current_fragment: Option<usize>,
-    pending_frag_samples: VecDeque<FragmentSample>,
+    pending_frag_samples: VecDeque<(
+        FragmentSample,
+        Option<mp4_formats::boxes::cenc::SampleEncryptionEntry>,
+    )>,
 }
 
 /// A bounded top-level index is useful even when a media segment has no
@@ -433,11 +442,15 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
                 self.audio_cursor += 1;
                 (FragmentTrackKind::Audio, sample)
             };
-            return self.read_sample(FragmentSample {
-                kind,
-                sample,
-                flags_explicit: true,
-            });
+            return self.read_sample(
+                FragmentSample {
+                    kind,
+                    sample,
+                    flags_explicit: true,
+                },
+                None,
+                false,
+            );
         }
 
         // 2. Drain `moof` fragments (fMP4 or hybrid MP4).
@@ -454,11 +467,11 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             }
         }
 
-        let fs = self
+        let (fs, senc_entry) = self
             .pending_frag_samples
             .pop_front()
             .expect("pending fragment sample available");
-        self.read_sample(fs)
+        self.read_sample(fs, senc_entry, true)
     }
 
     fn load_next_fragment(&mut self) -> Mp4AdapterResult<bool> {
@@ -502,7 +515,12 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         Ok(false)
     }
 
-    fn read_sample(&mut self, fs: FragmentSample) -> Mp4AdapterResult<Option<Mp4DemuxFrame>> {
+    fn read_sample(
+        &mut self,
+        fs: FragmentSample,
+        senc_entry: Option<mp4_formats::boxes::cenc::SampleEncryptionEntry>,
+        from_fragment: bool,
+    ) -> Mp4AdapterResult<Option<Mp4DemuxFrame>> {
         let (raw, media_box) = read_sample_bytes(
             &mut self.reader,
             &self.boxes,
@@ -511,7 +529,9 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             fs.sample,
         )?;
         let loc = self.boxes[media_box];
-        let (config, frame) = self.tracks.decode_sample(fs, raw)?;
+        let (config, frames) =
+            self.tracks
+                .decode_sample(fs, raw, senc_entry.as_ref(), from_fragment)?;
         if self.current_fragment.is_some() {
             self.tracks.record_sample(&mut self.file_info, fs);
         }
@@ -523,12 +543,17 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             fragment_box: self.current_fragment,
             media_box: Some(media_box),
         };
-        let frame = located(frame, Some(source));
+        let mut iter = frames.into_iter().map(|f| located(f, Some(source)));
+        let Some(first_frame) = iter.next() else {
+            return Ok(None);
+        };
         if let Some(config) = config {
-            self.queued.push_back(frame);
+            self.queued.push_back(first_frame);
+            self.queued.extend(iter);
             return Ok(Some(located(config, config_source)));
         }
-        Ok(Some(frame))
+        self.queued.extend(iter);
+        Ok(Some(first_frame))
     }
 }
 

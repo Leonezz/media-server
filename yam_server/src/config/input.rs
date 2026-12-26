@@ -349,6 +349,34 @@ impl RawAppConfig {
         )?;
         field("http_server.cmaf_idle_timeout_ms", None)?;
         field("http_server.cmaf_eos_grace_ms", None)?;
+        field("http_server.cmaf_cenc_scheme", None)?;
+        field("http_server.cmaf_cenc_kid", None)?;
+        field("http_server.cmaf_cenc_key_hex", None)?;
+        field("http_server.cmaf_cenc_constant_iv_hex", None)?;
+        field("http_server.cmaf_cenc_key_uri", None)?;
+        let vod_root_str = cli
+            .vod_root_dir
+            .map(|path| {
+                std::str::from_utf8(path.as_os_str().as_encoded_bytes())
+                    .map(str::to_owned)
+                    .map_err(|error| {
+                        invalid_source(
+                            "http_server.vod_root_dir",
+                            "CLI",
+                            "expected a UTF-8 path",
+                            error,
+                            reason!("config.path_encoding", offset = error.valid_up_to()),
+                        )
+                    })
+            })
+            .transpose()?;
+        field("http_server.vod_root_dir", vod_root_str)?;
+        field("http_server.vod_max_recording_bytes", None)?;
+        field("http_server.vod_max_total_bytes", None)?;
+        field(
+            "http_server.vod_record_live_cmaf",
+            cli.vod_record_live_cmaf.map(|v| v.to_string()),
+        )?;
         field("webrtc_server.enable", None)?;
         field(
             "webrtc_server.address",

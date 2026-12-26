@@ -57,6 +57,11 @@ pub enum DecodedTrackConfig {
         sample_rate_hz: u32,
         bitrate_bps: Option<u32>,
     },
+    /// WebVTT (`wvtt`) or IMSC1/TTML (`stpp`) subtitle track (opt-in via `Mp4DemuxConfig::include_subtitles`).
+    Subtitle {
+        format: media_core::SubtitleFormat,
+        language: Option<String>,
+    },
 }
 
 impl DecodedTrackConfig {
@@ -68,7 +73,29 @@ impl DecodedTrackConfig {
                     HandlerType::Audio,
                     Self::Audio { .. } | Self::MpegAudio { .. }
                 )
+                | (
+                    HandlerType::Other(mp4_formats::fourcc::FourCC::SBTL),
+                    Self::Subtitle { .. }
+                )
         )
+    }
+}
+
+/// Decode an opt-in ISO BMFF subtitle sample entry (`wvtt` or `stpp`).
+pub(crate) fn decode_subtitle_entry(
+    entry: &SampleEntry,
+    language: Option<String>,
+) -> Option<DecodedTrackConfig> {
+    match entry {
+        SampleEntry::Wvtt { .. } => Some(DecodedTrackConfig::Subtitle {
+            format: media_core::SubtitleFormat::WebVtt,
+            language,
+        }),
+        SampleEntry::Stpp { .. } => Some(DecodedTrackConfig::Subtitle {
+            format: media_core::SubtitleFormat::TtmlImsc1,
+            language,
+        }),
+        _ => None,
     }
 }
 
@@ -292,6 +319,8 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
         }
         SampleEntry::ProRes { .. }
         | SampleEntry::Eac3 { .. }
+        | SampleEntry::Wvtt { .. }
+        | SampleEntry::Stpp { .. }
         | SampleEntry::Encrypted { .. }
         | SampleEntry::Unknown { .. } => Err(Mp4AdapterError::UnsupportedCodec(format!(
             "unsupported sample entry '{}'",

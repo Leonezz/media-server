@@ -273,6 +273,7 @@ impl DashPullEngine {
             let stage = match kind {
                 SegmentKind::Initialization => "probe.init",
                 SegmentKind::Media => "probe.media",
+                SegmentKind::Subtitle => "probe.subtitle",
             };
             self.layer_failures.record(stage, &error);
         }

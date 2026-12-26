@@ -583,6 +583,8 @@ mod tests {
                 audio_sample_size: Some(16),
                 audio_channels: Some(2),
                 duration: None,
+                timed_event: None,
+                subtitle: None,
             }),
         };
 

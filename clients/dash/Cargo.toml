@@ -19,18 +19,21 @@ chrono = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
 tokio-util = { workspace = true }
+tracing = { workspace = true }
 url = { workspace = true }
+wire-codec = { workspace = true }
 
+base64 = { workspace = true }
 client-utils = { workspace = true, default-features = false, features = ["media-sink"] }
 dash-formats = { workspace = true }
 httpfmp4-client = { workspace = true, default-features = false }
 media-core = { workspace = true }
 mp4-adapter = { workspace = true }
+mp4-formats = { workspace = true }
 
 [dev-dependencies]
 yams-diagnostics = { workspace = true, features = ["test-support"] }
 tracing-subscriber = { workspace = true }
-tracing = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 client-utils = { workspace = true, features = ["test-support"] }
 codec-common = { workspace = true }
@@ -41,4 +44,3 @@ mp4-formats = { workspace = true }
 server-utils = { workspace = true }
 stream-center = { workspace = true, features = ["test-support"] }
 stream-types = { workspace = true }
-wire-codec = { workspace = true }

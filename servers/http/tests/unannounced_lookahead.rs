@@ -55,6 +55,7 @@ fn build_test_app(
         auth: AdmissionService::local_development(),
         client_ice_servers: Vec::new(),
         cmaf_packager: packager,
+        vod_archive: None,
         httpfmp4_config,
         httpflv_chunk_size: http_server::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
     })

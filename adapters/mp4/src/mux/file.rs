@@ -533,6 +533,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                         width,
                         height,
                         selected_layer: layer_id.clone(),
+                        cenc_params: None,
                     });
                     while let Some((info, payload)) = self.pending_video.pop_front() {
                         self.pending_bytes -= payload.len();
@@ -801,6 +802,9 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                             sdtp: None,
                             sbgp: Vec::new(),
                             sgpd: Vec::new(),
+                            saiz: Vec::new(),
+                            saio: Vec::new(),
+                            senc: None,
                         },
                     },
                 },
@@ -871,6 +875,9 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                             sdtp: None,
                             sbgp: Vec::new(),
                             sgpd: Vec::new(),
+                            saiz: Vec::new(),
+                            saio: Vec::new(),
+                            senc: None,
                         },
                     },
                 },

@@ -92,6 +92,7 @@ seg_20.m4s
             recently_removed_dateranges: Some("dr1\tdr2".to_owned()),
         }),
         init_map: None,
+        date_ranges: Vec::new(),
         segments: vec![MediaSegment {
             sequence: 105,
             duration: 2.0,
@@ -105,8 +106,10 @@ seg_20.m4s
                 uri: "init_v1.mp4".to_owned(),
                 byte_range: None,
             }),
+            keys: Vec::new(),
             parts: Vec::new(),
         }],
+        trailing_keys: Vec::new(),
         trailing_discontinuity: true,
         trailing_init_map: Some(InitMap {
             uri: "init_v2.mp4".to_owned(),
@@ -188,6 +191,8 @@ seg_20.m4s
         language: None,
         default: false,
         autoselect: false,
+        forced: false,
+        characteristics: None,
         channels: None,
         uri: None,
     });
@@ -574,4 +579,189 @@ seg_1.m4s
         );
         assert!(!inspect_rep.tree.diagnostics.is_empty());
     }
+}
+
+#[test]
+fn encryption_keys_daterange_scte35_and_subtitles_roundtrip_and_inspect() {
+    use hls_formats::types::{
+        DateRange, EncryptionKey, KeyMethod, format_hex_iv_128, parse_hex_iv_128,
+    };
+
+    let iv = [0x01u8; 16];
+    let master = MasterPlaylist {
+        version: Some(7),
+        independent_segments: true,
+        session_keys: vec![EncryptionKey {
+            method: KeyMethod::SampleAesCtr,
+            uri: Some("data:text/plain;base64,AAAA".to_owned()),
+            iv: Some(iv),
+            keyformat: Some("urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed".to_owned()),
+            keyformat_versions: Some("1".to_owned()),
+        }],
+        media: vec![MediaRendition {
+            media_type: MediaType::Subtitles,
+            group_id: "subs".to_owned(),
+            name: "English".to_owned(),
+            language: Some("en".to_owned()),
+            default: true,
+            autoselect: true,
+            forced: true,
+            characteristics: Some("public.accessibility.transcribes-spoken-dialog".to_owned()),
+            channels: None,
+            uri: Some("subs.m3u8".to_owned()),
+        }],
+        variants: vec![VariantStream {
+            bandwidth: 2_000_000,
+            average_bandwidth: None,
+            codecs: Some("avc1.64001f".to_owned()),
+            resolution: None,
+            frame_rate: None,
+            audio: None,
+            subtitles: Some("subs".to_owned()),
+            uri: "video.m3u8".to_owned(),
+        }],
+    };
+    let master_m3u8 = master.try_to_m3u8().unwrap();
+    assert!(master_m3u8.contains("#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES-CTR"));
+    assert!(master_m3u8.contains("FORCED=YES"));
+    assert!(master_m3u8.contains("SUBTITLES=\"subs\""));
+    let master_rep = HlsPlaylist::inspect_text(&master_m3u8);
+    assert!(master_rep.is_ok(), "tree:\n{}", master_rep.tree);
+    assert_eq!(
+        master_rep.parsed.unwrap(),
+        HlsPlaylist::Master(master.clone())
+    );
+    let sk_node = master_rep.tree.find_by_path("session_key[0].iv").unwrap();
+    assert_eq!(
+        &master_m3u8[sk_node.span.byte_range()],
+        format_hex_iv_128(&iv)
+    );
+    assert_eq!(parse_hex_iv_128("0x1").unwrap()[15], 1);
+    assert!(parse_hex_iv_128("0x").is_err());
+
+    // Reject METHOD=NONE in SESSION-KEY and unknown SUBTITLES group
+    let mut bad_session = master.clone();
+    bad_session.session_keys[0].method = KeyMethod::None;
+    bad_session.session_keys[0].uri = None;
+    bad_session.session_keys[0].iv = None;
+    bad_session.session_keys[0].keyformat = None;
+    bad_session.session_keys[0].keyformat_versions = None;
+    assert!(bad_session.validate().is_err());
+    assert!(parse_playlist("#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=NONE\n").is_err());
+
+    let mut bad_sub_group = master;
+    bad_sub_group.variants[0].subtitles = Some("missing".to_owned());
+    assert!(bad_sub_group.validate().is_err());
+
+    // Media playlist with #EXT-X-KEY, #EXT-X-DATERANGE SCTE-35, and METHOD=NONE reset
+    let media = MediaPlaylist {
+        version: Some(7),
+        target_duration: 2,
+        media_sequence: 1,
+        discontinuity_sequence: None,
+        playlist_type: Some(PlaylistType::Event),
+        independent_segments: true,
+        server_control: None,
+        part_inf: None,
+        skip: None,
+        init_map: Some(InitMap {
+            uri: "init.mp4".to_owned(),
+            byte_range: None,
+        }),
+        date_ranges: vec![DateRange {
+            id: "splice-1".to_owned(),
+            class: Some("com.example.ad".to_owned()),
+            start_date: "2026-12-25T00:00:00Z".to_owned(),
+            end_date: None,
+            duration: Some(30.0),
+            planned_duration: Some(30.0),
+            scte35_cmd: None,
+            scte35_out: Some("0xfc301100".to_owned()),
+            scte35_in: None,
+            end_on_next: true,
+            client_attributes: vec![("X-AD-ID".to_owned(), "\"promo\"".to_owned())],
+        }],
+        segments: vec![
+            MediaSegment {
+                sequence: 1,
+                duration: 2.0,
+                title: None,
+                uri: "seg_1.m4s".to_owned(),
+                byte_range: None,
+                discontinuity: false,
+                gap: false,
+                program_date_time: None,
+                init_map: None,
+                keys: vec![EncryptionKey {
+                    method: KeyMethod::SampleAesCtr,
+                    uri: Some("key.bin".to_owned()),
+                    iv: Some(iv),
+                    keyformat: Some("identity".to_owned()),
+                    keyformat_versions: Some("1".to_owned()),
+                }],
+                parts: Vec::new(),
+            },
+            MediaSegment {
+                sequence: 2,
+                duration: 2.0,
+                title: None,
+                uri: "seg_2.m4s".to_owned(),
+                byte_range: None,
+                discontinuity: false,
+                gap: false,
+                program_date_time: None,
+                init_map: None,
+                keys: vec![EncryptionKey {
+                    method: KeyMethod::None,
+                    uri: None,
+                    iv: None,
+                    keyformat: None,
+                    keyformat_versions: None,
+                }],
+                parts: Vec::new(),
+            },
+        ],
+        trailing_keys: Vec::new(),
+        trailing_init_map: None,
+        trailing_discontinuity: false,
+        trailing_parts: Vec::new(),
+        preload_hints: Vec::new(),
+        rendition_reports: Vec::new(),
+        end_list: false,
+    };
+    let media_m3u8 = media.try_to_m3u8().unwrap();
+    let media_rep = HlsPlaylist::inspect_text(&media_m3u8);
+    assert!(media_rep.is_ok(), "tree:\n{}", media_rep.tree);
+    assert_eq!(media_rep.parsed.unwrap(), HlsPlaylist::Media(media));
+    let scte_node = media_rep
+        .tree
+        .find_by_path("date_range[0].scte35_out")
+        .unwrap();
+    assert_eq!(&media_m3u8[scte_node.span.byte_range()], "0xfc301100");
+    let key_node = media_rep
+        .tree
+        .find_by_path("segment[0].key[0].uri")
+        .unwrap();
+    assert_eq!(&media_m3u8[key_node.span.byte_range()], "\"key.bin\"");
+
+    // Validation rejections
+    assert!(
+        parse_playlist("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-KEY:METHOD=AES-128\n").is_err()
+    );
+    assert!(
+        parse_playlist("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-KEY:METHOD=NONE,URI=\"k\"\n")
+            .is_err()
+    );
+    assert!(
+        parse_playlist(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-DATERANGE:ID=\"1\",START-DATE=\"2026-01-01T00:00:00Z\",END-ON-NEXT=YES\n"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_playlist(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-DATERANGE:ID=\"1\",START-DATE=\"2026-01-01T00:00:00Z\",SCTE35-OUT=0xZZ\n"
+        )
+        .is_err()
+    );
 }

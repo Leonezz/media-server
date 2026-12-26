@@ -514,6 +514,7 @@ impl DashPullEngine {
         self.active_period_idx = next_idx;
         self.active_period_id = mpd.periods[next_idx].id.clone();
         self.join_anchor = None;
+        self.subtitle = None;
         let gap = had_media && extra_gap;
         self.primary.response_progress = None;
         self.primary.demux.reset_timeline();

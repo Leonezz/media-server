@@ -174,11 +174,15 @@ impl CmafPackagerHandle {
     pub(super) fn new(config: CmafPackagerConfig) -> Self {
         let (watch_tx, _) = watch::channel(CmafCursor::default());
         let window_segments = config.window_segments();
+        let mut win = CmafWindow::new(window_segments);
+        if let Some(cenc) = config.cenc() {
+            win.configure_cenc(config.key_uri().map(str::to_owned), cenc.constant_iv);
+        }
         let handle = Self {
             instance_id: Uuid::now_v7().simple().to_string(),
             delivery: WindowDelivery::default(),
             config,
-            window: RwLock::new(CmafWindow::new(window_segments)),
+            window: RwLock::new(win),
             watch_tx,
             terminal_error: RwLock::new(None),
             created_at: tokio::time::Instant::now(),
@@ -565,6 +569,82 @@ impl CmafPackagerHandle {
                 asset_prefix,
                 query_suffix,
             )
+    }
+
+    pub fn hls_session_key(&self) -> Option<hls_formats::types::EncryptionKey> {
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .hls_encryption_key()
+    }
+
+    pub fn subtitle_language(&self) -> Option<String> {
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .subtitle_language()
+    }
+
+    pub fn subtitle_codec(&self) -> Option<&'static str> {
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .subtitle_codec()
+    }
+
+    pub fn has_subtitles(&self) -> bool {
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_subtitles()
+    }
+
+    pub fn render_hls_subtitle_playlist(
+        &self,
+        asset_prefix: &str,
+        query_suffix: &str,
+    ) -> Option<MediaPlaylist> {
+        self.touch();
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .render_hls_subtitle_playlist(asset_prefix, query_suffix)
+    }
+
+    pub fn get_subtitle_init(&self, grant: &Grant) -> CmafPackagerResult<Bytes> {
+        if grant.is_expired() {
+            return Err(CmafPackagerError::Forbidden);
+        }
+        self.touch();
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .subtitle_init_bytes()
+            .ok_or(CmafPackagerError::NotFound)
+    }
+
+    pub fn get_subtitle_vtt(&self, msn: u64, grant: &Grant) -> CmafPackagerResult<Bytes> {
+        if grant.is_expired() {
+            return Err(CmafPackagerError::Forbidden);
+        }
+        self.touch();
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .subtitle_vtt_segment(msn)
+            .ok_or(CmafPackagerError::NotFound)
+    }
+
+    pub fn get_subtitle_cmaf(&self, msn: u64, grant: &Grant) -> CmafPackagerResult<Bytes> {
+        if grant.is_expired() {
+            return Err(CmafPackagerError::Forbidden);
+        }
+        self.touch();
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .subtitle_cmaf_segment(msn)
+            .ok_or(CmafPackagerError::NotFound)
     }
 
     pub fn estimated_bandwidth_bps(&self) -> u64 {

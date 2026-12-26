@@ -15,8 +15,8 @@ use crate::{
     errors::{HlsFormatError, HlsFormatResult},
     parser,
     types::{
-        InitMap, MediaRendition, MediaSegment, PartInf, PartialSegment, PlaylistType, PreloadHint,
-        RenditionReport, ServerControl, SkipInfo, VariantStream,
+        DateRange, EncryptionKey, InitMap, MediaRendition, MediaSegment, PartInf, PartialSegment,
+        PlaylistType, PreloadHint, RenditionReport, ServerControl, SkipInfo, VariantStream,
     },
     writer,
 };
@@ -43,6 +43,9 @@ pub struct MasterPlaylist {
         note = "Defaults to false when omitted; must appear at most once."
     )]
     pub independent_segments: bool,
+    /// Playlist-wide content decryption key declarations (EXT-X-SESSION-KEY).
+    #[wire(rename = "session_key", spec = media_standards::RFC8216, syntax = "4.3.4.5")]
+    pub session_keys: Vec<EncryptionKey>,
     /// Alternative Media Renditions declared via EXT-X-MEDIA.
     #[wire(rename = "media_rendition", syntax = "4.3.4.1")]
     pub media: Vec<MediaRendition>,
@@ -180,6 +183,9 @@ pub struct MediaPlaylist {
     /// Header-level Media Initialization Section applying before the first segment (EXT-X-MAP).
     #[wire(spec = media_standards::RFC8216, syntax = "4.3.2.5")]
     pub init_map: Option<InitMap>,
+    /// Date range metadata tags associating time ranges with attributes and SCTE-35 markers (EXT-X-DATERANGE).
+    #[wire(rename = "date_range", spec = media_standards::RFC8216, syntax = "4.3.2.7")]
+    pub date_ranges: Vec<DateRange>,
     /// Completed Media Segments in playlist order.
     #[wire(
         rename = "segment",
@@ -188,6 +194,9 @@ pub struct MediaPlaylist {
         reference(spec = media_standards::HLS_2ND_22, role = semantics, clause = "4.4.4")
     )]
     pub segments: Vec<MediaSegment>,
+    /// Encryption keys declared after the last completed segment (EXT-X-KEY).
+    #[wire(rename = "trailing_key", spec = media_standards::RFC8216, syntax = "4.3.2.4")]
+    pub trailing_keys: Vec<EncryptionKey>,
     /// Initialization section declared after the last completed segment for an open LL-HLS tail (EXT-X-MAP).
     #[wire(
         spec = media_standards::HLS_2ND_22,

@@ -22,7 +22,7 @@ use httpfmp4_client::segmented::{
     SegmentedDriver,
 };
 use media_core::delivery::DeliveryPolicy;
-use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
+use mp4_adapter::{cenc::CencKeyRing, demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 
 use crate::{
     engine::{DashAction, DashPullEngine, DashPullMode},
@@ -39,6 +39,8 @@ pub struct DashClientConfig {
     pub preferred_layer: Option<String>,
     pub max_manifest_bytes: usize,
     pub max_segment_bytes: usize,
+    pub cenc_keys: CencKeyRing,
+    pub pull_subtitles: bool,
     pub demux: Fmp4StreamDemuxConfig,
 }
 
@@ -51,6 +53,7 @@ impl fmt::Debug for DashClientConfig {
             .field("preferred_layer", &self.preferred_layer)
             .field("max_manifest_bytes", &self.max_manifest_bytes)
             .field("max_segment_bytes", &self.max_segment_bytes)
+            .field("pull_subtitles", &self.pull_subtitles)
             .field("demux", &self.demux)
             .finish_non_exhaustive()
     }
@@ -67,6 +70,8 @@ impl Default for DashClientConfig {
             preferred_layer: None,
             max_manifest_bytes: 2 * 1024 * 1024,
             max_segment_bytes: 32 * 1024 * 1024,
+            cenc_keys: CencKeyRing::default(),
+            pull_subtitles: false,
             demux: Fmp4StreamDemuxConfig::default(),
         }
     }
@@ -171,13 +176,21 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
         };
         let require_complete = matches!(session.delivery, DeliveryPolicy::Ordered { .. });
 
+        let mut demux = self.config.demux;
+        if demux.demux.cenc_keys.is_empty() && !self.config.cenc_keys.is_empty() {
+            demux.demux.cenc_keys = self.config.cenc_keys;
+        }
+        if self.config.pull_subtitles {
+            demux.demux.include_subtitles = true;
+        }
         let mut engine = DashPullEngine::for_source(
             mode,
             self.config.preferred_layer.clone(),
-            self.config.demux,
+            demux,
             source.purpose(),
         )
-        .with_require_complete(require_complete);
+        .with_require_complete(require_complete)
+        .with_pull_subtitles(self.config.pull_subtitles);
         if let Some(scope) = source.http_scope() {
             engine = engine.with_http_scope(scope.clone());
         }
@@ -195,12 +208,25 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
         let (first_url, body) = driver.setup(url).await?;
         engine.schedule_manifest_at(&first_url, manifest_text(&body)?, now_unix_ms())?;
         let result: DashClientResult<()> = async {
+            if engine.has_pending_sidecars()
+                && !Box::pin(flush_dash_sidecars(&mut driver, &mut engine)).await?
+            {
+                return Ok(());
+            }
             while driver.running()? {
+                if engine.has_pending_sidecars()
+                    && !Box::pin(flush_dash_sidecars(&mut driver, &mut engine)).await?
+                {
+                    break;
+                }
                 if let Some(layer) = driver.take_pending_layer() {
                     engine.apply_layer_control(layer)?;
                 }
-                let (role, url, number, chunked) = match engine.next_action()? {
+                let (role, url, byte_range, number, chunked) = match engine.next_action()? {
                     DashAction::Finished => {
+                        if engine.has_pending_sidecars() {
+                            let _ = Box::pin(flush_dash_sidecars(&mut driver, &mut engine)).await?;
+                        }
                         engine.finish_eof()?;
                         break;
                     }
@@ -236,13 +262,37 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                         }
                         continue;
                     }
-                    DashAction::FetchInit { role, url } => (role, url, None, false),
+                    DashAction::FetchSegmentIndex {
+                        role,
+                        url,
+                        byte_range,
+                    } => {
+                        let Some(sidx_bytes) =
+                            Box::pin(driver.fetch_range_206(&url, byte_range)).await?
+                        else {
+                            return Err(DashClientError::UnexpectedHttpStatus { status: 404 });
+                        };
+                        engine.schedule_segment_base_index(role, &url, byte_range, &sidx_bytes)?;
+                        continue;
+                    }
+                    DashAction::FetchInit { role, url } => (role, url, None, None, false),
+                    DashAction::FetchRangedInit {
+                        role,
+                        url,
+                        byte_range,
+                    } => (role, url, Some(byte_range), None, false),
                     DashAction::FetchSegment {
                         role,
                         url,
                         number,
                         chunked,
-                    } => (role, url, Some(number), chunked),
+                    } => (role, url, None, Some(number), chunked),
+                    DashAction::FetchRangedSegment {
+                        role,
+                        url,
+                        number,
+                        byte_range,
+                    } => (role, url, Some(byte_range), Some(number), false),
                 };
                 let kind = if number.is_some() {
                     SegmentKind::Media
@@ -250,7 +300,13 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                     SegmentKind::Initialization
                 };
                 let response = driver
-                    .segment(&url, None, kind, engine.track_input(role, chunked))
+                    .segment_with_range_policy(
+                        &url,
+                        byte_range,
+                        byte_range.is_some(),
+                        kind,
+                        engine.track_input(role, byte_range.is_none() && chunked),
+                    )
                     .await?;
                 match (number, response) {
                     (_, SegmentStreamOutcome::Stopped) => break,
@@ -289,6 +345,46 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
             bytes_received: engine.bytes_received(),
         })
     }
+}
+
+async fn flush_dash_sidecars<R: SegmentSource<T>, T: WireTap, S: FrameSink>(
+    driver: &mut SegmentedDriver<'_, '_, R, T, S>,
+    engine: &mut DashPullEngine,
+) -> DashClientResult<bool> {
+    while let Some(frame) = engine.take_pending_metadata() {
+        if !driver
+            .offer_metadata(frame, std::time::Instant::now(), engine.sequencer_mut())
+            .await?
+        {
+            return Ok(false);
+        }
+    }
+    while let Some((is_init, num, sub_url)) = engine.take_pending_subtitle_fetch() {
+        let kind = if is_init {
+            SegmentKind::Initialization
+        } else {
+            SegmentKind::Subtitle
+        };
+        match driver
+            .segment(&sub_url, None, kind, engine.subtitle_track_input())
+            .await?
+        {
+            SegmentStreamOutcome::Stopped => return Ok(false),
+            SegmentStreamOutcome::Completed => {
+                if is_init {
+                    engine.note_subtitle_init_fetched(&sub_url);
+                } else {
+                    engine.note_subtitle_segment_fetched(num);
+                }
+            }
+            SegmentStreamOutcome::Missing | SegmentStreamOutcome::ProbeRejected(_) => {
+                if !is_init {
+                    engine.note_subtitle_segment_fetched(num);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn now_unix_ms() -> i64 {

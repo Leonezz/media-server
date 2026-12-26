@@ -55,6 +55,10 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
             let input = args.input.clone().ok_or_else(|| {
                 ClientError::InvalidArgument("--source mp4 requires --input <PATH>".into())
             })?;
+            let mut cenc_keys = mp4_adapter::cenc::CencKeyRing::default();
+            for k in &global.cenc_keys {
+                cenc_keys.insert(k.clone());
+            }
             spawn_mp4_source(
                 Mp4SourceConfig {
                     input,
@@ -62,6 +66,8 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
                     pace: args.pace,
                     video_track_id: args.video_track,
                     audio_track_id: args.audio_track,
+                    cenc_keys,
+                    include_subtitles: global.pull_subtitles,
                 },
                 cancel.clone(),
             )?

@@ -10,15 +10,22 @@ use client_utils::tap::TapSequencer;
 use hls_formats::{
     parser::parse_playlist,
     playlist::{HlsPlaylist, MasterPlaylist, MediaPlaylist},
-    types::ByteRange,
+    types::{ByteRange, KeyMethod},
 };
 use httpfmp4_client::{
     engine::HttpFmp4DemuxEngine,
     segmented::{LayerFailures, MediaProgress, SegmentPurpose},
 };
+use media_core::{
+    MediaFrame, StreamMetadata, SubtitleFormat, TimedStreamEvent, TimedSubtitleSample,
+};
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
+use scte35_formats::{SCTE35_SCHEME_ID_URI, SpliceCommand, SpliceInfoSection, decode_hex_0x};
+use tokio_util::bytes::Bytes;
 use url::Url;
-use yams_diagnostics::{Diagnostic, ResultExt, frame};
+use webvtt_formats::WebVttDocument;
+use wire_codec::WireDecode;
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 
 use crate::errors::{HlsClientError, HlsClientResult, PlaylistError};
 
@@ -29,13 +36,14 @@ mod selection;
 mod switch;
 
 pub use selection::{has_ll_hls_blocking_query, resolve_hls_url, strip_hls_query};
-use selection::{resolve_master_targets, with_ll_hls_query};
+use selection::{resolve_master_targets, resolve_subtitle_rendition, with_ll_hls_query};
 use switch::PendingVariant;
 
 const MIN_RELOAD_DELAY: Duration = Duration::from_millis(150);
 // Bound successful but stale companion snapshots independently of HTTP timeouts.
 const MAX_STALE_INIT_RELOADS: u8 = 3;
 const MISSING_RETRY_DELAY: Duration = Duration::from_millis(150);
+const MAX_SEEN_EVENT_IDS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HlsPullMode {
@@ -346,6 +354,32 @@ impl RenditionProgress {
     }
 }
 
+/// Per-segment key metadata resolved from `#EXT-X-KEY` tags in playlist order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SegmentKey {
+    pub(crate) method: KeyMethod,
+    pub(crate) explicit_iv: Option<[u8; 16]>,
+}
+
+impl SegmentKey {
+    /// RFC 8216 §4.3.2.4 defines MSN-derived IVs strictly for `METHOD=AES-128`.
+    /// `SAMPLE-AES` / `SAMPLE-AES-CTR` must rely on explicit `IV=` or container `senc`/`tenc`.
+    pub(crate) fn effective_iv(&self, msn: u64) -> Option<[u8; 16]> {
+        self.explicit_iv.or_else(|| match self.method {
+            KeyMethod::Aes128 => Some(u128::from(msn).to_be_bytes()),
+            KeyMethod::None
+            | KeyMethod::SampleAes
+            | KeyMethod::SampleAesCtr
+            | KeyMethod::Other(_) => None,
+        })
+    }
+}
+
+fn parse_key_kid(uri: Option<&str>) -> Option<[u8; 16]> {
+    let raw = uri?.strip_prefix("urn:mpeg:cenc:kid:")?;
+    mp4_adapter::cenc::parse_kid_uuid(raw).ok()
+}
+
 struct HlsTrackState {
     role: HlsTrackRole,
     demux: HttpFmp4DemuxEngine,
@@ -364,6 +398,7 @@ struct HlsTrackState {
     next_expected_msn: Option<u64>,
     next_expected_part: Option<(u64, u32)>,
     known_segment_part_counts: HashMap<u64, u32>,
+    segment_keys: HashMap<u64, SegmentKey>,
     playback: RenditionProgress,
     missing_segment_attempts: HashMap<u64, u8>,
     missing_part_attempts: HashMap<(u64, u32), u8>,
@@ -402,6 +437,7 @@ impl HlsTrackState {
             next_expected_msn: None,
             next_expected_part: None,
             known_segment_part_counts: HashMap::new(),
+            segment_keys: HashMap::new(),
             playback: RenditionProgress::default(),
             missing_segment_attempts: HashMap::new(),
             missing_part_attempts: HashMap::new(),
@@ -622,6 +658,23 @@ impl HlsTrackState {
     }
 }
 
+#[derive(Default)]
+struct HlsSidecarState {
+    subtitle_playlist_url: Option<Url>,
+    subtitle_language: Option<String>,
+    subtitle_end_list: bool,
+    pending_subtitle_playlist: Option<Url>,
+    pending_subtitle_segments: VecDeque<(u64, Url)>,
+    seen_subtitle_segments: HashSet<u64>,
+    seen_subtitle_order: VecDeque<u64>,
+    seen_subtitle_cues: HashSet<(u64, u64, Option<String>, String)>,
+    seen_subtitle_cue_order: VecDeque<(u64, u64, Option<String>, String)>,
+    seen_date_ranges: HashSet<String>,
+    seen_date_range_order: VecDeque<String>,
+    pending_metadata: VecDeque<MediaFrame>,
+    event_failures: FailureCount,
+}
+
 pub struct HlsPullEngine {
     mode: HlsPullMode,
     preferred_layer: Option<String>,
@@ -644,6 +697,9 @@ pub struct HlsPullEngine {
     parts_fetched: u64,
     segments_skipped: u64,
     parts_skipped: u64,
+
+    pull_subtitles: bool,
+    sidecars: Box<HlsSidecarState>,
 }
 
 impl HlsPullEngine {
@@ -689,13 +745,258 @@ impl HlsPullEngine {
             parts_fetched: 0,
             segments_skipped: 0,
             parts_skipped: 0,
+            pull_subtitles: false,
+            sidecars: Box::default(),
         }
+    }
+
+    /// Enable pulling companion `TYPE=SUBTITLES` WebVTT renditions alongside audio/video.
+    pub fn with_pull_subtitles(mut self, pull_subtitles: bool) -> Self {
+        self.pull_subtitles = pull_subtitles;
+        self
     }
 
     /// Require complete ordered delivery without segment or partial-segment gaps (`DeliveryPolicy::Ordered`).
     pub fn with_require_complete(mut self, require_complete: bool) -> Self {
         self.require_complete = require_complete;
         self
+    }
+
+    #[inline]
+    pub fn has_cenc_keys(&self) -> bool {
+        !self.demux_config.demux.cenc_keys.is_empty()
+    }
+
+    pub(crate) fn sequencer_mut(&mut self) -> &mut TapSequencer {
+        &mut self.sequencer
+    }
+
+    #[inline]
+    pub fn has_pending_sidecars(&self) -> bool {
+        self.sidecars.pending_subtitle_playlist.is_some()
+            || !self.sidecars.pending_subtitle_segments.is_empty()
+            || !self.sidecars.pending_metadata.is_empty()
+    }
+
+    pub fn take_pending_metadata(&mut self) -> Option<MediaFrame> {
+        self.sidecars.pending_metadata.pop_front()
+    }
+
+    pub fn take_pending_subtitle_playlist(&mut self) -> Option<Url> {
+        self.sidecars.pending_subtitle_playlist.take()
+    }
+
+    pub fn take_pending_subtitle_segment(&mut self) -> Option<(u64, Url)> {
+        self.sidecars.pending_subtitle_segments.pop_front()
+    }
+
+    #[inline(never)]
+    pub fn schedule_subtitle_playlist(
+        &mut self,
+        fetched_url: &Url,
+        body: &str,
+    ) -> HlsClientResult<()> {
+        let parsed = parse_playlist(body).ctx(HlsClientError::HlsFormat, |e| {
+            frame!("hls.parse_subtitle_playlist", bytes = body.len()).with_reason(e.diagnostic())
+        })?;
+        let HlsPlaylist::Media(media) = parsed else {
+            return Err(HlsClientError::InvalidPlaylist(
+                PlaylistError::MasterOnAudio,
+            ));
+        };
+        for key in media
+            .segments
+            .iter()
+            .flat_map(|s| s.keys.iter())
+            .chain(media.trailing_keys.iter())
+        {
+            // Subtitle segments are fetched and parsed as plaintext WebVTT with no decryption path.
+            validate_hls_key(key, None)?;
+        }
+        let sc = &mut *self.sidecars;
+        sc.subtitle_end_list = media.end_list;
+        for seg in &media.segments {
+            if sc.seen_subtitle_segments.insert(seg.sequence) {
+                sc.seen_subtitle_order.push_back(seg.sequence);
+                while sc.seen_subtitle_order.len() > MAX_SEEN_EVENT_IDS {
+                    if let Some(old) = sc.seen_subtitle_order.pop_front() {
+                        sc.seen_subtitle_segments.remove(&old);
+                    }
+                }
+                let url = resolve_hls_url(fetched_url, &seg.uri)?;
+                sc.pending_subtitle_segments.push_back((seg.sequence, url));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub fn schedule_subtitle_vtt(&mut self, _seq: u64, body: &str) -> HlsClientResult<()> {
+        let sc = &mut *self.sidecars;
+        let doc = match WebVttDocument::parse(body) {
+            Ok(doc) => doc,
+            Err(err) => {
+                if let Some(count) = sc.event_failures.record() {
+                    log_failure!(
+                        WARN,
+                        "hls.parse_subtitle_vtt",
+                        &err,
+                        err.diagnostic_or("webvtt.invalid"),
+                        "skipping malformed WebVTT subtitle segment",
+                        count = count
+                    );
+                }
+                return Ok(());
+            }
+        };
+        for cue in doc.cues {
+            let key = (
+                cue.start_ms,
+                cue.end_ms,
+                cue.id.clone(),
+                cue.payload.clone(),
+            );
+            if !sc.seen_subtitle_cues.insert(key.clone()) {
+                continue;
+            }
+            sc.seen_subtitle_cue_order.push_back(key);
+            while sc.seen_subtitle_cue_order.len() > MAX_SEEN_EVENT_IDS {
+                if let Some(old) = sc.seen_subtitle_cue_order.pop_front() {
+                    sc.seen_subtitle_cues.remove(&old);
+                }
+            }
+            sc.pending_metadata.push_back(MediaFrame::Metadata {
+                timestamp_nano: cue.start_ms.saturating_mul(1_000_000),
+                metadata: Box::new(StreamMetadata {
+                    subtitle: Some(TimedSubtitleSample {
+                        format: SubtitleFormat::WebVtt,
+                        duration_ns: cue
+                            .end_ms
+                            .saturating_sub(cue.start_ms)
+                            .saturating_mul(1_000_000),
+                        cue_id: cue.id,
+                        settings: cue.settings,
+                        language: sc.subtitle_language.clone(),
+                        payload: Bytes::from(cue.payload),
+                    }),
+                    ..Default::default()
+                }),
+            });
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn record_date_ranges(&mut self, media: &MediaPlaylist) {
+        if media.date_ranges.is_empty() {
+            return;
+        }
+        let anchor_ns = self
+            .primary
+            .progress
+            .and_then(|p| p.samples.max_timestamp())
+            .unwrap_or(0);
+        let pdt_anchor_ms = media
+            .segments
+            .iter()
+            .find_map(|s| s.program_date_time.as_deref())
+            .and_then(parse_rfc3339_unix_ms);
+        let sc = &mut *self.sidecars;
+        for dr in &media.date_ranges {
+            let Some(hex) = dr
+                .scte35_out
+                .as_deref()
+                .or(dr.scte35_in.as_deref())
+                .or(dr.scte35_cmd.as_deref())
+            else {
+                continue;
+            };
+            if !sc.seen_date_ranges.insert(dr.id.clone()) {
+                continue;
+            }
+            sc.seen_date_range_order.push_back(dr.id.clone());
+            while sc.seen_date_range_order.len() > MAX_SEEN_EVENT_IDS {
+                if let Some(old) = sc.seen_date_range_order.pop_front() {
+                    sc.seen_date_ranges.remove(&old);
+                }
+            }
+            let raw = match decode_hex_0x(hex) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    if let Some(count) = sc.event_failures.record() {
+                        log_failure!(
+                            WARN,
+                            "hls.decode_scte35_daterange",
+                            &err,
+                            err.diagnostic_or("scte35.invalid_hex"),
+                            "skipping malformed SCTE-35 EXT-X-DATERANGE payload",
+                            count = count
+                        );
+                    }
+                    continue;
+                }
+            };
+            let parsed_section = match SpliceInfoSection::decode_exact(raw.clone()) {
+                Ok(sec) => Some(sec),
+                Err(err) => {
+                    if let Some(count) = sc.event_failures.record() {
+                        log_failure!(
+                            WARN,
+                            "hls.parse_scte35_daterange",
+                            &err,
+                            err.diagnostic_or("scte35.invalid_section"),
+                            "could not decode SCTE-35 section inside EXT-X-DATERANGE",
+                            count = count
+                        );
+                    }
+                    None
+                }
+            };
+            let id = parsed_section
+                .as_ref()
+                .and_then(|sec| match &sec.command {
+                    SpliceCommand::SpliceInsert(ins) => Some(ins.splice_event_id),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let scte_pts_ns = parsed_section.as_ref().and_then(|sec| {
+                let raw_pts = match &sec.command {
+                    SpliceCommand::SpliceInsert(ins) => ins.splice_time.and_then(|t| t.pts_time),
+                    SpliceCommand::TimeSignal(t) => t.pts_time,
+                    _ => None,
+                }?;
+                let adjusted = raw_pts.wrapping_add(sec.pts_adjustment) & ((1u64 << 33) - 1);
+                Some((u128::from(adjusted).saturating_mul(1_000_000_000) / 90_000) as u64)
+            });
+            let event_ts_ns = pdt_anchor_ms
+                .zip(parse_rfc3339_unix_ms(&dr.start_date))
+                .map(|(base_ms, start_ms)| {
+                    let delta_ns = i128::from(start_ms - base_ms).saturating_mul(1_000_000);
+                    i128::from(anchor_ns)
+                        .saturating_add(delta_ns)
+                        .clamp(0, i128::from(u64::MAX)) as u64
+                })
+                .or(scte_pts_ns)
+                .unwrap_or(anchor_ns);
+            let duration_ns = dr
+                .duration
+                .or(dr.planned_duration)
+                .filter(|d| d.is_finite() && *d >= 0.0)
+                .map(|d| (d * 1_000_000_000.0).min(u64::MAX as f64) as u64);
+            sc.pending_metadata.push_back(MediaFrame::Metadata {
+                timestamp_nano: event_ts_ns,
+                metadata: Box::new(StreamMetadata {
+                    timed_event: Some(TimedStreamEvent {
+                        scheme_id_uri: SCTE35_SCHEME_ID_URI.to_owned(),
+                        value: dr.class.clone().unwrap_or_default(),
+                        id,
+                        duration_ns,
+                        message_data: raw,
+                    }),
+                    ..Default::default()
+                }),
+            });
+        }
     }
 
     /// Push a driver-resumed reload or retry action to the front of the engine queue so per-track
@@ -846,8 +1147,23 @@ impl HlsPullEngine {
                         PlaylistError::MasterOnAudio,
                     ));
                 }
+                for key in &master.session_keys {
+                    validate_hls_key(key, Some(&self.demux_config.demux.cenc_keys))?;
+                }
                 let (primary_url, audio_url) =
                     resolve_master_targets(self.preferred_layer.as_deref(), fetched_url, &master)?;
+                if self.pull_subtitles
+                    && let Some((sub_url, sub_lang)) = resolve_subtitle_rendition(
+                        self.preferred_layer.as_deref(),
+                        fetched_url,
+                        &master,
+                    )?
+                {
+                    self.sidecars.subtitle_playlist_url = Some(sub_url.clone());
+                    self.sidecars.subtitle_language = sub_lang;
+                    self.sidecars.subtitle_end_list = false;
+                    self.sidecars.pending_subtitle_playlist = Some(sub_url);
+                }
                 self.master_url = Some(fetched_url.clone());
                 self.master = Some(master);
                 self.primary.media_url = Some(primary_url.clone());
@@ -878,11 +1194,26 @@ impl HlsPullEngine {
                         PlaylistError::MissingEndList,
                     ));
                 }
+                for key in media
+                    .segments
+                    .iter()
+                    .flat_map(|s| s.keys.iter())
+                    .chain(media.trailing_keys.iter())
+                {
+                    validate_hls_key(key, Some(&self.demux_config.demux.cenc_keys))?;
+                }
                 if self.is_variant_probe(role) {
                     return self.stage_candidate(role, fetched_url, &media);
                 }
                 self.schedule_media_playlist(role, fetched_url, &media)?;
                 if role == HlsTrackRole::Primary {
+                    self.record_date_ranges(&media);
+                    if let Some(sub_url) = self.sidecars.subtitle_playlist_url.clone()
+                        && !self.sidecars.subtitle_end_list
+                        && self.sidecars.pending_subtitle_playlist.is_none()
+                    {
+                        self.sidecars.pending_subtitle_playlist = Some(sub_url);
+                    }
                     self.promote_audio_reload_if_starved();
                 }
                 Ok(())
@@ -1043,6 +1374,112 @@ impl HlsPullEngine {
             HlsTrackRole::Audio => self.audio.as_mut(),
         }
     }
+}
+
+fn validate_hls_key(
+    key: &hls_formats::types::EncryptionKey,
+    cenc_keys: Option<&mp4_adapter::cenc::CencKeyRing>,
+) -> HlsClientResult<()> {
+    match &key.method {
+        KeyMethod::None => Ok(()),
+        KeyMethod::SampleAesCtr | KeyMethod::SampleAes => {
+            let Some(ring) = cenc_keys.filter(|ring| !ring.is_empty()) else {
+                return Err(HlsClientError::EncryptedStream {
+                    method: key.method.as_str().to_owned(),
+                });
+            };
+            if let Some(kid) = parse_key_kid(key.uri.as_deref())
+                && ring.get(&kid).is_none()
+            {
+                return Err(HlsClientError::EncryptedStream {
+                    method: key.method.as_str().to_owned(),
+                });
+            }
+            Ok(())
+        }
+        KeyMethod::Aes128 | KeyMethod::Other(_) => Err(HlsClientError::UnsupportedKeyMethod {
+            method: key.method.as_str().to_owned(),
+        }),
+    }
+}
+
+/// Minimal RFC 3339 timestamp parser returning Unix epoch milliseconds without extra dependencies.
+fn parse_rfc3339_unix_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour >= 24
+        || min >= 60
+        || sec >= 60
+    {
+        return None;
+    }
+    let mut rest = s.get(19..)?;
+    let mut millis = 0i64;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..digits_len];
+        let mut scale = 100i64;
+        for ch in frac.bytes().take(3) {
+            millis += i64::from(ch - b'0') * scale;
+            scale /= 10;
+        }
+        rest = &after_dot[digits_len..];
+    }
+    let tz_offset_secs = if rest.eq_ignore_ascii_case("z") {
+        0i64
+    } else if rest.len() == 6
+        && matches!(rest.as_bytes()[0], b'+' | b'-')
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign = if rest.as_bytes()[0] == b'+' {
+            1i64
+        } else {
+            -1i64
+        };
+        let th: i64 = rest.get(1..3)?.parse().ok()?;
+        let tm: i64 = rest.get(4..6)?.parse().ok()?;
+        if th >= 24 || tm >= 60 {
+            return None;
+        }
+        sign * (th * 3600 + tm * 60)
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day);
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)?
+        .checked_sub(tz_offset_secs)?;
+    total_secs.checked_mul(1_000)?.checked_add(millis)
+}
+
+/// Howard Hinnant's civil-from-days inverse converting UTC Gregorian date to days since 1970-01-01.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(m);
+    let d = i64::from(d);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 #[cfg(test)]

@@ -192,6 +192,195 @@ impl MediaType {
     }
 }
 
+/// Encryption method token carried by EXT-X-KEY and EXT-X-SESSION-KEY METHOD.
+#[derive(Debug, Clone, PartialEq, Eq, InspectLabel)]
+pub enum KeyMethod {
+    #[inspect(label = "NONE")]
+    None,
+    #[inspect(label = "AES-128")]
+    Aes128,
+    #[inspect(label = "SAMPLE-AES")]
+    SampleAes,
+    #[inspect(label = "SAMPLE-AES-CTR")]
+    SampleAesCtr,
+    Other(String),
+}
+
+impl KeyMethod {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::None => "NONE",
+            Self::Aes128 => "AES-128",
+            Self::SampleAes => "SAMPLE-AES",
+            Self::SampleAesCtr => "SAMPLE-AES-CTR",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+
+    pub fn parse(raw: &str) -> HlsFormatResult<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .bytes()
+                .any(|b| !b.is_ascii_uppercase() && !b.is_ascii_digit() && b != b'-')
+        {
+            return Err(HlsFormatError::InvalidAttribute {
+                name: "METHOD",
+                detail: "invalid EXT-X-KEY METHOD token",
+                byte_offset: None,
+            });
+        }
+        Ok(match trimmed {
+            "NONE" => Self::None,
+            "AES-128" => Self::Aes128,
+            "SAMPLE-AES" => Self::SampleAes,
+            "SAMPLE-AES-CTR" => Self::SampleAesCtr,
+            other => Self::Other(other.to_owned()),
+        })
+    }
+}
+
+/// Parse an RFC 8216 128-bit hexadecimal sequence (`0x...` or `0X...`) left-padded to 16 bytes.
+pub fn parse_hex_iv_128(raw: &str) -> HlsFormatResult<[u8; 16]> {
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .ok_or(HlsFormatError::InvalidAttribute {
+            name: "IV",
+            detail: "expected 0x-prefixed hexadecimal sequence",
+            byte_offset: None,
+        })?;
+    if hex.is_empty() || hex.len() > 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(HlsFormatError::InvalidAttribute {
+            name: "IV",
+            detail: "expected 1 to 32 hexadecimal digits after 0x",
+            byte_offset: None,
+        });
+    }
+    let mut padded = [b'0'; 32];
+    padded[32 - hex.len()..].copy_from_slice(hex.as_bytes());
+    let mut out = [0u8; 16];
+    for (i, dst) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(padded[i * 2]);
+        let lo = hex_nibble(padded[i * 2 + 1]);
+        *dst = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+/// Format a 128-bit IV as lowercase `0x` + 32 hex digits.
+pub fn format_hex_iv_128(iv: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(34);
+    out.push_str("0x");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in iv {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+pub(crate) fn validate_hex_sequence(name: &'static str, raw: &str) -> HlsFormatResult<()> {
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .ok_or(HlsFormatError::InvalidAttribute {
+            name,
+            detail: "expected 0x-prefixed hexadecimal sequence",
+            byte_offset: None,
+        })?;
+    if hex.is_empty() || hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(HlsFormatError::InvalidAttribute {
+            name,
+            detail: "expected non-empty even-length hexadecimal digits after 0x",
+            byte_offset: None,
+        });
+    }
+    Ok(())
+}
+
+fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => unreachable!("validated hex digit"),
+    }
+}
+
+/// Encryption key declaration carried by EXT-X-KEY or EXT-X-SESSION-KEY.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(
+    name = "hls_encryption_key",
+    spec = media_standards::RFC8216,
+    syntax = "4.3.2.4",
+    semantics = "4.3.2.4"
+)]
+#[wire_transient(
+    unknown_attribute,
+    constraint = "6.3.1",
+    doc = "Unrecognized EXT-X-KEY or EXT-X-SESSION-KEY attribute preserved verbatim.",
+    note = "Clients ignore unrecognized attribute names."
+)]
+pub struct EncryptionKey {
+    /// Encryption method applied to subsequent media segments (METHOD).
+    pub method: KeyMethod,
+    /// Quoted URI identifying the key resource (URI), required unless METHOD is NONE.
+    pub uri: Option<String>,
+    /// Optional 128-bit initialization vector represented as a 0x-prefixed hex sequence (IV).
+    pub iv: Option<[u8; 16]>,
+    /// Optional quoted string specifying how the key is represented in the resource identified by URI (KEYFORMAT).
+    pub keyformat: Option<String>,
+    /// Optional quoted slash-separated list of positive integers indicating KEYFORMAT versions (KEYFORMATVERSIONS).
+    pub keyformat_versions: Option<String>,
+}
+
+/// Timed metadata range declared by EXT-X-DATERANGE.
+#[derive(Debug, Clone, PartialEq, WireSchema)]
+#[wire(
+    name = "hls_date_range",
+    spec = media_standards::RFC8216,
+    syntax = "4.3.2.7",
+    semantics = "4.3.2.7"
+)]
+#[wire_transient(
+    client_attribute,
+    doc = "User-defined X-prefixed EXT-X-DATERANGE attribute preserved verbatim."
+)]
+#[wire_transient(
+    unknown_attribute,
+    constraint = "6.3.1",
+    doc = "Unrecognized EXT-X-DATERANGE attribute preserved verbatim.",
+    note = "Clients ignore unrecognized attribute names."
+)]
+pub struct DateRange {
+    /// Required quoted identifier uniquely naming this date range in the playlist (ID).
+    pub id: String,
+    /// Optional client-defined quoted class label grouping related date ranges (CLASS).
+    pub class: Option<String>,
+    /// Required quoted ISO 8601 date-time marking the start of the date range (START-DATE).
+    pub start_date: String,
+    /// Optional quoted ISO 8601 date-time marking the end of the date range (END-DATE).
+    pub end_date: Option<String>,
+    /// Optional duration of the date range in seconds (DURATION).
+    #[wire(unit = "s")]
+    pub duration: Option<f64>,
+    /// Optional expected duration of the date range in seconds (PLANNED-DURATION).
+    #[wire(unit = "s")]
+    pub planned_duration: Option<f64>,
+    /// Optional hexadecimal SCTE-35 splice info section command payload (SCTE35-CMD).
+    pub scte35_cmd: Option<String>,
+    /// Optional hexadecimal SCTE-35 splice-out command payload (SCTE35-OUT).
+    pub scte35_out: Option<String>,
+    /// Optional hexadecimal SCTE-35 splice-in command payload (SCTE35-IN).
+    pub scte35_in: Option<String>,
+    /// Indicates that the end date equals the start date of the following range in the same class (END-ON-NEXT).
+    pub end_on_next: bool,
+    /// Additional X-prefixed client attributes preserved in order.
+    #[wire(skip)]
+    pub client_attributes: Vec<(String, String)>,
+}
+
 /// Alternative Media Rendition declared by an EXT-X-MEDIA tag.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(
@@ -227,6 +416,13 @@ pub struct MediaRendition {
         note = "Optional YES/NO enumerated-string; defaults to NO and must be YES when DEFAULT=YES."
     )]
     pub autoselect: bool,
+    /// Indicates whether the rendition contains forced subtitles (FORCED).
+    #[wire(
+        note = "Optional YES/NO enumerated-string; defaults to NO and applies only to SUBTITLES."
+    )]
+    pub forced: bool,
+    /// Optional quoted comma-separated list of Uniform Type Identifiers describing rendition characteristics (CHARACTERISTICS).
+    pub characteristics: Option<String>,
     /// Quoted slash-delimited channel parameter list, starting with the maximum independent audio channel count (CHANNELS).
     #[wire(
         reference(spec = media_standards::HLS_2ND_22, role = semantics, clause = "4.4.6.1"),
@@ -279,6 +475,9 @@ pub struct VariantStream {
     /// GROUP-ID of an EXT-X-MEDIA TYPE=AUDIO group associated with this variant (AUDIO).
     #[wire(note = "Optional quoted-string matching an EXT-X-MEDIA GROUP-ID.")]
     pub audio: Option<String>,
+    /// GROUP-ID of an EXT-X-MEDIA TYPE=SUBTITLES group associated with this variant (SUBTITLES).
+    #[wire(note = "Optional quoted-string matching an EXT-X-MEDIA GROUP-ID.")]
+    pub subtitles: Option<String>,
     /// URI of the Media Playlist carrying this Variant Stream.
     #[wire(note = "Required URI line immediately following EXT-X-STREAM-INF.")]
     pub uri: String,
@@ -589,6 +788,9 @@ pub struct MediaSegment {
     /// Media Initialization Section applying to this segment (EXT-X-MAP).
     #[wire(spec = media_standards::RFC8216, syntax = "4.3.2.5")]
     pub init_map: Option<InitMap>,
+    /// Encryption keys applying to this completed segment (EXT-X-KEY).
+    #[wire(rename = "key", spec = media_standards::RFC8216, syntax = "4.3.2.4")]
+    pub keys: Vec<EncryptionKey>,
     /// Low-Latency HLS Partial Segments belonging to this completed segment (EXT-X-PART).
     #[wire(
         rename = "partial_segment",

@@ -120,6 +120,16 @@ impl FourCC {
     pub const OPUS: Self = Self(*b"Opus");
     pub const ENCV: Self = Self(*b"encv");
     pub const ENCA: Self = Self(*b"enca");
+    pub const WVTT: Self = Self(*b"wvtt");
+    pub const VTTC: Self = Self(*b"vttc");
+    pub const VTTE: Self = Self(*b"vtte");
+    pub const VTT_C: Self = Self(*b"vttC");
+    pub const PAYL: Self = Self(*b"payl");
+    pub const IDEN: Self = Self(*b"iden");
+    pub const STTG: Self = Self(*b"sttg");
+    pub const CTIM: Self = Self(*b"ctim");
+    pub const STPP: Self = Self(*b"stpp");
+    pub const MIME: Self = Self(*b"mime");
 
     // Codec configuration & visual/audio auxiliary child boxes
     pub const AVCC: Self = Self(*b"avcC");
@@ -153,12 +163,18 @@ impl FourCC {
     pub const SENC: Self = Self(*b"senc");
     pub const SAIZ: Self = Self(*b"saiz");
     pub const SAIO: Self = Self(*b"saio");
+    pub const CENC: Self = Self(*b"cenc");
+    pub const CBCS: Self = Self(*b"cbcs");
+    pub const CBC1: Self = Self(*b"cbc1");
+    pub const CENS: Self = Self(*b"cens");
 
     // Handler types
     pub const VIDE: Self = Self(*b"vide");
     pub const SOUN: Self = Self(*b"soun");
     pub const HINT: Self = Self(*b"hint");
     pub const META: Self = Self(*b"meta");
+    pub const SBTL: Self = Self(*b"sbtl");
+    pub const TEXT: Self = Self(*b"text");
 
     // Common brands
     pub const ISOM: Self = Self(*b"isom");
