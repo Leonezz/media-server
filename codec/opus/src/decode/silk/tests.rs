@@ -254,7 +254,7 @@ fn inspect_packet(
     range: u32,
 ) -> wire_codec::SyntaxTree {
     use crate::decode::Decoder;
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
     use wire_codec::InspectOptions;
 
     let bytes = Bytes::from_static(data);

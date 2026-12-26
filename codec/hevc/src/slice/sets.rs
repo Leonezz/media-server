@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{RbspBitReader, WireDecode, WireEncode};
 
 use crate::{

@@ -1,6 +1,6 @@
 use std::{num::NonZeroU64, str::FromStr, time::Duration};
 
-use tokio_util::bytes::{Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use wire_codec::{
     ByteReader, ByteWriter, NodeStatus, RefRole, WireDecode, WireEncode, WireEncodeWith,
     WireInspect, WireInspectWith,

@@ -7,10 +7,10 @@ pub mod single_nalu;
 pub(crate) mod util;
 
 use aggregation::AggregationNalUnits;
+use bytes::Buf;
 use errors::RtpH264Error;
 use fragmented::{FragmentedUnit, FuIndicator};
 use single_nalu::SingleNalUnit;
-use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
     WireInspectWith, WireSchema,

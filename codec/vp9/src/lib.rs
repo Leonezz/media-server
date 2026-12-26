@@ -14,7 +14,7 @@ pub mod superframe;
 mod tests {
     use std::num::NonZeroU32;
 
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
 
     use crate::{
         config::{Vp09CodecStringParams, VpBitDepth, vpcc_from_vp9_intra_info},

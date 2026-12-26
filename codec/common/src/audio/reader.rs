@@ -1,5 +1,5 @@
+use bytes::Bytes;
 use codec_opus::head::OpusHead;
-use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
 
 use crate::errors::{CodecCommonError, CodecCommonResult};

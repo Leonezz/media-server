@@ -13,7 +13,7 @@ pub use silk::{SilkFrameTrace, SilkSignal, SilkSubframeTrace, SilkTrace};
 
 use std::ops::Range;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     ByteCursor, ByteReader, InspectOptions, InspectReport, StructSchema, WireCodecError,
     WireInspectWith,

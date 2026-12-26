@@ -23,8 +23,9 @@ use tokio_util::{
     codec::{Encoder, FramedRead},
     task::AbortOnDropHandle,
 };
-use webrtc_formats::{rfc4571::Rfc4571Framed, sdp_extension::rfc8445::Candidate};
+use webrtc_formats::sdp_extension::rfc8445::Candidate;
 use webrtc_proto::transport::{TransportId, WriteError};
+use wire_codec::rfc4571::Rfc4571Framed;
 use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, reason};
 
 use super::{IceTransportPolicy, WebRtcClientConfig};
@@ -328,7 +329,7 @@ async fn forward(
 ) -> Result<(), WriteError> {
     use tokio::io::AsyncWriteExt;
     let (rx_half, mut tx_half) = stream.into_split();
-    let mut codec = Rfc4571Framed::default();
+    let mut codec = Rfc4571Framed::new(webrtc_formats::ICE_TCP_MAX_FRAME_LEN);
     let mut framed = FramedRead::new(
         CountedRead {
             inner: rx_half,
@@ -500,8 +501,14 @@ mod tests {
         tcp.attach(1, peer, client);
         let tail = Bytes::from_static(b"last frame");
         let (srv_rx, srv_tx) = server.into_split();
-        let mut framed = FramedRead::new(srv_rx, Rfc4571Framed::default());
-        let mut srv_writer = FramedWrite::new(srv_tx, Rfc4571Framed::default());
+        let mut framed = FramedRead::new(
+            srv_rx,
+            Rfc4571Framed::new(webrtc_formats::ICE_TCP_MAX_FRAME_LEN),
+        );
+        let mut srv_writer = FramedWrite::new(
+            srv_tx,
+            Rfc4571Framed::new(webrtc_formats::ICE_TCP_MAX_FRAME_LEN),
+        );
         time::timeout(Duration::from_secs(2), async {
             tcp.stop_reading();
             // Deliver RTCP bytes while the client is draining with `rx` closed so

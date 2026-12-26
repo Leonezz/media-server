@@ -8,6 +8,7 @@ pub mod encryption;
 pub mod enhanced;
 pub mod flv_tag_body;
 pub mod flv_tag_header;
+#[cfg(feature = "framed")]
 pub mod framed;
 pub mod on_meta_data;
 pub mod reader;

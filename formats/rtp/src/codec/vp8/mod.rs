@@ -3,8 +3,8 @@
 pub mod descriptor;
 pub mod parameters;
 
+use bytes::{Bytes, BytesMut};
 use codec_vp8::frame::{Vp8Frame, Vp8KeyFrameHeader};
-use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{ByteReader, WireDecode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 

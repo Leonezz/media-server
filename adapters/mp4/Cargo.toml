@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+zeroize = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 aes = { workspace = true }
 bytes = { workspace = true }

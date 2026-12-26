@@ -413,7 +413,7 @@ impl RtpBufferedSequencer for RtpH264Sequencer {
 #[test]
 fn fu_gaps_and_source_changes_cannot_splice_frames() {
     use crate::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
     let packet = |ssrc, seq, end| {
         let hdr = RtpHeaderBuilder::new(Default::default())
             .ssrc(ssrc)

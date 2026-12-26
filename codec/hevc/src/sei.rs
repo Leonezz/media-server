@@ -507,7 +507,7 @@ fn pic_timing(
 
 #[cfg(test)]
 mod tests {
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
     use wire_codec::{
         BitPos, BitWrite, MsbBitWriter, NodeStatus, SyntaxNode, SyntaxValue, WireInspect,
         WireInspectWith, ebsp::rbsp_vec_to_ebsp_bytes,

@@ -285,6 +285,7 @@ pub fn bind_dual_stack_tcp(
 
 fn bind_tcp_v4(addr: SocketAddr) -> io::Result<TcpListener> {
     let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    #[cfg(not(windows))]
     sock.set_reuse_address(true)?;
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
@@ -295,6 +296,7 @@ fn bind_tcp_v4(addr: SocketAddr) -> io::Result<TcpListener> {
 fn bind_tcp_v6_only(addr: SocketAddr) -> io::Result<TcpListener> {
     let sock = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
     sock.set_only_v6(true)?;
+    #[cfg(not(windows))]
     sock.set_reuse_address(true)?;
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
@@ -326,5 +328,24 @@ mod tests {
                 .port,
             port
         );
+    }
+
+    #[tokio::test]
+    async fn dual_stack_tcp_port_belongs_to_one_listener() {
+        let std_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let std_port = std_listener.local_addr().unwrap().port();
+        assert!(matches!(
+            bind_dual_stack_tcp(Ipv4Addr::LOCALHOST.into(), std_port),
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse
+        ));
+        drop(std_listener);
+
+        let (v4, v6, port) = bind_dual_stack_tcp(Ipv4Addr::UNSPECIFIED.into(), 0).unwrap();
+        let port = port.unwrap();
+        assert!(matches!(
+            bind_dual_stack_tcp(Ipv4Addr::UNSPECIFIED.into(), port),
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse
+        ));
+        drop((v4, v6));
     }
 }

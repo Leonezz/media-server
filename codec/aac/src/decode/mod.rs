@@ -16,8 +16,8 @@ mod syntax;
 
 use std::ops::Range;
 
+use bytes::Bytes;
 use thiserror::Error;
-use tokio_util::bytes::Bytes;
 use wire_codec::{
     ByteReader, InspectOptions, InspectReport, SyntaxTree, WireCodecError, WireInspectWith,
 };

@@ -3,7 +3,7 @@
 
 use std::{fmt, str::FromStr};
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 pub use codec_vp8::vpcc::{
     VPCC_FULLBOX_VERSION_1, VpBitDepth, VpChromaSubsampling, VpCodec, VpCodecConfigurationRecord,

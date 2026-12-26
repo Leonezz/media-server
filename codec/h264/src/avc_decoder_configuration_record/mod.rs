@@ -320,7 +320,7 @@ impl TryFrom<(&Sps, &Pps)> for AvcDecoderConfigurationRecord {
 
 #[cfg(test)]
 mod tests {
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
     use wire_codec::{NodeStatus, WireCodecError, WireDecode, WireEncode, WireInspect};
 
     use super::*;
@@ -524,7 +524,7 @@ mod tests {
 
     #[test]
     fn avcc_encode_failure_preserves_caller_buffer_prefix() {
-        use tokio_util::bytes::BytesMut;
+        use bytes::BytesMut;
         use wire_codec::ByteWriter;
 
         use crate::sps_ext::AuxFormatIdcRelated;

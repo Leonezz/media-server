@@ -15,7 +15,7 @@
 //! }
 //! ```
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, InspectReport, StructSchema,
     WireDecode, WireEncode, WireInspect, WireSchema,

@@ -1,5 +1,5 @@
+use bytes::Buf;
 use num::ToPrimitive;
-use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode, WireDecodeWith,
     WireEncode, WireInspect, WireInspectWith, WireSchema,

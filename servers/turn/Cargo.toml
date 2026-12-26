@@ -21,7 +21,7 @@ futures = { workspace = true }
 
 dimpl = { workspace = true }
 stun-formats = { workspace = true }
-turn-formats = { workspace = true }
+turn-formats = { workspace = true, features = ["framed"] }
 iana-formats = { workspace = true }
 stun-server = { workspace = true }
 server-utils = { workspace = true, features = ["tcp-server", "tls-server"] }

@@ -4,7 +4,7 @@ pub mod reader;
 pub mod sequencer;
 pub mod writer;
 
-use tokio_util::bytes::{Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use wire_codec::{ByteWriter, WireDecodeWith, WireEncode, WireEncodeWith, WireSchema};
 
 use crate::{

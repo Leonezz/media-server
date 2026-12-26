@@ -1,4 +1,4 @@
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{BitHit, BitPos, BitSpan, InspectOptions, NodeStatus, SyntaxValue};
 
 use super::*;

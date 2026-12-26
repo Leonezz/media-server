@@ -4,13 +4,13 @@
 use std::{fmt, str::FromStr};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use bytes::Bytes;
 use codec_common::video::HevcVideoConfig;
 use codec_hevc::{
     nalu::HevcNaluType,
     params::{HevcPps, HevcSps, HevcVps},
     ptl::{HevcLevel, HevcProfileIdc, HevcProfileSpace, HevcTier},
 };
-use tokio_util::bytes::Bytes;
 use wire_codec::{
     DelimitedFields, StructSchema, TextCursor, TextFieldError, TextInspect, WireInspect, WireSchema,
 };

@@ -1,6 +1,6 @@
 use std::{cmp::min, collections::HashMap};
 
-use tokio_util::bytes::{Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use wire_codec::{ByteWriter, WireEncode, WireEncodeWith};
 
 use crate::{

@@ -1,4 +1,4 @@
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireDecodeWith, WireEncode,
     WireInspect, WireInspectWith, WireSchema,
@@ -269,7 +269,7 @@ mod tests {
         sdes::RtcpSourceDescriptionPacket,
         sender_report::RtcpSenderReport,
     };
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
 
     fn rr(ssrc: u32) -> RtcpPacket {
         RtcpPacket::ReceiverReport(RtcpReceiverReport::builder().ssrc(ssrc).build())

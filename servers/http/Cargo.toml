@@ -20,7 +20,7 @@ yams-diagnostics = { workspace = true, features = ["macros"] }
 stream-types = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 num = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true, features = ["util"] }

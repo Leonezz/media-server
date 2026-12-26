@@ -10,7 +10,7 @@
 
 use std::{fmt, num::NonZeroU8, time::Duration};
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
     WireEncode, WireInspect, WireSchema,

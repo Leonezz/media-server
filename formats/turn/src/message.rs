@@ -3,14 +3,15 @@
 
 use std::fmt;
 
+use bytes::{Buf, Bytes, BytesMut};
 use stun_formats::attributes::padded_len;
-use tokio_util::{
-    bytes::{Buf, Bytes, BytesMut},
-    codec::{Decoder, Encoder},
-};
+#[cfg(feature = "framed")]
+use tokio_util::codec::{Decoder, Encoder};
+#[cfg(any(test, feature = "framed"))]
+use wire_codec::FramedWireCodec;
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, FramedWireCodec, StructSchema, WireDecode, WireEncode,
-    WireFrame, WireInspect, WireSchema,
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireFrame,
+    WireInspect, WireSchema,
 };
 
 use crate::{
@@ -149,10 +150,8 @@ impl WireFrame for Message {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MessageFramed;
 
-impl Encoder<Message> for MessageFramed {
-    type Error = TurnMessageError;
-
-    fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<(), Self::Error> {
+impl MessageFramed {
+    pub fn encode_frame(&self, item: &Message, dst: &mut BytesMut) -> TurnMessageResult<()> {
         let is_channel_data = matches!(item, Message::ChannelData(_));
         let hint = item.encoded_size_hint();
         if hint > 0 {
@@ -164,7 +163,7 @@ impl Encoder<Message> for MessageFramed {
         }
         let mut writer = ByteWriter::new(dst);
         let start = writer.len();
-        WireEncode::encode(&item, &mut writer)?;
+        WireEncode::encode(item, &mut writer)?;
         if is_channel_data {
             writer.pad_since(start, 4);
         }
@@ -172,6 +171,15 @@ impl Encoder<Message> for MessageFramed {
     }
 }
 
+#[cfg(feature = "framed")]
+impl Encoder<Message> for MessageFramed {
+    type Error = TurnMessageError;
+    fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        self.encode_frame(&item, dst)
+    }
+}
+
+#[cfg(feature = "framed")]
 impl Decoder for MessageFramed {
     type Error = TurnMessageError;
     type Item = Message;
@@ -211,24 +219,24 @@ mod tests {
         assert_eq!(Message::decode(&udp_stun).unwrap(), stun_msg);
 
         // 2. TCP stream framing with multiplexed STUN + odd ChannelData + STUN fed 1 byte at a time
-        let mut encoder = MessageFramed;
+        let encoder = MessageFramed;
         let mut tcp_wire = BytesMut::new();
-        encoder.encode(stun_msg.clone(), &mut tcp_wire).unwrap();
+        encoder.encode_frame(&stun_msg, &mut tcp_wire).unwrap();
         let after_first = tcp_wire.len();
-        encoder.encode(cd_odd.clone(), &mut tcp_wire).unwrap();
+        encoder.encode_frame(&cd_odd, &mut tcp_wire).unwrap();
         assert_eq!(
             tcp_wire.len() - after_first,
             12,
             "TCP ChannelData must be 4-byte padded"
         );
-        encoder.encode(stun_msg.clone(), &mut tcp_wire).unwrap();
+        encoder.encode_frame(&stun_msg, &mut tcp_wire).unwrap();
 
-        let mut decoder = MessageFramed;
+        let decoder = FramedWireCodec::<Message>::new();
         let mut recv_buf = BytesMut::new();
         let mut decoded = Vec::new();
         for &byte in tcp_wire.iter() {
             recv_buf.extend_from_slice(&[byte]);
-            while let Some(frame) = decoder.decode(&mut recv_buf).unwrap() {
+            while let Some(frame) = decoder.decode_frame(&mut recv_buf).unwrap() {
                 decoded.push(frame);
             }
         }

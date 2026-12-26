@@ -17,9 +17,8 @@ bytes = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio-util = { workspace = true, features = ["codec"] }
 
 codec-av1 = { workspace = true }
 codec-hevc = { workspace = true }
 codec-vp9 = { workspace = true }
-wire-codec = { workspace = true, features = ["framed"] }
+wire-codec = { workspace = true }

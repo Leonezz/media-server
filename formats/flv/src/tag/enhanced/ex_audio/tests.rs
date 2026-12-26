@@ -1,4 +1,4 @@
-use tokio_util::bytes::{Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use wire_codec::{
     BitHit, BitPos, ByteReader, ByteWriter, FieldRole, NodeStatus, SyntaxTree, SyntaxValue,
     WireCodecError, WireDecode, WireEncode, WireInspect,

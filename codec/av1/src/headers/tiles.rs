@@ -3,7 +3,7 @@
 
 use std::fmt::Display;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     ArithmeticTrace, BitCursor, ByteCursor, FieldSpec, ScopeSpec, SyntaxValue, WireSchema,
 };

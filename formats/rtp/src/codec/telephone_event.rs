@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, TextCursor, TextFieldError,
     TextInspect, WireDecode, WireEncode, WireInspect, WireSchema,

@@ -1,8 +1,9 @@
+#[cfg(feature = "framed")]
 pub mod framed;
 pub mod packetizer;
 pub mod sequencer;
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
     WireSchema,
@@ -124,7 +125,7 @@ impl WireEncode for RtpTrivialPacket {
 mod tests {
     use super::*;
     use crate::header::{PayloadType, RtpHeaderBuilder, RtpHeaderExtension};
-    use tokio_util::bytes::BytesMut;
+    use bytes::BytesMut;
 
     #[test]
     fn header_bounds_are_enforced_before_encoding() {

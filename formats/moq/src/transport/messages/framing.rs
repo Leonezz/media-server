@@ -1,5 +1,5 @@
 //! Shared type, length and bounded payload handling for both MOQT stream families.
-use tokio_util::bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{ByteCursor, ByteReader, ByteWriter, FieldSpec, WireCodecError};
 
 use crate::{

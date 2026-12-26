@@ -4,10 +4,7 @@ pub mod tag;
 
 #[cfg(test)]
 mod tests {
-    use tokio_util::{
-        bytes::{Bytes, BytesMut},
-        codec::{Decoder, Encoder},
-    };
+    use bytes::{Bytes, BytesMut};
     use wire_codec::{ByteWriter, WireDecode, WireEncode, WireInspect};
 
     use crate::{
@@ -16,7 +13,6 @@ mod tests {
             FLVTag,
             flv_tag_body::{FLVTagBody, FLVTagBodyWithFilter},
             flv_tag_header::{FLVTagHeader, FLVTagType},
-            framed::FLVTagFramed,
             video_tag_header::{
                 AVCPacketType, CodecID, FrameTypeFLV, LegacyVideoTagHeader, VideoTagHeader,
             },
@@ -451,9 +447,9 @@ mod tests {
         };
 
         let mut wire = BytesMut::new();
-        let mut framed = FLVTagFramed;
-        framed.encode(script_tag, &mut wire).unwrap();
-        framed.encode(video_tag, &mut wire).unwrap();
+        let framed = wire_codec::FramedWireCodec::<FLVTag>::new();
+        framed.encode_frame(&script_tag, &mut wire).unwrap();
+        framed.encode_frame(&video_tag, &mut wire).unwrap();
 
         // Verify zero-copy pointer identity on direct `decode_from_bytes`
         let video_wire = Bytes::copy_from_slice(&wire[encoded_script.len()..]);
@@ -472,7 +468,7 @@ mod tests {
         let mut out = Vec::new();
         for b in wire.iter().copied() {
             ByteWriter::new(&mut rx).write_u8(b);
-            if let Some(tag) = framed.decode(&mut rx).unwrap() {
+            if let Some(tag) = framed.decode_frame(&mut rx).unwrap() {
                 out.push(tag);
             }
         }

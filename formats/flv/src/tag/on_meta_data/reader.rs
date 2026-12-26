@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{ByteReader, WireDecodeWith};
 
 use crate::errors::FLVError;

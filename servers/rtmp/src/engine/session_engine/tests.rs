@@ -792,7 +792,7 @@ fn fc_unpublish(target: Option<&str>) -> RtmpC2SCommands {
         transaction_id: 6.0,
         command_object: None,
         optional_arguments: target.map(|name| {
-            tokio_util::either::Either::Left(amf_formats::string(
+            either::Either::Left(amf_formats::string(
                 name.to_owned(),
                 amf_formats::Version::Amf0,
             ))
