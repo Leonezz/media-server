@@ -18,7 +18,7 @@ otlp = ["observability/otlp", "http-server/otlp"]
 [dependencies]
 yams-diagnostics = { workspace = true, features = ["macros"] }
 tokio = { workspace = true, features = ["net", "rt", "signal", "sync", "time", "macros"] }
-tokio-util = { workspace = true, features = ["codec", "rt"] }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
@@ -107,7 +107,7 @@ stun_client_core = { workspace = true }
 stun-formats = { workspace = true }
 stun-server = { workspace = true }
 tempfile = { workspace = true }
-tokio-util = { workspace = true, features = ["codec", "rt"] }
+tokio-util = { workspace = true, features = ["codec"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }
 turn-client = { workspace = true }
 turn-formats = { workspace = true }
