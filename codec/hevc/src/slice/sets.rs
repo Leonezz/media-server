@@ -147,13 +147,17 @@ impl HevcParameterSets {
         Some(&self.sps.as_ref()?[usize::from(id.get())].as_ref()?.parsed)
     }
 
-    fn selected_vps(&self, sps: &SliceSps) -> Option<&StoredSet<HevcVps>> {
-        self.vps.as_ref()?[usize::from(sps.sps.vps_id.get())].as_ref()
+    fn selected_vps(&self, id: crate::params::HevcVpsId) -> Option<&StoredSet<HevcVps>> {
+        self.vps.as_ref()?[usize::from(id.get())].as_ref()
+    }
+
+    pub(crate) fn video(&self, id: crate::params::HevcVpsId) -> Option<&HevcVps> {
+        self.selected_vps(id).map(|v| v.parsed.as_ref())
     }
 
     pub(super) fn base_layer(&self, sps: &SliceSps, pps: &SlicePps) -> BaseLayer {
         BaseLayer::resolve(
-            self.selected_vps(sps).map(|v| v.parsed.as_ref()),
+            self.video(sps.sps.vps_id),
             sps.sps_multilayer_extension_flag || pps.pps_multilayer_extension_flag,
         )
     }
@@ -166,7 +170,7 @@ impl HevcParameterSets {
         Some(DecoderParameterSets {
             base_layer,
             single_layer_configuration: base_layer == BaseLayer::SingleLayer && !self.mixed_record,
-            vps: self.selected_vps(&sps.parsed).map(|v| &v.nalu),
+            vps: self.selected_vps(sequence.vps_id).map(|v| &v.nalu),
             sps: &sps.nalu,
             pps: &pps.nalu,
             sequence,

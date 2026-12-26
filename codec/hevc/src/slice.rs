@@ -63,6 +63,7 @@ pub enum SliceType {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SliceSegment {
     pub base_layer: BaseLayer,
+    pub(crate) layers: Option<crate::timing::Layers>,
     pub nal_type: HevcNaluType,
     pub temporal_id: u8,
     pub pps_id: u8,
@@ -519,6 +520,7 @@ fn decode_header<C: BitCursor>(
         }
         Ok(Some(SliceSegment {
             base_layer,
+            layers: sets.video(sps.sps.vps_id).map(Into::into),
             nal_type: ty,
             temporal_id,
             pps_id: id.get(),

@@ -19,8 +19,8 @@ pub use builder::SessionBuilder;
 pub use syntax::{HttpPartKind, targets, units};
 pub use video::{
     AvcUnit, DemuxedVideo, VideoInput, VideoRecord, Vp9Restart, av1_signal, avc_units, h26x_signal,
-    hevc_unit_bytes, indexed_prores_header, indexed_video_color, prores_framing, prores_signal,
-    supports_avc_preview_format, vp9_signal,
+    hevc_unit_backing, hevc_unit_bytes, indexed_prores_header, indexed_video_color, prores_framing,
+    prores_signal, supports_avc_preview_format, vp9_signal,
 };
 pub mod demo;
 pub use detect::detect_format;

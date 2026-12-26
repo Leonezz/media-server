@@ -64,7 +64,12 @@ pub(crate) fn is_parameter_unit(kind: &SubUnitKind) -> bool {
 
 /// One entry per change, shared by recording, packet and HTTP inspection.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ParameterTimeline(imbl::OrdMap<(FrameId, usize), VideoParameters>);
+pub(crate) struct ParameterTimeline {
+    changes: imbl::OrdMap<(FrameId, usize), VideoParameters>,
+    // Most readers use the physical offset. Preserve only exceptions, so
+    // a later seek never needs to reassemble a packet to select parameters.
+    positions: imbl::HashMap<crate::SubUnitId, usize>,
+}
 
 impl ParameterTimeline {
     #[cfg(test)]
@@ -72,10 +77,19 @@ impl ParameterTimeline {
         self.at_frame(FrameId(0), start)
     }
 
+    pub(super) fn at_unit(&self, unit: &SubUnit) -> &VideoParameters {
+        let start = self
+            .positions
+            .get(&unit.id)
+            .copied()
+            .unwrap_or(unit.byte_range.start);
+        self.at_frame(unit.frame_id, start)
+    }
+
     // Byte position alone cannot order a file with mdat before moov, or
     // two changes that select the same sample description again.
     pub(crate) fn at_frame(&self, frame: FrameId, start: usize) -> &VideoParameters {
-        self.0
+        self.changes
             .get_prev(&(frame, start))
             .map_or(&VideoParameters::Missing, |(_, params)| params)
     }
@@ -96,7 +110,7 @@ impl ParameterTimeline {
             _ => false,
         };
         if !unchanged {
-            self.0.insert((frame, offset), next.clone());
+            self.changes.insert((frame, offset), next.clone());
         }
     }
 
@@ -123,22 +137,39 @@ impl ParameterTimeline {
             if !is_avc && !is_hevc {
                 continue;
             }
-            let bytes = unit.backing.source_bytes(record.source).map_err(|error| {
-                ReferenceError::at(
-                    frame,
-                    "references.read",
-                    unit.unit,
-                    "Parameter set unavailable",
-                    error,
-                )
-            })?;
+            if let Some(id) = unit.unit
+                && let Some(indexed) = record.units.get(id.0 as usize)
+                && indexed.byte_range.start != unit.before
+            {
+                trial.positions.insert(id, unit.before);
+            }
+            let read = |n| {
+                unit.backing
+                    .source_prefix(record.source, n)
+                    .map_err(|error| {
+                        ReferenceError::at(
+                            frame,
+                            "references.read",
+                            unit.unit,
+                            "Parameter set unavailable",
+                            error,
+                        )
+                    })
+            };
+            // A parameter-set classifier only needs the NAL type. In
+            // particular, do not gather a large SEI before its layer is known.
+            let header = read(1)?;
+            let Some(&first) = header.first() else {
+                continue;
+            };
             if is_avc {
                 if !matches!(
-                    bytes.first().map(|&b| NALUType::from_header_byte(b)),
-                    Some(NALUType::SPS | NALUType::PPS)
+                    NALUType::from_header_byte(first),
+                    NALUType::SPS | NALUType::PPS
                 ) {
                     continue;
                 }
+                let bytes = read(usize::MAX)?;
                 let mut sets = trial.at_frame(frame.id, unit.before).avc().clone();
                 if codec_h264::nalu::NalUnit::decode_exact(bytes)
                     .and_then(|nal| sets.try_observe(&nal))
@@ -155,12 +186,10 @@ impl ParameterTimeline {
                     trial.record_frame(frame.id, unit.after, &VideoParameters::Avc(Arc::new(sets)));
                 }
             } else {
-                if !bytes
-                    .first()
-                    .is_some_and(|&b| HevcNaluType::from_header_byte(b).is_parameter_set())
-                {
+                if !HevcNaluType::from_header_byte(first).is_parameter_set() {
                     continue;
                 }
+                let bytes = read(usize::MAX)?;
                 let mut sets = trial.at_frame(frame.id, unit.before).hevc().clone();
                 if sets.observe_bytes(bytes) {
                     trial.record_frame(
@@ -251,19 +280,28 @@ impl ParameterTimeline {
 }
 
 pub(crate) trait ParameterQuery {
-    fn video_parameters(&self, frame: Option<FrameId>, start: usize) -> &VideoParameters;
+    fn parameter_timeline(&self, frame: FrameId) -> Option<&ParameterTimeline>;
+    fn unit_parameters(&self, unit: &SubUnit) -> &VideoParameters {
+        self.parameter_timeline(unit.frame_id)
+            .map_or(&VideoParameters::Missing, |timeline| timeline.at_unit(unit))
+    }
+    fn video_parameters(&self, frame: Option<FrameId>, start: usize) -> &VideoParameters {
+        let Some(id) = frame else {
+            return &VideoParameters::Missing;
+        };
+        self.parameter_timeline(id)
+            .map_or(&VideoParameters::Missing, |timeline| {
+                timeline.at_frame(id, start)
+            })
+    }
 }
 
 impl ParameterQuery for AnalysisSession {
-    fn video_parameters(&self, frame: Option<FrameId>, start: usize) -> &VideoParameters {
-        let Some(frame) = frame.and_then(|id| self.frame(id)) else {
-            return &VideoParameters::Missing;
-        };
-        self.builtin()
-            .and_then(|s| s.video(frame.codec.id()?)?.parameters(frame.track_id))
-            .map_or(&VideoParameters::Missing, |changes| {
-                changes.at_frame(frame.id, start)
-            })
+    fn parameter_timeline(&self, id: FrameId) -> Option<&ParameterTimeline> {
+        let frame = self.frame(id)?;
+        self.builtin()?
+            .video(frame.codec.id()?)?
+            .parameters(frame.track_id)
     }
 }
 
@@ -361,7 +399,7 @@ mod tests {
         timeline.record(11, &update);
         timeline.record(11, &initial);
         timeline.record(11, &update);
-        assert_eq!(timeline.0.len(), 2);
+        assert_eq!(timeline.changes.len(), 2);
         timeline.record(8, &VideoParameters::Missing);
         timeline.record(10, &initial);
         assert!(matches!(timeline.at(9), VideoParameters::Missing));

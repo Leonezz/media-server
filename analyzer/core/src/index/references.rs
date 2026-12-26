@@ -147,6 +147,16 @@ impl PictureReferences {
         self.slots().filter(|slot| slot.is_none()).count()
     }
 
+    /// Output suppression belongs to the coded picture, independent of
+    /// container visibility or the association of complementary fields.
+    pub fn output_suppressed(&self) -> bool {
+        self.skipped_rasl()
+            || matches!(
+                self.details,
+                PictureDetails::ReferenceSet { output: false, .. }
+            )
+    }
+
     /// Leading pictures skipped when decoding from a random access point can
     /// refer outside the capture. Their lists remain available for inspection.
     pub fn skipped_rasl(&self) -> bool {

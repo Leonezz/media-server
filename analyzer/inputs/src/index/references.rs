@@ -32,23 +32,60 @@ struct PictureInput<'a> {
     projected: Option<&'a [crate::SourceUnit]>,
 }
 
-impl PictureInput<'_> {
-    fn projection(&self, unit: &SubUnit) -> Option<&crate::SourceUnit> {
-        self.projected?
-            .iter()
-            .find(|entry| entry.unit == Some(unit.id))
+#[derive(Clone, Copy)]
+struct PictureUnit<'a> {
+    unit: &'a SubUnit,
+    projected: Option<&'a crate::SourceUnit>,
+}
+impl PictureUnit<'_> {
+    fn prefix(
+        self,
+        source: &ByteSource,
+        limit: usize,
+    ) -> crate::AnalyzerResult<tokio_util::bytes::Bytes> {
+        match self.projected {
+            Some(p) => p.backing.source_prefix(source, limit),
+            None => {
+                let range = &self.unit.byte_range;
+                source.slice_bytes(range.start..range.end.min(range.start.saturating_add(limit)))
+            }
+        }
+    }
+
+    fn hevc_header(self, source: &ByteSource) -> Option<HevcNaluHeader> {
+        let bytes = self.prefix(source, HevcNaluHeader::LEN).ok()?;
+        HevcNaluHeader::from_prefix(&bytes).ok()
     }
 }
 
-fn hevc_header(source: &ByteSource, unit: &SubUnit) -> Option<HevcNaluHeader> {
-    let range = &unit.byte_range;
-    if range.len() < HevcNaluHeader::LEN || range.end > source.len() {
-        return None;
+impl<'a> PictureInput<'a> {
+    /// Reader order is decode order. Never fill a missing projection from
+    /// the physical children, which can be noncontiguous or out of order.
+    fn ordered(
+        self,
+        continuation: Option<&'a MediaFrame>,
+    ) -> impl Iterator<Item = PictureUnit<'a>> {
+        let raw = self
+            .projected
+            .is_none()
+            .then_some(&self.frame.sub_units)
+            .into_iter()
+            .flatten()
+            .chain(continuation.into_iter().flat_map(|next| &next.sub_units))
+            .filter_map(move |id| {
+                Some(PictureUnit {
+                    unit: self.units.get(id.0 as usize)?,
+                    projected: None,
+                })
+            });
+        let projected = self.projected.into_iter().flatten().filter_map(move |p| {
+            Some(PictureUnit {
+                unit: self.units.get(p.unit?.0 as usize)?,
+                projected: Some(p),
+            })
+        });
+        raw.chain(projected)
     }
-    let bytes = source
-        .slice_bytes(range.start..range.start + HevcNaluHeader::LEN)
-        .ok()?;
-    HevcNaluHeader::from_bytes([bytes[0], bytes[1]]).ok()
 }
 
 fn marking(value: codec_h264::slice::RefMarking) -> RefMarking {
@@ -132,19 +169,20 @@ impl ReferenceIndex {
         }
         let mut slices = Vec::new();
         let mut sequence_end = false;
-        for unit in frame
-            .sub_units
-            .iter()
-            .chain(continuation.into_iter().flat_map(|next| &next.sub_units))
-            .filter_map(|id| units.get(id.0 as usize))
-        {
+        let input = PictureInput {
+            frame,
+            units,
+            source,
+            projected,
+        };
+        for entry in input.ordered(continuation) {
+            let unit = entry.unit;
             let vcl = match unit.kind {
                 crate::units::AVC_DECODER_CONFIG | crate::units::HEVC_DECODER_CONFIG => {
                     // A publisher can repeat its sequence header between pictures.
                     // The tracker checks the SPS in use at the next slice and
                     // applies IDR/IRAP semantics there, including open-GOP CRA.
-                    let config =
-                        parameters.map(|p| p.at_frame(unit.frame_id, unit.byte_range.start));
+                    let config = parameters.map(|p| p.at_unit(unit));
                     if !matches!(
                         (self.tracks.get(&track), config),
                         (Some(Tracker::Avc(..)), Some(VideoParameters::Avc(_)))
@@ -174,12 +212,7 @@ impl ReferenceIndex {
                     }
                     // Enhancement-layer slices and end markers do not advance
                     // the base-layer DPB. Leave malformed headers to the parser.
-                    let header = projected
-                        .and_then(|list| list.iter().find(|u| u.unit == Some(unit.id)))
-                        .and_then(|u| u.backing.source_bytes(source).ok())
-                        .filter(|bytes| bytes.len() >= HevcNaluHeader::LEN)
-                        .and_then(|bytes| HevcNaluHeader::from_bytes([bytes[0], bytes[1]]).ok())
-                        .or_else(|| hevc_header(source, unit));
+                    let header = entry.hevc_header(source);
                     if let Some(header) = header
                         && header.layer_id != HevcLayerId::BASE
                     {
@@ -191,7 +224,7 @@ impl ReferenceIndex {
                 _ => false,
             };
             if vcl {
-                slices.push(unit);
+                slices.push(entry);
             }
         }
         if !slices.is_empty() {
@@ -199,12 +232,6 @@ impl ReferenceIndex {
                 .tracks
                 .entry(track)
                 .or_insert_with(|| Tracker::new(&frame.codec));
-            let input = PictureInput {
-                frame,
-                source,
-                projected,
-                units,
-            };
             let result = tracker.push(input, &slices, parameters);
             if result.is_err() {
                 self.tracks.remove(&track);
@@ -288,7 +315,7 @@ impl Tracker {
     fn push(
         &mut self,
         input: PictureInput<'_>,
-        units: &[&SubUnit],
+        units: &[PictureUnit<'_>],
         parameters: Option<&ParameterTimeline>,
     ) -> Result<PictureReferences, ReferenceError> {
         let PictureInput { frame, source, .. } = input;
@@ -299,16 +326,11 @@ impl Tracker {
         // replace an earlier codec failure. A read failure ends the iterator;
         // discard any partial picture and its tracker before publishing it.
         let mut read_failure = None;
-        let data = units.iter().map_while(|unit| {
-            let projection = input.projection(unit);
-            let params = parameters.map_or(&VideoParameters::Missing, |timeline| {
-                let before = projection.map_or(unit.byte_range.start, |p| p.before);
-                timeline.at_frame(unit.frame_id, before)
-            });
-            let loaded = match projection {
-                Some(p) => p.backing.source_bytes(source),
-                None => source.slice_bytes(unit.byte_range.clone()),
-            };
+        let data = units.iter().map_while(|entry| {
+            let unit = entry.unit;
+            let params =
+                parameters.map_or(&VideoParameters::Missing, |timeline| timeline.at_unit(unit));
+            let loaded = entry.prefix(source, usize::MAX);
             match loaded {
                 Ok(bytes) => Some((unit.id, params, bytes)),
                 Err(error) => {
@@ -324,7 +346,7 @@ impl Tracker {
             }
         });
         let mut failed_slice = None;
-        let ids = units.iter().map(|unit| unit.id);
+        let ids = units.iter().map(|entry| entry.unit.id);
         match self {
             Self::Avc(tracker, previous) => {
                 use codec_h264::slice::SliceType;
@@ -454,7 +476,7 @@ impl Tracker {
                         decode_start: picture.decode_start.map(FrameId),
                         temporal_id: picture.temporal_id,
                         output: picture.output,
-                        timing: input.timing(units[0].id, picture.timing, picture.temporal_id),
+                        timing: input.timing(units[0].unit.id, picture.timing, picture.temporal_id),
                         skipped_rasl: picture.skipped_rasl,
                         rps,
                     },
@@ -530,7 +552,7 @@ impl DecoderParameters for AnalysisSession {
         ) {
             return None;
         }
-        match self.video_parameters(Some(unit.frame_id), unit.byte_range.start) {
+        match self.unit_parameters(unit) {
             VideoParameters::Avc(sets) => Some(sets),
             _ => None,
         }
@@ -546,7 +568,7 @@ impl DecoderParameters for AnalysisSession {
         ) {
             return None;
         }
-        match self.video_parameters(Some(unit.frame_id), unit.byte_range.start) {
+        match self.unit_parameters(unit) {
             VideoParameters::Hevc(sets) => Some(sets),
             _ => None,
         }
@@ -586,9 +608,17 @@ impl DecoderParameters for AnalysisSession {
         };
         self.hevc_decoder_parameters(id)
             .is_some_and(|p| p.single_layer_configuration)
+            // An enclosing fragment is not a complete hardware sample.
+            && crate::ingest::projected_units(self, frame).is_none()
             && frame.sub_units.iter().all(|&unit| {
                 self.sub_unit(unit)
-                    .and_then(|u| hevc_header(&self.source, u))
+                    .and_then(|unit| {
+                        PictureUnit {
+                            unit,
+                            projected: None,
+                        }
+                        .hevc_header(&self.source)
+                    })
                     .is_some_and(|h| h.layer_id == HevcLayerId::BASE)
             })
     }

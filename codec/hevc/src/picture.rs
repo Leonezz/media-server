@@ -309,7 +309,7 @@ impl PictureTracker {
         }
         Ok(Picture {
             video_signal: sps.vui.video_signal,
-            timing: crate::timing::TimingContext::from_sps(sps),
+            timing: crate::timing::TimingContext::from_sps(sps, first.layers),
             output,
             pps_id: first.pps_id,
             decode_start: if ty.is_rasl() {

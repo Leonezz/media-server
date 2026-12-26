@@ -12,7 +12,7 @@ use super::{
     active_parameter_sets, buffering_period, buffering_sps, pic_timing,
 };
 use crate::{
-    params::{HevcSpsId, HevcVpsId},
+    params::{HevcSpsId, HevcVps, HevcVpsId},
     slice::SliceSps,
     vui::Hrd,
 };
@@ -171,9 +171,10 @@ impl LocatedInfo {
     }
 }
 
-/// Syntax context of one picture, derived from the selected SPS only.
+/// Timing syntax from the active SPS and layer bounds from its VPS, if present.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimingContext {
+    layers: Option<Layers>,
     field_sequence: bool,
     vps_id: HevcVpsId,
     sps_id: HevcSpsId,
@@ -182,9 +183,31 @@ pub struct TimingContext {
     pic_size_in_ctbs: u64,
 }
 
-impl TimingContext {
-    pub(crate) fn from_sps(sps: &SliceSps) -> Self {
+// H.265 §7.4.3.1. MaxLayersMinus1 = Min(62, vps_max_layers_minus1).
+pub(super) const MAX_LAYERS: usize = 63;
+
+/// The VPS facts needed to interpret D.2.21 at this particular slice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Layers {
+    pub(super) internal: bool,
+    pub(super) available: bool,
+    pub(super) last: u8,
+}
+
+impl From<&HevcVps> for Layers {
+    fn from(vps: &HevcVps) -> Self {
         Self {
+            internal: vps.base_layer_internal_flag,
+            available: vps.base_layer_available_flag,
+            last: vps.max_layers_minus1.get().min((MAX_LAYERS - 1) as u8),
+        }
+    }
+}
+
+impl TimingContext {
+    pub(crate) fn from_sps(sps: &SliceSps, layers: Option<Layers>) -> Self {
+        Self {
+            layers,
             field_sequence: sps.vui.field_seq_flag,
             vps_id: sps.sps.vps_id,
             sps_id: sps.sps.sps_id,
@@ -240,8 +263,10 @@ impl TimingContext {
                     buffering_period(b, hrd, &mut units)?;
                 }
                 ACTIVE_PARAMETER_SETS => {
-                    let selected = active_parameter_sets(b)?;
-                    if selected != Some((self.vps_id.get(), self.sps_id.get())) {
+                    let (active, layers) = active_parameter_sets(b, |vps| {
+                        (vps == self.vps_id).then_some(self.layers).flatten()
+                    })?;
+                    if active.base(layers) != Some((self.vps_id, self.sps_id)) {
                         return Err(WireCodecError::InvalidData(
                             "ambiguous or inconsistent active parameter sets",
                         ));

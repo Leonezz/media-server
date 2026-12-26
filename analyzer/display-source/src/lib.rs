@@ -331,7 +331,6 @@ impl<'a> Request<'a> {
                     let picture = session.picture_references(id)?;
                     let PictureDetails::ReferenceSet {
                         decode_start,
-                        output,
                         ref timing,
                         ..
                     } = picture.details
@@ -344,8 +343,7 @@ impl<'a> Request<'a> {
                     {
                         continue;
                     }
-                    if picture.skipped_rasl()
-                        || !output
+                    if picture.output_suppressed()
                         || timing.field_sequence
                         || decode_start.is_none()
                         || !references_available(picture, start, id)

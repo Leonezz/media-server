@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use analyzer_core::{
-    ByteBacking, DisplayStructure, FieldAssociation, FieldParity, PictureSignal, PictureTiming,
-    ReferenceError, SourceScan, SubUnit, SubUnitId, SubUnitKind, TimingIndication,
+    DisplayStructure, FieldAssociation, FieldParity, PictureSignal, PictureTiming, ReferenceError,
+    SourceScan, SubUnitId, SubUnitKind, TimingIndication,
 };
 use codec_h26x::SeiError;
 use codec_hevc::{
@@ -16,7 +16,7 @@ use codec_hevc::{
 use wire_codec::DEFAULT_MAX_WIRE_FRAME_LEN;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
-use super::PictureInput;
+use super::{PictureInput, PictureUnit};
 
 #[derive(Debug, thiserror::Error)]
 enum TimingError {
@@ -109,19 +109,12 @@ fn signal(unit: SubUnitId, value: LocatedInfo) -> PictureSignal {
 impl PictureInput<'_> {
     fn prefix(
         &self,
-        unit: &SubUnit,
+        entry: PictureUnit<'_>,
         context: TimingContext,
         temporal_id: u8,
         remaining: &mut usize,
     ) -> Result<Option<LocatedInfo>, TimingError> {
-        // Charge the actual projection before gathering a chunked stream range.
-        let backing = self.projection(unit).map(|p| &p.backing);
-        let len = backing.map_or_else(|| unit.byte_range.len(), ByteBacking::byte_len);
-        *remaining = remaining.checked_sub(len).ok_or(TimingError::Limit)?;
-        let bytes = match backing {
-            Some(backing) => backing.source_bytes(self.source)?,
-            None => self.source.slice_bytes(unit.byte_range.clone())?,
-        };
+        let bytes = entry.prefix(self.source, HevcNaluHeader::LEN)?;
         let header = HevcNaluHeader::from_prefix(&bytes)?;
         if header.layer_id != HevcLayerId::BASE {
             return Ok(None);
@@ -129,6 +122,12 @@ impl PictureInput<'_> {
         if header.nal_unit_type != HevcNaluType::PrefixSeiNut {
             return Err(TimingError::WrongType);
         }
+        // Only base-layer timing messages consume the aggregate budget.
+        let len = entry
+            .projected
+            .map_or_else(|| entry.unit.byte_range.len(), |p| p.backing.byte_len());
+        *remaining = remaining.checked_sub(len).ok_or(TimingError::Limit)?;
+        let bytes = entry.prefix(self.source, len)?;
         let info = context.read_prefix(&bytes[HevcNaluHeader::LEN..], &mut || false)?;
         // H.265 §7.4.2.2, Note 9. Timing may describe an operation point
         // in a higher temporal sub-layer, but never a lower one.
@@ -149,10 +148,9 @@ impl PictureInput<'_> {
         }
         let mut remaining = DEFAULT_MAX_WIRE_FRAME_LEN;
         let mut candidate: Option<(SubUnitId, LocatedInfo)> = None;
-        for &id in self.frame.sub_units.iter().take_while(|&&id| id != first) {
-            let Some(unit) = self.units.get(id.0 as usize) else {
-                continue;
-            };
+        for entry in self.ordered(None).take_while(|e| e.unit.id != first) {
+            let unit = entry.unit;
+            let id = unit.id;
             let SubUnitKind::Tagged {
                 schema: crate::units::HEVC_NALU,
                 code,
@@ -167,7 +165,7 @@ impl PictureInput<'_> {
                 continue;
             }
             let next = self
-                .prefix(unit, context, temporal_id, &mut remaining)
+                .prefix(entry, context, temporal_id, &mut remaining)
                 .and_then(|value| {
                     if let Some(next) = value {
                         if candidate.is_some_and(|(_, old)| old.info != next.info) {
@@ -259,6 +257,171 @@ mod tests {
                 repeat_first: false
             }
         );
+    }
+
+    #[test]
+    fn hevc_projected_units_use_decode_order_and_only_charge_base_prefixes() {
+        use crate::index::{parameters::ParameterTimeline, references::ReferenceIndex};
+        use crate::{ByteBacking, ByteSource, RecordContext, SnapshotVec, SourceUnit, SubUnit};
+        use tokio_util::bytes::Bytes;
+
+        let session = Inputs::from_bytes("fields.mp4", BASE.into(), None).unwrap();
+        let mut frame = session.frame(FrameId(1)).unwrap().clone();
+        let mut source = BASE.to_vec();
+        let extra = source.len();
+        source.extend_from_slice(&[0x4e, 9]); // readable enhancement-layer header only
+        let source = ByteSource::from_bytes("projected", source.into());
+        let mut units = SnapshotVec::default();
+        let mut projected = Vec::new();
+        // The indexed offsets are physical. The active parameter snapshots
+        // are keyed in the reader's different, monotonically ordered domain.
+        let mut before = BASE.len() + 1;
+        for range in [
+            7709..7733,
+            7738..7779,
+            7784..7791,
+            extra..extra + 2,
+            48..54,
+            58..1313,
+        ] {
+            let id = SubUnitId(units.len() as u32);
+            let header =
+                HevcNaluHeader::from_prefix(&source.slice_bytes(range.clone()).unwrap()).unwrap();
+            let backing = match range.start {
+                n if n == extra => ByteBacking::StreamSlice {
+                    outer_range: range.clone(),
+                    layer_range: n..n + DEFAULT_MAX_WIRE_FRAME_LEN + 1,
+                },
+                48 => ByteBacking::Reassembled {
+                    bytes: Bytes::from_static(&BASE[48..54]),
+                    source_ranges: vec![1346..1349, 51..54],
+                },
+                _ => ByteBacking::StreamSlice {
+                    outer_range: range.clone(),
+                    layer_range: range.clone(),
+                },
+            };
+            let after = before + range.len();
+            projected.push(SourceUnit {
+                unit: Some(id),
+                packet: None,
+                target: crate::targets::HEVC_NALU,
+                backing,
+                before,
+                after,
+            });
+            units.push(SubUnit {
+                id,
+                frame_id: frame.id,
+                kind: SubUnitKind::Tagged {
+                    schema: crate::units::HEVC_NALU,
+                    code: header.nal_unit_type.as_u8(),
+                },
+                label: String::new(),
+                byte_range: range,
+                inspect_target: crate::targets::HEVC_NALU,
+            });
+            before = after;
+        }
+        frame.sub_units = units.iter().rev().map(|u| u.id).collect();
+        let run = |projection: &[SourceUnit]| {
+            let record = RecordContext {
+                format: crate::formats::MPEG_TS,
+                source: &source,
+                frame: &frame,
+                units: &units,
+                projected: Some(Ok(projection)),
+                sample: true,
+                epoch: None,
+                description: None,
+            };
+            let mut params = ParameterTimeline::default();
+            params.observe_projected(record, projection).unwrap();
+            let slice = &units[5];
+            assert!(
+                params
+                    .at_frame(frame.id, slice.byte_range.start)
+                    .hevc()
+                    .decoder_parameters(0)
+                    .is_none()
+            );
+            assert!(params.at_unit(slice).hevc().decoder_parameters(0).is_some());
+            let mut index = ReferenceIndex::default();
+            index.observe(
+                &frame,
+                None,
+                &units,
+                &source,
+                Some(projection),
+                Some(&params),
+            );
+            index.picture(frame.id).unwrap().timing().unwrap().clone()
+        };
+        let timing = run(&projected);
+        let TimingIndication::Signalled(ref signal) = timing.indication else {
+            panic!("{timing:?}")
+        };
+        assert_eq!(signal.unit, SubUnitId(4));
+        assert_eq!(signal.span.byte_range(), 4..5);
+        assert!(matches!(
+            timing.structure(),
+            Some(DisplayStructure::Field {
+                parity: FieldParity::Top,
+                ..
+            })
+        ));
+
+        // With the same oversized span on the base layer, the budget
+        // fails before reading any bytes beyond its two-byte header.
+        projected[3].backing = ByteBacking::StreamSlice {
+            outer_range: 48..54,
+            layer_range: 48..48 + DEFAULT_MAX_WIRE_FRAME_LEN + 1,
+        };
+        let TimingIndication::Failed(error) = run(&projected).indication else {
+            panic!()
+        };
+        assert!(matches!(
+            yams_diagnostics::find_source::<TimingError>(error.as_ref()),
+            Some(TimingError::Limit)
+        ));
+
+        projected[3].backing = ByteBacking::Reassembled {
+            bytes: Bytes::from_static(&[0x4e, 1, 1, 1, 0x21, 0x80]),
+            source_ranges: vec![1346..1349, 1349..1352],
+        };
+        let TimingIndication::Failed(error) = run(&projected).indication else {
+            panic!()
+        };
+        assert!(matches!(
+            yams_diagnostics::find_source::<TimingError>(error.as_ref()),
+            Some(TimingError::Conflict)
+        ));
+    }
+
+    #[test]
+    fn hevc_temporal_layer_must_cover_the_base_vcl() {
+        use crate::DecoderParameters;
+        let session = Inputs::from_bytes("fields.mp4", BASE.into(), None).unwrap();
+        let frame = &session.frames[1];
+        let id = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+        let sets = session.hevc_parameter_sets(id).unwrap();
+        let slice = sets.parse_slice(&BASE[58..1313]);
+        let picture = codec_hevc::picture::PictureTracker::default()
+            .push(frame.id.0, [slice])
+            .unwrap();
+        let input = PictureInput {
+            frame,
+            units: &session.sub_units,
+            source: &session.source,
+            projected: None,
+        };
+        let TimingIndication::Failed(error) = input.indication(id, picture.timing, 1) else {
+            panic!()
+        };
+        assert!(matches!(
+            yams_diagnostics::find_source::<TimingError>(error.as_ref()),
+            Some(TimingError::TemporalLayer)
+        ));
     }
 
     #[test]

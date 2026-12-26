@@ -8,8 +8,8 @@ mod inputs;
 mod reconstruct;
 
 use analyzer_core::{
-    AnalysisSession, ByteBacking, FrameId, InspectView, MediaFrame, PictureDetails,
-    PictureReferences, SubUnit, SubUnitKind,
+    AnalysisSession, FrameId, InspectView, MediaFrame, PictureDetails, PictureReferences, SubUnit,
+    SubUnitKind,
 };
 use analyzer_inputs::DecoderParameters;
 use analyzer_playback::{DecodePurpose, MAX_ANALYSIS_RECORDS};
@@ -80,7 +80,7 @@ fn plan(anchor: FrameId, probe: bool) -> ReplayPlan<Reconstructor> {
 impl crate::video::PictureDecoder for HevcDecoder {
     fn supports_thumbnail(&self, session: &AnalysisSession, id: FrameId) -> bool {
         session.picture_references(id).is_some_and(|p| {
-            decode_start(p).is_some() && !p.skipped_rasl() && p.missing_slot_count() == 0
+            decode_start(p).is_some() && !p.output_suppressed() && p.missing_slot_count() == 0
         }) && session
             .hevc_decoder_parameters(id)
             .is_some_and(|params| params.supports_reconstruction)
@@ -166,7 +166,6 @@ pub(super) fn inspect_unit(
             ..
         }
     ) || session.sub_unit(unit.id) != Some(unit)
-        || matches!(focus,Some(InspectFocus::Byte(b)) if b>=unit.byte_range.len())
     {
         return Err(invalid());
     }
@@ -178,10 +177,13 @@ pub(super) fn inspect_unit(
     if stop() {
         return Err(fail(VideoIssue::Cancelled));
     }
-    let range = unit.byte_range.clone();
-    let bytes = session
-        .source
-        .slice_bytes(range.clone())
+    let backing = analyzer_inputs::hevc_unit_backing(session, id, unit.id)
+        .map_err(|e| fail(VideoIssue::from(e)))?;
+    if matches!(focus,Some(InspectFocus::Byte(b)) if b>=backing.byte_len()) {
+        return Err(invalid());
+    }
+    let bytes = backing
+        .bytes(session)
         .map_err(|e| fail(VideoIssue::from(e)))?;
     let mut inspected = None;
     let mut error = None;
@@ -245,10 +247,7 @@ pub(super) fn inspect_unit(
         session,
         unit.inspect_target,
         &unit.label,
-        ByteBacking::StreamSlice {
-            outer_range: range.clone(),
-            layer_range: range,
-        },
+        backing,
         bytes,
         tree,
         error,

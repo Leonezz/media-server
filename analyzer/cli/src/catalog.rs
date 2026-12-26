@@ -133,6 +133,12 @@ fn record_status(s: &AnalysisSession, frame: &MediaFrame, operation: Operation) 
     ) {
         return Availability::NotApplicable;
     }
+    if operation == Operation::Decode
+        && s.picture_references(frame.id)
+            .is_some_and(|p| p.output_suppressed())
+    {
+        return Availability::NotApplicable;
+    }
     let frame = match s.presentation().continuation_of(frame) {
         Some(_) if operation == Operation::Decode => return Availability::NotApplicable,
         Some(owner) => match s.frame(owner) {

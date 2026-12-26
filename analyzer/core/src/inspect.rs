@@ -181,12 +181,21 @@ impl ByteBacking {
 
     /// Indexing has a byte source before the first session is published.
     pub fn source_bytes(&self, source: &crate::ByteSource) -> AnalyzerResult<Bytes> {
+        self.source_prefix(source, usize::MAX)
+    }
+
+    /// Return at most `limit` bytes in the projected domain. Reading a
+    /// fixed-size header must not gather an entire fragmented payload.
+    pub fn source_prefix(&self, source: &crate::ByteSource, limit: usize) -> AnalyzerResult<Bytes> {
         match self {
-            Self::StreamSlice { layer_range, .. } => source.slice_bytes(layer_range.clone()),
+            Self::StreamSlice { layer_range, .. } => {
+                let start = layer_range.start;
+                source.slice_bytes(start..layer_range.end.min(start.saturating_add(limit)))
+            }
             Self::Reassembled { bytes, .. }
             | Self::Decoded { bytes }
             | Self::Redacted { bytes }
-            | Self::Transport { bytes, .. } => Ok(bytes.clone()),
+            | Self::Transport { bytes, .. } => Ok(bytes.slice(..bytes.len().min(limit))),
         }
     }
 }

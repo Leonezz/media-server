@@ -165,11 +165,7 @@ impl NalVideo {
         };
         let Some(active) = references::selected_hevc(picture, |id| {
             let first = record.units.get(id.0 as usize)?;
-            Some(
-                self.parameters(frame.track_id)?
-                    .at_frame(first.frame_id, first.byte_range.start)
-                    .hevc(),
-            )
+            Some(self.parameters(frame.track_id)?.at_unit(first).hevc())
         }) else {
             return;
         };
@@ -234,12 +230,7 @@ impl VideoAnalyzer for NalVideo {
         // active reference to an earlier picture rules out a cold restart.
         let id = record.frame.id;
         if let Some(picture) = self.lists.references.picture(id) {
-            if picture.skipped_rasl()
-                || matches!(
-                    picture.details,
-                    crate::PictureDetails::ReferenceSet { output: false, .. }
-                )
-            {
+            if picture.output_suppressed() {
                 graph.no_display(id);
             }
             if graph.restart(id) == Restart::Candidate
