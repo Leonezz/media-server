@@ -233,11 +233,12 @@ fn spectrum_and_channel_plots_share_the_native_sample_clock() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
-fn aac_ld_wav_uses_the_audible_pts_interval_and_keeps_raw_sample_coordinates() {
+fn aac_low_delay_wav_uses_the_audible_pts_interval_and_keeps_raw_sample_coordinates() {
     let dir = tempfile::tempdir().unwrap();
-    for (file, n, start, end, left, right) in [
+    for (file, n, priming, start, end, left, right) in [
         (
             "aac-ld.mp4",
+            512,
             512,
             "10666us",
             "510666us",
@@ -247,10 +248,29 @@ fn aac_ld_wav_uses_the_audible_pts_interval_and_keeps_raw_sample_coordinates() {
         (
             "aac-ld-480.mp4",
             480,
+            480,
             "10000us",
             "510000us",
             0.239372,
             -0.0926147,
+        ),
+        (
+            "aac-eld-512.mp4",
+            512,
+            289,
+            "6020us",
+            "506020us",
+            0.2141915,
+            -0.0912065,
+        ),
+        (
+            "aac-eld-480.mp4",
+            480,
+            273,
+            "5687us",
+            "505687us",
+            0.200169,
+            -0.0760491,
         ),
     ] {
         let input = format!("../decode/tests/{file}");
@@ -280,11 +300,11 @@ fn aac_ld_wav_uses_the_audible_pts_interval_and_keeps_raw_sample_coordinates() {
                 "sample",
                 &input,
                 "--record",
-                &(2 + 13177 / n).to_string(),
+                &(1 + (priming + 13177) / n).to_string(),
                 "--channel",
                 &channel.to_string(),
                 "--sample",
-                &(13177 % n).to_string(),
+                &((priming + 13177) % n).to_string(),
             ]);
             assert_eq!(sample["data"]["samples_per_channel"], n);
             assert_eq!(sample["data"]["value"].as_f64().unwrap() as f32, value);

@@ -320,7 +320,7 @@ fn payloads(
                     }
                 }
                 DynamicRange => b.scope(f.dynamic_range_info, |b| dynamic_range(b, input))?,
-                Sbr | SbrCrc if !input.config.is_low_delay() => {
+                Sbr | SbrCrc if input.config.low_delay().is_none() => {
                     let Some((channel, pair)) = preceding.filter(|_| index == 0) else {
                         return Err(input.invalid(b, field, start, kind as u8));
                     };
@@ -336,7 +336,7 @@ fn payloads(
                         return Err(input.invalid(b, field, start, kind as u8));
                     }
                 }
-                _ if input.config.is_low_delay() && kind != Fill => {
+                _ if input.config.low_delay().is_some() && kind != Fill => {
                     return Err(b.field_error(
                         field,
                         DecodeError::Unsupported {

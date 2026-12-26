@@ -1,5 +1,6 @@
 //! Leading syntax of an externally delimited AAC raw_data_block().
 //! ISO/IEC 13818-7 §8.2.1. Remaining elements require entropy decoding.
+pub mod low_delay;
 mod routing;
 
 use routing::Routing;
@@ -38,7 +39,14 @@ enum CoreProfile {
         output_rate: Option<u32>,
         ps: Option<bool>,
     },
+    LowDelay(LowDelayProfile),
+}
+
+/// Low-delay streams have ordered elements and distinct syntax and synthesis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LowDelayProfile {
     Ld,
+    Eld,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -53,6 +61,8 @@ pub enum AacCoreConfigError {
     CoreCoder,
     #[error("unsupported AAC error protection or resilience tools")]
     ErrorProtection,
+    #[error("unsupported AAC-ELD extension or low-delay SBR")]
+    EldExtension,
 }
 
 impl Diagnostic for AacCoreConfigError {
@@ -64,41 +74,9 @@ impl Diagnostic for AacCoreConfigError {
             Self::SampleRate => reason!("aac.lc_sample_rate"),
             Self::CoreCoder => reason!("aac.lc_core_coder"),
             Self::ErrorProtection => reason!("aac.error_protection"),
+            Self::EldExtension => reason!("aac.eld_extension"),
         })
     }
-}
-
-/// Check framing before interpreting any packet bits. An unsupported clock
-/// does not by itself change element syntax, but protection and dependent
-/// streams may change which bits belong to the first element.
-fn low_delay_layout(asc: &AudioSpecificConfig) -> Result<u8, AacCoreConfigError> {
-    let SpecificConfig::Ga(ga) = &asc.specific_config else {
-        return Err(AacCoreConfigError::Profile);
-    };
-    if asc.audio_object_type != AudioObjectType::ERAACLD {
-        return Err(AacCoreConfigError::Profile);
-    }
-    if ga.depends_on_core_coder {
-        return Err(AacCoreConfigError::CoreCoder);
-    }
-    if asc.ep_config.as_ref().map(|e| e.ep_config) != Some(0)
-        || ga.extension.as_ref().is_some_and(|ext| {
-            ext.aac_section_data_resilience_flag == Some(true)
-                || ext.aac_scalefactor_data_resilience_flag == Some(true)
-                || ext.aac_spectral_data_resilience_flag == Some(true)
-                || ext.extension_flag3
-        })
-    {
-        return Err(AacCoreConfigError::ErrorProtection);
-    }
-    if asc.sbr_frequency().is_some() || asc.signals_ps() == Some(true) {
-        return Err(AacCoreConfigError::Profile);
-    }
-    let layout = asc.channel_configuration;
-    if !matches!(layout, 1..=7 | 11 | 12) {
-        return Err(AacCoreConfigError::Channels(layout));
-    }
-    Ok(layout)
 }
 
 impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
@@ -106,7 +84,7 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
 
     fn try_from(asc: &AudioSpecificConfig) -> Result<Self, Self::Error> {
         if asc.audio_object_type != AudioObjectType::AACLC {
-            let layout = low_delay_layout(asc)?;
+            let (profile, layout) = low_delay::layout(asc)?;
             let sample_rate = asc
                 .core_sample_rate()
                 .filter(|hz| matches!(hz, 48000 | 44100 | 32000 | 24000 | 22050))
@@ -119,7 +97,7 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
                     .output_samples_per_frame()
                     .ok_or(AacCoreConfigError::SampleRate)?
                     as usize,
-                profile: CoreProfile::Ld,
+                profile: CoreProfile::LowDelay(profile),
             });
         }
         let SpecificConfig::Ga(ga) = &asc.specific_config else {
@@ -172,8 +150,20 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
 }
 
 impl AacCoreConfig {
-    pub const fn is_low_delay(self) -> bool {
-        matches!(self.profile, CoreProfile::Ld)
+    pub const fn low_delay(self) -> Option<LowDelayProfile> {
+        match self.profile {
+            CoreProfile::LowDelay(profile) => Some(profile),
+            CoreProfile::Lc { .. } => None,
+        }
+    }
+
+    /// History required to reproduce the core at a random access boundary.
+    /// LC and LD first restore the prior window shape, then its overlap.
+    pub const fn core_preroll(self) -> usize {
+        match self.low_delay() {
+            Some(LowDelayProfile::Eld) => 3,
+            _ => 2,
+        }
     }
 
     #[cfg(feature = "decode")]
@@ -207,7 +197,7 @@ impl AacCoreConfig {
     }
 
     #[cfg(feature = "decode")]
-    pub(crate) fn channel(&self, index: usize, id: ElementKind, tag: u8) -> Option<u8> {
+    pub(crate) fn channel(&self, index: usize, id: ElementKind, tag: Option<u8>) -> Option<u8> {
         self.routing.channel(index, id, tag)
     }
 
@@ -378,90 +368,28 @@ impl WireDecode for RawDataBlockUnit {
     }
 }
 
-/// The first ER AAC-LD element comes from channelConfiguration, not a
-/// three-bit element ID. Only a leading pair carries common_window.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LdFirstElement {
-    Single,
-    Pair,
+/// Two-bit ms_mask_present in a shared ICS header, ISO/IEC 14496-3:2019 §4.5.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, wire_codec::InspectLabel)]
+#[inspect(table = "aac.ms_mask_present", spec = media_standards::ISO_14496_3_2019, clause = "4.5.2")]
+#[repr(u8)]
+pub enum MsMask {
+    #[inspect(value = 0)]
+    None = 0,
+    #[inspect(value = 1)]
+    PerBand = 1,
+    #[inspect(value = 2)]
+    All = 2,
 }
 
-impl LdFirstElement {
-    pub fn from_config(asc: &AudioSpecificConfig) -> Option<Self> {
-        match Routing::first_kind(low_delay_layout(asc).ok()?)? {
-            ElementKind::Single => Some(Self::Single),
-            ElementKind::Pair => Some(Self::Pair),
-            _ => None,
+impl TryFrom<u8> for MsMask {
+    type Error = AACCodecError;
+    fn try_from(value: u8) -> AACCodecResult<Self> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::PerBand),
+            2 => Ok(Self::All),
+            _ => Err(AACCodecError::InvalidSyntax("reserved ms_mask_present")),
         }
-    }
-}
-
-/// Leading syntax before entropy decoding an ER AAC-LD element.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, WireSchema)]
-#[wire(spec = media_standards::ISO_14496_3_2019, syntax = "4.4.2", semantics = "4.5.2")]
-#[wire_scope(
-    first_element,
-    local,
-    doc = "First octet of the configured channel element."
-)]
-pub struct LdBlockPrefix {
-    /// Four-bit channel element tag.
-    pub element_instance_tag: u8,
-    /// Whether the two channels share their window information.
-    pub common_window: Option<bool>,
-    /// Leading bits of the channel stream or shared window, up to the next octet.
-    #[wire(local, binary)]
-    pub element_data_prefix: u8,
-    /// Remaining entropy-coded channel syntax. Expand the element scope
-    /// with the decoder for individual fields.
-    #[wire(local, unit = "bytes")]
-    pub coded_data: usize,
-}
-
-impl wire_codec::WireInspectWith<LdFirstElement> for LdBlockPrefix {
-    type Error = AACCodecError;
-    const SCHEMA: &'static StructSchema = &RawDataBlockUnit::SCHEMA;
-
-    fn decode_wire_with<C: ByteCursor>(c: &mut C, first: LdFirstElement) -> AACCodecResult<Self> {
-        let f = &Self::F;
-        c.scope(RawDataBlockUnit::F.elements, |c| {
-            let mut prefix = c.msb_fields::<1, _, _, _, _>(f.first_element, |b| {
-                let element_instance_tag = b.u8_bits(f.element_instance_tag, 4)?;
-                let common_window = match first {
-                    LdFirstElement::Pair => Some(b.bit(f.common_window)?),
-                    LdFirstElement::Single => None,
-                };
-                let element_data_prefix = b.u8_bits(
-                    f.element_data_prefix,
-                    if common_window.is_some() { 3 } else { 4 },
-                )?;
-                Ok::<_, AACCodecError>(Self {
-                    element_instance_tag,
-                    common_window,
-                    element_data_prefix,
-                    coded_data: 0,
-                })
-            })?;
-            prefix.coded_data = c.remaining();
-            if prefix.coded_data != 0 {
-                if C::TRACING {
-                    c.remaining_bytes(f.coded_data);
-                } else {
-                    c.advance(f.coded_data, prefix.coded_data)?;
-                }
-            }
-            Ok(prefix)
-        })
-    }
-}
-
-impl wire_codec::WireDecodeWith<LdFirstElement> for LdBlockPrefix {
-    type Error = AACCodecError;
-    fn decode_with<B: Buf + Clone>(
-        c: &mut ByteReader<B>,
-        first: LdFirstElement,
-    ) -> AACCodecResult<Self> {
-        <Self as wire_codec::WireInspectWith<_>>::decode_wire_with(c, first)
     }
 }
 

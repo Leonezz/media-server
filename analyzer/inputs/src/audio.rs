@@ -10,7 +10,7 @@ use analyzer_core::{
 use codec_aac::{
     adts::AdtsFrame,
     mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
-    raw_data_block::{LdBlockPrefix, LdFirstElement, RawDataBlockPrefix, RawDataBlockUnit},
+    raw_data_block::{RawDataBlockPrefix, RawDataBlockUnit, low_delay},
 };
 use codec_ac3::{Ac3Config, Ac3Frame};
 use codec_common::audio::{AudioCodecCommon, AudioConfig};
@@ -169,11 +169,16 @@ const RAW_DATA_BLOCK: Syntax = Syntax {
     label: "AAC raw data block",
     badge: "AAC",
     configuration: false,
-    watches: &["id_syn_ele", "element_instance_tag"],
+    watches: &[
+        "id_syn_ele",
+        "element_instance_tag",
+        "global_gain",
+        "max_sfb",
+    ],
     contextual: Some(|_, node| RawDataBlockUnit::is_contextual(node)),
     trace: |bytes, layout| match layout {
         PacketLayout::AacLd(first) => {
-            let report = LdBlockPrefix::inspect_bytes_with(bytes, first);
+            let report = low_delay::BlockPrefix::inspect_bytes_with(bytes, first);
             (report.tree, report.parsed.err().map(|e| e.to_string()))
         }
         _ => trace::<RawDataBlockUnit>(bytes, layout),
@@ -340,7 +345,7 @@ pub(crate) enum PacketLayout {
         streams: NonZeroU8,
         channels: u16,
     },
-    AacLd(LdFirstElement),
+    AacLd(low_delay::FirstElement),
 }
 
 impl PacketLayout {
@@ -355,7 +360,7 @@ impl PacketLayout {
         if RawDataBlockPrefix::matches_config(asc) {
             Some(Self::Single)
         } else {
-            LdFirstElement::from_config(asc).map(Self::AacLd)
+            low_delay::FirstElement::from_config(asc).map(Self::AacLd)
         }
     }
 

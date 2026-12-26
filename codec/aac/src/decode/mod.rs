@@ -25,7 +25,7 @@ use yams_diagnostics::{Diagnostic, Reason, reason};
 
 use crate::{
     mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
-    raw_data_block::{AacCoreConfig, AacCoreConfigError},
+    raw_data_block::{AacCoreConfig, AacCoreConfigError, LowDelayProfile},
 };
 pub use adts::AdtsBlock;
 use filterbank::Overlap;
@@ -118,6 +118,8 @@ pub enum WindowShape {
     Sine,
     KaiserBessel,
     LowOverlap,
+    /// Fixed asymmetric low-delay window, inferred from the ELD profile.
+    Eld,
 }
 
 /// Stereo reconstruction actually applied to a band. The transmitted
@@ -167,13 +169,14 @@ pub struct ChannelEvidence {
     /// Output index after rearranging elements into interleaved speaker order.
     pub channel: u8,
     pub element: &'static str,
-    pub tag: u8,
-    /// Identifier and tag, including shared window and stereo control if present.
+    /// The element instance tag is absent in the ordered ELD syntax.
+    pub tag: Option<u8>,
+    /// Coded identifier, tag and shared window control. Empty for an ELD SCE.
     pub header_bits: Range<usize>,
     /// The individual_channel_stream, excluding the shared header.
     pub bits: Range<usize>,
     pub common_window: bool,
-    pub ms_mask_present: u8,
+    pub ms_mask_present: crate::raw_data_block::MsMask,
     pub global_gain: u8,
     pub window_sequence: WindowSequence,
     pub window_shape: WindowShape,
@@ -189,9 +192,9 @@ pub struct ChannelEvidence {
     pub spectrum: Vec<f32>,
     /// Unwindowed time samples, concatenating the eight short blocks if used.
     pub imdct: Vec<f32>,
-    /// Current block aligned on the 2N output grid, including short overlaps.
+    /// Windowed contribution, including short overlaps or the ELD synthesis tail.
     pub windowed: Vec<f32>,
-    /// Tail of the prior windowed block added to the first N current samples.
+    /// Sum of prior window tails added to the first N current samples.
     pub overlap: Vec<f32>,
 }
 
@@ -201,6 +204,7 @@ pub struct ChannelEvidence {
 pub enum OutputProfile {
     Lc,
     Ld,
+    Eld,
     He,
     HeV2,
 }
@@ -428,8 +432,11 @@ impl Decoder {
             frame_index: self.frame_index.wrapping_add(1),
             initial_window_shape: self.initial_window_shape,
         };
-        let profile = if state.config.is_low_delay() {
-            OutputProfile::Ld
+        let profile = if let Some(low_delay) = state.config.low_delay() {
+            match low_delay {
+                LowDelayProfile::Ld => OutputProfile::Ld,
+                LowDelayProfile::Eld => OutputProfile::Eld,
+            }
         } else if state.sbr.first().is_some_and(sbr::Channel::has_ps) {
             OutputProfile::HeV2
         } else if !state.sbr.is_empty() {

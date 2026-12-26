@@ -1,0 +1,189 @@
+//! First octet of an ER AAC-LD or AAC-ELD raw_data_block(). The configured
+//! element order determines the grammar. No id_syn_ele or terminator is coded.
+
+use tokio_util::bytes::Buf;
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith, WireSchema,
+};
+
+use super::{
+    AacCoreConfigError, AudioObjectType, AudioSpecificConfig, ElementKind, LowDelayProfile, MsMask,
+    RawDataBlockUnit, Routing, SpecificConfig,
+};
+use crate::errors::{AACCodecError, AACCodecResult};
+
+/// Only attach the ordered grammar when the stream framing is known.
+/// Synthesis separately checks whether band tables exist at the core rate.
+pub(super) fn layout(
+    asc: &AudioSpecificConfig,
+) -> Result<(LowDelayProfile, u8), AacCoreConfigError> {
+    let profile = match (asc.audio_object_type, &asc.specific_config) {
+        (AudioObjectType::ERAACLD, SpecificConfig::Ga(ga)) => {
+            if ga.depends_on_core_coder {
+                return Err(AacCoreConfigError::CoreCoder);
+            }
+            if ga.extension.as_ref().is_some_and(|ext| {
+                ext.aac_section_data_resilience_flag == Some(true)
+                    || ext.aac_scalefactor_data_resilience_flag == Some(true)
+                    || ext.aac_spectral_data_resilience_flag == Some(true)
+                    || ext.extension_flag3
+            }) {
+                return Err(AacCoreConfigError::ErrorProtection);
+            }
+            LowDelayProfile::Ld
+        }
+        (AudioObjectType::ERAACELD, SpecificConfig::ELD(eld)) => {
+            if eld.aac_section_data_resilience_flag
+                || eld.aac_scalefactor_data_resilience_flag
+                || eld.aac_spectral_data_resilience_flag
+            {
+                return Err(AacCoreConfigError::ErrorProtection);
+            }
+            if eld.ld_sbr.is_some() || !eld.eld_ext_data.is_empty() {
+                return Err(AacCoreConfigError::EldExtension);
+            }
+            LowDelayProfile::Eld
+        }
+        _ => return Err(AacCoreConfigError::Profile),
+    };
+    if asc.ep_config.as_ref().map(|e| e.ep_config) != Some(0) {
+        return Err(AacCoreConfigError::ErrorProtection);
+    }
+    if asc.sbr_frequency().is_some() || asc.signals_ps() == Some(true) {
+        return Err(AacCoreConfigError::Profile);
+    }
+    let layout = asc.channel_configuration;
+    if !matches!(layout, 1..=7 | 11 | 12) {
+        return Err(AacCoreConfigError::Channels(layout));
+    }
+    Ok((profile, layout))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FirstElement {
+    LdSingle,
+    LdPair,
+    EldSingle,
+    EldPair,
+}
+
+impl FirstElement {
+    pub fn from_config(asc: &AudioSpecificConfig) -> Option<Self> {
+        let (profile, index) = layout(asc).ok()?;
+        match (profile, Routing::first_kind(index)?) {
+            (LowDelayProfile::Ld, ElementKind::Single) => Some(Self::LdSingle),
+            (LowDelayProfile::Ld, ElementKind::Pair) => Some(Self::LdPair),
+            (LowDelayProfile::Eld, ElementKind::Single) => Some(Self::EldSingle),
+            (LowDelayProfile::Eld, ElementKind::Pair) => Some(Self::EldPair),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, WireSchema)]
+#[wire(spec = media_standards::ISO_14496_3_2019, syntax = "4.4.2", semantics = "4.5.2")]
+pub struct Tagged {
+    /// Four-bit channel element tag.
+    pub element_instance_tag: u8,
+    /// Whether the two channels share their window information.
+    pub common_window: Option<bool>,
+    /// Leading bits of the channel stream or shared window up to the next octet.
+    #[wire(local, binary)]
+    pub element_data_prefix: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, WireSchema)]
+#[wire(spec = media_standards::ISO_14496_3_2019, syntax = "4.4.2", semantics = "4.5.2")]
+pub struct Single {
+    /// Initial scalefactor of the single channel.
+    pub global_gain: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, WireSchema)]
+#[wire(spec = media_standards::ISO_14496_3_2019, syntax = "4.4.2", semantics = "4.5.2")]
+pub struct Pair {
+    /// Number of active bands in the shared long window.
+    pub max_sfb: u8,
+    /// Mode of the mid/side stereo mask.
+    #[wire(values = MsMask)]
+    pub ms_mask_present: MsMask,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Header {
+    Ld(Tagged),
+    EldSingle(Single),
+    EldPair(Pair),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, WireSchema)]
+#[wire(spec = media_standards::ISO_14496_3_2019, syntax = "4.4.2", semantics = "4.5.2")]
+#[wire_scope(
+    first_element,
+    local,
+    doc = "First octet of the configured channel element."
+)]
+pub struct BlockPrefix {
+    #[wire(skip)]
+    pub header: Header,
+    /// Remaining channel syntax. Expand the element scope with the decoder
+    /// for entropy-coded fields and subsequent channel elements.
+    #[wire(local, unit = "bytes")]
+    pub coded_data: usize,
+}
+
+impl WireInspectWith<FirstElement> for BlockPrefix {
+    type Error = AACCodecError;
+    const SCHEMA: &'static StructSchema = &RawDataBlockUnit::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, first: FirstElement) -> AACCodecResult<Self> {
+        let f = &Self::F;
+        c.scope(RawDataBlockUnit::F.elements, |c| {
+            let header = c.msb_fields::<1, _, _, _, _>(f.first_element, |b| {
+                Ok::<_, AACCodecError>(match first {
+                    FirstElement::EldSingle => Header::EldSingle(Single {
+                        global_gain: b.u8_bits(Single::F.global_gain, 8)?,
+                    }),
+                    FirstElement::EldPair => Header::EldPair(Pair {
+                        max_sfb: b.u8_bits(Pair::F.max_sfb, 6)?,
+                        ms_mask_present: b.try_map_bits(Pair::F.ms_mask_present, 2, |value| {
+                            MsMask::try_from(value as u8)
+                        })?,
+                    }),
+                    FirstElement::LdSingle | FirstElement::LdPair => {
+                        let fields = &Tagged::F;
+                        let element_instance_tag = b.u8_bits(fields.element_instance_tag, 4)?;
+                        let common_window = (first == FirstElement::LdPair)
+                            .then(|| b.bit(fields.common_window))
+                            .transpose()?;
+                        let width = if common_window.is_some() { 3 } else { 4 };
+                        Header::Ld(Tagged {
+                            element_instance_tag,
+                            common_window,
+                            element_data_prefix: b.u8_bits(fields.element_data_prefix, width)?,
+                        })
+                    }
+                })
+            })?;
+            let coded_data = c.remaining();
+            if coded_data != 0 {
+                if C::TRACING {
+                    c.remaining_bytes(f.coded_data);
+                } else {
+                    c.advance(f.coded_data, coded_data)?;
+                }
+            }
+            Ok(Self { header, coded_data })
+        })
+    }
+}
+
+impl WireDecodeWith<FirstElement> for BlockPrefix {
+    type Error = AACCodecError;
+    fn decode_with<B: Buf + Clone>(
+        c: &mut ByteReader<B>,
+        first: FirstElement,
+    ) -> AACCodecResult<Self> {
+        <Self as WireInspectWith<_>>::decode_wire_with(c, first)
+    }
+}
