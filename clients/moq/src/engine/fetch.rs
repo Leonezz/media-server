@@ -11,7 +11,9 @@ use client_utils::tap::{TapUnitId, WireTap};
 use moq_adapter::egress::SubscriptionRange;
 use moq_formats::{
     loc::LocProperty,
-    primitives::{FullTrackName, Location, RequestId, SubgroupId, SubscriberPriority, TrackAlias},
+    primitives::{
+        FullTrackName, Location, ObjectId, RequestId, SubgroupId, SubscriberPriority, TrackAlias,
+    },
     transport::{
         data_streams::{FetchObjectRecord, FetchRangeKind, ObjectStatus},
         kvp::RawKeyValuePair,
@@ -22,8 +24,8 @@ use moq_proto::errors::{MoqProtoError, MoqProtoResult};
 use tokio_util::bytes::Bytes;
 
 use super::{
-    FetchedMoqObject, MoqClientEngine, MoqClientEngineEvent, MoqFetchBatch, MoqSessionMode,
-    ObjectFailure, ReceivedObject,
+    FetchedMoqObject, MoqClientEngine, MoqClientEngineEvent, MoqFetchBatch, MoqFetchRange,
+    MoqSessionMode, ObjectFailure, ReceivedObject,
 };
 
 const MAX_HISTORY_RECORDS: usize = 4096;
@@ -42,7 +44,7 @@ pub(super) fn fill_parameter(
 
 #[derive(Clone, Copy, PartialEq)]
 enum ReadKind {
-    History { needs_catalog: bool },
+    History,
     Fill { subscription: RequestId },
 }
 
@@ -109,8 +111,23 @@ struct LiveTail {
     bytes: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookupStage {
+    Catalog,
+    TrackStatus(RequestId),
+}
+
+/// One setup budget covers catalog admission, track discovery and FETCH admission.
+struct GroupLookup {
+    track: FullTrackName,
+    group_order: GroupOrder,
+    deadline: Instant,
+    stage: LookupStage,
+}
+
 pub(super) struct Fetches {
     response_timeout: Duration,
+    lookup: Option<GroupLookup>,
     requests: HashMap<RequestId, FetchRequest>,
     // Held once per subscription, even with several simultaneous fills.
     held: HashMap<RequestId, LiveTail>,
@@ -122,6 +139,7 @@ impl Fetches {
     pub(super) fn new(response_timeout: Duration) -> Self {
         Self {
             response_timeout,
+            lookup: None,
             requests: HashMap::new(),
             held: HashMap::new(),
             batch: None,
@@ -130,27 +148,38 @@ impl Fetches {
     }
 
     pub(super) fn pending(&self) -> bool {
-        !self.requests.is_empty() || !self.held.is_empty()
+        self.lookup.is_some() || !self.requests.is_empty() || !self.held.is_empty()
     }
 
     pub(super) fn awaiting_response(&self) -> bool {
-        self.requests
-            .values()
-            .any(|request| request.accepted.is_none())
+        self.lookup.is_some()
+            || self
+                .requests
+                .values()
+                .any(|request| request.accepted.is_none())
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.requests.values().map(|request| request.deadline).min()
-    }
-
-    pub(super) fn required_deadline(&self) -> Option<Instant> {
         self.requests
             .values()
-            .filter(|request| {
-                request.accepted.is_none() || matches!(request.kind, ReadKind::History { .. })
-            })
             .map(|request| request.deadline)
+            .chain(self.lookup.as_ref().map(|lookup| lookup.deadline))
             .min()
+    }
+
+    pub(super) fn required_deadline(&self) -> Option<(Instant, &'static str)> {
+        self.requests
+            .values()
+            .filter(|request| request.accepted.is_none() || request.kind == ReadKind::History)
+            .map(|request| (request.deadline, "FETCH response timeout"))
+            .chain(self.lookup.as_ref().map(|lookup| {
+                let reason = match lookup.stage {
+                    LookupStage::Catalog => "FETCH catalog timeout",
+                    LookupStage::TrackStatus(_) => "TRACK_STATUS response timeout",
+                };
+                (lookup.deadline, reason)
+            }))
+            .min_by_key(|&(at, _)| at)
     }
 
     pub(super) fn check_capacity(&self) -> MoqProtoResult<()> {
@@ -233,20 +262,50 @@ impl<T: WireTap> MoqClientEngine<T> {
     pub(super) fn start_fetch(&mut self, now: Instant) -> MoqProtoResult<()> {
         let MoqSessionMode::PullFetch {
             track_name,
-            filter,
+            range,
             group_order,
-        } = self.mode.clone()
+        } = &self.mode
         else {
             return Ok(());
         };
         let track = FullTrackName::new(self.namespace.clone(), track_name);
-        let needs_catalog = !self.catalog.is_catalog(&track);
-        if needs_catalog {
-            self.subscribe_catalog(now)?;
-        }
+        let (range, group_order) = (*range, *group_order);
         let deadline = now
             .checked_add(self.fetches.response_timeout)
             .ok_or(MoqProtoError::TimeoutOverflow("FETCH"))?;
+        if !self.catalog.is_catalog(&track) || range == MoqFetchRange::LatestGroup {
+            self.subscribe_catalog(now)?;
+        }
+        self.fetches.batch = Some(MoqFetchBatch {
+            objects: Vec::new(),
+            frame_prefix: Vec::new(),
+            decode_result: Ok(()),
+            bytes_received: 0,
+            bytes_sent: 0,
+        });
+        match range {
+            MoqFetchRange::Absolute(filter) => {
+                self.send_history(track, filter, group_order, deadline)
+            }
+            MoqFetchRange::LatestGroup => {
+                self.fetches.lookup = Some(GroupLookup {
+                    track,
+                    group_order,
+                    deadline,
+                    stage: LookupStage::Catalog,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn send_history(
+        &mut self,
+        track: FullTrackName,
+        filter: LocationFilter,
+        group_order: GroupOrder,
+        deadline: Instant,
+    ) -> MoqProtoResult<()> {
         let params = self.auth_params_for(&track);
         let id = self
             .driver
@@ -261,16 +320,44 @@ impl<T: WireTap> MoqClientEngine<T> {
             )?;
         self.fetches.requests.insert(
             id,
-            FetchRequest::new(track, ReadKind::History { needs_catalog }, filter, deadline),
+            FetchRequest::new(track, ReadKind::History, filter, deadline),
         );
-        self.fetches.batch = Some(MoqFetchBatch {
-            objects: Vec::new(),
-            frame_prefix: Vec::new(),
-            decode_result: Ok(()),
-            bytes_received: 0,
-            bytes_sent: 0,
-        });
         Ok(())
+    }
+
+    pub(super) fn accept_fetch_status(&mut self, id: RequestId, largest: Option<Location>) {
+        let Some(lookup) = self
+            .fetches
+            .lookup
+            .take_if(|lookup| lookup.stage == LookupStage::TrackStatus(id))
+        else {
+            return;
+        };
+        let Some(end) = largest else {
+            // A valid empty status has no absolute range. Never fall back to
+            // an unbounded FETCH or manufacture an object at the origin.
+            self.cancel_pull_requests();
+            self.protocol_failure
+                .get_or_insert("no largest object for FETCH");
+            self.pending_events
+                .push(MoqClientEngineEvent::ObjectRejected {
+                    error: Arc::new(ObjectFailure::NoLargestObject),
+                    needs_video_keyframe: false,
+                });
+            return;
+        };
+        let start = Location {
+            group: end.group,
+            object: ObjectId(0),
+        };
+        if let Err(error) = self.send_history(
+            lookup.track,
+            LocationFilter::AbsoluteRange { start, end },
+            lookup.group_order,
+            lookup.deadline,
+        ) {
+            self.fail_protocol_error(error);
+        }
     }
 
     /// Request an independent fill on the selected subscription's stream.
@@ -357,16 +444,26 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
     }
 
-    pub(super) fn cancel_all_fetches(&mut self) {
+    pub(super) fn cancel_pull_requests(&mut self) {
+        let lookup = self.fetches.lookup.take();
         self.fetches.held.clear();
-        for (id, request) in self.fetches.requests.drain() {
-            if matches!(request.kind, ReadKind::History { .. })
-                && let Some(moqt) = self.driver.moqt_mut()
+        self.fetches.batch = None;
+        let requests = self.fetches.requests.drain();
+        if let Some(moqt) = self.driver.moqt_mut() {
+            if let Some(GroupLookup {
+                stage: LookupStage::TrackStatus(id),
+                ..
+            }) = lookup
             {
                 moqt.cancel_request(id);
             }
+            for (id, request) in requests {
+                if request.kind == ReadKind::History {
+                    moqt.cancel_request(id);
+                }
+            }
+            self.catalog.cancel(moqt);
         }
-        self.fetches.batch = None;
     }
 
     pub(super) fn on_inbound_fetch_object(
@@ -454,7 +551,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         let Some(request) = self.fetches.requests.get(&id) else {
             return;
         };
-        if !matches!(request.kind, ReadKind::History { .. }) {
+        if request.kind != ReadKind::History {
             self.fail_protocol("FETCH response for a fill");
             return;
         }
@@ -562,11 +659,34 @@ impl<T: WireTap> MoqClientEngine<T> {
     }
 
     pub(super) fn fetch_catalog_ready(&mut self, now: Instant) {
+        if let Some(mut lookup) = self.fetches.lookup.take_if(|lookup| {
+            lookup.stage == LookupStage::Catalog
+                && (self.catalog.is_catalog(&lookup.track)
+                    || self.ingest.is_declared(&lookup.track))
+        }) {
+            // TRACK_STATUS has independent authorization. Only FETCH's own
+            // response may install the properties used to decode its objects.
+            let mut params = self.auth_params_for(&lookup.track);
+            params.push(MessageParameter::IncludeProperties(false));
+            let result = self
+                .driver
+                .moqt_mut()
+                .ok_or(MoqProtoError::Protocol("MOQT session unavailable"))
+                .and_then(|moqt| moqt.send_track_status(lookup.track.clone(), params));
+            match result {
+                Ok(id) => {
+                    lookup.stage = LookupStage::TrackStatus(id);
+                    self.fetches.lookup = Some(lookup);
+                }
+                Err(error) => self.fail_protocol_error(error),
+            }
+            return;
+        }
         if let Some((&id, _)) = self
             .fetches
             .requests
             .iter()
-            .find(|(_, r)| matches!(r.kind, ReadKind::History { .. }))
+            .find(|(_, r)| r.kind == ReadKind::History)
         {
             self.advance_fetch(now, id);
         }
@@ -575,16 +695,13 @@ impl<T: WireTap> MoqClientEngine<T> {
     fn ready_read(&self, id: RequestId) -> Option<(SubscriptionRange, bool)> {
         let request = self.fetches.requests.get(&id)?;
         let range = request.accepted?;
-        if matches!(
-            request.kind,
-            ReadKind::History {
-                needs_catalog: true
-            }
-        ) && (self.ingest.catalog().is_none() || self.catalog_fill_pending())
+        if request.kind == ReadKind::History
+            && !self.catalog.is_catalog(&request.track)
+            && (self.ingest.catalog().is_none() || self.catalog_fill_pending())
         {
             return None;
         }
-        Some((range, matches!(request.kind, ReadKind::History { .. })))
+        Some((range, request.kind == ReadKind::History))
     }
 
     fn advance_fetch(&mut self, now: Instant, id: RequestId) {
@@ -617,7 +734,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 }
                 self.release_live(now, subscription, &request.track);
             }
-            ReadKind::History { .. } => {
+            ReadKind::History => {
                 if let Some(batch) = self.fetches.batch.take() {
                     if let Some(moqt) = self.driver.moqt_mut() {
                         self.catalog.cancel(moqt);

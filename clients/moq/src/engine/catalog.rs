@@ -391,7 +391,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             (
                 SubscriberPriority(0),
                 LocationFilter::NextObject,
-                Some(LocationFilter::RelativeStart { groups: 1 }),
+                (!self.mode.pins_catalog()).then_some(LocationFilter::RelativeStart { groups: 1 }),
                 Some(GroupOrder::Ascending),
             )
         } else if let MoqSessionMode::PullSubscribe {
@@ -416,7 +416,11 @@ impl<T: WireTap> MoqClientEngine<T> {
             .checked_add(self.catalog.response_timeout)
             .ok_or(MoqProtoError::TimeoutOverflow("SUBSCRIBE response"))?;
         let mut params = self.auth_params_for(&name);
-        if let Some(filter) = fill {
+        if self.mode.pins_catalog() {
+            // No live catalog is needed. FETCH owns the decoder and its properties.
+            params.push(MessageParameter::Paused(true));
+            params.push(MessageParameter::IncludeProperties(false));
+        } else if let Some(filter) = fill {
             self.fetches.check_capacity()?;
             params.push(fill_parameter(filter, None));
         }
@@ -481,8 +485,12 @@ impl<T: WireTap> MoqClientEngine<T> {
             self.pending_events
                 .push(MoqClientEngineEvent::VideoTrack { active: true });
         }
-        self.accept_fill(now, id, id, largest);
-        self.release_live(now, id, &track);
+        if self.mode.pins_catalog() {
+            self.fetch_catalog_ready(now);
+        } else {
+            self.accept_fill(now, id, id, largest);
+            self.release_live(now, id, &track);
+        }
     }
 
     pub(super) fn accept_subscription_update(
