@@ -12,21 +12,83 @@ use crate::{
     obu::{Av1Obu, Av1ObuType, trailing_bits},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Av1Metadata {
-    ContentLightLevel { max_cll: u16, max_fall: u16 },
-    MasteringDisplay(MasteringDisplay),
-    Registered(RegisteredData),
-    Other(u32),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec=media_standards::AV1,syntax="5.8.3",semantics="6.7.3")]
+pub struct ContentLightLevel {
+    #[wire(
+        unit = "cd/m²",
+        syntax = "5.8.3",
+        semantics = "6.7.3",
+        doc = "Maximum content light level."
+    )]
+    pub max_cll: u16,
+    #[wire(
+        unit = "cd/m²",
+        syntax = "5.8.3",
+        semantics = "6.7.3",
+        doc = "Maximum of the frame-average light levels."
+    )]
+    pub max_fall: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec=media_standards::AV1,syntax="5.8.4",semantics="6.7.4")]
+pub struct Primary {
+    #[wire(
+        unit = "1/65536",
+        syntax = "5.8.4",
+        semantics = "6.7.4",
+        doc = "CIE 1931 x coordinate of this display primary."
+    )]
+    pub primary_chromaticity_x: u16,
+    #[wire(
+        unit = "1/65536",
+        syntax = "5.8.4",
+        semantics = "6.7.4",
+        doc = "CIE 1931 y coordinate of this display primary."
+    )]
+    pub primary_chromaticity_y: u16,
 }
 
 /// Original fixed-point values. AV1 primaries are in RGB order. The
 /// chromaticity and luminance scales differ from the H.26x SEI fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec=media_standards::AV1,syntax="5.8.4",semantics="6.7.4")]
 pub struct MasteringDisplay {
-    pub primaries: [(u16, u16); 3],
-    pub white_point: (u16, u16),
+    #[wire(
+        rename = "primary",
+        syntax = "5.8.4",
+        semantics = "6.7.4",
+        doc = "Chromaticity pair in primary order (0 red, 1 green, 2 blue)."
+    )]
+    pub primaries: [Primary; 3],
+    #[wire(
+        unit = "1/65536",
+        syntax = "5.8.4",
+        semantics = "6.7.4",
+        doc = "CIE 1931 x coordinate of the display white point."
+    )]
+    pub white_point_chromaticity_x: u16,
+    #[wire(
+        unit = "1/65536",
+        syntax = "5.8.4",
+        semantics = "6.7.4",
+        doc = "CIE 1931 y coordinate of the display white point."
+    )]
+    pub white_point_chromaticity_y: u16,
+    #[wire(
+        unit = "1/256 cd/m²",
+        syntax = "5.8.4",
+        semantics = "6.7.4",
+        doc = "Maximum display luminance as an unsigned 24.8 fixed-point value."
+    )]
     pub luminance_max: u32,
+    #[wire(
+        unit = "1/16384 cd/m²",
+        syntax = "5.8.4",
+        semantics = "6.7.4",
+        doc = "Minimum display luminance as an unsigned 18.14 fixed-point value."
+    )]
     pub luminance_min: u32,
 }
 
@@ -71,7 +133,7 @@ impl From<u32> for MetadataType {
     }
 }
 
-#[derive(WireSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(
     name = "metadata_obu",
     spec = media_standards::AV1,
@@ -92,73 +154,11 @@ impl From<u32> for MetadataType {
     semantics = "6.7.3",
     doc = "Content light levels for the video sequence."
 )]
-#[wire_transient(
-    max_cll,
-    unit = "cd/m²",
-    syntax = "5.8.3",
-    semantics = "6.7.3",
-    doc = "Maximum content light level."
-)]
-#[wire_transient(
-    max_fall,
-    unit = "cd/m²",
-    syntax = "5.8.3",
-    semantics = "6.7.3",
-    doc = "Maximum of the frame-average light levels."
-)]
 #[wire_scope(
     metadata_hdr_mdcv,
     syntax = "5.8.4",
     semantics = "6.7.4",
     doc = "Colour volume of the mastering display."
-)]
-#[wire_scope(
-    primary,
-    syntax = "5.8.4",
-    semantics = "6.7.4",
-    doc = "Chromaticity pair in primary order (0 red, 1 green, 2 blue)."
-)]
-#[wire_transient(
-    primary_chromaticity_x,
-    unit = "1/65536",
-    syntax = "5.8.4",
-    semantics = "6.7.4",
-    doc = "CIE 1931 x coordinate of this display primary."
-)]
-#[wire_transient(
-    primary_chromaticity_y,
-    unit = "1/65536",
-    syntax = "5.8.4",
-    semantics = "6.7.4",
-    doc = "CIE 1931 y coordinate of this display primary."
-)]
-#[wire_transient(
-    white_point_chromaticity_x,
-    unit = "1/65536",
-    syntax = "5.8.4",
-    semantics = "6.7.4",
-    doc = "CIE 1931 x coordinate of the display white point."
-)]
-#[wire_transient(
-    white_point_chromaticity_y,
-    unit = "1/65536",
-    syntax = "5.8.4",
-    semantics = "6.7.4",
-    doc = "CIE 1931 y coordinate of the display white point."
-)]
-#[wire_transient(
-    luminance_max,
-    unit = "1/256 cd/m²",
-    syntax = "5.8.4",
-    semantics = "6.7.4",
-    doc = "Maximum display luminance as an unsigned 24.8 fixed-point value."
-)]
-#[wire_transient(
-    luminance_min,
-    unit = "1/16384 cd/m²",
-    syntax = "5.8.4",
-    semantics = "6.7.4",
-    doc = "Minimum display luminance as an unsigned 18.14 fixed-point value."
 )]
 #[wire_scope(
     metadata_itut_t35,
@@ -205,7 +205,12 @@ impl From<u32> for MetadataType {
     semantics = "6.2.4",
     doc = "Zero padding following the end marker."
 )]
-struct Metadata;
+pub enum Av1Metadata {
+    ContentLightLevel(ContentLightLevel),
+    MasteringDisplay(MasteringDisplay),
+    Registered(RegisteredData),
+    Other(u32),
+}
 
 // T.35 carries whole bytes. Bound its reader before the final one bit
 // and trailing zero bytes, including any zero bytes in the registered data.
@@ -237,20 +242,21 @@ pub(crate) fn inspect(payload: Bytes) -> InspectReport<Av1Metadata, Av1CodecErro
 
 impl WireInspectWith<Trailing> for Av1Metadata {
     type Error = Av1CodecError;
-    const SCHEMA: &'static StructSchema = &Metadata::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Av1Metadata::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(c: &mut C, trailing: Trailing) -> Av1CodecResult<Self> {
-        let f = Metadata::F;
+        let f = Av1Metadata::F;
         let kind = c.try_map_uleb128_bounded(f.metadata_type, 8, |raw| {
             u32::try_from(raw).map_err(|_| Av1CodecError::InvalidMetadataType(raw))
         })?;
         let data = match MetadataType::from(kind) {
             MetadataType::ContentLightLevel => {
                 c.scope(f.metadata_hdr_cll, |c| -> Av1CodecResult<_> {
-                    Ok(Self::ContentLightLevel {
+                    let f = ContentLightLevel::F;
+                    Ok(Self::ContentLightLevel(ContentLightLevel {
                         max_cll: c.u16_be(f.max_cll)?,
                         max_fall: c.u16_be(f.max_fall)?,
-                    })
+                    }))
                 })?
             }
             MetadataType::MasteringDisplay => c
@@ -282,29 +288,31 @@ impl WireInspectWith<Trailing> for Av1Metadata {
 }
 
 fn mastering_display(c: &mut impl ByteCursor) -> Av1CodecResult<MasteringDisplay> {
-    let f = Metadata::F;
-    let mut primaries = [(0, 0); 3];
+    let f = MasteringDisplay::F;
+    let mut primaries = [Primary {
+        primary_chromaticity_x: 0,
+        primary_chromaticity_y: 0,
+    }; 3];
     for (index, primary) in primaries.iter_mut().enumerate() {
-        *primary = c.scope_indexed(f.primary, index as u32, |c| -> Av1CodecResult<_> {
-            Ok((
-                c.u16_be(f.primary_chromaticity_x)?,
-                c.u16_be(f.primary_chromaticity_y)?,
-            ))
+        *primary = c.scope_indexed(f.primaries, index as u32, |c| -> Av1CodecResult<_> {
+            let p = Primary::F;
+            Ok(Primary {
+                primary_chromaticity_x: c.u16_be(p.primary_chromaticity_x)?,
+                primary_chromaticity_y: c.u16_be(p.primary_chromaticity_y)?,
+            })
         })?;
     }
     Ok(MasteringDisplay {
         primaries,
-        white_point: (
-            c.u16_be(f.white_point_chromaticity_x)?,
-            c.u16_be(f.white_point_chromaticity_y)?,
-        ),
+        white_point_chromaticity_x: c.u16_be(f.white_point_chromaticity_x)?,
+        white_point_chromaticity_y: c.u16_be(f.white_point_chromaticity_y)?,
         luminance_max: c.u32_be(f.luminance_max)?,
         luminance_min: c.u32_be(f.luminance_min)?,
     })
 }
 
 fn registered(c: &mut impl ByteCursor) -> Av1CodecResult<RegisteredData> {
-    let f = Metadata::F;
+    let f = Av1Metadata::F;
     // Even the largest supported layout (three HDR windows with both
     // 25×25 grids) fits in 1 KiB. Unknown tails need no lookahead or copy.
     let data = c.msb_prefix::<1024, _, _, _, _>(f.registered_data, |b| {
@@ -351,6 +359,31 @@ mod tests {
             assert_eq!(offset, BitPos::from_byte(raw.len() - 2));
             assert_eq!(obu.encode_to_bytes().unwrap().as_ref(), raw);
         }
+        let cll = inspect(Bytes::from_static(&CLL[2..]));
+        assert_eq!(
+            cll.parsed.unwrap(),
+            Av1Metadata::ContentLightLevel(ContentLightLevel {
+                max_cll: 1000,
+                max_fall: 400
+            })
+        );
+        assert_eq!(
+            cll.tree.find_by_path("max_fall").unwrap().role(),
+            wire_codec::FieldRole::Stored
+        );
+        let mdcv = inspect(Bytes::from_static(&MDCV[2..]));
+        let Av1Metadata::MasteringDisplay(display) = mdcv.parsed.unwrap() else {
+            panic!()
+        };
+        assert_eq!(display.primaries[0].primary_chromaticity_x, 0xae14);
+        assert_eq!(display.white_point_chromaticity_y, 0x5439);
+        assert_eq!(
+            mdcv.tree
+                .find_by_path("primary[0].primary_chromaticity_x")
+                .unwrap()
+                .role(),
+            wire_codec::FieldRole::Stored
+        );
         let obus = Bytes::from([CLL, MDCV].concat());
         let stream = Av1ObuStream::inspect_bytes(obus.clone());
         assert!(stream.parsed.is_ok() && stream.tree.diagnostics.is_empty());
@@ -586,9 +619,17 @@ mod tests {
         assert_eq!(version.span.end, BitPos::from_byte(8));
         let raw = Bytes::from_static(&[4, 0xb5, 0, 0x3c, 0, 1, 4, 3, 0xcc, 0, 0x80, 0, 0]);
         let report = inspect(raw.clone());
+        let Av1Metadata::Registered(data) = report.parsed.unwrap() else {
+            panic!()
+        };
+        let codec_video_metadata::ProviderData::Cta(cta) = data.provider.unwrap().data else {
+            panic!()
+        };
         assert_eq!(
-            report.parsed.unwrap(),
-            Av1Metadata::Registered(RegisteredData::Other)
+            cta.hdr10_plus,
+            Some(codec_video_metadata::hdr10plus::Application4::Future {
+                application_version: 3
+            })
         );
         assert!(report.tree.diagnostics.is_empty() && report.tree.coverage().root_ok);
         assert_eq!(report.tree.coverage().opaque_ranges, 1);
