@@ -499,7 +499,10 @@ fn aggregate_prefix_precedes_one_failure_and_any_later_input() {
         bytes
     };
     let prefix = sub_tag(valid, false);
+    let mut wrong_size = prefix.clone();
+    *wrong_size.last_mut().unwrap() = 1;
     for (bad, code) in [
+        (wrong_size, "flv.previous_tag_size"),
         (sub_tag(b"PRIVATE", true), "flv.filtered_aggregate_tag"),
         (sub_tag(b"\x17", false), "wire.unexpected_eof"),
         (BytesMut::from(&b"\x09"[..]), "wire.unexpected_eof"),
@@ -562,6 +565,11 @@ fn aggregate_prefix_precedes_one_failure_and_any_later_input() {
                     find_source::<FlvAdapterError>(&error),
                     Some(FlvAdapterError::FilteredAggregateTag {offset, ..})
                         if *offset == if with_prefix {prefix.len()} else {0}
+                ));
+            } else if code == "flv.previous_tag_size" {
+                assert!(matches!(
+                    find_source::<flv_formats::errors::FLVError>(&error),
+                    Some(flv_formats::errors::FLVError::InvalidPreviousTagSize { actual: 1, .. })
                 ));
             } else {
                 assert!(matches!(
