@@ -54,6 +54,7 @@ pub struct PsRecordOutput {
     pub audio: Vec<MediaFrame>,
     /// End the previous generation for precisely these stream IDs. Includes
     /// the transition between an inferred stream and an explicit declaration.
+    /// A program end resets all streams implicitly and leaves this set empty.
     pub invalidated: BTreeSet<u8>,
 }
 
@@ -303,14 +304,16 @@ impl MpegPsRecordDemuxer {
                     .copied()
                     .filter(|sid| self.stream_types.get(sid) != next.get(sid))
                     .collect::<BTreeSet<_>>();
-                output.video =
-                    self.finish_matching(|unit| invalidated.contains(&unit.stream_id))?;
+                // This valid map has been consumed. A damaged picture from the
+                // outgoing generation must not keep its declarations alive.
+                let finished = self.finish_matching(|unit| invalidated.contains(&unit.stream_id));
                 for sid in &invalidated {
                     self.video.remove(sid);
                     self.audio.remove(sid);
                 }
-                output.invalidated = invalidated;
                 self.stream_types = next;
+                output.video = finished?;
+                output.invalidated = invalidated;
             }
             PsRecord::ProgramStreamMap(_) | PsRecord::SystemHeader(_) => {}
             PsRecord::ProgramEnd => {
@@ -347,6 +350,17 @@ impl MpegPsRecordDemuxer {
                 limit: MAX_DEMUX_BUFFER_BYTES,
             });
         }
+        // Validate a new timestamp before consuming the previous picture.
+        // The shared clock advances only when the new payload is accepted.
+        let mut clock = self.clock;
+        let timing = if !pes.payload.is_empty()
+            && (pes.pts.is_some() || pes.dts.is_some())
+            && (ends || previous.is_none_or(|unit| !unit.has_timing()))
+        {
+            Some(clock.unwrap_pair_ns(pes.pts, pes.dts)?)
+        } else {
+            None
+        };
         let completed = if ends {
             self.finish_matching(|unit| unit.stream_id == sid)?
         } else {
@@ -366,8 +380,9 @@ impl MpegPsRecordDemuxer {
                 data: Vec::new(),
             }),
         };
-        if !pending.has_timing() && (pes.pts.is_some() || pes.dts.is_some()) {
-            (pending.pts_ns, pending.dts_ns) = self.clock.unwrap_pair_ns(pes.pts, pes.dts)?;
+        if let Some(timing) = timing {
+            self.clock = clock;
+            (pending.pts_ns, pending.dts_ns) = timing;
             pending.pts = pes.pts;
             pending.dts = pes.dts;
         }
@@ -908,6 +923,67 @@ mod tests {
             assert!(demux.push(&pes(VIDEO, sample)).unwrap().is_empty());
             assert!(demux.flush_eof().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn valid_map_supersedes_a_damaged_picture_even_when_the_flush_fails() {
+        for next in [vec![], vec![(stream_type::HEVC, VIDEO)]] {
+            let mut demux = MpegPsDemuxer::new();
+            let old = ProgramStreamMap::with_streams(0, vec![(stream_type::H264, VIDEO)]).unwrap();
+            demux.push(&old.encode_to_vec().unwrap()).unwrap();
+            demux.push(&pes(VIDEO, AVC)).unwrap();
+            assert_eq!(demux.finish_access_unit().unwrap().len(), 2);
+            demux.push(&pes(VIDEO, &[0, 0, 1, 0xe5, 0x80])).unwrap();
+            let removed = next.is_empty();
+            let replacement = ProgramStreamMap::with_streams(1, next).unwrap();
+            assert!(matches!(
+                demux.push(&replacement.encode_to_vec().unwrap()),
+                Err(MpegPsAdapterError::H264(_))
+            ));
+            if removed {
+                demux.push(&pes(VIDEO, AVC_DELTA)).unwrap();
+                assert!(demux.finish_access_unit().unwrap().is_empty());
+            }
+            demux.push(&pes(VIDEO, &hevc())).unwrap();
+            assert_eq!(demux.finish_access_unit().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn rejected_picture_timestamp_does_not_consume_a_pending_picture_or_advance_the_clock() {
+        let mut demux = MpegPsRecordDemuxer::default();
+        // Advance in unambiguous quarter-wrap steps until the next timestamp
+        // would exceed the nanosecond range, without injecting a private clock.
+        const STEP: u64 = 1 << 31;
+        let last = u64::MAX / 100_000 * 9 / STEP;
+        for i in 0..=last {
+            demux
+                .clock
+                .unwrap_to_ns(Timestamp33::new_masked(i * STEP))
+                .unwrap();
+        }
+        let clock = demux.clock;
+        let mut packet = PsPesPacket {
+            stream_id: VIDEO,
+            pes_packet_length: 0,
+            pts_dts_flags: PtsDtsFlags::PtsOnly,
+            pts: Some(Timestamp33::new_masked(last * STEP)),
+            dts: None,
+            payload: Bytes::from_static(AVC),
+        };
+        demux.push_video_pes(&packet).unwrap();
+        packet.pts = Some(Timestamp33::new_masked((last + 1) * STEP));
+        for sid in [VIDEO, VIDEO + 1] {
+            packet.stream_id = sid;
+            assert!(matches!(
+                demux.push_video_pes(&packet),
+                Err(MpegPsAdapterError::TimestampOutOfRange)
+            ));
+            assert_eq!(demux.clock, clock);
+        }
+        let units = demux.finish_access_unit().unwrap().video;
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].frames.len(), 2);
     }
 
     #[test]
