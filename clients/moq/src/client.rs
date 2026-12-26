@@ -27,7 +27,7 @@ use tokio::{sync::mpsc, time};
 
 use self::control::{PendingControls, SetupOutcome, await_setup_with_controls};
 use crate::{
-    engine::{MoqFetchBatch, MoqPublishMode, MoqSessionMode},
+    engine::{MoqFetchBatch, MoqFetchRange, MoqPublishMode, MoqSessionMode},
     errors::{MoqClientError, MoqClientResult, TimeoutStage},
     url::MoqTargetUrl,
 };
@@ -350,22 +350,28 @@ impl<T: WireTap> MoqClient<T> {
         filter: LocationFilter,
         group_order: GroupOrder,
     ) -> MoqClientResult<MoqFetchBatch> {
-        self.fetch_target(MoqTargetUrl::parse(url)?, track_name, filter, group_order)
-            .await
+        self.fetch_target(
+            MoqTargetUrl::parse(url)?,
+            track_name,
+            MoqFetchRange::Absolute(filter),
+            group_order,
+        )
+        .await
     }
 
     /// Execute a standalone [`Self::fetch`] against an already parsed endpoint.
+    /// [`MoqFetchRange::LatestGroup`] first resolves a bounded range on this session.
     pub async fn fetch_target(
         &self,
         target: MoqTargetUrl,
         track_name: &str,
-        filter: LocationFilter,
+        range: MoqFetchRange,
         group_order: GroupOrder,
     ) -> MoqClientResult<MoqFetchBatch> {
         let setup_deadline = self.setup_deadline()?;
         let mode = MoqSessionMode::PullFetch {
             track_name: track_name.to_owned(),
-            filter,
+            range,
             group_order,
         };
         let stage = mode.setup_stage();

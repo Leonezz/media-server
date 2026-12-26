@@ -75,7 +75,7 @@ fn invalid(issue: &'static str) -> MoqFormatError {
     MoqFormatError::InvalidCatalog(issue)
 }
 
-/// §5.1.7. Inline bytes and property identifiers have distinct value domains.
+/// Source of decoder initialization data, either inline bytes or an object property.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "msf_init_source", spec = media_standards::MSF_02, syntax = "5.1.7")]
 #[wire_transient(

@@ -111,7 +111,7 @@ pub fn write_wt_bi_header(session_id: u64, writer: &mut ByteWriter<'_>) -> MoqFo
     .encode(writer)
 }
 
-/// RFC 9297 §2.1. The largest Quarter Stream ID is 2^60 - 1.
+/// A session datagram prefixed by its Quarter Stream ID, at most 2^60 - 1.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(
     name = "webtransport_datagram",
