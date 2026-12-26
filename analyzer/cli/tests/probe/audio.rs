@@ -233,6 +233,67 @@ fn spectrum_and_channel_plots_share_the_native_sample_clock() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn aac_ld_wav_uses_the_audible_pts_interval_and_keeps_raw_sample_coordinates() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, n, start, end, left, right) in [
+        (
+            "aac-ld.mp4",
+            512,
+            "10666us",
+            "510666us",
+            0.2333107,
+            -0.0831186,
+        ),
+        (
+            "aac-ld-480.mp4",
+            480,
+            "10000us",
+            "510000us",
+            0.239372,
+            -0.0926147,
+        ),
+    ] {
+        let input = format!("../decode/tests/{file}");
+        let path = dir.path().join(format!("{file}.wav"));
+        let wav = report(&[
+            "audio",
+            "wav",
+            &input,
+            "--track",
+            "0",
+            "--from",
+            start,
+            "--to",
+            end,
+            "-o",
+            path.to_str().unwrap(),
+        ]);
+        assert_eq!(wav["data"]["samples_per_channel"], 24_000);
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes.len(), 58 + 24_000 * 2 * 4);
+        for (channel, expected) in [left, right].into_iter().enumerate() {
+            let offset = 58 + (2 * 13177 + channel) * 4;
+            let value = f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+            assert!((value - expected).abs() < 2e-6);
+            let sample = report(&[
+                "audio",
+                "sample",
+                &input,
+                "--record",
+                &(2 + 13177 / n).to_string(),
+                "--channel",
+                &channel.to_string(),
+                "--sample",
+                &(13177 % n).to_string(),
+            ]);
+            assert_eq!(sample["data"]["samples_per_channel"], n);
+            assert_eq!(sample["data"]["value"].as_f64().unwrap() as f32, value);
+        }
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn wav_is_native_float_pcm_and_keeps_the_requested_time_bounds() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("clip.wav");

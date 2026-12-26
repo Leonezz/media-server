@@ -17,7 +17,7 @@ fn element(b: &mut MsbBitWriter, id: u64, tag: u64, output: u64) {
     }
 }
 
-fn verify(config: LcConfig, bytes: Bytes) {
+fn verify(config: AacCoreConfig, bytes: Bytes) {
     let mut decoder = Decoder::new(config);
     let n = decoder.channels();
     let out = decoder.decode_inspected(bytes.clone()).unwrap();
@@ -220,7 +220,7 @@ fn in_band_program_is_realigned_for_asc_and_routes_by_tag_across_blocks() {
     let parsed = report.parsed.unwrap();
     assert_eq!(plain.to_bytes().unwrap().as_ref(), asc);
     assert_eq!(parsed.core_channels(), Some(5));
-    let cfg = LcConfig::try_from(&parsed).unwrap();
+    let cfg = AacCoreConfig::try_from(&parsed).unwrap();
     assert_eq!(cfg.layout(), 0);
     assert_eq!(
         cfg.speakers(),
@@ -265,7 +265,10 @@ fn reject_unroutable_or_repeated_program_channels() {
             .unwrap()
             .unwrap();
         let parsed = AudioSpecificConfig::parse(&asc).unwrap();
-        assert_eq!(LcConfig::try_from(&parsed), Err(LcConfigError::Channels(0)));
+        assert_eq!(
+            AacCoreConfig::try_from(&parsed),
+            Err(AacCoreConfigError::Channels(0))
+        );
     }
     let expected = finish(program(&[(false, 7), (false, 6)], &[]));
     for len in 0..expected.len() - 1 {

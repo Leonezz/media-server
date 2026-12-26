@@ -6,10 +6,36 @@ use std::ops::Range;
 
 use wire_codec::{BitCursor, SyntaxValue, WireSchema};
 
-use super::{DecodeError, Element, Input, LcConfig};
+use super::{AacCoreConfig, DecodeError, Element, Input};
 use crate::decode::{
     BandEvidence, ChannelEvidence, StereoBand, WindowSequence, WindowShape, bands::Bands, huffman,
 };
+
+#[derive(Clone, Copy, wire_codec::InspectLabel)]
+#[inspect(table = "aac.window_shape", spec = media_standards::ISO_14496_3_2019, clause = "4.5.2")]
+enum LcShape {
+    #[inspect(value = 0)]
+    Sine,
+    #[inspect(value = 1)]
+    KaiserBessel,
+}
+
+#[derive(Clone, Copy, wire_codec::InspectLabel)]
+#[inspect(table = "aac.ld_window_shape", spec = media_standards::ISO_14496_3_2019, clause = "4.5.2")]
+enum LdShape {
+    #[inspect(value = 0)]
+    Sine,
+    #[inspect(value = 1)]
+    LowOverlap,
+}
+
+#[derive(WireSchema)]
+#[wire(spec = media_standards::ISO_14496_3_2019, syntax = "4.4.2", semantics = "4.5.2")]
+struct LowDelayWindow {
+    /// Low-delay MDCT shape. The set bit denotes the short overlap.
+    #[wire(values = LdShape)]
+    window_shape: LdShape,
+}
 
 /// Syntax elements of individual_channel_stream(), ics_info(), section_data(), scale_factor_data(), and spectral_data().
 #[derive(WireSchema)]
@@ -36,7 +62,7 @@ use crate::decode::{
 )]
 #[wire_transient(
     window_shape,
-    values = WindowShape,
+    values = LcShape,
     doc = "1-bit MDCT window shape selector (Sine or Kaiser-Bessel derived)."
 )]
 #[wire_transient(
@@ -231,7 +257,7 @@ impl WindowInfo {
     fn read(
         b: &mut impl BitCursor,
         input: &mut Input<'_>,
-        config: LcConfig,
+        config: AacCoreConfig,
     ) -> Result<Self, DecodeError> {
         use WindowSequence::{EightShort, LongStart, LongStop, OnlyLong};
         let f = &Fields::F;
@@ -246,12 +272,33 @@ impl WindowInfo {
                 2,
                 &[OnlyLong, LongStart, EightShort, LongStop],
             )?;
-            let shape = input.labeled(
-                b,
-                f.window_shape,
-                1,
-                &[WindowShape::Sine, WindowShape::KaiserBessel],
-            )?;
+            let shape = if config.is_low_delay() {
+                if sequence != OnlyLong {
+                    return Err(input.invalid(b, f.window_sequence, start + 1, sequence as u8));
+                }
+                let window = LowDelayWindow {
+                    window_shape: input.labeled(
+                        b,
+                        LowDelayWindow::F.window_shape,
+                        1,
+                        &[LdShape::Sine, LdShape::LowOverlap],
+                    )?,
+                };
+                match window.window_shape {
+                    LdShape::Sine => WindowShape::Sine,
+                    LdShape::LowOverlap => WindowShape::LowOverlap,
+                }
+            } else {
+                match input.labeled(
+                    b,
+                    f.window_shape,
+                    1,
+                    &[LcShape::Sine, LcShape::KaiserBessel],
+                )? {
+                    LcShape::Sine => WindowShape::Sine,
+                    LcShape::KaiserBessel => WindowShape::KaiserBessel,
+                }
+            };
             let short = sequence == EightShort;
             let bands = Bands::new(config, short);
             let start = input.pos;
@@ -270,6 +317,15 @@ impl WindowInfo {
                     }
                 }
             } else if input.flag(b, f.predictor_data_present)? {
+                if config.is_low_delay() {
+                    return Err(b.field_error(
+                        f.predictor_data_present,
+                        DecodeError::Unsupported {
+                            tool: "AAC-LD long-term prediction",
+                            bit: input.pos - 1,
+                        },
+                    ));
+                }
                 return Err(input.invalid(b, f.predictor_data_present, input.pos - 1, 1));
             }
             Ok(Self {
@@ -287,7 +343,7 @@ impl WindowInfo {
     pub(super) fn read_shared(
         b: &mut impl BitCursor,
         input: &mut Input<'_>,
-        config: LcConfig,
+        config: AacCoreConfig,
     ) -> Result<Self, DecodeError> {
         let mut info = Self::read(b, input, config)?;
         let f = &Fields::F;
@@ -496,7 +552,7 @@ fn scalefactors(
 pub(super) fn decode(
     b: &mut impl BitCursor,
     input: &mut Input<'_>,
-    config: LcConfig,
+    config: AacCoreConfig,
     element: &Element,
     channel: u8,
     right: bool,
@@ -525,12 +581,18 @@ pub(super) fn decode(
     } else {
         Vec::new()
     };
-    let tns_filters = if input.flag(b, f.tns_data_present)? {
+    let tns_present = input.flag(b, f.tns_data_present)?;
+    // In an error-resilient stream the presence flags are grouped
+    // together before the TNS payload (individual_channel_stream()).
+    if config.is_low_delay() && input.flag(b, f.gain_control_data_present)? {
+        return Err(input.invalid(b, f.gain_control_data_present, input.pos - 1, 1));
+    }
+    let tns_filters = if tns_present {
         b.scope(f.tns_data, |b| tools::tns(b, input, info))?
     } else {
         Vec::new()
     };
-    if input.flag(b, f.gain_control_data_present)? {
+    if !config.is_low_delay() && input.flag(b, f.gain_control_data_present)? {
         return Err(input.invalid(b, f.gain_control_data_present, input.pos - 1, 1));
     }
     let mut quantized = vec![0; config.samples_per_frame()];

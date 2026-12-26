@@ -49,9 +49,7 @@ pub(super) const HE: [&[u8]; 4] = [
 
 pub(super) fn high_efficiency() -> Decoder {
     let asc = AudioSpecificConfig::parse(&[0x13, 0x90]).unwrap();
-    Decoder::try_new(&asc)
-        .unwrap()
-        .with_initial_window_shape(WindowShape::Sine)
+    Decoder::try_new(&asc).unwrap().with_initial_sine_window()
 }
 
 #[test]
@@ -358,9 +356,9 @@ fn parametric_stereo_requires_a_mono_core_in_indexed_and_program_layouts() {
         [0xeb, 0x01, 0x88, 0x02, 0xc0, 0, 0x80, 0, 0],
     ] {
         let config = AudioSpecificConfig::parse(&bytes).unwrap();
-        assert!(LcConfig::try_from(&config).is_err());
+        assert!(AacCoreConfig::try_from(&config).is_err());
     }
-    assert!(LcConfig::try_from(&explicit(29, 2, 6, 3)).is_err());
+    assert!(AacCoreConfig::try_from(&explicit(29, 2, 6, 3)).is_err());
 }
 
 #[test]
@@ -425,10 +423,10 @@ fn extension_rate_is_checked_against_the_coded_core() {
     for (aot, layout, rate, output, expected) in [
         (5, 2, 7, 4, Ok((44100, 2048))),
         (5, 2, 7, 7, Ok((22050, 1024))),
-        (5, 2, 7, 3, Err(LcConfigError::SampleRate)),
-        (29, 2, 6, 3, Err(LcConfigError::Profile)),
+        (5, 2, 7, 3, Err(AacCoreConfigError::SampleRate)),
+        (29, 2, 6, 3, Err(AacCoreConfigError::Profile)),
     ] {
-        let cfg = LcConfig::try_from(&explicit(aot, layout, rate, output));
+        let cfg = AacCoreConfig::try_from(&explicit(aot, layout, rate, output));
         assert_eq!(
             cfg.map(|v| (v.output_sample_rate(), v.output_samples_per_frame())),
             expected

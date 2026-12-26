@@ -394,7 +394,7 @@ pub(crate) enum AudioIssue {
     #[context]
     #[error("Invalid Opus sequence header")]
     OpusHeader,
-    #[context(from = codec_aac::raw_data_block::LcConfigError, diagnostic)]
+    #[context(from = codec_aac::raw_data_block::AacCoreConfigError, diagnostic)]
     #[error("Unsupported AAC decoder configuration")]
     AacInit,
     #[context]

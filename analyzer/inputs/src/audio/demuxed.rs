@@ -153,7 +153,7 @@ pub(super) fn opus(
 ) {
     record.rate = 48_000;
     let layout = super::opus_layout(config)
-        .filter(|layout| layout.channels.is_some() || record.channels <= 2);
+        .filter(|layout| layout.opus_channels().is_some() || record.channels <= 2);
     let Some(layout) = layout else {
         record.codec = CodecKind::Unknown("Opus multistream".into());
         record.syntax = None;
@@ -163,7 +163,7 @@ pub(super) fn opus(
         }
         return;
     };
-    if let Some(channels) = layout.channels {
+    if let Some(channels) = layout.opus_channels() {
         record.channels = channels;
     }
     let Some(data) = data else { return };

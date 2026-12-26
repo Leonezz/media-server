@@ -528,6 +528,8 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 - [AAC](../analyzer/decode/src/aac.rs) 与 [Opus](../analyzer/decode/src/opus.rs)　桌面端可查看解码后的采样、波形与时频图，选区试听或导出 WAV。显式声明 SBR 的 HE-AAC 从缺少首个扩展头的位置启动时，先用 LC 核心出声，等待有效扩展头，检查视图会保留尚未解析的扩展位。Opus 可解码单声道、立体声和带声道映射的多流音频。
 
+- [AAC-LD](../codec/aac/src/raw_data_block.rs)　支持 ER AAC-LD（AOT 23）的 480、512 采样长窗，采样率为 22.05、24、32、44.1 或 48 kHz，声道配置为 1–7、11 或 12。支持正弦窗与低重叠窗。按配置定位声道元素，保留预热包用于合成，选区导出按可听样本裁剪。暂不支持长时预测、错误保护与恢复工具、依赖核心编码器的流及附带 SBR 或 PS 的 LD 组合。
+
 - [MP3](../analyzer/decode/src/mp3.rs) 与 [AC-3](../analyzer/decode/src/ac3.rs)　支持音频解码、单元检查与试听。MP3 解码会回查前序帧借用的字节，AC-3 可将 `dac3` 配置与同步帧对照。
 
 - [E-AC-3](../analyzer/decode/src/ac3/enhanced.rs)　支持 MP4 的 `ec-3` 和 `dec3`、Matroska 的 `A_EAC3` 以及 `.ec3` / `.eac3` 裸流。按同步帧累加实际块数，检查附加子流，解码独立子流 0。依赖子流、其他节目和对象音频不参与 PCM 合成。遇到尚未支持的增强耦合、频谱扩展、自适应混合变换或瞬态处理时，会报告解码限制。

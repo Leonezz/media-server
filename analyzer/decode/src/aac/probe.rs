@@ -9,12 +9,12 @@ use codec_aac::{
         AdtsBlock, BandEvidence, ChannelEvidence, CouplingPoint, DecodedFrame, OutputProfile,
         StereoBand, WindowSequence,
     },
-    raw_data_block::{LcConfig, RawDataBlockPrefix},
+    raw_data_block::{AacCoreConfig, RawDataBlockPrefix},
 };
 
 use crate::{audio::Access, errors::AudioIssue};
 
-pub(super) fn layout(config: LcConfig, output: usize) -> Result<ChannelLayout, AudioIssue> {
+pub(super) fn layout(config: AacCoreConfig, output: usize) -> Result<ChannelLayout, AudioIssue> {
     use codec_aac::raw_data_block::Speaker as Position;
 
     if config.channels() == 1 && output == 2 {
@@ -122,7 +122,7 @@ pub(super) fn adts(
     blocks: Vec<AdtsBlock>,
     layout: &ChannelLayout,
     rate: u32,
-    config: LcConfig,
+    config: AacCoreConfig,
 ) -> Result<(Vec<f32>, AudioProbe), AudioIssue> {
     let offset = access
         .frame
@@ -171,7 +171,7 @@ pub(super) fn build(
     decoded: DecodedFrame,
     layout: &ChannelLayout,
     rate: u32,
-    config: LcConfig,
+    config: AacCoreConfig,
     bytes: std::ops::Range<usize>,
 ) -> Result<(Vec<f32>, AudioProbe), AudioIssue> {
     let origins = |bits: std::ops::Range<usize>| {
@@ -183,7 +183,18 @@ pub(super) fn build(
     };
     let n = decoded.pcm.len() / layout.len();
     let core = self::layout(config, config.channels())?;
-    let has_sbr = decoded.profile != OutputProfile::Lc;
+    let has_sbr = matches!(decoded.profile, OutputProfile::He | OutputProfile::HeV2);
+    let leading = if config.is_low_delay() {
+        // The channel layout supplies the kind. No id_syn_ele is coded.
+        decoded
+            .channels
+            .first()
+            .ok_or(AudioIssue::InvalidUnit)?
+            .header_bits
+            .clone()
+    } else {
+        0..RawDataBlockPrefix::ID_BITS as usize
+    };
     // A pending SBR header also warms two output filters on a mono core.
     // Only an active PS decoder justifies attributing this to PS.
     let expanded = core.len() == 1 && layout.len() == 2;
@@ -668,6 +679,7 @@ pub(super) fn build(
     }
     let profile = match decoded.profile {
         OutputProfile::Lc => "AAC-LC",
+        OutputProfile::Ld => "AAC-LD",
         OutputProfile::He => "HE-AAC",
         OutputProfile::HeV2 => "HE-AACv2",
     };
@@ -694,7 +706,7 @@ pub(super) fn build(
             ("Channel configuration", config.layout().to_string()),
             ("Sampling rate", format!("{rate} Hz")),
         ],
-        sources: origins(0..RawDataBlockPrefix::ID_BITS as usize)?,
+        sources: origins(leading)?,
         regions,
     };
     Ok((decoded.pcm, probe))

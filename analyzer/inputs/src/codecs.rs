@@ -49,7 +49,7 @@ pub const G722: CodecKind = CodecKind::known(G722_ID, "G.722");
 pub(crate) fn aac_profile() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_aac_profile"),
-        "Preview supports AAC-LC, HE-AAC and HE-AACv2",
+        "Preview supports AAC-LC, HE-AAC, HE-AACv2 and AAC-LD",
     ))
 }
 pub(crate) fn aac_channels(configuration: u8) -> TrackCapabilityReason {
@@ -65,6 +65,12 @@ pub(crate) fn aac_sample_rate() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_aac_sample_rate"),
         "AAC has no scalefactor band layout at this sample rate",
+    ))
+}
+pub(crate) fn aac_error_protection() -> TrackCapabilityReason {
+    TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
+        Key::literal("unsupported_aac_er_tools"),
+        "AAC preview does not support the signalled error protection or resilience tools",
     ))
 }
 pub(crate) fn aac_core_coder() -> TrackCapabilityReason {

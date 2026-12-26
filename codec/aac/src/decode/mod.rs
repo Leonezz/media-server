@@ -1,4 +1,4 @@
-//! AAC-LC raw data blocks and synthesis (ISO/IEC 14496-3, subpart 4).
+//! AAC raw data blocks and synthesis (ISO/IEC 14496-3, subpart 4).
 //!
 //! Each decoder owns one continuous elementary stream. Configuration and
 //! packet boundaries come from the caller. Syntax positions are in bits from
@@ -25,7 +25,7 @@ use yams_diagnostics::{Diagnostic, Reason, reason};
 
 use crate::{
     mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
-    raw_data_block::{LcConfig, LcConfigError},
+    raw_data_block::{AacCoreConfig, AacCoreConfigError},
 };
 pub use adts::AdtsBlock;
 use filterbank::Overlap;
@@ -35,7 +35,7 @@ pub use syntax::{CouplingEvidence, CouplingPoint, CouplingTarget, RawDataBlock};
 #[derive(Debug, Error)]
 pub enum DecodeError {
     #[error("AAC configuration: {0}")]
-    Config(#[from] LcConfigError),
+    Config(#[from] AacCoreConfigError),
     #[error("AAC raw data block: {0}")]
     Wire(#[from] WireCodecError),
     #[error("AAC program configuration: {0}")]
@@ -96,7 +96,7 @@ impl Diagnostic for DecodeError {
     clause = "4.5.2"
 )]
 pub enum WindowSequence {
-    /// Single long MDCT block (1024 or 960 samples).
+    /// Single long MDCT block (1024/960 or 512/480 samples).
     #[inspect(value = 0)]
     OnlyLong,
     /// Long-to-short transition window.
@@ -110,20 +110,12 @@ pub enum WindowSequence {
     LongStop,
 }
 
-/// 1-bit MDCT analysis/synthesis window shape selector in ics_info().
-#[derive(Clone, Copy, Debug, PartialEq, Eq, wire_codec::InspectLabel)]
-#[inspect(
-    table = "aac.window_shape",
-    spec = media_standards::ISO_14496_3_2019,
-    clause = "4.5.2"
-)]
+/// Effective MDCT window after interpreting window_shape for the core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowShape {
-    /// Sine analysis/synthesis window.
-    #[inspect(value = 0)]
     Sine,
-    /// Kaiser-Bessel derived (KBD) analysis/synthesis window.
-    #[inspect(value = 1)]
     KaiserBessel,
+    LowOverlap,
 }
 
 /// Stereo reconstruction actually applied to a band. The transmitted
@@ -206,6 +198,7 @@ pub struct ChannelEvidence {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputProfile {
     Lc,
+    Ld,
     He,
     HeV2,
 }
@@ -215,7 +208,7 @@ pub struct DecodedFrame {
     pub profile: OutputProfile,
     pub first_element: &'static str,
     /// Untrimmed interleaved PCM in normalized sample units. The order is
-    /// given by `LcConfig::speakers`, or L/R after parametric stereo.
+    /// given by `AacCoreConfig::speakers`, or L/R after parametric stereo.
     pub pcm: Vec<f32>,
     pub channels: Vec<ChannelEvidence>,
     /// Auxiliary channel elements and their actual routed gain lists.
@@ -226,7 +219,7 @@ pub struct DecodedFrame {
 }
 
 pub struct Decoder {
-    config: LcConfig,
+    config: AacCoreConfig,
     history: Vec<Overlap>,
     coupling_history: Vec<Overlap>,
     sbr: Vec<sbr::Channel>,
@@ -240,7 +233,7 @@ impl Decoder {
         Ok(Self::new(asc.try_into()?))
     }
 
-    pub fn new(config: LcConfig) -> Self {
+    pub fn new(config: AacCoreConfig) -> Self {
         Self {
             config,
             history: Vec::new(),
@@ -268,8 +261,8 @@ impl Decoder {
     /// Override its missing shape, for example to match a player that
     /// initializes a cold filterbank with a sine window. Without an
     /// override the first block uses its own shape on both sides (§4.6.11).
-    pub fn with_initial_window_shape(mut self, shape: WindowShape) -> Self {
-        self.initial_window_shape = Some(shape);
+    pub fn with_initial_sine_window(mut self) -> Self {
+        self.initial_window_shape = Some(WindowShape::Sine);
         self
     }
 
@@ -281,7 +274,7 @@ impl Decoder {
     }
 
     /// Configuration of the core coder, before bandwidth or stereo extension.
-    pub fn config(&self) -> LcConfig {
+    pub fn config(&self) -> AacCoreConfig {
         self.config
     }
 
@@ -431,7 +424,9 @@ impl Decoder {
             frame_index: self.frame_index.wrapping_add(1),
             initial_window_shape: self.initial_window_shape,
         };
-        let profile = if state.sbr.first().is_some_and(sbr::Channel::has_ps) {
+        let profile = if state.config.is_low_delay() {
+            OutputProfile::Ld
+        } else if state.sbr.first().is_some_and(sbr::Channel::has_ps) {
             OutputProfile::HeV2
         } else if !state.sbr.is_empty() {
             OutputProfile::He

@@ -17,7 +17,7 @@ struct Transform {
     rotations: Vec<Complex64>,
     fft: Fourier,
     sine: Vec<f32>,
-    kbd: Vec<f32>,
+    alternate: Vec<f32>,
 }
 
 impl Transform {
@@ -26,11 +26,15 @@ impl Transform {
         static SHORT: OnceLock<Transform> = OnceLock::new();
         static LONG_960: OnceLock<Transform> = OnceLock::new();
         static SHORT_120: OnceLock<Transform> = OnceLock::new();
+        static LD_512: OnceLock<Transform> = OnceLock::new();
+        static LD_480: OnceLock<Transform> = OnceLock::new();
         let plan = match n {
             1024 => &LONG,
             128 => &SHORT,
             960 => &LONG_960,
             120 => &SHORT_120,
+            512 => &LD_512,
+            480 => &LD_480,
             _ => unreachable!("validated transform size"),
         };
         plan.get_or_init(|| Self::new(n))
@@ -44,6 +48,24 @@ impl Transform {
         let sine = (0..n)
             .map(|i| ((i as f64 + 0.5) * unit * 0.5).sin() as f32)
             .collect();
+        Self {
+            rotations,
+            fft: Fourier::new(n / 2),
+            sine,
+            alternate: Self::alternate_window(n),
+        }
+    }
+
+    fn alternate_window(n: usize) -> Vec<f32> {
+        if matches!(n, 512 | 480) {
+            // AAC-LD: flat tails around a quarter-length sine ramp.
+            let ramp = n / 4;
+            let start = (n - ramp) / 2;
+            let mut window = vec![0.; n];
+            window[start..start + ramp].copy_from_slice(&Self::for_size(ramp).sine);
+            window[start + ramp..].fill(1.);
+            return window;
+        }
         let alpha = if n <= 128 { 6. } else { 4. };
         let mut prefix = Vec::with_capacity(n);
         let mut sum = 0.;
@@ -54,22 +76,16 @@ impl Transform {
                 prefix.push(sum);
             }
         }
-        let kbd = prefix
+        prefix
             .into_iter()
             .map(|v| (v / sum).sqrt() as f32)
-            .collect();
-        Self {
-            rotations,
-            fft: Fourier::new(n / 2),
-            sine,
-            kbd,
-        }
+            .collect()
     }
 
     fn window(&self, shape: WindowShape) -> &[f32] {
         match shape {
             WindowShape::Sine => &self.sine,
-            WindowShape::KaiserBessel => &self.kbd,
+            WindowShape::KaiserBessel | WindowShape::LowOverlap => &self.alternate,
         }
     }
 
@@ -123,7 +139,7 @@ impl Fourier {
         self.fft(input, out, 1);
     }
 
-    /// Unscaled, positive-sign mixed-radix DFT. The two LC frame lengths
+    /// Unscaled, positive-sign mixed-radix DFT. All supported frame lengths
     /// need only factors of 2, 3 and 5. Recursion writes into disjoint bins.
     fn fft(&self, input: &[Complex64], out: &mut [Complex64], stride: usize) {
         if out.len() == 1 {
@@ -189,10 +205,10 @@ pub(super) fn synthesize(
         .map(|s| s.shape)
         .or(initial)
         .unwrap_or(ch.window_shape);
-    let short_plan = Transform::for_size(short);
     let mut windowed = vec![0.; 2 * n];
     let mut imdct = vec![0.; 2 * n];
     if ch.window_sequence == WindowSequence::EightShort {
+        let short_plan = Transform::for_size(short);
         let mut scratch = vec![Complex64::default(); short];
         for (i, (spectrum, raw)) in ch
             .spectrum
@@ -222,7 +238,7 @@ pub(super) fn synthesize(
             } else if i < inset {
                 0.
             } else if i < inset + short {
-                short_plan.window(shape)[i - inset]
+                Transform::for_size(short).window(shape)[i - inset]
             } else {
                 1.
             }
