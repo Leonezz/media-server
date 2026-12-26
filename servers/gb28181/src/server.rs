@@ -32,7 +32,7 @@ use stream_types::{EndpointInfo, StreamIdentifier};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{Mutex, mpsc, oneshot, watch},
+    sync::{Mutex, mpsc, oneshot},
 };
 use tokio_util::sync::CancellationToken;
 use wire_codec::{TextInspect, WireDecode};
@@ -257,10 +257,9 @@ async fn bind_sip_pair(ip: IpAddr, port: u16) -> Gb28181ServerResult<(TcpListene
     )))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct MediaEstablished {
-    remote_ip: IpAddr,
-    remote_port: u16,
+    remote_addr: SocketAddr,
     expected_ssrc: u32,
 }
 
@@ -268,7 +267,7 @@ struct MediaTaskEntry {
     generation: u64,
     stream_id: StreamIdentifier,
     stop: CancellationToken,
-    established_tx: watch::Sender<Option<MediaEstablished>>,
+    established_tx: Option<oneshot::Sender<MediaEstablished>>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -643,7 +642,7 @@ impl PreparedGb28181Server {
                 Gb28181ServerEvent::MediaDialogEstablished {
                     call_id,
                     ssrc,
-                    remote_sdp,
+                    remote_addr,
                     ..
                 } => {
                     if events_sink.enabled() {
@@ -654,15 +653,13 @@ impl PreparedGb28181Server {
                             "gb28181.dialog_established"
                         );
                     }
-                    if let Ok(remote_ip) = remote_sdp.connection_ip.parse::<IpAddr>()
-                        && let Some(entry) = media_tasks.get_mut(&call_id)
+                    if let Some(entry) = media_tasks.get_mut(&call_id)
+                        && let Some(ready) = entry.established_tx.take()
                     {
-                        let expected_ssrc = ssrc.parse::<u32>().unwrap_or(0);
-                        let _ = entry.established_tx.send(Some(MediaEstablished {
-                            remote_ip,
-                            remote_port: remote_sdp.media_port,
-                            expected_ssrc,
-                        }));
+                        let _ = ready.send(MediaEstablished {
+                            remote_addr,
+                            expected_ssrc: ssrc,
+                        });
                     }
                 }
                 Gb28181ServerEvent::MediaDialogClosed { call_id, .. } => {
@@ -847,7 +844,7 @@ impl PreparedGb28181Server {
 
         // Bind media socket on the server's configured interface IP before sending INVITE.
         let bind_ip = self.bound_addr.ip();
-        let (established_tx, established_rx) = watch::channel(None);
+        let (established_tx, established_rx) = oneshot::channel();
         let (media_port, receiver) = match media_transport {
             GbMediaTransport::Udp => {
                 let sock = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
@@ -873,7 +870,6 @@ impl PreparedGb28181Server {
             media_port,
             media_transport,
         )?;
-        let expected_ssrc = dialog.ssrc.parse::<u32>().unwrap_or(0);
         let mut pub_req = PublishRequest::new(PublishProtocol::Gb28181, stream_id.clone());
         pub_req.attributes = auth_req.grant().attributes.clone();
         pub_req.endpoint = EndpointInfo::new(Some(dialog.call_id.clone()), Some(dev.contact_addr));
@@ -885,12 +881,9 @@ impl PreparedGb28181Server {
         let stop_clone = stop.clone();
         let call_id_log = dialog.call_id.clone();
         let exit_tx = media_exit_tx.clone();
-        let peer_ip = dev.contact_addr.ip();
         let handle = tokio::spawn(async move {
             run_media_receiver(
                 receiver,
-                peer_ip,
-                expected_ssrc,
                 established_rx,
                 grant_expires_at,
                 publication,
@@ -907,7 +900,7 @@ impl PreparedGb28181Server {
                 generation,
                 stream_id: stream_id.clone(),
                 stop,
-                established_tx,
+                established_tx: Some(established_tx),
                 handle,
             },
         );
@@ -923,7 +916,7 @@ impl PreparedGb28181Server {
         Ok(LiveInviteInfo {
             call_id: dialog.call_id,
             stream_id,
-            ssrc: dialog.ssrc,
+            ssrc: format!("{:010}", dialog.ssrc),
             media_port,
             transport: media_transport,
         })
@@ -936,19 +929,64 @@ enum MediaReceiver {
     TcpActive,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Only a confirmed SIP answer can create a media reader. The sockets
+/// remain bound while awaiting the answer, with their bounded OS buffers.
+enum MediaInput {
+    Udp(UdpSocket, IpAddr),
+    Tcp(TcpStream),
+}
+
+impl MediaReceiver {
+    async fn establish(
+        self,
+        answer: oneshot::Receiver<MediaEstablished>,
+        call_id: &str,
+    ) -> Option<(MediaInput, u32)> {
+        // The SIP engine owns the INVITE timeout and cancels the media task
+        // on expiry. The TCP establishment budget starts with its answer.
+        let info = answer.await.ok()?;
+        let peer = info.remote_addr;
+        let input = match self {
+            Self::Udp(socket) => MediaInput::Udp(socket, peer.ip()),
+            Self::TcpPassive(listener) => {
+                let deadline = tokio::time::Instant::now() + TCP_ACCEPT_TIMEOUT;
+                MediaInput::Tcp(
+                    accept_tcp_passive_peer(&listener, deadline, peer.ip(), call_id).await?,
+                )
+            }
+            Self::TcpActive => {
+                match tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(peer)).await {
+                    Ok(Ok(stream)) => MediaInput::Tcp(stream),
+                    Ok(Err(error)) => {
+                        log_failure!(
+                            WARN,
+                            "gb28181.media.tcp_connect",
+                            &error,
+                            reason!("gb28181.media_tcp"),
+                            "TCP active media connect failed",
+                            call_id = call_id
+                        );
+                        return None;
+                    }
+                    Err(_) => {
+                        tracing::info!(call_id, "GB/T 28181 TCP active connect timed out");
+                        return None;
+                    }
+                }
+            }
+        };
+        Some((input, info.expected_ssrc))
+    }
+}
+
 async fn run_media_receiver(
     receiver: MediaReceiver,
-    expected_peer_ip: IpAddr,
-    mut expected_ssrc: u32,
-    mut established_rx: watch::Receiver<Option<MediaEstablished>>,
+    established_rx: oneshot::Receiver<MediaEstablished>,
     grant_expires_at: Option<tokio::time::Instant>,
     publication: stream_center::events::Publication,
     call_id: String,
     stop: CancellationToken,
 ) {
-    let mut ingest = PsIngest::new(&call_id);
-    let mut peer_ip_filter = expected_peer_ip;
     let grant_sleep = async {
         match grant_expires_at {
             Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -956,170 +994,52 @@ async fn run_media_receiver(
         }
     };
     tokio::pin!(grant_sleep);
+    let binding = tokio::select! {
+        biased;
+        _ = stop.cancelled() => None,
+        _ = &mut grant_sleep => {
+            tracing::info!(call_id, "GB/T 28181 publish grant expired during negotiation");
+            None
+        }
+        result = receiver.establish(established_rx, &call_id) => result,
+    };
 
-    match receiver {
-        MediaReceiver::Udp(sock) => {
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut established_done = false;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => break,
-                    _ = &mut grant_sleep => {
-                        tracing::info!(call_id = %call_id, "GB/T 28181 publish grant expired");
+    if let Some((input, ssrc)) = binding {
+        let mut ingest = PsIngest::new(&call_id, ssrc);
+        match input {
+            MediaInput::Udp(socket, peer_ip) => {
+                drive_udp_media_stream(
+                    socket,
+                    peer_ip,
+                    &mut ingest,
+                    &publication,
+                    &stop,
+                    grant_sleep,
+                )
+                .await;
+            }
+            MediaInput::Tcp(stream) => {
+                drive_tcp_media_stream(stream, &mut ingest, &publication, &stop, grant_sleep).await;
+            }
+        }
+        match ingest.depacketizer.flush_eof() {
+            Ok(tail) => {
+                for frame in tail {
+                    if publication.send(frame).await.is_err() {
                         break;
                     }
-                    res = established_rx.changed(), if !established_done => {
-                        if res.is_err() {
-                            established_done = true;
-                        } else if let Some(info) = established_rx.borrow_and_update().clone() {
-                            established_done = true;
-                            peer_ip_filter = info.remote_ip;
-                            if info.expected_ssrc != 0 {
-                                expected_ssrc = info.expected_ssrc;
-                            }
-                        }
-                    }
-                    recv = tokio::time::timeout(MEDIA_READ_IDLE_TIMEOUT, sock.recv_from(&mut buf)) => match recv {
-                        Ok(Ok((len, from))) => {
-                            if from.ip() != peer_ip_filter {
-                                continue;
-                            }
-                            if !forward_rtp_packet(&buf[..len], expected_ssrc, &mut ingest, &publication).await {
-                                break;
-                            }
-                        }
-                        Ok(Err(error)) => {
-                            log_failure!(WARN, "gb28181.media.udp", &error, reason!("gb28181.media_udp"), "UDP PS-RTP recv failed", call_id = call_id.as_str());
-                            break;
-                        }
-                        Err(_) => {
-                            tracing::info!(call_id = %call_id, "GB/T 28181 UDP media read-idle timeout");
-                            break;
-                        }
-                    }
                 }
             }
-        }
-        MediaReceiver::TcpPassive(listener) => {
-            let accept_deadline = tokio::time::Instant::now() + TCP_ACCEPT_TIMEOUT;
-            let accepted = accept_tcp_passive_peer(
-                &listener,
-                accept_deadline,
-                &mut peer_ip_filter,
-                &mut expected_ssrc,
-                &mut established_rx,
-                &call_id,
-                &stop,
-                &mut grant_sleep,
-            )
-            .await;
-            if let Some(stream) = accepted {
-                // Wait for SIP 200 OK established signal (up to accept_deadline) so an early
-                // TCP connect before 200 OK never misses an updated y= SSRC or remote IP.
-                let mut peer_ok = true;
-                if established_rx.borrow().is_none() {
-                    let wait = tokio::select! {
-                        biased;
-                        _ = stop.cancelled() => None,
-                        _ = &mut grant_sleep => None,
-                        res = tokio::time::timeout_at(accept_deadline, established_rx.wait_for(Option::is_some)) => {
-                            match res {
-                                Ok(Ok(val)) => val.clone(),
-                                _ => None,
-                            }
-                        }
-                    };
-                    if let Some(info) = wait {
-                        peer_ip_filter = info.remote_ip;
-                        if info.expected_ssrc != 0 {
-                            expected_ssrc = info.expected_ssrc;
-                        }
-                        if stream.peer_addr().is_ok_and(|a| a.ip() != peer_ip_filter) {
-                            tracing::warn!(call_id = %call_id, expected = %peer_ip_filter, "rejected early TCP media peer after SIP 200 OK IP mismatch");
-                            peer_ok = false;
-                        }
-                    }
-                }
-                if peer_ok {
-                    drive_tcp_media_stream(
-                        stream,
-                        expected_ssrc,
-                        &mut ingest,
-                        &publication,
-                        &stop,
-                        grant_sleep,
-                    )
-                    .await;
-                }
+            Err(error) => {
+                log_failure!(
+                    DEBUG,
+                    "gb28181.media.eof",
+                    &error,
+                    error.diagnostic_or("gb28181.media_eof"),
+                    "Invalid final PS access unit",
+                    call_id = call_id.as_str()
+                );
             }
-        }
-        MediaReceiver::TcpActive => {
-            let target = tokio::select! {
-                biased;
-                _ = stop.cancelled() => None,
-                _ = &mut grant_sleep => None,
-                res = tokio::time::timeout(TCP_CONNECT_TIMEOUT, established_rx.wait_for(Option::is_some)) => match res {
-                    Ok(Ok(info)) => info.clone(),
-                    _ => None,
-                }
-            };
-            if let Some(info) = target
-                && info.remote_ip == peer_ip_filter
-                && info.remote_port > 0
-            {
-                if info.expected_ssrc != 0 {
-                    expected_ssrc = info.expected_ssrc;
-                }
-                let addr = SocketAddr::new(info.remote_ip, info.remote_port);
-                let connected = tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => None,
-                    _ = &mut grant_sleep => None,
-                    res = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr)) => match res {
-                        Ok(Ok(stream)) => Some(stream),
-                        Ok(Err(error)) => {
-                            log_failure!(WARN, "gb28181.media.tcp_connect", &error, reason!("gb28181.media_tcp"), "TCP active media connect failed", call_id = call_id.as_str());
-                            None
-                        }
-                        Err(_) => {
-                            tracing::info!(call_id = %call_id, "GB/T 28181 TCP active connect timed out");
-                            None
-                        }
-                    }
-                };
-                if let Some(stream) = connected {
-                    drive_tcp_media_stream(
-                        stream,
-                        expected_ssrc,
-                        &mut ingest,
-                        &publication,
-                        &stop,
-                        grant_sleep,
-                    )
-                    .await;
-                }
-            }
-        }
-    }
-
-    match ingest.depacketizer.flush_eof() {
-        Ok(tail) => {
-            for frame in tail {
-                if publication.send(frame).await.is_err() {
-                    break;
-                }
-            }
-        }
-        Err(error) => {
-            log_failure!(
-                DEBUG,
-                "gb28181.media.eof",
-                &error,
-                error.diagnostic_or("gb28181.media_eof"),
-                "Invalid final PS access unit",
-                call_id = call_id.as_str()
-            );
         }
     }
     if let Err(error) = publication.close().await {
@@ -1134,67 +1054,79 @@ async fn run_media_receiver(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn accept_tcp_passive_peer(
     listener: &TcpListener,
     accept_deadline: tokio::time::Instant,
-    peer_ip_filter: &mut IpAddr,
-    expected_ssrc: &mut u32,
-    established_rx: &mut watch::Receiver<Option<MediaEstablished>>,
+    peer_ip: IpAddr,
     call_id: &str,
-    stop: &CancellationToken,
-    grant_sleep: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) -> Option<TcpStream> {
-    let mut established_done = established_rx.borrow().is_some();
     loop {
-        let got = tokio::select! {
+        match tokio::time::timeout_at(accept_deadline, listener.accept()).await {
+            Ok(Ok((stream, addr))) if addr.ip() == peer_ip => return Some(stream),
+            Ok(Ok((_, addr))) => {
+                tracing::warn!(call_id, %addr, expected = %peer_ip, "rejected TCP media peer IP mismatch");
+            }
+            Ok(Err(error)) => {
+                log_failure!(
+                    WARN,
+                    "gb28181.media.tcp_accept",
+                    &error,
+                    reason!("gb28181.media_tcp"),
+                    "TCP passive media accept failed",
+                    call_id = call_id
+                );
+                return None;
+            }
+            Err(_) => {
+                tracing::info!(call_id, "GB/T 28181 TCP passive accept timed out");
+                return None;
+            }
+        }
+    }
+}
+
+async fn drive_udp_media_stream(
+    sock: UdpSocket,
+    peer_ip: IpAddr,
+    ingest: &mut PsIngest<'_>,
+    publication: &stream_center::events::Publication,
+    stop: &CancellationToken,
+    mut grant_sleep: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+) {
+    let call_id = ingest.call_id;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        tokio::select! {
             biased;
-            _ = stop.cancelled() => None,
-            _ = &mut *grant_sleep => None,
-            res = established_rx.changed(), if !established_done => {
-                if res.is_err() {
-                    established_done = true;
-                } else if let Some(info) = established_rx.borrow_and_update().clone() {
-                    established_done = true;
-                    *peer_ip_filter = info.remote_ip;
-                    if info.expected_ssrc != 0 {
-                        *expected_ssrc = info.expected_ssrc;
+            _ = stop.cancelled() => break,
+            _ = &mut grant_sleep => {
+                tracing::info!(call_id, "GB/T 28181 publish grant expired");
+                break;
+            }
+            recv = tokio::time::timeout(MEDIA_READ_IDLE_TIMEOUT, sock.recv_from(&mut buf)) => match recv {
+                Ok(Ok((len, from))) => {
+                    if from.ip() != peer_ip {
+                        continue;
+                    }
+                    if !forward_rtp_packet(&buf[..len], ingest, publication).await {
+                        break;
                     }
                 }
-                continue;
-            }
-            res = tokio::time::timeout_at(accept_deadline, listener.accept()) => match res {
-                Ok(Ok((stream, addr))) => Some((stream, addr)),
                 Ok(Err(error)) => {
-                    log_failure!(WARN, "gb28181.media.tcp_accept", &error, reason!("gb28181.media_tcp"), "TCP passive media accept failed", call_id = call_id);
-                    None
+                    log_failure!(WARN, "gb28181.media.udp", &error, reason!("gb28181.media_udp"), "UDP PS-RTP recv failed", call_id = call_id);
+                    break;
                 }
                 Err(_) => {
-                    tracing::info!(call_id = %call_id, "GB/T 28181 TCP passive accept timed out");
-                    None
+                    tracing::info!(call_id, "GB/T 28181 UDP media read-idle timeout");
+                    break;
                 }
             }
-        };
-        let (stream, addr) = got?;
-        if let Some(info) = established_rx.borrow_and_update().clone() {
-            established_done = true;
-            *peer_ip_filter = info.remote_ip;
-            if info.expected_ssrc != 0 {
-                *expected_ssrc = info.expected_ssrc;
-            }
         }
-        if addr.ip() != *peer_ip_filter {
-            tracing::warn!(call_id = %call_id, %addr, expected = %*peer_ip_filter, "rejected TCP media peer IP mismatch");
-            drop(stream);
-            continue;
-        }
-        return Some(stream);
     }
 }
 
 async fn drive_tcp_media_stream(
     mut stream: TcpStream,
-    expected_ssrc: u32,
     ingest: &mut PsIngest<'_>,
     publication: &stream_center::events::Publication,
     stop: &CancellationToken,
@@ -1217,7 +1149,7 @@ async fn drive_tcp_media_stream(
                     Ok(packets) => {
                         let mut keep = true;
                         for pkt in packets {
-                            if !forward_rtp_packet(&pkt, expected_ssrc, ingest, publication).await {
+                            if !forward_rtp_packet(&pkt, ingest, publication).await {
                                 keep = false;
                                 break;
                             }
@@ -1253,24 +1185,19 @@ struct PsIngest<'a> {
 }
 
 impl<'a> PsIngest<'a> {
-    fn new(call_id: &'a str) -> Self {
+    fn new(call_id: &'a str, ssrc: u32) -> Self {
         Self {
             call_id,
-            depacketizer: PsRtpDepacketizer::new(),
+            depacketizer: PsRtpDepacketizer::new(ssrc),
             failures: FailureCount::default(),
         }
     }
 
-    fn receive(&mut self, raw: &[u8], expected_ssrc: u32) -> Vec<MediaFrame> {
+    fn receive(&mut self, raw: &[u8]) -> Vec<MediaFrame> {
         let mut frames = Vec::new();
         let result = RtpTrivialPacket::decode_exact(raw)
             .map_err(MpegPsAdapterError::from)
-            .and_then(|packet| {
-                if expected_ssrc != 0 && packet.header.ssrc != expected_ssrc {
-                    return Ok(());
-                }
-                self.depacketizer.push_packet(&packet, &mut frames)
-            });
+            .and_then(|packet| self.depacketizer.push_packet(&packet, &mut frames));
         if let Err(error) = result
             && let Some(count) = self.failures.record()
         {
@@ -1291,11 +1218,10 @@ impl<'a> PsIngest<'a> {
 
 async fn forward_rtp_packet(
     raw: &[u8],
-    expected_ssrc: u32,
     ingest: &mut PsIngest<'_>,
     publication: &stream_center::events::Publication,
 ) -> bool {
-    for frame in ingest.receive(raw, expected_ssrc) {
+    for frame in ingest.receive(raw) {
         if publication.send(frame).await.is_err() {
             return false;
         }
@@ -1426,15 +1352,33 @@ mod tests {
         let packet = packetizer.packetize(&records, 0).unwrap()[0]
             .encode_to_bytes()
             .unwrap();
-        let mut ingest = PsIngest::new("prefix-test");
-        assert!(ingest.receive(&packet, 41).is_empty());
+        let mut ingest = PsIngest::new("prefix-test", 41);
+        assert!(ingest.receive(&packet).is_empty());
         assert_eq!(ingest.failures.total(), 0);
-        assert!(matches!(ingest.receive(&packet, 42).as_slice(),
+        let mut ingest = PsIngest::new("prefix-test", 42);
+        assert!(matches!(ingest.receive(&packet).as_slice(),
             [MediaFrame::AudioConfig { .. }, MediaFrame::Audio { payload, .. }]
             if payload.as_ref() == [0x21]));
         assert_eq!(ingest.failures.total(), 1);
-        assert!(ingest.receive(&[], 42).is_empty());
+        assert!(ingest.receive(&[]).is_empty());
         assert_eq!(ingest.failures.total(), 2);
+    }
+
+    #[test]
+    fn zero_is_an_exact_source_even_when_sequence_numbers_match() {
+        let mut ingest = PsIngest::new("zero-source", 0);
+        assert!(ingest.receive(&audio_packet(42, 0, 0x11)).is_empty());
+        assert!(
+            matches!(ingest.receive(&audio_packet(0, 0, 0x22)).as_slice(),
+            [MediaFrame::AudioConfig { .. }, MediaFrame::Audio { payload, .. }]
+            if payload.as_ref() == [0x22])
+        );
+        assert!(ingest.receive(&audio_packet(42, 1, 0x33)).is_empty());
+        assert!(
+            matches!(ingest.receive(&audio_packet(0, 1, 0x44)).as_slice(),
+            [MediaFrame::Audio { payload, .. }] if payload.as_ref() == [0x44])
+        );
+        assert_eq!(ingest.failures.total(), 0);
     }
 
     #[test]
@@ -1443,7 +1387,7 @@ mod tests {
         use wire_codec::WireEncode;
 
         let mut packetizer = PsRtpPacketizer::try_new(96, 42, 0, 1200).unwrap();
-        let mut ingest = PsIngest::new("damaged-ps");
+        let mut ingest = PsIngest::new("damaged-ps", 42);
         for bytes in [
             &[0, 0, 1, 0xe0, 0, 0][..],
             &[
@@ -1454,62 +1398,213 @@ mod tests {
             let raw = packetizer.packetize(&data, 0).unwrap()[0]
                 .encode_to_bytes()
                 .unwrap();
-            assert!(ingest.receive(&raw, 42).is_empty());
+            assert!(ingest.receive(&raw).is_empty());
             assert_eq!(ingest.failures.total(), 1);
         }
     }
 
-    #[tokio::test]
-    async fn tcp_passive_rejects_unauthorized_peer_and_waits_for_established_ssrc() {
-        let listener = TcpListener::bind((IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0))
-            .await
-            .unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (est_tx, mut est_rx) = watch::channel(None);
-        let stop = CancellationToken::new();
-        let mut peer_ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 10));
-        let mut expected_ssrc = 111u32;
-        let grant_sleep = std::future::pending::<()>();
-        tokio::pin!(grant_sleep);
+    fn audio_packet(ssrc: u32, seq: u16, marker: u8) -> bytes::Bytes {
+        use mpegps_adapter::PsRtpPacketizer;
+        use wire_codec::WireEncode;
 
-        let connector = tokio::spawn(async move {
-            // First connect from loopback while peer_ip_filter is 192.0.2.10 -> must be dropped,
-            // NOT abort accept loop before timeout.
-            let unauthorized = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        let pes = bytes::Bytes::from(vec![
+            0, 0, 1, 0xc0, 0, 11, 0x80, 0, 0, 0xff, 0xf1, 0x4c, 0x80, 1, 0x1f, 0xfc, marker,
+        ]);
+        let mut tx = PsRtpPacketizer::try_new(96, ssrc, seq, 1200).unwrap();
+        tx.packetize(&pes, 0).unwrap()[0].encode_to_bytes().unwrap()
+    }
+
+    #[tokio::test]
+    async fn media_delivery_waits_for_one_answer_even_with_queued_packets() {
+        use stream_center::{
+            events::SubscribeRequest, stream_center::StreamCenter, stream_source::PlayProtocol,
+        };
+        use tokio::time::timeout;
+        const LOCALHOST: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
+
+        for tcp in [false, true] {
+            let mut center = StreamCenter::new();
+            let handle = center.handle();
+            let shutdown = CancellationToken::new();
+            let run = shutdown.clone();
+            let center_task =
+                tokio::spawn(async move { center.run_until(run.cancelled()).await.unwrap() });
+            let id = StreamIdentifier::new("live".to_owned(), "negotiation".to_owned()).unwrap();
+            let publication = handle
+                .publish(PublishRequest::new(PublishProtocol::Gb28181, id.clone()))
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            drop(unauthorized);
-
-            // SIP 200 OK arrives updating remote_ip to loopback and y= SSRC to 222.
-            est_tx
-                .send(Some(MediaEstablished {
-                    remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                    remote_port: 40000,
-                    expected_ssrc: 222,
-                }))
+            let mut sub = handle
+                .subscribe(SubscribeRequest::current(
+                    PlayProtocol::RTMP,
+                    id,
+                    Default::default(),
+                ))
+                .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            let (tx, rx) = oneshot::channel();
+            let stop = CancellationToken::new();
+            let (receiver, addr) = if tcp {
+                let listener = TcpListener::bind((LOCALHOST, 0)).await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                (MediaReceiver::TcpPassive(listener), addr)
+            } else {
+                let socket = UdpSocket::bind((LOCALHOST, 0)).await.unwrap();
+                let addr = socket.local_addr().unwrap();
+                (MediaReceiver::Udp(socket), addr)
+            };
+            let media = tokio::spawn(run_media_receiver(
+                receiver,
+                rx,
+                None,
+                publication,
+                "queued".to_owned(),
+                stop.clone(),
+            ));
+            // Send both the offered and the negotiated source before SIP completes.
+            // The winner must be selected by the answer, independently of packet order.
+            let early = [audio_packet(42, 1, 0x11), audio_packet(0, 1, 0x22)];
+            let mut peer = None;
+            if tcp {
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                for packet in &early {
+                    client
+                        .write_all(&Rfc4571Framer::encode_bytes(packet).unwrap())
+                        .await
+                        .unwrap();
+                }
+                peer = Some(client);
+            } else {
+                let socket = UdpSocket::bind((LOCALHOST, 0)).await.unwrap();
+                for packet in &early {
+                    socket.send_to(packet, addr).await.unwrap();
+                }
+            }
+            assert!(
+                timeout(Duration::from_millis(250), sub.recv())
+                    .await
+                    .is_err(),
+                "a pre-answer packet reached the publication (tcp={tcp})"
+            );
+            tx.send(MediaEstablished {
+                remote_addr: addr,
+                expected_ssrc: 0,
+            })
+            .unwrap();
+            let first = timeout(Duration::from_secs(3), sub.recv())
                 .await
                 .unwrap()
-        });
+                .unwrap()
+                .unwrap();
+            assert!(matches!(first, MediaFrame::AudioConfig { .. }));
+            let frame = timeout(Duration::from_secs(3), sub.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(frame, MediaFrame::Audio { payload, .. } if payload.as_ref()==[0x22]));
+            stop.cancel();
+            timeout(Duration::from_secs(2), media)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(peer);
+            assert!(sub.recv().await.unwrap().is_none());
+            sub.close().await.unwrap();
+            shutdown.cancel();
+            center_task.await.unwrap();
+        }
+    }
 
-        let stream = accept_tcp_passive_peer(
-            &listener,
-            tokio::time::Instant::now() + Duration::from_secs(3),
-            &mut peer_ip,
-            &mut expected_ssrc,
-            &mut est_rx,
-            "call-passive-test",
-            &stop,
-            &mut grant_sleep,
-        )
-        .await
-        .expect("accept must survive unauthorized peer and accept authorized peer");
-        assert_eq!(peer_ip, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        assert_eq!(expected_ssrc, 222);
-        drop(stream);
-        let _ = connector.await.unwrap();
+    #[tokio::test(start_paused = true)]
+    async fn passive_accept_gets_its_full_budget_after_a_late_answer() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let remote_addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel();
+        let setup = MediaReceiver::TcpPassive(listener).establish(rx, "late-answer");
+        tokio::pin!(setup);
+        let late = TCP_ACCEPT_TIMEOUT - Duration::from_millis(250);
+        tokio::select! {
+            biased;
+            _ = &mut setup => panic!("no answer yet"),
+            _ = tokio::time::sleep(late) => {}
+        }
+        tx.send(MediaEstablished {
+            remote_addr,
+            expected_ssrc: 42,
+        })
+        .unwrap();
+        let answered_at = tokio::time::Instant::now();
+        // No client connects. The timeout must be relative to this answer,
+        // even if negotiation consumed most of an accept timeout already.
+        assert!(setup.await.is_none());
+        assert_eq!(answered_at.elapsed(), TCP_ACCEPT_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn tcp_passive_rejects_mismatched_peers_until_the_original_deadline() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        let peer_ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 10));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        assert!(
+            accept_tcp_passive_peer(&listener, deadline, peer_ip, "mismatch")
+                .await
+                .is_none()
+        );
+        assert!(tokio::time::Instant::now() >= deadline);
+        for client in [&mut first, &mut second] {
+            let mut data = [0u8];
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), client.read(&mut data))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_answer_never_activates_a_bound_socket() {
+        let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (tx, rx) = oneshot::channel();
+        drop(tx);
+        assert!(
+            MediaReceiver::Udp(socket)
+                .establish(rx, "no-answer")
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn active_tcp_uses_the_answer_even_when_it_precedes_polling() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (tx, rx) = oneshot::channel();
+        tx.send(MediaEstablished {
+            remote_addr: listener.local_addr().unwrap(),
+            expected_ssrc: 0,
+        })
+        .unwrap();
+        let (input, ssrc) = MediaReceiver::TcpActive
+            .establish(rx, "active")
+            .await
+            .unwrap();
+        assert_eq!(ssrc, 0);
+        let MediaInput::Tcp(stream) = input else {
+            panic!("expected a TCP stream")
+        };
+        assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
     }
 }

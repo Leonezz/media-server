@@ -75,6 +75,7 @@ impl PsRtpPacketizer {
 
 /// Reassembles GB/T 28181 PS-RTP packets into [`MediaFrame`]s, discarding corrupt partial AUs on loss.
 pub struct PsRtpDepacketizer {
+    ssrc: u32,
     demuxer: MpegPsDemuxer,
     assembly: Option<Assembly>,
     dropped_packets: u64,
@@ -86,15 +87,12 @@ struct Assembly {
     sync: PacketSync,
 }
 
-impl Default for PsRtpDepacketizer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl PsRtpDepacketizer {
-    pub fn new() -> Self {
+    /// One assembly window belongs to one negotiated source. Zero is a
+    /// concrete RTP identifier, just like any other value.
+    pub fn new(ssrc: u32) -> Self {
         Self {
+            ssrc,
             demuxer: MpegPsDemuxer::new(),
             assembly: None,
             dropped_packets: 0,
@@ -112,6 +110,9 @@ impl PsRtpDepacketizer {
         packet: &RtpTrivialPacket,
         out: &mut Vec<MediaFrame>,
     ) -> MpegPsAdapterResult<()> {
+        if packet.header.ssrc != self.ssrc {
+            return Ok(());
+        }
         let seq = packet.header.sequence_number;
         let ts = packet.header.timestamp;
         let boundary = self.begin_packet(seq, ts, out);
@@ -428,6 +429,29 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_source_cannot_consume_a_sequence_number_or_continue_a_split_record() {
+        let pack = h264_pack();
+        let split = pack.len() - 1;
+        let mut depkt = PsRtpDepacketizer::new(42);
+        let mut frames = Vec::new();
+        depkt
+            .push_packet(&fragment(1, 0, false, &pack[..split]), &mut frames)
+            .unwrap();
+        let mut other = fragment(2, 0, true, &pack[split..]);
+        other.header.ssrc = 0;
+        depkt.push_packet(&other, &mut frames).unwrap();
+        assert!(frames.is_empty());
+        depkt
+            .push_packet(&fragment(2, 0, true, &pack[split..]), &mut frames)
+            .unwrap();
+        assert_eq!(depkt.dropped_packets(), 0);
+        assert!(matches!(
+            frames.as_slice(),
+            [MediaFrame::VideoConfig { .. }, MediaFrame::Video { .. }]
+        ));
+    }
+
+    #[test]
     fn a_damaged_ps_record_at_the_marker_cannot_release_pending_video() {
         let pack = h264_pack();
         for broken in [
@@ -437,7 +461,7 @@ mod tests {
             &[0x22, 0x33, 0x44, 0x55],
             &[0, 0],
         ] {
-            let mut depkt = PsRtpDepacketizer::new();
+            let mut depkt = PsRtpDepacketizer::new(42);
             let mut frames = Vec::new();
             depkt
                 .push_packet(&fragment(1, 0, false, &pack), &mut frames)
@@ -464,7 +488,7 @@ mod tests {
         let pack = h264_pack();
         let partial = [&pack[..], &[0, 0, 1, 0xe0, 0]].concat();
         for eof in [false, true] {
-            let mut depkt = PsRtpDepacketizer::new();
+            let mut depkt = PsRtpDepacketizer::new(42);
             let mut frames = Vec::new();
             depkt
                 .push_packet(&fragment(u16::MAX, 0, false, &partial), &mut frames)
@@ -492,7 +516,7 @@ mod tests {
 
     #[test]
     fn impossible_map_length_fails_before_marker_and_preserves_its_cause() {
-        let mut depkt = PsRtpDepacketizer::new();
+        let mut depkt = PsRtpDepacketizer::new(42);
         let mut frames = Vec::new();
         let invalid = [0, 0, 1, stream_id::PROGRAM_STREAM_MAP, 0xff, 0xff];
         depkt
@@ -524,7 +548,7 @@ mod tests {
         false_header[4] = 0;
         assert!(PsPackHeader::decode_prefix(false_header.as_slice()).is_err());
         for split in 0..=header_len {
-            let mut depkt = PsRtpDepacketizer::new();
+            let mut depkt = PsRtpDepacketizer::new(42);
             let mut frames = Vec::new();
             depkt
                 .push_packet(&fragment(1, 0, false, &pack), &mut frames)
@@ -577,7 +601,7 @@ mod tests {
             assert_eq!(packets.len(), 1);
             packets.pop().unwrap()
         };
-        let mut demux = PsRtpDepacketizer::new();
+        let mut demux = PsRtpDepacketizer::new(42);
         let mut frames = Vec::new();
         let mut first = packet(&pack, 0);
         first.header.marker = false;
@@ -641,7 +665,7 @@ mod tests {
         assert!(p1.len() >= 3);
         assert!(p1.last().unwrap().header.marker);
 
-        let mut depkt = PsRtpDepacketizer::new();
+        let mut depkt = PsRtpDepacketizer::new(0x0102_0304);
         let mut frames = Vec::new();
         // Drop middle packet of pack1 to simulate RTP loss.
         depkt.push_packet(&p1[0], &mut frames).unwrap();
