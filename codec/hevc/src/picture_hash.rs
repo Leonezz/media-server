@@ -179,7 +179,12 @@ impl PictureHashSei {
         let mut found = false;
         codec_h26x::visit_sei(ebsp, cancelled, |b, message| {
             found |= message.kind == TYPE;
-            candidate.message(b, message)
+            candidate.message(b, message).map(|value| match value {
+                codec_h26x::SeiSyntax::Known(_) => SeiRemainder::Extension,
+                codec_h26x::SeiSyntax::Prefix(_) | codec_h26x::SeiSyntax::Opaque => {
+                    SeiRemainder::Opaque
+                }
+            })
         })?;
         *self = candidate;
         Ok(found)
@@ -189,9 +194,9 @@ impl PictureHashSei {
         &mut self,
         b: &mut SeiReader<'_>,
         message: SeiPayload,
-    ) -> WireCodecResult<SeiRemainder> {
+    ) -> WireCodecResult<codec_h26x::SeiSyntax<Declaration>> {
         if message.kind != TYPE {
-            return Ok(SeiRemainder::Opaque);
+            return Ok(codec_h26x::SeiSyntax::Opaque);
         }
         let next = b.scope(HashSyntax::SCHEMA.root, |b| decode(b, message.size))?;
         match (self.declaration, next) {
@@ -204,8 +209,8 @@ impl PictureHashSei {
             _ => self.declaration = Some(next),
         }
         Ok(match next {
-            Declaration::Known(_) => SeiRemainder::Extension,
-            Declaration::Reserved(_) => SeiRemainder::Opaque,
+            Declaration::Known(_) => codec_h26x::SeiSyntax::Known(next),
+            Declaration::Reserved(_) => codec_h26x::SeiSyntax::Prefix(next),
         })
     }
 }
@@ -215,6 +220,7 @@ pub(crate) fn inspect_suffix(ebsp: &[u8]) -> SyntaxTree {
     codec_h26x::inspect_sei_with(ebsp, &[(TYPE, "decoded_picture_hash")], |b, message| {
         state.message(b, message)
     })
+    .tree
 }
 
 fn decode(b: &mut impl BitCursor, size: u32) -> WireCodecResult<Declaration> {

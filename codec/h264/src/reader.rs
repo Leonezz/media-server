@@ -97,8 +97,8 @@ impl NalUnit {
                 NALUType::NonIDRSlice | NALUType::IDRSlice => {
                     SliceHeader::inspect_ebsp(header, &body, sets).tree
                 }
-                NALUType::SEI => crate::sei::inspect(&body, sets),
-                NALUType::AccessUnitDelimiter => codec_h26x::inspect_aud(&body, false),
+                NALUType::SEI => crate::sei::inspect(&body, sets).tree,
+                NALUType::AccessUnitDelimiter => codec_h26x::inspect_aud(&body, false).tree,
                 _ => return Ok(Self { header, body }),
             };
             cursor.mount_subtree_here(body_start as u32, tree);
