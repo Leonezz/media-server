@@ -26,6 +26,8 @@ const FILL_PARAMETERS = 0x23;
 const NEXT_OBJECT = 0x05;
 const RELATIVE_START = 0x01;
 const ASCENDING = 0x01;
+const AUTHORIZATION_TOKEN = 0x03n;
+const TokenOperation = { delete: 0n, register: 1n, useAlias: 2n, useValue: 3n } as const;
 const IMPLEMENTATION = 0x07;
 const MAX_CONTROL_MESSAGE_SIZE = 0x09;
 export const OBJECT_TIMEOUT = 0x02n;
@@ -48,7 +50,7 @@ export const MSF_COMPRESSION = 0x78n;
 // MOQT §12.2. The session owner maps local parse failures to WT close codes.
 export const Close = {
   invalidRequestId: 0x04, duplicateAlias: 0x05, malformedKvp: 0x06,
-  path: 0x08, authority: 0x19,
+  path: 0x08, malformedAuthToken: 0x16, unknownAuthTokenAlias: 0x17, authority: 0x19,
   invalidHeader: 0x200, malformedObject: 0x201, invalidStatus: 0x202, truncatedObject: 0x203,
   malformedMessage: 0x300, invalidField: 0x301, unexpectedMessage: 0x303,
   invalidParameter: 0x305, closedControlStream: 0x306, overflow: 0x400, length: 0x401,
@@ -254,12 +256,32 @@ export function encodeSetupMessage(): Uint8Array {
   ]));
 }
 
+// §8.9 and §9.1.4. Studio advertises the default zero-byte alias cache.
+// A registration in SETUP acts as USE_VALUE. No token bytes are retained.
+function validateSetupToken(value: Uint8Array | bigint) {
+  if (!(value instanceof Uint8Array)) throw new MoqWireError(Close.malformedAuthToken, 'Invalid token field');
+  const token = new Cursor(value, Close.malformedAuthToken);
+  const op = token.vi64();
+  if (op === TokenOperation.delete || op === TokenOperation.useAlias) {
+    token.vi64();
+    token.finish();
+    throw new MoqWireError(Close.unknownAuthTokenAlias, 'Unregistered token alias');
+  }
+  if (op === TokenOperation.register) token.vi64();
+  else if (op !== TokenOperation.useValue) throw new MoqWireError(Close.malformedAuthToken, 'Invalid token operation');
+  token.vi64(); // Token Type. The remaining bytes are an opaque Token Value.
+}
+
 export function validateServerSetup(body: Uint8Array) {
   const seen = new Set<bigint>();
   for (const { key, value } of pairs(body)) {
     if (key === 1n) throw new MoqWireError(Close.path, 'SETUP cannot carry PATH on WT');
     if (key === 5n) throw new MoqWireError(Close.authority, 'SETUP cannot carry AUTHORITY on WT');
-    if (key < 4n || key > 9n) continue; // Auth tokens may repeat. Ignore unknown options, including duplicates.
+    if (key === AUTHORIZATION_TOKEN) {
+      validateSetupToken(value);
+      continue;
+    }
+    if (key < 4n || key > 9n) continue; // Ignore unknown options, including duplicates.
     if (seen.has(key)) throw new MoqWireError(Close.malformedKvp, 'Repeated SETUP option');
     seen.add(key);
     if (key === BigInt(MAX_CONTROL_MESSAGE_SIZE)) {

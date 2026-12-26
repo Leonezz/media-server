@@ -21,7 +21,7 @@ interface WebTransportSession {
   protocol: string;
   datagrams: { readable: ReadableStream<Uint8Array> };
   ready: Promise<void>;
-  closed: Promise<unknown>;
+  closed: Promise<{ closeCode: number } | undefined>;
   close: (closeInfo?: { closeCode?: number; reason?: string }) => void;
   createBidirectionalStream: () => Promise<WebTransportBidiStream>;
   createUnidirectionalStream: () => Promise<WritableStream<Uint8Array>>;
@@ -459,22 +459,36 @@ async function connectMoqSession(httpBaseUrl: string, signal: AbortSignal, fail:
       algorithm: 'sha-256' as const,
       value: hexToBytes(hash) as BufferSource,
     }));
-    const wt = new WTCtor(endpoint.url.href, {
-      protocols: [APPLICATION_PROTOCOL],
-      requireUnreliable: true,
-      ...(hashes.length ? { serverCertificateHashes: hashes } : {}),
-    });
-    void wt.closed.catch(() => {});
+    let wt: WebTransportSession;
+    try {
+      wt = new WTCtor(endpoint.url.href, {
+        protocols: [APPLICATION_PROTOCOL],
+        requireUnreliable: true,
+        ...(hashes.length ? { serverCertificateHashes: hashes } : {}),
+      });
+    } catch (cause) {
+      throw new MediaFailure('moqTransport', { cause });
+    }
+    // A peer can close during CONNECT, before the WebTransport ready promise
+    // settles. Never use the peer's free-form close reason as a UI message.
+    const closed = wt.closed.then(
+      info => new MediaFailure(info?.closeCode === WT_ALPN_ERROR ? 'moqProtocol' : 'moqClosed'),
+      cause => new MediaFailure('moqClosed', { cause }),
+    );
     const abort = () => wt.close({ closeCode: closeCode(signal.reason), reason: 'session stopped' });
     signal.addEventListener('abort', abort, { once: true });
     let ready = false;
     try {
       signal.throwIfAborted();
-      await wt.ready;
+      const earlyClose = await Promise.race([wt.ready, closed]);
       signal.throwIfAborted();
+      if (earlyClose) {
+        if (earlyClose.code === 'moqProtocol') throw earlyClose;
+        throw new MediaFailure('moqTransport', { cause: earlyClose.cause });
+      }
       ready = true;
       if (wt.protocol !== APPLICATION_PROTOCOL) throw new MediaFailure('moqProtocol');
-      void wt.closed.then(() => fail('moqClosed'), cause => fail('moqClosed', cause));
+      void closed.then(error => fail(error.code, error));
       const connection = new MoqConnection(wt, signal, fail, incoming);
       await connection.initialize();
       return connection;
@@ -484,7 +498,9 @@ async function connectMoqSession(httpBaseUrl: string, signal: AbortSignal, fail:
       // Only rediscover before sending application data. A new snapshot may
       // contain the next pin after certificate rotation.
       signal.throwIfAborted();
-      if (ready || attempt > 0) throw MediaFailure.from('moqHandshake', error);
+      if (ready || attempt > 0 || (error instanceof MediaFailure && error.code === 'moqProtocol')) {
+        throw MediaFailure.from(ready ? 'moqHandshake' : 'moqTransport', error);
+      }
     }
   }
 }

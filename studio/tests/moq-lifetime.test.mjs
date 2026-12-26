@@ -86,6 +86,20 @@ test('SETUP ignores unknown extensions, honors odd 0x09 and rejects old or malfo
   assert.equal(reply.properties.get(8n), 64n);
 });
 
+test('SETUP validates token framing and treats registrations as uncached values', () => {
+  validateServerSetup(Uint8Array.of(3, 4, 1, 9, 1, 0xab, 0, 3, 3, 1, 0xcd));
+  for (const token of [[], [4], [0], [0, 9, 1], [1], [1, 9], [2], [3, 0x80]]) {
+    assert.throws(() => validateServerSetup(Uint8Array.of(3, token.length, ...token)), {
+      code: Close.malformedAuthToken,
+    });
+  }
+  for (const op of [0, 2]) {
+    assert.throws(() => validateServerSetup(Uint8Array.of(3, 3, 1, 9, 1, 0, 2, op, 9)), {
+      code: Close.unknownAuthTokenAlias,
+    });
+  }
+});
+
 function subgroupReader(bytes) {
   return new MoqStreamReader(new ReadableStream({ start(controller) {
     for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
@@ -461,7 +475,8 @@ function fixture(t, {
 for (const protocol of ['', 'moqt', undefined]) {
   test(`WebTransport rejects a missing or stale protocol (${String(protocol)}) before SETUP`, async t => {
     const { profile, calls } = fixture(t, { protocol: protocol ?? null });
-    await assert.rejects(startMoqPlay(profile), { code: 'moqProtocol' });
+    await assert.rejects(startMoqPlay(profile), error =>
+      error.code === 'moqProtocol' && MediaFailure.text(error) === messages.moqProtocol);
     assert.deepEqual(calls.options.protocols, ['moqt-23']);
     assert.equal(calls.options.requireUnreliable, true);
     assert.equal(calls.requests, 0);
@@ -469,6 +484,48 @@ for (const protocol of ['', 'moqt', undefined]) {
     assert.equal(calls.closeCode, 0x0817b3dd);
   });
 }
+
+for (const stage of ['constructor', 'ready', 'alpn']) {
+  test('WebTransport ' + stage + ' failure is visible before MOQT SETUP without exposing peer text', async t => {
+    const { profile, calls } = fixture(t);
+    const cause = new DOMException('PRIVATE connection detail', 'NotSupportedError');
+    globalThis.WebTransport = class {
+      constructor(_url, options) {
+        assert.deepEqual(options.protocols, ['moqt-23']);
+        assert.equal(options.requireUnreliable, true);
+        if (stage === 'constructor') throw cause;
+        if (stage === 'ready') {
+          this.ready = Promise.reject(cause);
+          this.closed = Promise.withResolvers().promise;
+        } else {
+          this.ready = Promise.withResolvers().promise;
+          this.closed = Promise.resolve({ closeCode: 0x0817b3dd, reason: 'PRIVATE' });
+        }
+      }
+      close(info) { calls.closes++; calls.closeCode = info.closeCode; }
+    };
+    await assert.rejects(startMoqPlay(profile), error => {
+      const expected = stage === 'alpn' ? 'moqProtocol' : 'moqTransport';
+      assert.equal(error.code, expected);
+      assert.equal(MediaFailure.text(error), messages[expected]);
+      assert.doesNotMatch(MediaFailure.text(error), /PRIVATE/);
+      if (stage !== 'alpn') assert.equal(error.cause, cause);
+      return true;
+    });
+    assert.equal(globalThis.fetch.mock.callCount(), stage === 'ready' ? 2 : 1);
+    assert.equal(calls.closes, stage === 'constructor' ? 0 : stage === 'ready' ? 2 : 1);
+    if (stage === 'alpn') assert.equal(calls.closeCode, 0x0817b3dd);
+    assert.deepEqual(calls.errors, []);
+  });
+}
+
+test('a malformed peer SETUP token rejects the publisher before any PUBLISH request', async t => {
+  const { calls } = fixture(t, { publishing: true, setup: [0xaf, 0, 3, 3, 1, 4] });
+  await assert.rejects(startMoqPublish(publish), { code: 'moqHandshake' });
+  assert.equal(calls.requests, 1);
+  assert.equal(calls.closes, 1);
+  assert.equal(calls.closeCode, Close.malformedAuthToken);
+});
 
 for (const duplicate of [false, true]) {
   test(`SETUP uses two permanent unidirectional streams and rejects ${duplicate ? 'duplicate SETUP' : 'peer FIN'}`, async t => {
