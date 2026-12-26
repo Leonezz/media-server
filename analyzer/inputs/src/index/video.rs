@@ -1,6 +1,7 @@
 //! Install independent timelines, including reference lists only for
 //! algorithms that actually produce them.
 mod fields;
+mod hevc_fields;
 
 use super::{parameters, references};
 use crate::ingest::presentation::{Algorithm, Producers, RecordProducer};
@@ -40,6 +41,7 @@ pub fn record_preview_compatible(
 pub(crate) struct NalVideo {
     configs: Producers<NalConfig>,
     lists: Lists,
+    field_order: hevc_fields::FieldOrder,
     hevc: HashMap<TrackId, Option<crate::TrackCapabilityReason>>,
 }
 
@@ -238,6 +240,9 @@ impl VideoAnalyzer for NalVideo {
             {
                 graph.set_restart(id, Restart::Dependent);
             }
+        }
+        if record.frame.codec == crate::codecs::HEVC {
+            self.field_order.observe(record, &self.lists, graph);
         }
         Ok(recovered)
     }

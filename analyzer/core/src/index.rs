@@ -202,6 +202,7 @@ impl Navigation {
             add(header, EntityAnchor::ContainerHeader);
         }
 
+        let previous_pairs = index.presentation.field_pairs.len();
         for frame in draft.frames.range(base.map_or(0, |s| s.frames.len())..) {
             if frame.index.is_multiple_of(128) {
                 observer.checkpoint(crate::IndexPhase::Linking {
@@ -275,6 +276,14 @@ impl Navigation {
                 };
                 entries.entry(frame.track_id).or_default().push(frame.id);
             }
+        }
+        // Reordering can deliver the later display field first, even in a
+        // previous immutable snapshot. Remove its standalone PTS only now.
+        for pair in index.presentation.field_pairs.range(previous_pairs..) {
+            let other = &draft.frames[pair.second().0 as usize];
+            index
+                .by_pts
+                .remove(&(other.track_id, other.pts_ms, other.id));
         }
         for packet in draft.packets.range(base.map_or(0, |s| s.packets.len())..) {
             if packet.index.is_multiple_of(128) {

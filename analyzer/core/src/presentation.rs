@@ -1,6 +1,9 @@
 //! Source-local identities. An encoded record, a reconstruction target and
 //! the occurrence that presents it have different lifetimes. No decoded
 //! pixels, decoder handles or codec-specific state live in this index.
+mod fields;
+pub use fields::{FieldPair, Pairing};
+
 use std::ops::Range;
 
 use crate::{AnalysisSession, FrameId, FrameTime, SnapshotVec, SourceSpan, SubUnitId, TrackId};
@@ -144,6 +147,8 @@ pub struct PresentationIndex {
     actions: SnapshotVec<DecodeAction>,
     pictures: SnapshotVec<Picture>,
     displays: SnapshotVec<DisplayEvent>,
+    pub(crate) field_pairs: SnapshotVec<FieldPair>,
+    pair_by_source: imbl::HashMap<FrameId, usize>,
     // Only repeat presentations need a reverse entry. The immediate display
     // is already on the reconstruction action.
     repeats: imbl::HashMap<PictureId, SnapshotVec<DisplayEventId>>,
@@ -204,7 +209,7 @@ impl PresentationIndex {
     }
 
     /// Some(false) means that the bitstream or the enclosing container
-    /// explicitly suppresses output at this record.
+    /// explicitly suppresses output at this record, or another field owns its display.
     /// Unknown formats still have navigable container timestamps. A display
     /// with a missing picture remains an occurrence at its own time.
     pub fn has_display(&self, record: FrameId) -> Option<bool> {

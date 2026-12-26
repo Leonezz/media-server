@@ -356,6 +356,7 @@ mod tests {
             projected: None,
             sample: frame.kind != FrameKind::Config,
             epoch: Some(2),
+            output: analyzer_core::RecordOutput::Unclocked,
             description: Some(SampleDescription {
                 index: 1,
                 generation: 4,

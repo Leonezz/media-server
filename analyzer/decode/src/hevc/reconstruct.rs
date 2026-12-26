@@ -5,10 +5,16 @@ use analyzer_core::{
     AnalysisSession, FrameId, FrameKind, MediaFrame, PictureDetails, PictureReferences,
     ReferenceTarget, SliceKind,
 };
+use analyzer_core::{
+    model::{BlockRect, PictureGeometry},
+    presentation::FieldPair,
+};
 use analyzer_inputs::DecoderParameters;
 use analyzer_playback::{DecodePurpose, DecodedVideoFrame, PlaneLayout, VideoPlanes};
 use codec_hevc::{
-    decode::{AccessUnit, Capture, DecodeError, DecodedPicture, Decoder, Inspection, Segment},
+    decode::{
+        AccessUnit, Capture, DecodeError, DecodedPicture, Decoder, Image, Inspection, Segment,
+    },
     picture::ReferenceTarget as Target,
     slice::SliceType,
 };
@@ -244,6 +250,87 @@ impl Reconstructor {
     }
 }
 
+/// Each source has already passed the decoder's picture/POC checks. A
+/// woven surface has neither a single coded checksum nor a single block map.
+pub(super) fn weave(
+    frame: &MediaFrame,
+    pair: FieldPair,
+    [first, second]: [&Image; 2],
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<DecodedVideoFrame, VideoIssue> {
+    if first.crop != second.crop
+        || first.width != second.width
+        || first.height != second.height
+        || first.bit_depth != second.bit_depth
+        || first.chroma_format != second.chroma_format
+        || first.video_signal != second.video_signal
+    {
+        return Err("Incompatible HEVC display fields".into());
+    }
+    Ok(DecodedVideoFrame {
+        planes: visible_planes(first, Some((pair, second)), cancelled)?,
+        color: crate::video::h26x_color(first.video_signal),
+        blocks: None,
+        block_error: None,
+        picture_hash: None,
+        pts_ms: frame.pts_ms,
+        label: format!(
+            "{} (HEVC, {}-bit, paired fields)",
+            frame.summary, first.bit_depth
+        ),
+    })
+}
+
+fn visible_planes(
+    image: &Image,
+    partner: Option<(FieldPair, &Image)>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<VideoPlanes, VideoIssue> {
+    let (sub_w, sub_h) = image.chroma_format.sub_width_height_c(false);
+    let layout = PlaneLayout::from_subsampling(!image.has_chroma(), sub_w == 2, sub_h == 2);
+    let rows = if partner.is_some() { 2 } else { 1 };
+    let width = image.crop.width as u32;
+    let height = (image.crop.height as u32)
+        .checked_mul(rows)
+        .ok_or("Invalid HEVC display height")?;
+    let planes = VideoPlanes::try_from_rows(
+        (width, height),
+        layout,
+        image.bit_depth,
+        |component| {
+            let c = component as usize;
+            let crop = image.component_crop(c);
+            (0..crop.height as u32 * rows).map(move |row| {
+                let (source, y) = if let Some((pair, other)) = partner {
+                    let (id, local) = pair.source(row);
+                    (if id == pair.first() { image } else { other }, local)
+                } else {
+                    (image, row)
+                };
+                let start = (crop.y + y as usize) * source.stride(c) + crop.x;
+                &source.planes[c][start..start + crop.width]
+            })
+        },
+        cancelled,
+    )?;
+    if partner.is_some() && layout == PlaneLayout::Yuv420 {
+        // Chroma rows alternate independently. A 2x2 group belongs to a
+        // single field, not to vertically adjacent lines of the woven image.
+        let geometry = PictureGeometry {
+            coded_width: width,
+            coded_height: height,
+            crop: BlockRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+        };
+        return Ok(planes.with_field_chroma(geometry, (width, height), vec![true])?);
+    }
+    Ok(planes)
+}
+
 pub(super) fn preview(
     session: &AnalysisSession,
     frame: &MediaFrame,
@@ -259,23 +346,7 @@ pub(super) fn preview(
         }
     };
     let depth = image.bit_depth;
-    let (sub_w, sub_h) = image.chroma_format.sub_width_height_c(false);
-    let layout = PlaneLayout::from_subsampling(!image.has_chroma(), sub_w == 2, sub_h == 2);
-    let planes = VideoPlanes::try_from_rows(
-        (image.crop.width as u32, image.crop.height as u32),
-        layout,
-        depth,
-        |component| {
-            let c = component as usize;
-            let crop = image.component_crop(c);
-            let image = &image;
-            (crop.y..crop.y + crop.height).map(move |y| {
-                let start = y * image.stride(c) + crop.x;
-                &image.planes[c][start..start + crop.width]
-            })
-        },
-        cancelled,
-    )?;
+    let planes = visible_planes(&image, None, cancelled)?;
     Ok(DecodedVideoFrame {
         planes,
         color: crate::video::h26x_color(image.video_signal),

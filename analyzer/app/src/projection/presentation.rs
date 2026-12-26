@@ -77,7 +77,12 @@ fn display_duration(
     if first_us <= 0 || frame.kind == FrameKind::Audio {
         return None;
     }
-    let last = session.picture_continuation(frame.id)?;
+    let last = session
+        .presentation()
+        .field_pair(frame.id)
+        .filter(|p| p.first() == frame.id)
+        .map(|p| p.second())
+        .or_else(|| session.picture_continuation(frame.id))?;
     let next = session.frame(last)?;
     let second = session.frame_time(last)?;
     let offset = second
@@ -437,6 +442,44 @@ mod tests {
             display_duration(&session, first, time, 25_000),
             Some(40_000)
         );
+    }
+
+    #[test]
+    fn reordered_hevc_fields_share_one_display_with_both_source_times() {
+        for data in [
+            include_bytes!("../../../decode/tests/field-tff.mp4").as_slice(),
+            include_bytes!("../../../decode/tests/field-bff.mp4").as_slice(),
+        ] {
+            let session =
+                analyzer_inputs::Inputs::from_bytes("fields.mp4", data.into(), None).unwrap();
+            let model = super::super::build_timeline_model(&session);
+            let track = session.frame(FrameId(1)).unwrap().track_id;
+            let lane = model.presentation.track(track).unwrap();
+            let pairs = [(1, 4), (3, 2), (7, 6), (5, 10), (9, 8), (12, 11)];
+            assert_eq!(lane.points().len(), pairs.len(), "{:?}", lane.points());
+            for (i, (first, second)) in pairs.into_iter().enumerate() {
+                let (first, second) = (FrameId(first), FrameId(second));
+                let pair = session.presentation().field_pair(second).unwrap();
+                assert_eq!(pair.first(), first);
+                assert_eq!(pair.second(), second);
+                let at = (2 * i as i64 + 2) * 1_000_000 / 24;
+                let other = (2 * i as i64 + 3) * 1_000_000 / 24;
+                assert_eq!(session.presentation_time_us(first), Some(at));
+                assert_eq!(session.presentation_time_us(second), Some(other));
+                assert_eq!(
+                    session.presentation_at_or_before(track, session.frame(second).unwrap().pts_ms),
+                    Some(first)
+                );
+                assert_eq!(lane.covering(at).unwrap().id, first);
+                assert_eq!(lane.covering(other).unwrap().id, first);
+                assert_eq!(
+                    lane.covering((2 * i as i64 + 4) * 1_000_000 / 24 - 1)
+                        .unwrap()
+                        .id,
+                    first
+                );
+            }
+        }
     }
 
     #[test]

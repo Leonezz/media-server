@@ -56,6 +56,18 @@ pub struct SourceUnit {
     pub after: usize,
 }
 
+/// Presentation evidence supplied by the reader before codec analysis.
+/// A source without a clock must not acquire a timestamp from packet order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecordOutput {
+    Suppressed,
+    Unclocked,
+    Timed {
+        start: crate::FrameTime,
+        duration_us: Option<u64>,
+    },
+}
+
 #[derive(Clone, Copy)]
 pub struct RecordContext<'a> {
     pub format: InputFormat,
@@ -66,6 +78,7 @@ pub struct RecordContext<'a> {
     /// unavailable record and must never fall back to individual fragments.
     pub projected: Option<Result<&'a [SourceUnit], &'a crate::AnalyzerError>>,
     pub sample: bool,
+    pub output: RecordOutput,
     pub epoch: Option<u64>,
     pub description: Option<SampleDescription>,
 }
@@ -326,6 +339,9 @@ impl TrackAnalyzers {
             Some(Provider::Audio(p)) => configuration = p.observe(record, graph)?,
             None => {}
         }
+        if record.output == RecordOutput::Suppressed {
+            graph.suppress_output(frame.id);
+        }
         Ok(RecordAnalysis {
             recovered_key: recovered,
             configuration,
@@ -348,7 +364,8 @@ impl TrackAnalyzers {
         self.videos().filter_map(|v| v.pending_start(graph)).min()
     }
     pub fn prefix_unchanged(&self, before: &PresentationIndex, after: &PresentationIndex) -> bool {
-        self.videos().all(|v| v.prefix_unchanged(before, after))
+        before.field_prefix_unchanged(after)
+            && self.videos().all(|v| v.prefix_unchanged(before, after))
     }
 }
 

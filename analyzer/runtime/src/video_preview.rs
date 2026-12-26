@@ -174,6 +174,46 @@ mod tests {
     }
 
     #[test]
+    fn hevc_preview_seeks_preserve_both_fields_and_chroma_rows() {
+        let stop = AtomicBool::new(false);
+        for (data, top_first) in [
+            (
+                include_bytes!("../../decode/tests/field-tff.mp4").as_slice(),
+                true,
+            ),
+            (
+                include_bytes!("../../decode/tests/field-bff.mp4").as_slice(),
+                false,
+            ),
+        ] {
+            let session = Arc::new(Inputs::from_bytes("v.mp4", data.into(), None).unwrap());
+            let software = analyzer_decode::playback();
+            let mut preview = PreviewCursor::new(software, session.clone());
+            let mut raw = software.video();
+            let step = |id| VideoStep::at_record(&session, FrameId(id));
+            let steps = [1, 3, 7, 5, 9, 12, 3, 12, 1].map(step);
+            for (i, current) in steps.iter().enumerate() {
+                let image = preview.picture(*current, &steps[i + 1..], &stop).unwrap();
+                let pair = session.presentation().field_pair(current.id).unwrap();
+                let first = raw.decode_cancellable(&session, pair.first(), || false);
+                let second = raw.decode_cancellable(&session, pair.second(), || false);
+                let pixels = [first, second].map(|s| s.frame().unwrap().to_bgra(ChannelView::Rgb));
+                assert_eq!(image.dimensions(), (128, 128));
+                for (row, bytes) in image.as_raw().chunks_exact(128 * 4).enumerate() {
+                    let index = usize::from(row % 2 == usize::from(top_first));
+                    let start = row / 2 * 128 * 4;
+                    assert_eq!(
+                        bytes,
+                        &pixels[index][start..start + 128 * 4],
+                        "frame {:?} row {row}",
+                        current.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn reordered_surfaces_are_reused_and_cancelled_work_cannot_publish() {
         let bytes = include_bytes!("../../decode/tests/vp8.ivf");
         let session = Arc::new(Inputs::from_bytes("v.ivf", bytes.as_slice().into(), None).unwrap());
