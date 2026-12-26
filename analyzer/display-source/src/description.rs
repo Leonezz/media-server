@@ -54,7 +54,10 @@ pub(super) const MAX_ENTRY: usize = 1 << 20;
 pub(super) enum Initialization {
     Declared,
     Restart(FrameId),
-    ActivePps(u8),
+    ActivePps {
+        revision: analyzer_inputs::ParameterRevision,
+        pps_id: u8,
+    },
 }
 
 /// Some backends accept the original sample entry, others need a single
@@ -135,8 +138,19 @@ impl Description {
                     } else {
                         declared
                     };
+                    let mut origin = session.sample_binding(config);
+                    // A CMAF init may have no HLS sequence until the first
+                    // media resource. Never relax a numbered or derived config.
+                    if declared
+                        && !record.is_in_band_configuration()
+                        && origin.generation == Some(0)
+                        && origin.discontinuity.is_none()
+                    {
+                        origin.discontinuity = binding.discontinuity;
+                    }
                     if !valid_source
-                        || session.sample_binding(config) != binding
+                        || record.init != session.mp4_record(frame.id)?.init
+                        || origin != binding
                         || record.status != Mp4DescriptionStatus::Supported
                     {
                         return None;
@@ -256,7 +270,10 @@ impl Description {
             Self::Private {
                 derived: Some(id), ..
             } => Initialization::Restart(*id),
-            Self::Parameters(parameters) => Initialization::ActivePps(parameters.pps_id),
+            Self::Parameters(parameters) => Initialization::ActivePps {
+                revision: parameters.revision,
+                pps_id: parameters.pps_id,
+            },
             _ => Initialization::Declared,
         }
     }
