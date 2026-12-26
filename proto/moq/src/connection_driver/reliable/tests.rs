@@ -281,6 +281,99 @@ fn pair(alpn: &[u8], window: u32) -> (Instant, Peer, Peer) {
 }
 
 #[test]
+fn blocked_derived_publish_is_skipped_once_while_direct_publish_waits_for_credit() {
+    use crate::moqt_engine::DiscoveryEvent;
+    use MoqtSessionEvent::{Discovery, PublishRequested, RequestCancelled};
+
+    for alpn in [ALPN_H3, ALPN_MOQT] {
+        let (mut now, mut client, mut server) = pair(alpn, 2048);
+        // Keep collecting after the first event so duplicate skips and retries are visible.
+        let mut exchange = |client: &mut Peer, server: &mut Peer| {
+            let (mut at_client, mut at_server) = (vec![], vec![]);
+            for _ in 0..64 {
+                now += Duration::from_millis(1);
+                at_client.extend(client.events(now));
+                client.send(now, server);
+                at_server.extend(server.events(now));
+                server.send(now, client);
+            }
+            (at_client, at_server)
+        };
+        let ns = TrackNamespace::from_yams_stream("live", "camera");
+        let parent = client
+            .driver()
+            .moqt_mut()
+            .unwrap()
+            .send_subscribe_tracks(ns.clone(), vec![])
+            .unwrap();
+        let (at_client, at_server) = exchange(&mut client, &mut server);
+        assert!(at_client.is_empty());
+        assert!(matches!(at_server.as_slice(), [
+            Discovery(DiscoveryEvent::SubscribeTracksRequested { request, .. })
+        ] if request.request_id == parent));
+        assert!(server.driver().moqt_mut().unwrap().accept_discovery(parent));
+
+        // Reserve every server-initiated bidi stream in Quinn itself. No application
+        // bytes are sent on them, and the parent still has its own response stream.
+        let limit = client.driver().conn.max_concurrent_streams(Dir::Bi);
+        for _ in 0..limit {
+            assert!(server.driver().conn.streams().open(Dir::Bi).is_some());
+        }
+        assert_eq!(server.driver().conn.streams().open(Dir::Bi), None);
+        let skipped = FullTrackName::new(ns.clone(), "video");
+        let direct = FullTrackName::new(ns.clone(), "audio");
+        let derived = || vec![MessageParameter::SubscribeTracksId(parent)];
+        let moqt = server.driver().moqt_mut().unwrap();
+        let (child, _) = moqt
+            .send_publish(skipped.clone(), derived(), vec![])
+            .unwrap();
+        let (ordinary, _) = moqt.send_publish(direct.clone(), vec![], vec![]).unwrap();
+        let (at_client, at_server) = exchange(&mut client, &mut server);
+        assert_eq!(at_server, [RequestCancelled { request_id: child }]);
+        assert_eq!(
+            at_client,
+            [
+                Discovery(DiscoveryEvent::DiscoveryAccepted { request_id: parent }),
+                Discovery(DiscoveryEvent::PublishSkipped {
+                    request_id: parent,
+                    track: skipped
+                }),
+            ]
+        );
+        let drv = server.driver();
+        assert_eq!(drv.pending_bi_opens.len(), 1);
+        assert_eq!(drv.pending_bi_opens[0].request_id, ordinary);
+        assert!(drv.moqt().unwrap().peer_request_active(parent));
+
+        // A small increase can be coalesced by Quinn. Double the limit to force MAX_STREAMS.
+        client
+            .driver()
+            .conn
+            .set_max_concurrent_streams(Dir::Bi, VarInt::from_u64(2 * limit).unwrap());
+        let (at_client, at_server) = exchange(&mut client, &mut server);
+        assert!(at_server.is_empty());
+        assert!(matches!(at_client.as_slice(), [
+            PublishRequested { request, .. }
+        ] if request.request_id == ordinary && request.track == direct && request.parameters.is_empty()));
+        assert!(server.driver().pending_bi_opens.is_empty());
+
+        let fresh = FullTrackName::new(ns, "catalog");
+        let (next, _) = server
+            .driver()
+            .moqt_mut()
+            .unwrap()
+            .send_publish(fresh.clone(), derived(), vec![])
+            .unwrap();
+        let (at_client, at_server) = exchange(&mut client, &mut server);
+        assert!(at_server.is_empty());
+        assert!(matches!(at_client.as_slice(), [
+            PublishRequested { request, .. }
+        ] if request.request_id == next && request.track == fresh && request.parameters == derived()));
+        assert!(server.driver().moqt().unwrap().peer_request_active(parent));
+    }
+}
+
+#[test]
 fn a_lost_fill_reset_preserves_the_subscription_and_later_live_object() {
     for alpn in [ALPN_H3, ALPN_MOQT] {
         let (mut now, mut client, mut server) = pair(alpn, 1);
