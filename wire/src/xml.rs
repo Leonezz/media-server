@@ -539,7 +539,7 @@ impl<'a> XmlReader<'a> {
         C: TextCursor<'a>,
         E: From<XmlError>,
     {
-        self.current_start(tag).map_err(XmlError::from)?;
+        self.current_start(tag).diagnose(XmlError::StartTag)?;
         if tag.self_closing {
             return Ok(());
         }
