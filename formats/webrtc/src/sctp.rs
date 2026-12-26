@@ -375,6 +375,31 @@ struct SctpChunkFrame {
 }
 
 impl SctpChunk {
+    /// RFC 9260 §§3.3.10.1, 6.5. The cause value is the SID followed by 16 reserved bits.
+    pub fn invalid_stream_error(stream_id: u16) -> Self {
+        const INVALID_STREAM_IDENTIFIER: u16 = 1;
+        Self::Error(Self::fixed_cause(
+            INVALID_STREAM_IDENTIFIER,
+            u32::from(stream_id) << 16,
+        ))
+    }
+
+    /// RFC 9260 §§3.3.10.9, 6.2. A DATA without user bytes aborts the association.
+    pub fn no_user_data_abort(tsn: u32) -> Self {
+        const NO_USER_DATA: u16 = 9;
+        Self::Abort(Self::fixed_cause(NO_USER_DATA, tsn))
+    }
+
+    fn fixed_cause(code: u16, value: u32) -> Bytes {
+        const CAUSE_LENGTH: u16 = 8;
+        let mut buf = BytesMut::with_capacity(usize::from(CAUSE_LENGTH));
+        let mut writer = ByteWriter::new(&mut buf);
+        writer.write_u16_be(code);
+        writer.write_u16_be(CAUSE_LENGTH);
+        writer.write_u32_be(value);
+        buf.freeze()
+    }
+
     fn type_and_flags(&self) -> (u8, u8) {
         match self {
             Self::Data(d) => {
