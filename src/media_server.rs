@@ -58,9 +58,7 @@ async fn async_main<'scope>(
         .map_err(|error| {
             let report =
                 DiagnosticReport::capture(&error).with_fallback(error.diagnostic_or("otlp.start"));
-            crate::logger::stderr(format_args!(
-                "telemetry initialization failed: {error} ({report})"
-            ));
+            crate::logger::stderr(format_args!("telemetry initialization failed: {report}"));
         })?;
     if let Err(err) = setup_logger_with_observability(config.logger(), &otlp) {
         crate::logger::stderr(format_args!(
@@ -70,9 +68,7 @@ async fn async_main<'scope>(
         if let Err(error) = otlp.shutdown().await {
             let report = DiagnosticReport::capture(&error)
                 .with_fallback(error.diagnostic_or("otlp.shutdown"));
-            crate::logger::stderr(format_args!(
-                "telemetry rollback failed: {error} ({report})"
-            ));
+            crate::logger::stderr(format_args!("telemetry rollback failed: {report}"));
         }
         return Err(());
     }

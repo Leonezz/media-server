@@ -71,13 +71,13 @@ tokio = { version = "1.54.1", features = ["full", "test-util"] }
 tokio-util = { version = "0.7.20", features = ["full"] }
 tracing = { version = "0.1.44", features = ["log"] }
 async-trait = "0.1"
-opentelemetry-http = { version = "0.33", default-features = false, features = ["reqwest-blocking"] }
+opentelemetry-http = { version = "0.33", default-features = false, features = ["reqwest"] }
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace"] }
 prost = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-client", "reqwest-rustls"] }
 tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "local-time", "registry", "std", "time"] }
 tracing-appender = "0.2.5"

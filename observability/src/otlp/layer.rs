@@ -1,9 +1,9 @@
 use std::{
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use opentelemetry::{Context, trace::TracerProvider};
@@ -27,6 +27,9 @@ use super::{OtlpConfig, TraceExportStats};
 use crate::errors::{ObservabilityError, ObservabilityResult};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+// After cancelling the last HTTP future the SDK must still account for the
+// bounded queue and acknowledge shutdown before it can join its batch worker.
+const SDK_JOIN_RESERVE: Duration = Duration::from_millis(250);
 
 // The SDK reduces a transport failure to a generic string. Keep the concrete
 // cause until the owning exporter knows how many spans were affected.
@@ -40,6 +43,8 @@ enum CollectorFailure {
     Decode(#[source] prost::DecodeError),
     #[error("invalid rejected span count")]
     InvalidCount(i64),
+    #[error("trace export shutdown deadline reached")]
+    DrainExpired,
     #[error("collector request timed out")]
     Timeout(#[source] HttpError),
     #[error("collector request failed")]
@@ -59,6 +64,7 @@ impl CollectorFailure {
             Self::Partial(count) => reason!("otlp.partial", rejected = *count),
             Self::Decode(_) => reason!("otlp.invalid_reply"),
             Self::InvalidCount(count) => reason!("otlp.invalid_count", rejected = *count),
+            Self::DrainExpired => reason!("otlp.shutdown_timeout"),
             Self::Timeout(_) => reason!("otlp.timeout"),
             Self::Transport(error) if error.is::<opentelemetry_http::ResponseBodyTooLarge>() => {
                 reason!("otlp.reply_too_large")
@@ -74,8 +80,41 @@ struct BatchFailures {
     count: FailureCount,
 }
 
+// The SDK exports batches serially. Wake its one in-flight request when
+// shutdown starts and apply the same absolute deadline to every later batch.
+#[derive(Debug, Default)]
+struct Drain {
+    deadline: OnceLock<Instant>,
+    started: tokio::sync::Notify,
+    timed_out: AtomicBool,
+}
+
+impl Drain {
+    fn begin(&self, timeout: Duration) {
+        let budget = timeout
+            .min(SHUTDOWN_TIMEOUT)
+            .saturating_sub(SDK_JOIN_RESERVE);
+        self.deadline.get_or_init(|| Instant::now() + budget);
+        self.started.notify_one();
+    }
+
+    async fn expired(&self) {
+        // notify_one retains a permit if begin races between the check and wait.
+        let deadline = loop {
+            if let Some(deadline) = self.deadline.get() {
+                break *deadline;
+            }
+            self.started.notified().await;
+        };
+        if deadline > Instant::now() {
+            tokio::time::sleep_until(deadline.into()).await;
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Counts {
+    drain: Drain,
     queued: AtomicUsize,
     dropped: AtomicU64,
     accepted: AtomicU64,
@@ -184,7 +223,13 @@ impl SpanProcessor for BoundedProcessor {
         self.inner.force_flush()
     }
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.inner.shutdown_with_timeout(timeout)
+        self.counts.drain.begin(timeout);
+        let result = self.inner.shutdown_with_timeout(timeout);
+        // The provider wraps processor errors in InternalFailure.
+        if matches!(result, Err(OTelSdkError::Timeout(_))) {
+            self.counts.drain.timed_out.store(true, Relaxed);
+        }
+        result
     }
     fn set_resource(&mut self, resource: &Resource) {
         self.inner.set_resource(resource)
@@ -193,7 +238,7 @@ impl SpanProcessor for BoundedProcessor {
 
 #[derive(Debug)]
 struct MonitoredHttp {
-    client: reqwest::blocking::Client,
+    client: reqwest::Client,
     counts: Arc<Counts>,
 }
 
@@ -260,6 +305,9 @@ impl HttpClient for MonitoredHttp {
 #[derive(Debug)]
 struct MonitoredExporter {
     inner: SpanExporter,
+    // The SDK polls this exporter on its own synchronous batch thread. A
+    // current-thread runtime drives HTTP there without a detached I/O thread.
+    runtime: tokio::runtime::Runtime,
     counts: Arc<Counts>,
 }
 
@@ -267,7 +315,17 @@ impl Export for MonitoredExporter {
     async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
         let size = batch.len() as u64;
         self.counts.queued.fetch_sub(batch.len(), Relaxed);
-        let result = self.inner.export(batch).await;
+        let result = self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.counts.drain.expired() => {
+                    self.counts.drain.timed_out.store(true, Relaxed);
+                    self.counts.observe_failure(CollectorFailure::DrainExpired);
+                    Err(OTelSdkError::Timeout(SHUTDOWN_TIMEOUT))
+                }
+                result = self.inner.export(batch) => result,
+            }
+        });
         self.counts.finish_export(size, &result);
         result
     }
@@ -405,7 +463,13 @@ fn build_provider(
     timeout: Duration,
 ) -> ObservabilityResult<(SdkTracerProvider, Arc<Counts>)> {
     let counts = Arc::<Counts>::default();
-    let client = reqwest::blocking::Client::builder()
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ctx(ObservabilityError::OtlpClient, |e| {
+            frame!("otlp.http_runtime").with_reason(e.diagnostic())
+        })?;
+    let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
@@ -443,6 +507,7 @@ fn build_provider(
         .build();
     let processor = BatchSpanProcessor::builder(MonitoredExporter {
         inner: exporter,
+        runtime,
         counts: counts.clone(),
     })
     .with_batch_config(batch)
@@ -467,23 +532,28 @@ fn record_shutdown_failure() {
 }
 
 fn shutdown_provider(provider: SdkTracerProvider, counts: &Counts) -> ObservabilityResult<()> {
-    provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT).ctx(
-        ObservabilityError::OtlpShutdown,
-        |error| {
-            let reason = match error {
-                OTelSdkError::AlreadyShutdown => reason!("otlp.already_shutdown"),
-                OTelSdkError::Timeout(_) => reason!("otlp.shutdown_timeout"),
-                OTelSdkError::InternalFailure(_) => reason!("otlp.shutdown"),
-            };
-            frame!(
-                "otlp.shutdown",
-                timeout_ms = SHUTDOWN_TIMEOUT.as_millis() as u64,
-                queued = counts.queued.load(Relaxed),
-                failed = counts.failed.load(Relaxed)
-            )
-            .with_reason(reason)
-        },
-    )
+    let result = provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT);
+    let result = if counts.drain.timed_out.load(Relaxed)
+        && !matches!(result, Err(OTelSdkError::AlreadyShutdown))
+    {
+        Err(OTelSdkError::Timeout(SHUTDOWN_TIMEOUT))
+    } else {
+        result
+    };
+    result.ctx(ObservabilityError::OtlpShutdown, |error| {
+        let reason = match error {
+            OTelSdkError::AlreadyShutdown => reason!("otlp.already_shutdown"),
+            OTelSdkError::Timeout(_) => reason!("otlp.shutdown_timeout"),
+            OTelSdkError::InternalFailure(_) => reason!("otlp.shutdown"),
+        };
+        frame!(
+            "otlp.shutdown",
+            timeout_ms = SHUTDOWN_TIMEOUT.as_millis() as u64,
+            queued = counts.queued.load(Relaxed),
+            failed = counts.failed.load(Relaxed)
+        )
+        .with_reason(reason)
+    })
 }
 
 #[cfg(test)]

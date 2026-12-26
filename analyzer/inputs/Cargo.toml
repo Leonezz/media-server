@@ -23,6 +23,7 @@ tempfile.workspace = true
 imbl.workspace = true
 
 wire-codec.workspace = true
+media-standards.workspace = true
 flv-formats.workspace = true
 flv-adapter.workspace = true
 amf-formats.workspace = true

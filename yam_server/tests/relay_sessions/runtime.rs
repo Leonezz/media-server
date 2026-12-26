@@ -24,7 +24,13 @@ fn assert_pull_lifecycle(
     let mut bound = false;
     while let Ok(event) = inbox.try_recv() {
         match &*event {
-            MediaEvent::RelayChanged { job, state } => {
+            MediaEvent::RelayChanged {
+                job,
+                state,
+                state_revision,
+            } => {
+                assert_eq!(state_revision.0, phases.len() as u64 + 1);
+                assert_eq!(job.admitted_at, monitor.admitted_at);
                 assert_eq!(job.id, monitor.id);
                 assert_eq!(job.revision, monitor.revision);
                 assert_eq!(job.local, monitor.local);
@@ -47,12 +53,17 @@ fn assert_pull_lifecycle(
                 assert_eq!(attempt.protocol, Protocol::Rtmp);
                 published += 1;
             }
-            MediaEvent::Closing { key } => assert_eq!(key.id, publication),
+            MediaEvent::Closing { key, .. } => assert_eq!(key.id, publication),
             MediaEvent::Unpublished { key, .. } => {
                 assert_eq!(key.id, publication);
                 unpublished += 1;
             }
-            MediaEvent::RelayRemoved { id, revision } => {
+            MediaEvent::RelayRemoved {
+                id,
+                revision,
+                catalog_revision,
+            } => {
+                assert!(*catalog_revision > monitor.admitted_at);
                 assert_eq!(id, &monitor.id);
                 assert_eq!(*revision, monitor.revision);
                 assert_eq!(phases.last(), Some(&JobPhase::Stopped));
@@ -66,6 +77,8 @@ fn assert_pull_lifecycle(
         (published, unpublished, removed),
         (1, 1, usize::from(deleted))
     );
+    assert_eq!(monitor.state().revision.0, phases.len() as u64);
+    assert_eq!(monitor.state().value.phase, JobPhase::Stopped);
     assert_eq!(phases.first(), Some(&JobPhase::Pending));
     assert_eq!(phases.last(), Some(&JobPhase::Stopped));
     for phase in [JobPhase::Pending, JobPhase::Delivering, JobPhase::Stopped] {
@@ -127,7 +140,7 @@ async fn cancelled_push_claim_remains_attributable_without_counting_a_dial() {
         let mut released = None;
         while let Ok(event) = inbox.try_recv() {
             match &*event {
-                MediaEvent::RelayChanged { job, state } => {
+                MediaEvent::RelayChanged { job, state, .. } => {
                     assert_eq!(job.revision, revision);
                     assert!(state.session_id.is_none());
                     phases.push(state.phase);
@@ -137,6 +150,7 @@ async fn cancelled_push_claim_remains_attributable_without_counting_a_dial() {
                     id,
                     consumer: Consumer::RelayPush(attempt),
                     count,
+                    ..
                 } => {
                     assert_eq!(key, source.key());
                     assert_eq!(*count, 1);
@@ -189,6 +203,9 @@ async fn dynamic_pull_is_idempotent_releases_before_ack_and_ignores_stale_comman
     let handle = service.handle();
     let shutdown = CancellationToken::new();
     let check = async {
+        let reader = handle.reader();
+        assert_eq!(reader.jobs().revision.0, 0);
+        assert!(reader.jobs().value.is_empty());
         assert!(handle.monitors().is_empty());
         assert!(matches!(
             handle.create("a", "missing", deadline()).await,
@@ -205,6 +222,9 @@ async fn dynamic_pull_is_idempotent_releases_before_ack_and_ignores_stale_comman
         );
         let mut first = a.unwrap();
         assert_eq!(b.unwrap().revision, first.revision);
+        assert_eq!(reader.jobs().revision.0, 1);
+        assert_eq!(first.admitted_at, reader.jobs().revision);
+        assert_eq!(reader.watch("a").unwrap().revision, first.revision);
         assert_eq!(first.template.as_deref(), Some("camera"));
         assert!(matches!(
             handle.create("a", "alternate", deadline()).await,
@@ -241,6 +261,8 @@ async fn dynamic_pull_is_idempotent_releases_before_ack_and_ignores_stale_comman
             assert_pull_lifecycle(&mut inbox, &first, false);
             let restart = handle.start("a", first.revision, deadline()).await.unwrap();
             assert_ne!(restart.revision, first.revision);
+            assert_eq!(reader.jobs().revision.0, 2);
+            assert_eq!(restart.admitted_at, reader.jobs().revision);
             assert!(matches!(
                 handle.delete("a", first.revision, deadline()).await,
                 Err(ControlError::Stale)
@@ -252,10 +274,13 @@ async fn dynamic_pull_is_idempotent_releases_before_ack_and_ignores_stale_comman
                 .await
                 .unwrap();
             assert!(handle.watch("a").is_none());
+            assert!(reader.watch("a").is_none());
+            assert_eq!(reader.jobs().revision.0, 3);
             assert_pull_lifecycle(&mut inbox, &restart, true);
             let replacement = handle.create("a", "alternate", deadline()).await.unwrap();
             assert_eq!(replacement.template.as_deref(), Some("alternate"));
             assert_ne!(replacement.revision, restart.revision);
+            assert_eq!(replacement.admitted_at.0, 4);
             assert!(matches!(
                 handle.stop("a", restart.revision, deadline()).await,
                 Err(ControlError::Stale)
@@ -266,6 +291,8 @@ async fn dynamic_pull_is_idempotent_releases_before_ack_and_ignores_stale_comman
                 .await
                 .unwrap();
             assert_pull_lifecycle(&mut inbox, &replacement, true);
+            assert_eq!(reader.jobs().revision.0, 5);
+            assert!(reader.jobs().value.is_empty());
             assert_eq!(loss.pending(), 0);
             let reused = edge.publish("out").await;
             reused.close().await.unwrap();

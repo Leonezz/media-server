@@ -29,6 +29,7 @@ use codec_common::{
 };
 use media_core::MediaFrame;
 use mpegts_adapter::{MpegTsMuxConfig, MpegTsMuxer};
+use mpegts_formats::{TS_PACKET_LEN, TS_SYNC_BYTE};
 use observability::ObservabilityHub;
 use rist_client::{RistClient, RistClientConfig, RistPushSession};
 use rist_proto::{RistProfile, RistTargetUrl};
@@ -117,6 +118,27 @@ fn mux_sample_ts(count: u64) -> Bytes {
         muxer.push_frame(&frame, &mut buf).unwrap();
     }
     buf.freeze()
+}
+
+async fn wait_for_players(
+    handle: &stream_center::stream_center::StreamCenterHandle,
+    stream: &str,
+    players: usize,
+) -> stream_center::events::StreamDescription {
+    let id = StreamIdentifier::new("live".into(), stream.into()).unwrap();
+    // The caller's setup timeout and transport retries precede the media deadline.
+    timeout(Duration::from_secs(12), async {
+        loop {
+            if let Ok(description) = handle.describe(&id).await
+                && description.subscriber_count >= players
+            {
+                return description;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{stream}: expected {players} committed playback subscriptions"))
 }
 
 /// Spawn a bidirectional UDP forwarding proxy returning its listening address.
@@ -246,10 +268,10 @@ async fn srt_loopback_plaintext_aes128_aes256_badsecret_auth_and_obs() {
             .map(|p| format!("&passphrase={p}&pbkeylen={}", key_len.as_bytes()))
             .unwrap_or_default();
         let pub_url = format!(
-            "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=publish&latency=60{query_auth}"
+            "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=publish&latency=60&timeout=10000{query_auth}"
         );
         let play_url = format!(
-            "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=request&latency=60{query_auth}"
+            "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=request&latency=60&timeout=10000{query_auth}"
         );
 
         let mut push = SrtPushSession::connect(
@@ -262,7 +284,20 @@ async fn srt_loopback_plaintext_aes128_aes256_badsecret_auth_and_obs() {
 
         // Send frames and pull simultaneously through StreamCenter.
         let frames = sample_frames(8);
+        let (start, mut ready) = tokio::sync::oneshot::channel();
         let push_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    result = &mut ready => {
+                        if result.is_err() { return; }
+                        break;
+                    }
+                    result = push.wait_io() => {
+                        result.unwrap();
+                        push.drain_incoming().await.unwrap();
+                    }
+                }
+            }
             for f in &frames {
                 push.send_frame(f).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -291,6 +326,9 @@ async fn srt_loopback_plaintext_aes128_aes256_badsecret_auth_and_obs() {
                 .await
         });
 
+        // Measure media delivery separately from cryptographic setup.
+        wait_for_players(&handle, label, 1).await;
+        start.send(()).unwrap();
         let (mut got_video, mut got_audio, mut got_key) = (0usize, 0usize, false);
         let _ = timeout(Duration::from_secs(3), async {
             while let Some(item) = frame_rx.recv().await {
@@ -482,6 +520,7 @@ async fn srt_real_libsrt_push_and_pull_interop() {
         ("aes256", Some(("libsrt-secret-256", KmKeyLen::Aes256))),
     ] {
         let mut center = StreamCenter::new();
+        let hub = ObservabilityHub::with_defaults();
         let stop = CancellationToken::new();
         let c_stop = stop.clone();
         let handle = center.handle();
@@ -501,7 +540,7 @@ async fn srt_real_libsrt_push_and_pull_interop() {
             cfg,
             handle.clone(),
             AdmissionService::local_development(),
-            None,
+            Some(hub.clone()),
         )
         .await
         .unwrap();
@@ -512,10 +551,10 @@ async fn srt_real_libsrt_push_and_pull_interop() {
             .map(|(p, kl)| format!("&passphrase={p}&pbkeylen={}", kl.as_bytes()))
             .unwrap_or_default();
         let push_uri = format!(
-            "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=publish&latency=120{enc_q}"
+            "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=publish&latency=120&conntimeo=10000{enc_q}"
         );
         let pull_uri = format!(
-            "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=request&latency=120{enc_q}"
+            "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/{label},m=request&latency=120&conntimeo=10000{enc_q}"
         );
 
         let ts_data = mux_sample_ts(120);
@@ -524,50 +563,48 @@ async fn srt_real_libsrt_push_and_pull_interop() {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
+        // Prime the sender, but keep the finite stream available until
+        // both handshakes have committed. Slow setup must not consume it.
+        stdin
+            .write_all(&ts_data[..7 * TS_PACKET_LEN])
+            .await
+            .unwrap();
+
+        // Describe cannot create an extra subscription or race its asynchronous cleanup.
+        wait_for_players(&handle, label, 0).await;
+
+        // Pull with real libsrt client to stdout!
+        let mut pull_child = Command::new(bin)
+            .args(["-q", "-a:no", "-to:12", "-tm:1", &pull_uri, "file://con"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        wait_for_players(&handle, label, 1).await;
+        let (finish, done) = tokio::sync::oneshot::channel();
         let feed_task = tokio::spawn(async move {
-            for chunk in ts_data.chunks(7 * 188) {
+            for chunk in ts_data[7 * TS_PACKET_LEN..].chunks(7 * TS_PACKET_LEN) {
                 if stdin.write_all(chunk).await.is_err() {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(12)).await;
             }
+            // Keep stdin and the live publication open while libsrt drains
+            // its latency buffer. EOF would stop this independent producer.
+            let _ = done.await;
+            drop(stdin);
         });
-
-        // Wait for libsrt push to register the live publication before starting pull.
-        let mut published = false;
-        for _ in 0..40 {
-            if let Ok(sub) = handle
-                .subscribe(SubscribeRequest::current(
-                    PlayProtocol::SRT,
-                    StreamIdentifier::new("live".into(), label.into()).unwrap(),
-                    PlaybackOptions::default(),
-                ))
-                .await
-            {
-                let _ = sub.close().await;
-                published = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(published, "{label}: libsrt push did not publish stream");
-
-        // Pull with real libsrt client to stdout!
-        let mut pull_child = Command::new(bin)
-            .args(["-q", "-a:no", "-to:3", &pull_uri, "file://con"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
         let mut stdout = pull_child.stdout.take().unwrap();
         let mut rx_buf = Vec::new();
         let _ = timeout(Duration::from_secs(3), async {
             let mut tmp = [0u8; 4096];
-            while rx_buf.len() < 188 * 5 {
+            while rx_buf.len() < TS_PACKET_LEN * 5 {
                 match stdout.read(&mut tmp).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => rx_buf.extend_from_slice(&tmp[..n]),
@@ -575,18 +612,34 @@ async fn srt_real_libsrt_push_and_pull_interop() {
             }
         })
         .await;
+        let _ = finish.send(());
+        let counters: Vec<_> = hub
+            .list_nodes(Some("srt_session"), true)
+            .iter()
+            .map(|n| {
+                (
+                    n.meta.labels.get("role").cloned(),
+                    n.snapshot["packets_rx"].as_u64(),
+                    n.snapshot["packets_tx"].as_u64(),
+                    n.snapshot["dropped_too_late"].as_u64(),
+                )
+            })
+            .collect();
         let _ = pull_child.kill().await;
         let _ = child.kill().await;
-        let push_out = child.wait_with_output().await.unwrap();
-        let pull_out = pull_child.wait_with_output().await.unwrap();
+        child.wait().await.unwrap();
+        pull_child.wait().await.unwrap();
         feed_task.abort();
+        let _ = feed_task.await;
 
         assert!(
-            rx_buf.windows(1).any(|w| w[0] == 0x47) && rx_buf.len() >= 188,
-            "{label}: libsrt pull received {} bytes\nPUSH STDERR:\n{}\nPULL STDERR:\n{}",
+            rx_buf
+                .as_chunks::<TS_PACKET_LEN>()
+                .0
+                .iter()
+                .any(|packet| packet[0] == TS_SYNC_BYTE),
+            "{label}: libsrt pull received {} bytes, session counters (role, rx, tx, late) {counters:?}",
             rx_buf.len(),
-            String::from_utf8_lossy(&push_out.stderr),
-            String::from_utf8_lossy(&pull_out.stderr),
         );
 
         stop.cancel();
@@ -1665,18 +1718,7 @@ async fn rist_egress_delivers_large_initial_hd_keyframe_and_blocks_spoofed_first
         });
 
         // Wait for the confirmed client to subscribe, then emit the 120 KiB keyframe immediately.
-        let mut subscribed = false;
-        for _ in 0..40 {
-            if handle.describe(&stream_id).await.unwrap().subscriber_count >= 1 {
-                subscribed = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            subscribed,
-            "{profile:?}: confirmed client did not subscribe"
-        );
+        wait_for_players(&handle, stream_id.stream_name(), 1).await;
         pub_handle.send(cfg_frame).await.unwrap();
         pub_handle.send(key_frame).await.unwrap();
         // The next PES delimits the unbounded video PES. Its RTP packets

@@ -93,7 +93,6 @@ impl RistSessionObs {
                 };
                 let guard = hub.register(session_id, labels, n);
                 let arc = guard.arc();
-                guard.activate("rist", role, "rist.closed", Some(&arc.stream_id));
                 (Some(arc), Some(guard))
             }
             None => (None, None),
@@ -109,14 +108,11 @@ impl RistSessionObs {
     }
 
     pub(crate) fn bind_publication(&self, id: stream_types::PublicationId) {
-        if let Some(node) = &self.node {
+        if let (Some(node), Some(guard)) = (&self.node, &self.guard) {
             node.publication_id.set(id);
-        }
-    }
-
-    pub(crate) fn close(mut self, reason: &'static str) {
-        if let Some(guard) = self.guard.take() {
-            guard.close_with(reason);
+            // Registration exposes handshake counters. A successful session
+            // starts only when the stream centre has granted a publication.
+            guard.activate("rist", self.role, "rist.closed", Some(&node.stream_id));
         }
     }
 
@@ -136,6 +132,12 @@ impl RistSessionObs {
         }
         observability::counter!("yams_rist_packets_tx_total", "profile" => self.profile)
             .increment(1);
+    }
+
+    pub(crate) fn close(mut self, reason: &'static str) {
+        if let Some(guard) = self.guard.take() {
+            guard.close_with(reason);
+        }
     }
 
     pub fn sync_engine_counters(&self, rexmit: u64, repaired: u64) {
@@ -192,4 +194,26 @@ fn both_session_roles_report_the_authorized_stream_and_release_the_same_instance
         assert_eq!(report.snapshot["role"], role);
         assert!(hub.get_node(Some("rist_session"), role, false).is_none());
     }
+}
+
+#[test]
+fn unconfirmed_peer_archives_a_reason_without_a_publication() {
+    let hub = ObservabilityHub::with_defaults();
+    let stream = stream_types::StreamIdentifier::new("live".into(), "camera".into()).unwrap();
+    let session = RistSessionObs::register(
+        Some(&hub),
+        "pending",
+        "127.0.0.1:5050".parse().unwrap(),
+        &stream,
+        "main",
+        "play",
+    );
+    session.record_rx();
+    session.close("unconfirmed");
+    let report = hub.get_node(Some("rist_session"), "pending", true).unwrap();
+    assert!(
+        matches!(report.lifecycle, observability::NodeLifecycle::Closed { reason, .. } if reason == "unconfirmed")
+    );
+    assert_eq!(report.snapshot["packets_rx"], 1);
+    assert!(report.snapshot["publication_id"].is_null());
 }

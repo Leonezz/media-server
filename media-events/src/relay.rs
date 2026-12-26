@@ -77,6 +77,9 @@ pub struct Session {
 /// The ID is public. A restart or recreation allocates a new revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
+    /// The registry position at which this incarnation was installed.
+    /// Configured jobs are present in the initial directory at zero.
+    pub admitted_at: crate::StateRevision,
     pub id: String,
     pub revision: Uuid,
     pub local: StreamIdentifier,

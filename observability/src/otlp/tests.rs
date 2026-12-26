@@ -403,6 +403,54 @@ fn unresponsive_collector_is_bounded_by_http_timeout() {
 }
 
 #[test]
+fn one_shutdown_deadline_cancels_the_request_and_accounts_for_the_queued_tail() {
+    let (arrived, waiting) = mpsc::sync_channel(1);
+    let (release, gate) = mpsc::sync_channel(1);
+    let (config, worker) = collector(1, move |_, _stream| {
+        arrived.send(()).unwrap();
+        // The first response is withheld until after shutdown. Its request
+        // must be cancelled before either queued batch can start another one.
+        gate.recv_timeout(WAIT * 2).unwrap();
+    });
+    let stats = thread::scope(|scope| {
+        runtime().block_on(async {
+            let telemetry = OtlpRuntime::start_with_limits(scope, config, 4, 1, WAIT * 2)
+                .await
+                .unwrap();
+            let counts = telemetry.0.as_ref().unwrap().counts.clone();
+            with_layer(&telemetry, || {
+                emit();
+                waiting.recv_timeout(WAIT).unwrap();
+                emit();
+                emit();
+            });
+            assert_eq!(counts.queued.load(Relaxed), 2);
+            // Expire deterministically while the first request is in flight.
+            counts.drain.begin(Duration::ZERO);
+            let error = telemetry.shutdown().await.unwrap_err();
+            assert!(matches!(
+                yams_diagnostics::find_source::<OTelSdkError>(&error),
+                Some(OTelSdkError::Timeout(_))
+            ));
+            assert_eq!(
+                yams_diagnostics::DiagnosticReport::capture(&error).code(),
+                "otlp.shutdown_timeout"
+            );
+            release.send(()).unwrap();
+            counts.snapshot()
+        })
+    });
+    assert_eq!(worker.join().unwrap().len(), 1);
+    assert_eq!(
+        stats,
+        TraceExportStats {
+            failed: 3,
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
 fn blocked_exporter_drops_overflow_without_waiting_or_losing_the_admitted_tail() {
     let (arrived, waiting) = mpsc::sync_channel(1);
     let (release, gate) = mpsc::sync_channel(1);

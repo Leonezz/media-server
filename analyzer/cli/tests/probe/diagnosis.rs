@@ -1,6 +1,99 @@
 use super::*;
 
 #[test]
+fn flv_integrity_findings_reopen_the_exact_source_even_at_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("framing.flv");
+    let path = file.to_str().unwrap();
+    let original = include_bytes!("../../../decode/src/test_opus.flv");
+    let mut bytes = original.to_vec();
+    let last = bytes.len() - 4;
+    assert_eq!(&bytes[48..52], &35u32.to_be_bytes());
+    for start in [9, 48] {
+        bytes[start..start + 4].copy_from_slice(&1u32.to_be_bytes());
+    }
+    bytes.truncate(last);
+    std::fs::write(&file, &bytes).unwrap();
+    let doctor = json_status(
+        &[
+            "doctor",
+            path,
+            "--check",
+            "integrity",
+            "--fail-on",
+            "error",
+            "--require-complete",
+        ],
+        3,
+    );
+    let issues = report(&["query", "issues", path]);
+    let rows = issues["data"]["rows"].as_array().unwrap();
+    assert_eq!(doctor["diagnostic_counts"]["error_count"], 3);
+    assert_eq!(rows.len(), 3);
+    let clean = report(&["doctor", path, "--record", "0", "--fail-on", "error"]);
+    assert_eq!(clean["diagnostics"], json!([]));
+    for (i, range) in [9..13, 48..52, last..last].into_iter().enumerate() {
+        let row = &rows[i];
+        assert!(row["record"].is_null() && row["packet"].is_null());
+        let facts = &row["evidence"];
+        assert_eq!(facts["kind"], "container");
+        assert_eq!(facts["start"], range.start);
+        assert_eq!(facts["end"], range.end);
+        assert_eq!(*facts, doctor["diagnostics"][i]["evidence"]);
+        let view = json_status(
+            &[
+                "inspect",
+                path,
+                "--issue",
+                &row["issue"].to_string(),
+                "--explain",
+                "--require-complete",
+            ],
+            5,
+        );
+        let data = &view["data"];
+        assert_eq!(data["layers"][0]["backing"]["range"], json!(range));
+        assert_eq!(data["evidence"]["issue"]["inputs"], *facts);
+        assert!(data["evidence"]["issue"]["record"].is_null());
+        if range.is_empty() {
+            assert_eq!(
+                facts["problem"],
+                json!({"kind":"truncated", "required_bytes":4})
+            );
+            continue;
+        }
+        assert_eq!(
+            facts["problem"],
+            json!({"kind":"value_mismatch", "expected":([0,35][i]), "actual":1})
+        );
+        let field = data["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "previous_tag_size")
+            .unwrap();
+        assert_eq!(field["value"], 1);
+        assert!(field["explanation"]["summary"].is_string());
+        assert_eq!(field["explanation"]["sources"][0]["clause"], "Annex E.3");
+        let offset = json_status(
+            &[
+                "inspect",
+                path,
+                "--offset",
+                &range.start.to_string(),
+                "--explain",
+                "--require-complete",
+            ],
+            5,
+        );
+        assert_eq!(
+            offset["data"]["layers"][0]["backing"]["range"],
+            json!(range)
+        );
+    }
+}
+
+#[test]
 fn doctor_check_scope_drives_groups_severity_and_exit_code() {
     let reference = report(&["doctor", "--demo"]);
     assert_eq!(reference["diagnostic_counts"]["error_count"], 2);

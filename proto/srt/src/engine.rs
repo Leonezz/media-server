@@ -1053,6 +1053,12 @@ impl SrtSessionEngine {
     }
 
     fn on_handshake(&mut self, hs: HandshakeCif, now: Instant) -> SrtProtoResult<Vec<SrtAction>> {
+        if self.state == SrtState::Connected
+            && matches!(hs.handshake_type, HandshakeType::Rejection(_))
+        {
+            // A late handshake response cannot tear down an established data session.
+            return Ok(Vec::new());
+        }
         self.last_recv_at = now;
         if let HandshakeType::Rejection(reason) = hs.handshake_type {
             self.state = SrtState::Closed;

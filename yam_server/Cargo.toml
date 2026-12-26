@@ -19,6 +19,7 @@ otlp = ["observability/otlp", "http-server/otlp"]
 yams-diagnostics = { workspace = true, features = ["macros"] }
 tokio = { workspace = true, features = ["net", "rt", "signal", "sync", "time", "macros"] }
 tokio-util = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
 tracing = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
@@ -86,6 +87,7 @@ mp4-formats = { workspace = true }
 mpegps-adapter = { workspace = true }
 mpegps-formats = { workspace = true }
 mpegts-adapter = { workspace = true }
+mpegts-formats = { workspace = true }
 onvif-client = { workspace = true }
 onvif-formats = { workspace = true }
 p256 = { workspace = true }

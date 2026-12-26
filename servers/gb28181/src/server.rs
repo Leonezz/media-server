@@ -692,10 +692,9 @@ impl PreparedGb28181Server {
                     ..
                 } => {
                     if let Ok(remote_ip) = remote_sdp.connection_ip.parse::<IpAddr>()
+                        && let Ok(expected_ssrc) = ssrc.parse::<u32>()
                         && let Some(entry) = media_tasks.get_mut(&call_id)
-                    {
-                        let expected_ssrc = ssrc.parse::<u32>().unwrap_or(0);
-                        if entry
+                        && entry
                             .established_tx
                             .send(Some(MediaEstablished {
                                 remote_ip,
@@ -703,15 +702,14 @@ impl PreparedGb28181Server {
                                 expected_ssrc,
                             }))
                             .is_ok()
-                            && entry.events.enabled()
-                        {
-                            observability::obs_event!(
-                                entry.events,
-                                Info,
-                                "gb28181",
-                                "gb28181.dialog_established"
-                            );
-                        }
+                        && entry.events.enabled()
+                    {
+                        observability::obs_event!(
+                            entry.events,
+                            Info,
+                            "gb28181",
+                            "gb28181.dialog_established"
+                        );
                     }
                 }
                 Gb28181ServerEvent::MediaDialogClosed { call_id, .. } => {
