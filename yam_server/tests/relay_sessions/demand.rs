@@ -10,16 +10,19 @@ use tokio::{task::JoinSet, time::Instant};
 use super::*;
 
 pub(super) fn service(edge: &Node, url: &str, idle_ms: u64) -> RelayService {
+    RelayService::new(edge.center.clone(), demand_plan(url, idle_ms))
+}
+
+fn demand_plan(url: &str, idle_ms: u64) -> RelayPlan {
     let pull = Pull::try_new(url, stream("out")).unwrap();
-    let plan = RelayPlan::try_with_activation(vec![(
+    RelayPlan::try_with_activation(vec![(
         "source".into(),
         Transfer::Pull(pull),
         Activation::OnDemand,
     )])
     .unwrap()
     .try_with_idle_timeout(Duration::from_millis(idle_ms))
-    .unwrap();
-    RelayService::new(edge.center.clone(), plan)
+    .unwrap()
 }
 
 #[tokio::test]
@@ -234,7 +237,15 @@ async fn first_viewers_share_one_dial_and_idle_reentry_pins_the_right_generation
     let edge = Node::new();
     let url = origin.serve("rtmp", "in").await;
     let source = origin.publish("in").await;
-    let service = service(&edge, &url, 250);
+    use media_events::{EventKind, MediaEvent};
+    let mut dispatch = media_event_dispatch::Dispatch::new();
+    let (tx, mut inbox) = tokio::sync::mpsc::channel(16);
+    let loss = dispatch.register([EventKind::Relay], tx);
+    let service = RelayService::with_media_events(
+        edge.center.clone(),
+        demand_plan(&url, 250),
+        dispatch.into_reporter(),
+    );
     let demand = service.demand();
     let handle = service.handle();
     let mut monitor = service.watch("source").unwrap();
@@ -319,6 +330,28 @@ async fn first_viewers_share_one_dial_and_idle_reentry_pins_the_right_generation
                 edge.center.describe(&stream("out")).await,
                 Err(StreamCenterError::StreamNotFound(_))
             ));
+            // A hundred interests share one delivery. The idle transition
+            // must clear both the attempt and its generation from the view.
+            let mut transitions = Vec::new();
+            while let Ok(event) = inbox.try_recv() {
+                let MediaEvent::RelayChanged { job, state } = &*event else {
+                    panic!("configured job removed");
+                };
+                assert_eq!(job.revision, monitor.revision);
+                if state.phase == JobPhase::Dormant {
+                    assert_eq!((state.session_id, state.publication), (None, None));
+                    transitions.push(JobPhase::Dormant);
+                } else if state.phase == JobPhase::Delivering {
+                    assert_eq!(state.publication, Some(first.id));
+                    assert!(state.session_id.is_some());
+                    transitions.push(JobPhase::Delivering);
+                }
+            }
+            assert_eq!(
+                transitions,
+                [JobPhase::Dormant, JobPhase::Delivering, JobPhase::Dormant]
+            );
+            assert_eq!(loss.pending(), 0);
             let fresh = demand
                 .acquire(&stream("out"), TrackSelection::VideoOnly)
                 .await

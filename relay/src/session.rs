@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use client_utils::{errors::ClientUtilsError, sink::ClientControl};
 use futures::future::BoxFuture;
@@ -9,14 +9,14 @@ use stream_center::{
 };
 use stream_types::{EndpointInfo, PublicationId};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::mpsc,
     time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use yams_diagnostics::{ContextError, Diagnostic, ResultExt, frame, log_failure};
 
-use crate::{Direction, JobPhase, JobStatus, RelayError};
+use crate::{Direction, JobPhase, RelayError, service::StatusWriter};
 
 const DRAIN: Duration = Duration::from_secs(3);
 const STOP: Duration = Duration::from_secs(1);
@@ -191,7 +191,7 @@ pub(crate) struct Attempt {
     pub(crate) deadline: Instant,
     first_sample: Option<Instant>,
     next_update: Instant,
-    status: Option<watch::Sender<JobStatus>>,
+    status: Option<Arc<StatusWriter>>,
 }
 
 impl Attempt {
@@ -207,8 +207,8 @@ impl Attempt {
         }
     }
 
-    pub(crate) fn monitored(status: &watch::Sender<JobStatus>) -> Self {
-        status.send_modify(|s| {
+    pub(crate) fn monitored(status: &Arc<StatusWriter>) -> Self {
+        status.update(|s| {
             s.phase = JobPhase::Waiting;
             s.session_id = None;
             s.publication = None;
@@ -227,7 +227,7 @@ impl Attempt {
         // An inactive local source may have waited arbitrarily long.
         self.deadline = Instant::now() + MEDIA_IDLE;
         if let Some(status) = &self.status {
-            status.send_modify(|s| {
+            status.update(|s| {
                 s.phase = JobPhase::Connecting;
                 s.session_id = Some(self.id);
                 s.attempts = s.attempts.saturating_add(1);
@@ -237,14 +237,14 @@ impl Attempt {
 
     pub(crate) fn claiming(&self) {
         if let Some(status) = &self.status {
-            status.send_modify(|s| s.claiming = true);
+            status.update(|s| s.claiming = true);
         }
     }
 
     pub(crate) fn bound(&mut self, id: PublicationId, tracks: Option<PublicationTracks>) {
         self.publication = Some(id);
         if let Some(status) = &self.status {
-            status.send_modify(|s| {
+            status.update(|s| {
                 s.claiming = false;
                 s.publication = Some(id);
                 s.tracks = tracks;
@@ -274,7 +274,7 @@ impl Attempt {
         if now >= self.next_update
             && let Some(status) = &self.status
         {
-            status.send_modify(|s| {
+            status.update(|s| {
                 s.phase = JobPhase::Delivering;
                 s.samples = self.samples;
                 s.last_error = None;
@@ -298,7 +298,7 @@ impl Attempt {
         close: impl Future<Output = StreamCenterResult<()>>,
     ) -> Result<SessionReport, RelayError> {
         if let Some(status) = &self.status {
-            status.send_modify(|s| {
+            status.update(|s| {
                 s.phase = JobPhase::Releasing;
                 s.samples = self.samples;
             });

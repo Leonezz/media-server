@@ -66,7 +66,11 @@ struct Node {
 
 impl Node {
     fn new() -> Self {
-        let center = StreamCenter::new();
+        Self::with_media_events(Default::default())
+    }
+
+    fn with_media_events(events: media_event_dispatch::Reporter) -> Self {
+        let center = StreamCenter::new().with_media_events(events);
         Self {
             playback: Playback::default(),
             center: center.handle(),

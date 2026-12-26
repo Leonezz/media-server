@@ -45,7 +45,11 @@ async fn feed_audio_until<T>(
 
 #[tokio::test]
 async fn push_follows_republication_and_a_blocked_sibling_has_its_own_lifetime() {
-    let node = Node::new();
+    use media_events::{Consumer, EventKind, MediaEvent};
+    let mut dispatch = media_event_dispatch::Dispatch::new();
+    let (tx, mut inbox) = tokio::sync::mpsc::channel(32);
+    let loss = dispatch.register([EventKind::Subscription], tx);
+    let node = Node::with_media_events(dispatch.into_reporter());
     let mut edge = Node::new();
     let healthy = edge.serve("rtmp", "out").await;
     let blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -71,6 +75,25 @@ async fn push_follows_republication_and_a_blocked_sibling_has_its_own_lifetime()
             let active = wait(&mut good, JobPhase::Delivering).await;
             assert_eq!(active.publication, Some(first.id()));
             assert_eq!(node.ready("in").await.subscriber_count, 2);
+            let sessions = [1, 2].map(|expected| {
+                let event = inbox.try_recv().unwrap();
+                let MediaEvent::Subscribed {
+                    key,
+                    consumer: Consumer::RelayPush(attempt),
+                    count,
+                    ..
+                } = &*event
+                else {
+                    panic!("expected a push subscription, got {event:?}");
+                };
+                assert_eq!(key, first.key());
+                assert_eq!(*count, expected);
+                assert_eq!(attempt.protocol, Protocol::Rtmp);
+                attempt.id
+            });
+            assert_ne!(sessions[0], sessions[1]);
+            assert!(sessions.contains(&active.session_id.unwrap()));
+            assert!(sessions.contains(&slow.snapshot().session_id.unwrap()));
             drop((stalled, blocked));
             let backoff = wait(&mut slow, JobPhase::Backoff).await;
             assert!(backoff.last_error.is_some() && backoff.retry_at.is_some());
@@ -89,6 +112,21 @@ async fn push_follows_republication_and_a_blocked_sibling_has_its_own_lifetime()
             let active = wait(&mut good, JobPhase::Delivering).await;
             assert_eq!(active.publication, Some(second.id()));
             assert_eq!(active.attempts, 2);
+            let mut matches = 0;
+            while let Ok(event) = inbox.try_recv() {
+                if let MediaEvent::Subscribed {
+                    key,
+                    consumer: Consumer::RelayPush(attempt),
+                    ..
+                } = &*event
+                    && Some(attempt.id) == active.session_id
+                {
+                    assert_eq!(key, second.key());
+                    matches += 1;
+                }
+            }
+            assert_eq!(matches, 1);
+            assert_eq!(loss.pending(), 0);
         })
         .await;
         stop.cancel();

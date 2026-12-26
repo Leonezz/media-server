@@ -1,11 +1,80 @@
 //! Management uses only operator-approved routes. No protocol credentials
 //! or socket ownership ever leave the service.
+use media_event_dispatch::Dispatch;
+use media_events::{EventKind, MediaEvent, Publisher};
 use stream_relay::{
     Activation, ControlError, JobPhase, PlanError, RelayPlan, RelayService, Transfer,
 };
 use tokio::time::Instant;
 
 use super::*;
+
+fn assert_pull_lifecycle(
+    inbox: &mut tokio::sync::mpsc::Receiver<std::sync::Arc<MediaEvent>>,
+    monitor: &stream_relay::JobMonitor,
+    deleted: bool,
+) {
+    let snapshot = monitor.snapshot();
+    let publication = snapshot.publication.unwrap();
+    let session = snapshot.session_id.unwrap();
+    let mut phases = Vec::new();
+    let mut published = 0;
+    let mut unpublished = 0;
+    let mut removed = 0;
+    let mut bound = false;
+    while let Ok(event) = inbox.try_recv() {
+        match &*event {
+            MediaEvent::RelayChanged { job, state } => {
+                assert_eq!(job.id, monitor.id);
+                assert_eq!(job.revision, monitor.revision);
+                assert_eq!(job.local, monitor.local);
+                assert_eq!(job.protocol, Protocol::Rtmp);
+                if state.phase == JobPhase::Connecting && state.publication == Some(publication) {
+                    assert_eq!(state.session_id, Some(session));
+                    bound = true;
+                }
+                phases.push(state.phase);
+            }
+            MediaEvent::Published {
+                key,
+                publisher: Publisher::RelayPull(attempt),
+                ..
+            } => {
+                assert_eq!(key.stream_id, monitor.local);
+                assert_eq!(key.id, publication);
+                assert_eq!(attempt.id, session);
+                assert_eq!(attempt.protocol, Protocol::Rtmp);
+                published += 1;
+            }
+            MediaEvent::Closing { key } => assert_eq!(key.id, publication),
+            MediaEvent::Unpublished { key, .. } => {
+                assert_eq!(key.id, publication);
+                unpublished += 1;
+            }
+            MediaEvent::RelayRemoved { id, revision } => {
+                assert_eq!(id, &monitor.id);
+                assert_eq!(*revision, monitor.revision);
+                assert_eq!(phases.last(), Some(&JobPhase::Stopped));
+                removed += 1;
+            }
+            _ => panic!("unexpected event {event:?}"),
+        }
+    }
+    assert!(bound);
+    assert_eq!(
+        (published, unpublished, removed),
+        (1, 1, usize::from(deleted))
+    );
+    assert_eq!(phases.first(), Some(&JobPhase::Pending));
+    assert_eq!(phases.last(), Some(&JobPhase::Stopped));
+    for phase in [JobPhase::Pending, JobPhase::Delivering, JobPhase::Stopped] {
+        assert_eq!(
+            phases.iter().filter(|p| **p == phase).count(),
+            1,
+            "{phases:?}"
+        );
+    }
+}
 
 fn deadline() -> Instant {
     Instant::now() + LIMIT
@@ -14,7 +83,11 @@ fn deadline() -> Instant {
 #[tokio::test]
 async fn dynamic_pull_is_idempotent_releases_before_ack_and_ignores_stale_commands() {
     let mut origin = Node::new();
-    let edge = Node::new();
+    let mut dispatch = Dispatch::new();
+    let (tx, mut inbox) = tokio::sync::mpsc::channel(32);
+    let loss = dispatch.register([EventKind::Publication, EventKind::Relay], tx);
+    let events = dispatch.into_reporter();
+    let edge = Node::with_media_events(events.clone());
     let url = origin.serve("rtmp", "in").await;
     let pull = Transfer::Pull(Pull::try_new(&url, stream("out")).unwrap());
     let plan = RelayPlan::try_with_activation(vec![
@@ -22,7 +95,7 @@ async fn dynamic_pull_is_idempotent_releases_before_ack_and_ignores_stale_comman
         ("alternate".into(), pull, Activation::Manual),
     ])
     .unwrap();
-    let service = RelayService::new(edge.center.clone(), plan);
+    let service = RelayService::with_media_events(edge.center.clone(), plan, events);
     let handle = service.handle();
     let shutdown = CancellationToken::new();
     let check = async {
@@ -75,6 +148,7 @@ async fn dynamic_pull_is_idempotent_releases_before_ack_and_ignores_stale_comman
                 edge.center.describe(&stream("out")).await,
                 Err(StreamCenterError::StreamNotFound(_))
             ));
+            assert_pull_lifecycle(&mut inbox, &first, false);
             let restart = handle.start("a", first.revision, deadline()).await.unwrap();
             assert_ne!(restart.revision, first.revision);
             assert!(matches!(
@@ -88,6 +162,7 @@ async fn dynamic_pull_is_idempotent_releases_before_ack_and_ignores_stale_comman
                 .await
                 .unwrap();
             assert!(handle.watch("a").is_none());
+            assert_pull_lifecycle(&mut inbox, &restart, true);
             let replacement = handle.create("a", "alternate", deadline()).await.unwrap();
             assert_eq!(replacement.template.as_deref(), Some("alternate"));
             assert_ne!(replacement.revision, restart.revision);
@@ -100,6 +175,8 @@ async fn dynamic_pull_is_idempotent_releases_before_ack_and_ignores_stale_comman
                 .delete("a", replacement.revision, deadline())
                 .await
                 .unwrap();
+            assert_pull_lifecycle(&mut inbox, &replacement, true);
+            assert_eq!(loss.pending(), 0);
             let reused = edge.publish("out").await;
             reused.close().await.unwrap();
         })
