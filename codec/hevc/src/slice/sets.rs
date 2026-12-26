@@ -432,7 +432,7 @@ mod tests {
         let mut sets = HevcParameterSets::default();
         let mut vps = None;
         let mut first = None;
-        for (_, range) in codec_h26x::annexb::find_annexb_nalu_ranges(&stream) {
+        for (_, range) in wire_codec::nalu::find_annexb_nalu_ranges(&stream) {
             let nal = stream.slice(range);
             let header = HevcNaluHeader::from_prefix(&nal).unwrap();
             if header.layer_id != HevcLayerId::BASE {

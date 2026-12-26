@@ -80,7 +80,6 @@ pub struct RtpH264Sequencer {
     budget: crate::packet::sequencer::ReassemblyBudget,
     buffer_capacity: usize,
     evictions: FailureCount,
-    decode_order_number_cycles: usize,
     packetization_mode: PacketizationMode,
     decoder_buffer: VecDeque<RtpH264BufferItem>,
     de_interleaving_buffer: Option<DeInterleavingBuffer>,
@@ -142,7 +141,6 @@ impl RtpH264Sequencer {
             fragments_buffer: Some(RtpH264FragmentsBuffer::new(
                 DEFAULT_FRAGMENT_BUFFER_CAPACITY,
             )),
-            decode_order_number_cycles: 0,
 
             packetization_mode,
 
@@ -259,24 +257,24 @@ impl RtpH264Sequencer {
                 self.enqueue_decoder_buffer(item)?;
             }
             AggregatedPayload::StapB(stap_b_packet) => {
-                let item = RtpH264BufferItem::new(
-                    stap_b_packet.nal_units,
-                    rtp_header,
-                    Some(stap_b_packet.decode_order_number),
-                    None,
-                );
-                self.enqueue_de_interleaving_buffer(item)?;
+                // STAP-B carries the first DON. Each subsequent NAL advances
+                // it modulo 2^16, even if every NAL shares the RTP timestamp.
+                let mut don = stap_b_packet.decode_order_number;
+                let mut nalus = stap_b_packet.nal_units.into_iter().peekable();
+                while let Some(nal) = nalus.next() {
+                    let mut header = rtp_header.clone();
+                    header.marker &= nalus.peek().is_none();
+                    self.enqueue_de_interleaving_buffer(RtpH264BufferItem::new(
+                        vec![nal],
+                        header,
+                        Some(don),
+                        None,
+                    ))?;
+                    don = don.wrapping_add(1);
+                }
             }
             AggregatedPayload::Mtap16(mtap16_packet) => {
                 mtap16_packet.nal_units.into_iter().try_for_each(|item| {
-                    if mtap16_packet
-                        .decode_order_number_base
-                        .checked_add(item.decode_order_number_diff as u16)
-                        .is_none()
-                    {
-                        self.decode_order_number_cycles += 1;
-                    }
-
                     let item = RtpH264BufferItem::new(
                         vec![item.nal_unit],
                         rtp_header.clone(),
@@ -292,14 +290,6 @@ impl RtpH264Sequencer {
             }
             AggregatedPayload::Mtap24(mtap24_packet) => {
                 mtap24_packet.nal_units.into_iter().try_for_each(|item| {
-                    if mtap24_packet
-                        .decode_order_number_base
-                        .checked_add(item.decode_order_number_diff as u16)
-                        .is_none()
-                    {
-                        self.decode_order_number_cycles += 1;
-                    }
-
                     let item = RtpH264BufferItem::new(
                         vec![item.nal_unit],
                         rtp_header.clone(),
@@ -459,4 +449,32 @@ fn fu_gaps_and_source_changes_cannot_splice_frames() {
     let units = seq.try_dump_packets();
     assert_eq!(units.len(), 1);
     assert_eq!(&units[0].nal_units[0].body[..], &[0xaa, 0xbb]);
+}
+
+#[test]
+fn stap_b_advances_don_at_wrap_and_applies_the_marker_only_to_the_last_nal() {
+    use crate::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+    let mut seq = RtpH264Sequencer::new(PacketizationMode::Interleaved, Default::default());
+    let header = RtpHeaderBuilder::new(Default::default())
+        .ssrc(1)
+        .timestamp(12)
+        .sequence_number(3)
+        .marker(true)
+        .build();
+    // DONB = 65535, then two VCL NALs in one access unit.
+    let payload = &[0x79, 0xff, 0xff, 0, 2, 0x61, 0x80, 0, 2, 0x61, 0x81][..];
+    seq.enqueue(RtpTrivialPacket::new(header, payload.into()))
+        .unwrap();
+    let frames = seq.try_dump_packets();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].nal_units.len(), 2);
+    assert!(frames[0].rtp_header.marker);
+    assert_eq!(frames[0].decode_order_number, Some(u16::MAX));
+    assert_eq!(
+        seq.de_interleaving_buffer
+            .as_ref()
+            .unwrap()
+            .last_delivered(),
+        0
+    );
 }

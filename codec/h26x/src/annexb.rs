@@ -46,27 +46,6 @@ pub enum NalPlacement {
 )]
 pub struct AnnexB;
 
-impl AnnexB {
-    /// Allow leading_zero_8bits before the first start code, but no junk or bare NAL.
-    pub fn has_prefix(mut data: &[u8]) -> bool {
-        while let [0, 0, 0, 0, ..] = data {
-            data = &data[1..];
-        }
-        start_code_len(data) != 0
-    }
-
-    /// The NAL excludes Annex B framing at both ends. Keep bare NALs as-is.
-    pub fn payload_range(packet: &[u8]) -> Range<usize> {
-        let start = start_code_len(packet);
-        let end = if start == 0 {
-            packet.len()
-        } else {
-            packet.iter().rposition(|&b| b != 0).unwrap() + 1
-        };
-        start..end
-    }
-}
-
 impl WireInspectWith<Range<usize>> for AnnexB {
     type Error = WireCodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
@@ -83,58 +62,5 @@ impl WireInspectWith<Range<usize>> for AnnexB {
             return Err(WireCodecError::InvalidData("missing Annex B NAL unit"));
         }
         Ok(Self)
-    }
-}
-
-/// Number of prefix bytes at the beginning of a NAL, or zero for a bare unit.
-pub fn start_code_len(data: &[u8]) -> usize {
-    match data {
-        [0, 0, 0, 1, ..] => 4,
-        [0, 0, 1, ..] => 3,
-        _ => 0,
-    }
-}
-
-/// Return (packet, NAL) ranges in source coordinates. The packet includes the
-/// start code and any trailing_zero_8bits, so export retains the original wire bytes.
-/// Scanning is lazy so probes can stop before indexing an entire recording.
-/// Without a start code the input is treated as one bare NAL, as for explicit
-/// elementary stream input. Callers inferring framing must check the prefix.
-pub fn find_annexb_nalu_ranges(data: &[u8]) -> impl Iterator<Item = (Range<usize>, Range<usize>)> {
-    let mut offset = 0;
-    let mut starts = std::iter::from_fn(move || {
-        while offset + 3 <= data.len() {
-            let start = offset;
-            let len = start_code_len(&data[start..]);
-            offset += len.max(1);
-            if len != 0 {
-                return Some(start);
-            }
-        }
-        None
-    });
-    let mut next = starts.next().or_else(|| (!data.is_empty()).then_some(0));
-    std::iter::from_fn(move || {
-        let start = next?;
-        next = starts.next();
-        let packet = start..next.unwrap_or(data.len());
-        let payload = AnnexB::payload_range(&data[packet.clone()]);
-        Some((packet, start + payload.start..start + payload.end))
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn packet_and_payload_ranges_preserve_framing_and_bare_units() {
-        let ranges = |data: &[u8]| find_annexb_nalu_ranges(data).collect::<Vec<_>>();
-        assert_eq!(ranges(&[]), []);
-        assert_eq!(ranges(&[9, 0x10, 0]), [(0..3, 0..3)]);
-        assert_eq!(
-            ranges(&[9, 0, 0, 0, 1, 6, 0, 0, 3, 1, 0, 0, 0, 0, 1, 0, 0, 1, 9, 0]),
-            [(1..11, 5..10), (11..15, 15..15), (15..20, 18..19)]
-        );
     }
 }

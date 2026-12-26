@@ -1,10 +1,10 @@
-use codec_h26x::annexb::{AnnexB, find_annexb_nalu_ranges};
 use codec_h264::{nalu_header::NaluHeader, nalu_type::NALUType, sps::Sps};
 use codec_hevc::{
     nalu::{HevcNaluHeader, HevcNaluType},
     params::HevcSps,
 };
 use tokio_util::bytes::Bytes;
+use wire_codec::nalu::{find_annexb_nalu_ranges, has_annexb_prefix};
 use wire_codec::{
     ByteReader, NaluPackaging, WireDecode,
     nalu::{split_annexb_nalus, split_length_prefixed_nalus},
@@ -32,7 +32,7 @@ impl AnnexBCodec {
     /// random access points. Never infer a new codec from a slice header alone.
     pub fn accepts_continuation(self, bytes: &[u8]) -> bool {
         let head = &bytes[..bytes.len().min(Self::PROBE_BYTES)];
-        if !AnnexB::has_prefix(head) {
+        if !has_annexb_prefix(head) {
             return false;
         }
         let mut matched = false;
@@ -86,7 +86,7 @@ impl AnnexBCodec {
     /// SPS parser. This is a bounded format hint, not a decodability check.
     pub fn has_sequence_header(self, bytes: &[u8]) -> bool {
         let head = &bytes[..bytes.len().min(Self::PROBE_BYTES)];
-        if !AnnexB::has_prefix(head) {
+        if !has_annexb_prefix(head) {
             return false;
         }
         for (packet, range) in find_annexb_nalu_ranges(head).take(Self::PROBE_UNITS) {

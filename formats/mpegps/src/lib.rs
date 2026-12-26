@@ -16,6 +16,12 @@ pub use errors::{MpegPsFormatError, MpegPsFormatResult};
 pub const START_CODE_PREFIX: [u8; 3] = [0x00, 0x00, 0x01];
 pub const TIMESTAMP_33_MAX: u64 = (1u64 << 33) - 1;
 pub const MAX_PSM_LENGTH: usize = 1018;
+const SCR_TICKS_PER_BASE: u16 = 300;
+const MAX_PROGRAM_MUX_RATE: u32 = (1 << 22) - 1;
+const MAX_PACK_STUFFING: u8 = 7;
+const PSM_VERSION_MASK: u8 = (1 << 5) - 1;
+const PSM_RESERVED_1: u8 = 0b0110_0000;
+const PSM_RESERVED_2_AND_MARKER: u8 = 0xff;
 
 // ISO/IEC 13818-1 §§2.5.3–2.5.4. The PSM includes the flags, two
 // descriptor loop lengths and CRC. System headers contain whole P-STD bounds.
@@ -151,29 +157,49 @@ pub fn mpeg2_crc32(data: &[u8]) -> u32 {
     doc = "Least-significant bits 14..0 of the 90 kHz SCR base."
 )]
 #[wire_transient(marker_3, doc = "Fixed marker bit equal to 1.")]
-#[wire_transient(ext, doc = "Nine-bit 27 MHz SCR extension modulo 300.")]
 #[wire_transient(marker_4, doc = "Fixed trailing marker bit equal to 1.")]
 pub struct ScrClock {
     /// Thirty-three-bit 90 kHz system clock reference base.
     #[wire(unit = "90kHz")]
-    pub base: u64,
+    base: u64,
     /// Nine-bit 27 MHz system clock reference extension modulo 300.
     #[wire(unit = "27MHz_mod_300")]
-    pub extension: u16,
+    extension: u16,
 }
 
 impl ScrClock {
     pub const LEN: usize = 6;
 
-    pub const fn new(base: u64, extension: u16) -> Self {
-        Self {
-            base: base & TIMESTAMP_33_MAX,
-            extension: extension % 300,
+    pub fn try_new(base: u64, extension: u16) -> MpegPsFormatResult<Self> {
+        if base > TIMESTAMP_33_MAX {
+            return Err(MpegPsFormatError::InvalidValue {
+                field: "scr.base",
+                value: base,
+            });
         }
+        Ok(Self {
+            base,
+            extension: Self::check_extension(extension)?,
+        })
     }
 
+    fn check_extension(value: u16) -> MpegPsFormatResult<u16> {
+        (value < SCR_TICKS_PER_BASE)
+            .then_some(value)
+            .ok_or(MpegPsFormatError::InvalidValue {
+                field: "scr.extension",
+                value: u64::from(value),
+            })
+    }
+
+    pub const fn base(self) -> u64 {
+        self.base
+    }
+    pub const fn extension(self) -> u16 {
+        self.extension
+    }
     pub const fn to_27mhz(self) -> u64 {
-        (self.base & TIMESTAMP_33_MAX) * 300 + (self.extension as u64)
+        self.base * SCR_TICKS_PER_BASE as u64 + self.extension as u64
     }
 }
 
@@ -219,7 +245,7 @@ impl WireInspect for ScrClock {
                         value: v as u8,
                     })
             })?;
-            let ext = b.u16_bits(f.ext, 9)?;
+            let ext = b.try_map_bits(f.extension, 9, |v| Self::check_extension(v as u16))?;
             b.try_map_bits(f.marker_4, 1, |v| {
                 (v == 1)
                     .then_some(())
@@ -248,8 +274,8 @@ impl WireEncode for ScrClock {
     type Error = MpegPsFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> MpegPsFormatResult<()> {
-        let base = self.base & TIMESTAMP_33_MAX;
-        let ext = self.extension & 0x1FF;
+        let base = self.base;
+        let ext = self.extension;
         let hi = (base >> 30) & 0x07;
         let mid = (base >> 15) & 0x7FFF;
         let lo = base & 0x7FFF;
@@ -375,14 +401,49 @@ pub struct PsPackHeader {
     pub scr: ScrClock,
     /// Program multiplexing rate in units of 50 bytes per second (400 bps).
     #[wire(unit = "400bps")]
-    pub program_mux_rate: u32,
+    program_mux_rate: u32,
     /// Number of stuffing bytes following the pack header flags byte.
-    pub pack_stuffing_length: u8,
+    pack_stuffing_length: u8,
 }
 
 impl PsPackHeader {
     pub const START_CODE: [u8; 4] = [0, 0, 1, stream_id::PACK_HEADER];
     const FIXED_LEN: usize = Self::START_CODE.len() + ScrClock::LEN + 4;
+
+    pub fn try_new(
+        scr: ScrClock,
+        program_mux_rate: u32,
+        pack_stuffing_length: u8,
+    ) -> MpegPsFormatResult<Self> {
+        if pack_stuffing_length > MAX_PACK_STUFFING {
+            return Err(MpegPsFormatError::InvalidLength {
+                field: "pack_stuffing_length",
+                len: usize::from(pack_stuffing_length),
+            });
+        }
+        Ok(Self {
+            scr,
+            program_mux_rate: Self::check_rate(program_mux_rate)?,
+            pack_stuffing_length,
+        })
+    }
+
+    pub const fn program_mux_rate(&self) -> u32 {
+        self.program_mux_rate
+    }
+    pub const fn pack_stuffing_length(&self) -> u8 {
+        self.pack_stuffing_length
+    }
+
+    fn check_rate(value: u32) -> MpegPsFormatResult<u32> {
+        (1..=MAX_PROGRAM_MUX_RATE)
+            .contains(&value)
+            .then_some(value)
+            .ok_or(MpegPsFormatError::InvalidValue {
+                field: "program_mux_rate",
+                value: u64::from(value),
+            })
+    }
 
     fn decode_fields<C: ByteCursor>(c: &mut C) -> MpegPsFormatResult<Self> {
         let f = &Self::F;
@@ -394,7 +455,7 @@ impl PsPackHeader {
         }
         let scr = ScrClock::decode_wire(c)?;
         let program_mux_rate = c.msb_fields::<3, _, _, MpegPsFormatError, _>(f.rate_bits, |b| {
-            let rate = b.u32_bits(f.program_mux_rate, 22)?;
+            let rate = b.try_map_bits(f.program_mux_rate, 22, |v| Self::check_rate(v as u32))?;
             b.try_map_bits(f.marker_1, 1, |v| {
                 (v == 1)
                     .then_some(())
@@ -454,16 +515,10 @@ impl WireEncode for PsPackHeader {
     type Error = MpegPsFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> MpegPsFormatResult<()> {
-        if self.pack_stuffing_length > 7 {
-            return Err(MpegPsFormatError::InvalidLength {
-                field: "pack_stuffing_length",
-                len: usize::from(self.pack_stuffing_length),
-            });
-        }
         writer.transaction(|w| {
             w.write_slice(&Self::START_CODE);
             self.scr.encode(w)?;
-            let rate = self.program_mux_rate & 0x3F_FFFF;
+            let rate = self.program_mux_rate;
             let rate_bytes = (rate << 2) | 0b11;
             w.write_slice(&rate_bytes.to_be_bytes()[1..4]);
             w.write_u8(0xF8 | self.pack_stuffing_length);
@@ -763,7 +818,7 @@ impl ProgramStreamMap {
         let mut psm = Self {
             map_length: map_len as u16,
             current_next_indicator: true,
-            psm_version: psm_version & 0x1F,
+            psm_version,
             program_stream_info_length: 0,
             program_stream_info: Bytes::new(),
             elementary_stream_map_length: es_map_len as u16,
@@ -916,6 +971,12 @@ impl WireEncode for ProgramStreamMap {
     type Error = MpegPsFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> MpegPsFormatResult<()> {
+        if self.psm_version > PSM_VERSION_MASK {
+            return Err(MpegPsFormatError::InvalidValue {
+                field: "psm_version",
+                value: u64::from(self.psm_version),
+            });
+        }
         let es_map_len: usize = self
             .elementary_streams
             .iter()
@@ -926,8 +987,8 @@ impl WireEncode for ProgramStreamMap {
         let mut buf = Vec::with_capacity(6 + map_len);
         buf.extend_from_slice(&[0x00, 0x00, 0x01, stream_id::PROGRAM_STREAM_MAP]);
         buf.extend_from_slice(&(map_len as u16).to_be_bytes());
-        buf.push((u8::from(self.current_next_indicator) << 7) | (self.psm_version & 0x1F));
-        buf.push(0x01); // reserved=0, marker=1
+        buf.push((u8::from(self.current_next_indicator) << 7) | PSM_RESERVED_1 | self.psm_version);
+        buf.push(PSM_RESERVED_2_AND_MARKER);
         buf.extend_from_slice(&(self.program_stream_info.len() as u16).to_be_bytes());
         buf.extend_from_slice(&self.program_stream_info);
         buf.extend_from_slice(&(es_map_len as u16).to_be_bytes());
@@ -1305,7 +1366,7 @@ mod tests {
         }
         for stuffing in 0..=7 {
             let pack = PsPackHeader {
-                scr: ScrClock::new(90_000, 123),
+                scr: ScrClock::try_new(90_000, 123).unwrap(),
                 program_mux_rate: 12_345,
                 pack_stuffing_length: stuffing,
             }
@@ -1338,7 +1399,7 @@ mod tests {
     #[test]
     fn pack_system_psm_and_pes_roundtrip_and_inspect() {
         let pack = PsPackHeader {
-            scr: ScrClock::new(90_000, 123),
+            scr: ScrClock::try_new(90_000, 123).unwrap(),
             program_mux_rate: 12_345,
             pack_stuffing_length: 2,
         };
@@ -1386,6 +1447,7 @@ mod tests {
         )
         .unwrap();
         let psm_bytes = psm.encode_to_bytes().unwrap();
+        assert_eq!(&psm_bytes[6..8], &[0xe0 | psm.psm_version, 0xff]);
         let psm_report = ProgramStreamMap::inspect_bytes(psm_bytes.clone());
         let parsed_psm = psm_report.parsed.unwrap();
         assert_eq!(parsed_psm.lookup_stream_type(0xE0), Some(stream_type::H264));
@@ -1426,9 +1488,42 @@ mod tests {
     }
 
     #[test]
+    fn pack_fields_reject_unrepresentable_values_on_both_paths() {
+        let scr = ScrClock::try_new(TIMESTAMP_33_MAX, 299).unwrap();
+        assert_eq!(scr.to_27mhz(), TIMESTAMP_33_MAX * 300 + 299);
+        assert!(ScrClock::try_new(TIMESTAMP_33_MAX + 1, 0).is_err());
+        assert!(ScrClock::try_new(0, 300).is_err());
+        assert!(PsPackHeader::try_new(scr, 0, 0).is_err());
+        assert!(PsPackHeader::try_new(scr, MAX_PROGRAM_MUX_RATE + 1, 0).is_err());
+        assert!(PsPackHeader::try_new(scr, 1, 8).is_err());
+        let pack = PsPackHeader::try_new(scr, MAX_PROGRAM_MUX_RATE, 0).unwrap();
+        let bytes = pack.encode_to_bytes().unwrap();
+        assert_eq!(PsPackHeader::decode_exact(bytes.clone()).unwrap(), pack);
+        for (idx, raw, field) in [
+            (8, &[0xff, 0xff][..], "scr.extension"),
+            (10, &[0, 0, 3][..], "program_mux_rate"),
+        ] {
+            let mut invalid = bytes.to_vec();
+            invalid[idx..idx + raw.len()].copy_from_slice(raw);
+            let data = Bytes::from(invalid);
+            for result in [
+                PsPackHeader::decode_exact(data.clone()),
+                PsPackHeader::inspect_bytes(data.clone()).parsed,
+            ] {
+                assert!(
+                    matches!(result,Err(MpegPsFormatError::InvalidValue {field: actual,..}) if actual==field)
+                );
+            }
+            assert!(
+                matches!(PsRecord::peek_frame_len(&data),Err(MpegPsFormatError::InvalidValue {field: actual,..}) if actual==field)
+            );
+        }
+    }
+
+    #[test]
     fn bad_scr_marker_reports_invalid_node_and_prefix_truncation_keeps_remaining() {
         let pack = PsPackHeader {
-            scr: ScrClock::new(1000, 0),
+            scr: ScrClock::try_new(1000, 0).unwrap(),
             program_mux_rate: 100,
             pack_stuffing_length: 0,
         };

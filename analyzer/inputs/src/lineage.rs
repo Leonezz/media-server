@@ -470,7 +470,9 @@ impl Resolver<'_> {
 
         let outer = frame.byte_range.clone();
         let mut slots = Vec::new();
-        let grouped_annex_b = self.format.uses_start_codes() && frame.packet_ids.len() > 1;
+        let grouped_annex_b = self.format != crate::formats::MPEG_PS
+            && self.format.uses_start_codes()
+            && frame.packet_ids.len() > 1;
 
         // Slot 0: outer Container Frame or 1:N Transport Packets
         match self.format {
