@@ -247,6 +247,60 @@ fn preview_and_thumbnail_can_cross_a_long_alpha_interval_but_analysis_is_bounded
 }
 
 #[test]
+fn analysis_rechecks_a_stale_checkpoint_after_a_joint_restart() {
+    use analyzer_playback::MAX_ANALYSIS_RECORDS;
+    let p = packets(VP9);
+    let repeat = &[0x88][..];
+    let n = MAX_ANALYSIS_RECORDS;
+    let mut pairs = vec![(repeat, Some(repeat)); n + 1];
+    pairs[0] = (p[0], Some(p[0]));
+    pairs[n - 2] = (p[0], Some(p[0]));
+    pairs[n - 1] = (p[0], Some(repeat));
+    pairs[n] = (p[1], Some(p[1]));
+    let s = webm(b"V_VP9", [128, 98], &pairs);
+    let last = FrameId(n as u32);
+    assert_eq!(s.nearest_restart_before(last), Some(FrameId(last.0 - 1)));
+    let expected = ready(playback().video().decode_for_scan(&s, last, || false).0);
+    let mut c = playback().video();
+    for i in [n - 3, n - 1] {
+        check(
+            &ready(c.decode_for_scan(&s, FrameId(i as u32), || false).0),
+            Y9,
+            Y9,
+        );
+    }
+    let (state, blocked) = c.decode_for_scan(&s, last, || false);
+    assert_eq!(blocked, None);
+    let frame = ready(state);
+    assert_eq!(frame.planes.as_u8(), expected.planes.as_u8());
+    assert_eq!(frame.planes.alpha(), expected.planes.alpha());
+}
+
+#[test]
+fn analysis_budget_precedes_reading_a_damaged_first_alpha_key() {
+    use analyzer_playback::MAX_ANALYSIS_RECORDS;
+    let p = packets(VP9);
+    let repeat = &[0x88][..];
+    let mut pairs = vec![(repeat, Some(repeat)); MAX_ANALYSIS_RECORDS + 1];
+    pairs[0] = (p[0], None);
+    let s = webm(b"V_VP9", [128, 98], &pairs);
+    let last = FrameId(MAX_ANALYSIS_RECORDS as u32);
+    let mut c = playback().video();
+    let (state, blocked) = c.decode_for_scan(&s, last, || false);
+    let DecodeState::Undecodable { missing_prereq, .. } = state else {
+        panic!("analysis must remain bounded")
+    };
+    assert!(
+        missing_prereq.summary().contains("limit"),
+        "{missing_prereq:?}"
+    );
+    assert_eq!(blocked, None);
+    let (state, blocked) = c.decode_for_scan(&s, FrameId(last.0 - 1), || false);
+    rejects(state, FrameId(0));
+    assert_eq!(blocked, Some(FrameId(0)));
+}
+
+#[test]
 fn scan_marks_only_a_failing_alpha_prerequisite_as_blocked() {
     for (codec, size, packets) in [
         (b"V_VP8", [50, 34], packets(VP8)),

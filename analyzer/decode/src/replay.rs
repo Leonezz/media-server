@@ -21,7 +21,11 @@ pub(super) fn same_stream(a: &Sample, b: &Sample) -> bool {
 
 pub(super) fn start(session: &AnalysisSession, id: FrameId) -> Option<FrameId> {
     let key = session.nearest_restart_before(id)?;
-    continuous(sample(session, key), sample(session, id)).then_some(key)
+    same_interval(session, key, id).then_some(key)
+}
+
+pub(super) fn same_interval(session: &AnalysisSession, a: FrameId, b: FrameId) -> bool {
+    continuous(sample(session, a), sample(session, b))
 }
 
 // A sample starts with the preceding configuration. A sequence header in

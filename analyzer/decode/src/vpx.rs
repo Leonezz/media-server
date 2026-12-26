@@ -7,7 +7,7 @@ use tokio_util::bytes::Bytes;
 
 use crate::{
     errors::VideoIssue,
-    replay::{Configuration, Replay, ReplayPlan, Seek, start},
+    replay::{Configuration, Replay, ReplayPlan, Seek, same_interval, start},
 };
 
 // Bound independently encoded input before a fragmented source can join
@@ -91,12 +91,24 @@ pub(super) fn plan<D>(
         return Ok(plan);
     };
     let track = s.track_frames(target.track_id);
+    // Count physical records on this track once. The first key and a
+    // cached anchor must obey the same limit as any earlier candidate.
+    let earliest = seek.goal.bounded_through(target.id).and_then(|through| {
+        let end = track.partition_point(|&id| id <= through);
+        track.get(end.checked_sub(MAX_ANALYSIS_RECORDS)?).copied()
+    });
     let checkpoint = cursor
         .filter(|cursor| cursor.precedes(s, target.track_id, seek.observe_from))
-        .map(Replay::record_bounds);
+        .map(Replay::record_bounds)
+        .filter(|&(anchor, _)| {
+            earliest.is_none_or(|first| anchor >= first) && same_interval(s, anchor, target.id)
+        });
     loop {
         if cancelled() {
             return Err(VideoIssue::Cancelled.at(key, "picture.seek"));
+        }
+        if earliest.is_some_and(|first| key < first) {
+            return Err(FrameError::replay_limit(target.id));
         }
         // A complete checkpoint already proved both streams up to its
         // last record. Avoid scanning the same keys on every preview.
@@ -126,17 +138,11 @@ pub(super) fn plan<D>(
         let Some(previous) = pos.checked_sub(1).and_then(|index| track.get(index)) else {
             return Ok(plan);
         };
-        let Some(earlier) = start(s, *previous).filter(|&id| id < key) else {
+        let Some(earlier) =
+            start(s, *previous).filter(|&id| id < key && same_interval(s, id, target.id))
+        else {
             return Ok(plan);
         };
-        let first = track.partition_point(|&id| id < earlier);
-        if let Some(through) = seek.goal.bounded_through(target.id)
-            && track
-                .get(first.saturating_add(MAX_ANALYSIS_RECORDS))
-                .is_some_and(|&end| end <= through)
-        {
-            return Err(FrameError::replay_limit(target.id));
-        }
         key = earlier;
         plan.anchor = Some(key);
     }
