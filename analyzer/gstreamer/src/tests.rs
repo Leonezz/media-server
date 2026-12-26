@@ -158,7 +158,7 @@ fn cached_frames_require_the_same_source_revision_and_bounds() {
         bounds,
         images: HashMap::from([(
             record,
-            DisplaySurface::from_bgra(record, 1, 1, vec![42; 4]).unwrap(),
+            DisplayResult::Rendered(DisplaySurface::from_bgra(record, 1, 1, vec![42; 4]).unwrap()),
         )]),
     };
     let mut worker = Renderer {
@@ -176,6 +176,25 @@ fn cached_frames_require_the_same_source_revision_and_bounds() {
     let (_, _, data) = hit(&mut worker, &session, bounds).unwrap().into_bgra();
     assert_eq!(data, [42; 4]);
     assert!(worker.cache.as_ref().unwrap().images.is_empty());
+
+    let later = FrameId(2);
+    let mut prefetched = make();
+    prefetched
+        .images
+        .insert(record, DisplayResult::NativeFallback);
+    prefetched.images.insert(
+        later,
+        DisplayResult::Rendered(DisplaySurface::from_bgra(later, 1, 1, vec![75; 4]).unwrap()),
+    );
+    worker.cache = Some(prefetched);
+    assert!(hit(&mut worker, &session, bounds).is_none());
+    let cached = &worker.cache.as_ref().unwrap().images;
+    assert!(!cached.contains_key(&record));
+    assert!(matches!(
+        cached.get(&later),
+        Some(DisplayResult::Rendered(_))
+    ));
+
     worker.cache = Some(make());
     assert!(hit(&mut worker, &session, DisplayBounds::new(2, 1)).is_none());
     assert!(worker.cache.is_none());
@@ -335,7 +354,12 @@ fn device_main10_uses_the_coded_hlg_signal() {
     );
     let bounds = DisplayBounds::new(size[0], size[1]);
     let mut frames = pipeline::decode(batch, bounds, &mut || false).unwrap();
-    let (w, h, bytes) = frames.remove(&target).unwrap().into_bgra();
+    let (w, h, bytes) = frames
+        .remove(&target)
+        .unwrap()
+        .surface()
+        .unwrap()
+        .into_bgra();
     assert_eq!([w, h], size);
     assert!(bytes.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
     // Probe the neutral ramp against native reconstruction, including midtones

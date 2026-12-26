@@ -208,7 +208,7 @@ fn check(
         );
         for (record, image) in images {
             assert!(remaining.remove(&record));
-            compare(image, &references[&record], record, full);
+            compare(image.surface().unwrap(), &references[&record], record, full);
         }
     }
     let mut renderer = Renderer::default();
@@ -404,7 +404,16 @@ fn black_va_picture_does_not_poison_prefetch_or_cool_down_the_track() {
             panic!("missing native reference {id:?}");
         };
         let expected = frame.to_bgra(ChannelView::Rgb);
-        let output = worker.render(&session, id, bounds, &mut || false);
+        // The first batch covers all six images. A missing black
+        // surface is a cached fallback decision, not a cache miss.
+        let mut checks = 0;
+        let output = worker.render(&session, id, bounds, &mut || {
+            checks += 1;
+            i > 0 && checks > 2
+        });
+        if i > 0 {
+            assert!(checks <= 2, "reopened the device at {id:?}");
+        }
         // A system-memory backend may return a verified black image.
         // VA readback that remains ambiguous must fall back only here.
         if i == 1 {
@@ -417,7 +426,7 @@ fn black_va_picture_does_not_poison_prefetch_or_cool_down_the_track() {
         } else {
             compare(output.unwrap(), &expected, id, bounds);
         }
-        if i == 0 {
+        if i <= 1 {
             assert!(worker.cache.as_ref().unwrap().images.contains_key(&ids[2]));
         }
         assert!(
@@ -426,6 +435,18 @@ fn black_va_picture_does_not_poison_prefetch_or_cool_down_the_track() {
                 .blocked(request.key(), std::time::Instant::now())
         );
     }
+
+    // A cold seek directly to the black picture still keeps the next
+    // verified frame. It must be reusable without a second device batch.
+    let mut seek = Renderer::default();
+    let _ = seek.render(&session, ids[1], bounds, &mut || false);
+    assert!(seek.cache.as_ref().unwrap().images.contains_key(&ids[2]));
+    let mut checks = 0;
+    let next = seek.render(&session, ids[2], bounds, &mut || {
+        checks += 1;
+        checks > 2
+    });
+    assert!(next.is_some());
 }
 
 #[test]

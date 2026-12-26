@@ -866,7 +866,9 @@ Associate each NV12 or P010 output with the original timestamp in its
 return zeroes for every visible luma code while still reporting valid
 chroma. Release that mapping and map the same surface once more. If the
 plane remains ambiguous, let native playback render only that picture.
-Never apply device cooldown for a possible full-range black picture.
+Cache that fallback decision alongside the remaining verified images so a
+black picture cannot discard prefetch or restart the pipeline. Never apply
+device cooldown for a possible full-range black picture.
 The decoder can rewrite presentation timestamps during reordering. Drain and
 verify the entire batch before publishing any image. A missing, duplicate or
 unknown timestamp invalidates the batch. Wait for both an empty, ended

@@ -12,7 +12,7 @@ use gstreamer_app::{AppSink, AppSrc};
 use yams_diagnostics::{Diagnostic, log_failure};
 
 use super::{
-    Failure, Images, output,
+    DisplayResult, Failure, Images, output,
     window::{Batch, Input, NalFormat, Unit},
 };
 
@@ -209,7 +209,7 @@ impl Pipeline {
                         bounds,
                         limit,
                     ) {
-                        Ok(frame) => frame,
+                        Ok(frame) => DisplayResult::Rendered(frame),
                         Err(error @ Failure::UnverifiedLuma) => {
                             // A full-range black picture is indistinguishable
                             // from a failed VA readback. Omit only this image
@@ -222,7 +222,7 @@ impl Pipeline {
                                 "Skipping unverifiable VA picture",
                                 record = picture.id.0
                             );
-                            continue;
+                            DisplayResult::NativeFallback
                         }
                         Err(error) => return Err(error.on_sample(picture.id, "gstreamer.convert")),
                     };
