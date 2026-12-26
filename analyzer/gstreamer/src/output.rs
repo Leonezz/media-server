@@ -26,6 +26,52 @@ pub(super) fn original_time(buffer: &gst::BufferRef, tag: &gst::CapsRef) -> Resu
     Ok(stamp.nseconds())
 }
 
+// VA can expose a zero-filled luma plane alongside valid chroma without
+// a corruption flag. Only inspect visible bytes, not driver padding.
+fn empty_luma(
+    data: &[u8],
+    stride: usize,
+    [width, height]: [u32; 2],
+    format: PlaneFormat,
+) -> Result<bool, Failure> {
+    let bytes_per_code = match format {
+        PlaneFormat::Nv12 => 1,
+        PlaneFormat::P010Le => 2,
+    };
+    let width = (width as usize)
+        .checked_mul(bytes_per_code)
+        .ok_or(Failure::Layout)?;
+    if stride < width || width == 0 || height == 0 {
+        return Err(Failure::Layout);
+    }
+    for row in 0..height as usize {
+        let offset = row.checked_mul(stride).ok_or(Failure::Layout)?;
+        let pixels = data
+            .get(offset..)
+            .and_then(|bytes| bytes.get(..width))
+            .ok_or(Failure::Layout)?;
+        if pixels.iter().any(|&x| x != 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[test]
+fn va_readback_checks_visible_rows_not_stride_padding() {
+    for (format, row) in [(PlaneFormat::Nv12, 2), (PlaneFormat::P010Le, 4)] {
+        let size = [2, 2];
+        let stride = row + 2;
+        let mut data = vec![0; stride + row];
+        data[row] = 1;
+        assert!(empty_luma(&data, stride, size, format).unwrap());
+        assert!(empty_luma(&data[..data.len() - 1], stride, size, format).is_err());
+        assert!(empty_luma(&data, row - 1, size, format).is_err());
+        *data.last_mut().unwrap() = 0x10;
+        assert!(!empty_luma(&data, stride, size, format).unwrap());
+    }
+}
+
 pub(super) fn convert(
     sample: &gst::SampleRef,
     size: [u32; 2],
@@ -53,16 +99,37 @@ pub(super) fn convert(
     {
         return Err(Failure::Layout);
     }
-    let mapped =
-        video::VideoFrameRef::from_buffer_ref_readable(buffer, &info).map_err(Failure::Mapping)?;
-    if mapped.is_interlaced()
-        || mapped.is_onefield()
-        || [mapped.width(), mapped.height()] != size
-        || mapped.format() != expected
-        || mapped.n_planes() != 2
-    {
-        return Err(Failure::Layout);
-    }
+    let va_readback = buffer.n_memory() == 1 && buffer.peek_memory(0).is_type("VAMemory");
+    let map = || {
+        let frame = video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
+            .map_err(Failure::Mapping)?;
+        if frame.is_interlaced()
+            || frame.is_onefield()
+            || [frame.width(), frame.height()] != size
+            || frame.format() != expected
+            || frame.n_planes() != 2
+        {
+            return Err(Failure::Layout);
+        }
+        if va_readback
+            && empty_luma(
+                frame.plane_data(0).map_err(Failure::Mapping)?,
+                usize::try_from(frame.plane_stride()[0]).map_err(|_| Failure::Layout)?,
+                size,
+                output,
+            )?
+        {
+            return Ok(None);
+        }
+        Ok(Some(frame))
+    };
+    let mapped = match map()? {
+        Some(frame) => frame,
+        None => {
+            limit.check()?;
+            map()?.ok_or(Failure::UnverifiedLuma)?
+        }
+    };
     let plane = |index: u32| {
         let stride =
             usize::try_from(mapped.plane_stride()[index as usize]).map_err(|_| Failure::Layout)?;

@@ -39,7 +39,7 @@ fn configuration<'a>(
 /// intact in each case. Matroska has no ISO sample-entry header.
 pub enum Description {
     Iso(Bytes),
-    /// Matroska V_PRORES has a FourCC, without an initialization atom.
+    /// Matroska VP8 and ProRes have no initialization atom.
     Bare {
         width: i32,
         height: i32,
@@ -93,9 +93,11 @@ impl Description {
         if frame.codec == codecs::PRORES {
             return Some((sample.prores_format()?, Self::Bare { width, height }));
         }
-        // A WebM VP9 feature list is not a vpcC box. Read only the
-        // proven keyframe and keep this configuration local to its GOP.
-        if frame.codec == codecs::VP9 && binding.configuration.is_none() {
+        // WebM VP8 has no private initialization. Its VP9 feature
+        // list is not a vpcC box. Validate both against the indexed restart.
+        if matches!(frame.codec.id()?, codecs::VP8_ID | codecs::VP9_ID)
+            && binding.configuration.is_none()
+        {
             let key = session.frame(anchor)?;
             if key.track_id != frame.track_id
                 || key.kind != FrameKind::VideoKey
@@ -105,6 +107,16 @@ impl Description {
                 return None;
             }
             let bytes = session.sample_bytes(key, super::MAX_SAMPLE).ok()?;
+            if frame.codec == codecs::VP8 {
+                use codec_vp8::frame::{Vp8FrameHeader, Vp8UpscaleFactor};
+                let header = Vp8FrameHeader::inspect(&bytes).ok()?;
+                let key = header.keyframe()?;
+                return (key.horizontal_scale == Vp8UpscaleFactor::None
+                    && key.vertical_scale == Vp8UpscaleFactor::None
+                    && i32::from(key.width.get()) == width
+                    && i32::from(key.height.get()) == height)
+                    .then_some((*b"vp08", Self::Bare { width, height }));
+            }
             let init = analyzer_inputs::Vp9Restart::from_keyframe(&bytes)?;
             if init.width != width as u32 || init.height != height as u32 {
                 return None;

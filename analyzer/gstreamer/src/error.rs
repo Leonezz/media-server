@@ -26,6 +26,8 @@ pub(super) enum Failure {
     Sample(#[source] ContextError),
     #[error("cannot read output plane metadata or map the frame")]
     Mapping(#[source] gst::glib::BoolError),
+    #[error("cannot verify luma after remapping a VA surface")]
+    UnverifiedLuma,
     #[error("output geometry, sampling or color changed")]
     Layout,
     #[error("unidentified, missing or duplicated display")]
@@ -74,6 +76,7 @@ impl Diagnostic for Failure {
             Self::Sample(source) => return source.diagnostic(),
             Self::Push(_) => reason!("video.gstreamer.push"),
             Self::Mapping(_) => reason!("video.gstreamer.mapping"),
+            Self::UnverifiedLuma => reason!("video.gstreamer.unverified_luma"),
             Self::Layout => reason!("video.gstreamer.layout"),
             Self::Identity => reason!("video.gstreamer.identity"),
             Self::Missing => reason!("video.gstreamer.missing"),

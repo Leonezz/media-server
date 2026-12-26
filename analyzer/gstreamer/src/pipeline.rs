@@ -2,7 +2,7 @@
 //! Drain before publishing any output. Only the copied BGRA images survive.
 use std::time::Instant;
 
-use analyzer_display_source::{MAX_REPLAY_BYTES, REPLAY_TIMEOUT};
+use analyzer_display_source::{FrameProfile, MAX_REPLAY_BYTES, REPLAY_TIMEOUT};
 use analyzer_playback::{
     MAX_ANALYSIS_RECORDS,
     display::{DisplayBounds, PlaneFormat},
@@ -13,22 +13,43 @@ use yams_diagnostics::{Diagnostic, log_failure};
 
 use super::{
     Failure, Images, output,
-    window::{Batch, Codec, Unit},
+    window::{Batch, Input, NalFormat, Unit},
 };
 
 const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(5);
 
-fn factory(os: &str, codec: Codec) -> Option<&'static str> {
+fn nal_factory(os: &str, codec: NalFormat) -> Option<&'static str> {
+    use NalFormat::*;
     Some(match (os, codec) {
-        ("linux", Codec::Avc | Codec::Avc3) => "vah264dec",
-        ("linux", Codec::Hvc1 | Codec::Hev1) => "vah265dec",
-        ("windows", Codec::Avc | Codec::Avc3) => "d3d11h264dec",
-        ("windows", Codec::Hvc1 | Codec::Hev1) => "d3d11h265dec",
-        // Used by the opt-in device tests. The macOS desktop installs
-        // VideoToolbox directly and never links this plugin.
+        ("linux", Avc | Avc3) => "vah264dec",
+        ("linux", Hvc1 | Hev1) => "vah265dec",
+        ("windows", Avc | Avc3) => "d3d11h264dec",
+        ("windows", Hvc1 | Hev1) => "d3d11h265dec",
+        // Used by opt-in tests only. The macOS desktop uses VideoToolbox.
         ("macos", _) => "vtdec_hw",
         _ => return None,
     })
+}
+
+fn frame_factory(os: &str, profile: FrameProfile) -> Option<&'static str> {
+    use FrameProfile::*;
+    Some(match (os, profile) {
+        ("linux", Vp8) => "vavp8dec",
+        ("linux", Vp9Profile0 | Vp9Profile2Ten) => "vavp9dec",
+        ("linux", Av1Main8 | Av1Main10) => "vaav1dec",
+        ("windows", Vp8) => "nvvp8dec",
+        ("windows", Vp9Profile0 | Vp9Profile2Ten) => "d3d11vp9dec",
+        ("windows", Av1Main8 | Av1Main10) => "d3d11av1dec",
+        _ => return None,
+    })
+}
+
+pub(super) fn factory(input: &Input) -> Option<&'static str> {
+    let os = std::env::consts::OS;
+    match input {
+        Input::Nalu(format, _) => nal_factory(os, *format),
+        Input::Frame(shape) => frame_factory(os, shape.profile),
+    }
 }
 
 struct Pipeline {
@@ -119,7 +140,7 @@ impl Pipeline {
         // GStreamer retains the bounded Bytes owner even if rendering is cancelled.
         let mut buffer = gst::Buffer::from_slice(unit.sample.bytes);
         let b = buffer.get_mut().ok_or(Failure::Missing)?;
-        let pts = gst::ClockTime::from_nseconds(unit.pts);
+        let pts = unit.pts.map(gst::ClockTime::from_nseconds);
         b.set_pts(pts);
         b.set_dts(unit.dts.map(gst::ClockTime::from_nseconds));
         if !unit.key {
@@ -127,7 +148,9 @@ impl Pipeline {
         }
         // GstVideoDecoder can repair decreasing timestamps during drain.
         // Preserve the original presentation clock separately from buffer PTS.
-        gst::meta::ReferenceTimestampMeta::add(b, &self.tag, pts, None);
+        if let Some(pts) = pts {
+            gst::meta::ReferenceTimestampMeta::add(b, &self.tag, pts, None);
+        }
         self.src.push_buffer(buffer).map_err(Failure::Push)?;
         Ok(())
     }
@@ -142,6 +165,7 @@ impl Pipeline {
         self.pipeline
             .set_state(gst::State::Playing)
             .map_err(Failure::Start)?;
+        let size = batch.input.size();
         let mut pending = batch.timeline;
         for unit in batch.units {
             limit.check()?;
@@ -165,7 +189,7 @@ impl Pipeline {
                 if let Some(color) = picture.color {
                     let frame = output::convert(
                         &sample,
-                        batch.source.size,
+                        size,
                         batch.output,
                         picture.id,
                         color,
@@ -211,7 +235,7 @@ pub(super) fn decode(
 ) -> Result<Images, Failure> {
     let mut deadline = Deadline::start(cancelled);
     deadline.check()?;
-    let name = factory(std::env::consts::OS, batch.codec).ok_or(Failure::Missing)?;
+    let name = factory(&batch.input).ok_or(Failure::Missing)?;
     let pipeline = Pipeline::new(&batch, name)?;
     let result = pipeline.run(batch, bounds, &mut deadline);
     if let Err(source) = pipeline.pipeline.set_state(gst::State::Null) {
@@ -243,35 +267,52 @@ mod tests {
     fn each_platform_selects_a_hardware_factory_without_autoplugging() {
         for (codec, stream, linux, windows) in [
             (
-                Codec::Avc,
+                NalFormat::Avc,
                 ("video/x-h264", "avc"),
                 "vah264dec",
                 "d3d11h264dec",
             ),
             (
-                Codec::Avc3,
+                NalFormat::Avc3,
                 ("video/x-h264", "avc3"),
                 "vah264dec",
                 "d3d11h264dec",
             ),
             (
-                Codec::Hvc1,
+                NalFormat::Hvc1,
                 ("video/x-h265", "hvc1"),
                 "vah265dec",
                 "d3d11h265dec",
             ),
             (
-                Codec::Hev1,
+                NalFormat::Hev1,
                 ("video/x-h265", "hev1"),
                 "vah265dec",
                 "d3d11h265dec",
             ),
         ] {
             assert_eq!(codec.stream(), stream);
-            assert_eq!(factory("linux", codec), Some(linux));
-            assert_eq!(factory("windows", codec), Some(windows));
-            assert_eq!(factory("macos", codec), Some("vtdec_hw"));
-            assert_eq!(factory("other", codec), None);
+            assert_eq!(nal_factory("linux", codec), Some(linux));
+            assert_eq!(nal_factory("windows", codec), Some(windows));
+            assert_eq!(nal_factory("macos", codec), Some("vtdec_hw"));
+            assert_eq!(nal_factory("other", codec), None);
+        }
+    }
+
+    #[test]
+    fn framed_profiles_only_select_explicit_platform_decoders() {
+        use FrameProfile::*;
+        for (profile, linux, windows) in [
+            (Vp8, "vavp8dec", "nvvp8dec"),
+            (Vp9Profile0, "vavp9dec", "d3d11vp9dec"),
+            (Vp9Profile2Ten, "vavp9dec", "d3d11vp9dec"),
+            (Av1Main8, "vaav1dec", "d3d11av1dec"),
+            (Av1Main10, "vaav1dec", "d3d11av1dec"),
+        ] {
+            assert_eq!(frame_factory("linux", profile), Some(linux));
+            assert_eq!(frame_factory("windows", profile), Some(windows));
+            assert_eq!(frame_factory("macos", profile), None);
+            assert_eq!(frame_factory("other", profile), None);
         }
     }
 

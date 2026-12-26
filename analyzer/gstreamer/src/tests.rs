@@ -4,6 +4,8 @@ use gstreamer as gst;
 use super::*;
 use crate::window::Timeline;
 
+mod device;
+
 pub(super) fn clip() -> AnalysisSession {
     Inputs::from_bytes(
         "clip.mp4",
@@ -309,9 +311,12 @@ fn device_main10_uses_the_coded_hlg_signal() {
     let target = FrameId(1);
     let request = Request::new(&session, target).unwrap();
     let batch = Batch::prepare(&session, &request, target, &mut || false).unwrap();
-    let size = batch.source.size;
+    let size = batch.input.size();
+    let window::Input::Nalu(_, shape) = &batch.input else {
+        panic!("expected HEVC");
+    };
     assert!(matches!(
-        batch.source.profile,
+        shape.profile,
         analyzer_display_source::H26xProfile::Hevc {
             space: 0,
             idc: 2,

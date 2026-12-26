@@ -1,5 +1,5 @@
 use analyzer_core::{FrameId, FrameKind};
-use analyzer_display_source::{Description, Request, RequiredOutput};
+use analyzer_display_source::{Description, FrameProfile, Request, RequiredOutput};
 use analyzer_inputs::Inputs;
 
 mod support;
@@ -185,6 +185,233 @@ fn matroska_keeps_container_color_and_restarts_at_a_codec_state_record() {
     assert_eq!(after.samples[0].pts, 45_000_000);
 }
 
+fn ivf_frames(ivf: &'static [u8]) -> Vec<&'static [u8]> {
+    let session = Inputs::from_bytes("ref.ivf", ivf.into(), None).unwrap();
+    session
+        .frames
+        .iter()
+        .map(|f| &ivf[f.payload_range.clone()])
+        .collect()
+}
+
+fn webm(
+    codec: &[u8],
+    [w, h]: [u8; 2],
+    private: &[u8],
+    packets: &[&[u8]],
+) -> analyzer_core::AnalysisSession {
+    let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01".to_vec();
+    entry.extend(element(&[0x86], codec));
+    if !private.is_empty() {
+        entry.extend(element(&[0x63, 0xa2], private));
+    }
+    entry.extend(element(&[0xe0], &[0xb0, 0x81, w, 0xba, 0x81, h]));
+    let mut data = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff".to_vec();
+    data.extend(element(b"\x16\x54\xae\x6b", &element(&[0xae], &entry)));
+    data.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
+    for (i, packet) in packets.iter().enumerate() {
+        let [hi, lo] = i16::try_from(i).unwrap().to_be_bytes();
+        let flags = if i == 0 || *packet == packets[0] {
+            0x80
+        } else {
+            0
+        };
+        data.extend(element(
+            &[0xa3],
+            &[&[0x81, hi, lo, flags][..], *packet].concat(),
+        ));
+    }
+    Inputs::from_bytes("clip.webm", data.into(), None).unwrap()
+}
+
+#[test]
+fn vp8_replay_keeps_a_hidden_update_and_validates_the_restart() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/vp8.ivf"));
+    let mut hidden = p[1].to_vec();
+    hidden[0] &= !0x10;
+    let s = webm(b"V_VP8", [50, 34], &[], &[p[0], &hidden, p[2], p[0]]);
+    assert!(Request::new(&s, FrameId(1)).is_none());
+    let request = Request::new(&s, FrameId(2)).unwrap();
+    assert_eq!(&request.format(), b"vp08");
+    assert_eq!(request.anchor(), FrameId(0));
+    let (layout, frames) = request.framed_batch_420(7, &mut || false).unwrap();
+    assert_eq!(layout.profile, FrameProfile::Vp8);
+    assert_eq!(layout.size, [50, 34]);
+    assert_eq!(frames.len(), 3);
+    assert!(frames[0].display.is_some() && frames[1].display.is_none());
+    assert_eq!(&frames[1].sample.bytes[..], &hidden);
+    assert_eq!(frames[2].sample.id, FrameId(2));
+    let wrong = webm(b"V_VP8", [51, 34], &[], &[p[0]]);
+    assert!(Request::new(&wrong, FrameId(0)).is_none());
+    let mut scaled = p[0].to_vec();
+    scaled[7] |= 0x40;
+    let zoom = webm(b"V_VP8", [50, 34], &[], &[&scaled]);
+    assert!(Request::new(&zoom, FrameId(0)).is_none());
+}
+
+#[test]
+fn vp9_uses_frame_boundaries_and_redisplay_clocks_without_the_superframe_index() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/vp9-refs.ivf"));
+    let s = webm(b"V_VP9", [128, 98], &[], &p[..5]);
+    let request = Request::new(&s, FrameId(4)).unwrap();
+    let (layout, frames) = request.framed_batch_420(0, &mut || false).unwrap();
+    assert_eq!(layout.profile, FrameProfile::Vp9Profile0);
+    assert_eq!(frames.len(), 6);
+    let [hidden, shown] = &frames[1..3] else {
+        unreachable!()
+    };
+    assert_eq!(hidden.sample.id, FrameId(1));
+    assert_eq!(shown.sample.id, hidden.sample.id);
+    assert!(hidden.display.is_none() && shown.display.is_some());
+    let payload = [hidden.sample.bytes.as_ref(), shown.sample.bytes.as_ref()].concat();
+    assert_eq!(&payload, &p[1][..p[1].len() - 6]);
+    let last = frames.last().unwrap();
+    assert_eq!(last.sample.bytes.as_ref(), p[4]);
+    assert_eq!(last.sample.pts, 4_000_000);
+    let index = s.presentation();
+    let event = index.display(last.display.unwrap()).unwrap();
+    let producer = index.picture(event.target.unwrap()).unwrap().producer;
+    assert_ne!(index.action(producer).unwrap().record, last.sample.id);
+    assert!(request.framed_batch_420(0, &mut || true).is_none());
+}
+
+#[test]
+fn vp9_refuses_ambiguous_preroll_and_excess_submissions_before_opening_a_device() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/vp9-refs.ivf"));
+    let twice = [0x88, 0x89, 0xc1, 1, 1, 0xc1];
+    let s = webm(b"V_VP9", [128, 98], &[], &[p[0], &twice, &[0x88]]);
+    assert!(Request::new(&s, FrameId(1)).is_none());
+    let target = Request::new(&s, FrameId(2)).unwrap();
+    assert!(target.framed_batch_420(0, &mut || false).is_none());
+
+    let count = analyzer_playback::MAX_ANALYSIS_RECORDS / 2;
+    let mut packets = vec![p[1]; count];
+    packets[0] = p[0];
+    packets.push(&[0x88]);
+    packets.push(&[0x88]);
+    let s = webm(b"V_VP9", [128, 98], &[], &packets);
+    let batch = |i| {
+        Request::new(&s, FrameId(i))
+            .unwrap()
+            .framed_batch_420(0, &mut || false)
+    };
+    assert_eq!(
+        batch(count as u32).unwrap().1.len(),
+        analyzer_playback::MAX_ANALYSIS_RECORDS
+    );
+    assert!(batch(count as u32 + 1).is_none());
+}
+
+#[test]
+fn vp9_profiles_outside_the_semiplanar_contract_stay_native() {
+    for (ivf, size) in [
+        (
+            include_bytes!("../../decode/tests/vp9-p1.ivf").as_slice(),
+            [34, 26],
+        ),
+        (
+            include_bytes!("../../decode/tests/vp9-12.ivf").as_slice(),
+            [66, 50],
+        ),
+    ] {
+        let p = ivf_frames(ivf);
+        let s = webm(b"V_VP9", size, &[], &p[..1]);
+        let request = Request::new(&s, FrameId(0)).unwrap();
+        assert!(request.framed_batch_420(0, &mut || false).is_none());
+    }
+}
+
+#[test]
+fn av1_cold_seek_inserts_only_sequence_obus_in_their_temporal_unit() {
+    // The IVF key begins with a temporal delimiter and a twelve-byte
+    // sequence OBU. Fixed av1C fields were independently muxed by FFmpeg.
+    for (ivf, size, flags, profile) in [
+        (
+            include_bytes!("../../decode/tests/av1.ivf").as_slice(),
+            [66, 50],
+            0x0c,
+            FrameProfile::Av1Main8,
+        ),
+        (
+            include_bytes!("../../decode/tests/av1-10.ivf").as_slice(),
+            [80, 64],
+            0x4c,
+            FrameProfile::Av1Main10,
+        ),
+    ] {
+        let p = ivf_frames(ivf);
+        let key = p[0];
+        assert_eq!(&key[..4], &[0x12, 0, 0x0a, 10]);
+        let init = [&[0x81, 0, flags, 0][..], &key[2..14]].concat();
+        let stripped = [&key[..2], &key[14..]].concat();
+        for (sample, expected) in [(key, key), (&key[14..], &key[2..]), (&stripped, key)] {
+            let s = webm(b"V_AV1", size, &init, &[sample, p[1]]);
+            let id = s.frames.last().unwrap().id;
+            let request = Request::new(&s, id).unwrap();
+            let (layout, frames) = request.framed_batch_420(0, &mut || false).unwrap();
+            assert_eq!(layout.profile, profile);
+            assert_eq!(layout.size, size.map(u32::from));
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0].sample.bytes.as_ref(), expected);
+            assert_eq!(frames[1].sample.bytes.as_ref(), p[1]);
+        }
+    }
+}
+
+#[test]
+fn av1_keeps_tiles_hidden_pictures_and_show_existing_in_decode_order() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/av1-ref.ivf"));
+    let init = [&[0x81, 0, 0x0c, 0][..], &p[0][2..14]].concat();
+    let s = webm(b"V_AV1", [128, 96], &init, &p[..3]);
+    let id = s.frames.last().unwrap().id;
+    let (_, frames) = Request::new(&s, id)
+        .unwrap()
+        .framed_batch_420(0, &mut || false)
+        .unwrap();
+    assert!(frames.iter().any(|f| f.display.is_none()));
+    assert_eq!(frames.iter().filter(|f| f.display.is_some()).count(), 3);
+    let bytes = frames
+        .iter()
+        .flat_map(|f| f.sample.bytes.iter().copied())
+        .collect::<Vec<_>>();
+    assert_eq!(bytes, p[..3].concat());
+    let last = frames.last().unwrap();
+    assert_eq!(last.sample.id, id);
+    let graph = s.presentation();
+    let trigger = graph.display(last.display.unwrap()).unwrap().trigger;
+    assert!(matches!(
+        graph.action(trigger).unwrap().kind,
+        analyzer_core::presentation::ActionKind::ShowExisting { .. }
+    ));
+}
+
+#[test]
+fn av1_declines_unverified_grain_and_high_profile_outputs() {
+    for (ivf, size, fields) in [
+        (
+            include_bytes!("../../decode/tests/av1-grain.ivf").as_slice(),
+            [96, 80],
+            [0x81, 0, 0x0c, 0],
+        ),
+        (
+            include_bytes!("../../decode/tests/av1-high.ivf").as_slice(),
+            [34, 26],
+            [0x81, 0x20, 0, 0],
+        ),
+    ] {
+        let p = ivf_frames(ivf);
+        let init = [&fields[..], &p[0][2..14]].concat();
+        let s = webm(b"V_AV1", size, &init, &p[..1]);
+        let id = s.frames.last().unwrap().id;
+        assert!(
+            Request::new(&s, id)
+                .unwrap()
+                .framed_batch_420(0, &mut || false)
+                .is_none()
+        );
+    }
+}
+
 #[test]
 fn webm_uses_the_vp9_restart_header_instead_of_reading_private_features_as_vpcc() {
     for (ivf, profile, depth) in [
@@ -199,25 +426,13 @@ fn webm_uses_the_vp9_restart_header_instead_of_reading_private_features_as_vpcc(
             10,
         ),
     ] {
-        let len = u32::from_le_bytes(ivf[32..36].try_into().unwrap()) as usize;
-        let key = &ivf[44..44 + len];
-        let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01".to_vec();
-        entry.extend(element(&[0x86], b"V_VP9"));
-        entry.extend(element(&[0x63, 0xa2], &[1, 1, profile, 3, 1, depth]));
-        entry.extend(element(&[0xe0], b"\xb0\x81\x42\xba\x81\x32"));
-        let mut data = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff".to_vec();
-        data.extend(element(
-            &[0x16, 0x54, 0xae, 0x6b],
-            &element(&[0xae], &entry),
-        ));
-        data.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
-        for time in [0, 40] {
-            data.extend(element(
-                &[0xa3],
-                &[&[0x81, 0, time, 0x80][..], key].concat(),
-            ));
-        }
-        let s = Inputs::from_bytes("clip.webm", data.into(), None).unwrap();
+        let key = ivf_frames(ivf)[0];
+        let s = webm(
+            b"V_VP9",
+            [66, 50],
+            &[1, 1, profile, 3, 1, depth],
+            &[key, key],
+        );
         let keys: Vec<_> = s
             .frames
             .iter()
@@ -241,6 +456,9 @@ fn webm_uses_the_vp9_restart_header_instead_of_reading_private_features_as_vpcc(
         assert_eq!(data.len(), 12);
         assert_eq!(&data[..5], &[1, 0, 0, 0, profile]);
         assert_eq!(data[6] >> 4, depth);
+        let (layout, frames) = request.framed_batch_420(7, &mut || false).unwrap();
+        assert_eq!(layout.profile.depth(), depth);
+        assert_eq!(frames.len(), 1);
         let first = request.plan(None, &mut || false).unwrap();
         let next = Request::new(&s, keys[1])
             .unwrap()

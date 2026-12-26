@@ -848,9 +848,20 @@ buffer. Hold all Core Video texture views until Metal completes the
 conversion. Only a copy of the resulting image crosses the worker boundary.
 Discard the resume point on failure.
 
-On Linux and Windows, `gstreamer-video` selects an explicit VA or D3D11
-[decoder](gstreamer/src/pipeline.rs) for AVC or HEVC. Associate each NV12 or
-P010 output with the original timestamp in its [reference metadata](gstreamer/src/output.rs).
+On Linux and Windows, `gstreamer-video` selects an explicit hardware
+[decoder](gstreamer/src/pipeline.rs). Linux uses VA. Windows uses D3D11
+for AVC, HEVC, VP9 and AV1, and NVDEC for VP8. The [shared replay planner](display-source/src/framed.rs)
+checks the restart and 4:2:0 layout, separates VP9 superframes and AV1 frame
+units, and inserts matching configuration OBUs when the sequence header
+is absent at a cold start. Count hidden submissions against the replay
+budget. Give a redisplay the timestamp of its trigger. Decline records with
+multiple displays, unverified dependencies, or separate alpha.
+
+Associate each NV12 or P010 output with the original timestamp in its
+[reference metadata](gstreamer/src/output.rs). A VA NV12 or P010 mapping can
+return zeroes for every visible luma code while still reporting valid
+chroma. Release that mapping and map the same surface once more. If the
+plane remains ambiguous, let native playback render the picture.
 The decoder can rewrite presentation timestamps during reordering. Drain and
 verify the entire batch before publishing any image. A missing, duplicate or
 unknown timestamp invalidates the batch. Wait for both an empty, ended

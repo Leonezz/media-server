@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use analyzer_core::{AnalysisSession, FrameId, presentation::Restart};
-use analyzer_display_source::{H26x420, Request, Sample};
+use analyzer_display_source::{Framed420, H26x420, Request, Sample};
 use analyzer_playback::{ColorConversion, display::PlaneFormat};
 
 use super::Failure;
@@ -12,14 +12,14 @@ use super::Failure;
 const MAX_PICTURES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Codec {
+pub(super) enum NalFormat {
     Avc,
     Avc3,
     Hvc1,
     Hev1,
 }
 
-impl Codec {
+impl NalFormat {
     fn parse(fourcc: [u8; 4]) -> Option<Self> {
         Some(match &fourcc {
             b"avc1" => Self::Avc,
@@ -42,7 +42,8 @@ impl Codec {
 
 pub(super) struct Unit {
     pub sample: Sample,
-    pub pts: u64,
+    /// Hidden frames advance reference state without an output token.
+    pub pts: Option<u64>,
     pub dts: Option<u64>,
     pub key: bool,
 }
@@ -76,9 +77,29 @@ impl Timeline {
     }
 }
 
+pub(super) enum Input {
+    Nalu(NalFormat, H26x420),
+    Frame(Framed420),
+}
+
+impl Input {
+    pub fn size(&self) -> [u32; 2] {
+        match self {
+            Self::Nalu(_, shape) => shape.size,
+            Self::Frame(shape) => shape.size,
+        }
+    }
+
+    fn depth(&self) -> u8 {
+        match self {
+            Self::Nalu(_, shape) => shape.depth,
+            Self::Frame(shape) => shape.profile.depth(),
+        }
+    }
+}
+
 pub(super) struct Batch {
-    pub source: H26x420,
-    pub codec: Codec,
+    pub input: Input,
     pub output: PlaneFormat,
     pub units: Vec<Unit>,
     pub timeline: Timeline,
@@ -91,19 +112,34 @@ impl Batch {
         target: FrameId,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<Self> {
-        let codec = Codec::parse(request.format())?;
-        let source = request.h26x_420()?;
-        let output = match source.depth {
+        let following = MAX_PICTURES - 1;
+        let (input, samples): (_, Vec<_>) = if let Some(format) = NalFormat::parse(request.format())
+        {
+            let shape = request.h26x_420()?;
+            let samples = request
+                .batch(following, cancelled)?
+                .into_iter()
+                .map(|s| (s, true))
+                .collect();
+            (Input::Nalu(format, shape), samples)
+        } else {
+            let (shape, frames) = request.framed_batch_420(following, cancelled)?;
+            let samples = frames
+                .into_iter()
+                .map(|f| (f.sample, f.display.is_some()))
+                .collect();
+            (Input::Frame(shape), samples)
+        };
+        let output = match input.depth() {
             8 => PlaneFormat::Nv12,
             10 => PlaneFormat::P010Le,
             _ => return None,
         };
-        let samples = request.batch(MAX_PICTURES - 1, cancelled)?;
         // ClockTime is unsigned, with u64::MAX reserved for NONE. Preserve
         // composition offsets, arbitrary signed time origins and absent DTS.
         let origin = samples
             .iter()
-            .map(|s| s.pts.min(s.dts.unwrap_or(s.pts)))
+            .map(|(s, _)| s.pts.min(s.dts.unwrap_or(s.pts)))
             .min()?;
         let stamp = |value: i64| {
             let nanoseconds = origin.abs_diff(value);
@@ -112,7 +148,7 @@ impl Batch {
         let mut timeline = Timeline::default();
         let mut units = Vec::with_capacity(samples.len());
         let mut retained = 0;
-        for sample in samples {
+        for (sample, visible) in samples {
             let Sample {
                 id,
                 pts,
@@ -123,27 +159,41 @@ impl Batch {
             if cancelled() || prefix.is_some() {
                 return None;
             }
-            let pts = stamp(pts)?;
-            let picture = timeline.insert(pts, id)?;
-            // The preview cursor consumes dependencies in source order. A
-            // B picture following the requested reference can display earlier.
-            // Use timestamps for identity only, never as a prefetch boundary.
-            if id == target {
-                picture.color = Some(request.color());
-                retained = 1;
-            } else if retained > 0 {
-                let next = Request::new(session, id)?;
-                let shape = next.h26x_420()?;
-                if next.key() != request.key()
-                    || shape.size != source.size
-                    || shape.depth != source.depth
-                    || shape.profile != source.profile
-                {
-                    return None;
+            let pts = if visible {
+                let pts = stamp(pts)?;
+                let picture = timeline.insert(pts, id)?;
+                // The preview cursor consumes dependencies in source order. A
+                // B picture following the requested reference can display earlier.
+                // Use timestamps for identity only, never as a prefetch boundary.
+                if id == target {
+                    picture.color = Some(request.color());
+                    retained = 1;
+                } else if retained > 0 {
+                    let next = Request::new(session, id)?;
+                    if next.key() != request.key() {
+                        return None;
+                    }
+                    // Framed replay validates all actions against one layout.
+                    if let Input::Nalu(_, shape) = &input {
+                        let next_shape = next.h26x_420()?;
+                        if next_shape.size != shape.size
+                            || next_shape.depth != shape.depth
+                            || next_shape.profile != shape.profile
+                        {
+                            return None;
+                        }
+                    }
+                    picture.color = Some(next.color());
+                    retained += 1;
                 }
-                picture.color = Some(next.color());
-                retained += 1;
-            }
+                Some(pts)
+            } else {
+                None
+            };
+            let key = match &input {
+                Input::Nalu(..) => session.presentation().restart(id) == Restart::Candidate,
+                Input::Frame(_) => units.is_empty(),
+            };
             units.push(Unit {
                 sample,
                 pts,
@@ -151,15 +201,14 @@ impl Batch {
                     Some(v) => Some(stamp(v)?),
                     None => None,
                 },
-                key: session.presentation().restart(id) == Restart::Candidate,
+                key,
             });
         }
         if !(1..=MAX_PICTURES).contains(&retained) {
             return None;
         }
         Some(Self {
-            source,
-            codec,
+            input,
             output,
             units,
             timeline,
@@ -195,7 +244,7 @@ mod tests {
         let mut batch = Batch::prepare(&session, &request, target, &mut || false).unwrap();
         let mut retained = Vec::new();
         for unit in batch.units {
-            let picture = batch.timeline.take(unit.pts).unwrap();
+            let picture = batch.timeline.take(unit.pts.unwrap()).unwrap();
             if picture.color.is_some() {
                 retained.push(picture.id);
             }

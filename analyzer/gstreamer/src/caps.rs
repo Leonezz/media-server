@@ -1,9 +1,9 @@
 //! Negotiate access units against the hardware decoder's sink template.
 //! Codec data and coded geometry come from the same indexed description.
-use analyzer_display_source::H26xProfile;
+use analyzer_display_source::{FrameProfile, H26xProfile};
 use gstreamer as gst;
 
-use crate::window::Batch;
+use crate::window::{Batch, Input};
 
 // GstVideoDecoder may require input caps to be a subset of the decoder's
 // template. D3D11 restricts the profile even for complete codec_data. Do not
@@ -42,19 +42,43 @@ fn profile(value: H26xProfile) -> Option<&'static str> {
 }
 
 pub(super) fn input(batch: &Batch) -> gst::Caps {
-    let [w, h] = batch.source.size;
-    let (mime, format) = batch.codec.stream();
-    gst::Caps::builder(mime)
-        .field("alignment", "au")
-        .field_if_some("profile", profile(batch.source.profile))
-        .field("stream-format", format)
+    let [w, h] = batch.input.size();
+    let builder = match &batch.input {
+        Input::Nalu(kind, shape) => {
+            let (mime, format) = kind.stream();
+            gst::Caps::builder(mime)
+                .field("alignment", "au")
+                .field_if_some("profile", profile(shape.profile))
+                .field("stream-format", format)
+                .field(
+                    "codec_data",
+                    gst::Buffer::from_slice(shape.initialization.clone()),
+                )
+        }
+        Input::Frame(shape) => frame_caps(shape.profile),
+    };
+    builder
         .field("width", w as i32)
         .field("height", h as i32)
-        .field(
-            "codec_data",
-            gst::Buffer::from_slice(batch.source.initialization.clone()),
-        )
         .build()
+}
+
+// VPx inputs have no codec_data. AV1 initialization, when required, is
+// carried as low-overhead OBUs on the first frame. Supplying both depth
+// fields matters for D3D11 VP9 Profile 2 sink templates.
+fn frame_caps(profile: FrameProfile) -> gst::caps::Builder<gst::caps::NoFeature> {
+    use FrameProfile::*;
+    match profile {
+        Vp8 => gst::Caps::builder("video/x-vp8"),
+        Vp9Profile0 | Vp9Profile2Ten => gst::Caps::builder("video/x-vp9")
+            .field("profile", if profile == Vp9Profile0 { "0" } else { "2" })
+            .field("bit-depth-luma", u32::from(profile.depth()))
+            .field("bit-depth-chroma", u32::from(profile.depth())),
+        Av1Main8 | Av1Main10 => gst::Caps::builder("video/x-av1")
+            .field("stream-format", "obu-stream")
+            .field("profile", "main"),
+    }
+    .field("alignment", "frame")
 }
 
 #[cfg(test)]
@@ -93,6 +117,26 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn frame_caps_match_the_platform_types_and_never_use_container_headers() {
+        use FrameProfile::*;
+        gst::init().unwrap();
+        // D3D11 rejects signed integers here, even for the same bit depth.
+        let sink: gst::Caps = "video/x-vp9,alignment=(string)frame,profile=(string)2,bit-depth-luma=(uint)10,bit-depth-chroma=(uint)10".parse().unwrap();
+        assert!(frame_caps(Vp9Profile2Ten).build().is_subset(&sink));
+        assert!(!frame_caps(Vp9Profile0).build().can_intersect(&sink));
+        for profile in [Vp8, Vp9Profile0, Vp9Profile2Ten, Av1Main8, Av1Main10] {
+            let caps = frame_caps(profile).build();
+            let fields = caps.structure(0).unwrap();
+            assert_eq!(fields.get::<&str>("alignment").unwrap(), "frame");
+            assert!(!fields.has_field("codec_data"));
+            if matches!(profile, Av1Main8 | Av1Main10) {
+                assert_eq!(fields.get::<&str>("stream-format").unwrap(), "obu-stream");
+                assert_eq!(fields.get::<&str>("profile").unwrap(), "main");
+            }
+        }
     }
 
     #[test]
