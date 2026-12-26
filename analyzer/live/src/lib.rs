@@ -37,6 +37,7 @@ mod tests {
     mod mp4_http;
     mod mp4_inventory;
     mod mpegts;
+    mod whep;
     use std::{
         sync::Arc,
         time::{Duration, Instant},

@@ -41,10 +41,15 @@ impl<T: Ord + Copy> TimeIndex<T> {
     }
 
     pub(super) fn span(&self) -> i64 {
-        let first = self
-            .0
-            .values()
-            .flat_map(|t| {
+        let media = self.0.iter().filter(|&(kind, _)| {
+            matches!(
+                kind,
+                FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio | FrameKind::Unit
+            )
+        });
+        let first = media
+            .clone()
+            .flat_map(|(_, t)| {
                 t.ordered
                     .first()
                     .map(|p| p.0)
@@ -52,10 +57,8 @@ impl<T: Ord + Copy> TimeIndex<T> {
                     .chain(t.late.get_min().map(|p| p.0))
             })
             .min();
-        let last = self
-            .0
-            .values()
-            .filter_map(|t| t.ordered.last().map(|p| p.0))
+        let last = media
+            .filter_map(|(_, t)| t.ordered.last().map(|p| p.0))
             .max();
         first.zip(last).map_or(0, |(a, b)| b.saturating_sub(a))
     }
@@ -159,5 +162,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn config_and_script_at_zero_do_not_inflate_media_duration_summary() {
+        let mut index = TimeIndex::default();
+        index.push(FrameKind::Script, 0, 0u32);
+        index.push(FrameKind::Config, 0, 1u32);
+        index.push(FrameKind::VideoKey, 380_000_000, 2u32);
+        index.push(FrameKind::Audio, 380_020_000, 3u32);
+        index.push(FrameKind::VideoDelta, 385_000_000, 4u32);
+        assert_eq!(index.span(), 5_000_000);
+
+        let mut nav = crate::index::Navigation::default();
+        nav.by_dts.push(FrameKind::Script, 0, crate::FrameId(0));
+        nav.by_dts.push(FrameKind::Config, 0, crate::FrameId(1));
+        nav.by_dts
+            .push(FrameKind::VideoKey, 380_000_000, crate::FrameId(2));
+        nav.by_dts
+            .push(FrameKind::Audio, 380_020_000, crate::FrameId(3));
+        nav.by_dts
+            .push(FrameKind::VideoDelta, 385_000_000, crate::FrameId(4));
+        let records = crate::Records::<()>::default();
+        let summary = nav.summary(crate::InputFormat::UNKNOWN, 0, &records, None, false);
+        assert_eq!(summary.duration_ms, 5_000);
     }
 }

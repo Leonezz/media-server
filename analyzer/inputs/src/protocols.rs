@@ -81,3 +81,11 @@ pub const RIST: LiveProtocol = LiveProtocol {
     strip_transport: true,
     request_keyframe: false,
 };
+pub const WHEP: LiveProtocol = LiveProtocol {
+    id: Key::literal("whep"),
+    name: "WHEP",
+    schemes: &["http", "https"],
+    format: InputFormat::UNKNOWN,
+    strip_transport: false,
+    request_keyframe: true,
+};

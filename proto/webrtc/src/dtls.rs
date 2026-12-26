@@ -50,6 +50,7 @@ pub struct DtlsSession {
     closed: bool,
     next_timeout: Option<Instant>,
     peer_fingerprint: Option<String>,
+    peer_cert_len: Option<usize>,
     poll_buf: Vec<u8>,
 }
 
@@ -72,6 +73,7 @@ impl DtlsSession {
             closed: false,
             next_timeout: None,
             peer_fingerprint: None,
+            peer_cert_len: None,
             poll_buf: vec![0u8; 4096],
         })
     }
@@ -96,6 +98,7 @@ impl DtlsSession {
             closed: false,
             next_timeout: Some(now),
             peer_fingerprint: None,
+            peer_cert_len: None,
             poll_buf: vec![0u8; 4096],
         })
     }
@@ -127,6 +130,11 @@ impl DtlsSession {
     #[inline]
     pub fn peer_fingerprint(&self) -> Option<&str> {
         self.peer_fingerprint.as_deref()
+    }
+
+    #[inline]
+    pub fn peer_cert_len(&self) -> Option<usize> {
+        self.peer_cert_len
     }
 
     /// Feed an incoming DTLS datagram at `now` and drain all pending outputs.
@@ -193,6 +201,7 @@ impl DtlsSession {
                 Output::PeerCert(der) => {
                     let fp = format_sha256_fingerprint(der);
                     self.peer_fingerprint = Some(fp.clone());
+                    self.peer_cert_len = Some(der.len());
                     result.peer_fingerprint = Some(fp);
                 }
                 Output::KeyingMaterial(km, profile) => {

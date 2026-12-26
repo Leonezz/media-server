@@ -27,6 +27,9 @@ pub(super) struct CaptureArgs {
     /// Pin a MoQ leaf certificate (64 hex digits). Repeat for rotation. Defaults to system roots.
     #[arg(long = "cert-sha256", value_name = "HEX")]
     cert_sha256: Vec<String>,
+    /// ICE STUN/TURN server URI for WHEP capture (repeatable).
+    #[arg(long = "ice-server", value_name = "URI")]
+    ice_servers: Vec<String>,
     /// Omit connection records while keeping media and manifest records.
     #[arg(long)]
     pub strip_transport: bool,
@@ -44,6 +47,7 @@ impl CaptureArgs {
         self.protocol.is_some()
             || self.strip_transport
             || !self.cert_sha256.is_empty()
+            || !self.ice_servers.is_empty()
             || self.max_bytes.is_some()
             || self.max_records.is_some()
     }
@@ -60,6 +64,7 @@ impl CaptureArgs {
             protocol: self.protocol,
             strip_transport: self.strip_transport,
             moq_cert_sha256: self.cert_sha256,
+            ice_servers: self.ice_servers,
             limits,
         }
     }

@@ -622,3 +622,18 @@ fn enhanced_ac3_blocks_supply_the_primary_clock_and_isolate_a_bad_crc() {
         }
     }
 }
+
+#[test]
+fn multitrack_presentation_duration_spans_all_tracks() {
+    // Track 1 (video) spans 100..=2100ms while Track 2 (audio) ends earlier at 500ms.
+    // Global duration must span the full PTS extent across all tracks, not TrackId endpoints.
+    let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0";
+    let video = entry(1, 1, b"V_MPEG4/ISO/AVC", &element(&[0x63, 0xa2], &avcc(2)));
+    let audio = entry(2, 2, b"A_OPUS", &element(&[0x63, 0xa2], head));
+    let metadata = tracks(&[video, audio].concat());
+    let key = block(b"\x81\0\0\x80\0\x04\x65\xb8\x4a\x80");
+    let aud = block(b"\x82\x01\x90\x80\xf8\xff\xfe");
+    let end = block(b"\x81\x07\xd0\x80\0\x04\x65\xb8\x4a\x80");
+    let s = open_mkv(&[&metadata, CLUSTER, b"\xe7\x81\x64", &key, &aud, &end]);
+    assert_eq!(s.summary.duration_ms, 2000);
+}

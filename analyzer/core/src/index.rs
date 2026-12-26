@@ -379,10 +379,14 @@ impl Navigation {
     ) -> SessionSummary {
         let duration_ms = duration_ms.unwrap_or_else(|| {
             if presentation_only {
-                self.by_pts
-                    .get_min()
-                    .zip(self.by_pts.get_max())
-                    .map_or(0, |(first, last)| last.1.saturating_sub(first.1))
+                let mut bounds: Option<(i64, i64)> = None;
+                for &(_, pts, _) in &self.by_pts {
+                    bounds = Some(match bounds {
+                        Some((min, max)) => (min.min(pts), max.max(pts)),
+                        None => (pts, pts),
+                    });
+                }
+                bounds.map_or(0, |(first, last)| last.saturating_sub(first))
             } else {
                 self.by_dts.span() / 1000
             }

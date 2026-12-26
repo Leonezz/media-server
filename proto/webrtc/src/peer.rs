@@ -191,8 +191,10 @@ pub enum TransportEvent<'a> {
     },
     DtlsReceived,
     Established {
+        protocol_version: &'static str,
         profile: SrtpProfile,
         peer_fingerprint: &'a str,
+        peer_cert_len: Option<usize>,
         keying_material: &'a [u8],
     },
     Closed(CloseReason),
@@ -616,8 +618,10 @@ impl TransportEngine {
                 self.dtls.is_server(),
             )?);
             observe(TransportEvent::Established {
+                protocol_version: "DTLS 1.2",
                 profile,
                 peer_fingerprint,
+                peer_cert_len: self.dtls.peer_cert_len(),
                 keying_material: &material,
             });
         }

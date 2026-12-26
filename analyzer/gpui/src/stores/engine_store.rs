@@ -114,6 +114,12 @@ fn start_failure(error: &LiveCaptureError) -> Notice {
         LiveCaptureError::InvalidCertificatePin { .. } => {
             Notice::new(|locale| t!("capture_pin_invalid", locale = locale))
         }
+        LiveCaptureError::IceServersUnsupported => {
+            Notice::new(|locale| t!("capture_ice_unsupported", locale = locale))
+        }
+        LiveCaptureError::InvalidIceServer(_) => {
+            Notice::new(|locale| t!("capture_ice_invalid", locale = locale))
+        }
         LiveCaptureError::ControlFull(_) => {
             Notice::new(|locale| t!("capture_queue_full", locale = locale))
         }

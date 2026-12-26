@@ -133,6 +133,7 @@ impl SessionBuilder {
         let before_frames = self.issues.len();
         let config = DoctorConfig::default();
         let context = crate::doctor::DoctorContext {
+            origin: self.origin,
             format: self.format,
             source,
             index,
