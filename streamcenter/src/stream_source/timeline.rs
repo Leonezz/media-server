@@ -26,6 +26,7 @@ pub(super) struct Timeline {
 pub(super) struct FrameUpdate {
     pub(super) primary: bool,
     pub(super) best: Option<String>,
+    pub(super) tracks_changed: bool,
 }
 
 /// Whether a viewer watching from the previous keyframe can still decode this
@@ -110,6 +111,15 @@ impl Timeline {
         }
     }
 
+    pub(super) fn primary_tracks(&self) -> media_events::PrimaryTracks {
+        media_events::PrimaryTracks {
+            audio: self.snapshot.audio,
+            video: self.snapshot.video,
+            audio_sample: self.applied.audio_sample,
+            video_key: self.applied.video_key,
+        }
+    }
+
     pub(super) fn record(
         &mut self,
         frame: &MediaFrame,
@@ -131,6 +141,7 @@ impl Timeline {
         let primary = rid == best.as_deref();
         let before = self.applied;
         let changed = cache_update == CacheUpdate::NewConfig;
+        let mut layer_changed = false;
         match frame {
             MediaFrame::AudioConfig { config, .. } => {
                 self.snapshot.audio.observe(config.as_ref().into(), changed);
@@ -143,13 +154,13 @@ impl Timeline {
                 self.applied.audio_sample = self.snapshot.audio.revision();
             }
             MediaFrame::VideoConfig { config, .. } => {
-                self.observe_video(rid, config.as_ref().into(), changed, primary);
+                layer_changed = self.observe_video(rid, config.as_ref().into(), changed, primary);
                 if primary && changed {
                     self.applied.video_key = None;
                 }
             }
             MediaFrame::Video { frame_info, .. } => {
-                self.observe_video(rid, frame_info.codec_id, false, primary);
+                layer_changed = self.observe_video(rid, frame_info.codec_id, false, primary);
                 if primary && frame.is_video_key_frame() {
                     self.applied.video_key = self.snapshot.video.revision();
                 }
@@ -164,7 +175,13 @@ impl Timeline {
             }
             self.tracks.send_replace(self.applied);
         }
-        Ok(FrameUpdate { primary, best })
+        // Reconfiguring an unready track or changing a non-primary RID can
+        // leave the latest-value readiness watch unchanged.
+        Ok(FrameUpdate {
+            primary,
+            best,
+            tracks_changed: changed || layer_changed || self.applied != before,
+        })
     }
 
     fn observe_video(
@@ -173,17 +190,15 @@ impl Timeline {
         codec: VideoCodecCommon,
         changed: bool,
         primary: bool,
-    ) {
-        if let Some(rid) = rid {
-            self.snapshot
-                .layers
-                .entry(rid.to_owned())
-                .or_default()
-                .observe(codec, changed);
-        }
+    ) -> bool {
         if primary {
             self.snapshot.video.observe(codec, changed);
         }
+        let Some(rid) = rid else { return false };
+        let layer = self.snapshot.layers.entry(rid.to_owned()).or_default();
+        let before = *layer;
+        layer.observe(codec, changed);
+        before != *layer
     }
 
     pub(super) fn synthesize_metadata(&mut self) -> Option<&StreamMetadata> {

@@ -93,6 +93,20 @@ while let Some(frame) = subscription.recv().await? {
 - 保留每个源的 FIFO 和拥塞时的清理保障。已受理的退订不能被后续 Describe 越过，普通请求过载不能挤掉最后的清理容量。
 - 源正常结束后，接收端可按交付策略读完保留的数据再得到 EOF。`recv()` 返回 `Result<Option<MediaFrame>, StreamCenterError>`。异常终止只报告一次错误，随后结束。旧订阅不会自动跟随同名新发布。
 
+### 4.3 进程内事件
+
+[共享身份](../../stream-types/src/identity.rs) 只描述资源，关闭权仍由唯一资源所有者持有。宿主以 `StreamCenter::with_media_events` 注入 [Reporter](../../media-event-dispatch/src/reporter.rs)，默认关闭。投递和缺口处理见 [Topic 06](06-observability.md#业务事件的交付边界)。
+
+| 事件 | 唯一提交点 | 消费语义 |
+| --- | --- | --- |
+| `Published` | 中心登记代次和源任务后、唤醒等待者及答复前 | 只表示发布成立。宣告编码与可播放状态分别表达 |
+| `Closing` | 中心第一次关闭该代次的准入 | 已接受的帧与订阅操作仍可能提交，后续轨道更新不能重新开放准入 |
+| `Unpublished` | 中心回收源任务并核对任务 ID、发布代次，移除目录项后 | 正常 EOF 或异常退出可以没有 `Closing`。一并使该代次剩余订阅和轨道失效，不为每个子资源合成退订 |
+| `TracksChanged` | 时间线成功应用帧，轨道状态、配置代次或主轨可用性改变 | 包含主轨及各 RID 的当前状态。普通帧、重复配置、被拒绝的帧不触发 |
+| `Subscribed` / `Unsubscribed` | 源实际插入或移除订阅后 | 计数为变更后的本地订阅数。共享打包、Relay 转推与普通播放分别识别 |
+
+同名重推、迟到清理和跨模块绑定均核对完整发布键。Relay 携带类型化的协议和尝试 ID，自定义协议只投影为 `Other`。事件不携带地址、原始会话标签或凭据。
+
 ## 5. 协商条件与提交点
 
 ```rust

@@ -1,3 +1,5 @@
+use media_event_dispatch::Reporter;
+use media_events::PublicationEnd;
 use observability::ObservabilityHub;
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -51,6 +53,7 @@ pub struct StreamCenter {
     media: crate::delivery::MediaPools,
     reply_bytes: Arc<Semaphore>,
     obs_hub: ObservabilityHub,
+    events: Reporter,
     sources: JoinSet<StreamCenterResult<()>>,
     /// A panic or abort must be attributable even when the task returns nothing.
     source_keys: HashMap<Id, PublicationKey>,
@@ -104,10 +107,18 @@ impl StreamCenter {
             publications: Arc::new(Semaphore::new(limits.publications)),
             media: crate::delivery::MediaPools::new(1024 * 1024 * 1024),
             obs_hub,
+            events: Reporter::default(),
             sources: JoinSet::new(),
             source_keys: HashMap::new(),
         })
     }
+    /// Install the host's event routes before starting the registry.
+    #[must_use]
+    pub fn with_media_events(mut self, events: Reporter) -> Self {
+        self.events = events;
+        self
+    }
+
     pub fn handle(&self) -> StreamCenterHandle {
         StreamCenterHandle(self.event_sender.clone())
     }
@@ -150,7 +161,7 @@ impl StreamCenter {
             }
         }
         for stream in self.streams.values_mut() {
-            stream.stop(None);
+            stream.stop(None, &self.events, &self.source_keys[&stream.task_id]);
         }
         let mut outcome = Ok(());
         while !self.sources.is_empty() {
@@ -221,17 +232,27 @@ impl StreamCenter {
         if entry.get().publication_id != key.id || entry.get().task_id != id {
             return outcome;
         }
-        let handles = entry.remove();
-        let reason = if outcome.is_err() {
-            "source_failed"
-        } else if shutdown {
-            "shutdown"
-        } else if handles.closing {
-            "unpublished"
-        } else {
-            "source_ended"
+        let (stream_id, handles) = entry.remove_entry();
+        let key = PublicationKey {
+            stream_id,
+            id: key.id,
         };
-        handles.obs.close(reason);
+        let reason = if outcome.is_err() {
+            PublicationEnd::SourceFailed
+        } else if shutdown {
+            PublicationEnd::Shutdown
+        } else if handles.closing {
+            PublicationEnd::Unpublished
+        } else {
+            PublicationEnd::SourceEnded
+        };
+        self.events.unpublished(&key, reason);
+        handles.obs.close(match reason {
+            PublicationEnd::SourceFailed => "source_failed",
+            PublicationEnd::Shutdown => "shutdown",
+            PublicationEnd::Unpublished => "unpublished",
+            PublicationEnd::SourceEnded => "source_ended",
+        });
         handles.ticket.lifetime.finish(outcome.is_ok());
         outcome
     }
@@ -250,7 +271,7 @@ impl StreamCenter {
                     return;
                 };
                 match cleanup {
-                    Cleanup::Stop(_, writer) => stream.stop(Some(writer)),
+                    Cleanup::Stop(key, writer) => stream.stop(Some(writer), &self.events, &key),
                     Cleanup::Unsubscribe(_, id) => stream.cleanup(SourceCommand::Unsubscribe {
                         id,
                         _ticket: ticket,
@@ -406,6 +427,7 @@ impl StreamCenter {
             &request.endpoint,
         );
         source_obs.publication_trace = trace;
+        let publisher = (&request.protocol).into();
         let mut source = StreamSource::new(
             request,
             frame_receiver,
@@ -413,12 +435,13 @@ impl StreamCenter {
             signal_receiver,
             publisher_control_sender,
             source_obs,
+            self.events.clone(),
             self.media.clone(),
             self.reply_bytes.clone(),
         );
-        let key = source.key();
+        let key = source.key().clone();
         let tracks = source.observe_tracks();
-        obs.on_published(key.id);
+        let primary = source.primary_tracks();
         let abort = self.sources.spawn(async move { source.run().await });
         let task_id = abort.id();
         let ticket = Arc::new(CleanupTicket::new(quota, None, abort));
@@ -436,6 +459,8 @@ impl StreamCenter {
                 obs,
             },
         );
+        self.events.published(&key, publisher, primary);
+        self.streams[&key.stream_id].obs.on_published(key.id);
         self.event_sender.published(&key.stream_id);
         let _ = result_sender.send(Ok(Publication {
             key,

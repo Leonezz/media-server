@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -62,7 +62,7 @@ impl StreamTopologySnapshot {
                 let backlog = cap.saturating_sub(h.data_sender.capacity());
                 SubscriberEndpointSnapshot {
                     subscribe_id: h.id.to_string(),
-                    protocol: play_protocol_label(&h.play_protocol).to_owned(),
+                    protocol: play_protocol_label(&h.play_protocol).into_owned(),
                     session_id: h.endpoint.session_id.clone(),
                     peer_addr: h.endpoint.peer_addr.map(|a| a.to_string()),
                     video_frames_sent: h.stat.video_frames_sent,
@@ -82,7 +82,7 @@ impl StreamTopologySnapshot {
 
         Self {
             publisher: PublisherEndpointSnapshot {
-                protocol: publish_protocol_label(pub_proto).to_owned(),
+                protocol: publish_protocol_label(pub_proto).into_owned(),
                 session_id: pub_ep.session_id.clone(),
                 peer_addr: pub_ep.peer_addr.map(|a| a.to_string()),
             },
@@ -91,8 +91,8 @@ impl StreamTopologySnapshot {
     }
 }
 
-pub fn publish_protocol_label(p: &PublishProtocol) -> &str {
-    match p {
+pub fn publish_protocol_label(p: &PublishProtocol) -> Cow<'_, str> {
+    Cow::Borrowed(match p {
         PublishProtocol::RTMP => "rtmp",
         PublishProtocol::RTSP => "rtsp",
         PublishProtocol::WebRTC => "webrtc",
@@ -101,12 +101,15 @@ pub fn publish_protocol_label(p: &PublishProtocol) -> &str {
         PublishProtocol::SRT => "srt",
         PublishProtocol::RIST => "rist",
         PublishProtocol::Gb28181 => "gb28181",
+        PublishProtocol::Relay(session) => {
+            return Cow::Owned(format!("relay-{}", session.protocol.as_str()));
+        }
         PublishProtocol::Custom(s) => s.as_str(),
-    }
+    })
 }
 
-pub fn play_protocol_label(p: &PlayProtocol) -> &str {
-    match p {
+pub fn play_protocol_label(p: &PlayProtocol) -> Cow<'_, str> {
+    Cow::Borrowed(match p {
         PlayProtocol::RTMP => "rtmp",
         PlayProtocol::HTTPFLV => "httpflv",
         PlayProtocol::HTTPFMP4 => "httpfmp4",
@@ -116,8 +119,11 @@ pub fn play_protocol_label(p: &PlayProtocol) -> &str {
         PlayProtocol::MoQ => "moq",
         PlayProtocol::SRT => "srt",
         PlayProtocol::RIST => "rist",
+        PlayProtocol::Relay(session) => {
+            return Cow::Owned(format!("relay-{}", session.protocol.as_str()));
+        }
         PlayProtocol::Custom(s) => s.as_str(),
-    }
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

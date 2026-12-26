@@ -40,7 +40,10 @@ impl Push {
         follow: bool,
     ) -> Result<SessionReport, RelayError> {
         let mut request = SubscribeRequest::current(
-            PlayProtocol::Custom(format!("relay-{}", self.protocol().as_str())),
+            PlayProtocol::Relay(media_events::relay::Session {
+                id: attempt.id,
+                protocol: self.protocol(),
+            }),
             self.local.clone(),
             self.playback.clone(),
         );

@@ -770,6 +770,38 @@ async fn publication_cancellation_before_delivery_and_after_reply_releases_the_n
 }
 
 #[tokio::test]
+async fn shutdown_reports_one_terminal_event_even_with_an_overflowing_consumer() {
+    use media_event_dispatch::Dispatch;
+    use media_events::{EventKind, MediaEvent};
+    let mut events = Dispatch::new();
+    let (slow, _blocked) = mpsc::channel(1);
+    let (fast, mut inbox) = mpsc::channel(4);
+    let loss = events.register([EventKind::Publication], slow);
+    let healthy = events.register([EventKind::Publication], fast);
+    let mut center = StreamCenter::new().with_media_events(events.into_reporter());
+    let publication = local_publish(&mut center, &source_id("draining"));
+    let key = publication.key().clone();
+    center.shutdown().await.unwrap();
+    assert!(
+        matches!(&*inbox.try_recv().unwrap(), MediaEvent::Published { key: k, .. } if *k == key)
+    );
+    assert_eq!(
+        *inbox.try_recv().unwrap(),
+        MediaEvent::Closing { key: key.clone() }
+    );
+    assert_eq!(
+        *inbox.try_recv().unwrap(),
+        MediaEvent::Unpublished {
+            key,
+            reason: PublicationEnd::Shutdown
+        }
+    );
+    assert!(inbox.is_empty());
+    assert_eq!(loss.pending(), 2);
+    assert_eq!(healthy.pending(), 0);
+}
+
+#[tokio::test]
 async fn registry_drop_does_not_confirm_publication_release() {
     let mut center = StreamCenter::new();
     let publisher = local_publish(&mut center, &source_id("disconnected"));
@@ -783,8 +815,14 @@ async fn registry_drop_does_not_confirm_publication_release() {
 #[tokio::test]
 async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name() {
     let id = source_id("aborted");
-    let mut center = StreamCenter::new();
+    let mut dispatch = media_event_dispatch::Dispatch::new();
+    let (tx, mut events) = mpsc::channel(8);
+    let loss = dispatch.register([media_events::EventKind::Publication], tx);
+    let mut center = StreamCenter::new().with_media_events(dispatch.into_reporter());
     let publisher = local_publish(&mut center, &id);
+    assert!(
+        matches!(&*events.try_recv().unwrap(), media_events::MediaEvent::Published { key, .. } if key == publisher.key())
+    );
     let rx = local_subscribe(&mut center, &id);
     let mut sub = rx.await.unwrap().unwrap();
     let mut polling = local_subscribe(&mut center, &id).await.unwrap().unwrap();
@@ -793,6 +831,15 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
     assert!(joined.is_err());
     let err = center.finish_source(joined, false).unwrap_err();
     assert!(matches!(err, StreamCenterError::SourceTask(_)));
+    assert_eq!(
+        *events.try_recv().unwrap(),
+        media_events::MediaEvent::Unpublished {
+            key: publisher.key().clone(),
+            reason: PublicationEnd::SourceFailed,
+        }
+    );
+    assert!(events.is_empty());
+    assert_eq!(loss.pending(), 0);
     assert_eq!(err.reason().code(), "task.cancelled");
     assert!(
         yams_diagnostics::find_source::<JoinError>(&err)
@@ -1421,7 +1468,8 @@ async fn a_late_cleanup_command_holds_the_last_quota_until_close_is_confirmed() 
     let late_stop = center.event_receiver.try_recv().unwrap();
 
     // The source retires before either queued cleanup reaches it.
-    center.streams.get_mut(&id).unwrap().stop(None);
+    let source = center.streams.get_mut(&id).unwrap();
+    source.stop(None, &center.events, &center.source_keys[&source.task_id]);
     let joined = center.sources.join_next_with_id().await.unwrap();
     center.finish_source(joined, false).unwrap();
     assert_eq!(center.publications.available_permits(), 0);

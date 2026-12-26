@@ -150,6 +150,7 @@ mod tests {
             mpsc::channel(1).1,
             control,
             obs,
+            media_event_dispatch::Reporter::default(),
             crate::delivery::MediaPools::new(1024),
             Arc::new(Semaphore::new(1024)),
         );
