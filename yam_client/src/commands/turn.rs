@@ -14,7 +14,7 @@ use tokio::{
     time::timeout,
 };
 use turn_client::{
-    engine::{TurnClientConfig, TurnControlTransport},
+    config::{TurnClientConfig, TurnControlTransport},
     errors::TurnClientError,
     session::TurnClientSession,
 };
@@ -258,15 +258,11 @@ pub async fn execute_with_tls(args: TurnArgs, tls: ClientTlsConfig) -> ClientRes
     let timeout_ms = u64::try_from(args.timeout.as_millis()).unwrap_or(u64::MAX);
     let mut cfg = TurnClientConfig::new(server_addr, args.username, args.password);
     cfg.control_transport = control_transport;
-    cfg.reliable_transport = matches!(
-        control_transport,
-        TurnControlTransport::Tcp | TurnControlTransport::Tls
-    );
     cfg.server_name = server_name;
     cfg.tls = tls;
 
     if args.peer_transport == TurnPeerTransport::Tcp {
-        cfg.requested_transport = TCP::PROTOCOL;
+        cfg.parameters.requested_transport = TCP::PROTOCOL;
         let (echo_peer, listener) = if let Some(peer) = args.peer {
             (peer, None)
         } else {

@@ -61,9 +61,9 @@ flowchart TD
 
 ### 2.1 先划清协议逻辑和观察逻辑
 
-[RtcpContext](../../servers/rtp/src/rtcp_context.rs) 和 [RtpParticipant](../../servers/rtp/src/participant.rs) 用 Observer 方法参与成员管理与收发统计。RTCP 报告依赖的状态直接由协议方法更新，明确本地收发方向与对端视角。用固定 RTP 序列验证生成的报告，不用可选观测是否安装决定协议行为。
+[RtcpContext](../../proto/rtp/src/rtcp_context.rs) 和 [RtpParticipant](../../proto/rtp/src/participant.rs) 用 Observer 方法参与成员管理与收发统计。RTCP 报告依赖的状态直接由协议方法更新，明确本地收发方向与对端视角。用固定 RTP 序列验证生成的报告，不用可选观测是否安装决定协议行为。
 
-外部观察只接收已完成的结果。当前工作区未找到 `with_observer` 的实际注册调用。迁移时检查 [SimpleStatistics](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/rtp/src/simple_statistics.rs) 的有效统计能否归入领域 Probe，随后删除无消费者的动态列表和空钩子。将来有多个独立观察者时，按具体领域引入小接口，避免一个跨协议的巨型 trait。
+外部观察只接收已完成的结果。当前工作区未找到 `with_observer` 的实际注册调用。迁移时检查 [SimpleStatistics](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/proto/rtp/src/simple_statistics.rs) 的有效统计能否归入领域 Probe，随后删除无消费者的动态列表和空钩子。将来有多个独立观察者时，按具体领域引入小接口，避免一个跨协议的巨型 trait。
 
 [RTSP pre_response](../../servers/rtsp/src/obs/probes.rs) 按方法和响应状态推断会话状态，还可返回另一份响应。改为 Engine 提交后报告状态变化，最终响应生成后报告状态码。重复 SETUP、失败回滚、TEARDOWN 和轨道删除均读取真实状态。WebRTC 同样只报告引擎确认的 consent 时间，不能因又收到一个 ICE 报文就更新它。
 
@@ -198,7 +198,7 @@ probe.sample_if_due(now, || build_track_snapshot(&engine));
 
 遵循 [OpenTelemetry Trace API](https://opentelemetry.io/docs/specs/otel/trace/api/)。删除按名称生成追踪 ID、虚构时长和手写 OTLP 模型。运行时拥有[批处理与关闭](https://docs.rs/opentelemetry_sdk/latest/opentelemetry_sdk/trace/struct.BatchSpanProcessor.html)，配置队列、批次、导出期限和有限排空，记录超时、拒绝和丢弃。阻塞式关闭移出异步执行线程。
 
-[WireTap](../../clients/utils/src/tap.rs) 保留泛型和 `T::ENABLED`。普通会话使用 NoopTap，原始报文采集需显式选择，密钥导出另行授权。事件保留精确字节及帧关联，禁止流入公共事件或 OTLP。MemoryTap 限于测试。迁移 FuturesChannelTap 的使用者到有条数与字节上限的实现，再删除无界入口。完整采集遵循 [CaptureWriter](../../analyzer/live/src/capture.rs) 的前缀语义，到达限制时停止、保留已采前缀、报告截断。不能静默缺包后仍报告完整成功。
+[WireTap](../../transport/net/src/tap.rs) 保留泛型和 `T::ENABLED`。普通会话使用 NoopTap，原始报文采集需显式选择，密钥导出另行授权。事件保留精确字节及帧关联，禁止流入公共事件或 OTLP。MemoryTap 限于测试。迁移 FuturesChannelTap 的使用者到有条数与字节上限的实现，再删除无界入口。完整采集遵循 [CaptureWriter](../../analyzer/live/src/capture.rs) 的前缀语义，到达限制时停止、保留已采前缀、报告截断。不能静默缺包后仍报告完整成功。
 
 ## 7. 模块归属与实施顺序
 

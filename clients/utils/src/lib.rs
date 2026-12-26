@@ -1,12 +1,10 @@
 pub mod auth;
-pub mod dial;
 #[cfg(feature = "dtls")]
-pub mod dtls;
+pub use yams_net::dtls;
 pub mod errors;
 pub mod http;
 #[cfg(feature = "media-sink")]
 pub mod sink;
-pub mod tap;
-pub mod tls;
+pub use yams_net::{dial, tap, tls};
 #[cfg(feature = "ws-client")]
 pub mod ws;

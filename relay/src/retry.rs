@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use client_utils::{
     dial::DialStage,
-    errors::{ClientUtilsError, interrupted_transport},
+    errors::{ClientUtilsError, NetworkError, interrupted_transport},
 };
 use httpflv_client::errors::HttpFlvClientError;
 use media_core::delivery::DeliveryError;
@@ -53,19 +53,27 @@ fn retry_resolve(error: &(dyn std::error::Error + 'static)) -> bool {
             .is_some_and(|e| e.kind() == std::io::ErrorKind::Other)
 }
 
-fn transport(error: &ClientUtilsError) -> bool {
+fn network(error: &NetworkError) -> bool {
     match error {
-        ClientUtilsError::Dial {
+        NetworkError::Dial {
             stage: DialStage::Resolve,
             source,
         } => retry_resolve(source.as_ref()),
-        ClientUtilsError::Dial { source, .. } => transport(source),
+        NetworkError::Dial { source, .. } => network(source),
+        NetworkError::TlsHandshake(error) => interrupted_transport(error),
+        NetworkError::Io(error) => interrupted_transport(error),
+        NetworkError::DialTimeout(_) => true,
+        _ => false,
+    }
+}
+
+fn transport(error: &ClientUtilsError) -> bool {
+    match error {
+        ClientUtilsError::Network(error) => network(error),
         ClientUtilsError::HttpStatus { status, .. } => retry_status(*status),
-        ClientUtilsError::TlsHandshake(error) => interrupted_transport(error),
         ClientUtilsError::HttpProtocol(error) => error.is_transport_interruption(),
         ClientUtilsError::Io(error) => interrupted_transport(error),
-        ClientUtilsError::DialTimeout(_)
-        | ClientUtilsError::DeliveryTimeout
+        ClientUtilsError::DeliveryTimeout
         | ClientUtilsError::Delivery(DeliveryError::Overloaded | DeliveryError::RecoveryTimeout) => {
             true
         }
@@ -223,9 +231,9 @@ mod tests {
             (ErrorKind::PermissionDenied, false),
         ] {
             let tls = Err::<(), _>(Error::from(kind))
-                .at(ClientUtilsError::TlsHandshake)
+                .at(NetworkError::TlsHandshake)
                 .unwrap_err();
-            assert_eq!(transport(&tls), retry);
+            assert_eq!(transport(&ClientUtilsError::Network(tls)), retry);
             let source = Err::<(), _>(Error::from(kind))
                 .at(RtspClientError::Datagram)
                 .unwrap_err();
@@ -287,9 +295,11 @@ mod tests {
             );
             assert_eq!(transport(&ClientUtilsError::Io(kind.into())), retry);
         }
-        let dns = |kind: ErrorKind| ClientUtilsError::Dial {
-            stage: DialStage::Resolve,
-            source: Box::new(ClientUtilsError::Io(kind.into())),
+        let dns = |kind: ErrorKind| {
+            ClientUtilsError::Network(NetworkError::Dial {
+                stage: DialStage::Resolve,
+                source: Box::new(NetworkError::Io(kind.into())),
+            })
         };
         assert!(transport(&dns(ErrorKind::Other)));
         assert!(!transport(&dns(ErrorKind::PermissionDenied)));

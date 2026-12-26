@@ -699,7 +699,9 @@ async fn short_input_eof_does_not_replace_protocol_setup_with_write_idle_timeout
             | ("rtsp", ClientError::Rtsp(RtspClientError::ClientUtils(cause))) => {
                 assert!(matches!(
                     cause,
-                    ClientUtilsError::DialTimeout(DialStage::Protocol)
+                    ClientUtilsError::Network(client_utils::errors::NetworkError::DialTimeout(
+                        DialStage::Protocol
+                    ))
                 ));
             }
             ("http", ClientError::WebRtc(_)) => assert!(

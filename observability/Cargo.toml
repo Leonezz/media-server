@@ -16,6 +16,7 @@ default = ["enabled", "prometheus", "otlp-config"]
 # compile down to zero-sized no-ops so business crates need zero #[cfg] attributes.
 enabled = [
     "dep:arc-swap",
+    "rate-meter/window",
     "dep:uuid",
     "dep:metrics",
     "dep:tokio",
@@ -32,7 +33,7 @@ prometheus = ["enabled", "dep:metrics-exporter-prometheus"]
 histograms = ["enabled", "dep:hdrhistogram"]
 
 # Optional JSON Schema reflection for Snapshot types
-json-schema = ["enabled", "dep:schemars"]
+json-schema = ["enabled", "dep:schemars", "rate-meter/json-schema"]
 
 # Optional lightweight process CPU% (user / system) & resident memory sampling
 cpu-stats = ["enabled", "dep:libc"]
@@ -60,6 +61,7 @@ otlp = [
 ]
 
 [dependencies]
+rate-meter = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 thiserror = { workspace = true }
 tracing = { workspace = true, optional = true }

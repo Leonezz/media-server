@@ -28,7 +28,7 @@ pub enum StunClientError {
     #[error("unexpected STUN response message class")]
     UnexpectedResponse,
     #[error("STUN TLS error")]
-    Tls(#[from] client_utils::errors::ClientUtilsError),
+    Tls(#[from] client_utils::errors::NetworkError),
     #[error("STUN connection closed before the response")]
     Closed,
 }

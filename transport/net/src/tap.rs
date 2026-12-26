@@ -12,10 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::{Bytes, BytesMut};
 use futures::channel::mpsc as futures_mpsc;
 use smallvec::SmallVec;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_util::bytes::{Bytes, BytesMut};
 
 /// Wire direction relative to the local client endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -285,7 +285,7 @@ pub struct TapBoxPosition {
 /// A container frame's original location. The initialization unit scopes
 /// track IDs across independent representations and repeated initializations.
 /// Data spans are relative to the last unit in FrameLineage::units.
-#[cfg(feature = "media-sink")]
+#[cfg(feature = "media-lineage")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TapSampleSource {
     pub init: TapUnitId,
@@ -315,7 +315,7 @@ pub enum TapQosEvent {
     },
     FrameLineage {
         frame_seq: u64,
-        #[cfg(feature = "media-sink")]
+        #[cfg(feature = "media-lineage")]
         source: Option<TapSampleSource>,
         units: SmallVec<[TapUnitId; 4]>,
         missing_fragments: u16,
@@ -658,7 +658,7 @@ fn bounded_capture_preserves_prefix_and_gates_key_material() {
     assert!(rx.truncated());
 }
 
-pub(crate) const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;
+pub const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;
 
 /// Incremental `\r\n\r\n` HTTP raw header sniffer used by `TapHttpHeadIo` to capture exact wire
 /// header casing and formatting before `hyper` normalizes header names to lowercase.

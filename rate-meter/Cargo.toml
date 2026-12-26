@@ -1,0 +1,16 @@
+[package]
+name = "rate-meter"
+description = "Process-relative monotonic time and runtime-independent sliding rate meters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+window = ["dep:arc-swap"]
+json-schema = ["dep:schemars"]
+
+[dependencies]
+arc-swap = { workspace = true, optional = true }
+schemars = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"] }

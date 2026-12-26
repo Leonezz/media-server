@@ -41,8 +41,8 @@ use crate::{
     },
     obs::WebRtcSessionObs,
     session::{SessionCommand, SessionNotify, StreamHandle, WebRtcSession},
-    transport::BoundUdpSockets,
 };
+use webrtc_transport::BoundUdpSockets;
 
 const MAX_PENDING_OPENS: usize = 64;
 const SESSION_QUEUE_CAPACITY: usize = 512;

@@ -13,7 +13,7 @@ use yams_diagnostics::{
     Diagnostic, FailureCount, ResultExt, frame, log_failure, reason, with_context,
 };
 
-use crate::{
+use webrtc_proto::{
     ice::ResolvedIceServer,
     types::{IceMode, IceServerConfig},
 };
@@ -151,7 +151,7 @@ async fn resolve_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
+    use webrtc_proto::{
         ice::{IceAgent, IceAgentConfig},
         transport::TransportId,
     };
@@ -271,6 +271,11 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
+        // Other resolver tests can initialize this callsite concurrently on a
+        // thread without a subscriber. Keep two dispatches alive so tracing
+        // computes interest across dispatches instead of caching that thread's
+        // disabled default for the whole binary.
+        let _other_dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
         let _guard = tracing::subscriber::set_default(subscriber);
         let servers = [
             IceServerConfig::turn("turn:PRIVATE_NAME", "PRIVATE_USER", "PRIVATE_KEY"),

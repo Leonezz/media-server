@@ -12,7 +12,7 @@ use observability::{
 
 use yams_diagnostics::{Diagnostic, DiagnosticReport};
 
-use crate::engine::{TurnClientEngine, TurnClientEvent, TurnClientState};
+use turn_proto::engine::{TurnClientEngine, TurnClientEvent, TurnClientState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnChannelBindingSnapshot {

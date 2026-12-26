@@ -3,7 +3,7 @@ use std::io;
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
-use crate::dial::DialStage;
+pub use yams_net::errors::NetworkError;
 
 /// Keep the public protocol classification identical across HTTP backends.
 /// Only a reviewed local explanation can be used for a direct violation.
@@ -148,19 +148,8 @@ pub enum ClientUtilsError {
     InvalidUrl(String),
     #[error("url parse error: {0}")]
     UrlParse(#[from] url::ParseError),
-    #[context]
-    #[error("invalid TLS server name")]
-    ServerName,
-    #[context]
-    #[error("TLS initialization failed")]
-    TlsInit,
-    #[error(
-        "system TLS root certificate store is empty (load_errors={load_errors}, rejected={rejected})"
-    )]
-    EmptySystemRootStore { load_errors: usize, rejected: usize },
-    #[context]
-    #[error("TLS handshake failed")]
-    TlsHandshake,
+    #[error("network transport failed: {0}")]
+    Network(#[from] NetworkError),
     #[error("http protocol error: {0}")]
     HttpProtocol(#[from] HttpProtocolError),
     #[error("unexpected http status {status}: {reason}")]
@@ -187,39 +176,14 @@ pub enum ClientUtilsError {
     SinkClosed,
     #[error("timeout must be positive and within representable clock range")]
     InvalidTimeout,
-    #[error("dial timed out during {0:?}")]
-    DialTimeout(crate::dial::DialStage),
-    #[error("dial failed during {stage:?}: {source}")]
-    Dial {
-        stage: crate::dial::DialStage,
-        #[source]
-        source: Box<Self>,
-    },
 }
 
 impl ClientUtilsError {
     pub fn reason(&self) -> Reason {
-        let stage = |value: &DialStage| match value {
-            DialStage::Resolve => "resolve",
-            DialStage::Connect => "connect",
-            DialStage::Configure => "configure",
-            DialStage::Tls => "tls",
-            DialStage::Protocol => "protocol",
-        };
         match self {
             Self::Io(error) => error.diagnostic_or("client.io"),
             Self::InvalidUrl(_) | Self::UrlParse(_) => reason!("client.invalid_url"),
-            Self::TlsInit(_) | Self::TlsHandshake(_) | Self::ServerName(_) => {
-                reason!("client.tls")
-            }
-            Self::EmptySystemRootStore {
-                load_errors,
-                rejected,
-            } => reason!(
-                "client.system_roots_empty",
-                load_errors = *load_errors,
-                rejected = *rejected
-            ),
+            Self::Network(error) => error.reason(),
             Self::HttpProtocol(err) => match err {
                 HttpProtocolError::AmbiguousLocation => reason!("http.ambiguous_location"),
                 HttpProtocolError::BodyLimit { limit } => {
@@ -271,8 +235,6 @@ impl ClientUtilsError {
             Self::DeliveryTimeout => reason!("client.delivery_timeout"),
             Self::SinkClosed => reason!("client.sink_closed"),
             Self::InvalidTimeout => reason!("client.invalid_timeout"),
-            Self::DialTimeout(at) => reason!("client.dial_timeout", stage = stage(at)),
-            Self::Dial { stage: at, .. } => reason!("client.dial", stage = stage(at)),
         }
     }
 }

@@ -59,8 +59,7 @@ async fn relay_only_excludes_stun_from_config_and_discovery() {
         ..Default::default()
     });
     let now = Instant::now();
-    let sockets =
-        webrtc_proto::transport::bind_dual_stack_udp("127.0.0.1".parse().unwrap(), 0).unwrap();
+    let sockets = webrtc_transport::bind_dual_stack_udp("127.0.0.1".parse().unwrap(), 0).unwrap();
     let mut ice = client.build_initial_ice_agent(
         now,
         webrtc_proto::ice::IceRole::Controlling,

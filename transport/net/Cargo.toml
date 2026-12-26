@@ -1,0 +1,34 @@
+[package]
+name = "yams-net"
+description = "Shared socket, TLS, DTLS and wire capture contracts for transport drivers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+test-support = []
+media-lineage = ["dep:media-core"]
+dtls = ["dep:dimpl", "dep:p256", "dep:rcgen"]
+
+[dependencies]
+media-core = { workspace = true, optional = true }
+bytes = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
+dimpl = { workspace = true, optional = true }
+futures = { workspace = true }
+p256 = { workspace = true, optional = true }
+rand = { workspace = true }
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+rustls-pki-types = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "rt", "macros"] }
+
+[dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }
+p256 = { workspace = true }
+rcgen = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
