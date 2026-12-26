@@ -23,7 +23,7 @@ stream-center = { workspace = true }
 stream-types = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 wire-codec = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }

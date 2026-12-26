@@ -204,6 +204,11 @@ impl Rfc4571Framer {
         }
     }
 
+    /// A TCP FIN ends a complete sequence only at a length-prefixed record boundary.
+    pub fn has_partial_frame(&self) -> bool {
+        !self.buf.is_empty()
+    }
+
     pub fn encode_bytes(payload: &[u8]) -> MpegPsAdapterResult<Bytes> {
         let len =
             u16::try_from(payload.len()).map_err(|_| MpegPsAdapterError::InvalidRfc4571Length {
@@ -670,6 +675,12 @@ mod tests {
             out.extend(framer.push(chunk).unwrap());
         }
         assert_eq!(out, vec![Bytes::from_static(payload)]);
+        assert!(!framer.has_partial_frame());
+        for end in 1..wire.len() {
+            let mut cut = Rfc4571Framer::new();
+            assert!(cut.push(&wire[..end]).unwrap().is_empty());
+            assert!(cut.has_partial_frame());
+        }
     }
 
     #[test]
