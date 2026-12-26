@@ -26,11 +26,11 @@ async function checkWebTransport(browser, base, moq) {
         const serverCertificateHashes = hashes.map(hex => ({
           algorithm: 'sha-256', value: Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16)),
         }));
-        const transport = new WebTransport(url, { serverCertificateHashes });
+        const transport = new WebTransport(url, { serverCertificateHashes, protocols: ['moqt-23'], requireUnreliable: true });
         void transport.closed.catch(() => {});
         try {
           return await Promise.race([
-            transport.ready.then(() => true, () => false),
+            transport.ready.then(() => transport.protocol === 'moqt-23', () => false),
             new Promise((_, reject) => setTimeout(() => reject(new Error('CONNECT timeout')), 10000)),
           ]);
         } finally {
