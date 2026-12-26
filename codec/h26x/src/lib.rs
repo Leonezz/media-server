@@ -2,6 +2,7 @@
 
 pub mod annexb;
 mod user_data;
+pub mod vui;
 
 use std::{borrow::Cow, ops::Range};
 

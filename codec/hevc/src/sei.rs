@@ -8,7 +8,7 @@ use wire_codec::{
 
 use crate::{
     slice::{HevcParameterSets, SliceSps, se, ue},
-    vui::{Delays, Hrd},
+    vui::{Delays, SeiHrd, Vui},
 };
 
 #[derive(WireSchema)]
@@ -244,8 +244,9 @@ struct PictureTiming {
 
 impl PictureTiming {
     fn from_sps(sps: &SliceSps) -> Option<Self> {
-        let frame_info = sps.vui.frame_field_info_present_flag;
-        let delays = sps.vui.hrd.map(|hrd| hrd.delays);
+        let vui = sps.vui.as_ref()?;
+        let frame_info = vui.frame_field_info_present_flag;
+        let delays = vui.sei_hrd().map(|hrd| hrd.delays);
         let du_info = delays
             .and_then(|d| d.sub_pic)
             .is_some_and(|s| s.in_pic_timing);
@@ -285,7 +286,7 @@ pub(crate) fn inspect(ebsp: &[u8], sets: &HevcParameterSets) -> SyntaxTree {
                     let Some(sps) = sets.sequences().find(|s| s.sps.sps_id.get() == id) else {
                         return Ok(SeiRemainder::Opaque);
                     };
-                    let Some(hrd) = sps.vui.hrd else {
+                    let Some(hrd) = sps.vui.as_ref().and_then(Vui::sei_hrd) else {
                         return Ok(SeiRemainder::Opaque);
                     };
                     let schedules = u64::from(hrd.cpb_count)
@@ -399,7 +400,7 @@ fn time_code(b: &mut SeiReader<'_>) -> WireCodecResult<()> {
     Ok(())
 }
 
-fn buffering_period(b: &mut SeiReader<'_>, hrd: Hrd) -> WireCodecResult<()> {
+fn buffering_period(b: &mut SeiReader<'_>, hrd: SeiHrd) -> WireCodecResult<()> {
     let f = Sei::F;
     let sub_pic = hrd.delays.sub_pic.is_some();
     let irap = !sub_pic && b.bit(f.irap_cpb_params_present_flag)?;
@@ -516,7 +517,7 @@ mod tests {
     use super::*;
     use crate::{
         nalu::HevcNalUnit,
-        ptl::{HevcProfileTierLevel, HevcSubLayerCountMinus1},
+        ptl::{HevcProfileTierLevel, HevcRbspProfileTierLevel, HevcSubLayer},
     };
 
     fn field<'a>(tree: &'a SyntaxTree, path: &str) -> &'a SyntaxNode {
@@ -530,9 +531,12 @@ mod tests {
     fn sps(id: u64, au_bits: u64, count_minus1: u64) -> Bytes {
         let mut b = MsbBitWriter::new();
         b.write_bits(8, 3).unwrap(); // VPS 0, two temporal layers, nested
-        HevcProfileTierLevel::default()
-            .write_rbsp(&mut b, HevcSubLayerCountMinus1::try_new(1).unwrap())
-            .unwrap();
+        HevcRbspProfileTierLevel::try_new(
+            HevcProfileTierLevel::default(),
+            vec![HevcSubLayer::default()],
+        )
+        .unwrap()
+        .write_rbsp(&mut b);
         for value in [id, 1, 64, 64] {
             b.write_ue(value).unwrap();
         }
@@ -619,7 +623,39 @@ mod tests {
 
     #[test]
     fn vui_traces_both_hrds_and_bounds_schedule_counts() {
-        let tree = HevcNalUnit::inspect_bytes(sps(0, 8, 1)).tree;
+        let bytes = sps(0, 8, 1);
+        let mut sets = HevcParameterSets::default();
+        assert!(sets.observe_bytes(bytes.clone()));
+        let vui = sets.vui(crate::params::HevcSpsId::ZERO).unwrap();
+        let hrd = vui
+            .timing
+            .as_ref()
+            .unwrap()
+            .hrd_parameters
+            .as_ref()
+            .unwrap();
+        assert_eq!(vui.sei_hrd().unwrap().cpb_count, 2);
+        assert_eq!(hrd.sub_layer.len(), 2);
+        assert_eq!(
+            hrd.common
+                .unwrap()
+                .delays
+                .sub_pic
+                .unwrap()
+                .tick_divisor_minus2,
+            2
+        );
+        assert_eq!(
+            hrd.sub_layer[0].vcl_sub_layer_hrd_parameters[1]
+                .decoding_unit
+                .unwrap()
+                .bit_rate_du_value_minus1,
+            1
+        );
+        assert_eq!(hrd.sub_layer[1].nal_sub_layer_hrd_parameters.len(), 1);
+        assert!(hrd.sub_layer[1].nal_sub_layer_hrd_parameters[0].cbr_flag);
+        assert_eq!(hrd.sub_layer[1].low_delay_hrd_flag, Some(true));
+        let tree = HevcNalUnit::inspect_bytes(bytes).tree;
         assert!(tree.diagnostics.is_empty(), "{tree}");
         assert_eq!(
             field(&tree, "vui_parameters.vui_time_scale").value,
