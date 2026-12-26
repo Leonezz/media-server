@@ -1587,7 +1587,8 @@ mod tests {
                     analyzer_inputs::protocols::HTTP_FMP4,
                     analyzer_inputs::protocols::HTTP_TS,
                     analyzer_inputs::protocols::HLS,
-                    analyzer_inputs::protocols::DASH
+                    analyzer_inputs::protocols::DASH,
+                    analyzer_inputs::protocols::WHEP
                 ]
             }
         );
@@ -1618,6 +1619,7 @@ mod tests {
                 http_choices: vec![
                     analyzer_inputs::protocols::HTTP_FLV,
                     analyzer_inputs::protocols::HTTP_FMP4,
+                    analyzer_inputs::protocols::HTTP_TS,
                     analyzer_inputs::protocols::HLS,
                     analyzer_inputs::protocols::DASH,
                     analyzer_inputs::protocols::WHEP
