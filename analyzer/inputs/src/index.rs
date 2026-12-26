@@ -235,6 +235,7 @@ impl crate::ContainerProjection for SessionIndex {
             .matroska
             .capabilities(id)
             .or_else(|| self.container_configs.ogg.capabilities(id))
+            .or_else(|| self.container_configs.mpeg_tracks.get(&id))
             .or_else(|| {
                 self.container_configs
                     .annex_b

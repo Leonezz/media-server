@@ -1299,6 +1299,8 @@
   "overview_track_reason_invalid_config": "无效的解码配置（%{code}）",
   "overview_track_reason_no_decoder": "暂无 %{codec} 预览解码器",
   "overview_track_reason_no_fragments": "仅初始化段 · 暂无媒体分片",
+  "overview_track_reason_stream_type": "暂不支持基本流类型 %{stream_type}",
+  "overview_track_reason_unidentified_es": "未识别基本流编码",
   "overview_track_reason_skipped": "播放选轨已跳过",
   "overview_track_reason_unknown_handler": "不支持的处理器 %{handler}",
   "overview_track_reason_unsupported_aac_channels": "AAC 预览不支持声道配置 %{configuration}",

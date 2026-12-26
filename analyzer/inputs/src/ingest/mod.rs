@@ -79,6 +79,7 @@ pub struct ContainerConfigs {
     pub(crate) ivf: ivf::IvfRecords,
     pub(crate) mp4: mp4::Mp4Records,
     pub(crate) mpegts: mpegts::MpegTsRecords,
+    pub(crate) mpeg_tracks: imbl::HashMap<crate::TrackId, crate::TrackCapabilities>,
     pub(crate) mpegps: imbl::HashMap<FrameId, Vec<std::ops::Range<usize>>>,
     pub(crate) pcap: pcap::PcapRecords,
 }
@@ -113,6 +114,35 @@ impl ContainerConfigs {
 }
 
 pub type IngestDraft = analyzer_core::Records<ContainerConfigs>;
+
+/// Link `MediaFrame.packet_ids` and `PacketRecord.frame_id` / `extra_frame_ids` bidirectionally.
+/// Zero-byte synthesized `Config` frames never steal primary `pkt.frame_id` from real media packets.
+fn link_packets(draft: &mut IngestDraft, frame_id: FrameId, packet_ids: Vec<crate::PacketId>) {
+    let is_synthesized_config = draft
+        .frames
+        .get(frame_id.0 as usize)
+        .is_some_and(|f| f.kind == FrameKind::Config && f.payload_range.is_empty());
+    for &pid in &packet_ids {
+        let idx = pid.0 as usize;
+        if idx < draft.packets.len() {
+            let pkt = &mut draft.packets[idx];
+            if is_synthesized_config {
+                if pkt.frame_id != Some(frame_id) && !pkt.extra_frame_ids.contains(&frame_id) {
+                    pkt.extra_frame_ids.push(frame_id);
+                }
+                continue;
+            }
+            match pkt.frame_id {
+                None => pkt.frame_id = Some(frame_id),
+                Some(first) if first != frame_id && !pkt.extra_frame_ids.contains(&frame_id) => {
+                    pkt.extra_frame_ids.push(frame_id);
+                }
+                _ => {}
+            }
+        }
+    }
+    draft.frames[frame_id.0 as usize].packet_ids = packet_ids;
+}
 
 // Enhancement-only samples stay navigable and do not consume a
 // description on the base-layer presentation timeline.

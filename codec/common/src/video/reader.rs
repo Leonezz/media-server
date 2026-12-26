@@ -28,6 +28,37 @@ impl AnnexBCodec {
     const PROBE_BYTES: usize = 64 * 1024;
     const PROBE_UNITS: usize = 32;
 
+    /// A previously established elementary stream can omit its SPS between
+    /// random access points. Never infer a new codec from a slice header alone.
+    pub fn accepts_continuation(self, bytes: &[u8]) -> bool {
+        let head = &bytes[..bytes.len().min(Self::PROBE_BYTES)];
+        if !AnnexB::has_prefix(head) {
+            return false;
+        }
+        for (_, range) in find_annexb_nalu_ranges(head).take(Self::PROBE_UNITS) {
+            let nal = &head[range];
+            match self {
+                Self::Avc => {
+                    let Ok(header) = NaluHeader::decode(&mut ByteReader::new(nal)) else {
+                        return false;
+                    };
+                    if header.nal_unit_type.is_vcl() || header.nal_unit_type == NALUType::PPS {
+                        return true;
+                    }
+                }
+                Self::Hevc => {
+                    let Ok(header) = HevcNaluHeader::from_prefix(nal) else {
+                        return false;
+                    };
+                    if header.is_base_vcl() || header.nal_unit_type == HevcNaluType::PpsNut {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Look past delimiters and SEI for positive evidence from the codec's
     /// SPS parser. This is a bounded format hint, not a decodability check.
     pub fn has_sequence_header(self, bytes: &[u8]) -> bool {

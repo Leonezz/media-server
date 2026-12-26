@@ -14,7 +14,7 @@ use codec_common::{
     },
     video::{
         H264VideoConfig, HevcVideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo,
-        VideoFrameUnit,
+        VideoFrameUnit, reader::AnnexBCodec,
     },
 };
 use codec_h26x::annexb::find_annexb_nalu_ranges;
@@ -31,7 +31,9 @@ use codec_hevc::{
     params::{HevcPps, HevcSps, HevcVps},
 };
 use media_core::MediaFrame;
-use mpegps_formats::{PsRecord, START_CODE_PREFIX, Timestamp33, stream_id, stream_type};
+use mpegps_formats::{
+    PsPesPacket, PsRecord, START_CODE_PREFIX, Timestamp33, stream_id, stream_type,
+};
 use wire_codec::WireDecode;
 
 use crate::{
@@ -44,10 +46,30 @@ pub const MAX_DEMUX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum discarded bytes while resynchronizing to the next `00 00 01 xx` start code (64 KiB).
 pub const MAX_RESYNC_BYTES: usize = 64 * 1024;
 
+/// Outcome for a completed video access unit, including units that cannot
+/// produce media. The analyzer can retain their PES provenance independently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VideoStreamKind {
-    H264,
-    Hevc,
+pub struct PsVideoAccessUnit {
+    pub stream_id: u8,
+    pub kind: PsVideoKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PsVideoKind {
+    Supported(AnnexBCodec),
+    Unsupported { stream_type: u8 },
+    Unidentified,
+}
+
+impl PsVideoKind {
+    /// A current PSM is authoritative even for stream types we cannot decode.
+    pub const fn declared(stream_type: u8) -> Self {
+        match stream_type {
+            stream_type::H264 => Self::Supported(AnnexBCodec::Avc),
+            stream_type::HEVC => Self::Supported(AnnexBCodec::Hevc),
+            _ => Self::Unsupported { stream_type },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,67 +79,96 @@ enum AudioStreamKind {
     G711U,
 }
 
-#[derive(Default)]
 struct PendingVideoAu {
+    stream_id: u8,
     pts: Option<Timestamp33>,
     dts: Option<Timestamp33>,
     pts_ns: u64,
     dts_ns: u64,
-    has_timing: bool,
-    kind: Option<VideoStreamKind>,
     data: Vec<u8>,
 }
 
-/// Stateful streaming MPEG-2 Program Stream demuxer emitting [`MediaFrame`]s.
-pub struct MpegPsDemuxer {
-    buf: BytesMut,
-    clock: PsClockUnwrapper,
-    stream_types: HashMap<u8, u8>,
-    pending_video: PendingVideoAu,
-    last_h264_sps: Option<Vec<u8>>,
-    last_h264_pps: Option<Vec<u8>>,
-    last_hevc_vps: Option<Vec<u8>>,
-    last_hevc_sps: Option<Vec<u8>>,
-    last_hevc_pps: Option<Vec<u8>>,
-    emitted_h264_cfg: Option<(Vec<u8>, Vec<u8>)>,
-    emitted_hevc_cfg: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
-    emitted_audio_cfg: Option<AudioStreamKind>,
-    emitted_aac_asc: Option<Vec<u8>>,
-    last_audio_ts_ns: u64,
-    resynced_bytes: usize,
+impl PendingVideoAu {
+    fn has_timing(&self) -> bool {
+        self.pts.is_some() || self.dts.is_some()
+    }
+
+    fn ends_before(&self, pes: &PsPesPacket) -> bool {
+        self.stream_id != pes.stream_id
+            || (self.has_timing()
+                && ((pes.pts.is_some() && pes.pts != self.pts)
+                    || (pes.dts.is_some() && pes.dts != self.dts)))
+    }
 }
 
-impl Default for MpegPsDemuxer {
-    fn default() -> Self {
-        Self::new()
+#[derive(Clone, Default, PartialEq, Eq)]
+struct AvcParameters {
+    sps: Option<Bytes>,
+    pps: Option<Bytes>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct HevcParameters {
+    vps: Option<Bytes>,
+    sps: Option<Bytes>,
+    pps: Option<Bytes>,
+}
+
+enum VideoParameters {
+    Avc(AvcParameters),
+    Hevc(HevcParameters),
+}
+
+impl VideoParameters {
+    fn codec(&self) -> AnnexBCodec {
+        match self {
+            Self::Avc(_) => AnnexBCodec::Avc,
+            Self::Hevc(_) => AnnexBCodec::Hevc,
+        }
     }
+}
+
+/// The record reader and the streaming framer share this single owner of
+/// stream declarations, timestamps and partially assembled access units.
+#[derive(Default)]
+pub struct MpegPsRecordDemuxer {
+    clock: PsClockUnwrapper,
+    stream_types: HashMap<u8, u8>,
+    pending_video: Option<PendingVideoAu>,
+    video: HashMap<u8, VideoParameters>,
+    audio: HashMap<u8, AudioState>,
+}
+
+#[derive(Default)]
+struct AudioState {
+    config: Option<AudioParameters>,
+    last_ts_ns: u64,
+}
+
+#[derive(PartialEq, Eq)]
+enum AudioParameters {
+    Aac(Vec<u8>),
+    G711A,
+    G711U,
+}
+
+/// Stateful streaming MPEG-2 Program Stream demuxer emitting [`MediaFrame`]s.
+#[derive(Default)]
+pub struct MpegPsDemuxer {
+    buf: BytesMut,
+    records: MpegPsRecordDemuxer,
+    resynced_bytes: usize,
 }
 
 impl MpegPsDemuxer {
     pub fn new() -> Self {
-        Self {
-            buf: BytesMut::new(),
-            clock: PsClockUnwrapper::new(),
-            stream_types: HashMap::new(),
-            pending_video: PendingVideoAu::default(),
-            last_h264_sps: None,
-            last_h264_pps: None,
-            last_hevc_vps: None,
-            last_hevc_sps: None,
-            last_hevc_pps: None,
-            emitted_h264_cfg: None,
-            emitted_hevc_cfg: None,
-            emitted_audio_cfg: None,
-            emitted_aac_asc: None,
-            last_audio_ts_ns: 0,
-            resynced_bytes: 0,
-        }
+        Self::default()
     }
 
     /// Discard any partial in-flight byte buffer and video access unit (e.g. after RTP loss).
     pub fn reset_partial(&mut self) {
         self.buf.clear();
-        self.pending_video = PendingVideoAu::default();
+        self.records.pending_video = None;
         self.resynced_bytes = 0;
     }
 
@@ -173,7 +224,15 @@ impl MpegPsDemuxer {
                     }
                 }
             };
-            self.handle_record(record, &mut out)?;
+            let start = out.len();
+            self.records.push_record(&record, &mut out)?;
+            // The record API returns slices for exact file provenance. A
+            // queued audio frame must not pin the streaming reassembly buffer.
+            for frame in &mut out[start..] {
+                if let MediaFrame::Audio { payload, .. } = frame {
+                    *payload = Bytes::copy_from_slice(payload);
+                }
+            }
         }
         Ok(out)
     }
@@ -182,7 +241,7 @@ impl MpegPsDemuxer {
     /// (such as RTP marker bit `M=1` or timestamp transition).
     pub fn finish_access_unit(&mut self) -> MpegPsAdapterResult<Vec<MediaFrame>> {
         let mut out = Vec::new();
-        self.flush_pending_video(&mut out)?;
+        self.records.finish_access_unit(&mut out)?;
         Ok(out)
     }
 
@@ -190,78 +249,117 @@ impl MpegPsDemuxer {
     pub fn flush_eof(&mut self) -> MpegPsAdapterResult<Vec<MediaFrame>> {
         self.finish_access_unit()
     }
+}
 
-    fn handle_record(
+impl MpegPsRecordDemuxer {
+    /// Deliver one already decoded record. Video completed by this boundary
+    /// belongs to the preceding PES packets, never to the incoming packet.
+    /// Each audio payload is a subslice of the current PES payload.
+    pub fn push_record(
         &mut self,
-        record: PsRecord,
+        record: &PsRecord,
         out: &mut Vec<MediaFrame>,
-    ) -> MpegPsAdapterResult<()> {
+    ) -> MpegPsAdapterResult<Option<PsVideoAccessUnit>> {
         match record {
-            PsRecord::PackHeader(_) => {
-                self.flush_pending_video(out)?;
+            PsRecord::PackHeader(_) => self.finish_access_unit(out),
+            PsRecord::ProgramStreamMap(psm) if psm.current_next_indicator => {
+                let next: HashMap<_, _> = psm
+                    .elementary_streams
+                    .iter()
+                    .map(|entry| (entry.elementary_stream_id, entry.stream_type))
+                    .collect();
+                let completed =
+                    if self.pending_video.as_ref().is_some_and(|v| {
+                        self.stream_types.get(&v.stream_id) != next.get(&v.stream_id)
+                    }) {
+                        self.finish_access_unit(out)?
+                    } else {
+                        None
+                    };
+                self.video
+                    .retain(|sid, _| self.stream_types.get(sid) == next.get(sid));
+                self.audio
+                    .retain(|sid, _| self.stream_types.get(sid) == next.get(sid));
+                self.stream_types = next;
+                Ok(completed)
             }
-            PsRecord::SystemHeader(_) => {}
-            PsRecord::ProgramStreamMap(psm) => {
-                for entry in psm.elementary_streams {
-                    self.stream_types
-                        .insert(entry.elementary_stream_id, entry.stream_type);
-                }
-            }
+            PsRecord::ProgramStreamMap(_) | PsRecord::SystemHeader(_) => Ok(None),
             PsRecord::ProgramEnd => {
-                self.flush_pending_video(out)?;
+                let completed = self.finish_access_unit(out)?;
+                *self = Self::default();
+                Ok(completed)
             }
             PsRecord::Pes(pes) => {
                 let sid = pes.stream_id;
                 if (stream_id::VIDEO_MIN..=stream_id::VIDEO_MAX).contains(&sid) {
-                    let kind = self.resolve_video_kind(sid, &pes.payload);
-                    let timing_changed = self.pending_video.has_timing
-                        && ((pes.pts.is_some() && pes.pts != self.pending_video.pts)
-                            || (pes.dts.is_some() && pes.dts != self.pending_video.dts));
-                    if timing_changed && !self.pending_video.data.is_empty() {
-                        self.flush_pending_video(out)?;
-                    }
-                    if !self.pending_video.has_timing && (pes.pts.is_some() || pes.dts.is_some()) {
-                        let (pts_ns, dts_ns) = self.clock.unwrap_pair_ns(pes.pts, pes.dts)?;
-                        self.pending_video.pts = pes.pts;
-                        self.pending_video.dts = pes.dts;
-                        self.pending_video.pts_ns = pts_ns;
-                        self.pending_video.dts_ns = dts_ns;
-                        self.pending_video.has_timing = true;
-                    }
-                    if self.pending_video.kind.is_none() {
-                        self.pending_video.kind = kind;
-                    }
-                    if self
-                        .pending_video
-                        .data
-                        .len()
-                        .saturating_add(pes.payload.len())
-                        > MAX_DEMUX_BUFFER_BYTES
-                    {
-                        self.pending_video = PendingVideoAu::default();
-                        return Err(MpegPsAdapterError::BufferLimitExceeded {
-                            len: pes.payload.len(),
-                            limit: MAX_DEMUX_BUFFER_BYTES,
-                        });
-                    }
-                    self.pending_video.data.extend_from_slice(&pes.payload);
-                } else if (stream_id::AUDIO_MIN..=stream_id::AUDIO_MAX).contains(&sid) {
+                    return self.push_video_pes(pes, out);
+                }
+                if (stream_id::AUDIO_MIN..=stream_id::AUDIO_MAX).contains(&sid) {
                     self.handle_audio_pes(sid, pes.pts, pes.dts, &pes.payload, out)?;
                 }
+                Ok(None)
             }
         }
-        Ok(())
     }
 
-    fn resolve_video_kind(&self, sid: u8, payload: &[u8]) -> Option<VideoStreamKind> {
-        match self.stream_types.get(&sid).copied() {
-            Some(stream_type::H264) => Some(VideoStreamKind::H264),
-            Some(stream_type::HEVC) => Some(VideoStreamKind::Hevc),
-            Some(_) => None,
-            None => {
-                // Default fallback when PSM has not arrived yet: infer H.264 if Annex-B start code present.
-                find_start_code(payload).map(|_| VideoStreamKind::H264)
-            }
+    fn push_video_pes(
+        &mut self,
+        pes: &PsPesPacket,
+        out: &mut Vec<MediaFrame>,
+    ) -> MpegPsAdapterResult<Option<PsVideoAccessUnit>> {
+        let completed = if self
+            .pending_video
+            .as_ref()
+            .is_some_and(|v| v.ends_before(pes))
+        {
+            self.finish_access_unit(out)?
+        } else {
+            None
+        };
+        let pending = self.pending_video.get_or_insert_with(|| PendingVideoAu {
+            stream_id: pes.stream_id,
+            pts: None,
+            dts: None,
+            pts_ns: 0,
+            dts_ns: 0,
+            data: Vec::new(),
+        });
+        let len = pending.data.len().saturating_add(pes.payload.len());
+        if len > MAX_DEMUX_BUFFER_BYTES {
+            self.pending_video = None;
+            return Err(MpegPsAdapterError::BufferLimitExceeded {
+                len,
+                limit: MAX_DEMUX_BUFFER_BYTES,
+            });
+        }
+        if !pending.has_timing() && (pes.pts.is_some() || pes.dts.is_some()) {
+            (pending.pts_ns, pending.dts_ns) = self.clock.unwrap_pair_ns(pes.pts, pes.dts)?;
+            pending.pts = pes.pts;
+            pending.dts = pes.dts;
+        }
+        pending.data.extend_from_slice(&pes.payload);
+        Ok(completed)
+    }
+
+    fn video_kind(&self, pending: &PendingVideoAu) -> PsVideoKind {
+        let sid = pending.stream_id;
+        if let Some(&stream_type) = self.stream_types.get(&sid) {
+            return PsVideoKind::declared(stream_type);
+        }
+        let data = &pending.data;
+        match (
+            AnnexBCodec::Avc.has_sequence_header(data),
+            AnnexBCodec::Hevc.has_sequence_header(data),
+        ) {
+            (true, false) => PsVideoKind::Supported(AnnexBCodec::Avc),
+            (false, true) => PsVideoKind::Supported(AnnexBCodec::Hevc),
+            (true, true) => PsVideoKind::Unidentified,
+            (false, false) => self
+                .video
+                .get(&sid)
+                .map(VideoParameters::codec)
+                .filter(|codec| codec.accepts_continuation(data))
+                .map_or(PsVideoKind::Unidentified, PsVideoKind::Supported),
         }
     }
 
@@ -270,7 +368,7 @@ impl MpegPsDemuxer {
         sid: u8,
         pts: Option<Timestamp33>,
         dts: Option<Timestamp33>,
-        payload: &[u8],
+        payload: &Bytes,
         out: &mut Vec<MediaFrame>,
     ) -> MpegPsAdapterResult<()> {
         if payload.is_empty() {
@@ -283,30 +381,33 @@ impl MpegPsDemuxer {
             None if AdtsHeader::has_syncword(payload) => AudioStreamKind::AacAdts,
             _ => return Ok(()),
         };
-        let base_ts_ns = if pts.is_some() || dts.is_some() {
-            let (pts_ns, _) = self.clock.unwrap_pair_ns(pts, dts)?;
-            self.last_audio_ts_ns = pts_ns;
-            pts_ns
-        } else {
-            self.last_audio_ts_ns
-        };
+        let audio = self.audio.entry(sid).or_default();
+        if pts.is_some() || dts.is_some() {
+            (audio.last_ts_ns, _) = self.clock.unwrap_pair_ns(pts, dts)?;
+        }
+        let base_ts_ns = audio.last_ts_ns;
         match kind {
-            AudioStreamKind::AacAdts => self.emit_aac_adts(payload, base_ts_ns, out)?,
+            AudioStreamKind::AacAdts => audio.emit_aac_adts(payload, base_ts_ns, out)?,
             AudioStreamKind::G711A | AudioStreamKind::G711U => {
-                let codec_id = if kind == AudioStreamKind::G711A {
-                    AudioCodecCommon::G711ALawLogarithmicPCM
+                let (codec_id, params, config) = if kind == AudioStreamKind::G711A {
+                    (
+                        AudioCodecCommon::G711ALawLogarithmicPCM,
+                        AudioParameters::G711A,
+                        G711Config::pcma(),
+                    )
                 } else {
-                    AudioCodecCommon::G711MULawLogarithmicPCM
+                    (
+                        AudioCodecCommon::G711MULawLogarithmicPCM,
+                        AudioParameters::G711U,
+                        G711Config::pcmu(),
+                    )
                 };
-                if self.emitted_audio_cfg != Some(kind) {
-                    let g711_cfg = if kind == AudioStreamKind::G711A {
-                        G711Config::pcma()
-                    } else {
-                        G711Config::pcmu()
-                    };
-                    let cfg = AudioConfig::G711(g711_cfg);
-                    out.push(MediaFrame::audio_config(base_ts_ns, cfg)?);
-                    self.emitted_audio_cfg = Some(kind);
+                if audio.config.as_ref() != Some(&params) {
+                    out.push(MediaFrame::audio_config(
+                        base_ts_ns,
+                        AudioConfig::G711(config),
+                    )?);
+                    audio.config = Some(params);
                 }
                 let frame_info = AudioFrameInfo::new(
                     codec_id,
@@ -318,16 +419,52 @@ impl MpegPsDemuxer {
                 );
                 out.push(MediaFrame::Audio {
                     frame_info,
-                    payload: Bytes::copy_from_slice(payload),
+                    payload: payload.clone(),
                 });
             }
         }
         Ok(())
     }
 
+    /// Resolve the codec only after reassembly, including at EOF or an RTP marker.
+    pub fn finish_access_unit(
+        &mut self,
+        out: &mut Vec<MediaFrame>,
+    ) -> MpegPsAdapterResult<Option<PsVideoAccessUnit>> {
+        let Some(pending) = self.pending_video.take() else {
+            return Ok(None);
+        };
+        let stream_id = pending.stream_id;
+        let kind = self.video_kind(&pending);
+        match kind {
+            PsVideoKind::Supported(AnnexBCodec::Avc) => {
+                let mut params = match self.video.get(&stream_id) {
+                    Some(VideoParameters::Avc(state)) => state.clone(),
+                    _ => AvcParameters::default(),
+                };
+                params.emit(&pending, out)?;
+                self.video.insert(stream_id, VideoParameters::Avc(params));
+            }
+            PsVideoKind::Supported(AnnexBCodec::Hevc) => {
+                let mut params = match self.video.get(&stream_id) {
+                    Some(VideoParameters::Hevc(state)) => state.clone(),
+                    _ => HevcParameters::default(),
+                };
+                params.emit(&pending, out)?;
+                self.video.insert(stream_id, VideoParameters::Hevc(params));
+            }
+            PsVideoKind::Unsupported { .. } | PsVideoKind::Unidentified => {
+                self.video.remove(&stream_id);
+            }
+        }
+        Ok(Some(PsVideoAccessUnit { stream_id, kind }))
+    }
+}
+
+impl AudioState {
     fn emit_aac_adts(
         &mut self,
-        payload: &[u8],
+        payload: &Bytes,
         base_ts_ns: u64,
         out: &mut Vec<MediaFrame>,
     ) -> MpegPsAdapterResult<()> {
@@ -356,10 +493,9 @@ impl MpegPsDemuxer {
                 let asc = AudioSpecificConfig::parse(bytes)?;
                 let audio_cfg = AudioConfig::AAC(Box::new(asc.clone()));
                 let fmt = audio_cfg.audio_format()?;
-                if self.emitted_aac_asc.as_deref() != Some(bytes.as_slice()) {
+                if !matches!(&self.config, Some(AudioParameters::Aac(last)) if last == bytes) {
                     out.push(MediaFrame::audio_config(base_ts_ns, audio_cfg)?);
-                    self.emitted_aac_asc = Some(bytes.clone());
-                    self.emitted_audio_cfg = Some(AudioStreamKind::AacAdts);
+                    self.config = Some(AudioParameters::Aac(bytes.clone()));
                 }
                 (fmt.sample_rate, fmt.channels)
             } else {
@@ -381,7 +517,7 @@ impl MpegPsDemuxer {
             );
             out.push(MediaFrame::Audio {
                 frame_info,
-                payload: Bytes::copy_from_slice(raw),
+                payload: payload.slice(offset + hdr_len..offset + frame_len),
             });
             offset += frame_len;
             frame_index = frame_index.saturating_add(1);
@@ -394,20 +530,23 @@ impl MpegPsDemuxer {
         }
         Ok(())
     }
+}
 
-    fn flush_pending_video(&mut self, out: &mut Vec<MediaFrame>) -> MpegPsAdapterResult<()> {
-        let pending = std::mem::take(&mut self.pending_video);
-        if pending.data.is_empty() {
-            return Ok(());
-        }
-        let kind = pending.kind.unwrap_or(VideoStreamKind::H264);
-        match kind {
-            VideoStreamKind::H264 => self.emit_h264_au(&pending, out),
-            VideoStreamKind::Hevc => self.emit_hevc_au(&pending, out),
-        }
+/// Both avcC and hvcC encode each parameter set length as an unsigned 16-bit
+/// number. Bound retained per-stream state even before its companion sets arrive.
+fn parameter_bytes(raw: &[u8]) -> MpegPsAdapterResult<Bytes> {
+    let limit = usize::from(u16::MAX);
+    if raw.len() > limit {
+        return Err(MpegPsAdapterError::BufferLimitExceeded {
+            len: raw.len(),
+            limit,
+        });
     }
+    Ok(Bytes::copy_from_slice(raw))
+}
 
-    fn emit_h264_au(
+impl AvcParameters {
+    fn emit(
         &mut self,
         pending: &PendingVideoAu,
         out: &mut Vec<MediaFrame>,
@@ -418,22 +557,17 @@ impl MpegPsDemuxer {
         let mut cfg_updated = false;
         for (_, nalu_range) in ranges {
             let raw = &pending.data[nalu_range];
-            if raw.is_empty() {
-                continue;
-            }
-            let Ok(nalu) = NalUnit::decode_exact(Bytes::copy_from_slice(raw)) else {
-                continue;
-            };
+            let nalu = NalUnit::decode_exact(Bytes::copy_from_slice(raw))?;
             match nalu.header.nal_unit_type {
                 NALUType::SPS => {
-                    if self.last_h264_sps.as_deref() != Some(raw) {
-                        self.last_h264_sps = Some(raw.to_vec());
+                    if self.sps.as_deref() != Some(raw) {
+                        self.sps = Some(parameter_bytes(raw)?);
                         cfg_updated = true;
                     }
                 }
                 NALUType::PPS => {
-                    if self.last_h264_pps.as_deref() != Some(raw) {
-                        self.last_h264_pps = Some(raw.to_vec());
+                    if self.pps.as_deref() != Some(raw) {
+                        self.pps = Some(parameter_bytes(raw)?);
                         cfg_updated = true;
                     }
                 }
@@ -445,12 +579,11 @@ impl MpegPsDemuxer {
                 _ => nal_units.push(nalu),
             }
         }
-        if let (Some(sps_raw), Some(pps_raw)) = (&self.last_h264_sps, &self.last_h264_pps)
-            && (cfg_updated
-                || self.emitted_h264_cfg.as_ref() != Some(&(sps_raw.clone(), pps_raw.clone())))
+        if let (Some(sps_raw), Some(pps_raw)) = (&self.sps, &self.pps)
+            && cfg_updated
         {
-            let sps_nalu = NalUnit::decode_exact(Bytes::copy_from_slice(sps_raw))?;
-            let pps_nalu = NalUnit::decode_exact(Bytes::copy_from_slice(pps_raw))?;
+            let sps_nalu = NalUnit::decode_exact(sps_raw.clone())?;
+            let pps_nalu = NalUnit::decode_exact(pps_raw.clone())?;
             let sps = Sps::try_from(&sps_nalu)?;
             let chroma = sps
                 .profile_idc_related
@@ -468,7 +601,6 @@ impl MpegPsDemuxer {
                 }))),
                 layer_id: None,
             });
-            self.emitted_h264_cfg = Some((sps_raw.clone(), pps_raw.clone()));
         }
         if !nal_units.is_empty() {
             let frame_type = if is_keyframe {
@@ -484,8 +616,10 @@ impl MpegPsDemuxer {
         }
         Ok(())
     }
+}
 
-    fn emit_hevc_au(
+impl HevcParameters {
+    fn emit(
         &mut self,
         pending: &PendingVideoAu,
         out: &mut Vec<MediaFrame>,
@@ -496,29 +630,24 @@ impl MpegPsDemuxer {
         let mut cfg_updated = false;
         for (_, nalu_range) in ranges {
             let raw = &pending.data[nalu_range];
-            if raw.len() < 2 {
-                continue;
-            }
-            let Ok(hdr) = HevcNaluHeader::from_bytes([raw[0], raw[1]]) else {
-                continue;
-            };
-            let nalu = HevcNalUnit::new(hdr, Bytes::copy_from_slice(&raw[2..]));
+            let hdr = HevcNaluHeader::from_prefix(raw)?;
+            let nalu = HevcNalUnit::new(hdr, Bytes::copy_from_slice(&raw[HevcNaluHeader::LEN..]));
             match hdr.nal_unit_type {
                 HevcNaluType::VpsNut => {
-                    if self.last_hevc_vps.as_deref() != Some(raw) {
-                        self.last_hevc_vps = Some(raw.to_vec());
+                    if self.vps.as_deref() != Some(raw) {
+                        self.vps = Some(parameter_bytes(raw)?);
                         cfg_updated = true;
                     }
                 }
                 HevcNaluType::SpsNut => {
-                    if self.last_hevc_sps.as_deref() != Some(raw) {
-                        self.last_hevc_sps = Some(raw.to_vec());
+                    if self.sps.as_deref() != Some(raw) {
+                        self.sps = Some(parameter_bytes(raw)?);
                         cfg_updated = true;
                     }
                 }
                 HevcNaluType::PpsNut => {
-                    if self.last_hevc_pps.as_deref() != Some(raw) {
-                        self.last_hevc_pps = Some(raw.to_vec());
+                    if self.pps.as_deref() != Some(raw) {
+                        self.pps = Some(parameter_bytes(raw)?);
                         cfg_updated = true;
                     }
                 }
@@ -530,36 +659,19 @@ impl MpegPsDemuxer {
                 _ => nal_units.push(nalu),
             }
         }
-        if let (Some(vps_raw), Some(sps_raw), Some(pps_raw)) = (
-            &self.last_hevc_vps,
-            &self.last_hevc_sps,
-            &self.last_hevc_pps,
-        ) && (cfg_updated
-            || self.emitted_hevc_cfg.as_ref()
-                != Some(&(vps_raw.clone(), sps_raw.clone(), pps_raw.clone())))
+        if let (Some(vps_raw), Some(sps_raw), Some(pps_raw)) = (&self.vps, &self.sps, &self.pps)
+            && cfg_updated
         {
-            let vps_b = Bytes::copy_from_slice(vps_raw);
-            let sps_b = Bytes::copy_from_slice(sps_raw);
-            let pps_b = Bytes::copy_from_slice(pps_raw);
-            let vps_n = HevcNalUnit::new(
-                HevcNaluHeader::from_bytes([vps_b[0], vps_b[1]])?,
-                vps_b.slice(2..),
-            );
-            let sps_n = HevcNalUnit::new(
-                HevcNaluHeader::from_bytes([sps_b[0], sps_b[1]])?,
-                sps_b.slice(2..),
-            );
-            let pps_n = HevcNalUnit::new(
-                HevcNaluHeader::from_bytes([pps_b[0], pps_b[1]])?,
-                pps_b.slice(2..),
-            );
+            let vps_n = HevcNalUnit::decode_exact(vps_raw.clone())?;
+            let sps_n = HevcNalUnit::decode_exact(sps_raw.clone())?;
+            let pps_n = HevcNalUnit::decode_exact(pps_raw.clone())?;
             let vps = HevcVps::from_nalu(&vps_n)?;
             let sps = HevcSps::from_nalu(&sps_n)?;
             let pps = HevcPps::from_nalu(&pps_n)?;
             let hvcc = HevcDecoderConfigurationRecord::try_from_parameter_sets(
-                vec![vps_b],
-                vec![sps_b],
-                vec![pps_b],
+                vec![vps_raw.clone()],
+                vec![sps_raw.clone()],
+                vec![pps_raw.clone()],
                 &sps,
             )?;
             out.push(MediaFrame::VideoConfig {
@@ -572,7 +684,6 @@ impl MpegPsDemuxer {
                 }))),
                 layer_id: None,
             });
-            self.emitted_hevc_cfg = Some((vps_raw.clone(), sps_raw.clone(), pps_raw.clone()));
         }
         if !nal_units.is_empty() {
             let frame_type = if is_keyframe {
@@ -621,6 +732,149 @@ fn can_decode_record(buf: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mpegps_formats::{ProgramStreamMap, PtsDtsFlags};
+    use wire_codec::WireEncode;
+
+    const VIDEO: u8 = stream_id::VIDEO_MIN;
+    const AVC: &[u8] = &[
+        0, 0, 1, 9, 0x10, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xda, 0x25, 0xb0, 0x11, 0, 0, 3, 0, 1,
+        0, 0, 3, 0, 0x3c, 0x0f, 0x12, 0x26, 0xa0, 0, 0, 1, 0x68, 0xce, 0x0f, 0xc8, 0, 0, 1, 0x65,
+        0x88, 0x84, 0x3a,
+    ];
+    const AVC_DELTA: &[u8] = &[0, 0, 1, 0x41, 0x9a, 0x20, 0x26, 0x9c];
+
+    fn pes(stream_id: u8, data: &[u8]) -> Vec<u8> {
+        PsPesPacket {
+            stream_id,
+            pes_packet_length: 0,
+            pts_dts_flags: PtsDtsFlags::None,
+            pts: None,
+            dts: None,
+            payload: Bytes::copy_from_slice(data),
+        }
+        .encode_to_vec()
+        .unwrap()
+    }
+
+    fn hevc() -> Vec<u8> {
+        let dim = std::num::NonZeroU32::new(64).unwrap();
+        let mut data = vec![0, 0, 1, 0x46, 1, 0x10];
+        for param in [
+            HevcVps::default().to_nalu(),
+            HevcSps::minimal_main(dim, dim, Default::default()).to_nalu(),
+            HevcPps::default().to_nalu(),
+        ] {
+            data.extend_from_slice(&START_CODE_PREFIX);
+            data.extend_from_slice(&param.encode_to_vec().unwrap());
+        }
+        data.extend_from_slice(&[0, 0, 1, 0x26, 1, 0xac, 0x72]);
+        data
+    }
+
+    #[test]
+    fn mapless_codec_evidence_survives_every_pes_split_and_is_per_stream() {
+        let hevc = hevc();
+        for (sample, delta, codec) in [
+            (AVC, AVC_DELTA, VideoCodecCommon::AVC),
+            (
+                hevc.as_slice(),
+                &[0, 0, 1, 2, 1, 0x61],
+                VideoCodecCommon::HEVC,
+            ),
+        ] {
+            for split in 1..sample.len() {
+                let mut demux = MpegPsDemuxer::new();
+                let wire = [pes(VIDEO, &sample[..split]), pes(VIDEO, &sample[split..])].concat();
+                for chunk in wire.chunks(7) {
+                    assert!(demux.push(chunk).unwrap().is_empty());
+                }
+                let frames = demux.finish_access_unit().unwrap();
+                assert!(
+                    matches!(frames.as_slice(), [MediaFrame::VideoConfig { .. }, MediaFrame::Video { frame_info, .. }] if frame_info.codec_id == codec)
+                );
+                assert!(demux.push(&pes(VIDEO + 1, delta)).unwrap().is_empty());
+                assert!(demux.push(&pes(VIDEO, delta)).unwrap().is_empty());
+                let frames = demux.flush_eof().unwrap();
+                assert!(
+                    matches!(frames.as_slice(), [MediaFrame::Video { frame_info, .. }] if frame_info.codec_id == codec)
+                );
+                assert!(demux.flush_eof().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn only_current_maps_apply_and_replacement_cannot_resurrect_old_video() {
+        let mut demux = MpegPsDemuxer::new();
+        let mut psm =
+            ProgramStreamMap::with_streams(1, vec![(stream_type::MPEG2_VIDEO, VIDEO)]).unwrap();
+        psm.current_next_indicator = false;
+        assert!(
+            demux
+                .push(&psm.encode_to_vec().unwrap())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(demux.push(&pes(VIDEO, AVC)).unwrap().is_empty());
+        psm.current_next_indicator = true;
+        let previous = demux.push(&psm.encode_to_vec().unwrap()).unwrap();
+        assert_eq!(previous.len(), 2);
+        // Even a valid AVC SPS cannot override an explicit MPEG-2 declaration.
+        assert!(demux.push(&pes(VIDEO, AVC)).unwrap().is_empty());
+        assert!(demux.finish_access_unit().unwrap().is_empty());
+        let empty = ProgramStreamMap::with_streams(2, vec![]).unwrap();
+        assert!(
+            demux
+                .push(&empty.encode_to_vec().unwrap())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(demux.push(&pes(VIDEO, AVC_DELTA)).unwrap().is_empty());
+        assert!(demux.finish_access_unit().unwrap().is_empty());
+        assert!(demux.push(&pes(VIDEO, &hevc())).unwrap().is_empty());
+        assert_eq!(demux.finish_access_unit().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn unknown_start_codes_and_conflicting_headers_do_not_publish_video() {
+        for sample in [
+            &[0, 0, 1, 0xb3, 0x14, 0, 0xc0, 0x23, 0, 0, 1, 1, 0x12][..],
+            &[0, 0, 1, 0x42, 1],
+            &[AVC, &hevc()].concat(),
+        ] {
+            let mut demux = MpegPsDemuxer::new();
+            assert!(demux.push(&pes(VIDEO, sample)).unwrap().is_empty());
+            assert!(demux.flush_eof().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn contradictory_input_invalidates_the_mapless_codec_until_a_new_sps() {
+        let mut demux = MpegPsDemuxer::new();
+        for (data, count) in [(AVC, 2), (&[0, 0, 1, 0xb3, 1], 0), (AVC_DELTA, 0), (AVC, 2)] {
+            assert!(demux.push(&pes(VIDEO, data)).unwrap().is_empty());
+            assert_eq!(demux.finish_access_unit().unwrap().len(), count);
+        }
+    }
+
+    #[test]
+    fn malformed_declared_nal_headers_are_not_silently_dropped() {
+        for (kind, data) in [
+            (stream_type::H264, &[0, 0, 1, 0xe5, 0x80][..]),
+            (stream_type::HEVC, &[0, 0, 1, 0x26]),
+        ] {
+            let mut demux = MpegPsDemuxer::new();
+            let psm = ProgramStreamMap::with_streams(1, vec![(kind, VIDEO)]).unwrap();
+            demux.push(&psm.encode_to_vec().unwrap()).unwrap();
+            demux.push(&pes(VIDEO, data)).unwrap();
+            let error = demux.flush_eof().unwrap_err();
+            assert!(matches!(
+                (kind, error),
+                (stream_type::H264, MpegPsAdapterError::H264(_))
+                    | (stream_type::HEVC, MpegPsAdapterError::Hevc(_))
+            ));
+        }
+    }
 
     #[test]
     fn resync_limit_persists_across_multiple_push_calls() {
@@ -636,11 +890,11 @@ mod tests {
 
     #[test]
     fn corrupt_adts_payload_returns_error() {
-        let mut demux = MpegPsDemuxer::new();
+        let mut demux = AudioState::default();
         let mut out = Vec::new();
         let err = demux
             .emit_aac_adts(
-                &[0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07],
+                &Bytes::from_static(&[0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]),
                 0,
                 &mut out,
             )
@@ -650,7 +904,7 @@ mod tests {
 
     #[test]
     fn g711_demux_emits_s16_sample_format() {
-        let mut demux = MpegPsDemuxer::new();
+        let mut demux = MpegPsRecordDemuxer::default();
         demux.stream_types.insert(0xC0, stream_type::G711A);
         let mut out = Vec::new();
         demux
@@ -658,7 +912,7 @@ mod tests {
                 0xC0,
                 Some(Timestamp33::new_masked(0)),
                 None,
-                &[0xD5; 160],
+                &Bytes::from_static(&[0xD5; 160]),
                 &mut out,
             )
             .unwrap();
