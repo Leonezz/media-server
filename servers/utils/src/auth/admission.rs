@@ -202,6 +202,35 @@ impl AdmissionService {
         request.grant.subject = Subject::WhepResource(Sha256::digest(secret).into());
         Some(URL_SAFE_NO_PAD.encode(secret))
     }
+    /// REQUEST_UPDATE can omit the original token. Apply policy again to the
+    /// selected operation with the established subject and the same expiry cap.
+    /// The session owns the binding to the original track and publication.
+    pub fn reauthorize_moq_play(
+        &self,
+        meta: &RequestMeta,
+        play: &PlayIntent,
+        parent: &Grant,
+    ) -> Result<Grant, AuthError> {
+        if meta.protocol != AuthProtocol::Moq
+            || !matches!(
+                meta.moq.as_ref().map(|m| &m.operation),
+                Some(MoqOperation::Subscribe { .. } | MoqOperation::Fill { .. })
+            )
+        {
+            return Err(AuthError::forbidden("invalid MoQ update target"));
+        }
+        validate_moq_target(meta.moq.as_ref(), Action::Play(play))?;
+        Self::evaluate(
+            &*self.policy,
+            meta,
+            Action::Play(play),
+            Identity {
+                subject: parent.subject.clone(),
+                expires_at: parent.expires_at,
+            },
+        )
+    }
+
     fn evaluate(
         policy: &dyn AccessPolicy,
         meta: &RequestMeta,
@@ -581,6 +610,34 @@ pub async fn authorize_rtsp<T: Intent>(
     authorize_request(auth, meta, payload, credential, Some(line)).await
 }
 
+fn validate_moq_target(target: Option<&MoqTarget>, action: Action<'_>) -> Result<(), AuthError> {
+    let valid_target = match (action, target) {
+        (
+            Action::Publish(intent),
+            Some(MoqTarget {
+                namespace,
+                operation: MoqOperation::PublishNamespace | MoqOperation::Publish { .. },
+            }),
+        ) => namespace.as_slice() == ["yams", intent.stream.app(), intent.stream.stream_name()],
+        (
+            Action::Play(intent),
+            Some(MoqTarget {
+                namespace,
+                operation:
+                    MoqOperation::Subscribe { .. }
+                    | MoqOperation::Fetch { .. }
+                    | MoqOperation::Fill { .. }
+                    | MoqOperation::TrackStatus { .. },
+            }),
+        ) => namespace.as_slice() == ["yams", intent.stream.app(), intent.stream.stream_name()],
+        _ => false,
+    };
+    if !valid_target {
+        return Err(AuthError::forbidden("missing or mismatched MoQ target"));
+    }
+    Ok(())
+}
+
 async fn authorize_request<T: Intent>(
     auth: &AdmissionService,
     meta: RequestMeta,
@@ -595,26 +652,7 @@ async fn authorize_request<T: Intent>(
     }
     let action = payload.action();
     if meta.protocol == AuthProtocol::Moq {
-        let valid_target = match (action, meta.moq.as_ref()) {
-            (
-                Action::Publish(intent),
-                Some(MoqTarget {
-                    namespace,
-                    operation: MoqOperation::PublishNamespace | MoqOperation::Publish { .. },
-                }),
-            ) => namespace.as_slice() == ["yams", intent.stream.app(), intent.stream.stream_name()],
-            (
-                Action::Play(intent),
-                Some(MoqTarget {
-                    namespace,
-                    operation: MoqOperation::Subscribe { .. } | MoqOperation::Fetch { .. },
-                }),
-            ) => namespace.as_slice() == ["yams", intent.stream.app(), intent.stream.stream_name()],
-            _ => false,
-        };
-        if !valid_target {
-            return Err(AuthError::forbidden("missing or mismatched MoQ target"));
-        }
+        validate_moq_target(meta.moq.as_ref(), action)?;
     } else if meta.moq.is_some() {
         return Err(AuthError::forbidden("MoQ target outside MoQ session"));
     }

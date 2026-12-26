@@ -4,24 +4,24 @@ use std::{
 };
 
 use moq_formats::{
-    primitives::{Location, MoqtVersion, TrackAlias},
-    transport::{
-        error_codes::{SessionErrorCode, StreamResetErrorCode},
-        params::AuthToken,
-    },
+    primitives::{ALPN_H3, Location, MoqtVersion, RequestId, TrackAlias},
+    transport::{error_codes::SessionErrorCode, params::AuthToken},
+    webtransport::error_code::WT_REQUIREMENTS_NOT_MET,
 };
 use quinn_proto::{
-    Connection, ConnectionError, Dir, EndpointEvent, Event, FinishError, ReadError,
-    SendDatagramError, StreamEvent, StreamId, Transmit, VarInt, WriteError,
+    Connection, ConnectionError, Dir, EndpointEvent, Event, ReadError, SendDatagramError,
+    StreamEvent, StreamId, Transmit, VarInt,
 };
-use tokio_util::bytes::{Bytes, BytesMut};
+use tokio_util::bytes::Bytes;
 use utils::net::BrowserOrigins;
 use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame};
 
 use crate::errors::{MoqProtoError, MoqProtoResult};
 
+mod delivery;
 mod subgroups;
-use subgroups::SubgroupWrites;
+mod writes;
+use delivery::DeliveryWrites;
 pub use subgroups::{StoppedSubgroup, StreamProgress};
 
 use crate::{
@@ -34,7 +34,7 @@ use crate::{
     },
 };
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct OutboundStreamBuffer {
     chunks: VecDeque<Bytes>,
     // A partially accepted write already owns its release counter.
@@ -51,25 +51,13 @@ impl OutboundStreamBuffer {
             self.fin_pending = true;
         }
     }
-
-    fn is_empty_and_no_fin(&self) -> bool {
-        self.partial.is_none() && self.chunks.is_empty() && !self.fin_pending
-    }
 }
 
-#[derive(Debug)]
-enum PendingBiOpenKind {
-    Control,
-    Request(moq_formats::primitives::RequestId),
-}
-
-#[derive(Debug)]
 struct PendingBiOpen {
-    kind: PendingBiOpenKind,
+    request_id: RequestId,
     initial_bytes: Bytes,
 }
 
-#[derive(Debug)]
 struct PendingUniOpen {
     context: OutboundUniContext,
     initial_bytes: Bytes,
@@ -249,8 +237,7 @@ pub struct QuicMoqConnectionDriver {
 
     reads: ReadQueue,
     send_buffers: HashMap<StreamId, OutboundStreamBuffer>,
-    in_flight_fin_streams: HashSet<StreamId>,
-    subgroups: SubgroupWrites,
+    delivery: DeliveryWrites,
     pending_h3_ctrl_uni: Option<Bytes>,
     pending_client_wt_connect_bi: Option<Bytes>,
     pending_bi_opens: VecDeque<PendingBiOpen>,
@@ -285,8 +272,7 @@ impl QuicMoqConnectionDriver {
             alpn_string: String::new(),
             reads: ReadQueue::default(),
             send_buffers: HashMap::new(),
-            in_flight_fin_streams: HashSet::new(),
-            subgroups: SubgroupWrites::default(),
+            delivery: DeliveryWrites::default(),
             pending_h3_ctrl_uni: None,
             pending_client_wt_connect_bi: None,
             pending_bi_opens: VecDeque::new(),
@@ -356,7 +342,7 @@ impl QuicMoqConnectionDriver {
     pub fn negotiated_version(&self) -> Option<MoqtVersion> {
         self.underlay
             .as_ref()
-            .map(UnderlayFramingEngine::negotiated_version)
+            .and_then(UnderlayFramingEngine::negotiated_version)
     }
 
     pub fn rtt(&self) -> Duration {
@@ -372,21 +358,22 @@ impl QuicMoqConnectionDriver {
     }
 
     pub fn stream_progress(&self) -> StreamProgress {
-        self.subgroups.progress()
+        self.delivery.subgroups.progress()
     }
 
-    /// Published subgroup streams only. A peer's control request or FETCH
-    /// cannot prolong the lifetime of a finished media publication.
-    pub fn has_pending_subgroups(&self) -> bool {
-        self.subgroups.pending()
+    /// Includes queued opens, reliable media (subgroups and FETCH/Fill)
+    /// and final request replies through FIN acknowledgement. An unrelated
+    /// idle request or a live control stream is not an outstanding delivery.
+    pub fn has_pending_delivery(&self) -> bool {
+        self.delivery.pending()
             || self
                 .pending_uni_opens
                 .iter()
-                .any(|item| matches!(item.context, OutboundUniContext::Subgroup { .. }))
+                .any(|item| !matches!(item.context, OutboundUniContext::Control))
             || self
                 .moqt
                 .as_ref()
-                .is_some_and(MoqtSessionEngine::has_queued_subgroup_actions)
+                .is_some_and(MoqtSessionEngine::has_queued_delivery_actions)
     }
 
     pub fn is_video_group_window_full(&self) -> bool {
@@ -399,7 +386,7 @@ impl QuicMoqConnectionDriver {
     /// pause reading input frames instead of overflowing the hard QUIC send queue limit.
     pub fn can_accept_application_send(&self) -> bool {
         let streams = self.send_buffers.len()
-            + self.in_flight_fin_streams.len()
+            + self.delivery.unacknowledged_fins()
             + self.pending_bi_opens.len()
             + self.pending_uni_opens.len();
         if streams >= MAX_PENDING_STREAMS / 2 {
@@ -441,9 +428,32 @@ impl QuicMoqConnectionDriver {
         self.close_reason = Some(ConnectionClose::Local(code));
     }
 
+    fn close_webtransport(&mut self, now: Instant, code: u64, reason: &str) {
+        if self.close_reason.is_none() {
+            self.close(now, code, reason);
+            self.close_reason = Some(ConnectionClose::WebTransport(code));
+        }
+    }
+
+    fn release_underlay_stream(&mut self, now: Instant, id: StreamId) -> bool {
+        if let Some(code) = self.underlay.as_mut().and_then(|ul| ul.release_stream(id)) {
+            self.close_webtransport(
+                now,
+                code,
+                "HTTP/3 critical stream or WebTransport session ended",
+            );
+            return true;
+        }
+        false
+    }
+
     // The absolute clock starts at connection creation and includes TLS and
     // Extended CONNECT. Never let a late readable SETUP disarm it.
-    fn check_setup(&mut self, now: Instant) -> bool {
+    fn begin_turn(&mut self, now: Instant) -> bool {
+        // One monotonic input drives all the connection events in this turn.
+        if let Some(moqt) = &mut self.moqt {
+            moqt.set_now(now);
+        }
         if self.setup_deadline.is_some_and(|deadline| now >= deadline) {
             // An explicit local close already queued by the owning session wins.
             if self.moqt.as_ref().is_some_and(MoqtSessionEngine::is_closed) {
@@ -461,13 +471,13 @@ impl QuicMoqConnectionDriver {
     }
 
     pub fn handle_connection_event(&mut self, now: Instant, ev: quinn_proto::ConnectionEvent) {
-        if self.check_setup(now) {
+        if self.begin_turn(now) {
             self.conn.handle_event(ev);
         }
     }
 
     pub fn handle_timeout(&mut self, now: Instant) {
-        if !self.check_setup(now) {
+        if !self.begin_turn(now) {
             return;
         }
         self.conn.handle_timeout(now);
@@ -484,7 +494,7 @@ impl QuicMoqConnectionDriver {
         max_datagrams: usize,
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
-        self.check_setup(now);
+        self.begin_turn(now);
         buf.clear();
         self.conn.poll_transmit(now, max_datagrams, buf)
     }
@@ -492,7 +502,7 @@ impl QuicMoqConnectionDriver {
     /// Advance all Sans-I/O state machines (`Connection` -> `Underlay` -> `MoqtSessionEngine` -> `Connection`)
     /// until quiescence and return high-level [`MoqtSessionEvent`]s and the earliest timer deadline.
     pub fn drive(&mut self, now: Instant) -> DriverPoll {
-        if !self.check_setup(now) {
+        if !self.begin_turn(now) {
             return DriverPoll {
                 close_reason: self.close_reason,
                 failure: self.failure.take(),
@@ -503,16 +513,17 @@ impl QuicMoqConnectionDriver {
         // Credit may arrive after the application cancelled a request. Drop its
         // queued open before handling StreamEvent::Available or sending any bytes.
         if let Some(engine) = &self.moqt {
-            self.pending_bi_opens.retain(|item| match item.kind {
-                PendingBiOpenKind::Control => true,
-                PendingBiOpenKind::Request(id) => engine.awaiting_request_stream(id),
-            });
+            self.pending_bi_opens
+                .retain(|item| engine.awaiting_request_stream(item.request_id));
         }
         let mut out = DriverPoll::default();
 
         // 1. Drain `quinn_proto::Connection` events
         self.reads.resume_at = None;
         for i in 0..EVENTS_PER_TURN {
+            if self.close_reason.is_some() {
+                break;
+            }
             let Some(ev) = self.conn.poll() else { break };
             if i + 1 == EVENTS_PER_TURN {
                 self.reads.resume_at = Some(now);
@@ -533,20 +544,22 @@ impl QuicMoqConnectionDriver {
                     },
                     StreamEvent::Readable { id } => self.reads.insert(id),
                     StreamEvent::Writable { id } => {
-                        self.flush_stream(id);
+                        self.flush_stream(now, id);
                     }
                     StreamEvent::Available { dir } => match dir {
-                        Dir::Bi => self.try_open_queued_bi_streams(),
+                        Dir::Bi => self.try_open_queued_bi_streams(now),
                         // Pump after pending subgroup cancellations have run.
                         Dir::Uni => {}
                     },
                     StreamEvent::Finished { id } => {
-                        if self.in_flight_fin_streams.remove(&id) {
-                            self.subgroups.finished(id);
+                        if let Some(request_id) = self.delivery.acknowledged(id)
+                            && let Some(moqt) = &mut self.moqt
+                        {
+                            moqt.notify_fetch_finished(request_id);
                         }
                     }
                     StreamEvent::Stopped { id, error_code } => {
-                        self.stop_outbound(id, error_code.into_inner().into())
+                        self.stop_outbound(now, id, Some(error_code))
                     }
                 },
                 Event::DatagramReceived => self.reads.datagrams = true,
@@ -554,45 +567,11 @@ impl QuicMoqConnectionDriver {
             }
         }
 
-        for (dir, mut more) in [
-            (Dir::Bi, self.reads.accept_bi),
-            (Dir::Uni, self.reads.accept_uni),
-        ] {
-            if !more {
-                continue;
-            }
-            for _ in 0..STREAMS_PER_DIRECTION {
-                let Some(id) = self.conn.streams().accept(dir) else {
-                    more = false;
-                    break;
-                };
-                self.reads.insert(id);
-            }
-            match dir {
-                Dir::Bi => self.reads.accept_bi = more,
-                Dir::Uni => self.reads.accept_uni = more,
-            }
-        }
-
-        // 2. Prioritize control, reserving a separate share for media.
-        for sid in self.reads.batch() {
-            self.drain_readable_stream(now, sid);
-        }
-        if self.reads.datagrams {
-            for _ in 0..EVENTS_PER_TURN {
-                let Some(dgram) = self.conn.datagrams().recv() else {
-                    self.reads.datagrams = false;
-                    break;
-                };
-                self.on_raw_datagram(now, dgram);
-            }
-        }
-        if self.reads.datagrams
-            || self.reads.accept_bi
-            || self.reads.accept_uni
-            || !self.reads.ids.is_empty()
-        {
-            self.reads.resume_at = Some(now);
+        // 2. A stream can be readable before TLS reports Connected. Leave
+        // early bytes in Quinn until ALPN and the peer transport parameters
+        // are known. Connected will wake the driver without a polling loop.
+        if self.underlay.is_some() && self.close_reason.is_none() {
+            self.drain_inbound(now);
         }
 
         // 3. A later read in this drive may cancel an earlier request. Deliver
@@ -631,7 +610,7 @@ impl QuicMoqConnectionDriver {
         out.next_timeout = self.next_timeout();
         out.close_reason = self.close_reason;
         out.failure = self.failure.take();
-        out.stopped_subgroups = self.subgroups.take_stopped();
+        out.stopped_subgroups = self.delivery.subgroups.take_stopped();
         out
     }
 
@@ -651,25 +630,58 @@ impl QuicMoqConnectionDriver {
         if self.underlay.is_some() {
             return;
         }
-        let alpn_bytes = self
-            .conn
-            .crypto_session()
-            .handshake_data()
-            .and_then(|hs| {
-                hs.downcast_ref::<quinn_proto::crypto::rustls::HandshakeData>()
-                    .and_then(|d| d.protocol.clone())
-            })
-            .unwrap_or_else(|| moq_formats::primitives::ALPN_MOQT_DRAFT23.to_vec());
+        let alpn = self.conn.crypto_session().handshake_data().and_then(|hs| {
+            hs.downcast_ref::<quinn_proto::crypto::rustls::HandshakeData>()
+                .and_then(|d| d.protocol.clone())
+        });
+        let max_datagram_size = self.conn.datagrams().max_size();
+        self.negotiate_underlay(now, alpn.as_deref(), max_datagram_size);
+    }
 
-        self.alpn_string = String::from_utf8_lossy(&alpn_bytes).into_owned();
+    /// Both local TLS builders enable DATAGRAM. Require usable peer credit
+    /// before sending HTTP/3 SETTINGS or starting a raw MOQT session (§6).
+    fn negotiate_underlay(
+        &mut self,
+        now: Instant,
+        alpn: Option<&[u8]>,
+        max_datagram_size: Option<usize>,
+    ) {
+        let Some(alpn_bytes) = alpn else {
+            self.failure = Some(MoqProtoError::Protocol(
+                "no application protocol negotiated",
+            ));
+            self.close(
+                now,
+                SessionErrorCode::ProtocolViolation.to_code(),
+                "missing ALPN",
+            );
+            return;
+        };
+        if max_datagram_size.is_none_or(|n| n == 0) {
+            self.failure = Some(MoqProtoError::Protocol("MOQT requires QUIC DATAGRAM"));
+            if alpn_bytes == ALPN_H3 {
+                self.close_webtransport(
+                    now,
+                    WT_REQUIREMENTS_NOT_MET,
+                    "QUIC DATAGRAM not negotiated",
+                );
+            } else {
+                self.close(
+                    now,
+                    SessionErrorCode::ProtocolViolation.to_code(),
+                    "QUIC DATAGRAM not negotiated",
+                );
+            }
+            return;
+        }
 
         let ul_res = match self.role {
             MoqEndpointRole::Server => {
-                UnderlayFramingEngine::from_alpn(&alpn_bytes, &self.wt_path_prefix)
+                UnderlayFramingEngine::from_alpn(alpn_bytes, &self.wt_path_prefix)
                     .map(|engine| engine.with_browser_origins(self.browser_origins.clone()))
             }
             MoqEndpointRole::Client => UnderlayFramingEngine::new_client_from_alpn(
-                &alpn_bytes,
+                alpn_bytes,
                 &self.client_authority,
                 &self.client_path,
             ),
@@ -677,14 +689,68 @@ impl QuicMoqConnectionDriver {
 
         match ul_res {
             Ok(mut ul) => {
+                self.alpn_string = String::from_utf8_lossy(alpn_bytes).into_owned();
                 let poll = ul.on_connection_established();
                 self.underlay = Some(ul);
                 self.apply_underlay_poll(now, poll);
             }
             Err(e) => {
                 self.failure = Some(MoqProtoError::decode(e, "moq.alpn"));
-                self.close(now, 0x01, "unsupported ALPN");
+                self.close(
+                    now,
+                    SessionErrorCode::ProtocolViolation.to_code(),
+                    "unsupported ALPN",
+                );
             }
+        }
+    }
+
+    fn drain_inbound(&mut self, now: Instant) {
+        for (dir, mut more) in [
+            (Dir::Bi, self.reads.accept_bi),
+            (Dir::Uni, self.reads.accept_uni),
+        ] {
+            if !more {
+                continue;
+            }
+            for _ in 0..STREAMS_PER_DIRECTION {
+                let Some(id) = self.conn.streams().accept(dir) else {
+                    more = false;
+                    break;
+                };
+                self.reads.insert(id);
+            }
+            match dir {
+                Dir::Bi => self.reads.accept_bi = more,
+                Dir::Uni => self.reads.accept_uni = more,
+            }
+        }
+
+        // Reserve a separate share for each stream direction.
+        for sid in self.reads.batch() {
+            if self.close_reason.is_some() {
+                break;
+            }
+            self.drain_readable_stream(now, sid);
+        }
+        if self.reads.datagrams {
+            for _ in 0..EVENTS_PER_TURN {
+                if self.close_reason.is_some() {
+                    break;
+                }
+                let Some(dgram) = self.conn.datagrams().recv() else {
+                    self.reads.datagrams = false;
+                    break;
+                };
+                self.on_raw_datagram(now, dgram);
+            }
+        }
+        if self.reads.datagrams
+            || self.reads.accept_bi
+            || self.reads.accept_uni
+            || !self.reads.ids.is_empty()
+        {
+            self.reads.resume_at = Some(now);
         }
     }
 
@@ -742,23 +808,22 @@ impl QuicMoqConnectionDriver {
                 continue;
             };
             let poll = ul.handle_stream_data(sid, &bytes, fin);
+            let rejected = poll.actions.iter().any(|action| {
+                matches!(action, UnderlayAction::RejectStream { stream_id, .. } if *stream_id == sid)
+            });
             self.apply_underlay_poll(now, poll);
+            if rejected {
+                return;
+            }
         }
         if let Some(code) = reset
             && self.close_reason.is_none()
         {
-            if self
-                .underlay
-                .as_mut()
-                .is_some_and(|ul| ul.release_stream(sid))
+            let code = self.decode_stream_error(code);
+            if !self.release_underlay_stream(now, sid)
+                && let Some(moqt) = &mut self.moqt
             {
-                self.close(
-                    now,
-                    SessionErrorCode::ProtocolViolation.to_code(),
-                    "critical stream reset",
-                );
-            } else if let Some(moqt) = &mut self.moqt {
-                moqt.handle_stream_reset(sid, StreamResetErrorCode::from_code(code.into_inner()));
+                moqt.handle_stream_reset(sid, code);
             }
         }
         // Process the complete read batch before acknowledging STOP_SENDING.
@@ -776,11 +841,13 @@ impl QuicMoqConnectionDriver {
 
     fn apply_underlay_poll(&mut self, now: Instant, poll: crate::underlay_engine::UnderlayPoll) {
         for act in poll.actions {
+            if self.close_reason.is_some() {
+                return;
+            }
             match act {
                 UnderlayAction::OpenH3ControlUni { initial_bytes } => {
                     if let Some(sid) = self.conn.streams().open(Dir::Uni) {
-                        let _ = self.conn.send_stream(sid).set_priority(i32::MAX);
-                        self.enqueue_stream_write(sid, initial_bytes, false);
+                        self.open_h3_control(now, sid, initial_bytes);
                     } else {
                         self.pending_h3_ctrl_uni = Some(initial_bytes);
                     }
@@ -791,7 +858,7 @@ impl QuicMoqConnectionDriver {
                         if let Some(ul) = &mut self.underlay {
                             ul.register_client_wt_connect_stream(sid);
                         }
-                        self.enqueue_stream_write(sid, initial_bytes, false);
+                        self.enqueue_stream_write(now, sid, initial_bytes, false);
                     } else {
                         self.pending_client_wt_connect_bi = Some(initial_bytes);
                     }
@@ -801,13 +868,22 @@ impl QuicMoqConnectionDriver {
                     bytes,
                     fin,
                 } => {
-                    self.enqueue_stream_write(stream_id, bytes, fin);
+                    self.enqueue_stream_write(now, stream_id, bytes, fin);
+                }
+                UnderlayAction::RejectStream { stream_id, code } => {
+                    // These are HTTP/3 stream errors, prior to MOQT dispatch.
+                    let code = VarInt::from_u64(code).unwrap_or(VarInt::MAX);
+                    let _ = self.conn.recv_stream(stream_id).stop(code);
+                    if stream_id.dir() == Dir::Bi {
+                        self.send_buffers.remove(&stream_id);
+                        let _ = self.conn.send_stream(stream_id).reset(code);
+                    }
+                    self.release_underlay_stream(now, stream_id);
                 }
                 UnderlayAction::CloseConnection { code, reason } => {
                     if self.close_reason.is_none() {
                         self.failure = poll.failure;
-                        self.close(now, code, &reason);
-                        self.close_reason = Some(ConnectionClose::WebTransport(code));
+                        self.close_webtransport(now, code, &reason);
                     }
                     return;
                 }
@@ -815,13 +891,19 @@ impl QuicMoqConnectionDriver {
         }
 
         for ev in poll.events {
+            if self.close_reason.is_some() {
+                return;
+            }
             match ev {
                 UnderlayEvent::SessionReady { kind, version } => {
                     if self.moqt.is_none() {
                         let engine = match self.role {
-                            MoqEndpointRole::Server => {
-                                MoqtSessionEngine::try_new(now, version, self.moqt_cfg.clone())
-                            }
+                            MoqEndpointRole::Server => MoqtSessionEngine::try_new(
+                                now,
+                                kind,
+                                version,
+                                self.moqt_cfg.clone(),
+                            ),
                             MoqEndpointRole::Client => MoqtSessionEngine::try_new_client(
                                 now,
                                 kind,
@@ -835,11 +917,12 @@ impl QuicMoqConnectionDriver {
                         };
                         match engine {
                             Ok(engine) => self.moqt = Some(engine),
-                            Err(_) => {
+                            Err(error) => {
+                                self.failure = Some(error);
                                 self.close(
                                     now,
                                     SessionErrorCode::InternalError.to_code(),
-                                    "invalid MoQ setup timeout",
+                                    "could not initialize MOQT session",
                                 );
                                 return;
                             }
@@ -871,8 +954,7 @@ impl QuicMoqConnectionDriver {
                 }
                 UnderlayEvent::SessionClosed { reason } => {
                     if self.close_reason.is_none() {
-                        self.close(now, 0, &reason);
-                        self.close_reason = Some(ConnectionClose::WebTransport(0));
+                        self.close_webtransport(now, 0, &reason);
                     }
                     return;
                 }
@@ -881,6 +963,9 @@ impl QuicMoqConnectionDriver {
     }
 
     fn pump_moqt_actions(&mut self, now: Instant) {
+        if self.close_reason.is_some() {
+            return;
+        }
         let mut actions = self
             .moqt
             .as_mut()
@@ -888,23 +973,19 @@ impl QuicMoqConnectionDriver {
             .unwrap_or_default();
         loop {
             for act in actions {
+                if self.close_reason.is_some() {
+                    return;
+                }
                 match act {
-                    MoqtTransportAction::OpenControlBiStream { initial_bytes } => {
-                        self.pending_bi_opens.push_front(PendingBiOpen {
-                            kind: PendingBiOpenKind::Control,
-                            initial_bytes,
-                        });
-                        self.try_open_queued_bi_streams();
-                    }
                     MoqtTransportAction::OpenBiRequestStream {
                         request_id,
                         initial_bytes,
                     } => {
                         self.pending_bi_opens.push_back(PendingBiOpen {
-                            kind: PendingBiOpenKind::Request(request_id),
+                            request_id,
                             initial_bytes,
                         });
-                        self.try_open_queued_bi_streams();
+                        self.try_open_queued_bi_streams(now);
                     }
                     MoqtTransportAction::OpenUniDataStream {
                         context,
@@ -922,7 +1003,8 @@ impl QuicMoqConnectionDriver {
                         bytes,
                         fin,
                     } => {
-                        self.enqueue_stream_write(stream_id, bytes, fin);
+                        self.delivery.track_write(stream_id, &bytes, fin);
+                        self.enqueue_stream_write(now, stream_id, bytes, fin);
                     }
                     MoqtTransportAction::SetStreamPriority {
                         stream_id,
@@ -933,31 +1015,25 @@ impl QuicMoqConnectionDriver {
                         let _ = self.conn.send_stream(stream_id).set_priority(priority);
                     }
                     MoqtTransportAction::ResetStream { stream_id, code } => {
-                        self.subgroups.evicted(stream_id);
-                        self.send_buffers.remove(&stream_id);
-                        self.in_flight_fin_streams.remove(&stream_id);
-                        let _ = self
-                            .conn
-                            .send_stream(stream_id)
-                            .reset(VarInt::from_u64(code.to_code()).unwrap_or(VarInt::MAX));
+                        self.reset_outbound(now, stream_id, code);
                     }
                     MoqtTransportAction::CancelPendingSubgroup { key } => {
-                        self.pending_uni_opens.retain(|item| {
-                            !matches!(
-                                item.context,
-                                OutboundUniContext::Subgroup { key: k, .. } if k == key
+                        self.abandon_pending(|ctx| {
+                            matches!(ctx,
+                                OutboundUniContext::Subgroup { key: pending, .. } if *pending == key
                             )
                         });
                     }
+                    MoqtTransportAction::CancelFetch { request_id } => {
+                        self.cancel_fetch(now, request_id);
+                    }
                     MoqtTransportAction::StopSending { stream_id, code } => {
-                        let _ = self
-                            .conn
-                            .recv_stream(stream_id)
-                            .stop(VarInt::from_u64(code.to_code()).unwrap_or(VarInt::MAX));
+                        let Some(code) = self.checked_stream_error(now, code) else {
+                            return;
+                        };
+                        let _ = self.conn.recv_stream(stream_id).stop(code);
                         // Quinn consumes subsequent FIN/RESET internally once stopped.
-                        if let Some(ul) = &mut self.underlay {
-                            ul.release_stream(stream_id);
-                        }
+                        self.release_underlay_stream(now, stream_id);
                         if let Some(moqt) = &mut self.moqt {
                             moqt.notify_inbound_stopped(stream_id);
                         }
@@ -996,7 +1072,7 @@ impl QuicMoqConnectionDriver {
             // An entire batch of GOPs may have been produced before QUIC gets
             // a turn. Cancel stale opens first: once the engine forgot the
             // subgroup, it could never enqueue a FIN for an opened stream.
-            self.try_open_queued_uni_streams();
+            self.try_open_queued_uni_streams(now);
             let Some(engine) = &mut self.moqt else { break };
             actions = engine.drain_actions();
             if actions.is_empty() {
@@ -1058,7 +1134,7 @@ impl QuicMoqConnectionDriver {
 
     fn within_send_budget(&self) -> bool {
         let streams = self.send_buffers.len()
-            + self.in_flight_fin_streams.len()
+            + self.delivery.unacknowledged_fins()
             + self.pending_bi_opens.len()
             + self.pending_uni_opens.len();
         let chunks = self
@@ -1074,180 +1150,28 @@ impl QuicMoqConnectionDriver {
             );
         within_send_budget(streams, chunks)
     }
-
-    fn try_open_queued_bi_streams(&mut self) {
-        if let Some(wt_req) = self.pending_client_wt_connect_bi.take() {
-            if let Some(sid) = self.conn.streams().open(Dir::Bi) {
-                let _ = self.conn.send_stream(sid).set_priority(i32::MAX);
-                if let Some(ul) = &mut self.underlay {
-                    ul.register_client_wt_connect_stream(sid);
-                }
-                self.enqueue_stream_write(sid, wt_req, false);
-            } else {
-                self.pending_client_wt_connect_bi = Some(wt_req);
-                return;
-            }
-        }
-
-        while !self.pending_bi_opens.is_empty() {
-            let Some(sid) = self.conn.streams().open(Dir::Bi) else {
-                break;
-            };
-            let item = self.pending_bi_opens.pop_front().unwrap();
-            let prefix = if let Some(ul) = &mut self.underlay {
-                ul.register_local_app_bi_stream(sid);
-                ul.encode_local_stream_open_prefix(Dir::Bi).ok().flatten()
-            } else {
-                None
-            };
-            let mut full = BytesMut::new();
-            if let Some(p) = prefix {
-                full.extend_from_slice(&p);
-            }
-            full.extend_from_slice(&item.initial_bytes);
-            if let Some(moqt) = &mut self.moqt {
-                match item.kind {
-                    PendingBiOpenKind::Control => {
-                        let _ = self.conn.send_stream(sid).set_priority(i32::MAX);
-                        moqt.register_opened_control_stream(sid);
-                    }
-                    PendingBiOpenKind::Request(req_id) => {
-                        moqt.register_opened_bi_stream(req_id, sid);
-                    }
-                }
-            }
-            self.enqueue_stream_write(sid, full.freeze(), false);
-        }
-    }
-
-    fn try_open_queued_uni_streams(&mut self) {
-        if let Some(h3_ctrl) = self.pending_h3_ctrl_uni.take() {
-            if let Some(sid) = self.conn.streams().open(Dir::Uni) {
-                let _ = self.conn.send_stream(sid).set_priority(i32::MAX);
-                self.enqueue_stream_write(sid, h3_ctrl, false);
-            } else {
-                self.pending_h3_ctrl_uni = Some(h3_ctrl);
-                return;
-            }
-        }
-
-        while !self.pending_uni_opens.is_empty() {
-            let Some(sid) = self.conn.streams().open(Dir::Uni) else {
-                break;
-            };
-            let item = self.pending_uni_opens.pop_front().unwrap();
-            let prio = match &item.context {
-                OutboundUniContext::Subgroup { priority, .. }
-                | OutboundUniContext::Fetch { priority, .. } => *priority,
-            };
-            let _ = self.conn.send_stream(sid).set_priority(prio);
-
-            let prefix = self
-                .underlay
-                .as_ref()
-                .and_then(|u| u.encode_local_stream_open_prefix(Dir::Uni).ok().flatten());
-            let mut full = BytesMut::new();
-            if let Some(p) = prefix {
-                full.extend_from_slice(&p);
-            }
-            full.extend_from_slice(&item.initial_bytes);
-
-            if let OutboundUniContext::Subgroup { key, .. } = item.context {
-                self.subgroups.open(sid, key);
-            }
-            if let Some(moqt) = &mut self.moqt {
-                moqt.register_opened_uni_stream(&item.context, sid);
-            }
-            self.enqueue_stream_write(sid, full.freeze(), item.fin);
-        }
-    }
-
-    fn stop_outbound(&mut self, sid: StreamId, code: StreamResetErrorCode) {
-        self.subgroups.stopped(sid, code);
-        self.in_flight_fin_streams.remove(&sid);
-        let _ = self
-            .conn
-            .send_stream(sid)
-            .reset(VarInt::from_u64(code.to_code()).unwrap_or(VarInt::MAX));
-        self.send_buffers.remove(&sid);
-        if let Some(moqt) = &mut self.moqt {
-            moqt.notify_stream_stopped(sid);
-        }
-    }
-
-    fn enqueue_stream_write(&mut self, sid: StreamId, bytes: Bytes, fin: bool) {
-        self.send_buffers.entry(sid).or_default().push(bytes, fin);
-        self.flush_stream(sid);
-    }
-
-    fn flush_stream(&mut self, sid: StreamId) {
-        let Some(buf) = self.send_buffers.get_mut(&sid) else {
-            return;
-        };
-        let mut send = self.conn.send_stream(sid);
-
-        while let Some(mut chunk) = buf.partial.take().or_else(|| {
-            let front = buf.chunks.front_mut()?;
-            let part = self.subgroups.take_chunk(sid, front);
-            if front.is_empty() {
-                buf.chunks.pop_front();
-            }
-            Some(part)
-        }) {
-            match send.write_chunks(std::slice::from_mut(&mut chunk)) {
-                Ok(written) => self.subgroups.written(sid, written.bytes),
-                Err(WriteError::Blocked) => {}
-                Err(WriteError::Stopped(code)) => {
-                    self.stop_outbound(sid, code.into_inner().into());
-                    return;
-                }
-                Err(WriteError::ClosedStream) => {
-                    self.stop_outbound(sid, StreamResetErrorCode::SessionClosed);
-                    return;
-                }
-            }
-            if !chunk.is_empty() {
-                buf.partial = Some(chunk);
-                return;
-            }
-        }
-
-        if buf.fin_pending {
-            match send.finish() {
-                Ok(()) => {
-                    self.in_flight_fin_streams.insert(sid);
-                    self.send_buffers.remove(&sid);
-                    if let Some(moqt) = &mut self.moqt {
-                        moqt.notify_uni_stream_flushed(sid);
-                    }
-                }
-                Err(FinishError::Stopped(code)) => {
-                    self.stop_outbound(sid, code.into_inner().into())
-                }
-                Err(FinishError::ClosedStream) => {
-                    self.stop_outbound(sid, StreamResetErrorCode::SessionClosed)
-                }
-            }
-        } else if buf.is_empty_and_no_fin() {
-            self.send_buffers.remove(&sid);
-        }
-    }
 }
 
 #[cfg(test)]
-mod read_tests {
+mod tests {
     use super::*;
+    use moq_formats::{
+        errors::MoqFormatError,
+        primitives::ALPN_MOQT,
+        transport::error_codes::StreamResetErrorCode,
+        webtransport::{
+            H3Frame,
+            error_code::{H3_CLOSED_CRITICAL_STREAM, WT_SESSION_GONE},
+            wt_stream_error_to_h3,
+        },
+    };
     use quinn_proto::Side;
 
-    #[test]
-    fn datagram_before_webtransport_connect_keeps_the_framing_cause() {
-        use moq_formats::{errors::MoqFormatError, primitives::ALPN_H3};
+    fn pending_webtransport_driver(now: Instant) -> QuicMoqConnectionDriver {
         use quinn_proto::{Endpoint, EndpointConfig};
-        use yams_diagnostics::{DiagnosticReport, find_source};
 
         use crate::tls::{MoqCertVerification, build_quic_client_config};
 
-        let now = Instant::now();
         let config = build_quic_client_config(
             &[ALPN_H3.to_vec()],
             MoqCertVerification::RootStore(rustls::RootCertStore::empty().into()),
@@ -1271,6 +1195,232 @@ mod read_tests {
         driver.underlay = Some(
             UnderlayFramingEngine::new_client_from_alpn(ALPN_H3, "localhost", "/moq").unwrap(),
         );
+        driver
+    }
+
+    fn pending_fetch(id: u64) -> PendingUniOpen {
+        PendingUniOpen {
+            context: OutboundUniContext::Fetch {
+                request_id: RequestId(id),
+                priority: 1,
+            },
+            initial_bytes: Bytes::from_static(b"fetch"),
+            fin: true,
+        }
+    }
+
+    #[test]
+    fn early_readiness_waits_for_tls_without_losing_the_quinn_edge() {
+        let now = Instant::now();
+        let mut driver = pending_webtransport_driver(now);
+        driver.underlay = None;
+        let stream = StreamId::new(Side::Server, Dir::Uni, 0);
+        driver.reads.insert(stream);
+        driver.reads.accept_uni = true;
+        driver.reads.datagrams = true;
+        let poll = driver.drive(now);
+        assert!(poll.close_reason.is_none());
+        assert!(poll.moqt_events.is_empty());
+        assert!(driver.reads.ids.contains(&stream));
+        assert!(driver.reads.datagrams && driver.reads.accept_uni);
+        assert_eq!(driver.reads.resume_at, None);
+    }
+
+    #[test]
+    fn missing_or_unusable_peer_datagrams_prevent_both_handshakes() {
+        let now = Instant::now();
+        for (alpn, expected) in [
+            (
+                ALPN_H3,
+                ConnectionClose::WebTransport(WT_REQUIREMENTS_NOT_MET),
+            ),
+            (
+                ALPN_MOQT,
+                ConnectionClose::Local(SessionErrorCode::ProtocolViolation.to_code()),
+            ),
+        ] {
+            for max_size in [None, Some(0)] {
+                let mut driver = pending_webtransport_driver(now);
+                driver.underlay = None;
+                driver.negotiate_underlay(now, Some(alpn), max_size);
+                assert_eq!(driver.close_reason, Some(expected));
+                assert!(matches!(
+                    driver.failure,
+                    Some(MoqProtoError::Protocol("MOQT requires QUIC DATAGRAM"))
+                ));
+                assert!(driver.pending_h3_ctrl_uni.is_none());
+                assert!(driver.underlay_kind().is_none());
+                assert!(driver.moqt().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn no_alpn_or_an_unknown_version_cannot_fall_back_to_moqt() {
+        let now = Instant::now();
+        for alpn in [None, Some(&b""[..]), Some(&b"moqt-22"[..])] {
+            let mut driver = pending_webtransport_driver(now);
+            driver.underlay = None;
+            driver.negotiate_underlay(now, alpn, Some(1_200));
+            assert!(driver.failure.is_some());
+            assert!(driver.close_reason.is_some());
+            assert!(driver.alpn().is_empty());
+            assert!(driver.underlay_kind().is_none());
+            assert!(driver.moqt().is_none());
+        }
+    }
+
+    #[test]
+    fn an_unavailable_wt_prefix_fails_before_consuming_stream_credit() {
+        let now = Instant::now();
+        for dir in [Dir::Uni, Dir::Bi] {
+            let mut driver = pending_webtransport_driver(now);
+            match dir {
+                Dir::Uni => {
+                    driver.pending_uni_opens.push_back(pending_fetch(4));
+                    driver.try_open_queued_uni_streams(now);
+                    assert_eq!(driver.pending_uni_opens.len(), 1);
+                }
+                Dir::Bi => {
+                    driver.pending_bi_opens.push_back(PendingBiOpen {
+                        request_id: RequestId(4),
+                        initial_bytes: Bytes::from_static(b"request"),
+                    });
+                    driver.try_open_queued_bi_streams(now);
+                    assert_eq!(driver.pending_bi_opens.len(), 1);
+                }
+            }
+            assert!(matches!(
+                driver.failure,
+                Some(MoqProtoError::Format(MoqFormatError::WebTransportFraming(
+                    _
+                )))
+            ));
+            assert!(driver.send_buffers.is_empty());
+            assert_eq!(
+                driver.close_reason,
+                Some(ConnectionClose::Local(
+                    SessionErrorCode::InternalError.to_code()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_fetch_retires_blocked_and_open_streams_including_submitted_fin() {
+        let now = Instant::now();
+        let mut driver = pending_webtransport_driver(now);
+        driver
+            .pending_uni_opens
+            .extend([pending_fetch(8), pending_fetch(12)]);
+        driver.pending_uni_opens.push_back(PendingUniOpen {
+            context: OutboundUniContext::Control,
+            initial_bytes: Bytes::new(),
+            fin: false,
+        });
+        let writing = StreamId::new(Side::Client, Dir::Uni, 2);
+        let awaiting_ack = StreamId::new(Side::Client, Dir::Uni, 3);
+        driver.delivery.open(writing, &pending_fetch(8).context);
+        driver
+            .delivery
+            .open(awaiting_ack, &pending_fetch(8).context);
+        driver.delivery.fin_sent(awaiting_ack);
+        driver
+            .send_buffers
+            .entry(writing)
+            .or_default()
+            .push(Bytes::from_static(b"partial"), true);
+        assert!(driver.has_pending_delivery());
+        driver.cancel_fetch(now, RequestId(8));
+        assert!(driver.send_buffers.is_empty());
+        assert_eq!(driver.delivery.unacknowledged_fins(), 0);
+        assert_eq!(driver.delivery.acknowledged(awaiting_ack), None);
+        assert!(!driver.delivery.pending());
+        assert!(driver.has_pending_delivery());
+        assert_eq!(driver.pending_uni_opens.len(), 2);
+        driver.cancel_fetch(now, RequestId(12));
+        assert!(!driver.has_pending_delivery());
+        assert_eq!(driver.pending_uni_opens.len(), 1);
+        assert!(matches!(
+            driver.pending_uni_opens[0].context,
+            OutboundUniContext::Control
+        ));
+        assert!(driver.delivery.subgroups.take_stopped().is_empty());
+        assert!(driver.close_reason.is_none());
+    }
+
+    #[test]
+    fn stopping_h3_control_or_connect_terminates_wt_before_moqt_dispatch() {
+        let now = Instant::now();
+        for (dir, expected) in [
+            (Dir::Uni, H3_CLOSED_CRITICAL_STREAM),
+            (Dir::Bi, WT_SESSION_GONE),
+        ] {
+            let mut driver = pending_webtransport_driver(now);
+            let ul = driver.underlay.as_mut().unwrap();
+            let id = StreamId::new(Side::Client, dir, 0);
+            match dir {
+                Dir::Uni => ul.register_local_h3_control(id),
+                Dir::Bi => {
+                    let settings = ul.handle_stream_data(
+                        StreamId::new(Side::Server, Dir::Uni, 0),
+                        &H3Frame::encode_control_stream_init(),
+                        false,
+                    );
+                    assert!(matches!(
+                        settings.actions.as_slice(),
+                        [UnderlayAction::OpenClientWtConnectBi { .. }]
+                    ));
+                    ul.register_client_wt_connect_stream(id);
+                }
+            }
+            driver.stop_outbound(now, id, Some(VarInt::from_u32(1)));
+            assert_eq!(
+                driver.close_reason,
+                Some(ConnectionClose::WebTransport(expected))
+            );
+            assert!(driver.moqt().is_none());
+            assert_eq!(driver.negotiated_version(), None);
+        }
+    }
+
+    #[test]
+    fn stop_and_reset_codes_use_the_negotiated_transport_domain() {
+        let now = Instant::now();
+        let mut driver = pending_webtransport_driver(now);
+        let cancelled = StreamResetErrorCode::Cancelled;
+        let wt = driver.checked_stream_error(now, cancelled).unwrap();
+        assert_eq!(wt.into_inner(), wt_stream_error_to_h3(1));
+        assert_eq!(driver.decode_stream_error(wt), cancelled);
+        assert_eq!(
+            driver.decode_stream_error(VarInt::from_u32(1)),
+            StreamResetErrorCode::SessionClosed
+        );
+        let large = StreamResetErrorCode::Extension(u64::from(u32::MAX) + 1);
+        assert!(driver.checked_stream_error(now, large).is_none());
+        assert!(matches!(driver.failure, Some(MoqProtoError::Protocol(_))));
+
+        let mut driver = pending_webtransport_driver(now);
+        driver.underlay = Some(
+            UnderlayFramingEngine::new_client_from_alpn(ALPN_MOQT, "localhost", "/moq").unwrap(),
+        );
+        assert_eq!(
+            driver
+                .checked_stream_error(now, cancelled)
+                .unwrap()
+                .into_inner(),
+            1
+        );
+        let raw = driver.checked_stream_error(now, large).unwrap();
+        assert_eq!(driver.decode_stream_error(raw), large);
+        assert!(driver.close_reason.is_none());
+    }
+
+    #[test]
+    fn datagram_before_webtransport_connect_keeps_the_framing_cause() {
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let mut driver = pending_webtransport_driver(Instant::now());
         let error = driver
             .send_datagram(
                 TrackAlias(7),

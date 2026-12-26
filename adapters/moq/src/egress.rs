@@ -1,6 +1,7 @@
 mod cache;
 mod range;
 
+pub use cache::FetchWindow;
 pub use range::{FillSettings, SubscriptionRange, SubscriptionSettings};
 
 use std::{collections::VecDeque, num::NonZeroU64};
@@ -324,14 +325,21 @@ impl MoqEgressEngine {
         self.cache(track).evicted_through()
     }
 
-    /// Return only the retained portion of the inclusive FETCH or Fill range.
-    pub fn fetch_range(
+    /// Freeze the available objects and the exact known history boundary
+    /// together, before the live cursor can advance or evict another group.
+    pub fn fetch_window(
         &self,
         track: MoqStandardTrackKind,
         start: Location,
         end: Location,
-    ) -> Vec<PackagedMoqObject> {
-        self.cache(track).range(start, end)
+    ) -> FetchWindow {
+        let open_group = match track {
+            MoqStandardTrackKind::Catalog => None,
+            MoqStandardTrackKind::Audio => self.audio_group,
+            MoqStandardTrackKind::Video => self.video_group,
+        };
+        self.cache(track)
+            .window(start, end, self.initial_group, open_group)
     }
 
     /// Bootstrap a subscriber from the current group. Closed groups remain available to FETCH.
@@ -823,7 +831,9 @@ mod tests {
         assert!(egress.latest_cached_group(kind).is_empty());
         assert_eq!(egress.final_cached_group(kind), first);
         assert_eq!(
-            egress.fetch_range(kind, Location::ZERO, Location::ZERO),
+            egress
+                .fetch_window(kind, Location::ZERO, Location::ZERO)
+                .objects(),
             first
         );
         egress.push_frame(&audio(20_000_000)).unwrap();

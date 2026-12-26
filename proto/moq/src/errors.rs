@@ -8,7 +8,7 @@ pub enum MoqProtoError {
     #[context]
     #[error("could not encode MoQ request")]
     EncodeRequest,
-    #[error("MoQ request credit unavailable")]
+    #[error("MoQ request capacity exhausted")]
     RequestUnavailable,
     #[context]
     #[error("could not encode MoQ subgroup header")]

@@ -1,27 +1,28 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use quinn_proto::StreamId;
 use tokio_util::bytes::{Bytes, BytesMut};
 
 use moq_formats::{
-    primitives::{
-        FullTrackName, Location, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
-    },
+    primitives::{FullTrackName, RequestId, SubscriberPriority, TrackAlias, TrackNamespace},
     transport::{
-        error_codes::SessionErrorCode,
+        error_codes::{RequestErrorCode, SessionErrorCode, StreamResetErrorCode},
+        kvp::RawKeyValuePair,
         messages::{
-            FetchMode, FetchRequest, PublishNamespaceRequest, PublishRequest, RequestStreamMessage,
-            RequestUpdateMessage, SubscribeRequest,
+            FetchRequest, MSG_FETCH, MSG_PUBLISH, MSG_PUBLISH_NAMESPACE, MSG_SUBSCRIBE,
+            MSG_TRACK_STATUS, PublishNamespaceRequest, PublishRequest, RequestStreamMessage,
+            RequestUpdateMessage, SubscribeRequest, TrackStatusRequest,
         },
-        params::{GroupOrder, MessageParameter, SubscriptionFilter},
+        params::{GroupOrder, LocationFilter, MessageParameter, TrackPropertySummary},
     },
 };
 use wire_codec::WireEncode;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
+use super::subscriptions::Role;
 use super::{
-    INITIAL_MAX_PEER_REQUEST_ID, MoqtControlTrace, MoqtSessionEngine, MoqtSessionEvent,
-    MoqtTransportAction, decode_request_messages, request_msg_kind,
+    MAX_PENDING_STREAMS, MoqtControlTrace, MoqtSessionEngine, MoqtSessionEvent,
+    MoqtTransportAction, decode_request_messages,
 };
 use crate::{
     errors::{MoqProtoError, MoqProtoResult},
@@ -29,12 +30,15 @@ use crate::{
 };
 
 fn encode_request(msg: &RequestStreamMessage) -> MoqProtoResult<Bytes> {
+    let id = msg
+        .request_id()
+        .ok_or(MoqProtoError::Protocol("missing local request ID"))?;
     msg.encode_to_bytes()
         .ctx(MoqProtoError::EncodeRequest, |error| {
             frame!(
                 "moq.encode_request",
-                method = request_msg_kind(msg),
-                request_id = msg.request_id().0
+                method = msg.message_name(),
+                request_id = id.0
             )
             .with_reason(error.diagnostic())
         })
@@ -45,7 +49,6 @@ fn encode_request(msg: &RequestStreamMessage) -> MoqProtoResult<Bytes> {
 #[derive(Debug)]
 pub(super) struct LocalRequests {
     pub(super) next: RequestId,
-    pub(super) limit: RequestId,
     by_id: HashMap<RequestId, LocalRequest>,
     by_stream: HashMap<StreamId, RequestId>,
 }
@@ -56,6 +59,7 @@ struct LocalRequest {
     buf: BytesMut,
     trace: Option<(&'static str, Bytes)>,
     state: RequestState,
+    goaway: bool,
 }
 
 #[derive(Debug)]
@@ -64,28 +68,31 @@ enum RequestState {
         track: FullTrackName,
         accepted: bool,
     },
-    /// Retained until peer FIN/RESET so a racing `SUBSCRIBE_OK` can retire its `TrackAlias`.
+    // A racing SUBSCRIBE_OK may still name an alias whose objects must be discarded.
     CancelledSubscribe {
         track: FullTrackName,
     },
     Publishing(FullTrackName, TrackAlias),
     Announcing(TrackNamespace),
-    Fetching,
-    FetchAccepted,
+    Fetching(GroupOrder),
+    AwaitingStatus,
+    Accepted,
     Published,
+    Done,
 }
 
 impl RequestState {
-    fn awaiting_response(&self) -> bool {
-        matches!(
-            self,
+    fn awaiting_response(&self) -> Option<u64> {
+        match self {
             Self::Subscribe {
-                accepted: false,
-                ..
-            } | Self::Publishing(..)
-                | Self::Announcing(_)
-                | Self::Fetching
-        )
+                accepted: false, ..
+            } => Some(MSG_SUBSCRIBE),
+            Self::Publishing(..) => Some(MSG_PUBLISH),
+            Self::Announcing(_) => Some(MSG_PUBLISH_NAMESPACE),
+            Self::Fetching(_) => Some(MSG_FETCH),
+            Self::AwaitingStatus => Some(MSG_TRACK_STATUS),
+            _ => None,
+        }
     }
 }
 
@@ -96,23 +103,20 @@ impl LocalRequests {
                 MoqEndpointRole::Client => RequestId::CLIENT_INITIAL,
                 MoqEndpointRole::Server => RequestId::SERVER_INITIAL,
             },
-            limit: RequestId(INITIAL_MAX_PEER_REQUEST_ID),
             by_id: HashMap::new(),
             by_stream: HashMap::new(),
         }
     }
 
-    fn next_id(&self) -> MoqProtoResult<RequestId> {
-        (self.next < self.limit)
-            .then_some(self.next)
+    pub(super) fn next_id(&self) -> MoqProtoResult<RequestId> {
+        self.next
+            .next_id()
+            .map(|_| self.next)
             .ok_or(MoqProtoError::RequestUnavailable)
     }
 
-    fn subscription(&self, id: RequestId) -> Option<&FullTrackName> {
-        match &self.by_id.get(&id)?.state {
-            RequestState::Subscribe { track, .. } => Some(track),
-            _ => None,
-        }
+    pub(super) fn contains(&self, id: RequestId) -> bool {
+        self.by_id.contains_key(&id)
     }
 
     fn bind(&mut self, id: RequestId, sid: StreamId) -> Option<MoqtControlTrace> {
@@ -132,7 +136,7 @@ impl LocalRequests {
             })
     }
 
-    fn stream(&self, id: RequestId) -> Option<StreamId> {
+    pub(super) fn stream(&self, id: RequestId) -> Option<StreamId> {
         let req = self.by_id.get(&id)?;
         if matches!(req.state, RequestState::CancelledSubscribe { .. }) {
             return None;
@@ -186,37 +190,43 @@ impl LocalRequests {
 
 impl MoqtSessionEngine {
     fn queue_local_bi_request(&mut self, msg: RequestStreamMessage) -> MoqProtoResult<RequestId> {
-        if self.closed {
-            return Err(MoqProtoError::Protocol("MOQT session closed"));
+        if !self.control.accepting() {
+            return Err(MoqProtoError::Protocol(
+                "MOQT session not accepting requests",
+            ));
         }
-        // Commit the ID, request state and trace only after successful encoding.
+        if self.local.by_id.len() >= MAX_PENDING_STREAMS {
+            return Err(MoqProtoError::RequestUnavailable);
+        }
+        // Nothing is registered before validation and encoding have succeeded.
+        msg.validate_filter_ranges(self.control.peer_filter_ranges)
+            .map_err(|_| MoqProtoError::Protocol("unsupported filter ranges"))?;
         let initial_bytes = encode_request(&msg)?;
-        let id = msg.request_id();
+        let id = self.local.next_id()?;
         let next = id.next_id().ok_or(MoqProtoError::RequestUnavailable)?;
         let trace = self
             .record_wire_traces
-            .then(|| (request_msg_kind(&msg), initial_bytes.clone()));
+            .then(|| (msg.message_name(), initial_bytes.clone()));
         let state = match msg {
-            RequestStreamMessage::Subscribe(req) => RequestState::Subscribe {
-                track: req.track,
-                accepted: false,
-            },
+            RequestStreamMessage::Subscribe(req) => {
+                self.begin_subscription(id, req.track.clone(), &req.parameters, Role::Subscriber)?;
+                RequestState::Subscribe {
+                    track: req.track,
+                    accepted: false,
+                }
+            }
             RequestStreamMessage::PublishNamespace(req) => RequestState::Announcing(req.namespace),
             RequestStreamMessage::Publish(req) => {
+                let summary = TrackPropertySummary::parse(&req.track_properties)?;
+                self.begin_subscription(id, req.track.clone(), &req.parameters, Role::Publisher)?;
+                self.set_publish_properties(id, req.largest_object(), &summary);
                 RequestState::Publishing(req.track, req.track_alias)
             }
+            RequestStreamMessage::TrackStatus(_) => RequestState::AwaitingStatus,
             RequestStreamMessage::Fetch(req) => {
-                let track = match req.mode {
-                    FetchMode::Standalone { track, .. } => Some(track),
-                    FetchMode::RelativeJoining {
-                        joining_request_id, ..
-                    }
-                    | FetchMode::AbsoluteJoining {
-                        joining_request_id, ..
-                    } => self.local.subscription(joining_request_id).cloned(),
-                };
-                self.inbound_fetches.insert(id, track);
-                RequestState::Fetching
+                let order = req.group_order();
+                self.register_fetch(id, req.track, None, order)?;
+                RequestState::Fetching(order)
             }
             _ => return Err(MoqProtoError::Protocol("invalid local request type")),
         };
@@ -227,6 +237,7 @@ impl MoqtSessionEngine {
                 buf: BytesMut::new(),
                 trace,
                 state,
+                goaway: false,
             },
         );
         self.local.next = next;
@@ -274,7 +285,7 @@ impl MoqtSessionEngine {
                 .local
                 .by_id
                 .values()
-                .any(|req| matches!(req.state, RequestState::Fetching))
+                .any(|req| matches!(req.state, RequestState::Fetching(_)))
             || !self.inbound_fetches.is_empty()
             || !self.inbound_uni.is_empty()
     }
@@ -291,18 +302,20 @@ impl MoqtSessionEngine {
         &mut self,
         track: FullTrackName,
         priority: SubscriberPriority,
-        group_order: GroupOrder,
-        filter: SubscriptionFilter,
+        group_order: Option<GroupOrder>,
+        filter: LocationFilter,
         mut extra_params: Vec<MessageParameter>,
     ) -> MoqProtoResult<RequestId> {
         let req_id = self.local.next_id()?;
 
         let mut parameters = Vec::with_capacity(3 + extra_params.len());
         parameters.push(MessageParameter::SubscriberPriority(priority));
-        if group_order != GroupOrder::Default {
+        if let Some(group_order) = group_order {
             parameters.push(MessageParameter::GroupOrder(group_order));
         }
-        parameters.push(MessageParameter::SubscriptionFilter(filter));
+        if filter != LocationFilter::None {
+            parameters.push(MessageParameter::LocationFilter(filter));
+        }
         parameters.append(&mut extra_params);
 
         let req = RequestStreamMessage::Subscribe(SubscribeRequest {
@@ -322,52 +335,85 @@ impl MoqtSessionEngine {
         self.send_subscribe(
             track,
             priority,
-            GroupOrder::Default,
-            SubscriptionFilter::LatestObject,
-            Vec::new(),
+            Some(GroupOrder::Ascending),
+            LocationFilter::NextObject,
+            vec![MessageParameter::FillParameters(vec![
+                MessageParameter::LocationFilter(LocationFilter::RelativeStart { groups: 1 }),
+            ])],
         )
     }
 
-    /// Send a `REQUEST_UPDATE` (e.g. `MessageParameter::NewGroupRequest(1)`) on an active locally initiated request stream.
+    /// §9.5. Updates consume a fresh ID while using the original request stream.
+    /// A returned None means that no update was committed.
     pub fn send_request_update(
         &mut self,
         request_id: RequestId,
         parameters: Vec<MessageParameter>,
-    ) -> MoqProtoResult<bool> {
-        let Some(stream_id) = self.local.stream(request_id) else {
-            return Ok(false);
+    ) -> MoqProtoResult<Option<RequestId>> {
+        let Some((stream_id, request_type)) = self.update_target(request_id) else {
+            return Ok(None);
         };
-        let msg = RequestStreamMessage::RequestUpdate(RequestUpdateMessage {
-            request_id,
+        if !self.update_credit(request_id) {
+            return Ok(None);
+        }
+        let id = self.local.next_id()?;
+        let update = RequestUpdateMessage {
+            request_id: id,
             parameters,
-        });
+        };
+        update.validate_for(request_type)?;
+        let msg = RequestStreamMessage::RequestUpdate(update);
+        msg.validate_filter_ranges(self.control.peer_filter_ranges)
+            .map_err(|_| MoqProtoError::Protocol("unsupported update filter ranges"))?;
         let bytes = encode_request(&msg)?;
+        let RequestStreamMessage::RequestUpdate(update) = msg else {
+            unreachable!()
+        };
+        self.commit_update(request_id, &update)?;
+        self.local.next = id.next_id().ok_or(MoqProtoError::RequestUnavailable)?;
+        self.requests_tx += 1;
         self.record_tx_trace(stream_id, "REQUEST_UPDATE", &bytes);
         self.pending_actions.push(MoqtTransportAction::WriteStream {
             stream_id,
             bytes,
             fin: false,
         });
-        Ok(true)
+        Ok(Some(id))
     }
 
-    /// Initiate a `FETCH` request (`Standalone`, `RelativeJoining`, or `AbsoluteJoining`).
     pub fn send_fetch(
         &mut self,
-        mode: FetchMode,
+        track: FullTrackName,
+        filter: LocationFilter,
         priority: SubscriberPriority,
         group_order: GroupOrder,
+        mut parameters: Vec<MessageParameter>,
+    ) -> MoqProtoResult<RequestId> {
+        if filter.is_relative() {
+            return Err(MoqProtoError::Protocol("FETCH requires an absolute range"));
+        }
+        parameters.push(MessageParameter::SubscriberPriority(priority));
+        parameters.push(MessageParameter::GroupOrder(group_order));
+        if filter != LocationFilter::None {
+            parameters.push(MessageParameter::LocationFilter(filter));
+        }
+        self.queue_local_bi_request(RequestStreamMessage::Fetch(FetchRequest {
+            request_id: self.local.next_id()?,
+            track,
+            parameters,
+        }))
+    }
+
+    pub fn send_track_status(
+        &mut self,
+        track: FullTrackName,
         parameters: Vec<MessageParameter>,
     ) -> MoqProtoResult<RequestId> {
-        let req_id = self.local.next_id()?;
-        let req = RequestStreamMessage::Fetch(FetchRequest {
-            request_id: req_id,
-            subscriber_priority: priority,
-            group_order,
-            mode,
+        self.queue_local_bi_request(RequestStreamMessage::TrackStatus(TrackStatusRequest {
+            request_id: self.local.next_id()?,
+            track,
             parameters,
-        });
-        self.queue_local_bi_request(req)
+        }))
     }
 
     /// Initiate a client `PUBLISH_NAMESPACE` announcement.
@@ -390,102 +436,61 @@ impl MoqtSessionEngine {
         &mut self,
         track: FullTrackName,
         track_alias: TrackAlias,
-        group_order: GroupOrder,
-        largest_location: Option<Location>,
-        forward: bool,
         parameters: Vec<MessageParameter>,
+        track_properties: Vec<RawKeyValuePair>,
     ) -> MoqProtoResult<RequestId> {
-        let req_id = self.local.next_id()?;
         let req = RequestStreamMessage::Publish(PublishRequest {
-            request_id: req_id,
+            request_id: self.local.next_id()?,
             track,
             track_alias,
-            group_order,
-            largest_location,
-            forward,
             parameters,
+            track_properties,
         });
         self.queue_local_bi_request(req)
     }
 
-    /// Cancel a local request, including a request still waiting for QUIC stream credit.
-    pub fn cancel_request(&mut self, request_id: RequestId) {
-        if self.inbound_fetches.remove(&request_id).is_some() {
-            self.evict_inbound_fetch_streams(request_id);
-        }
-        // A peer may FIN the successful response before the last data arrives.
-        // Revoke the media binding even if the request stream is already gone.
-        if let Some((&alias, binding)) = self
-            .inbound_alias_to_track
-            .iter_mut()
-            .find(|(_, binding)| binding.request_id == Some(request_id))
-        {
-            binding.request_id = None;
-            self.evict_subgroups(Some(alias));
-        }
-        self.finish_local_request(request_id, true);
-    }
-
-    fn finish_local_request(&mut self, id: RequestId, keep_tombstone: bool) {
-        let Some(req) = self.local.remove(id) else {
+    /// §6.4.2.3. A request queued for stream credit can be withdrawn locally.
+    /// Once opened, stop both directions. A FIN alone would leave it running.
+    pub fn cancel_request(&mut self, id: RequestId) {
+        self.retire_request(id);
+        let Some(mut req) = self.local.remove(id) else {
             return;
         };
-        let already_cancelled = matches!(req.state, RequestState::CancelledSubscribe { .. });
-        let was_pending_subscribe = matches!(
-            req.state,
-            RequestState::Subscribe {
-                accepted: false,
-                ..
-            }
-        );
-        // A successful FETCH may receive its response FIN well before the first
-        // data object. Cancellation or rejection also invalidates that data.
-        if matches!(req.state, RequestState::Fetching) {
-            self.inbound_fetches.remove(&id);
-        }
         if let Some(stream_id) = req.stream_id {
-            if !already_cancelled {
-                self.pending_actions.retain(|a| {
-                    !matches!(a, MoqtTransportAction::WriteStream { stream_id: sid, .. } if *sid == stream_id)
-                });
-                self.pending_actions.push(MoqtTransportAction::WriteStream {
-                    stream_id,
-                    bytes: Bytes::new(),
-                    fin: true,
-                });
-            }
-            if keep_tombstone
-                && let RequestState::Subscribe {
-                    track,
-                    accepted: false,
-                } = req.state
-            {
+            if matches!(req.state, RequestState::CancelledSubscribe { .. }) {
                 self.local.by_stream.insert(stream_id, id);
-                self.local.by_id.insert(
-                    id,
-                    LocalRequest {
-                        stream_id: Some(stream_id),
-                        buf: req.buf,
-                        trace: None,
-                        state: RequestState::CancelledSubscribe { track },
-                    },
-                );
+                self.local.by_id.insert(id, req);
+                return;
+            }
+            self.abort_request_stream(stream_id, StreamResetErrorCode::Cancelled);
+            if let RequestState::Subscribe {
+                track,
+                accepted: false,
+            } = req.state
+            {
+                req.state = RequestState::CancelledSubscribe { track };
+                self.local.by_stream.insert(stream_id, id);
+                self.local.by_id.insert(id, req);
             }
         } else {
-            self.pending_actions.retain(|a| {
-                !matches!(a, MoqtTransportAction::OpenBiRequestStream { request_id, .. } if *request_id == id)
-            });
+            self.pending_actions.retain(|a| !matches!(a, MoqtTransportAction::OpenBiRequestStream { request_id, .. } if *request_id == id));
         }
-        if was_pending_subscribe {
-            self.evict_subgroups(None);
-        }
+        self.evict_subgroups(None);
+    }
+
+    pub(super) fn abort_request_stream(&mut self, stream_id: StreamId, code: StreamResetErrorCode) {
+        self.pending_actions.retain(|a| !matches!(a, MoqtTransportAction::WriteStream {stream_id: sid,..} if *sid == stream_id));
+        self.pending_actions
+            .push(MoqtTransportAction::ResetStream { stream_id, code });
+        self.pending_actions
+            .push(MoqtTransportAction::StopSending { stream_id, code });
     }
 
     pub(super) fn reset_local_stream(&mut self, stream_id: StreamId) {
         if let Some(&id) = self.local.by_stream.get(&stream_id) {
             if matches!(
                 self.local.by_id.get(&id).map(|req| &req.state),
-                Some(RequestState::CancelledSubscribe { .. })
+                Some(RequestState::CancelledSubscribe { .. } | RequestState::Done)
             ) {
                 self.local.remove(id);
             } else {
@@ -495,27 +500,46 @@ impl MoqtSessionEngine {
     }
 
     pub(super) fn reject_reset_request(&mut self, id: RequestId) {
-        self.retire_request_binding(id);
-        self.finish_local_request(id, false);
+        self.fail_request(id, RequestErrorCode::InternalError, 0, None, true);
+    }
+
+    pub(super) fn fail_request(
+        &mut self,
+        id: RequestId,
+        code: RequestErrorCode,
+        reason_bytes: usize,
+        retry_after: Option<Duration>,
+        reset: bool,
+    ) {
+        self.retire_request(id);
+        if let Some(req) = self.local.remove(id)
+            && let Some(stream_id) = req.stream_id
+        {
+            if reset {
+                self.abort_request_stream(stream_id, StreamResetErrorCode::Cancelled);
+            } else {
+                self.send_fin(stream_id);
+            }
+        }
+        self.evict_subgroups(None);
         self.pending_events.push(MoqtSessionEvent::RequestRejected {
             request_id: id,
-            error_code: moq_formats::transport::error_codes::RequestErrorCode::InternalError,
-            reason_bytes: 0,
+            error_code: code.effective(),
+            retry_after,
+            reason_bytes,
         });
     }
 
-    fn retire_request_binding(&mut self, request_id: RequestId) {
-        if self.inbound_fetches.remove(&request_id).is_some() {
-            self.evict_inbound_fetch_streams(request_id);
-        }
-        if let Some((&alias, binding)) = self
-            .inbound_alias_to_track
-            .iter_mut()
-            .find(|(_, binding)| binding.request_id == Some(request_id))
-        {
-            binding.request_id = None;
-            self.evict_subgroups(Some(alias));
-        }
+    pub(super) fn send_fin(&mut self, stream_id: StreamId) {
+        self.pending_actions.push(MoqtTransportAction::WriteStream {
+            stream_id,
+            bytes: Bytes::new(),
+            fin: true,
+        });
+    }
+
+    pub(super) fn finish_local_publish(&mut self, id: RequestId) {
+        self.local.remove(id);
     }
 
     pub(super) fn process_local_initiated_req_stream(
@@ -541,75 +565,113 @@ impl MoqtSessionEngine {
             Err(error) => return self.fail_decode(error, "moq.response"),
         };
         for msg in messages {
-            if msg.request_id() != id {
-                return self.fail_session(
-                    SessionErrorCode::InvalidRequestId,
-                    "peer replied with mismatched RequestId",
-                );
+            if self.closed {
+                return;
             }
             let Some(req) = self.local.by_id.get_mut(&id) else {
-                return;
+                return self.fail_session(
+                    SessionErrorCode::UnexpectedMessage,
+                    "message after terminal response",
+                );
             };
-            match (msg, &mut req.state) {
-                (
-                    RequestStreamMessage::RequestError(_),
-                    RequestState::CancelledSubscribe { .. },
-                ) => {
-                    self.local.remove(id);
-                    return;
-                }
-                (
-                    RequestStreamMessage::SubscribeOk(ok),
-                    RequestState::CancelledSubscribe { track },
-                ) => {
-                    if let Some(prev) = self.inbound_alias_to_track.get(&ok.track_alias)
-                        && prev.track != *track
-                    {
-                        return self.fail_session(
-                            SessionErrorCode::DuplicateTrackAlias,
-                            format!("duplicate track_alias {} from peer", ok.track_alias.0),
-                        );
-                    }
-                    let should_retire = self
+            if let RequestState::CancelledSubscribe { track } = &req.state {
+                // Bytes already sent before cancellation may still arrive.
+                if let RequestStreamMessage::SubscribeOk(ok) = msg {
+                    let alias = ok.track_alias;
+                    if self
                         .inbound_alias_to_track
-                        .get(&ok.track_alias)
-                        .is_none_or(|prev| prev.active().is_none());
-                    if should_retire {
+                        .get(&alias)
+                        .is_none_or(|prev| prev.active().is_none())
+                    {
                         self.inbound_alias_to_track.insert(
-                            ok.track_alias,
+                            alias,
                             super::InboundTrack {
                                 track: track.clone(),
                                 request_id: None,
                             },
                         );
-                        self.evict_subgroups(Some(ok.track_alias));
+                        self.evict_subgroups(Some(alias));
                     }
                 }
-                (RequestStreamMessage::RequestError(err), _) => {
-                    self.retire_request_binding(id);
-                    self.finish_local_request(id, false);
-                    self.pending_events.push(MoqtSessionEvent::RequestRejected {
-                        request_id: id,
-                        error_code: err.error_code,
-                        reason_bytes: err.reason_phrase.len(),
-                    });
-                    return;
+                continue;
+            }
+            if let RequestStreamMessage::Goaway(goaway) = msg {
+                if req.goaway {
+                    return self.fail_session(
+                        SessionErrorCode::UnexpectedMessage,
+                        "duplicate request GOAWAY",
+                    );
+                }
+                if self.role == MoqEndpointRole::Server && !goaway.new_session_uri.is_empty() {
+                    return self
+                        .fail_session(SessionErrorCode::RoleViolation, "client GOAWAY with URI");
+                }
+                req.goaway = true;
+                self.pending_events.push(MoqtSessionEvent::RequestGoaway {
+                    request_id: id,
+                    new_session_uri: goaway.new_session_uri,
+                    timeout: goaway.timeout,
+                });
+                continue;
+            }
+            let response_to = req.state.awaiting_response();
+            match (msg, &mut req.state) {
+                (RequestStreamMessage::RequestError(err), _) if response_to.is_some() => {
+                    if self.role == MoqEndpointRole::Server
+                        && err
+                            .redirect()
+                            .is_some_and(|redirect| !redirect.connect_uri.is_empty())
+                    {
+                        return self.fail_session(
+                            SessionErrorCode::RoleViolation,
+                            "client REDIRECT with URI",
+                        );
+                    }
+                    if let Err(error) = err.validate_for(response_to.unwrap()) {
+                        return self.fail_decode(error, "moq.request_error");
+                    }
+                    self.fail_request(
+                        id,
+                        err.error_code,
+                        err.reason_phrase.len(),
+                        err.retry_interval_ms.map(Duration::from_millis),
+                        false,
+                    );
                 }
                 (
                     RequestStreamMessage::SubscribeOk(ok),
                     RequestState::Subscribe { track, accepted },
                 ) if !*accepted => {
-                    if let Some(prev) = self.inbound_alias_to_track.get(&ok.track_alias)
-                        && prev.track != *track
+                    let alias = ok.track_alias;
+                    if self
+                        .inbound_alias_to_track
+                        .get(&alias)
+                        .is_some_and(|prev| prev.track != *track && prev.active().is_some())
                     {
                         return self.fail_session(
                             SessionErrorCode::DuplicateTrackAlias,
-                            format!("duplicate track_alias {} from peer", ok.track_alias.0),
+                            "track alias already active",
                         );
                     }
+                    let properties = match TrackPropertySummary::parse(&ok.track_properties) {
+                        Ok(properties) if !properties.malformed => properties,
+                        Ok(_) => {
+                            return self.fail_request(
+                                id,
+                                RequestErrorCode::MalformedTrack,
+                                0,
+                                None,
+                                true,
+                            );
+                        }
+                        Err(error) => return self.fail_decode(error, "moq.subscribe.properties"),
+                    };
                     *accepted = true;
+                    let track = track.clone();
+                    let largest = ok.largest_object();
+                    self.establish_subscription(id, alias, largest, &properties);
                     self.inbound_alias_to_track.insert(
-                        ok.track_alias,
+                        alias,
                         super::InboundTrack {
                             track: track.clone(),
                             request_id: Some(id),
@@ -618,65 +680,147 @@ impl MoqtSessionEngine {
                     self.pending_events
                         .push(MoqtSessionEvent::ServerSubscribeAccepted {
                             request_id: id,
-                            track: track.clone(),
-                            track_alias: ok.track_alias,
+                            track,
+                            track_alias: alias,
+                            largest_object: largest,
+                            track_properties: ok.track_properties,
                         });
-                    self.replay_pending_uni_streams_for_alias(ok.track_alias);
+                    self.replay_pending_uni_streams_for_alias(alias);
                     self.evict_subgroups(None);
                 }
-                (RequestStreamMessage::FetchOk(ok), state @ RequestState::Fetching) => {
-                    *state = RequestState::FetchAccepted;
-                    self.pending_events.push(MoqtSessionEvent::FetchAccepted {
-                        request_id: id,
-                        group_order: ok.group_order,
-                        end_of_track: ok.end_of_track,
-                        end_location: ok.end_location,
-                    });
+                (RequestStreamMessage::RequestOk(ok), state) if response_to.is_some() => {
+                    let request_type = response_to.unwrap();
+                    if let Err(error) = ok.validate_for(request_type) {
+                        return self.fail_decode(error, "moq.request_ok");
+                    }
+                    if !ok.track_properties.is_empty() {
+                        match TrackPropertySummary::parse(&ok.track_properties) {
+                            Ok(properties) if !properties.malformed => {}
+                            Ok(_) => {
+                                return self.fail_request(
+                                    id,
+                                    RequestErrorCode::MalformedTrack,
+                                    0,
+                                    None,
+                                    true,
+                                );
+                            }
+                            Err(error) => {
+                                return self.fail_decode(error, "moq.request_ok.properties");
+                            }
+                        }
+                    }
+                    let largest_object = ok.largest_object();
+                    match state {
+                        RequestState::Fetching(order) => {
+                            self.pending_events.push(MoqtSessionEvent::FetchAccepted {
+                                request_id: id,
+                                group_order: *order,
+                                largest_object,
+                                track_properties: ok.track_properties,
+                            });
+                            *state = RequestState::Accepted;
+                        }
+                        RequestState::AwaitingStatus => {
+                            self.pending_events
+                                .push(MoqtSessionEvent::TrackStatusReceived {
+                                    request_id: id,
+                                    largest_object,
+                                    track_properties: ok.track_properties,
+                                });
+                            *state = RequestState::Accepted;
+                        }
+                        RequestState::Publishing(track, alias) => {
+                            let alias = *alias;
+                            self.egress_track_aliases
+                                .entry(track.clone())
+                                .or_default()
+                                .push((id, alias));
+                            self.next_egress_alias =
+                                self.next_egress_alias.max(alias.0.saturating_add(1));
+                            self.pending_events.push(MoqtSessionEvent::PublishAccepted {
+                                request_id: id,
+                                track: track.clone(),
+                                track_alias: alias,
+                            });
+                            *state = RequestState::Published;
+                            self.establish_publisher(id, alias);
+                        }
+                        RequestState::Announcing(namespace) => {
+                            self.pending_events
+                                .push(MoqtSessionEvent::PublishNamespaceAccepted {
+                                    request_id: id,
+                                    namespace: namespace.clone(),
+                                });
+                            *state = RequestState::Accepted;
+                        }
+                        _ => {
+                            return self.fail_session(
+                                SessionErrorCode::UnexpectedMessage,
+                                "invalid success response",
+                            );
+                        }
+                    }
                 }
-                (RequestStreamMessage::PublishOk(ok), RequestState::Publishing(track, alias)) => {
-                    self.egress_track_aliases
-                        .entry(track.clone())
-                        .or_default()
-                        .push((id, *alias));
-                    self.next_egress_alias = self.next_egress_alias.max(alias.0 + 1);
-                    self.pending_events.push(MoqtSessionEvent::PublishAccepted {
-                        request_id: id,
-                        track: track.clone(),
-                        track_alias: *alias,
-                        forward: ok.forward,
-                        subscriber_priority: ok.subscriber_priority,
-                        group_order: ok.group_order,
-                        filter: ok.filter,
-                    });
-                    req.state = RequestState::Published;
+                (
+                    RequestStreamMessage::PublishDone(done),
+                    state @ RequestState::Subscribe { accepted: true, .. },
+                ) => {
+                    *state = RequestState::Done;
+                    self.receive_publish_done(id, done);
                 }
-                (RequestStreamMessage::RequestOk(_), RequestState::Announcing(namespace)) => {
-                    self.pending_events
-                        .push(MoqtSessionEvent::PublishNamespaceAccepted {
-                            request_id: id,
-                            namespace: namespace.clone(),
-                        });
-                    req.state = RequestState::Published;
+                (
+                    RequestStreamMessage::PublishStateNotify(msg),
+                    RequestState::Subscribe { accepted: true, .. },
+                ) => {
+                    self.receive_publish_state(id, msg);
                 }
-                _ => {}
+                (RequestStreamMessage::PublishStateNotify(_), RequestState::Published) => {
+                    return self.fail_session(
+                        SessionErrorCode::RoleViolation,
+                        "subscriber sent PUBLISH_STATE_NOTIFY",
+                    );
+                }
+                (RequestStreamMessage::RequestUpdate(update), RequestState::Published) => {
+                    self.receive_update(id, update);
+                }
+                (
+                    msg @ (RequestStreamMessage::RequestOk(_)
+                    | RequestStreamMessage::RequestError(_)),
+                    _,
+                ) => {
+                    self.update_response(id, msg);
+                }
+                _ => {
+                    return self.fail_session(
+                        SessionErrorCode::UnexpectedMessage,
+                        "unexpected request stream response",
+                    );
+                }
             }
         }
-        if fin {
-            // A locally cancelled or rejected request has already been removed.
-            // For a live request, FIN only closes an accepted response. In
-            // particular it cannot authorize data that raced ahead of FETCH_OK.
-            if self
-                .local
-                .by_id
-                .get(&id)
-                .is_some_and(|req| req.state.awaiting_response())
-            {
-                return self.fail_session(
-                    SessionErrorCode::ProtocolViolation,
-                    "request stream ended before its response",
-                );
-            }
-            self.finish_local_request(id, false);
+        if !fin || self.closed {
+            return;
+        }
+        let Some(req) = self.local.by_id.get(&id) else {
+            return;
+        };
+        if req.state.awaiting_response().is_some()
+            || matches!(req.state, RequestState::Subscribe { accepted: true, .. })
+            || self.has_outgoing_updates(id)
+        {
+            // §6.4.2.2. Failure to send a required response fails just this request.
+            self.reject_reset_request(id);
+            return;
+        }
+        if matches!(req.state, RequestState::Published) {
+            // A subscriber can half-close once it will send no more updates.
+            // The publisher still owes PUBLISH_DONE in the opposite direction.
+            return;
+        }
+        let req = self.local.remove(id).expect("bound request");
+        if !matches!(req.state, RequestState::CancelledSubscribe { .. }) {
+            self.send_fin(stream_id);
         }
     }
 }

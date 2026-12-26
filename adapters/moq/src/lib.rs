@@ -422,7 +422,7 @@ mod tests {
         }
         assert_eq!(endings, [1]);
         egress.push_frame(&audio).unwrap();
-        let objects = egress.fetch_range(
+        let objects = egress.fetch_window(
             MoqStandardTrackKind::Audio,
             Location {
                 group: GroupId(0),
@@ -435,6 +435,7 @@ mod tests {
         );
         assert_eq!(
             objects
+                .objects()
                 .iter()
                 .map(|o| (o.group_id.0, o.object_id.0))
                 .collect::<Vec<_>>(),
@@ -691,7 +692,7 @@ mod tests {
         }
 
         // Verify FETCH range query on Group 0..=1
-        let fetched = egress.fetch_range(
+        let fetched = egress.fetch_window(
             MoqStandardTrackKind::Video,
             Location {
                 group: GroupId(0),
@@ -702,6 +703,7 @@ mod tests {
                 object: ObjectId(0),
             },
         );
+        let fetched = fetched.objects();
         assert_eq!(fetched.len(), 3);
         assert_eq!(fetched[0].group_id, GroupId(0));
         assert_eq!(fetched[1].group_id, GroupId(0));
@@ -841,7 +843,13 @@ mod tests {
                 object: ObjectId(0),
             };
             assert_eq!(engine.largest_location(kind), Some(expected));
-            assert_eq!(engine.fetch_range(kind, expected, expected).len(), 1);
+            assert_eq!(
+                engine
+                    .fetch_window(kind, expected, expected)
+                    .objects()
+                    .len(),
+                1
+            );
             engine.withdraw_audio().unwrap();
         }
     }

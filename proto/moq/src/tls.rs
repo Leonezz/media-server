@@ -18,6 +18,8 @@ use rustls::{
 
 use yams_diagnostics::{ResultExt, frame, reason};
 
+use moq_formats::primitives::{ALPN_H3, ALPN_MOQT};
+
 use crate::errors::{MoqProtoError, MoqProtoResult};
 
 /// Server certificate verification policy for outbound QUIC / WebTransport connections.
@@ -176,6 +178,11 @@ pub fn build_quic_client_config(
     idle_timeout: Duration,
     keep_alive: Option<Duration>,
 ) -> MoqProtoResult<QuinnClientConfig> {
+    // The caller has already chosen the underlay. Never offer a fallback that
+    // can silently change how the endpoint URI or version is negotiated.
+    if !matches!(alpns, [alpn] if alpn == ALPN_MOQT || alpn == ALPN_H3) {
+        return Err(MoqProtoError::Protocol("expected one supported MoQ ALPN"));
+    }
     let idle = idle_timeout
         .try_into()
         .map_err(|_| MoqProtoError::TimeoutOverflow("idle"))?;
@@ -234,4 +241,34 @@ pub fn build_quic_client_config(
     client_cfg.transport_config(Arc::new(transport));
 
     Ok(client_cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quic_config_requires_exactly_the_selected_underlay_alpn() {
+        let config = |alpns: &[Vec<u8>]| {
+            build_quic_client_config(
+                alpns,
+                MoqCertVerification::RootStore(Arc::new(RootCertStore::empty())),
+                Duration::from_secs(5),
+                None,
+            )
+        };
+        for alpn in [b"moqt-23".as_slice(), b"h3"] {
+            assert!(config(&[alpn.to_vec()]).is_ok());
+        }
+        for alpns in [
+            vec![],
+            vec![vec![]],
+            vec![b"moqt".to_vec()],
+            vec![b"moqt-22".to_vec()],
+            vec![b"moqt-23".to_vec(), b"h3".to_vec()],
+            vec![b"moqt-23".to_vec(), b"moqt".to_vec()],
+        ] {
+            assert!(matches!(config(&alpns), Err(MoqProtoError::Protocol(_))));
+        }
+    }
 }

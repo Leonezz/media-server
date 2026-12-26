@@ -5,14 +5,73 @@ use std::collections::VecDeque;
 use moq_formats::{
     codec_id::WebCodecsCodec,
     loc::LocProperty,
-    primitives::{Location, ObjectId},
+    primitives::{GroupId, Location, ObjectId, SubgroupId},
     transport::kvp::RawParamValue,
 };
 
-use super::PackagedMoqObject;
+use super::{MoqStandardTrackKind, PackagedMoqObject};
 
 const MAX_CACHED_OBJECTS: usize = 4096;
 const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
+
+/// One immutable view of the publisher's available history. Positions before
+/// the retained tail may be Gone. Hiding those positions by returning just a
+/// list of objects would incorrectly signal that they never existed (§3.2.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchWindow {
+    objects: Vec<PackagedMoqObject>,
+    gone: Option<(Location, Location)>,
+    subgroup: Option<SubgroupId>,
+    closed_through: Option<GroupId>,
+    track_end: Option<Location>,
+}
+
+impl FetchWindow {
+    /// A complete contiguous selection, with no prior eviction or known end.
+    pub fn from_objects(objects: Vec<PackagedMoqObject>) -> Self {
+        Self {
+            objects,
+            gone: None,
+            subgroup: Some(SubgroupId(0)),
+            closed_through: None,
+            track_end: None,
+        }
+    }
+
+    pub fn objects(&self) -> &[PackagedMoqObject] {
+        &self.objects
+    }
+
+    /// The inclusive, request-clipped prefix the original publisher cannot
+    /// reconstruct. Its wire position depends on the requested group order.
+    pub fn gone(&self) -> Option<(Location, Location)> {
+        self.gone
+    }
+
+    pub fn with_datagram_delivery(mut self) -> Self {
+        self.subgroup = None;
+        self
+    }
+
+    pub fn subgroup_id(&self) -> Option<SubgroupId> {
+        self.subgroup
+    }
+
+    pub fn with_track_end(mut self, last: Location) -> Self {
+        if self.objects.last().is_some_and(|o| o.location() == last) {
+            self.track_end = Some(last);
+        }
+        self
+    }
+
+    pub fn track_end(&self) -> Option<Location> {
+        self.track_end
+    }
+
+    pub fn ends_group(&self, group: GroupId) -> bool {
+        self.closed_through.is_some_and(|last| group <= last)
+    }
+}
 
 impl PackagedMoqObject {
     pub const fn location(&self) -> Location {
@@ -131,7 +190,46 @@ impl TrackCache {
         self.bytes = 0;
     }
 
-    pub(super) fn range(&self, start: Location, end: Location) -> Vec<PackagedMoqObject> {
+    pub(super) fn window(
+        &self,
+        start: Location,
+        end: Location,
+        initial_group: GroupId,
+        open_group: Option<GroupId>,
+    ) -> FetchWindow {
+        let mut window = FetchWindow::from_objects(self.range(start, end));
+        if start > end {
+            return window;
+        }
+        // Group IDs allocated to previous publication generations must never
+        // be reinterpreted as gaps within this generation (§2.1.2).
+        let before_generation = initial_group.0.checked_sub(1).map(|g| Location {
+            group: GroupId(g),
+            object: ObjectId(u64::MAX),
+        });
+        window.gone = self
+            .evicted
+            .or(before_generation)
+            .filter(|past| start <= *past)
+            .map(|past| (start, past.min(end)));
+        if let Some(last) = window.objects.last() {
+            let after = self.objects.partition_point(|o| o.location() <= end);
+            let closed = match self.objects.get(after) {
+                Some(next) => next.group_id != last.group_id,
+                None => {
+                    last.track == MoqStandardTrackKind::Catalog || open_group != Some(last.group_id)
+                }
+            };
+            window.closed_through = if closed {
+                Some(last.group_id)
+            } else {
+                last.group_id.0.checked_sub(1).map(GroupId)
+            };
+        }
+        window
+    }
+
+    fn range(&self, start: Location, end: Location) -> Vec<PackagedMoqObject> {
         if end < start {
             return Vec::new();
         }
@@ -216,5 +314,53 @@ mod tests {
         cache.withdraw();
         assert_eq!(cache.largest(), None);
         assert_eq!(cache.evicted_through(), Some(f.location()));
+    }
+
+    #[test]
+    fn window_freezes_clipped_evictions_and_proven_group_boundaries() {
+        let mut cache = TrackCache::new(3);
+        let [a, b, c, d] = [sample(5, 0), sample(5, 1), sample(6, 0), sample(6, 1)];
+        for obj in [&a, &b, &c, &d] {
+            cache.push_bounded(obj, 3, usize::MAX);
+        }
+        let snapshot = |start, end| cache.window(start, end, GroupId(5), Some(GroupId(6)));
+        let old = snapshot(Location::ZERO, a.location());
+        assert_eq!(old.gone(), Some((Location::ZERO, a.location())));
+        assert!(old.objects().is_empty());
+        let partial = snapshot(a.location(), c.location());
+        assert_eq!(partial.gone(), Some((a.location(), a.location())));
+        assert_eq!(partial.objects(), &[b.clone(), c.clone()]);
+        assert!(partial.ends_group(GroupId(5)));
+        assert!(!partial.ends_group(GroupId(6)));
+        assert_eq!(partial.with_track_end(d.location()).track_end(), None);
+        let live = snapshot(b.location(), d.location()).with_datagram_delivery();
+        assert_eq!(live.gone(), None);
+        assert_eq!(live.subgroup_id(), None);
+        assert!(!live.ends_group(GroupId(6)));
+        let frozen = live.with_track_end(d.location());
+        cache.withdraw();
+        assert_eq!(frozen.track_end(), Some(d.location()));
+        assert_eq!(frozen.objects(), &[b, c, d]);
+    }
+
+    #[test]
+    fn prior_generation_is_gone_even_before_the_first_new_eviction() {
+        let mut cache = TrackCache::new(1);
+        let a = sample(3, 0);
+        cache.push(&a);
+        let window = cache.window(Location::ZERO, a.location(), GroupId(3), None);
+        assert_eq!(
+            window.gone(),
+            Some((
+                Location::ZERO,
+                Location {
+                    group: GroupId(2),
+                    object: ObjectId(u64::MAX)
+                }
+            ))
+        );
+        assert!(window.ends_group(GroupId(3)));
+        assert_eq!(window.objects(), &[a]);
+        assert_eq!(window.subgroup_id(), Some(SubgroupId(0)));
     }
 }

@@ -9,36 +9,41 @@ use moq_formats::{
     errors::MoqFormatError,
     loc::LocProperty,
     primitives::{
-        FullTrackName, GroupId, Location, MoqtVersion, ObjectId, PublisherPriority, RequestId,
-        SubgroupId, SubscriberPriority, TrackAlias, TrackNamespace,
+        FullTrackName, GroupId, Location, MoqtVersion, ObjectId, RequestId, SubgroupId, TrackAlias,
+        TrackNamespace,
     },
     transport::{
-        data_streams::{ObjectStatus, UniStreamHeader},
-        error_codes::{RequestErrorCode, SessionErrorCode, StreamResetErrorCode},
+        data_streams::{FetchObjectRecord, FetchStreamState, ObjectStatus, UniStreamHeader},
+        error_codes::{PublishDoneCode, RequestErrorCode, SessionErrorCode, StreamResetErrorCode},
+        kvp::RawKeyValuePair,
         messages::{
-            ControlStreamMessage, FetchRequest, PublishNamespaceRequest, PublishRequest,
-            RequestStreamMessage, SetupMessage, SubscribeRequest,
+            FetchRequest, PublishNamespaceRequest, PublishRequest, PublishStateNotifyMessage,
+            RequestStreamMessage, RequestUpdateMessage, SubscribeRequest, TrackStatusRequest,
         },
-        params::{AuthToken, GroupOrder, SetupOption, SubscriptionFilter},
+        params::{AuthToken, GroupOrder, SetupOption},
     },
 };
 use quinn_proto::StreamId;
 use tokio_util::bytes::{Bytes, BytesMut};
-use wire_codec::WireEncode;
+use wire_codec::{WireDecode, WireFrame};
 
 use crate::errors::MoqProtoError;
 use crate::underlay_engine::{MoqEndpointRole, MoqUnderlayKind};
 
 mod auth;
+mod control;
 pub use auth::TokenScope;
+use control::SessionControl;
 mod data_streams;
+mod fetch;
 mod local_requests;
 mod peer_requests;
+mod subscriptions;
+use fetch::OutboundFetch;
+use subscriptions::{OutboundDelivery, Subscription};
 
 use local_requests::LocalRequests;
-
-/// Default initial `MAX_REQUEST_ID` credit granted to peers (`128` requests: IDs `< 256`).
-const INITIAL_MAX_PEER_REQUEST_ID: u64 = 256;
+use peer_requests::{PeerRequestIds, PeerStream};
 
 /// A subscriber needs the alias in SUBSCRIBE_OK before it can consume
 /// any subgroup, including the catalog.
@@ -62,6 +67,7 @@ pub struct OutboundSubgroupKey {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboundUniContext {
+    Control,
     Subgroup {
         key: OutboundSubgroupKey,
         track_kind: MoqStandardTrackKind,
@@ -75,14 +81,12 @@ pub enum OutboundUniContext {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoqtTransportAction {
-    /// Request caller to open the primary client-initiated MOQT Session Control bidirectional stream.
-    OpenControlBiStream { initial_bytes: Bytes },
     /// Request caller to allocate a new QUIC bidirectional stream and associate it with `request_id`.
     OpenBiRequestStream {
         request_id: RequestId,
         initial_bytes: Bytes,
     },
-    /// Request caller to allocate a new QUIC unidirectional stream and write `initial_bytes`.
+    /// A unidirectional control, subgroup or fetch stream. Its type is the first vi64.
     OpenUniDataStream {
         context: OutboundUniContext,
         initial_bytes: Bytes,
@@ -95,14 +99,22 @@ pub enum MoqtTransportAction {
         fin: bool,
     },
     /// Update QUIC stream send priority (`higher` = sent earlier).
-    SetStreamPriority { stream_id: StreamId, priority: i32 },
+    SetStreamPriority {
+        stream_id: StreamId,
+        priority: i32,
+    },
     /// Abruptly reset an outbound stream (e.g. dropping stale video GOP under congestion).
     ResetStream {
         stream_id: StreamId,
         code: StreamResetErrorCode,
     },
     /// Cancel a queued subgroup stream open that has not yet been assigned a QUIC `StreamId`.
-    CancelPendingSubgroup { key: OutboundSubgroupKey },
+    CancelPendingSubgroup {
+        key: OutboundSubgroupKey,
+    },
+    CancelFetch {
+        request_id: RequestId,
+    },
     /// Send STOP_SENDING on an inbound stream.
     StopSending {
         stream_id: StreamId,
@@ -142,38 +154,69 @@ pub enum MoqtSessionEvent {
         stream_id: StreamId,
         request: FetchRequest,
     },
-    /// Emitted when a locally initiated `SUBSCRIBE` is accepted with `SUBSCRIBE_OK`.
+    TrackStatusRequested {
+        stream_id: StreamId,
+        request: TrackStatusRequest,
+    },
+    TrackStatusReceived {
+        request_id: RequestId,
+        largest_object: Option<Location>,
+        track_properties: Vec<RawKeyValuePair>,
+    },
     ServerSubscribeAccepted {
         request_id: RequestId,
         track: FullTrackName,
         track_alias: TrackAlias,
+        largest_object: Option<Location>,
+        track_properties: Vec<RawKeyValuePair>,
     },
-    /// Emitted when a locally initiated `FETCH` is accepted with `FETCH_OK`.
     FetchAccepted {
         request_id: RequestId,
         group_order: GroupOrder,
-        end_of_track: bool,
-        end_location: Location,
+        largest_object: Option<Location>,
+        track_properties: Vec<RawKeyValuePair>,
     },
     /// Emitted when a locally initiated `PUBLISH_NAMESPACE` is accepted with `REQUEST_OK`.
     PublishNamespaceAccepted {
         request_id: RequestId,
         namespace: TrackNamespace,
     },
-    /// Emitted when a locally initiated `PUBLISH` is accepted with `PUBLISH_OK`.
     PublishAccepted {
         request_id: RequestId,
         track: FullTrackName,
         track_alias: TrackAlias,
-        forward: bool,
-        subscriber_priority: SubscriberPriority,
-        group_order: GroupOrder,
-        filter: SubscriptionFilter,
+    },
+    PublishDone {
+        request_id: RequestId,
+        status_code: PublishDoneCode,
+        stream_count: u64,
+    },
+    /// §9.10. The peer reports a change at the publisher. This event
+    /// carries no request credit and never expands the subscriber's grant.
+    PublishStateNotified {
+        request_id: RequestId,
+        state: PublishStateNotifyMessage,
+    },
+    SubscriptionUpdated {
+        request_id: RequestId,
+        update: RequestUpdateMessage,
+    },
+    RequestUpdated {
+        request_id: RequestId,
+        update_id: RequestId,
+        largest_object: Option<Location>,
+    },
+    RequestGoaway {
+        request_id: RequestId,
+        new_session_uri: String,
+        timeout: Option<Duration>,
     },
     /// Emitted when any locally initiated bidirectional request is rejected with `REQUEST_ERROR`.
     RequestRejected {
         request_id: RequestId,
         error_code: RequestErrorCode,
+        /// §9.4.1. None means do not retry, zero permits an immediate retry.
+        retry_after: Option<Duration>,
         reason_bytes: usize,
     },
     /// QUIC can discard all stream bytes on reset, including the header.
@@ -191,24 +234,21 @@ pub enum MoqtSessionEvent {
         object_id: ObjectId,
         status: ObjectStatus,
         properties: Vec<LocProperty>,
+        raw_properties: Bytes,
         payload: Bytes,
         from_datagram: bool,
     },
     InboundFetchObject {
         request_id: RequestId,
-        track: Option<FullTrackName>,
-        group_id: GroupId,
-        subgroup_id: SubgroupId,
-        object_id: ObjectId,
-        publisher_priority: PublisherPriority,
-        status: ObjectStatus,
-        properties: Vec<LocProperty>,
-        payload: Bytes,
+        track: FullTrackName,
+        record: FetchObjectRecord,
+        raw_properties: Bytes,
+    },
+    FillAborted {
+        request_id: RequestId,
+        subscription: RequestId,
     },
     FetchStreamFinished {
-        request_id: RequestId,
-    },
-    SubscriberRequestedNewGroup {
         request_id: RequestId,
     },
     RequestCancelled {
@@ -243,6 +283,16 @@ impl InboundTrack {
     }
 }
 
+/// A fill borrows a subscription's authorization but owns a separate stream.
+/// The decoder can see data before the request stream carries its response.
+#[derive(Debug)]
+struct InboundFetch {
+    track: FullTrackName,
+    subscription: Option<RequestId>,
+    state: FetchStreamState,
+    stream_id: Option<StreamId>,
+}
+
 #[derive(Debug)]
 struct InboundUniState {
     // A split stream header must not attach to a request issued after its
@@ -252,6 +302,8 @@ struct InboundUniState {
     header: Option<UniStreamHeader>,
     previous_object: Option<ObjectId>,
     resolved_subgroup: Option<SubgroupId>,
+    subgroup_ended: bool,
+    subgroup_noted: bool,
     fin_seen: bool,
 }
 
@@ -292,30 +344,29 @@ impl Default for MoqtEngineConfig {
     }
 }
 
-/// Pure synchronous deterministic Sans-I/O MOQT session state machine (`draft-ietf-moq-transport` main branch),
+/// Pure synchronous deterministic MOQT draft-23 session state machine,
 /// operating symmetrically in either [`MoqEndpointRole::Server`] or [`MoqEndpointRole::Client`] mode.
 #[derive(Debug)]
 pub struct MoqtSessionEngine {
     role: MoqEndpointRole,
     cfg: MoqtEngineConfig,
     version: MoqtVersion,
-    setup_deadline: Option<Instant>,
-    setup_completed: bool,
+    control: SessionControl,
     tokens: auth::TokenCache,
 
-    control_stream: Option<StreamId>,
-    control_rx_buf: BytesMut,
-    pending_tx_setup_trace: Option<Bytes>,
-
-    // Peer-initiated request tracking (even IDs when local=Server, odd IDs when local=Client)
-    max_peer_request_id: u64,
-    seen_peer_request_ids: HashSet<RequestId>,
-    peer_req_streams: HashMap<StreamId, (Option<RequestId>, BytesMut)>,
+    // Peer IDs span request streams and updates, including out-of-order arrivals.
+    seen_peer_request_ids: PeerRequestIds,
+    peer_req_streams: HashMap<StreamId, PeerStream>,
     peer_req_id_to_stream: HashMap<RequestId, StreamId>,
 
     local: LocalRequests,
     // The unidirectional data stream may outlive its FETCH request stream.
-    inbound_fetches: HashMap<RequestId, Option<FullTrackName>>,
+    inbound_fetches: HashMap<RequestId, InboundFetch>,
+
+    subscriptions: HashMap<RequestId, Subscription>,
+    outbound_fetches: HashMap<RequestId, OutboundFetch>,
+    delivery: OutboundDelivery,
+    now: Instant,
 
     // Track alias registries
     next_egress_alias: u64,
@@ -347,16 +398,17 @@ pub struct MoqtSessionEngine {
 }
 
 impl MoqtSessionEngine {
-    /// Construct a server-role MOQT session engine waiting for the client's `SETUP` message.
+    /// Construct the server endpoint and initiate its own unidirectional control stream.
     pub fn try_new(
         now: Instant,
+        underlay_kind: MoqUnderlayKind,
         version: MoqtVersion,
         cfg: MoqtEngineConfig,
     ) -> crate::errors::MoqProtoResult<Self> {
         Self::new_with_role(
             MoqEndpointRole::Server,
             now,
-            MoqUnderlayKind::RawQuic,
+            underlay_kind,
             version,
             None,
             None,
@@ -367,7 +419,7 @@ impl MoqtSessionEngine {
     }
 
     /// Construct a client-role MOQT session engine that immediately opens the Session Control
-    /// bidirectional stream and transmits `SETUP`.
+    /// unidirectional stream and transmits `SETUP`.
     #[allow(clippy::too_many_arguments)]
     pub fn try_new_client(
         now: Instant,
@@ -406,23 +458,19 @@ impl MoqtSessionEngine {
     ) -> crate::errors::MoqProtoResult<Self> {
         let mut engine = Self {
             role,
-            setup_deadline: Some(
-                now.checked_add(cfg.setup_timeout)
-                    .ok_or(crate::errors::MoqProtoError::TimeoutOverflow("setup"))?,
-            ),
+            control: SessionControl::new(underlay_kind, now, cfg.setup_timeout)?,
             cfg,
             version,
-            setup_completed: false,
             tokens: auth::TokenCache::default(),
-            control_stream: None,
-            control_rx_buf: BytesMut::new(),
-            pending_tx_setup_trace: None,
-            max_peer_request_id: INITIAL_MAX_PEER_REQUEST_ID,
-            seen_peer_request_ids: HashSet::new(),
+            seen_peer_request_ids: PeerRequestIds::new(role),
             peer_req_streams: HashMap::new(),
             peer_req_id_to_stream: HashMap::new(),
             local: LocalRequests::new(role),
             inbound_fetches: HashMap::new(),
+            subscriptions: HashMap::new(),
+            outbound_fetches: HashMap::new(),
+            delivery: OutboundDelivery::default(),
+            now,
             next_egress_alias: 1,
             egress_track_aliases: HashMap::new(),
             inbound_alias_to_track: HashMap::new(),
@@ -444,38 +492,7 @@ impl MoqtSessionEngine {
             closed: false,
         };
 
-        if role == MoqEndpointRole::Client {
-            let mut options = Vec::with_capacity(5);
-            if underlay_kind == MoqUnderlayKind::RawQuic {
-                if let Some(p) = underlay_path.filter(|s| !s.is_empty()) {
-                    options.push(SetupOption::Path(p));
-                }
-                if let Some(auth) = authority.filter(|s| !s.is_empty()) {
-                    options.push(SetupOption::Authority(auth));
-                }
-            }
-            options.push(SetupOption::MaxRequestId(RequestId(
-                engine.max_peer_request_id,
-            )));
-            if let Some(tok) = setup_auth_token {
-                options.push(SetupOption::AuthorizationToken(tok));
-            }
-            options.push(SetupOption::MoqtImplementation(
-                engine.cfg.server_implementation.clone(),
-            ));
-
-            if let Ok(initial_bytes) =
-                ControlStreamMessage::Setup(SetupMessage { options }).encode_to_bytes()
-            {
-                if record_wire_traces {
-                    engine.pending_tx_setup_trace = Some(initial_bytes.clone());
-                }
-                engine
-                    .pending_actions
-                    .push(MoqtTransportAction::OpenControlBiStream { initial_bytes });
-            }
-        }
-
+        engine.open_control(underlay_path, authority, setup_auth_token)?;
         Ok(engine)
     }
 
@@ -484,7 +501,7 @@ impl MoqtSessionEngine {
     }
 
     pub const fn is_setup_completed(&self) -> bool {
-        self.setup_completed
+        self.control.established()
     }
 
     pub const fn is_closed(&self) -> bool {
@@ -512,15 +529,18 @@ impl MoqtSessionEngine {
             })
     }
 
-    pub(crate) fn has_queued_subgroup_actions(&self) -> bool {
-        self.pending_actions.iter().any(|a| {
-            matches!(
-                a,
-                MoqtTransportAction::OpenUniDataStream {
-                    context: OutboundUniContext::Subgroup { .. },
-                    ..
-                }
-            )
+    pub(crate) fn has_queued_delivery_actions(&self) -> bool {
+        self.pending_actions.iter().any(|a| match a {
+            MoqtTransportAction::OpenUniDataStream {
+                context: OutboundUniContext::Subgroup { .. } | OutboundUniContext::Fetch { .. },
+                ..
+            } => true,
+            MoqtTransportAction::WriteStream {
+                stream_id,
+                bytes,
+                fin: true,
+            } => stream_id.dir() == quinn_proto::Dir::Bi && !bytes.is_empty(),
+            _ => false,
         }) || self
             .outbound_subgroups
             .values()
@@ -535,29 +555,28 @@ impl MoqtSessionEngine {
         self.requests_tx
     }
 
-    pub const fn next_timeout(&self) -> Option<Instant> {
+    pub fn next_timeout(&self) -> Option<Instant> {
         if self.closed {
-            None
-        } else {
-            self.setup_deadline
+            return None;
         }
+        self.control
+            .deadline()
+            .into_iter()
+            .chain(
+                self.subscriptions
+                    .values()
+                    .filter_map(Subscription::deadline),
+            )
+            .min()
+    }
+
+    /// The driver supplies its monotonic timestamp once per turn.
+    pub fn set_now(&mut self, now: Instant) {
+        self.now = self.now.max(now);
     }
 
     pub fn drain_wire_traces(&mut self) -> Vec<MoqtControlTrace> {
         std::mem::take(&mut self.wire_traces)
-    }
-
-    /// Bind the QUIC bidirectional stream allocated for [`MoqtTransportAction::OpenControlBiStream`].
-    pub fn register_opened_control_stream(&mut self, stream_id: StreamId) {
-        self.control_stream = Some(stream_id);
-        if let Some(raw_bytes) = self.pending_tx_setup_trace.take() {
-            self.wire_traces.push(MoqtControlTrace {
-                is_tx: true,
-                stream_id: u64::from(stream_id),
-                msg_kind: "SETUP",
-                raw_bytes,
-            });
-        }
     }
 
     /// Advance timers (e.g. `ControlMessageTimeout` if peer fails to complete `SETUP` in time).
@@ -565,9 +584,10 @@ impl MoqtSessionEngine {
         if self.closed {
             return;
         }
-        if let Some(deadline) = self.setup_deadline
+        self.set_now(now);
+        self.expire_subscriptions();
+        if let Some(deadline) = self.control.deadline()
             && now >= deadline
-            && !self.setup_completed
         {
             self.fail_session(
                 SessionErrorCode::ControlMessageTimeout,
@@ -589,32 +609,10 @@ impl MoqtSessionEngine {
             (MoqEndpointRole::Client, quinn_proto::Side::Client)
                 | (MoqEndpointRole::Server, quinn_proto::Side::Server)
         );
-        // On Server role, the first client-opened bidirectional stream is ALWAYS the MOQT Session Control Stream.
-        if self.role == MoqEndpointRole::Server && self.control_stream.is_none() && !local {
-            self.control_stream = Some(stream_id);
-        }
-
-        if Some(stream_id) == self.control_stream {
-            if fin {
-                self.fail_session(
-                    SessionErrorCode::ProtocolViolation,
-                    "MOQT control stream must not be closed with FIN",
-                );
-                return;
-            }
-            self.control_rx_buf.extend_from_slice(data);
-            self.process_control_stream(stream_id);
+        if !self.control.established() {
+            self.defer_stream(stream_id, data, fin);
             return;
         }
-
-        if !self.setup_completed {
-            self.fail_session(
-                SessionErrorCode::ProtocolViolation,
-                "received request stream data before SETUP completed",
-            );
-            return;
-        }
-
         if local {
             self.process_local_initiated_req_stream(stream_id, data, fin);
         } else {
@@ -642,6 +640,7 @@ impl MoqtSessionEngine {
     }
 
     pub(crate) fn drain_actions(&mut self) -> Vec<MoqtTransportAction> {
+        self.account_stream_opens();
         std::mem::take(&mut self.pending_actions)
     }
 
@@ -650,7 +649,7 @@ impl MoqtSessionEngine {
     }
 
     pub(crate) fn drain_events(&mut self) -> Vec<MoqtSessionEvent> {
-        // A peer can send an entire request and its FIN before the application
+        // A peer can cancel a complete request before the application
         // sees either. Keep the cancellation, but never start work for a retired
         // request. Local FETCH data has a separate lifetime from its request.
         self.pending_events.retain(|event| {
@@ -659,7 +658,12 @@ impl MoqtSessionEngine {
                 MoqtSessionEvent::PublishRequested { request, .. } => request.request_id,
                 MoqtSessionEvent::SubscribeRequested { request, .. } => request.request_id,
                 MoqtSessionEvent::FetchRequested { request, .. } => request.request_id,
-                MoqtSessionEvent::SubscriberRequestedNewGroup { request_id } => *request_id,
+                MoqtSessionEvent::TrackStatusRequested { request, .. } => request.request_id,
+                MoqtSessionEvent::SubscriptionUpdated { request_id, .. } => {
+                    return !self.closed
+                        && (self.peer_req_id_to_stream.contains_key(request_id)
+                            || self.local.contains(*request_id));
+                }
                 _ => return true,
             };
             !self.closed && self.peer_req_id_to_stream.contains_key(&id)
@@ -683,115 +687,6 @@ impl MoqtSessionEngine {
         }
     }
 
-    fn process_control_stream(&mut self, ctrl_stream_id: StreamId) {
-        loop {
-            let snapshot = if self.record_wire_traces {
-                Some(self.control_rx_buf.clone())
-            } else {
-                None
-            };
-            let before_len = self.control_rx_buf.len();
-
-            match ControlStreamMessage::try_decode(&mut self.control_rx_buf) {
-                Ok(Some(msg)) => {
-                    if let Some(mut snap) = snapshot {
-                        let consumed = before_len - self.control_rx_buf.len();
-                        let raw_bytes = snap.split_to(consumed).freeze();
-                        self.wire_traces.push(MoqtControlTrace {
-                            is_tx: false,
-                            stream_id: u64::from(ctrl_stream_id),
-                            msg_kind: control_msg_kind(&msg),
-                            raw_bytes,
-                        });
-                    }
-
-                    match msg {
-                        ControlStreamMessage::Setup(peer_setup) => {
-                            if self.setup_completed {
-                                self.fail_session(
-                                    SessionErrorCode::ProtocolViolation,
-                                    "duplicate SETUP message on control stream",
-                                );
-                                return;
-                            }
-                            if let Err(code) = self
-                                .tokens
-                                .setup(&peer_setup.options, self.cfg.max_auth_token_cache_size)
-                            {
-                                self.fail_session(code, "invalid SETUP authorization token");
-                                return;
-                            }
-                            if let Some(max_id) = peer_setup.max_request_id() {
-                                self.local.limit = max_id;
-                            }
-                            self.setup_completed = true;
-                            self.setup_deadline = None;
-
-                            if self.role == MoqEndpointRole::Server {
-                                let server_setup = ControlStreamMessage::Setup(SetupMessage {
-                                    options: vec![
-                                        SetupOption::MaxRequestId(RequestId(
-                                            self.max_peer_request_id,
-                                        )),
-                                        SetupOption::MoqtImplementation(
-                                            self.cfg.server_implementation.clone(),
-                                        ),
-                                        SetupOption::MaxAuthTokenCacheSize(
-                                            self.cfg.max_auth_token_cache_size,
-                                        ),
-                                    ],
-                                });
-                                if let Ok(bytes) = server_setup.encode_to_bytes()
-                                    && let Some(ctrl_sid) = self.control_stream
-                                {
-                                    self.record_tx_trace(ctrl_sid, "SETUP", &bytes);
-                                    self.pending_actions.push(MoqtTransportAction::WriteStream {
-                                        stream_id: ctrl_sid,
-                                        bytes,
-                                        fin: false,
-                                    });
-                                }
-                            }
-
-                            self.pending_events.push(MoqtSessionEvent::SetupCompleted {
-                                version: self.version,
-                            });
-                        }
-                        ControlStreamMessage::MaxRequestId(max_id) => {
-                            if !self.setup_completed {
-                                self.fail_session(
-                                    SessionErrorCode::ProtocolViolation,
-                                    "MAX_REQUEST_ID received before SETUP",
-                                );
-                                return;
-                            }
-                            if max_id < self.local.limit {
-                                self.fail_session(
-                                    SessionErrorCode::ProtocolViolation,
-                                    "MAX_REQUEST_ID cannot decrease",
-                                );
-                                return;
-                            }
-                            self.local.limit = max_id;
-                        }
-                        ControlStreamMessage::Goaway(goaway) => {
-                            self.pending_events.push(MoqtSessionEvent::GoawayReceived {
-                                new_session_uri: goaway.new_session_uri,
-                                timeout: goaway.timeout,
-                            });
-                        }
-                        ControlStreamMessage::RequestsBlocked(_) => {}
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    self.fail_decode(e, "moq.control");
-                    return;
-                }
-            }
-        }
-    }
-
     #[track_caller]
     fn fail_decode(&mut self, error: MoqFormatError, operation: &'static str) {
         if !self.closed {
@@ -806,7 +701,12 @@ impl MoqtSessionEngine {
             return;
         }
         self.closed = true;
+        self.control.close();
         self.local.clear();
+        self.subscriptions.clear();
+        self.outbound_fetches.clear();
+        self.peer_req_streams.clear();
+        self.peer_req_id_to_stream.clear();
         self.inbound_fetches.clear();
         self.inbound_uni.clear();
         self.ignored_inbound_uni.clear();
@@ -817,15 +717,6 @@ impl MoqtSessionEngine {
                 code,
                 reason: reason.into(),
             });
-    }
-}
-
-fn control_msg_kind(msg: &ControlStreamMessage) -> &'static str {
-    match msg {
-        ControlStreamMessage::Setup(_) => "SETUP",
-        ControlStreamMessage::Goaway(_) => "GOAWAY",
-        ControlStreamMessage::MaxRequestId(_) => "MAX_REQUEST_ID",
-        ControlStreamMessage::RequestsBlocked(_) => "REQUESTS_BLOCKED",
     }
 }
 
@@ -840,44 +731,28 @@ fn decode_request_messages(
     buf.extend_from_slice(data);
     let mut messages = Vec::new();
     loop {
-        let snapshot = traces.as_ref().map(|_| buf.clone());
-        let Some(msg) = RequestStreamMessage::try_decode(buf)? else {
+        let Some(len) = RequestStreamMessage::peek_frame_len(buf)? else {
             break;
         };
-        if let (Some(traces), Some(mut raw)) = (&mut traces, snapshot) {
+        if buf.len() < len {
+            break;
+        }
+        let raw = buf.split_to(len).freeze();
+        let msg = RequestStreamMessage::decode_exact(raw.clone())?;
+        if let Some(traces) = &mut traces {
             traces.push(MoqtControlTrace {
                 is_tx: false,
                 stream_id: u64::from(stream_id),
-                msg_kind: request_msg_kind(&msg),
-                raw_bytes: raw.split_to(raw.len() - buf.len()).freeze(),
+                msg_kind: msg.message_name(),
+                raw_bytes: raw,
             });
         }
         messages.push(msg);
     }
     if fin && !buf.is_empty() {
-        return Err(MoqFormatError::ProtocolViolation(
-            "truncated request stream".into(),
-        ));
+        return Err(MoqFormatError::MalformedMessage("truncated request stream"));
     }
     Ok(messages)
-}
-
-fn request_msg_kind(msg: &RequestStreamMessage) -> &'static str {
-    match msg {
-        RequestStreamMessage::Subscribe(_) => "SUBSCRIBE",
-        RequestStreamMessage::SubscribeOk(_) => "SUBSCRIBE_OK",
-        RequestStreamMessage::RequestUpdate(_) => "REQUEST_UPDATE",
-        RequestStreamMessage::PublishNamespace(_) => "PUBLISH_NAMESPACE",
-        RequestStreamMessage::SubscribeNamespace(_) => "SUBSCRIBE_NAMESPACE",
-        RequestStreamMessage::Publish(_) => "PUBLISH",
-        RequestStreamMessage::PublishOk(_) => "PUBLISH_OK",
-        RequestStreamMessage::PublishDone(_) => "PUBLISH_DONE",
-        RequestStreamMessage::Fetch(_) => "FETCH",
-        RequestStreamMessage::FetchOk(_) => "FETCH_OK",
-        RequestStreamMessage::TrackStatus(_) => "TRACK_STATUS",
-        RequestStreamMessage::RequestOk(_) => "REQUEST_OK",
-        RequestStreamMessage::RequestError(_) => "REQUEST_ERROR",
-    }
 }
 
 #[cfg(test)]
