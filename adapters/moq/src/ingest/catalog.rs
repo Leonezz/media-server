@@ -281,6 +281,7 @@ impl MoqIngestEngine {
                     && prev.object.0.checked_add(1) == Some(location.object.0)
             })
         {
+            self.note_catalog_gap(location);
             return Err(MoqAdapterError::CatalogGap {
                 group: location.group.0,
                 object: location.object.0,
@@ -356,6 +357,7 @@ impl MoqIngestEngine {
         );
         candidate.max_expected_tracks = self.max_expected_tracks;
         candidate.last_catalog_location = self.last_catalog_location;
+        candidate.catalog_gap = self.catalog_gap;
         candidate.expected_tracks = self.expected_tracks.clone();
         candidate.unreported_expired = self.unreported_expired;
         candidate.catalog_namespace = self.catalog_namespace.clone();

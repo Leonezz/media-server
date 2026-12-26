@@ -133,6 +133,7 @@ pub struct MoqIngestEngine {
     catalog_compression: Option<MsfCompression>,
     track_properties: HashMap<FullTrackName, LocHeaderView>,
     last_catalog_location: Option<Location>,
+    catalog_gap: Option<Location>,
     tracks: HashMap<FullTrackName, IngestTrackBinding>,
     pre_catalog_queue: VecDeque<PendingPreCatalogObject>,
     pending_bytes: usize,
@@ -184,6 +185,7 @@ impl MoqIngestEngine {
             catalog_compression: None,
             track_properties: HashMap::new(),
             last_catalog_location: None,
+            catalog_gap: None,
             tracks: HashMap::new(),
             pre_catalog_queue: VecDeque::new(),
             pending_bytes: 0,
@@ -355,6 +357,20 @@ impl MoqIngestEngine {
         self.last_catalog_location
     }
 
+    /// Furthest observed catalog delta or promised Fill boundary that is
+    /// still missing from the committed, contiguous catalog.
+    pub fn catalog_gap(&self) -> Option<Location> {
+        self.catalog_gap
+    }
+
+    /// An interrupted or short Fill can reveal a missing tail even when no
+    /// later live object has arrived. Late completion cannot reopen an old gap.
+    pub fn note_catalog_gap(&mut self, through: Location) {
+        if self.last_catalog_location < Some(through) {
+            self.catalog_gap = self.catalog_gap.max(Some(through));
+        }
+    }
+
     pub fn catalog(&self) -> Option<&MsfCatalog> {
         self.catalog.as_ref()
     }
@@ -409,6 +425,9 @@ impl MoqIngestEngine {
             }
             let items = self.read_catalog(now, location, properties, &payload)?;
             self.last_catalog_location = Some(location);
+            if self.catalog_gap <= self.last_catalog_location {
+                self.catalog_gap = None;
+            }
             return Ok(items);
         }
         self.note_expired(now);

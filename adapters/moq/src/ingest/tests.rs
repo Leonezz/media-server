@@ -46,20 +46,31 @@ fn catalog_decoder_requires_a_contiguous_prefix_and_recovers_at_a_snapshot() {
     ));
     assert!(receive(&mut engine, 0, 0, &[], UPDATE).is_err());
     assert_eq!(engine.last_catalog_location(), None);
+    assert_eq!(engine.catalog_gap().unwrap().object, ObjectId(1));
     receive(&mut engine, 2, 0, &[], SNAPSHOT).unwrap();
+    assert_eq!(engine.catalog_gap(), None);
     assert!(receive(&mut engine, 2, 1, &[], SNAPSHOT).is_err());
     assert!(matches!(
         receive(&mut engine, 2, 2, &[], UPDATE),
         Err(MoqAdapterError::CatalogGap { .. })
     ));
     assert_eq!(engine.last_catalog_location().unwrap().object, ObjectId(0));
+    let missing = Location {
+        group: GroupId(2),
+        object: ObjectId(2),
+    };
+    assert_eq!(engine.catalog_gap(), Some(missing));
     receive(&mut engine, 2, 1, &[], UPDATE).unwrap();
+    assert_eq!(engine.catalog_gap(), Some(missing));
     assert_eq!(engine.catalog().unwrap().tracks[0].name, "child");
     let chained = br#"{"generatedAt":2,"deltaUpdate":[
        {"op":"update","tracks":[{"parentName":"child","height":240}]}
     ]}"#;
     receive(&mut engine, 2, 2, &[], chained).unwrap();
     assert_eq!(engine.catalog().unwrap().tracks[0].height, Some(240));
+    assert_eq!(engine.catalog_gap(), None);
+    engine.note_catalog_gap(missing);
+    assert_eq!(engine.catalog_gap(), None);
     assert!(receive(&mut engine, 2, 3, &[], UPDATE).is_err());
     assert!(receive(&mut engine, 3, 1, &[], UPDATE).is_err());
     assert_eq!(engine.last_catalog_location().unwrap().object, ObjectId(2));
@@ -76,6 +87,28 @@ fn catalog_decoder_requires_a_contiguous_prefix_and_recovers_at_a_snapshot() {
     .unwrap();
     assert!(receive(&mut engine, 6, 0, &[], SNAPSHOT).is_err());
     assert_eq!(engine.catalog().unwrap().is_complete, Some(true));
+}
+
+#[test]
+fn short_catalog_fill_preserves_the_furthest_missing_location_until_a_new_snapshot() {
+    let mut engine = MoqIngestEngine::new();
+    let end = Location {
+        group: GroupId(1),
+        object: ObjectId(4),
+    };
+    engine.note_catalog_gap(end);
+    receive(&mut engine, 1, 0, &[], SNAPSHOT).unwrap();
+    engine.note_catalog_gap(Location {
+        object: ObjectId(1),
+        ..end
+    });
+    assert!(receive(&mut engine, 1, 3, &[], UPDATE).is_err());
+    assert!(receive(&mut engine, 2, 0, &[], UPDATE).is_err());
+    assert_eq!(engine.catalog_gap(), Some(end));
+    receive(&mut engine, 2, 0, &[], SNAPSHOT).unwrap();
+    assert_eq!(engine.catalog_gap(), None);
+    engine.note_catalog_gap(end);
+    assert_eq!(engine.catalog_gap(), None);
 }
 
 fn gzip(input: &[u8]) -> Vec<u8> {

@@ -78,6 +78,11 @@ pub struct SubscriptionRange {
 }
 
 impl SubscriptionRange {
+    /// Inclusive final location, if the resolved interval has a finite end.
+    pub const fn end(&self) -> Option<Location> {
+        self.end
+    }
+
     pub fn new(filter: LocationFilter, latest: Option<Location>) -> Self {
         use std::ops::Bound::{Excluded, Included};
         let (start, end) = match filter {
