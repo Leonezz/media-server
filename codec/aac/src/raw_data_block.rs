@@ -105,15 +105,12 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
     type Error = AacCoreConfigError;
 
     fn try_from(asc: &AudioSpecificConfig) -> Result<Self, Self::Error> {
-        let sample_rate = asc
-            .core_sample_rate()
-            .filter(|&hz| SamplingFrequencyIndex::get_sampling_frequency_index(hz).is_some())
-            .ok_or(AacCoreConfigError::SampleRate)?;
         if asc.audio_object_type != AudioObjectType::AACLC {
             let layout = low_delay_layout(asc)?;
-            if !matches!(sample_rate, 48000 | 44100 | 32000 | 24000 | 22050) {
-                return Err(AacCoreConfigError::SampleRate);
-            }
+            let sample_rate = asc
+                .core_sample_rate()
+                .filter(|hz| matches!(hz, 48000 | 44100 | 32000 | 24000 | 22050))
+                .ok_or(AacCoreConfigError::SampleRate)?;
             return Ok(Self {
                 sample_rate,
                 layout,
@@ -131,6 +128,10 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
         if ga.depends_on_core_coder {
             return Err(AacCoreConfigError::CoreCoder);
         }
+        let sample_rate = asc
+            .core_sample_rate()
+            .filter(|&hz| SamplingFrequencyIndex::get_sampling_frequency_index(hz).is_some())
+            .ok_or(AacCoreConfigError::SampleRate)?;
         let layout = asc.channel_configuration;
         let routing = if layout == 0 {
             let pce = ga

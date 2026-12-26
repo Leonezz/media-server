@@ -771,6 +771,42 @@ mod tests {
     }
 
     #[test]
+    fn ld_cbr_padding_is_inspectable_and_unsupported_extensions_retain_their_identity() {
+        use wire_codec::{BitHit, BitPos};
+        use yams_diagnostics::{DiagnosticReport, find_source};
+        let data = [0x0a, 0x00, 0x14, 0x05, 0x02, 0x14, 0xa0];
+        let session = configured_flv(&[0xb9, 0x89, 0], [data.as_slice()]);
+        let frame = decode(&session, FrameId(1));
+        assert!(frame.probe.is_some());
+        let view = audio::expanded_unit(&session, FrameId(1));
+        let node = view.tree.find_by_path("fill_byte").unwrap();
+        assert_eq!(
+            (node.span.start, node.span.end),
+            (BitPos::new(5, 3), BitPos::new(6, 3))
+        );
+        assert_eq!(
+            view.tree.node_at_bit(BitPos::new(6, 2)),
+            BitHit::Node(node.id)
+        );
+        for (ext, expected) in [(0x10, "EXT_DATA_ELEMENT"), (0x68, "EXT_SBR_DATA")] {
+            let data = [0x0b, 0x40, 0x04, 0x21, 0x08, ext, 0];
+            let session = configured_flv(&[0xb9, 0x89, 0], [data.as_slice()]);
+            let error = AacDecoder::default()
+                .decode_audio(&session, FrameId(1))
+                .unwrap_err();
+            assert!(matches!(error, DecodeError::UnsupportedTrack(_)));
+            assert!(
+                matches!(find_source::<codec_aac::decode::DecodeError>(&error),
+                Some(codec_aac::decode::DecodeError::Unsupported {bit:41,tool}) if *tool == expected)
+            );
+            assert_eq!(
+                DiagnosticReport::capture(&error).code(),
+                "aac.unsupported_tool"
+            );
+        }
+    }
+
+    #[test]
     fn ld_prediction_preserves_the_unsupported_tool_and_physical_bit() {
         use yams_diagnostics::{DiagnosticReport, find_source};
         // The predictor flag is bit 22. A forbidden short window instead

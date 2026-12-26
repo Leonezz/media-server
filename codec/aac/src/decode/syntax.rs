@@ -97,6 +97,7 @@ impl Input<'_> {
         labels: &[T],
     ) -> Result<T, DecodeError> {
         debug_assert_eq!(labels.len(), 1 << width);
+        self.reserve(b, field, width as usize)?;
         let value = b.try_map_bits(field, width, |v| Ok::<_, DecodeError>(labels[v as usize]))?;
         self.pos += width as usize;
         Ok(value)

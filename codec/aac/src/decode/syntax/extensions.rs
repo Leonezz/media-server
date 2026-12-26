@@ -1,6 +1,6 @@
 //! Ancillary data and fill extensions carried between channel elements.
 
-use wire_codec::{BitCursor, FieldSpec, WireSchema};
+use wire_codec::{BitCursor, InspectLabel, WireSchema};
 
 use super::{DecodeError, Input, RawDataBlock};
 use crate::decode::sbr;
@@ -21,13 +21,13 @@ pub enum ExtensionType {
     DataLength = 3,
     #[inspect(value = 4, label = "EXT_UNI_DRC")]
     UniDrc = 4,
-    #[inspect(value = 5, label = "Reserved (5)")]
+    #[inspect(value = 5, label = "Reserved (5)", status = reserved)]
     Reserved5 = 5,
-    #[inspect(value = 6, label = "Reserved (6)")]
+    #[inspect(value = 6, label = "Reserved (6)", status = reserved)]
     Reserved6 = 6,
-    #[inspect(value = 7, label = "Reserved (7)")]
+    #[inspect(value = 7, label = "Reserved (7)", status = reserved)]
     Reserved7 = 7,
-    #[inspect(value = 8, label = "Reserved (8)")]
+    #[inspect(value = 8, label = "Reserved (8)", status = reserved)]
     Reserved8 = 8,
     #[inspect(value = 9, label = "EXT_LDSAC_DATA")]
     LowDelaySac = 9,
@@ -41,7 +41,7 @@ pub enum ExtensionType {
     Sbr = 13,
     #[inspect(value = 14, label = "EXT_SBR_DATA_CRC")]
     SbrCrc = 14,
-    #[inspect(value = 15, label = "Reserved (15)")]
+    #[inspect(value = 15, label = "Reserved (15)", status = reserved)]
     Reserved15 = 15,
 }
 
@@ -319,7 +319,7 @@ fn payloads(
                         })?;
                     }
                 }
-                DynamicRange => b.scope(f.dynamic_range_info, |b| dynamic_range(b, input, end))?,
+                DynamicRange => b.scope(f.dynamic_range_info, |b| dynamic_range(b, input))?,
                 Sbr | SbrCrc if !input.config.is_low_delay() => {
                     let Some((channel, pair)) = preceding.filter(|_| index == 0) else {
                         return Err(input.invalid(b, field, start, kind as u8));
@@ -340,7 +340,7 @@ fn payloads(
                     return Err(b.field_error(
                         field,
                         DecodeError::Unsupported {
-                            tool: "ER AAC extension payload",
+                            tool: kind.value_info().map_or("ER extension", |info| info.label),
                             bit: start,
                         },
                     ));
@@ -374,32 +374,23 @@ fn payloads(
 /// The four presence flags occupy the remaining half of the first byte.
 /// All optional groups are whole bytes. Check the extension budget
 /// before entering each one, independently of the outer packet size.
-fn dynamic_range(
-    b: &mut impl BitCursor,
-    input: &mut Input<'_>,
-    end: usize,
-) -> Result<(), DecodeError> {
+fn dynamic_range(b: &mut impl BitCursor, input: &mut Input<'_>) -> Result<(), DecodeError> {
     let f = &Fields::F;
-    let reserve = |pos: usize, field: FieldSpec| {
-        if pos + 8 > end {
-            Err(DecodeError::Invalid {
-                field: field.descriptor().name,
-                bit: pos,
-                value: (end - pos) as i64,
-            })
-        } else {
-            Ok(())
-        }
-    };
+    // Account for the presence flags still to come without shifting the
+    // reported bit. Mark the field that announced the missing group.
     if input.flag(b, f.pce_tag_present)? {
-        reserve(input.pos + 3, f.pce_instance_tag)?;
+        input
+            .reserve(b, f.pce_instance_tag, 8 + 3)
+            .map_err(|err| b.field_error(f.pce_tag_present, err))?;
         input.read(b, f.pce_instance_tag, 4)?;
         input.read(b, f.drc_tag_reserved_bits, 4)?;
     }
     if input.flag(b, f.excluded_chns_present)? {
         let mut i = 0;
         loop {
-            reserve(input.pos + 2, f.exclude_mask)?;
+            input
+                .reserve(b, f.exclude_mask, 8 + 2)
+                .map_err(|err| b.field_error(f.excluded_chns_present, err))?;
             let more = b.scope_indexed(f.excluded_channels, i, |b| {
                 input.read(b, f.exclude_mask, 7)?;
                 input.flag(b, f.additional_excluded_chns)
@@ -412,21 +403,26 @@ fn dynamic_range(
     }
     let mut bands = 1;
     if input.flag(b, f.drc_bands_present)? {
-        reserve(input.pos + 1, f.drc_band_incr)?;
+        input
+            .reserve(b, f.drc_band_incr, 8 + 1)
+            .map_err(|err| b.field_error(f.drc_bands_present, err))?;
         bands += u32::from(input.read(b, f.drc_band_incr, 4)?);
         input.read(b, f.drc_bands_reserved_bits, 4)?;
         for i in 0..bands {
-            reserve(input.pos + 1, f.drc_band_top)?;
+            input
+                .reserve(b, f.drc_band_top, 8 + 1)
+                .map_err(|err| b.field_error(f.drc_band_incr, err))?;
             b.scope_indexed(f.band, i, |b| input.read(b, f.drc_band_top, 8))?;
         }
     }
     if input.flag(b, f.prog_ref_level_present)? {
-        reserve(input.pos, f.prog_ref_level)?;
+        input
+            .reserve(b, f.prog_ref_level, 8)
+            .map_err(|err| b.field_error(f.prog_ref_level_present, err))?;
         input.read(b, f.prog_ref_level, 7)?;
         input.flag(b, f.prog_ref_level_reserved_bits)?;
     }
     for i in 0..bands {
-        reserve(input.pos, f.dyn_rng_ctl)?;
         b.scope_indexed(f.control, i, |b| {
             input.flag(b, f.dyn_rng_sgn)?;
             input.read(b, f.dyn_rng_ctl, 7)

@@ -321,7 +321,7 @@ impl WindowInfo {
                     return Err(b.field_error(
                         f.predictor_data_present,
                         DecodeError::Unsupported {
-                            tool: "AAC-LD long-term prediction",
+                            tool: "low-delay long-term prediction",
                             bit: input.pos - 1,
                         },
                     ));
