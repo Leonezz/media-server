@@ -2,6 +2,12 @@
  * imquic supplies all transport framing, including object properties. Its
  * bundled moq-loc-send demo emits MSF draft-01, so this application supplies
  * the draft-02 snapshot and LOC-05 samples through the public API. */
+/* imquic_schedule_timer uses the BSD uint typedef. Expose it on glibc
+ * even when compiling this example with -std=c11. */
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE 1
+#endif
+#include <sys/types.h>
 #include <imquic/imquic.h>
 #include <imquic/moq.h>
 #include <libavformat/avformat.h>
