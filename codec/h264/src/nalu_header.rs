@@ -38,7 +38,7 @@ impl TryFrom<u8> for NaluHeader {
     type Error = H264CodecError;
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        let forbidden_zero_bit = ((value >> 7) & 0b1) == 0b1;
+        let forbidden_zero_bit = codec_h26x::forbidden_zero_bit(value);
         if forbidden_zero_bit {
             return Err(H264CodecError::ForbiddenZeroBitSet(value));
         }

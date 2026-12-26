@@ -325,21 +325,46 @@ mod tests {
         ] {
             let input = framed(&nals);
             assert_eq!(detect_format(&input, None), format);
-            assert_eq!(detect_format(&[&[0, 0][..], &input].concat(), None), format);
-            let session = crate::Inputs::from_bytes("capture.bin", input, None).unwrap();
-            assert_eq!(session.format, format);
-            assert_eq!(session.tracks[0].width, session.tracks[0].height);
-            assert!(session.tracks[0].width.is_some());
+            let padded = Bytes::from([&[0, 0][..], &input].concat());
+            for (source, offset) in [(input, 0), (padded, 2)] {
+                let session = crate::Inputs::from_bytes("capture.bin", source, None).unwrap();
+                assert_eq!(session.format, format);
+                assert_eq!(session.packets[0].byte_range.start, offset);
+                let size = if format == AVC_ANNEX_B { 32 } else { 128 };
+                assert_eq!(
+                    session.tracks[0].width.zip(session.tracks[0].height),
+                    Some((size, size))
+                );
+            }
+        }
+        for sps in [SPS, HEVC_SPS] {
+            for cut in 0..sps.len() {
+                assert_eq!(
+                    detect_format(&framed(&[&sps[..cut]]), None),
+                    InputFormat::UNKNOWN,
+                    "cut {cut}"
+                );
+            }
+            let extra = [sps, &[0xff]].concat();
+            assert_eq!(
+                detect_format(&framed(&[&extra]), None),
+                InputFormat::UNKNOWN
+            );
+            for outer in [&[0xb3, 0x14, 0, 0xc0][..], &[0xe0, 0, 4, 0x80, 0, 0]] {
+                assert_eq!(
+                    detect_format(&framed(&[outer, sps]), None),
+                    InputFormat::UNKNOWN
+                );
+            }
         }
         for nals in [
             &[SPS, HEVC_SPS][..],
             &[AUD, IDR_0],
             &[hevc_aud, HEVC_IDR0],
-            &[&SPS[..4]],
-            &[&HEVC_SPS[..4]],
+            &[&[0x27, 0, 0, 0, 0xff, 0xc0]], // MPEG-2 slice resembling an AVC SPS
             &[&[0xb3, 0x14, 0x00, 0xc0, 0x23]], // MPEG-2 sequence header
-            &[&[0xb0, 0x32, 0x02]],             // AVS3 sequence header
-            &[&[0x00, 0x79, 0, 0x0d]],          // VVC SPS
+            &[&[0xb0, 0x32, 0x02]],          // AVS3 sequence header
+            &[&[0x00, 0x79, 0, 0x0d]],       // VVC SPS
         ] {
             assert_eq!(detect_format(&framed(nals), None), InputFormat::UNKNOWN);
         }

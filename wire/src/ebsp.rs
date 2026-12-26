@@ -2,6 +2,20 @@ use std::borrow::Cow;
 
 use bytes::{BufMut, Bytes, BytesMut};
 
+/// Return the physical offset of the first missing or malformed emulation
+/// prevention byte in an AVC / HEVC EBSP, excluding Annex B framing.
+/// Callers checking a prefix must include one byte of lookahead.
+pub fn invalid_escape(body: &[u8]) -> Option<usize> {
+    let mut zeros = 0;
+    for (i, &v) in body.iter().enumerate() {
+        if zeros == 2 && (v < 3 || (v == 3 && body.get(i + 1).is_none_or(|&next| next > 3))) {
+            return Some(i);
+        }
+        zeros = if v == 0 { zeros + 1 } else { 0 };
+    }
+    None
+}
+
 /// Check whether a raw RBSP byte slice requires ITU-T H.264 / H.265 `0x00 0x00 0x03`
 /// emulation-prevention escaping (`00 00 00`, `00 00 01`, `00 00 02`, or `00 00 03`).
 #[inline]
@@ -87,4 +101,22 @@ pub fn unescape_ebsp_to_rbsp(ebsp: &[u8]) -> Cow<'_, [u8]> {
         };
     }
     Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_escape_reports_the_offending_byte_in_the_original_ebsp() {
+        for end in 0..=3 {
+            assert_eq!(invalid_escape(&[9, 0, 0, 3, end]), None);
+            if end < 3 {
+                assert_eq!(invalid_escape(&[9, 0, 0, end]), Some(3));
+            }
+        }
+        assert_eq!(invalid_escape(&[0, 0, 3]), Some(2));
+        assert_eq!(invalid_escape(&[0, 0, 3, 4]), Some(2));
+        assert_eq!(invalid_escape(&[0, 0, 3, 0, 0, 2]), Some(5));
+    }
 }

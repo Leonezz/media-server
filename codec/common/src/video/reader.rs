@@ -6,7 +6,7 @@ use codec_hevc::{
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{
-    ByteReader, NaluPackaging, WireDecode, WireInspect,
+    ByteReader, NaluPackaging, WireDecode,
     nalu::{split_annexb_nalus, split_length_prefixed_nalus},
 };
 
@@ -35,24 +35,37 @@ impl AnnexBCodec {
         if !AnnexB::has_prefix(head) {
             return false;
         }
-        find_annexb_nalu_ranges(head)
-            .take(Self::PROBE_UNITS)
-            .any(|(_, range)| {
-                let nal = &head[range];
-                match self {
-                    Self::Avc => {
-                        let mut cursor = ByteReader::new(nal);
-                        NaluHeader::decode(&mut cursor).is_ok_and(|header| {
-                            header.nal_unit_type == NALUType::SPS && header.nal_ref_idc != 0
-                        }) && Sps::decode_wire(&mut cursor).is_ok()
-                    }
-                    Self::Hevc => {
-                        HevcNaluHeader::from_prefix(nal)
-                            .is_ok_and(|header| header == HevcNaluHeader::new(HevcNaluType::SpsNut))
-                            && HevcSps::decode_wire(&mut ByteReader::new(nal)).is_ok()
-                    }
+        for (packet, range) in find_annexb_nalu_ranges(head).take(Self::PROBE_UNITS) {
+            // A cut at the budget is not a known NAL boundary.
+            if packet.end == head.len() && head.len() < bytes.len() {
+                break;
+            }
+            let nal = &head[range];
+            let Some((&first, body)) = nal.split_first() else {
+                continue;
+            };
+            // A PES or MPEG sequence header can precede an embedded SPS.
+            // Its start code belongs to the outer format, not this reader.
+            if codec_h26x::forbidden_zero_bit(first) {
+                return false;
+            }
+            let complete = match self {
+                Self::Avc => {
+                    NaluHeader::try_from(first).is_ok_and(|header| {
+                        header.nal_unit_type == NALUType::SPS && header.nal_ref_idc != 0
+                    }) && Sps::from_complete_ebsp(body).is_ok()
                 }
-            })
+                Self::Hevc => {
+                    HevcNaluHeader::from_prefix(nal)
+                        .is_ok_and(|header| header == HevcNaluHeader::new(HevcNaluType::SpsNut))
+                        && HevcSps::from_complete_ebsp(&nal[HevcNaluHeader::LEN..]).is_ok()
+                }
+            };
+            if complete {
+                return true;
+            }
+        }
+        false
     }
 }
 
