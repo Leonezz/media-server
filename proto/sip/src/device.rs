@@ -130,6 +130,23 @@ impl Gb28181DeviceEngine {
         }
     }
 
+    pub fn awaiting_invite_ack(&self) -> bool {
+        matches!(
+            self.dialog,
+            Some(DeviceDialog::Answered {
+                awaiting_ack: Some(_),
+                ..
+            })
+        )
+    }
+
+    /// The transport owner expires the unconfirmed answer and its listener together.
+    pub fn expire_unconfirmed_invite(&mut self) {
+        if self.awaiting_invite_ack() {
+            self.dialog = None;
+        }
+    }
+
     pub fn is_registered(&self) -> bool {
         self.registered
     }

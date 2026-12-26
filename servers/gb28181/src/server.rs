@@ -1477,7 +1477,7 @@ async fn run_tcp_sip_conn(
 }
 
 #[cfg(test)]
-mod tests {
+mod tcp_peer_tests {
     use super::*;
 
     #[test]
@@ -1511,6 +1511,11 @@ mod tests {
         assert!(peers.close(&current));
         assert!(peers.send(peer, "closed".into()).is_err());
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[tokio::test]
     async fn tcp_passive_rejects_unauthorized_peer_and_waits_for_established_ssrc() {

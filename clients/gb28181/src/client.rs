@@ -1,11 +1,12 @@
 //! Async tokio driver for [`sip_proto::Gb28181DeviceEngine`] pushing PS-RTP over UDP or RFC 4571 TCP.
 
 use std::{
+    collections::VecDeque,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Duration,
 };
 
-use bytes::BytesMut;
+use bytes::{Buf, Bytes, BytesMut};
 use media_core::MediaFrame;
 use mpegps_adapter::{
     DEFAULT_MAX_RTP_PAYLOAD_LEN, MpegPsMuxer, PsRtpPacketizer, Rfc4571Framer, ns_to_ps_ticks,
@@ -161,17 +162,98 @@ enum SipTransport {
     Tcp { stream: TcpStream, buf: BytesMut },
 }
 
+// Only the current engine action batch can be queued. Do not accept more
+// input or keepalives until it drains. The sole write cursor survives select!
+struct SipOutbox {
+    frames: VecDeque<Bytes>,
+    timeout: Duration,
+    write_by: tokio::time::Instant,
+}
+
+impl SipOutbox {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            frames: VecDeque::new(),
+            timeout,
+            write_by: tokio::time::Instant::now(),
+        }
+    }
+
+    fn queue(&mut self, msg: &SipMessage) -> Gb28181ClientResult<()> {
+        let frame = Bytes::from(msg.try_to_wire_string()?);
+        if self.frames.is_empty() {
+            self.reset_stall_deadline()?;
+        }
+        self.frames.push_back(frame);
+        Ok(())
+    }
+
+    fn reset_stall_deadline(&mut self) -> Gb28181ClientResult<()> {
+        self.write_by = tokio::time::Instant::now()
+            .checked_add(self.timeout)
+            .ok_or(Gb28181ClientError::InvalidTarget(
+                "invalid SIP write timeout",
+            ))?;
+        Ok(())
+    }
+
+    fn commit(&mut self, n: usize) -> Gb28181ClientResult<()> {
+        if n == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+        }
+        let frame = self.frames.front_mut().expect("SIP write in progress");
+        frame.advance(n);
+        if frame.is_empty() {
+            self.frames.pop_front();
+        }
+        if !self.frames.is_empty() {
+            self.reset_stall_deadline()?;
+        }
+        Ok(())
+    }
+}
+
 impl SipTransport {
-    async fn send(&mut self, msg: &SipMessage) -> Gb28181ClientResult<()> {
-        let raw = msg.try_to_wire_string()?;
+    async fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::Udp(sock, peer) => {
-                sock.send_to(raw.as_bytes(), *peer).await?;
+                let sent = sock.send_to(data, *peer).await?;
+                if sent != data.len() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+                }
+                Ok(sent)
             }
-            Self::Tcp { stream, .. } => {
-                stream.write_all(raw.as_bytes()).await?;
-                stream.flush().await?;
-            }
+            Self::Tcp { stream, .. } => stream.write(data).await,
+        }
+    }
+
+    async fn advance(
+        &mut self,
+        out: &mut SipOutbox,
+        scratch: &mut [u8],
+    ) -> Gb28181ClientResult<Option<SipMessage>> {
+        let Some(frame) = out.frames.front() else {
+            return self.recv(scratch).await.map(Some);
+        };
+        let n = tokio::time::timeout_at(out.write_by, self.write(frame))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "SIP write stalled")
+            })??;
+        out.commit(n)?;
+        Ok(None)
+    }
+
+    async fn finish(
+        &mut self,
+        out: &mut SipOutbox,
+        bye: Option<SipMessage>,
+    ) -> Gb28181ClientResult<()> {
+        if let Some(msg) = bye {
+            out.queue(&msg)?;
+        }
+        while !out.frames.is_empty() {
+            self.advance(out, &mut []).await?;
         }
         Ok(())
     }
@@ -251,7 +333,7 @@ impl MediaInput {
 /// The SIP driver polls its own media future. Dropping it closes even a pending
 /// accept or write. BYE returns the live input and configuration to the registered device.
 enum DeviceMedia {
-    Waiting(MediaInput),
+    Waiting(Box<MediaInput>),
     Running(MediaSession),
 }
 
@@ -351,44 +433,50 @@ impl Gb28181DeviceClient {
         let server_addr = self.cfg.server_addr;
         let mut engine = Gb28181DeviceEngine::new(self.cfg.device);
         let reg = engine.build_register(None, None)?;
-        transport.send(&reg).await?;
+        let mut outbox = SipOutbox::new(connect_timeout);
+        outbox.queue(&reg)?;
         let register_deadline = tokio::time::Instant::now() + register_timeout;
 
         let mut scratch = vec![0u8; 16 * 1024];
         let mut keepalive_tick = tokio::time::interval(keepalive_interval);
         keepalive_tick.tick().await;
         let mut pending_passive_listener: Option<(String, TcpListener)> = None;
-        let mut state = DeviceMedia::Waiting(MediaInput::new(frames));
+        let mut state = DeviceMedia::Waiting(Box::new(MediaInput::new(frames)));
+        let mut ack_by = None;
 
         loop {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     let input = match state {
-                        DeviceMedia::Waiting(input) => input,
+                        DeviceMedia::Waiting(input) => *input,
                         DeviceMedia::Running(active) => active.finish().await?,
                     };
-                    if let Some(bye) = engine.build_bye(server_addr)? {
-                        let _ = tokio::time::timeout(connect_timeout, transport.send(&bye)).await;
-                    }
+                    let bye = engine.build_bye(server_addr)?;
+                    let _ = tokio::time::timeout(connect_timeout, transport.finish(&mut outbox, bye)).await;
                     return Ok(input.report);
                 }
                 _ = tokio::time::sleep_until(register_deadline), if !engine.is_registered() => {
                     return Err(Gb28181ClientError::RegisterTimeout);
                 }
-                _ = keepalive_tick.tick(), if engine.is_registered() => {
-                    let ka = engine.build_keepalive()?;
-                    transport.send(&ka).await?;
+                _ = tokio::time::sleep_until(ack_by.unwrap_or(register_deadline)), if ack_by.is_some() => {
+                    engine.expire_unconfirmed_invite();
+                    pending_passive_listener = None;
+                    ack_by = None;
                 }
-                res = transport.recv(&mut scratch) => {
-                    let msg = res?;
+                _ = keepalive_tick.tick(), if engine.is_registered() && outbox.frames.is_empty() => {
+                    let ka = engine.build_keepalive()?;
+                    outbox.queue(&ka)?;
+                }
+                res = transport.advance(&mut outbox, &mut scratch) => {
+                    let Some(msg) = res? else {continue};
                     let events = engine.handle_message(msg)?;
                     for ev in events {
                         match ev {
-                            Gb28181DeviceEvent::Send(out) => transport.send(&out).await?,
+                            Gb28181DeviceEvent::Send(out) => outbox.queue(&out)?,
                             Gb28181DeviceEvent::Registered => {
                                 let ka = engine.build_keepalive()?;
-                                transport.send(&ka).await?;
+                                outbox.queue(&ka)?;
                             }
                             Gb28181DeviceEvent::PtzReceived(ptz) => {
                                 if let Some(ref tx) = ptz_tx {
@@ -400,7 +488,7 @@ impl Gb28181DeviceClient {
                                 let port = listener.local_addr()?.port();
                                 let ok_msg = engine.complete_passive_invite(&call_id, port)?;
                                 pending_passive_listener = Some((call_id, listener));
-                                transport.send(&ok_msg).await?;
+                                outbox.queue(&ok_msg)?;
                             }
                             Gb28181DeviceEvent::StartMedia(media) => {
                                 if let DeviceMedia::Waiting(input) = state {
@@ -409,7 +497,7 @@ impl Gb28181DeviceClient {
                                     let stop = cancel.child_token();
                                     let call_id = media.call_id.clone();
                                     let work = Box::pin(stream_ps_rtp(
-                                        media, passive_listener, connect_timeout, input, stop.clone(),
+                                        media, passive_listener, connect_timeout, *input, stop.clone(),
                                     ));
                                     state = DeviceMedia::Running(MediaSession { call_id, stop, work });
                                 }
@@ -418,7 +506,7 @@ impl Gb28181DeviceClient {
                                 pending_passive_listener = None;
                                 if let DeviceMedia::Running(active) = state {
                                     state = if active.call_id == call_id {
-                                        DeviceMedia::Waiting(active.finish().await?)
+                                        DeviceMedia::Waiting(Box::new(active.finish().await?))
                                     } else {
                                         DeviceMedia::Running(active)
                                     };
@@ -426,12 +514,18 @@ impl Gb28181DeviceClient {
                             }
                         }
                     }
+                    if engine.awaiting_invite_ack() {
+                        // RFC 3261 section 13.3.1.4, 64 * default T1. Repeated
+                        // INVITEs reuse the answer without renewing this deadline.
+                        ack_by.get_or_insert_with(|| tokio::time::Instant::now() + INVITE_ACK_TIMEOUT);
+                    } else {
+                        ack_by = None;
+                    }
                 }
                 res = state.advance() => {
                     if matches!(res, Ok(None)) { continue; }
-                    if let Some(bye) = engine.build_bye(server_addr)? {
-                        let _ = tokio::time::timeout(connect_timeout, transport.send(&bye)).await;
-                    }
+                    let bye = engine.build_bye(server_addr)?;
+                    let _ = tokio::time::timeout(connect_timeout, transport.finish(&mut outbox, bye)).await;
                     if let Some(report) = res? { return Ok(report); }
                 }
             }
@@ -439,6 +533,7 @@ impl Gb28181DeviceClient {
     }
 }
 
+const INVITE_ACK_TIMEOUT: Duration = Duration::from_secs(32);
 const MEDIA_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn stream_ps_rtp(
@@ -598,6 +693,25 @@ fn hex_digit(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sip_outbox_advances_only_the_first_frame_and_rejects_write_zero() {
+        let mut out = SipOutbox::new(Duration::from_secs(3));
+        let msg = SipMessage::response(200, "OK");
+        out.queue(&msg).unwrap();
+        let first = out.frames[0].clone();
+        let deadline = out.write_by;
+        out.queue(&msg).unwrap();
+        assert_eq!(out.write_by, deadline);
+        assert!(
+            matches!(out.commit(0), Err(Gb28181ClientError::Io(e)) if e.kind() == std::io::ErrorKind::WriteZero)
+        );
+        out.commit(1).unwrap();
+        assert_eq!(out.frames[0], first.slice(1..));
+        out.commit(first.len() - 1).unwrap();
+        assert_eq!(out.frames.len(), 1);
+        assert_eq!(out.frames[0], first);
+    }
 
     #[tokio::test]
     async fn media_future_owns_the_receiver_and_releases_it_on_driver_drop() {

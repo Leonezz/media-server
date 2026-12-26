@@ -102,7 +102,6 @@ pub struct ActiveInviteDialog {
     pub ssrc: String,
     pub media_transport: GbMediaTransport,
     pub created_at: Instant,
-    pub established: bool,
     pub remote_sdp: Option<Gb28181Sdp>,
 }
 
@@ -604,7 +603,13 @@ impl Gb28181ServerEngine {
                 reason: "INVITE response peer or tag mismatch",
             });
         }
+        if cseq.number != dialog.invite_cseq {
+            return Ok(Vec::new());
+        }
         if !(200..300).contains(&status_code) {
+            if dialog.remote_sdp.is_some() {
+                return Ok(Vec::new());
+            }
             let closed = self.dialogs.remove(call_id).unwrap();
             return Ok(vec![Gb28181ServerEvent::MediaDialogClosed {
                 call_id: closed.call_id,
@@ -627,22 +632,29 @@ impl Gb28181ServerEngine {
                 action: "remote SDP c= IP does not match registered peer",
             });
         }
-        if let Some(remote_ssrc) = remote_sdp.ssrc_u32()? {
-            dialog.ssrc = format!("{remote_ssrc:010}");
-        }
-        if dialog.media_transport == GbMediaTransport::TcpActive
-            && (remote_sdp.transport != GbMediaTransport::TcpPassive || remote_sdp.media_port == 0)
-        {
+        let remote_ssrc = remote_sdp.ssrc_u32()?;
+        let compatible = match dialog.media_transport {
+            GbMediaTransport::Udp => remote_sdp.transport == GbMediaTransport::Udp,
+            GbMediaTransport::TcpPassive => remote_sdp.transport == GbMediaTransport::TcpActive,
+            GbMediaTransport::TcpActive => {
+                remote_sdp.transport == GbMediaTransport::TcpPassive && remote_sdp.media_port != 0
+            }
+        };
+        if !compatible {
             return Err(SipProtoError::InvalidState {
-                action: "TcpActive INVITE requires passive 200 OK SDP with non-zero port",
+                action: "incompatible media transport in INVITE response",
             });
         }
-        dialog.to_tag = to_addr.tag.clone();
-        dialog.remote_sdp = Some(remote_sdp.clone());
-        dialog.established = true;
+        if let Some(committed) = &dialog.remote_sdp
+            && (committed != &remote_sdp || dialog.to_tag != to_addr.tag)
+        {
+            return Err(SipProtoError::InvalidState {
+                action: "INVITE response changed the confirmed session",
+            });
+        }
 
         let ack_uri = SipUri::parse(&format!("sip:{}@{}", dialog.channel_id, dialog.peer_addr))?;
-        let to_hdr = match &dialog.to_tag {
+        let to_hdr = match &to_addr.tag {
             Some(tag) => format!("<sip:{}@{}>;tag={tag}", dialog.channel_id, self.cfg.domain),
             None => format!("<sip:{}@{}>", dialog.channel_id, self.cfg.domain),
         };
@@ -669,12 +681,22 @@ impl Gb28181ServerEngine {
             .with_header("CSeq", format!("{} ACK", dialog.invite_cseq))
             .with_header("Max-Forwards", "70");
 
+        let send_ack = Gb28181ServerEvent::Send(OutboundSipMessage {
+            peer: dialog.peer_addr,
+            transport: dialog.transport.clone(),
+            message: ack,
+        });
+        if dialog.remote_sdp.is_some() {
+            return Ok(vec![send_ack]);
+        }
+        // All fallible parsing and ACK construction succeeded. Commit once.
+        if let Some(remote_ssrc) = remote_ssrc {
+            dialog.ssrc = format!("{remote_ssrc:010}");
+        }
+        dialog.to_tag = to_addr.tag;
+        dialog.remote_sdp = Some(remote_sdp.clone());
         Ok(vec![
-            Gb28181ServerEvent::Send(OutboundSipMessage {
-                peer: dialog.peer_addr,
-                transport: dialog.transport.clone(),
-                message: ack,
-            }),
+            send_ack,
             Gb28181ServerEvent::MediaDialogEstablished {
                 call_id: dialog.call_id.clone(),
                 device_id: dialog.device_id.clone(),
@@ -875,7 +897,6 @@ impl Gb28181ServerEngine {
             ssrc,
             media_transport,
             created_at: now,
-            established: false,
             remote_sdp: None,
         };
         self.dialogs.insert(call_id, dialog.clone());
@@ -947,7 +968,7 @@ impl Gb28181ServerEngine {
             .dialogs
             .iter()
             .filter(|(_, dlg)| {
-                !dlg.established && now.duration_since(dlg.created_at) >= invite_timeout
+                dlg.remote_sdp.is_none() && now.duration_since(dlg.created_at) >= invite_timeout
             })
             .map(|(cid, _)| cid.clone())
             .collect();
