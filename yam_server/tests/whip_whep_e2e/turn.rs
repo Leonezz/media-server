@@ -52,6 +52,7 @@ pub(super) async fn relay_only() {
         SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
         std::sync::Arc::new(TurnLongTermAuth),
     )
+    .with_peer_policy(turn_server::allocation_engine::RelayPeerPolicy::AllowLoopback)
     .with_observability(hub.clone());
 
     // 2. Start WebRtcServer in `IceMode::Full` configured to gather `relay` from `turn_srv`!

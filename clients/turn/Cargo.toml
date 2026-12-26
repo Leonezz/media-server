@@ -14,11 +14,12 @@ yams-diagnostics = { workspace = true, features = ["macros"] }
 tracing = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
-tokio-util = { workspace = true }
+futures = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "macros", "rt"] }
+tokio-util = { workspace = true, features = ["codec"] }
 uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 
-client-utils = { workspace = true, default-features = false }
+client-utils = { workspace = true, default-features = false, features = ["dtls"] }
 iana-formats = { workspace = true }
 observability = { workspace = true }
 stun-formats = { workspace = true }

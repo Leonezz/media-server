@@ -38,6 +38,9 @@ pub enum RtspServerError {
     SdpError(#[from] sdp_formats::errors::SDPError),
     #[error("rtp session error: {0}")]
     RtpSession(#[from] rtp_session::errors::RtpSessionError),
+    #[context(from = rtp_session::srtp::SrtpError, diagnostic)]
+    #[error("SRTP processing failed")]
+    Srtp,
     #[error("rtp adapter error: {0}")]
     RtpAdapter(#[from] rtp_adapter::errors::RtpAdapterError),
     #[error("invalid request: {0}")]
@@ -93,6 +96,7 @@ impl RtspServerError {
             Self::SdpError(e) => e.diagnostic_or("rtsp.invalid_sdp"),
             Self::InvalidMediaDescription(_) => reason!("rtsp.invalid_sdp"),
             Self::RtpSession(e) => e.diagnostic_or("rtsp.rtp_session"),
+            Self::Srtp(e) => e.diagnostic_or("rtsp.srtp"),
             Self::RtpAdapter(e) => e.diagnostic_or("rtsp.rtp_adapter"),
             Self::InvalidRequest(_) => reason!("rtsp.invalid_request"),
             Self::InvalidTransport(_) => reason!("rtsp.invalid_transport"),

@@ -30,6 +30,13 @@ impl TransportProtocol {
             Self::RtpAvpTcp | Self::RtpAvpfTcp | Self::RtpSavpTcp | Self::RtpSavpfTcp
         )
     }
+
+    pub fn is_savp(&self) -> bool {
+        matches!(
+            self,
+            Self::RtpSavpUdp | Self::RtpSavpTcp | Self::RtpSavpfUdp | Self::RtpSavpfTcp
+        )
+    }
 }
 
 impl fmt::Display for TransportProtocol {

@@ -1,5 +1,6 @@
 pub mod config;
 pub mod errors;
+pub mod h3;
 pub mod routes;
 pub mod server;
 pub mod sessions;

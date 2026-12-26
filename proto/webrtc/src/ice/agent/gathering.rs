@@ -40,7 +40,9 @@ pub(super) struct TurnClientSlot {
 impl IcePoll {
     fn turn_result(&mut self, relay: usize, event: TurnClientEvent) {
         let error = match event {
-            TurnClientEvent::Failed { error } => error,
+            TurnClientEvent::Failed { error }
+            | TurnClientEvent::ConnectFailed { error, .. }
+            | TurnClientEvent::PermissionFailed { error, .. } => error,
             TurnClientEvent::Closed => TurnClientError::Closed,
             _ => return,
         };
@@ -242,6 +244,19 @@ impl IceAgent {
         }
     }
 
+    pub fn add_tunnel_gather_base(
+        &mut self,
+        server_addr: SocketAddr,
+        transport_id: TransportId,
+        base_addr: SocketAddr,
+        reliable: bool,
+    ) {
+        self.tunnel_gather_bases
+            .retain(|(addr, _, _, _)| *addr != server_addr);
+        self.tunnel_gather_bases
+            .push((server_addr, transport_id, base_addr, reliable));
+    }
+
     /// Start STUN (`srflx`) and TURN (`relay`) candidate gathering when in `IceMode::Full`.
     pub fn start_gathering(&mut self, now: Instant) -> IcePoll {
         if self.state == IceState::New && self.selected_pair.is_none() {
@@ -255,11 +270,21 @@ impl IceAgent {
         for (endpoint_index, endpoint) in self.ice_servers.iter().enumerate() {
             let server_addr = endpoint.addr;
             let server = &endpoint.config;
-            let Some(&(base_tid, base_addr)) = self
-                .udp_gather_bases
+            let wire = server.wire_transport();
+            let (base_tid, base_addr, reliable) = if let Some(&(_, tid, addr, rel)) = self
+                .tunnel_gather_bases
                 .iter()
-                .find(|(_, b)| b.is_ipv4() == server_addr.is_ipv4())
-            else {
+                .find(|(addr, _, _, _)| *addr == server_addr)
+            {
+                (tid, addr, rel)
+            } else if matches!(wire, Ok(ice_formats::IceWireTransport::Udp))
+                && let Some(&(tid, addr)) = self
+                    .udp_gather_bases
+                    .iter()
+                    .find(|(_, b)| b.is_ipv4() == server_addr.is_ipv4())
+            {
+                (tid, addr, false)
+            } else {
                 continue;
             };
 
@@ -271,15 +296,15 @@ impl IceAgent {
                 {
                     continue;
                 }
-                let cfg = TurnClientConfig {
+                let mut cfg = TurnClientConfig::new(
                     server_addr,
-                    username: server.username.clone().unwrap_or_default(),
-                    password: server.credential.clone().unwrap_or_default(),
-                    requested_lifetime_secs: 600,
-                    reliable_transport: false,
-                    session_tag: Some(self.session_tag),
-                    tx_config: StunTxConfig::default(),
-                };
+                    server.username.clone().unwrap_or_default(),
+                    server.credential.clone().unwrap_or_default(),
+                );
+                cfg.requested_lifetime_secs = 600;
+                cfg.reliable_transport = reliable;
+                cfg.session_tag = Some(self.session_tag);
+                cfg.tx_config = StunTxConfig::default();
                 let mut turn_cli = TurnClientEngine::new(cfg);
                 let alloc_bytes = match turn_cli.start_allocate(now).ctx(IceFailure::Gather, |e| {
                     frame!("ice.turn.allocate", endpoint_index).with_reason(e.diagnostic())
@@ -319,7 +344,7 @@ impl IceAgent {
                     tx_id,
                     server_addr,
                     req,
-                    false,
+                    reliable,
                     FullTxTag::GatherSrflx {
                         base_transport: base_tid,
                         base_addr,

@@ -176,7 +176,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             return Ok(WebRtcSessionReport::default());
         };
         let cert = WebRtcCertificate::generate()?;
-        let transport = Transport::bind(&self.config)?;
+        let mut transport = Transport::bind(&self.config)?;
         let ips = self.effective_ips_for_sockets(transport.sockets());
         let ice_now = time::Instant::now();
         ice_now
@@ -259,15 +259,31 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             }
             self.configure_ice_servers(&mut ice, options_servers, ice_servers)
                 .await;
-            WebRtcClientEngine::new(
-                time::Instant::now().into_std(),
-                ClockAnchor::now(),
-                ice,
-                cert,
-                negotiated,
-                self.config.mtu,
-                self.tap.clone(),
-            )
+            let tunnels = if !ice.ice_servers().is_empty() {
+                let pool = webrtc_proto::transport::IceTunnelPool::connect(
+                    ice.ice_servers(),
+                    &self.config.http.tls,
+                )
+                .await;
+                if !pool.is_empty() {
+                    pool.register_on(&mut ice);
+                }
+                pool
+            } else {
+                webrtc_proto::transport::IceTunnelPool::empty()
+            };
+            Ok((
+                WebRtcClientEngine::new(
+                    time::Instant::now().into_std(),
+                    ClockAnchor::now(),
+                    ice,
+                    cert,
+                    negotiated,
+                    self.config.mtu,
+                    self.tap.clone(),
+                )?,
+                tunnels,
+            ))
         };
         let result = match self
             .config
@@ -277,7 +293,8 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             .until_cancelled(controls.during_setup(deadline, Box::pin(negotiation)))
             .await
         {
-            Ok(Some(engine)) => {
+            Ok(Some((engine, tunnels))) => {
+                transport.set_tunnels(tunnels);
                 Box::pin(
                     Session {
                         transport,

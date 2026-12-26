@@ -25,7 +25,7 @@ use turn_formats::channel_data::ChannelData;
 use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 
 use crate::{
-    allocation_engine::TurnAllocationEngine,
+    allocation_engine::{RelayPeerPolicy, TurnAllocationEngine},
     errors::{TurnSessionError, TurnSessionResult},
     five_tuple::FiveTuple,
     obs::TurnAllocationObs,
@@ -111,6 +111,10 @@ pub enum AllocationCommand {
         address_family: Option<iana_formats::address_family::AddressFamily>,
         result_tx: oneshot::Sender<TurnSessionResult<Duration>>,
     },
+    Connect {
+        peer_addr: SocketAddr,
+        result_tx: oneshot::Sender<TurnSessionResult<u32>>,
+    },
 }
 
 impl fmt::Display for AllocationCommand {
@@ -142,6 +146,7 @@ impl fmt::Display for AllocationCommand {
                 data.application_data.len()
             ),
             Self::Refresh { lifetime, .. } => write!(f, "Refresh(lifetime={:?})", lifetime),
+            Self::Connect { peer_addr, .. } => write!(f, "Connect(peer={})", peer_addr),
         }
     }
 }
@@ -160,6 +165,10 @@ pub enum AllocationEvent {
         icmp_type: u8,
         icmp_code: u8,
         mtu: Option<u32>,
+    },
+    ConnectionAttempt {
+        connection_id: u32,
+        peer_addr: SocketAddr,
     },
 }
 
@@ -193,6 +202,11 @@ impl Allocation {
 
     pub fn with_observability(mut self, obs: TurnAllocationObs) -> Self {
         self.obs = obs;
+        self
+    }
+
+    pub fn with_peer_policy(mut self, policy: RelayPeerPolicy) -> Self {
+        self.engine = self.engine.with_peer_policy(policy);
         self
     }
 
@@ -293,7 +307,7 @@ impl Allocation {
                             data,
                             require_no_fragment: _require_no_fragment,
                         } => {
-                            if !self.engine.is_peer_permitted(now, peer_addr.ip()) {
+                            if !self.engine.is_peer_addr_permitted(now, peer_addr) {
                                 self.obs.on_unauthorized_peer(peer_addr);
                                 continue;
                             }
@@ -304,6 +318,13 @@ impl Allocation {
                                 continue;
                             };
                             self.relay_to_peer(peer_addr, &cd.application_data, true, &mut send_failures).await;
+                        }
+                        AllocationCommand::Connect { result_tx, .. } => {
+                            reply(
+                                result_tx,
+                                Err(TurnSessionError::InvalidAllocate),
+                                "connect",
+                            );
                         }
                         AllocationCommand::Refresh {
                             lifetime,

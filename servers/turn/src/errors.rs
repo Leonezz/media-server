@@ -42,6 +42,9 @@ pub enum TurnSessionError {
     Authentication(#[from] stun_server::errors::StunAuthFailure),
     #[error("stun session error: {0}")]
     StunSessionError(#[from] stun_server::errors::STUNSessionError),
+    #[context(from = server_utils::tls::ServerTlsError, diagnostic)]
+    #[error("invalid TURN DTLS configuration")]
+    Dtls,
     #[error("stun format error: {0}")]
     StunFormatError(#[from] stun_formats::errors::StunMessageError),
     #[error("turn format error: {0}")]
@@ -64,6 +67,14 @@ pub enum TurnSessionError {
     },
     #[error("insufficient allocation capacity")]
     InsufficientCapacity,
+    #[error("TURN request forbidden")]
+    Forbidden,
+    #[error("TURN peer connection already exists")]
+    ConnectionAlreadyExists,
+    #[error("TURN peer TCP connection timed out or failed")]
+    ConnectionTimeoutOrFailure,
+    #[error("TURN credentials do not match allocation")]
+    WrongCredentials,
 }
 
 pub type TurnSessionResult<T> = Result<T, TurnSessionError>;
@@ -80,6 +91,7 @@ impl Diagnostic for TurnSessionError {
             Self::Worker(_) => reason!("turn.worker"),
             Self::Authentication(error) => return error.diagnostic(),
             Self::StunSessionError(error) => return error.diagnostic(),
+            Self::Dtls(error) => return error.diagnostic(),
             Self::StunFormatError(error) => return error.diagnostic(),
             Self::TurnFormatError(error) => return error.diagnostic(),
             Self::UnsupportedProtocol(_) => reason!("turn.unsupported_protocol"),
@@ -97,6 +109,10 @@ impl Diagnostic for TurnSessionError {
                 reason!("turn.channel_mismatch", channel = *channel_number)
             }
             Self::InsufficientCapacity => reason!("turn.capacity"),
+            Self::Forbidden => reason!("turn.forbidden"),
+            Self::ConnectionAlreadyExists => reason!("turn.connection_exists"),
+            Self::ConnectionTimeoutOrFailure => reason!("turn.connection_failed"),
+            Self::WrongCredentials => reason!("turn.wrong_credentials"),
         })
     }
 }
@@ -120,7 +136,8 @@ impl TurnSessionError {
             | Self::ExpectRequest
             | Self::ExpectIndication
             | Self::Authentication(_)
-            | Self::StunSessionError(_) => return Err(self),
+            | Self::StunSessionError(_)
+            | Self::Dtls(_) => return Err(self),
             Self::StunFormatError(_) | Self::TurnFormatError(_) | Self::InvalidAllocate => {
                 ErrorCode::new(stun_formats::error_codes::ERROR_CODE_BAD_REQUEST)
             }
@@ -150,6 +167,22 @@ impl TurnSessionError {
             Self::InsufficientCapacity | Self::BindRelay(_) => ErrorCode::with_reason(
                 error_codes::INSUFFICIENT_CAPACITY,
                 error_codes::default_reason_phrase(error_codes::INSUFFICIENT_CAPACITY),
+            ),
+            Self::Forbidden => ErrorCode::with_reason(
+                error_codes::FORBIDDEN,
+                error_codes::default_reason_phrase(error_codes::FORBIDDEN),
+            ),
+            Self::ConnectionAlreadyExists => ErrorCode::with_reason(
+                error_codes::CONNECTION_ALREADY_EXISTS,
+                error_codes::default_reason_phrase(error_codes::CONNECTION_ALREADY_EXISTS),
+            ),
+            Self::ConnectionTimeoutOrFailure => ErrorCode::with_reason(
+                error_codes::CONNECTION_TIMEOUT_OR_FAILURE,
+                error_codes::default_reason_phrase(error_codes::CONNECTION_TIMEOUT_OR_FAILURE),
+            ),
+            Self::WrongCredentials => ErrorCode::with_reason(
+                error_codes::WRONG_CREDENTIALS,
+                error_codes::default_reason_phrase(error_codes::WRONG_CREDENTIALS),
             ),
         };
         Ok(Message::error_response(request)

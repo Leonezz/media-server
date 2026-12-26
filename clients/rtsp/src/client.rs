@@ -127,6 +127,12 @@ impl<T: WireTap> RtspClient<T> {
                 "conflicting credentials".into(),
             ));
         }
+        if self.config.engine.srtp == crate::engine::RtspSrtpPolicy::Required && !target.is_tls {
+            return Err(crate::errors::RtspClientError::UnsupportedTransport {
+                method: "SETUP",
+                detail: "SRTP SDES requires rtsps:// TLS control".to_owned(),
+            });
+        }
         media_core::delivery::validate_duration(self.config.connect_timeout)
             .map_err(|_| client_utils::errors::ClientUtilsError::InvalidTimeout)?;
         Ok(())

@@ -186,6 +186,14 @@ impl WebRtcPeerEngine {
         &self.session_id
     }
 
+    pub(crate) fn ice(&self) -> &IceAgent {
+        self.transport.ice()
+    }
+
+    pub(crate) fn ice_mut(&mut self) -> &mut IceAgent {
+        self.transport.ice_mut()
+    }
+
     #[inline]
     pub fn role(&self) -> SessionRole {
         self.role

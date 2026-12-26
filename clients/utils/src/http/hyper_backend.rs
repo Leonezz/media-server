@@ -17,8 +17,11 @@ use std::{
 use http::{HeaderName, HeaderValue, Method, Request};
 use http_body::{Body as _, Frame};
 use http_body_util::Full;
-use hyper::{body::Incoming, client::conn::http1};
-use hyper_util::rt::TokioIo;
+use hyper::{
+    body::Incoming,
+    client::conn::{http1, http2},
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::bytes::{Bytes, BytesMut};
 
@@ -131,11 +134,75 @@ impl<S: AsyncWrite + Unpin, T: WireTap> AsyncWrite for ResettableTapIo<S, T> {
     }
 }
 
+enum HyperSender<B> {
+    Http1(http1::SendRequest<B>),
+    Http2(http2::SendRequest<B>),
+}
+
+impl<B> HyperSender<B>
+where
+    B: http_body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<hyper::Result<()>> {
+        match self {
+            Self::Http1(s) => s.poll_ready(cx),
+            Self::Http2(s) => s.poll_ready(cx),
+        }
+    }
+
+    fn send_request(&mut self, req: Request<B>) -> RespFuture {
+        match self {
+            Self::Http1(s) => Box::pin(s.send_request(req)),
+            Self::Http2(s) => Box::pin(s.send_request(req)),
+        }
+    }
+}
+
+fn effective_tls_for_hyper<'a>(
+    endpoint: &HttpEndpoint,
+    tls_cfg: &'a ClientTlsConfig,
+) -> Option<std::borrow::Cow<'a, ClientTlsConfig>> {
+    if !endpoint.is_tls {
+        return None;
+    }
+    if tls_cfg.alpn_protocols.is_empty() {
+        Some(std::borrow::Cow::Owned(
+            tls_cfg
+                .clone()
+                .with_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
+        ))
+    } else {
+        Some(std::borrow::Cow::Borrowed(tls_cfg))
+    }
+}
+
+fn is_forbidden_h2_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("upgrade")
+}
+
+fn format_h2_uri(authority: &str, target: &str) -> String {
+    if target.starts_with("https://") || target.starts_with("http://") {
+        target.to_owned()
+    } else if target.starts_with('/') {
+        format!("https://{authority}{target}")
+    } else {
+        format!("https://{authority}/{target}")
+    }
+}
+
 /// Tracks request header flush completion, interim `100 Continue`, and early final HTTP response
 /// arrival for [`HyperHttpBackend::start_streaming_upload`].
 struct UploadTransportIo<S, T: WireTap> {
     inner: TapHttpHeadIo<S, T>,
     progress: UploadProgress,
+    skip_h1_sniff: bool,
     tx_crlf_state: u8,
     req_head_flushed: Arc<AtomicBool>,
     rx_probe: Vec<u8>,
@@ -147,6 +214,7 @@ struct UploadTransportIo<S, T: WireTap> {
 impl<S, T: WireTap> UploadTransportIo<S, T> {
     fn new(
         inner: TapHttpHeadIo<S, T>,
+        skip_h1_sniff: bool,
         req_head_flushed: Arc<AtomicBool>,
         saw_continue: Arc<AtomicBool>,
         sniffed_final_head: Arc<Mutex<Option<HttpResponseHead>>>,
@@ -154,17 +222,18 @@ impl<S, T: WireTap> UploadTransportIo<S, T> {
         Self {
             inner,
             progress: UploadProgress::default(),
+            skip_h1_sniff,
             tx_crlf_state: 0,
             req_head_flushed,
             rx_probe: Vec::new(),
-            rx_probe_done: false,
+            rx_probe_done: skip_h1_sniff,
             saw_continue,
             sniffed_final_head,
         }
     }
 
     fn advance_tx_crlf(&mut self, written: &[u8]) {
-        if self.tx_crlf_state == 4 {
+        if self.skip_h1_sniff || self.tx_crlf_state == 4 {
             return;
         }
         for &b in written {
@@ -266,9 +335,12 @@ impl<S: AsyncWrite + Unpin, T: WireTap> AsyncWrite for UploadTransportIo<S, T> {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HyperHttpBackend;
 
+type HyperConnFuture = Pin<Box<dyn Future<Output = hyper::Result<()>> + Send>>;
+
 pub struct HyperHttpConnection<T: WireTap> {
-    sender: http1::SendRequest<Full<Bytes>>,
-    conn: Pin<Box<dyn Future<Output = hyper::Result<()>> + Send>>,
+    sender: HyperSender<Full<Bytes>>,
+    h2_authority: Option<String>,
+    conn: HyperConnFuture,
     conn_done: bool,
     active_body: Option<Incoming>,
     sniffer_reset: Arc<AtomicBool>,
@@ -285,26 +357,46 @@ impl HttpClientBackend for HyperHttpBackend {
         connect_timeout: Duration,
         tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<Self::Connection<T>> {
-        let stream = crate::dial::Dialer::new(connect_timeout, endpoint.is_tls.then_some(tls_cfg))
+        let tls_opt = effective_tls_for_hyper(endpoint, tls_cfg);
+        let stream = crate::dial::Dialer::new(connect_timeout, tls_opt.as_deref())
             .connect(&endpoint.host, endpoint.port, &mut tap.clone())
             .await?
             .stream;
+        let is_h2 = stream.alpn_protocol() == Some(b"h2");
         let sniffer_reset = Arc::new(AtomicBool::new(false));
         let tap_io = ResettableTapIo {
             inner: TapHttpHeadIo::new(stream, tap),
             reset_flag: sniffer_reset.clone(),
         };
 
-        let (sender, conn) = http1::Builder::new()
-            .preserve_header_case(true)
-            .title_case_headers(true)
-            .handshake(TokioIo::new(tap_io))
-            .await
-            .map_err(|e| hyper_failure(HttpProtocolError::Handshake, "http.handshake", e))?;
+        let (sender, conn, h2_authority): (
+            HyperSender<Full<Bytes>>,
+            HyperConnFuture,
+            Option<String>,
+        ) = if is_h2 {
+            let (sender, conn) = http2::Builder::new(TokioExecutor::new())
+                .handshake(TokioIo::new(tap_io))
+                .await
+                .map_err(|e| hyper_failure(HttpProtocolError::Handshake, "http.h2_handshake", e))?;
+            (
+                HyperSender::Http2(sender),
+                Box::pin(conn),
+                Some(endpoint.host_header.clone()),
+            )
+        } else {
+            let (sender, conn) = http1::Builder::new()
+                .preserve_header_case(true)
+                .title_case_headers(true)
+                .handshake(TokioIo::new(tap_io))
+                .await
+                .map_err(|e| hyper_failure(HttpProtocolError::Handshake, "http.handshake", e))?;
+            (HyperSender::Http1(sender), Box::pin(conn), None)
+        };
 
         Ok(HyperHttpConnection {
             sender,
-            conn: Box::pin(conn),
+            h2_authority,
+            conn,
             conn_done: false,
             active_body: None,
             sniffer_reset,
@@ -322,15 +414,18 @@ impl HttpClientBackend for HyperHttpBackend {
         let deadline = tokio::time::Instant::now()
             .checked_add(connect_timeout)
             .ok_or(ClientUtilsError::InvalidTimeout)?;
-        let stream = crate::dial::Dialer::new(connect_timeout, endpoint.is_tls.then_some(tls_cfg))
+        let tls_opt = effective_tls_for_hyper(endpoint, tls_cfg);
+        let stream = crate::dial::Dialer::new(connect_timeout, tls_opt.as_deref())
             .connect(&endpoint.host, endpoint.port, &mut tap.clone())
             .await?
             .stream;
+        let is_h2 = stream.alpn_protocol() == Some(b"h2");
         let req_head_flushed = Arc::new(AtomicBool::new(false));
         let saw_continue = Arc::new(AtomicBool::new(false));
         let sniffed_final_head = Arc::new(Mutex::new(None));
         let tap_io = UploadTransportIo::new(
             TapHttpHeadIo::new(stream, tap),
+            is_h2,
             req_head_flushed.clone(),
             saw_continue.clone(),
             sniffed_final_head.clone(),
@@ -338,9 +433,14 @@ impl HttpClientBackend for HyperHttpBackend {
 
         let progress = tap_io.progress.clone();
         let method = to_hyper_method(req_head.method);
-        let mut builder = Request::builder().method(method).uri(&req_head.target);
+        let uri = if is_h2 {
+            format_h2_uri(&endpoint.host_header, &req_head.target)
+        } else {
+            req_head.target.clone()
+        };
+        let mut builder = Request::builder().method(method).uri(&uri);
         for (index, (k, v)) in req_head.headers.iter().enumerate() {
-            if k.eq_ignore_ascii_case("content-length") {
+            if k.eq_ignore_ascii_case("content-length") || (is_h2 && is_forbidden_h2_header(k)) {
                 continue;
             }
             let (name, value) = checked_header(index, k, v)?;
@@ -361,15 +461,25 @@ impl HttpClientBackend for HyperHttpBackend {
             })?;
 
         tokio::time::timeout_at(deadline, async move {
-            let (mut sender, conn) = http1::Builder::new()
-                .preserve_header_case(true)
-                .title_case_headers(true)
-                .handshake::<_, ChannelBody>(TokioIo::new(tap_io))
-                .await
-                .map_err(|e| {
-                    hyper_failure(HttpProtocolError::Handshake, "http.upload_handshake", e)
-                })?;
-            let mut conn: Pin<Box<dyn Future<Output = hyper::Result<()>> + Send>> = Box::pin(conn);
+            let (mut sender, mut conn): (HyperSender<ChannelBody>, HyperConnFuture) = if is_h2 {
+                let (sender, conn) = http2::Builder::new(TokioExecutor::new())
+                    .handshake::<_, ChannelBody>(TokioIo::new(tap_io))
+                    .await
+                    .map_err(|e| {
+                        hyper_failure(HttpProtocolError::Handshake, "http.h2_upload_handshake", e)
+                    })?;
+                (HyperSender::Http2(sender), Box::pin(conn))
+            } else {
+                let (sender, conn) = http1::Builder::new()
+                    .preserve_header_case(true)
+                    .title_case_headers(true)
+                    .handshake::<_, ChannelBody>(TokioIo::new(tap_io))
+                    .await
+                    .map_err(|e| {
+                        hyper_failure(HttpProtocolError::Handshake, "http.upload_handshake", e)
+                    })?;
+                (HyperSender::Http1(sender), Box::pin(conn))
+            };
             let mut conn_done = false;
 
             std::future::poll_fn(|cx| {
@@ -401,7 +511,10 @@ impl HttpClientBackend for HyperHttpBackend {
             })
             .await?;
 
-            let resp_fut: RespFuture = Box::pin(sender.send_request(hyper_req));
+            let resp_fut: RespFuture = sender.send_request(hyper_req);
+            if is_h2 {
+                req_head_flushed.store(true, Ordering::Release);
+            }
             let mut upload = HyperHttpUpload {
                 progress,
                 _sender: sender,
@@ -524,9 +637,9 @@ type RespFuture = Pin<Box<dyn Future<Output = hyper::Result<hyper::Response<Inco
 
 pub struct HyperHttpUpload<T: WireTap> {
     progress: UploadProgress,
-    _sender: http1::SendRequest<ChannelBody>,
+    _sender: HyperSender<ChannelBody>,
     state: Arc<Mutex<ChannelBodyState>>,
-    conn: Pin<Box<dyn Future<Output = hyper::Result<()>> + Send>>,
+    conn: HyperConnFuture,
     conn_done: bool,
     resp_fut: Option<RespFuture>,
     early_resp: Option<(HttpResponseHead, Incoming)>,
@@ -865,8 +978,15 @@ impl<T: WireTap> HttpClientConnection for HyperHttpConnection<T> {
             HttpMethod::Put => Method::PUT,
         };
 
-        let mut builder = Request::builder().method(method).uri(&req.target);
+        let (uri, is_h2) = match &self.h2_authority {
+            Some(authority) => (format_h2_uri(authority, &req.target), true),
+            None => (req.target.clone(), false),
+        };
+        let mut builder = Request::builder().method(method).uri(&uri);
         for (index, (k, v)) in req.headers.iter().enumerate() {
+            if is_h2 && is_forbidden_h2_header(k) {
+                continue;
+            }
             let (name, value) = checked_header(index, k, v)?;
             builder = builder.header(name, value);
         }
@@ -876,7 +996,7 @@ impl<T: WireTap> HttpClientConnection for HyperHttpConnection<T> {
                 frame!("http.build_request", upload = false)
             })?;
 
-        let mut resp_fut = Box::pin(self.sender.send_request(hyper_req));
+        let mut resp_fut = self.sender.send_request(hyper_req);
         let resp = std::future::poll_fn(|cx| {
             if let Poll::Ready(res) = resp_fut.as_mut().poll(cx) {
                 return Poll::Ready(res.map_err(|e| {

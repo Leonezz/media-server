@@ -29,7 +29,7 @@ rtp-formats = { workspace = true }
 rtp-session = { workspace = true }
 rtsp-formats = { workspace = true }
 sdp-formats = { workspace = true }
-server-utils = { workspace = true, features = ["tcp-server", "playback"] }
+server-utils = { workspace = true, features = ["tcp-server", "playback", "tls-server"] }
 stream-center = { workspace = true }
 utils = { workspace = true }
 wire-codec = { workspace = true }

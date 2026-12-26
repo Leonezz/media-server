@@ -1,5 +1,13 @@
-use std::{io, net::SocketAddr};
+use std::{
+    io::{self, Read as _},
+    net::SocketAddr,
+    path::Path,
+    sync::Arc,
+};
 
+use client_utils::tls::ClientTlsConfig;
+use rustls::RootCertStore;
+use rustls_pki_types::{CertificateDer, pem::PemObject};
 use stun_client_core::client::StunClient;
 use stun_formats::{
     attributes::rfc8489::{ErrorCode, MappedAddress, XorMappedAddress},
@@ -31,21 +39,134 @@ pub async fn app_run(
     }
 }
 
+const MAX_CA_PEM_BYTES: u64 = 1024 * 1024;
+
+fn parse_target(raw: &str, force_tls: bool) -> (String, bool, Option<String>) {
+    let trimmed = raw.trim();
+    let (scheme, body) = match trimmed.split_once(':') {
+        Some((s, b)) if s.eq_ignore_ascii_case("stuns") => (Some(true), b),
+        Some((s, b)) if s.eq_ignore_ascii_case("stun") => (Some(false), b),
+        _ => (None, trimmed),
+    };
+    let tls = force_tls || scheme.unwrap_or(false);
+    let authority = body
+        .split_once('?')
+        .map_or(body, |(h, _)| h)
+        .trim_start_matches("//");
+    let host_port = if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((ip, suffix)) = rest.split_once(']') {
+            let port = suffix
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(if tls { 5349 } else { 3478 });
+            (format!("[{ip}]:{port}"), ip.to_owned())
+        } else {
+            (authority.to_owned(), authority.to_owned())
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':')
+        && p.parse::<u16>().is_ok()
+    {
+        (format!("{h}:{p}"), h.to_owned())
+    } else if scheme.is_some() {
+        let port = if tls { 5349 } else { 3478 };
+        (format!("{authority}:{port}"), authority.to_owned())
+    } else {
+        (authority.to_owned(), authority.to_owned())
+    };
+    (
+        host_port.0,
+        tls,
+        (!host_port.1.is_empty()).then_some(host_port.1),
+    )
+}
+
+fn load_ca_roots(path: &Path) -> AppResult<Arc<RootCertStore>> {
+    let file = std::fs::File::open(path).ctx(AppError::Certificate, |e| {
+        frame!("stun.ca_open").with_reason(e.diagnostic())
+    })?;
+    let mut buf = Vec::new();
+    file.take(MAX_CA_PEM_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ctx(AppError::Certificate, |e| {
+            frame!("stun.ca_read").with_reason(e.diagnostic())
+        })?;
+    if buf.len() as u64 > MAX_CA_PEM_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "CA file too large",
+        ))
+        .at(AppError::Certificate);
+    }
+    let mut roots = (*client_utils::tls::system_root_store_or_empty()).clone();
+    let mut added = 0usize;
+    for (index, item) in CertificateDer::pem_slice_iter(&buf).enumerate() {
+        let cert = item.ctx(AppError::Certificate, |_| {
+            frame!("stun.ca_parse", entry = index + 1)
+        })?;
+        roots.add(cert).ctx(AppError::Certificate, |_| {
+            frame!("stun.ca_add", entry = index + 1)
+        })?;
+        added += 1;
+    }
+    if added == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "CA certificate file contained no PEM certificates",
+        ))
+        .at(AppError::Certificate);
+    }
+    Ok(Arc::new(roots))
+}
+
+fn build_tls_config(config: &AppConfig) -> AppResult<ClientTlsConfig> {
+    if config.insecure {
+        Ok(ClientTlsConfig::insecure())
+    } else if let Some(path) = config.ca_cert.as_deref() {
+        Ok(ClientTlsConfig::with_roots(load_ca_roots(path)?))
+    } else {
+        Ok(ClientTlsConfig::default())
+    }
+}
+
 async fn query(config: &AppConfig) -> AppResult<SocketAddr> {
-    let addrs = tokio::net::lookup_host(&config.server)
+    let (target, use_tls, parsed_host) = parse_target(&config.server, config.tls);
+    let addrs = tokio::net::lookup_host(&target)
         .await
         .ctx(AppError::Resolve, |error| {
             frame!("stun.resolve").with_reason(error.diagnostic())
         })?;
-    bind_any(config, addrs).await
+    let tls = if use_tls {
+        let name = config
+            .server_name
+            .clone()
+            .or(parsed_host)
+            .unwrap_or_default();
+        Some((name, build_tls_config(config)?))
+    } else {
+        None
+    };
+    bind_any_with_tls(config, addrs, tls).await
 }
 
+#[cfg(test)]
 async fn bind_any(
     config: &AppConfig,
     addrs: impl Iterator<Item = SocketAddr>,
 ) -> AppResult<SocketAddr> {
+    bind_any_with_tls(config, addrs, None).await
+}
+
+async fn bind_any_with_tls(
+    config: &AppConfig,
+    addrs: impl Iterator<Item = SocketAddr>,
+    tls: Option<(String, ClientTlsConfig)>,
+) -> AppResult<SocketAddr> {
     let local_addr = SocketAddr::new(config.local_addr, config.local_port);
-    let client = StunClient::new(config.protocol, local_addr);
+    let mut client = StunClient::new(config.protocol, local_addr);
+    let tls_enabled = tls.is_some();
+    if let Some((server_name, tls_cfg)) = tls {
+        client = client.with_tls(server_name, tls_cfg);
+    }
     let request = Message::request(StunMethod::BINDING, TransactionId::new_random())
         .finish(Signing::fingerprint())
         .at(AppError::BuildRequest)?;
@@ -80,7 +201,8 @@ async fn bind_any(
                         "stun.bind",
                         attempts = attempt,
                         ipv6 = remote.is_ipv6(),
-                        transport = <&'static str>::from(config.protocol)
+                        transport = <&'static str>::from(config.protocol),
+                        tls = tls_enabled
                     )
                     .with_reason(cause.diagnostic())
                 });
@@ -139,6 +261,10 @@ mod tests {
             protocol: Protocol::Udp,
             local_addr: "127.0.0.1".parse().unwrap(),
             local_port: 0,
+            tls: false,
+            ca_cert: None,
+            insecure: false,
+            server_name: None,
         }
     }
 

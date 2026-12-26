@@ -1,4 +1,5 @@
 pub mod conf_type;
+pub mod crypto;
 pub mod extension;
 pub mod fmtp;
 pub mod media_direction;
@@ -7,6 +8,7 @@ pub mod rtpmap;
 use std::{fmt, str::FromStr};
 
 use conf_type::ConferenceType;
+use crypto::SdpCryptoAttribute;
 use extension::SdpExtensionInspector;
 use fmtp::FormatParameters;
 use media_direction::MediaDirection;
@@ -52,9 +54,15 @@ where
     fmtp,
     doc = "Structured format-specific parameters parsed from an fmtp attribute value."
 )]
+#[wire_scope(
+    crypto,
+    spec = media_standards::RFC4568,
+    syntax = "9.1",
+    doc = "Structured SDES security description parsed from a crypto attribute value."
+)]
 #[wire_transient(
     attr_value,
-    doc = "Value portion of a recognized built-in value attribute other than rtpmap or fmtp."
+    doc = "Value portion of a recognized built-in value attribute other than rtpmap, fmtp, or crypto."
 )]
 #[wire_transient(
     colon,
@@ -99,6 +107,7 @@ pub enum SDPAttribute {
     Framerate(f64),  // TODO: bound to none zero
     Quality(u64),    // TODO: bound to none zero
     Fmtp(FormatParameters),
+    Crypto(SdpCryptoAttribute),
 }
 
 impl SDPAttribute {
@@ -121,6 +130,7 @@ impl SDPAttribute {
             Self::Framerate(_) => "framerate",
             Self::Quality(_) => "quality",
             Self::Fmtp(_) => "fmtp",
+            Self::Crypto(_) => "crypto",
             Self::Trivial(trivial) => trivial.name.as_ref(),
         }
     }
@@ -190,6 +200,11 @@ impl SDPAttribute {
                 })?;
                 Ok(Self::Fmtp(fp))
             }
+            "crypto" => Ok(Self::Crypto(c.scope_str(
+                f.crypto,
+                v,
+                SdpCryptoAttribute::decode_text,
+            )?)),
             _ => {
                 let opt_val = if has_colon && !v.is_empty() {
                     let _ = c.record_str(f.value, v);
@@ -240,6 +255,7 @@ impl fmt::Display for SDPAttribute {
             Self::Framerate(fr) => write!(f, ":{}", fr),
             Self::Quality(qu) => write!(f, ":{}", qu),
             Self::Fmtp(fmtp) => write!(f, ":{}", fmtp),
+            Self::Crypto(crypto) => write!(f, ":{}", crypto),
             Self::Trivial(trivial) => {
                 if let Some(value) = &trivial.value {
                     write!(f, ":{}", value)?;

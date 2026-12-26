@@ -740,9 +740,16 @@ pub struct MatrixArgs {
     pub case_duration: Duration,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum TurnPeerTransport {
+    #[default]
+    Udp,
+    Tcp,
+}
+
 #[derive(Clone, Args)]
 pub struct TurnArgs {
-    /// TURN server IP address (`ip:port` or `turn://ip:port`)
+    /// TURN server address (`ip:port`, `turn:`/`turn://`, or `turns:`/`turns://` with optional `?transport=udp|tcp`)
     pub server: String,
 
     /// TURN long-term credential username
@@ -753,15 +760,19 @@ pub struct TurnArgs {
     #[arg(long, default_value = "")]
     pub password: String,
 
-    /// Optional external UDP echo peer address (`ip:port`). When omitted, uses a local UDP echo socket.
+    /// Optional external UDP/TCP echo peer address (`ip:port`). When omitted, uses a local echo listener.
     #[arg(long)]
     pub peer: Option<SocketAddr>,
+
+    /// Relayed peer transport (`udp` or RFC 6062 `tcp`)
+    #[arg(long, value_enum, default_value_t = TurnPeerTransport::Udp)]
+    pub peer_transport: TurnPeerTransport,
 
     /// Local UDP bind address for the TURN client socket
     #[arg(long, default_value = "127.0.0.1:0")]
     pub bind: SocketAddr,
 
-    /// Number of UDP relay probe packets to send (at least 1)
+    /// Number of relay probe packets/messages to send (at least 1)
     #[arg(long, default_value_t = 5)]
     pub count: usize,
 
@@ -778,6 +789,7 @@ impl std::fmt::Debug for TurnArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TurnArgs")
             .field("local_echo", &self.peer.is_none())
+            .field("peer_transport", &self.peer_transport)
             .field("count", &self.count)
             .field("payload_bytes", &self.payload_bytes)
             .field("timeout", &self.timeout)

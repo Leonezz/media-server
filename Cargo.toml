@@ -120,7 +120,6 @@ percent-encoding = "2"
 chrono = "0.4.45"
 time = { version = "0.3.55", features = ["formatting", "local-offset", "macros", "parsing"] }
 axum = "0.8.9"
-scopeguard = "1.2.0"
 rand = "0.9.5"
 rand_core = "0.9.5"
 socket2 = "0.6.1"
@@ -150,8 +149,8 @@ rustls-pki-types = "1"
 http = "1.6"
 http-body = "1.0"
 http-body-util = "0.1"
-hyper = { version = "1.13", features = ["client", "server", "http1"] }
-hyper-util = { version = "0.1", features = ["client", "http1", "server", "service", "tokio"] }
+hyper = { version = "1.13", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client", "http1", "http2", "server", "server-auto", "service", "tokio"] }
 smallvec = { version = "1.16", features = ["const_generics", "const_new", "union"] }
 memmap2 = "0.9"
 gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }

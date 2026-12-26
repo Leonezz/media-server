@@ -6,10 +6,15 @@ use rtp_adapter::{
     errors::RtpAdapterError,
     sdp::{RtpMediaParameters, RtpTrackSpec},
 };
+use rtp_session::srtp::SrtpProfile;
 use rtsp_formats::sdp_extension::{control::RtspSDPControl, presentation_sdp};
 use sdp_formats::{
-    attributes::{SDPAttribute, fmtp::FormatParameters, rtpmap::RtpMap},
-    session::{SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaType, Sdp},
+    attributes::{
+        SDPAttribute, crypto::SdpCryptoAttribute, fmtp::FormatParameters, rtpmap::RtpMap,
+    },
+    session::{
+        SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaProtocol, SDPMediaType, Sdp,
+    },
 };
 use url::Url;
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
@@ -27,6 +32,8 @@ pub struct RtspTrackDescriptor {
     pub rtpmap: RtpMap,
     pub fmtp: Option<FormatParameters>,
     pub bandwidth_kbps: Option<u64>,
+    pub crypto: Option<SdpCryptoAttribute>,
+    pub remote_ssrcs: Vec<u32>,
 }
 
 impl std::fmt::Debug for RtspTrackDescriptor {
@@ -35,6 +42,10 @@ impl std::fmt::Debug for RtspTrackDescriptor {
             .field("rtpmap", &self.rtpmap)
             .field("fmtp", &self.fmtp)
             .field("bandwidth_kbps", &self.bandwidth_kbps)
+            .field(
+                "srtp_suite",
+                &self.crypto.as_ref().map(|c| c.suite.as_str()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -141,6 +152,8 @@ pub fn parse_describe_presentation(
         let control_raw = media_control.as_ref().map(|c| c.url_to_str().to_owned());
         let setup_url = resolve_rtsp_control_url(&aggregate_url, media_control.as_ref())?;
         let bandwidth_kbps = extract_bandwidth_kbps(media);
+        let crypto = select_supported_sdes_crypto(media)?;
+        let remote_ssrcs = extract_media_ssrcs(media);
 
         tracks.push(RtspTrackDescriptor {
             media_type: media.media_line.media_type.clone(),
@@ -149,6 +162,8 @@ pub fn parse_describe_presentation(
             rtpmap,
             fmtp,
             bandwidth_kbps,
+            crypto,
+            remote_ssrcs,
         });
     }
 
@@ -181,6 +196,16 @@ pub fn build_announce_presentation(
     base_url: &Url,
     tracks_spec: &RtspPublishTracks,
 ) -> RtspClientResult<RtspPresentationPlan> {
+    build_announce_presentation_with_srtp(base_url, tracks_spec, false)
+}
+
+/// Build an `ANNOUNCE` presentation, optionally using `RTP/SAVPF` and fresh RFC 4568 SDES
+/// `a=crypto:` keys per track for RTSPS publishing.
+pub fn build_announce_presentation_with_srtp(
+    base_url: &Url,
+    tracks_spec: &RtspPublishTracks,
+    use_savpf: bool,
+) -> RtspClientResult<RtspPresentationPlan> {
     if tracks_spec.is_empty() {
         return Err(RtspClientError::NoSupportedMediaTracks);
     }
@@ -204,16 +229,25 @@ pub fn build_announce_presentation(
             .map(RtpMediaParameters::from_video_config),
     ];
     for (idx, params) in tracks.into_iter().flatten().enumerate() {
-        let media = params
+        let mut media = params
             .ctx(RtspClientError::BuildSdp, |e| {
                 frame!("rtsp.announce_track", media_index = idx).with_reason(e.diagnostic())
             })?
             .into_rtp_avp_media()
             .attribute_extension(RtspSDPControl::Relative(format!("streamid={idx}")));
+        if use_savpf {
+            let mut key = vec![0u8; SrtpProfile::AeadAes128Gcm.master_key_salt_len()];
+            rand::RngCore::fill_bytes(&mut rand::rng(), &mut key);
+            media = media.attribute(SDPAttribute::Crypto(SdpCryptoAttribute::new(
+                1,
+                SrtpProfile::AeadAes128Gcm.sdes_suite_name(),
+                key,
+            )));
+        }
         sdp_builder = sdp_builder.media_description(media);
     }
 
-    let sdp = sdp_builder
+    let mut sdp = sdp_builder
         .build()
         .ctx(RtspClientError::BuildSdp, |error| {
             frame!(
@@ -223,8 +257,59 @@ pub fn build_announce_presentation(
             )
             .with_reason(error.diagnostic())
         })?;
+    if use_savpf {
+        for media in &mut sdp.media_description {
+            media.media_line.protocol = SDPMediaProtocol::RtpSAvpF;
+        }
+    }
     let sdp_text = sdp.to_string();
     parse_describe_presentation(&sdp_text, base_url)
+}
+
+fn select_supported_sdes_crypto(
+    media: &SDPMediaDescription,
+) -> RtspClientResult<Option<SdpCryptoAttribute>> {
+    let mut seen_tags = std::collections::HashSet::new();
+    let mut selected = None;
+    for attr in &media.attributes {
+        let SDPAttribute::Crypto(crypto) = attr else {
+            continue;
+        };
+        // RFC 4568 §9.1 requires unique crypto tag values within a media description.
+        if !seen_tags.insert(crypto.tag) {
+            return Err(RtspClientError::UnsupportedTransport {
+                method: "SDP",
+                detail: "duplicate SDES a=crypto tag in media description".to_owned(),
+            });
+        }
+        if selected.is_none()
+            && let Some(profile) = SrtpProfile::from_sdes_suite(&crypto.suite)
+            && crypto.key_salt.len() == profile.master_key_salt_len()
+        {
+            selected = Some(crypto.clone());
+        }
+    }
+    Ok(selected)
+}
+
+fn extract_media_ssrcs(media: &SDPMediaDescription) -> Vec<u32> {
+    let mut ssrcs = Vec::new();
+    for attr in &media.attributes {
+        let SDPAttribute::Trivial(trivial) = attr else {
+            continue;
+        };
+        if !trivial.name.eq_ignore_ascii_case("ssrc") {
+            continue;
+        }
+        if let Some(value) = trivial.value.as_deref()
+            && let Some(id_str) = value.split_whitespace().next()
+            && let Ok(ssrc) = id_str.parse::<u32>()
+            && !ssrcs.contains(&ssrc)
+        {
+            ssrcs.push(ssrc);
+        }
+    }
+    ssrcs
 }
 
 fn extract_session_control(sdp: &Sdp) -> Option<RtspSDPControl> {
@@ -668,5 +753,27 @@ mod tests {
         assert_eq!(mapping.clock_rate, 48_000);
         assert_eq!(mapping.encoding_params, Some(2));
         assert_eq!(mapping.to_string(), announced.tracks[0].rtpmap.to_string());
+    }
+
+    #[test]
+    fn duplicate_sdes_crypto_tag_rejected_and_media_ssrcs_extracted() {
+        let base = Url::parse("rtsps://127.0.0.1:322/live/secure").unwrap();
+        let c1 = SdpCryptoAttribute::new(1, "AEAD_AES_128_GCM", vec![1u8; 28]);
+        let c2 = SdpCryptoAttribute::new(1, "AES_CM_128_HMAC_SHA1_80", vec![2u8; 30]);
+        let dup_sdp = format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=dup\r\nt=0 0\r\n\
+             m=video 0 RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n\
+             a=control:track0\r\na=crypto:{c1}\r\na=crypto:{c2}\r\n"
+        );
+        let err = parse_describe_presentation(&dup_sdp, &base).unwrap_err();
+        assert!(matches!(err, RtspClientError::UnsupportedTransport { .. }));
+
+        let ok_sdp = format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=ok\r\nt=0 0\r\n\
+             m=video 0 RTP/AVP 96\r\na=rtpmap:96 VP8/90000\r\n\
+             a=control:track0\r\na=crypto:{c1}\r\na=ssrc:12345 cname:srv\r\na=ssrc:67890\r\n"
+        );
+        let plan = parse_describe_presentation(&ok_sdp, &base).unwrap();
+        assert_eq!(plan.tracks[0].remote_ssrcs, vec![12345, 67890]);
     }
 }

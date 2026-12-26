@@ -6,11 +6,16 @@ use tokio_util::sync::CancellationToken;
 
 use futures::{SinkExt, StreamExt};
 use observability::ObservabilityHub;
-use server_utils::auth::{
-    AuthProtocol, RequestMeta, SharedStunProvider, StunAction, StunAuthRequest,
+use server_utils::{
+    auth::{AuthProtocol, RequestMeta, SharedStunProvider, StunAction, StunAuthRequest},
+    dtls::{ServerDtlsSession, validate_dtls_certificate},
+    tls::{DynamicServerCertResolver, ServerTlsAcceptor},
 };
 use stun_formats::message::{Message, MessageFramed};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, UdpSocket},
+};
 use tokio_util::codec::Framed;
 use utils::net::protocol::Protocol;
 use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, log_task_exit};
@@ -28,6 +33,9 @@ pub struct STUNServer {
     engine: StunServerEngine,
     auth: Arc<StunAuthenticator>,
     obs_hub: ObservabilityHub,
+    tls: Option<ServerTlsAcceptor>,
+    dtls_cert: Option<dimpl::DtlsCertificate>,
+    dtls_resolver: Option<Arc<DynamicServerCertResolver>>,
 }
 
 impl STUNServer {
@@ -38,7 +46,25 @@ impl STUNServer {
             engine: StunServerEngine::default(),
             auth: Arc::new(StunAuthenticator::new(auth)),
             obs_hub: ObservabilityHub::noop(),
+            tls: None,
+            dtls_cert: None,
+            dtls_resolver: None,
         }
+    }
+
+    pub fn with_tls(mut self, tls: ServerTlsAcceptor) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    pub fn with_dtls(mut self, cert: dimpl::DtlsCertificate) -> Self {
+        self.dtls_cert = Some(cert);
+        self
+    }
+
+    pub fn with_dtls_resolver(mut self, resolver: Arc<DynamicServerCertResolver>) -> Self {
+        self.dtls_resolver = Some(resolver);
+        self
     }
 
     pub fn with_require_fingerprint(mut self, require: bool) -> Self {
@@ -52,6 +78,14 @@ impl STUNServer {
     }
 
     pub async fn bind(self) -> STUNSessionResult<BoundStunServer> {
+        if self.protocol == Protocol::Udp {
+            if let Some(ref resolver) = self.dtls_resolver {
+                let cert = resolver.current_dtls_certificate()?;
+                validate_dtls_certificate(&cert)?;
+            } else if let Some(ref cert) = self.dtls_cert {
+                validate_dtls_certificate(cert)?;
+            }
+        }
         let listener = match self.protocol {
             Protocol::Udp => Listener::Udp(UdpSocket::bind(self.address).await?),
             Protocol::Tcp => Listener::Tcp(TcpListener::bind(self.address).await?),
@@ -63,6 +97,9 @@ impl STUNServer {
     }
 
     async fn run_udp(self, socket: UdpSocket, stop: CancellationToken) -> STUNSessionResult<()> {
+        if self.dtls_resolver.is_some() || self.dtls_cert.is_some() {
+            return self.run_dtls_udp(socket, stop).await;
+        }
         use std::collections::HashMap;
         let (obs, guard) = StunServerObs::register(&self.obs_hub, socket.local_addr()?, "udp");
         let mut tasks = tokio::task::JoinSet::new();
@@ -130,26 +167,341 @@ impl STUNServer {
         result
     }
 
+    async fn run_dtls_udp(
+        self,
+        socket: UdpSocket,
+        stop: CancellationToken,
+    ) -> STUNSessionResult<()> {
+        use std::collections::HashMap;
+        use std::time::Instant;
+
+        const MAX_DTLS_HANDSHAKES: usize = 64;
+        const MAX_DTLS_HANDSHAKES_PER_IP: usize = 8;
+        const MAX_DTLS_ESTABLISHED: usize = 256;
+        const MAX_DTLS_ESTABLISHED_PER_IP: usize = 16;
+        const DTLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+        const DTLS_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+        struct PeerSlot {
+            session: ServerDtlsSession,
+            created_at: Instant,
+            last_seen: Instant,
+        }
+
+        let (obs, guard) = StunServerObs::register(&self.obs_hub, socket.local_addr()?, "dtls");
+        let engine = Arc::new(self.engine);
+        let mut peers_dtls: HashMap<SocketAddr, PeerSlot> = HashMap::new();
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut send_failures = FailureCount::default();
+        let mut dtls_failures = FailureCount::default();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut buf = [0u8; 4097];
+
+        let result = loop {
+            let earliest = peers_dtls
+                .values()
+                .filter_map(|p| p.session.next_timeout())
+                .min();
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break Ok(()),
+                Some(res) = tasks.join_next() => {
+                    match res {
+                        Ok((peer, action)) => match action {
+                            Ok(StunDatagramAction::Reply { bytes, error }) => {
+                                if let Some(slot) = peers_dtls.get_mut(&peer)
+                                    && slot.session.is_connected()
+                                {
+                                    match slot.session.send_app_data(&bytes) {
+                                        Ok(out_pkts) => {
+                                            let mut sent_ok = true;
+                                            for pkt in out_pkts {
+                                                if let Err(cause) = socket.send_to(&pkt, peer).await {
+                                                    sent_ok = false;
+                                                    if let Some(count) = send_failures.record() {
+                                                        log_failure!(WARN, "stun.dtls.reply", &cause,
+                                                            cause.diagnostic_or("io.failure"),
+                                                            "STUNS DTLS reply dropped", count = count);
+                                                    }
+                                                }
+                                            }
+                                            if sent_ok {
+                                                obs.on_reply(bytes.len(), error);
+                                            }
+                                        }
+                                        Err(err) => if let Some(count) = dtls_failures.record() {
+                                            log_failure!(DEBUG, "stun.dtls.encrypt", &err,
+                                                err.diagnostic_or("dtls.write"),
+                                                "STUNS DTLS encrypt failed", count = count);
+                                        },
+                                    }
+                                }
+                            }
+                            Ok(StunDatagramAction::Discard(reason)) => obs.on_discard(reason),
+                            Err(error) => drop_failed_request(&self.auth, &obs, &error),
+                        },
+                        Err(error) => log_task_exit!("stun.dtls.request", &error),
+                    }
+                }
+                _ = async {
+                    match earliest {
+                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let now = Instant::now();
+                    let expired_keys: Vec<SocketAddr> = peers_dtls.keys().copied().collect();
+                    for peer in expired_keys {
+                        let Some(slot) = peers_dtls.get_mut(&peer) else { continue };
+                        if slot.session.next_timeout().is_some_and(|d| now >= d) {
+                            match slot.session.handle_timeout(now) {
+                                Ok(out) => {
+                                    for pkt in out.packets_to_send {
+                                        let _ = socket.send_to(&pkt, peer).await;
+                                    }
+                                    if out.closed {
+                                        peers_dtls.remove(&peer);
+                                    }
+                                }
+                                Err(_) => {
+                                    peers_dtls.remove(&peer);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    let now = Instant::now();
+                    peers_dtls.retain(|_, slot| {
+                        if slot.session.is_closed() {
+                            return false;
+                        }
+                        if !slot.session.is_connected() {
+                            return now.saturating_duration_since(slot.created_at)
+                                < DTLS_HANDSHAKE_TIMEOUT;
+                        }
+                        now.saturating_duration_since(slot.last_seen) < DTLS_IDLE_TIMEOUT
+                    });
+                }
+                recv = socket.recv_from(&mut buf) => {
+                    let (n, peer) = match recv {
+                        Ok(v) => v,
+                        Err(e) => break Err(e.into()),
+                    };
+                    if n == buf.len() {
+                        obs.on_discard(StunDiscardReason::Malformed);
+                        continue;
+                    }
+                    let now = Instant::now();
+                    let was_connected = peers_dtls
+                        .get(&peer)
+                        .is_some_and(|s| s.session.is_connected());
+                    let slot = if let Some(existing) = peers_dtls.get_mut(&peer) {
+                        existing
+                    } else {
+                        let hs_total = peers_dtls
+                            .values()
+                            .filter(|s| !s.session.is_connected())
+                            .count();
+                        let hs_per_ip = peers_dtls
+                            .iter()
+                            .filter(|(addr, s)| {
+                                addr.ip() == peer.ip() && !s.session.is_connected()
+                            })
+                            .count();
+                        if hs_per_ip >= MAX_DTLS_HANDSHAKES_PER_IP {
+                            if let Some(oldest) = peers_dtls
+                                .iter()
+                                .filter(|(addr, s)| {
+                                    addr.ip() == peer.ip() && !s.session.is_connected()
+                                })
+                                .min_by_key(|(_, s)| s.created_at)
+                                .map(|(addr, _)| *addr)
+                            {
+                                peers_dtls.remove(&oldest);
+                            }
+                        } else if hs_total >= MAX_DTLS_HANDSHAKES
+                            && let Some(oldest) = peers_dtls
+                                .iter()
+                                .filter(|(_, s)| !s.session.is_connected())
+                                .min_by_key(|(_, s)| s.created_at)
+                                .map(|(addr, _)| *addr)
+                        {
+                            peers_dtls.remove(&oldest);
+                        }
+                        let cert = if let Some(ref resolver) = self.dtls_resolver {
+                            match resolver.current_dtls_certificate() {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    if let Some(count) = dtls_failures.record() {
+                                        log_failure!(DEBUG, "stun.dtls.cert", &err,
+                                            err.diagnostic_or("dtls.config"),
+                                            "STUNS DTLS certificate unavailable", count = count);
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else if let Some(ref c) = self.dtls_cert {
+                            c.clone()
+                        } else {
+                            continue;
+                        };
+                        let session = match ServerDtlsSession::new(cert, now) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                if let Some(count) = dtls_failures.record() {
+                                    log_failure!(DEBUG, "stun.dtls.init", &err,
+                                        err.diagnostic_or("dtls.config"),
+                                        "STUNS DTLS init failed", count = count);
+                                }
+                                continue;
+                            }
+                        };
+                        peers_dtls.entry(peer).or_insert(PeerSlot {
+                            session,
+                            created_at: now,
+                            last_seen: now,
+                        })
+                    };
+                    slot.last_seen = now;
+                    let established_before =
+                        slot.session.is_connected() && !slot.session.is_closed();
+                    match slot.session.handle_packet(now, &buf[..n]) {
+                        Ok(out) => {
+                            let now_connected = slot.session.is_connected();
+                            if !was_connected && now_connected {
+                                let est_total = peers_dtls
+                                    .iter()
+                                    .filter(|(addr, s)| {
+                                        **addr != peer && s.session.is_connected()
+                                    })
+                                    .count();
+                                let est_per_ip = peers_dtls
+                                    .iter()
+                                    .filter(|(addr, s)| {
+                                        **addr != peer
+                                            && addr.ip() == peer.ip()
+                                            && s.session.is_connected()
+                                    })
+                                    .count();
+                                if est_total >= MAX_DTLS_ESTABLISHED
+                                    || est_per_ip >= MAX_DTLS_ESTABLISHED_PER_IP
+                                {
+                                    observability::counter!("yams_stun_overload_total").increment(1);
+                                    peers_dtls.remove(&peer);
+                                    continue;
+                                }
+                            }
+                            for pkt in out.packets_to_send {
+                                if let Err(cause) = socket.send_to(&pkt, peer).await
+                                    && let Some(count) = send_failures.record()
+                                {
+                                    log_failure!(WARN, "stun.dtls.send", &cause,
+                                        cause.diagnostic_or("io.failure"),
+                                        "STUNS DTLS packet dropped", count = count);
+                                }
+                            }
+                            for app_pkt in out.app_packets {
+                                obs.on_rx_bytes(app_pkt.len());
+                                if tasks.len() >= 128 {
+                                    observability::counter!("yams_stun_overload_total").increment(1);
+                                    continue;
+                                }
+                                let engine = engine.clone();
+                                let auth = self.auth.clone();
+                                tasks.spawn(async move {
+                                    (peer, process_stun_packet(&app_pkt, peer, &engine, &auth).await)
+                                });
+                            }
+                            if out.closed {
+                                peers_dtls.remove(&peer);
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(count) = dtls_failures.record() {
+                                log_failure!(DEBUG, "stun.dtls.packet", &err,
+                                    err.diagnostic_or("dtls.packet"),
+                                    "STUNS DTLS handshake/record rejected",
+                                    established = established_before,
+                                    count = count);
+                            }
+                            // RFC 6347 §4.1.2.7: drop invalid packets on established sessions
+                            // without removing the session.
+                            if !established_before {
+                                peers_dtls.remove(&peer);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        tasks.abort_all();
+        while let Some(res) = tasks.join_next().await {
+            if let Err(err) = res
+                && !err.is_cancelled()
+            {
+                log_task_exit!("stun.dtls.request", &err);
+            }
+        }
+        guard.close(if result.is_ok() { "stopped" } else { "failed" });
+        result
+    }
+
     async fn run_tcp(
         self,
         listener: TcpListener,
         stop: CancellationToken,
     ) -> STUNSessionResult<()> {
-        let (obs, guard) = StunServerObs::register(&self.obs_hub, listener.local_addr()?, "tcp");
+        let proto = if self.tls.is_some() { "tls" } else { "tcp" };
+        let (obs, guard) = StunServerObs::register(&self.obs_hub, listener.local_addr()?, proto);
         let engine = Arc::new(self.engine);
         let capacity = Arc::new(tokio::sync::Semaphore::new(128));
+        let tls = self.tls;
+        let tls_failures = Arc::new(std::sync::Mutex::new(FailureCount::default()));
         let result = server_utils::tcp::serve_tcp(listener, stop, move |stream, peer, shutdown| {
             let permit = capacity.clone().try_acquire_owned();
             let (engine, auth, obs) = (engine.clone(), self.auth.clone(), obs.clone());
+            let tls = tls.clone();
+            let tls_failures = tls_failures.clone();
             async move {
                 let Ok(_permit) = permit else { return };
-                tokio::select! {
-                    _=shutdown.cancelled()=>{},
-                    result = handle_tcp_client(stream, peer, &engine, &auth, &obs) => {
-                        if let Err(error) = result {
-                            log_failure!(DEBUG, "stun.tcp.session", &error,
-                                error.diagnostic_or("stun.session"),
-                                "STUN connection closed", ipv6 = peer.is_ipv6());
+                match tls {
+                    Some(acceptor) => match acceptor.accept(stream, &shutdown).await {
+                        Ok(tls_stream) => {
+                            tokio::select! {
+                                _ = shutdown.cancelled() => {}
+                                result = handle_tcp_client(tls_stream, peer, &engine, &auth, &obs) => {
+                                    if let Err(error) = result {
+                                        log_failure!(DEBUG, "stuns.tcp.session", &error,
+                                            error.diagnostic_or("stun.session"),
+                                            "STUNS connection closed", ipv6 = peer.is_ipv6());
+                                    }
+                                }
+                            }
+                        }
+                        Err(server_utils::tls::ServerTlsError::Cancelled) => {}
+                        Err(error) => {
+                            let count = tls_failures
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record();
+                            if let Some(count) = count {
+                                log_failure!(DEBUG, "stuns.handshake", &error,
+                                    error.diagnostic_or("tls.handshake"),
+                                    "STUNS handshake failed", count = count);
+                            }
+                        }
+                    },
+                    None => {
+                        tokio::select! {
+                            _ = shutdown.cancelled() => {}
+                            result = handle_tcp_client(stream, peer, &engine, &auth, &obs) => {
+                                if let Err(error) = result {
+                                    log_failure!(DEBUG, "stun.tcp.session", &error,
+                                        error.diagnostic_or("stun.session"),
+                                        "STUN connection closed", ipv6 = peer.is_ipv6());
+                                }
+                            }
                         }
                     }
                 }
@@ -229,8 +581,8 @@ fn drop_failed_request(auth: &StunAuthenticator, obs: &StunServerObs, error: &St
     auth.failed("stun", StunAction::Bind, error);
 }
 
-async fn handle_tcp_client(
-    stream: TcpStream,
+async fn handle_tcp_client<IO: AsyncRead + AsyncWrite + Unpin>(
+    stream: IO,
     peer_addr: SocketAddr,
     engine: &StunServerEngine,
     auth: &StunAuthenticator,
@@ -745,5 +1097,89 @@ mod tests {
             resp_200.get_attr::<XorMappedAddress>().unwrap().unwrap().0,
             peer
         );
+    }
+
+    #[tokio::test]
+    async fn bind_rejects_rsa_dtls_key_upfront_while_accepting_rsa_tcp_and_ecdsa_dtls() {
+        use server_utils::tls::{CertificateSource, ServerTlsConfig, ServerTlsError};
+        let dir = std::env::temp_dir().join(format!("yams-stun-rsa-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
+                "-subj",
+                "/CN=localhost",
+                "-days",
+                "1",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("openssl required for RSA-2048 STUN DTLS test");
+        assert!(status.success());
+
+        let rsa_acceptor = ServerTlsConfig::new(
+            CertificateSource::try_from((Some(cert_path), Some(key_path))).unwrap(),
+        )
+        .prepare()
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        // TCP TLS accepts RSA-2048.
+        let tcp_res = STUNServer::new(Protocol::Tcp, addr, Arc::new(TestStunAuth))
+            .with_tls(rsa_acceptor.clone())
+            .bind()
+            .await;
+        assert!(tcp_res.is_ok());
+
+        // UDP DTLS rejects RSA-2048 upfront via resolver and direct cert without panicking.
+        let err_resolver = STUNServer::new(Protocol::Udp, addr, Arc::new(TestStunAuth))
+            .with_dtls_resolver(rsa_acceptor.resolver().clone())
+            .bind()
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err_resolver,
+            STUNSessionError::Dtls(src)
+                if yams_diagnostics::find_source::<ServerTlsError>(&src)
+                    .is_some_and(|e| matches!(e, ServerTlsError::UnsupportedDtlsKey))
+        ));
+        let rsa_cert = rsa_acceptor.resolver().current_dtls_certificate().unwrap();
+        let err_direct = STUNServer::new(Protocol::Udp, addr, Arc::new(TestStunAuth))
+            .with_dtls(rsa_cert)
+            .bind()
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err_direct,
+            STUNSessionError::Dtls(src)
+                if yams_diagnostics::find_source::<ServerTlsError>(&src)
+                    .is_some_and(|e| matches!(e, ServerTlsError::UnsupportedDtlsKey))
+        ));
+
+        // Ephemeral ECDSA P-256 succeeds for UDP DTLS bind.
+        let ec_acceptor = ServerTlsConfig::new(CertificateSource::Ephemeral)
+            .prepare()
+            .await
+            .unwrap();
+        let udp_ok = STUNServer::new(Protocol::Udp, addr, Arc::new(TestStunAuth))
+            .with_dtls_resolver(ec_acceptor.resolver().clone())
+            .bind()
+            .await;
+        assert!(udp_ok.is_ok());
     }
 }

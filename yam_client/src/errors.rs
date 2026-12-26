@@ -22,8 +22,12 @@ pub enum RollbackFailure {
 
 #[derive(Debug, Error)]
 pub enum TurnConfigError {
-    #[error("only turn:// is supported by the UDP probe")]
+    #[error("only turn: and turns: schemes are supported")]
     Scheme,
+    #[error("unsupported TURN transport parameter")]
+    UnsupportedTransport,
+    #[error("RFC 6062 TCP peer relay requires TCP or TLS TURN control transport")]
+    TcpPeerRequiresTcpControl,
     #[error("missing TURN server host")]
     MissingHost,
     #[error("TURN --count must be positive")]
@@ -344,6 +348,10 @@ impl ClientError {
             Self::MoqFetch(error) => error.diagnostic_or("client.moq_fetch"),
             Self::TurnConfig(error) => match error {
                 TurnConfigError::Scheme => reason!("turn.scheme"),
+                TurnConfigError::UnsupportedTransport => reason!("turn.transport"),
+                TurnConfigError::TcpPeerRequiresTcpControl => {
+                    reason!("turn.tcp_peer_requires_tcp_control")
+                }
                 TurnConfigError::MissingHost => reason!("turn.missing_host"),
                 TurnConfigError::EmptyProbe => reason!("turn.count"),
                 TurnConfigError::PayloadBytes(bytes) => {

@@ -10,6 +10,9 @@ pub enum STUNSessionError {
     #[context(from = stun_formats::errors::StunMessageError, diagnostic)]
     #[error("invalid STUN message")]
     MessageError,
+    #[context(from = server_utils::tls::ServerTlsError, diagnostic)]
+    #[error("invalid STUN DTLS configuration")]
+    Dtls,
     #[context]
     #[error("STUN connection deadline exceeded")]
     Timeout,
@@ -18,7 +21,7 @@ pub enum STUNSessionError {
 impl Diagnostic for STUNSessionError {
     fn diagnostic(&self) -> Option<Reason> {
         match self {
-            Self::Io(e) | Self::MessageError(e) => e.diagnostic(),
+            Self::Io(e) | Self::MessageError(e) | Self::Dtls(e) => e.diagnostic(),
             Self::Timeout(_) => Some(reason!("stun.timeout")),
         }
     }

@@ -19,11 +19,12 @@ socket2 = { workspace = true }
 pnet = { workspace = true }
 futures = { workspace = true }
 
+dimpl = { workspace = true }
 stun-formats = { workspace = true }
 turn-formats = { workspace = true }
 iana-formats = { workspace = true }
 stun-server = { workspace = true }
-server-utils = { workspace = true, features = ["tcp-server"] }
+server-utils = { workspace = true, features = ["tcp-server", "tls-server"] }
 utils = { workspace = true }
 observability = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

@@ -113,8 +113,12 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
             enabled: true,
             port: http_port,
         },
+        https: Default::default(),
+        http3: Default::default(),
         rtmp: Default::default(),
+        rtmps: Default::default(),
         rtsp: Default::default(),
+        rtsps: Default::default(),
         webrtc_udp: Default::default(),
         moq: MoqEndpointInfo {
             enabled: true,

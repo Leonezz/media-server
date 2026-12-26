@@ -32,7 +32,10 @@ mod setup;
 
 use media::RtspTrackState;
 use setup::InterleavedChannels;
-pub use setup::{RtspSetupCommit, RtspSetupPlan, StagedSetup, build_describe_sdp};
+pub use setup::{
+    RtspSetupCommit, RtspSetupPlan, StagedSetup, build_describe_sdp,
+    build_describe_sdp_with_options,
+};
 
 pub(crate) const SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -149,6 +152,7 @@ pub struct RtspServerEngine {
     session_id: Option<String>,
     idle_deadline: Option<Instant>,
     mode: RtspEngineMode,
+    tls_control: bool,
     waiting_for_video_keyframe: bool,
     pending_request_at: Option<Instant>,
     tracks: Vec<RtspTrackState>,
@@ -190,6 +194,7 @@ impl RtspServerEngine {
             session_id: None,
             idle_deadline: None,
             mode: RtspEngineMode::Idle,
+            tls_control: false,
             waiting_for_video_keyframe: false,
             pending_request_at: None,
             tracks: Vec::new(),
@@ -201,6 +206,16 @@ impl RtspServerEngine {
     #[inline]
     pub fn mode(&self) -> RtspEngineMode {
         self.mode
+    }
+
+    #[inline]
+    pub fn set_tls_control(&mut self, enabled: bool) {
+        self.tls_control = enabled;
+    }
+
+    #[inline]
+    pub fn is_tls_control(&self) -> bool {
+        self.tls_control
     }
 
     #[inline]
@@ -224,6 +239,22 @@ impl RtspServerEngine {
         if self.mode != RtspEngineMode::Idle {
             return Err(rtsp_server_simple_response(
                 RtspStatus::MethodNotValidInThisState,
+            ));
+        }
+        if !self.tls_control
+            && (sdp
+                .attributes
+                .iter()
+                .any(|a| matches!(a, sdp_formats::attributes::SDPAttribute::Crypto(_)))
+                || sdp.media_description.iter().any(|m| {
+                    m.media_line.protocol.is_savp()
+                        || m.attributes
+                            .iter()
+                            .any(|a| matches!(a, sdp_formats::attributes::SDPAttribute::Crypto(_)))
+                }))
+        {
+            return Err(rtsp_server_simple_response(
+                RtspStatus::UnsupportedTransport,
             ));
         }
         aggregate.set_query(None);

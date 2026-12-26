@@ -1,5 +1,7 @@
 pub mod auth;
 pub mod dial;
+#[cfg(feature = "dtls")]
+pub mod dtls;
 pub mod errors;
 pub mod http;
 #[cfg(feature = "media-sink")]

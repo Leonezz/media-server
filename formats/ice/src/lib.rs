@@ -55,6 +55,8 @@ pub enum IceServerError {
     Port(#[from] std::num::ParseIntError),
     #[error("ICE port cannot be zero")]
     ZeroPort,
+    #[error("unsupported ICE transport parameter")]
+    Transport,
 }
 
 impl Diagnostic for IceServerError {
@@ -67,8 +69,18 @@ impl Diagnostic for IceServerError {
             Self::Ipv6(_) => reason!("ice.ipv6"),
             Self::Port(_) => reason!("ice.port"),
             Self::ZeroPort => reason!("ice.zero_port"),
+            Self::Transport => reason!("ice.transport"),
         })
     }
+}
+
+/// Wire transport implied by RFC 7064 (`stun:`/`stuns:`) and RFC 7065 (`turn:`/`turns:`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IceWireTransport {
+    Udp,
+    Tcp,
+    Tls,
+    Dtls,
 }
 
 /// ICE server advertisement & Full-ICE gatherer entry (`stun:` or `turn:` URI).
@@ -135,6 +147,7 @@ impl IceServerConfig {
             Self::stun(trimmed)
         };
         config.host_port()?;
+        config.wire_transport()?;
         Ok(config)
     }
 
@@ -146,6 +159,49 @@ impl IceServerConfig {
     pub fn is_stun(&self) -> bool {
         let lower = self.url.to_ascii_lowercase();
         lower.starts_with("stun:") || lower.starts_with("stuns:")
+    }
+
+    pub fn is_tls(&self) -> bool {
+        let lower = self.url.to_ascii_lowercase();
+        lower.starts_with("stuns:") || lower.starts_with("turns:")
+    }
+
+    /// Resolve the RFC 7064 / RFC 7065 wire transport from the URI scheme and optional `?transport=`.
+    pub fn wire_transport(&self) -> Result<IceWireTransport, IceServerError> {
+        let (scheme, body) = self.url.split_once(':').ok_or(IceServerError::Scheme)?;
+        let secure = if scheme.eq_ignore_ascii_case("stuns") || scheme.eq_ignore_ascii_case("turns")
+        {
+            true
+        } else if scheme.eq_ignore_ascii_case("stun") || scheme.eq_ignore_ascii_case("turn") {
+            false
+        } else {
+            return Err(IceServerError::Scheme);
+        };
+        let mut requested_udp = None;
+        if let Some((_, query)) = body.split_once('?') {
+            for pair in query.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
+                if let Some((k, v)) = pair.split_once('=')
+                    && k.eq_ignore_ascii_case("transport")
+                {
+                    if v.eq_ignore_ascii_case("udp") {
+                        requested_udp = Some(true);
+                    } else if v.eq_ignore_ascii_case("tcp") {
+                        requested_udp = Some(false);
+                    } else {
+                        return Err(IceServerError::Transport);
+                    }
+                }
+            }
+        }
+        Ok(match (secure, requested_udp) {
+            (false, Some(false)) => IceWireTransport::Tcp,
+            (false, _) => IceWireTransport::Udp,
+            (true, Some(true)) => IceWireTransport::Dtls,
+            (true, _) => IceWireTransport::Tls,
+        })
     }
 
     /// Parse the host and port without resolving names or changing the advertised URI.

@@ -41,6 +41,8 @@ dash-client = { workspace = true }
 hls-client = { workspace = true }
 httpfmp4-client = { workspace = true }
 cmaf-client = { workspace = true }
+iana-formats = { workspace = true }
+ice-formats = { workspace = true }
 media-core = { workspace = true }
 moq-client = { workspace = true }
 moq-formats = { workspace = true }

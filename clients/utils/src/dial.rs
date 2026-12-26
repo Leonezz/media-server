@@ -40,6 +40,15 @@ pub enum TransportStream {
     Tls(Box<RustlsClientStream<TcpStream>>),
 }
 
+impl TransportStream {
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Tls(tls) => tls.alpn_protocol(),
+        }
+    }
+}
+
 pub struct Dialer<'a> {
     timeout: Duration,
     tls: Option<&'a ClientTlsConfig>,

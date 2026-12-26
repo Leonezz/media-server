@@ -8,5 +8,6 @@ pub mod rtcp_context;
 mod rtcp_observer;
 mod rtp_observer;
 pub mod snapshot;
+pub mod srtp;
 pub mod track_engine;
 pub mod twcc;

@@ -32,7 +32,7 @@ use yam_client::{
         AudioCodecExpect, FlvOutputMode, GlobalOpts, IcePolicyChoice, MatrixArgs, MatrixEgress,
         MatrixIngest, MoqUnderlayChoice, PaceMode, PipeArgs, ProtocolChoice, PullArgs,
         PullAssertions, PushArgs, PushSourceKind, RtspTransportMode, SyntheticArgs, TurnArgs,
-        VideoCodecExpect, WhepModeChoice,
+        TurnPeerTransport, VideoCodecExpect, WhepModeChoice,
     },
     commands,
     pipeline::{run_fanout_pump, sinks::stats::spawn_stats_sink, sources::flv::spawn_flv_source},
@@ -128,14 +128,18 @@ impl TestServer {
                     enabled: true,
                     port: http_port,
                 },
+                https: Default::default(),
+                http3: Default::default(),
                 rtmp: ProtocolEndpointInfo {
                     enabled: true,
                     port: rtmp_port,
                 },
+                rtmps: Default::default(),
                 rtsp: ProtocolEndpointInfo {
                     enabled: true,
                     port: rtsp_port,
                 },
+                rtsps: Default::default(),
                 webrtc_udp: ProtocolEndpointInfo {
                     enabled: true,
                     port: webrtc_port,
@@ -641,7 +645,8 @@ async fn turn_command_verifies_allocation_and_udp_echo() {
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
         SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
         Arc::new(TestTurnAuth),
-    );
+    )
+    .with_peer_policy(turn_server::allocation_engine::RelayPeerPolicy::AllowLoopback);
     let stop = CancellationToken::new();
     let srv_task = tokio::spawn(turn_srv.from_udp(turn_sock).serve(stop.clone()));
 
@@ -651,6 +656,7 @@ async fn turn_command_verifies_allocation_and_udp_echo() {
             server: format!("turn://{turn_addr}"),
             username: "alice".into(),
             password: "secret".into(),
+            peer_transport: TurnPeerTransport::Udp,
             peer: None,
             bind: "127.0.0.1:0".parse().unwrap(),
             count: 3,
@@ -668,6 +674,127 @@ async fn turn_command_verifies_allocation_and_udp_echo() {
 
     stop.cancel();
     srv_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn e2e_turn_tls_dtls_and_rfc6062_command() {
+    use server_utils::{
+        auth::{StunAuthError, StunAuthFuture, StunAuthRequest, StunCredentialProvider},
+        tls::{CertificateSource, ServerTlsConfig},
+    };
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Debug)]
+    struct TestTurnAuth;
+
+    impl StunCredentialProvider for TestTurnAuth {
+        fn lookup<'a>(&'a self, request: &'a StunAuthRequest) -> StunAuthFuture<'a> {
+            Box::pin(async move {
+                if request.credential.username.as_deref() == Some("alice") {
+                    Ok(server_utils::auth::StunDecision::Verify(
+                        server_utils::auth::StunSecret::long_term_from_password(
+                            "alice",
+                            "yams.local",
+                            "nonce-tls",
+                            "secret",
+                        ),
+                    ))
+                } else {
+                    Err(StunAuthError::challenge("yams.local", "nonce-tls"))
+                }
+            })
+        }
+    }
+
+    let acceptor = ServerTlsConfig::new(CertificateSource::Ephemeral)
+        .with_san_names(vec!["localhost".to_owned()])
+        .prepare()
+        .await
+        .unwrap();
+    let dtls_cert = acceptor.resolver().current_dtls_certificate().unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls_pki_types::CertificateDer::from(
+            dtls_cert.certificate.clone(),
+        ))
+        .unwrap();
+    let ca_tls = client_utils::tls::ClientTlsConfig::with_roots(Arc::new(roots));
+
+    let stop = CancellationToken::new();
+    let dtls_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dtls_addr = dtls_sock.local_addr().unwrap();
+    let dtls_srv = TurnServer::new(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+        Arc::new(TestTurnAuth),
+    )
+    .with_peer_policy(turn_server::allocation_engine::RelayPeerPolicy::AllowLoopback)
+    .with_dtls(dtls_cert);
+    let dtls_task = tokio::spawn(dtls_srv.from_udp(dtls_sock).serve(stop.clone()));
+
+    let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let tls_srv = TurnServer::new(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+        Arc::new(TestTurnAuth),
+    )
+    .with_peer_policy(turn_server::allocation_engine::RelayPeerPolicy::AllowLoopback)
+    .with_tls(acceptor);
+    let tls_task = tokio::spawn(tls_srv.from_tcp(tls_listener).serve(stop.clone()));
+
+    let cases = [
+        (
+            format!("turns://{dtls_addr}?transport=udp"),
+            TurnPeerTransport::Udp,
+            "dtls",
+            "udp",
+        ),
+        (
+            format!("turns://{tls_addr}?transport=tcp"),
+            TurnPeerTransport::Udp,
+            "tls",
+            "udp",
+        ),
+        (
+            format!("turns://{tls_addr}?transport=tcp"),
+            TurnPeerTransport::Tcp,
+            "tls",
+            "tcp",
+        ),
+    ];
+
+    for (server, peer_transport, expected_transport, expected_peer) in cases {
+        let report = timeout(
+            Duration::from_secs(10),
+            commands::turn::execute_with_tls(
+                TurnArgs {
+                    server,
+                    username: "alice".into(),
+                    password: "secret".into(),
+                    peer_transport,
+                    peer: None,
+                    bind: "127.0.0.1:0".parse().unwrap(),
+                    count: 3,
+                    payload_bytes: 48,
+                    timeout: Duration::from_secs(5),
+                },
+                ca_tls.clone(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.transport, expected_transport);
+        assert_eq!(report.peer_transport, expected_peer);
+        assert_eq!(report.packets_sent, 3);
+        assert_eq!(report.packets_received, 3);
+    }
+
+    stop.cancel();
+    dtls_task.await.unwrap().unwrap();
+    tls_task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

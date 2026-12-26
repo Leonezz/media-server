@@ -1,5 +1,5 @@
 use logger::LoggerError;
-use std::{net::IpAddr, process::ExitCode};
+use std::{net::IpAddr, path::PathBuf, process::ExitCode};
 use stun_server::config::AppConfig;
 use time::macros::format_description;
 use tracing_subscriber::{
@@ -49,6 +49,18 @@ async fn main() -> ExitCode {
                 .default_value("0"),
         )
         .arg(
+            clap::Arg::new("tls-cert")
+                .help("optional PEM certificate chain for STUNS (TLS over TCP / DTLS over UDP)")
+                .long("tls-cert")
+                .value_parser(clap::value_parser!(PathBuf)),
+        )
+        .arg(
+            clap::Arg::new("tls-key")
+                .help("optional PEM private key matching --tls-cert")
+                .long("tls-key")
+                .value_parser(clap::value_parser!(PathBuf)),
+        )
+        .arg(
             clap::Arg::new("loglevel")
                 .help("log level: trace/debug/info/warn/error/none")
                 .value_parser(["trace", "debug", "info", "warn", "error", "none"])
@@ -65,6 +77,8 @@ async fn main() -> ExitCode {
             .expect("clap validates the transport"),
         local_addr: matches.get_one::<IpAddr>("localaddr").unwrap().to_owned(),
         local_port: matches.get_one::<u16>("localport").unwrap().to_owned(),
+        tls_cert: matches.get_one::<PathBuf>("tls-cert").cloned(),
+        tls_key: matches.get_one::<PathBuf>("tls-key").cloned(),
     };
 
     let loglevel = if let Some(level) = matches.get_one::<String>("loglevel") {

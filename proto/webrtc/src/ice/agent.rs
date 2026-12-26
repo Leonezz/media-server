@@ -267,6 +267,7 @@ pub struct IceAgent {
     remote_creds: Option<IceCredentials>,
     local_candidates: Vec<LocalIceCandidate>,
     udp_gather_bases: Vec<(TransportId, SocketAddr)>,
+    tunnel_gather_bases: Vec<(SocketAddr, TransportId, SocketAddr, bool)>,
     relay_only: bool,
     selected_pair: Option<SelectedPair>,
     establish_timeout: Duration,
@@ -313,6 +314,7 @@ impl IceAgent {
             remote_creds: None,
             local_candidates: Vec::new(),
             udp_gather_bases: Vec::new(),
+            tunnel_gather_bases: Vec::new(),
             relay_only: false,
             selected_pair: None,
             establish_timeout: config.establish_timeout,
@@ -346,6 +348,10 @@ impl IceAgent {
 
     pub fn mode(&self) -> IceMode {
         self.mode
+    }
+
+    pub fn ice_servers(&self) -> &[ResolvedIceServer] {
+        &self.ice_servers
     }
 
     pub fn role(&self) -> IceRole {

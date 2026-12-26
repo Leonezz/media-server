@@ -74,6 +74,8 @@ struct Application {
     stop_protocols: CancellationToken,
     stop_center: CancellationToken,
     discovery: watch::Sender<ServerProtocolsInfo>,
+    cmaf_packager: Option<http_server::sessions::cmaf_packager::CmafPackagerManager>,
+    cert_rotations: Vec<tokio::task::AbortHandle>,
 }
 
 async fn bind_tcp(
@@ -174,10 +176,27 @@ impl Startup {
     }
 }
 
+async fn prepare_tls(
+    name: &'static str,
+    source: &server_utils::tls::CertificateSource,
+    alpn: Vec<Vec<u8>>,
+) -> AppResult<server_utils::tls::ServerTlsAcceptor> {
+    server_utils::tls::ServerTlsConfig::new(source.clone())
+        .with_alpn(alpn)
+        .with_san_names(vec!["localhost".to_owned()])
+        .prepare()
+        .await
+        .map_err(|error| AppError::service(name, "tls_prepare", error))
+}
+
 fn withdraw(info: &mut ServerProtocolsInfo) {
     info.http.enabled = false;
+    info.https.enabled = false;
+    info.http3.enabled = false;
     info.rtmp.enabled = false;
+    info.rtmps.enabled = false;
     info.rtsp.enabled = false;
+    info.rtsps.enabled = false;
     info.webrtc_udp.enabled = false;
     info.moq.enabled = false;
     info.moq.cert_sha256_hashes.clear();
@@ -188,6 +207,12 @@ fn withdraw(info: &mut ServerProtocolsInfo) {
 impl Drop for Application {
     fn drop(&mut self) {
         self.discovery.send_modify(withdraw);
+        for abort in &self.cert_rotations {
+            abort.abort();
+        }
+        if let Some(packager) = &self.cmaf_packager {
+            packager.shutdown();
+        }
         self.stop_protocols.cancel();
         self.stop_center.cancel();
     }
@@ -208,10 +233,30 @@ impl Application {
             config.listeners.remove(&config::TcpEndpoint::Rtmp),
         )
         .await?;
+        let rtmps_ep = config::Service {
+            enable: config.rtmps_server.enable,
+            config: config.rtmps_server.config.addr,
+        };
+        let (rtmps_listener, rtmps) = bind_tcp(
+            "RTMPS",
+            &rtmps_ep,
+            config.listeners.remove(&config::TcpEndpoint::Rtmps),
+        )
+        .await?;
         let (rtsp_listener, rtsp) = bind_tcp(
             "RTSP",
             &config.rtsp_server,
             config.listeners.remove(&config::TcpEndpoint::Rtsp),
+        )
+        .await?;
+        let rtsps_ep = config::Service {
+            enable: config.rtsps_server.enable,
+            config: config.rtsps_server.config.addr,
+        };
+        let (rtsps_listener, rtsps) = bind_tcp(
+            "RTSPS",
+            &rtsps_ep,
+            config.listeners.remove(&config::TcpEndpoint::Rtsps),
         )
         .await?;
         let (http_listener, http) = bind_tcp(
@@ -220,10 +265,27 @@ impl Application {
             config.listeners.remove(&config::TcpEndpoint::Http),
         )
         .await?;
+        let https_ep = config::Service {
+            enable: config.https_server.enable,
+            config: config.https_server.config.addr,
+        };
+        let (https_listener, https) = bind_tcp(
+            "HTTPS",
+            &https_ep,
+            config.listeners.remove(&config::TcpEndpoint::Https),
+        )
+        .await?;
 
-        for listener in [&rtmp_listener, &rtsp_listener, &http_listener]
-            .into_iter()
-            .flatten()
+        for listener in [
+            &rtmp_listener,
+            &rtmps_listener,
+            &rtsp_listener,
+            &rtsps_listener,
+            &http_listener,
+            &https_listener,
+        ]
+        .into_iter()
+        .flatten()
         {
             config.check_relay_listener(RelayListener::Tcp(
                 listener
@@ -231,6 +293,46 @@ impl Application {
                     .map_err(|error| AppError::service("TCP", "local_address", error))?,
             ))?;
         }
+        let rtmps_tls = if rtmps_listener.is_some() {
+            Some(prepare_tls("RTMPS", &config.rtmps_server.config.certificate, Vec::new()).await?)
+        } else {
+            None
+        };
+        let rtsps_tls = if rtsps_listener.is_some() {
+            Some(prepare_tls("RTSPS", &config.rtsps_server.config.certificate, Vec::new()).await?)
+        } else {
+            None
+        };
+        let https_tls = if https_listener.is_some() {
+            Some(
+                prepare_tls(
+                    "HTTPS",
+                    &config.https_server.config.certificate,
+                    vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let http3_socket = if https_tls.is_some() && config.https_server.config.http3_enable {
+            let ip = https_listener
+                .as_ref()
+                .expect("https listener")
+                .local_addr()
+                .map_err(|error| AppError::service("HTTPS", "local_address", error))?
+                .ip();
+            let sock = tokio::net::UdpSocket::bind(SocketAddr::new(ip, https.port))
+                .await
+                .map_err(|error| AppError::service("HTTP3", "bind", error))?;
+            Some(sock)
+        } else {
+            None
+        };
+        let http3 = ProtocolEndpointInfo {
+            enabled: http3_socket.is_some(),
+            port: https.port,
+        };
         let moq = if let Some(cfg) = config.moq() {
             let startup = CancellationToken::new();
             let server = moq_server::server::MoqServer::new(cfg.clone(), tx.clone(), auth.clone())
@@ -248,15 +350,14 @@ impl Application {
         };
 
         let webrtc = if config.webrtc_server.enable {
+            let mut webrtc_cfg = config.webrtc_server.config.clone();
+            webrtc_cfg.ice_tls = config.prepare_webrtc_ice_tls().await?;
             Some(
-                webrtc_server::server::WebRtcServer::new(
-                    config.webrtc_server.config.clone(),
-                    tx.clone(),
-                )
-                .with_observability(obs_hub.clone())
-                .prepare()
-                .await
-                .map_err(|error| AppError::service("WebRTC", "prepare", error))?,
+                webrtc_server::server::WebRtcServer::new(webrtc_cfg, tx.clone())
+                    .with_observability(obs_hub.clone())
+                    .prepare()
+                    .await
+                    .map_err(|error| AppError::service("WebRTC", "prepare", error))?,
             )
         } else {
             None
@@ -299,8 +400,12 @@ impl Application {
         let info = ServerProtocolsInfo {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             rtmp,
+            rtmps,
             rtsp,
+            rtsps,
             http,
+            https,
+            http3,
             webrtc_udp: ProtocolEndpointInfo {
                 enabled: webrtc.is_some(),
                 port: webrtc
@@ -354,13 +459,50 @@ impl Application {
                 .map_err(|error| AppError::service("HTTP", "prepare", error))
             })
             .transpose()?;
+        let mut https_server = https_listener
+            .zip(https_tls)
+            .map(|(listener, acceptor)| {
+                let h3_resolver = acceptor.resolver().clone();
+                HttpServer::try_new(
+                    listener,
+                    tx.clone(),
+                    webrtc.as_ref().map(|s| s.signaling()),
+                    auth.clone(),
+                )
+                .map(|s| (s.with_tls(acceptor), h3_resolver))
+                .map_err(|error| AppError::service("HTTPS", "prepare", error))
+            })
+            .transpose()?;
+        let shared_packager = (http_server.is_some() || https_server.is_some()).then(|| {
+            http_server::sessions::cmaf_packager::CmafPackagerManager::new(
+                config.cmaf_packager.clone(),
+            )
+        });
+        let shared_capacity = HttpServer::default_capacity();
         let mut app = Self {
             protocols: JoinSet::new(),
             center: JoinSet::new(),
             stop_protocols: CancellationToken::new(),
             stop_center: CancellationToken::new(),
             discovery,
+            cmaf_packager: shared_packager.clone(),
+            cert_rotations: Vec::new(),
         };
+        for acceptor in [&rtmps_tls, &rtsps_tls].into_iter().flatten() {
+            if let Some(handle) = acceptor
+                .resolver()
+                .spawn_ephemeral_rotation(app.stop_protocols.clone())
+            {
+                app.cert_rotations.push(handle.abort_handle());
+            }
+        }
+        if let Some((_, h3_resolver)) = &https_server
+            && let Some(handle) = h3_resolver
+                .clone()
+                .spawn_ephemeral_rotation(app.stop_protocols.clone())
+        {
+            app.cert_rotations.push(handle.abort_handle());
+        }
 
         let stop = app.stop_center.clone();
         startup.spawn(&mut app.center, "StreamCenter", async move {
@@ -371,9 +513,11 @@ impl Application {
         let relay = (relay_count > 0).then(|| RelayService::new(tx.clone(), config.relays));
         let playback = relay.as_ref().map(relay_playback).unwrap_or_default();
         if let Some(service) = relay {
-            http_server = http_server.map(|server| {
-                server
-                    .with_relay_management(std::sync::Arc::new(relay::Management(service.handle())))
+            let management = std::sync::Arc::new(relay::Management(service.handle()));
+            http_server =
+                http_server.map(|server| server.with_relay_management(management.clone()));
+            https_server = https_server.map(|(server, h3_resolver)| {
+                (server.with_relay_management(management), h3_resolver)
             });
             let stop = app.stop_protocols.clone();
             let mut ready = app.discovery.subscribe();
@@ -396,7 +540,7 @@ impl Application {
         if let Some(listener) = rtmp_listener {
             let server = rtmp_server::server::RtmpServer::new(
                 listener,
-                config.rtmp_session,
+                config.rtmp_session.clone(),
                 tx.clone(),
                 auth.clone(),
             )
@@ -408,13 +552,40 @@ impl Application {
                 server.run_until(app.stop_protocols.clone()),
             );
         }
+        if let Some((listener, acceptor)) = rtmps_listener.zip(rtmps_tls) {
+            let server = rtmp_server::server::RtmpServer::new(
+                listener,
+                config.rtmp_session,
+                tx.clone(),
+                auth.clone(),
+            )
+            .with_playback(playback.clone())
+            .with_tls(acceptor)
+            .with_observability(obs_hub.clone());
+            startup.spawn(
+                &mut app.protocols,
+                "RTMPS",
+                server.run_until(app.stop_protocols.clone()),
+            );
+        }
         if let Some(listener) = rtsp_listener {
-            let server = RtspServer::new(listener, tx, auth.clone())
+            let server = RtspServer::new(listener, tx.clone(), auth.clone())
                 .with_playback(playback.clone())
                 .with_observability(obs_hub.clone());
             startup.spawn(
                 &mut app.protocols,
                 "RTSP",
+                server.run_until(app.stop_protocols.clone()),
+            );
+        }
+        if let Some((listener, acceptor)) = rtsps_listener.zip(rtsps_tls) {
+            let server = RtspServer::new(listener, tx, auth.clone())
+                .with_playback(playback.clone())
+                .with_tls(acceptor)
+                .with_observability(obs_hub.clone());
+            startup.spawn(
+                &mut app.protocols,
+                "RTSPS",
                 server.run_until(app.stop_protocols.clone()),
             );
         }
@@ -452,12 +623,18 @@ impl Application {
         }
         if let Some(server) = http_server {
             let mut server = server
-                .with_cmaf_packager_config(config.cmaf_packager)
-                .with_playback(playback)
+                .with_shared_cmaf_packager(
+                    shared_packager
+                        .clone()
+                        .expect("shared packager created when HTTP enabled"),
+                )
+                .with_capacity(shared_capacity.clone())
+                .with_playback(playback.clone())
                 .with_httpfmp4_config(config.httpfmp4_config)
-                .with_protocols_watch(endpoints)
-                .with_observability(obs_hub);
-            if let Some(handle) = hashes {
+                .with_protocols_watch(endpoints.clone())
+                .with_observability(obs_hub.clone());
+            if let Some(handle) = &hashes {
+                let handle = handle.clone();
                 server = server
                     .with_moq_cert_hashes_getter(Arc::new(move || handle.current_sha256_hashes()));
             }
@@ -467,13 +644,53 @@ impl Application {
                 server.run_until(app.stop_protocols.clone()),
             );
         }
+        if let Some((server, h3_resolver)) = https_server {
+            let mut server = server
+                .with_shared_cmaf_packager(
+                    shared_packager
+                        .clone()
+                        .expect("shared packager created when HTTPS enabled"),
+                )
+                .with_capacity(shared_capacity.clone())
+                .with_playback(playback)
+                .with_httpfmp4_config(config.httpfmp4_config)
+                .with_protocols_watch(endpoints)
+                .with_observability(obs_hub);
+            if let Some(handle) = hashes {
+                server = server
+                    .with_moq_cert_hashes_getter(Arc::new(move || handle.current_sha256_hashes()));
+            }
+            if let Some(udp_sock) = http3_socket {
+                let h3 = http_server::h3::PreparedHttp3Server::from_resolver(
+                    udp_sock,
+                    h3_resolver,
+                    server.context().clone(),
+                )
+                .map_err(|error| AppError::service("HTTP3", "prepare", error))?
+                .with_capacity(shared_capacity);
+                startup.spawn(
+                    &mut app.protocols,
+                    "HTTP3",
+                    h3.run_until(app.stop_protocols.clone()),
+                );
+            }
+            startup.spawn(
+                &mut app.protocols,
+                "HTTPS",
+                server.run_until(app.stop_protocols.clone()),
+            );
+        }
         startup.release(&mut app, info).await?;
         let endpoints = {
             let info = app.discovery.borrow();
             [
                 ("HTTP", http.enabled.then_some(http.port)),
+                ("HTTPS", https.enabled.then_some(https.port)),
+                ("HTTP/3", http3.enabled.then_some(http3.port)),
                 ("RTMP", rtmp.enabled.then_some(rtmp.port)),
+                ("RTMPS", rtmps.enabled.then_some(rtmps.port)),
                 ("RTSP", rtsp.enabled.then_some(rtsp.port)),
+                ("RTSPS", rtsps.enabled.then_some(rtsps.port)),
                 (
                     "WebRTC UDP",
                     info.webrtc_udp.enabled.then_some(info.webrtc_udp.port),
@@ -513,6 +730,9 @@ impl Application {
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         let protocol_deadline = deadline - SHUTDOWN_TIMEOUT / 5;
         self.stop_protocols.cancel();
+        if let Some(packager) = &self.cmaf_packager {
+            packager.shutdown();
+        }
         drain(
             &mut self.protocols,
             protocol_deadline,
@@ -520,6 +740,12 @@ impl Application {
             &mut result,
         )
         .await;
+        for abort in self.cert_rotations.drain(..) {
+            abort.abort();
+        }
+        if let Some(packager) = self.cmaf_packager.take() {
+            packager.shutdown_and_wait().await;
+        }
         self.stop_center.cancel();
         drain(&mut self.center, deadline, "center", &mut result).await;
 
@@ -783,6 +1009,8 @@ mod tests {
             stop_protocols: CancellationToken::new(),
             stop_center: CancellationToken::new(),
             discovery,
+            cmaf_packager: None,
+            cert_rotations: Vec::new(),
         };
         (app, read, info)
     }

@@ -233,6 +233,9 @@ jobs:
           # those crates transitively today; still forbid all higher-level dependencies.
           check_deps rist-proto 'stream-center|media-core|server-utils|client-utils|analyzer-[a-z-]+'
           cargo test --target-dir "$MIN_TARGET" -p rist-proto
+          check_deps client-utils 'dimpl|p256|rcgen' --no-default-features
+          cargo check --target-dir "$MIN_TARGET" -p client-utils --no-default-features
+          cargo check --target-dir "$MIN_TARGET" -p server-utils --no-default-features
           for package in rtp-session webrtc-proto httpflv-client httpfmp4-client mpegts-client cmaf-client hls-client dash-client webrtc-client srt-client rist-client; do
             cargo check -p "$package"
           done

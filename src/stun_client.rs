@@ -1,6 +1,7 @@
 use std::{
     io::{self, Write},
     net::IpAddr,
+    path::PathBuf,
     process::ExitCode,
 };
 use stun_client::{
@@ -77,6 +78,30 @@ async fn run() -> AppResult<()> {
                 .default_value("0"),
         )
         .arg(
+            clap::Arg::new("tls")
+                .help("use STUNS (TLS over TCP / DTLS over UDP); enabled automatically for stuns: URIs")
+                .long("tls")
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            clap::Arg::new("ca-cert")
+                .help("custom PEM CA certificate file for STUNS verification")
+                .long("ca-cert")
+                .value_parser(clap::value_parser!(PathBuf)),
+        )
+        .arg(
+            clap::Arg::new("insecure")
+                .help("skip STUNS certificate chain verification (local development only)")
+                .long("insecure")
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            clap::Arg::new("server-name")
+                .help("override TLS/DTLS server name verification for STUNS")
+                .long("server-name")
+                .value_parser(clap::builder::NonEmptyStringValueParser::new()),
+        )
+        .arg(
             clap::Arg::new("loglevel")
                 .help("log level: trace/debug/info/warn/error/none")
                 .value_parser(["trace", "debug", "info", "warn", "error", "none"])
@@ -90,6 +115,10 @@ async fn run() -> AppResult<()> {
         server: matches.get_one::<String>("server").unwrap().to_owned(),
         local_addr: matches.get_one::<IpAddr>("localaddr").unwrap().to_owned(),
         local_port: matches.get_one::<u16>("localport").unwrap().to_owned(),
+        tls: matches.get_flag("tls"),
+        ca_cert: matches.get_one::<PathBuf>("ca-cert").cloned(),
+        insecure: matches.get_flag("insecure"),
+        server_name: matches.get_one::<String>("server-name").cloned(),
     };
 
     let loglevel = if let Some(level) = matches.get_one::<String>("loglevel") {

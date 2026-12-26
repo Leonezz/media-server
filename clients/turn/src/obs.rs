@@ -198,7 +198,9 @@ impl TurnClientObs {
                 list.sort_by_key(|b| b.channel_number);
                 g.bound_channels.set(list);
             }
-            TurnClientEvent::Failed { error } => {
+            TurnClientEvent::Failed { error }
+            | TurnClientEvent::ConnectFailed { error, .. }
+            | TurnClientEvent::PermissionFailed { error, .. } => {
                 if let Some(ref id) = self.obs_id {
                     observability::obs_event!(
                         g.events(),

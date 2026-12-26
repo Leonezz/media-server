@@ -1168,7 +1168,10 @@ fn relay_write_opt_in_is_local_only_and_manual_templates_cannot_target_listeners
                 r#"[{"id":"source","activation":"manual","direction":"pull","app":"live","stream":"cam","url":"http://127.0.0.1:8181/live/secret"}]"#,
             ),
         ],
-    ).unwrap().validate().unwrap_err();
+    )
+    .unwrap()
+    .validate()
+    .unwrap_err();
     assert!(error.public_message().contains("relay.jobs"));
     assert!(!error.public_message().contains("secret"));
 }
@@ -1305,4 +1308,167 @@ idle_timeout_ms = 6000
         ],
     ));
     assert!(bad_enc.public_message().contains("srt_server"));
+}
+
+#[test]
+fn tls_endpoints_reject_partial_pairs_and_non_loopback_local_dev_without_leaking_paths() {
+    for (service, cert_flag, key_flag, cert_env, key_env) in [
+        (
+            "rtmps_server",
+            "--rtmps-cert-path",
+            "--rtmps-key-path",
+            "YAM_RTMPS_CERT_PATH",
+            "YAM_RTMPS_KEY_PATH",
+        ),
+        (
+            "rtsps_server",
+            "--rtsps-cert-path",
+            "--rtsps-key-path",
+            "YAM_RTSPS_CERT_PATH",
+            "YAM_RTSPS_KEY_PATH",
+        ),
+        (
+            "https_server",
+            "--https-cert-path",
+            "--https-key-path",
+            "YAM_HTTPS_CERT_PATH",
+            "YAM_HTTPS_KEY_PATH",
+        ),
+    ] {
+        for (args, env) in [
+            (vec![cert_flag, "PRIVATE_CERT_PATH"], vec![]),
+            (vec![key_flag, "PRIVATE_KEY_PATH"], vec![]),
+            (vec![], vec![(cert_env, "PRIVATE_CERT_PATH")]),
+            (vec![], vec![(key_env, "PRIVATE_KEY_PATH")]),
+        ] {
+            let err = rejected(load(&args, &env));
+            assert!(err.to_string().contains(service), "{err}");
+            assert!(
+                yams_diagnostics::find_source::<server_utils::tls::InvalidCertificatePair>(&err)
+                    .is_some()
+            );
+            assert_eq!(err.reason().code(), "tls.certificate_pair");
+            assert!(!format!("{err} {err:?} {}", err.public_message()).contains("PRIVATE_"));
+        }
+    }
+
+    for (protocol, enable_env, addr_env) in [
+        ("rtmps", "YAM_RTMPS_ENABLE", "YAM_RTMPS_ADDRESS"),
+        ("rtsps", "YAM_RTSPS_ENABLE", "YAM_RTSPS_ADDRESS"),
+        ("https", "YAM_HTTPS_ENABLE", "YAM_HTTPS_ADDRESS"),
+    ] {
+        let cfg = load(
+            &[],
+            &[
+                ("YAM_ACCESS_MODE", "local-development"),
+                ("YAM_HTTP_ENABLE", "false"),
+                ("YAM_RTMP_ENABLE", "false"),
+                ("YAM_RTSP_ENABLE", "false"),
+                (enable_env, "true"),
+                (addr_env, "0.0.0.0"),
+            ],
+        )
+        .unwrap();
+        let err = cfg.admission().unwrap_err();
+        let msg = err.public_message();
+        assert!(msg.contains(&format!("protocol={protocol}")), "{msg}");
+    }
+
+    let cfg = load(
+        &["--https-enable", "true", "--https-http3-enable", "true"],
+        &[
+            ("YAM_ACCESS_MODE", "local-development"),
+            ("YAM_HTTP_ENABLE", "false"),
+            ("YAM_RTMP_ENABLE", "false"),
+            ("YAM_RTSP_ENABLE", "false"),
+            ("YAM_WEBRTC_ENABLE", "true"),
+            ("YAM_HTTPS_ADDRESS", "127.0.0.1"),
+            ("YAM_WEBRTC_ADDRESS", "127.0.0.1"),
+        ],
+    )
+    .unwrap();
+    cfg.admission().unwrap();
+}
+
+#[tokio::test]
+async fn webrtc_ice_ca_cert_preflight_rejects_conflicts_missing_empty_and_malformed_pem() {
+    let dir = std::env::temp_dir().join(format!("yams-ice-ca-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let empty_path = dir.join("empty.pem");
+    let bad_path = dir.join("PRIVATE_CA_PATH.pem");
+    let missing_path = dir.join("PRIVATE_MISSING.pem");
+    std::fs::write(&empty_path, b"").unwrap();
+    std::fs::write(
+        &bad_path,
+        b"-----BEGIN CERTIFICATE-----\nPRIVATE_CA_SECRET\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+
+    let conflict = rejected(load(
+        &[
+            "--webrtc-ice-insecure",
+            "true",
+            "--webrtc-ice-ca-cert",
+            bad_path.to_str().unwrap(),
+        ],
+        &[],
+    ));
+    assert!(conflict.to_string().contains("webrtc_server.ice_ca_cert"));
+    assert!(!format!("{conflict:?} {}", conflict.public_message()).contains("PRIVATE_"));
+
+    for path in [&missing_path, &empty_path, &bad_path] {
+        // Synchronous TryFrom<RawAppConfig> performs no filesystem I/O.
+        let cfg = load(&["--webrtc-ice-ca-cert", path.to_str().unwrap()], &[]).unwrap();
+        let err = cfg.prepare_webrtc_ice_tls().await.unwrap_err();
+        assert!(err.to_string().contains("webrtc_server.ice_ca_cert"));
+        assert!(!format!("{err} {err:?} {}", err.public_message()).contains("PRIVATE_"));
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[allow(deprecated)]
+#[tokio::test]
+async fn mismatched_tls_key_pair_fails_preflight_without_leaking_key_material() {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cert_a = server_utils::tls::ValidatedCertBundle::generate_ephemeral(
+        &provider,
+        "Test A",
+        &["localhost".to_owned()],
+        1,
+    )
+    .unwrap();
+    let key_b = server_utils::tls::ValidatedCertBundle::generate_ephemeral(
+        &provider,
+        "Test B",
+        &["localhost".to_owned()],
+        1,
+    )
+    .unwrap();
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let cert_pem = format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        b64.encode(&cert_a.dtls_certificate().certificate)
+    );
+    let key_pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        b64.encode(&key_b.dtls_certificate().private_key)
+    );
+    let err = server_utils::tls::ValidatedCertBundle::from_pem_slices(
+        cert_pem.as_bytes(),
+        key_pem.as_bytes(),
+        &provider,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        server_utils::tls::ServerTlsError::KeyMismatch(_)
+    ));
+    let report = yams_diagnostics::DiagnosticReport::capture(&err);
+    assert_eq!(report.code(), "tls.key_mismatch");
+    let rendered = format!("{err} {err:?} {report}");
+    assert!(!rendered.contains("BEGIN PRIVATE KEY"));
+    assert!(!rendered.contains(&b64.encode(&key_b.dtls_certificate().private_key)));
 }

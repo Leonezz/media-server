@@ -4,7 +4,8 @@ use std::{
 };
 
 use super::{
-    DialogRole, RtspClientEngine, RtspClientEvent, RtspClientPhase, RtspTransportPreference,
+    DialogRole, RtspClientEngine, RtspClientEvent, RtspClientPhase, RtspSrtpPolicy,
+    RtspTransportPreference,
 };
 use crate::{
     errors::{RtspClientError, RtspClientResult},
@@ -23,6 +24,54 @@ use rtsp_formats::{
 use url::Url;
 
 const MIN_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+
+pub(super) fn redact_sdes_crypto_sdp(sdp: &str) -> std::borrow::Cow<'_, str> {
+    if !sdp
+        .as_bytes()
+        .windows(9)
+        .any(|w| w.eq_ignore_ascii_case(b"a=crypto:"))
+    {
+        return std::borrow::Cow::Borrowed(sdp);
+    }
+    let mut out = String::with_capacity(sdp.len());
+    for segment in sdp.split_inclusive('\n') {
+        let trimmed = segment.trim_start();
+        if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("a=crypto:") {
+            let mut rest = segment;
+            while let Some(pos) = rest
+                .as_bytes()
+                .windows(7)
+                .position(|w| w.eq_ignore_ascii_case(b"inline:"))
+            {
+                let prefix_end = pos + 7;
+                out.push_str(&rest[..prefix_end]);
+                out.push_str("<redacted>");
+                let after = &rest[prefix_end..];
+                let skip = after
+                    .find(|c: char| c.is_ascii_whitespace() || c == ';' || c == '|')
+                    .unwrap_or(after.len());
+                rest = &after[skip..];
+            }
+            out.push_str(rest);
+        } else {
+            out.push_str(segment);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+pub(super) fn redact_sdes_crypto_bytes(raw: tokio_util::bytes::Bytes) -> tokio_util::bytes::Bytes {
+    if !raw.windows(9).any(|w| w.eq_ignore_ascii_case(b"a=crypto:")) {
+        return raw;
+    }
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return raw;
+    };
+    match redact_sdes_crypto_sdp(text) {
+        std::borrow::Cow::Borrowed(_) => raw,
+        std::borrow::Cow::Owned(redacted) => tokio_util::bytes::Bytes::from(redacted),
+    }
+}
 
 impl RtspClientEngine {
     pub(super) fn start_dialog<T: WireTap>(
@@ -64,12 +113,13 @@ impl RtspClientEngine {
                     .sdp_text
                     .clone();
                 if T::ENABLED {
+                    let redacted = redact_sdes_crypto_sdp(&sdp_text);
                     tap.on_event(
                         now,
                         TapEvent::Signaling(TapSignalingEvent::Sdp {
                             kind: "announce",
                             direction: TapDir::Tx,
-                            sdp_text: Arc::from(sdp_text.as_str()),
+                            sdp_text: Arc::from(redacted.as_ref()),
                         }),
                     );
                 }
@@ -112,21 +162,44 @@ impl RtspClientEngine {
             return Ok(());
         }
 
-        let setup_url = self.presentation.as_ref().unwrap().tracks[track_index]
-            .setup_url
-            .clone();
+        let track = &self.presentation.as_ref().unwrap().tracks[track_index];
+        let setup_url = track.setup_url.clone();
+        let use_srtp = match self.config.srtp {
+            RtspSrtpPolicy::Disabled => false,
+            RtspSrtpPolicy::PreferOnTls => self.target.is_tls && track.crypto.is_some(),
+            RtspSrtpPolicy::Required => {
+                if !self.target.is_tls || track.crypto.is_none() {
+                    return Err(RtspClientError::UnsupportedTransport {
+                        method: "SETUP",
+                        detail: "SRTP required but TLS or supported a=crypto: is missing"
+                            .to_owned(),
+                    });
+                }
+                true
+            }
+        };
+        self.staged_srtp_requests.insert(track_index, use_srtp);
+
         let mut transport = TransportHeader {
             cast: Some(TransportCast::Unicast),
             ..Default::default()
         };
         if self.use_udp {
             let (local_rtp, local_rtcp) = self.staged_udp_ports[&track_index];
-            transport.profile = Some(TransportProtocol::RtpAvpUdp);
+            transport.profile = Some(if use_srtp {
+                TransportProtocol::RtpSavpfUdp
+            } else {
+                TransportProtocol::RtpAvpUdp
+            });
             transport.client_port = Some((local_rtp.port(), local_rtcp.port()));
         } else {
             let rtp_ch = (track_index as u8).saturating_mul(2);
             let rtcp_ch = rtp_ch.saturating_add(1);
-            transport.profile = Some(TransportProtocol::RtpAvpTcp);
+            transport.profile = Some(if use_srtp {
+                TransportProtocol::RtpSavpfTcp
+            } else {
+                TransportProtocol::RtpAvpTcp
+            });
             transport.interleaved = Some((rtp_ch, rtcp_ch));
         }
         if self.role == DialogRole::Publish {
@@ -233,12 +306,13 @@ impl RtspClientEngine {
                     RtspClientError::Protocol("DESCRIBE 200 OK missing SDP body".to_owned())
                 })?;
                 if T::ENABLED {
+                    let redacted = redact_sdes_crypto_sdp(sdp_text);
                     tap.on_event(
                         now,
                         TapEvent::Signaling(TapSignalingEvent::Sdp {
                             kind: "describe",
                             direction: TapDir::Rx,
-                            sdp_text: Arc::from(sdp_text),
+                            sdp_text: Arc::from(redacted.as_ref()),
                         }),
                     );
                 }

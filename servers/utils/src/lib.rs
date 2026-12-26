@@ -1,6 +1,10 @@
 pub mod auth;
+#[cfg(feature = "tls-server")]
+pub mod dtls;
 pub mod params;
 #[cfg(feature = "playback")]
 pub mod playback;
 #[cfg(feature = "tcp-server")]
 pub mod tcp;
+#[cfg(feature = "tls-server")]
+pub mod tls;

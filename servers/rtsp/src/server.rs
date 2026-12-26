@@ -1,9 +1,11 @@
 use observability::ObservabilityHub;
-use server_utils::{auth::AdmissionService, playback::Playback, tcp::serve_tcp};
+use server_utils::{
+    auth::AdmissionService, playback::Playback, tcp::serve_tcp, tls::ServerTlsAcceptor,
+};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
-use yams_diagnostics::log_failure;
+use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
 use crate::{
     errors::{RtspServerError, RtspServerResult},
@@ -39,6 +41,7 @@ pub struct RtspServer {
     obs_hub: ObservabilityHub,
     auth: AdmissionService,
     playback: Playback,
+    tls: Option<ServerTlsAcceptor>,
 }
 
 impl RtspServer {
@@ -53,6 +56,7 @@ impl RtspServer {
             obs_hub: ObservabilityHub::noop(),
             auth,
             playback: Playback::default(),
+            tls: None,
         }
     }
 
@@ -66,19 +70,62 @@ impl RtspServer {
         self
     }
 
+    pub fn with_tls(mut self, tls: ServerTlsAcceptor) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
     pub async fn run_until(self, shutdown: CancellationToken) -> RtspServerResult<()> {
         let listener = self.listener;
         self.auth.check_listener(listener.local_addr()?.ip())?;
+        let tls = self.tls;
+        let tls_failures = std::sync::Arc::new(std::sync::Mutex::new(FailureCount::default()));
         serve_tcp(listener, shutdown, |tcp_stream, addr, shutdown| {
-            tracing::info!("got new rtsp connection, peer addr: {}", addr);
-
-            let session_obs = RtspSessionObs::register(&self.obs_hub, addr);
-
-            let session =
-                RtspSession::new(self.center.clone(), tcp_stream, addr, self.auth.clone())
-                    .with_playback(self.playback.clone())
-                    .with_observability(session_obs);
-            serve_session(session, shutdown)
+            tracing::debug!("got new rtsp connection, peer addr: {}", addr);
+            let center = self.center.clone();
+            let auth = self.auth.clone();
+            let playback = self.playback.clone();
+            let obs_hub = self.obs_hub.clone();
+            let tls = tls.clone();
+            let tls_failures = tls_failures.clone();
+            async move {
+                match tls {
+                    Some(acceptor) => match acceptor.accept(tcp_stream, &shutdown).await {
+                        Ok(tls_stream) => {
+                            let session_obs = RtspSessionObs::register(&obs_hub, addr);
+                            let session = RtspSession::new(center, tls_stream, addr, auth)
+                                .with_playback(playback)
+                                .with_tls_control()
+                                .with_observability(session_obs);
+                            serve_session(session, shutdown).await;
+                        }
+                        Err(server_utils::tls::ServerTlsError::Cancelled) => {}
+                        Err(error) => {
+                            let count = tls_failures
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record();
+                            if let Some(count) = count {
+                                log_failure!(
+                                    DEBUG,
+                                    "rtsps.handshake",
+                                    &error,
+                                    error.diagnostic_or("tls.handshake"),
+                                    "RTSPS handshake failed",
+                                    count = count
+                                );
+                            }
+                        }
+                    },
+                    None => {
+                        let session_obs = RtspSessionObs::register(&obs_hub, addr);
+                        let session = RtspSession::new(center, tcp_stream, addr, auth)
+                            .with_playback(playback)
+                            .with_observability(session_obs);
+                        serve_session(session, shutdown).await;
+                    }
+                }
+            }
         })
         .await?;
         Ok(())

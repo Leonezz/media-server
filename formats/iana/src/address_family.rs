@@ -23,6 +23,13 @@ impl AddressFamily {
     pub const fn inner(&self) -> u16 {
         self.0
     }
+
+    /// Construct an `AddressFamily` directly from a wire value without rejecting
+    /// unregistered numbers, so higher layers can return protocol-specific errors
+    /// (e.g., RFC 6156 `440 Address Family not Supported`).
+    pub const fn from_wire(value: u16) -> Self {
+        Self(value)
+    }
 }
 
 impl fmt::Display for AddressFamily {

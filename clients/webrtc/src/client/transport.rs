@@ -12,7 +12,7 @@ use webrtc_proto::{
     ice::{IceAgent, IceAgentConfig, IceRole},
     negotiate::build_client_local_candidates,
     transport::{
-        BoundUdpSockets, TransportId, WriteError, WriteQueue, bind_dual_stack_udp,
+        BoundUdpSockets, IceTunnelPool, TransportId, WriteError, WriteQueue, bind_dual_stack_udp,
         detect_default_candidate_ips, resolve_ice_servers,
     },
     types::{IceMode, IceServerConfig},
@@ -29,6 +29,7 @@ use crate::{
 pub(super) struct Transport {
     current: Option<Udp>,
     previous: Option<Udp>,
+    tunnels: IceTunnelPool,
     tcp: Tcp,
     outbound: WriteQueue,
     udp_bytes_received: u64,
@@ -42,10 +43,15 @@ impl Transport {
         Ok(Self {
             current,
             previous: None,
+            tunnels: IceTunnelPool::empty(),
             tcp: Tcp::new(config.write_timeout),
             outbound: WriteQueue::with_timed_tcp_writer(config.write_timeout),
             udp_bytes_received: 0,
         })
+    }
+
+    pub(super) fn set_tunnels(&mut self, tunnels: IceTunnelPool) {
+        self.tunnels = tunnels;
     }
 
     pub(super) fn bytes_received(&self) -> u64 {
@@ -98,6 +104,14 @@ impl Transport {
                 frame!("webrtc.udp.receive", previous = false).with_reason(e.diagnostic()))?,
             packet = Udp::receive(&mut self.previous) => packet.ctx(WebRtcClientError::Socket, |e|
                 frame!("webrtc.udp.receive", previous = true).with_reason(e.diagnostic()))?,
+            Some((tid, peer, data)) = self.tunnels.recv() => {
+                return engine.handle_packet(
+                    tokio::time::Instant::now().into_std(),
+                    tid,
+                    peer,
+                    &data,
+                );
+            }
             // A worker may have queued the final frames before EOF. Only
             // its ordered close notice or an actual failed write ends a path.
             result = self.tcp.receive(engine) => return result,
@@ -141,6 +155,9 @@ impl Transport {
             bytes,
         } = packet;
         match transport_id {
+            TransportId::IceTunnel(slot) => {
+                let _ = self.tunnels.send(slot, bytes);
+            }
             TransportId::UdpV4 | TransportId::UdpV6 | TransportId::TurnRelay(_) => {
                 if let Some(sock) = self
                     .current

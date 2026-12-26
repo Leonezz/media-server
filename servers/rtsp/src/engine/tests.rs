@@ -877,3 +877,192 @@ fn expired_udp_rtp_packet_is_correlated_without_double_counting_or_stopping_deli
         "{resp}"
     );
 }
+
+#[test]
+fn cleartext_rtsp_rejects_savp_and_crypto_attributes_and_describe_uses_single_suite() {
+    let mut engine = RtspServerEngine::new(ClockAnchor::now());
+    let savp_sdp: Sdp = VP8_ANNOUNCE_SDP
+        .replace("RTP/AVP", "RTP/SAVPF")
+        .parse()
+        .unwrap();
+    let err = engine
+        .set_presentation(
+            savp_sdp,
+            "rtsp://127.0.0.1:8554/live/s".parse().unwrap(),
+            RtspDirection::Record,
+        )
+        .unwrap_err();
+    assert_eq!(err.status(), RtspStatus::UnsupportedTransport);
+
+    let crypto_attr = sdp_formats::attributes::crypto::SdpCryptoAttribute::new(
+        1,
+        "AEAD_AES_128_GCM",
+        vec![7u8; 28],
+    );
+    let crypto_sdp: Sdp = format!("{VP8_ANNOUNCE_SDP}a=crypto:{crypto_attr}\r\n")
+        .parse()
+        .unwrap();
+    let err = engine
+        .set_presentation(
+            crypto_sdp,
+            "rtsp://127.0.0.1:8554/live/s".parse().unwrap(),
+            RtspDirection::Record,
+        )
+        .unwrap_err();
+    assert_eq!(err.status(), RtspStatus::UnsupportedTransport);
+
+    // DESCRIBE advertises exactly one deterministic crypto suite matching SETUP.
+    let sdp = rtsp_formats::sdp_extension::presentation_sdp("live/s".into())
+        .media_description(setup::attach_sdes_crypto_offers(
+            rtp_adapter::sdp::RtpMediaParameters::from_video_config(
+                &codec_common::video::VideoConfig::Vp8(
+                    codec_common::video::Vp8VideoConfig::default(),
+                ),
+            )
+            .unwrap()
+            .into_rtp_avp_media(),
+        ))
+        .build()
+        .unwrap();
+    let cryptos: Vec<_> = sdp.media_description[0]
+        .attributes
+        .iter()
+        .filter_map(|a| match a {
+            sdp_formats::attributes::SDPAttribute::Crypto(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cryptos.len(), 1);
+    assert_eq!(cryptos[0].suite, "AEAD_AES_128_GCM");
+}
+
+#[test]
+fn srtp_error_source_preserved_and_output_budget_checked_before_protect() {
+    let mut engine = RtspServerEngine::new(ClockAnchor::now());
+    engine.set_tls_control(true);
+    let crypto_attr = sdp_formats::attributes::crypto::SdpCryptoAttribute::new(
+        1,
+        "AEAD_AES_128_GCM",
+        vec![0x55; 28],
+    );
+    let sdp: Sdp = format!("{VP8_ANNOUNCE_SDP}a=crypto:{crypto_attr}\r\n")
+        .parse()
+        .unwrap();
+    engine
+        .set_presentation(
+            sdp,
+            "rtsps://127.0.0.1:322/live/bad".parse().unwrap(),
+            RtspDirection::Record,
+        )
+        .unwrap();
+    let req = RtspRequest::builder(
+        RtspMethod::Setup,
+        "rtsps://127.0.0.1:322/live/bad/streamid=0"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "1")
+    .unwrap()
+    .header(
+        RtspHeader::Transport,
+        "RTP/SAVPF/TCP;unicast;interleaved=0-1;mode=record",
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let mut plan = engine.prepare_setup(&req).unwrap();
+    // Corrupt staged key material to verify stage() preserves SrtpError as source.
+    plan.srtp = Some((rtp_session::srtp::SrtpProfile::AeadAes128Gcm, vec![1; 4]));
+    let err = plan
+        .stage(Instant::now(), 0x1122_3344, "sid".into(), None, 1.0)
+        .err()
+        .expect("invalid SRTP key length must fail");
+    assert!(matches!(err, crate::errors::RtspServerError::Srtp(_)));
+    assert!(yams_diagnostics::find_source::<rtp_session::srtp::SrtpError>(&err).is_some());
+}
+
+#[test]
+fn srtp_enqueue_checks_encrypted_budget_before_mutating_srtcp_index() {
+    let t0 = Instant::now();
+    let mut engine = RtspServerEngine::new(ClockAnchor::new(t0, UNIX_EPOCH));
+    engine.set_tls_control(true);
+    let key = [0x33u8; 28];
+    let crypto_attr = sdp_formats::attributes::crypto::SdpCryptoAttribute::new(
+        1,
+        "AEAD_AES_128_GCM",
+        key.to_vec(),
+    );
+    let sdp: Sdp = format!("{VP8_ANNOUNCE_SDP}a=crypto:{crypto_attr}\r\n")
+        .parse()
+        .unwrap();
+    engine
+        .set_presentation(
+            sdp,
+            "rtsps://127.0.0.1:322/live/budget".parse().unwrap(),
+            RtspDirection::Record,
+        )
+        .unwrap();
+    let req = RtspRequest::builder(
+        RtspMethod::Setup,
+        "rtsps://127.0.0.1:322/live/budget/streamid=0"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "1")
+    .unwrap()
+    .header(
+        RtspHeader::Transport,
+        "RTP/SAVPF/TCP;unicast;interleaved=0-1;mode=record",
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let plan = engine.prepare_setup(&req).unwrap();
+    let _ = plan
+        .stage(t0, 0x1122_3344, "sid".into(), None, 1.0)
+        .unwrap()
+        .commit();
+
+    // Fill out_buf so an RTP packet fails OutputLimit BEFORE SRTP encryption runs.
+    engine.out_buf.resize(8 * 1024 * 1024 - 128 * 1024 - 20, 0);
+    let pkt = RtpTrivialPacket::new(
+        RtpHeaderBuilder::new(96u8.try_into().unwrap())
+            .sequence_number(1)
+            .ssrc(0x1122_3344)
+            .build(),
+        Bytes::from_static(&[1, 2, 3, 4]),
+    );
+    let raw = pkt.encode_to_bytes().unwrap();
+    let err = engine
+        .enqueue_track_packet(0, t0, raw, egress::Completion::Retransmit(pkt))
+        .unwrap_err();
+    assert!(matches!(err, crate::errors::RtspServerError::OutputLimit));
+    // First encrypted packet must still succeed with roc=0, seq=1 (no prior state advance).
+    engine.out_buf.clear();
+    let srtp_pair = rtp_session::srtp::SrtpContextPair::from_sdes_master(
+        rtp_session::srtp::SrtpProfile::AeadAes128Gcm,
+        &key,
+    )
+    .unwrap();
+    let mut verifier = srtp_pair.inbound;
+    let pkt2 = RtpTrivialPacket::new(
+        RtpHeaderBuilder::new(96u8.try_into().unwrap())
+            .sequence_number(1)
+            .ssrc(0x1122_3344)
+            .build(),
+        Bytes::from_static(&[1, 2, 3, 4]),
+    );
+    let raw2 = pkt2.encode_to_bytes().unwrap();
+    engine
+        .enqueue_track_packet(0, t0, raw2.clone(), egress::Completion::Retransmit(pkt2))
+        .unwrap();
+    let mut wire = BytesMut::from(engine.out_buf());
+    let Some(RtspMessage::Interleaved(il)) =
+        RtspMessageFramed::default().decode(&mut wire).unwrap()
+    else {
+        panic!("expected interleaved SRTP packet");
+    };
+    assert_eq!(verifier.unprotect_rtp(il.payload()).unwrap(), raw2.as_ref());
+}

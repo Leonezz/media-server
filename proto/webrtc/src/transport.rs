@@ -14,8 +14,10 @@ use yams_diagnostics::{Diagnostic, log_failure};
 
 mod outbound;
 mod resolver;
+mod tunnel;
 pub use outbound::{WriteError, WriteQueue};
 pub use resolver::resolve_ice_servers;
+pub use tunnel::IceTunnelPool;
 
 /// Identifier distinguishing local transport endpoints inside `IceAgent` and WebRTC sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -24,6 +26,7 @@ pub enum TransportId {
     UdpV6,
     Tcp(u64),
     TurnRelay(usize),
+    IceTunnel(usize),
 }
 
 impl TransportId {
@@ -32,6 +35,7 @@ impl TransportId {
             Self::UdpV4 | Self::UdpV6 => "udp",
             Self::Tcp(_) => "tcp",
             Self::TurnRelay(_) => "turn-udp",
+            Self::IceTunnel(_) => "ice-tunnel",
         }
     }
 }

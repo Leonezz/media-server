@@ -149,6 +149,11 @@ async fn test_rtsps_tls13_push_and_pull_e2e() {
     let pub_tap = MemoryTap::new();
     let client_cfg = rtsp_client::client::RtspClientConfig {
         tls: client_tls,
+        // This test terminates TLS at a proxy in front of a cleartext RTSP backend.
+        engine: rtsp_client::engine::RtspClientEngineConfig {
+            srtp: rtsp_client::engine::RtspSrtpPolicy::Disabled,
+            ..Default::default()
+        },
         ..rtsp_client::client::RtspClientConfig::default()
     };
     env.controlled_playback(

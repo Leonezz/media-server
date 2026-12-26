@@ -7,7 +7,7 @@ use std::{
 use server_utils::{auth::AdmissionService, playback::Playback};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
     net::TcpStream,
 };
 
@@ -29,10 +29,11 @@ const READ_SCRATCH_LEN: usize = 16 * 1024;
 const OUT_BUF_HIGH_WATERMARK: usize = 512 * 1024;
 const EGRESS_BATCH_CAP: usize = 1;
 
-/// Async Tokio TCP I/O & `StreamCenter` driver around the pure Sans-I/O [`RtmpSessionEngine`].
-pub struct RtmpSession {
+/// Async Tokio TCP/TLS I/O & `StreamCenter` driver around the pure Sans-I/O [`RtmpSessionEngine`].
+pub struct RtmpSession<IO = TcpStream> {
     peer_addr: Option<SocketAddr>,
-    io: TcpStream,
+    reader: ReadHalf<IO>,
+    writer: WriteHalf<IO>,
     engine: RtmpSessionEngine,
     role: ActiveStreamRole,
     rejected_requests: FailureCount,
@@ -45,7 +46,7 @@ pub struct RtmpSession {
     grant: Option<server_utils::auth::Grant>,
 }
 
-impl RtmpSession {
+impl RtmpSession<TcpStream> {
     pub fn new(
         io: TcpStream,
         center: StreamCenterHandle,
@@ -56,9 +57,23 @@ impl RtmpSession {
         if let Err(error) = io.set_nodelay(true) {
             tracing::debug!(operation = "rtmp.nodelay", kind = ?error.kind(), "TCP_NODELAY unavailable");
         }
+        Self::with_stream(io, peer_addr, center, config, auth)
+    }
+}
+
+impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtmpSession<IO> {
+    pub fn with_stream(
+        io: IO,
+        peer_addr: Option<SocketAddr>,
+        center: StreamCenterHandle,
+        config: RtmpSessionConfig,
+        auth: AdmissionService,
+    ) -> Self {
+        let (reader, writer) = tokio::io::split(io);
         Self {
             peer_addr,
-            io,
+            reader,
+            writer,
             engine: RtmpSessionEngine::new(config, Instant::now()),
             role: ActiveStreamRole::Idle,
             rejected_requests: FailureCount::default(),
@@ -186,7 +201,8 @@ impl RtmpSession {
             }
 
             let action = {
-                let (mut rd, mut wr) = self.io.split();
+                let rd = &mut self.reader;
+                let wr = &mut self.writer;
                 let out_slice = self.engine.out_buf();
                 let role = &mut self.role;
 
@@ -302,7 +318,8 @@ impl RtmpSession {
         operation: impl Future<Output = T>,
     ) -> RtmpServerResult<T> {
         Self::drive_external(
-            &mut self.io,
+            &mut self.reader,
+            &mut self.writer,
             &mut self.engine,
             &mut self.obs,
             self.grant.as_ref().and_then(|g| g.expires_at),
@@ -313,7 +330,8 @@ impl RtmpSession {
     }
 
     async fn drive_external<T>(
-        io: &mut TcpStream,
+        read: &mut ReadHalf<IO>,
+        write: &mut WriteHalf<IO>,
         engine: &mut RtmpSessionEngine,
         obs: &mut RtmpSessionObs,
         expiry: Option<tokio::time::Instant>,
@@ -330,7 +348,6 @@ impl RtmpSession {
                 .into_iter()
                 .chain(expiry)
                 .fold(until, std::cmp::min);
-            let (mut read, mut write) = io.split();
             let available = (64 * 1024usize)
                 .saturating_sub(engine.buffered_input())
                 .min(buffer.len());
@@ -455,14 +472,14 @@ impl RtmpSession {
     }
     async fn flush_remaining(&mut self) -> io::Result<()> {
         while self.engine.has_pending_outbound() {
-            let n = self.io.write(self.engine.out_buf()).await?;
+            let n = self.writer.write(self.engine.out_buf()).await?;
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
             self.engine.on_outbound_written(Instant::now(), n);
             self.obs.sync_engine(&self.engine.stats());
         }
-        self.io.flush().await?;
+        self.writer.flush().await?;
         self.obs.sync_engine(&self.engine.stats());
         Ok(())
     }

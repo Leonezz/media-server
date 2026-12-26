@@ -592,7 +592,18 @@ impl HttpClientBackend for NativeHttp1Backend {
         connect_timeout: Duration,
         tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<Self::Connection<T>> {
-        let stream = crate::dial::Dialer::new(connect_timeout, endpoint.is_tls.then_some(tls_cfg))
+        let effective_tls;
+        let tls_opt = if endpoint.is_tls {
+            if tls_cfg.alpn_protocols.is_empty() {
+                effective_tls = tls_cfg.clone().with_alpn(vec![b"http/1.1".to_vec()]);
+                Some(&effective_tls)
+            } else {
+                Some(tls_cfg)
+            }
+        } else {
+            None
+        };
+        let stream = crate::dial::Dialer::new(connect_timeout, tls_opt)
             .connect(&endpoint.host, endpoint.port, &mut tap.clone())
             .await?
             .stream;

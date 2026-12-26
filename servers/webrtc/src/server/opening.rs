@@ -234,7 +234,8 @@ impl SessionFactory<'_> {
             cmd_rx,
             handle,
             session_obs,
-        )?;
+        )?
+        .with_ice_tls(self.server.config.ice_tls.clone());
         Ok(Box::new(ReadySession {
             session_id,
             grant,

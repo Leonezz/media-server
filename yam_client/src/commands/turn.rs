@@ -4,21 +4,33 @@ use std::{
 };
 
 use bytes::Bytes;
+use client_utils::{tap::NoopTap, tls::ClientTlsConfig};
+use iana_formats::protocol_numbers::{ProtocolNumberStatic, TCP};
+use ice_formats::{IceServerConfig, IceServerError, IceWireTransport};
 use serde::Serialize;
-use tokio::{net::UdpSocket, time::timeout};
-use turn_client::{engine::TurnClientConfig, errors::TurnClientError, session::TurnClientSession};
-use url::Url;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+    time::timeout,
+};
+use turn_client::{
+    engine::{TurnClientConfig, TurnControlTransport},
+    errors::TurnClientError,
+    session::TurnClientSession,
+};
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use crate::{
-    cli::{GlobalOpts, TurnArgs},
+    cli::{GlobalOpts, TurnArgs, TurnPeerTransport},
     errors::{ClientError, ClientResult, TurnConfigError},
 };
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TurnReport {
     pub server: String,
+    pub transport: &'static str,
+    pub peer_transport: &'static str,
     pub peer: String,
     pub mapped_addr: Option<String>,
     pub relayed_addr: String,
@@ -28,23 +40,78 @@ pub struct TurnReport {
     pub elapsed_ms: u64,
 }
 
-fn parse_turn_addr(raw: &str) -> ClientResult<SocketAddr> {
-    if !raw.contains("://") {
+fn control_transport_label(transport: TurnControlTransport) -> &'static str {
+    match transport {
+        TurnControlTransport::Udp => "udp",
+        TurnControlTransport::Tcp => "tcp",
+        TurnControlTransport::Tls => "tls",
+        TurnControlTransport::Dtls => "dtls",
+    }
+}
+
+fn parse_turn_target(
+    raw: &str,
+) -> ClientResult<(SocketAddr, TurnControlTransport, Option<String>)> {
+    if let Ok(addr) = raw.parse::<SocketAddr>() {
+        return Ok((addr, TurnControlTransport::Udp, None));
+    }
+    let lower = raw.trim().to_ascii_lowercase();
+    let has_scheme = raw.contains("://")
+        || lower.starts_with("turn:")
+        || lower.starts_with("turns:")
+        || lower.starts_with("stun:")
+        || lower.starts_with("stuns:");
+    if !has_scheme {
         return raw
             .parse::<SocketAddr>()
-            .ctx(ClientError::TurnAddress, |_| frame!("turn.parse_address"));
+            .ctx(ClientError::TurnAddress, |_| frame!("turn.parse_address"))
+            .map(|addr| (addr, TurnControlTransport::Udp, None));
     }
-    let url = Url::parse(raw).ctx(ClientError::TurnAddress, |_| frame!("turn.parse_url"))?;
-    if url.scheme() != "turn" {
+    let entry = IceServerConfig::parse_entry(raw).map_err(|err| match err {
+        IceServerError::Scheme => ClientError::from(TurnConfigError::Scheme),
+        IceServerError::Transport => ClientError::from(TurnConfigError::UnsupportedTransport),
+        IceServerError::Empty | IceServerError::Host => {
+            ClientError::from(TurnConfigError::MissingHost)
+        }
+        other => ClientError::TurnAddress(yams_diagnostics::ContextError::with_frame(
+            other,
+            frame!("turn.parse_url"),
+        )),
+    })?;
+    if !entry.is_turn() {
         return Err(TurnConfigError::Scheme.into());
     }
-    let host = url.host_str().ok_or(TurnConfigError::MissingHost)?;
-    let port = url.port().unwrap_or(3478);
-    format!("{host}:{port}")
+    let (host, port) = entry.host_port().map_err(|err| match err {
+        IceServerError::Scheme => ClientError::from(TurnConfigError::Scheme),
+        IceServerError::Empty | IceServerError::Host => {
+            ClientError::from(TurnConfigError::MissingHost)
+        }
+        other => ClientError::TurnAddress(yams_diagnostics::ContextError::with_frame(
+            other,
+            frame!("turn.parse_host"),
+        )),
+    })?;
+    let wire = entry
+        .wire_transport()
+        .map_err(|_| TurnConfigError::UnsupportedTransport)?;
+    let control = match wire {
+        IceWireTransport::Udp => TurnControlTransport::Udp,
+        IceWireTransport::Tcp => TurnControlTransport::Tcp,
+        IceWireTransport::Tls => TurnControlTransport::Tls,
+        IceWireTransport::Dtls => TurnControlTransport::Dtls,
+    };
+    let formatted = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let addr = formatted
         .parse::<SocketAddr>()
         .ctx(ClientError::TurnAddress, |_| {
             frame!("turn.parse_host", port)
-        })
+        })?;
+    let server_name = entry.is_tls().then(|| host.to_owned());
+    Ok((addr, control, server_name))
 }
 
 #[test]
@@ -52,9 +119,39 @@ fn malformed_addresses_never_echo_userinfo_or_queries() {
     for input in [
         "turn://user:PRIVATE_PASS@example.test:3478?token=PRIVATE_QUERY",
         "PRIVATE_ADDR",
+        "turns://user:PRIVATE_PASS@127.0.0.1:5349?transport=PRIVATE_PROTO",
     ] {
-        let err = parse_turn_addr(input).unwrap_err();
+        let err = parse_turn_target(input).unwrap_err();
         assert!(!format!("{err} {err:?}").contains("PRIVATE_"));
+    }
+}
+
+async fn tcp_echo(listener: Option<TcpListener>) -> ClientResult<()> {
+    let Some(listener) = listener else {
+        return std::future::pending().await;
+    };
+    loop {
+        let (mut stream, _) = listener.accept().await.ctx(ClientError::TurnEcho, |e| {
+            frame!("turn.tcp_echo_accept").with_reason(e.diagnostic())
+        })?;
+        let mut buf = vec![0u8; u16::MAX as usize];
+        loop {
+            let n = stream
+                .read(&mut buf)
+                .await
+                .ctx(ClientError::TurnEcho, |e| {
+                    frame!("turn.tcp_echo_receive").with_reason(e.diagnostic())
+                })?;
+            if n == 0 {
+                break;
+            }
+            stream
+                .write_all(&buf[..n])
+                .await
+                .ctx(ClientError::TurnEcho, |e| {
+                    frame!("turn.tcp_echo_send", bytes = n).with_reason(e.diagnostic())
+                })?;
+        }
     }
 }
 
@@ -131,8 +228,12 @@ async fn probe_packet(
 }
 
 pub async fn execute(args: TurnArgs) -> ClientResult<TurnReport> {
+    execute_with_tls(args, ClientTlsConfig::default()).await
+}
+
+pub async fn execute_with_tls(args: TurnArgs, tls: ClientTlsConfig) -> ClientResult<TurnReport> {
     let started = Instant::now();
-    let server_addr = parse_turn_addr(&args.server)?;
+    let (server_addr, control_transport, server_name) = parse_turn_target(&args.server)?;
     if args.count == 0 {
         return Err(TurnConfigError::EmptyProbe.into());
     }
@@ -145,6 +246,158 @@ pub async fn execute(args: TurnArgs) -> ClientResult<TurnReport> {
     if media_core::delivery::validate_duration(args.timeout).is_err() {
         return Err(TurnConfigError::TimeoutTooLarge.into());
     }
+    if args.peer_transport == TurnPeerTransport::Tcp
+        && !matches!(
+            control_transport,
+            TurnControlTransport::Tcp | TurnControlTransport::Tls
+        )
+    {
+        return Err(TurnConfigError::TcpPeerRequiresTcpControl.into());
+    }
+
+    let timeout_ms = u64::try_from(args.timeout.as_millis()).unwrap_or(u64::MAX);
+    let mut cfg = TurnClientConfig::new(server_addr, args.username, args.password);
+    cfg.control_transport = control_transport;
+    cfg.reliable_transport = matches!(
+        control_transport,
+        TurnControlTransport::Tcp | TurnControlTransport::Tls
+    );
+    cfg.server_name = server_name;
+    cfg.tls = tls;
+
+    if args.peer_transport == TurnPeerTransport::Tcp {
+        cfg.requested_transport = TCP::PROTOCOL;
+        let (echo_peer, listener) = if let Some(peer) = args.peer {
+            (peer, None)
+        } else {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .ctx(ClientError::TurnEcho, |e| {
+                    frame!("turn.tcp_echo_bind").with_reason(e.diagnostic())
+                })?;
+            let addr = listener.local_addr().at(ClientError::TurnEcho)?;
+            (addr, Some(listener))
+        };
+        let (handle, _attempts_rx, session) = timeout(
+            args.timeout,
+            TurnClientSession::allocate_tcp_with_tap(args.bind, cfg, NoopTap),
+        )
+        .await
+        .ctx(ClientError::TurnDeadline, |_| {
+            frame!("turn.allocate", timeout_ms)
+        })?
+        .ctx(ClientError::Turn, |e| {
+            frame!(
+                "turn.allocate",
+                ipv6 = server_addr.is_ipv6(),
+                transport = control_transport_label(control_transport)
+            )
+            .with_reason(e.diagnostic())
+        })?;
+        let mut received = 0usize;
+        let mut total_rtt_ms = 0.0;
+        let probe = async {
+            timeout(args.timeout, handle.create_permission(echo_peer.ip()))
+                .await
+                .ctx(ClientError::TurnDeadline, |_| {
+                    frame!("turn.create_permission", timeout_ms)
+                })?
+                .ctx(ClientError::Turn, |e| {
+                    frame!("turn.create_permission").with_reason(e.diagnostic())
+                })?;
+            let mut stream = timeout(args.timeout, handle.connect_peer(echo_peer))
+                .await
+                .ctx(ClientError::TurnDeadline, |_| {
+                    frame!("turn.connect_peer", timeout_ms)
+                })?
+                .ctx(ClientError::Turn, |e| {
+                    frame!("turn.connect_peer").with_reason(e.diagnostic())
+                })?;
+            let mut reply = vec![0u8; args.payload_bytes];
+            for seq in 0..args.count {
+                let mut packet = vec![0xA5u8; args.payload_bytes];
+                packet[..8].copy_from_slice(&(seq as u64).to_be_bytes());
+                let start = Instant::now();
+                timeout(args.timeout, async {
+                    stream
+                        .write_all(&packet)
+                        .await
+                        .ctx(ClientError::TurnEcho, |e| {
+                            frame!("turn.tcp_send", seq, bytes = packet.len())
+                                .with_reason(e.diagnostic())
+                        })?;
+                    stream.flush().await.ctx(ClientError::TurnEcho, |e| {
+                        frame!("turn.tcp_flush", seq).with_reason(e.diagnostic())
+                    })?;
+                    stream
+                        .read_exact(&mut reply)
+                        .await
+                        .ctx(ClientError::TurnEcho, |e| {
+                            frame!("turn.tcp_receive", seq, bytes = reply.len())
+                                .with_reason(e.diagnostic())
+                        })?;
+                    Ok::<(), ClientError>(())
+                })
+                .await
+                .ctx(ClientError::TurnDeadline, |_| {
+                    frame!("turn.tcp_echo", seq, timeout_ms)
+                })??;
+                if reply == packet {
+                    received += 1;
+                    total_rtt_ms += start.elapsed().as_secs_f64() * 1_000.0;
+                }
+            }
+            let _ = stream.shutdown().await;
+            if received < args.count {
+                return Err(ClientError::TurnLoss {
+                    queued: args.count,
+                    received,
+                });
+            }
+            Ok(())
+        };
+        let driver = session.run();
+        tokio::pin!(driver);
+        let outcome = tokio::select! {
+            biased;
+            result = &mut driver => {
+                let error = result.err().unwrap_or(TurnClientError::Closed);
+                return Err(error).ctx(ClientError::Turn, |e| frame!("turn.session").with_reason(e.diagnostic()));
+            }
+            result = tcp_echo(listener) => result,
+            result = probe => result,
+        };
+        let release = timeout(args.timeout, async {
+            tokio::try_join!(biased; &mut driver, handle.deallocate()).map(|_| ())
+        })
+        .await
+        .ctx(ClientError::TurnDeadline, |_| {
+            frame!("turn.release", timeout_ms).with_reason(reason!("turn.deadline"))
+        })
+        .and_then(|result| {
+            result.ctx(ClientError::Turn, |e| {
+                frame!("turn.release").with_reason(e.diagnostic())
+            })
+        });
+        finish_probe(outcome, release)?;
+        return Ok(TurnReport {
+            server: server_addr.to_string(),
+            transport: control_transport_label(control_transport),
+            peer_transport: "tcp",
+            peer: echo_peer.to_string(),
+            mapped_addr: handle.mapped_addr().map(|a| a.to_string()),
+            relayed_addr: handle.relayed_addr().to_string(),
+            packets_sent: args.count,
+            packets_received: received,
+            rtt_avg_ms: if received == 0 {
+                None
+            } else {
+                Some(total_rtt_ms / received as f64)
+            },
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
     let (echo_peer, socket) = if let Some(peer) = args.peer {
         (peer, None)
     } else {
@@ -157,8 +410,6 @@ pub async fn execute(args: TurnArgs) -> ClientResult<TurnReport> {
         (addr, Some(socket))
     };
 
-    let timeout_ms = u64::try_from(args.timeout.as_millis()).unwrap_or(u64::MAX);
-    let cfg = TurnClientConfig::new(server_addr, args.username, args.password);
     let (handle, mut inbound_rx, session) =
         timeout(args.timeout, TurnClientSession::allocate(args.bind, cfg))
             .await
@@ -166,7 +417,12 @@ pub async fn execute(args: TurnArgs) -> ClientResult<TurnReport> {
                 frame!("turn.allocate", timeout_ms)
             })?
             .ctx(ClientError::Turn, |e| {
-                frame!("turn.allocate", ipv6 = server_addr.is_ipv6()).with_reason(e.diagnostic())
+                frame!(
+                    "turn.allocate",
+                    ipv6 = server_addr.is_ipv6(),
+                    transport = control_transport_label(control_transport)
+                )
+                .with_reason(e.diagnostic())
             })?;
 
     let mut received = 0usize;
@@ -228,6 +484,8 @@ pub async fn execute(args: TurnArgs) -> ClientResult<TurnReport> {
 
     Ok(TurnReport {
         server: server_addr.to_string(),
+        transport: control_transport_label(control_transport),
+        peer_transport: "udp",
         peer: echo_peer.to_string(),
         mapped_addr: handle.mapped_addr().map(|a| a.to_string()),
         relayed_addr: handle.relayed_addr().to_string(),
@@ -245,12 +503,15 @@ pub async fn execute(args: TurnArgs) -> ClientResult<TurnReport> {
 pub async fn run(global: GlobalOpts, args: TurnArgs) -> ClientResult<()> {
     super::reject_tap_out(&global, "turn")?;
     let format = global.format;
-    let report = execute(args).await?;
+    let tls = crate::target::build_tls_config(&global)?;
+    let report = execute_with_tls(args, tls).await?;
     super::emit_report("turn", false, format, &report, |out| {
         writeln!(
             out,
-            "turn ok: server={} mapped={:?} relayed={} peer={} echo={}/{} avg_rtt_ms={:?} elapsed_ms={}",
+            "turn ok: server={} transport={} peer_transport={} mapped={:?} relayed={} peer={} echo={}/{} avg_rtt_ms={:?} elapsed_ms={}",
             report.server,
+            report.transport,
+            report.peer_transport,
             report.mapped_addr,
             report.relayed_addr,
             report.peer,
@@ -315,6 +576,7 @@ mod tests {
             server: "turn://127.0.0.1:3478".into(),
             username: "PRIVATE_USER".into(),
             password: "PRIVATE_PASS".into(),
+            peer_transport: TurnPeerTransport::Udp,
             bind: occupied.local_addr().unwrap(),
             peer: None,
             count: 1,
@@ -322,8 +584,28 @@ mod tests {
             timeout: Duration::from_secs(1),
         };
         assert_eq!(
-            parse_turn_addr("turn://[::1]").unwrap(),
-            "[::1]:3478".parse().unwrap()
+            parse_turn_target("turn://[::1]").unwrap(),
+            (
+                "[::1]:3478".parse().unwrap(),
+                TurnControlTransport::Udp,
+                None
+            )
+        );
+        assert_eq!(
+            parse_turn_target("turns:127.0.0.1?transport=tcp").unwrap(),
+            (
+                "127.0.0.1:5349".parse().unwrap(),
+                TurnControlTransport::Tls,
+                Some("127.0.0.1".into())
+            )
+        );
+        assert_eq!(
+            parse_turn_target("turns:127.0.0.1:5349?transport=udp").unwrap(),
+            (
+                "127.0.0.1:5349".parse().unwrap(),
+                TurnControlTransport::Dtls,
+                Some("127.0.0.1".into())
+            )
         );
         for (args, code) in [
             (
@@ -332,6 +614,29 @@ mod tests {
                     ..valid.clone()
                 },
                 "turn.scheme",
+            ),
+            (
+                TurnArgs {
+                    server: "turns://127.0.0.1:5349?transport=sctp".into(),
+                    ..valid.clone()
+                },
+                "turn.transport",
+            ),
+            (
+                TurnArgs {
+                    server: "turn://127.0.0.1:3478".into(),
+                    peer_transport: TurnPeerTransport::Tcp,
+                    ..valid.clone()
+                },
+                "turn.tcp_peer_requires_tcp_control",
+            ),
+            (
+                TurnArgs {
+                    server: "turns://127.0.0.1:5349?transport=udp".into(),
+                    peer_transport: TurnPeerTransport::Tcp,
+                    ..valid.clone()
+                },
+                "turn.tcp_peer_requires_tcp_control",
             ),
             (
                 TurnArgs {
@@ -396,6 +701,7 @@ mod tests {
             server: "turn://PRIVATE_USER:PRIVATE_PASS@127.0.0.1:3478".into(),
             username: "PRIVATE_USER".into(),
             password: "PRIVATE_PASS".into(),
+            peer_transport: TurnPeerTransport::Udp,
             bind: occupied.local_addr().unwrap(),
             peer: None,
             count: 1,

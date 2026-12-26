@@ -93,8 +93,16 @@ pub struct MonitoringEndpointsInfo {
 pub struct ServerProtocolsInfo {
     pub version: String,
     pub http: ProtocolEndpointInfo,
+    #[serde(default)]
+    pub https: ProtocolEndpointInfo,
+    #[serde(default)]
+    pub http3: ProtocolEndpointInfo,
     pub rtmp: ProtocolEndpointInfo,
+    #[serde(default)]
+    pub rtmps: ProtocolEndpointInfo,
     pub rtsp: ProtocolEndpointInfo,
+    #[serde(default)]
+    pub rtsps: ProtocolEndpointInfo,
     pub webrtc_udp: ProtocolEndpointInfo,
     #[serde(default)]
     pub moq: MoqEndpointInfo,
@@ -114,8 +122,12 @@ impl ServerProtocolsInfo {
                 enabled: true,
                 port: http_port,
             },
+            https: ProtocolEndpointInfo::default(),
+            http3: ProtocolEndpointInfo::default(),
             rtmp: ProtocolEndpointInfo::default(),
+            rtmps: ProtocolEndpointInfo::default(),
             rtsp: ProtocolEndpointInfo::default(),
+            rtsps: ProtocolEndpointInfo::default(),
             webrtc_udp: ProtocolEndpointInfo::default(),
             moq: MoqEndpointInfo::default(),
             srt: ProtocolEndpointInfo::default(),

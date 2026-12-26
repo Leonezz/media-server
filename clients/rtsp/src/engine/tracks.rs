@@ -14,7 +14,11 @@ use rtp_formats::{
     packet::RtpTrivialPacket,
     rtcp::{RtcpPacket, feedback::RtcpFeedbackPacket},
 };
-use rtp_session::{mux::RtpFeedbackEvent, track_engine::RtpTrackEngine};
+use rtp_session::{
+    mux::RtpFeedbackEvent,
+    srtp::{SrtpContextPair, SrtpProfile},
+    track_engine::RtpTrackEngine,
+};
 use rtsp_formats::{
     RtspMessage, header::transport::TransportHeader, interleaved::RtspInterleavedPacket,
     response::RtspResponse,
@@ -27,7 +31,7 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use super::{
     DialogRole, RtspClientEngine, RtspClientEvent, RtspClientPhase, RtspNegotiatedTransport,
-    RtspUdpOutbound,
+    RtspSrtpPolicy, RtspUdpOutbound,
 };
 use crate::{
     errors::{RtspClientError, RtspClientResult},
@@ -129,7 +133,9 @@ pub(super) struct PendingSample {
 pub(super) struct ClientTrackState {
     descriptor: RtspTrackDescriptor,
     transport: RtspNegotiatedTransport,
-    rtp_engine: RtpTrackEngine,
+    pub(super) rtp_engine: RtpTrackEngine,
+    srtp: Option<SrtpContextPair>,
+    pub(super) srtp_profile: Option<SrtpProfile>,
     drops: rtp_session::errors::PacketDrops,
     pipeline: ClientTrackPipeline,
     remote_ssrc: Option<u32>,
@@ -504,7 +510,57 @@ impl RtspClientEngine {
             }
         };
 
-        let local_ssrc = self.config.base_local_ssrc.wrapping_add(track_index as u32);
+        let remote_ssrc = server_th.ssrc_list.first().copied();
+        let mut local_ssrc = self.config.base_local_ssrc.wrapping_add(track_index as u32);
+        // Avoid colliding with SSRCs advertised by the remote SDP (`a=ssrc:`),
+        // the `SETUP` `Transport` header, or another local track in this session.
+        while descriptor.remote_ssrcs.contains(&local_ssrc)
+            || server_th.ssrc_list.contains(&local_ssrc)
+            || self
+                .tracks
+                .iter()
+                .any(|t| t.rtp_engine.local_ssrc() == local_ssrc)
+        {
+            local_ssrc = local_ssrc.wrapping_add(1);
+        }
+
+        let requested_srtp = self
+            .staged_srtp_requests
+            .remove(&track_index)
+            .unwrap_or(false);
+        let negotiated_savp = server_th.profile.is_some_and(|p| p.is_savp());
+        let (srtp, srtp_profile) = if requested_srtp && negotiated_savp {
+            let crypto = descriptor.crypto.as_ref().ok_or_else(|| {
+                RtspClientError::UnsupportedTransport {
+                    method: "SETUP",
+                    detail: "missing SDES key material for negotiated SAVP track".to_owned(),
+                }
+            })?;
+            let profile = SrtpProfile::from_sdes_suite(&crypto.suite).ok_or_else(|| {
+                RtspClientError::UnsupportedTransport {
+                    method: "SETUP",
+                    detail: "unsupported SDES SRTP suite".to_owned(),
+                }
+            })?;
+            let pair = SrtpContextPair::from_sdes_master_with_local_ssrc(
+                profile,
+                &crypto.key_salt,
+                local_ssrc,
+            )?;
+            (Some(pair), Some(profile))
+        } else if requested_srtp && self.config.srtp == RtspSrtpPolicy::Required {
+            return Err(RtspClientError::UnsupportedTransport {
+                method: "SETUP",
+                detail: "server downgraded required SRTP track to plaintext transport".to_owned(),
+            });
+        } else {
+            (None, None)
+        };
+
+        let mtu = match srtp_profile {
+            Some(p) => self.config.rtp_mtu.saturating_sub(p.rtp_tag_len()),
+            None => self.config.rtp_mtu,
+        };
         let pipeline = match self.role {
             DialogRole::Play => {
                 let ingest = RtpIngestTrackEngine::from_sdp(
@@ -521,7 +577,7 @@ impl RtspClientEngine {
                 local_ssrc,
                 &descriptor.rtpmap,
                 descriptor.fmtp.as_ref(),
-                self.config.rtp_mtu,
+                mtu,
             )?),
         };
 
@@ -551,7 +607,6 @@ impl RtspClientEngine {
             descriptor.rtpmap.encoding_name.clone(),
         );
 
-        let remote_ssrc = server_th.ssrc_list.first().copied();
         let committed_idx = self.tracks.len();
         self.events.push_back(RtspClientEvent::TrackSetupCompleted {
             track_index: committed_idx,
@@ -564,6 +619,8 @@ impl RtspClientEngine {
             descriptor,
             transport: negotiated_transport,
             rtp_engine,
+            srtp,
+            srtp_profile,
             drops: Default::default(),
             pipeline,
             remote_ssrc,
@@ -584,6 +641,25 @@ impl RtspClientEngine {
             return Ok(());
         };
         let wire_transport = track.wire_transport(is_rtcp);
+        let payload = if let Some(ref mut srtp) = track.srtp {
+            let res = if is_rtcp {
+                srtp.inbound.unprotect_rtcp(&payload)
+            } else {
+                srtp.inbound.unprotect_rtp(&payload)
+            };
+            match res {
+                Ok(plain) => Bytes::from(plain),
+                Err(error) => {
+                    let error = rtp_session::errors::RtpSessionError::from(error);
+                    track
+                        .drops
+                        .malformed(track_index, is_rtcp, payload.len(), &error);
+                    return Ok(());
+                }
+            }
+        } else {
+            payload
+        };
 
         if is_rtcp {
             if T::ENABLED {
@@ -790,7 +866,7 @@ impl RtspClientEngine {
         payload: Bytes,
         tap: &mut T,
     ) -> RtspClientResult<Option<TapUnitId>> {
-        let Some(track) = self.tracks.get(track_index) else {
+        let Some(track) = self.tracks.get_mut(track_index) else {
             return Ok(None);
         };
         let wire_transport = track.wire_transport(is_rtcp);
@@ -822,6 +898,16 @@ impl RtspClientEngine {
             Some(id)
         } else {
             None
+        };
+        let payload = if let Some(ref mut srtp) = track.srtp {
+            let protected = if is_rtcp {
+                srtp.outbound.protect_rtcp(&payload)?
+            } else {
+                srtp.outbound.protect_rtp(&payload)?
+            };
+            Bytes::from(protected)
+        } else {
+            payload
         };
 
         match track.transport {

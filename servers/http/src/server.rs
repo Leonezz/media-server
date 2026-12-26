@@ -19,7 +19,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use ice_formats::IceServerConfig;
 use observability::ObservabilityHub;
-use server_utils::{auth::AdmissionService, playback::Playback};
+use server_utils::{auth::AdmissionService, playback::Playback, tls::ServerTlsAcceptor};
 use stream_center::stream_center::StreamCenterHandle;
 
 use crate::{
@@ -51,7 +51,7 @@ pub struct HttpServerContext {
 /// Per-listener limits are shared by all clones of the router. Requests
 /// that stream live data hold the lease until EOF, failure or early drop.
 #[derive(Clone)]
-struct Capacity {
+pub struct Capacity {
     opens: Arc<Semaphore>,
     control: Arc<Semaphore>,
     delete: Arc<Semaphore>,
@@ -61,7 +61,7 @@ struct Capacity {
     profile: Arc<Semaphore>,
 }
 impl Capacity {
-    fn new(opens: usize, streams: usize) -> Self {
+    pub fn new(opens: usize, streams: usize) -> Self {
         Self {
             opens: Arc::new(Semaphore::new(opens)),
             streams: Arc::new(Semaphore::new(streams)),
@@ -71,6 +71,10 @@ impl Capacity {
             queries: Arc::new(Semaphore::new(64)),
             profile: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    pub fn available_streams(&self) -> usize {
+        self.streams.available_permits()
     }
 }
 async fn limit_request(
@@ -233,9 +237,16 @@ impl http_body::Body for LeasedBody {
 pub struct HttpServer {
     listener: tokio::net::TcpListener,
     context: HttpServerContext,
+    tls: Option<ServerTlsAcceptor>,
+    capacity: Capacity,
+    owns_packager_shutdown: bool,
 }
 
 impl HttpServer {
+    pub fn default_capacity() -> Capacity {
+        Capacity::new(16, 512)
+    }
+
     pub fn try_new(
         listener: tokio::net::TcpListener,
         stream_center: StreamCenterHandle,
@@ -260,7 +271,36 @@ impl HttpServer {
                 httpfmp4_config: HttpFmp4SessionConfig::default(),
                 httpflv_chunk_size: crate::sessions::httpflv::session::DEFAULT_HTTPFLV_CHUNK_SIZE,
             },
+            tls: None,
+            capacity: Self::default_capacity(),
+            owns_packager_shutdown: true,
         })
+    }
+
+    pub fn with_tls(mut self, tls: ServerTlsAcceptor) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    pub fn with_capacity(mut self, capacity: Capacity) -> Self {
+        self.capacity = capacity;
+        self
+    }
+
+    pub fn capacity(&self) -> &Capacity {
+        &self.capacity
+    }
+
+    /// Inject a host-owned shared [`CmafPackagerManager`]. The host becomes responsible
+    /// for calling `shutdown()` / `shutdown_and_wait()` after all listeners exit.
+    pub fn with_shared_cmaf_packager(mut self, packager: CmafPackagerManager) -> Self {
+        self.context.cmaf_packager = packager;
+        self.owns_packager_shutdown = false;
+        self
+    }
+
+    pub fn context(&self) -> &HttpServerContext {
+        &self.context
     }
 
     pub fn with_httpflv_chunk_size(mut self, chunk_size: std::num::NonZeroU32) -> Self {
@@ -318,7 +358,14 @@ impl HttpServer {
     }
 
     pub fn build_router(context: HttpServerContext) -> axum::Router {
-        Self::router_with_capacity(context, Capacity::new(16, 512))
+        Self::build_router_with_capacity(context, Self::default_capacity())
+    }
+
+    pub fn build_router_with_capacity(
+        context: HttpServerContext,
+        capacity: Capacity,
+    ) -> axum::Router {
+        Self::router_with_capacity(context, capacity)
     }
     fn router_with_capacity(context: HttpServerContext, capacity: Capacity) -> axum::Router {
         let router = axum::Router::new()
@@ -454,85 +501,200 @@ impl HttpServer {
 
     pub async fn run_until(self, shutdown: CancellationToken) -> HttpServerResult<()> {
         use axum::{body::Body, extract::ConnectInfo};
-        use hyper::{server::conn::http1, service::service_fn};
+        use hyper::{
+            server::conn::{http1, http2},
+            service::service_fn,
+        };
         use hyper_util::rt::{TokioIo, TokioTimer};
+        use std::sync::Mutex;
+        use std::time::Duration;
+        use tokio::task::JoinSet;
         use tower::ServiceExt;
+        use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
+
+        #[derive(Clone)]
+        struct ConnectionExecutor(Arc<Mutex<JoinSet<()>>>);
+        impl ConnectionExecutor {
+            fn new() -> Self {
+                Self(Arc::new(Mutex::new(JoinSet::new())))
+            }
+            fn abort_all(&self) {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).abort_all();
+            }
+        }
+        impl Drop for ConnectionExecutor {
+            fn drop(&mut self) {
+                // Only abort when the last handle (the connection owner) drops.
+                if Arc::strong_count(&self.0) == 1 {
+                    self.abort_all();
+                }
+            }
+        }
+        impl<F> hyper::rt::Executor<F> for ConnectionExecutor
+        where
+            F: Future + Send + 'static,
+            F::Output: Send + 'static,
+        {
+            fn execute(&self, fut: F) {
+                let mut tasks = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                while tasks.try_join_next().is_some() {}
+                tasks.spawn(async move {
+                    let _ = fut.await;
+                });
+            }
+        }
 
         struct PackagerShutdownGuard {
-            packager: CmafPackagerManager,
-            bridge_abort: tokio::task::AbortHandle,
+            packager: Option<CmafPackagerManager>,
+            bridge_abort: Option<tokio::task::AbortHandle>,
         }
         impl Drop for PackagerShutdownGuard {
             fn drop(&mut self) {
-                self.bridge_abort.abort();
-                self.packager.shutdown();
+                if let Some(abort) = self.bridge_abort.take() {
+                    abort.abort();
+                }
+                if let Some(packager) = &self.packager {
+                    packager.shutdown();
+                }
+            }
+        }
+
+        async fn serve_h1_or_h2<IO>(
+            io: IO,
+            is_h2: bool,
+            peer: std::net::SocketAddr,
+            app: axum::Router,
+            stop: CancellationToken,
+            observe_writes: bool,
+        ) where
+            IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        {
+            let shutdown = stop.clone();
+            let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                let app = app.clone();
+                let stop = stop.clone();
+                async move {
+                    let mut req = req.map(Body::new);
+                    req.extensions_mut().insert(ConnectInfo(peer));
+                    req.extensions_mut().insert(stop);
+                    app.oneshot(req).await
+                }
+            });
+            let socket = egress::observe_socket(io, observe_writes);
+            let result = if is_h2 {
+                let exec = ConnectionExecutor::new();
+                let conn = http2::Builder::new(exec.clone())
+                    .timer(TokioTimer::new())
+                    .max_concurrent_streams(128)
+                    .max_header_list_size(16 * 1024)
+                    .max_send_buf_size(256 * 1024)
+                    .keep_alive_interval(Some(Duration::from_secs(30)))
+                    .keep_alive_timeout(Duration::from_secs(10))
+                    .serve_connection(TokioIo::new(socket), service);
+                tokio::pin!(conn);
+                let res = tokio::select! {
+                    result = &mut conn => result,
+                    _ = shutdown.cancelled() => {
+                        conn.as_mut().graceful_shutdown();
+                        conn.await
+                    }
+                };
+                exec.abort_all();
+                res
+            } else {
+                let conn = http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(Duration::from_secs(10))
+                    .max_buf_size(64 * 1024)
+                    .serve_connection(TokioIo::new(socket), service);
+                tokio::pin!(conn);
+                tokio::select! {
+                    result = &mut conn => result,
+                    _ = shutdown.cancelled() => {
+                        conn.as_mut().graceful_shutdown();
+                        conn.await
+                    }
+                }
+            };
+            if let Err(error) = result {
+                tracing::debug!(%peer, h2 = is_h2, closed = error.is_closed(), "HTTP connection ended");
             }
         }
 
         let packager = self.context.cmaf_packager.clone();
+        let owns_packager_shutdown = self.owns_packager_shutdown;
         let observe_writes = self.context.observability.is_active();
         let mut discovery = self.context.protocols_info.clone();
-        let app = Self::build_router(self.context);
+        let app = Self::build_router_with_capacity(self.context, self.capacity);
         // The first pending poll acknowledges takeover to the host. It can
         // publish the complete endpoint snapshot only after all drivers agree.
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => return Ok(()),
-            published = discovery.wait_for(|info| info.http.enabled) => drop(published?),
+            published = discovery.wait_for(|info| info.http.enabled || info.https.enabled) => drop(published?),
         }
         drop(discovery);
-        let shutdown_bridge = tokio::spawn({
+        let shutdown_bridge = owns_packager_shutdown.then(|| {
             let shutdown = shutdown.clone();
             let packager = packager.clone();
-            async move {
+            tokio::spawn(async move {
                 shutdown.cancelled().await;
                 packager.shutdown();
-            }
+            })
         });
         let _packager_guard = PackagerShutdownGuard {
-            packager: packager.clone(),
-            bridge_abort: shutdown_bridge.abort_handle(),
+            packager: owns_packager_shutdown.then(|| packager.clone()),
+            bridge_abort: shutdown_bridge.as_ref().map(|h| h.abort_handle()),
         };
+        let tls = self.tls;
+        let tls_failures = Arc::new(std::sync::Mutex::new(FailureCount::default()));
         let serve_result =
             server_utils::tcp::serve_tcp(self.listener, shutdown, move |socket, peer, stop| {
                 let app = app.clone();
+                let tls = tls.clone();
+                let tls_failures = tls_failures.clone();
                 async move {
-                    let shutdown = stop.clone();
-                    let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                        let app = app.clone();
-                        let stop = stop.clone();
-                        async move {
-                            let mut req = req.map(Body::new);
-                            req.extensions_mut().insert(ConnectInfo(peer));
-                            req.extensions_mut().insert(stop);
-                            app.oneshot(req).await
+                    match tls {
+                        Some(acceptor) => match acceptor.accept(socket, &stop).await {
+                            Ok(tls_stream) => {
+                                let is_h2 = tls_stream.negotiated_alpn() == Some(b"h2");
+                                serve_h1_or_h2(tls_stream, is_h2, peer, app, stop, observe_writes)
+                                    .await;
+                            }
+                            Err(server_utils::tls::ServerTlsError::Cancelled) => {}
+                            Err(error) => {
+                                let count = tls_failures
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record();
+                                if let Some(count) = count {
+                                    log_failure!(
+                                        DEBUG,
+                                        "https.handshake",
+                                        &error,
+                                        error.diagnostic_or("tls.handshake"),
+                                        "HTTPS handshake failed",
+                                        count = count
+                                    );
+                                }
+                            }
+                        },
+                        None => {
+                            serve_h1_or_h2(socket, false, peer, app, stop, observe_writes).await;
                         }
-                    });
-                    let socket = egress::observe_socket(socket, observe_writes);
-                    let conn = http1::Builder::new()
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(std::time::Duration::from_secs(10))
-                        .max_buf_size(64 * 1024)
-                        .serve_connection(TokioIo::new(socket), service);
-                    tokio::pin!(conn);
-                    let result = tokio::select! {
-                        result=&mut conn=>result,
-                        _=shutdown.cancelled()=>{
-                            conn.as_mut().graceful_shutdown();
-                            conn.await
-                        }
-                    };
-                    if let Err(error) = result {
-                        tracing::debug!(%peer,closed=error.is_closed(),"HTTP connection ended");
                     }
                 }
             })
             .await;
-        shutdown_bridge.abort();
-        if let Err(error) = shutdown_bridge.await {
-            yams_diagnostics::log_task_exit!("http.shutdown_bridge", &error);
+        if let Some(shutdown_bridge) = shutdown_bridge {
+            shutdown_bridge.abort();
+            if let Err(error) = shutdown_bridge.await {
+                yams_diagnostics::log_task_exit!("http.shutdown_bridge", &error);
+            }
         }
-        packager.shutdown_and_wait().await;
+        if owns_packager_shutdown {
+            packager.shutdown_and_wait().await;
+        }
         serve_result?;
         Ok(())
     }
@@ -1256,5 +1418,51 @@ mod tests {
         pub_handle.close().await.unwrap();
         packager.shutdown_and_wait().await;
         center_task.abort();
+    }
+
+    #[tokio::test]
+    async fn shared_capacity_is_enforced_across_http_and_h3_routers() {
+        use axum::{Router, body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let shared = Capacity::new(1, 1);
+        let make_router = |cap: Capacity| {
+            Router::new()
+                .route(
+                    "/fmp4/v1/{app}/{stream}",
+                    get(|| async {
+                        Body::from_stream(futures::stream::pending::<
+                            Result<axum::body::Bytes, std::io::Error>,
+                        >())
+                    }),
+                )
+                .route_layer(axum::middleware::from_fn_with_state(cap, limit_request))
+        };
+        let r1 = make_router(shared.clone());
+        let r2 = make_router(shared.clone());
+
+        let resp1 = r1
+            .oneshot(
+                Request::get("/fmp4/v1/live/a.mp4")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert_eq!(shared.available_streams(), 0);
+
+        let resp2 = r2
+            .oneshot(
+                Request::get("/fmp4/v1/live/a.mp4")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        drop(resp1);
+        assert_eq!(shared.available_streams(), 1);
     }
 }
