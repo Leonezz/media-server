@@ -463,6 +463,12 @@ mod tests {
             (&[0xf8, 0xe6, 0x40, 0x00], true),              // ELD 512
             (&[0xf8, 0xe6, 0x50, 0x00], true),              // ELD 480
             (&[0xf8, 0xe6, 0x41, 0x34, 0xe0, 0x00], false), // ELD with LD-SBR
+            (
+                &[
+                    0xf8, 0xec, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0x6f, 0x2e, 0x10, 0, 0,
+                ],
+                false,
+            ), // LD-MPS
             (&[0x09, 0x90], false),                         // AAC Main
         ] {
             let asc = AudioSpecificConfig::parse(bytes).unwrap();

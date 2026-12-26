@@ -606,8 +606,15 @@ mod tests {
     #[test]
     fn aac_format_reports_the_signalled_output_instead_of_the_core() {
         use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
-        for raw in [[0x2b, 0x11, 0x88, 0], [0xeb, 0x09, 0x88, 0]] {
-            let asc = AudioSpecificConfig::parse(&raw).unwrap();
+        for raw in [
+            &[0x2b, 0x11, 0x88, 0][..],
+            &[0xeb, 0x09, 0x88, 0],
+            &[0xf8, 0xe6, 0x41, 0x34, 0xe0, 0],
+            &[
+                0xf8, 0xec, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0x6f, 0x2e, 0x10, 0, 0,
+            ],
+        ] {
+            let asc = AudioSpecificConfig::parse(raw).unwrap();
             let fmt = AudioFormat::try_from(&asc).unwrap();
             assert_eq!(fmt.sample_rate, SampleRate::Hz48000);
             assert_eq!(fmt.channels, ChannelLayout::Stereo);

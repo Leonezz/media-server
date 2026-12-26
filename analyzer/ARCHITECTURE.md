@@ -1152,6 +1152,14 @@ to three future periods. Retain that history in the decoder and reconstruct it
 on seek. Container edits determine the audible interval. Check LD-SBR, ELD
 extensions and error resilience before interpreting a core-only element.
 
+The ASC owns the LD-SBR header count, output clock and spatial channel
+mapping. Each LD-MPS record is bounded by its own extension length and
+aligned relative to its first bit. Decode the stereo tree parameters there
+and retain any further spatial-layer octets. Preserve independently known
+track properties if one is indeterminate. A mono downmix does not imply
+mono output. Report unsupported spatial rendering before LD-SBR synthesis
+when the same configuration requires both.
+
 Use a sample count and sample rate for each duration. Map presentation edits,
 clipped windows and loss intervals back to the original sample indices.
 Decode in source order within the same track, source generation, configuration

@@ -74,6 +74,8 @@ pub fn aac_preview_limit(asc: &AudioSpecificConfig) -> Option<TrackCapabilityRea
         AacCoreConfigError::SampleRate => crate::codecs::aac_sample_rate(),
         AacCoreConfigError::CoreCoder => crate::codecs::aac_core_coder(),
         AacCoreConfigError::ErrorProtection => crate::codecs::aac_error_protection(),
+        AacCoreConfigError::LowDelaySbr => crate::codecs::aac_ld_sbr(),
+        AacCoreConfigError::LowDelaySurround => crate::codecs::aac_ld_mps(),
         AacCoreConfigError::EldExtension => crate::codecs::aac_eld_extension(),
     })
 }

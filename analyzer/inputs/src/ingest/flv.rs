@@ -1083,6 +1083,25 @@ mod tests {
             ),
             (&[0x11, 0xb8], Some(48_000), Some(8)),
             (&[0x11, 0x80, 4, 0xc0, 0, 0, 0, 0], Some(48_000), None),
+            // ELDv2 carries a mono core, LD-SBR and a 2-1-2 spatial tree.
+            (
+                &[
+                    0xf8, 0xec, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0x6f, 0x2e, 0x10, 0, 0,
+                ],
+                Some(48_000),
+                Some(2),
+            ),
+            // A reserved spatial tree keeps the clock but cannot identify the output.
+            (
+                &[
+                    0xf8, 0xec, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0x6f, 0x3e, 0x10, 0, 0,
+                ],
+                Some(48_000),
+                None,
+            ),
+            // Invalid 48/16 kHz downscale for a 512-sample core. Do not
+            // report the downmix clock in place of the unknown output rate.
+            (&[0xf8, 0xe6, 0x40, 0x31, 0x80, 0], None, Some(2)),
             (&[0x16, 0x90], None, Some(2)), // Reserved sampling frequency index 13.
         ] {
             let header = audio_tag(&[b"\xaf\x00".as_slice(), asc].concat());

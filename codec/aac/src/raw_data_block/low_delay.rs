@@ -39,8 +39,14 @@ pub(super) fn layout(
             {
                 return Err(AacCoreConfigError::ErrorProtection);
             }
-            if eld.ld_sbr.is_some() || !eld.eld_ext_data.is_empty() {
+            if eld.spatial().is_some() {
+                return Err(AacCoreConfigError::LowDelaySurround);
+            }
+            if !eld.eld_ext_data.is_empty() {
                 return Err(AacCoreConfigError::EldExtension);
+            }
+            if eld.ld_sbr.is_some() {
+                return Err(AacCoreConfigError::LowDelaySbr);
             }
             LowDelayProfile::Eld
         }

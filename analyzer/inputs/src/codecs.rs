@@ -73,10 +73,22 @@ pub(crate) fn aac_error_protection() -> TrackCapabilityReason {
         "AAC preview does not support the signalled error protection or resilience tools",
     ))
 }
+pub(crate) fn aac_ld_sbr() -> TrackCapabilityReason {
+    TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
+        Key::literal("unsupported_aac_ld_sbr"),
+        "AAC-ELD preview cannot synthesize low-delay SBR",
+    ))
+}
+pub(crate) fn aac_ld_mps() -> TrackCapabilityReason {
+    TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
+        Key::literal("unsupported_aac_ld_mps"),
+        "AAC-ELD preview cannot reconstruct low-delay MPEG Surround",
+    ))
+}
 pub(crate) fn aac_eld_extension() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_aac_eld_extension"),
-        "AAC-ELD preview requires a core stream without LD-SBR or other ELD extensions",
+        "AAC-ELD preview cannot use this configuration extension",
     ))
 }
 pub(crate) fn aac_core_coder() -> TrackCapabilityReason {

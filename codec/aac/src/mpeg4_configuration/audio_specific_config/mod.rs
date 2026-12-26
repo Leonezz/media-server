@@ -127,7 +127,7 @@ impl AudioSpecificConfig {
     pub fn output_sample_rate(&self) -> Option<u32> {
         let core = self.core_sample_rate()?;
         if let SpecificConfig::ELD(eld) = &self.specific_config {
-            return core.checked_mul(eld.sampling_rate_factor());
+            return eld.output_rate(core);
         }
         let Some((index, explicit)) = self.sbr_frequency() else {
             return Some(core);
@@ -173,9 +173,16 @@ impl AudioSpecificConfig {
         }
     }
 
-    /// Channel count after explicitly signalled parametric stereo.
+    /// Declared output channels after parametric stereo or low-delay MPEG Surround.
     pub fn output_channels(&self) -> Option<u8> {
         let core = self.core_channels()?;
+        if let SpecificConfig::ELD(eld) = &self.specific_config
+            && let Some(spatial) = eld.spatial()
+        {
+            let (downmix, output) = spatial.tree().channels()?;
+            return (downmix == core && spatial.sample_rate()? == self.output_sample_rate()?)
+                .then_some(output);
+        }
         if self.signals_ps() == Some(true) {
             return (core == 1 && self.sbr_frequency().is_some()).then_some(2);
         }
@@ -195,7 +202,14 @@ impl AudioSpecificConfig {
             (SpecificConfig::Ga(ga), aot) if aot.is_aac_core() => ga.aac_core_samples(),
             _ => return None,
         };
-        samples.checked_mul(self.output_sample_rate()? / self.core_sample_rate()?)
+        // ELD downscaling can reduce the sample count. Divide only
+        // after multiplying to preserve an exact fractional clock ratio.
+        let ticks = u64::from(samples) * u64::from(self.output_sample_rate()?);
+        let core = u64::from(self.core_sample_rate()?);
+        if !ticks.is_multiple_of(core) {
+            return None;
+        }
+        u32::try_from(ticks / core).ok()
     }
 
     /// Coded channels before extensions such as parametric stereo. Returns
