@@ -548,6 +548,10 @@ fn layer_and_layout_mismatches_do_not_publish_a_false_configuration() {
         Some(MediaFrame::AudioConfig { config, .. })
             if matches!(*config, AudioConfig::Ac3(ac3) if ac3.bit_rate() == 96_000)
     ));
+    let correction = demux.file_info().last_ac3_correction.unwrap();
+    assert_eq!(Some(correction.track_id), demux.file_info().audio_track_id);
+    assert_eq!(correction.actual_bps, 96_000);
+    assert_ne!(correction.declared_bps, correction.actual_bps);
     wire[payload + 1] ^= 4; // flip lfeon
     assert!(matches!(
         Mp4Demuxer::open(Cursor::new(wire), Default::default()),

@@ -84,6 +84,15 @@ impl DiagnosticReport {
         }
     }
 
+    /// A local failure with no underlying error object.
+    pub fn from_reason(reason: Reason) -> Self {
+        Self {
+            frames: Vec::new(),
+            truncated: reason.truncated(),
+            fallback: Some(reason),
+        }
+    }
+
     /// Classify failures that have no more specific attached reason.
     #[must_use]
     pub fn with_fallback(mut self, reason: Reason) -> Self {
@@ -118,7 +127,7 @@ impl DiagnosticReport {
     }
 }
 
-fn write_fields(f: &mut fmt::Formatter<'_>, fields: &[Field]) -> fmt::Result {
+pub(super) fn write_fields(f: &mut fmt::Formatter<'_>, fields: &[Field]) -> fmt::Result {
     for field in fields {
         write!(f, " {}=", field.key)?;
         match field.value {

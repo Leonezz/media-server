@@ -780,6 +780,7 @@ impl RtspServerEngine {
 }
 
 fn ingest_output_frames(out: rtp_adapter::engine::RtpIngestOutput) -> Vec<MediaFrame> {
+    yams_diagnostics::log_samples!(out.diagnostics);
     let mut frames = Vec::with_capacity(out.frames.len() + out.dtmf_events.len());
     frames.extend(out.frames.into_iter().map(|item| item.frame));
     frames.extend(

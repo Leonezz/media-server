@@ -861,6 +861,7 @@ impl RtspClientEngine {
         out: RtpIngestOutput,
         tap: &mut T,
     ) {
+        yams_diagnostics::log_samples!(out.diagnostics);
         for item in out.frames {
             let frame = item.frame;
             let frame_seq = self.tap_seq.next_frame_seq();

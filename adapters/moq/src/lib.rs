@@ -1242,6 +1242,8 @@ mod tests {
         assert_eq!(ingest.next_expiry_deadline(), None);
         assert_eq!(ingest.expire_pending(t0 + Duration::from_secs(10)), 0);
 
+        // A failed catalog replacement cannot consume an undrained sample.
+        assert!(ingest.on_catalog_object_at(t0, b"bad-catalog").is_err());
         // Subsequent catalog declaring "video" must not replay the stale ts=0 frame.
         let cat = MsfCatalogDocument::Snapshot(MsfCatalog {
             tracks: vec![video],
@@ -1252,6 +1254,13 @@ mod tests {
         let out = ingest
             .on_catalog_object_at(t0 + Duration::from_millis(100), &cat)
             .unwrap();
+        let diagnostics = ingest.take_diagnostics();
+        let [sample] = diagnostics.samples() else {
+            panic!("expected one promotion diagnostic")
+        };
+        assert_eq!(sample.report.code(), "moq.before_configuration");
+        assert_eq!(sample.count, 1);
+        assert!(ingest.take_diagnostics().samples().is_empty());
         assert!(
             !out.iter()
                 .any(|item| matches!(item.frame, MediaFrame::Video { .. }))

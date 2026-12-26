@@ -66,6 +66,20 @@ impl Default for Mp4DemuxConfig {
     }
 }
 
+/// Recoverable selection failures, retained when other tracks are playable.
+#[derive(Debug, Clone)]
+pub struct SkippedTracks {
+    pub count: usize,
+    pub first_failure: yams_diagnostics::DiagnosticReport,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct Ac3BitrateCorrection {
+    pub track_id: u32,
+    pub declared_bps: u32,
+    pub actual_bps: u32,
+}
+
 /// Summary metadata extracted from an opened MP4 / fMP4 source.
 #[derive(Debug, Clone)]
 pub struct Mp4FileInfo {
@@ -83,6 +97,12 @@ pub struct Mp4FileInfo {
     pub total_video_samples: usize,
     pub total_audio_samples: usize,
     pub has_b_frames: bool,
+    /// First rejected track and total number skipped during selection.
+    pub skipped_tracks: Option<std::sync::Arc<SkippedTracks>>,
+    /// Track id and mandatory grouping type for each track removed by a fragment.
+    pub skipped_essential_groups: Vec<(u32, FourCC)>,
+    /// Last committed change from nominal dac3 bitrate to sync-frame bitrate.
+    pub last_ac3_correction: Option<Ac3BitrateCorrection>,
     declared_duration: bool,
 }
 
@@ -534,6 +554,8 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
                 .decode_sample(fs, raw, senc_entry.as_ref(), from_fragment)?;
         if self.current_fragment.is_some() {
             self.tracks.record_sample(&mut self.file_info, fs);
+        } else if matches!(fs.kind, FragmentTrackKind::Audio) {
+            self.tracks.record_audio_correction(&mut self.file_info);
         }
         let (config_source, source) = self.tracks.sources(fs, loc.start);
         let located = |frame, source| Mp4DemuxFrame {
