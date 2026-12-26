@@ -41,13 +41,19 @@ pub const DEFAULT_KEEPALIVE_BODY: &[u8; 8] = &[0x02, 0x00, 0x00, 0x00, 0x00, 0x0
     checksum_resv,
     doc = "Reserved 16-bit word following the GRE checksum."
 )]
+#[wire_transient(
+    has_checksum,
+    doc = "Indicates whether the optional checksum word is present."
+)]
+#[wire_transient(
+    has_key,
+    doc = "Indicates whether the optional 32-bit key field is present."
+)]
+#[wire_transient(
+    has_seq,
+    doc = "Indicates whether the optional 32-bit sequence number field is present."
+)]
 pub struct GrePacket {
-    /// Indicates whether the optional checksum word is present.
-    pub has_checksum: bool,
-    /// Indicates whether the optional 32-bit key field is present.
-    pub has_key: bool,
-    /// Indicates whether the optional 32-bit sequence number field is present.
-    pub has_seq: bool,
     /// EtherType identifying the encapsulated payload or RIST extension.
     #[wire(hex)]
     pub protocol_type: u16,
@@ -76,9 +82,6 @@ pub struct GrePacket {
 impl GrePacket {
     pub fn reduced_overhead(src_port: u16, dst_port: u16, body: &[u8]) -> Self {
         Self {
-            has_checksum: false,
-            has_key: false,
-            has_seq: false,
             protocol_type: GRE_PROTO_REDUCED_OVERHEAD,
             checksum: None,
             key: None,
@@ -93,9 +96,6 @@ impl GrePacket {
 
     pub fn keepalive(body: Bytes) -> Self {
         Self {
-            has_checksum: false,
-            has_key: false,
-            has_seq: false,
             protocol_type: GRE_PROTO_KEEPALIVE,
             checksum: None,
             key: None,
@@ -209,9 +209,6 @@ impl GrePacket {
         let len = cursor.remaining();
         let payload = cursor.bytes(Self::F.payload, len)?;
         Ok(Self {
-            has_checksum,
-            has_key,
-            has_seq,
             protocol_type,
             checksum,
             key,
@@ -247,21 +244,21 @@ impl WireEncode for GrePacket {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> RistFormatResult<()> {
         writer.transaction(|w| {
-            let c = self.has_checksum || self.checksum.is_some();
-            let k = self.has_key || self.key.is_some();
-            let s = self.has_seq || self.sequence_number.is_some();
+            let c = self.checksum.is_some();
+            let k = self.key.is_some();
+            let s = self.sequence_number.is_some();
             let flags = (u16::from(c) << 15) | (u16::from(k) << 13) | (u16::from(s) << 12);
             w.write_u16_be(flags);
             w.write_u16_be(self.protocol_type);
-            if c {
-                w.write_u16_be(self.checksum.unwrap_or(0));
+            if let Some(value) = self.checksum {
+                w.write_u16_be(value);
                 w.write_u16_be(0);
             }
-            if k {
-                w.write_u32_be(self.key.unwrap_or(0));
+            if let Some(value) = self.key {
+                w.write_u32_be(value);
             }
-            if s {
-                w.write_u32_be(self.sequence_number.unwrap_or(0));
+            if let Some(value) = self.sequence_number {
+                w.write_u32_be(value);
             }
             match self.protocol_type {
                 GRE_PROTO_REDUCED_OVERHEAD => {

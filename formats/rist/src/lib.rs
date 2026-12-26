@@ -51,9 +51,6 @@ mod tests {
     #[test]
     fn gre_optional_fields_and_invalid_version() {
         let pkt = GrePacket {
-            has_checksum: true,
-            has_key: true,
-            has_seq: true,
             protocol_type: GRE_PROTO_KEEPALIVE,
             checksum: Some(0x1234),
             key: Some(0xDEAD_BEEF),
@@ -66,7 +63,19 @@ mod tests {
         };
         let mut buf = BytesMut::new();
         pkt.encode(&mut ByteWriter::new(&mut buf)).unwrap();
-        assert_eq!(GrePacket::decode_exact(buf.freeze()).unwrap(), pkt);
+        let bytes = buf.freeze();
+        assert_eq!(bytes[0], 0xb0);
+        assert_eq!(GrePacket::decode_exact(bytes.clone()).unwrap(), pkt);
+        let report = GrePacket::inspect_bytes(bytes);
+        assert_eq!(report.parsed.unwrap(), pkt);
+        for name in ["has_checksum", "has_key", "has_seq"] {
+            assert!(
+                report
+                    .tree
+                    .find_by_path(&format!("flags_and_version.{name}"))
+                    .is_some()
+            );
+        }
 
         let bad = Bytes::from_static(&[0x00, 0x01, 0x88, 0xB5]);
         assert!(matches!(
@@ -86,9 +95,6 @@ mod tests {
         );
 
         let vsf_red = GrePacket {
-            has_checksum: false,
-            has_key: false,
-            has_seq: false,
             protocol_type: GRE_PROTO_VSF,
             checksum: None,
             key: None,
@@ -133,9 +139,6 @@ mod tests {
         assert!(legacy_ka.split_reduced_overhead().is_none());
 
         let vsf_ka = GrePacket {
-            has_checksum: false,
-            has_key: false,
-            has_seq: false,
             protocol_type: GRE_PROTO_VSF,
             checksum: None,
             key: None,

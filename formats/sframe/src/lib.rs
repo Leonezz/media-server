@@ -18,6 +18,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nonminimal_header_numbers_preserve_authenticated_bytes() {
+        let bytes = Bytes::from_static(&[0x9a, 0, 3, 0, 0, 7]);
+        let report = SFrameHeader::inspect_bytes(bytes.clone());
+        let header = report.parsed.unwrap();
+        assert_eq!(header.key_id(), 3);
+        assert_eq!(header.counter(), 7);
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("kid_bytes")
+                .unwrap()
+                .span
+                .byte_range(),
+            1..3
+        );
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("ctr_bytes")
+                .unwrap()
+                .span
+                .byte_range(),
+            3..6
+        );
+        assert_eq!(header.encode_to_vec().unwrap(), bytes.as_ref());
+        assert_eq!(header, SFrameHeader::decode_exact(bytes.clone()).unwrap());
+        for end in 0..bytes.len() {
+            let prefix = bytes.slice(..end);
+            assert!(SFrameHeader::decode_exact(prefix.clone()).is_err());
+            assert!(SFrameHeader::inspect_bytes(prefix).parsed.is_err());
+        }
+    }
+
+    #[test]
     fn sframe_header_short_and_extended_roundtrip_and_inspect() {
         for (kid, ctr, expected_len) in [
             (0u64, 0u64, 1usize),

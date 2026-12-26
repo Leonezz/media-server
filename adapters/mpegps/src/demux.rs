@@ -846,7 +846,7 @@ impl HevcParameters {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mpegps_formats::{ProgramStreamMap, PtsDtsFlags};
+    use mpegps_formats::ProgramStreamMap;
     use wire_codec::WireEncode;
 
     const VIDEO: u8 = stream_id::VIDEO_MIN;
@@ -866,8 +866,8 @@ mod tests {
     fn pes(stream_id: u8, data: &[u8]) -> Vec<u8> {
         PsPesPacket {
             stream_id,
-            pes_packet_length: 0,
-            pts_dts_flags: PtsDtsFlags::None,
+            header_flags: Default::default(),
+            extra_header_bytes: Bytes::new(),
             pts: None,
             dts: None,
             payload: Bytes::copy_from_slice(data),
@@ -1018,8 +1018,8 @@ mod tests {
         let clock = demux.clock;
         let mut packet = PsPesPacket {
             stream_id: VIDEO,
-            pes_packet_length: 0,
-            pts_dts_flags: PtsDtsFlags::PtsOnly,
+            header_flags: Default::default(),
+            extra_header_bytes: Bytes::new(),
             pts: Some(Timestamp33::new_masked(last * STEP)),
             dts: None,
             payload: Bytes::from_static(AVC),
@@ -1171,8 +1171,8 @@ mod tests {
         let audio = |payload: Bytes, pts| {
             PsRecord::Pes(PsPesPacket {
                 stream_id: stream_id::AUDIO_MIN,
-                pes_packet_length: 0,
-                pts_dts_flags: PtsDtsFlags::PtsOnly,
+                header_flags: Default::default(),
+                extra_header_bytes: Bytes::new(),
                 pts: Some(Timestamp33::new_masked(pts)),
                 dts: None,
                 payload,

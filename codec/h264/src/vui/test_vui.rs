@@ -8,6 +8,42 @@ mod test {
     };
 
     #[test]
+    fn hrd_schedule_count_follows_entries_and_is_bounded() {
+        use crate::vui::hrd_parameters::{HrdParameters, SchedSel};
+        for count in [0, 1, 32, 33] {
+            let hrd = HrdParameters {
+                bit_rate_scale: 1,
+                cpb_size_scale: 1,
+                sched_sels: (0..count)
+                    .map(|i| SchedSel {
+                        bit_rate_value_minus1: i,
+                        cpb_size_value_minus1: count - i,
+                        cbr_flag: true,
+                    })
+                    .collect(),
+                initial_cpb_removal_delay_length_minus1: 7,
+                cpb_removal_delay_length_minus1: 7,
+                dpb_output_delay_length_minus1: 7,
+                time_offset_length: 12,
+            };
+            let mut writer = MsbBitWriter::new();
+            let encoded = hrd.encode_bits(&mut writer);
+            if count == 0 || count > 32 {
+                assert!(encoded.is_err());
+                continue;
+            }
+            encoded.unwrap();
+            writer.write_rbsp_trailing_bits();
+            let ebsp = writer.into_ebsp_bytes();
+            let mut reader = RbspBitReader::new(&ebsp);
+            let parsed = HrdParameters::decode_bits(&mut reader).unwrap();
+            assert_eq!(parsed.sched_sels.len(), count as usize);
+            assert_eq!(parsed.time_offset_length, 12);
+            assert!(!reader.more_rbsp_data());
+        }
+    }
+
+    #[test]
     fn test_vui() {
         let vui = VuiParameters {
             aspect_ratio_info_present_flag: true,

@@ -83,6 +83,29 @@ pub enum PtsDtsFlags {
 #[error("forbidden PES PTS/DTS flags")]
 pub struct InvalidPtsDtsFlags;
 
+impl PtsDtsFlags {
+    /// ISO/IEC 13818-1, 2.4.3.7. A decoding timestamp cannot occur on its own.
+    pub fn for_timestamps(
+        pts: Option<Timestamp33>,
+        dts: Option<Timestamp33>,
+    ) -> Result<Self, InvalidPtsDtsFlags> {
+        match (pts, dts) {
+            (None, None) => Ok(Self::None),
+            (Some(_), None) => Ok(Self::PtsOnly),
+            (Some(_), Some(_)) => Ok(Self::PtsAndDts),
+            (None, Some(_)) => Err(InvalidPtsDtsFlags),
+        }
+    }
+
+    pub const fn timestamp_bytes(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::PtsOnly => Timestamp33::LEN,
+            Self::PtsAndDts => Timestamp33::LEN * 2,
+        }
+    }
+}
+
 impl TryFrom<u8> for PtsDtsFlags {
     type Error = InvalidPtsDtsFlags;
     fn try_from(bits: u8) -> Result<Self, Self::Error> {

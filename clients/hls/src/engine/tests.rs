@@ -562,7 +562,6 @@ fn encrypted_hls_playlists_fail_fast_without_keys_and_deduplicate_scte35_dateran
             splice_event_cancel_indicator: false,
             out_of_network_indicator: true,
             program_splice_flag: true,
-            duration_flag: false,
             splice_immediate_flag: true,
             splice_time: None,
             components: Vec::new(),
@@ -632,10 +631,8 @@ fn hls_rejects_aes128_even_with_cenc_keys_derives_event_timestamps_and_forwards_
             splice_event_cancel_indicator: false,
             out_of_network_indicator: true,
             program_splice_flag: true,
-            duration_flag: false,
             splice_immediate_flag: false,
             splice_time: Some(scte35_formats::SpliceTime {
-                time_specified_flag: true,
                 pts_time: Some(180_000),
             }),
             components: Vec::new(),

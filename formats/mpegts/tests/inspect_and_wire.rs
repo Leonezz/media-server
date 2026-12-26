@@ -71,13 +71,9 @@ fn ts_packet_with_adaptation_pcr_and_stuffing_has_contiguous_inspect_tree() {
     let af = AdaptationField {
         discontinuity_indicator: true,
         random_access_indicator: true,
-        pcr_flag: true,
         pcr: Some(Pcr::new(12_345_678, 123).unwrap()),
-        opcr_flag: true,
         opcr: Some(Pcr::new(500, 45).unwrap()),
-        splicing_point_flag: true,
         splice_countdown: Some(-5),
-        transport_private_data_flag: true,
         transport_private_data: Some(Bytes::from_static(&[0xDE, 0xAD])),
         ..AdaptationField::default()
     };
@@ -336,6 +332,23 @@ fn pes_header_and_opus_control_header_inspect_and_prefix_equivalence() {
     let opus_report = OpusAudioHeader::inspect_bytes(opus_raw);
     assert_eq!(opus_report.parsed.unwrap(), opus_hdr);
     assert_contiguous_coverage(&opus_report.tree);
+}
+
+#[test]
+fn pes_rejects_a_decoding_timestamp_without_a_presentation_timestamp() {
+    let dts = Some(Timestamp33::new_masked(10));
+    assert!(matches!(
+        PesHeader::with_timestamps(stream_id::VIDEO_MIN, 1, None, dts, false),
+        Err(MpegTsFormatError::ForbiddenPtsDtsFlags)
+    ));
+    let mut header = PesHeader::with_timestamps(stream_id::VIDEO_MIN, 1, dts, dts, false).unwrap();
+    header.pts = None;
+    let mut buffer = BytesMut::from(&[0xee][..]);
+    assert!(matches!(
+        header.encode(&mut ByteWriter::new(&mut buffer)),
+        Err(MpegTsFormatError::ForbiddenPtsDtsFlags)
+    ));
+    assert_eq!(buffer.as_ref(), &[0xee]);
 }
 
 #[test]

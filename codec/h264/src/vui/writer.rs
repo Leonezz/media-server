@@ -23,11 +23,12 @@ impl BitEncode for HrdParameters {
     type Error = H264CodecError;
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let cpb_cnt_minus1 =
-            self.sched_sels.len().checked_sub(1).ok_or_else(|| {
-                H264CodecError::SyntaxError("empty HrdParameters.sched_sels".into())
-            })? as u64;
-        writer.write_ue(cpb_cnt_minus1)?;
+        if !(1..=32).contains(&self.sched_sels.len()) {
+            return Err(H264CodecError::SyntaxError(
+                "HRD requires one to 32 CPB schedules".into(),
+            ));
+        }
+        writer.write_ue((self.sched_sels.len() - 1) as u64)?;
         writer.write_bits(4, self.bit_rate_scale as u64)?;
         writer.write_bits(4, self.cpb_size_scale as u64)?;
         for item in &self.sched_sels {

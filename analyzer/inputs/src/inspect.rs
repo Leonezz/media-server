@@ -1022,7 +1022,6 @@ mod tests {
                 splice_event_cancel_indicator: false,
                 out_of_network_indicator: true,
                 program_splice_flag: true,
-                duration_flag: false,
                 splice_immediate_flag: true,
                 splice_time: None,
                 components: Vec::new(),
