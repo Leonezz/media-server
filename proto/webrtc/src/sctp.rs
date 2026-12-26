@@ -69,6 +69,8 @@ pub enum SctpError {
     ChannelLimitReached,
     #[error("outbound SCTP stream IDs exhausted")]
     StreamsExhausted,
+    #[error("SCTP DATA chunk has no user data")]
+    NoUserData,
     #[error("invalid inbound SCTP stream ID")]
     InvalidStreamId,
     #[error("invalid peer DataChannel stream parity")]
@@ -384,6 +386,8 @@ impl SctpDataChannelEngine {
 
     fn abort_local(&mut self) {
         self.state = SctpState::Closed;
+        self.pending_sack = false;
+        self.channels.clear();
         self.pending_cookie = None;
         self.last_rto_at = None;
         self.init_retries = 0;
@@ -1014,10 +1018,9 @@ impl SctpDataChannelEngine {
                 if any_timeout {
                     self.cwnd = (self.cwnd / 2).max(MAX_CHUNK_USER_DATA);
                 }
-                let flush_res = self.flush_pending(now);
-                let drain_res = self.drain_unsent(now);
-                flush_res?;
-                drain_res?;
+                let progress = self.resume_after_send_progress(now);
+                self.flush_sack()?;
+                progress?;
             }
             _ => {}
         }
@@ -1126,19 +1129,22 @@ impl SctpDataChannelEngine {
         let mut first_err = None;
         for chunk in pkt.chunks {
             if let Err(err) = self.handle_chunk(now, chunk) {
-                if is_recoverable_data_rejection(&err) {
-                    first_err.get_or_insert(err);
-                } else {
+                if !is_recoverable_data_rejection(&err) {
+                    // A committed prefix still needs its SACK if a later chunk stalls.
+                    self.flush_sack()?;
                     return Err(err);
                 }
+                first_err.get_or_insert(err);
             }
         }
+        self.flush_sack()?;
+        first_err.map_or(Ok(()), Err)
+    }
+
+    fn flush_sack(&mut self) -> WebRtcProtoResult<()> {
         if self.pending_sack && self.state == SctpState::Established {
-            self.pending_sack = false;
             self.emit_sack()?;
-        }
-        if let Some(err) = first_err {
-            return Err(err);
+            self.pending_sack = false;
         }
         Ok(())
     }
@@ -1280,8 +1286,17 @@ impl SctpDataChannelEngine {
                 if self.state != SctpState::Established {
                     return Ok(());
                 }
-                if data.stream_id >= self.negotiated_inbound_streams {
-                    return Err(SctpError::InvalidStreamId.into());
+                if data.user_data.is_empty() {
+                    // RFC 9260 §6.2. Empty DataChannel messages have a one-byte
+                    // placeholder and a distinct PPID, so cannot reach this path.
+                    let abort = self.encode_packet(
+                        self.remote_tag,
+                        vec![SctpChunk::no_user_data_abort(data.tsn)],
+                    )?;
+                    self.abort_local();
+                    self.outbound.clear();
+                    self.outbound.push_back(abort);
+                    return Err(SctpError::NoUserData.into());
                 }
                 self.on_data_chunk(now, data)?;
             }
@@ -1356,10 +1371,20 @@ impl SctpDataChannelEngine {
 
         // If previously-abandoned chunks now sit at advanced_peer_ack_point + 1, emit FORWARD-TSN.
         self.advance_and_emit_forward_tsn(now)?;
-        let flush_res = self.flush_pending(now);
-        let drain_res = self.drain_unsent(now);
-        flush_res?;
-        drain_res
+        self.resume_after_send_progress(now)
+    }
+
+    fn resume_after_send_progress(&mut self, now: Instant) -> WebRtcProtoResult<()> {
+        // A gap-acked OPEN can be waiting for one byte of ACK capacity. The peer
+        // need not retransmit it, so retry before accepting more user messages.
+        let received = if self.send_queue_available() > 0 {
+            self.drain_ooo(now)
+        } else {
+            Ok(())
+        };
+        let pending = self.flush_pending(now);
+        let sent = self.drain_unsent(now);
+        received.and(pending).and(sent)
     }
 
     fn clear_skipped_ordered_ssn_if_past(&mut self, stream_id: u16, ssn: u16, completed: bool) {
@@ -1478,6 +1503,9 @@ impl SctpDataChannelEngine {
     }
 
     fn record_rejected_data_chunk(&mut self, data: &SctpDataChunk) {
+        if data.stream_id >= self.negotiated_inbound_streams {
+            return;
+        }
         let key = (data.stream_id, data.unordered);
         self.reassembly.remove(&key);
         if !data.ending {
@@ -1509,6 +1537,7 @@ impl SctpDataChannelEngine {
                 self.ooo_bytes = self.ooo_bytes.saturating_sub(removed.user_data.len());
             }
             self.peer_cum_tsn = Some(next);
+            self.pending_sack = true;
         }
         if let Some(err) = first_err {
             return Err(err);
@@ -1527,6 +1556,10 @@ impl SctpDataChannelEngine {
             return Ok(());
         }
         if data.tsn == expected {
+            if self.ooo_chunks.contains_key(&expected) {
+                // A retransmission must consume the original queued bytes exactly once.
+                return self.drain_ooo(now);
+            }
             let tsn = data.tsn;
             let mut first_err = None;
             match self.deliver_ordered_chunk(now, data.clone()) {
@@ -1571,6 +1604,13 @@ impl SctpDataChannelEngine {
         now: Instant,
         data: SctpDataChunk,
     ) -> WebRtcProtoResult<()> {
+        if data.stream_id >= self.negotiated_inbound_streams {
+            self.queue_packet(
+                self.remote_tag,
+                vec![SctpChunk::invalid_stream_error(data.stream_id)],
+            )?;
+            return Err(SctpError::InvalidStreamId.into());
+        }
         let key = (data.stream_id, data.unordered);
         let (ppid, payload, complete_ssn, is_partial_complete) = if data.beginning && data.ending {
             if data.user_data.len() as u64 > self.cfg.max_message_size {
@@ -1848,6 +1888,8 @@ impl SctpDataChannelEngine {
                 end_offset: e,
             });
         }
+        // Advertise the earliest gaps that fit our wire limit (RFC 9260 §6.2).
+        gap_ack_blocks.truncate(webrtc_formats::sctp::MAX_SCTP_GAP_BLOCKS);
         let a_rwnd = DEFAULT_RWND.saturating_sub(self.ooo_bytes as u32);
         self.queue_packet(
             self.remote_tag,
@@ -3065,6 +3107,23 @@ mod tests {
                 if msg.payload == DataChannelPayload::Text("good".into())
         ));
         server.inflight_bytes = prev_srv_inflight;
+        server.pending_sack = false;
+        server
+            .on_sack(
+                t0,
+                SctpSackChunk {
+                    cum_tsn_ack: server.next_tsn.wrapping_sub(1),
+                    a_rwnd: DEFAULT_RWND,
+                    gap_ack_blocks: vec![],
+                    dup_tsns: vec![],
+                },
+            )
+            .unwrap();
+        assert!(server.ooo_chunks.is_empty());
+        assert_eq!(server.ooo_bytes, 0);
+        assert_eq!(server.channel_by_label("ch4"), Some(4));
+        assert_eq!(server.peer_cum_tsn, Some(base.wrapping_add(2)));
+        assert!(server.pending_sack);
     }
 
     #[test]
@@ -3199,6 +3258,41 @@ mod tests {
     }
 
     #[test]
+    fn empty_data_aborts_the_association_with_the_offending_tsn() {
+        let now = Instant::now();
+        let (_, mut server) = establish_pair(now);
+        let tsn = 0x12345678;
+        let packet = SctpPacket {
+            src_port: 5000,
+            dst_port: 5000,
+            verification_tag: server.local_tag,
+            checksum: 0,
+            chunks: vec![SctpChunk::Data(SctpDataChunk {
+                tsn,
+                stream_id: 0,
+                stream_seq: 0,
+                ppid: PPID_WEBRTC_BINARY,
+                unordered: false,
+                beginning: true,
+                ending: true,
+                user_data: Bytes::new(),
+            })],
+        }
+        .encode_with_checksum()
+        .unwrap();
+        assert!(matches!(
+            server.handle_packet(now, &packet),
+            Err(WebRtcProtoError::Sctp(SctpError::NoUserData))
+        ));
+        assert_eq!(server.state, SctpState::Closed);
+        let abort = SctpPacket::decode_exact(server.pop_outgoing().unwrap()).unwrap();
+        assert!(
+            matches!(abort.chunks.as_slice(), [SctpChunk::Abort(b)] if b.as_ref() == [0, 9, 0, 8, 0x12, 0x34, 0x56, 0x78])
+        );
+        assert!(server.pop_outgoing().is_none());
+    }
+
+    #[test]
     fn recoverable_ordered_data_rejections_advance_cum_tsn_and_sack_without_wedging_other_channels()
     {
         let t0 = Instant::now();
@@ -3247,6 +3341,33 @@ mod tests {
         };
 
         let mut next_tsn = server.peer_cum_tsn.unwrap().wrapping_add(1);
+
+        // The invalid SID is acknowledged and discarded without allocating stream state.
+        let invalid_sid = server.negotiated_inbound_streams;
+        let invalid = make_pkt(
+            next_tsn,
+            invalid_sid,
+            0,
+            true,
+            false,
+            PPID_WEBRTC_STRING,
+            b"x",
+        );
+        assert!(matches!(
+            server.handle_packet(t0, &invalid),
+            Err(WebRtcProtoError::Sctp(SctpError::InvalidStreamId))
+        ));
+        assert!(!server.skipped_tails.contains(&(invalid_sid, false)));
+        let cause = SctpPacket::decode_exact(server.pop_outgoing().unwrap()).unwrap();
+        let [hi, lo] = invalid_sid.to_be_bytes();
+        assert!(
+            matches!(cause.chunks.as_slice(), [SctpChunk::Error(body)] if body.as_ref() == [0, 1, 0, 8, hi, lo, 0, 0])
+        );
+        let sack = SctpPacket::decode_exact(server.pop_outgoing().unwrap()).unwrap();
+        assert!(
+            matches!(sack.chunks.as_slice(), [SctpChunk::Sack(s)] if s.cum_tsn_ack == next_tsn)
+        );
+        next_tsn = next_tsn.wrapping_add(1);
 
         // 1. Oversize single-chunk message on stream 2 returns Err yet advances cum_tsn and emits SACK.
         let bad_single = make_pkt(next_tsn, 2, 2, true, true, PPID_WEBRTC_BINARY, &[0xAA; 32]);
