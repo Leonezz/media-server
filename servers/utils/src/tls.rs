@@ -873,7 +873,6 @@ impl ServerTlsAcceptor {
             conn,
             tls_tx_buf: Vec::with_capacity(4096),
             tls_tx_pos: 0,
-            pending_plain_ack: 0,
             tls_rx_staging: BytesMut::with_capacity(8192),
             eof: false,
         };
@@ -895,7 +894,6 @@ pub struct RustlsServerStream<S> {
     conn: ServerConnection,
     tls_tx_buf: Vec<u8>,
     tls_tx_pos: usize,
-    pending_plain_ack: usize,
     tls_rx_staging: BytesMut,
     eof: bool,
 }
@@ -1144,26 +1142,14 @@ impl<S: AsyncWrite + AsyncRead + Unpin> AsyncWrite for RustlsServerStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.pending_plain_ack > 0 {
-            std::task::ready!(self.poll_flush_tls_tx(cx))?;
-            let ack = std::mem::take(&mut self.pending_plain_ack);
-            return Poll::Ready(Ok(ack));
-        }
-        if self.conn.wants_write() || self.tls_tx_pos < self.tls_tx_buf.len() {
-            std::task::ready!(self.poll_flush_tls_tx(cx))?;
-        }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let max_len = buf.len().min(MAX_TLS_PLAIN_WRITE_CHUNK);
-        let n = self.conn.writer().write(&buf[..max_len])?;
-        match self.poll_flush_tls_tx(cx)? {
-            Poll::Ready(()) => Poll::Ready(Ok(n)),
-            Poll::Pending => {
-                self.pending_plain_ack = n;
-                Poll::Pending
-            }
-        }
+        // Pending must leave *this* slice untouched, even when a select branch
+        // cancels the write. At most one accepted plaintext chunk awaits flush.
+        std::task::ready!(self.poll_flush_tls_tx(cx))?;
+        let len = buf.len().min(MAX_TLS_PLAIN_WRITE_CHUNK);
+        Poll::Ready(self.conn.writer().write(&buf[..len]))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1830,37 +1816,38 @@ mod tests {
         // Allow only a partial ciphertext write (300 bytes) before returning Poll::Pending.
         gate.lock().unwrap().write_budget = Some(300);
 
-        let payload = vec![0x5Au8; 40 * 1024];
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let first_poll = Pin::new(&mut srv).poll_write(&mut cx, &payload);
-        assert!(
-            matches!(first_poll, Poll::Pending),
-            "expected Poll::Pending on partially blocked transport, got {first_poll:?}"
-        );
-        assert_eq!(srv.pending_plain_ack, MAX_TLS_PLAIN_WRITE_CHUNK);
-
+        let mut payload = vec![0x5Au8; 40 * 1024];
+        let accepted = srv.write(&payload).await.unwrap();
+        assert_eq!(accepted, MAX_TLS_PLAIN_WRITE_CHUNK);
+        // The next write may be abandoned. No prefix of its input is accepted.
+        tokio::select! {
+            biased;
+            result = srv.write(b"cancelled") => panic!("write advanced while blocked: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(srv.write(b"").await.unwrap(), 0);
+        assert_eq!(gate.lock().unwrap().write_budget, Some(0));
+        assert!(gate.lock().unwrap().waker.is_some());
         let writer = tokio::spawn(async move {
-            let mut written = 0;
-            while written < payload.len() {
-                let n = std::future::poll_fn(|cx| {
-                    Pin::new(&mut srv).poll_write(cx, &payload[written..])
-                })
-                .await
-                .unwrap();
-                written += n;
-            }
+            let (written, ()) = tokio::join!(
+                biased;
+                srv.write(b"X"),
+                async {
+                    let wake = {
+                        let mut state = gate.lock().unwrap();
+                        state.write_budget = None;
+                        state.waker.take().expect("backpressure must register a waker")
+                    };
+                    wake.wake();
+                },
+            );
+            assert_eq!(written.unwrap(), 1);
+            payload[accepted] = b'X';
             srv.flush().await.unwrap();
+            srv.write_all(&payload[accepted + 1..]).await.unwrap();
+            srv.shutdown().await.unwrap();
             payload
         });
-
-        {
-            let mut st = gate.lock().unwrap();
-            st.write_budget = None;
-            if let Some(w) = st.waker.take() {
-                w.wake();
-            }
-        }
 
         let mut received = Vec::with_capacity(40 * 1024);
         while received.len() < 40 * 1024 {

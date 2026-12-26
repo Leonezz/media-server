@@ -3,11 +3,52 @@
 use std::{io, net::SocketAddr, time::Duration};
 
 use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::{JoinError, JoinSet},
     time::{self, Instant},
 };
 use tokio_util::sync::CancellationToken;
+
+/// Commits an append-only engine output queue to a buffered transport.
+/// The driver owns both the queue and this cursor for the connection lifetime.
+pub struct OutboundWriter<W> {
+    writer: W,
+    accepted: usize,
+}
+
+impl<W: AsyncWrite + Unpin> OutboundWriter<W> {
+    pub fn new(writer: W) -> Self {
+        Self {
+            writer,
+            accepted: 0,
+        }
+    }
+
+    /// Until this returns, the engine may append to the queue but must retain
+    /// the original prefix. Cancelling a pending flush never resends that prefix.
+    pub async fn commit_prefix(&mut self, queue: &[u8]) -> io::Result<usize> {
+        if self.accepted == 0 {
+            let n = self.writer.write(queue).await?;
+            if n == 0 && !queue.is_empty() {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            self.accepted = n;
+        }
+        if self.accepted > queue.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "outbound prefix exceeds queue",
+            ));
+        }
+        self.writer.flush().await?;
+        Ok(std::mem::take(&mut self.accepted))
+    }
+
+    pub async fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush().await
+    }
+}
 
 /// Holds the retry deadline across select cancellations. A descriptor shortage
 /// pauses only this listener, leaving the driver's other I/O and timers live.
@@ -115,6 +156,25 @@ fn observe_session_exit(result: Result<(), JoinError>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_flush_commits_the_original_prefix_exactly_once() {
+        use tokio::io::{AsyncReadExt, BufWriter, duplex};
+        let (tx, mut rx) = duplex(2);
+        let mut writer = OutboundWriter::new(BufWriter::with_capacity(16, tx));
+        tokio::select! {
+            biased;
+            res = writer.commit_prefix(b"abcd") => panic!("premature commit: {res:?}"),
+            () = std::future::ready(()) => {}
+        }
+        let mut received = [0; 6];
+        rx.read_exact(&mut received[..2]).await.unwrap();
+        assert_eq!(writer.commit_prefix(b"abcdef").await.unwrap(), 4);
+        rx.read_exact(&mut received[2..4]).await.unwrap();
+        assert_eq!(writer.commit_prefix(b"ef").await.unwrap(), 2);
+        rx.read_exact(&mut received[4..]).await.unwrap();
+        assert_eq!(received, *b"abcdef");
+    }
 
     #[tokio::test]
     async fn only_unexpected_session_exits_log_an_error_and_hide_panic_payloads() {
