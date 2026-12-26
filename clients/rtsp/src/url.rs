@@ -57,6 +57,8 @@ impl RtspTargetUrl {
         let host = parsed
             .host_str()
             .filter(|h| !h.is_empty())
+            .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
+            .filter(|h| !h.is_empty())
             .ok_or_else(|| RtspClientError::InvalidUrl("missing host".into()))?
             .to_owned();
         let default_port = if is_tls {

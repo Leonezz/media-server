@@ -17,6 +17,15 @@ use crate::{
     tls::{ClientTlsConfig, RustlsClientStream},
 };
 
+/// Host for DNS, socket addresses and TLS. Keep URL authority brackets only on the wire.
+pub fn url_dial_host(url: &url::Url) -> Option<&str> {
+    let host = url.host_str().filter(|h| !h.is_empty())?;
+    match url.host()? {
+        url::Host::Ipv6(_) => host.strip_prefix('[')?.strip_suffix(']'),
+        _ => Some(host),
+    }
+}
+
 /// Every stage runs under the original deadline. Dropping the future closes
 /// the in-progress socket and drops the TLS state without a detached task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

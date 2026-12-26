@@ -149,8 +149,18 @@ impl<'a> RequestPolicy<'a> {
         }
 
         let close = head
-            .header("Connection")
-            .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+            .header_values("Connection")
+            .chain(
+                self.extra_headers
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case("connection"))
+                    .map(|(_, value)| value.as_str()),
+            )
+            .any(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("close"))
+            });
         Ok(Next::Retry { reuse: !close })
     }
 

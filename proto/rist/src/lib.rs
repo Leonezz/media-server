@@ -27,6 +27,10 @@ mod tests {
 
     #[test]
     fn rist_url_parses_profiles_and_fails_closed_on_encryption() {
+        assert_eq!(
+            RistTargetUrl::parse("rist://[::1]:9000").unwrap().host,
+            "::1"
+        );
         let simple =
             RistTargetUrl::parse("rist://127.0.0.1:5000/live/cam?buffer=150&cname=tx").unwrap();
         assert_eq!(simple.profile, RistProfile::Simple);

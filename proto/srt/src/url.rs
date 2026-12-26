@@ -94,10 +94,13 @@ impl SrtTargetUrl {
         if url.scheme() != "srt" {
             return Err(SrtProtoError::InvalidUrl("scheme must be srt://"));
         }
-        let host = url
-            .host_str()
+        let host = match url
+            .host()
             .ok_or(SrtProtoError::InvalidUrl("missing host"))?
-            .to_owned();
+        {
+            url::Host::Ipv6(address) => address.to_string(),
+            other => other.to_string(),
+        };
         let port = url
             .port()
             .ok_or(SrtProtoError::InvalidUrl("missing port"))?;

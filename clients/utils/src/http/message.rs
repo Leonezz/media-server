@@ -66,19 +66,14 @@ impl HttpEndpoint {
                 )));
             }
         };
-        let (host, host_for_header) = match url.host() {
-            Some(url::Host::Domain(d)) if !d.is_empty() => (d.to_owned(), d.to_owned()),
-            Some(url::Host::Ipv4(ip4)) => {
-                let s = ip4.to_string();
-                (s.clone(), s)
-            }
-            Some(url::Host::Ipv6(ip6)) => (ip6.to_string(), format!("[{ip6}]")),
-            _ => return Err(ClientUtilsError::InvalidUrl("URL missing host".into())),
-        };
+        let host = crate::dial::url_dial_host(url)
+            .ok_or_else(|| ClientUtilsError::InvalidUrl("URL missing host".into()))?
+            .to_owned();
+        let host_for_header = &url[url::Position::BeforeHost..url::Position::AfterHost];
         let default_port = if is_tls { 443 } else { 80 };
         let port = url.port().unwrap_or(default_port);
         let host_header = if port == default_port {
-            host_for_header
+            host_for_header.to_owned()
         } else {
             format!("{host_for_header}:{port}")
         };

@@ -71,6 +71,34 @@ fn rejected(result: AppResult<AppConfig>) -> AppError {
 }
 
 #[test]
+fn gb28181_announced_media_ip_resolves_file_and_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gb28181.ini");
+    std::fs::write(
+        &config,
+        "[gb28181_server]\nenable=true\naddress=0.0.0.0\nannounced_media_ip=192.0.2.7\n",
+    )
+    .unwrap();
+    let args = ["--config", config.to_str().unwrap()];
+    let cfg = load(&args, &[]).unwrap();
+    let gb = &cfg.gb28181_server.config;
+    assert!(gb.address.is_unspecified());
+    assert_eq!(gb.announced_media_ip, Some("192.0.2.7".parse().unwrap()));
+    let cfg = load(&args, &[("YAM_GB28181_ANNOUNCED_MEDIA_IP", "192.0.2.8")]).unwrap();
+    assert_eq!(
+        cfg.gb28181_server.config.announced_media_ip,
+        Some("192.0.2.8".parse().unwrap())
+    );
+    let error = rejected(load(
+        &args,
+        &[("YAM_GB28181_ANNOUNCED_MEDIA_IP", "invalid")],
+    ));
+    assert!(
+        matches!(error, AppError::InvalidConfig {field, origin: "environment", ..} if field == "gb28181_server.announced_media_ip")
+    );
+}
+
+#[test]
 fn chunk_size_errors_keep_the_rtmp_cause_and_configuration_source() {
     for value in [1, 0xff_ffff, 0x100_0000, 0x7fff_ffff] {
         let cfg = load(&[], &[("YAM_RTMP_CHUNK_SIZE", &value.to_string())]).unwrap();

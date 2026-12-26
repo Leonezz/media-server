@@ -1,6 +1,6 @@
 //! Sans-I/O GB/T 28181 SIP device/client engine.
 
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
 use sip_formats::{
     CatalogItem, Gb28181Sdp, GbDeviceId, GbMediaTransport, GbPtzCommand, ManscdpMessage,
@@ -19,6 +19,8 @@ pub struct Gb28181DeviceConfig {
     pub password: String,
     pub server_id: GbDeviceId,
     pub server_domain: String,
+    /// The configured platform address, or an explicitly trusted separate media gateway.
+    pub expected_media_ip: IpAddr,
     pub local_host: String,
     pub local_port: u16,
     pub transport: String,
@@ -50,7 +52,7 @@ impl std::fmt::Debug for Gb28181DeviceConfig {
 #[derive(Debug, Clone)]
 pub struct ActiveDeviceMedia {
     pub call_id: String,
-    pub remote_ip: String,
+    pub remote_ip: IpAddr,
     pub remote_port: u16,
     pub transport: GbMediaTransport,
     pub ssrc_u32: u32,
@@ -79,6 +81,28 @@ struct PendingRegister {
     expires: Option<u32>,
 }
 
+/// Only one media dialog can own the device input. Cache its final answer so
+/// a retransmitted INVITE cannot bind a second port or restart the sender.
+enum DeviceDialog {
+    Binding {
+        request: SipMessage,
+        media: ActiveDeviceMedia,
+    },
+    Answered {
+        reply: SipMessage,
+        awaiting_ack: Option<ActiveDeviceMedia>,
+    },
+}
+
+impl DeviceDialog {
+    fn transaction(&self) -> &SipMessage {
+        match self {
+            Self::Binding { request, .. } => request,
+            Self::Answered { reply, .. } => reply,
+        }
+    }
+}
+
 pub struct Gb28181DeviceEngine {
     cfg: Gb28181DeviceConfig,
     cseq: u32,
@@ -87,12 +111,8 @@ pub struct Gb28181DeviceEngine {
     register_auth_attempts: u8,
     pending_register: Option<PendingRegister>,
     registered: bool,
-    pending_media: Option<ActiveDeviceMedia>,
-    pending_passive_invite: Option<SipMessage>,
-    active_call_id: Option<String>,
+    dialog: Option<DeviceDialog>,
     active_to_tag: String,
-    active_from_hdr: String,
-    active_to_hdr: String,
 }
 
 impl Gb28181DeviceEngine {
@@ -105,12 +125,25 @@ impl Gb28181DeviceEngine {
             register_auth_attempts: 0,
             pending_register: None,
             registered: false,
-            pending_media: None,
-            pending_passive_invite: None,
-            active_call_id: None,
+            dialog: None,
             active_to_tag: "dev-tag-1".to_owned(),
-            active_from_hdr: String::new(),
-            active_to_hdr: String::new(),
+        }
+    }
+
+    pub fn awaiting_invite_ack(&self) -> bool {
+        matches!(
+            self.dialog,
+            Some(DeviceDialog::Answered {
+                awaiting_ack: Some(_),
+                ..
+            })
+        )
+    }
+
+    /// The transport owner expires the unconfirmed answer and its listener together.
+    pub fn expire_unconfirmed_invite(&mut self) {
+        if self.awaiting_invite_ack() {
+            self.dialog = None;
         }
     }
 
@@ -149,7 +182,9 @@ impl Gb28181DeviceEngine {
                 "Via",
                 format!(
                     "SIP/2.0/{} {}:{};rport;branch=z9hG4bK-reg-{cseq}",
-                    self.cfg.transport, self.cfg.local_host, self.cfg.local_port
+                    self.cfg.transport,
+                    crate::sip_host(&self.cfg.local_host),
+                    self.cfg.local_port
                 ),
             )
             .with_header(
@@ -169,7 +204,9 @@ impl Gb28181DeviceEngine {
                 "Contact",
                 format!(
                     "<sip:{}@{}:{}>",
-                    self.cfg.device_id, self.cfg.local_host, self.cfg.local_port
+                    self.cfg.device_id,
+                    crate::sip_host(&self.cfg.local_host),
+                    self.cfg.local_port
                 ),
             )
             .with_header(
@@ -200,29 +237,26 @@ impl Gb28181DeviceEngine {
 
     pub fn build_bye(
         &mut self,
-        server_host: &str,
-        server_port: u16,
+        server: std::net::SocketAddr,
     ) -> SipProtoResult<Option<SipMessage>> {
-        let Some(call_id) = self.active_call_id.take() else {
+        let Some(DeviceDialog::Answered { reply, .. }) = self.dialog.take() else {
             return Ok(None);
         };
-        self.pending_media = None;
         let cseq = self.next_cseq();
-        let uri = SipUri::parse(&format!(
-            "sip:{}@{server_host}:{server_port}",
-            self.cfg.server_id
-        ))?;
+        let uri = SipUri::parse(&format!("sip:{}@{server}", self.cfg.server_id))?;
         let msg = SipMessage::request(SipMethod::Bye, uri)
             .with_header(
                 "Via",
                 format!(
                     "SIP/2.0/{} {}:{};branch=z9hG4bK-dbye-{cseq}",
-                    self.cfg.transport, self.cfg.local_host, self.cfg.local_port
+                    self.cfg.transport,
+                    crate::sip_host(&self.cfg.local_host),
+                    self.cfg.local_port
                 ),
             )
-            .with_header("From", self.active_to_hdr.clone())
-            .with_header("To", self.active_from_hdr.clone())
-            .with_header("Call-ID", call_id)
+            .with_header("From", reply.header("To").unwrap_or_default())
+            .with_header("To", reply.header("From").unwrap_or_default())
+            .with_header("Call-ID", reply.call_id().unwrap_or_default())
             .with_header("CSeq", format!("{cseq} BYE"))
             .with_header("Max-Forwards", "70");
         Ok(Some(msg))
@@ -240,7 +274,9 @@ impl Gb28181DeviceEngine {
                 "Via",
                 format!(
                     "SIP/2.0/{} {}:{};rport;branch=z9hG4bK-dm-{cseq}",
-                    self.cfg.transport, self.cfg.local_host, self.cfg.local_port
+                    self.cfg.transport,
+                    crate::sip_host(&self.cfg.local_host),
+                    self.cfg.local_port
                 ),
             )
             .with_header(
@@ -333,7 +369,16 @@ impl Gb28181DeviceEngine {
                 SipMethod::Message => self.handle_inbound_manscdp(&msg),
                 SipMethod::Invite => self.handle_inbound_invite(&msg),
                 SipMethod::Ack => {
-                    if let Some(media) = self.pending_media.take() {
+                    if let Some(DeviceDialog::Answered {
+                        reply,
+                        awaiting_ack,
+                    }) = &mut self.dialog
+                        && msg.call_id() == reply.call_id()
+                        && let Ok(ack) = msg.cseq()
+                        && ack.method == SipMethod::Ack
+                        && ack.number == reply.cseq()?.number
+                        && let Some(media) = awaiting_ack.take()
+                    {
                         Ok(vec![Gb28181DeviceEvent::StartMedia(media)])
                     } else {
                         Ok(Vec::new())
@@ -341,7 +386,12 @@ impl Gb28181DeviceEngine {
                 }
                 SipMethod::Bye => {
                     let call_id = msg.call_id().unwrap_or_default().to_owned();
-                    if self.active_call_id.as_deref() != Some(call_id.as_str()) {
+                    if self
+                        .dialog
+                        .as_ref()
+                        .and_then(|dialog| dialog.transaction().call_id())
+                        != Some(call_id.as_str())
+                    {
                         return Ok(vec![Gb28181DeviceEvent::Send(device_reply(
                             &msg,
                             481,
@@ -349,9 +399,7 @@ impl Gb28181DeviceEngine {
                             &self.active_to_tag,
                         ))]);
                     }
-                    self.pending_media = None;
-                    self.pending_passive_invite = None;
-                    self.active_call_id = None;
+                    self.dialog = None;
                     Ok(vec![
                         Gb28181DeviceEvent::Send(device_reply(
                             &msg,
@@ -432,7 +480,54 @@ impl Gb28181DeviceEngine {
         &mut self,
         msg: &SipMessage,
     ) -> SipProtoResult<Vec<Gb28181DeviceEvent>> {
+        if let Some(dialog) = &self.dialog {
+            let active = dialog.transaction();
+            if ["Call-ID", "CSeq", "Via", "From"]
+                .into_iter()
+                .all(|name| msg.header(name) == active.header(name))
+            {
+                return Ok(match dialog {
+                    DeviceDialog::Binding { .. } => Vec::new(),
+                    DeviceDialog::Answered { reply, .. } => {
+                        vec![Gb28181DeviceEvent::Send(reply.clone())]
+                    }
+                });
+            }
+            return Ok(vec![Gb28181DeviceEvent::Send(device_reply(
+                msg,
+                486,
+                "Busy Here",
+                &self.active_to_tag,
+            ))]);
+        }
+        if msg.cseq()?.method != SipMethod::Invite {
+            return Ok(vec![Gb28181DeviceEvent::Send(device_reply(
+                msg,
+                400,
+                "Bad Request",
+                &self.active_to_tag,
+            ))]);
+        }
         let offer = Gb28181Sdp::parse(&msg.body)?;
+        // Decide before committing a dialog, binding a passive listener or acknowledging the offer.
+        let expected = self.cfg.expected_media_ip.to_canonical();
+        let remote_ip = offer
+            .connection_ip
+            .parse::<IpAddr>()
+            .map(|ip| ip.to_canonical());
+        if remote_ip != Ok(expected)
+            || expected.is_unspecified()
+            || expected.is_multicast()
+            || matches!(expected, IpAddr::V4(ip) if ip.is_broadcast())
+            || (offer.media_port == 0 && offer.transport != GbMediaTransport::TcpActive)
+        {
+            return Ok(vec![Gb28181DeviceEvent::Send(device_reply(
+                msg,
+                488,
+                "Not Acceptable Here",
+                &self.active_to_tag,
+            ))]);
+        }
         let ssrc_str = offer
             .ssrc
             .clone()
@@ -446,24 +541,19 @@ impl Gb28181DeviceEngine {
             GbMediaTransport::TcpActive => GbMediaTransport::TcpPassive,
             GbMediaTransport::Udp => GbMediaTransport::Udp,
         };
-        self.active_call_id = Some(call_id.to_owned());
-        self.active_from_hdr = msg.header("From").unwrap_or_default().to_owned();
-        let to_base = msg.header("To").unwrap_or_default();
-        self.active_to_hdr = if to_base.contains(";tag=") {
-            to_base.to_owned()
-        } else {
-            format!("{to_base};tag={}", self.active_to_tag)
-        };
-        self.pending_media = Some(ActiveDeviceMedia {
+        let media = ActiveDeviceMedia {
             call_id: call_id.to_owned(),
-            remote_ip: offer.connection_ip,
+            remote_ip: expected,
             remote_port: offer.media_port,
             transport: answer_transport,
             ssrc_u32,
             ssrc_str: ssrc_str.clone(),
-        });
+        };
         if offer.transport == GbMediaTransport::TcpActive {
-            self.pending_passive_invite = Some(msg.clone());
+            self.dialog = Some(DeviceDialog::Binding {
+                request: msg.clone(),
+                media,
+            });
             return Ok(vec![Gb28181DeviceEvent::BindPassiveListener {
                 call_id: call_id.to_owned(),
             }]);
@@ -481,10 +571,16 @@ impl Gb28181DeviceEngine {
                 "Contact",
                 format!(
                     "<sip:{}@{}:{}>",
-                    self.cfg.channel_id, self.cfg.local_host, self.cfg.local_port
+                    self.cfg.channel_id,
+                    crate::sip_host(&self.cfg.local_host),
+                    self.cfg.local_port
                 ),
             )
             .with_body("Application/SDP", answer.try_to_wire_string()?);
+        self.dialog = Some(DeviceDialog::Answered {
+            reply: ok.clone(),
+            awaiting_ack: Some(media),
+        });
         Ok(vec![Gb28181DeviceEvent::Send(ok)])
     }
 
@@ -494,21 +590,17 @@ impl Gb28181DeviceEngine {
         call_id: &str,
         local_media_port: u16,
     ) -> SipProtoResult<SipMessage> {
-        let req = self
-            .pending_passive_invite
-            .take()
-            .filter(|m| m.call_id() == Some(call_id))
-            .ok_or(SipProtoError::InvalidState {
-                action: "no matching pending TcpActive INVITE",
-            })?;
-        let ssrc_str = self
-            .pending_media
-            .as_ref()
-            .filter(|m| m.call_id == call_id)
-            .map(|m| m.ssrc_str.clone())
-            .ok_or(SipProtoError::InvalidState {
-                action: "no pending passive media state",
-            })?;
+        let Some(DeviceDialog::Binding { request, media }) = &self.dialog else {
+            return Err(SipProtoError::InvalidState {
+                action: "no pending TcpActive INVITE",
+            });
+        };
+        if media.call_id != call_id || local_media_port == 0 {
+            return Err(SipProtoError::InvalidState {
+                action: "invalid passive INVITE completion",
+            });
+        }
+        let ssrc_str = media.ssrc_str.clone();
         let answer = Gb28181Sdp::new_live(
             self.cfg.channel_id.as_str(),
             &self.cfg.local_host,
@@ -517,15 +609,22 @@ impl Gb28181DeviceEngine {
             ssrc_str,
             true,
         );
-        Ok(device_reply(&req, 200, "OK", &self.active_to_tag)
+        let reply = device_reply(request, 200, "OK", &self.active_to_tag)
             .with_header(
                 "Contact",
                 format!(
                     "<sip:{}@{}:{}>",
-                    self.cfg.channel_id, self.cfg.local_host, self.cfg.local_port
+                    self.cfg.channel_id,
+                    crate::sip_host(&self.cfg.local_host),
+                    self.cfg.local_port
                 ),
             )
-            .with_body("Application/SDP", answer.try_to_wire_string()?))
+            .with_body("Application/SDP", answer.try_to_wire_string()?);
+        self.dialog = Some(DeviceDialog::Answered {
+            reply: reply.clone(),
+            awaiting_ack: Some(media.clone()),
+        });
+        Ok(reply)
     }
 }
 

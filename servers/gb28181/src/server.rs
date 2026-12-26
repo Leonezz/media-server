@@ -31,7 +31,7 @@ use stream_types::{EndpointInfo, StreamIdentifier};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{Mutex, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
 use wire_codec::{TextInspect, WireDecode};
@@ -224,15 +224,17 @@ impl Gb28181Server {
         let bound_addr = tcp_listener.local_addr()?;
         let (ctrl_tx, ctrl_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
         Ok(PreparedGb28181Server {
-            cfg: self.cfg,
-            center: self.center,
-            auth: self.auth,
-            obs: self.obs,
             tcp_listener,
-            udp_socket: Arc::new(udp_socket),
-            bound_addr,
-            ctrl_tx,
-            ctrl_rx,
+            runtime: SipRuntime {
+                cfg: self.cfg,
+                center: self.center,
+                auth: self.auth,
+                obs: self.obs,
+                udp_socket: Arc::new(udp_socket),
+                bound_addr,
+                ctrl_tx,
+                ctrl_rx,
+            },
         })
     }
 }
@@ -271,7 +273,78 @@ struct MediaTaskEntry {
     handle: tokio::task::JoinHandle<()>,
 }
 
-type TcpPeerMap = Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<String>>>>;
+/// The channel identifies a single accepted socket, including when an address is reused.
+/// Weak identities on queued input never keep an abandoned writer alive.
+#[derive(Clone)]
+struct TcpIdentity {
+    peer: SocketAddr,
+    sender: mpsc::WeakSender<String>,
+}
+
+impl TcpIdentity {
+    fn matches(&self, current: &mpsc::Sender<String>) -> bool {
+        self.sender
+            .upgrade()
+            .is_some_and(|tx| tx.same_channel(current))
+    }
+}
+
+struct TcpPeer {
+    sender: mpsc::Sender<String>,
+    stop: CancellationToken,
+}
+
+impl Drop for TcpPeer {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+enum TcpEvent {
+    Opened(SocketAddr, TcpPeer),
+    Message(TcpIdentity, Box<SipMessage>),
+    Closed(TcpIdentity),
+}
+
+/// A dropped worker must not leave a routable registration behind, even at capacity.
+struct TcpClose(Option<(mpsc::OwnedPermit<TcpEvent>, TcpIdentity)>);
+impl Drop for TcpClose {
+    fn drop(&mut self) {
+        if let Some((permit, id)) = self.0.take() {
+            permit.send(TcpEvent::Closed(id));
+        }
+    }
+}
+
+/// The SIP runtime is the only owner of both the routing table and registrations.
+#[derive(Default)]
+struct TcpPeerMap(HashMap<SocketAddr, TcpPeer>);
+
+impl TcpPeerMap {
+    fn current(&self, id: &TcpIdentity) -> bool {
+        self.0
+            .get(&id.peer)
+            .is_some_and(|connection| id.matches(&connection.sender))
+    }
+
+    fn send(&self, peer: SocketAddr, raw: String) -> Gb28181ServerResult<()> {
+        let conn = self.0.get(&peer).ok_or(Gb28181ServerError::ControlClosed)?;
+        if conn.stop.is_cancelled() || conn.sender.try_send(raw).is_err() {
+            conn.stop.cancel();
+            return Err(Gb28181ServerError::ControlClosed);
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, id: &TcpIdentity) -> bool {
+        if !self.current(id) {
+            return false;
+        }
+        self.0.remove(&id.peer);
+        true
+    }
+}
+
 type CatalogWaiterMap = HashMap<
     (GbDeviceId, u32),
     (
@@ -281,11 +354,15 @@ type CatalogWaiterMap = HashMap<
 >;
 
 pub struct PreparedGb28181Server {
+    tcp_listener: TcpListener,
+    runtime: SipRuntime,
+}
+
+struct SipRuntime {
     cfg: Gb28181ServerConfig,
     center: StreamCenterHandle,
     auth: AdmissionService,
     obs: ObservabilityHub,
-    tcp_listener: TcpListener,
     udp_socket: Arc<UdpSocket>,
     bound_addr: SocketAddr,
     ctrl_tx: mpsc::Sender<ControlCommand>,
@@ -294,16 +371,26 @@ pub struct PreparedGb28181Server {
 
 impl PreparedGb28181Server {
     pub fn bound_sip_port(&self) -> u16 {
-        self.bound_addr.port()
+        self.runtime.bound_addr.port()
     }
 
     pub fn control_handle(&self) -> Gb28181ControlHandle {
         Gb28181ControlHandle {
-            tx: self.ctrl_tx.clone(),
+            tx: self.runtime.ctrl_tx.clone(),
         }
     }
 
-    pub async fn run_until(mut self, shutdown: CancellationToken) -> Gb28181ServerResult<()> {
+    pub async fn run_until(self, shutdown: CancellationToken) -> Gb28181ServerResult<()> {
+        self.runtime.run(self.tcp_listener, shutdown).await
+    }
+}
+
+impl SipRuntime {
+    async fn run(
+        mut self,
+        listener: TcpListener,
+        shutdown: CancellationToken,
+    ) -> Gb28181ServerResult<()> {
         let media_ip = self.cfg.media_ip_for(self.bound_addr.ip());
         let mut engine_cfg = Gb28181ServerEngineConfig::new(
             self.cfg.server_id.clone(),
@@ -319,8 +406,42 @@ impl PreparedGb28181Server {
         engine_cfg.gb35114_verifier = self.cfg.gb35114_verifier.clone();
 
         let mut engine = Gb28181ServerEngine::new(engine_cfg);
-        let tcp_peers: TcpPeerMap = Arc::new(Mutex::new(HashMap::new()));
-        let (tcp_in_tx, mut tcp_in_rx) = mpsc::channel::<(SocketAddr, SipMessage)>(128);
+        let mut tcp_peers = TcpPeerMap::default();
+        // Reserve room for a terminal event per live connection, in addition to input.
+        let (tcp_in_tx, mut tcp_in_rx) = mpsc::channel::<TcpEvent>(128 + MAX_TCP_SIP_CONNECTIONS);
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_SIP_CONNECTIONS));
+        let tcp_stop = CancellationToken::new();
+        let tcp =
+            server_utils::tcp::serve_tcp(listener, tcp_stop.clone(), move |stream, peer, stop| {
+                let incoming = tcp_in_tx.clone();
+                let slot = slots.clone().try_acquire_owned();
+                async move {
+                    let Ok(_slot) = slot else {
+                        return;
+                    };
+                    let Ok(closed) = incoming.clone().try_reserve_owned() else {
+                        return;
+                    };
+                    let (sender, outgoing) = mpsc::channel(32);
+                    let id = TcpIdentity {
+                        peer,
+                        sender: sender.downgrade(),
+                    };
+                    let conn = TcpPeer {
+                        sender,
+                        stop: stop.clone(),
+                    };
+                    if incoming.try_send(TcpEvent::Opened(peer, conn)).is_err() {
+                        return;
+                    }
+                    let _closed = TcpClose(Some((closed, id.clone())));
+                    tokio::select! {
+                        _ = stop.cancelled() => {}
+                        _ = run_tcp_sip_conn(stream, &id, incoming, outgoing) => {}
+                    }
+                }
+            });
+        tokio::pin!(tcp);
         let (media_exit_tx, mut media_exit_rx) =
             mpsc::channel::<(String, u64)>(MEDIA_EXIT_CHANNEL_CAPACITY);
         let mut media_tasks: HashMap<String, MediaTaskEntry> = HashMap::new();
@@ -336,10 +457,11 @@ impl PreparedGb28181Server {
         timeout_tick.tick().await;
         let events_sink = self.obs.events();
 
-        loop {
+        let tcp_result = loop {
             tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => break,
+                _ = shutdown.cancelled() => break None,
+                result = &mut tcp => break Some(result),
                 Some((call_id, generation)) = media_exit_rx.recv() => {
                     if media_tasks.get(&call_id).is_some_and(|e| e.generation == generation) {
                         if let Ok(bye) = engine.stop_live_bye(&call_id) {
@@ -389,33 +511,6 @@ impl PreparedGb28181Server {
                         stop_media_task(&call_id, &mut media_tasks, &mut stream_calls).await;
                     }
                 }
-                accept = self.tcp_listener.accept() => {
-                    match accept {
-                        Ok((stream, peer)) => {
-                            let mut peers = tcp_peers.lock().await;
-                            if peers.len() >= MAX_TCP_SIP_CONNECTIONS {
-                                tracing::warn!(%peer, limit = MAX_TCP_SIP_CONNECTIONS, "dropped TCP SIP connection at limit");
-                                drop(stream);
-                            } else {
-                                let (out_tx, out_rx) = mpsc::channel::<String>(32);
-                                peers.insert(peer, out_tx);
-                                drop(peers);
-                                let in_tx = tcp_in_tx.clone();
-                                let peers = Arc::clone(&tcp_peers);
-                                let stop = shutdown.child_token();
-                                tokio::spawn(async move {
-                                    run_tcp_sip_conn(stream, peer, in_tx, out_rx, stop).await;
-                                    peers.lock().await.remove(&peer);
-                                });
-                            }
-                        }
-                        Err(error) => {
-                            if let Some(count) = sip_send_failures.record() {
-                                log_failure!(WARN, "gb28181.tcp.accept", &error, reason!("gb28181.tcp_accept"), "TCP SIP accept failed", count = count);
-                            }
-                        }
-                    }
-                }
                 udp = self.udp_socket.recv_from(&mut udp_buf) => {
                     match udp {
                         Ok((len, peer)) => {
@@ -461,23 +556,45 @@ impl PreparedGb28181Server {
                         }
                     }
                 }
-                Some((peer, msg)) = tcp_in_rx.recv() => {
-                    self.process_sip(
-                        &mut engine,
-                        peer,
-                        "TCP",
-                        msg,
-                        media_ip,
-                        &tcp_peers,
-                        &mut media_tasks,
-                        &mut stream_calls,
-                        &mut catalog_waiters,
-                        &media_exit_tx,
-                        &mut next_generation,
-                        &mut sip_handle_failures,
-                        &mut sip_send_failures,
-                        &shutdown,
-                    ).await;
+                Some(event) = tcp_in_rx.recv() => {
+                    let ended = match event {
+                        TcpEvent::Opened(peer, connection) => {
+                            tcp_peers.0.insert(peer, connection).map(|_| peer)
+                        }
+                        TcpEvent::Closed(id) => tcp_peers.close(&id).then_some(id.peer),
+                        TcpEvent::Message(identity, msg) => {
+                            if !tcp_peers.current(&identity) { continue; }
+                            let peer = identity.peer;
+                            self.process_sip(
+                                &mut engine,
+                                peer,
+                                "TCP",
+                                *msg,
+                                media_ip,
+                                &tcp_peers,
+                                &mut media_tasks,
+                                &mut stream_calls,
+                                &mut catalog_waiters,
+                                &media_exit_tx,
+                                &mut next_generation,
+                                &mut sip_handle_failures,
+                                &mut sip_send_failures,
+                                &shutdown,
+                            ).await;
+                            None
+                        }
+                    };
+                    if let Some(peer) = ended {
+                        for ev in engine.disconnect_tcp(peer) {
+                            match ev {
+                                Gb28181ServerEvent::MediaDialogClosed { call_id, .. } =>
+                                    stop_media_task(&call_id, &mut media_tasks, &mut stream_calls).await,
+                                Gb28181ServerEvent::DeviceUnregistered { device_id } =>
+                                    catalog_waiters.retain(|(id, _), _| *id != device_id),
+                                _ => {}
+                            }
+                        }
+                    }
                 }
                 Some(cmd) = self.ctrl_rx.recv() => {
                     self.handle_control(
@@ -495,7 +612,7 @@ impl PreparedGb28181Server {
                     ).await;
                 }
             }
-        }
+        };
 
         // Shutdown: send BYE for active dialogs and await all media tasks to release Publications.
         let active_ids: Vec<String> = media_tasks.keys().cloned().collect();
@@ -504,6 +621,11 @@ impl PreparedGb28181Server {
                 send_sip_logged(&self.udp_socket, &tcp_peers, &bye, &mut sip_send_failures).await;
             }
             stop_media_task(&call_id, &mut media_tasks, &mut stream_calls).await;
+        }
+        tcp_stop.cancel();
+        match tcp_result {
+            Some(result) => result?,
+            None => tcp.await?,
         }
         Ok(())
     }
@@ -1303,18 +1425,7 @@ async fn send_sip(
 ) -> Gb28181ServerResult<()> {
     let raw = out.message.try_to_wire_string()?;
     if out.transport.eq_ignore_ascii_case("TCP") {
-        let mut peers = tcp_peers.lock().await;
-        if let Some(tx) = peers.get(&out.peer) {
-            match tx.try_send(raw) {
-                Ok(()) => return Ok(()),
-                Err(_) => {
-                    // Drop slow or disconnected TCP peer so the main loop never deadlocks.
-                    peers.remove(&out.peer);
-                    return Err(Gb28181ServerError::ControlClosed);
-                }
-            }
-        }
-        return Err(Gb28181ServerError::ControlClosed);
+        return tcp_peers.send(out.peer, raw);
     }
     udp.send_to(raw.as_bytes(), out.peer).await?;
     Ok(())
@@ -1322,29 +1433,27 @@ async fn send_sip(
 
 async fn run_tcp_sip_conn(
     mut stream: TcpStream,
-    peer: SocketAddr,
-    in_tx: mpsc::Sender<(SocketAddr, SipMessage)>,
+    id: &TcpIdentity,
+    in_tx: mpsc::Sender<TcpEvent>,
     mut out_rx: mpsc::Receiver<String>,
-    stop: CancellationToken,
 ) {
+    let mut deadline = tokio::time::Instant::now() + TCP_SIP_READ_IDLE_TIMEOUT;
     let mut read_buf = BytesMut::new();
     let mut scratch = [0u8; 8192];
     loop {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => break,
+            _ = tokio::time::sleep_until(deadline) => break,
             outbound = out_rx.recv() => {
                 let Some(outbound) = outbound else { break; };
-                if stream.write_all(outbound.as_bytes()).await.is_err() {
-                    break;
-                }
-                if stream.flush().await.is_err() {
+                if !matches!(tokio::time::timeout_at(deadline, stream.write_all(outbound.as_bytes())).await, Ok(Ok(()))) {
                     break;
                 }
             }
-            res = tokio::time::timeout(TCP_SIP_READ_IDLE_TIMEOUT, stream.read(&mut scratch)) => match res {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                Ok(Ok(n)) => {
+            res = stream.read(&mut scratch) => match res {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    deadline = tokio::time::Instant::now() + TCP_SIP_READ_IDLE_TIMEOUT;
                     read_buf.extend_from_slice(&scratch[..n]);
                     loop {
                         match extract_sip_frame(&read_buf) {
@@ -1353,7 +1462,7 @@ async fn run_tcp_sip_conn(
                                 let frame = read_buf.split_to(len);
                                 if let Ok(text) = std::str::from_utf8(&frame)
                                     && let Ok(msg) = SipMessage::parse_text(text)
-                                    && in_tx.send((peer, msg)).await.is_err()
+                                    && !matches!(tokio::time::timeout_at(deadline, in_tx.send(TcpEvent::Message(id.clone(), Box::new(msg)))).await, Ok(Ok(())))
                                 {
                                     return;
                                 }
@@ -1364,6 +1473,43 @@ async fn run_tcp_sip_conn(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tcp_peer_tests {
+    use super::*;
+
+    #[test]
+    fn late_tcp_cleanup_and_queued_input_cannot_replace_a_new_socket() {
+        let mut peers = TcpPeerMap::default();
+        let peer = "127.0.0.1:5060".parse().unwrap();
+        let mut register = || {
+            let (sender, rx) = mpsc::channel(2);
+            let id = TcpIdentity {
+                peer,
+                sender: sender.downgrade(),
+            };
+            let stop = CancellationToken::new();
+            peers.0.insert(
+                peer,
+                TcpPeer {
+                    sender,
+                    stop: stop.clone(),
+                },
+            );
+            (id, rx, stop)
+        };
+        let (old, old_rx, old_stop) = register();
+        let (current, mut rx, _stop) = register();
+        assert!(!peers.close(&old));
+        assert!(old_rx.is_closed());
+        assert!(old_stop.is_cancelled());
+        assert!(peers.current(&current));
+        peers.send(peer, "current".into()).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), "current");
+        assert!(peers.close(&current));
+        assert!(peers.send(peer, "closed".into()).is_err());
     }
 }
 

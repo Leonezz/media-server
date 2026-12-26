@@ -108,12 +108,17 @@ impl Gb28181Sdp {
         }
         let mut s = String::with_capacity(256);
         s.push_str("v=0\r\n");
+        let family = if self.connection_ip.parse::<std::net::Ipv6Addr>().is_ok() {
+            "IP6"
+        } else {
+            "IP4"
+        };
         s.push_str(&format!(
-            "o={} 0 0 IN IP4 {}\r\n",
+            "o={} 0 0 IN {family} {}\r\n",
             self.owner_id, self.connection_ip
         ));
         s.push_str(&format!("s={}\r\n", self.session_name));
-        s.push_str(&format!("c=IN IP4 {}\r\n", self.connection_ip));
+        s.push_str(&format!("c=IN {family} {}\r\n", self.connection_ip));
         s.push_str("t=0 0\r\n");
         s.push_str(&format!(
             "m=video {} {} {}\r\n",

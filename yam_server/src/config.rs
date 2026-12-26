@@ -938,6 +938,12 @@ impl RawAppConfig {
         let mut cfg = Gb28181ServerConfig::default();
         cfg.address = self.get("gb28181_server.address", address)?;
         cfg.sip_port = self.get("gb28181_server.port", cfg.sip_port)?;
+        const MEDIA_IP: &str = "gb28181_server.announced_media_ip";
+        cfg.announced_media_ip = self
+            .value(MEDIA_IP)
+            .filter(|v| !v.is_empty())
+            .map(|_| self.get(MEDIA_IP, cfg.address))
+            .transpose()?;
         if let Some(id_str) = self.value("gb28181_server.server_id") {
             cfg.server_id = id_str.parse().map_err(|error| {
                 self.invalid_value(
