@@ -99,6 +99,27 @@ pub enum SctpError {
     MaxRetriesExceeded,
 }
 
+/// Per-message or per-stream DATA rejections must still advance `peer_cum_tsn` and emit SACK
+/// so a malformed message on one DataChannel cannot wedge the entire SCTP association.
+/// Backpressure errors such as `InflightBufferFull` are excluded so the peer retransmits later.
+fn is_recoverable_data_rejection(err: &WebRtcProtoError) -> bool {
+    matches!(
+        err,
+        WebRtcProtoError::Sctp(
+            SctpError::MessageTooLarge
+                | SctpError::ReassemblyLimit
+                | SctpError::UnexpectedContinuation
+                | SctpError::Dcep(_)
+                | SctpError::InvalidStreamParity
+                | SctpError::StreamAlreadyOpen
+                | SctpError::ChannelLimitReached
+                | SctpError::UnknownStream
+                | SctpError::InvalidUtf8
+                | SctpError::InvalidStreamId
+        )
+    )
+}
+
 #[inline]
 fn rto_for_attempt(attempt: u32) -> Duration {
     DEFAULT_RTO
@@ -1102,12 +1123,22 @@ impl SctpDataChannelEngine {
         } else if pkt.verification_tag != self.local_tag {
             return Err(SctpError::InvalidVerificationTag.into());
         }
+        let mut first_err = None;
         for chunk in pkt.chunks {
-            self.handle_chunk(now, chunk)?;
+            if let Err(err) = self.handle_chunk(now, chunk) {
+                if is_recoverable_data_rejection(&err) {
+                    first_err.get_or_insert(err);
+                } else {
+                    return Err(err);
+                }
+            }
         }
         if self.pending_sack && self.state == SctpState::Established {
             self.pending_sack = false;
             self.emit_sack()?;
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -1446,17 +1477,41 @@ impl SctpDataChannelEngine {
         Ok(())
     }
 
+    fn record_rejected_data_chunk(&mut self, data: &SctpDataChunk) {
+        let key = (data.stream_id, data.unordered);
+        self.reassembly.remove(&key);
+        if !data.ending {
+            self.skipped_tails.insert(key);
+        } else {
+            self.skipped_tails.remove(&key);
+            if !data.unordered {
+                self.clear_skipped_ordered_ssn_if_past(data.stream_id, data.stream_seq, true);
+            }
+        }
+    }
+
     fn drain_ooo(&mut self, now: Instant) -> WebRtcProtoResult<()> {
+        let mut first_err = None;
         while let Some(cum) = self.peer_cum_tsn {
             let next = cum.wrapping_add(1);
             let Some(queued) = self.ooo_chunks.get(&next).cloned() else {
                 break;
             };
-            self.deliver_ordered_chunk(now, queued)?;
+            match self.deliver_ordered_chunk(now, queued.clone()) {
+                Ok(()) => {}
+                Err(err) if is_recoverable_data_rejection(&err) => {
+                    self.record_rejected_data_chunk(&queued);
+                    first_err.get_or_insert(err);
+                }
+                Err(err) => return Err(err),
+            }
             if let Some(removed) = self.ooo_chunks.remove(&next) {
                 self.ooo_bytes = self.ooo_bytes.saturating_sub(removed.user_data.len());
             }
             self.peer_cum_tsn = Some(next);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -1473,12 +1528,29 @@ impl SctpDataChannelEngine {
         }
         if data.tsn == expected {
             let tsn = data.tsn;
-            if let Err(err) = self.deliver_ordered_chunk(now, data) {
-                self.pending_sack = prev_pending_sack;
-                return Err(err);
+            let mut first_err = None;
+            match self.deliver_ordered_chunk(now, data.clone()) {
+                Ok(()) => {}
+                Err(err) if is_recoverable_data_rejection(&err) => {
+                    self.record_rejected_data_chunk(&data);
+                    first_err.get_or_insert(err);
+                }
+                Err(err) => {
+                    self.pending_sack = prev_pending_sack;
+                    return Err(err);
+                }
             }
             self.peer_cum_tsn = Some(tsn);
-            self.drain_ooo(now)?;
+            if let Err(err) = self.drain_ooo(now) {
+                if is_recoverable_data_rejection(&err) {
+                    first_err.get_or_insert(err);
+                } else {
+                    return Err(err);
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         } else if !self.ooo_chunks.contains_key(&data.tsn) {
             let ahead = data.tsn.wrapping_sub(expected.wrapping_sub(1));
             if ahead > MAX_OOO_WINDOW
@@ -2899,16 +2971,27 @@ mod tests {
             ppid: PPID_WEBRTC_STRING,
             user_data: Bytes::from_static(b"drop"),
         };
+        let open_ch4 = DcepMessage::Open(DataChannelOpen {
+            channel_type: DcepChannelType::Reliable,
+            priority: 256,
+            reliability_parameter: 0,
+            label: "ch4".into(),
+            protocol: String::new(),
+        })
+        .encode_to_bytes()
+        .unwrap();
         let bad_ooo = SctpDataChunk {
             unordered: false,
             beginning: true,
             ending: true,
             tsn: base.wrapping_add(2),
-            stream_id: 4, // unopened stream -> UnknownStream error
+            stream_id: 4, // valid peer stream parity -> fails with InflightBufferFull when sending ACK
             stream_seq: 0,
-            ppid: PPID_WEBRTC_STRING,
-            user_data: Bytes::from_static(b"bad"),
+            ppid: PPID_DCEP,
+            user_data: open_ch4,
         };
+        let prev_srv_inflight = server.inflight_bytes;
+        server.inflight_bytes = MAX_SEND_QUEUE_BYTES;
         server.ooo_bytes = dropped_chunk.user_data.len() + bad_ooo.user_data.len();
         server
             .ooo_chunks
@@ -2937,7 +3020,7 @@ mod tests {
                     }],
                 },
             ),
-            Err(WebRtcProtoError::Sctp(SctpError::UnknownStream))
+            Err(WebRtcProtoError::Sctp(SctpError::InflightBufferFull))
         ));
         assert_eq!(server.peer_cum_tsn, Some(base));
         assert_eq!(server.ooo_chunks.len(), 2);
@@ -2970,7 +3053,7 @@ mod tests {
         server.ooo_chunks.insert(bad_ooo.tsn, bad_ooo.clone());
         assert!(matches!(
             server.drain_ooo(t0),
-            Err(WebRtcProtoError::Sctp(SctpError::UnknownStream))
+            Err(WebRtcProtoError::Sctp(SctpError::InflightBufferFull))
         ));
         assert_eq!(server.peer_cum_tsn, Some(base.wrapping_add(1)));
         assert_eq!(server.ooo_chunks.len(), 1);
@@ -2981,6 +3064,7 @@ mod tests {
             Some(DataChannelEvent::Message(msg))
                 if msg.payload == DataChannelPayload::Text("good".into())
         ));
+        server.inflight_bytes = prev_srv_inflight;
     }
 
     #[test]
@@ -3112,5 +3196,124 @@ mod tests {
         client.flush_pending(t0).unwrap();
         assert!(client.pending_messages.is_empty());
         assert_eq!(client.pending_bytes, 0);
+    }
+
+    #[test]
+    fn recoverable_ordered_data_rejections_advance_cum_tsn_and_sack_without_wedging_other_channels()
+    {
+        let t0 = Instant::now();
+        let mut client = SctpDataChannelEngine::new(SctpConfig::new(5000, 5000, true));
+        let mut server_cfg = SctpConfig::new(5000, 5000, false);
+        server_cfg.max_message_size = 16;
+        let mut server = SctpDataChannelEngine::new(server_cfg);
+        client.connect(t0).unwrap();
+        for _ in 0..8 {
+            pump(&mut client, &mut server, t0);
+            pump(&mut server, &mut client, t0);
+        }
+        client
+            .send_or_queue(t0, "ch0", "", DataChannelPayload::Text("init0".into()))
+            .unwrap();
+        client
+            .send_or_queue(t0, "ch2", "", DataChannelPayload::Text("init2".into()))
+            .unwrap();
+        for _ in 0..8 {
+            pump(&mut client, &mut server, t0);
+            pump(&mut server, &mut client, t0);
+        }
+        while server.pop_event().is_some() {}
+        while server.pop_outgoing().is_some() {}
+
+        let server_tag = server.local_tag;
+        let make_pkt = |tsn: u32, sid: u16, ssn: u16, b: bool, e: bool, ppid: u32, body: &[u8]| {
+            SctpPacket {
+                src_port: 5000,
+                dst_port: 5000,
+                verification_tag: server_tag,
+                checksum: 0,
+                chunks: vec![SctpChunk::Data(SctpDataChunk {
+                    tsn,
+                    stream_id: sid,
+                    stream_seq: ssn,
+                    ppid,
+                    unordered: false,
+                    beginning: b,
+                    ending: e,
+                    user_data: Bytes::copy_from_slice(body),
+                })],
+            }
+            .encode_with_checksum()
+            .unwrap()
+        };
+
+        let mut next_tsn = server.peer_cum_tsn.unwrap().wrapping_add(1);
+
+        // 1. Oversize single-chunk message on stream 2 returns Err yet advances cum_tsn and emits SACK.
+        let bad_single = make_pkt(next_tsn, 2, 2, true, true, PPID_WEBRTC_BINARY, &[0xAA; 32]);
+        let err = server.handle_packet(t0, &bad_single).unwrap_err();
+        assert!(matches!(
+            err,
+            WebRtcProtoError::Sctp(SctpError::MessageTooLarge)
+        ));
+        assert_eq!(server.peer_cum_tsn, Some(next_tsn));
+        let sack = SctpPacket::decode_exact(server.pop_outgoing().expect("expected SACK")).unwrap();
+        assert!(matches!(
+            sack.chunks.as_slice(),
+            [SctpChunk::Sack(s)] if s.cum_tsn_ack == next_tsn
+        ));
+        next_tsn = next_tsn.wrapping_add(1);
+
+        // 2. Oversize multi-fragment message (B=1,E=0 then B=0,E=1) on stream 2 must absorb tail cleanly.
+        let bad_b = make_pkt(next_tsn, 2, 3, true, false, PPID_WEBRTC_BINARY, &[0xBB; 20]);
+        assert!(matches!(
+            server.handle_packet(t0, &bad_b),
+            Err(WebRtcProtoError::Sctp(SctpError::MessageTooLarge))
+        ));
+        assert_eq!(server.peer_cum_tsn, Some(next_tsn));
+        let _ = server.pop_outgoing().expect("SACK after bad B=1");
+        next_tsn = next_tsn.wrapping_add(1);
+        let bad_e = make_pkt(next_tsn, 2, 3, false, true, PPID_WEBRTC_BINARY, &[0xCC; 4]);
+        server.handle_packet(t0, &bad_e).unwrap();
+        assert_eq!(server.peer_cum_tsn, Some(next_tsn));
+        let _ = server.pop_outgoing().expect("SACK after skipped tail");
+        next_tsn = next_tsn.wrapping_add(1);
+
+        // 3. Invalid UTF-8 on stream 2 arrives AFTER a queued valid stream 0 packet in ooo_chunks:
+        //    both must advance and stream 0's message must be delivered via drain_ooo.
+        let good_tsn = next_tsn.wrapping_add(1);
+        let good_ooo = make_pkt(good_tsn, 0, 2, true, true, PPID_WEBRTC_STRING, b"ok");
+        server.handle_packet(t0, &good_ooo).unwrap();
+        let _ = server.pop_outgoing();
+
+        let bad_utf8 = make_pkt(
+            next_tsn,
+            2,
+            4,
+            true,
+            true,
+            PPID_WEBRTC_STRING,
+            &[0xFF, 0xFE],
+        );
+        assert!(matches!(
+            server.handle_packet(t0, &bad_utf8),
+            Err(WebRtcProtoError::Sctp(SctpError::InvalidUtf8))
+        ));
+        assert_eq!(server.peer_cum_tsn, Some(good_tsn));
+        assert!(server.ooo_chunks.is_empty());
+        let final_sack =
+            SctpPacket::decode_exact(server.pop_outgoing().expect("final SACK")).unwrap();
+        assert!(matches!(
+            final_sack.chunks.as_slice(),
+            [SctpChunk::Sack(s)] if s.cum_tsn_ack == good_tsn
+        ));
+        let mut delivered = Vec::new();
+        while let Some(ev) = server.pop_event() {
+            if let DataChannelEvent::Message(msg) = ev {
+                delivered.push(msg);
+            }
+        }
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].stream_id, 0);
+        assert_eq!(delivered[0].payload, DataChannelPayload::Text("ok".into()));
     }
 }
