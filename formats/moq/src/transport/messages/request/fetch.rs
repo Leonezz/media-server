@@ -1,176 +1,141 @@
-use wire_codec::{ByteCursor, ByteWriter, WireEncode, WireInspect};
+//! FETCH, SUBSCRIBE and SUBSCRIBE_TRACKS select the same typed filters.
+//! Their default ordering and permitted parameters differ (§§9.6, 9.11, 9.17).
+use wire_codec::WireSchema;
 
 use crate::{
-    errors::{MoqFormatError, MoqFormatResult},
-    primitives::{FullTrackName, GroupId, Location, RequestId, SubscriberPriority},
-    transport::params::{GroupOrder, MessageParameter},
-    varint::{read_varint_u64_cursor, write_varint_u64},
+    primitives::{FullTrackName, RequestId, SubscriberPriority, TrackNamespace},
+    transport::params::{GroupOrder, LocationFilter, MessageParameter},
 };
 
-use super::{RequestStreamMessage, decode_parameters, read_bool_u8_cursor, read_request_id};
-
-/// Strongly-typed `FETCH` mode (`Standalone` vs `RelativeJoining` vs `AbsoluteJoining`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FetchMode {
-    /// `0x1`: Standalone range fetch on an explicit track.
-    Standalone {
-        track: FullTrackName,
-        start: Location,
-        end: Location,
-    },
-    /// `0x2`: Relative joining fetch attached to an active `SUBSCRIBE` request.
-    RelativeJoining {
-        joining_request_id: RequestId,
-        joining_start_offset: u64,
-    },
-    /// `0x3`: Absolute joining fetch attached to an active `SUBSCRIBE` request.
-    AbsoluteJoining {
-        joining_request_id: RequestId,
-        joining_start_group: GroupId,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "fetch", spec = media_standards::MOQT_23, syntax = "9.11")]
 pub struct FetchRequest {
+    #[wire(semantics = "6.4.2.1")]
     pub request_id: RequestId,
-    pub subscriber_priority: SubscriberPriority,
-    pub group_order: GroupOrder,
-    pub mode: FetchMode,
+    #[wire(semantics = "2.4")]
+    pub track: FullTrackName,
+    #[wire(syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FetchOkMessage {
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "subscribe", spec = media_standards::MOQT_23, syntax = "9.6")]
+pub struct SubscribeRequest {
+    #[wire(semantics = "6.4.2.1")]
     pub request_id: RequestId,
-    pub group_order: GroupOrder,
-    pub end_of_track: bool,
-    pub end_location: Location,
+    #[wire(semantics = "2.4")]
+    pub track: FullTrackName,
+    #[wire(syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 
-impl FetchMode {
-    fn encode(&self, body: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
-        match self {
-            FetchMode::Standalone { track, start, end } => {
-                write_varint_u64(body, 0x1)?;
-                track.encode(body)?;
-                start.encode(body)?;
-                end.encode(body)?;
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "subscribe_tracks", spec = media_standards::MOQT_23, syntax = "9.17")]
+pub struct SubscribeTracksRequest {
+    #[wire(semantics = "6.4.2.1")]
+    pub request_id: RequestId,
+    #[wire(syntax = "8.7")]
+    pub namespace_prefix: TrackNamespace,
+    #[wire(syntax = "9.19")]
+    pub parameters: Vec<MessageParameter>,
+}
+
+// Preserve the distinction between parameter omission and an explicit value.
+// Only a new subscription or fetch has defaults. Updates leave absent fields alone.
+macro_rules! selection {
+    ($($message:ty),*) => {$(
+        impl $message {
+            pub fn subscriber_priority(&self) -> SubscriberPriority {
+                self.parameters.iter().find_map(|p| match p {
+                    MessageParameter::SubscriberPriority(priority) => Some(*priority),
+                    _ => None,
+                }).unwrap_or_default()
             }
-            FetchMode::RelativeJoining {
-                joining_request_id,
-                joining_start_offset,
-            } => {
-                write_varint_u64(body, 0x2)?;
-                write_varint_u64(body, joining_request_id.0)?;
-                write_varint_u64(body, *joining_start_offset)?;
-            }
-            FetchMode::AbsoluteJoining {
-                joining_request_id,
-                joining_start_group,
-            } => {
-                write_varint_u64(body, 0x3)?;
-                write_varint_u64(body, joining_request_id.0)?;
-                write_varint_u64(body, joining_start_group.0)?;
+
+            pub fn filter(&self) -> LocationFilter {
+                self.parameters.iter().find_map(|p| match p {
+                    MessageParameter::LocationFilter(filter) => Some(*filter),
+                    _ => None,
+                }).unwrap_or_default()
             }
         }
-
-        Ok(())
-    }
-
-    fn decode<C: ByteCursor>(p: &mut C) -> MoqFormatResult<Self> {
-        let f = &RequestStreamMessage::F;
-        let fetch_type = read_varint_u64_cursor(p, f.fetch_type, "fetch.type")?;
-        Ok(match fetch_type {
-            0x1 => {
-                let track = p.scope(f.track, FullTrackName::decode_wire)?;
-                let start = p.scope(f.location, Location::decode_wire)?;
-                let end = p.scope(f.location, Location::decode_wire)?;
-                Self::Standalone { track, start, end }
-            }
-            0x2 => {
-                let joining_request_id =
-                    RequestId(read_varint_u64_cursor(p, f.joining_id, "fetch.joining_id")?);
-                let joining_start_offset =
-                    read_varint_u64_cursor(p, f.joining_offset, "fetch.joining_offset")?;
-                Self::RelativeJoining {
-                    joining_request_id,
-                    joining_start_offset,
-                }
-            }
-            0x3 => {
-                let joining_request_id =
-                    RequestId(read_varint_u64_cursor(p, f.joining_id, "fetch.joining_id")?);
-                let joining_start_group = GroupId(read_varint_u64_cursor(
-                    p,
-                    f.joining_group,
-                    "fetch.joining_group",
-                )?);
-                Self::AbsoluteJoining {
-                    joining_request_id,
-                    joining_start_group,
-                }
-            }
-            other => {
-                return Err(MoqFormatError::ProtocolViolation(format!(
-                    "unknown fetch_type {other:#x}"
-                )));
-            }
-        })
-    }
+    )*};
 }
+
+selection!(
+    SubscribeRequest,
+    SubscribeTracksRequest,
+    FetchRequest,
+    super::PublishRequest
+);
+
+macro_rules! properties {
+    ($($message:ty),*) => {$(
+        impl $message {
+            pub fn include_properties(&self) -> bool {
+                !self.parameters.iter().any(|p| matches!(p, MessageParameter::IncludeProperties(false)))
+            }
+        }
+    )*};
+}
+
+properties!(
+    SubscribeRequest,
+    SubscribeTracksRequest,
+    FetchRequest,
+    super::TrackStatusRequest
+);
+
+fn requested_order(parameters: &[MessageParameter]) -> Option<GroupOrder> {
+    parameters.iter().find_map(|p| match p {
+        MessageParameter::GroupOrder(order) => Some(*order),
+        _ => None,
+    })
+}
+
+macro_rules! subscription {
+    ($($message:ty),*) => {$(
+        impl $message {
+            pub fn paused(&self) -> bool {
+                self.parameters.iter().any(|p| matches!(p, MessageParameter::Paused(true)))
+            }
+
+            /// None means the track's DEFAULT_PUBLISHER_GROUP_ORDER applies.
+            pub fn group_order(&self) -> Option<GroupOrder> {
+                requested_order(&self.parameters)
+            }
+        }
+    )*};
+}
+
+subscription!(
+    SubscribeRequest,
+    SubscribeTracksRequest,
+    super::PublishRequest
+);
+
+macro_rules! fill {
+    ($($message:ty),*) => {$(
+        impl $message {
+            pub fn fill_parameters(&self) -> Option<&[MessageParameter]> {
+                self.parameters.iter().find_map(|p| match p {
+                    MessageParameter::FillParameters(inner) => Some(inner.as_slice()),
+                    _ => None,
+                })
+            }
+        }
+    )*};
+}
+
+fill!(
+    SubscribeRequest,
+    SubscribeTracksRequest,
+    super::PublishRequest,
+    super::RequestUpdateMessage
+);
 
 impl FetchRequest {
-    pub(super) fn encode_after_id(&self, body: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
-        body.write_u8(self.subscriber_priority.0);
-        body.write_u8(self.group_order.to_wire() as u8);
-        self.mode.encode(body)?;
-        MessageParameter::encode_list(&self.parameters, body)
-    }
-
-    pub(super) fn decode<C: ByteCursor>(p: &mut C) -> MoqFormatResult<Self> {
-        let f = &RequestStreamMessage::F;
-        let request_id = read_request_id(p, "fetch.request_id")?;
-        let subscriber_priority = SubscriberPriority(
-            p.u8(f.priority)
-                .map_err(|e| MoqFormatError::wire_field("fetch.priority", e))?,
-        );
-        let group_order = p.try_map_u8(f.group_order, |raw| GroupOrder::from_wire(raw.into()))?;
-        let mode = FetchMode::decode(p)?;
-        let parameters = decode_parameters(p)?;
-        Ok(Self {
-            request_id,
-            subscriber_priority,
-            group_order,
-            mode,
-            parameters,
-        })
-    }
-}
-
-impl FetchOkMessage {
-    pub(super) fn encode_after_id(&self, body: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
-        body.write_u8(self.group_order.explicit()?.to_wire() as u8);
-        body.write_u8(u8::from(self.end_of_track));
-        self.end_location.encode(body)?;
-        MessageParameter::encode_list(&self.parameters, body)
-    }
-
-    pub(super) fn decode<C: ByteCursor>(p: &mut C) -> MoqFormatResult<Self> {
-        let f = &RequestStreamMessage::F;
-        let request_id = read_request_id(p, "fetch_ok.request_id")?;
-        let group_order = p.try_map_u8(f.group_order, |raw| {
-            GroupOrder::from_wire(raw.into())?.explicit()
-        })?;
-        let end_of_track = read_bool_u8_cursor(p, f.end_of_track, "fetch_ok.end_of_track")?;
-        let end_location = p.scope(f.location, Location::decode_wire)?;
-        let parameters = decode_parameters(p)?;
-        Ok(Self {
-            request_id,
-            group_order,
-            end_of_track,
-            end_location,
-            parameters,
-        })
+    pub fn group_order(&self) -> GroupOrder {
+        requested_order(&self.parameters).unwrap_or(GroupOrder::Ascending)
     }
 }

@@ -1,4 +1,4 @@
-use std::{num::NonZeroU64, str::FromStr};
+use std::{borrow::Cow, num::NonZeroU64, str::FromStr};
 
 use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
@@ -6,16 +6,18 @@ use wire_codec::{
     WireInspect, WireSchema,
 };
 
+use crate::transport::params::TrackPropertySummary;
+
 use crate::{
     codec_id::WebCodecsCodec,
     errors::{MoqFormatError, MoqFormatResult},
     transport::kvp::{
-        RawKeyValuePair, RawParamValue, decode_length_prefixed_kvps, decode_single_stream_kvps,
-        encode_length_prefixed_kvps,
+        RawKeyValuePair, RawParamValue, decode_loc_properties, encode_length_prefixed_kvps,
+        encode_single_stream_kvps, length_prefixed,
     },
 };
 
-/// Default LOC timescale: microseconds (`1_000_000` ticks/sec), matching WebCodecs `timestamp`.
+/// A microsecond media clock is explicit. An absent clock denotes Unix time.
 pub const LOC_MICROSECOND_TIMESCALE: u64 = 1_000_000;
 
 /// Video Frame Marking bitfield carried in LOC property `0x09`.
@@ -232,8 +234,8 @@ impl AudioLevel {
     }
 }
 
-/// Normative `draft-ietf-moq-loc` (main branch) Track and Object Properties.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// draft-ietf-moq-loc-05 §2.3, §6. Track and Object Properties.
+#[derive(Clone, PartialEq, Eq, wire_codec::InspectLabel)]
 pub enum LocProperty {
     /// `0x08` (even): Timestamp units per second (`vi64`, must be non-zero).
     Timescale(NonZeroU64),
@@ -253,6 +255,33 @@ pub enum LocProperty {
     Unknown(RawKeyValuePair),
 }
 
+impl std::fmt::Debug for LocProperty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::VideoConfig(bytes) => f
+                .debug_tuple("VideoConfigBytes")
+                .field(&bytes.len())
+                .finish(),
+            Self::AudioConfig(bytes) => f
+                .debug_tuple("AudioConfigBytes")
+                .field(&bytes.len())
+                .finish(),
+            Self::CodecString(WebCodecsCodec::Custom(_)) => f.write_str("CodecString(Custom)"),
+            Self::CodecString(codec) => f.debug_tuple("CodecString").field(codec).finish(),
+            Self::Timescale(n) => f.debug_tuple("Timescale").field(n).finish(),
+            Self::Timestamp(n) => f.debug_tuple("Timestamp").field(n).finish(),
+            Self::AudioLevel(level) => f.debug_tuple("AudioLevel").field(level).finish(),
+            Self::VideoFrameMarking(marking) => {
+                f.debug_tuple("VideoFrameMarking").field(marking).finish()
+            }
+            Self::Unknown(raw) => f
+                .debug_struct("Unknown")
+                .field("key", &raw.key)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 impl LocProperty {
     pub const ID_TIMESCALE: u64 = 0x08;
     pub const ID_VIDEO_FRAME_MARKING: u64 = 0x09;
@@ -261,6 +290,19 @@ impl LocProperty {
     pub const ID_AUDIO_CONFIG: u64 = 0x0F;
     pub const ID_TIMESTAMP: u64 = 0x10;
     pub const ID_CODEC_STRING: u64 = 0x11;
+
+    pub const fn id(&self) -> u64 {
+        match self {
+            Self::Timescale(_) => Self::ID_TIMESCALE,
+            Self::Timestamp(_) => Self::ID_TIMESTAMP,
+            Self::VideoFrameMarking(_) => Self::ID_VIDEO_FRAME_MARKING,
+            Self::AudioLevel(_) => Self::ID_AUDIO_LEVEL,
+            Self::VideoConfig(_) => Self::ID_VIDEO_CONFIG,
+            Self::AudioConfig(_) => Self::ID_AUDIO_CONFIG,
+            Self::CodecString(_) => Self::ID_CODEC_STRING,
+            Self::Unknown(raw) => raw.key,
+        }
+    }
 
     pub fn to_raw(&self) -> MoqFormatResult<RawKeyValuePair> {
         match self {
@@ -307,13 +349,11 @@ impl LocProperty {
             (Self::ID_AUDIO_CONFIG, RawParamValue::Bytes(b)) => Ok(Self::AudioConfig(b)),
             (Self::ID_TIMESTAMP, RawParamValue::VarInt(ts)) => Ok(Self::Timestamp(ts)),
             (Self::ID_CODEC_STRING, RawParamValue::Bytes(b)) => {
-                let s = String::from_utf8(b.to_vec()).map_err(|source| {
-                    MoqFormatError::InvalidUtf8 {
-                        field: "loc.codec_string",
-                        source: source.utf8_error(),
-                    }
+                let s = std::str::from_utf8(&b).map_err(|source| MoqFormatError::InvalidUtf8 {
+                    field: "loc.codec_string",
+                    source,
                 })?;
-                Ok(Self::CodecString(WebCodecsCodec::from_str(&s).unwrap()))
+                Ok(Self::CodecString(WebCodecsCodec::from_str(s).unwrap()))
             }
             (key, value) => Ok(Self::Unknown(RawKeyValuePair { key, value })),
         }
@@ -330,24 +370,115 @@ impl LocProperty {
         encode_length_prefixed_kvps(&raw, writer)
     }
 
-    pub fn decode_object_properties<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
-    ) -> MoqFormatResult<Vec<Self>> {
-        let raw = decode_length_prefixed_kvps(reader, "loc_object_properties")?;
-        raw.into_iter().map(Self::from_raw).collect()
+    pub fn decode_object_properties<C: ByteCursor>(reader: &mut C) -> MoqFormatResult<Vec<Self>> {
+        length_prefixed(reader, "loc_object_properties", decode_loc_properties)
     }
 
-    /// Decode an already length-delimited LOC properties body without re-encoding a length prefix.
-    pub fn decode_object_properties_body<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+    /// Decode an already length-delimited LOC properties body.
+    pub fn decode_object_properties_body<C: ByteCursor>(
+        reader: &mut C,
     ) -> MoqFormatResult<Vec<Self>> {
-        let raw = decode_single_stream_kvps(reader, "loc_object_properties")?;
-        raw.into_iter().map(Self::from_raw).collect()
+        decode_loc_properties(reader)
     }
 }
 
+/// An already delimited Object Properties body, as retained by WireTap.
+/// The length belongs to the enclosing MOQT record.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name="loc_object_properties",spec=media_standards::LOC_05,syntax="2.3",reference(spec=media_standards::MOQT_23,clause="8.3",role=syntax))]
+pub struct LocObjectProperties {
+    pub properties: Vec<LocProperty>,
+}
+
+impl WireInspect for LocObjectProperties {
+    type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> MoqFormatResult<Self> {
+        let properties = cursor.scope(
+            Self::F.properties,
+            LocProperty::decode_object_properties_body,
+        )?;
+        Ok(Self { properties })
+    }
+}
+
+impl WireDecode for LocObjectProperties {
+    type Error = MoqFormatError;
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> MoqFormatResult<Self> {
+        Self::decode_wire(reader)
+    }
+}
+
+impl WireEncode for LocObjectProperties {
+    type Error = MoqFormatError;
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
+        let raw = self
+            .properties
+            .iter()
+            .map(LocProperty::to_raw)
+            .collect::<MoqFormatResult<Vec<_>>>()?;
+        encode_single_stream_kvps(&raw, writer)
+    }
+}
+
+/// Decode the endpoint's view of PUBLISH, SUBSCRIBE_OK, or FETCH_OK
+/// properties. The transport retains the original pairs for forwarding.
+pub fn decode_track_properties(
+    properties: &[RawKeyValuePair],
+) -> MoqFormatResult<Vec<LocProperty>> {
+    if TrackPropertySummary::parse(properties)?.malformed {
+        return Err(MoqFormatError::KeyValueFormatting(
+            "malformed track properties".into(),
+        ));
+    }
+    let mut decoded = Vec::with_capacity(properties.len());
+    for pair in properties {
+        decoded.push(LocProperty::from_raw(pair.clone())?);
+    }
+    if let Cow::Owned(expanded) = resolved_properties(&decoded)? {
+        decoded = expanded;
+    }
+    LocHeaderView::from_track_properties(&decoded)?;
+    Ok(decoded)
+}
+
+/// MOQT-23 §10.7. Endpoints search both lists. Preserve the immutable
+/// bytes on the transport object, using a temporary view only when present.
+/// Never recurse on another IMMUTABLE_PROPERTIES key.
+pub(crate) fn resolved_properties(
+    props: &[LocProperty],
+) -> MoqFormatResult<Cow<'_, [LocProperty]>> {
+    let immutable = TrackPropertySummary::IMMUTABLE_PROPERTIES;
+    let Some(index) = props.iter().position(|p| p.id() == immutable) else {
+        return Ok(Cow::Borrowed(props));
+    };
+    let invalid = || MoqFormatError::InvalidLocProperty {
+        property_id: immutable,
+        reason: "malformed or nested immutable properties".into(),
+    };
+    let LocProperty::Unknown(RawKeyValuePair {
+        value: RawParamValue::Bytes(bytes),
+        ..
+    }) = &props[index]
+    else {
+        return Err(invalid());
+    };
+    if props[index + 1..].iter().any(|p| p.id() == immutable) {
+        return Err(invalid());
+    }
+    let nested = decode_loc_properties(&mut ByteReader::new(bytes.clone()))?;
+    if nested.iter().any(|p| p.id() == immutable) {
+        return Err(invalid());
+    }
+    let mut expanded = Vec::with_capacity(props.len() - 1 + nested.len());
+    expanded.extend_from_slice(&props[..index]);
+    expanded.extend(nested);
+    expanded.extend_from_slice(&props[index + 1..]);
+    Ok(Cow::Owned(expanded))
+}
+
 /// Structured view helper over a slice of [`LocProperty`] items.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct LocHeaderView {
     pub timescale: Option<NonZeroU64>,
     pub timestamp: Option<u64>,
@@ -358,10 +489,97 @@ pub struct LocHeaderView {
     pub codec_string: Option<WebCodecsCodec>,
 }
 
+/// LOC-05 §§2.3.1.1–2. Wall-clock and media timestamps may share a
+/// numerical scale but do not share an epoch.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum LocTimestamp {
+    UnixMicros(u64),
+    Media { ticks: u64, timescale: NonZeroU64 },
+}
+
+impl LocTimestamp {
+    /// Round once at the nanosecond boundary and reject out-of-range values.
+    pub fn nanoseconds(self) -> Option<u64> {
+        match self {
+            Self::UnixMicros(us) => us.checked_mul(1_000),
+            Self::Media { ticks, timescale } => {
+                let scale = u128::from(timescale.get());
+                u64::try_from((u128::from(ticks) * 1_000_000_000 + scale / 2) / scale).ok()
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for LocHeaderView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocHeaderView")
+            .field("timestamp", &self.timestamp)
+            .field("timescale", &self.timescale)
+            .field(
+                "video_config_bytes",
+                &self.video_config.as_ref().map(Bytes::len),
+            )
+            .field(
+                "audio_config_bytes",
+                &self.audio_config.as_ref().map(Bytes::len),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 impl LocHeaderView {
-    pub fn from_properties(props: &[LocProperty]) -> Self {
+    pub fn from_object_properties(props: &[LocProperty]) -> MoqFormatResult<Self> {
+        Self::parse(props, false)
+    }
+
+    pub fn from_track_properties(props: &[LocProperty]) -> MoqFormatResult<Self> {
+        Self::parse(props, true)
+    }
+
+    fn parse(props: &[LocProperty], on_track: bool) -> MoqFormatResult<Self> {
         let mut view = Self::default();
-        for p in props {
+        let mut seen = 0u32;
+        let props = resolved_properties(props)?;
+        for p in props.iter() {
+            let id = p.id();
+            if !on_track
+                && matches!(
+                    id,
+                    TrackPropertySummary::DEFAULT_PUBLISHER_PRIORITY
+                        | TrackPropertySummary::DEFAULT_PUBLISHER_GROUP_ORDER
+                        | TrackPropertySummary::DYNAMIC_GROUPS
+                        | TrackPropertySummary::MAX_CACHE_DURATION
+                )
+            {
+                return Err(MoqFormatError::InvalidLocProperty {
+                    property_id: id,
+                    reason: "track-only property on an object".into(),
+                });
+            }
+            if on_track
+                && matches!(
+                    id,
+                    LocProperty::ID_TIMESTAMP
+                        | LocProperty::ID_AUDIO_LEVEL
+                        | LocProperty::ID_VIDEO_FRAME_MARKING
+                )
+            {
+                return Err(MoqFormatError::InvalidLocProperty {
+                    property_id: id,
+                    reason: "object-only property on a track".into(),
+                });
+            }
+            // Unknown extension IDs can have their own repetition rules.
+            if !matches!(p, LocProperty::Unknown(_)) || id == LocProperty::ID_VIDEO_FRAME_MARKING {
+                let bit = 1u32 << id;
+                if seen & bit != 0 {
+                    return Err(MoqFormatError::InvalidLocProperty {
+                        property_id: id,
+                        reason: "duplicate LOC property".into(),
+                    });
+                }
+                seen |= bit;
+            }
             match p {
                 LocProperty::Timescale(v) => view.timescale = Some(*v),
                 LocProperty::Timestamp(v) => view.timestamp = Some(*v),
@@ -373,17 +591,138 @@ impl LocHeaderView {
                 LocProperty::Unknown(_) => {}
             }
         }
-        view
+        Ok(view)
     }
 
-    /// Convert LOC timestamp + timescale (defaulting to microseconds) into nanoseconds.
-    pub fn timestamp_ns(&self, track_default_timescale: Option<NonZeroU64>) -> Option<u64> {
+    pub fn presentation_time(&self, track_timescale: Option<NonZeroU64>) -> Option<LocTimestamp> {
         let ticks = self.timestamp?;
-        let scale = self
-            .timescale
-            .or(track_default_timescale)
-            .map_or(LOC_MICROSECOND_TIMESCALE, NonZeroU64::get);
-        let ns = (u128::from(ticks) * 1_000_000_000u128) / u128::from(scale);
-        u64::try_from(ns).ok()
+        Some(match self.timescale.or(track_timescale) {
+            Some(timescale) => LocTimestamp::Media { ticks, timescale },
+            None => LocTimestamp::UnixMicros(ticks),
+        })
+    }
+
+    pub fn timestamp_ns(&self, track_timescale: Option<NonZeroU64>) -> Option<u64> {
+        self.presentation_time(track_timescale)?.nanoseconds()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_body_inspects_each_delta_at_its_original_offset() {
+        use wire_codec::{BitHit, NodeStatus};
+        // Absolute IDs 8, 9, 16. Empty or complete record prefixes are also
+        // valid property lists because the outer length belongs to MOQT.
+        let raw = &[8, 30, 1, 1, 0xe0, 7, 9][..];
+        let inspected = LocObjectProperties::inspect_slice(raw);
+        let body = inspected.parsed.unwrap();
+        assert_eq!(body, LocObjectProperties::decode_exact(raw).unwrap());
+        assert_eq!(body.encode_to_vec().unwrap(), raw);
+        assert_eq!(body.properties[2], LocProperty::Timestamp(9));
+        for (i, range) in [(0, 0..2), (1, 2..5), (2, 5..7)] {
+            let field = inspected
+                .tree
+                .find_by_path(&format!("properties.entry[{i}]"))
+                .unwrap();
+            assert_eq!(field.span.byte_range(), range);
+            let key = inspected
+                .tree
+                .find_by_path(&format!("properties.entry[{i}].key"))
+                .unwrap();
+            assert_eq!(
+                inspected.tree.node_at_bit(key.span.start),
+                BitHit::Node(key.id)
+            );
+        }
+        for n in 0..raw.len() {
+            let plain = LocObjectProperties::decode_exact(&raw[..n]);
+            let traced = LocObjectProperties::inspect_slice(&raw[..n]);
+            assert_eq!(plain.is_ok(), traced.parsed.is_ok());
+            assert_eq!(plain.is_ok(), matches!(n, 0 | 2 | 5));
+        }
+        let invalid = LocObjectProperties::inspect_slice(&[8, 0]);
+        assert!(invalid.parsed.is_err());
+        assert_eq!(
+            invalid
+                .tree
+                .find_by_path("properties.entry[0].value")
+                .unwrap()
+                .status,
+            NodeStatus::Invalid
+        );
+    }
+
+    #[test]
+    fn immutable_track_and_object_properties_resolve_once_without_rewriting_the_wrapper() {
+        let wrap = |data: &'static [u8]| {
+            RawKeyValuePair::odd(
+                TrackPropertySummary::IMMUTABLE_PROPERTIES,
+                Bytes::from_static(data),
+            )
+            .unwrap()
+        };
+        let scale = NonZeroU64::new(30).unwrap();
+        let input = wrap(&[0x08, 30, 0x07, 2, 0x12, 0x10]);
+        let props = decode_track_properties(std::slice::from_ref(&input)).unwrap();
+        assert_eq!(
+            props,
+            [
+                LocProperty::Timescale(scale),
+                LocProperty::AudioConfig(Bytes::from_static(&[0x12, 0x10]))
+            ]
+        );
+        assert!(
+            decode_track_properties(&[
+                input,
+                RawKeyValuePair::even(LocProperty::ID_TIMESCALE, 1).unwrap()
+            ])
+            .is_err()
+        );
+        let nested = wrap(&[0x0b, 0]);
+        assert!(decode_track_properties(std::slice::from_ref(&nested)).is_err());
+        assert!(LocHeaderView::from_object_properties(&[LocProperty::Unknown(nested)]).is_err());
+        assert!(decode_track_properties(&[wrap(&[0x0d, 3, 0])]).is_err());
+        let timestamp = wrap(&[0x10, 9]);
+        assert!(decode_track_properties(std::slice::from_ref(&timestamp)).is_err());
+        let object = LocProperty::from_raw(timestamp.clone()).unwrap();
+        let view = LocHeaderView::from_object_properties(std::slice::from_ref(&object)).unwrap();
+        assert_eq!(view.timestamp, Some(9));
+        assert_eq!(object.to_raw().unwrap(), timestamp);
+        assert!(
+            LocHeaderView::from_object_properties(&[object, LocProperty::Timestamp(10)]).is_err()
+        );
+        let priority =
+            RawKeyValuePair::even(TrackPropertySummary::DEFAULT_PUBLISHER_PRIORITY, 10).unwrap();
+        assert!(decode_track_properties(std::slice::from_ref(&priority)).is_ok());
+        assert!(LocHeaderView::from_object_properties(&[LocProperty::Unknown(priority)]).is_err());
+    }
+
+    #[test]
+    fn property_scope_and_clock_domain_survive_conversion() {
+        let ts = LocProperty::Timestamp(2);
+        let media_scale = NonZeroU64::new(3).unwrap();
+        assert!(LocHeaderView::from_track_properties(std::slice::from_ref(&ts)).is_err());
+        assert!(LocHeaderView::from_object_properties(&[ts.clone(), ts.clone()]).is_err());
+        let view = LocHeaderView::from_object_properties(std::slice::from_ref(&ts)).unwrap();
+        assert_eq!(
+            view.presentation_time(None),
+            Some(LocTimestamp::UnixMicros(2))
+        );
+        assert_eq!(view.timestamp_ns(None), Some(2_000));
+        assert_eq!(view.timestamp_ns(Some(media_scale)), Some(666_666_667));
+        let explicit =
+            LocHeaderView::from_object_properties(&[ts, LocProperty::Timescale(media_scale)])
+                .unwrap();
+        assert_eq!(
+            explicit.presentation_time(Some(NonZeroU64::MIN)),
+            Some(LocTimestamp::Media {
+                ticks: 2,
+                timescale: media_scale
+            })
+        );
+        assert_eq!(LocTimestamp::UnixMicros(u64::MAX).nanoseconds(), None);
     }
 }

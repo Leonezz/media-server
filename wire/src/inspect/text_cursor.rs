@@ -210,6 +210,40 @@ pub trait TextCursor<'a>: Sized {
         E: fmt::Display,
         F: FnOnce(&'a str) -> Result<T, E>;
 
+    /// Validate a sensitive token and retain only its physical range. Neither
+    /// the substring, its label, nor conversion error text enters the tree.
+    fn try_map_redacted_str<T, E>(
+        &mut self,
+        field: FieldSpec,
+        sub: &'a str,
+        parse: impl FnOnce(&'a str) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let result = parse(sub);
+        self.inspect_with_tracer(|reader| {
+            let span = reader.span_of(sub);
+            let status = if result.is_ok() {
+                NodeStatus::Ok
+            } else {
+                NodeStatus::Invalid
+            };
+            let id = reader.builder.push_node(
+                field.descriptor(),
+                None,
+                span,
+                BitCoding::Text,
+                SyntaxValue::Text(Cow::Borrowed("[redacted]")),
+                None,
+                status,
+            );
+            if result.is_err() {
+                reader
+                    .builder
+                    .push_diagnostic(id, span, "invalid redacted field".to_owned());
+            }
+        });
+        result
+    }
+
     /// Parse/validate an unsigned integer text token `sub`, storing `SyntaxValue::UInt(raw)` on `Ok`
     /// (honoring `#[wire(hex)]` / `unit` metadata) or `NodeStatus::Invalid` on `Err`.
     fn try_map_uint_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>

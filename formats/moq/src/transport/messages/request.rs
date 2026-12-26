@@ -1,216 +1,358 @@
-//! Request stream routing, subscriptions and request lifecycle messages.
-pub(super) mod fetch;
-pub(super) mod publish;
+//! Bidirectional stream messages. The stream identifies the request when
+//! decoding a response or notification (§6.4.2).
+mod error;
+mod fetch;
+mod publish;
 
-use tokio_util::{
-    bytes::{Buf, BytesMut},
-    codec::Decoder,
-};
+use bytes::{Buf, BytesMut};
+use tokio_util::codec::Decoder;
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, FieldSpec, FramedWireCodec, StructSchema, WireDecode,
-    WireEncode, WireFrame, WireInspect,
+    ByteCursor, ByteReader, ByteWriter, FramedWireCodec, StructSchema, WireDecode, WireEncode,
+    WireFrame, WireInspect, WireSchema,
 };
-
-use crate::{
-    errors::{MoqFormatError, MoqFormatResult},
-    primitives::{FullTrackName, RequestId, SubscriberPriority, TrackAlias, TrackNamespace},
-    transport::{
-        error_codes::RequestErrorCode,
-        params::{GroupOrder, MessageParameter, SubscriptionFilter},
-    },
-    varint::{
-        read_varint_string_cursor, read_varint_u64_cursor, write_varint_str, write_varint_u64,
-    },
-};
-
-use fetch::{FetchOkMessage, FetchRequest};
-use publish::{PublishDoneMessage, PublishOkMessage, PublishRequest};
 
 use super::{
-    MSG_FETCH, MSG_FETCH_OK, MSG_PUBLISH, MSG_PUBLISH_DONE, MSG_PUBLISH_NAMESPACE, MSG_PUBLISH_OK,
+    GoawayMessage, MSG_FETCH, MSG_GOAWAY, MSG_NAMESPACE, MSG_NAMESPACE_DONE, MSG_PUBLISH,
+    MSG_PUBLISH_DONE, MSG_PUBLISH_NAMESPACE, MSG_PUBLISH_SKIPPED, MSG_PUBLISH_STATE_NOTIFY,
     MSG_REQUEST_ERROR, MSG_REQUEST_OK, MSG_REQUEST_UPDATE, MSG_SUBSCRIBE, MSG_SUBSCRIBE_NAMESPACE,
-    MSG_SUBSCRIBE_OK, MSG_TRACK_STATUS, RequestStreamMessage,
+    MSG_SUBSCRIBE_OK, MSG_SUBSCRIBE_TRACKS, MSG_TRACK_STATUS, RequestStreamMessage,
     framing::{decode_framed_message, encode_framed_message, peek_framed_len},
 };
+use crate::{
+    errors::{MoqFormatError, MoqFormatResult},
+    primitives::{FullTrackName, RequestId, TrackAlias, TrackNamespace},
+    transport::{error_codes::RequestErrorCode, params::MessageParameter},
+    varint::read_vi64_cursor,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubscribeRequest {
-    pub request_id: RequestId,
-    pub track: FullTrackName,
-    pub parameters: Vec<MessageParameter>,
-}
+pub use error::{ErrorDetail, Redirect, RequestErrorMessage};
+pub use fetch::{FetchRequest, SubscribeRequest, SubscribeTracksRequest};
+pub use publish::{
+    PublishDoneMessage, PublishRequest, PublishStateNotifyMessage, RequestOkMessage,
+    SubscribeOkMessage,
+};
 
-impl SubscribeRequest {
-    pub fn subscriber_priority(&self) -> SubscriberPriority {
-        self.parameters
-            .iter()
-            .find_map(|p| match p {
-                MessageParameter::SubscriberPriority(prio) => Some(*prio),
-                _ => None,
-            })
-            .unwrap_or_default()
-    }
-
-    pub fn group_order(&self) -> GroupOrder {
-        self.parameters
-            .iter()
-            .find_map(|p| match p {
-                MessageParameter::GroupOrder(order) => Some(*order),
-                _ => None,
-            })
-            .unwrap_or_default()
-    }
-
-    pub fn filter(&self) -> SubscriptionFilter {
-        self.parameters
-            .iter()
-            .find_map(|p| match p {
-                MessageParameter::SubscriptionFilter(f) => Some(*f),
-                _ => None,
-            })
-            .unwrap_or_default()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubscribeOkMessage {
-    pub request_id: RequestId,
-    pub track_alias: TrackAlias,
-    pub parameters: Vec<MessageParameter>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "publish_namespace", spec = media_standards::MOQT_23, syntax = "9.13")]
 pub struct PublishNamespaceRequest {
+    #[wire(semantics = "6.4.2.1")]
     pub request_id: RequestId,
+    #[wire(syntax = "8.7")]
     pub namespace: TrackNamespace,
+    #[wire(syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "subscribe_namespace", spec = media_standards::MOQT_23, syntax = "9.14")]
 pub struct SubscribeNamespaceRequest {
+    #[wire(semantics = "6.4.2.1")]
     pub request_id: RequestId,
+    #[wire(syntax = "8.7")]
     pub namespace_prefix: TrackNamespace,
+    #[wire(syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "namespace", spec = media_standards::MOQT_23, syntax = "9.15")]
+pub struct NamespaceMessage {
+    #[wire(syntax = "8.7")]
+    pub namespace_suffix: TrackNamespace,
+    #[wire(syntax = "9.19")]
+    pub parameters: Vec<MessageParameter>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "namespace_done", spec = media_standards::MOQT_23, syntax = "9.16")]
+pub struct NamespaceDoneMessage {
+    #[wire(syntax = "8.7")]
+    pub namespace_suffix: TrackNamespace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "publish_skipped", spec = media_standards::MOQT_23, syntax = "9.18")]
+pub struct PublishSkippedMessage {
+    /// Namespace suffix followed by the complete track name.
+    pub track_suffix: FullTrackName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "track_status", spec = media_standards::MOQT_23, syntax = "9.12")]
 pub struct TrackStatusRequest {
+    #[wire(semantics = "6.4.2.1")]
     pub request_id: RequestId,
+    #[wire(semantics = "2.4")]
     pub track: FullTrackName,
+    #[wire(syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "request_update", spec = media_standards::MOQT_23, syntax = "9.5")]
 pub struct RequestUpdateMessage {
+    #[wire(semantics = "6.4.2.1")]
     pub request_id: RequestId,
+    #[wire(syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RequestOkMessage {
-    pub request_id: RequestId,
-    pub parameters: Vec<MessageParameter>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RequestErrorMessage {
-    pub request_id: RequestId,
-    pub error_code: RequestErrorCode,
-    pub retry_interval_ms: Option<u64>,
-    pub reason_phrase: String,
+impl RequestUpdateMessage {
+    /// A request stream accepts only the subset of updates in §9.5 for
+    /// its initiating message. TRACK_STATUS is a single-shot request.
+    pub fn validate_for(&self, request_type: u64) -> MoqFormatResult<()> {
+        if !matches!(
+            request_type,
+            MSG_SUBSCRIBE
+                | MSG_PUBLISH
+                | MSG_FETCH
+                | MSG_PUBLISH_NAMESPACE
+                | MSG_SUBSCRIBE_NAMESPACE
+                | MSG_SUBSCRIBE_TRACKS
+        ) {
+            return Err(MoqFormatError::UnexpectedMessage(MSG_REQUEST_UPDATE));
+        }
+        for parameter in &self.parameters {
+            let kind = parameter.parameter_type();
+            if !kind.allowed_in_update(request_type) {
+                return Err(MoqFormatError::InvalidParameter(kind.into()));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl RequestStreamMessage {
-    pub fn request_id(&self) -> RequestId {
-        self.header().1
-    }
-
-    fn header(&self) -> (u64, RequestId) {
+    const fn descriptor(&self) -> (u64, &'static str) {
         match self {
-            Self::Subscribe(m) => (MSG_SUBSCRIBE, m.request_id),
-            Self::SubscribeOk(m) => (MSG_SUBSCRIBE_OK, m.request_id),
-            Self::PublishNamespace(m) => (MSG_PUBLISH_NAMESPACE, m.request_id),
-            Self::SubscribeNamespace(m) => (MSG_SUBSCRIBE_NAMESPACE, m.request_id),
-            Self::Publish(m) => (MSG_PUBLISH, m.request_id),
-            Self::PublishOk(m) => (MSG_PUBLISH_OK, m.request_id),
-            Self::PublishDone(m) => (MSG_PUBLISH_DONE, m.request_id),
-            Self::Fetch(m) => (MSG_FETCH, m.request_id),
-            Self::FetchOk(m) => (MSG_FETCH_OK, m.request_id),
-            Self::TrackStatus(m) => (MSG_TRACK_STATUS, m.request_id),
-            Self::RequestUpdate(m) => (MSG_REQUEST_UPDATE, m.request_id),
-            Self::RequestOk(m) => (MSG_REQUEST_OK, m.request_id),
-            Self::RequestError(m) => (MSG_REQUEST_ERROR, m.request_id),
+            Self::Subscribe(_) => (MSG_SUBSCRIBE, "SUBSCRIBE"),
+            Self::SubscribeOk(_) => (MSG_SUBSCRIBE_OK, "SUBSCRIBE_OK"),
+            Self::PublishNamespace(_) => (MSG_PUBLISH_NAMESPACE, "PUBLISH_NAMESPACE"),
+            Self::SubscribeNamespace(_) => (MSG_SUBSCRIBE_NAMESPACE, "SUBSCRIBE_NAMESPACE"),
+            Self::SubscribeTracks(_) => (MSG_SUBSCRIBE_TRACKS, "SUBSCRIBE_TRACKS"),
+            Self::Namespace(_) => (MSG_NAMESPACE, "NAMESPACE"),
+            Self::NamespaceDone(_) => (MSG_NAMESPACE_DONE, "NAMESPACE_DONE"),
+            Self::PublishSkipped(_) => (MSG_PUBLISH_SKIPPED, "PUBLISH_SKIPPED"),
+            Self::Publish(_) => (MSG_PUBLISH, "PUBLISH"),
+            Self::PublishDone(_) => (MSG_PUBLISH_DONE, "PUBLISH_DONE"),
+            Self::PublishStateNotify(_) => (MSG_PUBLISH_STATE_NOTIFY, "PUBLISH_STATE_NOTIFY"),
+            Self::Fetch(_) => (MSG_FETCH, "FETCH"),
+            Self::TrackStatus(_) => (MSG_TRACK_STATUS, "TRACK_STATUS"),
+            Self::RequestUpdate(_) => (MSG_REQUEST_UPDATE, "REQUEST_UPDATE"),
+            Self::RequestOk(_) => (MSG_REQUEST_OK, "REQUEST_OK"),
+            Self::RequestError(_) => (MSG_REQUEST_ERROR, "REQUEST_ERROR"),
+            Self::Goaway(_) => (MSG_GOAWAY, "GOAWAY"),
         }
     }
 
-    pub const fn is_request_initiator(&self) -> bool {
-        matches!(
-            self,
-            Self::Subscribe(_)
-                | Self::PublishNamespace(_)
-                | Self::SubscribeNamespace(_)
-                | Self::Publish(_)
-                | Self::Fetch(_)
-                | Self::TrackStatus(_)
-        )
+    pub const fn message_type(&self) -> u64 {
+        self.descriptor().0
     }
 
-    #[inline]
+    /// Stable MOQT name for control traces and the analyzer.
+    pub const fn message_name(&self) -> &'static str {
+        self.descriptor().1
+    }
+
+    pub const fn request_id(&self) -> Option<RequestId> {
+        Some(match self {
+            Self::Subscribe(m) => m.request_id,
+            Self::PublishNamespace(m) => m.request_id,
+            Self::SubscribeNamespace(m) => m.request_id,
+            Self::SubscribeTracks(m) => m.request_id,
+            Self::Publish(m) => m.request_id,
+            Self::Fetch(m) => m.request_id,
+            Self::TrackStatus(m) => m.request_id,
+            Self::RequestUpdate(m) => m.request_id,
+            _ => return None,
+        })
+    }
+
+    pub const fn is_request_initiator(&self) -> bool {
+        self.request_id().is_some() && !matches!(self, Self::RequestUpdate(_))
+    }
+
+    pub fn parameters(&self) -> &[MessageParameter] {
+        match self {
+            Self::Subscribe(m) => &m.parameters,
+            Self::SubscribeOk(m) => &m.parameters,
+            Self::PublishNamespace(m) => &m.parameters,
+            Self::SubscribeNamespace(m) => &m.parameters,
+            Self::SubscribeTracks(m) => &m.parameters,
+            Self::Namespace(m) => &m.parameters,
+            Self::Publish(m) => &m.parameters,
+            Self::PublishStateNotify(m) => &m.parameters,
+            Self::Fetch(m) => &m.parameters,
+            Self::TrackStatus(m) => &m.parameters,
+            Self::RequestUpdate(m) => &m.parameters,
+            Self::RequestOk(m) => &m.parameters,
+            Self::NamespaceDone(_)
+            | Self::PublishSkipped(_)
+            | Self::PublishDone(_)
+            | Self::RequestError(_)
+            | Self::Goaway(_) => &[],
+        }
+    }
+
+    pub fn validate_filter_ranges(&self, max_ranges: u64) -> Result<(), RequestErrorCode> {
+        MessageParameter::validate_filter_ranges(self.parameters(), max_ranges)
+    }
+
     pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
         FramedWireCodec::<Self>::new().decode(buf)
     }
 
-    fn decode_payload<C: ByteCursor>(msg_type: u64, p: &mut C) -> MoqFormatResult<Self> {
-        let f = &Self::F;
-        Ok(match msg_type {
-            MSG_SUBSCRIBE => Self::Subscribe(SubscribeRequest {
-                request_id: read_request_id(p, "subscribe.request_id")?,
-                track: p.scope(f.track, FullTrackName::decode_wire)?,
-                parameters: decode_parameters(p)?,
-            }),
-            MSG_SUBSCRIBE_OK => Self::SubscribeOk(SubscribeOkMessage {
-                request_id: read_request_id(p, "subscribe_ok.request_id")?,
-                track_alias: TrackAlias(read_varint_u64_cursor(
-                    p,
-                    f.track_alias,
-                    "subscribe_ok.track_alias",
-                )?),
-                parameters: decode_parameters(p)?,
-            }),
-            MSG_PUBLISH_NAMESPACE => Self::PublishNamespace(PublishNamespaceRequest {
-                request_id: read_request_id(p, "publish_namespace.request_id")?,
-                namespace: p.scope(f.namespace, TrackNamespace::decode_wire)?,
-                parameters: decode_parameters(p)?,
-            }),
-            MSG_SUBSCRIBE_NAMESPACE => Self::SubscribeNamespace(SubscribeNamespaceRequest {
-                request_id: read_request_id(p, "subscribe_namespace.request_id")?,
-                namespace_prefix: p.scope(f.namespace, TrackNamespace::decode_wire)?,
-                parameters: decode_parameters(p)?,
-            }),
-            MSG_TRACK_STATUS => Self::TrackStatus(TrackStatusRequest {
-                request_id: read_request_id(p, "track_status.request_id")?,
-                track: p.scope(f.track, FullTrackName::decode_wire)?,
-                parameters: decode_parameters(p)?,
-            }),
-            MSG_REQUEST_UPDATE => Self::RequestUpdate(RequestUpdateMessage {
-                request_id: read_request_id(p, "request_update.request_id")?,
-                parameters: decode_parameters(p)?,
-            }),
-            MSG_REQUEST_OK => Self::RequestOk(RequestOkMessage {
-                request_id: read_request_id(p, "request_ok.request_id")?,
-                parameters: decode_parameters(p)?,
-            }),
-            MSG_PUBLISH => Self::Publish(PublishRequest::decode(p)?),
-            MSG_PUBLISH_OK => Self::PublishOk(PublishOkMessage::decode(p)?),
-            MSG_PUBLISH_DONE => Self::PublishDone(PublishDoneMessage::decode(p)?),
-            MSG_FETCH => Self::Fetch(FetchRequest::decode(p)?),
-            MSG_FETCH_OK => Self::FetchOk(FetchOkMessage::decode(p)?),
-            MSG_REQUEST_ERROR => Self::RequestError(RequestErrorMessage::decode(p)?),
-            other => {
-                return Err(MoqFormatError::ProtocolViolation(format!(
-                    "unknown request stream message type {other:#x}"
-                )));
+    fn encode_body(&self, body: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
+        if let Some(id) = self.request_id() {
+            body.write_vi64(id.0);
+        }
+        match self {
+            Self::Subscribe(m) => m.track.encode(body)?,
+            Self::SubscribeOk(m) => body.write_vi64(m.track_alias.0),
+            Self::PublishNamespace(m) => m.namespace.encode(body)?,
+            Self::SubscribeNamespace(m) => m.namespace_prefix.encode(body)?,
+            Self::SubscribeTracks(m) => m.namespace_prefix.encode(body)?,
+            Self::Namespace(m) => m.namespace_suffix.encode(body)?,
+            Self::Publish(m) => {
+                m.track.encode(body)?;
+                body.write_vi64(m.track_alias.0);
             }
+            Self::Fetch(m) => m.track.encode(body)?,
+            Self::TrackStatus(m) => m.track.encode(body)?,
+            Self::RequestUpdate(_) | Self::RequestOk(_) | Self::PublishStateNotify(_) => {}
+            Self::NamespaceDone(m) => return m.namespace_suffix.encode(body),
+            Self::PublishSkipped(m) => return m.track_suffix.encode(body),
+            Self::PublishDone(m) => return m.encode_body(body),
+            Self::RequestError(m) => return m.encode_body(body),
+            Self::Goaway(m) => return m.encode_body(body),
+        }
+        self.validate_filter_ranges(u64::MAX)
+            .map_err(|_| MoqFormatError::InvalidFilter)?;
+        MessageParameter::encode_list(self.parameters(), self.message_type(), body)?;
+        match self {
+            Self::SubscribeOk(m) => publish::write_properties(body, &m.track_properties),
+            Self::RequestOk(m) => publish::write_properties(body, &m.track_properties),
+            Self::Publish(m) => publish::write_properties(body, &m.track_properties),
+            _ => Ok(()),
+        }
+    }
+
+    fn decode_payload<C: ByteCursor>(kind: u64, c: &mut C) -> MoqFormatResult<Self> {
+        // These initiators all consist of a Request ID followed by one
+        // structured target and an independently counted parameter list.
+        macro_rules! targeted {
+            ($message:ident, $target:ident, $ty:ty, $ctx:literal) => {{
+                let f = $message::F;
+                $message {
+                    request_id: RequestId(read_vi64_cursor(
+                        c,
+                        f.request_id,
+                        concat!($ctx, ".request_id"),
+                    )?),
+                    $target: c.scope(f.$target, <$ty>::decode_wire)?,
+                    parameters: MessageParameter::decode_list(c, kind, f.parameters)?,
+                }
+            }};
+        }
+
+        Ok(match kind {
+            MSG_SUBSCRIBE => Self::Subscribe(targeted!(
+                SubscribeRequest,
+                track,
+                FullTrackName,
+                "subscribe"
+            )),
+            MSG_FETCH => Self::Fetch(targeted!(FetchRequest, track, FullTrackName, "fetch")),
+            MSG_TRACK_STATUS => Self::TrackStatus(targeted!(
+                TrackStatusRequest,
+                track,
+                FullTrackName,
+                "track_status"
+            )),
+            MSG_PUBLISH_NAMESPACE => Self::PublishNamespace(targeted!(
+                PublishNamespaceRequest,
+                namespace,
+                TrackNamespace,
+                "publish_namespace"
+            )),
+            MSG_SUBSCRIBE_NAMESPACE => Self::SubscribeNamespace(targeted!(
+                SubscribeNamespaceRequest,
+                namespace_prefix,
+                TrackNamespace,
+                "subscribe_namespace"
+            )),
+            MSG_SUBSCRIBE_TRACKS => Self::SubscribeTracks(targeted!(
+                SubscribeTracksRequest,
+                namespace_prefix,
+                TrackNamespace,
+                "subscribe_tracks"
+            )),
+            MSG_SUBSCRIBE_OK => {
+                let f = SubscribeOkMessage::F;
+                Self::SubscribeOk(SubscribeOkMessage {
+                    track_alias: TrackAlias(c.vi64(f.track_alias)?),
+                    parameters: MessageParameter::decode_list(c, kind, f.parameters)?,
+                    track_properties: publish::read_properties(c, f.track_properties)?,
+                })
+            }
+            MSG_PUBLISH => {
+                let f = PublishRequest::F;
+                Self::Publish(PublishRequest {
+                    request_id: RequestId(read_vi64_cursor(c, f.request_id, "publish.request_id")?),
+                    track: c.scope(f.track, FullTrackName::decode_wire)?,
+                    track_alias: TrackAlias(c.vi64(f.track_alias)?),
+                    parameters: MessageParameter::decode_list(c, kind, f.parameters)?,
+                    track_properties: publish::read_properties(c, f.track_properties)?,
+                })
+            }
+            MSG_NAMESPACE => {
+                let f = NamespaceMessage::F;
+                Self::Namespace(NamespaceMessage {
+                    namespace_suffix: c.scope(f.namespace_suffix, TrackNamespace::decode_wire)?,
+                    parameters: MessageParameter::decode_list(c, kind, f.parameters)?,
+                })
+            }
+            MSG_NAMESPACE_DONE => Self::NamespaceDone(NamespaceDoneMessage {
+                namespace_suffix: c.scope(
+                    NamespaceDoneMessage::F.namespace_suffix,
+                    TrackNamespace::decode_wire,
+                )?,
+            }),
+            MSG_PUBLISH_SKIPPED => Self::PublishSkipped(PublishSkippedMessage {
+                track_suffix: c.scope(
+                    PublishSkippedMessage::F.track_suffix,
+                    FullTrackName::decode_wire,
+                )?,
+            }),
+            MSG_REQUEST_UPDATE => {
+                let f = RequestUpdateMessage::F;
+                Self::RequestUpdate(RequestUpdateMessage {
+                    request_id: RequestId(read_vi64_cursor(
+                        c,
+                        f.request_id,
+                        "request_update.request_id",
+                    )?),
+                    parameters: MessageParameter::decode_list(c, kind, f.parameters)?,
+                })
+            }
+            MSG_REQUEST_OK => {
+                let f = RequestOkMessage::F;
+                Self::RequestOk(RequestOkMessage {
+                    parameters: MessageParameter::decode_list(c, kind, f.parameters)?,
+                    track_properties: publish::read_properties(c, f.track_properties)?,
+                })
+            }
+            MSG_PUBLISH_STATE_NOTIFY => Self::PublishStateNotify(PublishStateNotifyMessage {
+                parameters: MessageParameter::decode_list(
+                    c,
+                    kind,
+                    PublishStateNotifyMessage::F.parameters,
+                )?,
+            }),
+            MSG_PUBLISH_DONE => Self::PublishDone(PublishDoneMessage::decode_body(c)?),
+            MSG_REQUEST_ERROR => Self::RequestError(RequestErrorMessage::decode_body(c)?),
+            MSG_GOAWAY => Self::Goaway(GoawayMessage::decode_body(c)?),
+            other => return Err(MoqFormatError::UnexpectedMessage(other)),
         })
     }
 }
@@ -218,72 +360,8 @@ impl RequestStreamMessage {
 impl WireEncode for RequestStreamMessage {
     type Error = MoqFormatError;
 
-    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        let (kind, request_id) = self.header();
-        encode_framed_message(kind, writer, |body| {
-            write_varint_u64(body, request_id.0)?;
-            let parameters = match self {
-                Self::Subscribe(m) => {
-                    m.track.encode(body)?;
-                    &m.parameters
-                }
-                Self::SubscribeOk(m) => {
-                    write_varint_u64(body, m.track_alias.0)?;
-                    &m.parameters
-                }
-                Self::PublishNamespace(m) => {
-                    m.namespace.encode(body)?;
-                    &m.parameters
-                }
-                Self::SubscribeNamespace(m) => {
-                    m.namespace_prefix.encode(body)?;
-                    &m.parameters
-                }
-                Self::TrackStatus(m) => {
-                    m.track.encode(body)?;
-                    &m.parameters
-                }
-                Self::RequestOk(m) => &m.parameters,
-                Self::RequestUpdate(m) => &m.parameters,
-                Self::Publish(m) => return m.encode_after_id(body),
-                Self::PublishOk(m) => return m.encode_after_id(body),
-                Self::PublishDone(m) => return m.encode_after_id(body),
-                Self::Fetch(m) => return m.encode_after_id(body),
-                Self::FetchOk(m) => return m.encode_after_id(body),
-                Self::RequestError(m) => return m.encode_after_id(body),
-            };
-            MessageParameter::encode_list(parameters, body)
-        })
-    }
-}
-
-impl RequestErrorMessage {
-    fn encode_after_id(&self, body: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
-        write_varint_u64(body, self.error_code.to_code())?;
-        let retry_wire = self.retry_interval_ms.map_or(0, |ms| ms.saturating_add(1));
-        write_varint_u64(body, retry_wire)?;
-        write_varint_str(body, &self.reason_phrase)
-    }
-
-    fn decode<C: ByteCursor>(p: &mut C) -> MoqFormatResult<Self> {
-        let f = &RequestStreamMessage::F;
-        let request_id = read_request_id(p, "request_error.request_id")?;
-        let error_code = RequestErrorCode::from_code(read_varint_u64_cursor(
-            p,
-            f.status_code,
-            "request_error.code",
-        )?);
-        let retry_wire =
-            read_varint_u64_cursor(p, f.retry_interval, "request_error.retry_interval")?;
-        let retry_interval_ms = retry_wire.checked_sub(1);
-        let reason_phrase =
-            read_varint_string_cursor(p, f.reason_len, f.reason, "request_error.reason")?;
-        Ok(Self {
-            request_id,
-            error_code,
-            retry_interval_ms,
-            reason_phrase,
-        })
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
+        encode_framed_message(self.message_type(), writer, |body| self.encode_body(body))
     }
 }
 
@@ -291,8 +369,8 @@ impl WireInspect for RequestStreamMessage {
     type Error = MoqFormatError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &Self::F;
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> MoqFormatResult<Self> {
+        let f = Self::F;
         decode_framed_message(
             cursor,
             "request",
@@ -307,48 +385,13 @@ impl WireInspect for RequestStreamMessage {
 impl WireDecode for RequestStreamMessage {
     type Error = MoqFormatError;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> MoqFormatResult<Self> {
         Self::decode_wire(reader)
     }
 }
 
 impl WireFrame for RequestStreamMessage {
-    #[inline]
-    fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
-        Ok(peek_framed_len(buf))
-    }
-}
-
-fn read_request_id<C: ByteCursor>(p: &mut C, context: &'static str) -> MoqFormatResult<RequestId> {
-    read_varint_u64_cursor(p, RequestStreamMessage::F.request_id, context).map(RequestId)
-}
-
-fn decode_parameters<C: ByteCursor>(cursor: &mut C) -> MoqFormatResult<Vec<MessageParameter>> {
-    let bytes = cursor.remaining_bytes(RequestStreamMessage::F.parameters);
-    let mut r = ByteReader::new(bytes);
-    let params = MessageParameter::decode_list(&mut r)?;
-    if r.has_remaining() {
-        return Err(MoqFormatError::ProtocolViolation(format!(
-            "trailing {} bytes after parameters",
-            r.remaining()
-        )));
-    }
-    Ok(params)
-}
-
-fn read_bool_u8_cursor<C: ByteCursor>(
-    cursor: &mut C,
-    field_spec: FieldSpec,
-    field: &'static str,
-) -> MoqFormatResult<bool> {
-    let b = cursor
-        .u8(field_spec)
-        .map_err(|e| MoqFormatError::wire_field(field, e))?;
-    match b {
-        0 => Ok(false),
-        1 => Ok(true),
-        other => Err(MoqFormatError::ProtocolViolation(format!(
-            "invalid boolean byte {other:#x} in {field}"
-        ))),
+    fn peek_frame_len(buf: &[u8]) -> MoqFormatResult<Option<usize>> {
+        peek_framed_len(buf)
     }
 }
