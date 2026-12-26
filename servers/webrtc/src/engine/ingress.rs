@@ -386,6 +386,18 @@ impl WebRtcPeerEngine {
         }
     }
 
+    fn negotiated_rid_index(&self, rid: &str) -> Option<usize> {
+        // Internal names ("main" or SIM fallback labels) are not wire RIDs.
+        let video = self.negotiated.video.as_ref()?;
+        if !video.rids.iter().any(|declared| declared.id == rid) {
+            return None;
+        }
+        self.ingress
+            .video_layers
+            .iter()
+            .position(|layer| layer.layer_id.as_deref() == Some(rid))
+    }
+
     fn resolve_rtx_layer_index(
         &mut self,
         ssrc: u32,
@@ -398,11 +410,12 @@ impl WebRtcPeerEngine {
             .iter()
             .position(|l| l.rtx_ssrc == Some(ssrc))
         {
-            return Some(idx);
+            return repaired_rid
+                .is_none_or(|rid| self.negotiated_rid_index(rid) == Some(idx))
+                .then_some(idx);
         }
-        if let Some(rid) = repaired_rid
-            && let Some(idx) = self.ingress.video_layers.iter().position(|l| l.rid == rid)
-        {
+        if let Some(rid) = repaired_rid {
+            let idx = self.negotiated_rid_index(rid)?;
             let local_rx_ssrc = self.ingress.video_layers[idx].local_rx_ssrc;
             self.ingress.video_layers[idx].rtx_ssrc = Some(ssrc);
             self.mux_engine
@@ -453,17 +466,12 @@ impl WebRtcPeerEngine {
             .iter()
             .position(|l| l.primary_ssrc == Some(ssrc))
         {
-            return Some(idx);
+            return rid_ext
+                .is_none_or(|rid| self.negotiated_rid_index(rid) == Some(idx))
+                .then_some(idx);
         }
         if let Some(rid) = rid_ext {
-            // Only accept RIDs pre-registered from the negotiated SDP simulcast list;
-            // ignore forged/unnegotiated RIDs to prevent unbounded layer growth.
-            return self
-                .ingress
-                .video_layers
-                .iter()
-                .position(|l| l.rid == rid)
-                .and_then(|idx| self.bind_primary(idx, ssrc));
+            return self.bind_primary(self.negotiated_rid_index(rid)?, ssrc);
         }
         if self.ingress.video_layers.len() == 1 && self.ingress.video_layers[0].layer_id.is_none() {
             return self.bind_primary(0, ssrc);
@@ -623,7 +631,15 @@ impl WebRtcPeerEngine {
                 .iter()
                 .position(|l| l.primary_ssrc == Some(pkt.header.ssrc))
             {
-                Some(idx) => idx,
+                Some(idx) => {
+                    if header_rid
+                        .as_deref()
+                        .is_some_and(|rid| self.negotiated_rid_index(rid) != Some(idx))
+                    {
+                        return;
+                    }
+                    idx
+                }
                 None => {
                     // Validate RED syntax before binding an unknown SSRC to a layer.
                     if let Err(error) = unwrap_red_packet(&pkt) {

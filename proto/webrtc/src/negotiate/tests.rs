@@ -423,22 +423,25 @@ a=rid:m send max-width=640;max-height=360;max-br=800000\r\n\
 a=rid:l send max-width=320;max-height=180;max-br=250000\r\n\
 a=simulcast:send h;m;~l\r\n";
 
-    let whip = negotiate_sdp(NegotiateParams {
-        role: SessionRole::WhipPublish,
-        offer_sdp: sim_offer,
-        local_ufrag: "srvU",
-        local_pwd: "srvPassword1234567890123",
-        cert_fingerprint: fp,
-        candidate_ips: &ips,
-        udp_port: 8000,
-        tcp_port: None,
-        ice_mode: IceMode::Lite,
-        has_video: true,
-        has_audio: true,
-        whep_msid: WhepMsidConfig::default(),
-    })
-    .unwrap();
+    let negotiate = |offer_sdp: &str| {
+        negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword1234567890123",
+            cert_fingerprint: fp,
+            candidate_ips: &ips,
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        })
+        .unwrap()
+    };
 
+    let whip = negotiate(sim_offer);
     assert_eq!(whip.extmap.rtp_stream_id, Some(10));
     assert_eq!(whip.extmap.repaired_rtp_stream_id, Some(11));
     assert!(
@@ -461,6 +464,38 @@ a=simulcast:send h;m;~l\r\n";
     assert!(!layers[0].paused);
     assert_eq!(layers[2].rid, "l");
     assert!(layers[2].paused);
+
+    let (prefix, _) = sim_offer.split_once("a=rid:").unwrap();
+    let ids: Vec<_> = (0..=MAX_SIMULCAST_LAYERS)
+        .map(|i| format!("r{i}"))
+        .collect();
+    let declarations: String = ids
+        .iter()
+        .map(|id| format!("a=rid:{id} send\r\n"))
+        .collect();
+    let offer = format!(
+        "{prefix}{declarations}a=simulcast:send {}\r\n",
+        ids.join(";")
+    );
+    let bounded = negotiate(&offer);
+    let video = bounded.video.unwrap();
+    assert_eq!(video.simulcast_layers.len(), MAX_SIMULCAST_LAYERS);
+    assert_eq!(video.rids.len(), MAX_SIMULCAST_LAYERS);
+    assert_eq!(video.simulcast.unwrap().send.len(), MAX_SIMULCAST_LAYERS);
+    assert!(
+        !bounded
+            .answer_sdp
+            .contains(&format!("a=rid:r{MAX_SIMULCAST_LAYERS} "))
+    );
+
+    let sources = (1..=MAX_SIMULCAST_LAYERS + 1)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let fallback = negotiate(&format!("{prefix}a=ssrc-group:SIM {sources}\r\n"));
+    let video = fallback.video.unwrap();
+    assert_eq!(video.simulcast_layers.len(), MAX_SIMULCAST_LAYERS);
+    assert!(video.rids.is_empty());
 }
 
 #[test]

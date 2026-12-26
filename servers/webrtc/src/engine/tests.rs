@@ -1130,7 +1130,7 @@ a=ssrc:1001 cname:audio\r\n",
 }
 
 #[test]
-fn whip_ignores_unnegotiated_simulcast_rids_and_whep_clears_rejected_extensions() {
+fn whip_ignores_unnegotiated_simulcast_rids_even_on_bound_sources() {
     let t0 = Instant::now();
     let anchor = ClockAnchor::new(t0, UNIX_EPOCH + Duration::from_secs(1_750_000_000));
     let srv_cert = ServerCertificate::generate().unwrap();
@@ -1201,14 +1201,94 @@ a=rtpmap:96 VP8/90000\r\n",
     }
     assert_eq!(engine.ingress.video_layers.len(), 1);
 
-    // Verify commit_answer clears FEC, RED, DTMF, and SCTP when rejected in the accepted session.
-    let mut accepted = engine.negotiated.clone();
-    accepted.video_fec = None;
-    accepted.audio_fec = None;
-    accepted.datachannel = None;
-    if let Some(ref mut a) = accepted.audio {
-        a.telephone_event = None;
+    assert_eq!(engine.resolve_primary_layer_index(11, Some("main")), None);
+    assert_eq!(engine.resolve_primary_layer_index(11, None), Some(0));
+    assert_eq!(
+        engine.resolve_primary_layer_index(11, Some("unknown")),
+        None
+    );
+    assert_eq!(engine.ingress.video_layers[0].primary_ssrc, Some(11));
+}
+
+#[test]
+fn whep_commits_only_the_extensions_accepted_by_the_answer() {
+    use crate::negotiate::{
+        OfferExtensions, ServerDescriptionParams, WhepClientAnswerParams,
+        generate_whep_offer_with_extensions, negotiate_whep_server_offer_as_client,
+    };
+    let now = Instant::now();
+    let cert = ServerCertificate::generate().unwrap();
+    let client = ServerCertificate::generate().unwrap();
+    for keep_audio_and_data in [false, true] {
+        let ice = IceAgent::new(now, IceAgentConfig::default());
+        let offer = generate_whep_offer_with_extensions(
+            ServerDescriptionParams {
+                local_ufrag: ice.local_ufrag(),
+                local_pwd: ice.local_pwd(),
+                cert_fingerprint: &cert.sha256_fingerprint,
+                candidate_ips: &[],
+                udp_port: 8000,
+                tcp_port: None,
+                ice_mode: IceMode::Lite,
+                has_video: true,
+                has_audio: true,
+                whep_msid: WhepMsidConfig::default(),
+            },
+            OfferExtensions {
+                video_fec: true,
+                audio_red: true,
+                datachannel: true,
+            },
+        )
+        .unwrap();
+        let answer = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+            server_offer_sdp: &offer.answer_sdp,
+            local_ufrag: "playerUfrag",
+            local_pwd: "playerPassword123456789012",
+            cert_fingerprint: &client.sha256_fingerprint,
+            local_candidates: &[],
+            want_video: true,
+            want_audio: true,
+        })
+        .unwrap();
+        let obs = WebRtcSessionObs::register(
+            &observability::ObservabilityHub::noop(),
+            "whep-ext".into(),
+            "live/ext".into(),
+            IceMode::Lite,
+            IceRole::Controlled,
+            &offer,
+            &[],
+            8000,
+        );
+        let mut peer = WebRtcPeerEngine::new(
+            "whep-ext".into(),
+            ClockAnchor::new(now, UNIX_EPOCH),
+            ice,
+            cert.dtls_cert.clone(),
+            offer,
+            (Vec::new(), None),
+            obs,
+        )
+        .unwrap();
+        assert_eq!(peer.egress.has_extension_tx(), (true, true, true));
+        assert!(peer.sctp.is_some());
+        peer.sctp_drain_pending = Some(now);
+
+        let mut accepted = peer.prepare_answer(None, &answer.local_sdp).unwrap();
+        assert!(accepted.video.is_some() && accepted.audio.is_some());
+        accepted.video_fec = None;
+        if !keep_audio_and_data {
+            accepted.audio_fec = None;
+            accepted.audio.as_mut().unwrap().telephone_event = None;
+            accepted.datachannel = None;
+        }
+        peer.commit_answer(now, accepted).unwrap();
+        assert_eq!(
+            peer.egress.has_extension_tx(),
+            (false, keep_audio_and_data, keep_audio_and_data)
+        );
+        assert_eq!(peer.sctp.is_some(), keep_audio_and_data);
+        assert_eq!(peer.sctp_drain_pending.is_some(), keep_audio_and_data);
     }
-    engine.egress.retain_accepted(&accepted, &engine.obs);
-    assert_eq!(engine.egress.has_extension_tx(), (false, false, false));
 }
