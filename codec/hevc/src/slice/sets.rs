@@ -10,7 +10,7 @@ use wire_codec::{RbspBitReader, WireDecode, WireEncode};
 use crate::{
     errors::HevcCodecResult,
     hvcc::{HevcDecoderConfigurationRecord, HevcParameterSetArray, HevcTemporalLayerCount},
-    nalu::{HevcLayerId, HevcNalUnit, HevcNaluType},
+    nalu::{HevcLayerId, HevcNalUnit, HevcNaluHeader, HevcNaluType},
     params::{HevcChromaFormatIdc, HevcPps, HevcPpsId, HevcSps, HevcSpsId, HevcVps},
 };
 
@@ -306,10 +306,17 @@ impl HevcParameterSets {
         Ok(Some(record))
     }
 
+    /// The snapshot contains only base-layer sets representable by the
+    /// 16-bit nalUnitLength in hvcC (ISO/IEC 14496-15 §8.3.3.1.2).
+    /// A fragmented reader can apply this gate before gathering the EBSP.
+    pub fn accepts_nal(header: HevcNaluHeader, encoded_len: usize) -> bool {
+        header.layer_id == HevcLayerId::BASE
+            && header.nal_unit_type.is_parameter_set()
+            && (HevcNaluHeader::LEN..=usize::from(u16::MAX)).contains(&encoded_len)
+    }
+
     pub fn observe(&mut self, nalu: &HevcNalUnit) -> bool {
-        if nalu.header.layer_id != HevcLayerId::BASE
-            || nalu.payload.len() > usize::from(u16::MAX) - 2
-        {
+        if !Self::accepts_nal(nalu.header, nalu.encoded_len()) {
             return false;
         }
         match nalu.header.nal_unit_type {
@@ -355,7 +362,7 @@ impl HevcParameterSets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{errors::HevcCodecError, nalu::HevcNaluHeader, slice::tests::config};
+    use crate::{errors::HevcCodecError, slice::tests::config};
     use wire_codec::{BitPos, NodeStatus, WireInspectWith};
 
     #[test]

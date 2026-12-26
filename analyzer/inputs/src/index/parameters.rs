@@ -10,7 +10,9 @@ use codec_h264::{
     slice::AvcParameterSets,
 };
 use codec_hevc::{
-    hvcc::HevcDecoderConfigurationRecord, nalu::HevcNaluType, slice::HevcParameterSets,
+    hvcc::HevcDecoderConfigurationRecord,
+    nalu::{HevcNaluHeader, HevcNaluType},
+    slice::HevcParameterSets,
 };
 use wire_codec::WireDecode;
 
@@ -156,13 +158,12 @@ impl ParameterTimeline {
                         )
                     })
             };
-            // A parameter-set classifier only needs the NAL type. In
-            // particular, do not gather a large SEI before its layer is known.
-            let header = read(1)?;
-            let Some(&first) = header.first() else {
-                continue;
-            };
+            // Keep the layer and length gate on the codec's snapshot
+            // boundary, before reading an ineligible parameter set.
             if is_avc {
+                let Some(&first) = read(1)?.first() else {
+                    continue;
+                };
                 if !matches!(
                     NALUType::from_header_byte(first),
                     NALUType::SPS | NALUType::PPS
@@ -186,10 +187,13 @@ impl ParameterTimeline {
                     trial.record_frame(frame.id, unit.after, &VideoParameters::Avc(Arc::new(sets)));
                 }
             } else {
-                if !HevcNaluType::from_header_byte(first).is_parameter_set() {
+                let len = unit.backing.byte_len();
+                if !HevcNaluHeader::from_prefix(&read(HevcNaluHeader::LEN)?)
+                    .is_ok_and(|header| HevcParameterSets::accepts_nal(header, len))
+                {
                     continue;
                 }
-                let bytes = read(usize::MAX)?;
+                let bytes = read(len)?;
                 let mut sets = trial.at_frame(frame.id, unit.before).hevc().clone();
                 if sets.observe_bytes(bytes) {
                     trial.record_frame(

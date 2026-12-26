@@ -270,6 +270,10 @@ mod tests {
         let mut source = BASE.to_vec();
         let extra = source.len();
         source.extend_from_slice(&[0x4e, 9]); // readable enhancement-layer header only
+        let parameter_headers = source.len();
+        // Enhancement VPS/SPS/PPS and a base SPS. Only the headers
+        // are readable; none of the declared bodies may be gathered.
+        source.extend_from_slice(&[0x40, 9, 0x42, 9, 0x44, 9, 0x42, 1]);
         let source = ByteSource::from_bytes("projected", source.into());
         let mut units = SnapshotVec::default();
         let mut projected = Vec::new();
@@ -357,6 +361,25 @@ mod tests {
             );
             index.picture(frame.id).unwrap().timing().unwrap().clone()
         };
+        for (index, length) in [256, 256, 256, usize::from(u16::MAX) + 1]
+            .into_iter()
+            .enumerate()
+        {
+            let start = parameter_headers + index * HevcNaluHeader::LEN;
+            projected.push(SourceUnit {
+                unit: None,
+                packet: None,
+                target: crate::targets::HEVC_NALU,
+                before,
+                after: before + length,
+                backing: ByteBacking::StreamSlice {
+                    outer_range: start..start + HevcNaluHeader::LEN,
+                    layer_range: start..start + length,
+                },
+            });
+            assert!(run(&projected).structure().is_some());
+            projected.pop();
+        }
         let timing = run(&projected);
         let TimingIndication::Signalled(ref signal) = timing.indication else {
             panic!("{timing:?}")

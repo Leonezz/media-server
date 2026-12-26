@@ -356,6 +356,10 @@ fn active_parameter_sets(
         active_seq_parameter_set_id: [None; MAX_ACTIVE_SPS],
         layer_sps_idx: [None; timing::MAX_LAYERS],
     };
+    // D.3.21 also caps the list by the SPSs referenced by this AU.
+    // F.3.1 allows at most one picture per layer, and §7.4.7.1 requires
+    // one slice_pic_parameter_set_id across that picture. The VPS layer
+    // count (§7.4.3.1) is therefore an upper bound, not a required count.
     let limit = (MAX_ACTIVE_SPS - 1) as u64;
     let last = ue(
         b,
@@ -966,6 +970,19 @@ mod tests {
                 assert_eq!(
                     read.unwrap().unwrap().info.pic_struct,
                     timing::PictureStructure::Top
+                );
+                // Three IDs [0, 1, 2] cannot be referenced by the two
+                // pictures at most in this VPS. layer_sps_idx[1] = 2 is
+                // otherwise a valid index into that list.
+                let over = [(129, [0x0d, 0xd3, 0x70].as_slice()), (1, [0x11].as_slice())];
+                assert!(
+                    context
+                        .read_prefix(&prefix_body(&over), &mut || false)
+                        .is_err()
+                );
+                assert_eq!(
+                    field(&prefix(&sets, &over), "num_sps_ids_minus1").status,
+                    NodeStatus::Invalid
                 );
                 // 011 is index two, outside the signalled list.
                 let invalid = [(129, [0x0d, 0x53].as_slice()), (1, [0x11].as_slice())];
