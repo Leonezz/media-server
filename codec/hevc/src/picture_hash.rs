@@ -97,7 +97,7 @@ impl From<u8> for HashType {
     }
 }
 
-#[derive(WireSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(
     name = "decoded_picture_hash",
     spec = media_standards::H265_V10,
@@ -114,18 +114,41 @@ impl From<u8> for HashType {
     picture_md5,
     doc = "Sixteen MD5 octets for this component in bitstream order."
 )]
-#[wire_transient(byte, hex, doc = "One octet of the component MD5 digest.")]
-#[wire_transient(
-    picture_crc,
-    hex,
-    doc = "16-bit cyclic redundancy check of the decoded component samples."
-)]
-#[wire_transient(
-    picture_checksum,
-    hex,
-    doc = "32-bit checksum using the decoded samples and their positions within this component."
-)]
-struct HashSyntax;
+pub enum Declaration {
+    Known(PictureHash),
+    Reserved(u8),
+}
+
+/// The sixteen digest octets of a single decoded picture component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2.20", semantics = "Annex D.3.20")]
+pub struct ComponentDigest(
+    #[wire(name = "byte", hex, doc = "One octet of the component MD5 digest.")] pub [u8; 16],
+);
+
+/// The CRC of a single decoded picture component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2.20", semantics = "Annex D.3.20")]
+pub struct ComponentCrc(
+    #[wire(
+        name = "picture_crc",
+        hex,
+        doc = "16-bit cyclic redundancy check of the decoded component samples."
+    )]
+    pub u16,
+);
+
+/// The position-dependent checksum of a single decoded picture component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2.20", semantics = "Annex D.3.20")]
+pub struct ComponentChecksum(
+    #[wire(
+        name = "picture_checksum",
+        hex,
+        doc = "32-bit checksum using decoded samples and their positions within this component."
+    )]
+    pub u32,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Components<T> {
@@ -144,15 +167,9 @@ impl<T> Components<T> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PictureHash {
-    Md5(Components<[u8; 16]>),
-    Crc(Components<u16>),
-    Checksum(Components<u32>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Declaration {
-    Known(PictureHash),
-    Reserved(u8),
+    Md5(Components<ComponentDigest>),
+    Crc(Components<ComponentCrc>),
+    Checksum(Components<ComponentChecksum>),
 }
 
 /// Collect the declaration for a single layer and picture. A malformed
@@ -198,7 +215,7 @@ impl PictureHashSei {
         if message.kind != TYPE {
             return Ok(codec_h26x::SeiSyntax::Opaque);
         }
-        let next = b.scope(HashSyntax::SCHEMA.root, |b| decode(b, message.size))?;
+        let next = b.scope(Declaration::SCHEMA.root, |b| decode(b, message.size))?;
         match (self.declaration, next) {
             (Some(Declaration::Known(old)), Declaration::Known(new)) if old != new => {
                 return Err(WireCodecError::InvalidData(
@@ -224,20 +241,24 @@ pub(crate) fn inspect_suffix(ebsp: &[u8]) -> SyntaxTree {
 }
 
 fn decode(b: &mut impl BitCursor, size: u32) -> WireCodecResult<Declaration> {
-    let f = HashSyntax::F;
+    let f = Declaration::F;
     let hash = match HashType::from(b.u8_bits(f.hash_type, 8)?) {
         HashType::Md5 => PictureHash::Md5(components(b, size, 16, |b| {
             let mut md5 = [0; 16];
             for (index, byte) in md5.iter_mut().enumerate() {
-                *byte = b.scope_indexed(f.picture_md5, index as u32, |b| b.u8_bits(f.byte, 8))?;
+                *byte = b.scope_indexed(f.picture_md5, index as u32, |b| {
+                    b.u8_bits(ComponentDigest::F.byte, 8)
+                })?;
             }
-            Ok(md5)
+            Ok(ComponentDigest(md5))
         })?),
-        HashType::Crc => {
-            PictureHash::Crc(components(b, size, 2, |b| b.u16_bits(f.picture_crc, 16))?)
-        }
+        HashType::Crc => PictureHash::Crc(components(b, size, 2, |b| {
+            b.u16_bits(ComponentCrc::F.picture_crc, 16)
+                .map(ComponentCrc)
+        })?),
         HashType::Checksum => PictureHash::Checksum(components(b, size, 4, |b| {
-            b.u32_bits(f.picture_checksum, 32)
+            b.u32_bits(ComponentChecksum::F.picture_checksum, 32)
+                .map(ComponentChecksum)
         })?),
         HashType::Reserved(method) => return Ok(Declaration::Reserved(method)),
     };
@@ -250,7 +271,7 @@ fn components<C: BitCursor, T>(
     width: u32,
     mut read: impl FnMut(&mut C) -> WireCodecResult<T>,
 ) -> WireCodecResult<Components<T>> {
-    let mut component = |i| b.scope_indexed(HashSyntax::F.component, i, &mut read);
+    let mut component = |i| b.scope_indexed(Declaration::F.component, i, &mut read);
     match size {
         n if n == 1 + width => Ok(Components::Monochrome(component(0)?)),
         n if n == 1 + 3 * width => Ok(Components::Colour([
@@ -281,7 +302,7 @@ mod tests {
         assert_eq!(
             state.declaration(),
             Some(Declaration::Known(PictureHash::Checksum(
-                Components::Colour(sums)
+                Components::Colour(sums.map(ComponentChecksum))
             )))
         );
         let report = HevcNalUnit::inspect_slice(&nal);
@@ -294,6 +315,7 @@ mod tests {
         assert_eq!(tree.coverage().opaque_ranges, 0);
         assert_eq!(tree.ebsp_escapes, [14]);
         let method = tree.find_by_path("decoded_picture_hash.hash_type").unwrap();
+        assert_eq!(method.role(), wire_codec::FieldRole::Transient);
         assert_eq!(method.span.byte_range(), 4..5);
         assert_eq!(method.value_info().unwrap().label, "Checksum");
         for clause in ["Annex D.2.20", "Annex D.3.20"] {
@@ -310,6 +332,7 @@ mod tests {
                     "decoded_picture_hash.component[{i}].picture_checksum"
                 ))
                 .unwrap();
+            assert_eq!(field.role(), wire_codec::FieldRole::Stored);
             assert_eq!(field.value, SyntaxValue::UInt(u64::from(sums[i])));
             assert_eq!(field.span.byte_range(), bytes);
             assert_eq!(field.span.effective_bits, 32);
@@ -336,7 +359,7 @@ mod tests {
         assert_eq!(
             state.declaration(),
             Some(Declaration::Known(PictureHash::Md5(
-                Components::Monochrome(digest)
+                Components::Monochrome(ComponentDigest(digest))
             )))
         );
         let tree = inspect_suffix(&data);
@@ -350,6 +373,7 @@ mod tests {
         let last = tree
             .find_by_path("component[0].picture_md5[15].byte")
             .unwrap();
+        assert_eq!(last.role(), wire_codec::FieldRole::Stored);
         assert_eq!(last.value, SyntaxValue::UInt(16));
         assert_eq!(last.span.byte_range(), 18..19);
         let rest = tree
@@ -386,7 +410,7 @@ mod tests {
         assert_eq!(
             state.declaration(),
             Some(Declaration::Known(PictureHash::Crc(
-                Components::Monochrome(0x1234)
+                Components::Monochrome(ComponentCrc(0x1234))
             )))
         );
         let original = state.declaration();
@@ -439,6 +463,7 @@ mod tests {
         }
         let short = inspect_suffix(&crc[..4]);
         let field = short.find_by_path("component[0].picture_crc").unwrap();
+        assert_eq!(field.role(), wire_codec::FieldRole::Stored);
         assert_eq!(field.status, NodeStatus::Truncated);
         assert_eq!(field.span.byte_range(), 3..4);
         let mut state = PictureHashSei::default();
