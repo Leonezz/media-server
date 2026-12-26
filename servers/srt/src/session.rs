@@ -6,10 +6,10 @@ use bytes::{Bytes, BytesMut};
 use media_core::MediaFrame;
 use mpegts_adapter::{MpegTsDemuxConfig, MpegTsMuxer, MpegTsStreamDemuxEngine};
 use observability::ObservabilityHub;
-use server_utils::auth::Grant;
+use server_utils::{auth::Grant, playback::LiveSubscription};
 use srt_formats::SrtPacket;
 use srt_proto::{SRT_MAX_LIVE_PAYLOAD, SrtAction, SrtProtoError, SrtSessionEngine, SrtState};
-use stream_center::events::{Publication, Subscription};
+use stream_center::events::Publication;
 use tokio::{net::UdpSocket, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 use wire_codec::{ByteWriter, WireEncode};
@@ -23,7 +23,7 @@ pub(crate) enum PreparedMediaResource {
         grant: Grant,
     },
     Play {
-        subscription: Box<Subscription>,
+        subscription: Box<LiveSubscription>,
         muxer: Box<MpegTsMuxer>,
         grant: Grant,
     },
@@ -71,11 +71,16 @@ pub(crate) async fn send_srt_packet(
     peer: SocketAddr,
     pkt: &SrtPacket,
 ) -> std::io::Result<()> {
+    let buf = encode_srt_packet(pkt)?;
+    socket.send_to(&buf, peer).await?;
+    Ok(())
+}
+
+pub(crate) fn encode_srt_packet(pkt: &SrtPacket) -> std::io::Result<Bytes> {
     let mut buf = BytesMut::with_capacity(1400);
     pkt.encode(&mut ByteWriter::new(&mut buf))
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let _ = socket.send_to(&buf, peer).await?;
-    Ok(())
+    Ok(buf.freeze())
 }
 
 async fn exec_actions(
@@ -184,7 +189,13 @@ pub(crate) async fn run_session(
             let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
             let mut frames = Vec::new();
             let mut closed = false;
-            while !closed {
+            let mut ingress = server_utils::ingress::LiveIngress::new(
+                &publication,
+                &cancel,
+                grant.expires_at,
+                &session_id,
+            );
+            'ingest: while !closed {
                 let deadline = tokio::time::Instant::from_std(engine.next_deadline(Instant::now()));
                 tokio::select! {
                     _ = cancel.cancelled() => {
@@ -281,11 +292,8 @@ pub(crate) async fn run_session(
                         break;
                     }
                     for frame in frames.drain(..) {
-                        if let Err(err) = publication.try_send(frame)
-                            && matches!(err, stream_center::events::PublishError::Closed(_))
-                        {
-                            closed = true;
-                            break;
+                        if ingress.send(frame, engine.idle_deadline()).await.is_break() {
+                            break 'ingest;
                         }
                     }
                 }

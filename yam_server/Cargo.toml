@@ -86,6 +86,7 @@ mp4-formats = { workspace = true }
 mpegps-adapter = { workspace = true }
 mpegps-formats = { workspace = true }
 mpegts-adapter = { workspace = true }
+mpegts-formats = { workspace = true }
 onvif-client = { workspace = true }
 onvif-formats = { workspace = true }
 p256 = { workspace = true }

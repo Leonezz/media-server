@@ -26,8 +26,9 @@ use server_utils::auth::{
     AdmissionService, AuthCredential, AuthProtocol, PlayIntent, PublishIntent, RequestMeta,
     authorize,
 };
+use server_utils::playback::Playback;
 use stream_center::{
-    events::{PublishRequest, SubscribeRequest},
+    events::PublishRequest,
     stream_center::StreamCenterHandle,
     stream_source::{PlayProtocol, PublishProtocol},
 };
@@ -266,6 +267,7 @@ pub struct PreparedRistServer {
     local_addr: SocketAddr,
     rtcp_local_addr: Option<SocketAddr>,
     center: StreamCenterHandle,
+    playback: Playback,
     admission: AdmissionService,
     obs_hub: Option<ObservabilityHub>,
 }
@@ -298,9 +300,15 @@ impl PreparedRistServer {
             local_addr,
             rtcp_local_addr,
             center,
+            playback: Playback::default(),
             admission,
             obs_hub,
         })
+    }
+
+    pub fn with_playback(mut self, playback: Playback) -> Self {
+        self.playback = playback;
+        self
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -451,6 +459,7 @@ impl PreparedRistServer {
             let config = self.config.clone();
             let stream_id = stream_id.clone();
             let center = self.center.clone();
+            let playback = self.playback.clone();
             let admission = self.admission.clone();
             let obs_hub = self.obs_hub.clone();
             let registry = registry.clone();
@@ -485,6 +494,7 @@ impl PreparedRistServer {
                             config,
                             stream_id,
                             center,
+                            playback,
                             admission,
                             obs_hub,
                             registry,
@@ -611,7 +621,14 @@ async fn run_ingest_session(
     let (_, intent, grant) = auth.into_parts();
     let mut pub_req = PublishRequest::new(PublishProtocol::RIST, intent.stream);
     pub_req.endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_rtp));
-    let publication = match center.publish(pub_req).await {
+    pub_req.attributes = grant.attributes.clone();
+    let published = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        _ = grant.expired() => return,
+        published = center.publish(pub_req) => published,
+    };
+    let publication = match published {
         Ok(p) => p,
         Err(err) => {
             lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
@@ -689,7 +706,13 @@ async fn run_ingest_session(
         }
     };
 
-    while !closed {
+    let mut ingress = server_utils::ingress::LiveIngress::new(
+        &publication,
+        &cancel,
+        grant.expires_at,
+        &session_id,
+    );
+    'ingest: while !closed {
         for ts in ts_out.drain(..) {
             if let Err(err) = demux.push_bytes(&ts, &mut frames) {
                 if tracing::enabled!(tracing::Level::WARN) {
@@ -707,12 +730,8 @@ async fn run_ingest_session(
                 break;
             }
             for frame in frames.drain(..) {
-                if matches!(
-                    publication.try_send(frame),
-                    Err(stream_center::events::PublishError::Closed(_))
-                ) {
-                    closed = true;
-                    break;
+                if ingress.send(frame, engine.idle_deadline()).await.is_break() {
+                    break 'ingest;
                 }
             }
         }
@@ -800,6 +819,7 @@ async fn run_egress_session(
     config: RistServerConfig,
     stream_id: StreamIdentifier,
     center: StreamCenterHandle,
+    playback: Playback,
     admission: AdmissionService,
     obs_hub: Option<ObservabilityHub>,
     registry: SharedRegistry,
@@ -992,9 +1012,14 @@ async fn run_egress_session(
         }
     }
 
-    let mut sub_req = SubscribeRequest::current(PlayProtocol::RIST, intent.stream, intent.options);
-    sub_req.endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_rtp));
-    let mut sub = match center.subscribe(sub_req).await {
+    let endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_rtp));
+    let subscribed = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        _ = grant.expired() => return,
+        subscribed = playback.subscribe(&center, PlayProtocol::RIST, intent, endpoint, grant.attributes.clone()) => subscribed,
+    };
+    let mut sub = match subscribed {
         Ok(s) => s,
         Err(err) => {
             lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
