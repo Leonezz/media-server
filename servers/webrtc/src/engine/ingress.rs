@@ -442,7 +442,11 @@ impl WebRtcPeerEngine {
         Some(idx)
     }
 
-    fn resolve_primary_layer_index(&mut self, ssrc: u32, rid_ext: Option<&str>) -> Option<usize> {
+    pub(super) fn resolve_primary_layer_index(
+        &mut self,
+        ssrc: u32,
+        rid_ext: Option<&str>,
+    ) -> Option<usize> {
         if let Some(idx) = self
             .ingress
             .video_layers
@@ -452,23 +456,14 @@ impl WebRtcPeerEngine {
             return Some(idx);
         }
         if let Some(rid) = rid_ext {
-            if let Some(idx) = self.ingress.video_layers.iter().position(|l| l.rid == rid) {
-                return self.bind_primary(idx, ssrc);
-            }
-            if let Some(ref v) = self.negotiated.video {
-                let new_idx = self.ingress.video_layers.len();
-
-                self.ingress.video_layers.push(InboundVideoLayer::register(
-                    &mut self.mux_engine,
-                    v,
-                    new_idx,
-                    Some(rid.to_owned()),
-                    Some(ssrc),
-                    None,
-                    self.ingress.has_video_fec,
-                ));
-                return Some(new_idx);
-            }
+            // Only accept RIDs pre-registered from the negotiated SDP simulcast list;
+            // ignore forged/unnegotiated RIDs to prevent unbounded layer growth.
+            return self
+                .ingress
+                .video_layers
+                .iter()
+                .position(|l| l.rid == rid)
+                .and_then(|idx| self.bind_primary(idx, ssrc));
         }
         if self.ingress.video_layers.len() == 1 && self.ingress.video_layers[0].layer_id.is_none() {
             return self.bind_primary(0, ssrc);

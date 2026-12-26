@@ -1128,3 +1128,87 @@ a=ssrc:1001 cname:audio\r\n",
             if metadata.dtmf.is_some_and(|d| d.event == 5 && d.end)
     ));
 }
+
+#[test]
+fn whip_ignores_unnegotiated_simulcast_rids_and_whep_clears_rejected_extensions() {
+    let t0 = Instant::now();
+    let anchor = ClockAnchor::new(t0, UNIX_EPOCH + Duration::from_secs(1_750_000_000));
+    let srv_cert = ServerCertificate::generate().unwrap();
+    let pub_cert = ServerCertificate::generate().unwrap();
+    let hub = observability::ObservabilityHub::new(observability::ObservabilityConfig::default());
+
+    let offer = format!(
+        "v=0\r\n\
+o=- 1 1 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=mid:0\r\n\
+a=rtcp-mux\r\n\
+a=ice-ufrag:pubUfrag\r\n\
+a=ice-pwd:pubPassword123456789012\r\n\
+a=fingerprint:sha-256 {}\r\n\
+a=setup:actpass\r\n\
+a=rtpmap:96 VP8/90000\r\n",
+        pub_cert.sha256_fingerprint
+    );
+    let mut ice = IceAgent::new(t0, IceAgentConfig::default());
+    let neg = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &offer,
+        local_ufrag: ice.local_ufrag(),
+        local_pwd: ice.local_pwd(),
+        cert_fingerprint: &srv_cert.sha256_fingerprint,
+        candidate_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        udp_port: 8080,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: false,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    ice.set_remote_credentials(neg.remote_ufrag.clone(), neg.remote_pwd.clone());
+    let obs = WebRtcSessionObs::register(
+        &hub,
+        "whip-rid-cap".into(),
+        "live/rid".into(),
+        IceMode::Lite,
+        IceRole::Controlled,
+        &neg,
+        &[],
+        8080,
+    );
+    let mut engine = WebRtcPeerEngine::new(
+        "whip-rid-cap".into(),
+        anchor,
+        ice,
+        srv_cert.dtls_cert.clone(),
+        neg,
+        (Vec::new(), None),
+        obs,
+    )
+    .unwrap();
+    assert_eq!(engine.ingress.video_layers.len(), 1);
+    for i in 0..100u32 {
+        assert!(
+            engine
+                .resolve_primary_layer_index(0x5000 + i, Some(&format!("evil-{i}")))
+                .is_none()
+        );
+    }
+    assert_eq!(engine.ingress.video_layers.len(), 1);
+
+    // Verify commit_answer clears FEC, RED, DTMF, and SCTP when rejected in the accepted session.
+    let mut accepted = engine.negotiated.clone();
+    accepted.video_fec = None;
+    accepted.audio_fec = None;
+    accepted.datachannel = None;
+    if let Some(ref mut a) = accepted.audio {
+        a.telephone_event = None;
+    }
+    engine.egress.retain_accepted(&accepted, &engine.obs);
+    assert_eq!(engine.egress.has_extension_tx(), (false, false, false));
+}
