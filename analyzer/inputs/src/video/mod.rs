@@ -10,8 +10,11 @@ mod demuxed;
 pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};
 mod nal;
 mod prores;
-pub(crate) use nal::NAL_WATCHES;
-pub use nal::{AvcUnit, avc_units, hevc_unit_bytes, supports_avc_preview_format};
+pub use nal::{
+    AvcUnit, HevcAccessUnit, IndexedNal, MissingNal, avc_units, hevc_unit_backing,
+    supports_avc_preview_format,
+};
+pub(crate) use nal::{NAL_WATCHES, ordered_nals};
 #[cfg(test)]
 mod tests;
 mod vp;

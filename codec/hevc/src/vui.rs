@@ -79,10 +79,6 @@ const MAX_UE: u64 = u32::MAX as u64 - 1;
     doc = "1-bit flag indicating whether decoded chroma values have no shift relative to neutral chroma (1) or unspecified (0)."
 )]
 #[wire_transient(
-    field_seq_flag,
-    doc = "1-bit flag indicating whether coded pictures represent fields (1) or frames (0)."
-)]
-#[wire_transient(
     default_display_window_flag,
     doc = "1-bit flag indicating whether default display window cropping offsets follow."
 )]
@@ -169,6 +165,8 @@ const MAX_UE: u64 = u32::MAX as u64 - 1;
 pub(crate) struct Vui {
     #[wire(skip)]
     pub(crate) video_signal: Option<VideoSignal>,
+    /// Coded pictures are individual fields when true, complete frames otherwise.
+    pub(crate) field_seq_flag: bool,
     /// 1-bit flag indicating whether pic_struct, source_scan_type, and duplicate_flag appear in picture timing SEI messages.
     pub(crate) frame_field_info_present_flag: bool,
     #[wire(skip)]
@@ -206,7 +204,7 @@ impl Vui {
             ue(b, f.chroma_sample_loc_type_bottom_field, 5)?;
         }
         b.bit(f.neutral_chroma_indication_flag)?;
-        b.bit(f.field_seq_flag)?;
+        let field_seq_flag = b.bit(f.field_seq_flag)?;
         let frame_field_info_present_flag = b.bit(f.frame_field_info_present_flag)?;
         if b.bit(f.default_display_window_flag)? {
             ue(b, f.def_disp_win_left_offset, MAX_UE)?;
@@ -242,6 +240,7 @@ impl Vui {
         }
         Ok(Self {
             video_signal,
+            field_seq_flag,
             frame_field_info_present_flag,
             hrd,
         })

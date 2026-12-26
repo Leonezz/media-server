@@ -165,11 +165,7 @@ impl NalVideo {
         };
         let Some(active) = references::selected_hevc(picture, |id| {
             let first = record.units.get(id.0 as usize)?;
-            Some(
-                self.parameters(frame.track_id)?
-                    .at_frame(first.frame_id, first.byte_range.start)
-                    .hevc(),
-            )
+            Some(self.parameters(frame.track_id)?.at_unit(first).hevc())
         }) else {
             return;
         };
@@ -233,14 +229,15 @@ impl VideoAnalyzer for NalVideo {
         // A container key flag remains visible on the source record. An
         // active reference to an earlier picture rules out a cold restart.
         let id = record.frame.id;
-        if graph.restart(id) == Restart::Candidate
-            && self
-                .lists
-                .references
-                .picture(id)
-                .is_some_and(|picture| picture.slots().flatten().any(|&source| source < id))
-        {
-            graph.set_restart(id, Restart::Dependent);
+        if let Some(picture) = self.lists.references.picture(id) {
+            if picture.output_suppressed() {
+                graph.no_display(id);
+            }
+            if graph.restart(id) == Restart::Candidate
+                && picture.slots().flatten().any(|&source| source < id)
+            {
+                graph.set_restart(id, Restart::Dependent);
+            }
         }
         Ok(recovered)
     }

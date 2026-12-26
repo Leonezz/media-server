@@ -525,3 +525,96 @@ fn discovery_distinguishes_an_installed_provider_from_a_decodable_record() {
     assert!(source.contains("not_applicable"));
     assert!(!source.contains("vp9"));
 }
+
+#[test]
+fn hevc_field_timing_preserves_the_prefix_location_and_output_flag() {
+    for (path, parity) in [
+        ("../decode/tests/field-tff.mp4", "top"),
+        ("../decode/tests/field-bff.mp4", "bottom"),
+    ] {
+        let capabilities = report(&["capabilities", path, "--record", "1"]);
+        let record = &capabilities["data"]["record"];
+        assert_eq!(record["pic_output_flag"], true);
+        let timing = &record["picture_timing"];
+        assert_eq!(timing["status"], "signalled");
+        assert_eq!(timing["field_sequence"], true);
+        assert_eq!(timing["source_scan"], "interlaced");
+        assert_eq!(timing["duplicate"], false);
+        assert_eq!(timing["structure"]["kind"], "field");
+        assert_eq!(timing["structure"]["parity"], parity);
+        assert_eq!(timing["structure"]["association"], "unspecified");
+        assert!(timing["unit_id"].is_u64());
+        assert_eq!(timing["unit_bits"], serde_json::json!([32, 39]));
+    }
+}
+
+#[test]
+fn hevc_output_suppression_keeps_the_invisible_idr_as_a_reference() {
+    // Annex B, first two coded pictures of field-tff. Set the PPS flag
+    // and insert pic_output_flag after slice_type, consuming one alignment
+    // zero. CABAC bytes and both suffix checksums stay unchanged. FFprobe
+    // emits just the 128x64 P picture, which needs the suppressed IDR.
+    let source = include_bytes!("../../../decode/tests/field-tff.mp4");
+    let mut stream = Vec::new();
+    for range in [
+        7709..7733,
+        7738..7779,
+        7784..7791,
+        48..54,
+        7796..7802,
+        58..1313,
+        1317..1335,
+        1339..1342,
+        1346..1352,
+        1356..2334,
+        2338..2356,
+    ] {
+        stream.extend_from_slice(&[0, 0, 0, 1]);
+        let mut nalu = source[range].to_vec();
+        match nalu[..2] {
+            [0x44, 1] => {
+                assert_eq!(nalu[2], 0xc1);
+                nalu[2] = 0xd1;
+            }
+            [0x28, 1] => {
+                assert_eq!(&nalu[2..5], &[0xaf, 0x1d, 0x80]);
+                nalu[2..5].copy_from_slice(&[0xad, 0x8e, 0xc0]);
+            }
+            [0x02, 1] => {
+                assert_eq!(&nalu[2..9], &[0xd0, 0x19, 0x5f, 0x84, 0x30, 0x83, 0x90]);
+                nalu[2..9].copy_from_slice(&[0xd4, 0x0c, 0xaf, 0xc2, 0x18, 0x41, 0xc8]);
+            }
+            _ => {}
+        }
+        stream.extend(nalu);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reference-only.h265");
+    std::fs::write(&path, stream).unwrap();
+    let file = path.to_str().unwrap();
+    let first = report(&["capabilities", file, "--record", "3"]);
+    let first = &first["data"]["record"];
+    assert_eq!(first["pic_output_flag"], false, "{first}");
+    assert_eq!(first["decode"], "not_applicable");
+    assert_eq!(first["picture_timing"]["structure"]["parity"], "top");
+    let second = report(&["capabilities", file, "--record", "4"]);
+    assert_eq!(second["data"]["record"]["pic_output_flag"], true);
+    #[cfg(feature = "deep-analysis")]
+    {
+        let doctor = report(&[
+            "doctor",
+            file,
+            "--decode",
+            "--require-complete",
+            "--fail-on",
+            "error",
+        ]);
+        assert_eq!(doctor["coverage"]["decode"]["checked"], 1);
+        assert_eq!(doctor["coverage"]["decode"]["failed"], 0);
+        let frame = report(&["video", "frame", file, "--record", "4"]);
+        assert_eq!(
+            frame["data"]["frame"]["picture_hash"]["status"], "verified",
+            "{frame}"
+        );
+    }
+}

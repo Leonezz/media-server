@@ -289,6 +289,19 @@ configuration. A citation alone says nothing about which checks ran.
   base layer limits preview even if a later picture is self-contained.
   Enhancement-only samples keep their physical records and contribute no
   base-layer presentation.
+  The [picture timing index](inputs/src/index/references/timing.rs) uses the
+  first base-layer slice's active SPS for prefix SEI. With an internal,
+  available base layer, entry zero in the active SPS list selects that layer.
+  The VPS bounds the remaining layer indices. Read a prefix header before
+  charging the base-layer budget. For a reassembled access unit the reader
+  owns both NAL order and parameter lookup positions. Preserve the declared
+  structure, scan type, duplication and seven-bit NAL-local span separately
+  from the sequence's field coding flag. A missing, conflicting or malformed
+  declaration supplies no pairing evidence. Keep each HEVC field's POC, RPS,
+  time and decoded picture hash independent. A suppressed output can still
+  be a reference. Exclude non-output pictures and skipped RASLs from the
+  display decode check, retaining their syntax and reference lists.
+  Hardware display requires a whole progressive picture.
 - **Packet links.** `MediaFrame.packet_ids` covers fragmentation. In the reverse direction,
   `PacketRecord::all_frame_ids()` yields `frame_id` and `extra_frame_ids` to cover aggregation.
   Use [`frame_spans`](core/src/index.rs) for original byte ranges. A single enclosing range

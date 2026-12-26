@@ -2,6 +2,12 @@
 //! order. Appended snapshots share completed pictures and fork each track's DPB.
 
 mod dpb;
+mod timing;
+
+pub use timing::{
+    DisplayStructure, FieldAssociation, FieldParity, PictureSignal, PictureTiming, SourceScan,
+    TimingIndication,
+};
 
 pub use dpb::{
     DpbAction, DpbChange, DpbEntry, DpbMarking, DpbSlot, DpbTransition, Mmco, RefMarking,
@@ -41,6 +47,8 @@ pub enum PictureDetails {
         pps_id: u8,
         decode_start: Option<FrameId>,
         temporal_id: u8,
+        output: bool,
+        timing: PictureTiming,
         skipped_rasl: bool,
         rps: Vec<ReferenceSetEntry>,
     },
@@ -98,10 +106,16 @@ impl fmt::Display for PictureReferences {
             }
             PictureDetails::ReferenceSet {
                 temporal_id,
+                output,
+                timing,
                 skipped_rasl,
                 ..
             } => {
                 write!(f, "TID {temporal_id} · sub-layer {status}")?;
+                timing.fmt(f)?;
+                if !output {
+                    f.write_str(" · output suppressed")?;
+                }
                 if *skipped_rasl {
                     f.write_str(" · RASL skipped at random access")?;
                 }
@@ -112,6 +126,13 @@ impl fmt::Display for PictureReferences {
 }
 
 impl PictureReferences {
+    pub fn timing(&self) -> Option<&PictureTiming> {
+        match &self.details {
+            PictureDetails::ReferenceSet { timing, .. } => Some(timing),
+            PictureDetails::FrameNumber { .. } => None,
+        }
+    }
+
     pub fn field_pair(&self) -> bool {
         self.slices.first().is_some_and(|s| s.field.is_some())
     }
@@ -124,6 +145,16 @@ impl PictureReferences {
     /// including repetitions. A retained RPS entry alone is not a slot.
     pub fn missing_slot_count(&self) -> usize {
         self.slots().filter(|slot| slot.is_none()).count()
+    }
+
+    /// Output suppression belongs to the coded picture, independent of
+    /// container visibility or the association of complementary fields.
+    pub fn output_suppressed(&self) -> bool {
+        self.skipped_rasl()
+            || matches!(
+                self.details,
+                PictureDetails::ReferenceSet { output: false, .. }
+            )
     }
 
     /// Leading pictures skipped when decoding from a random access point can

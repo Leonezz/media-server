@@ -10,7 +10,7 @@ use wire_codec::{RbspBitReader, WireDecode, WireEncode};
 use crate::{
     errors::HevcCodecResult,
     hvcc::{HevcDecoderConfigurationRecord, HevcParameterSetArray, HevcTemporalLayerCount},
-    nalu::{HevcLayerId, HevcNalUnit, HevcNaluType},
+    nalu::{HevcLayerId, HevcNalUnit, HevcNaluHeader, HevcNaluType},
     params::{HevcChromaFormatIdc, HevcPps, HevcPpsId, HevcSps, HevcSpsId, HevcVps},
 };
 
@@ -147,13 +147,17 @@ impl HevcParameterSets {
         Some(&self.sps.as_ref()?[usize::from(id.get())].as_ref()?.parsed)
     }
 
-    fn selected_vps(&self, sps: &SliceSps) -> Option<&StoredSet<HevcVps>> {
-        self.vps.as_ref()?[usize::from(sps.sps.vps_id.get())].as_ref()
+    fn selected_vps(&self, id: crate::params::HevcVpsId) -> Option<&StoredSet<HevcVps>> {
+        self.vps.as_ref()?[usize::from(id.get())].as_ref()
+    }
+
+    pub(crate) fn video(&self, id: crate::params::HevcVpsId) -> Option<&HevcVps> {
+        self.selected_vps(id).map(|v| v.parsed.as_ref())
     }
 
     pub(super) fn base_layer(&self, sps: &SliceSps, pps: &SlicePps) -> BaseLayer {
         BaseLayer::resolve(
-            self.selected_vps(sps).map(|v| v.parsed.as_ref()),
+            self.video(sps.sps.vps_id),
             sps.sps_multilayer_extension_flag || pps.pps_multilayer_extension_flag,
         )
     }
@@ -166,7 +170,7 @@ impl HevcParameterSets {
         Some(DecoderParameterSets {
             base_layer,
             single_layer_configuration: base_layer == BaseLayer::SingleLayer && !self.mixed_record,
-            vps: self.selected_vps(&sps.parsed).map(|v| &v.nalu),
+            vps: self.selected_vps(sequence.vps_id).map(|v| &v.nalu),
             sps: &sps.nalu,
             pps: &pps.nalu,
             sequence,
@@ -302,10 +306,17 @@ impl HevcParameterSets {
         Ok(Some(record))
     }
 
+    /// The snapshot contains only base-layer sets representable by the
+    /// 16-bit nalUnitLength in hvcC (ISO/IEC 14496-15 §8.3.3.1.2).
+    /// A fragmented reader can apply this gate before gathering the EBSP.
+    pub fn accepts_nal(header: HevcNaluHeader, encoded_len: usize) -> bool {
+        header.layer_id == HevcLayerId::BASE
+            && header.nal_unit_type.is_parameter_set()
+            && (HevcNaluHeader::LEN..=usize::from(u16::MAX)).contains(&encoded_len)
+    }
+
     pub fn observe(&mut self, nalu: &HevcNalUnit) -> bool {
-        if nalu.header.layer_id != HevcLayerId::BASE
-            || nalu.payload.len() > usize::from(u16::MAX) - 2
-        {
+        if !Self::accepts_nal(nalu.header, nalu.encoded_len()) {
             return false;
         }
         match nalu.header.nal_unit_type {
@@ -351,7 +362,7 @@ impl HevcParameterSets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{errors::HevcCodecError, nalu::HevcNaluHeader, slice::tests::config};
+    use crate::{errors::HevcCodecError, slice::tests::config};
     use wire_codec::{BitPos, NodeStatus, WireInspectWith};
 
     #[test]
