@@ -41,6 +41,31 @@ fn profile(value: H26xProfile) -> Option<&'static str> {
     }
 }
 
+// Without colorimetry on the encoded caps, VA may label a full-range
+// surface as limited. Only advertise a complete, representable signal.
+// The output mapping must still independently agree with the stored range.
+fn colorimetry(signal: analyzer_core::VideoColor) -> Option<String> {
+    use gstreamer_video::{
+        VideoColorMatrix, VideoColorPrimaries, VideoColorRange, VideoColorimetry,
+        VideoTransferFunction,
+    };
+    let range = if signal.full_range? {
+        VideoColorRange::Range0_255
+    } else {
+        VideoColorRange::Range16_235
+    };
+    let matrix = VideoColorMatrix::from_iso(signal.matrix?.into());
+    let transfer = VideoTransferFunction::from_iso(signal.transfer?.into());
+    let primaries = VideoColorPrimaries::from_iso(signal.primaries?.into());
+    if matches!(matrix, VideoColorMatrix::Unknown | VideoColorMatrix::Rgb)
+        || transfer == VideoTransferFunction::Unknown
+        || primaries == VideoColorPrimaries::Unknown
+    {
+        return None;
+    }
+    Some(VideoColorimetry::new(range, matrix, transfer, primaries).to_string())
+}
+
 pub(super) fn input(batch: &Batch) -> gst::Caps {
     let [w, h] = batch.input.size();
     let builder = match &batch.input {
@@ -55,7 +80,8 @@ pub(super) fn input(batch: &Batch) -> gst::Caps {
                     gst::Buffer::from_slice(shape.initialization.clone()),
                 )
         }
-        Input::Frame(shape) => frame_caps(shape.profile),
+        Input::Frame(shape) => frame_caps(shape.profile)
+            .field_if_some("colorimetry", batch.timeline.signal().and_then(colorimetry)),
     };
     builder
         .field("width", w as i32)
@@ -88,6 +114,26 @@ mod tests {
     use analyzer_display_source::Request;
     use analyzer_inputs::Inputs;
     use std::path::PathBuf;
+
+    #[test]
+    fn only_complete_colorimetry_is_passed_to_the_decoder() {
+        use analyzer_core::VideoColor;
+        use gstreamer_video::{VideoColorRange, VideoColorimetry};
+        gst::init().unwrap();
+        assert!(colorimetry(VideoColor::default()).is_none());
+        assert!(colorimetry(VideoColor::new(1, 1, 2, true)).is_none());
+        for (full, expected) in [
+            (false, VideoColorRange::Range16_235),
+            (true, VideoColorRange::Range0_255),
+        ] {
+            let value = colorimetry(VideoColor::new(1, 1, 1, full)).unwrap();
+            let decoded: VideoColorimetry = value.parse().unwrap();
+            assert_eq!(decoded.range(), expected);
+            assert_eq!(decoded.primaries().to_iso(), 1);
+            assert_eq!(decoded.matrix().to_iso(), 1);
+            assert_eq!(decoded.transfer().to_iso(), 1);
+        }
+    }
 
     #[test]
     fn negotiated_profiles_preserve_constraints_and_hevc_compatibility() {

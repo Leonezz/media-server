@@ -300,6 +300,11 @@ fn vp9_refuses_ambiguous_preroll_and_excess_submissions_before_opening_a_device(
         analyzer_playback::MAX_ANALYSIS_RECORDS
     );
     assert!(batch(count as u32 + 1).is_none());
+    // Preloading an extra record must not disqualify the requested one.
+    let request = Request::new(&s, FrameId(count as u32)).unwrap();
+    let (_, frames) = request.framed_batch_420(7, &mut || false).unwrap();
+    assert_eq!(frames.len(), analyzer_playback::MAX_ANALYSIS_RECORDS);
+    assert_eq!(frames.last().unwrap().sample.id, FrameId(count as u32));
 }
 
 #[test]
@@ -356,6 +361,51 @@ fn av1_cold_seek_inserts_only_sequence_obus_in_their_temporal_unit() {
             assert_eq!(frames[1].sample.bytes.as_ref(), p[1]);
         }
     }
+}
+
+#[test]
+fn av1_never_submits_unindexed_actions_from_the_configuration() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/av1.ivf"));
+    let key = p[0];
+    // A second temporal delimiter has no place inside this frame unit.
+    for other in [&key[..2], &key[14..]] {
+        let init = [&[0x81, 0, 0x0c, 0][..], &key[2..14], other].concat();
+        let s = webm(b"V_AV1", [66, 50], &init, &[&key[14..], p[1]]);
+        let id = s.frames.last().unwrap().id;
+        let request = Request::new(&s, id).unwrap();
+        assert!(request.framed_batch_420(0, &mut || false).is_none());
+    }
+}
+
+#[test]
+fn av1_render_size_is_checked_at_the_producer_before_submission() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/av1.ivf"));
+    let mut key = p[0].to_vec();
+    // FFmpeg trace_headers locates render_and_frame_size_different at
+    // bit 39 of this frame OBU. Insert a 132x100 render region at bit 40.
+    assert_eq!(&key[14..19], &[0x32, 0xf8, 3, 0x14, 0]);
+    key[15] += 4;
+    key[18] = 1;
+    key.splice(19..19, [0, 131, 0, 99]);
+    let init = [&[0x81, 0, 0x0c, 0][..], &key[2..14]].concat();
+    let s = webm(b"V_AV1", [66, 50], &init, &[&key]);
+    let id = s.frames.last().unwrap().id;
+    let picture = s
+        .presentation()
+        .actions_for_record(id)
+        .find_map(|a| {
+            if let analyzer_core::presentation::ActionKind::Reconstruct(id) = a.kind {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let size = analyzer_inputs::ingest::av1::picture_size(&s, picture).unwrap();
+    assert_eq!(size.decoded, [66, 50]);
+    assert_eq!(size.render, [132, 100]);
+    let request = Request::new(&s, id).unwrap();
+    assert!(request.framed_batch_420(0, &mut || false).is_none());
 }
 
 #[test]

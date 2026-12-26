@@ -139,6 +139,15 @@ fn check(
         .iter()
         .filter(|a| matches!(a.kind, ActionKind::ShowExisting { .. }))
         .count();
+    if delayed {
+        assert!(
+            hidden > 0,
+            "encoder produced no hidden {profile:?} references"
+        );
+        if matches!(profile, FrameProfile::Av1Main8 | FrameProfile::Av1Main10) {
+            assert!(repeats > 0, "encoder produced no show_existing_frame");
+        }
+    }
     let mut references = std::collections::HashMap::new();
     let mut native = playback().video();
     for (ordinal, &id) in displays.iter().enumerate() {
@@ -259,6 +268,21 @@ fn exercise(profile: FrameProfile, delayed: bool) {
     for name in files {
         eprintln!("checking {profile:?} {name}, delayed={delayed}");
         let session = Inputs::open_file(dir.path().join(name)).unwrap();
+        if name == "config-only.mp4" {
+            assert!(
+                session
+                    .frames
+                    .iter()
+                    .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+                    .all(|f| {
+                        f.sub_units.iter().all(|id| {
+                            session.sub_unit(*id).unwrap().kind
+                                != analyzer_inputs::units::AV1_SEQUENCE_HEADER
+                        })
+                    }),
+                "in-band sequence header survived the filter"
+            );
+        }
         let independent = if profile == FrameProfile::Vp9Profile2Ten {
             let output = Command::new("ffmpeg")
                 .current_dir(dir.path())
@@ -326,10 +350,89 @@ fn av1_playback_survives_an_unavailable_device() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ffmpeg, libvpx and VA VP9 decoding"]
+fn black_va_picture_does_not_poison_prefetch_or_cool_down_the_track() {
+    let dir = tempfile::tempdir().unwrap();
+    ffmpeg(
+        dir.path(),
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "nullsrc=size=256x160:rate=12:duration=0.5,geq=lum='if(eq(N,1),0,96)':cb=128:cr=128",
+            "-c:v",
+            "libvpx-vp9",
+            "-lossless",
+            "1",
+            "-g",
+            "12",
+            "-keyint_min",
+            "12",
+            "-lag-in-frames",
+            "0",
+            "-auto-alt-ref",
+            "0",
+            "-threads",
+            "2",
+            "-color_range",
+            "pc",
+            "-colorspace",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "black.webm",
+        ],
+    );
+    let session = Inputs::open_file(dir.path().join("black.webm")).unwrap();
+    let ids: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| session.presentation().has_display(f.id) == Some(true))
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 6);
+    let request = Request::new(&session, ids[0]).unwrap();
+    let bounds = DisplayBounds::new(256, 160);
+    let mut worker = Renderer::default();
+    let mut native = playback().video();
+    for (i, &id) in ids.iter().enumerate() {
+        let DecodeState::Ready(frame) = native.decode_frame(&session, id) else {
+            panic!("missing native reference {id:?}");
+        };
+        let expected = frame.to_bgra(ChannelView::Rgb);
+        let output = worker.render(&session, id, bounds, &mut || false);
+        // A system-memory backend may return a verified black image.
+        // VA readback that remains ambiguous must fall back only here.
+        if i == 1 {
+            assert!(expected.as_chunks::<4>().0.iter().all(|p| p[..3] == [0; 3]));
+            if let Some(image) = output {
+                compare(image, &expected, id, bounds);
+            } else {
+                eprintln!("VA full-range black fell back only at {id:?}");
+            }
+        } else {
+            compare(output.unwrap(), &expected, id, bounds);
+        }
+        if i == 0 {
+            assert!(worker.cache.as_ref().unwrap().images.contains_key(&ids[2]));
+        }
+        assert!(
+            !worker
+                .cooldown
+                .blocked(request.key(), std::time::Instant::now())
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires ffmpeg, libvpx and a VP8 hardware decoder"]
 fn vp8() {
     exercise(FrameProfile::Vp8, false);
+    exercise(FrameProfile::Vp8, true);
 }
 
 #[test]

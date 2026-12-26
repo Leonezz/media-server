@@ -87,6 +87,17 @@ impl Drain {
     }
 }
 
+// A downstream decoder can post its error before appsrc reports a
+// flushing or negotiation failure on an unrelated, later sample.
+fn feed_error(bus: &gst::Bus, fallback: Failure) -> Failure {
+    if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error])
+        && let gst::MessageView::Error(error) = message.view()
+    {
+        return Failure::Decode(error.error());
+    }
+    fallback
+}
+
 impl Pipeline {
     fn new(batch: &Batch, name: &str) -> Result<Self, Failure> {
         gst::init().map_err(Failure::Init)?;
@@ -171,9 +182,11 @@ impl Pipeline {
             limit.check()?;
             let id = unit.sample.id;
             self.push(unit)
-                .map_err(|e| e.on_sample(id, "gstreamer.push"))?;
+                .map_err(|e| feed_error(&self.bus, e.on_sample(id, "gstreamer.push")))?;
         }
-        self.src.end_of_stream().map_err(Failure::Push)?;
+        self.src
+            .end_of_stream()
+            .map_err(|e| feed_error(&self.bus, Failure::Push(e)))?;
         let mut images = Images::new();
         let mut drain = Drain::default();
         loop {
@@ -187,7 +200,7 @@ impl Pipeline {
                 let buffer = sample.buffer().ok_or(Failure::Missing)?;
                 let picture = pending.take(output::original_time(buffer, &self.tag)?)?;
                 if let Some(color) = picture.color {
-                    let frame = output::convert(
+                    let frame = match output::convert(
                         &sample,
                         size,
                         batch.output,
@@ -195,8 +208,24 @@ impl Pipeline {
                         color,
                         bounds,
                         limit,
-                    )
-                    .map_err(|e| e.on_sample(picture.id, "gstreamer.convert"))?;
+                    ) {
+                        Ok(frame) => frame,
+                        Err(error @ Failure::UnverifiedLuma) => {
+                            // A full-range black picture is indistinguishable
+                            // from a failed VA readback. Omit only this image
+                            // and still require exact identities through EOS.
+                            log_failure!(
+                                DEBUG,
+                                "analyzer.display.gstreamer",
+                                &error,
+                                error.diagnostic_or("video.gstreamer.unverified_luma"),
+                                "Skipping unverifiable VA picture",
+                                record = picture.id.0
+                            );
+                            continue;
+                        }
+                        Err(error) => return Err(error.on_sample(picture.id, "gstreamer.convert")),
+                    };
                     images.insert(picture.id, frame);
                 }
             }
@@ -359,6 +388,26 @@ mod tests {
         bus.post(gst::message::Eos::new()).unwrap();
         assert!(!drain.complete(&bus, false).unwrap());
         assert!(drain.complete(&bus, true).unwrap());
+    }
+
+    #[test]
+    fn downstream_error_precedes_secondary_feed_failure() {
+        gst::init().unwrap();
+        let bus = gst::Bus::new();
+        let feed = || Failure::Push(gst::FlowError::Flushing);
+        assert!(matches!(
+            feed_error(&bus, feed()),
+            Failure::Push(gst::FlowError::Flushing)
+        ));
+        bus.post(gst::message::Error::new(
+            gst::StreamError::Decode,
+            "PRIVATE input",
+        ))
+        .unwrap();
+        let failure = feed_error(&bus, feed().on_sample(FrameId(7), "gstreamer.push"));
+        assert!(
+            matches!(failure, Failure::Decode(error) if error.matches(gst::StreamError::Decode))
+        );
     }
 
     #[test]

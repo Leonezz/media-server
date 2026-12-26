@@ -33,6 +33,7 @@ fn empty_luma(
     stride: usize,
     [width, height]: [u32; 2],
     format: PlaneFormat,
+    limit: &mut Deadline<'_>,
 ) -> Result<bool, Failure> {
     let bytes_per_code = match format {
         PlaneFormat::Nv12 => 1,
@@ -45,12 +46,21 @@ fn empty_luma(
         return Err(Failure::Layout);
     }
     for row in 0..height as usize {
+        limit.check()?;
         let offset = row.checked_mul(stride).ok_or(Failure::Layout)?;
         let pixels = data
             .get(offset..)
             .and_then(|bytes| bytes.get(..width))
             .ok_or(Failure::Layout)?;
-        if pixels.iter().any(|&x| x != 0) {
+        let nonzero = match format {
+            PlaneFormat::Nv12 => pixels.iter().any(|&x| x != 0),
+            PlaneFormat::P010Le => pixels
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|&code| u16::from_le_bytes(code) >> 6 != 0),
+        };
+        if nonzero {
             return Ok(false);
         }
     }
@@ -61,14 +71,20 @@ fn empty_luma(
 fn va_readback_checks_visible_rows_not_stride_padding() {
     for (format, row) in [(PlaneFormat::Nv12, 2), (PlaneFormat::P010Le, 4)] {
         let size = [2, 2];
+        let mut cancelled = || false;
+        let mut limit = Deadline::start(&mut cancelled);
         let stride = row + 2;
         let mut data = vec![0; stride + row];
         data[row] = 1;
-        assert!(empty_luma(&data, stride, size, format).unwrap());
-        assert!(empty_luma(&data[..data.len() - 1], stride, size, format).is_err());
-        assert!(empty_luma(&data, row - 1, size, format).is_err());
+        assert!(empty_luma(&data, stride, size, format, &mut limit).unwrap());
+        assert!(empty_luma(&data[..data.len() - 1], stride, size, format, &mut limit).is_err());
+        assert!(empty_luma(&data, row - 1, size, format, &mut limit).is_err());
+        if format == PlaneFormat::P010Le {
+            data[0] = 0x3f;
+            assert!(empty_luma(&data, stride, size, format, &mut limit).unwrap());
+        }
         *data.last_mut().unwrap() = 0x10;
-        assert!(!empty_luma(&data, stride, size, format).unwrap());
+        assert!(!empty_luma(&data, stride, size, format, &mut limit).unwrap());
     }
 }
 
@@ -99,8 +115,8 @@ pub(super) fn convert(
     {
         return Err(Failure::Layout);
     }
-    let va_readback = buffer.n_memory() == 1 && buffer.peek_memory(0).is_type("VAMemory");
-    let map = || {
+    let va_readback = (0..buffer.n_memory()).any(|i| buffer.peek_memory(i).is_type("VAMemory"));
+    let map = |limit: &mut Deadline<'_>| {
         let frame = video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
             .map_err(Failure::Mapping)?;
         if frame.is_interlaced()
@@ -117,17 +133,18 @@ pub(super) fn convert(
                 usize::try_from(frame.plane_stride()[0]).map_err(|_| Failure::Layout)?,
                 size,
                 output,
+                limit,
             )?
         {
             return Ok(None);
         }
         Ok(Some(frame))
     };
-    let mapped = match map()? {
+    let mapped = match map(limit)? {
         Some(frame) => frame,
         None => {
             limit.check()?;
-            map()?.ok_or(Failure::UnverifiedLuma)?
+            map(limit)?.ok_or(Failure::UnverifiedLuma)?
         }
     };
     let plane = |index: u32| {

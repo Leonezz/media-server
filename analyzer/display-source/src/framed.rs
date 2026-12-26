@@ -10,7 +10,7 @@ use analyzer_playback::MAX_ANALYSIS_RECORDS;
 use bytes::{Bytes, BytesMut};
 use codec_av1::{
     av1c::Av1CodecConfigurationRecord,
-    obu::Av1ObuType,
+    obu::{Av1ObuStream, Av1ObuType},
     seq::{Av1BitDepth, Av1Profile},
 };
 use codec_vp9::{
@@ -119,6 +119,20 @@ impl Request<'_> {
         let sequence = av1::sequence(self.session, config)?;
         let record = Av1CodecConfigurationRecord::decode_checked(self.codec_record()?).ok()?;
         record.validate_sequence(sequence).ok()?;
+        // AV1-ISOBMFF §2.3.3 allows more than the recommended
+        // sequence/metadata subset. Never inject unindexed frame actions
+        // or temporal boundaries into the device's first frame unit.
+        let mut supported = true;
+        let config = Av1ObuStream::visit(record.config_obus.clone(), |_, obu| {
+            supported &= matches!(
+                obu.header.obu_type,
+                Av1ObuType::SequenceHeader | Av1ObuType::Metadata
+            );
+        })
+        .ok()?;
+        if !supported {
+            return None;
+        }
         let color = sequence.color_config;
         if sequence.seq_profile != Av1Profile::Main
             || color.mono_chrome
@@ -165,7 +179,7 @@ impl Request<'_> {
         }
         // Reusing a stale sequence after an in-band change is unsafe,
         // even when the fixed av1C profile and level still match.
-        if record.parse_sequence_header().ok()?.as_ref()? != sequence {
+        if config.info.sequence_header.as_ref()? != sequence {
             return None;
         }
         Some((
@@ -184,7 +198,7 @@ impl Request<'_> {
             .filter(|action| !matches!(action.kind, ActionKind::Configure(_)))
     }
 
-    fn available(&self, action: &DecodeAction) -> Option<()> {
+    fn available(&self, action: &DecodeAction, layout: Framed420) -> Option<()> {
         let graph = self.session.presentation();
         let picture = match action.kind {
             ActionKind::Reconstruct(id) => graph.picture(id)?,
@@ -194,6 +208,15 @@ impl Request<'_> {
             }
             _ => return None,
         };
+        if matches!(
+            layout.profile,
+            FrameProfile::Av1Main8 | FrameProfile::Av1Main10
+        ) {
+            let size = av1::picture_size(self.session, picture.id)?;
+            if size.decoded != layout.size.map(|n| n as usize) || size.render != size.decoded {
+                return None;
+            }
+        }
         let producer = graph.action(picture.producer)?;
         (producer.track == action.track
             && producer.record >= self.anchor
@@ -285,34 +308,48 @@ impl Request<'_> {
         let prefix_len = prefix.as_ref().map_or(0, |p| p.obus.len());
         let mut remaining = MAX_REPLAY_BYTES.checked_sub(prefix_len)?;
         let mut frames = Vec::with_capacity(samples.len());
-        for sample in samples {
-            remaining = remaining.checked_sub(sample.bytes.len())?;
+        'records: for sample in samples {
             let id = sample.id;
-            let mut actions = self.frame_actions(id).peekable();
-            let mut offset = 0;
-            let mut displayed = false;
-            while let Some(action) = actions.next() {
-                if cancelled()
-                    || frames.len() >= MAX_ANALYSIS_RECORDS
-                    || action.configuration != configuration
-                    || (action.display.is_some() && displayed)
-                {
-                    return None;
+            let checkpoint = frames.len();
+            if let Some(left) = remaining.checked_sub(sample.bytes.len()) {
+                remaining = left;
+                let mut actions = self.frame_actions(id).peekable();
+                let mut offset = 0;
+                let mut displayed = false;
+                while let Some(action) = actions.next() {
+                    if cancelled() {
+                        return None;
+                    }
+                    let last = actions.peek().is_none();
+                    if frames.len() >= MAX_ANALYSIS_RECORDS
+                        || action.configuration != configuration
+                        || (action.display.is_some() && displayed)
+                        || self.available(action, layout).is_none()
+                    {
+                        break;
+                    }
+                    let Some(end) = self.frame_end(layout, &sample, action, offset, last) else {
+                        break;
+                    };
+                    displayed |= action.display.is_some();
+                    let bytes = sample.bytes.slice(offset..end);
+                    frames.push(FrameSample {
+                        sample: Sample { bytes, ..sample },
+                        display: action.display,
+                    });
+                    offset = end;
+                    if last && (displayed || id < self.target) {
+                        continue 'records;
+                    }
                 }
-                self.available(action)?;
-                displayed |= action.display.is_some();
-                let end =
-                    self.frame_end(layout, &sample, action, offset, actions.peek().is_none())?;
-                let bytes = sample.bytes.slice(offset..end);
-                frames.push(FrameSample {
-                    sample: Sample { bytes, ..sample },
-                    display: action.display,
-                });
-                offset = end;
             }
-            if offset == 0 || (id >= self.target && !displayed) {
+            // Commit a complete record or none of it, even if it began
+            // with several valid hidden frames. Prefetch is optional.
+            if id <= self.target {
                 return None;
             }
+            frames.truncate(checkpoint);
+            break;
         }
         if let Some(prefix) = prefix {
             if cancelled() {

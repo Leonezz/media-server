@@ -515,8 +515,8 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 - [硬件预览](../analyzer/videotoolbox/src/lib.rs)　macOS 桌面端对可定位的 MP4、MOV、Matroska 和 WebM 视频样本尝试 VideoToolbox 硬解和 Metal 转色、缩放。可尝试 AVC、HEVC、AV1、VP9 和常规 ProRes。带透明度的 ProRes 必须取得独立的 Alpha 平面。支持范围取决于设备、码流配置和实际输出平面。播放和缩略图只接收已确认帧号的 BGRA 图像。单张缩略图遇到像素数不超过 640 × 360 的 AVC IDR 或可独立起播的 HEVC 关键帧时，先尝试原生解码以节省硬件初始化时间。批量请求和依赖其他帧的预览继续优先尝试硬解。暂停检查优先用原生解码，只有硬件能出图时会标记“仅显示画面”。遇到不支持的采样、色彩转换或硬件故障时会尝试原生解码。可用 `cargo build -p analyzer-gpui --no-default-features` 构建不含硬解后端的桌面端。
 - [可选的 GStreamer 硬解](../analyzer/gstreamer/src/lib.rs)　Linux 桌面可用 `cargo build -p analyzer-gpui --features linux-desktop,gstreamer-video`，Windows 目标用 `--features gstreamer-video`。构建需 GStreamer 1.20 或更高版本的开发库（含 App 和 Video），运行需对应动态库和硬解插件。Linux 和 Windows 默认构建均不引入 GStreamer，macOS 桌面仍直接使用 VideoToolbox。
   - 用 `gst-inspect-1.0` 核对设备插件。Linux 使用 `vah264dec`、`vah265dec`、`vavp8dec`、`vavp9dec` 或 `vaav1dec`，Windows 使用 `d3d11h264dec`、`d3d11h265dec`、`nvvp8dec`、`d3d11vp9dec` 或 `d3d11av1dec`。插件可用性和支持的尺寸、档次、位深取决于设备与驱动。
-  - 仅尝试有完整配置和重放起点的 4:2:0 视频。除 AVC 和 HEVC 外，可尝试 WebM 的 VP8、MP4 或 Matroska 中的 VP9 Profile 0（8 位）、Profile 2（10 位）及 AV1 Main（8/10 位）。隐藏帧只更新参考图像，重复显示沿用触发记录的时间。独立透明度、AV1 胶片颗粒、多空间层和单条记录多次显示等情况保留原生解码。
-  - 将 NV12 或 P010 输出转为 BGRA，每批最多保留八张显示图。设备须传回每次显示的原始时间标记。插件缺失、缺帧、时间标记不唯一、画面格式不符或读取结果无法确认时，整批放弃并尝试原生解码。深度探查仍使用原生重建结果。
+  - 仅尝试有完整配置和重放起点的 4:2:0 视频。除 AVC 和 HEVC 外，可尝试 WebM 的 VP8、MP4 或 Matroska 中的 VP9 Profile 0（8 位）、Profile 2（10 位）及 AV1 Main（8/10 位）。隐藏帧只更新参考图像，重复显示沿用触发记录的时间。独立透明度、AV1 胶片颗粒、多空间层和单条记录多次显示等情况保留原生解码。AV1 硬解要求配置 OBU 仅含序列头或元数据，逐帧确认重建尺寸和渲染尺寸均与序列声明的最大尺寸一致。
+  - 将 NV12 或 P010 输出转为 BGRA，每批最多保留八张显示图。设备须传回每次显示的原始时间标记。预取遇到预算、配置、色彩或时间冲突时，保留此前已确认的完整记录。插件缺失、缺帧、时间标记不唯一或输出画面格式不符时，整批放弃并尝试原生解码。VA 重新映射后亮度仍全零时，仅该图回退原生解码。深度探查仍使用原生重建结果。
 
 - [色彩和动态范围](../analyzer/playback/src/color.rs)　原生预览、RGB 取样、缩略图和 PNG 共用色彩转换。BT.2020 PQ / HLG 按 1,000 cd/m² 参考峰值映射到 100 cd/m² 的 SDR 预览，超出参考峰值的高光会截断。支持 BT.2020 SDR 和 Display P3 转 sRGB，超出目标色域的颜色会裁剪。恒定亮度 BT.2020、ICtCp 或不完整的 HDR 声明只给出近似预览。分量值、直方图和重建证据保留原始精度。
 

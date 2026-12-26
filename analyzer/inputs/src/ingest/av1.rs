@@ -14,9 +14,16 @@ use crate::{
         FrameId, FrameKind, MediaFrame, MediaTrack, PacketId, PacketRecord, SubUnit, SubUnitId,
         SubUnitKind, TrackId, TrackKind,
     },
-    presentation::ConfigurationId,
+    presentation::{ConfigurationId, PictureId},
     source::ByteSource,
 };
+
+use super::presentation::{Av1, Producers};
+
+fn index(session: &crate::AnalysisSession) -> Option<&Producers<Av1>> {
+    let analyzer = session.builtin()?.analyzers.video(crate::codecs::AV1_ID)?;
+    (analyzer as &dyn std::any::Any).downcast_ref()
+}
 
 /// The validated sequence active at this configuration, even if the
 /// track switched sequences later or began with an av1C record.
@@ -24,12 +31,24 @@ pub fn sequence(
     session: &crate::AnalysisSession,
     id: ConfigurationId,
 ) -> Option<&codec_av1::seq::Av1SequenceHeader> {
-    use super::presentation::{Av1, Producers};
     let track = session.presentation().configuration(id)?.track;
-    let analyzer = session.builtin()?.analyzers.video(crate::codecs::AV1_ID)?;
-    (analyzer as &dyn std::any::Any)
-        .downcast_ref::<Producers<Av1>>()?
-        .sequence(track, id)
+    index(session)?.sequence(track, id)
+}
+
+/// A reconstructed picture's dimensions after super-resolution and its
+/// intended render size. A sequence maximum alone proves neither of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureSize {
+    pub decoded: [usize; 2],
+    pub render: [usize; 2],
+}
+
+/// Resolve dimensions at the producer, including for a later redisplay.
+/// A prefix without a complete frame header supplies no geometry.
+pub fn picture_size(session: &crate::AnalysisSession, picture: PictureId) -> Option<PictureSize> {
+    let graph = session.presentation();
+    let track = graph.action(graph.picture(picture)?.producer)?.track;
+    index(session)?.picture_size(track, picture)
 }
 
 // Preserve the original public entry point for downstream callers.
