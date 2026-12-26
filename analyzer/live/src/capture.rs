@@ -273,6 +273,7 @@ impl Input {
             }
             Self::Tap(_, TapEvent::Signaling(sig)) => (
                 match sig {
+                    TapSignalingEvent::SipControl { .. } => 0,
                     TapSignalingEvent::HttpRawHead { raw_head, .. } => raw_head.len(),
                     TapSignalingEvent::RtspControl { raw_bytes, .. }
                     | TapSignalingEvent::MoqtControl { raw_bytes, .. } => raw_bytes.len(),
