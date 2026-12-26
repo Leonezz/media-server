@@ -141,6 +141,43 @@ fn preview_is_responsive_and_pending_decode_keeps_a_saved_probe() {
 }
 
 #[test]
+fn hevc_point_keeps_the_coded_record_and_shows_its_woven_position() {
+    for (data, y) in [
+        (
+            include_bytes!("../../../decode/tests/field-tff.mp4").as_slice(),
+            89,
+        ),
+        (
+            include_bytes!("../../../decode/tests/field-bff.mp4").as_slice(),
+            88,
+        ),
+    ] {
+        let engine = selected(
+            Inputs::from_bytes("fields.mp4", data.into(), None).unwrap(),
+            FrameId(4),
+        );
+        let picture = decode(&engine, analyzer_decode::playback());
+        let mut video = Video::default();
+        video
+            .locate(engine.active_tab(), Some(&picture), 20, 44)
+            .unwrap();
+        let text = draw(&mut video, &engine, Some(&picture), false, 86, 22);
+        assert!(text.contains("Video #4"), "{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.contains("#4") && line.contains(&format!("#1 (20, {y})"))),
+            "{text}"
+        );
+        assert_eq!(video.point(), Some((20, 44)));
+        assert!(
+            video
+                .locate(engine.active_tab(), Some(&picture), 20, y)
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn hevc_picture_hash_shows_the_failed_component_and_keeps_the_picture() {
     let mut data =
         include_bytes!("../../../../codec/hevc/tests/fixtures/layered-spatial.h265").to_vec();

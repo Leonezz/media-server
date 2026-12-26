@@ -68,6 +68,7 @@ pub(super) fn run(
     s: &AnalysisSession,
     target: Target,
     q: &Request,
+    point: Option<(u32, u32)>,
     input: &InputArgs,
     strict: bool,
 ) -> Result<Report, ProbeError> {
@@ -114,11 +115,23 @@ pub(super) fn run(
         report
             .partial(json!({"code":"corrupted","record":reason.frame_id(),"stage":reason.stage()}));
     }
-    if let Some((x, y)) = q.xy {
+    if let Some((x, y)) = point {
         if x >= frame.width() || y >= frame.height() {
-            return Err(ProbeError::Usage("--xy outside the visible picture"));
+            return Err(ProbeError::Usage(if q.display_xy.is_some() {
+                "--display-xy outside the woven picture"
+            } else {
+                "--xy outside the visible picture"
+            }));
         }
         report.selection["xy"] = json!([x, y]);
+        if let Some(pair) = s.presentation().field_pair(target.record) {
+            report.selection["display_xy"] = json!(pair.display_point(target.record, (x, y)));
+            if let Some(requested) = q.record
+                && requested != target.record.0
+            {
+                report.selection["requested_record"] = requested.into();
+            }
+        }
     }
     match q.operation {
         Operation::Frame => {
@@ -166,10 +179,11 @@ pub(super) fn run(
                     "picture has no independent component grid",
                 ));
             }
-            report.data = block_rows(blocks.for_component(component), q)?;
+            report.data = block_rows(blocks.for_component(component), q, point)?;
         }
         Operation::Pixel | Operation::Trace => {
-            super::samples::probe(s, target, &frame, q, &mut report)?
+            let point = point.ok_or(ProbeError::Usage("expected a video point"))?;
+            super::samples::probe(s, target, &frame, q, point, &mut report)?
         }
         Operation::Refs => unreachable!("handled by reference index"),
     }
@@ -250,11 +264,11 @@ fn row(map: &BlockMap, point: (u32, u32), rect: BlockRect) -> Value {
 
 /// Follow the actual clipped partition boundaries, including mixed-size
 /// rows and cropped cells. Emit a rectangle once, at its top-left corner.
-fn block_rows(map: &BlockMap, q: &Request) -> Result<Value, ProbeError> {
+fn block_rows(map: &BlockMap, q: &Request, point: Option<(u32, u32)>) -> Result<Value, ProbeError> {
     let motion = q.operation == Operation::Motion;
     let missing =
         || ProbeError::Unavailable("no verified coding or motion region at this location");
-    if let Some(point) = q.xy {
+    if let Some(point) = point {
         let (rect, _) = bounds(map, point, motion).ok_or_else(missing)?;
         return Ok(q.page.collect([row(map, point, rect)]));
     }

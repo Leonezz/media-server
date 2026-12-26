@@ -389,7 +389,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe video trace train-passage.mp4 --record 453 --xy 326,325 --depth 2 --format json
 ```
 
-- `--xy` 是可见亮度平面上的零基坐标。`samples` 给出可见画面的原位深分量值，`native` 提供已捕获的重建证据。`preview` 保留分量的高 8 位，RGB 和 PNG 由原位深样本转换到 8 位。样片该点的 Y 为 80，预测值为 80，残差为 0。直方图按各自的可见平面计数。64 个区间共用相同的高 6 位索引，`native_bin_width` 给出原位深下的区间宽度，`bin_width` 给出 8 位预览下的宽度。
+- `--xy` 是单幅编码图像可见亮度平面上的零基坐标。`samples` 给出可见画面的原位深分量值，`native` 提供已捕获的重建证据。`preview` 保留分量的高 8 位，RGB 和 PNG 由原位深样本转换到 8 位。样片该点的 Y 为 80，预测值为 80，残差为 0。直方图按各自的可见平面计数。64 个区间共用相同的高 6 位索引，`native_bin_width` 给出原位深下的区间宽度，`bin_width` 给出 8 位预览下的宽度。
 - `frame.color` 分别给出码流及其解码配置 `coded`、容器 `container` 和实际采用的 `effective`。MP4 的 `nclx` 只补齐缺失或标为未指定的字段，明确声明不一致时 `conflict` 为真。`mapping` 记录 RGB 预览采用的转换，`approximate` 表示当前只能近似显示。
 - `--mode candidates` 读取 AVC / HEVC 的参考列表。用 `--mode used` 检查解码后实际使用的参考，`--direction users` 反查依赖当前图像的使用者。扫描有范围限制，未能验证的部分见 `coverage` 和 `diagnostics`。
 - MP4 和 Matroska 中采用帧场自适应编码的 AVC 轨道，可用 `query pictures` 和 `query displays` 查看重建与显示顺序。分开存放的两场只占一个画面编号。用 `video frame` 选择首场记录、`--picture` 或 `--display`。次场的 `capabilities --record` 通过 `continuation_of` 标出首场，仍能单独检查原始切片。`doctor --decode` 按整幅画面计数，缺少互补场时报告 `missing_prerequisite`。
@@ -521,6 +521,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 - [HEVC 场序](../analyzer/inputs/src/index/references/timing.rs)　用 `yams-probe capabilities input.mp4 --record 1 --format json` 查看指定图像的 `pic_output_flag` 和 `picture_timing`。后者给出有效 SPS 的场序列标记、图像结构、源扫描方式、重复及配对提示。用 `unit_id` 找到前缀 SEI，`unit_bits` 表示从 NAL 头起算的左闭右开位区间。未声明、缺失、解析失败和互相矛盾的信号分别标识。每场的重建、参考列表和图像校验独立保留。仅供参考的图像和随机接入时跳过的 RASL 在 `capabilities` 中显示 `decode: not_applicable`，`doctor --decode` 不把它们计入显示检查。场序列使用原生预览。
 - [HEVC 独立场显示](../analyzer/inputs/src/index/video/hevc_fields.rs)　`capabilities` 的 `field_presentation` 标出两场的记录号、各自 PTS、首场奇偶和依据。明确指示相邻配对时标记为 `signalled`。没有真实时钟的 Annex B 裸流只接受显式提示。只有随机访问重置点确定首场、POC 与时间连续、奇偶互补时，才按 `consecutive` 推断。两场必须属于同一有效配置和时间段。每轨最多暂存 16 个待配对场。两场相隔 512 条或更多采集记录时保留单场，避免缺场阻塞其他轨道的实时诊断。冲突时保留各场并报告 `separate` 及原因，没有足够信息时显示 `unresolved`。播放和跳转按首场显示，逐记录分析和图像哈希使用原始场。
+- [HEVC 交织坐标探查](../analyzer/cli/src/video.rs)　对已配对的两场，`video pixel`、`trace`、`blocks` 和 `motion` 可用 `--display-xy` 在交织画面上选点。用 `--record` 指向任一场，或用 `--time` 指向这一对的任一 PTS。两种坐标参数互斥。例子 `./yams-probe video trace analyzer/decode/tests/field-tff.mp4 --record 1 --display-xy 20,89 --component cb --format json` 选中记录 4 的亮度坐标 (20, 44)。`selection` 同时返回 `display_xy` 和原场的 `xy`，`samples` 中的 `component_xy` 为 (10, 22)，对应交织色度平面的 `display_component_xy` (10, 45)。块矩形、依赖图和校验结果都属于这个原场。未解析出场对时，使用 `--xy` 查看原图。
 - [HEVC 画面与滤波](../analyzer/decode/src/hevc.rs)　支持基础层 8 至 16 位单色以及各分量等位深的 4:2:0、4:2:2 和 4:4:4，支持 4:4:4 跨分量预测，可检查 CTU、CU、预测候选、变换、残差和各滤波阶段的原位深样本。屏幕内容编码（SCC）按当前参数集判断，支持帧内边界滤波开关、切片级整像素运动向量和 4:4:4 自适应颜色变换（ACT）。可分别查看 ACT 逆变换前和加到预测值上的残差，未编码本地系数的分量不显示系数矩阵。调色板编码可查看表项复用、扫描方向和各分量的表项索引或转义值。帧内块复制（IBC）使用当前图像已重建的滤波前样本，可沿块向量查看亮度来源和色度插值输入。锁定像素可定位到所属切片段和已记录的语法。边界强度描述滤波输入，实际变化由样本对照确认。
 
 - [HEVC 多层码流](../codec/hevc/src/slice/sets.rs)　SHVC 和多视角视频可解码内嵌且可独立重建的基础层。MP4 和 Matroska 的配置保留各层原始参数，重建只选择基础层的参数链。其他层保留原始字节和位置，不参与基础层时间线或参考关系。容器的同步标记仍可检查，增强层的随机访问帧不会单独触发基础层跳转。缺少必需的 VPS、基础层由外部提供、需要跨层预测或 POC 重置时不提供重建。混层样本交给原生解码器，不承诺增强层或其他视角的画面。

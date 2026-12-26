@@ -471,6 +471,14 @@ mod tests {
                 let pair = session.presentation().field_pair(second).unwrap();
                 assert_eq!(pair.first(), first);
                 assert_eq!(pair.second(), second);
+                for row in [0, 1, 15, 32, 127] {
+                    let (source, local) = pair.source(row);
+                    assert_eq!(pair.display_point(source, (20, local)), Some((20, row)));
+                    let label = crate::field_probe_label(&session, source, (20, local)).unwrap();
+                    assert!(label.contains(&format!("(20, {row})")), "{label}");
+                }
+                assert_eq!(pair.display_point(FrameId(0), (20, 0)), None);
+                assert_eq!(pair.display_point(first, (20, u32::MAX)), None);
                 let at = (2 * i as i64 + 2) * 1_000_000 / 24;
                 let other = (2 * i as i64 + 3) * 1_000_000 / 24;
                 assert_eq!(session.presentation_time_us(first), Some(at));

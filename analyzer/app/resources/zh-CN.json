@@ -1356,6 +1356,7 @@
   "pixel_cell": "L%{list} · 切片 4×4 单元",
   "pixel_compare": "对照参考帧 #%{frame}",
   "pixel_current": "探针对应当前画面。",
+  "field_probe_position": "场 #%{field} 行坐标 %{row} · 显示帧 #%{first} (%{x}, %{y})",
   "picture_hash_verified": "%{method} · 图像哈希校验通过",
   "picture_hash_mismatch": "%{method} · %{components} 分量的图像哈希不匹配",
   "picture_hash_invalid": "图像哈希声明无效",

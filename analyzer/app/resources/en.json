@@ -1356,6 +1356,7 @@
   "pixel_cell": "L%{list} · Slice 4×4 cell",
   "pixel_compare": "Compare reference #%{frame}",
   "pixel_current": "The probe follows the current picture.",
+  "field_probe_position": "Field #%{field} row %{row} · Display #%{first} (%{x}, %{y})",
   "picture_hash_verified": "%{method} · Picture hash verified",
   "picture_hash_mismatch": "%{method} · Picture hash mismatch on %{components}",
   "picture_hash_invalid": "Invalid picture hash declaration",
