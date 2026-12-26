@@ -201,6 +201,7 @@
 
         <div class="analyzer-tabs" aria-labelledby="analyzer-heading" hidden>
           <button type="button" id="tab-film" aria-controls="analyzer-film" data-en="Film · 0:36">短片 · 0:36</button>
+          <button type="button" id="tab-three-platforms" aria-controls="analyzer-three-platforms" data-en="Three platforms · 0:48">三端实测 · 0:48</button>
           <button type="button" id="tab-reference" aria-controls="analyzer-reference" data-en="References">参考帧</button>
           <button type="button" id="tab-timing" aria-controls="analyzer-timing" data-en="Timing">时序</button>
           <button type="button" id="tab-bitstream" aria-controls="analyzer-bitstream" data-en="Bits">码流</button>
@@ -227,6 +228,30 @@
               <summary data-en="Film transcript">影片文字版</summary>
               <p data-en="Wheels roll and music begins. A train freezes in Analyzer. Motion vectors appear over the cab. A point on the windshield in #453 leads to a matching location in #451.">车轮声和音乐响起，列车定格在 Analyzer 窗口中。运动矢量叠在车头。选中 #453 挡风玻璃上的一个像素，在 #451 上找到对应的预测位置。</p>
               <p data-en="Lines connect decode and display positions. Selecting slice_type highlights five bits. The music dips as a selection from the waveform plays. Export extends #428–570 back to a keyframe. The train passes and the music fades.">连线对应解码顺序和显示顺序。选中 slice_type，原始字节中有 5 位高亮。拖选波形，音乐减弱，列车声响起。导出时，#428 到 #570 的选区向前对齐关键帧。列车驶过，音乐淡出。</p>
+            </details>
+          </figcaption>
+        </figure>
+        <figure id="analyzer-three-platforms">
+          <div class="analyzer-player">
+            <video controls playsinline preload="none" loading="lazy" width="2560" height="1440" poster="./media/analyzer/three-platforms.jpg"
+                   src="./media/analyzer/three-platforms.mp4" aria-labelledby="three-platforms-name">
+              <track kind="subtitles" src="./media/analyzer/en/three-platforms.vtt" srclang="en" label="English">
+              <a href="./media/analyzer/three-platforms.mp4" data-en="Open the MP4">打开 MP4 视频</a>
+            </video>
+            <button class="play" type="button" hidden>
+              <svg width="17" height="18" viewBox="0 0 17 18" fill="currentColor" aria-hidden="true"><path d="M1 1.6a1 1 0 0 1 1.5-.9l13 7.4a1 1 0 0 1 0 1.8l-13 7.4a1 1 0 0 1-1.5-.9Z"/></svg>
+              <span data-en="Watch the test">观看实测</span><span>0:48</span>
+            </button>
+          </div>
+          <figcaption>
+            <small>train.flv &nbsp;/&nbsp; #464</small>
+            <h3 id="three-platforms-name" data-en="Can three systems find the same bad timestamp?">改了一个字节，三端都能找到吗？</h3>
+            <p id="three-platforms-description" data-en="We changed one byte in a test FLV. On macOS, Windows 11 and Ubuntu, Analyzer flags the same 50 ms jump backwards at record #464. The Windows recording uses a test build.">我们在测试用的 FLV 文件里改了时间戳的一个字节。macOS、Windows 11 和 Ubuntu 都在记录 #464 发现解码时间回退了 50 毫秒。片中的 Windows 版为测试构建。</p>
+            <a class="text-link" href="./media/analyzer/three-platforms.mp4" download="YAMS-Analyzer-Three-Platforms.mp4"><span data-en="Download the film · MP4">下载实测短片 · MP4</span><svg aria-hidden="true"><use href="#download-icon"/></svg></a>
+            <details class="transcript">
+              <summary data-en="Film transcript">影片文字版</summary>
+              <p data-en="A train approaches. On Windows the warning opens record #464. Ubuntu shows decode time falling from 5,972 to 5,922 ms. The last byte of the timestamp changed from 76 to 22 in hex.">列车驶近。点击 Windows 上的告警，定位到 #464。Ubuntu 的时序视图显示解码时间从 5972 毫秒退到 5922 毫秒。时间戳的最后一个字节从十六进制的 76 变成了 22。</p>
+              <p data-en="Motion vectors point to a reference picture. A 3.41-second waveform selection plays the passing train. The report on macOS and the results on both other systems all point to #464.">运动矢量指向参考帧。拖选波形，听到选区里 3.41 秒的列车声。画面切到 macOS 的报告导出菜单，三端的诊断结果都指向 #464。</p>
             </details>
           </figcaption>
         </figure>
@@ -297,7 +322,7 @@
         </figure>
 
         <div class="analyzer-resources">
-          <a class="text-link" href="./media/analyzer/train-passage.mp4" download><svg aria-hidden="true"><use href="#download-icon"/></svg><span data-en="Try the same MP4 · 7.1 MiB">下载同一份样片 · 7.1 MiB</span></a>
+          <a class="text-link" href="./media/analyzer/train-passage.mp4" download><svg aria-hidden="true"><use href="#download-icon"/></svg><span data-en="Original MP4 for #453 · 7.1 MiB">下载 #453 原始样片 · 7.1 MiB</span></a>
           <details id="analyzer-try">
             <summary data-en="Follow along with record #453">跟着记录 #453 操作</summary>
             <p data-en="Open the original MP4 in Analyzer. Press G, enter 453 and press Return. Use keys 2–5 to switch views. Record numbers and byte offsets are specific to this file.">用 Analyzer 打开原始 MP4。按 G，输入 453 后回车，按数字键 2 到 5 切换视图。记录号和字节偏移只对应这份文件。</p>
@@ -312,11 +337,12 @@
           </details>
           <details id="analyzer-press">
             <summary data-en="Press kit and film downloads">媒体素材与短片下载</summary>
-            <p><span data-en="Recorded on macOS with">录自 macOS 版</span>
+            <p><span data-en="The 36-second film was recorded on macOS with">36 秒短片录自 macOS 版</span>
               <a href="https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2">YAMS Analyzer v0.1.0-alpha.2</a> ·
-              <span data-en="The kit includes both films, captions, screenshots, icons and credits.">媒体包包含中英文影片、字幕、截图、图标和素材署名。</span>
+              <span data-en="The kit includes both languages of that film, captions, screenshots, icons and credits.">媒体包包含该短片的中英文版本、字幕、截图、图标和素材署名。</span>
             </p>
             <div class="analyzer-press-links">
+              <a href="./media/analyzer/three-platforms.mp4" download="YAMS-Analyzer-Three-Platforms.mp4" data-en="48 s cross-platform test · MP4">48 秒三端实测 · MP4</a>
               <a href="./media/analyzer/zh/promo.mp4" download="YAMS-Analyzer.mp4" data-en="36 s film · MP4">36 秒短片 · MP4</a>
               <a href="./media/analyzer/gallery.mp4" download="YAMS-Analyzer-15s.mp4" data-en="15 s silent cut · MP4">15 秒静音短片 · MP4</a>
               <a href="./media/analyzer/press.zip" download="YAMS-Analyzer-Press.zip" data-en="Press kit · ZIP">下载媒体包 · ZIP</a>

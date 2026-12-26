@@ -17,7 +17,7 @@ export function landingPage(template, locale, catalog) {
   const prefix = locale.path ? '../' : './';
   const mediaDir = 'media/analyzer/' + (locale.lang === 'en' ? 'en/' : 'zh/');
   const image = origin + 'studio.webp';
-  let title, description, filmTitle, filmDescription, consoleAlt, embedded;
+  let title, description, filmTitle, filmDescription, testTitle, testDescription, consoleAlt, embedded;
 
   function render(node) {
     if (!node.tagName) return;
@@ -37,6 +37,8 @@ export function landingPage(template, locale, catalog) {
     if (node.tagName === 'title') title = node.childNodes[0].value;
     if (attrs.id === 'analyzer-heading') filmTitle = node.childNodes[0].value;
     if (attrs.id === 'analyzer-description') filmDescription = node.childNodes[0].value;
+    if (attrs.id === 'three-platforms-name') testTitle = node.childNodes[0].value;
+    if (attrs.id === 'three-platforms-description') testDescription = node.childNodes[0].value;
     if (attrs.name === 'description') description = attrs.content;
     if (attrs.id === 'packages') {
       node.childNodes[0].value = JSON.stringify(catalog).replaceAll('<', '\\u003c');
@@ -51,9 +53,13 @@ export function landingPage(template, locale, catalog) {
       delete attrs['data-en-alt'];
     }
     if (attrs.src === './studio.webp') consoleAlt = attrs.alt;
-    if (node.tagName === 'track') {
+    if (node.tagName === 'track' && attrs.kind === 'captions') {
       attrs.srclang = locale.lang;
       attrs.label = locale.lang === 'en' ? 'English' : '简体中文';
+    }
+    // The shared recording already includes Chinese text.
+    if (node.tagName === 'track' && attrs.kind === 'subtitles' && attrs.srclang === locale.lang) {
+      attrs.default = '';
     }
     // Bare relative links stay in the current language. Paths starting with
     // ./ are shared assets or explicit language switches from the site root.
@@ -69,7 +75,9 @@ export function landingPage(template, locale, catalog) {
     node.childNodes.forEach(render);
   }
   render(root);
-  if (!title || !description || !filmTitle || !filmDescription || !consoleAlt || !embedded) throw new Error('Incomplete landing page template');
+  if (!title || !description || !filmTitle || !filmDescription || !testTitle || !testDescription || !consoleAlt || !embedded) {
+    throw new Error('Incomplete landing page template');
+  }
 
   const schema = {
     '@context': 'https://schema.org',
@@ -87,11 +95,17 @@ export function landingPage(template, locale, catalog) {
           { '@type': 'SoftwareApplication', name: 'YAMS Analyzer', url: url + '#analyzer',
             description: filmDescription, operatingSystem: 'macOS, Linux', applicationCategory: 'DeveloperApplication',
             isAccessibleForFree: true, screenshot: origin + mediaDir + 'reference.webp', downloadUrl: url + '#download-analyzer',
-            video: { '@type': 'VideoObject', name: 'YAMS Analyzer — ' + filmTitle, description: filmDescription,
-              // Both films first went live in the Pages deployment for #270.
-              uploadDate: '2026-12-21T19:18:24Z',
-              inLanguage: locale.lang, duration: 'PT36S', thumbnailUrl: origin + mediaDir + 'share.jpg',
-              contentUrl: origin + mediaDir + 'promo.mp4' } },
+            video: [
+              { '@type': 'VideoObject', name: 'YAMS Analyzer — ' + filmTitle, description: filmDescription,
+                uploadDate: '2026-12-21T19:18:24Z', inLanguage: locale.lang, duration: 'PT36S',
+                thumbnailUrl: origin + mediaDir + 'share.jpg', contentUrl: origin + mediaDir + 'promo.mp4' },
+              { '@type': 'VideoObject', name: 'YAMS Analyzer — ' + testTitle, description: testDescription,
+                uploadDate: '2026-12-26', inLanguage: 'zh-Hans', duration: 'PT48S',
+                thumbnailUrl: origin + 'media/analyzer/three-platforms.jpg',
+                contentUrl: origin + 'media/analyzer/three-platforms.mp4',
+                caption: { '@type': 'MediaObject', inLanguage: 'en', encodingFormat: 'text/vtt',
+                  contentUrl: origin + 'media/analyzer/en/three-platforms.vtt' } },
+            ] },
           { '@type': 'SoftwareApplication', name: 'YAMS Server', url: url + '#server', operatingSystem: 'macOS, Linux',
             screenshot: image, featureList: url + '#studio' },
         ] },
@@ -132,7 +146,7 @@ export function analyzerRedirect(locale) {
   <script>
     const view = location.hash.slice(1);
     const target = view === 'explore' ? 'reference' : view;
-    const fragment = ['film', 'reference', 'timing', 'bitstream', 'audio', 'export', 'try', 'press'].includes(target)
+    const fragment = ['film', 'three-platforms', 'reference', 'timing', 'bitstream', 'audio', 'export', 'try', 'press'].includes(target)
       ? '#analyzer-' + target : '#analyzer';
     location.replace('../' + location.search + fragment);
   </script>

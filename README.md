@@ -93,11 +93,15 @@ Check `assertions_passed` and the audio and video counts. Press **Ctrl+C** in th
 
 ### YAMS Analyzer
 
-Open `capture.flv` to inspect what came back. To follow the film exactly, open the **original** [train-passage.mp4](landing/media/analyzer/train-passage.mp4?raw=1). Recording or remuxing changes the record numbers and byte offsets.
+Open `capture.flv` to inspect what came back. To see how Analyzer pinpoints a timing error, watch the same test on macOS, Windows 11 and Ubuntu. We changed one timestamp byte in a test FLV. All three found a 50 ms rollback at record #464. The Windows recording uses a test build.
 
-[![Compare a train windshield in picture 453 and its reference. Watch the 36-second Analyzer film.](landing/media/analyzer/en/preview.webp)](https://yams.zhuwenq.cc/en/#analyzer)
+| [Three platforms, one changed byte · 0:48](https://yams.zhuwenq.cc/en/#analyzer-three-platforms) | [Follow a pixel to its reference · 0:36](https://yams.zhuwenq.cc/en/#analyzer-film) |
+| --- | --- |
+| [![Watch the same timing error appear on three platforms with English subtitles](landing/media/analyzer/three-platforms.jpg)](https://yams.zhuwenq.cc/en/#analyzer-three-platforms) | [![Compare the windshield in picture 453 and its reference](landing/media/analyzer/en/preview.webp)](https://yams.zhuwenq.cc/en/#analyzer-film) |
 
-**[Watch the 36-second film](https://yams.zhuwenq.cc/en/#analyzer)** · [Try the five views](https://yams.zhuwenq.cc/en/#analyzer-reference) · [Download Analyzer](https://yams.zhuwenq.cc/en/#download-analyzer) · [Press kit](https://yams.zhuwenq.cc/en/#analyzer-press)
+[48-second MP4](landing/media/analyzer/three-platforms.mp4?raw=1) · [Try the five views](https://yams.zhuwenq.cc/en/#analyzer-reference) · [Download Analyzer](https://yams.zhuwenq.cc/en/#download-analyzer) · [Press kit](https://yams.zhuwenq.cc/en/#analyzer-press)
+
+To follow the **36-second** walkthrough, open the original [train-passage.mp4](landing/media/analyzer/train-passage.mp4?raw=1). Recording or remuxing changes the record numbers and byte offsets.
 
 1. Press **G**, enter **453** and press Return. Press **4** for Video and select **#451** in the reference graph. Compare the windshield in both pictures.
 2. Press **2** for Timing. Picture #451 decodes first but appears about 67 ms after #453. This is normal B-frame reordering.
@@ -142,7 +146,7 @@ Check the [available analysis commands](docs/reference.md#从命令行查询索�
 
 On this sample, the native Y value at (326, 325) is 80. The audio command reads sample 512 from the first channel of record #452.
 
-The [film](landing/media/analyzer/en/promo.mp4?raw=1) shows [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2) on macOS. The 12.012-second H.264/AAC sample and field sound are adapted from [Benoît Prieur’s train footage](https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm) under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+The [36-second film](landing/media/analyzer/en/promo.mp4?raw=1) shows [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2) on macOS. The 12.012-second H.264/AAC sample and field sound are adapted from [Benoît Prieur’s train footage](https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm) under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
 
 ## Protocol support
 

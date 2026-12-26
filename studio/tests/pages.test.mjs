@@ -41,33 +41,47 @@ test('Analyzer is a section of each landing page with local media and downloads 
     const analyzer = project.targetProduct.find(p => p.name === 'YAMS Analyzer');
     assert.equal(analyzer.url, canonical + '#analyzer');
     assert.equal(analyzer.downloadUrl, canonical + '#download-analyzer');
-    assert.equal(analyzer.video.uploadDate, '2026-12-21T19:18:24Z');
-    assert.equal(analyzer.video.thumbnailUrl, origin + 'media/analyzer/' + lang + '/share.jpg');
-    assert.equal(analyzer.video.contentUrl,
-      origin + 'media/analyzer/' + lang + '/promo.mp4');
+    const [promo, recording] = analyzer.video;
+    assert.equal(promo.uploadDate, '2026-12-21T19:18:24Z');
+    assert.equal(promo.thumbnailUrl, origin + 'media/analyzer/' + lang + '/share.jpg');
+    assert.equal(promo.contentUrl, origin + 'media/analyzer/' + lang + '/promo.mp4');
+    assert.equal(recording.duration, 'PT48S');
+    assert.equal(recording.thumbnailUrl, origin + 'media/analyzer/three-platforms.jpg');
+    assert.equal(recording.contentUrl, origin + 'media/analyzer/three-platforms.mp4');
+    assert.equal(recording.caption.contentUrl, origin + 'media/analyzer/en/three-platforms.vtt');
     const links = nodes.filter(n => n.tag === 'a' && n.href).map(n => new URL(n.href, url).href);
     assert.ok(links.includes(url + '#download-analyzer'));
     assert.ok(links.includes(url + '#analyzer'));
     assert.ok(!links.some(link => link.startsWith(url + 'analyzer/')));
     assert.ok(links.includes(base + locale.path + '#download-probe'));
-    for (const name of ['train-passage.mp4', 'gallery.mp4', 'press.zip']) {
+    for (const name of ['train-passage.mp4', 'gallery.mp4', 'press.zip', 'three-platforms.mp4']) {
       assert.ok(links.includes(base + 'media/analyzer/' + name));
     }
     assert.ok(links.includes(repository + '/releases/tag/v0.1.0-alpha.2'));
-    const video = nodes.find(n => n.tag === 'video');
-    assert.equal(video.preload, 'none');
-    assert.equal(video.loading, 'lazy');
-    assert.ok('controls' in video && !('autoplay' in video));
+    const [video, testVideo] = nodes.filter(n => n.tag === 'video');
+    for (const player of [video, testVideo]) {
+      assert.equal(player.preload, 'none');
+      assert.equal(player.loading, 'lazy');
+      assert.ok('controls' in player && !('autoplay' in player));
+    }
     assert.equal(new URL(video.src, url).href, media + 'promo.mp4');
     assert.equal(new URL(video.poster, url).href, media + 'motion.webp');
-    const track = nodes.find(n => n.tag === 'track');
+    assert.equal(new URL(testVideo.src, url).href, base + 'media/analyzer/three-platforms.mp4');
+    assert.equal(new URL(testVideo.poster, url).href, base + 'media/analyzer/three-platforms.jpg');
+    const [track, english] = nodes.filter(n => n.tag === 'track');
     assert.equal(track.srclang, locale.lang);
     assert.equal(new URL(track.src, url).href, media + 'promo.vtt');
+    assert.equal(english.srclang, 'en');
+    assert.equal('default' in english, lang === 'en');
+    assert.equal(new URL(english.src, url).href, base + 'media/analyzer/en/three-platforms.vtt');
+    for (const name of ['three-platforms.mp4', 'three-platforms.jpg', 'en/three-platforms.vtt']) {
+      await access(new URL('../../landing/media/analyzer/' + name, import.meta.url));
+    }
     const views = nodes.filter(n => n.tag === 'figure' && n.id.startsWith('analyzer-'));
     assert.deepEqual(nodes.filter(n => n['aria-controls']?.startsWith('analyzer-')).map(n => n['aria-controls']),
       views.map(n => n.id));
-    assert.equal(views[0].id, 'analyzer-film');
-    const pages = views.slice(1).map(n => ({ ...n, id: n.id.slice('analyzer-'.length) }));
+    assert.deepEqual(views.slice(0, 2).map(n => n.id), ['analyzer-film', 'analyzer-three-platforms']);
+    const pages = views.slice(2).map(n => ({ ...n, id: n.id.slice('analyzer-'.length) }));
     assert.deepEqual(pages.map(p => p.id), ['reference', 'timing', 'bitstream', 'audio', 'export']);
     for (const figure of pages) {
       assert.ok(!('hidden' in figure), 'All screenshots are readable without JavaScript');

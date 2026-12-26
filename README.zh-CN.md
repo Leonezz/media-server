@@ -93,11 +93,15 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 ### YAMS Analyzer
 
-打开 `capture.flv`，检查实际收到的音视频。要跟着短片操作，请打开[原始列车样片](landing/media/analyzer/train-passage.mp4?raw=1)。录制或重新封装会改变记录号和字节偏移。
+打开 `capture.flv`，检查实际收到的音视频。想看 Analyzer 如何定位时序异常？我们改了测试用 FLV 文件中时间戳的一个字节。macOS、Windows 11 和 Ubuntu 都在记录 #464 检出了 50 毫秒的解码时间回退。片中的 Windows 版为测试构建。
 
-[![对照当前帧和参考帧中的列车挡风玻璃，点击观看 36 秒 Analyzer 短片](landing/media/analyzer/zh/preview.webp)](https://yams.zhuwenq.cc/#analyzer)
+| [三端实测，追查一个字节的改动 · 0:48](https://yams.zhuwenq.cc/#analyzer-three-platforms) | [从一个像素找到参考帧 · 0:36](https://yams.zhuwenq.cc/#analyzer-film) |
+| --- | --- |
+| [![观看三个系统定位到同一处时间回退](landing/media/analyzer/three-platforms.jpg)](https://yams.zhuwenq.cc/#analyzer-three-platforms) | [![对照当前帧和参考帧中的列车挡风玻璃](landing/media/analyzer/zh/preview.webp)](https://yams.zhuwenq.cc/#analyzer-film) |
 
-**[看 36 秒短片](https://yams.zhuwenq.cc/#analyzer)** · [查看五个分析视图](https://yams.zhuwenq.cc/#analyzer-reference) · [下载 Analyzer](https://yams.zhuwenq.cc/#download-analyzer) · [媒体素材](https://yams.zhuwenq.cc/#analyzer-press)
+[三端实测 MP4](landing/media/analyzer/three-platforms.mp4?raw=1) · [查看五个分析视图](https://yams.zhuwenq.cc/#analyzer-reference) · [下载 Analyzer](https://yams.zhuwenq.cc/#download-analyzer) · [媒体素材](https://yams.zhuwenq.cc/#analyzer-press)
+
+要跟着 **36 秒短片** 操作，请打开[原始列车样片](landing/media/analyzer/train-passage.mp4?raw=1)。录制或重新封装会改变记录号和字节偏移。
 
 1. 按 **G**，输入 **453** 并回车。按 **4** 进入视频视图，在引用图里选中 **#451**，对照两帧中挡风玻璃的位置。
 2. 按 **2** 查看时序。#451 先解码，显示时间却比 #453 晚约 67 毫秒。这是正常的 B 帧重排。
@@ -142,7 +146,7 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 在这份样片中，坐标 (326, 325) 的原始 Y 值为 80。音频命令读取记录 #452 第一个声道中序号为 512 的采样。
 
-[短片](landing/media/analyzer/zh/promo.mp4?raw=1)录自 macOS 上的 [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2)。12.012 秒的 H.264/AAC 样片及现场声节选自 [Benoît Prieur 拍摄的列车视频](https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm)，采用 [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)。
+[36 秒短片](landing/media/analyzer/zh/promo.mp4?raw=1)录自 macOS 上的 [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2)。12.012 秒的 H.264/AAC 样片及现场声节选自 [Benoît Prieur 拍摄的列车视频](https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm)，采用 [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)。
 
 ## 协议支持矩阵
 
