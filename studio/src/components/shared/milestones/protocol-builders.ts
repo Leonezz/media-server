@@ -1,8 +1,9 @@
 import { shortId } from '../../../lib/utils.ts';
-import { audioFormat, flvAudioHeader } from '../../../domains/telemetry.ts';
+import { audioFormat, flvAudioHeader, transportSummary } from '../../../domains/telemetry.ts';
 import { frameAudioCodec } from '../../../core/media/audio-codec.ts';
 import type {
   EventRecord,
+  Gb28181SessionSnapshot,
   HttpFlvSessionSnapshot,
   NodeReport,
   RtmpSessionSnapshot,
@@ -544,4 +545,38 @@ export function buildHttpFlvMilestones(ctx: ProtocolMilestoneContext): Milestone
     });
   }
   return list;
+}
+
+export function buildTransportMilestones(ctx: ProtocolMilestoneContext): MilestoneStep[] {
+  const { report, streamSnap, isClosed, closedAt, t0 } = ctx;
+  const info = transportSummary(report);
+  if (!info) return [];
+  const publishing = info.role === 'publish';
+  const steps: MilestoneStep[] = [{
+    id: 'created', title: info.label + ' 会话创建',
+    detail: info.peer + ' · ' + info.detail, status: 'done', atUnixMs: t0, relMs: 0,
+  }];
+  if (report.meta.kind === 'gb28181_session') {
+    const s = report.snapshot as Gb28181SessionSnapshot;
+    steps.push({
+      id: 'media-negotiation', title: '媒体协商', detail: info.activity + ' · ' + info.quality,
+      status: s.established ? 'done' : 'pending',
+    });
+  }
+  // Queue counters include configuration records. Only the first-media
+  // event or timestamp proves delivery of an audio/video access unit.
+  const video = ctx.resolveFirstVideoMs(publishing && (streamSnap?.video_frames_total ?? 0) > 0, publishing);
+  const audio = ctx.resolveFirstAudioMs(publishing && (streamSnap?.audio_frames_total ?? 0) > 0, publishing);
+  for (const [id, title, timing] of [['first-video', '视频首帧', video], ['first-audio', '音频首帧', audio]] as const) {
+    steps.push({
+      id, title, detail: timing.done ? (publishing ? '流中枢已接收' : '流中枢已交付订阅队列') : '尚无首帧记录',
+      status: timing.done ? 'done' : 'pending', atUnixMs: timing.atUnixMs, relMs: timing.relMs,
+    });
+  }
+  if (isClosed) steps.push({
+    id: 'closed', title: '会话关闭', status: 'done', atUnixMs: closedAt,
+    relMs: closedAt === undefined ? report.uptime_ms : closedAt - t0,
+    detail: report.lifecycle.state === 'closed' ? report.lifecycle.reason ?? '已结束' : '已结束',
+  });
+  return steps;
 }

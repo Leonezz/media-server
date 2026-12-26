@@ -17,12 +17,17 @@ export function localServerOrigin(value: string): string | null {
   }
 }
 
+export function hasHttpListener(info: ServerProtocolsInfo) {
+  return [info.http, info.https, info.http3].some(endpoint => endpoint?.enabled === true);
+}
+
 export function isLocalServerInfo(info: ServerProtocolsInfo | null): boolean {
-  if (typeof info?.version !== 'string' || !info.version.trim() || info.http?.enabled !== true) return false;
+  if (typeof info?.version !== 'string' || !info.version.trim() || !hasHttpListener(info)) return false;
   const media = info.http_media;
   if (media !== undefined && ![media?.playback, media?.publish].every(list =>
     Array.isArray(list) && list.every(name => typeof name === 'string'))) return false;
-  return [info.http, info.rtmp, info.rtsp, info.webrtc_udp].every(endpoint =>
+  const optional = [info.https, info.http3, info.rtmps, info.rtsps, info.srt, info.rist, info.gb28181];
+  return [info.http, info.rtmp, info.rtsp, info.webrtc_udp, ...optional.filter(e => e !== undefined)].every(endpoint =>
     typeof endpoint?.enabled === 'boolean' && Number.isInteger(endpoint.port)
     && endpoint.port >= (endpoint.enabled ? 1 : 0) && endpoint.port <= 65535);
 }

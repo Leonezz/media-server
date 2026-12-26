@@ -73,7 +73,7 @@ pub(crate) async fn serve_server_info(State(ctx): State<HttpServerContext>) -> R
     let mut protocols = ctx.protocols_info.borrow().clone();
     refresh_moq_pins(&ctx, &mut protocols.moq);
     let mut http_media = HttpMediaCapabilities::default();
-    if protocols.http.enabled {
+    if protocols.has_http_media() {
         http_media
             .playback
             .extend(Protocol::PLAYBACK.map(Protocol::name));

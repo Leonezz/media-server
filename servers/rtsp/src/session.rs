@@ -64,7 +64,11 @@ enum ActiveRtspRole {
     },
     Playing(LiveSubscription),
     /// Holds group leases alive for RAII member release and watches upstream close.
-    PlayingMulticast(Vec<MulticastMemberLease>),
+    PlayingMulticast {
+        leases: Vec<MulticastMemberLease>,
+        // Keep this viewer’s demand lease until group membership is released.
+        _source: Option<SourceLease>,
+    },
 }
 
 // A control deadline or server shutdown can interrupt TEARDOWN or rollback
@@ -437,7 +441,7 @@ where
             ActiveRtspRole::Idle
             | ActiveRtspRole::Announced(_)
             | ActiveRtspRole::Described { .. }
-            | ActiveRtspRole::PlayingMulticast(_) => self.release.resume().await?,
+            | ActiveRtspRole::PlayingMulticast { .. } => self.release.resume().await?,
         }
         Ok(())
     }
@@ -480,7 +484,7 @@ async fn poll_role_channel(
             Some(ctrl) => RolePollOutcome::PublisherControl(ctrl),
             None => RolePollOutcome::PublicationEnded,
         },
-        ActiveRtspRole::PlayingMulticast(leases) if !leases.is_empty() => {
+        ActiveRtspRole::PlayingMulticast { leases, .. } if !leases.is_empty() => {
             wait_any_multicast_closed(leases).await;
             RolePollOutcome::PlayBatch(0)
         }

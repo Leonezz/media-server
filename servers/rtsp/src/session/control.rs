@@ -583,7 +583,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                     RtspStatus::MethodNotValidInThisState,
                 ));
             }
-            let ActiveRtspRole::Described { multicast, .. } = &mut self.role else {
+            let ActiveRtspRole::Described {
+                multicast, source, ..
+            } = &mut self.role
+            else {
                 return Ok(rtsp_server_simple_response(
                     RtspStatus::MethodNotValidInThisState,
                 ));
@@ -598,7 +601,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             for lease in &mut leases {
                 lease.activate();
             }
-            self.role = ActiveRtspRole::PlayingMulticast(leases);
+            self.role = ActiveRtspRole::PlayingMulticast {
+                leases,
+                _source: source.take(),
+            };
             self.engine
                 .mark_playing(effective.options().tracks().video());
             return Ok(rtsp_server_simple_response(RtspStatus::OK));
