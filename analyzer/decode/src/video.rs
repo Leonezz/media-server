@@ -113,13 +113,6 @@ impl<T: PictureDecoder> Decoder<T> {
             };
         }
 
-        if analyzer_inputs::requires_separate_alpha(session, frame.track_id) {
-            return DecodeState::Undecodable {
-                missing_prereq: VideoIssue::SeparateAlpha.at(frame_id, "select"),
-                nearest_keyframe: None,
-            };
-        }
-
         let decoded = self
             .0
             .decode(session, frame, purpose, capture, cancelled, blocked)
@@ -173,9 +166,7 @@ impl<T: PictureDecoder> analyzer_playback::VideoBackend for Decoder<T> {
     }
 
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
-        s.frame(id)
-            .is_some_and(|f| !analyzer_inputs::requires_separate_alpha(s, f.track_id))
-            && self.0.supports_thumbnail(s, id)
+        self.0.supports_thumbnail(s, id)
     }
     fn trace_prediction(
         &mut self,

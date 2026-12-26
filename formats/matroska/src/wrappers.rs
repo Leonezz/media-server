@@ -125,6 +125,11 @@ pub struct Addition {
     pub data: Range<usize>,
 }
 
+impl Addition {
+    /// RFC 9559 §5.1.3.5.2.3. The default ID is reserved for the codec.
+    pub const CODEC_ID: u64 = 1;
+}
+
 #[derive(WireSchema)]
 #[wire(spec = media_standards::RFC9559, syntax = "5.1.3.5.2.1")]
 #[wire(name = "matroska_block_more")]
@@ -153,7 +158,7 @@ pub(super) fn additions(c: &mut impl ByteCursor, max: u8, offset: usize) -> Resu
             0xee => once(
                 &mut key,
                 id,
-                default_uint(p, f.block_add_id, id, 1, |n| n != 0)?,
+                default_uint(p, f.block_add_id, id, Addition::CODEC_ID, |n| n != 0)?,
             ),
             0xa5 => {
                 p.advance(f.block_additional, r.len())?;
@@ -162,7 +167,7 @@ pub(super) fn additions(c: &mut impl ByteCursor, max: u8, offset: usize) -> Resu
             _ => extension(p),
         })?;
         items.push(Addition {
-            id: key.unwrap_or(1),
+            id: key.unwrap_or(Addition::CODEC_ID),
             data: required(data, 0xa5)?,
         });
         Ok(())

@@ -1306,6 +1306,7 @@
   "overview_track_reason_unsupported_aac_profile": "预览支持 AAC-LC、HE-AAC 和 HE-AACv2",
   "overview_track_reason_unsupported_aac_sample_rate": "此采样率没有对应的 AAC 比例因子频带表",
   "overview_track_reason_unsupported_av1_format": "不支持该 AV1 档次、位深和色度采样组合",
+  "overview_track_reason_matroska_alpha_mode": "无法预览未知的 Matroska 透明度模式",
   "overview_track_reason_unsupported_avc_format": "H.264 原生分析要求每个样本为 8 至 14 位，联合编码的分量须使用相同位深",
   "overview_track_reason_unsupported_entry": "不支持的样本描述 %{fourcc}",
   "overview_track_reason_unsupported_essential_group": "不支持的必需样本分组 %{grouping_type}",

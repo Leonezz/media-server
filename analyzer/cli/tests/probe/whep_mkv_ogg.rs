@@ -22,6 +22,73 @@ fn run_ffmpeg(args: &[&str]) {
     );
 }
 
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn webm_pixel_and_png_alpha_match_the_independent_libvpx_decoder() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for codec in ["libvpx", "libvpx-vp9"] {
+        let path = dir.path().join(format!("{codec}.webm"));
+        let input = path.to_str().unwrap();
+        let raw = dir.path().join("reference.yuva");
+        let png = dir.path().join(format!("{codec}.png"));
+        run_ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x48:r=2:d=1,format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='mod(3*X+Y+33*N,256)'",
+            "-c:v",
+            codec,
+            "-threads",
+            "1",
+            "-auto-alt-ref",
+            "0",
+            "-lag-in-frames",
+            "0",
+            "-pix_fmt",
+            "yuva420p",
+            input,
+        ]);
+        run_ffmpeg(&[
+            "-c:v",
+            codec,
+            "-i",
+            input,
+            "-pix_fmt",
+            "yuva420p",
+            "-f",
+            "rawvideo",
+            raw.to_str().unwrap(),
+        ]);
+        let reference = std::fs::read(raw).unwrap();
+        const PIXELS: usize = 64 * 48;
+        assert_eq!(reference.len(), PIXELS * 5);
+        let alpha = &reference[PIXELS * 4..];
+        assert_ne!(alpha[0], alpha[63]);
+        let point = &report(&["video", "pixel", input, "--record", "1", "--xy", "20,30"])["data"];
+        assert_eq!(point["samples"]["alpha"]["bit_depth"], 8);
+        assert_eq!(point["samples"]["alpha"]["value"], alpha[30 * 64 + 20]);
+        assert_eq!(point["preview"]["alpha"], alpha[30 * 64 + 20]);
+        report(&[
+            "video",
+            "frame",
+            input,
+            "--record",
+            "1",
+            "-o",
+            png.to_str().unwrap(),
+        ]);
+        let output = image::open(png).unwrap().into_rgba8();
+        assert_eq!(output.dimensions(), (64, 48));
+        assert!(
+            output.pixels().map(|p| p.0[3]).eq(alpha.iter().copied()),
+            "{codec}"
+        );
+    }
+}
+
 #[test]
 fn probe_diagnoses_and_decodes_ffmpeg_mkv_webm_and_ogg() {
     if !ffmpeg_available() {

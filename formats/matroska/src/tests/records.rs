@@ -1,7 +1,7 @@
 use super::{coverage, split_at};
 use crate::*;
 use bytes::Bytes;
-use wire_codec::{BitHit, NodeStatus, SyntaxValue, WireDecodeWith, WireInspectWith};
+use wire_codec::{BitHit, InspectLabel, NodeStatus, SyntaxValue, WireDecodeWith, WireInspectWith};
 
 const DOC: &[u8] = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm";
 const SEGMENT: &[u8] = b"\x18\x53\x80\x67\xff";
@@ -112,6 +112,39 @@ fn track_fields_have_nested_locations_and_private_bytes_stay_in_the_parent() {
             BitHit::Node(node.id)
         );
     }
+}
+
+#[test]
+fn alpha_modes_preserve_values_and_the_exact_wire_field() {
+    let track = b"\xd7\x81\x05\x73\xc5\x81\x07\x83\x81\x01\x86\x85V_VP8";
+    for code in [0u8, 1, 19] {
+        let video = element(
+            &[0xe0],
+            &[0xb0, 0x81, 7, 0xba, 0x81, 5, 0x53, 0xc0, 0x81, code],
+        );
+        let raw = Bytes::from(element(&[0xae], &[track.as_slice(), &video].concat()));
+        let Value::Track(t) = check(&raw).value else {
+            panic!()
+        };
+        let mode = t.video.unwrap().alpha_mode;
+        assert_eq!(u64::from(mode), u64::from(code));
+        assert_eq!(mode.is_none(), code == 0);
+        assert_eq!(mode == AlphaMode::Present, code == 1);
+        let report = Record::inspect_bytes_with(raw.clone(), SizeLimit::default());
+        let field = report
+            .tree
+            .find_by_path("body.child[4].value.video.child[2].value.alpha_mode")
+            .unwrap();
+        assert_eq!(field.value, SyntaxValue::UInt(code.into()));
+        assert_eq!(field.value_info(), mode.value_info());
+        assert_eq!(field.meaning, mode.inspect_label());
+        assert_eq!(field.span.byte_range(), raw.len() - 1..raw.len());
+        assert_eq!(
+            report.tree.node_at_bit(field.span.start),
+            BitHit::Node(field.id)
+        );
+    }
+    assert_eq!(u64::from(AlphaMode::from(u64::MAX)), u64::MAX);
 }
 
 #[test]
