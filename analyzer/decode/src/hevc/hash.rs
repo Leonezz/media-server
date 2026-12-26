@@ -1,7 +1,8 @@
 //! Bind a suffix to its indexed base-layer picture in decode order. Alternate
 //! views and spatial layers can carry their own hashes in the same record.
 
-use analyzer_core::{AnalysisSession, MediaFrame, SubUnit, SubUnitId, SubUnitKind};
+use analyzer_core::{AnalysisSession, MediaFrame, SubUnitId, SubUnitKind};
+use analyzer_inputs::{HevcAccessUnit, IndexedNal};
 use analyzer_playback::{PictureHashCheck, PictureHashMethod};
 use codec_hevc::{
     decode::{DecodeError, Image},
@@ -40,7 +41,8 @@ fn compare(
     image: &Image,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Option<PictureHashCheck>, VideoIssue> {
-    let Some((declaration, unit)) = declaration(session, frame, cancelled)? else {
+    let input = HevcAccessUnit::read(session, frame.id)?;
+    let Some((declaration, unit)) = declaration(session, frame, &input, cancelled)? else {
         return Ok(None);
     };
     let expected = match declaration {
@@ -105,60 +107,45 @@ impl Diagnostic for BindingError {
     }
 }
 
-fn context(unit: &SubUnit, error: &impl Diagnostic) -> ContextFrame {
+fn context(entry: IndexedNal<'_>, error: &impl Diagnostic) -> ContextFrame {
     frame!(
         "hevc.suffix",
-        unit_id = unit.id.0,
-        offset = unit.byte_range.start,
-        bytes = unit.byte_range.len()
+        unit_id = entry.unit.id.0,
+        offset = entry.unit.byte_range.start,
+        bytes = entry.byte_len()
     )
     .with_reason(error.diagnostic())
 }
 
 // Only materialize the two-byte header for the last slice and skipped layers.
-fn header(
-    session: &AnalysisSession,
-    unit: &SubUnit,
-    suffix: &SubUnit,
-) -> Result<HevcNaluHeader, VideoIssue> {
-    let start = unit.byte_range.start;
-    let end = unit
-        .byte_range
-        .end
-        .min(start.saturating_add(HevcNaluHeader::LEN));
-    let bytes = session
-        .source
-        .slice_bytes(start..end)
+fn header(entry: IndexedNal<'_>, suffix: IndexedNal<'_>) -> Result<HevcNaluHeader, VideoIssue> {
+    let bytes = entry
+        .prefix(HevcNaluHeader::LEN)
         .ctx(VideoIssue::HevcSuffix, |e| {
-            context(suffix, e).field("header_unit", unit.id.0)
+            context(suffix, e).field("header_unit", entry.unit.id.0)
         })?;
     HevcNaluHeader::from_prefix(&bytes).ctx(VideoIssue::HevcSuffix, |e| {
-        context(suffix, e).field("header_unit", unit.id.0)
+        context(suffix, e).field("header_unit", entry.unit.id.0)
     })
 }
 
 fn bind(
-    session: &AnalysisSession,
-    frame: &MediaFrame,
-    unit: &SubUnit,
+    last: Option<IndexedNal<'_>>,
+    entry: IndexedNal<'_>,
     suffix: HevcNaluHeader,
 ) -> Result<(), VideoIssue> {
-    let last = session
-        .picture_references(frame.id)
-        .and_then(|p| p.slices.last())
-        .and_then(|s| session.sub_unit(s.sub_unit_id))
-        .filter(|u| u.frame_id == frame.id)
+    let last = last
         .ok_or(BindingError::MissingSlice)
-        .ctx(VideoIssue::HevcHash, |e| context(unit, e))?;
-    let at_slice = |e: &BindingError| context(unit, e).field("slice_id", last.id.0);
-    if last.byte_range.end > unit.byte_range.start {
+        .ctx(VideoIssue::HevcHash, |e| context(entry, e))?;
+    let at_slice = |e: &BindingError| context(entry, e).field("slice_id", last.unit.id.0);
+    if last.position().end > entry.position().start {
         return Err(BindingError::Order {
-            slice_end: last.byte_range.end,
-            suffix_start: unit.byte_range.start,
+            slice_end: last.position().end,
+            suffix_start: entry.position().start,
         })
         .ctx(VideoIssue::HevcHash, at_slice);
     }
-    let vcl = header(session, last, unit)?;
+    let vcl = header(last, entry)?;
     if !vcl.is_base_vcl() {
         return Err(BindingError::SliceType {
             layer: vcl.layer_id.get(),
@@ -179,61 +166,69 @@ fn bind(
 fn declaration<'a>(
     session: &'a AnalysisSession,
     frame: &MediaFrame,
+    input: &'a HevcAccessUnit<'_>,
     cancelled: &mut dyn FnMut() -> bool,
-) -> Result<Option<(Declaration, &'a SubUnit)>, VideoIssue> {
+) -> Result<Option<(Declaration, IndexedNal<'a>)>, VideoIssue> {
     let mut messages = PictureHashSei::default();
     let mut bound = None;
     let suffix = SubUnitKind::Tagged {
         schema: analyzer_inputs::units::HEVC_NALU,
         code: HevcNaluType::SuffixSeiNut.as_u8(),
     };
-    for &id in &frame.sub_units {
-        let unit = session
-            .sub_unit(id)
-            .filter(|u| u.frame_id == frame.id)
-            .ok_or(BindingError::MissingUnit(id))
+    let last_id = session
+        .picture_references(frame.id)
+        .and_then(|p| p.slices.last())
+        .map(|s| s.sub_unit_id);
+    let mut last = None;
+    for entry in input.ordered() {
+        let entry = entry
+            .map_err(|error| BindingError::MissingUnit(error.0))
             .ctx(VideoIssue::HevcSuffix, |e| {
-                frame!("hevc.unit", unit_id = id.0).with_reason(e.diagnostic())
+                frame!("hevc.unit", frame_id = frame.id.0).with_reason(e.diagnostic())
             })?;
+        let unit = entry.unit;
+        if Some(unit.id) == last_id {
+            last = Some(entry);
+        }
         if unit.kind != suffix {
             continue;
         }
         if cancelled() {
             return Err(VideoIssue::Cancelled);
         }
-        let header = header(session, unit, unit)?;
+        let header = header(entry, entry)?;
         if header.nal_unit_type != HevcNaluType::SuffixSeiNut {
             return Err(BindingError::SuffixType {
                 actual: header.nal_unit_type.as_u8(),
             })
-            .ctx(VideoIssue::HevcSuffix, |e| context(unit, e));
+            .ctx(VideoIssue::HevcSuffix, |e| context(entry, e));
         }
         if header.layer_id != HevcLayerId::BASE {
             continue;
         }
-        let body = unit.byte_range.start + HevcNaluHeader::LEN..unit.byte_range.end;
-        codec_h26x::check_ebsp_len(body.len())
-            .ctx(VideoIssue::HevcSuffixLimit, |e| context(unit, e))?;
-        let bytes = session
-            .source
-            .slice_bytes(body)
-            .ctx(VideoIssue::HevcSuffix, |e| context(unit, e))?;
+        // The complete header above proves the lower bound. Charge only
+        // reassembled bytes, never the transport headers between fragments.
+        codec_h26x::check_ebsp_len(entry.byte_len() - HevcNaluHeader::LEN)
+            .ctx(VideoIssue::HevcSuffixLimit, |e| context(entry, e))?;
+        let bytes = entry
+            .bytes()
+            .ctx(VideoIssue::HevcSuffix, |e| context(entry, e))?;
         let before = messages.declaration();
-        let result = messages.read_suffix(&bytes, cancelled);
+        let result = messages.read_suffix(&bytes[HevcNaluHeader::LEN..], cancelled);
         let issue = match result {
             Err(SuffixError::Cancelled) => return Err(VideoIssue::Cancelled),
             Err(SuffixError::Invalid { .. }) => VideoIssue::HevcHash,
             Err(SuffixError::Limit(_)) => VideoIssue::HevcSuffixLimit,
             _ => VideoIssue::HevcSuffix,
         };
-        if !result.ctx(issue, |e| context(unit, e))? {
+        if !result.ctx(issue, |e| context(entry, e))? {
             continue;
         }
-        bind(session, frame, unit, header)?;
+        bind(last, entry, header)?;
         // A duplicate or an ignored reserved method cannot take ownership
         // of a previously accepted declaration.
         if before != messages.declaration() {
-            bound = messages.declaration().map(|value| (value, unit));
+            bound = messages.declaration().map(|value| (value, entry));
         }
     }
     Ok(bound)

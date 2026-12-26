@@ -16,7 +16,7 @@ use codec_hevc::{
 use wire_codec::DEFAULT_MAX_WIRE_FRAME_LEN;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
-use super::{PictureInput, PictureUnit};
+use super::{IndexedNal, PictureInput};
 
 #[derive(Debug, thiserror::Error)]
 enum TimingError {
@@ -108,13 +108,12 @@ fn signal(unit: SubUnitId, value: LocatedInfo) -> PictureSignal {
 
 impl PictureInput<'_> {
     fn prefix(
-        &self,
-        entry: PictureUnit<'_>,
+        entry: IndexedNal<'_>,
         context: TimingContext,
         temporal_id: u8,
         remaining: &mut usize,
     ) -> Result<Option<LocatedInfo>, TimingError> {
-        let bytes = entry.prefix(self.source, HevcNaluHeader::LEN)?;
+        let bytes = entry.prefix(HevcNaluHeader::LEN)?;
         let header = HevcNaluHeader::from_prefix(&bytes)?;
         if header.layer_id != HevcLayerId::BASE {
             return Ok(None);
@@ -123,11 +122,9 @@ impl PictureInput<'_> {
             return Err(TimingError::WrongType);
         }
         // Only base-layer timing messages consume the aggregate budget.
-        let len = entry
-            .projected
-            .map_or_else(|| entry.unit.byte_range.len(), |p| p.backing.byte_len());
+        let len = entry.byte_len();
         *remaining = remaining.checked_sub(len).ok_or(TimingError::Limit)?;
-        let bytes = entry.prefix(self.source, len)?;
+        let bytes = entry.bytes()?;
         let info = context.read_prefix(&bytes[HevcNaluHeader::LEN..], &mut || false)?;
         // H.265 §7.4.2.2, Note 9. Timing may describe an operation point
         // in a higher temporal sub-layer, but never a lower one.
@@ -148,7 +145,12 @@ impl PictureInput<'_> {
         }
         let mut remaining = DEFAULT_MAX_WIRE_FRAME_LEN;
         let mut candidate: Option<(SubUnitId, LocatedInfo)> = None;
-        for entry in self.ordered(None).take_while(|e| e.unit.id != first) {
+        for entry in self.ordered(None) {
+            let entry = match entry {
+                Ok(entry) if entry.unit.id == first => break,
+                Ok(entry) => entry,
+                Err(error) => return TimingIndication::Failed(Arc::new(self.missing(error))),
+            };
             let unit = entry.unit;
             let id = unit.id;
             let SubUnitKind::Tagged {
@@ -164,9 +166,8 @@ impl PictureInput<'_> {
             ) {
                 continue;
             }
-            let next = self
-                .prefix(entry, context, temporal_id, &mut remaining)
-                .and_then(|value| {
+            let next =
+                Self::prefix(entry, context, temporal_id, &mut remaining).and_then(|value| {
                     if let Some(next) = value {
                         if candidate.is_some_and(|(_, old)| old.info != next.info) {
                             return Err(TimingError::Conflict);

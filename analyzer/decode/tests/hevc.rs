@@ -3003,3 +3003,87 @@ fn hevc_field_planes_match_ffmpeg_by_output_poc() {
         assert!(seen.into_iter().all(|v| v));
     }
 }
+
+// The first IDR of field-tff.mp4, remuxed with hevc_mp4toannexb, -muxdelay
+// 0 -muxpreload 0 -f mpegts. Repacketize the 1411 PES bytes as 115, seven
+// times 184 and 8 bytes, padding adaptation fields and preserving PCR.
+// This splits the picture-timing NAL header, slice and checksum payload.
+#[test]
+fn hevc_ts_fragments_bind_timing_slice_inspection_and_hash_to_the_same_picture() {
+    use analyzer_core::{ByteBacking, DisplayStructure, FieldParity, TimingIndication};
+    let input = include_bytes!("field-fragments.ts");
+    let session =
+        analyzer_inputs::Inputs::from_bytes("sample.ts", input.as_slice().into(), None).unwrap();
+    let id = FrameId(1);
+    let picture = session.picture_references(id).unwrap();
+    let timing = picture.timing().unwrap();
+    assert!(matches!(
+        timing.structure(),
+        Some(DisplayStructure::Field {
+            parity: FieldParity::Top,
+            ..
+        })
+    ));
+    let TimingIndication::Signalled(info) = &timing.indication else {
+        panic!()
+    };
+    let prefix = analyzer_inputs::hevc_unit_backing(&session, id, info.unit).unwrap();
+    let ByteBacking::Reassembled {
+        bytes,
+        source_ranges,
+    } = &prefix
+    else {
+        panic!("{prefix:?}")
+    };
+    assert_eq!(source_ranges.len(), 2);
+    assert_eq!(source_ranges[0].len(), 1);
+    assert_eq!(bytes[info.span.byte_range()], [0x11]);
+    assert_eq!(prefix.local_byte(source_ranges[1].start + 3), Some(4));
+
+    let playback = analyzer_decode::playback();
+    let slice = picture.slices[0].sub_unit_id;
+    let inspect = playback.unit_inspector(&session, slice).unwrap();
+    let unit = session.sub_unit(slice).unwrap();
+    let view = inspect(&session, unit, None, &mut || false).unwrap();
+    assert!(view.error_message.is_none(), "{:?}", view.error_message);
+    assert!(view.tree.find_by_path("slice_segment_data").is_some());
+    assert!(view.backing.byte_len() < unit.byte_range.len());
+    assert!(
+        inspect(
+            &session,
+            unit,
+            Some(InspectFocus::Byte(view.backing.byte_len())),
+            &mut || false
+        )
+        .is_err()
+    );
+
+    let suffix = *session.frame(id).unwrap().sub_units.last().unwrap();
+    let ByteBacking::Reassembled { source_ranges, .. } =
+        analyzer_inputs::hevc_unit_backing(&session, id, suffix).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(source_ranges.len(), 2);
+    let decode = |s: &AnalysisSession| {
+        let DecodeState::Ready(frame) = playback.video().decode_frame(s, id) else {
+            panic!()
+        };
+        frame
+    };
+    let raw = decode(&session);
+    assert!(raw.picture_hash.as_ref().unwrap().is_verified());
+    let mut changed = input.to_vec();
+    changed[source_ranges[1].end - 2] ^= 1;
+    let broken = analyzer_inputs::Inputs::from_bytes("changed.ts", changed.into(), None).unwrap();
+    let also = decode(&broken);
+    assert_eq!(raw.planes, also.planes);
+    assert!(matches!(
+        also.picture_hash,
+        Some(analyzer_playback::PictureHashCheck::Compared {
+            y: true,
+            chroma: Some([true, false]),
+            ..
+        })
+    ));
+}

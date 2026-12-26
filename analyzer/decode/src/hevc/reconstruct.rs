@@ -46,21 +46,32 @@ fn segments<'a>(
     id: FrameId,
     picture: &PictureReferences,
 ) -> Result<Vec<Segment<'a>>, VideoIssue> {
-    picture
-        .slices
-        .iter()
-        .map(|slice| {
-            let unit = session
-                .sub_unit(slice.sub_unit_id)
-                .filter(|u| u.frame_id == id)
-                .ok_or("Missing HEVC segment")?;
-            let sets = session
-                .hevc_parameter_sets(unit.id)
-                .ok_or("Missing HEVC parameter sets at the slice")?;
-            let nal = analyzer_inputs::hevc_unit_bytes(session, id, unit.id)?;
-            Ok(Segment { sets, nal })
-        })
-        .collect()
+    let frame = session.frame(id).ok_or("Missing HEVC frame")?;
+    let input = analyzer_inputs::HevcAccessUnit::read(session, id)?;
+    let mut units = input.ordered();
+    let mut segments = Vec::with_capacity(picture.slices.len());
+    for slice in &picture.slices {
+        let entry = loop {
+            let entry = units.next().ok_or("Missing HEVC segment")?.map_err(|e| {
+                analyzer_core::ReferenceError::at(
+                    frame,
+                    "hevc.segment",
+                    Some(e.0),
+                    "Missing HEVC segment",
+                    e,
+                )
+            })?;
+            if entry.unit.id == slice.sub_unit_id {
+                break entry;
+            }
+        };
+        let sets = session
+            .hevc_parameter_sets(entry.unit.id)
+            .ok_or("Missing HEVC parameter sets at the slice")?;
+        let nal = entry.bytes()?;
+        segments.push(Segment { sets, nal });
+    }
+    Ok(segments)
 }
 
 fn verify(

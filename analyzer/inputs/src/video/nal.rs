@@ -27,17 +27,168 @@ pub struct AvcUnit<'a> {
     pub parameters: &'a codec_h264::slice::AvcParameterSets,
 }
 
-/// Keep reconstructed NALs in the reader's byte domain for both unit
-/// inspection and decoding. Never reinterpret a packet span as a raw NAL.
+/// The reader owns NAL order and byte ranges. Raw and reassembled entries
+/// use the same operations for indexing, reconstruction and SEI verification.
+#[derive(Clone, Copy)]
+pub struct IndexedNal<'a> {
+    pub unit: &'a SubUnit,
+    source: &'a crate::ByteSource,
+    projected: Option<&'a crate::SourceUnit>,
+}
+
+impl<'a> IndexedNal<'a> {
+    pub(crate) fn contiguous(unit: &'a SubUnit, source: &'a crate::ByteSource) -> Self {
+        Self {
+            unit,
+            source,
+            projected: None,
+        }
+    }
+
+    pub fn byte_len(self) -> usize {
+        self.projected
+            .map_or_else(|| self.unit.byte_range.len(), |p| p.backing.byte_len())
+    }
+
+    /// Record-local ordering only. These are not source byte coordinates.
+    pub fn position(self) -> std::ops::Range<usize> {
+        self.projected
+            .map_or_else(|| self.unit.byte_range.clone(), |p| p.before..p.after)
+    }
+
+    pub fn bytes(self) -> crate::AnalyzerResult<Bytes> {
+        self.prefix(self.byte_len())
+    }
+
+    pub fn prefix(self, limit: usize) -> crate::AnalyzerResult<Bytes> {
+        if let Some(projected) = self.projected {
+            return projected.backing.source_prefix(self.source, limit);
+        }
+        let range = &self.unit.byte_range;
+        self.source
+            .slice_bytes(range.start..range.end.min(range.start.saturating_add(limit)))
+    }
+
+    pub(crate) fn hevc_header(self) -> Option<HevcNaluHeader> {
+        let bytes = self.prefix(HevcNaluHeader::LEN).ok()?;
+        HevcNaluHeader::from_prefix(&bytes).ok()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("missing indexed NAL unit")]
+pub struct MissingNal(pub SubUnitId);
+
+impl yams_diagnostics::Diagnostic for MissingNal {
+    fn diagnostic(&self) -> Option<yams_diagnostics::Reason> {
+        Some(yams_diagnostics::reason!(
+            "analyzer.missing_nal",
+            unit_id = self.0.0
+        ))
+    }
+}
+
+pub(crate) fn ordered_nals<'a>(
+    frame: &'a crate::MediaFrame,
+    continuation: Option<&'a crate::MediaFrame>,
+    units: &'a SnapshotVec<SubUnit>,
+    source: &'a crate::ByteSource,
+    projected: Option<&'a [crate::SourceUnit]>,
+) -> impl Iterator<Item = Result<IndexedNal<'a>, MissingNal>> {
+    let raw = projected
+        .is_none()
+        .then_some(&frame.sub_units)
+        .into_iter()
+        .flatten()
+        .map(move |&id| (id, frame.id, None))
+        .chain(
+            continuation
+                .into_iter()
+                .flat_map(|next| next.sub_units.iter().map(|&id| (id, next.id, None))),
+        );
+    let assembled = projected
+        .into_iter()
+        .flatten()
+        .filter_map(move |p| Some((p.unit?, frame.id, Some(p))));
+    raw.chain(assembled).map(|(id, owner, projected)| {
+        let unit = units
+            .get(id.0 as usize)
+            .filter(|u| u.id == id && u.frame_id == owner)
+            .ok_or(MissingNal(id))?;
+        Ok(IndexedNal {
+            unit,
+            source,
+            projected,
+        })
+    })
+}
+
+/// Keep a single projection for an entire pass over an access unit,
+/// regardless of the number of slices and suffix messages.
+pub struct HevcAccessUnit<'a> {
+    frame: &'a crate::MediaFrame,
+    units: &'a SnapshotVec<SubUnit>,
+    source: &'a crate::ByteSource,
+    projected: Option<Vec<crate::SourceUnit>>,
+}
+
+impl<'a> HevcAccessUnit<'a> {
+    pub fn read(session: &'a crate::AnalysisSession, id: FrameId) -> crate::AnalyzerResult<Self> {
+        let frame = hevc_frame(session, id)?;
+        if let Some(index) = session.builtin()
+            && index.container_configs.packet_units.is_some()
+            && frame.kind == crate::FrameKind::VideoDelta
+            && let Some(key) = session.nearest_keyframe_before(id)
+        {
+            let epoch = |id| {
+                index
+                    .container_configs
+                    .metadata(id)
+                    .binding
+                    .and_then(|b| b.discontinuity)
+            };
+            if epoch(key) != epoch(id) {
+                return Err(crate::AnalyzerError::InvalidRange(
+                    "Missing HEVC reference after a discontinuity".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            frame,
+            units: &session.sub_units,
+            source: &session.source,
+            projected: crate::ingest::projected_units(session, frame).transpose()?,
+        })
+    }
+
+    pub fn ordered(&self) -> impl Iterator<Item = Result<IndexedNal<'_>, MissingNal>> {
+        ordered_nals(
+            self.frame,
+            None,
+            self.units,
+            self.source,
+            self.projected.as_deref(),
+        )
+    }
+}
+
+fn hevc_frame(
+    session: &crate::AnalysisSession,
+    id: FrameId,
+) -> crate::AnalyzerResult<&crate::MediaFrame> {
+    session
+        .frame(id)
+        .filter(|f| f.codec == codecs::HEVC)
+        .ok_or_else(|| crate::AnalyzerError::InvalidRange("Missing HEVC access unit".into()))
+}
+
+/// Unit inspection remains available independently of the replay epoch.
 pub fn hevc_unit_backing(
     session: &crate::AnalysisSession,
-    frame_id: crate::FrameId,
+    frame_id: FrameId,
     unit_id: SubUnitId,
 ) -> crate::AnalyzerResult<crate::ByteBacking> {
-    let frame = session
-        .frame(frame_id)
-        .filter(|f| f.codec == codecs::HEVC)
-        .ok_or_else(|| crate::AnalyzerError::InvalidRange("Missing HEVC access unit".into()))?;
+    let frame = hevc_frame(session, frame_id)?;
     let unit = session
         .sub_unit(unit_id)
         .filter(|u| u.frame_id == frame_id)
@@ -55,35 +206,6 @@ pub fn hevc_unit_backing(
         outer_range: unit.byte_range.clone(),
         layer_range: unit.byte_range.clone(),
     })
-}
-
-pub fn hevc_unit_bytes(
-    session: &crate::AnalysisSession,
-    frame_id: crate::FrameId,
-    unit_id: SubUnitId,
-) -> crate::AnalyzerResult<Bytes> {
-    let backing = hevc_unit_backing(session, frame_id, unit_id)?;
-    if let Some(index) = session.builtin()
-        && index.container_configs.packet_units.is_some()
-        && session
-            .frame(frame_id)
-            .is_some_and(|f| f.kind == FrameKind::VideoDelta)
-        && let Some(key) = session.nearest_keyframe_before(frame_id)
-    {
-        let epoch = |id| {
-            index
-                .container_configs
-                .metadata(id)
-                .binding
-                .and_then(|b| b.discontinuity)
-        };
-        if epoch(key) != epoch(frame_id) {
-            return Err(crate::AnalyzerError::InvalidRange(
-                "Missing HEVC reference after a discontinuity".into(),
-            ));
-        }
-    }
-    backing.bytes(session)
 }
 
 pub fn avc_units(

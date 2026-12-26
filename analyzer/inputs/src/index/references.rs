@@ -6,8 +6,8 @@ mod timing;
 use super::parameters::{ParameterTimeline, VideoParameters};
 use crate::index::parameters::ParameterQuery;
 use crate::{
-    AnalysisSession, ByteSource, CodecKind, FrameId, MediaFrame, SnapshotVec, SubUnit, SubUnitId,
-    SubUnitKind, TrackId,
+    AnalysisSession, ByteSource, CodecKind, FrameId, IndexedNal, MediaFrame, SnapshotVec, SubUnit,
+    SubUnitId, SubUnitKind, TrackId,
 };
 use crate::{
     DpbEntry, DpbMarking, DpbSlot, DpbTransition, Mmco, PictureDetails, PictureReferences,
@@ -15,7 +15,7 @@ use crate::{
 };
 use codec_h264::{nalu_type::NALUType, picture as avc};
 use codec_hevc::{
-    nalu::{HevcLayerId, HevcNaluHeader, HevcNaluType},
+    nalu::{HevcLayerId, HevcNaluType},
     picture as hevc,
 };
 use imbl::HashMap;
@@ -32,59 +32,28 @@ struct PictureInput<'a> {
     projected: Option<&'a [crate::SourceUnit]>,
 }
 
-#[derive(Clone, Copy)]
-struct PictureUnit<'a> {
-    unit: &'a SubUnit,
-    projected: Option<&'a crate::SourceUnit>,
-}
-impl PictureUnit<'_> {
-    fn prefix(
-        self,
-        source: &ByteSource,
-        limit: usize,
-    ) -> crate::AnalyzerResult<tokio_util::bytes::Bytes> {
-        match self.projected {
-            Some(p) => p.backing.source_prefix(source, limit),
-            None => {
-                let range = &self.unit.byte_range;
-                source.slice_bytes(range.start..range.end.min(range.start.saturating_add(limit)))
-            }
-        }
-    }
-
-    fn hevc_header(self, source: &ByteSource) -> Option<HevcNaluHeader> {
-        let bytes = self.prefix(source, HevcNaluHeader::LEN).ok()?;
-        HevcNaluHeader::from_prefix(&bytes).ok()
-    }
-}
-
 impl<'a> PictureInput<'a> {
-    /// Reader order is decode order. Never fill a missing projection from
-    /// the physical children, which can be noncontiguous or out of order.
     fn ordered(
         self,
         continuation: Option<&'a MediaFrame>,
-    ) -> impl Iterator<Item = PictureUnit<'a>> {
-        let raw = self
-            .projected
-            .is_none()
-            .then_some(&self.frame.sub_units)
-            .into_iter()
-            .flatten()
-            .chain(continuation.into_iter().flat_map(|next| &next.sub_units))
-            .filter_map(move |id| {
-                Some(PictureUnit {
-                    unit: self.units.get(id.0 as usize)?,
-                    projected: None,
-                })
-            });
-        let projected = self.projected.into_iter().flatten().filter_map(move |p| {
-            Some(PictureUnit {
-                unit: self.units.get(p.unit?.0 as usize)?,
-                projected: Some(p),
-            })
-        });
-        raw.chain(projected)
+    ) -> impl Iterator<Item = Result<IndexedNal<'a>, crate::MissingNal>> {
+        crate::video::ordered_nals(
+            self.frame,
+            continuation,
+            self.units,
+            self.source,
+            self.projected,
+        )
+    }
+
+    fn missing(self, error: crate::MissingNal) -> ReferenceError {
+        ReferenceError::at(
+            self.frame,
+            "references.read",
+            Some(error.0),
+            "Missing indexed NAL unit",
+            error,
+        )
     }
 }
 
@@ -176,6 +145,13 @@ impl ReferenceIndex {
             projected,
         };
         for entry in input.ordered(continuation) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.reject(frame, input.missing(error));
+                    return;
+                }
+            };
             let unit = entry.unit;
             let vcl = match unit.kind {
                 crate::units::AVC_DECODER_CONFIG | crate::units::HEVC_DECODER_CONFIG => {
@@ -212,7 +188,7 @@ impl ReferenceIndex {
                     }
                     // Enhancement-layer slices and end markers do not advance
                     // the base-layer DPB. Leave malformed headers to the parser.
-                    let header = entry.hevc_header(source);
+                    let header = entry.hevc_header();
                     if let Some(header) = header
                         && header.layer_id != HevcLayerId::BASE
                     {
@@ -315,10 +291,10 @@ impl Tracker {
     fn push(
         &mut self,
         input: PictureInput<'_>,
-        units: &[PictureUnit<'_>],
+        units: &[IndexedNal<'_>],
         parameters: Option<&ParameterTimeline>,
     ) -> Result<PictureReferences, ReferenceError> {
-        let PictureInput { frame, source, .. } = input;
+        let frame = input.frame;
         if matches!(self, Self::Hevc(..)) != (frame.codec == crate::codecs::HEVC) {
             *self = Self::new(&frame.codec);
         }
@@ -330,7 +306,7 @@ impl Tracker {
             let unit = entry.unit;
             let params =
                 parameters.map_or(&VideoParameters::Missing, |timeline| timeline.at_unit(unit));
-            let loaded = entry.prefix(source, usize::MAX);
+            let loaded = entry.bytes();
             match loaded {
                 Ok(bytes) => Some((unit.id, params, bytes)),
                 Err(error) => {
@@ -613,11 +589,7 @@ impl DecoderParameters for AnalysisSession {
             && frame.sub_units.iter().all(|&unit| {
                 self.sub_unit(unit)
                     .and_then(|unit| {
-                        PictureUnit {
-                            unit,
-                            projected: None,
-                        }
-                        .hevc_header(&self.source)
+                        IndexedNal::contiguous(unit,&self.source).hevc_header()
                     })
                     .is_some_and(|h| h.layer_id == HevcLayerId::BASE)
             })
