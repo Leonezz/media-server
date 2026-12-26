@@ -109,8 +109,10 @@ pub trait SessionQueries: Any + Debug + Send + Sync {
     fn maps_transport_bytes(&self, _origin: SessionOrigin) -> bool {
         false
     }
-    fn is_text_event(&self, _event: &SignalingEvent) -> bool {
-        false
+    /// A separate metadata record may belong to exactly one packet even
+    /// when none of its bytes are present in the packet's payload.
+    fn related_packet(&self, _record: TransportId) -> Option<PacketId> {
+        None
     }
     fn backlink_width(&self) -> Option<usize> {
         None

@@ -9,7 +9,7 @@ use std::{
 };
 
 use moq_formats::transport::error_codes::StreamResetErrorCode;
-use quinn_proto::{Side, StreamId};
+use moq_quinn_proto::{Side, StreamId};
 use tokio_util::bytes::Bytes;
 
 use crate::moqt_engine::OutboundSubgroupKey;
@@ -132,14 +132,16 @@ impl SubgroupWrites {
         }
     }
 
-    pub(super) fn evicted(&mut self, id: StreamId) {
-        let _ = self.retire(id);
+    pub(super) fn evicted(&mut self, id: StreamId) -> bool {
+        self.retire(id).is_some()
     }
 
-    pub(super) fn stopped(&mut self, id: StreamId, code: StreamResetErrorCode) {
+    pub(super) fn stopped(&mut self, id: StreamId, code: StreamResetErrorCode) -> bool {
         if let Some(key) = self.retire(id) {
             self.stopped.push(StoppedSubgroup { key, code });
+            return true;
         }
+        false
     }
 
     pub(super) fn take_stopped(&mut self) -> Vec<StoppedSubgroup> {
@@ -151,7 +153,7 @@ impl SubgroupWrites {
 mod tests {
     use super::*;
     use moq_formats::primitives::{GroupId, SubgroupId, TrackAlias};
-    use quinn_proto::Dir;
+    use moq_quinn_proto::Dir;
 
     #[test]
     fn reset_discards_the_unacknowledged_suffix_without_renewing_the_idle_timer() {

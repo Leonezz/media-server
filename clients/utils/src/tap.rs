@@ -192,6 +192,7 @@ pub enum TapSignalingEvent {
         raw_bytes: Bytes,
     },
     MsfCatalog {
+        direction: TapDir,
         namespace: String,
         raw_json: Bytes,
     },
@@ -235,7 +236,9 @@ pub enum TapTransportKind {
         transport: RtpWireTransport,
     },
     MoqObject {
-        track_alias: u64,
+        /// FETCH_HEADER identifies a request, SUBGROUP and DATAGRAM use an alias.
+        request_id: u64,
+        track_alias: Option<u64>,
         group_id: u64,
         subgroup_id: Option<u64>,
         object_id: u64,
@@ -581,6 +584,7 @@ impl TapEvent {
                 S::MsfCatalog {
                     namespace,
                     raw_json,
+                    ..
                 } => namespace.len() + raw_json.len(),
             },
             Self::Qos(q) => match q {

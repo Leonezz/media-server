@@ -328,7 +328,7 @@ async fn push_and_pull_with_assertions_and_flv_capture() {
                 ice_restart_after: None,
                 ice_restart_rebind: false,
                 moq_underlay: MoqUnderlayChoice::Auto,
-                moq_fetch: None,
+                moq: Default::default(),
             },
         ),
     )
@@ -455,7 +455,7 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
                 ice_restart_after: None,
                 ice_restart_rebind: false,
                 moq_underlay: MoqUnderlayChoice::Auto,
-                moq_fetch: None,
+                moq: Default::default(),
             },
         ),
     )
@@ -1139,7 +1139,7 @@ async fn e2e_mp4_input_push_and_pipe() {
                 ice_restart_after: None,
                 ice_restart_rebind: false,
                 moq_underlay: MoqUnderlayChoice::Auto,
-                moq_fetch: None,
+                moq: Default::default(),
             },
         ),
     )
@@ -1613,7 +1613,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
                 ice_restart_after: None,
                 ice_restart_rebind: false,
                 moq_underlay: MoqUnderlayChoice::Auto,
-                moq_fetch: None,
+                moq: Default::default(),
             },
         ),
     )
@@ -1761,7 +1761,7 @@ async fn e2e_pull_and_pipe_output_mp4_and_fmp4() {
                 ice_restart_after: None,
                 ice_restart_rebind: false,
                 moq_underlay: MoqUnderlayChoice::Auto,
-                moq_fetch: None,
+                moq: Default::default(),
             },
         ),
     )
@@ -1857,7 +1857,7 @@ async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
             ice_restart_after: None,
             ice_restart_rebind: false,
             moq_underlay: MoqUnderlayChoice::Auto,
-            moq_fetch: None,
+            moq: Default::default(),
         },
     );
     let flv_fut = commands::pull::execute(
@@ -1891,7 +1891,7 @@ async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
             ice_restart_after: None,
             ice_restart_rebind: false,
             moq_underlay: MoqUnderlayChoice::Auto,
-            moq_fetch: None,
+            moq: Default::default(),
         },
     );
     let (fmp4_rep, flv_rep) = timeout(Duration::from_secs(10), async {
@@ -1966,7 +1966,7 @@ async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
                 ice_restart_after: None,
                 ice_restart_rebind: false,
                 moq_underlay: MoqUnderlayChoice::Auto,
-                moq_fetch: None,
+                moq: Default::default(),
             },
         ),
     )
@@ -2062,7 +2062,7 @@ async fn e2e_hls_pull_and_cross_protocol() {
                 ice_restart_after: None,
                 ice_restart_rebind: false,
                 moq_underlay: MoqUnderlayChoice::Auto,
-                moq_fetch: None,
+                moq: Default::default(),
             },
         )
     };
@@ -2176,7 +2176,7 @@ async fn e2e_dash_pull_and_cross_protocol() {
                 ice_restart_after: None,
                 ice_restart_rebind: false,
                 moq_underlay: MoqUnderlayChoice::Auto,
-                moq_fetch: None,
+                moq: Default::default(),
             },
         ),
     )
@@ -2243,7 +2243,7 @@ async fn e2e_dash_pull_and_cross_protocol() {
             ice_restart_after: None,
             ice_restart_rebind: false,
             moq_underlay: MoqUnderlayChoice::Auto,
-            moq_fetch: None,
+            moq: Default::default(),
         },
     )
     .await;
@@ -2281,7 +2281,7 @@ async fn e2e_dash_pull_and_cross_protocol() {
                 ice_restart_after: None,
                 ice_restart_rebind: false,
                 moq_underlay: MoqUnderlayChoice::Auto,
-                moq_fetch: None,
+                moq: Default::default(),
             },
         )
         .await;
@@ -2555,7 +2555,7 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
                     ice_restart_after: None,
                     ice_restart_rebind: false,
                     moq_underlay: MoqUnderlayChoice::Auto,
-                    moq_fetch: None,
+                    moq: Default::default(),
                 },
             ),
         )
@@ -2599,7 +2599,7 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
                 ice_restart_after: None,
                 ice_restart_rebind: false,
                 moq_underlay: MoqUnderlayChoice::Auto,
-                moq_fetch: None,
+                moq: Default::default(),
                 ordered: false,
             },
             ClientTap::Noop(client_utils::tap::NoopTap),

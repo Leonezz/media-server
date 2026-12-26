@@ -27,10 +27,9 @@ mod tests {
         codec_id::WebCodecsCodec,
         loc::{LOC_MICROSECOND_TIMESCALE, LocProperty, VideoFrameMarking},
         msf::{
-            MSF_CATALOG_VERSION, MsfCatalog, MsfCatalogDocument, MsfPackaging, MsfTrack,
-            MsfTrackRole,
+            MsfCatalog, MsfCatalogDocument, MsfInitSource, MsfPackaging, MsfTrack, MsfTrackRole,
         },
-        primitives::{GroupId, Location, ObjectId},
+        primitives::{FullTrackName, GroupId, Location, ObjectId, TrackNamespace},
     };
     use tokio_util::bytes::Bytes;
     use wire_codec::WireDecode;
@@ -39,6 +38,38 @@ mod tests {
         egress::{MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind},
         ingest::MoqIngestEngine,
     };
+
+    fn full(name: impl AsRef<[u8]>) -> FullTrackName {
+        FullTrackName::new(TrackNamespace(vec![]), name)
+    }
+
+    impl MoqIngestEngine {
+        // Independent test snapshots always occupy Object 0 of a new group.
+        fn snapshot(
+            &mut self,
+            raw: &[u8],
+        ) -> crate::errors::MoqAdapterResult<Vec<crate::ingest::MoqIngestItem>> {
+            self.snapshot_at(std::time::Instant::now(), raw)
+        }
+
+        fn snapshot_at(
+            &mut self,
+            now: std::time::Instant,
+            raw: &[u8],
+        ) -> crate::errors::MoqAdapterResult<Vec<crate::ingest::MoqIngestItem>> {
+            let group = self
+                .last_catalog_location()
+                .map_or(GroupId(0), |last| last.group.next());
+            self.on_media_object_at(
+                now,
+                &full("catalog"),
+                group,
+                ObjectId(0),
+                &[],
+                Bytes::copy_from_slice(raw),
+            )
+        }
+    }
 
     // Baseline 64x64 H.264 SPS & PPS test vectors
     const TEST_SPS_NALU: &[u8] = &[
@@ -138,7 +169,166 @@ mod tests {
     }
 
     #[test]
-    fn catalog_and_inline_use_the_same_four_byte_length_without_mutating_source() {
+    fn independent_catalog_cadence_and_object_initialization_survive_late_join() {
+        let mut sender = MoqEgressEngine::with_initial_group(1, GroupId(42));
+        sender
+            .push_frame(&MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                layer_id: None,
+                config: Box::new(make_test_video_config()),
+            })
+            .unwrap();
+        let video = MoqStandardTrackKind::Video;
+        let catalog = MoqStandardTrackKind::Catalog;
+        let extract = |o: &crate::egress::PackagedMoqObject| {
+            let MsfCatalogDocument::Snapshot(s) =
+                MsfCatalogDocument::from_json_slice(&o.payload).unwrap()
+            else {
+                panic!()
+            };
+            assert!(s.is_complete.is_none());
+            assert_eq!(
+                o.catalog_for_inspection().unwrap().unwrap(),
+                s.encode_for_inspection().unwrap()
+            );
+            assert_eq!(s.tracks[0].media_role(), Some(MsfTrackRole::Video));
+            assert_eq!(
+                s.tracks[0].bitrate,
+                Some(crate::codec_bridge::VIDEO_BYTES_PER_SECOND as u64 * 8)
+            );
+            s
+        };
+        let mut mismatched = test_avc_keyframe();
+        if let MediaFrame::Video { payload, .. } = &mut mismatched {
+            *payload = VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(b"mismatched"),
+            };
+        }
+        assert!(sender.push_frame(&mismatched).is_err());
+        assert_eq!(sender.largest_location(video), None);
+        let before = extract(sender.latest_catalog_object().unwrap());
+        assert_eq!(before.tracks[0].role, None);
+        assert_eq!(before.tracks[0].framerate, None);
+        let delta = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::CodedFrames,
+                MediaFrameTimestamp::with_timestamp_nano(40_000_000),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![NalUnit::decode_exact(TEST_NON_IDR_NALU).unwrap()],
+            },
+        };
+        assert!(sender.push_frame(&delta).is_err());
+        assert_eq!(sender.largest_location(video), None);
+        sender.push_frame(&test_avc_keyframe()).unwrap();
+        sender.push_frame(&delta).unwrap();
+        let initial = sender.latest_cached_group(video);
+        assert_eq!(initial.len(), 2);
+        assert!(initial.iter().all(|obj| {
+            obj.properties.iter().any(
+                |p| matches!(p,LocProperty::Timescale(n) if n.get()==LOC_MICROSECOND_TIMESCALE),
+            )
+        }));
+        assert_eq!(initial[0].group_id, GroupId(42));
+        assert_eq!(initial[1].object_id, ObjectId(1));
+        assert!(
+            initial[0]
+                .properties
+                .iter()
+                .any(|p| matches!(p, LocProperty::VideoConfig(_)))
+        );
+        assert!(
+            !initial[1]
+                .properties
+                .iter()
+                .any(|p| matches!(p, LocProperty::VideoConfig(_)))
+        );
+        let mut next = test_avc_keyframe();
+        let MediaFrame::Video { frame_info, .. } = &mut next else {
+            unreachable!()
+        };
+        frame_info.timestamp = MediaFrameTimestamp::with_timestamp_nano(80_000_000);
+        sender.push_frame(&next).unwrap();
+        let current = sender.latest_catalog_object().unwrap();
+        assert_eq!(current.group_id, GroupId(43));
+        assert_eq!(
+            sender.evicted_through(catalog),
+            Some(Location {
+                group: GroupId(42),
+                object: ObjectId(0)
+            })
+        );
+        let updated = extract(current);
+        assert_eq!(updated.tracks[0].role, Some(MsfTrackRole::Video));
+        assert_eq!(updated.tracks[0].framerate, Some(25.));
+        let late = sender.latest_cached_group(video);
+        assert_eq!(late.len(), 1);
+        assert_eq!(sender.evicted_through(video), Some(initial[1].location()));
+        assert_eq!(
+            sender.cached_range(video),
+            Some((late[0].location(), late[0].location()))
+        );
+        assert_eq!(late[0].group_id, GroupId(43));
+        assert_eq!(late[0].object_id, ObjectId(0));
+        let mut receiver = MoqIngestEngine::new();
+        receiver
+            .on_media_object(
+                &full("catalog"),
+                current.group_id,
+                current.object_id,
+                &current.properties,
+                current.payload.clone(),
+            )
+            .unwrap();
+        let result = receiver
+            .on_media_object(
+                &full("video"),
+                late[0].group_id,
+                late[0].object_id,
+                &late[0].properties,
+                late[0].payload.clone(),
+            )
+            .unwrap();
+        assert!(matches!(
+            result.as_slice(),
+            [
+                crate::ingest::MoqIngestItem {
+                    frame: MediaFrame::VideoConfig { .. },
+                    ..
+                },
+                crate::ingest::MoqIngestItem {
+                    frame: MediaFrame::Video { .. },
+                    ..
+                }
+            ]
+        ));
+    }
+
+    #[test]
+    fn exhausted_group_is_not_reused_or_closed_twice() {
+        let mut engine = MoqEgressEngine::with_initial_group(1, GroupId(u64::MAX));
+        engine
+            .push_frame(&MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                layer_id: None,
+                config: Box::new(make_test_video_config()),
+            })
+            .unwrap();
+        engine.push_frame(&test_avc_keyframe()).unwrap();
+        let before = engine.latest_cached_group(MoqStandardTrackKind::Video);
+        assert!(matches!(
+            engine.push_frame(&test_avc_keyframe()),
+            Err(crate::errors::MoqAdapterError::LocationExhausted)
+        ));
+        assert_eq!(
+            engine.latest_cached_group(MoqStandardTrackKind::Video),
+            before
+        );
+    }
+
+    #[test]
+    fn catalog_references_four_byte_object_initialization_without_mutating_source() {
         let mut egress = MoqEgressEngine::default();
         for width in [1u8, 2, 4] {
             let mut config = make_test_video_config();
@@ -161,15 +351,19 @@ mod tests {
             else {
                 unreachable!()
             };
-            let raw = cat.tracks[0].decoded_init_data().unwrap().unwrap();
-            assert_eq!(raw[4] & 3, 3);
+            assert!(matches!(
+                cat.init_source(&cat.tracks[0]).unwrap(),
+                Some(MsfInitSource::ObjectProperty(LocProperty::ID_VIDEO_CONFIG))
+            ));
+            assert_eq!(cat.is_complete, None);
             let events = egress.push_frame(&test_avc_keyframe()).unwrap();
             let Some(MoqEgressEvent::Object(obj)) = events.last() else {
                 unreachable!()
             };
             assert!(
                 obj.properties
-                    .contains(&LocProperty::VideoConfig(Bytes::from(raw)))
+                    .iter()
+                    .any(|prop| matches!(prop,LocProperty::VideoConfig(bytes) if bytes[4]&3==3))
             );
             assert_eq!(obj.payload.len(), 9);
             assert_eq!(&obj.payload[..4], &[0, 0, 0, 5]);
@@ -228,7 +422,7 @@ mod tests {
         }
         assert_eq!(endings, [1]);
         egress.push_frame(&audio).unwrap();
-        let objects = egress.fetch_range(
+        let objects = egress.fetch_window(
             MoqStandardTrackKind::Audio,
             Location {
                 group: GroupId(0),
@@ -241,6 +435,7 @@ mod tests {
         );
         assert_eq!(
             objects
+                .objects()
                 .iter()
                 .map(|o| (o.group_id.0, o.object_id.0))
                 .collect::<Vec<_>>(),
@@ -277,7 +472,7 @@ mod tests {
             Some(64000),
         )
         .unwrap();
-        let (video, _) = crate::codec_bridge::build_video_msf_track(
+        let (video, init) = crate::codec_bridge::build_video_msf_track(
             &make_test_video_config(),
             None,
             None,
@@ -289,7 +484,7 @@ mod tests {
         payload.extend_from_slice(TEST_IDR_NALU);
         let early = ingest
             .on_media_object(
-                "video",
+                &full("video"),
                 GroupId(0),
                 ObjectId(0),
                 &[
@@ -305,8 +500,9 @@ mod tests {
             tracks: vec![audio, video],
             ..Default::default()
         };
+        snap.set_inline_init_data(1, &init.unwrap()).unwrap();
         let changes = ingest
-            .on_catalog_object(
+            .snapshot(
                 &MsfCatalogDocument::Snapshot(snap.clone())
                     .to_json_vec()
                     .unwrap(),
@@ -320,7 +516,7 @@ mod tests {
         snap.tracks[1].bitrate = Some(2500000);
         snap.tracks[1].framerate = Some(25.0);
         let changed = ingest
-            .on_catalog_object(&MsfCatalogDocument::Snapshot(snap).to_json_vec().unwrap())
+            .snapshot(&MsfCatalogDocument::Snapshot(snap).to_json_vec().unwrap())
             .unwrap();
         assert_eq!(changed.len(), 1);
         let MediaFrame::Metadata { metadata, .. } = &changed[0].frame else {
@@ -340,7 +536,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (v, _) = crate::codec_bridge::build_video_msf_track(
+        let (v, init) = crate::codec_bridge::build_video_msf_track(
             &make_test_video_config(),
             None,
             None,
@@ -350,14 +546,17 @@ mod tests {
         .unwrap();
         let mut second = v.clone();
         second.name = "alternate".into();
-        let snap = MsfCatalog {
+        let mut snap = MsfCatalog {
             tracks: vec![a, v, second],
             ..MsfCatalog::default()
         };
+        let init = init.unwrap();
+        snap.set_inline_init_data(1, &init).unwrap();
+        snap.set_inline_init_data(2, &init).unwrap();
         let bytes = MsfCatalogDocument::Snapshot(snap.clone())
             .to_json_vec()
             .unwrap();
-        let changes = ingest.on_catalog_object(&bytes).unwrap();
+        let changes = ingest.snapshot(&bytes).unwrap();
         assert_eq!(
             changes
                 .iter()
@@ -371,11 +570,11 @@ mod tests {
             .filter_map(|frame| frame.video_layer().map(str::to_owned))
             .collect();
         assert_eq!(layers, ["video", "alternate"]);
-        assert!(ingest.on_catalog_object(&bytes).unwrap().is_empty());
+        assert!(ingest.snapshot(&bytes).unwrap().is_empty());
         assert!(
             ingest
-                .on_catalog_object(
-                    br#"{"deltaUpdate":true,"removeTracks":[{"name":"audio"},{"name":"missing"}]}"#
+                .on_media_object(&full("catalog"),GroupId(1),ObjectId(1),&[],
+                    Bytes::from_static(br#"{"generatedAt":20,"deltaUpdate":[{"op":"remove","tracks":[{"name":"audio"},{"name":"missing"}]}]}"#)
                 )
                 .is_err()
         );
@@ -383,7 +582,7 @@ mod tests {
         let audio = Bytes::from_static(&[0x84, 0xff, 0xfe]);
         ingest
             .on_media_object(
-                "audio",
+                &full("audio"),
                 GroupId(0),
                 ObjectId(0),
                 &[LocProperty::Timestamp(100_000)],
@@ -392,7 +591,7 @@ mod tests {
             .unwrap();
         ingest
             .on_media_object(
-                "video",
+                &full("video"),
                 GroupId(0),
                 ObjectId(0),
                 &[LocProperty::Timestamp(99_000)],
@@ -401,17 +600,17 @@ mod tests {
             .unwrap();
         assert!(
             ingest
-                .on_media_object("audio", GroupId(0), ObjectId(3), &[], audio.clone())
+                .on_media_object(&full("audio"), GroupId(0), ObjectId(3), &[], audio.clone())
                 .is_err()
         );
         let next = ingest
-            .on_media_object("audio", GroupId(0), ObjectId(1), &[], audio.clone())
+            .on_media_object(&full("audio"), GroupId(0), ObjectId(1), &[], audio.clone())
             .unwrap();
         assert!(next[0].inferred_timestamp);
         assert_eq!(next[0].frame.get_presentation_timestamp_ns(), 102_500_000);
         assert!(
             ingest
-                .on_media_object("audio", GroupId(0), ObjectId(3), &[], audio)
+                .on_media_object(&full("audio"), GroupId(0), ObjectId(3), &[], audio)
                 .is_err()
         );
     }
@@ -493,7 +692,7 @@ mod tests {
         }
 
         // Verify FETCH range query on Group 0..=1
-        let fetched = egress.fetch_range(
+        let fetched = egress.fetch_window(
             MoqStandardTrackKind::Video,
             Location {
                 group: GroupId(0),
@@ -504,6 +703,7 @@ mod tests {
                 object: ObjectId(0),
             },
         );
+        let fetched = fetched.objects();
         assert_eq!(fetched.len(), 3);
         assert_eq!(fetched[0].group_id, GroupId(0));
         assert_eq!(fetched[1].group_id, GroupId(0));
@@ -516,7 +716,7 @@ mod tests {
                 recovered.extend(
                     ingest
                         .on_media_object(
-                            obj.track.track_name(),
+                            &full(obj.track.track_name()),
                             obj.group_id,
                             obj.object_id,
                             &obj.properties,
@@ -563,16 +763,8 @@ mod tests {
 
         let mut ingest = MoqIngestEngine::new();
         let catalog = MsfCatalog {
-            version: MSF_CATALOG_VERSION,
-            generated_at: None,
-            is_complete: Some(true),
             tracks: vec![MsfTrack {
-                namespace: None,
-                name: "video".to_owned(),
-                packaging: MsfPackaging::Loc,
                 role: Some(MsfTrackRole::Video),
-                is_live: true,
-                stream_mapping: None,
                 codec: Some(WebCodecsCodec::Avc3 {
                     profile_idc: 0x42,
                     constraint_flags: 0xc0,
@@ -581,24 +773,20 @@ mod tests {
                 width: Some(64),
                 height: Some(64),
                 framerate: Some(30.0),
-                bitrate: None,
+                bitrate: Some(1_000_000),
                 timescale: Some(LOC_MICROSECOND_TIMESCALE),
-                samplerate: None,
-                channel_config: None,
-                init_data: None,
-                sframe: None,
                 render_group: Some(1),
-                alt_group: None,
-                depends: vec![],
+                ..MsfTrack::new("video", MsfPackaging::Loc, true)
             }],
+            ..Default::default()
         };
         let cat_bytes = MsfCatalogDocument::Snapshot(catalog).to_json_vec().unwrap();
-        let cat_out = ingest.on_catalog_object(&cat_bytes).unwrap();
-        assert!(cat_out.is_empty()); // No out-of-band initData yet
+        let cat_out = ingest.snapshot(&cat_bytes).unwrap();
+        assert!(cat_out.is_empty()); // No out-of-band initialization yet
 
         let frames = ingest
             .on_media_object(
-                "video",
+                &full("video"),
                 GroupId(0),
                 ObjectId(0),
                 &[
@@ -655,7 +843,13 @@ mod tests {
                 object: ObjectId(0),
             };
             assert_eq!(engine.largest_location(kind), Some(expected));
-            assert_eq!(engine.fetch_range(kind, expected, expected).len(), 1);
+            assert_eq!(
+                engine
+                    .fetch_window(kind, expected, expected)
+                    .objects()
+                    .len(),
+                1
+            );
             engine.withdraw_audio().unwrap();
         }
     }
@@ -669,10 +863,11 @@ mod tests {
         use codec_common::audio::{Ac3Config, Mp3Config, MpegVersion};
         let (track, _) =
             build_audio_msf_track(&AudioConfig::Opus(OpusConfig::default()), None).unwrap();
-        let mut track = track.with_init_data_bytes(&[0x12, 0x10]);
+        let mut track = track;
+        let init = Some([0x12, 0x10].as_slice());
         track.codec = Some(WebCodecsCodec::aac_lc());
         assert!(matches!(
-            decode_audio_config_from_track(&track),
+            decode_audio_config_from_track(&track, init),
             Ok(Some((_, AudioConfig::AAC(_))))
         ));
         for (oti, aot) in [(0x6b, None), (0x69, None), (0x40, Some(34))] {
@@ -681,7 +876,7 @@ mod tests {
                 audio_object_type: aot,
             });
             assert!(matches!(
-                decode_audio_config_from_track(&track),
+                decode_audio_config_from_track(&track, init),
                 Err(MoqAdapterError::UnsupportedAudioCodec)
             ));
         }
@@ -695,7 +890,7 @@ mod tests {
                 ..Default::default()
             });
             let err = ingest
-                .on_catalog_object(&catalog.to_json_vec().unwrap())
+                .snapshot(&catalog.to_json_vec().unwrap())
                 .unwrap_err();
             assert!(matches!(err, MoqAdapterError::ConfigureTrack(_)));
             assert!(
@@ -729,23 +924,22 @@ mod tests {
         let (video, _) =
             build_video_msf_track(&make_test_video_config(), None, None, None, None).unwrap();
         audio.name = "track?token=PRIVATE".to_owned();
-        audio.channel_config = None;
         let catalog = MsfCatalog {
             tracks: vec![video, audio],
             ..Default::default()
         };
         let encode = |c| MsfCatalogDocument::Snapshot(c).to_json_vec().unwrap();
-        ingest.on_catalog_object(&encode(catalog.clone())).unwrap();
+        ingest.snapshot(&encode(catalog.clone())).unwrap();
         let track = &catalog.tracks[1].name;
         assert!(
-            matches!(ingest.track_config(track).unwrap().as_ref(), MediaFrame::AudioConfig { audio_format, .. }
+            matches!(ingest.track_config(&full(track)).unwrap().as_ref(), MediaFrame::AudioConfig { audio_format, .. }
             if audio_format.channels == ChannelLayout::Stereo)
         );
 
-        for value in ["0", "256", "PRIVATE", ""] {
+        for value in ["0", "256", "PRIVATE"] {
             let mut next = catalog.clone();
             next.tracks[1].channel_config = Some(value.to_owned());
-            let err = ingest.on_catalog_object(&encode(next)).unwrap_err();
+            let err = ingest.snapshot(&encode(next)).unwrap_err();
             assert!(find_source::<ParseIntError>(&err).is_some());
             let report = DiagnosticReport::capture(&err);
             assert_eq!(report.code(), "moq.channel_count");
@@ -760,21 +954,24 @@ mod tests {
             assert!(!format!("{err} {err:?} {report}").contains("PRIVATE"));
             assert_eq!(ingest.catalog(), Some(&catalog));
         }
-        let mut invalid = catalog.clone();
-        invalid.tracks[1].init_data = Some("PRIVATE!".into());
-        let err = ingest.on_catalog_object(&encode(invalid)).unwrap_err();
+        let err=ingest.snapshot(br#"{"version":"draft-02","tracks":[],"initDataList":[{"id":"one","type":"inline","data":"PRIVATE!"}]}"#).unwrap_err();
         assert_eq!(err.reason().code(), "moq.init_base64");
         assert!(find_source::<moq_formats::errors::MoqFormatError>(&err).is_some());
         assert!(!format!("{err} {err:?}").contains("PRIVATE"));
 
-        let mut duplicate = catalog.clone();
-        duplicate.tracks.push(duplicate.tracks[1].clone());
-        let err = ingest.on_catalog_object(&encode(duplicate)).unwrap_err();
-        assert_eq!(err.reason().code(), "moq.invalid_track");
+        let err = ingest
+            .snapshot(
+                br#"{"version":"draft-02","tracks":[
+            {"name":"PRIVATE","isLive":true,"packaging":"loc"},
+            {"name":"PRIVATE","isLive":true,"packaging":"loc"}
+        ]}"#,
+            )
+            .unwrap_err();
+        assert_eq!(err.reason().code(), "moq.invalid_catalog");
         assert!(!format!("{err} {err:?}").contains("PRIVATE"));
         let err = ingest
             .on_media_object(
-                "PRIVATE",
+                &full("PRIVATE"),
                 GroupId(12),
                 ObjectId(2),
                 &[],
@@ -785,7 +982,7 @@ mod tests {
         assert!(!format!("{err} {err:?}").contains("PRIVATE"));
         let frames = ingest
             .on_media_object(
-                track,
+                &full(track),
                 GroupId(12),
                 ObjectId(2),
                 &[LocProperty::Timestamp(4)],
@@ -829,7 +1026,7 @@ mod tests {
             let out = ingest
                 .on_media_object_at(
                     start,
-                    "audio",
+                    &full("audio"),
                     GroupId(0),
                     ObjectId(obj_id),
                     &[LocProperty::Timestamp(ts)],
@@ -842,7 +1039,7 @@ mod tests {
 
         // Catalog #0 declares video only — early audio MUST remain buffered, not dropped!
         let _ = ingest
-            .on_catalog_object_at(
+            .snapshot_at(
                 start + Duration::from_millis(10),
                 &encode(vec![video.clone()]),
             )
@@ -854,7 +1051,7 @@ mod tests {
             let out = ingest
                 .on_media_object_at(
                     start + Duration::from_millis(20),
-                    "audio",
+                    &full("audio"),
                     GroupId(0),
                     ObjectId(obj_id),
                     &[LocProperty::Timestamp(ts)],
@@ -869,7 +1066,7 @@ mod tests {
         let overflow = ingest
             .on_media_object_at(
                 start + Duration::from_millis(25),
-                "audio",
+                &full("audio"),
                 GroupId(0),
                 ObjectId(4),
                 &[LocProperty::Timestamp(90_000)],
@@ -884,7 +1081,7 @@ mod tests {
 
         // Catalog #1 adds audio — all four buffered audio objects replay in order!
         let out = ingest
-            .on_catalog_object_at(
+            .snapshot_at(
                 start + Duration::from_millis(30),
                 &encode(vec![video, audio]),
             )
@@ -929,14 +1126,14 @@ mod tests {
         ingest
             .on_media_object_at(
                 start,
-                "audio",
+                &full("audio"),
                 GroupId(0),
                 ObjectId(0),
                 &[LocProperty::Timestamp(0)],
                 pkt.clone(),
             )
             .unwrap();
-        ingest.on_catalog_object_at(start, &video_only).unwrap();
+        ingest.snapshot_at(start, &video_only).unwrap();
         assert_eq!(ingest.pending_objects(), 1);
 
         // Before expiry, object remains retained; after expiry it drops and frees budget.
@@ -949,7 +1146,7 @@ mod tests {
         let err = ingest
             .on_media_object_at(
                 start + Duration::from_secs(3),
-                "audio",
+                &full("audio"),
                 GroupId(0),
                 ObjectId(1),
                 &[LocProperty::Timestamp(20_000)],
@@ -962,12 +1159,12 @@ mod tests {
         ));
 
         // Explicit discard_pending_track and finish clean up buffered expected tracks.
-        assert!(ingest.expect_track_at("aux_a", start + Duration::from_secs(4)));
-        assert!(ingest.expect_track_at("aux_b", start + Duration::from_secs(4)));
+        assert!(ingest.expect_track_at(&full("aux_a"), start + Duration::from_secs(4)));
+        assert!(ingest.expect_track_at(&full("aux_b"), start + Duration::from_secs(4)));
         ingest
             .on_media_object_at(
                 start + Duration::from_secs(4),
-                "aux_a",
+                &full("aux_a"),
                 GroupId(0),
                 ObjectId(0),
                 &[LocProperty::Timestamp(0)],
@@ -977,14 +1174,14 @@ mod tests {
         ingest
             .on_media_object_at(
                 start + Duration::from_secs(4),
-                "aux_b",
+                &full("aux_b"),
                 GroupId(0),
                 ObjectId(0),
                 &[LocProperty::Timestamp(0)],
                 pkt,
             )
             .unwrap();
-        assert_eq!(ingest.discard_pending_track("aux_a"), 1);
+        assert_eq!(ingest.discard_pending_track(&full("aux_a")), 1);
         assert_eq!(ingest.pending_objects(), 1);
         assert_eq!(ingest.finish(), 1);
         assert_eq!(ingest.pending_objects(), 0);
@@ -1028,7 +1225,7 @@ mod tests {
         let applied = ingest
             .on_media_object_at(
                 t0,
-                "catalog",
+                &full("catalog"),
                 GroupId(1),
                 ObjectId(0),
                 &[],
@@ -1045,7 +1242,14 @@ mod tests {
         // Stale Catalog #0 and duplicate Catalog #1 are ignored without retiring audio.
         assert!(
             ingest
-                .on_media_object_at(t0, "catalog", GroupId(0), ObjectId(0), &[], video_only)
+                .on_media_object_at(
+                    t0,
+                    &full("catalog"),
+                    GroupId(0),
+                    ObjectId(0),
+                    &[],
+                    video_only
+                )
                 .unwrap()
                 .is_empty()
         );
@@ -1053,7 +1257,7 @@ mod tests {
             ingest
                 .on_media_object_at(
                     t0,
-                    "catalog",
+                    &full("catalog"),
                     GroupId(1),
                     ObjectId(0),
                     &[],
@@ -1065,7 +1269,7 @@ mod tests {
         let decoded_audio = ingest
             .on_media_object_at(
                 t0,
-                "audio",
+                &full("audio"),
                 GroupId(0),
                 ObjectId(0),
                 &[LocProperty::Timestamp(20_000)],
@@ -1079,7 +1283,7 @@ mod tests {
         let bad = ingest
             .on_media_object_at(
                 t0,
-                "catalog",
+                &full("catalog"),
                 GroupId(5),
                 ObjectId(0),
                 &[],
@@ -1097,7 +1301,7 @@ mod tests {
         let updated = ingest
             .on_media_object_at(
                 t0,
-                "catalog",
+                &full("catalog"),
                 GroupId(2),
                 ObjectId(0),
                 &[],
@@ -1146,7 +1350,7 @@ mod tests {
         ingest
             .on_media_object_at(
                 t0,
-                "audio",
+                &full("audio"),
                 GroupId(0),
                 ObjectId(0),
                 &[LocProperty::Timestamp(0)],
@@ -1156,7 +1360,7 @@ mod tests {
         ingest
             .on_media_object_at(
                 t0 + Duration::from_millis(10),
-                "catalog",
+                &full("catalog"),
                 GroupId(0),
                 ObjectId(0),
                 &[],
@@ -1168,7 +1372,7 @@ mod tests {
         let out = ingest
             .on_media_object_at(
                 t0 + expiry,
-                "catalog",
+                &full("catalog"),
                 GroupId(1),
                 ObjectId(0),
                 &[],
@@ -1202,13 +1406,13 @@ mod tests {
         idr_payload.extend_from_slice(TEST_IDR_NALU);
         let idr_bytes = Bytes::from(idr_payload);
 
-        assert!(ingest.expect_track_at("video", t0));
+        assert!(ingest.expect_track_at(&full("video"), t0));
         // Earlier object without inline codec/config enters pre_catalog_queue.
         assert!(
             ingest
                 .on_media_object_at(
                     t0,
-                    "video",
+                    &full("video"),
                     GroupId(0),
                     ObjectId(0),
                     &[LocProperty::Timestamp(0)],
@@ -1223,7 +1427,7 @@ mod tests {
         let promoted = ingest
             .on_media_object_at(
                 t0 + Duration::from_millis(50),
-                "video",
+                &full("video"),
                 GroupId(0),
                 ObjectId(1),
                 &[
@@ -1252,7 +1456,7 @@ mod tests {
         .to_json_vec()
         .unwrap();
         let out = ingest
-            .on_catalog_object_at(t0 + Duration::from_millis(100), &cat)
+            .snapshot_at(t0 + Duration::from_millis(100), &cat)
             .unwrap();
         assert!(
             !out.iter()
@@ -1269,12 +1473,12 @@ mod tests {
             .with_max_expected_tracks(2);
         let pkt = Bytes::from_static(&[0x84, 0xff, 0xfe]);
 
-        assert!(ingest.expect_track_at("audio", t0));
+        assert!(ingest.expect_track_at(&full("audio"), t0));
         assert!(
             ingest
                 .on_media_object_at(
                     t0,
-                    "audio",
+                    &full("audio"),
                     GroupId(0),
                     ObjectId(0),
                     &[LocProperty::Timestamp(0)],
@@ -1283,13 +1487,13 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(ingest.discard_pending_track("audio"), 1);
+        assert_eq!(ingest.discard_pending_track(&full("audio")), 1);
 
         // While catalog is still absent, the cancelled track is retired and not re-buffered.
         let err = ingest
             .on_media_object_at(
                 t0 + Duration::from_millis(10),
-                "audio",
+                &full("audio"),
                 GroupId(0),
                 ObjectId(1),
                 &[LocProperty::Timestamp(20_000)],
@@ -1302,12 +1506,12 @@ mod tests {
         ));
 
         // Explicitly expecting the track again re-enables buffering.
-        assert!(ingest.expect_track_at("audio", t0 + Duration::from_millis(20)));
+        assert!(ingest.expect_track_at(&full("audio"), t0 + Duration::from_millis(20)));
         assert!(
             ingest
                 .on_media_object_at(
                     t0 + Duration::from_millis(20),
-                    "audio",
+                    &full("audio"),
                     GroupId(0),
                     ObjectId(2),
                     &[LocProperty::Timestamp(40_000)],
@@ -1318,12 +1522,12 @@ mod tests {
         );
 
         // Expected track table is capped at max_expected_tracks = 2.
-        assert!(ingest.expect_track_at("aux_1", t0 + Duration::from_millis(20)));
-        assert!(!ingest.expect_track_at("aux_2", t0 + Duration::from_millis(20)));
+        assert!(ingest.expect_track_at(&full("aux_1"), t0 + Duration::from_millis(20)));
+        assert!(!ingest.expect_track_at(&full("aux_2"), t0 + Duration::from_millis(20)));
         let limit_err = ingest
             .on_media_object_at(
                 t0 + Duration::from_millis(20),
-                "aux_2",
+                &full("aux_2"),
                 GroupId(0),
                 ObjectId(0),
                 &[LocProperty::Timestamp(0)],
@@ -1351,15 +1555,15 @@ mod tests {
         .to_json_vec()
         .unwrap();
         ingest
-            .on_catalog_object_at(t0 + Duration::from_millis(30), &cat)
+            .snapshot_at(t0 + Duration::from_millis(30), &cat)
             .unwrap();
-        assert!(!ingest.expect_track_at("aux_a", t0 + Duration::from_millis(30)));
-        assert!(!ingest.expect_track_at("aux_b", t0 + Duration::from_millis(30)));
-        assert!(!ingest.expect_track_at("aux_c", t0 + Duration::from_millis(30)));
+        assert!(!ingest.expect_track_at(&full("aux_a"), t0 + Duration::from_millis(30)));
+        assert!(!ingest.expect_track_at(&full("aux_b"), t0 + Duration::from_millis(30)));
+        assert!(!ingest.expect_track_at(&full("aux_c"), t0 + Duration::from_millis(30)));
         let unknown = ingest
             .on_media_object_at(
                 t0 + Duration::from_millis(30),
-                "aux_c",
+                &full("aux_c"),
                 GroupId(0),
                 ObjectId(0),
                 &[LocProperty::Timestamp(0)],
@@ -1392,7 +1596,7 @@ mod tests {
         .unwrap();
         let meta = MsfTrack {
             name: "meta".to_owned(),
-            role: Some(MsfTrackRole::Metadata),
+            role: Some(MsfTrackRole::Data),
             ..video.clone()
         };
         let pkt = Bytes::from_static(&[0x84, 0xff, 0xfe]);
@@ -1400,7 +1604,7 @@ mod tests {
             ingest
                 .on_media_object_at(
                     t0,
-                    name,
+                    &full(name),
                     GroupId(0),
                     ObjectId(0),
                     &[LocProperty::Timestamp(0)],
@@ -1419,7 +1623,7 @@ mod tests {
         ingest
             .on_media_object_at(
                 t0 + expiry,
-                "catalog",
+                &full("catalog"),
                 GroupId(0),
                 ObjectId(0),
                 &[],
@@ -1442,18 +1646,18 @@ mod tests {
         let t0 = Instant::now();
         let expiry = Duration::from_secs(2);
         let mut ingest = MoqIngestEngine::with_pending_limits(8, 4096, expiry);
-        assert!(ingest.expect_track_at("audio", t0));
+        assert!(ingest.expect_track_at(&full("audio"), t0));
         ingest
             .on_media_object_at(
                 t0,
-                "audio",
+                &full("audio"),
                 GroupId(0),
                 ObjectId(0),
                 &[LocProperty::Timestamp(0)],
                 Bytes::from_static(&[0x84, 0xff, 0xfe]),
             )
             .unwrap();
-        assert!(ingest.expect_track_at("audio", t0 + expiry));
+        assert!(ingest.expect_track_at(&full("audio"), t0 + expiry));
         assert_eq!(ingest.pending_objects(), 0);
         assert_eq!(ingest.next_expiry_deadline(), Some(t0 + expiry * 2));
         assert_eq!(ingest.expire_pending(t0 + expiry), 1);
@@ -1474,7 +1678,7 @@ mod tests {
         )
         .unwrap();
         ingest
-            .on_catalog_object_at(
+            .snapshot_at(
                 t0,
                 &MsfCatalogDocument::Snapshot(MsfCatalog {
                     tracks: vec![video],
@@ -1484,14 +1688,14 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        assert!(ingest.expect_track_at("rogue_video", t0));
+        assert!(ingest.expect_track_at(&full("rogue_video"), t0));
         let vp8_kf = Bytes::from_static(&[
             0x50, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x00, 0x05, 0xD0, 0x02, 0x11, 0x22,
         ]);
         let out = ingest
             .on_media_object_at(
                 t0,
-                "rogue_video",
+                &full("rogue_video"),
                 GroupId(0),
                 ObjectId(0),
                 &[
@@ -1502,16 +1706,16 @@ mod tests {
             )
             .unwrap();
         assert!(out.is_empty());
-        assert!(!ingest.is_declared("rogue_video"));
+        assert!(!ingest.is_declared(&full("rogue_video")));
         assert_eq!(ingest.pending_objects(), 1);
 
         // A retention window that cannot be represented never admits an object.
         let mut unbounded = MoqIngestEngine::with_pending_limits(8, 4096, Duration::MAX);
-        assert!(!unbounded.expect_track_at("audio", t0));
+        assert!(!unbounded.expect_track_at(&full("audio"), t0));
         let err = unbounded
             .on_media_object_at(
                 t0,
-                "audio",
+                &full("audio"),
                 GroupId(0),
                 ObjectId(0),
                 &[LocProperty::Timestamp(0)],
@@ -1534,26 +1738,24 @@ mod tests {
             channels: ChannelLayout::Channels(3),
             ..Default::default()
         });
-        let (track, _) = crate::codec_bridge::build_audio_msf_track(&config, None).unwrap();
-        let mut undeclared = track.clone();
-        undeclared.init_data = None;
+        let (track, init) = crate::codec_bridge::build_audio_msf_track(&config, None).unwrap();
         assert!(matches!(
-            crate::codec_bridge::decode_audio_config_from_track(&undeclared),
+            crate::codec_bridge::decode_audio_config_from_track(&track, None),
             Err(MoqAdapterError::UnsupportedCodec("missing_opus_head"))
         ));
         let mut ingest = MoqIngestEngine::new();
-        let catalog = MsfCatalogDocument::Snapshot(MsfCatalog {
+        let mut catalog = MsfCatalog {
             tracks: vec![track],
             ..Default::default()
-        })
-        .to_json_vec()
-        .unwrap();
-        ingest.on_catalog_object(&catalog).unwrap();
+        };
+        catalog.set_inline_init_data(0, &init.unwrap()).unwrap();
+        let catalog = MsfCatalogDocument::Snapshot(catalog).to_json_vec().unwrap();
+        ingest.snapshot(&catalog).unwrap();
         // 2 × 2.5 ms stereo CBR plus 1 × 5 ms mono. In single-stream
         // framing the first TOC would imply an odd Code 1 payload.
         let data = Bytes::from_static(&[0xe5, 2, 0xff, 0xfe, 0xff, 0xfe, 0xeb, 1, 0xff, 0xfe]);
         let mut send = |id, props: &[LocProperty], packet| {
-            ingest.on_media_object("audio", GroupId(4), ObjectId(id), props, packet)
+            ingest.on_media_object(&full("audio"), GroupId(4), ObjectId(id), props, packet)
         };
         send(0, &[LocProperty::Timestamp(10_000)], data.clone()).unwrap();
         let mut bad = data.to_vec();
@@ -1595,16 +1797,16 @@ mod tests {
         let (track, raw_opt) =
             crate::codec_bridge::build_audio_msf_track(&surround_opus, Some(256_000)).unwrap();
         assert!(raw_opt.is_some());
-        assert!(track.init_data.is_some());
 
-        let (fmt, decoded_cfg) = crate::codec_bridge::decode_audio_config_from_track(&track)
-            .unwrap()
-            .unwrap();
+        let (fmt, decoded_cfg) =
+            crate::codec_bridge::decode_audio_config_from_track(&track, raw_opt.as_deref())
+                .unwrap()
+                .unwrap();
         assert_eq!(fmt.channels, ChannelLayout::Channels(6));
         let mut conflict = track.clone();
         conflict.channel_config = Some("2".to_owned());
         assert!(matches!(
-            crate::codec_bridge::decode_audio_config_from_track(&conflict),
+            crate::codec_bridge::decode_audio_config_from_track(&conflict, raw_opt.as_deref()),
             Err(crate::errors::MoqAdapterError::ChannelMismatch {
                 declared: 2,
                 actual: 6
@@ -1687,7 +1889,8 @@ mod tests {
                 build_video_msf_track(&VideoConfig::Vp8(config), Some(1280), Some(720), None, None)
                     .unwrap();
             assert_eq!(init.is_some(), declared.is_some());
-            let Some(VideoConfig::Vp8(video)) = decode_video_config_from_track(&track).unwrap()
+            let Some(VideoConfig::Vp8(video)) =
+                decode_video_config_from_track(&track, init.as_deref()).unwrap()
             else {
                 panic!("missing VP8 config");
             };
@@ -1742,7 +1945,7 @@ mod tests {
                 out_frames.extend(
                     ingest
                         .on_media_object(
-                            obj.track.track_name(),
+                            &full(obj.track.track_name()),
                             obj.group_id,
                             obj.object_id,
                             &obj.properties,
@@ -1821,7 +2024,7 @@ mod tests {
                 out_frames.extend(
                     ingest
                         .on_media_object(
-                            obj.track.track_name(),
+                            &full(obj.track.track_name()),
                             obj.group_id,
                             obj.object_id,
                             &obj.properties,
@@ -1882,7 +2085,7 @@ mod tests {
             (annex_b(&[&[0x67, 0x42]]), "sps", 0),
         ] {
             let error = ingest
-                .on_media_object(name, GroupId(8), ObjectId(3), &props, bad)
+                .on_media_object(&full(name), GroupId(8), ObjectId(3), &props, bad)
                 .unwrap_err();
             assert!(find_source::<H264CodecError>(&error).is_some());
             let report = DiagnosticReport::capture(&error).to_string();
@@ -1901,7 +2104,13 @@ mod tests {
             assert!(ingest.declared_media_track_names().is_empty());
         }
         let mut receive = |object, units: &[&[u8]]| {
-            ingest.on_media_object(name, GroupId(8), ObjectId(object), &props, annex_b(units))
+            ingest.on_media_object(
+                &full(name),
+                GroupId(8),
+                ObjectId(object),
+                &props,
+                annex_b(units),
+            )
         };
         let early = receive(3, &[TEST_SPS_NALU]).unwrap();
         assert!(!early.iter().any(|item| item.frame.is_sequence_header()));
@@ -1947,7 +2156,7 @@ mod tests {
             (annex_b(&[&sps, &[0x44]]), "index=1"),
         ] {
             let err = ingest
-                .on_media_object(name, GroupId(17), ObjectId(4), &props, bad)
+                .on_media_object(&full(name), GroupId(17), ObjectId(4), &props, bad)
                 .unwrap_err();
             assert!(find_source::<HevcCodecError>(&err).is_some());
             let report = DiagnosticReport::capture(&err).to_string();
@@ -1965,7 +2174,13 @@ mod tests {
         }
         let mut receive = |units: &[&[u8]]| {
             ingest
-                .on_media_object(name, GroupId(17), ObjectId(4), &props, annex_b(units))
+                .on_media_object(
+                    &full(name),
+                    GroupId(17),
+                    ObjectId(4),
+                    &props,
+                    annex_b(units),
+                )
                 .unwrap()
         };
         assert_eq!(receive(&[&sps]).len(), 1);
@@ -2035,7 +2250,7 @@ mod tests {
                     out_frames.extend(
                         ingest
                             .on_media_object(
-                                obj.track.track_name(),
+                                &full(obj.track.track_name()),
                                 obj.group_id,
                                 obj.object_id,
                                 &obj.properties,
@@ -2117,7 +2332,7 @@ mod tests {
                     out_frames.extend(
                         ingest
                             .on_media_object(
-                                obj.track.track_name(),
+                                &full(obj.track.track_name()),
                                 obj.group_id,
                                 obj.object_id,
                                 &obj.properties,

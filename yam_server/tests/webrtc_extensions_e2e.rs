@@ -28,7 +28,7 @@ use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
 use media_core::MediaFrame;
 use moq_formats::{
     codec_id::WebCodecsCodec,
-    msf::{MsfCatalog, MsfPackaging, MsfSFrameConfig, MsfTrack, MsfTrackRole},
+    msf::{MsfCatalog, MsfPackaging, MsfTrack, MsfTrackRole},
 };
 use observability::ObservabilityHub;
 use rtp_formats::{
@@ -536,44 +536,28 @@ async fn dtls13_datachannel_bundle_non_starvation_and_late_joiner_gop_isolation(
 #[tokio::test]
 async fn sframe_rfc9605_e2e_passthrough_and_moq_msf_catalog() {
     let catalog = MsfCatalog {
-        version: 1,
-        generated_at: Some(1_700_000_000),
-        is_complete: Some(true),
+        generated_at: Some(1_700_000_000_000),
         tracks: vec![MsfTrack {
             namespace: Some(vec!["live".into(), "cam".into()]),
-            name: "video".into(),
-            packaging: MsfPackaging::Loc,
             role: Some(MsfTrackRole::Video),
-            is_live: true,
-            stream_mapping: None,
             codec: Some("avc1.42c01e".parse::<WebCodecsCodec>().unwrap()),
             width: Some(1280),
             height: Some(720),
             framerate: Some(30.0),
             bitrate: Some(2_000_000),
             timescale: Some(90_000),
-            samplerate: None,
-            channel_config: None,
-            init_data: None,
-            sframe: Some(MsfSFrameConfig {
-                cipher_suite: 0x0001,
-                key_id: 42,
-            }),
-            render_group: None,
-            alt_group: None,
-            depends: Vec::new(),
+            encryption_scheme: Some("moq-secure-objects".into()),
+            cipher_suite: Some("aes-128-gcm-sha256".into()),
+            key_id: Some("42".into()),
+            track_base_key: Some("AAAAAAAAAAAAAAAAAAAAAA==".into()),
+            ..MsfTrack::new("video", MsfPackaging::Loc, true)
         }],
+        ..Default::default()
     };
-    catalog.tracks[0].sframe.unwrap().validate().unwrap();
     let json = serde_json::to_string(&catalog).unwrap();
     let decoded: MsfCatalog = serde_json::from_str(&json).unwrap();
-    assert_eq!(
-        decoded.tracks[0].sframe,
-        Some(MsfSFrameConfig {
-            cipher_suite: 0x0001,
-            key_id: 42
-        })
-    );
+    assert_eq!(decoded, catalog);
+    assert!(decoded.tracks[0].media_role().is_none());
 
     // Server hub relays opaque ciphertext without ever holding the SFrame key.
     let key = [0xA5u8; 32];

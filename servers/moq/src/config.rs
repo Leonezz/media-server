@@ -5,7 +5,7 @@ use std::{
 };
 
 use moq_proto::moqt_engine::DEFAULT_PENDING_VIDEO_GROUPS;
-use quinn_proto::{IdleTimeout, VarInt};
+use moq_quinn_proto::{IdleTimeout, VarInt};
 pub use server_utils::tls::{CertificateSource, InvalidCertificatePair, PemFiles};
 
 #[derive(Clone)]

@@ -6,8 +6,8 @@ use std::{
     time::Instant,
 };
 
+use moq_quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, ServerConfig};
 use observability::ObservabilityHub;
-use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, ServerConfig};
 use server_utils::{auth::AdmissionService, playback::Playback};
 use socket2::{Domain, Protocol, Socket, Type};
 use stream_center::stream_center::StreamCenterHandle;
@@ -20,7 +20,7 @@ use crate::{
     config::MoqServerConfig,
     engine::moqt_engine::MoqtEngineConfig,
     errors::{DatagramError, MoqServerError, MoqServerResult},
-    session::{EndpointFeedback, MoqSessionTask, SessionInput},
+    session::{EndpointFeedback, MoqSessionTask, SessionInput, Timelines},
 };
 
 const SESSION_CHANNEL_CAPACITY: usize = 1024;
@@ -29,7 +29,7 @@ const UDP_SOCKET_BUF_SIZE: usize = 4 * 1024 * 1024;
 struct SessionRoute {
     task: tokio::task::AbortHandle,
     datagrams: mpsc::Sender<SessionInput>,
-    control: mpsc::Sender<quinn_proto::ConnectionEvent>,
+    control: mpsc::Sender<moq_quinn_proto::ConnectionEvent>,
     dropped: FailureCount,
 }
 
@@ -74,7 +74,7 @@ fn reap_session(
         sessions.remove(&handle);
         // Join confirms that the old Connection was destroyed. A queued Drained
         // carrying the same task id is henceforth stale, even after handle reuse.
-        endpoint.handle_event(handle, quinn_proto::EndpointEvent::drained());
+        endpoint.handle_event(handle, moq_quinn_proto::EndpointEvent::drained());
     }
 }
 
@@ -91,6 +91,7 @@ pub struct MoqServer {
     obs_hub: ObservabilityHub,
     auth: AdmissionService,
     playback: Playback,
+    timelines: Timelines,
 }
 
 pub struct PreparedMoqServer {
@@ -107,6 +108,7 @@ impl MoqServer {
         auth: AdmissionService,
     ) -> Self {
         Self {
+            timelines: Timelines::new(config.max_concurrent_sessions),
             config,
             center,
             obs_hub: ObservabilityHub::noop(),
@@ -183,7 +185,6 @@ impl PreparedMoqServer {
             Arc::new(EndpointConfig::default()),
             Some(self.quic_server_cfg.clone()),
             true,
-            None,
         );
 
         let (ep_tx, mut ep_rx) = mpsc::channel::<EndpointFeedback>(SESSION_CHANNEL_CAPACITY);
@@ -267,6 +268,7 @@ impl PreparedMoqServer {
                 yams_diagnostics::log_task_exit!("moq.shutdown", &err);
             }
         }
+        self.server.timelines.shutdown().await;
         shutdown_result
     }
 
@@ -345,6 +347,7 @@ impl PreparedMoqServer {
                             self.server.center.clone(),
                             self.server.auth.clone(),
                             self.server.playback.clone(),
+                            self.server.timelines.clone(),
                             self.server.obs_hub.clone(),
                         );
                         let task = tasks.spawn(task.run());
@@ -387,7 +390,7 @@ impl BoundMoqSockets {
     // connections or be mistaken for a successful socket write.
     pub(crate) async fn send(
         &self,
-        transmit: &quinn_proto::Transmit,
+        transmit: &moq_quinn_proto::Transmit,
         buf: &[u8],
         failures: &mut FailureCount,
     ) {
@@ -409,7 +412,7 @@ impl BoundMoqSockets {
 
     async fn send_one(
         &self,
-        transmit: &quinn_proto::Transmit,
+        transmit: &moq_quinn_proto::Transmit,
         buf: &[u8],
     ) -> Result<(), DatagramError> {
         let socket = if transmit.destination.is_ipv6() {
@@ -593,7 +596,7 @@ mod datagram_tests {
     async fn transmit_validates_family_buffer_and_actual_length() {
         let sockets = bind_dual_stack_udp(Ipv4Addr::LOCALHOST.into(), 0).unwrap();
         let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let mut tx = quinn_proto::Transmit {
+        let mut tx = moq_quinn_proto::Transmit {
             destination: peer.local_addr().unwrap(),
             ecn: None,
             size: 3,

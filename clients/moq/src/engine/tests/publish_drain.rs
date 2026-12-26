@@ -111,6 +111,20 @@ async fn publish_drain_ignores_ping_acks_with_blackholed_streams_and_renews_on_s
             &mut srv_slot,
         );
 
+        // The last setup flight now carries the catalog subgroup only.
+        // Let the peer acknowledge its FIN before isolating media progress.
+        now += Duration::from_millis(30);
+        srv_slot.as_mut().unwrap().1.handle_timeout(now);
+        pump_setup_and_accept_publish(
+            now,
+            cli_addr,
+            srv_addr,
+            &mut cli,
+            &mut srv_ep,
+            &mut srv_slot,
+        );
+        assert!(!cli.driver.has_pending_delivery());
+
         // Push a large VP8 keyframe (~4 KiB) and begin drain, then blackhole all large STREAM datagrams
         // while allowing small keep-alive PINGs and all server ACKs through!
         let mut big_vp8 = make_synthetic_vp8_keyframe().to_vec();
@@ -129,36 +143,15 @@ async fn publish_drain_ignores_ping_acks_with_blackholed_streams_and_renews_on_s
             },
         )
         .unwrap();
-        // Accept the video PUBLISH first before draining its media stream:
+        // Both catalog and video were admitted on configuration. No
+        // packet carrying the first media object may be delivered here.
         let mut tx_buf = Vec::with_capacity(65536);
         let mut srv_resp_buf = Vec::with_capacity(4096);
-        while let Some((_, size)) = cli.poll_transmit(now, &mut tx_buf) {
-            if let Some(DatagramEvent::ConnectionEvent(_, cev)) = srv_ep.handle(
-                now,
-                cli_addr,
-                Some(srv_addr.ip()),
-                None,
-                BytesMut::from(&tx_buf[..size]),
-                &mut srv_resp_buf,
-            ) && let Some((_, drv)) = &mut srv_slot
-            {
-                drv.handle_connection_event(now, cev);
-            }
-        }
-        if let Some((_, drv)) = &mut srv_slot {
-            let poll = drv.drive(now);
-            for ev in poll.moqt_events {
-                if let MoqtSessionEvent::PublishRequested { request, .. } = ev
-                    && let Some(moqt) = drv.moqt_mut()
-                {
-                    moqt.accept_publish(request.request_id, request.track, request.track_alias);
-                }
-            }
-            let _ = drv.drive(now);
-            while let Some(tx) = drv.poll_transmit(now, 1, &mut tx_buf) {
-                cli.handle_datagram(now, srv_addr, BytesMut::from(&tx_buf[..tx.size]));
-            }
-        }
+        assert!(
+            cli.publish_negotiation_deadline(Duration::from_secs(5))
+                .unwrap()
+                .is_none()
+        );
         cli.begin_graceful_push_drain(now);
         // Drain initial STREAM packets and DROP them (simulating MTU / stream blackhole!)
         while cli.poll_transmit(now, &mut tx_buf).is_some() {}
@@ -570,8 +563,14 @@ async fn publish_negotiation_deadline_queue_bound_and_publish_namespace_drain() 
             srv_drv.handle_timeout(now);
             cli.handle_timeout(now);
             for event in srv_drv.drive(now).moqt_events {
-                if let MoqtSessionEvent::InboundObject { track, .. } = event {
-                    received.push(track.name);
+                if let MoqtSessionEvent::InboundObject { track, .. }
+                | MoqtSessionEvent::InboundFetchObject {
+                    track,
+                    record: FetchObjectRecord::Object { .. },
+                    ..
+                } = event
+                {
+                    received.push(track.name_str().unwrap().to_owned());
                 }
             }
             while let Some(tx) = srv_drv.poll_transmit(now, 1, &mut tx_buf) {

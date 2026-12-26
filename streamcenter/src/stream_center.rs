@@ -30,7 +30,7 @@ pub(crate) use requests::{
 
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
-    events::{IngressSender, Publication, PublishRequest},
+    events::{IngressSender, Publication, PublicationTracks, PublishRequest, PublisherSession},
     obs::StreamCenterObs,
     stream_source::StreamSource,
 };
@@ -46,9 +46,11 @@ struct StreamSourceHandles {
     task_id: Id,
     phase: PublicationPhase,
     publisher: Publisher,
+    publisher_session: Option<PublisherSession>,
     started_at: std::time::SystemTime,
     state: StateReader<SourceState>,
     publication_id: PublicationId,
+    tracks: PublicationTracks,
     ticket: Arc<CleanupTicket>,
     obs: StreamCenterObs,
 }
@@ -330,6 +332,15 @@ impl StreamCenter {
                 let _ = result_sender.send(Ok(self.capacity()));
                 return;
             }
+            StreamCenterEvent::ObservePublication {
+                stream_id,
+                result_sender,
+            } => {
+                if !result_sender.is_closed() {
+                    let _ = result_sender.send(Ok(self.current_publication(stream_id)));
+                }
+                return;
+            }
             StreamCenterEvent::Describe { ref stream_id, .. } => (stream_id, None),
             StreamCenterEvent::Subscribe { ref request, .. } => (request.stream_id(), None),
             StreamCenterEvent::Subscriptions { ref key, .. }
@@ -427,6 +438,7 @@ impl StreamCenter {
             StreamCenterEvent::Publish { .. }
             | StreamCenterEvent::Publications { .. }
             | StreamCenterEvent::Publication { .. }
+            | StreamCenterEvent::ObservePublication { .. }
             | StreamCenterEvent::Capacity { .. } => unreachable!(),
         };
         slot.send(command);
@@ -471,6 +483,11 @@ impl StreamCenter {
         );
         source_obs.publication_trace = trace;
         let publisher = (&request.protocol).into();
+        let publisher_session = request
+            .endpoint
+            .session_id
+            .as_deref()
+            .map(|id| PublisherSession(id.into()));
         let mut source = StreamSource::new(
             request,
             declared,
@@ -501,9 +518,11 @@ impl StreamCenter {
                 task_id,
                 phase: PublicationPhase::Active,
                 publisher,
+                publisher_session,
                 started_at,
                 state,
                 publication_id: key.id,
+                tracks: tracks.clone(),
                 ticket: ticket.clone(),
                 obs,
             },

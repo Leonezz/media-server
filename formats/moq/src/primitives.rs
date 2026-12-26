@@ -7,64 +7,33 @@ use wire_codec::{
     WireSchema,
 };
 
-use crate::{
-    errors::{MoqFormatError, MoqFormatResult},
-    varint::{QUIC_VARINT_MAX, read_varint_u64_cursor, write_varint_u64},
-};
+use crate::errors::{MoqFormatError, MoqFormatResult};
 
-/// Normative ALPN identifier for finalized IETF MOQT over raw QUIC.
-pub const ALPN_MOQT: &[u8] = b"moqt";
-/// Draft-specific ALPN identifier for MOQT draft-23 over raw QUIC.
-pub const ALPN_MOQT_DRAFT23: &[u8] = b"moqt-23";
+/// Raw QUIC ALPN for the single supported revision (draft-ietf-moq-transport-23 §6.2).
+pub const ALPN_MOQT: &[u8] = MoqtVersion::Draft23.protocol().as_bytes();
 /// HTTP/3 ALPN identifier used for WebTransport over HTTP/3.
 pub const ALPN_H3: &[u8] = b"h3";
 
-/// Strongly-typed MOQT protocol version identifier (`draft-ietf-moq-transport` main branch).
+/// MOQT version negotiated by TLS ALPN or by the WebTransport CONNECT headers.
+/// SETUP carries no numeric version identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MoqtVersion {
-    /// Finalized MOQT v1 (`0x00000001`).
-    V1,
-    /// IETF `draft-ietf-moq-transport-23` (`0xff000017`).
     Draft23,
-    /// Other IETF draft revision (`0xff000000 | draft_number`).
-    Draft(u8),
-    /// Vendor or experimental version identifier.
-    Custom(u64),
 }
 
 impl MoqtVersion {
-    pub const DRAFT_PREFIX: u64 = 0xff00_0000;
-
-    pub const fn to_wire(self) -> u64 {
+    /// Shared identifier for ALPN, WT-Available-Protocols and WT-Protocol.
+    pub const fn protocol(self) -> &'static str {
         match self {
-            Self::V1 => 0x0000_0001,
-            Self::Draft23 => 0xff00_0017,
-            Self::Draft(n) => Self::DRAFT_PREFIX | (n as u64),
-            Self::Custom(v) => v,
+            Self::Draft23 => "moqt-23",
         }
-    }
-
-    pub const fn from_wire(raw: u64) -> Self {
-        match raw {
-            0x0000_0001 => Self::V1,
-            0xff00_0017 => Self::Draft23,
-            v if (v & 0xffff_ff00) == Self::DRAFT_PREFIX => Self::Draft((v & 0xff) as u8),
-            v => Self::Custom(v),
-        }
-    }
-
-    pub const fn is_supported_default(self) -> bool {
-        matches!(self, Self::V1 | Self::Draft23 | Self::Draft(20..=26))
     }
 }
 
 impl fmt::Display for MoqtVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::V1 => write!(f, "moqt-v1"),
             Self::Draft23 => write!(f, "draft-ietf-moq-transport-23"),
-            Self::Draft(n) => write!(f, "draft-ietf-moq-transport-{n:02}"),
-            Self::Custom(v) => write!(f, "custom({v:#x})"),
         }
     }
 }
@@ -93,7 +62,7 @@ impl RequestId {
     #[inline]
     pub const fn next_id(self) -> Option<Self> {
         match self.0.checked_add(2) {
-            Some(v) if v <= QUIC_VARINT_MAX => Some(Self(v)),
+            Some(v) => Some(Self(v)),
             _ => None,
         }
     }
@@ -174,8 +143,7 @@ impl Default for PublisherPriority {
     Deserialize,
     WireSchema,
 )]
-#[wire(name = "location", spec = media_standards::MOQT_14, syntax = "1.4.1",
-    reference(spec = media_standards::MOQT_16, clause = "1.4.1", role = syntax))]
+#[wire(name = "location", spec = media_standards::MOQT_23, syntax = "8.2")]
 pub struct Location {
     /// Group identifier within the track.
     pub group: GroupId,
@@ -190,7 +158,7 @@ impl Location {
     };
 
     pub const fn encoded_len(self) -> usize {
-        wire_codec::quic_varint_len(self.group.0) + wire_codec::quic_varint_len(self.object.0)
+        wire_codec::vi64_len(self.group.0) + wire_codec::vi64_len(self.object.0)
     }
 }
 
@@ -200,8 +168,16 @@ impl WireInspect for Location {
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let group = GroupId(read_varint_u64_cursor(cursor, f.group, "location.group")?);
-        let object = ObjectId(read_varint_u64_cursor(cursor, f.object, "location.object")?);
+        let group = GroupId(
+            cursor
+                .vi64(f.group)
+                .map_err(|e| MoqFormatError::wire_field("location.group", e))?,
+        );
+        let object = ObjectId(
+            cursor
+                .vi64(f.object)
+                .map_err(|e| MoqFormatError::wire_field("location.object", e))?,
+        );
         Ok(Self { group, object })
     }
 }
@@ -218,8 +194,8 @@ impl WireEncode for Location {
     type Error = MoqFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        write_varint_u64(writer, self.group.0)?;
-        write_varint_u64(writer, self.object.0)?;
+        writer.write_vi64(self.group.0);
+        writer.write_vi64(self.object.0);
         Ok(())
     }
 
@@ -255,6 +231,15 @@ pub struct TrackNamespace(
 impl TrackNamespace {
     pub const MAX_NAME_BYTES: u64 = 4096;
     pub const MAX_TUPLES: usize = 32;
+    /// §6.5 reserves this first field for transport-level resources.
+    pub const SESSION_PREFIX: &'static [u8] = b".session";
+
+    pub fn is_session(&self) -> bool {
+        self.0
+            .first()
+            .is_some_and(|field| field.as_ref() == Self::SESSION_PREFIX)
+    }
+
     pub const YAMS_PREFIX: &'static str = "yams";
 
     pub fn new(segments: Vec<Bytes>) -> MoqFormatResult<Self> {
@@ -286,6 +271,12 @@ impl TrackNamespace {
             });
         }
         Ok(length as usize)
+    }
+
+    /// Check the combined byte budget before copying a track name or opening a session.
+    pub fn validate_track_name(&self, name: &[u8]) -> MoqFormatResult<()> {
+        Self::check_field(self.checked_len()?, name.len() as u64, None)?;
+        Ok(())
     }
 
     fn checked_len(&self) -> MoqFormatResult<u64> {
@@ -481,7 +472,7 @@ impl WireEncode for FullTrackName {
     type Error = MoqFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        TrackNamespace::check_field(self.namespace.checked_len()?, self.name.len() as u64, None)?;
+        self.namespace.validate_track_name(&self.name)?;
         self.namespace.write_fields(writer);
         writer.write_vi64(self.name.len() as u64);
         writer.write_slice(&self.name);

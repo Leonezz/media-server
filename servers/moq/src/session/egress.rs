@@ -1,72 +1,58 @@
-//! One StreamCenter subscription feeds the cache and every active track alias.
+//! Per-connection authorization and cursors over a publication's shared objects.
+//! Every SUBSCRIBE/REQUEST_UPDATE fixes its own high-water mark exactly once.
+use std::{collections::HashSet, sync::Arc, time::Instant};
 
-use std::{sync::Arc, time::Instant};
-
-use moq_adapter::{
-    codec_bridge::supports_audio_codec,
-    egress::{
-        MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject, SubscriptionRange,
-    },
-    errors::MoqAdapterError,
+use moq_adapter::egress::{
+    FillSettings, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject, SubscriptionRange,
+    SubscriptionSettings,
 };
 use moq_formats::{
-    primitives::{FullTrackName, Location, RequestId, TrackAlias, TrackNamespace},
+    primitives::{FullTrackName, Location, RequestId, TrackAlias},
     transport::{
-        error_codes::RequestErrorCode,
-        messages::{FetchMode, FetchRequest, SubscribeRequest},
-        params::{GroupOrder, SubscriptionFilter},
+        error_codes::{PublishDoneCode, RequestErrorCode},
+        messages::{FetchRequest, RequestUpdateMessage, SubscribeRequest, TrackStatusRequest},
+        params::{LocationFilter, MessageParameter},
     },
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
 use observability::VideoProgress;
-use server_utils::auth::Grant;
-use server_utils::playback::{Playback, SourceLease};
-use stream_center::{
-    errors::StreamCenterResult,
-    events::{Subscription, TryRecvError},
-    gop::MediaFrame,
+use server_utils::{
+    auth::Grant,
+    playback::{Playback, SourceLease},
 };
-
+use stream_center::errors::StreamCenterResult;
 use yams_diagnostics::{FailureCount, log_failure, reason};
 
-use super::UNSUPPORTED_AUDIO;
+use super::timeline::{Delivery, Selection, Snapshot, Timeline};
 use crate::obs::{MoqSessionObs, MoqTrackSnapshot};
 
-/// Closed ranges read only the local generation. An open-ended subscription
-/// can keep it live even when it has an explicit starting location.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SourceNeed {
-    Local,
-    Live,
+pub(super) fn needs_source(filter: LocationFilter) -> bool {
+    !matches!(
+        filter,
+        LocationFilter::AbsoluteRange { .. } | LocationFilter::AbsoluteGroupRange { .. }
+    )
 }
 
-impl SourceNeed {
-    pub(super) fn for_subscribe(request: &SubscribeRequest) -> Self {
-        match request.filter() {
-            SubscriptionFilter::AbsoluteRange { .. } => Self::Local,
-            SubscriptionFilter::AbsoluteStart { .. }
-            | SubscriptionFilter::NextGroupStart
-            | SubscriptionFilter::LatestObject => Self::Live,
-        }
-    }
-}
-
-// Catalog subscribers can still discover and select a playable video track.
-fn needs_audio(kind: MoqStandardTrackKind, has_video: bool) -> bool {
-    match kind {
-        MoqStandardTrackKind::Audio => true,
-        MoqStandardTrackKind::Catalog => !has_video,
-        MoqStandardTrackKind::Video => false,
-    }
+// Both SUBSCRIBE_OK and PUBLISH_OK establish exactly one outbound alias.
+// The awaiting PUBLISH holds only its coordinates until the peer accepts.
+pub(super) struct TrackStart {
+    pub(super) id: RequestId,
+    pub(super) name: FullTrackName,
+    pub(super) kind: MoqStandardTrackKind,
+    pub(super) alias: TrackAlias,
+    pub(super) settings: SubscriptionSettings,
+    pub(super) fill: Option<FillSettings>,
+    pub(super) snapshot: Snapshot,
 }
 
 struct SubscriberTrack {
     request_id: RequestId,
+    name: FullTrackName,
     kind: MoqStandardTrackKind,
+    settings: SubscriptionSettings,
     range: SubscriptionRange,
-    need: SourceNeed,
+    from: u64,
     alias: TrackAlias,
-    order: GroupOrder,
     groups: u64,
     objects: u64,
     bytes: u64,
@@ -74,11 +60,17 @@ struct SubscriberTrack {
 }
 
 impl SubscriberTrack {
-    fn send(&mut self, moqt: &mut MoqtSessionEngine, obj: &PackagedMoqObject) -> bool {
-        if !self.range.includes(obj) {
+    fn sent(&mut self, obj: &PackagedMoqObject) {
+        self.groups += u64::from(obj.object_id.0 == 0);
+        self.objects += 1;
+        self.bytes += obj.payload.len() as u64;
+    }
+
+    fn send(&mut self, moqt: &mut MoqtSessionEngine, serial: u64, obj: &PackagedMoqObject) -> bool {
+        if serial < self.from || self.settings.paused || !self.range.includes(obj) {
             return false;
         }
-        match moqt.send_subgroup_object(self.alias, obj, self.order) {
+        match moqt.send_subgroup_object(self.alias, obj, self.settings.order) {
             Ok(true) => {}
             Ok(false) => return false,
             Err(error) => {
@@ -96,105 +88,103 @@ impl SubscriberTrack {
                 return false;
             }
         }
-        self.groups += u64::from(obj.object_id.0 == 0);
-        self.objects += 1;
-        self.bytes += obj.payload.len() as u64;
+        self.sent(obj);
         true
+    }
+
+    fn fill(
+        &mut self,
+        moqt: &mut MoqtSessionEngine,
+        id: RequestId,
+        fill: Option<FillSettings>,
+        snapshot: Snapshot,
+    ) {
+        if let (Some(fill), Some(history)) = (fill, snapshot.history)
+            && moqt.fulfill_fill(id, fill.order, &history)
+        {
+            for object in history.objects() {
+                self.sent(object);
+            }
+        }
     }
 }
 
 pub(super) struct Egress {
     pub(super) grant: Grant,
-    pub(super) subscription: Subscription,
+    pub(super) timeline: Timeline,
     source: Option<Arc<SourceLease>>,
-    packager: MoqEgressEngine,
     video_progress: VideoProgress,
-    unsupported_audio: bool,
-    has_video: bool,
     tracks: Vec<SubscriberTrack>,
-    ended: bool,
-    packaging_failures: FailureCount,
+    claimed: HashSet<MoqStandardTrackKind>,
+    end: Option<PublishDoneCode>,
     keyframe_failures: FailureCount,
 }
 
 impl Egress {
-    pub(super) fn new(
-        subscription: Subscription,
-        moqt: &mut MoqtSessionEngine,
-        grant: Grant,
-        source: Option<Arc<SourceLease>>,
-    ) -> StreamCenterResult<Self> {
-        let mut out = Self {
+    pub(super) fn new(timeline: Timeline, grant: Grant) -> Self {
+        Self {
+            timeline,
             grant,
-            source,
-            unsupported_audio: subscription
-                .snapshot()
-                .audio
-                .codec()
-                .is_some_and(|codec| !supports_audio_codec(codec)),
-            has_video: subscription.snapshot().video.codec().is_some(),
-            subscription,
-            packager: MoqEgressEngine::default(),
+            source: None,
             video_progress: VideoProgress::default(),
             tracks: Vec::new(),
-            ended: false,
-            packaging_failures: FailureCount::default(),
+            claimed: HashSet::new(),
+            end: None,
             keyframe_failures: FailureCount::default(),
-        };
-        out.dispatch_pending(moqt, None)?;
-        // An empty snapshot is valid. The session loop will receive the first
-        // frame without delaying QUIC timers or unrelated request streams.
-        Ok(out)
-    }
-
-    pub(super) fn supports(&self, kind: MoqStandardTrackKind) -> bool {
-        !self.unsupported_audio || !needs_audio(kind, self.has_video)
+        }
     }
 
     pub(super) const fn is_ended(&self) -> bool {
-        self.ended
+        self.end.is_some()
     }
 
-    pub(super) fn mark_ended(&mut self, moqt: &mut MoqtSessionEngine) {
-        self.ended = true;
-        self.source = None;
-        moqt.set_evict_stale_video_groups(false);
-        for track in self.tracks.iter_mut().filter(|track| track.objects == 0) {
-            for object in self.packager.final_cached_group(track.kind) {
-                track.send(moqt, &object);
-            }
+    pub(super) fn finish(&mut self, moqt: &mut MoqtSessionEngine, code: PublishDoneCode) {
+        if self.end.is_none() {
+            self.source = None;
+        } else if self.tracks.is_empty() {
+            return;
         }
-        moqt.finish_all_subgroups();
+        self.end = Some(code);
+        self.finish_ready(moqt, code);
+    }
+
+    fn finish_ready(&mut self, moqt: &mut MoqtSessionEngine, code: PublishDoneCode) {
+        self.tracks.retain(|track| {
+            // §§9.5, 9.9. Reply to updates already received before sending
+            // the final PUBLISH_DONE on that stream. Other aliases can close
+            // immediately. Expiry or an error must never wait for a grant.
+            if code == PublishDoneCode::TrackEnded && moqt.has_pending_update(track.request_id) {
+                return true;
+            }
+            moqt.finish_subscription(track.request_id, code);
+            false
+        });
     }
 
     pub(super) fn has_unclaimed_media(&self) -> bool {
-        [MoqStandardTrackKind::Video, MoqStandardTrackKind::Audio]
-            .into_iter()
-            .any(|kind| {
-                self.packager.largest_location(kind).is_some()
-                    && !self
-                        .tracks
-                        .iter()
-                        .any(|track| track.kind == kind && track.objects > 0)
-            })
+        self.end == Some(PublishDoneCode::TrackEnded)
+            && [MoqStandardTrackKind::Video, MoqStandardTrackKind::Audio]
+                .into_iter()
+                .any(|kind| !self.claimed.contains(&kind) && self.timeline.largest(kind).is_some())
     }
 
-    // FETCH may have bound the connection first, or the last live alias
-    // may have been cancelled. Such a session can never choose a new source.
+    pub(super) fn retained_source(&self) -> Option<&Arc<SourceLease>> {
+        self.source.as_ref()
+    }
+
+    // A session first bound by FETCH can only retain this exact generation.
     pub(super) fn live_source(
         &self,
         playback: &Playback,
     ) -> StreamCenterResult<Option<Arc<SourceLease>>> {
-        if !self.ended && self.source.is_none() && !self.has_live_alias() {
-            return Ok(playback
-                .retain(self.subscription.publication())?
-                .map(Arc::new));
+        if !self.is_ended() && self.source.is_none() && !self.has_live_alias() {
+            return Ok(playback.retain(self.timeline.publication())?.map(Arc::new));
         }
         Ok(self.source.clone())
     }
 
     pub(super) fn attach_source(&mut self, source: Option<Arc<SourceLease>>) {
-        if !self.ended && self.source.is_none() {
+        if !self.is_ended() && self.source.is_none() && self.has_live_alias() {
             self.source = source;
         }
     }
@@ -202,7 +192,14 @@ impl Egress {
     fn has_live_alias(&self) -> bool {
         self.tracks
             .iter()
-            .any(|track| track.need == SourceNeed::Live)
+            .any(|track| needs_source(track.settings.filter))
+    }
+
+    pub(super) fn settings(&self, id: RequestId) -> Option<(&FullTrackName, SubscriptionSettings)> {
+        self.tracks
+            .iter()
+            .find(|t| t.request_id == id)
+            .map(|t| (&t.name, t.settings))
     }
 
     pub(super) fn subscribe(
@@ -210,55 +207,189 @@ impl Egress {
         moqt: &mut MoqtSessionEngine,
         request: SubscribeRequest,
         kind: MoqStandardTrackKind,
-    ) {
-        let Some(alias) = moqt.accept_subscribe(request.request_id, &request.track, kind) else {
-            return;
-        };
-        let mut track = SubscriberTrack {
-            request_id: request.request_id,
+    ) -> Result<bool, RequestErrorCode> {
+        let settings = SubscriptionSettings::new(&request);
+        let fill = settings.fill(request.fill_parameters());
+        let snapshot = self.timeline.snapshot(
             kind,
-            range: SubscriptionRange::new(request.filter(), self.packager.largest_location(kind)),
-            need: SourceNeed::for_subscribe(&request),
+            fill.map_or(Selection::Status, |f| Selection::Fill(f.filter)),
+        )?;
+        let id = request.request_id;
+        let largest = snapshot.largest;
+        let Some(alias) = moqt.accept_subscribe(
+            id,
+            &request.track,
+            largest,
+            kind.track_properties(request.include_properties()),
+        ) else {
+            return Ok(false);
+        };
+        self.start(
+            moqt,
+            TrackStart {
+                id,
+                name: request.track,
+                kind,
+                alias,
+                settings,
+                fill,
+                snapshot,
+            },
+        );
+        if !self.is_ended() {
+            self.maybe_keyframe(kind, largest, &request.parameters);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn start(&mut self, moqt: &mut MoqtSessionEngine, start: TrackStart) {
+        let TrackStart {
+            id,
+            name,
+            kind,
             alias,
-            order: request.group_order(),
+            settings,
+            fill,
+            snapshot,
+        } = start;
+        let mut track = SubscriberTrack {
+            request_id: id,
+            name,
+            kind,
+            settings,
+            range: SubscriptionRange::new(settings.filter, snapshot.largest),
+            from: snapshot.next,
+            alias,
             groups: 0,
             objects: 0,
             bytes: 0,
             encoding_failures: FailureCount::default(),
         };
-        if request.filter() != SubscriptionFilter::NextGroupStart {
-            let objects = if self.ended {
-                self.packager.final_cached_group(kind)
-            } else {
-                self.packager.latest_cached_group(kind)
-            };
-            for object in objects {
-                track.send(moqt, &object);
-            }
+        track.fill(moqt, id, fill, snapshot);
+        if track.objects > 0 {
+            self.claimed.insert(kind);
         }
         self.tracks.push(track);
-        if self.ended {
-            moqt.finish_all_subgroups();
+        if let Some(code) = self.end {
+            // A subscriber may have pipelined updates before SUBSCRIBE_OK.
+            self.finish_ready(moqt, code);
         }
     }
 
-    pub(super) fn is_subscribed(&self, request_id: RequestId) -> bool {
-        self.tracks.iter().any(|t| t.request_id == request_id)
+    pub(super) fn update(
+        &mut self,
+        moqt: &mut MoqtSessionEngine,
+        id: RequestId,
+        update: RequestUpdateMessage,
+    ) -> Result<bool, RequestErrorCode> {
+        let track = self
+            .tracks
+            .iter_mut()
+            .find(|t| t.request_id == id)
+            .ok_or(RequestErrorCode::DoesNotExist)?;
+        let kind = track.kind;
+        let settings = track.settings.updated(&update);
+        let fill = settings.fill(update.fill_parameters());
+        let snapshot = self.timeline.snapshot(
+            kind,
+            fill.map_or(Selection::Status, |f| Selection::Fill(f.filter)),
+        )?;
+        let largest = snapshot.largest;
+        if update
+            .parameters
+            .iter()
+            .any(|p| matches!(p, MessageParameter::LocationFilter(_)))
+        {
+            let range = SubscriptionRange::new(settings.filter, largest);
+            if !range.is_subset_of(&track.range) {
+                return Err(RequestErrorCode::Unauthorized);
+            }
+            track.range = range;
+        }
+        // Resuming cannot leak objects produced while paused. A fresh fill
+        // uses the update's ID and exactly this same point in the timeline.
+        if track.settings.paused || fill.is_some() {
+            track.from = snapshot.next;
+        }
+        track.settings = settings;
+        moqt.accept_update(id, update.request_id, largest);
+        track.fill(moqt, update.request_id, fill, snapshot);
+        if track.objects > 0 {
+            self.claimed.insert(kind);
+        }
+        if !self.has_live_alias() {
+            self.source = None;
+        }
+        if let Some(code) = self.end {
+            self.finish_ready(moqt, code);
+        } else {
+            self.maybe_keyframe(kind, largest, &update.parameters);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn fetch(
+        &self,
+        moqt: &mut MoqtSessionEngine,
+        request: &FetchRequest,
+        kind: MoqStandardTrackKind,
+    ) -> Result<bool, RequestErrorCode> {
+        let filter = request.filter();
+        let snapshot = self.timeline.snapshot(kind, Selection::Fetch(filter))?;
+        let largest = snapshot
+            .largest
+            .filter(|last| SubscriptionRange::new(filter, None).permits(*last, *last));
+        let history = snapshot.history.ok_or(RequestErrorCode::InvalidRange)?;
+        Ok(moqt.fulfill_fetch(
+            request.request_id,
+            request.group_order(),
+            largest,
+            kind.track_properties(request.include_properties()),
+            &history,
+        ))
+    }
+
+    pub(super) fn status(
+        &self,
+        moqt: &mut MoqtSessionEngine,
+        request: &TrackStatusRequest,
+        kind: MoqStandardTrackKind,
+    ) -> Result<bool, RequestErrorCode> {
+        let snapshot = self.timeline.snapshot(kind, Selection::Status)?;
+        moqt.accept_track_status(
+            request.request_id,
+            snapshot.largest,
+            kind.track_properties(request.include_properties()),
+        );
+        Ok(true)
+    }
+
+    pub(super) fn is_subscribed(&self, id: RequestId) -> bool {
+        self.settings(id).is_some()
     }
 
     pub(super) fn cancel(&mut self, request_id: RequestId) {
-        self.retain_tracks(|t| t.request_id != request_id);
-    }
-
-    fn retain_tracks(&mut self, keep: impl FnMut(&SubscriberTrack) -> bool) {
-        self.tracks.retain(keep);
+        self.tracks.retain(|t| t.request_id != request_id);
         if !self.has_live_alias() {
             self.source = None;
         }
     }
 
-    pub(super) fn request_keyframe(&mut self) {
-        if let Err(error) = self.subscription.request_keyframe()
+    fn maybe_keyframe(
+        &mut self,
+        kind: MoqStandardTrackKind,
+        largest: Option<Location>,
+        parameters: &[MessageParameter],
+    ) {
+        if kind != MoqStandardTrackKind::Video
+            || !parameters.iter().any(|p| {
+                matches!(p, MessageParameter::NewGroupRequest(value)
+                if *value == 0 || largest.is_none_or(|l| *value > l.group.0))
+            })
+        {
+            return;
+        }
+        if let Err(error) = self.timeline.request_keyframe()
             && let Some(count) = self.keyframe_failures.record()
         {
             log_failure!(
@@ -268,208 +399,79 @@ impl Egress {
                 error.reason(),
                 "MoQ keyframe request was not delivered",
                 count = count,
-                subscription_id = tracing::field::display(self.subscription.id())
+                subscription_id = tracing::field::display(self.timeline.id())
             );
         }
     }
 
-    pub(super) fn permits_join(&self, id: RequestId, first: Location, last: Location) -> bool {
-        !self.grant.is_expired()
-            && self
-                .tracks
-                .iter()
-                .any(|t| t.request_id == id && t.range.permits(first, last))
-    }
-
-    pub(super) fn joining_range(
-        &self,
-        mode: &FetchMode,
-    ) -> Option<(MoqStandardTrackKind, Location, Location)> {
-        self.packager.joining_range(mode, |id| {
-            self.tracks
-                .iter()
-                .find(|track| track.request_id == id)
-                .map(|track| track.kind)
-        })
-    }
-
-    pub(super) fn fetch(
-        &self,
-        moqt: &mut MoqtSessionEngine,
-        request: &FetchRequest,
-        kind: MoqStandardTrackKind,
-        start: Location,
-        end: Location,
-    ) {
-        let objects = self.packager.fetch_range(kind, start, end);
-        let end_location = objects.last().map_or(end, |o| Location {
-            group: o.group_id,
-            object: o.object_id,
-        });
-        moqt.fulfill_fetch(
-            request.request_id,
-            request.group_order,
-            end_location,
-            &objects,
-        );
-    }
-
-    fn next_pending(&mut self) -> StreamCenterResult<Option<MediaFrame>> {
-        match self.subscription.try_recv() {
-            Ok(frame) => Ok(frame),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Failed(err)) => Err(err),
-        }
-    }
-
-    /// Take a queue snapshot so a continuous publisher cannot starve signaling. Even
-    /// during another SUBSCRIBE or FETCH, existing aliases must see every object and FIN.
     pub(super) fn dispatch_pending(
         &mut self,
         moqt: &mut MoqtSessionEngine,
         obs: Option<&MoqSessionObs>,
-    ) -> StreamCenterResult<()> {
-        for _ in 0..self.subscription.len().min(64) {
-            let Some(frame) = self.next_pending()? else {
-                break;
-            };
-            self.dispatch_frame(moqt, obs, frame);
-        }
-        Ok(())
-    }
-
-    pub(super) fn dispatch_batch(
-        &mut self,
-        moqt: &mut MoqtSessionEngine,
-        obs: Option<&MoqSessionObs>,
-        first: MediaFrame,
-    ) -> StreamCenterResult<()> {
-        self.dispatch_frame(moqt, obs, first);
-        // Signaling gets a turn after every bounded batch. The shared
-        // packager also feeds independent audio aliases and historical FETCH.
-        for _ in 0..self.subscription.len().min(31) {
-            let Some(frame) = self.next_pending()? else {
-                break;
-            };
-            self.dispatch_frame(moqt, obs, frame);
-        }
-        Ok(())
-    }
-
-    // A single center subscription backs all aliases. Only retire the affected
-    // requests and never serve their old audio via FETCH.
-    fn retire_audio(
-        &mut self,
-        moqt: &mut MoqtSessionEngine,
-        error: &MoqAdapterError,
-    ) -> Vec<MoqEgressEvent> {
-        if self.unsupported_audio {
-            return Vec::new();
-        }
-        self.unsupported_audio = true;
-        let has_video = self.has_video;
-        self.retain_tracks(|track| {
-            if !needs_audio(track.kind, has_video) {
-                return true;
-            }
-            log_failure!(
-                DEBUG,
-                "moq.reject_track",
-                error,
-                error.reason(),
-                "MoQ track is no longer supported",
-                request_id = track.request_id.0
-            );
-            moqt.reject_request(
-                track.request_id,
-                RequestErrorCode::NotSupported,
-                UNSUPPORTED_AUDIO,
-            );
-            false
-        });
-        match self.packager.withdraw_audio() {
-            Ok(events) => events,
-            Err(error) => {
-                log_failure!(
-                    WARN,
-                    "moq.withdraw_audio",
-                    &error,
-                    error.reason(),
-                    "MoQ catalog update failed after retiring audio",
-                    subscription_id = tracing::field::display(self.subscription.id())
-                );
-                moqt.close_session("catalog update failed");
-                Vec::new()
-            }
-        }
-    }
-
-    fn dispatch_frame(
-        &mut self,
-        moqt: &mut MoqtSessionEngine,
-        obs: Option<&MoqSessionObs>,
-        frame: MediaFrame,
     ) {
-        let events = match self.packager.push_frame(&frame) {
-            Ok(events) => {
-                self.has_video |= frame.is_video();
-                if frame.is_audio() {
-                    self.unsupported_audio = false;
+        if self.is_ended() {
+            return;
+        }
+        if self.grant.is_expired() {
+            self.finish(moqt, PublishDoneCode::ExpiredAuthToken);
+            return;
+        }
+        let batch = self.timeline.batch();
+        for event in batch.events {
+            match &event.content {
+                Delivery::AudioWithdrawn { has_video } => {
+                    self.tracks.retain(|track| {
+                        let retire = event.serial >= track.from
+                            && (track.kind == MoqStandardTrackKind::Audio
+                                || (!has_video && track.kind == MoqStandardTrackKind::Catalog));
+                        if retire {
+                            moqt.finish_subscription(
+                                track.request_id,
+                                PublishDoneCode::MalformedTrack,
+                            );
+                        }
+                        !retire
+                    });
+                    if !self.has_live_alias() {
+                        self.source = None;
+                    }
                 }
-                events
-            }
-            Err(error @ MoqAdapterError::UnsupportedAudioCodec) => self.retire_audio(moqt, &error),
-            Err(error) => {
-                if let Some(count) = self.packaging_failures.record() {
-                    log_failure!(
-                        WARN,
-                        "moq.package",
-                        &error,
-                        error.reason(),
-                        "MoQ frame dropped",
-                        dts_ns = frame.get_decode_timestamp_ns(),
-                        dropped = count
-                    );
+                Delivery::Media(MoqEgressEvent::GroupEnded { track, group_id }) => {
+                    // A different reader may still be sending this group on
+                    // an alias for the same full name (or an older generation).
+                    for sub in &self.tracks {
+                        if sub.kind == *track {
+                            moqt.finish_subgroup(sub.alias, *group_id);
+                        }
+                    }
                 }
-                return;
-            }
-        };
-        for event in events {
-            match event {
-                MoqEgressEvent::GroupEnded { track, group_id } => {
-                    let stream = &self.subscription.publication().stream_id;
-                    let namespace =
-                        TrackNamespace::from_yams_stream(stream.app(), stream.stream_name());
-                    moqt.finish_track_group(
-                        &FullTrackName::new(namespace, track.track_name()),
-                        group_id,
-                    );
-                }
-                MoqEgressEvent::Object(obj) => {
+                Delivery::Media(MoqEgressEvent::Object(obj)) => {
                     let mut bytes = 0;
                     for sub in &mut self.tracks {
-                        if sub.kind == obj.track && sub.send(moqt, &obj) {
+                        if sub.kind == obj.track && sub.send(moqt, event.serial, obj) {
+                            self.claimed.insert(obj.track);
                             bytes += obj.payload.len();
                         }
                     }
                     if bytes > 0
                         && let Some(obs) = obs
                     {
-                        let video = if obj.track == MoqStandardTrackKind::Video {
-                            frame.coded_video_timing()
-                        } else {
-                            None
-                        };
+                        let video = (obj.track == MoqStandardTrackKind::Video)
+                            .then_some(event.video)
+                            .flatten();
                         obs.on_media_sent(
                             Instant::now(),
                             bytes,
-                            frame.ingested_at(),
+                            event.ingested_at,
                             video,
                             &mut self.video_progress,
                         );
                     }
                 }
             }
+        }
+        if let Some(code) = batch.end {
+            self.finish(moqt, code);
         }
     }
 

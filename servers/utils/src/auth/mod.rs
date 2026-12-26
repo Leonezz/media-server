@@ -51,25 +51,45 @@ pub enum AuthProtocol {
     Management,
 }
 
-/// Native MoQ operation accompanying a stream intent. Locations are inclusive
-/// (group, object) pairs in the selected track's publication generation.
+/// Preserve the requested MOQT location selection through authorization.
+/// Absolute bounds are inclusive (group, object) pairs. A relative start counts
+/// back from the group following the publisher's current largest object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoqLocationFilter {
+    None,
+    NextObject,
+    RelativeStart { groups: u64 },
+    AbsoluteStart { start: (u64, u64) },
+    AbsoluteGroupRange { start: (u64, u64), end_group: u64 },
+    AbsoluteRange { start: (u64, u64), end: (u64, u64) },
+}
+
+/// A live grant does not by itself authorize historical retrieval. Fill has
+/// its own location selection and is evaluated in addition to Subscribe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoqOperation {
     PublishNamespace,
+    /// Observe the exact authorized YAMS namespace without starting a source.
+    SubscribeNamespace,
+    /// Request per-track publication offers. Every child needs its own grant.
+    SubscribeTracks,
     Publish {
         track: String,
     },
     Subscribe {
         track: String,
-        start: Option<(u64, u64)>,
-        end_group: Option<u64>,
-        next_group: bool,
+        filter: MoqLocationFilter,
     },
     Fetch {
         track: String,
-        start: (u64, u64),
-        end: (u64, u64),
-        parent: Option<u64>,
+        filter: MoqLocationFilter,
+    },
+    Fill {
+        track: String,
+        filter: MoqLocationFilter,
+    },
+    TrackStatus {
+        track: String,
     },
 }
 

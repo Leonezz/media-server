@@ -30,7 +30,11 @@ use moq_adapter::{
     egress::{MoqEgressEngine, MoqEgressEvent},
     ingest::MoqIngestEngine,
 };
-use moq_formats::{loc::LocProperty, msf::MsfCatalogDocument};
+use moq_formats::{
+    loc::LocProperty,
+    msf::{MsfCatalogDocument, MsfInitSource},
+    primitives::{FullTrackName, GroupId, ObjectId, TrackNamespace},
+};
 use tokio_util::bytes::Bytes;
 use wire_codec::{ByteReader, WireDecode, WireEncode, nalu::split_length_prefixed_nalus};
 
@@ -211,7 +215,10 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
             else {
                 panic!()
             };
-            let declaration = Bytes::from(snapshot.tracks[0].decoded_init_data().unwrap().unwrap());
+            assert!(matches!(
+                snapshot.init_source(&snapshot.tracks[0]).unwrap(),
+                Some(MsfInitSource::ObjectProperty(LocProperty::ID_VIDEO_CONFIG))
+            ));
             let events = sender.push_frame(&decoded).unwrap();
             let Some(MoqEgressEvent::Object(obj)) = events.last() else {
                 panic!()
@@ -227,7 +234,6 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
                     }
                 })
                 .unwrap();
-            assert_eq!(&declaration, inline);
             let index = if codec == VideoCodecCommon::AVC {
                 4
             } else {
@@ -235,8 +241,9 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
             };
             let mut target = original.to_vec();
             target[index] |= 3;
-            assert_eq!(declaration.as_ref(), target);
-            for record in [&declaration, inline] {
+            assert_eq!(inline.as_ref(), target);
+            {
+                let record = inline;
                 let declared = match codec {
                     VideoCodecCommon::AVC => {
                         AvcDecoderConfigurationRecord::decode_exact(record.clone())
@@ -257,16 +264,19 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
             }
             assert_eq!(source.nalu_length_size(), Some(width));
             let mut receiver = MoqIngestEngine::default();
-            receiver.on_catalog_object(&catalog).unwrap();
-            // A damaged inline declaration must fail without replacing the
-            // catalog's framing. Retry the same object using only the catalog.
+            let name = |name: &str| FullTrackName::new(TrackNamespace(vec![]), name);
+            receiver
+                .on_media_object(&name("catalog"), GroupId(0), ObjectId(0), &[], catalog)
+                .unwrap();
+            // A damaged declaration must fail atomically. Retry with the
+            // original configuration carried by this group's first object.
             target[index] = (target[index] & !3) | 1;
             let mut properties = obj.properties.clone();
             properties.retain(|p| !matches!(p, LocProperty::VideoConfig(_)));
             properties.push(LocProperty::VideoConfig(Bytes::from(target)));
             let err = receiver
                 .on_media_object(
-                    obj.track.track_name(),
+                    &name(obj.track.track_name()),
                     obj.group_id,
                     obj.object_id,
                     &properties,
@@ -284,9 +294,10 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
                 ))
             ));
             properties.pop();
+            properties.push(LocProperty::VideoConfig(inline.clone()));
             let items = receiver
                 .on_media_object(
-                    obj.track.track_name(),
+                    &name(obj.track.track_name()),
                     obj.group_id,
                     obj.object_id,
                     &properties,

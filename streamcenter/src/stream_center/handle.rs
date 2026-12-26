@@ -9,8 +9,8 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
     events::{
-        LayerSelectionResult, Publication, PublishRequest, StreamDescription, SubscribeRequest,
-        Subscription,
+        LayerSelectionResult, Publication, PublicationObservation, PublishRequest,
+        StreamDescription, SubscribeRequest, Subscription,
     },
 };
 
@@ -41,6 +41,10 @@ pub enum StreamCenterEvent {
     Subscribe {
         request: SubscribeRequest,
         result_sender: Reply<Subscription>,
+    },
+    ObservePublication {
+        stream_id: StreamIdentifier,
+        result_sender: Reply<Option<PublicationObservation>>,
     },
     Describe {
         stream_id: StreamIdentifier,
@@ -81,6 +85,9 @@ impl StreamCenterEvent {
                 let _ = result_sender.send(Err(error));
             }
             Self::Subscribe { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
+            Self::ObservePublication { result_sender, .. } => {
                 let _ = result_sender.send(Err(error));
             }
             Self::Describe { result_sender, .. } => {
@@ -152,6 +159,7 @@ impl StreamCenterEvent {
                     && valid_text(&request.endpoint.session_id)
                     && !matches!(&request.protocol,crate::stream_source::PlayProtocol::Custom(name) if name.len()>256)
             }
+            Self::ObservePublication { stream_id, .. } => valid_id(stream_id),
             Self::Describe {
                 stream_id,
                 preferred_layer,
@@ -380,6 +388,26 @@ impl StreamCenterHandle {
                 changed = interest.wake.changed() => changed.map_err(|_| StreamCenterError::Closed),
             }
         })
+    }
+
+    /// Observe the active generation at the registry's FIFO position without
+    /// subscribing, retaining media or opening a source. A missing or closing
+    /// publication returns None. To wait for a successor without losing a
+    /// racing publication, arm [Self::publication_arrival] before this lookup.
+    pub async fn observe_publication(
+        &self,
+        stream_id: &StreamIdentifier,
+    ) -> StreamCenterResult<Option<PublicationObservation>> {
+        if !Self::accepts_identifier(stream_id) {
+            return Err(StreamCenterError::RequestTooLarge);
+        }
+        request(&self.0, |result_sender| {
+            StreamCenterEvent::ObservePublication {
+                stream_id: stream_id.clone(),
+                result_sender,
+            }
+        })?
+        .await
     }
 
     pub async fn describe(

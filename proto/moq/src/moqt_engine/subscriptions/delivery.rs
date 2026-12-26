@@ -1,0 +1,244 @@
+//! PUBLISH_DONE crosses independent QUIC streams. Count opens, not objects
+//! or enqueued writes. Inbound state survives the response stream's FIN.
+use std::collections::HashMap;
+
+use moq_formats::{
+    primitives::{RequestId, TrackAlias},
+    transport::{
+        error_codes::PublishDoneCode,
+        messages::{PublishDoneMessage, RequestStreamMessage},
+    },
+};
+use moq_quinn_proto::StreamId;
+
+use super::{MoqtSessionEngine, Phase, Role};
+use crate::moqt_engine::{
+    MoqtSessionEvent, MoqtTransportAction, OutboundSubgroupKey, OutboundUniContext,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum StreamKey {
+    Subgroup(OutboundSubgroupKey),
+    Fill(RequestId),
+}
+
+impl StreamKey {
+    fn from_context(context: &OutboundUniContext) -> Option<Self> {
+        match *context {
+            OutboundUniContext::Control => None,
+            OutboundUniContext::Subgroup { key, .. } => Some(Self::Subgroup(key)),
+            OutboundUniContext::Fetch { request_id, .. } => Some(Self::Fill(request_id)),
+        }
+    }
+}
+
+/// A pending QUIC open can be withdrawn without ever contributing to Stream Count.
+#[derive(Debug, Default)]
+pub(in crate::moqt_engine) struct OutboundDelivery {
+    opening: HashMap<StreamKey, RequestId>,
+    active: HashMap<StreamId, RequestId>,
+}
+
+impl MoqtSessionEngine {
+    fn stream_owner(&self, key: StreamKey) -> Option<RequestId> {
+        match key {
+            StreamKey::Fill(id) => self.outbound_fetches.get(&id)?.subscription,
+            StreamKey::Subgroup(key) => self.egress_owner(key.track_alias),
+        }
+    }
+
+    pub(in crate::moqt_engine) fn account_stream_opens(&mut self) {
+        for action in &self.pending_actions {
+            if let MoqtTransportAction::OpenUniDataStream { context, .. } = action
+                && let Some(key) = StreamKey::from_context(context)
+                && let Some(id) = self.stream_owner(key)
+            {
+                self.delivery.opening.insert(key, id);
+            }
+        }
+    }
+
+    pub(crate) fn abandon_pending_stream(&mut self, context: &OutboundUniContext) {
+        if let Some(key) = StreamKey::from_context(context)
+            && let Some(id) = self.delivery.opening.remove(&key)
+        {
+            self.send_done_if_drained(id);
+        }
+    }
+
+    pub(crate) fn note_outbound_stream(&mut self, context: &OutboundUniContext, sid: StreamId) {
+        if let Some(key) = StreamKey::from_context(context)
+            && let Some(id) = self.delivery.opening.remove(&key)
+            && let Some(sub) = self.subscriptions.get_mut(&id)
+        {
+            self.delivery.active.insert(sid, id);
+            sub.seen = sub.seen.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn end_outbound_stream(&mut self, sid: StreamId) {
+        if let Some(id) = self.delivery.active.remove(&sid) {
+            self.send_done_if_drained(id);
+        }
+    }
+
+    /// Close this publisher's subgroups before sending the required terminal
+    /// message. Other tracks, even in the same group, keep their own lifetime.
+    pub fn finish_subscription(&mut self, id: RequestId, code: PublishDoneCode) {
+        let Some(sub) = self.subscriptions.get_mut(&id) else {
+            return;
+        };
+        let Phase::Active(alias) = sub.phase else {
+            return;
+        };
+        if sub.role != Role::Publisher {
+            return;
+        }
+        sub.phase = Phase::Finishing(alias, code);
+        let groups: Vec<_> = self
+            .outbound_subgroups
+            .keys()
+            .filter(|key| key.track_alias == alias)
+            .map(|key| key.group_id)
+            .collect();
+        for group in groups {
+            self.finish_subgroup(alias, group);
+        }
+        self.send_done_if_drained(id);
+    }
+
+    fn send_done_if_drained(&mut self, id: RequestId) {
+        let Some(sub) = self.subscriptions.get(&id) else {
+            return;
+        };
+        let Phase::Finishing(_, status_code) = sub.phase else {
+            return;
+        };
+        if self
+            .delivery
+            .opening
+            .values()
+            .chain(self.delivery.active.values())
+            .any(|&owner| owner == id)
+            || self.pending_actions.iter().any(|action| match action {
+                MoqtTransportAction::OpenUniDataStream { context, .. } => {
+                    StreamKey::from_context(context).and_then(|key| self.stream_owner(key))
+                        == Some(id)
+                }
+                _ => false,
+            })
+        {
+            return;
+        }
+        let Some(sid) = self.request_stream(id) else {
+            return;
+        };
+        let done = RequestStreamMessage::PublishDone(PublishDoneMessage {
+            status_code,
+            stream_count: sub.seen,
+            reason_phrase: String::new(),
+        });
+        if self.write_response(sid, done, true) {
+            self.subscriptions.remove(&id);
+            self.finish_local_publish(id);
+            self.finish_peer_request(id);
+        }
+    }
+
+    fn recipient(&self, alias: TrackAlias) -> Option<RequestId> {
+        self.inbound_alias_to_track.get(&alias)?.request_id
+    }
+
+    pub(in crate::moqt_engine) fn note_inbound_stream(&mut self, alias: TrackAlias, sid: StreamId) {
+        if let Some(id) = self.recipient(alias) {
+            self.note_inbound_fill(id, sid);
+        }
+    }
+
+    pub(in crate::moqt_engine) fn end_inbound_stream(&mut self, alias: TrackAlias, sid: StreamId) {
+        if let Some(id) = self.recipient(alias) {
+            self.end_inbound_fill(id, sid);
+        }
+    }
+
+    pub(in crate::moqt_engine) fn note_inbound_fill(&mut self, id: RequestId, sid: StreamId) {
+        if let Some(sub) = self.subscriptions.get_mut(&id)
+            && sub.open.insert(sid)
+        {
+            sub.seen = sub.seen.saturating_add(1);
+        }
+    }
+
+    pub(in crate::moqt_engine) fn end_inbound_fill(&mut self, id: RequestId, sid: StreamId) {
+        if let Some(sub) = self.subscriptions.get_mut(&id)
+            && sub.open.remove(&sid)
+        {
+            self.complete_inbound(id);
+        }
+    }
+
+    pub(in crate::moqt_engine) fn receive_publish_done(
+        &mut self,
+        id: RequestId,
+        done: PublishDoneMessage,
+    ) {
+        let Some(sub) = self.subscriptions.get_mut(&id) else {
+            return;
+        };
+        let (Phase::Active(alias) | Phase::AwaitingDone(alias)) = sub.phase else {
+            return;
+        };
+        let deadline = self
+            .now
+            .checked_add(sub.drain_timeout)
+            .or_else(|| self.now.checked_add(self.cfg.setup_timeout))
+            .unwrap_or(self.now);
+        sub.phase = Phase::Draining(
+            alias,
+            done.status_code.effective(),
+            done.stream_count,
+            deadline,
+        );
+        // PUBLISH_DONE is the last publisher message. Updates sent
+        // concurrently may never have reached the publisher before it
+        // discarded the subscription. Their missing OKs are not a failed
+        // request FIN (§§6.4.2.2, 9.9). Keep the counted data streams alive.
+        self.discard_unanswered_updates(id);
+        self.complete_inbound(id);
+    }
+
+    fn complete_inbound(&mut self, id: RequestId) {
+        let Some(sub) = self.subscriptions.get(&id) else {
+            return;
+        };
+        let Phase::Draining(alias, status_code, stream_count, deadline) = sub.phase else {
+            return;
+        };
+        if !sub.open.is_empty() || (sub.seen < stream_count && self.now < deadline) {
+            return;
+        }
+        self.subscriptions.remove(&id);
+        self.retire_inbound_alias(id, alias);
+        self.retire_request(id);
+        self.pending_events.push(MoqtSessionEvent::PublishDone {
+            request_id: id,
+            status_code,
+            stream_count,
+        });
+    }
+
+    pub(in crate::moqt_engine) fn expire_subscriptions(&mut self) {
+        let expired: Vec<_> = self
+            .subscriptions
+            .iter()
+            .filter_map(|(&id, sub)| {
+                sub.deadline()
+                    .filter(|&deadline| self.now >= deadline)
+                    .map(|_| id)
+            })
+            .collect();
+        for id in expired {
+            self.complete_inbound(id);
+        }
+    }
+}

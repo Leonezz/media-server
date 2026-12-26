@@ -44,10 +44,7 @@ pub(super) fn audio(codec: AudioCodecCommon) -> MediaFrame {
 }
 
 fn dispatch(session: &mut Session, frame: MediaFrame) -> Vec<Action> {
-    session
-        .bindings
-        .dispatch_batch(&mut session.engine, frame)
-        .unwrap();
+    session.inject(frame);
     session.engine.poll().actions
 }
 
@@ -56,7 +53,9 @@ fn rejected_ids(actions: &[Action]) -> Vec<RequestId> {
         .iter()
         .filter_map(|action| {
             let Action::WriteStream {
-                bytes, fin: true, ..
+                bytes,
+                fin: true,
+                stream_id,
             } = action
             else {
                 return None;
@@ -64,11 +63,11 @@ fn rejected_ids(actions: &[Action]) -> Vec<RequestId> {
             if bytes.is_empty() {
                 return None;
             }
-            let Message::RequestError(error) = Message::decode_exact(bytes.clone()).unwrap() else {
-                panic!("expected REQUEST_ERROR")
+            let Message::PublishDone(done) = Message::decode_exact(bytes.clone()).unwrap() else {
+                panic!("expected PUBLISH_DONE")
             };
-            assert_eq!(error.error_code, RequestErrorCode::NotSupported);
-            Some(error.request_id)
+            assert_eq!(done.status_code, PublishDoneCode::MalformedTrack);
+            Some(RequestId(stream_id.index() * 2))
         })
         .collect()
 }
@@ -172,7 +171,17 @@ async fn switching_to_ac3_retires_only_audio_and_updates_the_video_catalog() {
     session.engine.register_opened_uni_stream(context, stream);
     let ac3 = AudioConfig::Ac3(Ac3Config::try_new(0, 8, 0, 7, true, 10).unwrap());
     let actions = dispatch(&mut session, MediaFrame::audio_config(0, ac3).unwrap());
-    assert_eq!(rejected_ids(&actions), [RequestId(4)]);
+    // The driver must finish the audio data stream before PUBLISH_DONE
+    // can include it in Stream Count. The other tracks remain active.
+    assert!(rejected_ids(&actions).is_empty());
+    assert!(
+        !session
+            .bindings
+            .egress()
+            .unwrap()
+            .is_subscribed(RequestId(4))
+    );
+    assert!(session.engine.peer_request_active(RequestId(4)));
     assert!(actions.iter().any(|action| matches!(action,
         Action::WriteStream { stream_id, fin: true, bytes } if *stream_id == stream && bytes.is_empty()
     )));
@@ -182,27 +191,24 @@ async fn switching_to_ac3_retires_only_audio_and_updates_the_video_catalog() {
     assert!(dispatch(&mut session, audio(AudioCodecCommon::AAC)).is_empty());
     expect_unsupported(&mut session, subscribe(8, "a", "audio")).await;
     expect_unsupported(&mut session, fetch_track(10, "a", "audio")).await;
-    let (reply, actions) = session.request(fetch_track(12, "a", "catalog")).await;
-    assert!(matches!(reply, Message::FetchOk(_)));
-    let bytes = actions
-        .into_iter()
-        .find_map(|action| match action {
-            Action::OpenUniDataStream {
-                context: OutboundUniContext::Fetch { .. },
-                initial_bytes,
-                ..
-            } => Some(initial_bytes),
-            _ => None,
-        })
+    let Message::Fetch(mut request) = fetch_track(12, "a", "catalog") else {
+        unreachable!()
+    };
+    let start = session
+        .bindings
+        .egress()
+        .unwrap()
+        .timeline
+        .largest(MoqStandardTrackKind::Catalog)
         .unwrap();
-    let mut reader = ByteReader::new(bytes);
-    assert!(matches!(
-        UniStreamHeader::decode(&mut reader).unwrap(),
-        UniStreamHeader::Fetch(_)
+    request.parameters.push(MessageParameter::LocationFilter(
+        LocationFilter::AbsoluteStart { start },
     ));
-    let record = FetchObjectRecord::decode(&mut reader).unwrap();
+    let (reply, actions) = session.request(Message::Fetch(request)).await;
+    assert!(matches!(reply, Message::RequestOk(_)), "{reply:?}");
+    let objects = fetched(&actions, RequestId(12));
     let MsfCatalogDocument::Snapshot(catalog) =
-        MsfCatalogDocument::from_json_slice(&record.payload).unwrap()
+        MsfCatalogDocument::from_json_slice(&objects[0].1).unwrap()
     else {
         panic!("expected a complete catalog");
     };
@@ -248,7 +254,7 @@ async fn malformed_catalog_can_retry_but_unsupported_publish_is_terminal() {
         assert!(!session.engine.is_closed());
         let catalog = |codec| {
             Bytes::from(format!(
-                r#"{{"version":1,"tracks":[{{"name":"audio","role":"audio","isLive":true,"packaging":"loc","codec":"{codec}"}}]}}"#
+                r#"{{"version":"draft-02","tracks":[{{"name":"audio","isLive":true,"packaging":"loc","role":"audio","codec":"{codec}","bitrate":96000,"samplerate":48000,"channelConfig":"2"}}]}}"#
             ))
         };
         push(ingest, &mut session.engine, 1, catalog("opus"));

@@ -68,9 +68,9 @@ use moq_client::{
     engine::MoqPublishMode,
     errors::{MoqClientError, TimeoutStage},
 };
-use moq_formats::{
-    primitives::{GroupId, Location, ObjectId},
-    transport::{error_codes::RequestErrorCode, params::AuthToken},
+use moq_formats::transport::{
+    error_codes::RequestErrorCode,
+    params::{AuthToken, GroupOrder, LocationFilter},
 };
 use moq_proto::connection_driver::ConnectionClose;
 use moq_server::{config::MoqServerConfig, server::MoqServer};
@@ -545,12 +545,13 @@ async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
             TapEvent::Handshake(TapHandshakeEvent::QuicEstablished { underlay, .. })
                 if *underlay == expected_sub_underlay
         )));
-        assert!(
-            sub_events.iter().any(|(_, e)| matches!(
-                e,
-                TapEvent::Signaling(TapSignalingEvent::MsfCatalog { .. })
-            ))
-        );
+        assert!(sub_events.iter().any(|(_, e)| matches!(
+            e,
+            TapEvent::Signaling(TapSignalingEvent::MsfCatalog {
+                direction: TapDir::Rx,
+                ..
+            })
+        )));
         assert!(sub_events.iter().any(|(_, e)| matches!(
             e,
             TapEvent::TransportUnit {
@@ -598,8 +599,8 @@ async fn queued_oversized_audio_datagram_fails_push_on_both_transports() {
             .expect("publication did not terminate")
             .unwrap_err();
         assert_eq!(
-            yams_diagnostics::find_source::<quinn_proto::SendDatagramError>(&error),
-            Some(&quinn_proto::SendDatagramError::TooLarge)
+            yams_diagnostics::find_source::<moq_quinn_proto::SendDatagramError>(&error),
+            Some(&moq_quinn_proto::SendDatagramError::TooLarge)
         );
         let report = yams_diagnostics::DiagnosticReport::capture(&error);
         assert_eq!(report.code(), "quic.datagram_too_large");
@@ -761,6 +762,12 @@ impl Authenticator for StaticMoqAuth {
 
 #[tokio::test]
 async fn test_moq_standalone_fetch_and_binary_token_auth() {
+    use moq_client::errors::ObjectFailure;
+    use moq_formats::{
+        primitives::Location,
+        transport::data_streams::{FetchObjectRecord, FetchRangeKind},
+    };
+
     let auth_mw = AdmissionService::new(
         Arc::new(StaticMoqAuth {
             expected_token: b"\xffmoq-secret-2026",
@@ -801,7 +808,7 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
             unauth_pub_err,
             MoqClientError::RequestRejected {
                 code: RequestErrorCode::Unauthorized,
-                ..
+                retry_after: None,
             }
         ),
         "expected Unauthorized on unauthenticated publish, got {unauth_pub_err:?}"
@@ -831,36 +838,39 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
         .await
         .unwrap();
     pub_tx.send(acfg_frame).await.unwrap();
-    env.wait_stream_ready("live", "auth_fetch_stream").await;
-
-    // Config can arrive before the mix queue releases any coded video. The source
-    // caches frames before forwarding them, so this is a barrier for GOP replay.
-    let mut probe = env
-        .center
-        .subscribe(SubscribeRequest::current(
-            PlayProtocol::MoQ,
-            StreamIdentifier::new("live".into(), "auth_fetch_stream".into()).unwrap(),
-            PlaybackOptions::default(),
-        ))
-        .await
-        .unwrap();
+    // The catalog references the LOC initialization on the first object.
+    // Send it before waiting for a decoded configuration in StreamCenter.
     pub_tx.send(make_vf(0)).await.unwrap();
     pub_tx.send(make_af(0, 1)).await.unwrap();
+    env.wait_stream_ready("live", "auth_fetch_stream").await;
+
+    // Keep the same MoQ timeline alive across independent FETCH sessions.
+    // The server can allocate a fresh range of group IDs once its last
+    // reader leaves, even when StreamCenter is still serving this source.
+    let viewer = MoqClient::new(MoqClientConfig {
+        want_audio: false,
+        ..auth_cfg.clone()
+    });
+    let (frames, mut rx) = mpsc::channel(16);
+    let (stop, commands) = mpsc::channel(1);
+    let live = viewer.pull(&wt_url, frames, Some(commands));
+    tokio::pin!(live);
     pub_tx.send(make_vf(40)).await.unwrap();
     pub_tx.send(make_af(20, 2)).await.unwrap();
     pub_tx.send(make_vf(80)).await.unwrap();
     pub_tx.send(make_af(40, 3)).await.unwrap();
     timeout(Duration::from_secs(4), async {
-        while let Some(frame) = probe.recv().await.unwrap() {
-            if frame.is_video_key_frame() {
-                return;
+        loop {
+            tokio::select! {
+                result = &mut live => panic!("authenticated subscription ended early: {result:?}"),
+                frame = rx.recv() => if frame.expect("subscription closed").is_video_key_frame() {
+                    break;
+                },
             }
         }
-        panic!("publication ended before the first keyframe");
     })
     .await
-    .expect("StreamCenter did not cache a video GOP");
-    probe.close().await.unwrap();
+    .expect("the subscribed timeline did not deliver a video GOP");
 
     // 3. Unauthenticated standalone FETCH over WebTransport must be rejected with `Unauthorized`
     let unauth_fetch_client = MoqClient::new(
@@ -871,14 +881,8 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
         unauth_fetch_client.fetch(
             &wt_url,
             "video",
-            Location {
-                group: GroupId(0),
-                object: ObjectId(0),
-            },
-            Location {
-                group: GroupId(2),
-                object: ObjectId(10),
-            },
+            LocationFilter::None,
+            GroupOrder::Ascending,
         ),
     )
     .await
@@ -889,35 +893,88 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
             unauth_fetch_err,
             MoqClientError::RequestRejected {
                 code: RequestErrorCode::Unauthorized,
-                ..
+                retry_after: None,
             }
         ),
         "expected Unauthorized on unauthenticated FETCH, got {unauth_fetch_err:?}"
     );
 
-    // 4. Authenticated standalone FETCH over WebTransport retrieves cached video GOP objects + depackaged frames
+    // 4. A read from zero starts before the current publication's reserved
+    // group IDs. Keep all raw records, but never decode past the first gap.
     let fetch_tap = MemoryTap::new();
     let auth_fetch_client = MoqClient::new(auth_cfg).with_tap(fetch_tap.clone());
-    let batch = timeout(
+    let all = timeout(
         Duration::from_secs(4),
         auth_fetch_client.fetch(
             &wt_url,
             "video",
-            Location {
-                group: GroupId(0),
-                object: ObjectId(0),
-            },
-            Location {
-                group: GroupId(2),
-                object: ObjectId(10),
-            },
+            LocationFilter::None,
+            GroupOrder::Ascending,
         ),
     )
     .await
     .unwrap()
     .unwrap();
+    assert!(
+        matches!(
+            all.decode_result.as_ref().map_err(Arc::as_ref),
+            Err(ObjectFailure::IncompleteRange {
+                kind: FetchRangeKind::Gone,
+                ..
+            })
+        ),
+        "{:?}",
+        all.decode_result
+    );
+    assert!(matches!(
+        all.objects.first().map(|item| &item.record),
+        Some(FetchObjectRecord::EndOfRange {
+            kind: FetchRangeKind::Gone,
+            ..
+        })
+    ));
+    assert!(
+        !all.frame_prefix
+            .iter()
+            .any(|item| item.frame.is_video_key_frame())
+    );
+    let retained = all
+        .objects
+        .iter()
+        .rev()
+        .find_map(|item| match &item.record {
+            FetchObjectRecord::Object {
+                group_id,
+                object_id,
+                ..
+            } => Some(Location {
+                group: *group_id,
+                object: *object_id,
+            }),
+            _ => None,
+        })
+        .expect("the retained GOP must follow the Gone prefix");
 
-    assert!(batch.decode_result.is_ok());
+    // 5. Request precisely the retained AVC keyframe in this generation.
+    let batch = timeout(
+        Duration::from_secs(4),
+        auth_fetch_client.fetch(
+            &wt_url,
+            "video",
+            LocationFilter::AbsoluteRange {
+                start: retained,
+                end: retained,
+            },
+            GroupOrder::Ascending,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(batch.decode_result.is_ok(), "{:?}", batch.decode_result);
+    assert!(matches!(batch.objects.first().map(|item| &item.record),
+        Some(FetchObjectRecord::Object { group_id, object_id, .. })
+        if *group_id == retained.group && *object_id == retained.object));
     assert!(batch.bytes_received > 0);
     assert!(batch.bytes_sent > 0);
     assert!(
@@ -929,7 +986,7 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
             .frame_prefix
             .iter()
             .any(|f| matches!(f.frame, MediaFrame::VideoConfig { .. })),
-        "expected standalone FETCH batch to include VideoConfig from MSF catalog"
+        "expected the MSF initialization reference to resolve on the fetched AVC keyframe"
     );
     assert!(
         batch
@@ -939,6 +996,11 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
         "expected standalone FETCH batch to include depackaged H.264 Video frames"
     );
 
+    stop.send(ClientControl::Stop).await.unwrap();
+    timeout(Duration::from_secs(3), live)
+        .await
+        .unwrap()
+        .unwrap();
     let _ = pub_ctrl_tx.send(ClientControl::Stop).await;
     drop(pub_tx);
     timeout(Duration::from_secs(3), push_task)
@@ -1086,7 +1148,8 @@ async fn pull_until_upstream_eof(
     env.wait_stream_ready("live", stream).await;
 
     let (sink, mut ready, mut close_rx) = EofSink::probe(close_error);
-    let subscriber = MoqClient::new(config);
+    let tap = MemoryTap::new();
+    let subscriber = MoqClient::new(config).with_tap(tap.clone());
     let pull = subscriber.pull_into_sink(&pull_url, sink, None);
     tokio::pin!(pull);
     let mut tick = interval(Duration::from_millis(33));
@@ -1119,6 +1182,23 @@ async fn pull_until_upstream_eof(
     close_rx
         .try_recv()
         .expect("an owned sink must be closed on EOF");
+    let controls: Vec<_> = tap
+        .snapshot()
+        .into_iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                direction,
+                stream_id,
+                msg_kind,
+                ..
+            }) => Some((direction, stream_id, msg_kind)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !matches!(pulled, Err(MoqClientError::RequestRejected { .. })),
+        "unexpected rejection at EOF for {stream}: {pulled:?}, control sequence {controls:?}"
+    );
     let pull_report = pulled?;
     assert!(pull_report.frames_delivered > 0);
     assert!(pull_report.bytes_received > 0);
@@ -1326,7 +1406,9 @@ async fn empty_input_push_reports_zero_frames_and_nonzero_quic_bytes_on_both_und
         let pub_cfg = config.clone();
         let pub_task =
             tokio::spawn(async move { MoqClient::new(pub_cfg).push(&push_url, rx, None).await });
-        let (vcfg, _) = build_video_generator(VideoCodecCommon::AVC);
+        // Default VP8 needs no object-scoped initialization. With zero
+        // samples, the catalog must independently describe the decoder.
+        let (vcfg, _) = build_video_generator(VideoCodecCommon::VP8);
         tx.send(MediaFrame::VideoConfig {
             timestamp_nano: 0,
             config: Box::new(vcfg),

@@ -120,6 +120,150 @@ async fn public_playback_is_exact_and_never_falls_back_on_invalid_credentials() 
             .is_err()
     );
 }
+
+fn moq_play_target(operation: MoqOperation) -> RequestMeta {
+    let mut meta = RequestMeta::new(AuthProtocol::Moq, None, None);
+    meta.moq = Some(MoqTarget {
+        namespace: vec!["yams".into(), "live".into(), "allowed".into()],
+        operation,
+    });
+    meta
+}
+
+#[tokio::test]
+async fn public_moq_playback_checks_history_separately_from_live_delivery() {
+    let play = PlayIntent {
+        stream: StreamIdentifier::new("live".into(), "allowed".into()).unwrap(),
+        options: Default::default(),
+    };
+    let access = AdmissionService::public_playback(vec![play.clone()]).unwrap();
+    let track = "video".to_owned();
+    let live = moq_play_target(MoqOperation::Subscribe {
+        track: track.clone(),
+        filter: MoqLocationFilter::NextObject,
+    });
+    let current = authorize(&access, live, play.clone(), &AuthCredential::None)
+        .await
+        .unwrap();
+    let fill = |filter| {
+        moq_play_target(MoqOperation::Fill {
+            track: track.clone(),
+            filter,
+        })
+    };
+    let first = fill(MoqLocationFilter::RelativeStart { groups: 1 });
+    let granted = access
+        .reauthorize_moq_play(&first, &play, current.grant())
+        .unwrap();
+    assert_eq!(granted.subject, current.grant().subject);
+    for filter in [
+        MoqLocationFilter::RelativeStart { groups: 2 },
+        MoqLocationFilter::None,
+        MoqLocationFilter::AbsoluteStart { start: (0, 0) },
+        MoqLocationFilter::AbsoluteRange {
+            start: (3, 0),
+            end: (3, 1),
+        },
+    ] {
+        assert!(matches!(
+            access.reauthorize_moq_play(&fill(filter), &play, current.grant()),
+            Err(AuthError::Forbidden { .. })
+        ));
+    }
+    let fetch = moq_play_target(MoqOperation::Fetch {
+        track,
+        filter: MoqLocationFilter::None,
+    });
+    assert!(matches!(
+        authorize(&access, fetch.clone(), play.clone(), &AuthCredential::None).await,
+        Err(AuthError::Forbidden { .. })
+    ));
+    assert!(
+        access
+            .reauthorize_moq_play(&fetch, &play, current.grant())
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn moq_discovery_requires_an_explicit_decision_for_the_exact_stream() {
+    let play = PlayIntent {
+        stream: StreamIdentifier::new("live".into(), "allowed".into()).unwrap(),
+        options: Default::default(),
+    };
+    let public = AdmissionService::public_playback(vec![play.clone()]).unwrap();
+    let service = AdmissionService::new(Arc::new(Policy), Arc::new(Policy));
+    for operation in [
+        MoqOperation::SubscribeNamespace,
+        MoqOperation::SubscribeTracks,
+    ] {
+        let target = moq_play_target(operation);
+        assert!(
+            authorize(&public, target.clone(), play.clone(), &AuthCredential::None)
+                .await
+                .is_err()
+        );
+        let authorized = authorize(
+            &service,
+            target.clone(),
+            play.clone(),
+            &AuthCredential::Bearer("NEVER_LOG".into()),
+        )
+        .await
+        .unwrap();
+        let granted = service
+            .reauthorize_moq_play(&target, &play, authorized.grant())
+            .unwrap();
+        assert_eq!(granted.subject, authorized.grant().subject);
+        assert_eq!(granted.attributes, authorized.grant().attributes);
+        let mut wider = target;
+        wider.moq.as_mut().unwrap().namespace.pop();
+        assert!(
+            service
+                .reauthorize_moq_play(&wider, &play, &granted)
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn moq_update_keeps_subject_and_deadline_and_rechecks_target() {
+    let auth = AdmissionService::new(Arc::new(Policy), Arc::new(Policy));
+    let play = PlayIntent {
+        stream: StreamIdentifier::new("live".into(), "allowed".into()).unwrap(),
+        options: Default::default(),
+    };
+    let meta = moq_play_target(MoqOperation::Subscribe {
+        track: "audio".into(),
+        filter: MoqLocationFilter::NextObject,
+    });
+    let initial = authorize(
+        &auth,
+        meta.clone(),
+        play.clone(),
+        &AuthCredential::Bearer("NEVER_LOG".into()),
+    )
+    .await
+    .unwrap();
+    let mut parent = initial.grant().clone();
+    let lifetime = std::time::Duration::from_secs(2);
+    parent.expires_at = Some(Instant::now() + lifetime);
+    let update = auth.reauthorize_moq_play(&meta, &play, &parent).unwrap();
+    assert_eq!(update.subject, parent.subject);
+    assert_eq!(update.expires_at, parent.expires_at);
+    assert_eq!(update.attributes, parent.attributes);
+    let mut wrong = meta.clone();
+    wrong.moq.as_mut().unwrap().namespace[2] = "other".into();
+    assert!(auth.reauthorize_moq_play(&wrong, &play, &parent).is_err());
+    wrong = meta.clone();
+    wrong.protocol = AuthProtocol::Whep;
+    assert!(auth.reauthorize_moq_play(&wrong, &play, &parent).is_err());
+    tokio::time::advance(lifetime).await;
+    assert!(matches!(
+        auth.reauthorize_moq_play(&meta, &play, &update),
+        Err(AuthError::Unauthorized { .. })
+    ));
+}
 #[test]
 fn explicit_denial_wins_and_empty_rule_sets_fail() {
     let meta = RequestMeta::new(AuthProtocol::Management, None, None);

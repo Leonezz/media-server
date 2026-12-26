@@ -1,6 +1,6 @@
 //! Pure deterministic Sans-I/O Media over QUIC client engine (`MoqClientEngine<T>`).
 //!
-//! Couples `quinn_proto::Endpoint` + [`QuicMoqConnectionDriver`] + [`MoqIngestEngine`] +
+//! Couples `moq_quinn_proto::Endpoint` + [`QuicMoqConnectionDriver`] + [`MoqIngestEngine`] +
 //! [`moq_adapter::egress::MoqEgressEngine`] + monomorphized [`WireTap`] without touching sockets, async runtimes, or wall clocks.
 
 mod catalog;
@@ -22,33 +22,34 @@ use client_utils::{
     },
 };
 use media_core::MediaFrame;
-use moq_adapter::ingest::MoqIngestEngine;
+use moq_adapter::{errors::MoqAdapterError, ingest::MoqIngestEngine};
 use moq_formats::{
-    loc::LocProperty,
+    errors::MoqFormatError,
+    loc::{LocProperty, decode_track_properties},
     primitives::{
-        FullTrackName, GroupId, Location, MoqtVersion, ObjectId, PublisherPriority, RequestId,
-        SubgroupId, TrackAlias, TrackNamespace,
+        FullTrackName, GroupId, Location, MoqtVersion, RequestId, SubgroupId, TrackAlias,
+        TrackNamespace,
     },
     transport::{
-        data_streams::ObjectStatus,
-        error_codes::{RequestErrorCode, StreamResetErrorCode},
-        params::{AuthToken, GroupOrder, MessageParameter, SubscriptionFilter},
+        data_streams::{FetchObjectRecord, ObjectStatus},
+        error_codes::{PublishDoneCode, RequestErrorCode, StreamResetErrorCode},
+        kvp::RawKeyValuePair,
+        params::{AuthToken, GroupOrder, LocationFilter, MessageParameter, TrackPropertySummary},
     },
 };
 use moq_proto::{
     connection_driver::{ConnectionClose, QuicMoqConnectionDriver},
     errors::MoqProtoError,
-    moqt_engine::{MoqtEngineConfig, MoqtSessionEvent},
+    moqt_engine::{DiscoveryEvent, MoqtEngineConfig, MoqtSessionEvent},
     underlay_engine::MoqUnderlayKind,
 };
-use quinn_proto::{
+use moq_quinn_proto::{
     ClientConfig as QuinnClientConfig, ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig,
     Transmit,
 };
 use smallvec::smallvec;
 use tokio_util::bytes::{Bytes, BytesMut};
-use wire_codec::ByteWriter;
-use yams_diagnostics::{ResultExt, frame, reason};
+use yams_diagnostics::{FailureCount, ResultExt, frame, log_failure, reason};
 
 use self::{catalog::CatalogSelection, egress::Publisher, fetch::Fetches};
 use crate::errors::{MoqClientError, MoqClientResult};
@@ -57,7 +58,7 @@ pub(crate) use egress::PublishDrain;
 
 const MAX_PENDING_ACCEPT_EVENTS: usize = 1024;
 const MAX_PENDING_ACCEPT_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_PENDING_FETCHES: usize = 32;
+pub(crate) const MAX_PENDING_FILLS: usize = 32;
 
 /// Client MOQT publishing announcement strategy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -75,13 +76,13 @@ pub enum MoqSessionMode {
     PullSubscribe {
         want_video: bool,
         want_audio: bool,
-        filter: SubscriptionFilter,
-        group_order: GroupOrder,
+        filter: LocationFilter,
+        fill: Option<LocationFilter>,
+        group_order: Option<GroupOrder>,
     },
     PullFetch {
         track_name: String,
-        start: Location,
-        end: Location,
+        filter: LocationFilter,
         group_order: GroupOrder,
     },
     Push {
@@ -90,17 +91,51 @@ pub enum MoqSessionMode {
     },
 }
 
-/// Raw object record retrieved via MOQT `FETCH`.
+impl MoqSessionMode {
+    /// The async dialer and Sans-I/O entry point enforce the same constraints.
+    pub(crate) fn validate(
+        &self,
+        namespace: &TrackNamespace,
+        auth: Option<&AuthToken>,
+    ) -> MoqClientResult<()> {
+        if auth.is_some_and(|token| !matches!(token, AuthToken::UseValue { token_value, .. } if !token_value.is_empty())) {
+            return Err(MoqClientError::InvalidCredential);
+        }
+        let validate_range = |filter| {
+            if matches!(filter, LocationFilter::AbsoluteRange { start, end } if start > end)
+                || matches!(filter, LocationFilter::AbsoluteGroupRange { start, end_group } if start.group > end_group)
+            {
+                return Err(MoqFormatError::InvalidFilter);
+            }
+            Ok(())
+        };
+        match self {
+            Self::PullSubscribe { filter, fill, .. } => {
+                validate_range(*filter)?;
+                if let Some(fill) = fill {
+                    validate_range(*fill)?;
+                }
+            }
+            Self::PullFetch {
+                track_name, filter, ..
+            } => {
+                if filter.is_relative() {
+                    return Err(MoqFormatError::InvalidFilter.into());
+                }
+                validate_range(*filter)?;
+                namespace.validate_track_name(track_name.as_bytes())?;
+            }
+            Self::Push { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+/// Preserve both the exact Track identity and all draft-23 FETCH indicators.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedMoqObject {
-    pub track_name: String,
-    pub group_id: GroupId,
-    pub subgroup_id: SubgroupId,
-    pub object_id: ObjectId,
-    pub publisher_priority: PublisherPriority,
-    pub status: ObjectStatus,
-    pub properties: Vec<LocProperty>,
-    pub payload: Bytes,
+    pub track_name: FullTrackName,
+    pub record: FetchObjectRecord,
 }
 
 /// Complete batch returned when a standalone MOQT `FETCH` finishes.
@@ -143,6 +178,17 @@ pub enum MoqClientEngineEvent {
     },
     Frame(SequencedMediaFrame),
     FetchCompleted(MoqFetchBatch),
+    /// A failed fill releases the held live tail without cancelling its subscription.
+    FillAborted {
+        request_id: RequestId,
+        subscription: RequestId,
+    },
+    /// Emitted after the transport has accounted for late data streams.
+    PublishDone {
+        request_id: RequestId,
+        status_code: PublishDoneCode,
+        stream_count: u64,
+    },
     PublishReady,
     KeyframeRequested,
     Goaway {
@@ -151,6 +197,7 @@ pub enum MoqClientEngineEvent {
     RequestRejected {
         request_id: RequestId,
         code: RequestErrorCode,
+        retry_after: Option<Duration>,
     },
     ProtocolError(Arc<moq_proto::errors::MoqProtoError>),
     PublishFailed(PublishFailure),
@@ -185,6 +232,17 @@ impl std::fmt::Debug for MoqClientEngineParams {
     }
 }
 
+/// A media object keeps its original transport identity through buffering.
+struct ReceivedObject<'a> {
+    request_id: RequestId,
+    alias: Option<TrackAlias>,
+    location: Location,
+    subgroup: Option<SubgroupId>,
+    properties: &'a [LocProperty],
+    payload: Bytes,
+    unit_id: Option<TapUnitId>,
+}
+
 /// Pure deterministic Sans-I/O Media over QUIC client session engine.
 pub struct MoqClientEngine<T: WireTap = NoopTap> {
     ep: Endpoint,
@@ -203,6 +261,7 @@ pub struct MoqClientEngine<T: WireTap = NoopTap> {
 
     tap: T,
     tap_seq: TapSequencer,
+    inspection_failures: FailureCount,
     quic_handshake_emitted: bool,
     setup_completed: bool,
     subscribe_setup_completed: bool,
@@ -223,15 +282,13 @@ impl<T: WireTap> MoqClientEngine<T> {
         params: MoqClientEngineParams,
         tap: T,
     ) -> MoqClientResult<Self> {
-        if let Some(token) = &params.auth
-            && !matches!(token, AuthToken::UseValue { token_type, token_value } if !token_value.is_empty() && *token_type <= wire_codec::QUIC_VARINT_MAX)
-        {
-            return Err(MoqClientError::InvalidCredential);
-        }
+        params
+            .mode
+            .validate(&params.namespace, params.auth.as_ref())?;
         if params.transport_path.contains(['?', '#']) {
             return Err(MoqClientError::InvalidUrl("invalid transport route"));
         }
-        let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+        let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
         let (ch, conn) = ep
             .connect(
                 now,
@@ -249,7 +306,8 @@ impl<T: WireTap> MoqClientEngine<T> {
             })?;
 
         let setup_timeout = params.moqt_cfg.setup_timeout;
-        let catalog = CatalogSelection::new(setup_timeout);
+        let catalog = CatalogSelection::new(setup_timeout, params.namespace.clone());
+        let ingest = MoqIngestEngine::new().with_catalog_namespace(params.namespace.clone());
         let fetches = Fetches::new(setup_timeout);
         let driver = QuicMoqConnectionDriver::new_client(
             now,
@@ -270,12 +328,13 @@ impl<T: WireTap> MoqClientEngine<T> {
             namespace: params.namespace,
             mode: params.mode,
             auth_token: params.auth,
-            ingest: MoqIngestEngine::new(),
+            ingest,
             catalog,
             fetches,
             publisher: Publisher::new(),
             tap,
             tap_seq: TapSequencer::new(),
+            inspection_failures: FailureCount::default(),
             quic_handshake_emitted: false,
             setup_completed: false,
             subscribe_setup_completed: false,
@@ -337,7 +396,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 .is_none_or(|reason| reason == ConnectionClose::UpstreamEnded)
             && self.protocol_failure.is_none()
             && self.ingest.catalog().is_some()
-            && !self.catalog.has_missing_selection()
+            && self.catalog.deadline().is_none()
             && !self.catalog.interrupted()
             && !self.fetches.pending()
             && self
@@ -354,7 +413,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         if self.protocol_failure.is_none() {
             self.protocol_failure = Some(match &error {
                 MoqProtoError::Protocol(reason) => *reason,
-                MoqProtoError::RequestUnavailable => "request credit unavailable",
+                MoqProtoError::RequestUnavailable => "request capacity unavailable",
                 MoqProtoError::EncodeRequest(_) => "request encoding failed",
                 MoqProtoError::Decode(_) | MoqProtoError::ConnectRejected(_) => {
                     "transport framing failed"
@@ -376,23 +435,32 @@ impl<T: WireTap> MoqClientEngine<T> {
             .into_iter()
             .chain(
                 self.fetches
-                    .deadline()
+                    .required_deadline()
                     .map(|at| (at, "FETCH response timeout")),
             )
             .min_by_key(|&(at, _)| at)
     }
 
     fn next_deadline(&self, transport: Option<Instant>) -> Option<Instant> {
+        if self.close_reason.is_some() || self.protocol_failure.is_some() {
+            return transport;
+        }
         transport
             .into_iter()
             .chain(self.publisher.handoff_deadline())
-            .chain(self.pull_deadline().map(|(at, _)| at))
+            .chain(self.catalog.deadline())
+            .chain(self.fetches.deadline())
             .min()
     }
 
     /// Settle the earliest due operation before any packet or control can
     /// replace its request, refresh it with progress, or claim a clean EOF.
     fn check_pull_deadlines(&mut self, now: Instant) -> bool {
+        if self.close_reason.is_some() || self.protocol_failure.is_some() {
+            return false;
+        }
+        // Check mandatory admission and history deadlines before releasing
+        // any held live data from a stalled, independently cancellable fill.
         if let Some((deadline, reason)) = self.pull_deadline()
             && now >= deadline
         {
@@ -401,6 +469,12 @@ impl<T: WireTap> MoqClientEngine<T> {
                 self.catalog.cancel(moqt);
             }
             self.fail_protocol(reason);
+        } else if self
+            .fetches
+            .deadline()
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.expire_accepted_fills(now);
         }
         self.close_reason.is_none() && self.protocol_failure.is_none()
     }
@@ -411,6 +485,15 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     pub fn negotiated_version(&self) -> Option<MoqtVersion> {
         self.driver.negotiated_version()
+    }
+
+    pub fn subscriptions_finished(&self) -> bool {
+        matches!(self.mode, MoqSessionMode::PullSubscribe { .. })
+            && self.subscribe_setup_completed
+            && self.catalog.finished()
+            && !self.fetches.pending()
+            && !self.catalog.interrupted()
+            && self.protocol_failure.is_none()
     }
 
     pub fn video_subscribe_request_id(&self) -> Option<RequestId> {
@@ -551,12 +634,7 @@ impl<T: WireTap> MoqClientEngine<T> {
 
             if !poll.moqt_events.is_empty() {
                 needs_redrive = true;
-                for ev in poll.moqt_events {
-                    if self.protocol_failure.is_some() {
-                        break;
-                    }
-                    self.process_moqt_event(now, ev);
-                }
+                self.process_moqt_events(now, poll.moqt_events);
             }
 
             for stopped in poll.stopped_subgroups {
@@ -605,6 +683,8 @@ impl<T: WireTap> MoqClientEngine<T> {
                 && self.protocol_failure.is_none()
                 && self.ingest.catalog().is_some()
                 && !self.catalog.has_missing_selection()
+                && !self.catalog.awaiting_accept()
+                && !self.catalog_fill_pending()
                 && self
                     .driver
                     .moqt()
@@ -653,10 +733,57 @@ impl<T: WireTap> MoqClientEngine<T> {
         self.next_deadline(next_timeout)
     }
 
+    fn auth_params_for(&self, track: &FullTrackName) -> Vec<MessageParameter> {
+        if track.namespace == self.namespace {
+            self.auth_params()
+        } else {
+            // A catalog may name a different namespace. Its metadata never
+            // extends the authority of the credential supplied by our caller.
+            Vec::new()
+        }
+    }
+
     fn auth_params(&self) -> Vec<MessageParameter> {
         match &self.auth_token {
             Some(tok) => vec![MessageParameter::AuthorizationToken(tok.clone())],
             None => Vec::new(),
+        }
+    }
+
+    fn process_moqt_events(&mut self, now: Instant, events: Vec<MoqtSessionEvent>) {
+        let mut events = events.into_iter().peekable();
+        while let Some(event) = events.next() {
+            if self.protocol_failure.is_some() {
+                break;
+            }
+            // Resolving an alias can replay several previously received
+            // subgroups in arbitrary stream order, even after the fill FIN.
+            // Capture each raw event in order, then release the replay batch
+            // through the same bounded, ordered tail as an outstanding fill.
+            let replay = match &event {
+                MoqtSessionEvent::ServerSubscribeAccepted {
+                    request_id, track, ..
+                } if matches!(events.peek(), Some(MoqtSessionEvent::InboundObject {request_id: id, ..}) if id == request_id) => {
+                    Some((*request_id, track.clone()))
+                }
+                _ => None,
+            };
+            self.process_moqt_event(now, event);
+            if let Some((id, track)) = replay
+                && self.protocol_failure.is_none()
+                && self.catalog.contains(&track, id)
+            {
+                self.fetches.begin_replay(id);
+                while self.protocol_failure.is_none()
+                    && let Some(object) = events.next_if(|event| {
+                        matches!(event,
+                        MoqtSessionEvent::InboundObject {request_id, ..} if *request_id == id)
+                    })
+                {
+                    self.process_moqt_event(now, object);
+                }
+                self.release_live(now, id, &track);
+            }
         }
     }
 
@@ -677,30 +804,47 @@ impl<T: WireTap> MoqClientEngine<T> {
                 self.pending_events.push(MoqClientEngineEvent::PublishReady);
             }
             MoqtSessionEvent::PublishAccepted {
+                request_id,
                 track,
                 track_alias,
-                forward,
-                group_order,
-                ..
             } => {
-                self.accept_publish_track(track, track_alias, forward, group_order);
+                self.accept_publish_track(request_id, track, track_alias);
             }
             MoqtSessionEvent::SubscribeRequested { request, .. } => {
                 self.on_peer_subscribe_requested(now, request);
             }
             MoqtSessionEvent::FetchRequested { request, .. } => {
-                self.on_peer_fetch_requested(request);
+                self.on_peer_fetch_requested(now, request)
+            }
+            MoqtSessionEvent::TrackStatusRequested { request, .. } => {
+                self.on_peer_track_status(request)
+            }
+            MoqtSessionEvent::PublishStateNotified { request_id, state } => {
+                // §9.10 is informational. The publisher's current head can
+                // advance independently of the live and fill data in flight.
+                if let Some(location) = state.largest_object() {
+                    self.catalog.observe_publish_state(request_id, location);
+                }
+            }
+            MoqtSessionEvent::SubscriptionUpdated { request_id, update } => {
+                self.on_peer_update(now, request_id, update);
+            }
+            MoqtSessionEvent::RequestUpdated {
+                request_id,
+                update_id,
+                largest_object,
+            } => {
+                self.accept_subscription_update(now, request_id, update_id, largest_object);
             }
             MoqtSessionEvent::InboundDataReset { subgroup, code } => {
                 if matches!(self.mode, MoqSessionMode::Push { .. }) {
                     return;
                 }
                 if self.fetches.batch.is_some()
-                    || (subgroup.is_none() && self.fetches.pending())
                     || self.ingest.catalog().is_none()
                     || subgroup
                         .as_ref()
-                        .is_some_and(|(track, ..)| track.name == FullTrackName::CATALOG_TRACK_NAME)
+                        .is_some_and(|(track, ..)| self.catalog.is_catalog(track))
                 {
                     self.cancel_all_fetches();
                     self.fail_protocol("catalog or FETCH data stream reset");
@@ -721,82 +865,124 @@ impl<T: WireTap> MoqClientEngine<T> {
                 object_id,
                 status,
                 properties,
+                raw_properties,
                 payload,
                 from_datagram,
             } => {
-                // An earlier catalog event in the same transport batch may have
-                // withdrawn this subscription, even when the name was reused.
-                let Some(name) = track.name_str() else {
-                    return;
-                };
-                if !self.catalog.accepts_object(name, request_id, track_alias) {
+                if !self.catalog.contains(&track, request_id) {
                     return;
                 }
-                self.on_inbound_object(
+                let location = Location {
+                    group: group_id,
+                    object: object_id,
+                };
+                let subgroup = (!from_datagram).then_some(subgroup_id);
+                let property_bytes = raw_properties.len();
+                let unit_id = self.tap_received(
                     now,
-                    name,
-                    track_alias,
-                    group_id,
-                    subgroup_id,
-                    object_id,
+                    &track,
+                    request_id,
+                    Some(track_alias),
+                    location,
+                    subgroup,
                     status,
-                    properties,
-                    payload,
-                    from_datagram,
+                    raw_properties,
+                    &payload,
                 );
+                if status == ObjectStatus::Normal {
+                    self.on_live_object(
+                        now,
+                        request_id,
+                        &track,
+                        fetch::LiveObject {
+                            alias: track_alias,
+                            location,
+                            subgroup,
+                            properties,
+                            payload,
+                            unit_id,
+                            property_bytes,
+                        },
+                    );
+                }
             }
             MoqtSessionEvent::InboundFetchObject {
                 request_id,
                 track,
-                group_id,
-                subgroup_id,
-                object_id,
-                publisher_priority,
-                status,
-                properties,
-                payload,
+                record,
+                raw_properties,
             } => {
-                self.on_inbound_fetch_object(
-                    now,
-                    request_id,
-                    track,
-                    group_id,
-                    subgroup_id,
-                    object_id,
-                    publisher_priority,
-                    status,
-                    properties,
-                    payload,
-                );
+                self.on_inbound_fetch_object(now, request_id, track, record, raw_properties);
             }
             MoqtSessionEvent::FetchStreamFinished { request_id } => {
-                self.finish_fetch(now, request_id);
+                self.finish_fetch(now, request_id)
             }
-            MoqtSessionEvent::FetchAccepted { request_id, .. } => {
-                self.accept_fetch(now, request_id);
+            MoqtSessionEvent::FetchAccepted {
+                request_id,
+                largest_object,
+                track_properties,
+                ..
+            } => {
+                self.accept_fetch(now, request_id, largest_object, &track_properties);
             }
-            MoqtSessionEvent::SubscriberRequestedNewGroup { .. } => {
-                self.pending_events
-                    .push(MoqClientEngineEvent::KeyframeRequested);
+            MoqtSessionEvent::FillAborted {
+                request_id,
+                subscription,
+            } => {
+                self.abort_fill(now, request_id, subscription);
             }
-            MoqtSessionEvent::RequestCancelled { request_id } => {
-                self.publisher.cancel(request_id);
+            MoqtSessionEvent::PublishDone {
+                request_id,
+                status_code,
+                stream_count,
+            } => {
+                if status_code == PublishDoneCode::TrackEnded {
+                    self.end_fills(now, request_id);
+                }
+                if let Some(kind) = self.catalog.end(request_id) {
+                    self.fetches.retire(request_id);
+                    if status_code != PublishDoneCode::TrackEnded {
+                        self.protocol_failure
+                            .get_or_insert("subscription ended with an error");
+                    }
+                    if kind == moq_adapter::egress::MoqStandardTrackKind::Video {
+                        self.pending_events
+                            .push(MoqClientEngineEvent::VideoTrack { active: false });
+                    }
+                    self.pending_events.push(MoqClientEngineEvent::PublishDone {
+                        request_id,
+                        status_code,
+                        stream_count,
+                    });
+                }
             }
+            MoqtSessionEvent::RequestCancelled { request_id } => self.publisher.cancel(request_id),
             MoqtSessionEvent::RequestRejected {
                 request_id,
                 error_code,
+                retry_after,
                 ..
             } => {
-                self.fetches.remove(request_id);
-                self.catalog.rejected(request_id);
+                let pending = self.fetches.remove(request_id);
+                let subscribed = self.catalog.rejected(request_id);
+                if matches!(self.mode, MoqSessionMode::PullSubscribe { .. })
+                    && !pending
+                    && !subscribed
+                {
+                    // An earlier catalog or control retired this request in the same batch.
+                    return;
+                }
+                self.fetches.retire(request_id);
                 self.protocol_failure.get_or_insert("request rejected");
                 self.pending_events
                     .push(MoqClientEngineEvent::RequestRejected {
                         request_id,
                         code: error_code,
+                        retry_after,
                     });
             }
-            MoqtSessionEvent::GoawayReceived { timeout, .. } => {
+            MoqtSessionEvent::RequestGoaway { timeout, .. }
+            | MoqtSessionEvent::GoawayReceived { timeout, .. } => {
                 self.pending_events
                     .push(MoqClientEngineEvent::Goaway { timeout });
             }
@@ -804,17 +990,56 @@ impl<T: WireTap> MoqClientEngine<T> {
                 request_id,
                 track,
                 track_alias,
+                largest_object,
+                track_properties,
             } => {
-                if track
-                    .name_str()
-                    .is_some_and(|name| self.catalog.accepted(name, request_id, track_alias))
-                {
-                    self.pending_events
-                        .push(MoqClientEngineEvent::VideoTrack { active: true });
-                }
+                self.accept_subscription(
+                    now,
+                    track,
+                    request_id,
+                    track_alias,
+                    largest_object,
+                    &track_properties,
+                );
             }
-            MoqtSessionEvent::PublishNamespaceRequested { .. }
-            | MoqtSessionEvent::PublishRequested { .. } => {}
+            MoqtSessionEvent::PublishNamespaceRequested { request, .. } => {
+                self.reject_peer(
+                    request.request_id,
+                    RequestErrorCode::NotSupported,
+                    "client cannot accept a namespace",
+                );
+            }
+            MoqtSessionEvent::PublishRequested { request, .. } => {
+                self.reject_peer(
+                    request.request_id,
+                    RequestErrorCode::Uninterested,
+                    "unsolicited publication",
+                );
+            }
+            MoqtSessionEvent::Discovery(event) => match event {
+                DiscoveryEvent::SubscribeNamespaceRequested { .. }
+                | DiscoveryEvent::SubscribeTracksRequested { .. } => self.reject_peer(
+                    event.request_id(),
+                    RequestErrorCode::NotSupported,
+                    "client does not provide discovery",
+                ),
+                DiscoveryEvent::DiscoveryUpdated { request_id, update } => {
+                    if let Some(moqt) = self.driver.moqt_mut() {
+                        moqt.reject_discovery_update(
+                            request_id,
+                            update.request_id,
+                            RequestErrorCode::NotSupported,
+                        );
+                    }
+                }
+                // This client never initiates discovery requests.
+                DiscoveryEvent::DiscoveryAccepted { .. }
+                | DiscoveryEvent::NamespaceReceived { .. }
+                | DiscoveryEvent::NamespaceDone { .. }
+                | DiscoveryEvent::PublishSkipped { .. }
+                | DiscoveryEvent::DiscoveryFinished { .. } => {}
+            },
+            MoqtSessionEvent::TrackStatusReceived { .. } => {}
         }
     }
 
@@ -838,7 +1063,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
     }
 
-    fn reject_object(&mut self, error: ObjectFailure, name: &str, group: GroupId) {
+    fn reject_object(&mut self, error: ObjectFailure, name: &FullTrackName, group: GroupId) {
         let needs_video_keyframe = self.catalog.interrupt_object(name, group);
         self.pending_events
             .push(MoqClientEngineEvent::ObjectRejected {
@@ -856,6 +1081,16 @@ impl<T: WireTap> MoqClientEngine<T> {
         {
             return;
         }
+        if self.fetches.batch.is_some()
+            && !self.fetches.charge_history(
+                frame
+                    .retained_bytes()
+                    .saturating_add(size_of::<SequencedMediaFrame>()),
+            )
+        {
+            self.fail_protocol("FETCH history limit exceeded");
+            return;
+        }
         let item = self.emit_sequenced_frame_item(now, frame, unit_id);
         if let Some(batch) = &mut self.fetches.batch {
             batch.frame_prefix.push(item);
@@ -864,80 +1099,212 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn on_inbound_object(
+    fn apply_track_properties(
         &mut self,
         now: Instant,
-        name: &str,
-        track_alias: TrackAlias,
-        group_id: GroupId,
-        subgroup_id: SubgroupId,
-        object_id: ObjectId,
-        status: ObjectStatus,
-        properties: Vec<LocProperty>,
-        payload: Bytes,
-        from_datagram: bool,
-    ) {
-        let is_catalog = name == FullTrackName::CATALOG_TRACK_NAME;
-        let unit_id = if T::ENABLED {
-            if is_catalog && !payload.is_empty() {
-                self.tap.on_event(
-                    now,
-                    TapEvent::Signaling(TapSignalingEvent::MsfCatalog {
-                        namespace: self.namespace.to_string(),
-                        raw_json: payload.clone(),
-                    }),
+        track: &FullTrackName,
+        id: RequestId,
+        properties: &[RawKeyValuePair],
+    ) -> Option<TrackPropertySummary> {
+        let result = (|| {
+            let summary = TrackPropertySummary::parse(properties)?;
+            if summary.malformed {
+                return Err(MoqFormatError::InvalidField("malformed track properties").into());
+            }
+            if !summary.mandatory_types.is_empty() {
+                return Err(
+                    MoqFormatError::InvalidField("unsupported mandatory track property").into(),
                 );
             }
-            let id = self.tap_seq.next_unit_id();
-            self.tap.on_event(
-                now,
-                TapEvent::TransportUnit {
-                    id,
-                    direction: TapDir::Rx,
-                    kind: TapTransportKind::MoqObject {
-                        track_alias: track_alias.0,
-                        group_id: group_id.0,
-                        subgroup_id: (!from_datagram).then_some(subgroup_id.0),
-                        object_id: object_id.0,
-                        status: status.to_wire() as u8,
-                        loc_header: encode_loc_header_bytes(&properties),
-                    },
-                    payload: payload.clone(),
-                },
-            );
-            Some(id)
-        } else {
-            None
-        };
+            let loc = decode_track_properties(properties)?;
+            let configs = self.ingest.set_track_properties(track, &loc)?;
+            Ok::<_, MoqAdapterError>((summary, configs))
+        })()
+        .ctx(ObjectFailure::TrackProperties, |e| {
+            frame!(
+                "moq.track_properties",
+                request = id.0,
+                count = properties.len()
+            )
+            .with_reason(e.reason())
+        });
+        match result {
+            Ok((summary, configs)) => {
+                if !configs.is_empty() {
+                    self.emit_config_changes(now, None);
+                }
+                Some(summary)
+            }
+            Err(error) => {
+                self.protocol_failure
+                    .get_or_insert("invalid track properties");
+                self.reject_object(error, track, GroupId(0));
+                None
+            }
+        }
+    }
 
-        if status != ObjectStatus::Normal {
+    #[allow(clippy::too_many_arguments)]
+    fn tap_received(
+        &mut self,
+        now: Instant,
+        track: &FullTrackName,
+        request_id: RequestId,
+        alias: Option<TrackAlias>,
+        location: Location,
+        subgroup: Option<SubgroupId>,
+        status: ObjectStatus,
+        raw_properties: Bytes,
+        payload: &Bytes,
+    ) -> Option<TapUnitId> {
+        if !T::ENABLED {
+            return None;
+        }
+        let id = self.tap_seq.next_unit_id();
+        self.tap.on_event(
+            now,
+            TapEvent::TransportUnit {
+                id,
+                direction: TapDir::Rx,
+                kind: TapTransportKind::MoqObject {
+                    request_id: request_id.0,
+                    track_alias: alias.map(|a| a.0),
+                    group_id: location.group.0,
+                    subgroup_id: subgroup.map(|s| s.0),
+                    object_id: location.object.0,
+                    status: status.to_wire() as u8,
+                    loc_header: raw_properties,
+                },
+                // An MSF catalog can carry authorization metadata and encryption
+                // keys. The allowlisted snapshot is emitted after ingest commits.
+                payload: if self.catalog.is_catalog(track) {
+                    Bytes::new()
+                } else {
+                    payload.clone()
+                },
+            },
+        );
+        Some(id)
+    }
+
+    fn emit_catalog_snapshot(
+        &mut self,
+        now: Instant,
+        direction: TapDir,
+        snapshot: Result<Option<Bytes>, MoqAdapterError>,
+    ) {
+        match snapshot {
+            Ok(Some(raw_json)) => self.tap.on_event(
+                now,
+                TapEvent::Signaling(TapSignalingEvent::MsfCatalog {
+                    direction,
+                    namespace: self.namespace.to_string(),
+                    raw_json,
+                }),
+            ),
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(count) = self.inspection_failures.record() {
+                    log_failure!(
+                        WARN,
+                        "moq.catalog.inspect",
+                        &error,
+                        error.reason(),
+                        "catalog inspection snapshot unavailable",
+                        dropped = count
+                    );
+                }
+            }
+        }
+    }
+
+    /// Live, fill and standalone media share one decoder. Only an independent
+    /// historical read owns a batch and stops decoding at its first bad record.
+    fn deliver_object(
+        &mut self,
+        now: Instant,
+        track: &FullTrackName,
+        object: ReceivedObject<'_>,
+        standalone: bool,
+    ) {
+        let ReceivedObject {
+            request_id,
+            alias,
+            location,
+            subgroup,
+            properties,
+            payload,
+            unit_id,
+        } = object;
+        let is_catalog = self.catalog.is_catalog(track);
+        if !standalone && self.catalog.seen(track, location) {
             return;
         }
         let bytes = payload.len();
         let wrap = if is_catalog {
             ObjectFailure::Catalog
+        } else if alias.is_none() {
+            ObjectFailure::Fetch
         } else {
             ObjectFailure::Subscription
         };
-        match self
-            .ingest
-            .on_media_object_at(now, name, group_id, object_id, &properties, payload)
-            .ctx(wrap, |e| {
+        let result = if is_catalog && subgroup != Some(SubgroupId(0)) {
+            Err(MoqAdapterError::InvalidCatalogGroup(
+                "catalog requires subgroup zero",
+            ))
+        } else {
+            self.ingest.on_media_object_at(
+                now,
+                track,
+                location.group,
+                location.object,
+                properties,
+                payload,
+            )
+        }
+        .ctx(wrap, |e| {
+            let context = if let Some(alias) = alias {
                 frame!(
                     "moq.receive",
-                    alias = track_alias.0,
-                    group = group_id.0,
-                    subgroup = subgroup_id.0,
-                    object = object_id.0,
+                    alias = alias.0,
+                    group = location.group.0,
+                    object = location.object.0,
                     bytes,
-                    datagram = from_datagram
+                    datagram = subgroup.is_none()
                 )
-                .with_reason(e.reason())
-            }) {
+            } else {
+                frame!(
+                    "moq.fetch_object",
+                    request = request_id.0,
+                    group = location.group.0,
+                    object = location.object.0,
+                    bytes,
+                    standalone
+                )
+            };
+            let context = if let Some(subgroup) = subgroup {
+                context.field("subgroup", subgroup.0)
+            } else {
+                context
+            };
+            context.with_reason(e.reason())
+        });
+        match result {
             Ok(frames) => {
+                if !standalone {
+                    self.catalog.mark_delivered(track, location);
+                }
                 if is_catalog {
-                    self.catalog_updated(now, unit_id);
+                    if T::ENABLED && self.ingest.last_catalog_location() == Some(location) {
+                        self.emit_catalog_snapshot(
+                            now,
+                            TapDir::Rx,
+                            self.ingest.catalog_for_inspection(),
+                        );
+                    }
+                    if !standalone {
+                        self.catalog_updated(now, unit_id);
+                    }
                 }
                 for item in frames {
                     if is_catalog
@@ -948,21 +1315,24 @@ impl<T: WireTap> MoqClientEngine<T> {
                     {
                         continue;
                     }
-                    if let Some(name) = item.track_name.as_deref()
+                    if let Some(name) = item.track_name.as_ref()
                         && self.ingest.catalog().is_some()
                         && !self.catalog.selected(&self.mode, name)
                     {
                         continue;
                     }
                     self.catalog
-                        .observe_media(name, track_alias, group_id, &item.frame);
+                        .observe_media(track, location.group, &item.frame);
                     self.emit_pull_frame(now, item.frame, unit_id);
                 }
-                if is_catalog {
-                    self.fetch_catalog_ready(now);
+            }
+            Err(error) => {
+                if standalone && let Some(batch) = &mut self.fetches.batch {
+                    batch.decode_result = Err(Arc::new(error));
+                } else {
+                    self.reject_object(error, track, location.group);
                 }
             }
-            Err(error) => self.reject_object(error, name, group_id),
         }
     }
 
@@ -993,18 +1363,6 @@ impl<T: WireTap> MoqClientEngine<T> {
             received_at: now,
             frame,
         }
-    }
-}
-
-fn encode_loc_header_bytes(props: &[LocProperty]) -> Bytes {
-    if props.is_empty() {
-        return Bytes::new();
-    }
-    let mut buf = BytesMut::with_capacity(32);
-    if LocProperty::encode_object_properties(props, &mut ByteWriter::new(&mut buf)).is_ok() {
-        buf.freeze()
-    } else {
-        Bytes::new()
     }
 }
 
