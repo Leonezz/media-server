@@ -942,26 +942,18 @@ impl MediaReceiver {
         answer: oneshot::Receiver<MediaEstablished>,
         call_id: &str,
     ) -> Option<(MediaInput, u32)> {
-        let deadline = tokio::time::Instant::now()
-            + match self {
-                Self::Udp(_) => MEDIA_READ_IDLE_TIMEOUT,
-                Self::TcpPassive(_) => TCP_ACCEPT_TIMEOUT,
-                Self::TcpActive => TCP_CONNECT_TIMEOUT,
-            };
-        let info = match tokio::time::timeout_at(deadline, answer).await {
-            Ok(Ok(info)) => info,
-            Ok(Err(_)) => return None,
-            Err(_) => {
-                tracing::info!(call_id, "GB/T 28181 media negotiation timed out");
-                return None;
-            }
-        };
+        // The SIP engine owns the INVITE timeout and cancels the media task
+        // on expiry. The TCP establishment budget starts with its answer.
+        let info = answer.await.ok()?;
         let peer = info.remote_addr;
         let input = match self {
             Self::Udp(socket) => MediaInput::Udp(socket, peer.ip()),
-            Self::TcpPassive(listener) => MediaInput::Tcp(
-                accept_tcp_passive_peer(&listener, deadline, peer.ip(), call_id).await?,
-            ),
+            Self::TcpPassive(listener) => {
+                let deadline = tokio::time::Instant::now() + TCP_ACCEPT_TIMEOUT;
+                MediaInput::Tcp(
+                    accept_tcp_passive_peer(&listener, deadline, peer.ip(), call_id).await?,
+                )
+            }
             Self::TcpActive => {
                 match tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(peer)).await {
                     Ok(Ok(stream)) => MediaInput::Tcp(stream),
@@ -1522,6 +1514,33 @@ mod tests {
             shutdown.cancel();
             center_task.await.unwrap();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn passive_accept_gets_its_full_budget_after_a_late_answer() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let remote_addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel();
+        let setup = MediaReceiver::TcpPassive(listener).establish(rx, "late-answer");
+        tokio::pin!(setup);
+        let late = TCP_ACCEPT_TIMEOUT - Duration::from_millis(250);
+        tokio::select! {
+            biased;
+            _ = &mut setup => panic!("no answer yet"),
+            _ = tokio::time::sleep(late) => {}
+        }
+        tx.send(MediaEstablished {
+            remote_addr,
+            expected_ssrc: 42,
+        })
+        .unwrap();
+        let answered_at = tokio::time::Instant::now();
+        // No client connects. The timeout must be relative to this answer,
+        // even if negotiation consumed most of an accept timeout already.
+        assert!(setup.await.is_none());
+        assert_eq!(answered_at.elapsed(), TCP_ACCEPT_TIMEOUT);
     }
 
     #[tokio::test]
