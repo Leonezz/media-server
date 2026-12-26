@@ -1,5 +1,5 @@
 //! Drive the client against a raw QUIC peer so a test can withhold individual
-//! packets, choose the initial MOQT credit, or stop a partially received stream.
+//! packets, negotiate a REQUEST_UPDATE limit, or stop a partially received stream.
 use moq_formats::transport::{
     messages::{ControlStreamMessage, SetupMessage},
     params::SetupOption,
@@ -15,6 +15,7 @@ pub(super) struct QuicLink {
     endpoint: Endpoint,
     handle: ConnectionHandle,
     pub(super) peer: Connection,
+    pub(super) video_stream: Option<StreamId>,
 }
 
 impl QuicLink {
@@ -52,7 +53,8 @@ impl QuicLink {
         .unwrap();
         if block_uni {
             let mut quic = quinn_proto::TransportConfig::default();
-            quic.max_concurrent_uni_streams(VarInt::from_u32(0));
+            // Reserve the single control stream while blocking media streams.
+            quic.max_concurrent_uni_streams(VarInt::from_u32(1));
             quic_server_cfg.transport_config(Arc::new(quic));
         }
         let mut endpoint = Endpoint::new(
@@ -97,6 +99,7 @@ impl QuicLink {
             endpoint,
             handle,
             peer,
+            video_stream: None,
         };
         link.exchange();
         assert!(!link.client.is_setup_completed());
@@ -111,11 +114,15 @@ impl QuicLink {
         .await
     }
 
-    pub(super) fn complete_setup(&mut self, credit: RequestId) {
-        let control = self.peer.streams().accept(Dir::Bi).unwrap();
-        let setup = ControlStreamMessage::Setup(SetupMessage {
-            options: vec![SetupOption::MaxRequestId(credit)],
-        });
+    pub(super) fn complete_setup(&mut self) {
+        self.setup_with_options(Vec::new());
+    }
+
+    pub(super) fn setup_with_options(&mut self, options: Vec<SetupOption>) {
+        // SETUP owns one long-lived unidirectional stream in each direction.
+        self.peer.streams().accept(Dir::Uni).unwrap();
+        let control = self.peer.streams().open(Dir::Uni).unwrap();
+        let setup = ControlStreamMessage::Setup(SetupMessage { options });
         self.write(control, setup.encode_to_bytes().unwrap());
         self.exchange();
         assert!(self.client.is_setup_completed());

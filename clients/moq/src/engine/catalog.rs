@@ -1,5 +1,7 @@
+//! Full Track Names own subscription state. A reused alias or bare name is
+//! insufficient to authorize data from a withdrawn request.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -7,43 +9,59 @@ use std::{
 use client_utils::tap::{TapUnitId, WireTap};
 use codec_common::video::VideoCodecCommon;
 use media_core::{MediaFrame, StreamMetadata};
-use moq_adapter::ingest::MoqIngestEngine;
+use moq_adapter::{
+    egress::{MoqStandardTrackKind as Kind, SubscriptionRange},
+    ingest::MoqIngestEngine,
+};
 use moq_formats::{
-    codec_id::WebCodecsCodec,
-    msf::{MsfCatalog, MsfTrack, MsfTrackRole},
+    msf::{MsfCatalog, MsfTrackRole},
     primitives::{
-        FullTrackName, GroupId, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
+        FullTrackName, GroupId, Location, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
     },
-    transport::params::{GroupOrder, MessageParameter, SubscriptionFilter},
+    transport::{
+        kvp::RawKeyValuePair,
+        params::{GroupOrder, LocationFilter, MessageParameter},
+    },
 };
 use moq_proto::{
     errors::{MoqProtoError, MoqProtoResult},
     moqt_engine::MoqtSessionEngine,
 };
 
-use super::{MoqClientEngine, MoqClientEngineEvent, MoqSessionMode};
+use super::{MoqClientEngine, MoqClientEngineEvent, MoqSessionMode, fetch::fill_parameter};
+
+enum Admission {
+    Pending(Instant),
+    Active {
+        alias: TrackAlias,
+        range: SubscriptionRange,
+        dynamic_groups: bool,
+    },
+    Ended,
+}
 
 struct SelectedTrack {
     id: RequestId,
-    video: bool,
-    alias: Option<TrackAlias>,
-    response_by: Option<Instant>,
-    order: GroupOrder,
+    kind: Kind,
+    filter: LocationFilter,
+    requested_order: Option<GroupOrder>,
+    admission: Admission,
+    largest_group: Option<GroupId>,
+    group_update: Option<(RequestId, Instant)>,
     boundary: Option<GroupId>,
     interrupted: bool,
+    delivered: BTreeSet<Location>,
 }
 
 impl SelectedTrack {
     fn follows(&self, next: GroupId, previous: GroupId) -> bool {
-        match self.order {
+        match self.requested_order.unwrap_or_default() {
             GroupOrder::Descending => next < previous,
-            _ => next > previous,
+            GroupOrder::Ascending => next > previous,
         }
     }
 
     fn interrupt(&mut self, group: Option<GroupId>) -> bool {
-        // QUIC streams can be reordered. A reset of an earlier group cannot
-        // invalidate an independent frame that has already arrived after it.
         if let Some(group) = group {
             if self.boundary.is_some_and(|last| self.follows(last, group)) {
                 return false;
@@ -51,35 +69,60 @@ impl SelectedTrack {
             self.boundary = Some(group);
         }
         self.interrupted = true;
-        self.video
+        self.kind == Kind::Video
+    }
+
+    fn observe_largest(&mut self, location: Location) {
+        self.largest_group = self.largest_group.max(Some(location.group));
+    }
+
+    fn active(&self) -> Option<TrackAlias> {
+        match self.admission {
+            Admission::Active { alias, .. } => Some(alias),
+            _ => None,
+        }
     }
 }
 
 pub(super) struct CatalogSelection {
     response_timeout: Duration,
-    request_id: Option<RequestId>,
-    catalog_response_by: Option<Instant>,
+    catalog: FullTrackName,
     missing_selection_by: Option<Instant>,
     preferred_video: Option<String>,
-    subscriptions: HashMap<String, SelectedTrack>,
-    emitted: HashMap<String, Arc<MediaFrame>>,
+    catalog_source: Option<TapUnitId>,
+    subscriptions: HashMap<FullTrackName, SelectedTrack>,
+    emitted: HashMap<FullTrackName, Arc<MediaFrame>>,
+    complete: bool,
 }
 
 impl CatalogSelection {
-    pub(super) fn new(response_timeout: Duration) -> Self {
+    pub(super) fn new(response_timeout: Duration, namespace: TrackNamespace) -> Self {
         Self {
             response_timeout,
-            request_id: None,
-            catalog_response_by: None,
+            catalog: FullTrackName::new(namespace, FullTrackName::CATALOG_TRACK_NAME),
             missing_selection_by: None,
             preferred_video: None,
+            catalog_source: None,
             subscriptions: HashMap::new(),
             emitted: HashMap::new(),
+            complete: false,
         }
     }
 
+    pub(super) fn is_catalog(&self, name: &FullTrackName) -> bool {
+        name == &self.catalog
+    }
+
     pub(super) fn awaiting_catalog_accept(&self) -> bool {
-        self.catalog_response_by.is_some()
+        self.subscriptions
+            .get(&self.catalog)
+            .is_some_and(|s| matches!(s.admission, Admission::Pending(_)))
+    }
+
+    pub(super) fn awaiting_accept(&self) -> bool {
+        self.subscriptions
+            .values()
+            .any(|s| matches!(s.admission, Admission::Pending(_)))
     }
 
     pub(super) fn has_missing_selection(&self) -> bool {
@@ -89,61 +132,128 @@ impl CatalogSelection {
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.subscriptions
             .values()
-            .filter_map(|track| track.response_by)
-            .chain(self.catalog_response_by)
+            .filter_map(|s| match s.admission {
+                Admission::Pending(deadline) => Some(deadline),
+                Admission::Active { .. } => s.group_update.map(|(_, deadline)| deadline),
+                Admission::Ended => None,
+            })
             .chain(self.missing_selection_by)
             .min()
     }
 
-    pub(super) fn rejected(&mut self, id: RequestId) {
-        if self.request_id == Some(id) {
-            self.request_id = None;
-            self.catalog_response_by = None;
+    pub(super) fn contains(&self, name: &FullTrackName, id: RequestId) -> bool {
+        self.subscriptions
+            .get(name)
+            .is_some_and(|s| s.id == id && !matches!(s.admission, Admission::Ended))
+    }
+
+    pub(super) fn active(
+        &self,
+        name: &FullTrackName,
+    ) -> Option<(RequestId, TrackAlias, GroupOrder)> {
+        let s = self.subscriptions.get(name)?;
+        Some((s.id, s.active()?, s.requested_order.unwrap_or_default()))
+    }
+
+    pub(super) fn rejected(&mut self, id: RequestId) -> bool {
+        let count = self.subscriptions.len();
+        self.subscriptions
+            .retain(|_, s| s.id != id && !s.group_update.is_some_and(|(update, _)| update == id));
+        self.subscriptions.len() != count
+    }
+
+    pub(super) fn finished(&self) -> bool {
+        if self.has_missing_selection() {
+            return false;
         }
-        self.subscriptions.retain(|_, track| track.id != id);
+        let mut has_media = false;
+        for track in self
+            .subscriptions
+            .values()
+            .filter(|s| s.kind != Kind::Catalog)
+        {
+            has_media = true;
+            if !matches!(track.admission, Admission::Ended) {
+                return false;
+            }
+        }
+        has_media
+            || self.complete
+            || self
+                .subscriptions
+                .get(&self.catalog)
+                .is_some_and(|s| matches!(s.admission, Admission::Ended))
+    }
+
+    pub(super) fn end(&mut self, id: RequestId) -> Option<Kind> {
+        let s = self.subscriptions.values_mut().find(|s| s.id == id)?;
+        s.admission = Admission::Ended;
+        s.group_update = None;
+        Some(s.kind)
     }
 
     pub(super) fn video_requests(&self) -> impl Iterator<Item = RequestId> + '_ {
-        self.subscriptions
-            .values()
-            .filter_map(|track| track.video.then_some(track.id))
+        self.subscriptions.values().filter_map(|s| {
+            (s.kind == Kind::Video && !matches!(s.admission, Admission::Ended)).then_some(s.id)
+        })
     }
 
-    pub(super) fn accepted(&mut self, name: &str, id: RequestId, alias: TrackAlias) -> bool {
-        if self.request_id == Some(id) {
-            self.catalog_response_by = None;
-        }
-        let Some(track) = self
-            .subscriptions
-            .get_mut(name)
-            .filter(|track| track.id == id)
-        else {
-            return false;
-        };
-        track.alias = Some(alias);
-        track.response_by = None;
-        track.video
+    pub(super) fn accepts_object(
+        &self,
+        name: &FullTrackName,
+        id: RequestId,
+        alias: TrackAlias,
+        location: Location,
+    ) -> bool {
+        self.subscriptions.get(name).is_some_and(|s| {
+            s.id == id
+                && matches!(s.admission, Admission::Active { alias: expected, range, .. }
+                if alias == expected && range.permits(location, location))
+        })
     }
 
-    pub(super) fn interrupted(&self) -> bool {
-        self.subscriptions.values().any(|track| track.interrupted)
-    }
-
-    pub(super) fn accepts_object(&self, name: &str, id: RequestId, alias: TrackAlias) -> bool {
-        if name == FullTrackName::CATALOG_TRACK_NAME {
-            return self.request_id == Some(id) && !self.awaiting_catalog_accept();
-        }
+    pub(super) fn seen(&self, name: &FullTrackName, location: Location) -> bool {
         self.subscriptions
             .get(name)
-            .is_some_and(|track| track.id == id && track.alias == Some(alias))
+            .is_some_and(|s| s.delivered.contains(&location))
     }
 
-    /// The engine has already checked the active subscription or FETCH.
-    /// Late damage in an older group cannot revoke a newer recovery boundary.
-    pub(super) fn interrupt_object(&mut self, name: &str, group: GroupId) -> bool {
+    pub(super) fn observe_location(&mut self, name: &FullTrackName, location: Location) {
+        if let Some(track) = self.subscriptions.get_mut(name) {
+            track.observe_largest(location);
+        }
+    }
+
+    pub(super) fn observe_publish_state(&mut self, id: RequestId, location: Location) {
+        if let Some(track) = self
+            .subscriptions
+            .values_mut()
+            .find(|track| track.id == id && track.active().is_some())
+        {
+            track.observe_largest(location);
+        }
+    }
+
+    pub(super) fn mark_delivered(&mut self, name: &FullTrackName, location: Location) {
+        if let Some(track) = self.subscriptions.get_mut(name) {
+            track.observe_largest(location);
+            // A fill can be sparse. Remember only actual deliveries, never the
+            // whole advertised interval. Bound the overlap window per track.
+            track.delivered.insert(location);
+            if track.delivered.len() > super::MAX_PENDING_ACCEPT_EVENTS {
+                if track.requested_order == Some(GroupOrder::Descending) {
+                    track.delivered.pop_last();
+                } else {
+                    track.delivered.pop_first();
+                }
+            }
+        }
+    }
+
+    pub(super) fn interrupt_object(&mut self, name: &FullTrackName, group: GroupId) -> bool {
         self.subscriptions
             .get_mut(name)
-            .is_some_and(|track| track.interrupt(Some(group)))
+            .is_some_and(|s| s.interrupt(Some(group)))
     }
 
     pub(super) fn interrupt(
@@ -151,28 +261,32 @@ impl CatalogSelection {
         subgroup: Option<(FullTrackName, TrackAlias, GroupId, RequestId)>,
     ) -> Option<bool> {
         if let Some((name, alias, group, id)) = subgroup {
-            let track = self.subscriptions.get_mut(name.name_str()?)?;
-            return (track.id == id && track.alias == Some(alias))
+            let track = self.subscriptions.get_mut(&name)?;
+            return (track.id == id && track.active() == Some(alias))
                 .then(|| track.interrupt(Some(group)));
         }
-        // QUIC may discard the header entirely. Require a fresh independent
-        // boundary for every active track before declaring a clean live EOF.
         let mut video = false;
-        for track in self.subscriptions.values_mut() {
+        for track in self
+            .subscriptions
+            .values_mut()
+            .filter(|s| s.kind != Kind::Catalog && s.active().is_some())
+        {
             video |= track.interrupt(None);
         }
         Some(video)
     }
 
+    pub(super) fn interrupted(&self) -> bool {
+        self.subscriptions.values().any(|s| s.interrupted)
+    }
+
     pub(super) fn observe_media(
         &mut self,
-        name: &str,
-        alias: TrackAlias,
+        name: &FullTrackName,
         group: GroupId,
         frame: &MediaFrame,
     ) {
         if let Some(track) = self.subscriptions.get_mut(name)
-            && track.alias == Some(alias)
             && (frame.is_video_key_frame() || matches!(frame, MediaFrame::Audio { .. }))
             && track.boundary.is_none_or(|last| track.follows(group, last))
         {
@@ -182,105 +296,20 @@ impl CatalogSelection {
     }
 
     pub(super) fn cancel(&mut self, moqt: &mut MoqtSessionEngine) {
-        self.catalog_response_by = None;
         self.missing_selection_by = None;
         for (_, track) in self.subscriptions.drain() {
-            moqt.cancel_request(track.id);
-        }
-        if let Some(id) = self.request_id.take() {
-            moqt.cancel_request(id);
-        }
-    }
-
-    fn reconcile(
-        &mut self,
-        now: Instant,
-        mode: &MoqSessionMode,
-        namespace: &TrackNamespace,
-        cat: &MsfCatalog,
-        auth: Vec<MessageParameter>,
-        moqt: &mut MoqtSessionEngine,
-    ) -> MoqProtoResult<()> {
-        let MoqSessionMode::PullSubscribe {
-            want_video,
-            want_audio,
-            filter,
-            group_order,
-        } = *mode
-        else {
-            return Ok(());
-        };
-        let declared: HashSet<&str> = cat.tracks.iter().map(|t| t.name.as_str()).collect();
-        self.subscriptions.retain(|name, track| {
-            let keep = declared.contains(name.as_str())
-                && (!track.video
-                    || self
-                        .preferred_video
-                        .as_ref()
-                        .is_none_or(|target| target == name));
-            if !keep {
+            if !matches!(track.admission, Admission::Ended) {
                 moqt.cancel_request(track.id);
             }
-            keep
-        });
-
-        let mut has_video = self.video_requests().next().is_some();
-        for track in &cat.tracks {
-            if self.subscriptions.contains_key(&track.name) {
-                continue;
-            }
-            let (is_video, priority) = match classify_msf_track_role(track) {
-                MsfTrackRole::Video
-                    if want_video
-                        && !has_video
-                        && self
-                            .preferred_video
-                            .as_ref()
-                            .is_none_or(|target| target == &track.name) =>
-                {
-                    (true, SubscriberPriority(128))
-                }
-                MsfTrackRole::Audio if want_audio => (false, SubscriberPriority(32)),
-                _ => continue,
-            };
-            let response_by =
-                now.checked_add(self.response_timeout)
-                    .ok_or(MoqProtoError::Protocol(
-                        "SUBSCRIBE response timeout overflow",
-                    ))?;
-            let full = FullTrackName::new(namespace.clone(), track.name.clone());
-            let id = moqt.send_subscribe(full, priority, group_order, filter, auth.clone())?;
-            self.subscriptions.insert(
-                track.name.clone(),
-                SelectedTrack {
-                    id,
-                    video: is_video,
-                    alias: None,
-                    response_by: Some(response_by),
-                    order: group_order,
-                    boundary: None,
-                    interrupted: false,
-                },
-            );
-            has_video |= is_video;
         }
-        let missing = ((want_video || want_audio) && self.subscriptions.is_empty())
-            || (want_video && self.preferred_video.is_some() && !has_video);
-        if missing {
-            if self.missing_selection_by.is_none() {
-                self.missing_selection_by = Some(now.checked_add(self.response_timeout).ok_or(
-                    MoqProtoError::Protocol("SUBSCRIBE selection timeout overflow"),
-                )?);
-            }
-        } else {
-            self.missing_selection_by = None;
-        }
-        Ok(())
     }
 
-    pub(super) fn selected(&self, mode: &MoqSessionMode, name: &str) -> bool {
+    pub(super) fn selected(&self, mode: &MoqSessionMode, name: &FullTrackName) -> bool {
         match mode {
-            MoqSessionMode::PullFetch { track_name, .. } => track_name == name,
+            MoqSessionMode::PullFetch { track_name, .. } => {
+                name.namespace == self.catalog.namespace
+                    && name.name.as_ref() == track_name.as_bytes()
+            }
             MoqSessionMode::PullSubscribe { .. } => self.subscriptions.contains_key(name),
             MoqSessionMode::Push { .. } => false,
         }
@@ -293,32 +322,32 @@ impl CatalogSelection {
         ingest: &MoqIngestEngine,
     ) -> Vec<MediaFrame> {
         let mut meta = StreamMetadata::default();
-
         let mut cfg_frames = Vec::new();
-
         let mut active = HashMap::new();
         for track in &cat.tracks {
-            if !self.selected(mode, &track.name) {
+            let name = track.full_track_name(&self.catalog.namespace);
+            if !self.selected(mode, &name) {
                 continue;
             }
-            let Some(config) = ingest.track_config(&track.name) else {
+            let Some(config) = ingest.track_config(&name) else {
                 continue;
             };
-            active.insert(track.name.clone(), config.clone());
-            if self
+            let changed = !self
                 .emitted
-                .get(&track.name)
-                .is_some_and(|previous| Arc::ptr_eq(previous, config))
-            {
-                continue;
-            }
+                .get(&name)
+                .is_some_and(|previous| Arc::ptr_eq(previous, config));
+            active.insert(name, config.clone());
+            let rate = track
+                .avg_bitrate
+                .or(track.bitrate)
+                .map(|b| b as f64 / 1000.0);
             match config.as_ref() {
                 MediaFrame::VideoConfig { config, .. } => {
                     meta.video_codec = Some(VideoCodecCommon::from(config.as_ref()));
                     meta.width = track.width;
                     meta.height = track.height;
                     meta.frame_rate = track.framerate;
-                    meta.video_data_rate = track.bitrate.map(|b| b as f64 / 1000.0);
+                    meta.video_data_rate = rate;
                 }
                 MediaFrame::AudioConfig {
                     audio_format,
@@ -329,14 +358,15 @@ impl CatalogSelection {
                     meta.audio_sample_rate = Some(audio_format.sample_rate.as_hz());
                     meta.audio_sample_size = Some(audio_format.sample_format.bit_depth());
                     meta.audio_channels = Some(audio_format.channels.count());
-                    meta.audio_data_rate = track.bitrate.map(|b| b as f64 / 1000.0);
+                    meta.audio_data_rate = rate;
                 }
                 _ => continue,
             }
-            cfg_frames.push(config.as_ref().clone());
+            if changed {
+                cfg_frames.push(config.as_ref().clone());
+            }
         }
         self.emitted = active;
-
         if !cfg_frames.is_empty() {
             cfg_frames.insert(
                 0,
@@ -346,61 +376,197 @@ impl CatalogSelection {
                 },
             );
         }
-
         cfg_frames
     }
 }
 
 impl<T: WireTap> MoqClientEngine<T> {
-    pub(super) fn subscribe_catalog(&mut self, now: Instant) -> MoqProtoResult<()> {
-        let response_by =
-            now.checked_add(self.catalog.response_timeout)
-                .ok_or(MoqProtoError::Protocol(
-                    "catalog SUBSCRIBE timeout overflow",
-                ))?;
-        let auth = self.auth_params();
+    fn subscribe_track(
+        &mut self,
+        now: Instant,
+        name: FullTrackName,
+        kind: Kind,
+    ) -> MoqProtoResult<()> {
+        let (priority, filter, fill, order) = if kind == Kind::Catalog {
+            (
+                SubscriberPriority(0),
+                LocationFilter::NextObject,
+                Some(LocationFilter::RelativeStart { groups: 1 }),
+                Some(GroupOrder::Ascending),
+            )
+        } else if let MoqSessionMode::PullSubscribe {
+            filter,
+            fill,
+            group_order,
+            ..
+        } = self.mode
+        {
+            (
+                SubscriberPriority(kind.default_publisher_priority().0),
+                filter,
+                fill,
+                group_order,
+            )
+        } else {
+            return Err(MoqProtoError::Protocol(
+                "media subscription outside pull session",
+            ));
+        };
+        let deadline = now
+            .checked_add(self.catalog.response_timeout)
+            .ok_or(MoqProtoError::TimeoutOverflow("SUBSCRIBE response"))?;
+        let mut params = self.auth_params_for(&name);
+        if let Some(filter) = fill {
+            self.fetches.check_capacity()?;
+            params.push(fill_parameter(filter, None));
+        }
         let id = self
             .driver
             .moqt_mut()
             .ok_or(MoqProtoError::Protocol("MOQT session unavailable"))?
-            .send_subscribe(
-                FullTrackName::new(self.namespace.clone(), FullTrackName::CATALOG_TRACK_NAME),
-                SubscriberPriority(0),
-                GroupOrder::Ascending,
-                SubscriptionFilter::LatestObject,
-                auth,
-            )?;
-        self.catalog.request_id = Some(id);
-        self.catalog.catalog_response_by = Some(response_by);
+            .send_subscribe(name.clone(), priority, order, filter, params)?;
+        if let Some(fill) = fill {
+            self.fetches.open_fill(id, id, name.clone(), fill, deadline);
+        }
+        self.catalog.subscriptions.insert(
+            name,
+            SelectedTrack {
+                id,
+                kind,
+                filter,
+                requested_order: order,
+                admission: Admission::Pending(deadline),
+                largest_group: None,
+                group_update: None,
+                boundary: None,
+                interrupted: false,
+                delivered: BTreeSet::new(),
+            },
+        );
         Ok(())
     }
 
-    /// Request an immediate keyframe on all active video subscriptions.
+    pub(super) fn subscribe_catalog(&mut self, now: Instant) -> MoqProtoResult<()> {
+        self.subscribe_track(now, self.catalog.catalog.clone(), Kind::Catalog)
+    }
+
+    pub(super) fn accept_subscription(
+        &mut self,
+        now: Instant,
+        track: FullTrackName,
+        id: RequestId,
+        alias: TrackAlias,
+        largest: Option<Location>,
+        properties: &[RawKeyValuePair],
+    ) {
+        if !self.catalog.contains(&track, id) {
+            return;
+        }
+        let Some(summary) = self.apply_track_properties(now, &track, id, properties) else {
+            return;
+        };
+        let Some(selected) = self.catalog.subscriptions.get_mut(&track) else {
+            return;
+        };
+        selected.admission = Admission::Active {
+            alias,
+            range: SubscriptionRange::new(selected.filter, largest),
+            dynamic_groups: summary.dynamic_groups,
+        };
+        selected
+            .requested_order
+            .get_or_insert(summary.default_group_order);
+        selected.largest_group = largest.map(|loc| loc.group);
+        if selected.kind == Kind::Video {
+            self.pending_events
+                .push(MoqClientEngineEvent::VideoTrack { active: true });
+        }
+        self.accept_fill(now, id, id, largest);
+        self.release_live(now, id, &track);
+    }
+
+    pub(super) fn accept_subscription_update(
+        &mut self,
+        now: Instant,
+        id: RequestId,
+        update_id: RequestId,
+        largest: Option<Location>,
+    ) {
+        let Some(track) = self
+            .catalog
+            .subscriptions
+            .values_mut()
+            .find(|s| s.id == id && s.active().is_some())
+        else {
+            return;
+        };
+        if let Some(location) = largest {
+            track.observe_largest(location);
+        }
+        if track
+            .group_update
+            .is_some_and(|(pending, _)| pending == update_id)
+        {
+            track.group_update = None;
+        }
+        self.accept_fill(now, id, update_id, largest);
+    }
+
+    /// NEW_GROUP_REQUEST carries the largest known Group ID plus one. A
+    /// publisher that omitted DYNAMIC_GROUPS has not offered this facility.
     pub fn request_keyframe(&mut self, now: Instant) -> bool {
         if !self.check_pull_deadlines(now) {
             return false;
         }
+        let Some((name, s)) = self.catalog.subscriptions.iter().find(|(_, s)| {
+            s.kind == Kind::Video
+                && s.group_update.is_none()
+                && matches!(
+                    s.admission,
+                    Admission::Active {
+                        dynamic_groups: true,
+                        ..
+                    }
+                )
+        }) else {
+            return false;
+        };
+        let id = s.id;
+        let name = name.clone();
+        let next = match s.largest_group {
+            None => 0,
+            Some(group) => {
+                let Some(next) = group.0.checked_add(1) else {
+                    return false;
+                };
+                next
+            }
+        };
+        let Some(deadline) = now.checked_add(self.catalog.response_timeout) else {
+            self.fail_protocol_error(MoqProtoError::TimeoutOverflow("REQUEST_UPDATE"));
+            return false;
+        };
+        let mut params = self.auth_params_for(&name);
+        params.push(MessageParameter::NewGroupRequest(next));
         let Some(moqt) = self.driver.moqt_mut() else {
             return false;
         };
-        let result = self.catalog.video_requests().try_fold(false, |sent, id| {
-            moqt.send_request_update(id, vec![MessageParameter::NewGroupRequest(1)])
-                .map(|updated| sent || updated)
-        });
-        let sent = match result {
-            Ok(sent) => sent,
+        match moqt.send_request_update(id, params) {
+            Ok(Some(update_id)) => {
+                if let Some(track) = self.catalog.subscriptions.get_mut(&name) {
+                    track.group_update = Some((update_id, deadline));
+                }
+                self.drive(now);
+                true
+            }
+            Ok(None) => false,
             Err(error) => {
                 self.fail_protocol_error(error);
-                return false;
+                false
             }
-        };
-        if sent {
-            self.drive(now);
         }
-        sent
     }
 
-    /// Switch the video rendition and emit its configuration before media starts.
     pub fn select_video_track(&mut self, now: Instant, target_track_name: impl Into<String>) {
         if !self.check_pull_deadlines(now) {
             return;
@@ -417,19 +583,93 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
     }
 
-    pub(super) fn catalog_updated(&mut self, now: Instant, unit_id: Option<TapUnitId>) {
+    fn reconcile_subscriptions(&mut self, now: Instant) -> MoqProtoResult<()> {
+        let MoqSessionMode::PullSubscribe {
+            want_video,
+            want_audio,
+            ..
+        } = self.mode
+        else {
+            return Ok(());
+        };
         let Some(cat) = self.ingest.catalog() else {
+            return Ok(());
+        };
+        let mut desired = Vec::new();
+        let mut has_video = false;
+        for track in &cat.tracks {
+            let kind = match track.media_role() {
+                Some(MsfTrackRole::Video)
+                    if want_video
+                        && !has_video
+                        && self
+                            .catalog
+                            .preferred_video
+                            .as_ref()
+                            .is_none_or(|target| target == &track.name) =>
+                {
+                    has_video = true;
+                    Kind::Video
+                }
+                Some(MsfTrackRole::Audio) if want_audio => Kind::Audio,
+                _ => continue,
+            };
+            desired.push((track.full_track_name(&self.namespace), kind));
+        }
+        self.catalog.complete = cat.is_complete == Some(true) && cat.tracks.is_empty();
+        let missing = !self.catalog.complete
+            && (((want_video || want_audio) && desired.is_empty())
+                || (want_video && self.catalog.preferred_video.is_some() && !has_video));
+        if !missing {
+            self.catalog.missing_selection_by = None;
+        } else if self.catalog.missing_selection_by.is_none() {
+            self.catalog.missing_selection_by = Some(
+                now.checked_add(self.catalog.response_timeout)
+                    .ok_or(MoqProtoError::TimeoutOverflow("SUBSCRIBE selection"))?,
+            );
+        }
+        let moqt = self
+            .driver
+            .moqt_mut()
+            .ok_or(MoqProtoError::Protocol("MOQT session unavailable"))?;
+        self.catalog.subscriptions.retain(|name, sub| {
+            let keep = sub.kind == Kind::Catalog
+                || desired.iter().any(|(n, k)| n == name && *k == sub.kind);
+            if !keep {
+                moqt.cancel_request(sub.id);
+                self.fetches.retire(sub.id);
+            }
+            keep
+        });
+        for (name, kind) in desired {
+            if !self.catalog.subscriptions.contains_key(&name) {
+                self.subscribe_track(now, name, kind)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_config_changes(&mut self, now: Instant, unit_id: Option<TapUnitId>) {
+        if let Some(cat) = self.ingest.catalog() {
+            for frame in self.catalog.config_changes(&self.mode, cat, &self.ingest) {
+                self.emit_pull_frame(now, frame, unit_id);
+            }
+        }
+    }
+
+    pub(super) fn catalog_fill_pending(&self) -> bool {
+        self.fetches.catalog_pending(&self.catalog.catalog)
+    }
+
+    pub(super) fn catalog_updated(&mut self, now: Instant, unit_id: Option<TapUnitId>) {
+        if unit_id.is_some() {
+            self.catalog.catalog_source = unit_id;
+        }
+        if self.catalog_fill_pending() {
             return;
-        };
-        let auth = self.auth_params();
+        }
         let video = self.video_subscribe_request_id();
-        let reconcile_res = match self.driver.moqt_mut() {
-            Some(moqt) => self
-                .catalog
-                .reconcile(now, &self.mode, &self.namespace, cat, auth, moqt),
-            None => Err(MoqProtoError::Protocol("MOQT session unavailable")),
-        };
-        if let Err(error) = reconcile_res {
+        if let Err(error) = self.reconcile_subscriptions(now) {
             self.fail_protocol_error(error);
             return;
         }
@@ -437,35 +677,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             self.pending_events
                 .push(MoqClientEngineEvent::VideoTrack { active: false });
         }
-        for frame in self.catalog.config_changes(&self.mode, cat, &self.ingest) {
-            self.emit_pull_frame(now, frame, unit_id);
-        }
-    }
-}
-
-fn classify_msf_track_role(track: &MsfTrack) -> MsfTrackRole {
-    if let Some(role) = &track.role {
-        return role.clone();
-    }
-    if let Some(codec) = &track.codec {
-        if codec.is_video() {
-            return MsfTrackRole::Video;
-        }
-        if matches!(
-            codec,
-            WebCodecsCodec::Opus
-                | WebCodecsCodec::Mp4a { .. }
-                | WebCodecsCodec::Flac
-                | WebCodecsCodec::Pcm
-        ) {
-            return MsfTrackRole::Audio;
-        }
-    }
-    if track.name.contains("video") {
-        MsfTrackRole::Video
-    } else if track.name.contains("audio") {
-        MsfTrackRole::Audio
-    } else {
-        MsfTrackRole::Metadata
+        self.emit_config_changes(now, self.catalog.catalog_source);
+        self.fetch_catalog_ready(now);
     }
 }

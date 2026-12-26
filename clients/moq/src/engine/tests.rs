@@ -14,8 +14,7 @@ use moq_adapter::egress::{MoqEgressEngine, MoqStandardTrackKind, PackagedMoqObje
 use moq_formats::{
     codec_id::WebCodecsCodec,
     msf::{MsfTrack, MsfTrackRole},
-    primitives::{ALPN_H3, ALPN_MOQT},
-    transport::messages::FetchMode,
+    primitives::{ALPN_H3, ALPN_MOQT, ObjectId, PublisherPriority},
 };
 use moq_proto::tls::{MoqCertVerification, build_quic_client_config};
 use moq_server::{cert::build_quic_server_config, config::MoqServerConfig};
@@ -72,8 +71,9 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
             mode: MoqSessionMode::PullSubscribe {
                 want_video: true,
                 want_audio: true,
-                filter: SubscriptionFilter::LatestObject,
-                group_order: GroupOrder::Ascending,
+                filter: LocationFilter::NextObject,
+                fill: Some(LocationFilter::RelativeStart { groups: 1 }),
+                group_order: None,
             },
             auth: Some(AuthToken::UseValue {
                 token_type: 7,
@@ -191,13 +191,32 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                             .and_then(MoqStandardTrackKind::from_track_name)
                         && let Some(moqt) = srv_drv.moqt_mut()
                     {
-                        let alias = moqt
-                            .accept_subscribe(request.request_id, &request.track, kind)
-                            .unwrap();
-                        for obj in srv_egress.latest_cached_group(kind) {
-                            moqt.send_subgroup_object(alias, &obj, GroupOrder::Ascending)
-                                .unwrap();
-                        }
+                        assert_eq!(request.filter(), LocationFilter::NextObject);
+                        assert_eq!(
+                            request.fill_parameters(),
+                            Some(
+                                [MessageParameter::LocationFilter(
+                                    LocationFilter::RelativeStart { groups: 1 }
+                                )]
+                                .as_slice()
+                            )
+                        );
+                        let largest = srv_egress.largest_location(kind);
+                        moqt.accept_subscribe(
+                            request.request_id,
+                            &request.track,
+                            kind,
+                            largest,
+                            kind.track_properties(true),
+                        )
+                        .unwrap();
+                        assert!(moqt.fulfill_fill(
+                            request.request_id,
+                            GroupOrder::Ascending,
+                            &moq_adapter::egress::FetchWindow::from_objects(
+                                srv_egress.latest_cached_group(kind)
+                            )
+                        ));
                     }
                 }
                 let _ = srv_drv.drive(now);
@@ -238,17 +257,11 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
         );
 
         assert!(
-            cli.send_fetch(
+            cli.request_fill(
                 now,
-                FetchMode::Standalone {
-                    track: FullTrackName::new(
-                        TrackNamespace::from_yams_stream("live", "another"),
-                        "video"
-                    ),
-                    start: Location::ZERO,
-                    end: Location::ZERO,
-                },
-                GroupOrder::Ascending
+                &FullTrackName::new(TrackNamespace::from_yams_stream("live", "another"), "video"),
+                LocationFilter::None,
+                None
             )
             .is_none()
         );
@@ -289,12 +302,13 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                 ..
             })
         )));
-        assert!(
-            tap_events.iter().any(|(_, e)| matches!(
-                e,
-                TapEvent::Signaling(TapSignalingEvent::MsfCatalog { .. })
-            ))
-        );
+        assert!(tap_events.iter().any(|(_, e)| matches!(
+            e,
+            TapEvent::Signaling(TapSignalingEvent::MsfCatalog {
+                direction: TapDir::Rx,
+                ..
+            })
+        )));
         assert!(tap_events.iter().any(|(_, e)| matches!(
             e,
             TapEvent::TransportUnit {
@@ -318,7 +332,7 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
         pps::Pps,
         sps::{Sps, chroma_format_idc::ChromaFormatIdc},
     };
-    use moq_formats::msf::{MSF_CATALOG_VERSION, MsfCatalog, MsfCatalogDocument, MsfPackaging};
+    use moq_formats::msf::{MsfCatalog, MsfCatalogDocument, MsfPackaging};
     use wire_codec::{WireDecode as _, WireEncode as _};
 
     // Baseline 320x192 H.264 SPS & PPS
@@ -333,18 +347,10 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
     let avcc = AvcDecoderConfigurationRecord::try_from((&parsed_sps, &parsed_pps)).unwrap();
     let avcc_bytes = avcc.encode_to_bytes().unwrap();
 
-    let catalog = MsfCatalog {
-        version: MSF_CATALOG_VERSION,
-        generated_at: None,
-        is_complete: Some(true),
+    let mut catalog = MsfCatalog {
         tracks: vec![
             MsfTrack {
-                namespace: None,
-                name: "video_low".to_owned(),
-                packaging: MsfPackaging::Loc,
                 role: Some(MsfTrackRole::Video),
-                is_live: true,
-                stream_mapping: None,
                 codec: Some(WebCodecsCodec::Avc1 {
                     profile_idc: 0x42,
                     constraint_flags: 0xC0,
@@ -355,38 +361,24 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
                 framerate: Some(30.0),
                 bitrate: Some(400_000),
                 timescale: Some(1_000_000),
-                samplerate: None,
-                channel_config: None,
-                init_data: None,
-                sframe: None,
                 render_group: Some(1),
-                alt_group: None,
-                depends: Vec::new(),
-            }
-            .with_init_data_bytes(&avcc_bytes),
+                ..MsfTrack::new("video_low", MsfPackaging::Loc, true)
+            },
             MsfTrack {
-                namespace: None,
-                name: "video_high".to_owned(),
-                packaging: MsfPackaging::Loc,
                 role: Some(MsfTrackRole::Video),
-                is_live: true,
-                stream_mapping: None,
                 codec: Some("vp09.00.31.08".parse().unwrap()),
                 width: Some(1280),
                 height: Some(720),
                 framerate: Some(60.0),
                 bitrate: Some(2_500_000),
                 timescale: Some(1_000_000),
-                samplerate: None,
-                channel_config: None,
-                init_data: None,
-                sframe: None,
                 render_group: Some(1),
-                alt_group: None,
-                depends: Vec::new(),
+                ..MsfTrack::new("video_high", MsfPackaging::Loc, true)
             },
         ],
+        ..MsfCatalog::default()
     };
+    catalog.set_inline_init_data(0, &avcc_bytes).unwrap();
     let cat_json = Bytes::from(MsfCatalogDocument::Snapshot(catalog).to_json_vec().unwrap());
 
     let srv_cfg_raw = MoqServerConfig::default();
@@ -426,8 +418,9 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
             mode: MoqSessionMode::PullSubscribe {
                 want_video: true,
                 want_audio: false,
-                filter: SubscriptionFilter::LatestObject,
-                group_order: GroupOrder::Ascending,
+                filter: LocationFilter::NextObject,
+                fill: Some(LocationFilter::RelativeStart { groups: 1 }),
+                group_order: None,
             },
             auth: None,
             moqt_cfg: MoqtEngineConfig::default(),
@@ -526,6 +519,8 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
                                 } else {
                                     MoqStandardTrackKind::Video
                                 },
+                                None,
+                                Vec::new(),
                             )
                             .unwrap();
                         if request.track.name == FullTrackName::CATALOG_TRACK_NAME {
@@ -601,6 +596,53 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
         MediaFrame::VideoConfig { config, .. }
             if matches!(config.as_ref(), VideoConfig::Vp9(c) if c.width == Some(1280) && c.height == Some(720))
     )));
+}
+
+#[test]
+fn history_preflight_checks_the_combined_name_budget_and_absolute_filter() {
+    let ns = TrackNamespace::from_yams_stream("live", "video");
+    let validate = |track_name: &str, filter| {
+        MoqSessionMode::PullFetch {
+            track_name: track_name.to_owned(),
+            filter,
+            group_order: GroupOrder::Ascending,
+        }
+        .validate(&ns, None)
+    };
+    let oversized = "v".repeat(TrackNamespace::MAX_NAME_BYTES as usize);
+    assert!(matches!(
+        validate(&oversized, LocationFilter::None),
+        Err(MoqClientError::Format(
+            MoqFormatError::FieldLengthExceeded { .. }
+        ))
+    ));
+    assert!(validate("", LocationFilter::None).is_err());
+    for filter in [
+        LocationFilter::NextObject,
+        LocationFilter::RelativeStart { groups: 1 },
+        LocationFilter::AbsoluteRange {
+            start: Location {
+                group: GroupId(0),
+                object: ObjectId(1),
+            },
+            end: Location::ZERO,
+        },
+    ] {
+        assert!(matches!(
+            validate("video", filter),
+            Err(MoqClientError::Format(MoqFormatError::InvalidFilter))
+        ));
+    }
+    assert!(
+        validate(
+            "video",
+            LocationFilter::AbsoluteRange {
+                start: Location::ZERO,
+                end: Location::ZERO
+            }
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -681,7 +723,7 @@ mod pull_transport;
 mod transport;
 
 #[tokio::test]
-async fn oversized_request_token_keeps_the_encoding_error_with_available_credit() {
+async fn oversized_request_token_keeps_the_encoding_error() {
     use moq_formats::errors::MoqFormatError;
     use yams_diagnostics::{DiagnosticReport, find_source};
 
@@ -696,16 +738,16 @@ async fn oversized_request_token_keeps_the_encoding_error_with_available_credit(
             MoqSessionMode::PullSubscribe {
                 want_video: true,
                 want_audio: false,
-                filter: SubscriptionFilter::LatestObject,
-                group_order: GroupOrder::Ascending,
+                filter: LocationFilter::NextObject,
+                fill: Some(LocationFilter::RelativeStart { groups: 1 }),
+                group_order: None,
             },
         ),
         (
             "FETCH",
             MoqSessionMode::PullFetch {
                 track_name: FullTrackName::CATALOG_TRACK_NAME.into(),
-                start: Location::ZERO,
-                end: Location::ZERO,
+                filter: LocationFilter::None,
                 group_order: GroupOrder::Ascending,
             },
         ),
@@ -729,7 +771,7 @@ async fn oversized_request_token_keeps_the_encoding_error_with_available_credit(
             token_value: Bytes::from("PRIVATE_CREDENTIAL".repeat(4096)),
         };
         let mut link = transport::QuicLink::connect(mode, false, Some(auth)).await;
-        link.complete_setup(RequestId(256));
+        link.complete_setup();
         let error = if kind == "PUBLISH" {
             link.client.push_frame(link.now, &config).unwrap_err()
         } else {

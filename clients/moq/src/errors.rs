@@ -1,6 +1,8 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use moq_formats::transport::error_codes::{RequestErrorCode, StreamResetErrorCode};
+use moq_formats::transport::error_codes::{
+    PublishDoneCode, RequestErrorCode, StreamResetErrorCode,
+};
 use moq_proto::{connection_driver::ConnectionClose, moqt_engine::OutboundSubgroupKey};
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
@@ -68,6 +70,15 @@ impl PublishFailure {
 #[derive(Debug, Error)]
 pub enum ObjectFailure {
     #[context]
+    #[error("invalid MoQ track properties")]
+    TrackProperties,
+    #[error("incomplete MoQ FETCH range ({kind:?}) through {group}/{object}")]
+    IncompleteRange {
+        kind: moq_formats::transport::data_streams::FetchRangeKind,
+        group: u64,
+        object: u64,
+    },
+    #[context]
     #[error("invalid MSF catalog object")]
     Catalog,
     #[context]
@@ -81,7 +92,20 @@ pub enum ObjectFailure {
 impl Diagnostic for ObjectFailure {
     fn diagnostic(&self) -> Option<Reason> {
         match self {
-            Self::Catalog(e) | Self::Subscription(e) | Self::Fetch(e) => e.diagnostic(),
+            Self::TrackProperties(e)
+            | Self::Catalog(e)
+            | Self::Subscription(e)
+            | Self::Fetch(e) => e.diagnostic(),
+            Self::IncompleteRange {
+                kind,
+                group,
+                object,
+            } => Some(reason!(
+                "moq.fetch_incomplete",
+                status = u64::from(*kind),
+                group = *group,
+                object = *object
+            )),
         }
     }
 }
@@ -123,11 +147,18 @@ pub enum MoqClientError {
     #[error("moq protocol error: {0}")]
     Proto(#[source] Arc<moq_proto::errors::MoqProtoError>),
 
-    #[error("too many pending MoQ FETCH controls")]
+    #[error("too many pending MoQ fill controls")]
     ControlQueueFull,
 
     #[error("MOQT request rejected ({code:?})")]
-    RequestRejected { code: RequestErrorCode },
+    RequestRejected {
+        code: RequestErrorCode,
+        /// Minimum delay from REQUEST_ERROR. None advises against retrying.
+        retry_after: Option<Duration>,
+    },
+
+    #[error("MoQ publisher ended the subscription ({status_code:?})")]
+    PublishDone { status_code: PublishDoneCode },
 
     #[error("MoQ media stream reset before FIN ({0:?})")]
     MediaInterrupted(StreamResetErrorCode),
@@ -167,8 +198,16 @@ impl Diagnostic for MoqClientError {
             Self::Adapter(error) => error.reason(),
             Self::Proto(error) => return error.diagnostic(),
             Self::ControlQueueFull => reason!("moq.control_queue_full"),
-            Self::RequestRejected { code } => {
-                reason!("moq.request_rejected", status = code.to_code())
+            Self::RequestRejected { code, retry_after } => match retry_after {
+                Some(delay) => reason!(
+                    "moq.request_rejected",
+                    status = code.to_code(),
+                    retry_after_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)
+                ),
+                None => reason!("moq.request_rejected", status = code.to_code()),
+            },
+            Self::PublishDone { status_code } => {
+                reason!("moq.publish_done", status = status_code.to_code())
             }
             Self::MediaInterrupted(code) => {
                 reason!("moq.media_interrupted", status = code.to_code())

@@ -1,7 +1,7 @@
 //! Observe the peer's close, independently of the client's return value.
 use std::time::Duration;
 
-use moq_formats::primitives::Location;
+use moq_formats::transport::params::{GroupOrder, LocationFilter};
 use moq_server::{cert::build_quic_server_config, config::MoqServerConfig};
 use quinn_proto::{ConnectionError, DatagramEvent, Endpoint, EndpointConfig, Event};
 use tokio::sync::mpsc;
@@ -21,8 +21,8 @@ async fn bind_failure_keeps_the_os_error_but_not_the_media_target() {
         .fetch(
             "moqt://127.0.0.1/route/live/PRIVATE",
             "video",
-            Location::ZERO,
-            Location::ZERO,
+            LocationFilter::None,
+            GroupOrder::Ascending,
         )
         .await
         .expect_err("address is already bound");
@@ -85,8 +85,8 @@ async fn invalid_setup_and_idle_timeouts_fail_before_binding_socket() {
                 .fetch(
                     "moqt://127.0.0.1/route/live/demo",
                     "video",
-                    Location::ZERO,
-                    Location::ZERO,
+                    LocationFilter::None,
+                    GroupOrder::Ascending,
                 )
                 .await
                 .unwrap_err();
@@ -153,7 +153,7 @@ async fn subscription_timeout_closes_quic_while_waiting_for_setup() {
 async fn fetch_timeout_closes_quic_while_waiting_for_setup() {
     assert_setup_timeout(TimeoutStage::FetchSetup, async |client, url| {
         client
-            .fetch(url, "video", Location::ZERO, Location::ZERO)
+            .fetch(url, "video", LocationFilter::None, GroupOrder::Ascending)
             .await
             .map(drop)
     })
@@ -254,13 +254,7 @@ async fn assert_setup_timeout(
 #[tokio::test]
 async fn push_and_fetch_timeout_at_setup_deadline_when_server_sends_setup_but_withholds_admission()
 {
-    use moq_formats::{
-        primitives::RequestId,
-        transport::{
-            messages::{ControlStreamMessage, SetupMessage},
-            params::SetupOption,
-        },
-    };
+    use moq_formats::transport::messages::{ControlStreamMessage, SetupMessage};
     use quinn_proto::Dir;
     use wire_codec::WireEncode;
 
@@ -281,7 +275,7 @@ async fn push_and_fetch_timeout_at_setup_deadline_when_server_sends_setup_but_wi
                 .with_pinned_sha256_hashes(resolver.hashes_handle().current_sha256_hashes())
         });
 
-        // Peer replies with SERVER_SETUP immediately, then withholds REQUEST_OK / FETCH_OK!
+        // Peer replies with SETUP immediately, then withholds REQUEST_OK / FETCH_OK!
         let peer = async {
             let mut endpoint = Endpoint::new(
                 Arc::new(EndpointConfig::default()),
@@ -329,13 +323,14 @@ async fn push_and_fetch_timeout_at_setup_deadline_when_server_sends_setup_but_wi
                         return close.reason;
                     }
                 }
-                if !sent_server_setup && let Some(ctrl_bi) = peer.streams().accept(Dir::Bi) {
+                if !sent_server_setup && peer.streams().accept(Dir::Uni).is_some() {
+                    let control = peer.streams().open(Dir::Uni).unwrap();
                     let reply = ControlStreamMessage::Setup(SetupMessage {
-                        options: vec![SetupOption::MaxRequestId(RequestId(32))],
+                        options: Vec::new(),
                     })
                     .encode_to_bytes()
                     .unwrap();
-                    peer.send_stream(ctrl_bi).write(&reply).unwrap();
+                    peer.send_stream(control).write(&reply).unwrap();
                     sent_server_setup = true;
                 }
                 tx.clear();
@@ -352,7 +347,7 @@ async fn push_and_fetch_timeout_at_setup_deadline_when_server_sends_setup_but_wi
         let op = async {
             if is_fetch {
                 client
-                    .fetch(&url, "video", Location::ZERO, Location::ZERO)
+                    .fetch(&url, "video", LocationFilter::None, GroupOrder::Ascending)
                     .await
                     .map(drop)
             } else {
