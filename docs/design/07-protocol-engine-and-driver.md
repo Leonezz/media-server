@@ -24,7 +24,7 @@
 | [RTMP 服务端](../../servers/rtmp/src/session.rs) 和 [Engine](../../servers/rtmp/src/engine/session_engine.rs) | 输入缓冲、握手、单次读写、写入前缀确认、读空闲和写停滞分开 | 逐项等待 [绑定与转发](../../servers/rtmp/src/session/binding.rs) 会暂停同一循环的网络与时钟。退出排空没有独立期限，部分错误被忽略 |
 | [RTSP 服务端](../../servers/rtsp/src/session.rs) 与 [控制处理](../../servers/rtsp/src/session/control.rs) | 同一任务推进 TCP、UDP、媒体与 RTCP，已有 prepare_setup | 首个录制 SETUP 先取得发布并安装角色，之后 UDP 绑定和轨道提交仍可能失败。UDP 固定顺序遍历，发送结果被忽略 |
 | [RTMP 客户端](../../clients/rtmp/src/client.rs)、[RTSP 客户端](../../clients/rtsp/src/client/session.rs) 与 [传输](../../clients/rtsp/src/client/transport.rs) | 两端 Engine 已保留输出缓冲和写入确认 | 循环外或分支内等待写空和 flush。慢写时同一任务失去处理 Stop、超时和保活的机会 |
-| [WebRTC 服务端](../../servers/webrtc/src/session.rs)、[客户端](../../clients/webrtc/src/client/session.rs) | 并发轮询写进度、控制、媒体和计时，客户端跨轮持有同一次 HTTP exchange | [写队列](../../proto/webrtc/src/transport/outbound.rs) 的部分 UDP 失败和过载都返回成功。落后追帧单轮可能额外处理 2048 帧 |
+| [WebRTC 服务端](../../servers/webrtc/src/session.rs)、[客户端](../../clients/webrtc/src/client/session.rs) | 并发轮询写进度、控制、媒体和计时，客户端跨轮持有同一次 HTTP exchange | [写队列](../../transport/webrtc/src/outbound.rs) 的部分 UDP 失败和过载都返回成功。落后追帧单轮可能额外处理 2048 帧 |
 | [MoQ 连接](../../proto/moq/src/connection_driver.rs)、[服务端](../../servers/moq/src/session.rs)、[客户端](../../clients/moq/src/client.rs) | 双端共用 QUIC、WebTransport 和 MOQT 状态机，流被阻塞时保存剩余片段 | 部分路径先取期限再取待发包，固定优先级可能挤压计时。服务端持有 MOQT 可变借用等待业务，收发和内部推进缺乏统一轮次上限 |
 | [STUN 服务](../../servers/stun/src/server.rs)、[TURN 会话](../../servers/turn/src/session.rs) 和 [Allocation](../../servers/turn/src/allocation.rs) | STUN 可直接给出 Reply 或 Discard，TURN 已有独立分配引擎 | STUN 共享 UDP 循环串行等待鉴权。TURN 会话等待分配命令结果时，分配任务可能正在等待会话接收事件，满队列下有相互等待风险 |
 | [HTTP-FLV Body](../../servers/http/src/sessions/httpflv/session.rs) 与 [拉流客户端](../../clients/httpflv/src/client.rs) | Body 按需消费，客户端与 HTTP 传输解耦 | 低频媒体可能不足以触发按大小刷新。客户端每轮重建相对读超时，无效控制也会让期限后移 |
@@ -115,7 +115,7 @@ enum Step<E, Wait> {
 
 ## 4. 时间与超时
 
-生产驱动从同一单调时钟取值并传给 Engine。测试向 Engine 传入受控的 `std::time::Instant`，Tokio 驱动可用 [tokio::time::Instant](https://docs.rs/tokio/latest/tokio/time/struct.Instant.html) 在边界转换，确保暂停时间的测试中读时钟和睡眠来自同一时间轴。NTP、协议日期等墙钟值通过 [ClockAnchor](../../servers/rtp/src/clock.rs) 或显式输入提供。新建轨道按实际创建时刻设置起点。握手随机数、事务 ID 和 RTCP 抖动从受控入口取得，便于重放测试，生产仍满足协议的随机性要求。
+生产驱动从同一单调时钟取值并传给 Engine。测试向 Engine 传入受控的 `std::time::Instant`，Tokio 驱动可用 [tokio::time::Instant](https://docs.rs/tokio/latest/tokio/time/struct.Instant.html) 在边界转换，确保暂停时间的测试中读时钟和睡眠来自同一时间轴。NTP、协议日期等墙钟值通过 [ClockAnchor](../../proto/rtp/src/clock.rs) 或显式输入提供。新建轨道按实际创建时刻设置起点。握手随机数、事务 ID 和 RTCP 抖动从受控入口取得，便于重放测试，生产仍满足协议的随机性要求。
 
 | 期限 | 起点与更新条件 | 到期处理 |
 | --- | --- | --- |
@@ -160,7 +160,7 @@ enum Step<E, Wait> {
 
 对独立数据报保留完整内容、目标、Socket 代次与截止时间。成功提交整包才确认。失败、过期、主动丢弃和路径失效分别报告。短结果按异常处理，绝不把余下字节当作新数据报补发。按路径与轨道轮转，保证 RTCP、握手和其他控制有容量。可靠控制不能沿用实时媒体的丢弃策略。
 
-[RTSP 打包](../../servers/rtsp/src/engine/media.rs) 当前在编码与排队前调用 [on_outbound_rtp](../../servers/rtp/src/track_engine.rs)，会更新发送统计和重传历史。[RTCP 报告](../../servers/rtp/src/rtcp_context.rs) 在生成时已推进发送状态。目标分成以下步骤。
+[RTSP 打包](../../servers/rtsp/src/engine/media.rs) 当前在编码与排队前调用 [on_outbound_rtp](../../proto/rtp/src/track_engine.rs)，会更新发送统计和重传历史。[RTCP 报告](../../proto/rtp/src/rtcp_context.rs) 在生成时已推进发送状态。目标分成以下步骤。
 
 1. 生成时预留序号、生成协议所需的时间戳和报告快照，带上有界的完成标记。已分配序号按协议处理，禁止失败后简单回退共享计数器。
 2. UDP 整包接受或 TCP 写入游标越过完整交错包边界后，才提交该包的发送统计和有效重传历史。写入独立 writer 的通道只表示已排队，必要时由 writer 回传完成结果。
@@ -201,7 +201,7 @@ stateDiagram-v2
 
 ### 7.2 WebRTC
 
-- 保留 [共享传输引擎](../../proto/webrtc/src/peer.rs) 和 [双端写队列](../../proto/webrtc/src/transport/outbound.rs) 的控制预留、绝对期限及成功后出队。细分媒体主动丢弃、通道排队、UDP 接受、发送错误和选中路径关闭。失效候选只清除自身积压，不能关闭已选中的其他路径。
+- 保留 [共享传输引擎](../../proto/webrtc/src/peer.rs) 和 [双端写队列](../../transport/webrtc/src/outbound.rs) 的控制预留、绝对期限及成功后出队。细分媒体主动丢弃、通道排队、UDP 接受、发送错误和选中路径关闭。失效候选只清除自身积压，不能关闭已选中的其他路径。
 - [客户端信令](../../clients/webrtc/src/client/session.rs) 已跨轮保存单次 PATCH，继续由同一操作持有 ETag。ICE 重启、重新绑定和选层完成须检查当前资源版本。取消后不重复 PATCH 或 DELETE。
 - [服务端路由](../../servers/webrtc/src/server/routes.rs) 的控制和删除预留依赖单个生产者。多生产者场景必须原子预留或拆通道。将落后追帧转给 [Topic 04](04-media-delivery.md)，每轮同时推进 ICE、DTLS、RTCP、控制、写入与媒体。
 
@@ -216,7 +216,7 @@ stateDiagram-v2
 
 - [STUN UDP](../../servers/stun/src/server.rs) 的本地验证可同步完成。远端材料查询按来源和全局容量调度，保留事务所需报文与地址，限制总字节和时间。TCP 有独立读取、组装与写入期限。[客户端](../../clients/stun/src/client.rs) 的连接与首写受建立期限约束，开始事务后由事务池决定重传。
 - [TURN UDP](../../servers/turn/src/server.rs) 已在队满时保留活动路由。延迟关闭通知还要核对地址与代次。只有 Binding 的独立请求优先按无状态路径处理。必须保留的未分配会话有闲置期限及数量上限，[现有会话期限](../../servers/turn/src/session_engine.rs) 主要覆盖 EVEN-PORT 预留。分配、权限与绑定保留自己的期限。
-- 会话发送 Allocation 命令后保留待回执事务，继续接收分配事件。可靠控制回复、终止通知和可丢的数据报分开处理。[TURN 客户端](../../clients/turn/src/session.rs) 的中继接收者过慢时按有界数据报策略处理，仍推进 [刷新和租约](../../clients/turn/src/engine.rs) 与 Deallocate。
+- 会话发送 Allocation 命令后保留待回执事务，继续接收分配事件。可靠控制回复、终止通知和可丢的数据报分开处理。[TURN 客户端](../../clients/turn/src/session.rs) 的中继接收者过慢时按有界数据报策略处理，仍推进 [刷新和租约](../../proto/turn/src/engine.rs) 与 Deallocate。
 
 ### 7.5 HTTP-FLV 和 HTTP 传输
 
@@ -251,7 +251,7 @@ stateDiagram-v2
 | 07-B | P0 | [MoQ 双端内存测试](../../servers/moq/src/tests.rs) 与 [客户端测试](../../clients/moq/src/engine/tests.rs) 覆盖两种 ALPN，关闭统计唤醒，首批发送后只推进时钟。验证新期限、重传、流控与 [FIN 取消](../../proto/moq/src/moqt_engine/tests.rs) |
 | 07-C | P0 | 持续媒体与 UDP 流量下仍能推进硬期限、每轨 RTCP、控制和停止。人为把单轮预算降到一个最小单元，验证没有丢唤醒、空转或控制饥饿 |
 | 07-D | P0 | [RTMP Engine](../../servers/rtmp/src/engine/session_engine/tests.rs) 和 [全双工测试](../../servers/rtmp/src/session/tests.rs) 覆盖慢鉴权、挂起发布、长拆包、批量超水位、读写并行、写停滞和超时后晚到的资源 |
-| 07-E | P0 | [RTSP Engine](../../servers/rtsp/src/engine/tests.rs)、[会话测试](../../servers/rtsp/src/session/tests.rs) 与 [RTP 轨道测试](../../servers/rtp/src/track_engine/tests.rs) 覆盖 SETUP 逐阶段失败回滚、UDP 发送失败、TCP 交错包部分写和 RTCP 报告区间的成功与失败 |
+| 07-E | P0 | [RTSP Engine](../../servers/rtsp/src/engine/tests.rs)、[会话测试](../../servers/rtsp/src/session/tests.rs) 与 [RTP 轨道测试](../../proto/rtp/src/track_engine/tests.rs) 覆盖 SETUP 逐阶段失败回滚、UDP 发送失败、TCP 交错包部分写和 RTCP 报告区间的成功与失败 |
 | 07-F | P0 | [WebRTC 服务端](../../servers/webrtc/src/session/tests.rs) 与 [客户端取消测试](../../clients/webrtc/src/client/tests.rs) 覆盖满队列仍响应 PATCH、旧候选关闭、ETag 一次提交及取消后最多一次 DELETE |
 | 07-G | P0 | [TURN 分流](../../servers/turn/src/server.rs) 与 MoQ 验证 Full 保留、Closed 比对代次、旧任务晚退出。测试两个方向容量均为 1 时的控制响应、纯 Binding 回收和 STUN 慢后端隔离 |
 | 07-H | P1 | HTTP-FLV 稀疏音频到期刷新，控制洪泛不延长读空闲。两种 HTTP 后端取消时不会重放请求。[阻塞 Sink](../../clients/webrtc/tests/webrtc_server_e2e/backpressure.rs) 的测试推广到各拉流驱动 |

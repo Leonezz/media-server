@@ -8,15 +8,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use client_utils::{dial::Dialer, dtls::ClientDtlsEndpoint, tap::NoopTap, tls::ClientTlsConfig};
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use ice_formats::IceWireTransport;
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet};
-use tokio_util::{bytes::Bytes, codec::Framed};
+use tokio_util::codec::Framed;
 use turn_formats::message::{Message as TurnMessage, MessageFramed};
 use yams_diagnostics::log_failure;
+use yams_net::{dial::Dialer, dtls::ClientDtlsEndpoint, tap::NoopTap, tls::ClientTlsConfig};
 
-use crate::{ice::ResolvedIceServer, transport::TransportId};
+use webrtc_proto::{ice::ResolvedIceServer, transport::TransportId};
 
 const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const TUNNEL_QUEUE_CAP: usize = 128;
@@ -281,7 +282,7 @@ impl IceTunnelPool {
         }
     }
 
-    pub fn register_on(&self, ice: &mut crate::ice::IceAgent) {
+    pub fn register_on(&self, ice: &mut webrtc_proto::ice::IceAgent) {
         for (idx, slot) in self.slots.iter().enumerate() {
             ice.add_tunnel_gather_base(
                 slot.server_addr,
@@ -319,9 +320,9 @@ mod tests {
     #[test]
     fn dtls_tunnel_slot_is_marked_unreliable() {
         let addr: SocketAddr = "127.0.0.1:5349".parse().unwrap();
-        let mut ice = crate::ice::IceAgent::new(
+        let mut ice = webrtc_proto::ice::IceAgent::new(
             Instant::now(),
-            crate::ice::IceAgentConfig {
+            webrtc_proto::ice::IceAgentConfig {
                 mode: ice_formats::IceMode::Full,
                 ..Default::default()
             },

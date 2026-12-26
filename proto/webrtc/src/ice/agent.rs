@@ -7,10 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use stun_proto::{tx_pool::StunTransactionPool, validation::StunErrorKind};
-use tokio_util::bytes::Bytes;
 use utils::random::random_fill;
 use webrtc_formats::sdp_extension::rfc8445::{Candidate, CandidateType};
 

@@ -3,11 +3,11 @@
 
 use std::{sync::Arc, time::Instant};
 
+use bytes::Bytes;
 use dimpl::{
     Config, Dtls, DtlsCertificate, KeyingMaterial, Output, ProtocolVersion, SrtpProfile,
     crypto::rust_crypto,
 };
-use tokio_util::bytes::Bytes;
 
 use yams_diagnostics::{ResultExt, frame, reason};
 

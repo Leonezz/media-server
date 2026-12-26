@@ -10,23 +10,18 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+bytes = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 dimpl = { workspace = true }
-futures = { workspace = true }
 hmac = { workspace = true }
 p256 = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 sha2 = { workspace = true }
-socket2 = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
-tokio = { workspace = true, features = ["net", "sync", "io-util", "time"] }
-tokio-util = { workspace = true, features = ["codec"] }
-tracing = { workspace = true }
 
-client-utils = { workspace = true, default-features = false, features = ["dtls"] }
 codec-common = { workspace = true }
 iana-formats = { workspace = true }
 ice-formats = { workspace = true }
@@ -35,16 +30,11 @@ rtp-session = { workspace = true }
 sdp-formats = { workspace = true }
 stun-formats = { workspace = true }
 stun-proto = { workspace = true }
-turn-client = { workspace = true }
-turn-formats = { workspace = true, features = ["framed"] }
+turn-proto = { workspace = true }
 utils = { workspace = true }
 webrtc-formats = { workspace = true }
 wire-codec = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
-
 [dev-dependencies]
+turn-formats = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["test-support"] }
-tracing-subscriber = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

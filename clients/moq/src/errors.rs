@@ -142,6 +142,13 @@ pub enum MoqClientError {
     ConnectionClosed(ConnectionClose),
 }
 
+impl From<client_utils::errors::NetworkError> for MoqClientError {
+    #[track_caller]
+    fn from(error: client_utils::errors::NetworkError) -> Self {
+        Self::ClientUtils(error.into())
+    }
+}
+
 impl From<moq_proto::errors::MoqProtoError> for MoqClientError {
     fn from(error: moq_proto::errors::MoqProtoError) -> Self {
         Self::Proto(Arc::new(error))

@@ -544,9 +544,11 @@ mod tests {
 
     #[test]
     fn cancellation_survives_an_io_payload_and_dial_wrapper() {
-        let inner = ClientUtilsError::Dial {
+        let inner = client_utils::errors::NetworkError::Dial {
             stage: client_utils::dial::DialStage::Connect,
-            source: Box::new(ClientUtilsError::Cancelled),
+            source: Box::new(client_utils::errors::NetworkError::Io(io::Error::other(
+                ClientUtilsError::Cancelled,
+            ))),
         };
         assert!(ClientError::Io(io::Error::other(inner)).is_cancelled());
         assert!(!ClientError::Io(io::Error::other("cancelled")).is_cancelled());

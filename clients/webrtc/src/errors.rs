@@ -107,7 +107,7 @@ impl WebRtcClientError {
     /// options, and failures of a transport worker itself.
     pub fn is_transport_interruption(&self) -> bool {
         use client_utils::errors::interrupted_transport;
-        use webrtc_proto::transport::WriteError;
+        use webrtc_transport::WriteError;
         use yams_diagnostics::find_source;
         match self {
             Self::Io(error) => interrupted_transport(error),
@@ -160,7 +160,7 @@ pub type WebRtcClientResult<T> = Result<T, WebRtcClientError>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use webrtc_proto::transport::WriteError;
+    use webrtc_transport::WriteError;
     use yams_diagnostics::{ContextError, find_source};
 
     #[test]

@@ -34,8 +34,9 @@ use crate::{
     ice::IceAgent,
     negotiate::NegotiatedSession,
     obs::WebRtcSessionObs,
-    transport::{BoundUdpSockets, IceTunnelPool, TransportId, WriteError, WriteQueue},
+    transport::TransportId,
 };
+use webrtc_transport::{BoundUdpSockets, IceTunnelPool, WriteError, WriteQueue};
 
 mod answer;
 mod selection;
@@ -235,7 +236,7 @@ pub struct WebRtcSession {
     /// in `IceMode::Full`, avoiding `437 Allocation Mismatch` across concurrent sessions.
     turn_udp_v4: Option<Arc<UdpSocket>>,
     turn_udp_v6: Option<Arc<UdpSocket>>,
-    ice_tls: client_utils::tls::ClientTlsConfig,
+    ice_tls: yams_net::tls::ClientTlsConfig,
     tunnels: IceTunnelPool,
     tcp_senders: HashMap<u64, mpsc::Sender<Bytes>>,
     notify_tx: mpsc::Sender<SessionNotify>,
@@ -306,7 +307,7 @@ impl WebRtcSession {
             udp_sockets,
             turn_udp_v4,
             turn_udp_v6,
-            ice_tls: client_utils::tls::ClientTlsConfig::default(),
+            ice_tls: yams_net::tls::ClientTlsConfig::default(),
             tunnels: IceTunnelPool::empty(),
             tcp_senders: HashMap::new(),
             notify_tx,
@@ -317,7 +318,7 @@ impl WebRtcSession {
         })
     }
 
-    pub(crate) fn with_ice_tls(mut self, ice_tls: client_utils::tls::ClientTlsConfig) -> Self {
+    pub(crate) fn with_ice_tls(mut self, ice_tls: yams_net::tls::ClientTlsConfig) -> Self {
         self.ice_tls = ice_tls;
         self
     }
@@ -753,6 +754,14 @@ impl WebRtcSession {
                         old_ufrag,
                     })?;
                 }
+                WebRtcPeerEvent::AppDataDropped { dropped, limit } => {
+                    tracing::warn!(
+                        operation = "webrtc.dtls.app_data",
+                        dropped,
+                        limit,
+                        "dropping DTLS app_data because pending queue is full"
+                    );
+                }
                 WebRtcPeerEvent::Closed(_) => {}
             }
         }
@@ -879,7 +888,7 @@ fn bind_ephemeral_turn_udp(ipv6: bool) -> std::io::Result<UdpSocket> {
     } else {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
     };
-    crate::transport::bind_udp_socket(addr)
+    webrtc_transport::bind_udp_socket(addr)
 }
 
 async fn recv_turn(

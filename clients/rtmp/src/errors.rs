@@ -107,6 +107,13 @@ pub enum RtmpClientError {
     UnexpectedEof(RtmpEofStage),
 }
 
+impl From<client_utils::errors::NetworkError> for RtmpClientError {
+    #[track_caller]
+    fn from(error: client_utils::errors::NetworkError) -> Self {
+        Self::ClientUtils(error.into())
+    }
+}
+
 pub type RtmpClientResult<T> = Result<T, RtmpClientError>;
 
 impl Diagnostic for RtmpClientError {

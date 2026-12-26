@@ -1,6 +1,6 @@
 # Topic 09 · 服务装配、依赖注入与资源生命周期
 
-**状态**　在工作分支实现，待评审。[应用装配](../../yam_server/src/lib.rs) 在任务接管监听器后发布就绪信息，退出时撤回。应用可注入 TCP 监听器，WebRTC 按地址族记录实际可用的 ICE TCP 端口，MoQ 管理证书轮换。客户端复用 [TCP 和 TLS 拨号](../../clients/utils/src/dial.rs)。
+**状态**　在工作分支实现，待评审。[应用装配](../../yam_server/src/lib.rs) 在任务接管监听器后发布就绪信息，退出时撤回。应用可注入 TCP 监听器，WebRTC 按地址族记录实际可用的 ICE TCP 端口，MoQ 管理证书轮换。客户端复用 [TCP 和 TLS 拨号](../../transport/net/src/dial.rs)。
 
 第 1 节保留重构前基线 `f6c3332` 的问题与复现条件。后文的接口草图和验收计划用于对照实现。
 
@@ -103,7 +103,7 @@ startup_result?;
 
 1. [应用配置](../../yam_server/src/config.rs) 在入口把启用条件转换为有或无的受检服务配置。校验显式启用的服务、信令依赖、认证策略和必要提供者。删除无执行效果的 [HTTP workers](../../config/config.example.ini) 以及协议内部重复的 `enable`，线程数由宿主 Runtime 决定。
 2. 创建本代中心、类型化句柄、服务身份与空的发现状态。接收端还未运行，准备过程不能向它发送需要等待的命令。先占用配置指定的监听端口，再分配允许系统选端口的入口。HTTP 只提前绑定，取得实际地址后再准备 ICE-TCP。
-3. MoQ 准备证书、QUIC 配置和 UDP 套接字。WebRTC 准备 DTLS 证书、需要的 [ICE 地址解析](../../proto/webrtc/src/transport/resolver.rs)、传输与候选集，提供 Topic 08 的信令句柄。最后用已取得的能力创建 HTTP 子路由和 Router，无需重新绑定 HTTP。
+3. MoQ 准备证书、QUIC 配置和 UDP 套接字。WebRTC 准备 DTLS 证书、需要的 [ICE 地址解析](../../transport/webrtc/src/resolver.rs)、传输与候选集，提供 Topic 08 的信令句柄。最后用已取得的能力创建 HTTP 子路由和 Router，无需重新绑定 HTTP。
 4. 资源全部存入 `PreparedApplication`，各服务的 `Prepared*` 独占运行必需对象。端口查询只在已绑定类型上开放。允许宿主查看本地绑定结果供测试或后续装配，不向客户端公布。准备中不启动常驻任务，任何失败或取消按依赖逆序释放局部资源。
 5. 阻塞读文件或生成证书的工作限制并发和输入大小。[已经执行的 spawn_blocking](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html) 不能靠 abort 强停。这类工作只能返回候选数据，不能持有监听器、发布权或修改运行状态。取消后丢弃晚到结果，由宿主跟踪尚未结束的工作。
 

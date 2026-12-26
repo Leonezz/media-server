@@ -10,10 +10,10 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [features]
-test-support = []
+test-support = ["yams-net/test-support"]
 default = ["hyper-client", "media-sink"]
-dtls = ["dep:dimpl", "dep:p256", "dep:rcgen"]
-media-sink = ["dep:media-core", "dep:tracing"]
+dtls = ["yams-net/dtls"]
+media-sink = ["dep:media-core", "dep:tracing", "yams-net/media-lineage"]
 ws-client = ["dep:ws-formats", "media-sink"]
 hyper-client = [
     "dep:http",
@@ -24,9 +24,9 @@ hyper-client = [
 ]
 
 [dependencies]
+yams-net = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 base64 = { workspace = true }
-dimpl = { workspace = true, optional = true }
 futures = { workspace = true }
 http = { workspace = true, optional = true }
 http-body = { workspace = true, optional = true }
@@ -34,14 +34,10 @@ http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true, features = ["client", "http1", "http2"] }
 hyper-util = { workspace = true, optional = true, features = ["tokio", "client", "http1", "http2"] }
 md-5 = { workspace = true }
-p256 = { workspace = true, optional = true }
 rand = { workspace = true }
-rcgen = { workspace = true, optional = true }
 rustls = { workspace = true }
-rustls-native-certs = { workspace = true }
 rustls-pki-types = { workspace = true }
 sha2 = { workspace = true }
-smallvec = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "rt", "macros"] }
@@ -57,3 +53,4 @@ rcgen.workspace = true
 yams-diagnostics = { workspace = true, features = ["test-support"] }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+yams-net = { workspace = true, features = ["test-support"] }

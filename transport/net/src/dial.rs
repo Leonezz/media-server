@@ -12,7 +12,7 @@ use tokio::{
 };
 
 use crate::{
-    errors::{ClientUtilsError, ClientUtilsResult},
+    errors::{NetworkError, NetworkResult},
     tap::{TapEvent, TapHandshakeEvent, WireTap},
     tls::{ClientTlsConfig, RustlsClientStream},
 };
@@ -62,7 +62,7 @@ impl<'a> Dialer<'a> {
         host: &str,
         port: u16,
         tap: &mut T,
-    ) -> ClientUtilsResult<ConnectedStream> {
+    ) -> NetworkResult<ConnectedStream> {
         let tls_cfg = self
             .tls
             .map(ClientTlsConfig::build_rustls_config)
@@ -70,7 +70,7 @@ impl<'a> Dialer<'a> {
         let start = Instant::now();
         let deadline = tokio::time::Instant::now()
             .checked_add(self.timeout)
-            .ok_or(ClientUtilsError::InvalidTimeout)?;
+            .ok_or(NetworkError::InvalidTimeout)?;
         let addresses: Vec<_> = stage(deadline, DialStage::Resolve, lookup_host((host, port)))
             .await?
             .collect();
@@ -114,18 +114,18 @@ impl<'a> Dialer<'a> {
         })
     }
 }
-async fn stage<T, E: Into<ClientUtilsError>>(
+async fn stage<T, E: Into<NetworkError>>(
     deadline: tokio::time::Instant,
     stage: DialStage,
     operation: impl Future<Output = Result<T, E>>,
-) -> ClientUtilsResult<T> {
+) -> NetworkResult<T> {
     if deadline <= tokio::time::Instant::now() {
-        return Err(ClientUtilsError::DialTimeout(stage));
+        return Err(NetworkError::DialTimeout(stage));
     }
     timeout_at(deadline, operation)
         .await
-        .map_err(|_| ClientUtilsError::DialTimeout(stage))?
-        .map_err(|source| ClientUtilsError::Dial {
+        .map_err(|_| NetworkError::DialTimeout(stage))?
+        .map_err(|source| NetworkError::Dial {
             stage,
             source: Box::new(source.into()),
         })
@@ -184,12 +184,12 @@ pub async fn wait_deadline(deadline: Option<Instant>) {
 pub async fn wait_protocol_timer(
     engine: Option<Instant>,
     setup: Option<Instant>,
-) -> ClientUtilsResult<()> {
+) -> NetworkResult<()> {
     if let Some(limit) = setup
         && engine.is_none_or(|next| limit <= next)
     {
         tokio::time::sleep_until(limit.into()).await;
-        return Err(ClientUtilsError::DialTimeout(DialStage::Protocol));
+        return Err(NetworkError::DialTimeout(DialStage::Protocol));
     }
     wait_deadline(engine).await;
     Ok(())
@@ -250,7 +250,7 @@ mod tests {
         for engine in [None, Some(early), Some(late)] {
             assert!(matches!(
                 wait_protocol_timer(engine, Some(early)).await,
-                Err(ClientUtilsError::DialTimeout(DialStage::Protocol))
+                Err(NetworkError::DialTimeout(DialStage::Protocol))
             ));
         }
         wait_protocol_timer(Some(early), Some(late)).await.unwrap();
@@ -271,7 +271,7 @@ mod tests {
         let (_, local) = socket.unwrap();
         assert!(matches!(
             result,
-            Err(ClientUtilsError::DialTimeout(DialStage::Tls))
+            Err(NetworkError::DialTimeout(DialStage::Tls))
         ));
         assert!(
             matches!(&tap.snapshot()[..],[(_,TapEvent::Handshake(TapHandshakeEvent::TcpConnected{peer_addr,local_addr,..}))] if *peer_addr==peer && *local_addr==local)
@@ -284,7 +284,7 @@ mod tests {
             .await;
         assert!(matches!(
             err,
-            Err(ClientUtilsError::DialTimeout(DialStage::Resolve))
+            Err(NetworkError::DialTimeout(DialStage::Resolve))
         ));
     }
 
@@ -293,6 +293,6 @@ mod tests {
         let err = Dialer::new(Duration::MAX, None)
             .connect("127.0.0.1", 1, &mut NoopTap)
             .await;
-        assert!(matches!(err, Err(ClientUtilsError::InvalidTimeout)));
+        assert!(matches!(err, Err(NetworkError::InvalidTimeout)));
     }
 }

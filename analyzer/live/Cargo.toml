@@ -34,6 +34,7 @@ rist-client.workspace = true
 rist-proto.workspace = true
 webrtc-client = { workspace = true, default-features = false }
 webrtc-proto.workspace = true
+webrtc-transport.workspace = true
 rtp-formats.workspace = true
 media-core.workspace = true
 mp4-adapter.workspace = true

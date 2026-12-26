@@ -6,7 +6,6 @@ use std::{
     time::Duration,
 };
 
-use client_utils::tls::ClientTlsConfig;
 use gb28181_server::Gb28181ServerConfig;
 use http_server::sessions::{
     cmaf_packager::{CmafPackagerConfig, CmafPackagerConfigError},
@@ -36,6 +35,7 @@ use srt_server::SrtServerConfig;
 use stream_relay::{RelayListener, RelayPlan};
 use webrtc_server::config::{ExplicitIps, WebRtcServerConfig};
 use yams_diagnostics::{Diagnostic, reason};
+use yams_net::tls::ClientTlsConfig;
 
 use crate::{
     cli::AppCli,

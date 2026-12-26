@@ -147,7 +147,7 @@ fn ice_samples_local_rejection_failures_without_closing_the_transport() {
 #[test]
 fn turn_rejection_keeps_the_transaction_and_never_falls_back_to_direct() {
     use stun_formats::attributes::rfc8489::ErrorCode;
-    use turn_client::errors::{TurnClientError, TurnOperation};
+    use turn_proto::errors::{TurnFailure, TurnOperation};
     use yams_diagnostics::{DiagnosticReport, find_source};
     let now = Instant::now();
     let (mut engine, server, request) = start_turn(now);
@@ -160,8 +160,8 @@ fn turn_rejection_keeps_the_transaction_and_never_falls_back_to_direct() {
     let (count, error) = engine.pop_ice_failure().unwrap();
     assert_eq!(count, 1);
     assert!(matches!(
-        find_source::<TurnClientError>(&error),
-        Some(TurnClientError::Rejected {
+        find_source::<TurnFailure>(&error),
+        Some(TurnFailure::Rejected {
             operation: TurnOperation::Allocate,
             status: 403
         })
@@ -178,7 +178,7 @@ fn turn_rejection_keeps_the_transaction_and_never_falls_back_to_direct() {
 
 #[test]
 fn turn_transaction_timeout_precedes_the_independent_ice_deadline() {
-    use turn_client::errors::{TurnClientError, TurnOperation};
+    use turn_proto::errors::{TurnFailure, TurnOperation};
     let (mut engine, _, _) = start_turn(Instant::now());
     for _ in 0..16 {
         let deadline = engine.next_timeout().unwrap();
@@ -187,8 +187,8 @@ fn turn_transaction_timeout_precedes_the_independent_ice_deadline() {
             .unwrap();
         if let Some((1, error)) = engine.pop_ice_failure() {
             assert!(matches!(
-                yams_diagnostics::find_source::<TurnClientError>(&error),
-                Some(TurnClientError::Timeout {
+                yams_diagnostics::find_source::<TurnFailure>(&error),
+                Some(TurnFailure::Timeout {
                     operation: TurnOperation::Allocate
                 })
             ));

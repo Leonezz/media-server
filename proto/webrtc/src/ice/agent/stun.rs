@@ -2,6 +2,7 @@
 
 use std::{net::SocketAddr, time::Instant};
 
+use bytes::Bytes;
 use stun_formats::{
     attributes::{
         StunAttributeExt,
@@ -17,7 +18,6 @@ use stun_proto::validation::{
     StunErrorKind, StunIntegrityParams, StunValidationError, encode_binding_success,
     encode_stun_error, validate_stun_request,
 };
-use tokio_util::bytes::Bytes;
 use webrtc_formats::sdp_extension::rfc8445::{
     Candidate, CandidateType, TYPE_PREF_PRFLX, compute_candidate_priority, compute_local_preference,
 };

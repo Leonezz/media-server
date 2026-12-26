@@ -85,7 +85,7 @@
 
 | 路径 | 边界归属与迁移决定 |
 | --- | --- |
-| [RTCP Compound](../../formats/rtp/src/rtcp/compound_packet.rs) | 当前扫描到缓冲末尾，追加另一条合法报文会改变结果。删除这种 `WireFrame` 实现。[UDP 入口](../../servers/rtp/src/track_engine/inbound.rs) 交付单个数据报，TCP 由外层给出精确范围，内部按各 RTCP 包长度遍历 |
+| [RTCP Compound](../../formats/rtp/src/rtcp/compound_packet.rs) | 当前扫描到缓冲末尾，追加另一条合法报文会改变结果。删除这种 `WireFrame` 实现。[UDP 入口](../../proto/rtp/src/track_engine/inbound.rs) 交付单个数据报，TCP 由外层给出精确范围，内部按各 RTCP 包长度遍历 |
 | [ICE-TCP](../../formats/webrtc/src/rfc4571.rs) 与 [RTSP 交错帧](../../formats/rtsp/src/interleaved/reader.rs) | 各自保留头部规则。前者按 [RFC 4571 第 2 节](https://www.rfc-editor.org/rfc/rfc4571.html#section-2) 允许空包，读掉两字节长度，计入预算，不交付媒体。当前读端会拒绝该值 |
 | [TURN ChannelData](../../formats/turn/src/message.rs) | 长度字段只计应用数据。按 [RFC 8656 第 12.5 节](https://www.rfc-editor.org/rfc/rfc8656.html#section-12.5) 在 TCP 上消费对齐填充，UDP 按单报文检查允许的填充。不能一律向上取整再等待 |
 | [FLV Tag](../../formats/flv/src/tag/reader.rs) | Tag 占 11 字节头加 `DataSize`。文件和 HTTP-FLV 层处理 `PreviousTagSize`，RTMP 已有消息边界，只交给 Adapter 相应的媒体体 |
@@ -198,7 +198,7 @@ impl AvcOutput {
 
 ### 6.3 输入只重排一次
 
-[Adapter](../../adapters/rtp/src/engine.rs) 与 [RTP 服务](../../servers/rtp/src/loss_detector.rs) 各有一份缺包等待逻辑。按轨道、主 SSRC 和会话代次建立一份重排与重组状态。服务侧保留 RTCP、NACK、RTX 恢复和请求关键帧策略。RTX 恢复成原始 PT 与序号后进入同一个窗口。收到包、修复、放弃、到期走同一推进函数，返回下一期限给 Driver。
+[Adapter](../../adapters/rtp/src/engine.rs) 与 [RTP 服务](../../proto/rtp/src/loss_detector.rs) 各有一份缺包等待逻辑。按轨道、主 SSRC 和会话代次建立一份重排与重组状态。服务侧保留 RTCP、NACK、RTX 恢复和请求关键帧策略。RTX 恢复成原始 PT 与序号后进入同一个窗口。收到包、修复、放弃、到期走同一推进函数，返回下一期限给 Driver。
 
 例如依次收到 1、3、5，放弃 2 后可以交付 3，此时必须立即观察到缺 4 并安排期限。即使再也收不到包，也能按时处理 5。缺片导致的残缺访问单元要废弃，不能将之后的片段拼到旧样本。迟到的 2 不会触发第二次交付。限制重排跨度、每个访问单元字节、未完成样本总量和等待时间。
 

@@ -1,7 +1,7 @@
 use std::{io, sync::Arc};
 
 use analyzer_core::LiveProtocol;
-use client_utils::{dial::DialStage, errors::ClientUtilsError};
+use client_utils::{dial::DialStage, errors::NetworkError};
 use thiserror::Error;
 use yams_diagnostics::{
     Diagnostic, DiagnosticReport, Field, Reason, Value, find_source, reason, typed_causes,
@@ -284,16 +284,16 @@ impl CaptureFailure {
                 .unwrap_or(Issue::Other),
             "moq.dns" | "moq.no_addresses" => Issue::Resolve,
             "client.dial" => {
-                for error in typed_causes::<ClientUtilsError>(self) {
+                for error in typed_causes::<NetworkError>(self) {
                     match error {
-                        ClientUtilsError::Dial {
+                        NetworkError::Dial {
                             stage: DialStage::Resolve,
                             ..
                         } => return Issue::Resolve,
-                        ClientUtilsError::ServerName(_)
-                        | ClientUtilsError::TlsInit(_)
-                        | ClientUtilsError::EmptySystemRootStore { .. }
-                        | ClientUtilsError::TlsHandshake(_) => return Issue::Tls,
+                        NetworkError::ServerName(_)
+                        | NetworkError::TlsInit(_)
+                        | NetworkError::EmptySystemRootStore { .. }
+                        | NetworkError::TlsHandshake(_) => return Issue::Tls,
                         _ => {}
                     }
                 }
@@ -319,10 +319,10 @@ mod tests {
     #[test]
     fn empty_system_roots_and_quic_crypto_alerts_classify_as_tls_issues() {
         let empty_roots = Err::<(), _>(MoqClientError::ClientUtils(
-            ClientUtilsError::EmptySystemRootStore {
+            client_utils::errors::ClientUtilsError::Network(NetworkError::EmptySystemRootStore {
                 load_errors: 1,
                 rejected: 0,
-            },
+            }),
         ))
         .ctx(CaptureFailure::Moq, |e| {
             frame!("capture.moq").with_reason(e.diagnostic())

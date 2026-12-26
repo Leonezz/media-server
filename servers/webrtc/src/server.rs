@@ -30,9 +30,10 @@ use crate::{
     errors::WebRtcServerResult,
     ice::ResolvedIceServer,
     session::{IncomingPacket, SessionNotify},
-    transport::{
-        BoundUdpSockets, TransportId, bind_dual_stack_tcp, bind_dual_stack_udp, resolve_ice_servers,
-    },
+    transport::TransportId,
+};
+use webrtc_transport::{
+    BoundUdpSockets, bind_dual_stack_tcp, bind_dual_stack_udp, resolve_ice_servers,
 };
 
 mod opening;
