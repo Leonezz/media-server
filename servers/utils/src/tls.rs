@@ -53,6 +53,8 @@ pub const DEFAULT_EPHEMERAL_VALIDITY_DAYS: i64 = 13;
 pub const DEFAULT_MAX_CONCURRENT_HANDSHAKES: usize = 128;
 /// Maximum buffered inbound ciphertext bytes awaiting consumption by `rustls`.
 pub const MAX_TLS_RX_STAGING_BYTES: usize = 64 * 1024;
+/// Maximum plaintext bytes fed into a single `rustls::ServerConnection::writer()` call.
+const MAX_TLS_PLAIN_WRITE_CHUNK: usize = 16 * 1024;
 
 /// Validated PEM certificate chain and matching private key file paths.
 #[derive(Clone, PartialEq, Eq)]
@@ -1140,12 +1142,14 @@ impl<S: AsyncWrite + AsyncRead + Unpin> AsyncWrite for RustlsServerStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.conn.wants_write() || self.tls_tx_pos < self.tls_tx_buf.len() {
-            std::task::ready!(self.poll_flush_tls_tx(cx))?;
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-        let n = self.conn.writer().write(buf)?;
-        let _ = self.poll_flush_tls_tx(cx)?;
-        Poll::Ready(Ok(n))
+        // Pending must leave *this* slice untouched, even when a select branch
+        // cancels the write. At most one accepted plaintext chunk awaits flush.
+        std::task::ready!(self.poll_flush_tls_tx(cx))?;
+        let len = buf.len().min(MAX_TLS_PLAIN_WRITE_CHUNK);
+        Poll::Ready(self.conn.writer().write(&buf[..len]))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1689,5 +1693,182 @@ mod tests {
             srv2.poll_read_tls_rx(&mut cx, true),
             Poll::Ready(Ok(0))
         ));
+    }
+
+    #[allow(deprecated)]
+    #[tokio::test]
+    async fn rustls_server_stream_propagates_tcp_backpressure_and_preserves_payload() {
+        #[derive(Default)]
+        struct GateState {
+            write_budget: Option<usize>,
+            waker: Option<std::task::Waker>,
+        }
+        struct GatedIo {
+            inner: tokio::io::DuplexStream,
+            state: Arc<std::sync::Mutex<GateState>>,
+        }
+        impl AsyncRead for GatedIo {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for GatedIo {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let allowed = {
+                    let mut st = self.state.lock().unwrap();
+                    match st.write_budget {
+                        None => buf.len(),
+                        Some(0) => {
+                            st.waker = Some(cx.waker().clone());
+                            return Poll::Pending;
+                        }
+                        Some(rem) => buf.len().min(rem),
+                    }
+                };
+                let n =
+                    std::task::ready!(Pin::new(&mut self.inner).poll_write(cx, &buf[..allowed]))?;
+                let mut st = self.state.lock().unwrap();
+                if let Some(rem) = st.write_budget.as_mut() {
+                    *rem = rem.saturating_sub(n);
+                }
+                Poll::Ready(Ok(n))
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let acceptor = ServerTlsConfig::new(CertificateSource::Ephemeral)
+            .with_handshake_timeout(Duration::from_secs(5))
+            .prepare()
+            .await
+            .unwrap();
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store
+            .add(rustls::pki_types::CertificateDer::from(
+                acceptor.resolver().active.load().leaf_der.clone(),
+            ))
+            .unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+        );
+        let (s_io, mut c_io) = duplex(128 * 1024);
+        let gate = Arc::new(std::sync::Mutex::new(GateState::default()));
+        let gated_s_io = GatedIo {
+            inner: s_io,
+            state: gate.clone(),
+        };
+        let shutdown = CancellationToken::new();
+        let srv_task = tokio::spawn({
+            let acceptor = acceptor.clone();
+            let shutdown = shutdown.clone();
+            async move { acceptor.accept(gated_s_io, &shutdown).await }
+        });
+
+        let mut client = rustls::ClientConnection::new(
+            client_cfg,
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut buf = [0u8; 4096];
+        while client.is_handshaking() {
+            while client.wants_write() {
+                let mut out = Vec::new();
+                client.write_tls(&mut out).unwrap();
+                c_io.write_all(&out).await.unwrap();
+            }
+            if client.is_handshaking() {
+                let n = tokio::io::AsyncReadExt::read(&mut c_io, &mut buf)
+                    .await
+                    .unwrap();
+                let mut rd = &buf[..n];
+                client.read_tls(&mut rd).unwrap();
+                client.process_new_packets().unwrap();
+            }
+        }
+        while client.wants_write() {
+            let mut out = Vec::new();
+            client.write_tls(&mut out).unwrap();
+            c_io.write_all(&out).await.unwrap();
+        }
+        let mut srv = srv_task.await.unwrap().unwrap();
+
+        // Allow only a partial ciphertext write (300 bytes) before returning Poll::Pending.
+        gate.lock().unwrap().write_budget = Some(300);
+
+        let mut payload = vec![0x5Au8; 40 * 1024];
+        let accepted = srv.write(&payload).await.unwrap();
+        assert_eq!(accepted, MAX_TLS_PLAIN_WRITE_CHUNK);
+        // The next write may be abandoned. No prefix of its input is accepted.
+        tokio::select! {
+            biased;
+            result = srv.write(b"cancelled") => panic!("write advanced while blocked: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(srv.write(b"").await.unwrap(), 0);
+        assert_eq!(gate.lock().unwrap().write_budget, Some(0));
+        assert!(gate.lock().unwrap().waker.is_some());
+        let writer = tokio::spawn(async move {
+            let (written, ()) = tokio::join!(
+                biased;
+                srv.write(b"X"),
+                async {
+                    let wake = {
+                        let mut state = gate.lock().unwrap();
+                        state.write_budget = None;
+                        state.waker.take().expect("backpressure must register a waker")
+                    };
+                    wake.wake();
+                },
+            );
+            assert_eq!(written.unwrap(), 1);
+            payload[accepted] = b'X';
+            srv.flush().await.unwrap();
+            srv.write_all(&payload[accepted + 1..]).await.unwrap();
+            srv.shutdown().await.unwrap();
+            payload
+        });
+
+        let mut received = Vec::with_capacity(40 * 1024);
+        while received.len() < 40 * 1024 {
+            let n = tokio::io::AsyncReadExt::read(&mut c_io, &mut buf)
+                .await
+                .unwrap();
+            assert!(n > 0);
+            let mut rd = &buf[..n];
+            client.read_tls(&mut rd).unwrap();
+            client.process_new_packets().unwrap();
+            let mut plain = [0u8; 4096];
+            loop {
+                match client.reader().read(&mut plain) {
+                    Ok(0) => break,
+                    Ok(m) => received.extend_from_slice(&plain[..m]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("decrypt error: {e}"),
+                }
+            }
+        }
+        let expected = writer.await.unwrap();
+        assert_eq!(received, expected);
     }
 }
