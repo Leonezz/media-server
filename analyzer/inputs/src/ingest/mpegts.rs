@@ -2,6 +2,8 @@
 //! Every NAL unit and elementary audio frame resolves back to its original TS packet slices
 //! without duplicating transport bytes in the source buffer.
 
+mod program;
+
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -15,8 +17,8 @@ use codec_common::{
 use codec_h26x::annexb::find_annexb_nalu_ranges;
 use media_core::MediaFrame as StreamMediaFrame;
 use mpegts_adapter::{
-    DemuxTraceEvent, MpegTsDemuxConfig, MpegTsStreamDemuxEngine, PacketSliceRef, PsiEvent,
-    sub_slices_in_payload,
+    DemuxTraceEvent, MpegTsAdapterError, MpegTsDemuxConfig, MpegTsStreamDemuxEngine,
+    PacketSliceRef, PsiEvent, sub_slices_in_payload,
 };
 use mpegts_formats::{
     M2TS_PACKET_LEN, M2tsPacket, OPUS_CONTROL_SYNCWORD, OpusAudioHeader, PesHeader,
@@ -28,8 +30,8 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     ByteBacking, ClockDomain, CodecKind, FrameId, FrameKind, FrameTime, IndexObserver, IndexPhase,
-    InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord, SignalingEvent, SignalingId,
-    SourceUnit, SubUnit, SubUnitId, TrackId, TrackKind,
+    InspectTarget, MediaFrame, PacketId, PacketRecord, SignalingEvent, SignalingId, SourceUnit,
+    SubUnit, SubUnitId, TrackId,
     audio::DemuxedAudio,
     errors::{AnalyzerError, AnalyzerResult},
     ingest::{ContainerConfigs, IngestDraft, NaluSample, RecordMetadata},
@@ -201,42 +203,6 @@ fn codec_kind_for_video(video: VideoCodecCommon) -> CodecKind {
     }
 }
 
-fn ensure_ts_track(
-    draft: &mut IngestDraft,
-    tracks: &mut HashMap<(TrackKind, u16), TrackId>,
-    kind: TrackKind,
-    key_id: u16,
-    codec: CodecKind,
-    label: String,
-) -> TrackId {
-    if let Some(&tid) = tracks.get(&(kind, key_id)) {
-        let track = &mut draft.tracks[tid.0 as usize];
-        if track.codec != codec && matches!(kind, TrackKind::Audio | TrackKind::Video) {
-            track.codec = codec;
-            track.label = label;
-        }
-        return tid;
-    }
-    let tid = TrackId(draft.tracks.len() as u32);
-    draft.tracks.push(MediaTrack {
-        id: tid,
-        kind,
-        codec,
-        label,
-        timescale: 90_000,
-        decoder_config: None,
-        width: None,
-        height: None,
-        sample_rate: None,
-        channels: None,
-        source_track_id: Some(u32::from(key_id)),
-        init_packet: None,
-        container_info: None,
-    });
-    tracks.insert((kind, key_id), tid);
-    tid
-}
-
 fn index_psi_event(
     draft: &mut IngestDraft,
     pkt_origins: &HashMap<u64, (usize, usize)>,
@@ -250,6 +216,7 @@ fn index_psi_event(
             raw,
             packet_seq,
             slices,
+            ..
         } => (
             "PAT",
             crate::targets::MPEGTS_PAT,
@@ -269,6 +236,7 @@ fn index_psi_event(
             raw,
             packet_seq,
             slices,
+            ..
         } => (
             "PMT",
             crate::targets::MPEGTS_PMT,
@@ -418,10 +386,7 @@ pub(crate) fn ingest_observed(
     });
     let mut pkt_origins: HashMap<u64, (usize, usize)> = HashMap::new();
     let mut pkt_map: HashMap<u64, PacketId> = HashMap::new();
-    let mut tracks: HashMap<(TrackKind, u16), TrackId> = HashMap::new();
-    let mut latest_video_cfg: HashMap<TrackId, FrameId> = HashMap::new();
-    let mut latest_audio_cfg: HashMap<TrackId, FrameId> = HashMap::new();
-    let mut audio_state = DemuxedAudio::default();
+    let mut tracks = program::ProgramTracks::default();
     let mut epoch = 0u64;
     let mut pid_disc_pending: HashSet<u16> = HashSet::new();
     let mut last_frame_dts_us = 0i64;
@@ -473,9 +438,15 @@ pub(crate) fn ingest_observed(
             }
             DemuxTraceEvent::Psi(psi) => {
                 index_psi_event(&mut draft, &pkt_origins, &pkt_map, psi, last_frame_dts_us);
+                tracks.observe(&mut draft, psi);
             }
             DemuxTraceEvent::Frame(df) => {
                 let df = *df;
+                let Some(active) = tracks.selected(df.pid) else {
+                    fatal = Some(AnalyzerError::UnboundElementaryStream { pid: df.pid.get() });
+                    return;
+                };
+                let tid = active.id;
                 let dts_ns = df.frame.get_decode_timestamp_ns();
                 let pts_ns = df.frame.get_presentation_timestamp_ns();
                 last_frame_dts_us = (dts_ns / 1000) as i64;
@@ -507,20 +478,12 @@ pub(crate) fn ingest_observed(
                             return;
                         }
                         let codec = codec_kind_for_video(codec_common);
-                        let tid = ensure_ts_track(
-                            &mut draft,
-                            &mut tracks,
-                            TrackKind::Video,
-                            df.pid.get(),
-                            codec.clone(),
-                            format!("Video ({}, PID 0x{:04x})", codec.short_name(), df.pid.get()),
-                        );
                         if let Some((width, height)) = config.dimensions() {
                             let track = &mut draft.tracks[tid.0 as usize];
                             track.width = Some(width);
                             track.height = Some(height);
                         }
-                        latest_video_cfg.insert(tid, frame_id);
+                        active.video_config = Some(frame_id);
                         draft
                             .frame_times
                             .insert(frame_id, frame_time_90k(df.pts_ticks_rel));
@@ -567,14 +530,6 @@ pub(crate) fn ingest_observed(
                     } => {
                         let is_hevc = matches!(payload, VideoFrameUnit::Hevc { .. });
                         let codec = codec_kind_for_video(frame_info.codec_id);
-                        let tid = ensure_ts_track(
-                            &mut draft,
-                            &mut tracks,
-                            TrackKind::Video,
-                            df.pid.get(),
-                            codec.clone(),
-                            format!("Video ({}, PID 0x{:04x})", codec.short_name(), df.pid.get()),
-                        );
                         push_pes_header_subunit(
                             &mut draft,
                             frame_id,
@@ -603,7 +558,8 @@ pub(crate) fn ingest_observed(
                         } else {
                             FrameKind::VideoDelta
                         };
-                        let config = latest_video_cfg.get(&tid).copied();
+                        let config = active.video_config;
+                        draft.container_configs.mpeg_tracks.remove(&tid);
                         draft
                             .frame_times
                             .insert(frame_id, frame_time_90k(df.pts_ticks_rel));
@@ -655,25 +611,14 @@ pub(crate) fn ingest_observed(
                         ..
                     } => {
                         let rec =
-                            audio_state.configure(&mut draft, frame_id, audio_format, *config);
-                        let tid = ensure_ts_track(
-                            &mut draft,
-                            &mut tracks,
-                            TrackKind::Audio,
-                            df.pid.get(),
-                            rec.codec.clone(),
-                            format!(
-                                "Audio ({}, PID 0x{:04x})",
-                                rec.codec.short_name(),
-                                df.pid.get()
-                            ),
-                        );
+                            active
+                                .audio
+                                .configure(&mut draft, frame_id, audio_format, *config);
                         {
                             let track = &mut draft.tracks[tid.0 as usize];
                             track.sample_rate = Some(rec.rate);
                             track.channels = Some(rec.channels);
                         }
-                        latest_audio_cfg.insert(tid, frame_id);
                         draft
                             .frame_times
                             .insert(frame_id, frame_time_90k(df.pts_ticks_rel));
@@ -714,19 +659,7 @@ pub(crate) fn ingest_observed(
                         frame_info,
                         payload,
                     } => {
-                        let rec = audio_state.sample(&draft, &frame_info, &payload);
-                        let tid = ensure_ts_track(
-                            &mut draft,
-                            &mut tracks,
-                            TrackKind::Audio,
-                            df.pid.get(),
-                            rec.codec.clone(),
-                            format!(
-                                "Audio ({}, PID 0x{:04x})",
-                                rec.codec.short_name(),
-                                df.pid.get()
-                            ),
-                        );
+                        let rec = active.audio.sample(&draft, &frame_info, &payload);
                         {
                             let track = &mut draft.tracks[tid.0 as usize];
                             if !rec.damaged {
@@ -773,7 +706,10 @@ pub(crate) fn ingest_observed(
                         if payload_ranges.len() > 1 {
                             audio_fragments = Some(payload_ranges);
                         }
-                        let config = latest_audio_cfg.get(&tid).copied();
+                        let config = active.audio.configuration();
+                        if rec.kind == FrameKind::Audio {
+                            draft.container_configs.mpeg_tracks.remove(&tid);
+                        }
                         draft
                             .frame_times
                             .insert(frame_id, frame_time_90k(df.pts_ticks_rel));
@@ -829,16 +765,19 @@ pub(crate) fn ingest_observed(
                 frame!("mpegts.ingest.push", offset).with_reason(e.diagnostic())
             })?;
     }
-    demux
-        .finish_eof_traced(&mut handle)
-        .ctx(AnalyzerError::Container, |e| {
-            frame!("mpegts.ingest.eof", bytes = bytes.len()).with_reason(e.diagnostic())
-        })?;
+    let eof = demux.finish_eof_traced(&mut handle);
     drop(handle);
-    if let Some(err) = fatal.take() {
+    if let Some(err) = fatal {
         return Err(err);
     }
-
+    // An unsupported-only program is still an inspectable local recording.
+    // Keep the delivery error for actual sinks and propagate every other error.
+    match eof {
+        Err(MpegTsAdapterError::NoSupportedElementaryStreams) if tracks.only_unsupported() => {}
+        result => result.ctx(AnalyzerError::Container, |e| {
+            frame!("mpegts.ingest.eof", bytes = bytes.len()).with_reason(e.diagnostic())
+        })?,
+    }
     Ok(draft)
 }
 

@@ -453,6 +453,18 @@ fn p1_6_p2_3_p2_5_p3_1_ts204_multipacket_psi_config_link_and_opus_scope() {
         psi_stream.extend_from_slice(&pkt);
     }
     let psi_session = Inputs::from_bytes("big_pmt.ts", psi_stream.freeze(), None).unwrap();
+    assert_eq!(psi_session.tracks.len(), 50);
+    for (index, track) in psi_session.tracks.iter().enumerate() {
+        let caps = psi_session.track_capabilities(track.id).unwrap();
+        assert_eq!(track.source_track_id, Some(0x0100 + index as u32));
+        assert!(caps.discovered && caps.demux_supported && !caps.indexed);
+        let reason = if index == 0 {
+            analyzer_inputs::TrackCapabilityReason::EmptyTrack
+        } else {
+            analyzer_inputs::TrackCapabilityReason::SkippedByPlaybackSelection
+        };
+        assert_eq!(caps.reason, Some(reason));
+    }
     let pmt_sig = psi_session
         .signaling
         .iter()
@@ -803,4 +815,173 @@ fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoc
         vec![0, 1, 2],
         "consecutive non-packet discontinuities must increment epoch monotonically (0 -> 1 -> 2)"
     );
+}
+
+mod inventory {
+    use super::*;
+    use analyzer_inputs::{CodecKind, TrackCapabilityReason, TrackId, TrackKind, codecs};
+    use mpegts_adapter::{MpegTsAdapterError, MpegTsDemuxConfig, MpegTsStreamDemuxEngine};
+    use mpegts_formats::{
+        PatProgram, PatSection, Pid, PmtSection, PmtStream, packetize_bytes, stream_type,
+    };
+
+    const PMT: u16 = 0x1000;
+    const VIDEO: u16 = 0x0100;
+
+    #[derive(Default)]
+    struct Tables {
+        bytes: BytesMut,
+        counters: std::collections::HashMap<Pid, u8>,
+    }
+
+    impl Tables {
+        fn append(&mut self, pid: Pid, raw: Bytes) {
+            let mut payload = vec![0];
+            payload.extend_from_slice(&raw);
+            let cc = self.counters.entry(pid).or_default();
+            for pkt in packetize_bytes(pid, cc, true, None, &payload).unwrap() {
+                self.bytes.extend_from_slice(&pkt);
+            }
+        }
+
+        fn pat(&mut self, version: u8, pid: u16) {
+            let pat = PatSection::new(
+                1,
+                version,
+                vec![PatProgram {
+                    program_number: 1,
+                    pid: Pid::new(pid).unwrap(),
+                }],
+            )
+            .unwrap();
+            self.append(Pid::PAT, pat.encode_to_bytes().unwrap());
+        }
+
+        fn pmt(&mut self, pid: u16, version: u8, current: bool, types: &[(u16, u8)]) {
+            let streams = types
+                .iter()
+                .map(|&(pid, stream_type)| PmtStream {
+                    stream_type,
+                    elementary_pid: Pid::new(pid).unwrap(),
+                    descriptors: Vec::new(),
+                })
+                .collect();
+            let mut map =
+                PmtSection::new(1, version, Pid::new(VIDEO).unwrap(), vec![], streams).unwrap();
+            map.current_next_indicator = current;
+            map.crc32 = map.compute_crc32().unwrap();
+            self.append(Pid::new(pid).unwrap(), map.encode_to_bytes().unwrap());
+        }
+    }
+
+    #[test]
+    fn unsupported_recording_keeps_signaling_but_a_delivery_sink_still_fails() {
+        let mut tables = Tables::default();
+        tables.pat(0, PMT);
+        let declaration = [(VIDEO, stream_type::MPEG2_VIDEO)];
+        tables.pmt(PMT, 0, true, &declaration);
+        tables.pmt(PMT, 0, true, &declaration);
+        let bytes = tables.bytes.freeze();
+        let session = Inputs::from_bytes("mpeg2.ts", bytes.clone(), None).unwrap();
+        assert!(session.frames.is_empty());
+        assert_eq!(session.packets.len(), 3);
+        assert_eq!(session.signaling.len(), 3);
+        assert_eq!(session.tracks.len(), 1);
+        let track = &session.tracks[0];
+        assert_eq!(track.kind, TrackKind::Video);
+        assert_eq!(track.source_track_id, Some(VIDEO.into()));
+        assert_eq!(track.codec, CodecKind::Unknown("MPEG-2 Video".into()));
+        let caps = session.track_capabilities(track.id).unwrap();
+        assert!(caps.discovered);
+        assert!(!caps.demux_supported && !caps.indexed && !caps.preview_compatible);
+        assert_eq!(
+            caps.reason,
+            Some(TrackCapabilityReason::UnsupportedElementaryStream {
+                stream_type: stream_type::MPEG2_VIDEO,
+            })
+        );
+
+        let mut engine = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+        let mut frames = Vec::new();
+        engine.push_bytes(&bytes, &mut frames).unwrap();
+        assert!(matches!(
+            engine.finish_eof(&mut frames),
+            Err(MpegTsAdapterError::NoSupportedElementaryStreams)
+        ));
+        assert!(frames.is_empty());
+
+        let mut damaged = bytes.to_vec();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        let error = Inputs::from_bytes("broken.ts", damaged.into(), None).unwrap_err();
+        assert!(matches!(
+            error,
+            analyzer_inputs::AnalyzerError::Container(_)
+        ));
+        assert!(std::error::Error::source(&error).is_some());
+    }
+
+    #[test]
+    fn only_committed_declared_streams_create_tracks_and_pid_reuse_preserves_history() {
+        let mut tables = Tables::default();
+        tables.pat(0, PMT);
+        let a = [(VIDEO, stream_type::AVC)];
+        tables.pmt(PMT, 0, true, &a);
+        tables.pmt(PMT, 1, false, &[(VIDEO, stream_type::HEVC)]);
+        tables.pmt(PMT, 0, true, &a);
+        tables.pmt(PMT, 1, true, &[(VIDEO, stream_type::MPEG4_VIDEO)]);
+        tables.pmt(PMT, 2, true, &[]);
+        tables.pmt(PMT, 3, true, &a);
+        tables.pat(1, PMT + 1);
+        tables.pmt(PMT + 1, 0, true, &a);
+        let session = Inputs::from_bytes("changes.ts", tables.bytes.freeze(), None).unwrap();
+        assert_eq!(session.signaling.len(), 9);
+        assert_eq!(session.tracks.len(), 4);
+        assert!(
+            session
+                .tracks
+                .iter()
+                .all(|t| t.source_track_id == Some(VIDEO.into()))
+        );
+        assert_eq!(session.tracks[0].codec, codecs::AVC);
+        assert_eq!(
+            session.tracks[1].codec,
+            CodecKind::Unknown("MPEG-4 Visual".into())
+        );
+        for n in [0, 2, 3] {
+            assert_eq!(session.tracks[n].codec, codecs::AVC);
+            assert_eq!(
+                session
+                    .track_capabilities(TrackId(n as u32))
+                    .unwrap()
+                    .reason,
+                Some(TrackCapabilityReason::EmptyTrack)
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_pmt_cannot_replace_the_previous_selection() {
+        let mut tables = Tables::default();
+        tables.pat(0, PMT);
+        let a = (VIDEO, stream_type::AVC);
+        tables.pmt(PMT, 0, true, &[a, a]);
+        tables.pmt(PMT, 0, true, &[a]);
+        let before = tables.bytes.split().freeze();
+        let mut engine = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+        engine.push_bytes(&before, &mut Vec::new()).unwrap();
+        let original = engine.stream_info().unwrap().clone();
+        tables.pmt(PMT, 1, true, &[a, (VIDEO, stream_type::AAC_ADTS)]);
+        let error = engine
+            .push_bytes(&tables.bytes, &mut Vec::new())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            MpegTsAdapterError::ConflictingElementaryPid {
+                program: 1,
+                pid: VIDEO
+            }
+        ));
+        assert_eq!(engine.stream_info(), Some(&original));
+    }
 }

@@ -104,6 +104,9 @@ pub enum MpegTsAdapterError {
     #[error("truncated MPEG-TS stream at EOF on PID {pid:#06x} ({buffered_bytes} buffered bytes)")]
     TruncatedAtEof { pid: u16, buffered_bytes: usize },
 
+    #[error("conflicting declarations for elementary PID {pid:#06x} in program {program}")]
+    ConflictingElementaryPid { program: u16, pid: u16 },
+
     #[error("no supported elementary streams found in MPEG-TS PMT")]
     NoSupportedElementaryStreams,
 
@@ -173,6 +176,9 @@ impl Diagnostic for MpegTsAdapterError {
                 pid,
                 buffered_bytes,
             } => reason!("mpegts.truncated_eof", pid, buffered_bytes),
+            Self::ConflictingElementaryPid { program, pid } => {
+                reason!("mpegts.conflicting_elementary_pid", program, pid)
+            }
             Self::NoSupportedElementaryStreams => reason!("mpegts.no_supported_streams"),
             Self::InvalidConfig(_) => reason!("mpegts.invalid_config"),
         })

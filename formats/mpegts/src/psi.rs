@@ -28,6 +28,8 @@ pub mod stream_type {
     pub const PRIVATE_SECTIONS: u8 = 0x05;
     pub const PES_PRIVATE_DATA: u8 = 0x06;
     pub const AAC_ADTS: u8 = 0x0F;
+    /// ISO/IEC 14496-2 Visual (ISO/IEC 13818-1 stream_type).
+    pub const MPEG4_VIDEO: u8 = 0x10;
     pub const AAC_LATM: u8 = 0x11;
     pub const TIMED_METADATA: u8 = 0x15;
     pub const AVC: u8 = 0x1B;
