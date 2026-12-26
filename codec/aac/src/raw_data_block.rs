@@ -267,6 +267,12 @@ impl AacCoreConfig {
         )
     }
 
+    /// ELD has a starting header for every full-range element in the ASC.
+    /// An in-band replacement remains active across later headerless blocks.
+    pub const fn has_ld_sbr(self) -> bool {
+        matches!(self.profile, CoreProfile::EldSbr { .. })
+    }
+
     pub const fn has_ps(self) -> bool {
         matches!(self.profile, CoreProfile::Lc { ps: Some(true), .. })
     }

@@ -1156,13 +1156,16 @@ For LD-SBR the ordered full-range elements own one header each. Read their
 payloads after the core and before the ER tail, including a separate CRC
 when signalled. A payload can replace its configuration header. Keep the
 updated grid, predictors and complex low-delay filterbank state in the same
-decoder transaction. A seek uses the block ordinal to restore the phase of
-a stable low-delay grid. A frame has 15 or 16 analysis slots at the core
+decoder transaction. For a seek, first recover any in-band changes to the
+ASC frequency tables within the continuous history budget. A fresh header
+can still depend on earlier envelope deltas. The block ordinal restores the
+phase of a stable low-delay grid. A frame has 15 or 16 analysis slots at the core
 clock and emits 32 or 64 samples per slot. The LFE passes through the banks
 without a replication payload. Report source bits per coded element.
 
 For a trimmed MP4 track, shift the audible interval into raw PCM coordinates
-by one LD-SBR synthesis slot. Keep the original edit for compressed export.
+by one LD-SBR synthesis slot at the ASC output rate. Keep the original edit
+for compressed export.
 An unedited track retains every decoded sample.
 
 The ASC owns the LD-SBR header count, output clock and spatial channel

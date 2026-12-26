@@ -222,7 +222,7 @@ impl Mp4Records {
             return clip_samples(
                 sample.clock()?,
                 output_rate,
-                decoded_window(edit.audio_interval(output_rate), config, rate, output_rate),
+                decoded_window(edit.audio_interval(output_rate), config, output_rate),
             );
         }
         audible_samples(
@@ -960,7 +960,7 @@ fn audible_samples(
         (0, u128::MAX)
     };
     let window = match (config, presentation) {
-        (Some(config), Some((_, edit_rate))) => decoded_window(skip..stop, config, edit_rate, rate),
+        (Some(config), Some(_)) => decoded_window(skip..stop, config, rate),
         _ => skip..stop,
     };
     clip_samples(clock, rate, window)
@@ -969,19 +969,16 @@ fn audible_samples(
 // Translate an actual edit to the raw decoder's sample coordinates. Keep the
 // authored edit intact for compressed export. Unedited access units retain all
 // PCM, including any filter startup samples.
-fn decoded_window(
-    window: Range<u128>,
-    config: &AudioConfig,
-    rate: u32,
-    output_rate: u32,
-) -> Range<u128> {
+fn decoded_window(window: Range<u128>, config: &AudioConfig, output_rate: u32) -> Range<u128> {
     let AudioConfig::AAC(asc) = config else {
         return window;
     };
     let Some(delay) = asc.ld_sbr_synthesis_delay() else {
         return window;
     };
-    let Some(rate) = NonZeroU32::new(rate) else {
+    // The QMF delay is expressed at the decoder's native output rate.
+    // The edit and sample table can each have their own clock.
+    let Some(rate) = asc.output_sample_rate().and_then(NonZeroU32::new) else {
         return window;
     };
     let offset = scale_ticks(u128::from(delay), rate, output_rate);
@@ -1322,6 +1319,37 @@ mod tests {
         );
         let surround = OpusHead::with_channels_and_sample_rate(6, 48_000, 0).unwrap();
         assert_eq!(limit(crate::codecs::OPUS, surround.into()), None);
+    }
+
+    #[test]
+    fn ld_sbr_delay_uses_its_own_output_clock_independently_of_the_edit_clock() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        let config: AudioConfig = AudioSpecificConfig::parse(&[0xf8, 0xec, 0x31, 0xa7, 0, 0])
+            .unwrap()
+            .into();
+        let edit = AudioPresentation {
+            skip_samples: 64,
+            play_samples: 64_u64.try_into().ok(),
+        };
+        let clock = SampleClock {
+            timescale: 24000_u32.try_into().unwrap(),
+            dts: 0,
+            duration: 480,
+            composition_offset: 0,
+        };
+        // Sixty-four samples at the 48 kHz SBR output rate are one slot.
+        assert_eq!(
+            audible_samples(clock, 48000, Some((edit, 24000)), Some(&config)),
+            Some(192..320)
+        );
+        assert_eq!(
+            audible_samples(clock, 24000, Some((edit, 24000)), Some(&config)),
+            Some(96..160)
+        );
+        assert_eq!(
+            audible_samples(clock, 48000, None, Some(&config)),
+            Some(0..960)
+        );
     }
 
     #[test]

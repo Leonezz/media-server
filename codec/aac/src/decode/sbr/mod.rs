@@ -23,8 +23,13 @@ pub(super) use syntax::{read, read_low_delay};
 /// already render the LC core when the ASC specifies the output rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SbrStartup {
+    /// At a known start, accept the ASC or render unresolved HE-AAC as core.
     UseCore,
+    /// Verify actual extension data, including valid ASC-supplied LD tables.
     RequireHeader,
+    /// Probe a random entry point. An earlier ELD packet may have replaced
+    /// individual ASC headers. Do not assume they still describe this packet.
+    RequireInBand,
 }
 
 /// Source element whose SBR tables have not arrived. No high-band or PS

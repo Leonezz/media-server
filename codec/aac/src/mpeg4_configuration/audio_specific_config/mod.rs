@@ -209,7 +209,7 @@ impl AudioSpecificConfig {
         let SpecificConfig::ELD(eld) = &self.specific_config else {
             return None;
         };
-        if eld.spatial().is_some() {
+        if self.signals_outer_extension() || !eld.eld_ext_data.is_empty() {
             return None;
         }
         let sbr = eld.ld_sbr.as_ref()?;

@@ -173,6 +173,36 @@ fn element_name(kind: &str, tag: Option<u8>) -> String {
     }
 }
 
+// Current-block coded inputs to each post-QMF output in speaker order.
+// Stereo reconstruction adds the peer stream below when a tool uses it.
+// Neither another element's SBR nor an ER tail belongs to this signal.
+fn pcm_inputs(frame: &DecodedFrame) -> Vec<Vec<std::ops::Range<usize>>> {
+    let mut inputs = vec![Vec::new(); frame.channels.len()];
+    for ch in &frame.channels {
+        inputs[usize::from(ch.channel)].extend([ch.header_bits.clone(), ch.bits.clone()]);
+    }
+    for coupling in &frame.coupling {
+        for target in &coupling.targets {
+            for &channel in &target.channels {
+                inputs[usize::from(channel)].extend([
+                    coupling.source.header_bits.clone(),
+                    coupling.source.bits.clone(),
+                    target.bits.clone(),
+                ]);
+            }
+        }
+    }
+    for packet in &frame.sbr {
+        inputs[usize::from(packet.channel)].push(packet.bits.clone());
+    }
+    for packet in &frame.pending_sbr {
+        for channel in packet.channels.clone() {
+            inputs[usize::from(channel)].push(packet.bits.clone());
+        }
+    }
+    inputs
+}
+
 pub(super) fn build(
     access: &Access<'_>,
     decoded: DecodedFrame,
@@ -228,6 +258,7 @@ pub(super) fn build(
     let mut regions = Vec::new();
     // Both channels of a CPE share the same element header span. The
     // interleaved speaker order need not leave this pair adjacent.
+    let mut pcm = has_sbr.then(|| pcm_inputs(&decoded));
     let mut stereo = Vec::new();
     for (i, left) in decoded.channels.iter().enumerate() {
         let Some(right) = decoded.channels[i + 1..]
@@ -246,6 +277,14 @@ pub(super) fn build(
         let ms = uses(StereoBand::MidSide);
         let joint = AudioSharing::stereo(ms, uses(StereoBand::Intensity));
         let pns = uses(StereoBand::CorrelatedNoise).then_some(AudioSharing::CorrelatedNoise);
+        if let Some(inputs) = &mut pcm {
+            if ms {
+                inputs[usize::from(left.channel)].push(right.bits.clone());
+            }
+            if joint.is_some() || pns.is_some() {
+                inputs[usize::from(right.channel)].push(left.bits.clone());
+            }
+        }
         for reason in [joint, pns].into_iter().flatten() {
             // Only M/S mixes both spectra into both outputs. Intensity and
             // correlated PNS reconstruct the right from the left.
@@ -688,14 +727,18 @@ pub(super) fn build(
             }
         }
     }
-    if has_sbr {
-        let sources = origins(0..bytes.len() * 8)?;
+    if let Some(inputs) = pcm {
         for i in 0..layout.len() {
+            let channel = if expanded { 0 } else { i };
+            let mut sources = Vec::new();
+            for bits in inputs.get(channel).ok_or(AudioIssue::Configuration)? {
+                sources.extend(origins(bits.clone())?);
+            }
             regions.push(AudioRegion {
                 channels: AudioChannels::Output(i),
                 label: format!("Output PCM · {}", layout.label(i)),
                 samples: 0..n,
-                sources: sources.clone(),
+                sources,
                 fields: vec![("Output rate", format!("{rate} Hz"))],
                 series: vec![plot(
                     &format!("PCM · {}", layout.label(i)),

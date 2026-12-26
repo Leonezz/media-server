@@ -178,6 +178,44 @@ fn crc_excludes_the_eld_tail_and_failure_keeps_the_previous_predictors() {
 }
 
 #[test]
+fn eld_extended_data_cannot_outlive_the_physical_block() {
+    for (suffix, complete_size) in [(&[0x11][..], true), (&[0x1f], false), (&[0x1f, 0], true)] {
+        // bs_extended_data at bit 59. There is no enclosing FIL length.
+        let mut raw = FIXED[..7].to_vec();
+        raw.extend_from_slice(suffix);
+        let mut stream = decoder(MONO);
+        let bytes = Bytes::from(raw);
+        let plain = stream.decode_pcm(bytes.clone()).unwrap_err();
+        let report = stream.inspect(bytes);
+        assert_eq!(plain.to_string(), report.parsed.unwrap_err().to_string());
+        let field = if complete_size {
+            assert!(matches!(
+                plain,
+                DecodeError::Invalid {
+                    field: "bs_extension_size",
+                    bit: 60,
+                    ..
+                }
+            ));
+            "bs_extension_size"
+        } else {
+            "bs_esc_count"
+        };
+        let node = report.tree.find_by_path(field).unwrap();
+        assert_eq!(
+            node.status,
+            if complete_size {
+                NodeStatus::Invalid
+            } else {
+                NodeStatus::Truncated
+            }
+        );
+        assert!(report.tree.find_by_path("bs_extension_id").is_none());
+        assert!(!report.tree.diagnostics.is_empty());
+    }
+}
+
+#[test]
 fn a_480_sample_frame_cannot_signal_a_sixteenth_transient_slot() {
     let mut stream = decoder(MONO);
     for (code, field, bit) in [

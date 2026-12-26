@@ -4,9 +4,9 @@ use wire_codec::{BitCursor, WireSchema};
 
 use super::{DecodeError, Input};
 
-/// ISO/IEC 14496-3 §4.6.19.3.2. The LD grid uses one bit to distinguish
-/// fixed borders from a transmitted transient position. Each step is
-/// exactly one analysis slot, including the 15th slot of a 480 sample frame.
+/// The LD grid distinguishes fixed borders from an explicit transient
+/// position. Each step is one analysis slot, including the last of the
+/// 15 slots in a 480-sample frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_14496_3_2019, syntax = "4.6.19.3.2", semantics = "4.6.19.3.2")]
 #[wire_transient(bs_frame_class, doc = "Presence of a low-delay transient position.")]

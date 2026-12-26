@@ -91,6 +91,10 @@ pub(super) fn layout(
     if asc.ep_config.as_ref().map(|e| e.ep_config) != Some(0) {
         return Err(AacCoreConfigError::ErrorProtection);
     }
+    let layout = asc.channel_configuration;
+    if !matches!(layout, 1..=7 | 11 | 12) {
+        return Err(AacCoreConfigError::Channels(layout));
+    }
     if let SpecificConfig::ELD(eld) = &asc.specific_config {
         if eld.spatial().is_some() {
             return Err(AacCoreConfigError::LowDelaySurround);
@@ -98,12 +102,8 @@ pub(super) fn layout(
         if !eld.eld_ext_data.is_empty() {
             return Err(AacCoreConfigError::EldExtension);
         }
-        eld.validate_layout(asc.channel_configuration)
+        eld.validate_layout(layout)
             .map_err(|_| AacCoreConfigError::LowDelaySbr)?;
-    }
-    let layout = asc.channel_configuration;
-    if !matches!(layout, 1..=7 | 11 | 12) {
-        return Err(AacCoreConfigError::Channels(layout));
     }
     Ok((profile, layout))
 }

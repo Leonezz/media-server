@@ -287,7 +287,9 @@ fn read_payload(
             _ => SbrHeaderSource::PreviousFrame,
         };
         (prev.settings, prev.bands.clone(), source)
-    } else if let Framing::Eld(h) = framing {
+    } else if let Framing::Eld(h) = framing
+        && history.startup() != SbrStartup::RequireInBand
+    {
         let bands = h
             .frequency_bands(r.config.sample_rate())
             .ok_or(crate::raw_data_block::AacCoreConfigError::LowDelaySbr)?;
@@ -438,11 +440,17 @@ fn extension(
     previous: Option<&super::ps::Data>,
 ) -> Result<Option<super::ps::Data>, DecodeError> {
     let f = &Fields::F;
+    let size_bit = r.pos;
     let mut size = r.read(b, f.bs_extension_size, 4)? as usize;
     if size == 15 {
         size += r.read(b, f.bs_esc_count, 8)? as usize;
     }
-    r.reserve(b, f.bs_extension_size, size * 8)?;
+    // FIL has a nested bound, while an unwrapped ELD payload can only
+    // borrow from the physical block. Blame a complete impossible size on
+    // its field and leave an incomplete size itself as a truncated read.
+    if size * 8 > r.limit - r.pos || !b.has_bits(size * 8) {
+        return Err(r.invalid(b, f.bs_extension_size, size_bit, size as i64));
+    }
     let outer = r.limit;
     r.limit = r.pos + size * 8;
     let mut index = 0;
