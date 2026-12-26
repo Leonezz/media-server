@@ -201,13 +201,24 @@ mod tests {
     use wire_codec::{BitCoding, BitSpan, FieldSpec, InspectLabel, NodeId, WireSchema};
 
     #[derive(WireSchema)]
-    #[wire_transient(count, quantity = PayloadBytes, doc = "Number of payload bytes.")]
+    #[wire(local, doc = "Example length-prefixed block.")]
+    #[wire_transient(count, local, quantity = PayloadBytes, doc = "Number of payload bytes.")]
     struct Block;
 
+    static TEST_CODES: wire_codec::Spec = wire_codec::Spec {
+        publisher: wire_codec::Publisher::Other("Test"),
+        id: "Codes",
+        edition: "1",
+        title: "Test values",
+        url: None,
+        kind: wire_codec::DocumentKind::Specification,
+    };
+
     #[derive(WireSchema)]
-    #[wire_transient(count)]
-    #[wire_transient(chunk_size)]
-    #[wire_transient(secret, values = TextCode)]
+    #[wire(local, doc = "Fields without a payload size measurement.")]
+    #[wire_transient(count, local, doc = "Number of entries.")]
+    #[wire_transient(chunk_size, local, doc = "Size in samples.")]
+    #[wire_transient(secret, spec = TEST_CODES, values = TextCode, doc = "Sensitive text code.")]
     struct Other;
 
     #[derive(InspectLabel)]
@@ -245,11 +256,15 @@ mod tests {
             assert_eq!(result.measurement, None);
             assert_eq!(result.description(), "Number of payload bytes.");
         }
-        for field_spec in [Other::F.count, Other::F.chunk_size] {
+        for (field_spec, description) in [
+            (Other::F.count, "Number of entries."),
+            (Other::F.chunk_size, "Size in samples."),
+        ] {
             let result = FieldExplanation::new(&field(field_spec, SyntaxValue::UInt(0)));
             assert_eq!(result.measurement, None);
             assert_ne!(result.definition.field.key, node.desc.key);
-            assert!(result.description().is_empty() && result.citation().is_none());
+            assert_eq!(result.description(), description);
+            assert!(result.citation().is_none());
         }
     }
 
@@ -260,6 +275,6 @@ mod tests {
         assert!(node.value_info().is_some());
         let result = FieldExplanation::new(&node);
         assert!(result.definition.value.is_none());
-        assert!(result.description().is_empty());
+        assert_eq!(result.description(), "Sensitive text code.");
     }
 }

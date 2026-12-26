@@ -276,8 +276,9 @@ fn mount_subtree_preserves_preorder_ancestors_and_shifted_offsets() {
 #[test]
 fn opaque_ranges_preserve_physical_ownership_without_claiming_interpretation() {
     #[derive(crate::WireSchema)]
-    #[wire_transient(identifier)]
-    #[wire_opaque(extension)]
+    #[wire(local, doc = "Envelope used to test opaque fields.")]
+    #[wire_transient(identifier, local, doc = "Envelope identifier.")]
+    #[wire_opaque(extension, local, doc = "Uninterpreted extension of the envelope.")]
     struct Envelope;
     for (raw, count) in [(b"A".as_slice(), 0), (b"ABC", 1)] {
         let mut c = InspectByteReader::new_root(Envelope::SCHEMA.root, Bytes::from_static(raw));

@@ -16,12 +16,49 @@
 //! struct InvalidClause;
 //! ```
 //!
+//! Macro-generated fields follow the same source and summary requirements.
+//!
+//! ```compile_fail
+//! macro_rules! record {
+//!     ($field:ident) => {
+//!         #[derive(wire_codec::WireSchema)]
+//!         #[wire(local, doc = "Grouped events.")]
+//!         #[wire_transient($field, doc = "Event index.")]
+//!         struct Event;
+//!     };
+//! }
+//! record!(index);
+//! ```
+//!
+//! A generated field cannot borrow its container's summary.
+//!
+//! ```compile_fail
+//! # static EXAMPLE: wire_codec::Spec = wire_codec::Spec {
+//! #     publisher: wire_codec::Publisher::Other("Test"), id: "Events", edition: "1",
+//! #     title: "Event syntax", url: None, kind: wire_codec::DocumentKind::Specification,
+//! # };
+//! macro_rules! record {
+//!     ($field:ident) => {
+//!         #[derive(wire_codec::WireSchema)]
+//!         #[wire(spec = EXAMPLE, syntax = "3", doc = "An event.")]
+//!         #[wire_transient($field)]
+//!         struct Event;
+//!     };
+//! }
+//! record!(index);
+//! ```
+//!
 //! A field's value source must actually supply a table.
 //!
 //! ```compile_fail
+//! # static EXAMPLE: wire_codec::Spec = wire_codec::Spec {
+//! #     publisher: wire_codec::Publisher::Other("Test"), id: "Codes", edition: "1",
+//! #     title: "Example codes", url: None, kind: wire_codec::DocumentKind::Specification,
+//! # };
 //! #[derive(wire_codec::WireSchema)]
+//! #[wire(spec = EXAMPLE)]
 //! struct InvalidTable {
-//!     #[wire(values = u8)]
+//!     #[wire(values = u8, doc = "Payload type.")]
 //!     kind: u8,
 //! }
 //! ```
@@ -453,8 +490,18 @@ mod tests {
         Unknown,
     }
 
+    static FIRST: Spec = Spec {
+        publisher: Publisher::Other("Test"),
+        id: "Code",
+        edition: "1",
+        title: "Codes",
+        url: None,
+        kind: DocumentKind::Specification,
+    };
+
     #[derive(WireSchema)]
-    #[wire_transient(tag, values = Tag)]
+    #[wire(spec = FIRST)]
+    #[wire_transient(tag, values = Tag, doc = "Textual media type.")]
     struct Header;
 
     #[test]
@@ -481,22 +528,14 @@ mod tests {
 
     #[test]
     fn same_clause_on_another_edition_or_with_another_role_is_distinct() {
-        static FIRST: Spec = Spec {
-            publisher: Publisher::Other("Test"),
-            id: "Code",
-            edition: "1",
-            title: "Codes",
-            url: None,
-            kind: DocumentKind::Specification,
-        };
         static NEXT: Spec = Spec {
             edition: "2",
             ..FIRST
         };
         #[derive(WireSchema)]
         #[wire(spec = FIRST, syntax = "3", semantics = "3")]
-        #[wire_transient(code, spec = NEXT, syntax = "3")]
-        #[wire_transient(extension, direct_only, spec = NEXT, syntax = "4")]
+        #[wire_transient(code, spec = NEXT, syntax = "3", doc = "Versioned code.")]
+        #[wire_transient(extension, direct_only, spec = NEXT, syntax = "4", doc = "Second-edition extension.")]
         #[wire_computed(missing, local, doc = "Reports an unavailable decoder input.")]
         struct Versioned;
         let facts = Versioned::F.code.descriptor().resolve(None);
