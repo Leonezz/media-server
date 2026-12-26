@@ -111,6 +111,8 @@ Use Audio to listen to the same interval, or export a clip starting at the previ
 
 Open the [terminal workspace](docs/reference.md#在终端交互分析) with `./yams-probe tui --demo`. Press `i` to browse issues, `Enter` to select one and `?` for help.
 
+[Watch the 15-second terminal tour (GIF)](landing/media/analyzer/tui-tour.gif?raw=1) · [View the selected audio sample (PNG)](landing/media/analyzer/tui-sample.png?raw=1)
+
 [![yams-probe TUI showing record #453, the H.264 syntax tree with slice_type = 6 selected, and the five matching bits in byte 0x9E](landing/media/analyzer/tui-bitstream.webp)](landing/media/analyzer/tui-bitstream.webp?raw=1)
 
 To reproduce this view, run the command below next to the original [train clip](landing/media/analyzer/train-passage.mp4?raw=1). Press `g`, type `0x2E7BEB.1` and press `Enter`. The five highlighted bits `00111` encode `slice_type = 6`.
