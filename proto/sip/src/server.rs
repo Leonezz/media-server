@@ -101,7 +101,6 @@ pub struct ActiveInviteDialog {
     pub ssrc: u32,
     pub media_transport: GbMediaTransport,
     pub created_at: Instant,
-    pub established: bool,
     pub remote_sdp: Option<Gb28181Sdp>,
 }
 
@@ -148,7 +147,7 @@ pub enum Gb28181ServerEvent {
         device_id: GbDeviceId,
         channel_id: GbDeviceId,
         ssrc: u32,
-        remote_sdp: Gb28181Sdp,
+        remote_addr: SocketAddr,
     },
     MediaDialogClosed {
         call_id: String,
@@ -558,6 +557,16 @@ impl Gb28181ServerEngine {
                 reason: "INVITE response peer or tag mismatch",
             });
         }
+        if cseq.number != dialog.invite_cseq {
+            return Err(SipProtoError::InvalidState {
+                action: "response CSeq does not match the active INVITE",
+            });
+        }
+        if dialog.remote_sdp.is_some() && !(200..300).contains(&status_code) {
+            return Err(SipProtoError::InvalidState {
+                action: "conflicting final status for an accepted INVITE",
+            });
+        }
         if !(200..300).contains(&status_code) {
             let closed = self.dialogs.remove(call_id).unwrap();
             return Ok(vec![Gb28181ServerEvent::MediaDialogClosed {
@@ -581,9 +590,7 @@ impl Gb28181ServerEngine {
                 action: "remote SDP c= IP does not match registered peer",
             });
         }
-        if let Some(remote_ssrc) = remote_sdp.ssrc_u32()? {
-            dialog.ssrc = remote_ssrc;
-        }
+        let ssrc = remote_sdp.ssrc_u32()?.unwrap_or(dialog.ssrc);
         if dialog.media_transport == GbMediaTransport::TcpActive
             && (remote_sdp.transport != GbMediaTransport::TcpPassive || remote_sdp.media_port == 0)
         {
@@ -591,9 +598,13 @@ impl Gb28181ServerEngine {
                 action: "TcpActive INVITE requires passive 200 OK SDP with non-zero port",
             });
         }
-        dialog.to_tag = to_addr.tag.clone();
-        dialog.remote_sdp = Some(remote_sdp.clone());
-        dialog.established = true;
+        if let Some(accepted) = &dialog.remote_sdp
+            && (accepted != &remote_sdp || dialog.to_tag != to_addr.tag)
+        {
+            return Err(SipProtoError::InvalidState {
+                action: "conflicting final SDP or tag for the same INVITE",
+            });
+        }
 
         let ack_uri = SipUri::parse(&format!(
             "sip:{}@{}:{}",
@@ -601,7 +612,7 @@ impl Gb28181ServerEngine {
             dialog.peer_addr.ip(),
             dialog.peer_addr.port()
         ))?;
-        let to_hdr = match &dialog.to_tag {
+        let to_hdr = match &to_addr.tag {
             Some(tag) => format!("<sip:{}@{}>;tag={tag}", dialog.channel_id, self.cfg.domain),
             None => format!("<sip:{}@{}>", dialog.channel_id, self.cfg.domain),
         };
@@ -625,20 +636,27 @@ impl Gb28181ServerEngine {
             .with_header("CSeq", format!("{} ACK", dialog.invite_cseq))
             .with_header("Max-Forwards", "70");
 
-        Ok(vec![
-            Gb28181ServerEvent::Send(OutboundSipMessage {
-                peer: dialog.peer_addr,
-                transport: dialog.transport.clone(),
-                message: ack,
-            }),
-            Gb28181ServerEvent::MediaDialogEstablished {
+        let mut events = vec![Gb28181ServerEvent::Send(OutboundSipMessage {
+            peer: dialog.peer_addr,
+            transport: dialog.transport.clone(),
+            message: ack,
+        })];
+        // The peer can retransmit the same final response if our ACK was
+        // lost. Acknowledge every copy, but commit one binding per INVITE.
+        if dialog.remote_sdp.is_none() {
+            let remote_addr = SocketAddr::new(remote_ip, remote_sdp.media_port);
+            dialog.ssrc = ssrc;
+            dialog.to_tag = to_addr.tag;
+            dialog.remote_sdp = Some(remote_sdp);
+            events.push(Gb28181ServerEvent::MediaDialogEstablished {
                 call_id: dialog.call_id.clone(),
                 device_id: dialog.device_id.clone(),
                 channel_id: dialog.channel_id.clone(),
-                ssrc: dialog.ssrc,
-                remote_sdp,
-            },
-        ])
+                ssrc,
+                remote_addr,
+            });
+        }
+        Ok(events)
     }
 
     fn alloc_sn(&mut self) -> u32 {
@@ -837,7 +855,6 @@ impl Gb28181ServerEngine {
             })?,
             media_transport,
             created_at: now,
-            established: false,
             remote_sdp: None,
         };
         self.dialogs.insert(call_id, dialog.clone());
@@ -926,7 +943,7 @@ impl Gb28181ServerEngine {
             .dialogs
             .iter()
             .filter(|(_, dlg)| {
-                !dlg.established && now.duration_since(dlg.created_at) >= invite_timeout
+                dlg.remote_sdp.is_none() && now.duration_since(dlg.created_at) >= invite_timeout
             })
             .map(|(cid, _)| cid.clone())
             .collect();

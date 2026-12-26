@@ -144,7 +144,21 @@ mod tests {
                 let mut answer = sip_formats::Gb28181Sdp::parse(&inv_ok.body).unwrap();
                 answer.ssrc = negotiated.map(|id| format!("{id:010}"));
                 let inv_ok = inv_ok.with_body("Application/SDP", answer.to_wire_string());
-                let srv_ack_ev = srv.handle_message(now, peer, "UDP", inv_ok).unwrap();
+                // A delayed response for another INVITE must not choose the media source.
+                let mut stale = inv_ok.clone();
+                stale
+                    .headers
+                    .iter_mut()
+                    .find(|header| header.name.eq_ignore_ascii_case("CSeq"))
+                    .unwrap()
+                    .value = format!("{} INVITE", dlg.invite_cseq.wrapping_add(1));
+                assert!(srv.handle_message(now, peer, "UDP", stale).is_err());
+                let pending = srv.dialog(&dlg.call_id).unwrap();
+                assert_eq!(pending.ssrc, dlg.ssrc);
+                assert!(pending.remote_sdp.is_none());
+                let srv_ack_ev = srv
+                    .handle_message(now, peer, "UDP", inv_ok.clone())
+                    .unwrap();
                 let ack = match &srv_ack_ev[0] {
                     Gb28181ServerEvent::Send(o) => o.message.clone(),
                     other => panic!("expected ACK, got {other:?}"),
@@ -154,6 +168,16 @@ mod tests {
                     srv_ack_ev[1],
                     Gb28181ServerEvent::MediaDialogEstablished { ssrc, .. } if ssrc == expected
                 ));
+                assert_eq!(srv.dialog(&dlg.call_id).unwrap().ssrc, expected);
+                // A retransmitted 2xx requires another ACK, never another media binding.
+                let repeated = srv
+                    .handle_message(now, peer, "UDP", inv_ok.clone())
+                    .unwrap();
+                assert!(matches!(repeated.as_slice(), [Gb28181ServerEvent::Send(_)]));
+                let mut changed = answer.clone();
+                changed.ssrc = Some(format!("{:010}", expected.wrapping_add(1)));
+                let different = inv_ok.with_body("Application/SDP", changed.to_wire_string());
+                assert!(srv.handle_message(now, peer, "UDP", different).is_err());
                 assert_eq!(srv.dialog(&dlg.call_id).unwrap().ssrc, expected);
                 let media_ev = dev.handle_message(ack).unwrap();
                 assert!(matches!(media_ev[0], Gb28181DeviceEvent::StartMedia(_)));

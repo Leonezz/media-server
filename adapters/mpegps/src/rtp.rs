@@ -99,10 +99,6 @@ impl PsRtpDepacketizer {
         }
     }
 
-    pub fn ssrc(&self) -> u32 {
-        self.ssrc
-    }
-
     pub fn dropped_packets(&self) -> u64 {
         self.dropped_packets
     }
