@@ -552,6 +552,16 @@ impl PmtStream {
                 }))
     }
 
+    /// ATSC stream type or DVB enhanced AC-3 descriptor on a private PES.
+    pub fn is_eac3(&self) -> bool {
+        self.stream_type == stream_type::EAC3_ATSC
+            || (self.stream_type == stream_type::PES_PRIVATE_DATA
+                && self
+                    .descriptors
+                    .iter()
+                    .any(|d| d.descriptor_tag == descriptor_tag::EAC3_DVB))
+    }
+
     pub fn opus_channel_config_code(&self) -> Option<u8> {
         if self.stream_type != stream_type::PES_PRIVATE_DATA {
             return None;

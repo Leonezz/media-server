@@ -368,6 +368,35 @@ pub fn ingest_mpegts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     ingest_observed(source, &mut ())
 }
 
+fn push_recording(
+    demux: &mut MpegTsStreamDemuxEngine,
+    bytes: &[u8],
+    observer: &mut dyn IndexObserver,
+    mut handle: impl FnMut(DemuxTraceEvent<'_>) -> AnalyzerResult<()>,
+) -> AnalyzerResult<()> {
+    const STEP: usize = 64 * 1024;
+    for (i, chunk) in bytes.chunks(STEP).enumerate() {
+        let offset = i * STEP;
+        observer.checkpoint(IndexPhase::Reading {
+            offset,
+            bytes: bytes.len(),
+        })?;
+        let mut indexed = Ok(());
+        let pushed = demux.push_bytes_traced(chunk, |event| {
+            if indexed.is_ok() {
+                indexed = handle(event);
+            }
+        });
+        // The synchronous observer can fail before the demuxer reaches
+        // another malformed packet. Do not report that later error first.
+        indexed?;
+        pushed.ctx(AnalyzerError::Container, |e| {
+            frame!("mpegts.ingest.push", offset).with_reason(e.diagnostic())
+        })?;
+    }
+    Ok(())
+}
+
 pub(crate) fn ingest_observed(
     source: &ByteSource,
     observer: &mut dyn IndexObserver,
@@ -391,12 +420,7 @@ pub(crate) fn ingest_observed(
     let mut pid_disc_pending: HashSet<u16> = HashSet::new();
     let mut last_frame_dts_us = 0i64;
     let read = |r: Range<usize>| source.slice_bytes(r);
-    let mut fatal: Option<AnalyzerError> = None;
-
-    let mut handle = |ev: DemuxTraceEvent<'_>| {
-        if fatal.is_some() {
-            return;
-        }
+    let mut handle = |ev: DemuxTraceEvent<'_>| -> AnalyzerResult<()> {
         match ev {
             DemuxTraceEvent::Packet(dp) => {
                 if dp.discontinuity {
@@ -442,10 +466,9 @@ pub(crate) fn ingest_observed(
             }
             DemuxTraceEvent::Frame(df) => {
                 let df = *df;
-                let Some(active) = tracks.selected(df.pid) else {
-                    fatal = Some(AnalyzerError::UnboundElementaryStream { pid: df.pid.get() });
-                    return;
-                };
+                let active = tracks
+                    .selected(df.pid)
+                    .ok_or(AnalyzerError::UnboundElementaryStream { pid: df.pid.get() })?;
                 let tid = active.id;
                 let dts_ns = df.frame.get_decode_timestamp_ns();
                 let pts_ns = df.frame.get_presentation_timestamp_ns();
@@ -475,7 +498,7 @@ pub(crate) fn ingest_observed(
                     StreamMediaFrame::VideoConfig { config, .. } => {
                         let codec_common = VideoCodecCommon::from(config.as_ref());
                         if !matches!(codec_common, VideoCodecCommon::AVC | VideoCodecCommon::HEVC) {
-                            return;
+                            return Ok(());
                         }
                         let codec = codec_kind_for_video(codec_common);
                         if let Some((width, height)) = config.dimensions() {
@@ -537,7 +560,7 @@ pub(crate) fn ingest_observed(
                             df.pes_header_ref.as_ref(),
                             &mut sub_ids,
                         );
-                        if let Err(err) = index_video_units(
+                        index_video_units(
                             &mut draft,
                             frame_id,
                             is_hevc,
@@ -547,10 +570,7 @@ pub(crate) fn ingest_observed(
                             &read,
                             &mut sub_ids,
                             &mut projected,
-                        ) {
-                            fatal = Some(err);
-                            return;
-                        }
+                        )?;
                         let payload_ranges = abs_ranges(&pkt_origins, &df.payload_slices);
                         let payload_range = span_of(&payload_ranges);
                         let frame_kind = if frame_info.frame_type == FrameType::KeyFrame {
@@ -750,26 +770,17 @@ pub(crate) fn ingest_observed(
                 }
             }
         }
+        Ok(())
     };
 
-    const STEP: usize = 64 * 1024;
-    for (i, chunk) in bytes.chunks(STEP).enumerate() {
-        let offset = (i * STEP).min(bytes.len());
-        observer.checkpoint(IndexPhase::Reading {
-            offset,
-            bytes: bytes.len(),
-        })?;
-        demux
-            .push_bytes_traced(chunk, &mut handle)
-            .ctx(AnalyzerError::Container, |e| {
-                frame!("mpegts.ingest.push", offset).with_reason(e.diagnostic())
-            })?;
-    }
-    let eof = demux.finish_eof_traced(&mut handle);
-    drop(handle);
-    if let Some(err) = fatal {
-        return Err(err);
-    }
+    push_recording(&mut demux, bytes, observer, &mut handle)?;
+    let mut indexed = Ok(());
+    let eof = demux.finish_eof_traced(|event| {
+        if indexed.is_ok() {
+            indexed = handle(event);
+        }
+    });
+    indexed?;
     // An unsupported-only program is still an inspectable local recording.
     // Keep the delivery error for actual sinks and propagate every other error.
     match eof {
@@ -1281,4 +1292,51 @@ pub fn record_live_psi(
 /// Convenience helper for `AudioConfig` codec lookup when callers only have `media_core`.
 pub fn audio_codec_from_config(config: &AudioConfig) -> CodecKind {
     crate::audio::identify(config.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mpegts_formats::{PatProgram, PatSection, Pid, packetize_bytes};
+    use wire_codec::WireEncode;
+
+    #[test]
+    fn first_index_failure_wins_over_a_later_bad_crc_in_the_same_chunk() {
+        let pat = PatSection::new(
+            1,
+            0,
+            vec![PatProgram {
+                program_number: 1,
+                pid: Pid::new(0x1000).unwrap(),
+            }],
+        )
+        .unwrap();
+        let mut payload = vec![0];
+        payload.extend(pat.encode_to_vec().unwrap());
+        let mut cc = 0;
+        let mut bytes = Vec::new();
+        for i in 0..4 {
+            if i == 2 {
+                *payload.last_mut().unwrap() ^= 1;
+            }
+            for packet in packetize_bytes(Pid::PAT, &mut cc, true, None, &payload).unwrap() {
+                bytes.extend_from_slice(&packet);
+            }
+        }
+        let engine = || MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+        assert!(matches!(
+            push_recording(&mut engine(), &bytes, &mut (), |_| Ok(())),
+            Err(AnalyzerError::Container(_))
+        ));
+        let mut calls = 0;
+        let result = push_recording(&mut engine(), &bytes, &mut (), |_| {
+            calls += 1;
+            Err(AnalyzerError::UnboundElementaryStream { pid: 257 })
+        });
+        assert_eq!(calls, 1);
+        assert!(matches!(
+            result,
+            Err(AnalyzerError::UnboundElementaryStream { pid: 257 })
+        ));
+    }
 }

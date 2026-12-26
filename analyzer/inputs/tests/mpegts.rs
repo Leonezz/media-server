@@ -844,6 +844,24 @@ mod inventory {
             }
         }
 
+        fn pes(&mut self, pid: u16, sid: u8, pts: u64, bytes: &[u8]) {
+            let pid = Pid::new(pid).unwrap();
+            let header = mpegts_formats::PesHeader::with_timestamps(
+                sid,
+                bytes.len(),
+                Some(mpegts_formats::Timestamp33::new_masked(pts)),
+                None,
+                true,
+            )
+            .unwrap();
+            let mut payload = header.encode_to_vec().unwrap();
+            payload.extend_from_slice(bytes);
+            let cc = self.counters.entry(pid).or_default();
+            for pkt in packetize_bytes(pid, cc, true, None, &payload).unwrap() {
+                self.bytes.extend_from_slice(&pkt);
+            }
+        }
+
         fn pat(&mut self, version: u8, pid: u16) {
             let pat = PatSection::new(
                 1,
@@ -958,6 +976,171 @@ mod inventory {
                 Some(TrackCapabilityReason::EmptyTrack)
             );
         }
+    }
+
+    #[test]
+    fn same_mp3_binding_keeps_config_across_equivalent_stream_types_and_resets_on_reuse() {
+        use mpegts_formats::stream_id;
+        let audio = VIDEO + 1;
+        let mut tables = Tables::default();
+        tables.pat(0, PMT);
+        // MPEG-1 Layer III, 128 kb/s at 44100 Hz, one complete 417-byte frame.
+        let mut sample = [0u8; 417];
+        sample[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+        let primary = [(audio, stream_type::MPEG1_AUDIO)];
+        tables.pmt(PMT, 0, true, &primary);
+        tables.pes(audio, stream_id::AUDIO_MIN, 0, &sample);
+        tables.pmt(PMT, 1, true, &[(audio, stream_type::MPEG2_AUDIO)]);
+        tables.pes(audio, stream_id::AUDIO_MIN, 9000, &sample);
+        tables.pmt(PMT, 2, true, &[]);
+        tables.pmt(PMT, 3, true, &primary);
+        tables.pes(audio, stream_id::AUDIO_MIN, 18_000, &sample);
+        let session = Inputs::from_bytes("alias.ts", tables.bytes.freeze(), None).unwrap();
+        assert_eq!(session.tracks.len(), 2);
+        let frames: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::Audio)
+            .collect();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].track_id, frames[1].track_id);
+        assert_ne!(frames[1].track_id, frames[2].track_id);
+        let bindings: Vec<_> = frames
+            .iter()
+            .map(|f| {
+                assert!(matches!(
+                    effective_audio_config(&session, f.id),
+                    Some(AudioConfig::Mp3(_))
+                ));
+                assert_eq!(f.codec, codecs::MP3);
+                let config = session.sample_binding(f).configuration.unwrap();
+                assert_eq!(session.frame(config).unwrap().track_id, f.track_id);
+                config
+            })
+            .collect();
+        assert_eq!(bindings[0], bindings[1]);
+        assert_ne!(bindings[1], bindings[2]);
+    }
+
+    #[test]
+    fn configuration_only_track_becomes_indexed_on_the_first_picture() {
+        use mpegts_formats::stream_id;
+        let mut tables = Tables::default();
+        tables.pat(0, PMT);
+        tables.pmt(PMT, 0, true, &[(VIDEO, stream_type::AVC)]);
+        let start = &[0, 0, 0, 1][..];
+        let parameters = [start, SPS, start, PPS].concat();
+        tables.pes(VIDEO, stream_id::VIDEO_MIN, 0, &parameters);
+        let config_only =
+            Inputs::from_bytes("config.ts", tables.bytes.clone().freeze(), None).unwrap();
+        assert_eq!(config_only.frames.len(), 1);
+        assert_eq!(config_only.frames[0].kind, FrameKind::Config);
+        assert_eq!(
+            config_only.track_capabilities(TrackId(0)).unwrap().reason,
+            Some(TrackCapabilityReason::EmptyTrack)
+        );
+        let slice = [start, &make_large_idr()].concat();
+        tables.pes(VIDEO, stream_id::VIDEO_MIN, 9000, &slice);
+        let session = Inputs::from_bytes("picture.ts", tables.bytes.freeze(), None).unwrap();
+        let picture = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap();
+        assert_eq!(
+            session.sample_binding(picture).configuration,
+            Some(session.frames[0].id)
+        );
+        assert!(
+            session
+                .track_capabilities(TrackId(0))
+                .is_none_or(|caps| caps.indexed)
+        );
+    }
+
+    #[test]
+    fn future_pat_and_other_program_pmt_cannot_replace_the_selected_program() {
+        let mut tables = Tables::default();
+        let pid = Pid::new(PMT).unwrap();
+        tables.pat(0, PMT);
+        let first = [(VIDEO, stream_type::AVC)];
+        tables.pmt(PMT, 0, true, &first);
+        let mut pat = PatSection::new(
+            1,
+            1,
+            vec![PatProgram {
+                program_number: 2,
+                pid,
+            }],
+        )
+        .unwrap();
+        pat.current_next_indicator = false;
+        pat.crc32 = pat.compute_crc32().unwrap();
+        tables.append(Pid::PAT, pat.encode_to_bytes().unwrap());
+        let other = PmtSection::new(
+            2,
+            0,
+            Pid::new(VIDEO).unwrap(),
+            vec![],
+            vec![PmtStream {
+                stream_type: stream_type::HEVC,
+                elementary_pid: Pid::new(VIDEO).unwrap(),
+                descriptors: vec![],
+            }],
+        )
+        .unwrap();
+        tables.append(pid, other.encode_to_bytes().unwrap());
+        tables.pmt(PMT, 1, true, &first);
+        pat.current_next_indicator = true;
+        pat.crc32 = pat.compute_crc32().unwrap();
+        tables.append(Pid::PAT, pat.encode_to_bytes().unwrap());
+        tables.pat(2, PMT);
+        tables.pmt(PMT, 2, true, &first);
+        let session = Inputs::from_bytes("program.ts", tables.bytes.freeze(), None).unwrap();
+        assert_eq!(session.tracks.len(), 2);
+        assert!(
+            session
+                .tracks
+                .iter()
+                .all(|track| track.codec == codecs::AVC)
+        );
+    }
+
+    #[test]
+    fn private_dvb_eac3_signals_audio_without_a_playback_binding() {
+        use mpegts_formats::{TsDescriptor, descriptor_tag};
+        let mut tables = Tables::default();
+        tables.pat(0, PMT);
+        let audio = Pid::new(VIDEO + 1).unwrap();
+        let pmt = PmtSection::new(
+            1,
+            0,
+            audio,
+            vec![],
+            vec![PmtStream {
+                stream_type: stream_type::PES_PRIVATE_DATA,
+                elementary_pid: audio,
+                descriptors: vec![TsDescriptor {
+                    descriptor_tag: descriptor_tag::EAC3_DVB,
+                    data: Bytes::from_static(&[0]),
+                }],
+            }],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            tables.append(Pid::new(PMT).unwrap(), pmt.encode_to_bytes().unwrap());
+        }
+        let session = Inputs::from_bytes("dvb.ts", tables.bytes.freeze(), None).unwrap();
+        assert_eq!(session.tracks.len(), 1);
+        assert_eq!(session.tracks[0].kind, TrackKind::Audio);
+        assert_eq!(session.tracks[0].codec, codecs::EAC3);
+        assert_eq!(
+            session.track_capabilities(TrackId(0)).unwrap().reason,
+            Some(TrackCapabilityReason::UnsupportedElementaryStream {
+                stream_type: stream_type::PES_PRIVATE_DATA
+            })
+        );
+        assert!(session.frames.is_empty());
     }
 
     #[test]

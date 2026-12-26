@@ -10,40 +10,36 @@ use crate::{
     audio::DemuxedAudio, codecs, ingest::IngestDraft,
 };
 
+// Match the adapter's effective binding. Equivalent declarations (for
+// example MPEG-1 vs MPEG-2 audio carrying Layer III) share decoder state.
+// An unsupported stream still needs its exact declaration for diagnostics.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Disposition {
+enum Declaration {
     Selected(StreamCodec),
     Skipped(StreamCodec),
-    Unsupported,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Declaration {
-    stream_type: u8,
-    disposition: Disposition,
+    Unsupported(u8),
+    Eac3(u8),
 }
 
 impl Declaration {
     fn new(stream: &PmtStream, selected: &MpegTsStreamInfo) -> Self {
         let pid = Some(stream.elementary_pid);
-        let disposition = match StreamCodec::from_pmt_stream(stream) {
+        match StreamCodec::from_pmt_stream(stream) {
             Some(codec) if pid == selected.video_pid || pid == selected.audio_pid => {
-                Disposition::Selected(codec)
+                Self::Selected(codec)
             }
-            Some(codec) => Disposition::Skipped(codec),
-            None => Disposition::Unsupported,
-        };
-        Self {
-            stream_type: stream.stream_type,
-            disposition,
+            Some(codec) => Self::Skipped(codec),
+            None if stream.is_eac3() => Self::Eac3(stream.stream_type),
+            None => Self::Unsupported(stream.stream_type),
         }
     }
 
     fn identity(self) -> (TrackKind, CodecKind) {
-        let codec = match self.disposition {
-            Disposition::Selected(codec) | Disposition::Skipped(codec) => codec,
-            Disposition::Unsupported => {
-                return match self.stream_type {
+        let codec = match self {
+            Self::Selected(codec) | Self::Skipped(codec) => codec,
+            Self::Eac3(_) => return (TrackKind::Audio, codecs::EAC3),
+            Self::Unsupported(stream_type) => {
+                return match stream_type {
                     stream_type::MPEG1_VIDEO => (
                         TrackKind::Video,
                         CodecKind::Unknown("MPEG-1 Video".to_owned()),
@@ -57,10 +53,9 @@ impl Declaration {
                         CodecKind::Unknown("MPEG-4 Visual".to_owned()),
                     ),
                     stream_type::AAC_LATM => (TrackKind::Audio, codecs::AAC),
-                    stream_type::EAC3_ATSC => (TrackKind::Audio, codecs::EAC3),
                     _ => (
                         TrackKind::Unknown,
-                        CodecKind::Unknown(format!("stream_type 0x{:02X}", self.stream_type)),
+                        CodecKind::Unknown(format!("stream_type 0x{stream_type:02X}")),
                     ),
                 };
             }
@@ -93,18 +88,18 @@ impl Declaration {
             init_packet: None,
             container_info: None,
         });
-        let reason = match self.disposition {
-            Disposition::Selected(_) => TrackCapabilityReason::EmptyTrack,
-            Disposition::Skipped(_) => TrackCapabilityReason::SkippedByPlaybackSelection,
-            Disposition::Unsupported => TrackCapabilityReason::UnsupportedElementaryStream {
-                stream_type: self.stream_type,
-            },
+        let reason = match self {
+            Self::Selected(_) => TrackCapabilityReason::EmptyTrack,
+            Self::Skipped(_) => TrackCapabilityReason::SkippedByPlaybackSelection,
+            Self::Unsupported(stream_type) | Self::Eac3(stream_type) => {
+                TrackCapabilityReason::UnsupportedElementaryStream { stream_type }
+            }
         };
         draft.container_configs.mpeg_tracks.insert(
             id,
             TrackCapabilities {
                 discovered: true,
-                demux_supported: self.disposition != Disposition::Unsupported,
+                demux_supported: matches!(self, Self::Selected(_) | Self::Skipped(_)),
                 indexed: false,
                 syntax_inspectable: false,
                 preview_compatible: false,
@@ -167,14 +162,16 @@ impl ProgramTracks {
     pub(super) fn selected(&mut self, pid: Pid) -> Option<&mut ActiveTrack> {
         self.active
             .get_mut(&pid)
-            .filter(|t| matches!(t.declaration.disposition, Disposition::Selected(_)))
+            .filter(|t| matches!(t.declaration, Declaration::Selected(_)))
     }
 
     pub(super) fn only_unsupported(&self) -> bool {
         !self.active.is_empty()
-            && self
-                .active
-                .values()
-                .all(|t| t.declaration.disposition == Disposition::Unsupported)
+            && self.active.values().all(|t| {
+                matches!(
+                    t.declaration,
+                    Declaration::Unsupported(_) | Declaration::Eac3(_)
+                )
+            })
     }
 }
