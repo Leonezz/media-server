@@ -3,6 +3,8 @@
 mod binding;
 mod egress;
 mod ingest;
+mod timeline;
+pub(crate) use timeline::Timelines;
 #[cfg(test)]
 mod tests;
 
@@ -12,13 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use moq_formats::transport::error_codes::PublishDoneCode;
 use observability::ObservabilityHub;
 use quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent};
 use server_utils::{auth::AdmissionService, playback::Playback};
-use stream_center::{
-    control::StreamControl, errors::StreamCenterResult, gop::MediaFrame,
-    stream_center::StreamCenterHandle,
-};
+use stream_center::{control::StreamControl, stream_center::StreamCenterHandle};
 use tokio::{sync::mpsc, time};
 use yams_diagnostics::{FailureCount, log_failure, log_task_exit};
 
@@ -77,6 +77,7 @@ impl MoqSessionTask {
         center: StreamCenterHandle,
         auth: AdmissionService,
         playback: Playback,
+        timelines: Timelines,
         obs_hub: ObservabilityHub,
     ) -> Self {
         Self {
@@ -89,7 +90,7 @@ impl MoqSessionTask {
             control,
             ep_tx,
             obs_hub,
-            bindings: SessionBindings::new(peer_addr, center, auth, playback),
+            bindings: SessionBindings::new(peer_addr, center, auth, playback, timelines),
             admissions: binding::Admissions::default(),
             drain_until: None,
         }
@@ -109,13 +110,22 @@ impl MoqSessionTask {
         };
 
         let close_reason = loop {
+            if self.admissions.is_idle() {
+                self.bindings.retire_finished_publication();
+            }
             let expiry = self.bindings.expires_at();
             if expiry.is_some_and(|deadline| time::Instant::now() >= deadline) {
                 break "grant_expired";
             }
+            if self.bindings.is_egress_draining() && self.drain_until.is_none() {
+                self.drain_until = Some(time::Instant::now() + SUBSCRIPTION_DRAIN_TIMEOUT);
+            }
             if let Some(deadline) = self.drain_until {
                 let now = time::Instant::now();
-                if !self.driver.has_pending_subgroups() && self.admissions.is_idle() {
+                next_deadline = Some(
+                    next_deadline.map_or(deadline.into_std(), |dl| dl.min(deadline.into_std())),
+                );
+                if !self.driver.has_pending_delivery() && self.admissions.is_idle() {
                     // A catalog ACK can precede the track requests it enabled.
                     // Give the peer one bounded opportunity to claim the
                     // remaining tracks. Repeated requests cannot restart it.
@@ -181,28 +191,9 @@ impl MoqSessionTask {
                         }
                     }
                 }
-                maybe_frame = recv_egress_frame(egress), if self.drain_until.is_none() => {
-                    match maybe_frame {
-                        Ok(Some(frame)) => {
-                            if let Some(moqt) = self.driver.moqt_mut()
-                                && let Err(error) = self.bindings.dispatch_batch(moqt, frame)
-                            {
-                                log_failure!(WARN, "moq.dispatch", &error, error.reason(), "MoQ delivery failed", session = self.bindings.session_id.as_str());
-                                break "upstream_failed";
-                            }
-                        }
-                        Ok(None) => {
-                            // CONNECTION_CLOSE is not ordered after stream data.
-                            // Only signal clean EOF after the peer ACKs the tail.
-                            if let Some(moqt) = self.driver.moqt_mut() {
-                                self.bindings.mark_egress_ended(moqt);
-                            }
-                            self.drain_until = Some(time::Instant::now() + SUBSCRIPTION_DRAIN_TIMEOUT);
-                        }
-                        Err(error) => {
-                            log_failure!(WARN, "moq.receive", &error, error.reason(), "MoQ subscription failed", session = self.bindings.session_id.as_str());
-                            break "upstream_failed";
-                        }
+                () = egress_ready(egress), if self.drain_until.is_none() => {
+                    if let Some(moqt) = self.driver.moqt_mut() {
+                        self.bindings.dispatch_pending(moqt);
                     }
                 }
                 maybe_ctrl = recv_ingest_control(ingest.as_deref_mut()) => {
@@ -221,7 +212,7 @@ impl MoqSessionTask {
                 () = sleep_fut => {
                     let now = Instant::now();
                     self.driver.handle_timeout(now);
-                    self.bindings.expire_pending_ingest(now);
+                    if let Some(moqt) = self.driver.moqt_mut() { self.bindings.expire_pending_ingest(moqt, now); }
                 }
                 _ = stats_tick.tick() => {
                     self.sample_telemetry(Instant::now(), false);
@@ -238,6 +229,14 @@ impl MoqSessionTask {
                 .chain(self.bindings.next_ingest_expiry())
                 .min();
         };
+
+        if close_reason == "grant_expired"
+            && let Some(moqt) = self.driver.moqt_mut()
+        {
+            self.bindings
+                .finish_egress(moqt, PublishDoneCode::ExpiredAuthToken);
+            let _ = self.step_and_flush(&mut tx_buf).await;
+        }
 
         // Local lifecycle exits (grant expiry, publication end, server shutdown)
         // must emit CONNECTION_CLOSE before dropping the endpoint's session.
@@ -256,14 +255,12 @@ impl MoqSessionTask {
             let now = Instant::now();
             let poll = self.driver.drive(now);
 
-            // Register observability node as soon as TLS ALPN negotiation completes
+            // HTTP/3 alone has no MOQT version. Wait for WT-Protocol selection.
             if self.bindings.obs.is_none()
                 && let Some(ul_kind) = self.driver.underlay_kind()
+                && let Some(version) = self.driver.negotiated_version()
             {
-                let ver = self
-                    .driver
-                    .negotiated_version()
-                    .map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+                let ver = version.to_string();
                 self.bindings.obs = Some(MoqSessionObs::register(
                     &self.obs_hub,
                     self.bindings.session_id.clone(),
@@ -437,9 +434,9 @@ impl MoqSessionTask {
     }
 }
 
-async fn recv_egress_frame(egress: Option<&mut Egress>) -> StreamCenterResult<Option<MediaFrame>> {
+async fn egress_ready(egress: Option<&mut Egress>) {
     match egress {
-        Some(eg) => eg.subscription.recv().await,
+        Some(eg) => eg.timeline.ready().await,
         None => std::future::pending().await,
     }
 }

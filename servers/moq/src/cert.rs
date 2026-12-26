@@ -8,7 +8,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use moq_formats::primitives::{ALPN_H3, ALPN_MOQT, ALPN_MOQT_DRAFT23};
+use moq_formats::primitives::{ALPN_H3, ALPN_MOQT};
 use quinn_proto::{TransportConfig, VarInt};
 use rustls::{
     ServerConfig as RustlsServerConfig,
@@ -280,11 +280,7 @@ pub async fn build_quic_server_config(
         .with_cert_resolver(resolver.clone());
 
     tls_cfg.max_early_data_size = u32::MAX;
-    tls_cfg.alpn_protocols = vec![
-        ALPN_H3.to_vec(),
-        ALPN_MOQT.to_vec(),
-        ALPN_MOQT_DRAFT23.to_vec(),
-    ];
+    tls_cfg.alpn_protocols = vec![ALPN_H3.to_vec(), ALPN_MOQT.to_vec()];
 
     let quic_crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls_cfg))
         .ctx(MoqServerError::QuicConfig, |_| {

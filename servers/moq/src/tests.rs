@@ -4,19 +4,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use moq_adapter::egress::{MoqStandardTrackKind, PackagedMoqObject};
+use moq_adapter::egress::{FetchWindow, MoqStandardTrackKind, PackagedMoqObject};
 use moq_formats::{
     primitives::{
         ALPN_H3, ALPN_MOQT, FullTrackName, GroupId, Location, MoqtVersion, ObjectId,
         PublisherPriority, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
     },
     transport::{
+        data_streams::FetchObjectRecord,
         error_codes::{SessionErrorCode, StreamResetErrorCode},
         messages::{
-            ControlStreamMessage, FetchMode, PublishRequest, RequestStreamMessage, SetupMessage,
+            ControlStreamMessage, PublishRequest, RequestStreamMessage, SetupMessage,
             SubscribeRequest,
         },
-        params::{GroupOrder, SetupOption},
+        params::{GroupOrder, LocationFilter, SetupOption},
     },
     webtransport::H3UniStreamType,
 };
@@ -30,16 +31,35 @@ use crate::{
     config::MoqServerConfig,
     engine::{
         connection_driver::QuicMoqConnectionDriver,
-        moqt_engine::{MoqtEngineConfig, MoqtSessionEngine, MoqtSessionEvent, MoqtTransportAction},
+        moqt_engine::{
+            MoqtEngineConfig, MoqtSessionEngine, MoqtSessionEvent, MoqtTransportAction,
+            OutboundUniContext,
+        },
         underlay_engine::MoqUnderlayKind,
     },
 };
+
+pub(crate) fn open_control(engine: &mut MoqtSessionEngine) {
+    let actions = engine.poll().actions;
+    let [
+        MoqtTransportAction::OpenUniDataStream {
+            context: context @ OutboundUniContext::Control,
+            fin: false,
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("missing server SETUP stream: {actions:?}");
+    };
+    engine.register_opened_uni_stream(context, StreamId::new(Side::Server, Dir::Uni, 0));
+}
 
 #[test]
 fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     let t0 = Instant::now();
     let mut engine = MoqtSessionEngine::try_new(
         t0,
+        MoqUnderlayKind::RawQuic,
         MoqtVersion::Draft23,
         MoqtEngineConfig {
             setup_timeout: Duration::from_secs(3),
@@ -49,6 +69,7 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     )
     .unwrap();
 
+    open_control(&mut engine);
     // 1. Setup timeout fires deterministically at t0 + 3s
     engine.handle_timeout(t0 + Duration::from_secs(2));
     assert!(engine.poll().actions.is_empty());
@@ -64,15 +85,24 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     ));
 
     // 2. Odd client RequestId triggers InvalidRequestId
-    let mut engine2 =
-        MoqtSessionEngine::try_new(t0, MoqtVersion::Draft23, Default::default()).unwrap();
-    let ctrl_sid = StreamId::new(Side::Client, Dir::Bi, 0);
+    let mut engine2 = MoqtSessionEngine::try_new(
+        t0,
+        MoqUnderlayKind::RawQuic,
+        MoqtVersion::Draft23,
+        Default::default(),
+    )
+    .unwrap();
+    open_control(&mut engine2);
+    let ctrl_sid = StreamId::new(Side::Client, Dir::Uni, 0);
     let setup_bytes = ControlStreamMessage::Setup(SetupMessage {
-        options: vec![SetupOption::Path("/moq/live/cam".into())],
+        options: vec![
+            SetupOption::Path("/moq/live/cam".into()),
+            SetupOption::Authority("localhost".into()),
+        ],
     })
     .encode_to_bytes()
     .unwrap();
-    engine2.handle_bi_stream_data(ctrl_sid, &setup_bytes, false);
+    engine2.handle_uni_stream_data(ctrl_sid, &setup_bytes, false);
     let p_setup = engine2.poll();
     assert!(
         p_setup
@@ -100,9 +130,15 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     ));
 
     // 3. Duplicate inbound TrackAlias triggers DuplicateTrackAlias
-    let mut engine3 =
-        MoqtSessionEngine::try_new(t0, MoqtVersion::Draft23, Default::default()).unwrap();
-    engine3.handle_bi_stream_data(ctrl_sid, &setup_bytes, false);
+    let mut engine3 = MoqtSessionEngine::try_new(
+        t0,
+        MoqUnderlayKind::RawQuic,
+        MoqtVersion::Draft23,
+        Default::default(),
+    )
+    .unwrap();
+    open_control(&mut engine3);
+    engine3.handle_uni_stream_data(ctrl_sid, &setup_bytes, false);
     let _ = engine3.poll();
 
     let ns = TrackNamespace::from_yams_stream("live", "cam");
@@ -112,17 +148,15 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
             request_id,
             track: FullTrackName::new(ns.clone(), name),
             track_alias: TrackAlias(9),
-            group_order: GroupOrder::Ascending,
-            largest_location: None,
-            forward: true,
+            track_properties: vec![],
             parameters: vec![],
         })
         .encode_to_bytes()
         .unwrap();
         engine3.handle_bi_stream_data(sid, &bytes, false);
-        let Some(MoqtSessionEvent::PublishRequested { request, .. }) = engine3.poll().events.pop()
-        else {
-            panic!("missing PUBLISH for {name}")
+        let mut poll = engine3.poll();
+        let Some(MoqtSessionEvent::PublishRequested { request, .. }) = poll.events.pop() else {
+            return poll;
         };
         engine3.accept_publish(request.request_id, request.track, request.track_alias);
         engine3.poll()
@@ -149,8 +183,14 @@ fn single_pending_video_group_evicts_on_the_next_group() {
         max_pending_video_groups: std::num::NonZeroUsize::MIN,
         ..Default::default()
     };
-    let mut engine =
-        MoqtSessionEngine::try_new(Instant::now(), MoqtVersion::Draft23, config).unwrap();
+    let mut engine = MoqtSessionEngine::try_new(
+        Instant::now(),
+        MoqUnderlayKind::RawQuic,
+        MoqtVersion::Draft23,
+        config,
+    )
+    .unwrap();
+    open_control(&mut engine);
     for id in 0..=1 {
         let object = PackagedMoqObject {
             track: MoqStandardTrackKind::Video,
@@ -258,6 +298,7 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
     let t0 = Instant::now();
     let mut engine = MoqtSessionEngine::try_new(
         t0,
+        MoqUnderlayKind::RawQuic,
         MoqtVersion::Draft23,
         MoqtEngineConfig {
             setup_timeout: Duration::from_secs(5),
@@ -267,6 +308,7 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
     )
     .unwrap();
 
+    open_control(&mut engine);
     let video_alias = TrackAlias(1);
     let audio_alias = TrackAlias(2);
 
@@ -285,7 +327,7 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
         .unwrap();
     let p_aud = engine.poll();
     if let MoqtTransportAction::OpenUniDataStream { context, .. } = &p_aud.actions[0] {
-        engine.register_opened_uni_stream(context, StreamId::new(Side::Server, Dir::Uni, 0));
+        engine.register_opened_uni_stream(context, StreamId::new(Side::Server, Dir::Uni, 1));
     }
 
     // Push Video Group 0 and Group 1 (within max_pending_video_groups == 2)
@@ -305,12 +347,12 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
         let p = engine.poll();
         if let MoqtTransportAction::OpenUniDataStream { context, .. } = &p.actions[0] {
             engine
-                .register_opened_uni_stream(context, StreamId::new(Side::Server, Dir::Uni, g + 1));
+                .register_opened_uni_stream(context, StreamId::new(Side::Server, Dir::Uni, g + 2));
         }
     }
     assert_eq!(engine.groups_reset_dropped(), 0);
 
-    // Push Video Group 2 without finishing Group 0 -> must immediately ResetStream Group 0 (StreamId Uni 1)!
+    // Push Video Group 2 without finishing Group 0 -> must immediately ResetStream Group 0 (StreamId Uni 2)!
     let vobj2 = PackagedMoqObject {
         track: MoqStandardTrackKind::Video,
         group_id: GroupId(2),
@@ -326,19 +368,19 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
     let p2 = engine.poll();
     assert_eq!(engine.groups_reset_dropped(), 1);
     assert!(p2.actions.contains(&MoqtTransportAction::ResetStream {
-        stream_id: StreamId::new(Side::Server, Dir::Uni, 1),
-        code: StreamResetErrorCode::DeliveryTimeout,
+        stream_id: StreamId::new(Side::Server, Dir::Uni, 2),
+        code: StreamResetErrorCode::Cancelled,
     }));
 
     // Even when Group 1 and Group 2 call `finish_subgroup` (`GroupEnded`), if their bytes are still
     // blocked in QUIC flow-control (`notify_uni_stream_flushed` not yet called), Group 3 MUST still
-    // reset Group 1 (`StreamId Uni 2`)!
+    // reset Group 1 (`StreamId Uni 3`)!
     if let Some(MoqtTransportAction::OpenUniDataStream { context, .. }) = p2
         .actions
         .iter()
         .find(|a| matches!(a, MoqtTransportAction::OpenUniDataStream { .. }))
     {
-        engine.register_opened_uni_stream(context, StreamId::new(Side::Server, Dir::Uni, 3));
+        engine.register_opened_uni_stream(context, StreamId::new(Side::Server, Dir::Uni, 4));
     }
     engine.finish_subgroup(video_alias, GroupId(1));
     engine.finish_subgroup(video_alias, GroupId(2));
@@ -359,8 +401,8 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
     let p3 = engine.poll();
     assert_eq!(engine.groups_reset_dropped(), 2);
     assert!(p3.actions.contains(&MoqtTransportAction::ResetStream {
-        stream_id: StreamId::new(Side::Server, Dir::Uni, 2),
-        code: StreamResetErrorCode::DeliveryTimeout,
+        stream_id: StreamId::new(Side::Server, Dir::Uni, 3),
+        code: StreamResetErrorCode::Cancelled,
     }));
 
     // Once Group 2 flushes cleanly (`notify_uni_stream_flushed`), Group 4 will NOT reset Group 3
@@ -369,11 +411,11 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
         .iter()
         .find(|a| matches!(a, MoqtTransportAction::OpenUniDataStream { .. }))
     {
-        engine.register_opened_uni_stream(context, StreamId::new(Side::Server, Dir::Uni, 4));
+        engine.register_opened_uni_stream(context, StreamId::new(Side::Server, Dir::Uni, 5));
     }
-    engine.notify_uni_stream_flushed(StreamId::new(Side::Server, Dir::Uni, 3));
-    engine.finish_subgroup(video_alias, GroupId(3));
     engine.notify_uni_stream_flushed(StreamId::new(Side::Server, Dir::Uni, 4));
+    engine.finish_subgroup(video_alias, GroupId(3));
+    engine.notify_uni_stream_flushed(StreamId::new(Side::Server, Dir::Uni, 5));
 
     let vobj4 = PackagedMoqObject {
         track: MoqStandardTrackKind::Video,
@@ -471,14 +513,8 @@ async fn exercise_dual_underlay(delay_setup: bool) {
                             fetch_sent = true;
                             let req_id = moqt
                                 .send_fetch(
-                                    FetchMode::Standalone {
-                                        track: vid_track.clone(),
-                                        start: Location::ZERO,
-                                        end: Location {
-                                            group: GroupId(0),
-                                            object: ObjectId(1),
-                                        },
-                                    },
+                                    vid_track.clone(),
+                                    LocationFilter::None,
                                     SubscriberPriority(64),
                                     GroupOrder::Ascending,
                                     Vec::new(),
@@ -487,7 +523,10 @@ async fn exercise_dual_underlay(delay_setup: bool) {
                             assert_eq!(req_id, RequestId(0));
                         }
                     }
-                    MoqtSessionEvent::InboundFetchObject { payload, .. } => {
+                    MoqtSessionEvent::InboundFetchObject {
+                        record: FetchObjectRecord::Object { payload, .. },
+                        ..
+                    } => {
                         assert!(!payload.is_empty());
                         fetch_rx_count += 1;
                     }
@@ -575,8 +614,9 @@ async fn exercise_dual_underlay(delay_setup: bool) {
                                 moqt.fulfill_fetch(
                                     request.request_id,
                                     GroupOrder::Ascending,
-                                    Location::ZERO,
-                                    &objs,
+                                    Some(Location::ZERO),
+                                    vec![],
+                                    &FetchWindow::from_objects(objs),
                                 );
                             }
                         }

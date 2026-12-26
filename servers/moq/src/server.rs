@@ -20,7 +20,7 @@ use crate::{
     config::MoqServerConfig,
     engine::moqt_engine::MoqtEngineConfig,
     errors::{DatagramError, MoqServerError, MoqServerResult},
-    session::{EndpointFeedback, MoqSessionTask, SessionInput},
+    session::{EndpointFeedback, MoqSessionTask, SessionInput, Timelines},
 };
 
 const SESSION_CHANNEL_CAPACITY: usize = 1024;
@@ -91,6 +91,7 @@ pub struct MoqServer {
     obs_hub: ObservabilityHub,
     auth: AdmissionService,
     playback: Playback,
+    timelines: Timelines,
 }
 
 pub struct PreparedMoqServer {
@@ -107,6 +108,7 @@ impl MoqServer {
         auth: AdmissionService,
     ) -> Self {
         Self {
+            timelines: Timelines::new(config.max_concurrent_sessions),
             config,
             center,
             obs_hub: ObservabilityHub::noop(),
@@ -267,6 +269,7 @@ impl PreparedMoqServer {
                 yams_diagnostics::log_task_exit!("moq.shutdown", &err);
             }
         }
+        self.server.timelines.shutdown().await;
         shutdown_result
     }
 
@@ -345,6 +348,7 @@ impl PreparedMoqServer {
                             self.server.center.clone(),
                             self.server.auth.clone(),
                             self.server.playback.clone(),
+                            self.server.timelines.clone(),
                             self.server.obs_hub.clone(),
                         );
                         let task = tasks.spawn(task.run());
