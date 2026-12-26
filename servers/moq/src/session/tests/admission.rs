@@ -84,7 +84,7 @@ async fn unknown_alias(session: &mut Session, request: Message) {
 }
 
 #[tokio::test]
-async fn center_rejections_hide_stream_keys_and_sample_client_and_internal_failures_separately() {
+async fn center_rejections_hide_stream_keys_and_sample_publication_conflicts() {
     let logs = yams_diagnostics::testing::LogBuffer::default();
     let subscriber = tracing_subscriber::fmt()
         .without_time()
@@ -110,17 +110,23 @@ async fn center_rejections_hide_stream_keys_and_sample_client_and_internal_failu
         ))
         .await
         .unwrap();
-    rejected(
-        &mut session,
-        announce(6, "PRIVATE"),
-        RequestErrorCode::InternalError,
-    )
-    .await;
+    // Both publication modes must carry an explicit retry signal without
+    // disclosing the stream name or replacing its current owner.
+    for request in [announce(6, "PRIVATE"), publish(8, "PRIVATE")] {
+        let (reply, actions) = session.request(request).await;
+        let Message::RequestError(error) = reply else {
+            panic!("unexpected response {reply:?}");
+        };
+        assert_eq!(error.error_code, RequestErrorCode::Unavailable);
+        assert!(error.retry_interval_ms.is_some());
+        assert!(!error.reason_phrase.contains("PRIVATE"));
+        assert!(actions.is_empty());
+    }
     publication.close().await.unwrap();
 
     // A rejection must not pin the request alias or publication.
     assert!(matches!(
-        session.request(announce(8, "other")).await.0,
+        session.request(announce(10, "other")).await.0,
         Message::RequestOk(_)
     ));
     session.bindings.close().await;
@@ -142,6 +148,29 @@ async fn center_rejections_hide_stream_keys_and_sample_client_and_internal_failu
         1,
         "{output}"
     );
+}
+
+#[tokio::test]
+async fn internal_publication_failure_does_not_offer_a_retry_interval() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    center.shutdown().await.unwrap();
+    let mut session = Session::on_center(
+        handle,
+        Timelines::new(NonZeroUsize::new(1).unwrap()),
+        AdmissionService::local_development(),
+        vec![],
+        Default::default(),
+    )
+    .await;
+    let (reply, actions) = session.request(announce(0, "camera")).await;
+    let Message::RequestError(error) = reply else {
+        panic!("unexpected response {reply:?}");
+    };
+    assert_eq!(error.error_code, RequestErrorCode::InternalError);
+    assert_eq!(error.retry_interval_ms, None);
+    assert!(actions.is_empty());
+    session.bindings.close().await;
 }
 
 #[tokio::test]
