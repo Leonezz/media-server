@@ -120,6 +120,27 @@ fn mux_sample_ts(count: u64) -> Bytes {
     buf.freeze()
 }
 
+async fn wait_for_players(
+    handle: &stream_center::stream_center::StreamCenterHandle,
+    stream: &str,
+    players: usize,
+) -> stream_center::events::StreamDescription {
+    let id = StreamIdentifier::new("live".into(), stream.into()).unwrap();
+    // The caller's setup timeout and transport retries precede the media deadline.
+    timeout(Duration::from_secs(12), async {
+        loop {
+            if let Ok(description) = handle.describe(&id).await
+                && description.subscriber_count >= players
+            {
+                return description;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{stream}: expected {players} committed playback subscriptions"))
+}
+
 /// Spawn a bidirectional UDP forwarding proxy returning its listening address.
 async fn spawn_udp_proxy(
     upstream: SocketAddr,
@@ -251,27 +272,6 @@ impl server_utils::playback::SourceProvider for TestSource {
             )))
         })
     }
-}
-
-async fn wait_for_players(
-    handle: &stream_center::stream_center::StreamCenterHandle,
-    stream: &str,
-    players: usize,
-) -> stream_center::events::StreamDescription {
-    let id = StreamIdentifier::new("live".into(), stream.into()).unwrap();
-    // The caller's setup timeout and transport retries precede the media deadline.
-    timeout(Duration::from_secs(12), async {
-        loop {
-            if let Ok(description) = handle.describe(&id).await
-                && description.subscriber_count >= players
-            {
-                return description;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{stream}: expected {players} committed playback subscriptions"))
 }
 
 #[tokio::test]
@@ -1906,18 +1906,7 @@ async fn rist_egress_delivers_large_initial_hd_keyframe_and_blocks_spoofed_first
         });
 
         // Wait for the confirmed client to subscribe, then emit the 120 KiB keyframe immediately.
-        let mut subscribed = false;
-        for _ in 0..40 {
-            if handle.describe(&stream_id).await.unwrap().subscriber_count >= 1 {
-                subscribed = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            subscribed,
-            "{profile:?}: confirmed client did not subscribe"
-        );
+        wait_for_players(&handle, stream_id.stream_name(), 1).await;
         pub_handle.send(cfg_frame).await.unwrap();
         pub_handle.send(key_frame).await.unwrap();
         // The next PES delimits the unbounded video PES. Its RTP packets
