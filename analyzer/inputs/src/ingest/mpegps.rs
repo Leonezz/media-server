@@ -4,7 +4,7 @@
 use std::{collections::HashMap, ops::Range};
 
 use codec_common::video::reader::AnnexBCodec;
-use mpegps_adapter::{MpegPsRecordDemuxer, PsVideoAccessUnit, PsVideoKind};
+use mpegps_adapter::{MpegPsRecordDemuxer, PsRecordOutput, PsVideoKind};
 use mpegps_formats::{PsRecord, START_CODE_PREFIX, stream_id, stream_type};
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{ByteReader, WireDecode};
@@ -133,9 +133,8 @@ pub fn ingest_mpegps(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             inspect_target: crate::targets::MPEG_PS_RECORD,
             summary,
         });
-        let mut emitted = Vec::new();
         let completed = demuxer
-            .push_record(&record, &mut emitted)
+            .push_record(&record)
             .ctx(AnalyzerError::InvalidRecord, |e| {
                 frame!("mpegps.demux_record", offset = start).with_reason(e.diagnostic())
             })?;
@@ -151,7 +150,7 @@ pub fn ingest_mpegps(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             )),
             _ => None,
         };
-        index.append(&mut draft, completed, emitted, current)?;
+        index.append(&mut draft, completed, current)?;
         match record {
             PsRecord::ProgramStreamMap(map) if map.current_next_indicator => {
                 index.apply_map(&mut draft, &map);
@@ -162,13 +161,12 @@ pub fn ingest_mpegps(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
         offset = end;
     }
 
-    let mut tail = Vec::new();
     let completed = demuxer
-        .finish_access_unit(&mut tail)
+        .finish_access_unit()
         .ctx(AnalyzerError::InvalidRecord, |e| {
             frame!("mpegps.flush_eof", offset = offset).with_reason(e.diagnostic())
         })?;
-    index.append(&mut draft, completed, tail, None)?;
+    index.append(&mut draft, completed, None)?;
     Ok(draft)
 }
 
@@ -176,36 +174,31 @@ pub fn ingest_mpegps(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
 struct PsIndex {
     video_tracks: HashMap<u8, (PsVideoKind, TrackId)>,
     audio_tracks: HashMap<u8, TrackId>,
-    video_pes: Vec<PesSpan>,
+    video_pes: HashMap<u8, Vec<PesSpan>>,
 }
 
 impl PsIndex {
     fn apply_map(&mut self, draft: &mut IngestDraft, map: &mpegps_formats::ProgramStreamMap) {
-        self.video_tracks
-            .retain(|sid, _| map.lookup_stream_type(*sid).is_some());
-        self.audio_tracks
-            .retain(|sid, _| map.lookup_stream_type(*sid).is_some());
         for entry in &map.elementary_streams {
             let sid = entry.elementary_stream_id;
             if (stream_id::VIDEO_MIN..=stream_id::VIDEO_MAX).contains(&sid) {
-                self.video_track(
-                    draft,
-                    PsVideoAccessUnit {
-                        stream_id: sid,
-                        kind: PsVideoKind::declared(entry.stream_type),
-                    },
-                );
+                self.video_track(draft, sid, PsVideoKind::declared(entry.stream_type));
             }
         }
     }
 
-    fn video_track(&mut self, draft: &mut IngestDraft, au: PsVideoAccessUnit) -> TrackId {
-        if let Some(&(kind, id)) = self.video_tracks.get(&au.stream_id)
-            && kind == au.kind
+    fn video_track(
+        &mut self,
+        draft: &mut IngestDraft,
+        stream_id: u8,
+        video_kind: PsVideoKind,
+    ) -> TrackId {
+        if let Some(&(kind, id)) = self.video_tracks.get(&stream_id)
+            && kind == video_kind
         {
             return id;
         }
-        let (codec, reason) = match au.kind {
+        let (codec, reason) = match video_kind {
             PsVideoKind::Supported(AnnexBCodec::Avc) => (crate::codecs::AVC, None),
             PsVideoKind::Supported(AnnexBCodec::Hevc) => (crate::codecs::HEVC, None),
             PsVideoKind::Unsupported { stream_type } => {
@@ -224,7 +217,7 @@ impl PsIndex {
                 Some(TrackCapabilityReason::UnidentifiedElementaryStream),
             ),
         };
-        let id = new_track(draft, au.stream_id, TrackKind::Video, codec);
+        let id = new_track(draft, stream_id, TrackKind::Video, codec);
         if let Some(reason) = reason {
             draft.container_configs.mpeg_tracks.insert(
                 id,
@@ -238,24 +231,29 @@ impl PsIndex {
                 },
             );
         }
-        self.video_tracks.insert(au.stream_id, (au.kind, id));
+        self.video_tracks.insert(stream_id, (video_kind, id));
         id
     }
 
     fn append(
         &mut self,
         draft: &mut IngestDraft,
-        completed: Option<PsVideoAccessUnit>,
-        frames: Vec<media_core::MediaFrame>,
+        output: PsRecordOutput,
         current: Option<(&Bytes, PesSpan)>,
     ) -> AnalyzerResult<()> {
-        // Video outputs belong to the previous AU. Audio outputs belong to the
-        // current PES. Even an unavailable video AU consumes its own spans.
-        if let Some(au) = completed {
-            let id = self.video_track(draft, au);
-            append_frames(draft, id, frames, FrameSource::Video(&self.video_pes))?;
-            self.video_pes.clear();
-        } else if let Some(first) = frames.first() {
+        // Complete under the old generation before installing map changes.
+        for unit in output.video {
+            let spans = self.video_pes.remove(&unit.stream_id).ok_or_else(|| {
+                AnalyzerError::InvalidRange("MPEG-PS video without source packets".to_owned())
+            })?;
+            let id = self.video_track(draft, unit.stream_id, unit.kind);
+            append_frames(draft, id, unit.frames, FrameSource::Video(&spans))?;
+        }
+        for sid in output.invalidated {
+            self.video_tracks.remove(&sid);
+            self.audio_tracks.remove(&sid);
+        }
+        if let Some(first) = output.audio.first() {
             let (payload, pes) = current.as_ref().ok_or_else(|| {
                 AnalyzerError::InvalidRange("MPEG-PS audio emitted without a PES packet".to_owned())
             })?;
@@ -282,12 +280,13 @@ impl PsIndex {
                     self.audio_tracks.insert(pes.stream_id, id);
                     id
                 });
-            append_frames(draft, id, frames, FrameSource::Audio { pes, payload })?;
+            append_frames(draft, id, output.audio, FrameSource::Audio { pes, payload })?;
         }
-        if let Some((_, pes)) = current
+        if let Some((payload, pes)) = current
+            && !payload.is_empty()
             && (stream_id::VIDEO_MIN..=stream_id::VIDEO_MAX).contains(&pes.stream_id)
         {
-            self.video_pes.push(pes);
+            self.video_pes.entry(pes.stream_id).or_default().push(pes);
         }
         Ok(())
     }
@@ -370,8 +369,13 @@ fn append_frames(
         let pts_ns = frame.get_presentation_timestamp_ns();
         let dts_ns = frame.get_decode_timestamp_ns();
         let frame_id = FrameId(draft.frames.len() as u32);
-        let byte_range = first.packet_range.start..last.packet_range.end;
+        let byte_range = if kind == FrameKind::Config {
+            0..0
+        } else {
+            first.packet_range.start..last.packet_range.end
+        };
         let payload_range = match (&source, &frame) {
+            (_, Output::VideoConfig { .. } | Output::AudioConfig { .. }) => 0..0,
             (FrameSource::Audio { payload: bytes, .. }, Output::Audio { payload, .. }) => {
                 let local = wire_codec::subslice_byte_range(bytes, payload).ok_or_else(|| {
                     AnalyzerError::InvalidRange("MPEG-PS audio outside its PES payload".to_owned())
@@ -400,15 +404,20 @@ fn append_frames(
         } else {
             (crate::units::MPEG_PS_RECORD, crate::targets::MPEG_PS_RECORD)
         };
-        let sub_id = SubUnitId(draft.sub_units.len() as u32);
-        draft.sub_units.push(SubUnit {
-            id: sub_id,
-            frame_id,
-            kind: sub_kind,
-            label: format!("PS {:?} ({len}B)", kind),
-            byte_range: payload_range.clone(),
-            inspect_target: sub_target,
-        });
+        let sub_units = if kind == FrameKind::Config {
+            Vec::new()
+        } else {
+            let sub_id = SubUnitId(draft.sub_units.len() as u32);
+            draft.sub_units.push(SubUnit {
+                id: sub_id,
+                frame_id,
+                kind: sub_kind,
+                label: format!("PS {:?} ({len}B)", kind),
+                byte_range: payload_range.clone(),
+                inspect_target: sub_target,
+            });
+            vec![sub_id]
+        };
         draft.frames.push(MediaFrame {
             id: frame_id,
             track_id,
@@ -422,7 +431,7 @@ fn append_frames(
             byte_range,
             payload_range,
             gop_index: 0,
-            sub_units: vec![sub_id],
+            sub_units,
             packet_ids: Vec::new(),
             is_corrupted: false,
             is_error_propagated: false,
@@ -543,6 +552,140 @@ mod tests {
                     std::slice::from_ref(&frame.payload_range)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn partial_program_maps_preserve_mapless_tracks_and_reset_reused_ids() {
+        let video = stream_id::VIDEO_MIN;
+        let audio = stream_id::AUDIO_MIN;
+        let mapped = audio + 1;
+        let adts = [0xff, 0xf1, 0x4c, 0x80, 1, 0x3f, 0xfc, 0xaa, 0xbb];
+        let map = |v, kind| {
+            ProgramStreamMap::with_streams(v, vec![(kind, mapped)])
+                .unwrap()
+                .encode_to_vec()
+                .unwrap()
+        };
+        let key = [
+            0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xda, 0x25, 0xb0, 0x11, 0, 0, 3, 0, 1, 0, 0, 3, 0,
+            0x3c, 0x0f, 0x12, 0x26, 0xa0, 0, 0, 1, 0x68, 0xce, 0x0f, 0xc8, 0, 0, 1, 0x65, 0x88,
+            0x84, 0x3a,
+        ];
+        let delta = [0, 0, 1, 0x41, 0x9a, 0x20, 0x26, 0x9c];
+        let bytes = [
+            packet(video, 0, &key),
+            packet(audio, 0, &adts),
+            packet(video, 4500, &[]),
+            map(0, stream_type::G711A),
+            packet(mapped, 0, &[0xd5; 160]),
+            map(1, stream_type::G711U),
+            map(2, stream_type::G711A),
+            packet(mapped, 9000, &[0xd5; 160]),
+            packet(audio, 9000, &adts),
+            packet(video, 9000, &delta),
+        ]
+        .concat();
+        let source = ByteSource::from_bytes("maps.ps", bytes.into());
+        let draft = ingest_mpegps(&source).unwrap();
+        assert_eq!(draft.tracks.len(), 4);
+        let track = |n: usize| draft.frames[draft.packets[n].frame_id.unwrap().0 as usize].track_id;
+        assert_eq!(track(0), track(9));
+        assert_eq!(track(1), track(8));
+        assert_ne!(track(4), track(7));
+        assert_eq!(draft.packets[2].frame_id, None);
+        assert!(draft.packets[2].extra_frame_ids.is_empty());
+        for index in [0, 1, 4, 7] {
+            let packet = &draft.packets[index];
+            let frame = &draft.frames[packet.frame_id.unwrap().0 as usize];
+            assert_ne!(frame.kind, FrameKind::Config);
+            assert_eq!(packet.extra_frame_ids.len(), 1);
+            let config = &draft.frames[packet.extra_frame_ids[0].0 as usize];
+            assert_eq!(config.kind, FrameKind::Config);
+            assert!(config.payload_range.is_empty() && config.sub_units.is_empty());
+            assert_eq!(config.track_id, frame.track_id);
+        }
+    }
+
+    #[test]
+    fn a_timestamped_access_unit_can_span_several_file_packs() {
+        let sid = stream_id::VIDEO_MIN;
+        let map = ProgramStreamMap::with_streams(0, vec![(stream_type::H264, sid)])
+            .unwrap()
+            .encode_to_vec()
+            .unwrap();
+        let pack = PsPackHeader {
+            scr: ScrClock::new(0, 0),
+            program_mux_rate: 1000,
+            pack_stuffing_length: 0,
+        }
+        .encode_to_vec()
+        .unwrap();
+        let continuation = PsPesPacket {
+            stream_id: sid,
+            pes_packet_length: 0,
+            pts_dts_flags: PtsDtsFlags::None,
+            pts: None,
+            dts: None,
+            payload: Bytes::from_static(&[0x88, 0x84, 0x21]),
+        }
+        .encode_to_vec()
+        .unwrap();
+        let bytes = [
+            pack.clone(),
+            map,
+            packet(sid, 9000, &[0, 0, 1, 0x65]),
+            pack,
+            continuation,
+            packet(sid, 18000, &[0, 0, 1, 0x41, 0x9a]),
+        ]
+        .concat();
+        let source = ByteSource::from_bytes("sectors.ps", bytes.into());
+        let draft = ingest_mpegps(&source).unwrap();
+        assert_eq!(draft.frames.len(), 2);
+        assert_eq!(draft.frames[0].packet_ids, [PacketId(2), PacketId(4)]);
+        assert_eq!(draft.frames[1].packet_ids, [PacketId(5)]);
+        assert_eq!(draft.frames[1].pts_ms, 100);
+        assert!(draft.packets[3].frame_id.is_none());
+    }
+
+    #[test]
+    fn interleaved_video_keeps_each_set_of_pes_ranges_separate() {
+        let a = stream_id::VIDEO_MIN;
+        let b = a + 1;
+        let map =
+            ProgramStreamMap::with_streams(0, vec![(stream_type::H264, a), (stream_type::H264, b)])
+                .unwrap()
+                .encode_to_vec()
+                .unwrap();
+        let bytes = [
+            map,
+            packet(b, 0, &[0, 0]),
+            packet(a, 9000, &[0, 0, 1, 0x65]),
+            packet(b, 0, &[1, 0x65, 0x88, 0x84]),
+            packet(a, 9000, &[0x90, 0x81]),
+        ]
+        .concat();
+        let source = ByteSource::from_bytes("interleaved.ps", bytes.into());
+        let draft = ingest_mpegps(&source).unwrap();
+        assert_eq!(draft.frames.len(), 2);
+        for (i, expected) in [[0, 0, 1, 0x65, 0x88, 0x84], [0, 0, 1, 0x65, 0x90, 0x81]]
+            .iter()
+            .enumerate()
+        {
+            let frame = &draft.frames[i];
+            assert_eq!(
+                frame.packet_ids,
+                [PacketId(1 + i as u32), PacketId(3 + i as u32)]
+            );
+            assert_eq!(frame.pts_ms, i as i64 * 100);
+            let spans = &draft.container_configs.mpegps[&frame.id];
+            let data: Vec<_> = spans
+                .iter()
+                .flat_map(|r| &source.as_slice()[r.clone()])
+                .copied()
+                .collect();
+            assert_eq!(data.as_slice(), expected);
         }
     }
 

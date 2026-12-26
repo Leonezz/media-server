@@ -35,37 +35,51 @@ impl AnnexBCodec {
         if !AnnexB::has_prefix(head) {
             return false;
         }
-        let mut parameter_or_delimiter = false;
-        for (_, range) in find_annexb_nalu_ranges(head).take(Self::PROBE_UNITS) {
+        let mut matched = false;
+        for (packet, range) in find_annexb_nalu_ranges(head).take(Self::PROBE_UNITS) {
             let nal = &head[range];
-            match self {
+            let cut = packet.end == head.len() && head.len() < bytes.len();
+            // The probe can end in a header. An actual truncated header,
+            // including one after the first VCL, contradicts the candidate.
+            if cut && (nal.is_empty() || (self == Self::Hevc && nal.len() < HevcNaluHeader::LEN)) {
+                break;
+            }
+            matched |= match self {
                 Self::Avc => {
                     let Ok(header) = NaluHeader::decode(&mut ByteReader::new(nal)) else {
                         return false;
                     };
-                    if header.nal_unit_type.is_vcl() {
-                        return true;
-                    }
-                    parameter_or_delimiter |= matches!(
-                        header.nal_unit_type,
-                        NALUType::PPS | NALUType::AccessUnitDelimiter
-                    );
+                    header.nal_unit_type.is_vcl()
+                        || matches!(
+                            header.nal_unit_type,
+                            NALUType::PPS
+                                | NALUType::AccessUnitDelimiter
+                                | NALUType::SEI
+                                | NALUType::EndOfSequence
+                                | NALUType::EndOfStream
+                                | NALUType::FillerData
+                        )
                 }
                 Self::Hevc => {
                     let Ok(header) = HevcNaluHeader::from_prefix(nal) else {
                         return false;
                     };
-                    if header.is_base_vcl() {
-                        return true;
-                    }
-                    parameter_or_delimiter |= matches!(
-                        header.nal_unit_type,
-                        HevcNaluType::PpsNut | HevcNaluType::VpsNut | HevcNaluType::AudNut
-                    );
+                    header.is_base_vcl()
+                        || matches!(
+                            header.nal_unit_type,
+                            HevcNaluType::PpsNut
+                                | HevcNaluType::VpsNut
+                                | HevcNaluType::AudNut
+                                | HevcNaluType::PrefixSeiNut
+                                | HevcNaluType::SuffixSeiNut
+                                | HevcNaluType::EosNut
+                                | HevcNaluType::EobNut
+                                | HevcNaluType::FdNut
+                        )
                 }
-            }
+            };
         }
-        parameter_or_delimiter
+        matched
     }
 
     /// Look past delimiters and SEI for positive evidence from the codec's
@@ -238,6 +252,35 @@ mod tests {
 
     use super::*;
     use wire_codec::WireEncode;
+
+    #[test]
+    fn continuation_checks_the_entire_visible_window_but_not_a_cut_header() {
+        for (codec, slice, sei, other) in [
+            (
+                AnnexBCodec::Avc,
+                &[0x41, 0x9a][..],
+                &[6, 0x80][..],
+                &[0xb3, 1][..],
+            ),
+            (
+                AnnexBCodec::Hevc,
+                &[2, 1, 0x61][..],
+                &[0x4e, 1, 0x80][..],
+                &[0x26][..],
+            ),
+        ] {
+            let prefix = &[0, 0, 1][..];
+            assert!(!codec.accepts_continuation(&[prefix, slice, prefix, other].concat()));
+            assert!(codec.accepts_continuation(&[prefix, sei].concat()));
+            let mut data = [prefix, sei].concat();
+            let boundary = AnnexBCodec::PROBE_BYTES - prefix.len();
+            for cut in [boundary, boundary - 1] {
+                data.resize(cut, 0xff);
+                let header = [data.as_slice(), prefix, slice].concat();
+                assert!(codec.accepts_continuation(&header));
+            }
+        }
+    }
 
     #[test]
     fn annex_b_probe_requires_framing_and_respects_both_limits() {

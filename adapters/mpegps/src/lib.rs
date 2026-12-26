@@ -11,7 +11,7 @@ pub use clock::{
     PS_TIMESCALE, PsClockUnwrapper, ns_to_ps_ticks, signed_mod33_diff, ticks_to_ns_u64,
 };
 pub use demux::{
-    MAX_DEMUX_BUFFER_BYTES, MAX_RESYNC_BYTES, MpegPsDemuxer, MpegPsRecordDemuxer,
+    MAX_DEMUX_BUFFER_BYTES, MAX_RESYNC_BYTES, MpegPsDemuxer, MpegPsRecordDemuxer, PsRecordOutput,
     PsVideoAccessUnit, PsVideoKind,
 };
 pub use errors::{MpegPsAdapterError, MpegPsAdapterResult};

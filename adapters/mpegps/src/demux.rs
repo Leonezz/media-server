@@ -1,6 +1,6 @@
 //! Bounded streaming MPEG-2 Program Stream (`PS`) demuxer.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use bytes::{Bytes, BytesMut};
 use codec_aac::{
@@ -46,12 +46,37 @@ pub const MAX_DEMUX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum discarded bytes while resynchronizing to the next `00 00 01 xx` start code (64 KiB).
 pub const MAX_RESYNC_BYTES: usize = 64 * 1024;
 
-/// Outcome for a completed video access unit, including units that cannot
-/// produce media. The analyzer can retain their PES provenance independently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Media from one committed record. Completed video precedes changes to
+/// declarations. Audio borrows its payload bytes from this record's PES.
+#[derive(Default)]
+pub struct PsRecordOutput {
+    pub video: Vec<PsVideoAccessUnit>,
+    pub audio: Vec<MediaFrame>,
+    /// End the previous generation for precisely these stream IDs. Includes
+    /// the transition between an inferred stream and an explicit declaration.
+    pub invalidated: BTreeSet<u8>,
+}
+
+impl PsRecordOutput {
+    fn append_to(self, out: &mut Vec<MediaFrame>) {
+        for unit in self.video {
+            out.extend(unit.frames);
+        }
+        // Do not pin the streaming reassembly buffer in a queued audio frame.
+        for mut frame in self.audio {
+            if let MediaFrame::Audio { payload, .. } = &mut frame {
+                *payload = Bytes::copy_from_slice(payload);
+            }
+            out.push(frame);
+        }
+    }
+}
+
+/// Even unavailable access units consume their own PES fragments.
 pub struct PsVideoAccessUnit {
     pub stream_id: u8,
     pub kind: PsVideoKind,
+    pub frames: Vec<MediaFrame>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,10 +119,9 @@ impl PendingVideoAu {
     }
 
     fn ends_before(&self, pes: &PsPesPacket) -> bool {
-        self.stream_id != pes.stream_id
-            || (self.has_timing()
-                && ((pes.pts.is_some() && pes.pts != self.pts)
-                    || (pes.dts.is_some() && pes.dts != self.dts)))
+        self.has_timing()
+            && ((pes.pts.is_some() && pes.pts != self.pts)
+                || (pes.dts.is_some() && pes.dts != self.dts))
     }
 }
 
@@ -134,7 +158,7 @@ impl VideoParameters {
 pub struct MpegPsRecordDemuxer {
     clock: PsClockUnwrapper,
     stream_types: HashMap<u8, u8>,
-    pending_video: Option<PendingVideoAu>,
+    pending_video: Vec<PendingVideoAu>,
     video: HashMap<u8, VideoParameters>,
     audio: HashMap<u8, AudioState>,
 }
@@ -168,7 +192,7 @@ impl MpegPsDemuxer {
     /// Discard any partial in-flight byte buffer and video access unit (e.g. after RTP loss).
     pub fn reset_partial(&mut self) {
         self.buf.clear();
-        self.records.pending_video = None;
+        self.records.pending_video.clear();
         self.resynced_bytes = 0;
     }
 
@@ -224,14 +248,12 @@ impl MpegPsDemuxer {
                     }
                 }
             };
-            let start = out.len();
-            self.records.push_record(&record, &mut out)?;
-            // The record API returns slices for exact file provenance. A
-            // queued audio frame must not pin the streaming reassembly buffer.
-            for frame in &mut out[start..] {
-                if let MediaFrame::Audio { payload, .. } = frame {
-                    *payload = Bytes::copy_from_slice(payload);
-                }
+            // GB/T 28181 packetizers also use a new pack to end the
+            // previous AU. A general file pack is only a systems boundary.
+            if matches!(record, PsRecord::PackHeader(_)) {
+                self.records.finish_access_unit()?.append_to(&mut out);
+            } else {
+                self.records.push_record(&record)?.append_to(&mut out);
             }
         }
         Ok(out)
@@ -241,7 +263,7 @@ impl MpegPsDemuxer {
     /// (such as RTP marker bit `M=1` or timestamp transition).
     pub fn finish_access_unit(&mut self) -> MpegPsAdapterResult<Vec<MediaFrame>> {
         let mut out = Vec::new();
-        self.records.finish_access_unit(&mut out)?;
+        self.records.finish_access_unit()?.append_to(&mut out);
         Ok(out)
     }
 
@@ -252,16 +274,16 @@ impl MpegPsDemuxer {
 }
 
 impl MpegPsRecordDemuxer {
-    /// Deliver one already decoded record. Video completed by this boundary
-    /// belongs to the preceding PES packets, never to the incoming packet.
-    /// Each audio payload is a subslice of the current PES payload.
-    pub fn push_record(
-        &mut self,
-        record: &PsRecord,
-        out: &mut Vec<MediaFrame>,
-    ) -> MpegPsAdapterResult<Option<PsVideoAccessUnit>> {
+    /// Deliver one already decoded record. A single boundary may complete
+    /// several interleaved video streams, in their first-PES order.
+    pub fn push_record(&mut self, record: &PsRecord) -> MpegPsAdapterResult<PsRecordOutput> {
+        let mut output = PsRecordOutput::default();
         match record {
-            PsRecord::PackHeader(_) => self.finish_access_unit(out),
+            PsRecord::PackHeader(_) => {
+                // A timed picture may continue into another sector without
+                // repeated timestamps. Untimed streams still need a boundary.
+                output.video = self.finish_matching(|unit| !unit.has_timing())?;
+            }
             PsRecord::ProgramStreamMap(psm) if psm.current_next_indicator => {
                 let mut next = HashMap::new();
                 for entry in &psm.elementary_streams {
@@ -272,70 +294,78 @@ impl MpegPsRecordDemuxer {
                         return Err(MpegPsAdapterError::ConflictingStreamType { stream_id: sid });
                     }
                 }
-                let completed =
-                    if self.pending_video.as_ref().is_some_and(|v| {
-                        self.stream_types.get(&v.stream_id) != next.get(&v.stream_id)
-                    }) {
-                        self.finish_access_unit(out)?
-                    } else {
-                        None
-                    };
-                self.video
-                    .retain(|sid, _| self.stream_types.get(sid) == next.get(sid));
-                self.audio
-                    .retain(|sid, _| self.stream_types.get(sid) == next.get(sid));
+                // Omission from *both* maps leaves inferred streams intact.
+                // Apply the exact same transition to the index and decoder.
+                let invalidated = self
+                    .stream_types
+                    .keys()
+                    .chain(next.keys())
+                    .copied()
+                    .filter(|sid| self.stream_types.get(sid) != next.get(sid))
+                    .collect::<BTreeSet<_>>();
+                output.video =
+                    self.finish_matching(|unit| invalidated.contains(&unit.stream_id))?;
+                for sid in &invalidated {
+                    self.video.remove(sid);
+                    self.audio.remove(sid);
+                }
+                output.invalidated = invalidated;
                 self.stream_types = next;
-                Ok(completed)
             }
-            PsRecord::ProgramStreamMap(_) | PsRecord::SystemHeader(_) => Ok(None),
+            PsRecord::ProgramStreamMap(_) | PsRecord::SystemHeader(_) => {}
             PsRecord::ProgramEnd => {
-                let completed = self.finish_access_unit(out)?;
-                *self = Self::default();
-                Ok(completed)
+                // A failed final access unit cannot leak the old clock, map
+                // or parameter sets into the next program.
+                return std::mem::take(self).finish_access_unit();
             }
             PsRecord::Pes(pes) => {
                 let sid = pes.stream_id;
                 if (stream_id::VIDEO_MIN..=stream_id::VIDEO_MAX).contains(&sid) {
-                    return self.push_video_pes(pes, out);
+                    output.video = self.push_video_pes(pes)?;
+                } else if (stream_id::AUDIO_MIN..=stream_id::AUDIO_MAX).contains(&sid) {
+                    self.handle_audio_pes(sid, pes.pts, pes.dts, &pes.payload, &mut output.audio)?;
                 }
-                if (stream_id::AUDIO_MIN..=stream_id::AUDIO_MAX).contains(&sid) {
-                    self.handle_audio_pes(sid, pes.pts, pes.dts, &pes.payload, out)?;
-                }
-                Ok(None)
             }
         }
+        Ok(output)
     }
 
-    fn push_video_pes(
-        &mut self,
-        pes: &PsPesPacket,
-        out: &mut Vec<MediaFrame>,
-    ) -> MpegPsAdapterResult<Option<PsVideoAccessUnit>> {
-        let completed = if self
+    fn push_video_pes(&mut self, pes: &PsPesPacket) -> MpegPsAdapterResult<Vec<PsVideoAccessUnit>> {
+        // At most one AU per video stream ID (16 in ISO/IEC 13818-1).
+        // Bound their aggregate size, including streams awaiting continuation.
+        let sid = pes.stream_id;
+        let previous = self.pending_video.iter().find(|v| v.stream_id == sid);
+        let ends = previous.is_some_and(|v| v.ends_before(pes));
+        let len = self
             .pending_video
-            .as_ref()
-            .is_some_and(|v| v.ends_before(pes))
-        {
-            self.finish_access_unit(out)?
-        } else {
-            None
-        };
-        let pending = self.pending_video.get_or_insert_with(|| PendingVideoAu {
-            stream_id: pes.stream_id,
-            pts: None,
-            dts: None,
-            pts_ns: 0,
-            dts_ns: 0,
-            data: Vec::new(),
-        });
-        let len = pending.data.len().saturating_add(pes.payload.len());
+            .iter()
+            .filter(|v| !ends || v.stream_id != sid)
+            .fold(pes.payload.len(), |n, v| n.saturating_add(v.data.len()));
         if len > MAX_DEMUX_BUFFER_BYTES {
-            self.pending_video = None;
             return Err(MpegPsAdapterError::BufferLimitExceeded {
                 len,
                 limit: MAX_DEMUX_BUFFER_BYTES,
             });
         }
+        let completed = if ends {
+            self.finish_matching(|unit| unit.stream_id == sid)?
+        } else {
+            Vec::new()
+        };
+        if pes.payload.is_empty() {
+            return Ok(completed);
+        }
+        let pending = match self.pending_video.iter_mut().find(|v| v.stream_id == sid) {
+            Some(unit) => unit,
+            None => self.pending_video.push_mut(PendingVideoAu {
+                stream_id: sid,
+                pts: None,
+                dts: None,
+                pts_ns: 0,
+                dts_ns: 0,
+                data: Vec::new(),
+            }),
+        };
         if !pending.has_timing() && (pes.pts.is_some() || pes.dts.is_some()) {
             (pending.pts_ns, pending.dts_ns) = self.clock.unwrap_pair_ns(pes.pts, pes.dts)?;
             pending.pts = pes.pts;
@@ -430,38 +460,62 @@ impl MpegPsRecordDemuxer {
         Ok(())
     }
 
-    /// Resolve the codec only after reassembly, including at EOF or an RTP marker.
-    pub fn finish_access_unit(
+    /// Resolve codecs only after reassembly, including at EOF or an RTP marker.
+    pub fn finish_access_unit(&mut self) -> MpegPsAdapterResult<PsRecordOutput> {
+        Ok(PsRecordOutput {
+            video: self.finish_matching(|_| true)?,
+            ..Default::default()
+        })
+    }
+
+    fn finish_matching(
         &mut self,
-        out: &mut Vec<MediaFrame>,
-    ) -> MpegPsAdapterResult<Option<PsVideoAccessUnit>> {
-        let Some(pending) = self.pending_video.take() else {
-            return Ok(None);
-        };
-        let stream_id = pending.stream_id;
-        let kind = self.video_kind(&pending);
-        match kind {
-            PsVideoKind::Supported(AnnexBCodec::Avc) => {
-                let mut params = match self.video.get(&stream_id) {
-                    Some(VideoParameters::Avc(state)) => state.clone(),
-                    _ => AvcParameters::default(),
-                };
-                params.emit(&pending, out)?;
-                self.video.insert(stream_id, VideoParameters::Avc(params));
-            }
-            PsVideoKind::Supported(AnnexBCodec::Hevc) => {
-                let mut params = match self.video.get(&stream_id) {
-                    Some(VideoParameters::Hevc(state)) => state.clone(),
-                    _ => HevcParameters::default(),
-                };
-                params.emit(&pending, out)?;
-                self.video.insert(stream_id, VideoParameters::Hevc(params));
-            }
-            PsVideoKind::Unsupported { .. } | PsVideoKind::Unidentified => {
-                self.video.remove(&stream_id);
+        selected: impl Fn(&PendingVideoAu) -> bool,
+    ) -> MpegPsAdapterResult<Vec<PsVideoAccessUnit>> {
+        let mut completed = Vec::new();
+        let mut updates = Vec::new();
+        let pending: Vec<_> = self.pending_video.extract_if(.., |v| selected(v)).collect();
+        for unit in pending {
+            let stream_id = unit.stream_id;
+            let kind = self.video_kind(&unit);
+            let mut frames = Vec::new();
+            let previous = self.video.get(&stream_id);
+            let updated = match kind {
+                PsVideoKind::Supported(AnnexBCodec::Avc) => {
+                    let mut params = match previous {
+                        Some(VideoParameters::Avc(state)) => state.clone(),
+                        _ => AvcParameters::default(),
+                    };
+                    params.emit(&unit, &mut frames)?;
+                    Some(VideoParameters::Avc(params))
+                }
+                PsVideoKind::Supported(AnnexBCodec::Hevc) => {
+                    let mut params = match previous {
+                        Some(VideoParameters::Hevc(state)) => state.clone(),
+                        _ => HevcParameters::default(),
+                    };
+                    params.emit(&unit, &mut frames)?;
+                    Some(VideoParameters::Hevc(params))
+                }
+                PsVideoKind::Unsupported { .. } | PsVideoKind::Unidentified => None,
+            };
+            completed.push(PsVideoAccessUnit {
+                stream_id,
+                kind,
+                frames,
+            });
+            updates.push((stream_id, updated));
+        }
+        // Never commit a configuration whose output was lost to an error
+        // in a later stream at the same boundary.
+        for (sid, params) in updates {
+            if let Some(params) = params {
+                self.video.insert(sid, params);
+            } else {
+                self.video.remove(&sid);
             }
         }
-        Ok(Some(PsVideoAccessUnit { stream_id, kind }))
+        Ok(completed)
     }
 }
 
@@ -474,7 +528,7 @@ impl AudioState {
     ) -> MpegPsAdapterResult<()> {
         let mut offset = 0usize;
         let mut frame_index = 0u64;
-        while offset + 7 <= payload.len() {
+        while offset + AdtsHeader::LEN <= payload.len() {
             let slice = &payload[offset..];
             if !AdtsHeader::has_syncword(slice) {
                 return Err(MpegPsAdapterError::CorruptAdts {
@@ -485,7 +539,7 @@ impl AudioState {
             let hdr = AdtsHeader::parse(slice)?;
             let frame_len = hdr.aac_frame_length;
             let hdr_len = hdr.payload_offset();
-            if frame_len < hdr_len || offset + frame_len > payload.len() {
+            if frame_len <= hdr_len || frame_len > slice.len() {
                 return Err(MpegPsAdapterError::CorruptAdts {
                     offset,
                     reason: "ADTS frame length out of bounds",
@@ -558,10 +612,12 @@ impl AvcParameters {
         let ranges = find_annexb_nalu_ranges(&pending.data);
         let mut nal_units = Vec::new();
         let mut is_keyframe = false;
+        let mut has_picture = false;
         let mut cfg_updated = false;
         for (_, nalu_range) in ranges {
             let raw = &pending.data[nalu_range];
             let nalu = NalUnit::decode_exact(Bytes::copy_from_slice(raw))?;
+            has_picture |= nalu.header.nal_unit_type.is_vcl();
             match nalu.header.nal_unit_type {
                 NALUType::SPS => {
                     if self.sps.as_deref() != Some(raw) {
@@ -606,7 +662,7 @@ impl AvcParameters {
                 layer_id: None,
             });
         }
-        if !nal_units.is_empty() {
+        if has_picture {
             let frame_type = if is_keyframe {
                 FrameType::KeyFrame
             } else {
@@ -631,11 +687,13 @@ impl HevcParameters {
         let ranges = find_annexb_nalu_ranges(&pending.data);
         let mut nal_units = Vec::new();
         let mut is_keyframe = false;
+        let mut has_picture = false;
         let mut cfg_updated = false;
         for (_, nalu_range) in ranges {
             let raw = &pending.data[nalu_range];
             let hdr = HevcNaluHeader::from_prefix(raw)?;
             let nalu = HevcNalUnit::new(hdr, Bytes::copy_from_slice(&raw[HevcNaluHeader::LEN..]));
+            has_picture |= hdr.nal_unit_type.is_vcl();
             match hdr.nal_unit_type {
                 HevcNaluType::VpsNut => {
                     if self.vps.as_deref() != Some(raw) {
@@ -689,7 +747,7 @@ impl HevcParameters {
                 layer_id: None,
             });
         }
-        if !nal_units.is_empty() {
+        if has_picture {
             let frame_type = if is_keyframe {
                 FrameType::KeyFrame
             } else {
@@ -883,6 +941,102 @@ mod tests {
                 assert_eq!(demux.finish_access_unit().unwrap().len(), count);
             }
         }
+    }
+
+    #[test]
+    fn missing_payload_and_non_picture_units_keep_the_established_codec() {
+        for (sample, delta, headers) in [
+            (AVC, AVC_DELTA, &[6, 10, 11, 12][..]),
+            (
+                hevc().as_slice(),
+                &[0, 0, 1, 2, 1, 0x61],
+                &[72, 74, 76, 78, 80],
+            ),
+        ] {
+            let mut demux = MpegPsDemuxer::new();
+            demux.push(&pes(VIDEO, sample)).unwrap();
+            assert_eq!(demux.finish_access_unit().unwrap().len(), 2);
+            demux.push(&pes(VIDEO, &[])).unwrap();
+            assert!(demux.finish_access_unit().unwrap().is_empty());
+            for &header in headers {
+                let unit = [0, 0, 1, header, 1, 0x80];
+                demux.push(&pes(VIDEO, &unit)).unwrap();
+                assert!(demux.finish_access_unit().unwrap().is_empty());
+                demux.push(&pes(VIDEO, delta)).unwrap();
+                assert_eq!(demux.finish_access_unit().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn video_streams_reassemble_interleaved_fragments_in_first_packet_order() {
+        let mut demux = MpegPsDemuxer::new();
+        let hevc = hevc();
+        let wire = [
+            pes(VIDEO + 1, &AVC[..8]),
+            pes(VIDEO, &hevc[..10]),
+            pes(VIDEO + 1, &AVC[8..]),
+            pes(VIDEO, &hevc[10..]),
+        ]
+        .concat();
+        assert!(demux.push(&wire).unwrap().is_empty());
+        let frames = demux.flush_eof().unwrap();
+        assert_eq!(frames.len(), 4);
+        for (pair, codec) in frames
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip([VideoCodecCommon::AVC, VideoCodecCommon::HEVC])
+        {
+            assert!(
+                matches!(pair, [MediaFrame::VideoConfig { .. }, MediaFrame::Video { frame_info, .. }] if frame_info.codec_id == codec)
+            );
+        }
+    }
+
+    #[test]
+    fn interleaved_streams_share_one_assembly_limit_and_partial_reset() {
+        let mut demux = MpegPsDemuxer::new();
+        let fragment = vec![0x80; MAX_DEMUX_BUFFER_BYTES / 128];
+        for _ in 0..64 {
+            for sid in [VIDEO, VIDEO + 1] {
+                assert!(demux.push(&pes(sid, &fragment)).unwrap().is_empty());
+            }
+        }
+        assert!(matches!(
+            demux.push(&pes(VIDEO + 2, &[1])),
+            Err(MpegPsAdapterError::BufferLimitExceeded { len, limit: MAX_DEMUX_BUFFER_BYTES })
+            if len == MAX_DEMUX_BUFFER_BYTES + 1
+        ));
+        demux.reset_partial();
+        demux.push(&pes(VIDEO, AVC)).unwrap();
+        assert_eq!(demux.flush_eof().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn even_a_failed_program_end_clears_declarations_and_previous_configuration() {
+        let mut demux = MpegPsDemuxer::new();
+        let map = ProgramStreamMap::with_streams(0, vec![(stream_type::H264, VIDEO)]).unwrap();
+        demux.push(&map.encode_to_vec().unwrap()).unwrap();
+        demux.push(&pes(VIDEO, AVC)).unwrap();
+        assert_eq!(demux.finish_access_unit().unwrap().len(), 2);
+        demux.push(&pes(VIDEO, &[0, 0, 1, 0xe5, 1])).unwrap();
+        assert!(matches!(
+            demux.push(&[0, 0, 1, stream_id::PROGRAM_END]),
+            Err(MpegPsAdapterError::H264(_))
+        ));
+        demux.push(&pes(VIDEO, AVC_DELTA)).unwrap();
+        assert!(demux.flush_eof().unwrap().is_empty());
+    }
+
+    #[test]
+    fn adts_with_header_only_is_not_an_audio_sample() {
+        let header = [0xff, 0xf1, 0x4c, 0x80, 0x00, 0xff, 0xfc];
+        let mut demux = MpegPsDemuxer::new();
+        assert!(matches!(
+            demux.push(&pes(stream_id::AUDIO_MIN, &header)),
+            Err(MpegPsAdapterError::CorruptAdts { offset: 0, .. })
+        ));
     }
 
     #[test]
