@@ -8,7 +8,7 @@ pub mod errors;
 use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
-    WireEncode, WireInspect, WireSchema,
+    WireEncode, WireFrame, WireInspect, WireSchema,
 };
 
 pub use errors::{MpegPsFormatError, MpegPsFormatResult};
@@ -333,14 +333,14 @@ pub struct PsPackHeader {
     pub pack_stuffing_length: u8,
 }
 
-impl WireInspect for PsPackHeader {
-    type Error = MpegPsFormatError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+impl PsPackHeader {
+    pub const START_CODE: [u8; 4] = [0, 0, 1, stream_id::PACK_HEADER];
+    const FIXED_LEN: usize = Self::START_CODE.len() + ScrClock::LEN + 4;
 
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> MpegPsFormatResult<Self> {
+    fn decode_fields<C: ByteCursor>(c: &mut C) -> MpegPsFormatResult<Self> {
         let f = &Self::F;
         let sc = c.bytes(f.start_code, 4)?;
-        if sc.as_ref() != [0x00, 0x00, 0x01, stream_id::PACK_HEADER] {
+        if sc.as_ref() != Self::START_CODE {
             return Err(MpegPsFormatError::UnexpectedStreamId {
                 stream_id: sc.get(3).copied().unwrap_or(0),
             });
@@ -371,14 +371,27 @@ impl WireInspect for PsPackHeader {
                 b.u8_bits(f.reserved, 5)?;
                 Ok(b.u8_bits(f.pack_stuffing_length, 3)?)
             })?;
-        if pack_stuffing_length > 0 {
-            let _ = c.bytes(f.stuffing_bytes, usize::from(pack_stuffing_length))?;
-        }
         Ok(Self {
             scr,
             program_mux_rate,
             pack_stuffing_length,
         })
+    }
+}
+
+impl WireInspect for PsPackHeader {
+    type Error = MpegPsFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> MpegPsFormatResult<Self> {
+        let pack = Self::decode_fields(c)?;
+        if pack.pack_stuffing_length > 0 {
+            c.bytes(
+                Self::F.stuffing_bytes,
+                usize::from(pack.pack_stuffing_length),
+            )?;
+        }
+        Ok(pack)
     }
 }
 
@@ -401,7 +414,7 @@ impl WireEncode for PsPackHeader {
             });
         }
         writer.transaction(|w| {
-            w.write_slice(&[0x00, 0x00, 0x01, stream_id::PACK_HEADER]);
+            w.write_slice(&Self::START_CODE);
             self.scr.encode(w)?;
             let rate = self.program_mux_rate & 0x3F_FFFF;
             let rate_bytes = (rate << 2) | 0b11;
@@ -1162,6 +1175,39 @@ impl WireInspect for PsRecord {
     }
 }
 
+// ISO/IEC 13818-1 §2.5.3. Pack lengths depend on the bitstream's
+// stuffing count. All length-prefixed records use the same six-byte prefix.
+impl WireFrame for PsRecord {
+    fn peek_frame_len(buf: &[u8]) -> MpegPsFormatResult<Option<usize>> {
+        const CODE_LEN: usize = START_CODE_PREFIX.len() + 1;
+        const LENGTH_HEADER: usize = CODE_LEN + size_of::<u16>();
+        let Some(&id) = buf.get(START_CODE_PREFIX.len()) else {
+            return Ok(None);
+        };
+        if !buf.starts_with(&START_CODE_PREFIX) {
+            return Err(MpegPsFormatError::InvalidStartCodePrefix);
+        }
+        let total = match id {
+            stream_id::PROGRAM_END => CODE_LEN,
+            stream_id::PACK_HEADER => {
+                if buf.len() < PsPackHeader::FIXED_LEN {
+                    return Ok(None);
+                }
+                let pack = PsPackHeader::decode_fields(&mut ByteReader::from_slice(buf))?;
+                PsPackHeader::FIXED_LEN + usize::from(pack.pack_stuffing_length)
+            }
+            stream_id::SYSTEM_HEADER.. => {
+                let Some(bytes) = buf.get(CODE_LEN..LENGTH_HEADER) else {
+                    return Ok(None);
+                };
+                LENGTH_HEADER + usize::from(u16::from_be_bytes([bytes[0], bytes[1]]))
+            }
+            stream_id => return Err(MpegPsFormatError::UnexpectedStreamId { stream_id }),
+        };
+        Ok(Some(total))
+    }
+}
+
 impl WireDecode for PsRecord {
     type Error = MpegPsFormatError;
 
@@ -1174,6 +1220,53 @@ impl WireDecode for PsRecord {
 mod tests {
     use super::*;
     use wire_codec::{BitHit, BitPos, NodeStatus};
+
+    #[test]
+    fn record_lengths_are_known_before_the_body_and_independent_of_the_suffix() {
+        fn check(bytes: &[u8], header: usize) {
+            let mut with_tail = bytes.to_vec();
+            with_tail.extend_from_slice(&PsPackHeader::START_CODE);
+            for n in 0..=with_tail.len() {
+                assert_eq!(
+                    PsRecord::peek_frame_len(&with_tail[..n]).unwrap(),
+                    (n >= header).then_some(bytes.len())
+                );
+            }
+            let (record, tail) = PsRecord::decode_prefix(with_tail.as_slice()).unwrap();
+            assert_eq!(tail, PsPackHeader::START_CODE);
+            assert_eq!(record, PsRecord::decode_exact(bytes).unwrap());
+        }
+        for stuffing in 0..=7 {
+            let pack = PsPackHeader {
+                scr: ScrClock::new(90_000, 123),
+                program_mux_rate: 12_345,
+                pack_stuffing_length: stuffing,
+            }
+            .encode_to_bytes()
+            .unwrap();
+            check(&pack, PsPackHeader::FIXED_LEN);
+            let mut invalid = pack.to_vec();
+            invalid[4] = 0;
+            assert!(matches!(
+                PsRecord::peek_frame_len(&invalid),
+                Err(MpegPsFormatError::InvalidMarker { .. })
+            ));
+            assert!(matches!(
+                PsRecord::decode_exact(invalid.as_slice()),
+                Err(MpegPsFormatError::InvalidMarker { .. })
+            ));
+        }
+        check(&[0, 0, 1, stream_id::PROGRAM_END], 4);
+        check(&[0, 0, 1, stream_id::VIDEO_MIN, 0, 4, 0x80, 0, 0, 0xab], 6);
+        assert!(matches!(
+            PsRecord::peek_frame_len(&[0, 0, 2, 0]),
+            Err(MpegPsFormatError::InvalidStartCodePrefix)
+        ));
+        assert!(matches!(
+            PsRecord::peek_frame_len(&[0, 0, 1, 0]),
+            Err(MpegPsFormatError::UnexpectedStreamId { .. })
+        ));
+    }
 
     #[test]
     fn pack_system_psm_and_pes_roundtrip_and_inspect() {

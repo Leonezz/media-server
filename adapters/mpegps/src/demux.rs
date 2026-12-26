@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use codec_aac::{
     adts::AdtsHeader, mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
 };
@@ -32,9 +32,10 @@ use codec_hevc::{
 };
 use media_core::MediaFrame;
 use mpegps_formats::{
-    PsPesPacket, PsRecord, START_CODE_PREFIX, Timestamp33, stream_id, stream_type,
+    MpegPsFormatResult, PsPackHeader, PsPesPacket, PsRecord, START_CODE_PREFIX, Timestamp33,
+    stream_id, stream_type,
 };
-use wire_codec::WireDecode;
+use wire_codec::{WireDecode, WireFrame};
 
 use crate::{
     clock::PsClockUnwrapper,
@@ -177,6 +178,18 @@ enum AudioParameters {
     G711U,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    ByteStream,
+    Packet,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PacketSync {
+    AwaitPack,
+    Aligned,
+}
+
 /// Stateful streaming MPEG-2 Program Stream demuxer emitting [`MediaFrame`]s.
 #[derive(Default)]
 pub struct MpegPsDemuxer {
@@ -200,54 +213,95 @@ impl MpegPsDemuxer {
     /// Append frames from each complete record. On error the caller still
     /// owns the committed prefix, including its configuration changes.
     pub fn push(&mut self, data: &[u8], out: &mut Vec<MediaFrame>) -> MpegPsAdapterResult<()> {
-        if self.buf.len().saturating_add(data.len()) > MAX_DEMUX_BUFFER_BYTES {
+        self.buffer(data)?;
+        self.read_records(Framing::ByteStream, out)
+    }
+
+    fn buffer(&mut self, data: &[u8]) -> MpegPsAdapterResult<()> {
+        let len = self.buf.len().saturating_add(data.len());
+        if len > MAX_DEMUX_BUFFER_BYTES {
             return Err(MpegPsAdapterError::BufferLimitExceeded {
-                len: self.buf.len().saturating_add(data.len()),
+                len,
                 limit: MAX_DEMUX_BUFFER_BYTES,
             });
         }
         self.buf.extend_from_slice(data);
-        while self.buf.len() >= 4 {
-            if !self.buf.starts_with(&START_CODE_PREFIX) {
-                let next = find_start_code(&self.buf[1..]).map(|idx| idx + 1);
-                let drop_len = next.unwrap_or_else(|| self.buf.len().saturating_sub(2));
-                self.resynced_bytes = self.resynced_bytes.saturating_add(drop_len);
-                if self.resynced_bytes > MAX_RESYNC_BYTES {
-                    self.buf.clear();
-                    self.resynced_bytes = 0;
-                    return Err(MpegPsAdapterError::ResyncLimitExceeded {
-                        limit: MAX_RESYNC_BYTES,
-                    });
-                }
-                let _ = self.buf.split_to(drop_len);
-                continue;
+        Ok(())
+    }
+
+    /// RTP loss invalidates the AU, so a PES alone cannot restore alignment.
+    /// Keep only a possible split start code or incomplete pack header.
+    pub(super) fn push_rtp(
+        &mut self,
+        data: &[u8],
+        sync: PacketSync,
+        out: &mut Vec<MediaFrame>,
+    ) -> MpegPsAdapterResult<PacketSync> {
+        self.buffer(data)?;
+        if sync == PacketSync::AwaitPack && !self.seek_pack() {
+            return Ok(PacketSync::AwaitPack);
+        }
+        self.read_records(Framing::Packet, out)?;
+        Ok(PacketSync::Aligned)
+    }
+
+    fn seek_pack(&mut self) -> bool {
+        let code = PsPackHeader::START_CODE;
+        while let Some(offset) = self.buf.windows(code.len()).position(|w| w == code) {
+            self.buf.advance(offset);
+            match PsRecord::peek_frame_len(&self.buf) {
+                Ok(Some(len)) => return self.buf.len() >= len,
+                Ok(None) => return false,
+                Err(_) => self.buf.advance(code.len()),
             }
-            if !can_decode_record(&self.buf) {
-                break;
-            }
-            let record = {
-                let frozen = self.buf.clone().freeze();
-                let mut reader = wire_codec::ByteReader::from_bytes(frozen);
-                match PsRecord::decode(&mut reader) {
-                    Ok(rec) => {
-                        let consumed = self.buf.len() - reader.remaining();
-                        let _ = self.buf.split_to(consumed);
-                        self.resynced_bytes = 0;
-                        rec
+        }
+        self.buf
+            .advance(self.buf.len().saturating_sub(code.len() - 1));
+        false
+    }
+
+    fn next_record(&self) -> MpegPsFormatResult<Option<(PsRecord, usize)>> {
+        let Some(len) = PsRecord::peek_frame_len(&self.buf)? else {
+            return Ok(None);
+        };
+        let Some(record) = self.buf.get(..len) else {
+            return Ok(None);
+        };
+        // Borrow only this record. Cloning the entire remaining BytesMut
+        // on each iteration makes a run of short records quadratic.
+        Ok(Some((PsRecord::decode_exact(record)?, len)))
+    }
+
+    fn read_records(
+        &mut self,
+        framing: Framing,
+        out: &mut Vec<MediaFrame>,
+    ) -> MpegPsAdapterResult<()> {
+        loop {
+            let (record, len) = match self.next_record() {
+                Ok(Some(record)) => record,
+                Ok(None) => return Ok(()),
+                Err(error) if framing == Framing::Packet => return Err(error.into()),
+                Err(_) => {
+                    // A byte stream may begin between records. Scan within
+                    // the existing budget and retain a split start prefix.
+                    let skip = self.buf[1..]
+                        .windows(START_CODE_PREFIX.len())
+                        .position(|w| w == START_CODE_PREFIX)
+                        .map_or(self.buf.len() - (START_CODE_PREFIX.len() - 1), |i| i + 1);
+                    self.resynced_bytes = self.resynced_bytes.saturating_add(skip);
+                    if self.resynced_bytes > MAX_RESYNC_BYTES {
+                        self.reset_partial();
+                        return Err(MpegPsAdapterError::ResyncLimitExceeded {
+                            limit: MAX_RESYNC_BYTES,
+                        });
                     }
-                    Err(err) => {
-                        // Skip the bad start-code prefix so corrupted records do not stall resync.
-                        let _ = self.buf.split_to(3);
-                        self.resynced_bytes = self.resynced_bytes.saturating_add(3);
-                        if self.resynced_bytes > MAX_RESYNC_BYTES {
-                            self.buf.clear();
-                            self.resynced_bytes = 0;
-                            return Err(MpegPsAdapterError::Format(err));
-                        }
-                        continue;
-                    }
+                    self.buf.advance(skip);
+                    continue;
                 }
             };
+            self.buf.advance(len);
+            self.resynced_bytes = 0;
             // GB/T 28181 packetizers also use a new pack to end the
             // previous AU. A general file pack is only a systems boundary.
             if matches!(record, PsRecord::PackHeader(_)) {
@@ -256,12 +310,16 @@ impl MpegPsDemuxer {
                 self.records.push_record(&record)?.append_to(out);
             }
         }
-        Ok(())
     }
 
     /// Flush the currently buffered video access unit at an explicit access-unit boundary
     /// (such as RTP marker bit `M=1` or timestamp transition).
     pub fn finish_access_unit(&mut self) -> MpegPsAdapterResult<Vec<MediaFrame>> {
+        if !self.buf.is_empty() {
+            let buffered = self.buf.len();
+            self.reset_partial();
+            return Err(MpegPsAdapterError::TruncatedRecord { buffered });
+        }
         let mut out = Vec::new();
         self.records.finish_access_unit()?.append_to(&mut out);
         Ok(out)
@@ -780,34 +838,6 @@ impl HevcParameters {
             });
         }
         Ok(())
-    }
-}
-
-fn find_start_code(data: &[u8]) -> Option<usize> {
-    data.windows(3).position(|w| w == START_CODE_PREFIX)
-}
-
-fn can_decode_record(buf: &[u8]) -> bool {
-    if buf.len() < 4 {
-        return false;
-    }
-    match buf[3] {
-        stream_id::PROGRAM_END => true,
-        stream_id::PACK_HEADER => {
-            if buf.len() < 14 {
-                return false;
-            }
-            let stuffing = usize::from(buf[13] & 0x07);
-            buf.len() >= 14 + stuffing
-        }
-        id if id >= stream_id::SYSTEM_HEADER => {
-            if buf.len() < 6 {
-                return false;
-            }
-            let len = usize::from(u16::from_be_bytes([buf[4], buf[5]]));
-            buf.len() >= 6 + len
-        }
-        _ => true,
     }
 }
 

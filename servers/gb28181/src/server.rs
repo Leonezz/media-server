@@ -947,7 +947,7 @@ async fn run_media_receiver(
     call_id: String,
     stop: CancellationToken,
 ) {
-    let mut ingest = PsIngest::default();
+    let mut ingest = PsIngest::new(&call_id);
     let mut peer_ip_filter = expected_peer_ip;
     let grant_sleep = async {
         match grant_expires_at {
@@ -1047,7 +1047,6 @@ async fn run_media_receiver(
                         expected_ssrc,
                         &mut ingest,
                         &publication,
-                        &call_id,
                         &stop,
                         grant_sleep,
                     )
@@ -1095,7 +1094,6 @@ async fn run_media_receiver(
                         expected_ssrc,
                         &mut ingest,
                         &publication,
-                        &call_id,
                         &stop,
                         grant_sleep,
                     )
@@ -1119,7 +1117,8 @@ async fn run_media_receiver(
                 "gb28181.media.eof",
                 &error,
                 error.diagnostic_or("gb28181.media_eof"),
-                "Invalid final PS access unit"
+                "Invalid final PS access unit",
+                call_id = call_id.as_str()
             );
         }
     }
@@ -1196,12 +1195,12 @@ async fn accept_tcp_passive_peer(
 async fn drive_tcp_media_stream(
     mut stream: TcpStream,
     expected_ssrc: u32,
-    ingest: &mut PsIngest,
+    ingest: &mut PsIngest<'_>,
     publication: &stream_center::events::Publication,
-    call_id: &str,
     stop: &CancellationToken,
     mut grant_sleep: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) {
+    let call_id = ingest.call_id;
     let mut framer = Rfc4571Framer::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -1247,13 +1246,21 @@ async fn drive_tcp_media_stream(
 
 /// One per publication. UDP and both TCP modes share the same SSRC gate,
 /// depacketizer and rate-limited diagnostics.
-#[derive(Default)]
-struct PsIngest {
+struct PsIngest<'a> {
+    call_id: &'a str,
     depacketizer: PsRtpDepacketizer,
     failures: FailureCount,
 }
 
-impl PsIngest {
+impl<'a> PsIngest<'a> {
+    fn new(call_id: &'a str) -> Self {
+        Self {
+            call_id,
+            depacketizer: PsRtpDepacketizer::new(),
+            failures: FailureCount::default(),
+        }
+    }
+
     fn receive(&mut self, raw: &[u8], expected_ssrc: u32) -> Vec<MediaFrame> {
         let mut frames = Vec::new();
         let result = RtpTrivialPacket::decode_exact(raw)
@@ -1273,6 +1280,7 @@ impl PsIngest {
                 &error,
                 error.diagnostic_or("gb28181.media_packet"),
                 "Invalid PS-RTP packet",
+                call_id = self.call_id,
                 count = count
             );
         }
@@ -1284,7 +1292,7 @@ impl PsIngest {
 async fn forward_rtp_packet(
     raw: &[u8],
     expected_ssrc: u32,
-    ingest: &mut PsIngest,
+    ingest: &mut PsIngest<'_>,
     publication: &stream_center::events::Publication,
 ) -> bool {
     for frame in ingest.receive(raw, expected_ssrc) {
@@ -1418,7 +1426,7 @@ mod tests {
         let packet = packetizer.packetize(&records, 0).unwrap()[0]
             .encode_to_bytes()
             .unwrap();
-        let mut ingest = PsIngest::default();
+        let mut ingest = PsIngest::new("prefix-test");
         assert!(ingest.receive(&packet, 41).is_empty());
         assert_eq!(ingest.failures.total(), 0);
         assert!(matches!(ingest.receive(&packet, 42).as_slice(),
@@ -1427,6 +1435,28 @@ mod tests {
         assert_eq!(ingest.failures.total(), 1);
         assert!(ingest.receive(&[], 42).is_empty());
         assert_eq!(ingest.failures.total(), 2);
+    }
+
+    #[test]
+    fn malformed_ps_syntax_counts_once_and_drops_unaligned_pes() {
+        use mpegps_adapter::PsRtpPacketizer;
+        use wire_codec::WireEncode;
+
+        let mut packetizer = PsRtpPacketizer::try_new(96, 42, 0, 1200).unwrap();
+        let mut ingest = PsIngest::new("damaged-ps");
+        for bytes in [
+            &[0, 0, 1, 0xe0, 0, 0][..],
+            &[
+                0, 0, 1, 0xc0, 0, 11, 0x80, 0, 0, 0xff, 0xf1, 0x4c, 0x80, 1, 0x1f, 0xfc, 0x21,
+            ],
+        ] {
+            let data = bytes::Bytes::copy_from_slice(bytes);
+            let raw = packetizer.packetize(&data, 0).unwrap()[0]
+                .encode_to_bytes()
+                .unwrap();
+            assert!(ingest.receive(&raw, 42).is_empty());
+            assert_eq!(ingest.failures.total(), 1);
+        }
     }
 
     #[tokio::test]
