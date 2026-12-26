@@ -5,6 +5,7 @@ use analyzer_inputs::{DecoderParameters, Movie, codecs};
 
 use bytes::Bytes;
 use codec_h264::{
+    nalu::NalUnit,
     slice::{AvcParameterSets, SliceHeader},
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
@@ -157,17 +158,48 @@ impl ActiveParameters {
     }
 
     // A pending, unrelated parameter can delay publication of a new
-    // configuration. Check the exact selected chain across such a change.
+    // configuration. Across snapshots compare the borrowed, selected EBSPs.
+    // Re-encoding the full set for every pre-roll sample would repeatedly
+    // allocate up to MAX_ENTRY bytes outside the sample budget.
     pub(super) fn covers(&self, session: &AnalysisSession, id: FrameId) -> bool {
-        let selected = match self.sets {
-            ParameterSets::Avc(_) => avc_slice(session, id).map(|(h, _, _)| h.pic_parameter_set_id),
-            ParameterSets::Hevc(_) => hevc_pps_id(session, id),
-        };
-        selected == Some(self.pps_id)
-            && (session.parameter_revision(id) == Some(self.revision)
-                || Self::resolve(session, id).is_some_and(|other| {
-                    other.length_size == self.length_size && other.sets == self.sets
-                }))
+        if session.mp4_nalu_length_size(id) != Some(self.length_size) {
+            return false;
+        }
+        let unchanged = session.parameter_revision(id) == Some(self.revision);
+        match &self.sets {
+            ParameterSets::Avc([sps, pps]) => {
+                let Some((header, _, parameters)) = avc_slice(session, id) else {
+                    return false;
+                };
+                // decoder_nalus always prepends the same canonical AVC headers.
+                header.pic_parameter_set_id == self.pps_id
+                    && (unchanged
+                        || parameters.decoder_ebsp(self.pps_id).is_some_and(|(s, p)| {
+                            sps.get(NalUnit::HEADER_LEN..) == Some(s)
+                                && pps.get(NalUnit::HEADER_LEN..) == Some(p)
+                        }))
+            }
+            ParameterSets::Hevc(expected) => {
+                if hevc_pps_id(session, id) != Some(self.pps_id) {
+                    return false;
+                }
+                if unchanged {
+                    return true;
+                }
+                let Some(active) = session.hevc_decoder_parameters(id) else {
+                    return false;
+                };
+                let Some(vps) = active.vps else {
+                    return false;
+                };
+                active.single_layer_configuration
+                    && [vps, active.sps, active.pps].into_iter().zip(expected).all(
+                        |(nal, bytes)| {
+                            bytes.strip_prefix(&nal.header.to_bytes()) == Some(nal.payload.as_ref())
+                        },
+                    )
+            }
+        }
     }
 }
 
@@ -256,6 +288,11 @@ impl Request<'_> {
     /// A decoder accepting a complete sample entry can use `description`
     /// directly. A decoder accepting codec data must use the bound record.
     pub fn h26x_420(&self) -> Option<H26x420> {
+        // This accessor promises the original codec record. An in-band
+        // request can be newer than that record even with the same binding.
+        if matches!(self.description(), crate::Description::Parameters(_)) {
+            return None;
+        }
         let config = self.session.frame(self.key.binding.configuration?)?;
         let initialization = self.session.sample_bytes(config, MAX_ENTRY).ok()?;
         let picture = Picture::at(self.session, self.target)?;

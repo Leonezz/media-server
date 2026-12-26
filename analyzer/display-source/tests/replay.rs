@@ -732,41 +732,57 @@ fn the_first_hls_media_sequence_can_bind_to_an_unnumbered_init() {
         include_bytes!("support/avc3-hls.mp4").as_slice(),
         include_bytes!("support/hev1-hls.mp4").as_slice(),
     ] {
-        let local = Inputs::from_bytes("hls.mp4", bytes.into(), None).unwrap();
-        let mut draft = IngestDraft::default();
-        let mut stream = Mp4Stream::default();
-        let mut sequence = None;
-        for packet in &local.packets {
-            let kind = local.mp4_box_type(packet.id).unwrap();
-            if kind == *b"moof" {
-                sequence = Some(7);
+        for init_epoch in [None, Some(7), Some(6)] {
+            let local = Inputs::from_bytes("hls.mp4", bytes.into(), None).unwrap();
+            let mut draft = IngestDraft::default();
+            let mut stream = Mp4Stream::default();
+            let mut sequence = init_epoch;
+            for packet in &local.packets {
+                let kind = local.mp4_box_type(packet.id).unwrap();
+                if kind == *b"moof" {
+                    sequence = Some(7);
+                }
+                let id = push_box(&mut draft, kind, packet.byte_range.clone(), 0);
+                let mut position = local.mp4_box_position(packet.id).unwrap();
+                position.epoch = sequence;
+                stream
+                    .index_box(&mut draft, &local.source, id, Some(position), &mut ())
+                    .unwrap();
             }
-            let id = push_box(&mut draft, kind, packet.byte_range.clone(), 0);
-            let mut position = local.mp4_box_position(packet.id).unwrap();
-            position.epoch = sequence;
-            stream
-                .index_box(&mut draft, &local.source, id, Some(position), &mut ())
-                .unwrap();
+            stream.finish(&mut draft);
+            let session =
+                SessionBuilder::new(analyzer_inputs::formats::MP4, SessionOrigin::Recording)
+                    .finish(local.source, draft)
+                    .unwrap();
+            let mut pictures = 0;
+            for f in session
+                .frames
+                .iter()
+                .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            {
+                let binding = session.sample_binding(f);
+                let config = session.frame(binding.configuration.unwrap()).unwrap();
+                let origin = session.sample_binding(config);
+                assert_eq!(binding.discontinuity, Some(7));
+                if init_epoch == Some(6) {
+                    // The index invalidates the numbered init and publishes
+                    // a distinct configuration at the new discontinuity.
+                    let init = &session.frames[0];
+                    assert_eq!(session.sample_binding(init).discontinuity, init_epoch);
+                    assert_ne!(config.id, init.id);
+                    assert_eq!(origin.discontinuity, Some(7));
+                    assert_eq!(binding.generation, Some(1));
+                } else {
+                    assert_eq!(origin.discontinuity, init_epoch);
+                    assert_eq!(binding.generation, Some(0));
+                }
+                let request = Request::for_active_parameters(&session, f.id).unwrap();
+                assert!(request.h26x_420().is_none());
+                assert!(request.plan(None, &mut || false).is_some());
+                pictures += 1;
+            }
+            assert_eq!(pictures, 2);
         }
-        stream.finish(&mut draft);
-        let session = SessionBuilder::new(analyzer_inputs::formats::MP4, SessionOrigin::Recording)
-            .finish(local.source, draft)
-            .unwrap();
-        let mut pictures = 0;
-        for f in session
-            .frames
-            .iter()
-            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
-        {
-            let binding = session.sample_binding(f);
-            let config = session.frame(binding.configuration.unwrap()).unwrap();
-            assert_eq!(session.sample_binding(config).discontinuity, None);
-            assert_eq!(binding.discontinuity, Some(7));
-            let request = Request::for_active_parameters(&session, f.id).unwrap();
-            assert!(request.plan(None, &mut || false).is_some());
-            pictures += 1;
-        }
-        assert_eq!(pictures, 2);
     }
 }
 
@@ -875,6 +891,101 @@ fn a_pending_hevc_parameter_cannot_hide_replacement_of_the_active_pps() {
     assert!(!replay.resume);
     assert_eq!(replay.samples.len(), 1);
     assert_eq!(after.batch(5, &mut || false).unwrap().len(), 2);
+}
+
+// Insert an unreferenced PPS 1 pointing to a future SPS 1 in the first P
+// sample. Optionally also replace PPS 0 with the one in the next IDR.
+// The MP4 has a single chunk before moov. Only mdat and stsz sizes change.
+fn hevc_delta_with_pending_pps(replace_active: bool) -> analyzer_core::AnalysisSession {
+    let bytes = include_bytes!("support/hev1-changes.mp4").as_slice();
+    let original = Inputs::from_bytes("source.mp4", bytes.into(), None).unwrap();
+    let frames: Vec<_> = original
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .collect();
+    let delta = frames[1];
+    let at = original
+        .sub_unit(delta.sub_units[0])
+        .unwrap()
+        .byte_range
+        .end;
+    let unit = |i: usize, n: usize| {
+        let range = original
+            .sub_unit(frames[i].sub_units[n])
+            .unwrap()
+            .byte_range
+            .clone();
+        &bytes[range]
+    };
+    let mut suffix = Vec::new();
+    let mut append = |nal: &[u8]| {
+        suffix.extend_from_slice(&u32::try_from(nal.len()).unwrap().to_be_bytes());
+        suffix.extend_from_slice(nal);
+    };
+    append(&[0x44, 1, 0x48, 0x17, 0x2b, 0x42, 0x24]);
+    if replace_active {
+        // The second GOP disables weighted prediction. Its P slice is
+        // encoded with that PPS and references the same preceding POC.
+        append(unit(2, 3));
+        append(unit(3, 1));
+    } else {
+        append(unit(1, 1));
+    }
+    let added = suffix
+        .len()
+        .checked_sub(delta.payload_range.end - at)
+        .unwrap();
+    let offset = |kind: &[u8; 4]| bytes.windows(4).position(|w| w == kind).unwrap();
+    let mut data = bytes.to_vec();
+    let sample_size = offset(b"stsz") + 16 + 4;
+    let read = |i| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
+    assert_eq!(read(offset(b"stco") + 8), 1);
+    assert_eq!(read(sample_size) as usize, delta.payload_range.len());
+    for i in [offset(b"mdat") - 4, sample_size] {
+        let len = read(i) + u32::try_from(added).unwrap();
+        data[i..i + 4].copy_from_slice(&len.to_be_bytes());
+    }
+    data.splice(at..delta.payload_range.end, suffix);
+    Inputs::from_bytes("pending.mp4", data.into(), None).unwrap()
+}
+
+#[test]
+fn preroll_compares_the_active_chain_across_pending_revisions() {
+    use analyzer_inputs::DecoderParameters;
+    for replace_active in [false, true] {
+        let session = hevc_delta_with_pending_pps(replace_active);
+        let mut frames = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta));
+        let first = frames.next().unwrap();
+        let delta = frames.next().unwrap();
+        assert_eq!(session.sample_binding(first), session.sample_binding(delta));
+        assert_ne!(
+            session.parameter_revision(first.id),
+            session.parameter_revision(delta.id)
+        );
+        let a = Request::for_active_parameters(&session, first.id).unwrap();
+        let b = Request::for_active_parameters(&session, delta.id).unwrap();
+        assert_eq!(b.anchor(), first.id);
+        assert_ne!(a.key(), b.key());
+        assert!(b.h26x_420().is_none());
+        let old = a.plan(None, &mut || false).unwrap().position;
+        for previous in [None, Some(old)] {
+            let replay = b.plan(previous, &mut || false);
+            if replace_active {
+                assert!(replay.is_none());
+            } else {
+                let replay = replay.unwrap();
+                assert!(!replay.resume);
+                assert_eq!(
+                    replay.samples.iter().map(|s| s.id).collect::<Vec<_>>(),
+                    [first.id, delta.id]
+                );
+            }
+        }
+    }
 }
 
 #[test]
