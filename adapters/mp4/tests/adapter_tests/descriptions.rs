@@ -283,7 +283,7 @@ fn selection_retains_first_failing_description_and_never_logs_a_propagated_error
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let invalid = edit_init(1, |movie| {
         break_second_avcc(movie);
         movie.tracks[1].mdia.minf.stbl.stsd.entries.clear();
@@ -308,12 +308,7 @@ fn selection_retains_first_failing_description_and_never_logs_a_propagated_error
         assert_eq!(report.code(), "h264.config_version");
         assert!(report.to_string().contains("version=7"));
         assert_eq!(report.frames().len(), 2);
-        assert!(
-            report.frames()[0]
-                .location()
-                .file()
-                .ends_with("demux/tracks.rs")
-        );
+        assert!(report.frames()[0].location().ends_with("demux/tracks.rs"));
         let detail = report.to_string();
         assert!(
             detail.contains(&format!("track_id=1 handler=video explicit={explicit}")),
@@ -354,7 +349,7 @@ fn automatic_selection_tries_each_bad_track_once_then_uses_a_disabled_fallback()
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let init = edit_init(1, |movie| {
         let mut fallback = movie.tracks[0].clone();
         fallback.tkhd.track_id = 3;

@@ -1732,7 +1732,7 @@ async fn dash_metrics_and_logs_classify_asset_and_stage_without_leaking_secrets(
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _log_guard = tracing::subscriber::set_default(subscriber);
+    let _log_guard = yams_diagnostics::testing::set_default!(subscriber);
 
     let (handle, center_task) = spawn_center();
     let packager = CmafPackagerManager::new(

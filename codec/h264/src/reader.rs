@@ -279,10 +279,7 @@ mod tests {
         };
         assert_eq!(field, "num_ref_idx_l0_default_active_minus1");
         assert_eq!(actual, 256);
-        assert!(
-            origin.file().replace('\\', "/").ends_with("pps/reader.rs")
-                || origin.file() == "reader.rs"
-        );
+        assert!(origin.ends_with("pps/reader.rs") || origin.file() == "reader.rs");
         assert!(origin.line() > 0);
         assert_eq!(
             error.diagnostic(),

@@ -278,7 +278,7 @@ fn failed_profile_output_preserves_the_stage_and_logs_once_when_joined() {
         .without_time()
         .with_ansi(false)
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("PRIVATE_PATH");
     fs::write(&path, b"existing").unwrap();

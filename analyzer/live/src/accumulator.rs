@@ -2186,7 +2186,7 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
         let mut flv = LiveSessionAccumulator::new("PRIVATE", analyzer_inputs::formats::FLV);
         let original = flv.stats();
         for ts in 0..9 {

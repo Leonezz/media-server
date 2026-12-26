@@ -437,7 +437,7 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
         let [narrow, oversize, valid] = avc_recording_frames();
         let write = |frames: Vec<MediaFrame>| {
             write_flv(

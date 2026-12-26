@@ -1109,7 +1109,7 @@ fn sampled_unknown_and_premature_media_do_not_hide_the_next_valid_command() {
         .with_max_level(tracing::Level::WARN)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     for _ in 0..7 {
         for type_id in [255, 9] {
             let mut bytes = vec![3, 0, 0, 0, 0, 0, 7, type_id, 1, 0, 0, 0];

@@ -303,7 +303,6 @@ mod tests {
         assert!(
             report.frames()[1]
                 .location()
-                .file()
                 .ends_with("clients/stun/src/client.rs")
         );
     }

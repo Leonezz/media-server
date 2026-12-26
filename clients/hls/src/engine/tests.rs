@@ -17,7 +17,7 @@ fn rejected_layer_resolution_keeps_the_queue_and_samples_safe_reasons() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let mut engine = HlsPullEngine::new(
         HlsPullMode::StandardSegments,
         Some("low".into()),

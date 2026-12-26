@@ -1,12 +1,16 @@
 //! Single-loop lock-free TURN Allocation runner backed by Sans-I/O [`TurnAllocationEngine`].
 
+#[cfg(unix)]
+use std::mem::MaybeUninit;
+#[cfg(any(unix, test))]
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::{
     fmt,
-    mem::MaybeUninit,
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
+#[cfg(any(unix, test))]
 use pnet::packet::{
     Packet,
     icmp::{IcmpTypes, destination_unreachable::IcmpCodes},
@@ -181,6 +185,7 @@ pub struct Allocation {
     obs: TurnAllocationObs,
 }
 
+#[cfg(any(unix, test))]
 type IcmpErrorTuple = (SocketAddr, SocketAddr, u8, u8, Option<u32>);
 
 impl Allocation {
@@ -250,7 +255,11 @@ impl Allocation {
                     }
                 });
 
-        let mut icmp_buf = vec![MaybeUninit::uninit(); 1500];
+        #[cfg(not(unix))]
+        drop(self.relay_icmp_endpoint.take());
+
+        #[cfg(unix)]
+        let mut icmp_buf = vec![MaybeUninit::<u8>::uninit(); 1500];
         let mut recv_buf = vec![0u8; 65536];
         let mut send_failures = FailureCount::default();
         let mut dropped = FailureCount::default();
@@ -408,6 +417,10 @@ impl Allocation {
                             }
                         }
                     }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = icmp_ready;
+                    }
                 }
                 _ = tokio::time::sleep_until(next_deadline.into()) => {
                     let now = Instant::now();
@@ -454,6 +467,7 @@ impl Allocation {
         }
     }
 
+    #[cfg(any(unix, test))]
     fn handle_icmp_packet(
         is_ipv6: bool,
         buffer: &[u8],
@@ -464,6 +478,7 @@ impl Allocation {
         Self::handle_icmpv6_packet(buffer)
     }
 
+    #[cfg(any(unix, test))]
     fn handle_icmpv6_packet(buffer: &[u8]) -> TurnSessionResult<Option<IcmpErrorTuple>> {
         let Some(packet) = pnet::packet::icmpv6::Icmpv6Packet::new(buffer) else {
             return Ok(None);
@@ -482,16 +497,29 @@ impl Allocation {
                 buffer[4], buffer[5], buffer[6], buffer[7],
             ]));
         }
-        let Some(inner_ip) = Ipv6Packet::new(packet.payload()) else {
+        // Skip the 4-byte ICMPv6 message-body header (Unused / MTU) before the invoking IPv6 header.
+        let Some(inner_bytes) = packet.payload().get(4..) else {
+            return Ok(None);
+        };
+        let Some(inner_ip) = Ipv6Packet::new(inner_bytes) else {
             return Ok(None);
         };
         if inner_ip.get_next_header() != IpNextHeaderProtocols::Udp {
             return Ok(None);
         }
-        if let Some((source, dest)) = Self::handle_icmp_udp_packet(inner_ip.payload())? {
+        let Some(udp_bytes) = inner_bytes.get(40..) else {
+            return Ok(None);
+        };
+        if let Some((source, dest)) = Self::handle_icmp_udp_packet(udp_bytes)? {
             return Ok(Some((
-                SocketAddr::new(IpAddr::V6(inner_ip.get_source()), source),
-                SocketAddr::new(IpAddr::V6(inner_ip.get_destination()), dest),
+                SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::from(inner_ip.get_source().octets())),
+                    source,
+                ),
+                SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::from(inner_ip.get_destination().octets())),
+                    dest,
+                ),
                 icmp_type.0,
                 icmp_code.0,
                 mtu,
@@ -500,8 +528,22 @@ impl Allocation {
         Ok(None)
     }
 
+    #[cfg(any(unix, test))]
     fn handle_icmpv4_packet(buffer: &[u8]) -> TurnSessionResult<Option<IcmpErrorTuple>> {
-        let Some(packet) = pnet::packet::icmp::IcmpPacket::new(buffer) else {
+        // Raw IPPROTO_ICMP sockets prepend the outer IPv4 header; strip it using IHL when present.
+        let icmp_bytes = if buffer.first().is_some_and(|b| (b >> 4) == 4)
+            && let Some(outer_ip) = Ipv4Packet::new(buffer)
+            && outer_ip.get_next_level_protocol() == IpNextHeaderProtocols::Icmp
+        {
+            let ihl = (outer_ip.get_header_length() as usize) * 4;
+            let Some(rest) = (ihl >= 20).then(|| buffer.get(ihl..)).flatten() else {
+                return Ok(None);
+            };
+            rest
+        } else {
+            buffer
+        };
+        let Some(packet) = pnet::packet::icmp::IcmpPacket::new(icmp_bytes) else {
             return Ok(None);
         };
         let icmp_type = packet.get_icmp_type();
@@ -512,20 +554,37 @@ impl Allocation {
         let mut mtu = None;
         if icmp_type == IcmpTypes::DestinationUnreachable
             && icmp_code == IcmpCodes::FragmentationRequiredAndDFFlagSet
-            && buffer.len() >= 8
+            && icmp_bytes.len() >= 8
         {
-            mtu = Some(u16::from_be_bytes([buffer[6], buffer[7]]) as u32);
+            mtu = Some(u16::from_be_bytes([icmp_bytes[6], icmp_bytes[7]]) as u32);
         }
-        let Some(inner_ip) = Ipv4Packet::new(packet.payload()) else {
+        // Skip the 4-byte ICMPv4 rest-of-header (unused / next-hop MTU) before the invoking IPv4 header.
+        let Some(inner_bytes) = packet.payload().get(4..) else {
+            return Ok(None);
+        };
+        let Some(inner_ip) = Ipv4Packet::new(inner_bytes) else {
             return Ok(None);
         };
         if inner_ip.get_next_level_protocol() != IpNextHeaderProtocols::Udp {
             return Ok(None);
         }
-        if let Some((source, dest)) = Self::handle_icmp_udp_packet(inner_ip.payload())? {
+        let inner_ihl = (inner_ip.get_header_length() as usize) * 4;
+        let Some(udp_bytes) = (inner_ihl >= 20)
+            .then(|| inner_bytes.get(inner_ihl..))
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        if let Some((source, dest)) = Self::handle_icmp_udp_packet(udp_bytes)? {
             return Ok(Some((
-                SocketAddr::new(IpAddr::V4(inner_ip.get_source()), source),
-                SocketAddr::new(IpAddr::V4(inner_ip.get_destination()), dest),
+                SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::from(inner_ip.get_source().octets())),
+                    source,
+                ),
+                SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::from(inner_ip.get_destination().octets())),
+                    dest,
+                ),
                 icmp_type.0,
                 icmp_code.0,
                 mtu,
@@ -534,10 +593,71 @@ impl Allocation {
         Ok(None)
     }
 
+    #[cfg(any(unix, test))]
     fn handle_icmp_udp_packet(buffer: &[u8]) -> TurnSessionResult<Option<(u16, u16)>> {
         let Some(udp) = UdpPacket::new(buffer) else {
             return Ok(None);
         };
         Ok(Some((udp.get_source(), udp.get_destination())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_icmpv4_fragmentation_needed_with_embedded_udp_tuple_and_mtu() {
+        let mut icmp = Vec::new();
+        // ICMPv4 header: type 3 (Dest Unreachable), code 4 (Frag Needed), csum, unused, next-hop MTU 1280
+        icmp.extend_from_slice(&[3, 4, 0, 0, 0, 0]);
+        icmp.extend_from_slice(&1280u16.to_be_bytes());
+        // Embedded IPv4 header (20 bytes): IHL=5, truncated total_length=1400, proto=UDP(17), src=192.0.2.1, dst=198.51.100.2
+        icmp.extend_from_slice(&[
+            0x45, 0, 0x05, 0x78, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 1, 198, 51, 100, 2,
+        ]);
+        // Embedded UDP header (8 bytes): src port 49152, dst port 5000
+        icmp.extend_from_slice(&49152u16.to_be_bytes());
+        icmp.extend_from_slice(&5000u16.to_be_bytes());
+        icmp.extend_from_slice(&8u16.to_be_bytes());
+        icmp.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut with_outer_ip = vec![
+            0x45, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 203, 0, 113, 1, 192, 0, 2, 1,
+        ];
+        with_outer_ip.extend_from_slice(&icmp);
+
+        for pkt in [&icmp[..], &with_outer_ip[..]] {
+            let parsed = Allocation::handle_icmp_packet(false, pkt).unwrap().unwrap();
+            assert_eq!(parsed.0, "192.0.2.1:49152".parse().unwrap());
+            assert_eq!(parsed.1, "198.51.100.2:5000".parse().unwrap());
+            assert_eq!(parsed.2, 3);
+            assert_eq!(parsed.3, 4);
+            assert_eq!(parsed.4, Some(1280));
+        }
+    }
+
+    #[test]
+    fn parses_icmpv6_packet_too_big_with_embedded_udp_tuple_and_mtu() {
+        let mut pkt = Vec::new();
+        // ICMPv6 header: type 2 (Packet Too Big), code 0, csum, MTU 1280
+        pkt.extend_from_slice(&[2, 0, 0, 0]);
+        pkt.extend_from_slice(&1280u32.to_be_bytes());
+        // Embedded IPv6 header (40 bytes): version=6, payload_len=8, next_header=UDP(17), hop=64
+        pkt.extend_from_slice(&[0x60, 0, 0, 0, 0, 8, 17, 64]);
+        pkt.extend_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        pkt.extend_from_slice(&"2001:db8::2".parse::<Ipv6Addr>().unwrap().octets());
+        // Embedded UDP header (8 bytes): src port 49153, dst port 5002
+        pkt.extend_from_slice(&49153u16.to_be_bytes());
+        pkt.extend_from_slice(&5002u16.to_be_bytes());
+        pkt.extend_from_slice(&8u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+
+        let parsed = Allocation::handle_icmp_packet(true, &pkt).unwrap().unwrap();
+        assert_eq!(parsed.0, "[2001:db8::1]:49153".parse().unwrap());
+        assert_eq!(parsed.1, "[2001:db8::2]:5002".parse().unwrap());
+        assert_eq!(parsed.2, 2);
+        assert_eq!(parsed.3, 0);
+        assert_eq!(parsed.4, Some(1280));
     }
 }

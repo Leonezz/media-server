@@ -487,7 +487,7 @@ async fn stalled_center_times_out_cmaf_publish_with_503_and_respects_shorter_gra
         .with_max_level(tracing::Level::WARN)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
 
     let err = CmafIngestSession::new(_center.handle(), auth)
         .run(Body::from(wire.clone()))

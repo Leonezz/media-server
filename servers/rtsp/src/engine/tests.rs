@@ -199,7 +199,7 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     for _ in 0..7 {
         for channel in [0, 1, 99] {
             let msg = RtspMessage::Interleaved(
@@ -561,7 +561,7 @@ fn udp_play_egress_emits_rtp_and_periodic_rtcp_sr_datagrams() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let failed = engine.pop_outbound_udp().unwrap();
     engine.finish_udp(
         t0 + Duration::from_millis(32),
@@ -698,7 +698,7 @@ fn expired_udp_rtp_packet_is_correlated_without_double_counting_or_stopping_deli
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
 
     let expire_at = t0 + Duration::from_millis(260);
     engine.finish_udp(

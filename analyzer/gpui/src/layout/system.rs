@@ -825,7 +825,7 @@ fn update_owner_reports_once_per_failure_and_only_displays_reviewed_fields() {
         .with_ansi(false)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let error = Err::<(), _>(io::Error::new(
         io::ErrorKind::PermissionDenied,
         "PRIVATE_PATH https://example.invalid/?sig=PRIVATE_TOKEN",

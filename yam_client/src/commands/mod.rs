@@ -141,7 +141,7 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
         let output = |fail_on_flush| {
             write_report(
                 &mut BrokenWriter { fail_on_flush },
@@ -205,7 +205,7 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
         let cancel = CancellationToken::new();
         let work = async {
             cancel.cancelled().await;

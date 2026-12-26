@@ -12,6 +12,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::{StatusCode, blocking::Client, redirect};
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use ring::signature;
 use rust_i18n::t;
 use semver::Version;
@@ -116,13 +117,19 @@ enum ValidationError {
         bytes: u64,
         limit: u64,
     },
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     Signature(ring::error::Unspecified),
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     ChecksumEntry,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Checksum,
     #[cfg(target_os = "macos")]
     CodeSignature,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     BinaryVersion,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     ArchiveEntry,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     EntrySize {
         expected: u64,
         written: u64,
@@ -140,13 +147,19 @@ impl Diagnostic for ValidationError {
                 bytes,
                 limit,
             } => reason!("update.size_limit", resource, bytes, limit),
+            #[cfg(any(target_os = "macos", target_os = "linux", test))]
             Self::Signature(ring::error::Unspecified) => reason!("update.signature"),
+            #[cfg(any(target_os = "macos", target_os = "linux", test))]
             Self::ChecksumEntry => reason!("update.checksum_entry"),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::Checksum => reason!("update.checksum"),
             #[cfg(target_os = "macos")]
             Self::CodeSignature => reason!("update.code_signature"),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::BinaryVersion => reason!("update.binary_version"),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::ArchiveEntry => reason!("update.archive_entry"),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::EntrySize { expected, written } => {
                 reason!("update.entry_size", expected, written)
             }
@@ -190,11 +203,13 @@ impl Progress {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 struct Download<'a, R> {
     input: R,
     progress: &'a Progress,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 impl<R: Read> Read for Download<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let n = self.input.read(buffer)?;
@@ -210,6 +225,7 @@ impl Update {
         format!("{RELEASES}/tag/{TAG}{}", self.version)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     fn asset(&self, name: &str) -> String {
         format!("{RELEASES}/download/{TAG}{}/{name}", self.version)
     }
@@ -457,6 +473,7 @@ fn read_metadata(reader: impl Read, resource: &'static str, max: u64) -> Result<
     Ok(bytes)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn verify(key: &[u8; 32], manifest: &[u8], sig: &[u8], name: &str) -> Result<String> {
     signature::UnparsedPublicKey::new(&signature::ED25519, key)
         .verify(manifest, sig)

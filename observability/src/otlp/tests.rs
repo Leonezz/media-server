@@ -221,7 +221,7 @@ fn export_failure_logs_are_owned_by_the_batch_sampled_and_redacted() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let counts = Counts::default();
     let sdk_error = Err(OTelSdkError::InternalFailure("PRIVATE".into()));
     counts.observe_failure(CollectorFailure::Rejected(403));
@@ -268,7 +268,7 @@ fn impossible_rejected_count_cannot_be_reported_as_a_valid_partial_success() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let counts = Counts::default();
     counts.observe_failure(CollectorFailure::Partial(9));
     counts.finish_export(2, &Ok(()));

@@ -1485,11 +1485,15 @@ fn local_manifests_reject_external_resources_missing_files_and_live_or_cyclic_pl
             }
         }
     };
+    let external_missing = url::Url::from_file_path(dir.path().join("absent.m4s"))
+        .unwrap()
+        .to_string();
     for (url, reason) in [
         ("object", "cannot open a referenced resource"),
         ("short", "byte range"),
         ("../object", "outside"),
         ("%2e%2e/object", "outside"),
+        (external_missing.as_str(), "outside"),
         (
             "https://example.invalid/clip?key=private-token",
             "local files",
@@ -1499,6 +1503,15 @@ fn local_manifests_reject_external_resources_missing_files_and_live_or_cyclic_pl
     ] {
         rejected("vod.m3u8", &hls.replace("object", url), reason);
     }
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("seg.m4s"), &bytes).unwrap();
+    let nested_hls = root.join("nested.m3u8");
+    fs::write(&nested_hls, hls.replace("object", "nested/seg.m4s")).unwrap();
+    assert_eq!(
+        open_recording(&nested_hls).unwrap().frames.len(),
+        local.frames.len()
+    );
     rejected(
         "vod.m3u8",
         &hls.replace("#EXT-X-ENDLIST", ""),

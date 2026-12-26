@@ -1067,7 +1067,7 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
         for source in [
             ClientUtilsError::SinkClosed,
             ClientUtilsError::Io(std::io::Error::new(
@@ -1106,7 +1106,7 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
         let (handle, rx) = test_handle();
         handle.request_keyframe().unwrap();
         let full = handle.request_keyframe().unwrap_err();

@@ -433,7 +433,7 @@ async fn unavailable_optional_ice_authorization_omits_secrets_and_keeps_the_offe
         .with_ansi(false)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let app = HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
@@ -518,7 +518,7 @@ async fn authorization_outage_is_reported_once_before_any_body_or_dispatch() {
         .with_max_level(tracing::Level::WARN)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let stream = futures::stream::poll_fn::<Result<Bytes, std::io::Error>, _>(|_| {
         panic!("read denied body")
     });
