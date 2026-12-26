@@ -4,7 +4,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
 };
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use media_core::{MediaFrame, sample::SampleSource};
 use mp4_formats::{
@@ -26,7 +26,7 @@ use tracks::IndexedTracks;
 pub(crate) use tracks::{DemuxTracks, PendingFragment, SampleTrace, validate_cmaf_audio};
 pub use tracks::{InterpretedSample, SampleInterpreter, declared_duration};
 
-const MAX_IN_MEMORY_BOX_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_IN_MEMORY_BOX_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Probe one complete top-level header, including a possible 64-bit size.
 /// Consumes the header only. Use a prefix or a separate reader.
@@ -596,10 +596,11 @@ fn read_sample_bytes(
         ));
     }
     reader.seek(SeekFrom::Start(sample.file_offset))?;
-    let mut buf = BytesMut::zeroed(sample.size as usize);
-    reader.read_exact(&mut buf)?;
-    Ok((buf.freeze(), media_box))
+    let bytes = read_box_payload(reader, FourCC::MDAT, u64::from(sample.size))?;
+    Ok((bytes, media_box))
 }
+
+const READ_BOX_CHUNK_BYTES: usize = 64 * 1024;
 
 pub(crate) fn read_box_payload<R: Read>(
     reader: &mut R,
@@ -614,9 +615,45 @@ pub(crate) fn read_box_payload<R: Read>(
     let len = usize::try_from(payload_len).map_err(|_| {
         Mp4AdapterError::InvalidSampleTable(format!("box {box_type} too large to load in memory"))
     })?;
-    let mut buf = BytesMut::zeroed(len);
-    reader.read_exact(&mut buf)?;
-    Ok(buf.freeze())
+    let mut out = Vec::with_capacity(len.min(READ_BOX_CHUNK_BYTES));
+    let mut chunk = [0u8; 16 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        let n = reader.read(&mut chunk[..want])?;
+        if n == 0 {
+            return Err(Mp4AdapterError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("unexpected EOF reading box {box_type} payload"),
+            )));
+        }
+        out.extend_from_slice(&chunk[..n]);
+        remaining -= n;
+    }
+    Ok(Bytes::from(out))
+}
+
+pub(crate) fn read_bounded_to_end<R: Read>(
+    reader: &mut R,
+    box_type: FourCC,
+    max_bytes: u64,
+) -> Mp4AdapterResult<Bytes> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        let new_len = (out.len() as u64).saturating_add(n as u64);
+        if new_len > max_bytes {
+            return Err(Mp4AdapterError::InvalidFragment(format!(
+                "open-ended {box_type} box exceeds in-memory cap ({max_bytes} bytes)"
+            )));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(Bytes::from(out))
 }
 
 pub(crate) fn discard_box_payload<R: Read>(

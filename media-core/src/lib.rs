@@ -144,7 +144,7 @@ impl MediaFrame {
             Self::AudioConfig { config, .. } => {
                 size_of::<AudioConfig>()
                     + match config.as_ref() {
-                        AudioConfig::AAC(c) => size_of_val(c.as_ref()),
+                        AudioConfig::AAC(c) => size_of_val(c.as_ref()) + aac_config_heap_bytes(c),
                         AudioConfig::Mp3(_)
                         | AudioConfig::Ac3(_)
                         | AudioConfig::G711(_)
@@ -291,9 +291,15 @@ impl MediaFrame {
         }
     }
 
-    pub fn set_presentation_timestamp_ms(&mut self, pts_ms: u64) {
-        let ts = pts_ms.checked_mul(1_000_000).unwrap();
+    /// Try to set the presentation timestamp from milliseconds, returning `None` on `u64` overflow.
+    pub fn try_set_presentation_timestamp_ms(&mut self, pts_ms: u64) -> Option<()> {
+        let ts = pts_ms.checked_mul(1_000_000)?;
         self.set_presentation_timestamp_ns(ts);
+        Some(())
+    }
+
+    pub fn set_presentation_timestamp_ms(&mut self, pts_ms: u64) {
+        self.set_presentation_timestamp_ns(pts_ms.saturating_mul(1_000_000));
     }
 
     pub fn set_decode_timestamp_ns(&mut self, dts_nano: u64) {
@@ -314,9 +320,15 @@ impl MediaFrame {
         }
     }
 
-    pub fn set_decode_timestamp_ms(&mut self, dts_ms: u64) {
-        let ts = dts_ms.checked_mul(1_000_000).unwrap();
+    /// Try to set the decode timestamp from milliseconds, returning `None` on `u64` overflow.
+    pub fn try_set_decode_timestamp_ms(&mut self, dts_ms: u64) -> Option<()> {
+        let ts = dts_ms.checked_mul(1_000_000)?;
         self.set_decode_timestamp_ns(ts);
+        Some(())
+    }
+
+    pub fn set_decode_timestamp_ms(&mut self, dts_ms: u64) {
+        self.set_decode_timestamp_ns(dts_ms.saturating_mul(1_000_000));
     }
 
     #[inline]
@@ -474,6 +486,64 @@ pub struct StreamMetadata {
     pub dtmf: Option<DtmfEventInfo>,
 }
 
+fn aac_config_heap_bytes(
+    cfg: &codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
+) -> usize {
+    use codec_aac::mpeg4_configuration::audio_specific_config::SpecificConfig;
+    let specific = match &cfg.specific_config {
+        SpecificConfig::Ga(ga) => ga.program_config_element.as_ref().map_or(0, |pce| {
+            size_of_val(pce.front_channel_elements.as_slice())
+                + size_of_val(pce.side_channel_elements.as_slice())
+                + size_of_val(pce.back_channel_elements.as_slice())
+                + size_of_val(pce.lfe_element_tag_select.as_slice())
+                + size_of_val(pce.assoc_data_element_tag_select.as_slice())
+                + size_of_val(pce.valid_cc_elements.as_slice())
+                + pce.comment_field_data.len()
+        }),
+        SpecificConfig::ELD(eld) => {
+            size_of_val(eld.eld_ext_data.as_slice())
+                + eld
+                    .eld_ext_data
+                    .iter()
+                    .map(|ext| ext.other_byte.len())
+                    .sum::<usize>()
+                + eld.ld_sbr.as_ref().map_or(0, |sbr| {
+                    size_of_val(sbr.ld_sbr_header.sbr_headers.as_slice())
+                })
+        }
+        SpecificConfig::ALS { config, .. } => {
+            config
+                .chan_pos
+                .as_ref()
+                .map_or(0, |v| size_of_val(v.as_slice()))
+                + config.orig_header.len()
+                + config.orig_trailer.len()
+                + config
+                    .ra_unit_size
+                    .as_ref()
+                    .map_or(0, |v| size_of_val(v.as_slice()))
+                + config.aux_data.as_ref().map_or(0, |a| a.aux_data.len())
+        }
+        _ => 0,
+    };
+    let ep = cfg
+        .ep_config
+        .as_ref()
+        .and_then(|e| e.error_protection_specific_config.as_ref())
+        .map_or(0, |epc| {
+            size_of_val(epc.predefined_sets.as_slice())
+                + epc
+                    .predefined_sets
+                    .iter()
+                    .map(|set| {
+                        size_of_val(set.class.as_slice())
+                            + set.class_output_order.as_ref().map_or(0, Vec::len)
+                    })
+                    .sum::<usize>()
+        });
+    specific.saturating_add(ep)
+}
+
 #[cfg(test)]
 mod retained_tests {
     use super::*;
@@ -502,5 +572,26 @@ mod retained_tests {
             config(1024).retained_bytes() - config(0).retained_bytes(),
             1024
         );
+    }
+
+    #[test]
+    fn timestamp_ms_setters_saturate_and_try_setters_report_overflow() {
+        let mut frame = MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::KeyFrame,
+                codec_common::audio::SampleRate::Hz48000,
+                codec_common::audio::SampleFormat::S16,
+                codec_common::audio::ChannelLayout::Stereo,
+                0,
+            ),
+            payload: Bytes::new(),
+        };
+        assert_eq!(frame.try_set_presentation_timestamp_ms(u64::MAX), None);
+        assert_eq!(frame.try_set_decode_timestamp_ms(u64::MAX), None);
+        frame.set_presentation_timestamp_ms(u64::MAX);
+        assert_eq!(frame.get_presentation_timestamp_ns(), u64::MAX);
+        frame.set_decode_timestamp_ms(u64::MAX);
+        assert_eq!(frame.get_decode_timestamp_ns(), u64::MAX);
     }
 }

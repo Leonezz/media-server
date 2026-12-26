@@ -14,8 +14,8 @@ use wire_codec::WireDecode;
 
 use crate::{
     demux::{
-        DemuxTracks, Mp4DemuxConfig, Mp4FileInfo, PendingFragment, discard_box_payload,
-        read_box_payload,
+        DemuxTracks, MAX_IN_MEMORY_BOX_BYTES, Mp4DemuxConfig, Mp4FileInfo, PendingFragment,
+        discard_box_payload, read_bounded_to_end, read_box_payload,
     },
     errors::{Mp4AdapterError, Mp4AdapterResult},
 };
@@ -169,10 +169,13 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                 let mdat_bytes: Bytes = match header.payload_size {
                     Some(sz) => read_box_payload(&mut self.reader, FourCC::MDAT, sz)?,
                     None => {
-                        let mut rest = Vec::new();
-                        self.reader.read_to_end(&mut rest)?;
+                        let bytes = read_bounded_to_end(
+                            &mut self.reader,
+                            FourCC::MDAT,
+                            MAX_IN_MEMORY_BOX_BYTES,
+                        )?;
                         self.eof_reached = true;
-                        Bytes::from(rest)
+                        bytes
                     }
                 };
                 let mut frames = Vec::new();
@@ -199,5 +202,28 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_box_payload_rejects_short_eof_without_giant_preallocation() {
+        let mut reader = Cursor::new(Vec::<u8>::new());
+        let err = read_box_payload(&mut reader, FourCC::MOOF, 500 * 1024 * 1024).unwrap_err();
+        assert!(matches!(err, Mp4AdapterError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+    }
+
+    #[test]
+    fn read_bounded_to_end_rejects_oversized_open_ended_mdat() {
+        let mut reader = Cursor::new(vec![0u8; 64]);
+        let err = read_bounded_to_end(&mut reader, FourCC::MDAT, 32).unwrap_err();
+        assert!(matches!(err, Mp4AdapterError::InvalidFragment(_)));
+        let mut ok_reader = Cursor::new(vec![7u8; 32]);
+        let ok = read_bounded_to_end(&mut ok_reader, FourCC::MDAT, 32).unwrap();
+        assert_eq!(ok.len(), 32);
     }
 }

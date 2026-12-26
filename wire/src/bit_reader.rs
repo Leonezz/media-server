@@ -23,7 +23,13 @@ pub trait BitRead {
     fn has_bits(&self, count: usize) -> bool;
 
     fn read_bytes_vec(&mut self, len: usize) -> WireCodecResult<Vec<u8>> {
-        let mut out = Vec::with_capacity(len);
+        let needed_bits = len
+            .checked_mul(8)
+            .ok_or_else(|| WireCodecError::eof_bits(usize::MAX, 0))?;
+        if !self.has_bits(needed_bits) {
+            return Err(WireCodecError::eof_bits(needed_bits, 0));
+        }
+        let mut out = Vec::with_capacity(len.min(64 * 1024));
         for _ in 0..len {
             out.push(self.read_u8(8)?);
         }
@@ -526,5 +532,22 @@ impl<'a> BitRead for RbspBitReader<'a> {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_read_bytes_vec_rejects_oversized_length_before_allocating() {
+        let data = [0x12u8, 0x34u8];
+        let mut lsb = LsbBitReader::new(&data);
+        assert!(lsb.read_bytes_vec(usize::MAX / 4).is_err());
+        assert!(lsb.read_bytes_vec(64).is_err());
+
+        let mut rbsp = RbspBitReader::new(&data);
+        assert!(rbsp.read_bytes_vec(usize::MAX / 4).is_err());
+        assert!(rbsp.read_bytes_vec(64).is_err());
     }
 }
