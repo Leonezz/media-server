@@ -23,7 +23,7 @@ use moq_formats::{
         params::{AuthToken, GroupOrder, SetupOption},
     },
 };
-use quinn_proto::StreamId;
+use moq_quinn_proto::StreamId;
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{WireDecode, WireFrame};
 
@@ -544,7 +544,7 @@ impl MoqtSessionEngine {
                 stream_id,
                 bytes,
                 fin: true,
-            } => stream_id.dir() == quinn_proto::Dir::Bi && !bytes.is_empty(),
+            } => stream_id.dir() == moq_quinn_proto::Dir::Bi && !bytes.is_empty(),
             _ => false,
         }) || self
             .outbound_subgroups
@@ -611,8 +611,8 @@ impl MoqtSessionEngine {
         // stream. Never register it as a new peer request.
         let local = matches!(
             (self.role, stream_id.initiator()),
-            (MoqEndpointRole::Client, quinn_proto::Side::Client)
-                | (MoqEndpointRole::Server, quinn_proto::Side::Server)
+            (MoqEndpointRole::Client, moq_quinn_proto::Side::Client)
+                | (MoqEndpointRole::Server, moq_quinn_proto::Side::Server)
         );
         if !self.control.established() {
             self.defer_stream(stream_id, data, fin);

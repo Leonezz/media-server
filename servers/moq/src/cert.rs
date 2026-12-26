@@ -9,7 +9,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use moq_formats::primitives::{ALPN_H3, ALPN_MOQT};
-use quinn_proto::{TransportConfig, VarInt};
+use moq_quinn_proto::{TransportConfig, VarInt};
 use rustls::{
     ServerConfig as RustlsServerConfig,
     crypto::CryptoProvider,
@@ -259,7 +259,7 @@ fn build_ephemeral_bundle(provider: &CryptoProvider) -> MoqServerResult<ActiveCe
 #[allow(deprecated)]
 pub async fn build_quic_server_config(
     cfg: &MoqServerConfig,
-) -> MoqServerResult<(quinn_proto::ServerConfig, Arc<DynamicMoqCertResolver>)> {
+) -> MoqServerResult<(moq_quinn_proto::ServerConfig, Arc<DynamicMoqCertResolver>)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let resolver = match &cfg.certificate {
         CertificateSource::Pem(paths) => {
@@ -282,12 +282,13 @@ pub async fn build_quic_server_config(
     tls_cfg.max_early_data_size = u32::MAX;
     tls_cfg.alpn_protocols = vec![ALPN_H3.to_vec(), ALPN_MOQT.to_vec()];
 
-    let quic_crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls_cfg))
-        .ctx(MoqServerError::QuicConfig, |_| {
-            frame!("moq.quic.configure").with_reason(reason!("moq.quic_config"))
-        })?;
+    let quic_crypto =
+        moq_quinn_proto::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls_cfg))
+            .ctx(MoqServerError::QuicConfig, |_| {
+                frame!("moq.quic.configure").with_reason(reason!("moq.quic_config"))
+            })?;
 
-    let mut server_cfg = quinn_proto::ServerConfig::with_crypto(Arc::new(quic_crypto));
+    let mut server_cfg = moq_quinn_proto::ServerConfig::with_crypto(Arc::new(quic_crypto));
     let mut transport = TransportConfig::default();
     transport.max_concurrent_bidi_streams(VarInt::from_u32(256));
     transport.max_concurrent_uni_streams(VarInt::from_u32(1024));

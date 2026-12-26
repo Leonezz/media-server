@@ -4,7 +4,7 @@ use moq_formats::transport::{
     messages::{ControlStreamMessage, SetupMessage},
     params::SetupOption,
 };
-use quinn_proto::{Connection, Dir, ReadError, StreamId, VarInt};
+use moq_quinn_proto::{Connection, Dir, ReadError, StreamId, VarInt};
 use wire_codec::WireEncode;
 
 use super::*;
@@ -52,7 +52,7 @@ impl QuicLink {
         )
         .unwrap();
         if block_uni {
-            let mut quic = quinn_proto::TransportConfig::default();
+            let mut quic = moq_quinn_proto::TransportConfig::default();
             // Reserve the single control stream while blocking media streams.
             quic.max_concurrent_uni_streams(VarInt::from_u32(1));
             quic_server_cfg.transport_config(Arc::new(quic));
@@ -61,7 +61,6 @@ impl QuicLink {
             Arc::new(EndpointConfig::default()),
             Some(Arc::new(quic_server_cfg)),
             true,
-            None,
         );
         let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51020);
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443);

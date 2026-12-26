@@ -6,7 +6,7 @@ mod discovery;
 mod fetch;
 mod requests;
 
-use quinn_proto::{Dir, Side};
+use moq_quinn_proto::{Dir, Side};
 
 use moq_adapter::egress::{FetchWindow, PackagedMoqObject};
 use moq_formats::primitives::PublisherPriority;

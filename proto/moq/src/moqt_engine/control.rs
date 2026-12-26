@@ -4,7 +4,7 @@ use moq_formats::transport::{
     data_streams::STREAM_TYPE_PADDING,
     messages::{ControlStreamMessage, MSG_SETUP, SetupMessage},
 };
-use quinn_proto::{Dir, StreamId};
+use moq_quinn_proto::{Dir, StreamId};
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{ByteReader, WireDecode, WireEncode, WireFrame};
 

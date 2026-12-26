@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use quinn_proto::{Dir, StreamId};
+use moq_quinn_proto::{Dir, StreamId};
 use tokio_util::bytes::{Bytes, BytesMut};
 
 use moq_formats::{

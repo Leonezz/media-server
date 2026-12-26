@@ -1,6 +1,6 @@
 use std::{collections::HashMap, time::Duration};
 
-use quinn_proto::StreamId;
+use moq_quinn_proto::StreamId;
 use tokio_util::bytes::{Bytes, BytesMut};
 
 use moq_formats::{

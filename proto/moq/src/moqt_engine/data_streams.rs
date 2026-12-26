@@ -1,4 +1,4 @@
-use quinn_proto::StreamId;
+use moq_quinn_proto::StreamId;
 use tokio_util::bytes::{Bytes, BytesMut};
 
 use crate::errors::{MoqProtoError, MoqProtoResult};
@@ -87,7 +87,7 @@ impl MoqtSessionEngine {
                 SessionErrorCode::ClosedControlStream,
                 "MOQT control stream reset",
             );
-        } else if id.dir() == quinn_proto::Dir::Bi {
+        } else if id.dir() == moq_quinn_proto::Dir::Bi {
             self.cancel_peer_stream(id);
             self.reset_local_stream(id);
         } else {
@@ -195,7 +195,7 @@ impl MoqtSessionEngine {
             );
             return;
         }
-        if id.dir() == quinn_proto::Dir::Bi {
+        if id.dir() == moq_quinn_proto::Dir::Bi {
             self.cancel_peer_stream(id);
             self.reset_local_stream(id);
             return;
@@ -774,7 +774,7 @@ impl MoqtSessionEngine {
     }
 
     /// Called by the QUIC transport driver once all queued bytes + `FIN` for `stream_id` have been
-    /// flushed into `quinn_proto::SendStream`.
+    /// flushed into `moq_quinn_proto::SendStream`.
     pub fn notify_uni_stream_flushed(&mut self, stream_id: StreamId) {
         if let Some(&key) = self.uni_stream_to_subgroup.get(&stream_id)
             && self
@@ -968,7 +968,7 @@ mod tests {
         messages::{RequestStreamMessage, SubscribeOkMessage},
         params::{LocationFilter, MessageParameter},
     };
-    use quinn_proto::{Dir, Side};
+    use moq_quinn_proto::{Dir, Side};
 
     fn data(index: u64) -> StreamId {
         StreamId::new(Side::Server, Dir::Uni, index + 1)

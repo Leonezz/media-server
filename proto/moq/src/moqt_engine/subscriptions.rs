@@ -18,7 +18,7 @@ use moq_formats::{
         params::{LocationFilter, MessageParameter, TrackPropertySummary},
     },
 };
-use quinn_proto::StreamId;
+use moq_quinn_proto::StreamId;
 
 use super::{MAX_PENDING_STREAMS, MoqtSessionEngine};
 use crate::errors::{MoqProtoError, MoqProtoResult};

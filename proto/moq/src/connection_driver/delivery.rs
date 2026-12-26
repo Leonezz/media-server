@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use moq_formats::{primitives::RequestId, transport::error_codes::StreamResetErrorCode};
-use quinn_proto::{Dir, StreamId};
+use moq_quinn_proto::{Dir, StreamId};
 
 use super::{OutboundUniContext, subgroups::SubgroupWrites};
 
@@ -108,7 +108,7 @@ mod tests {
     use crate::moqt_engine::OutboundSubgroupKey;
     use moq_adapter::egress::MoqStandardTrackKind;
     use moq_formats::primitives::{GroupId, SubgroupId, TrackAlias};
-    use quinn_proto::Side;
+    use moq_quinn_proto::Side;
 
     fn uni(index: u64) -> StreamId {
         StreamId::new(Side::Server, Dir::Uni, index)

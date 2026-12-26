@@ -29,7 +29,7 @@ use moq_proto::moqt_engine::{
     MoqtEngineConfig, MoqtSessionEngine, MoqtSessionEvent, MoqtTransportAction as Action,
     OutboundUniContext,
 };
-use quinn_proto::{Dir, Side, StreamId};
+use moq_quinn_proto::{Dir, Side, StreamId};
 use server_utils::auth::{
     AccessPolicy, Action as AuthAction, AdmissionService, Approval, AuthCredential, AuthError,
     AuthFuture, AuthProtocol, AuthRequest, Authenticator, Decision, Identity, PolicyInput,

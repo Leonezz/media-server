@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use quinn_proto::{ClientConfig as QuinnClientConfig, TransportConfig, VarInt};
+use moq_quinn_proto::{ClientConfig as QuinnClientConfig, TransportConfig, VarInt};
 use rustls::{
     ClientConfig as RustlsClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore,
     SignatureScheme,
@@ -170,7 +170,7 @@ fn normalize_hex_digest(input: &str) -> String {
         .collect()
 }
 
-/// Build a `quinn_proto::ClientConfig` tuned for low-latency live MOQT Subgroup & Datagram transport.
+/// Build a `moq_quinn_proto::ClientConfig` tuned for low-latency live MOQT Subgroup & Datagram transport.
 #[allow(deprecated)]
 pub fn build_quic_client_config(
     alpns: &[Vec<u8>],
@@ -222,10 +222,11 @@ pub fn build_quic_client_config(
 
     tls_cfg.alpn_protocols = alpns.to_vec();
 
-    let quic_crypto = quinn_proto::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls_cfg))
-        .ctx(MoqProtoError::QuicConfig, |_| {
-            frame!("moq.quic.configure").with_reason(reason!("moq.quic_config"))
-        })?;
+    let quic_crypto =
+        moq_quinn_proto::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls_cfg))
+            .ctx(MoqProtoError::QuicConfig, |_| {
+                frame!("moq.quic.configure").with_reason(reason!("moq.quic_config"))
+            })?;
 
     let mut client_cfg = QuinnClientConfig::new(Arc::new(quic_crypto));
     let mut transport = TransportConfig::default();

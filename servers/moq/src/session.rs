@@ -15,8 +15,8 @@ use std::{
 };
 
 use moq_formats::transport::error_codes::PublishDoneCode;
+use moq_quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent};
 use observability::ObservabilityHub;
-use quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent};
 use server_utils::{auth::AdmissionService, playback::Playback};
 use stream_center::{control::StreamControl, stream_center::StreamCenterHandle};
 use tokio::{sync::mpsc, time};

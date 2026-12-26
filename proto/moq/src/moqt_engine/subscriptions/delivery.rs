@@ -9,7 +9,7 @@ use moq_formats::{
         messages::{PublishDoneMessage, RequestStreamMessage},
     },
 };
-use quinn_proto::StreamId;
+use moq_quinn_proto::StreamId;
 
 use super::{MoqtSessionEngine, Phase, Role};
 use crate::moqt_engine::{

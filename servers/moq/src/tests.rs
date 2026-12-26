@@ -22,7 +22,9 @@ use moq_formats::{
     webtransport::H3UniStreamType,
 };
 use moq_proto::tls::{MoqCertVerification, build_quic_client_config};
-use quinn_proto::{DatagramEvent, Dir, Endpoint, EndpointConfig, Side, StreamId};
+use moq_quinn_proto::{
+    ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Side, StreamId,
+};
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::WireEncode;
 
@@ -458,9 +460,8 @@ async fn exercise_dual_underlay(delay_setup: bool) {
             Arc::new(EndpointConfig::default()),
             Some(Arc::new(server_quic_cfg.clone())),
             true,
-            None,
         );
-        let mut client_ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+        let mut client_ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
 
         let client_cfg = build_quic_client_config(
             &[alpn.to_vec()],
@@ -483,8 +484,7 @@ async fn exercise_dual_underlay(delay_setup: bool) {
             MoqtEngineConfig::default(),
         );
 
-        let mut server_driver: Option<(quinn_proto::ConnectionHandle, QuicMoqConnectionDriver)> =
-            None;
+        let mut server_driver: Option<(ConnectionHandle, QuicMoqConnectionDriver)> = None;
         let mut scratch = Vec::with_capacity(65536);
         let mut resp_buf = Vec::with_capacity(4096);
         let mut server_setup_done = false;
@@ -724,9 +724,8 @@ async fn webtransport_h3_client_stalling_before_extended_connect_times_out_at_se
         Arc::new(EndpointConfig::default()),
         Some(Arc::new(server_quic_cfg)),
         true,
-        None,
     );
-    let mut client_ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+    let mut client_ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
     let client_cfg = build_quic_client_config(
         &[ALPN_H3.to_vec()],
         MoqCertVerification::PinnedSha256Hex(vec![cert_hash]),
@@ -742,92 +741,90 @@ async fn webtransport_h3_client_stalling_before_extended_connect_times_out_at_se
         .unwrap();
 
     let setup_timeout = Duration::from_secs(2);
-    let mut server_driver: Option<(quinn_proto::ConnectionHandle, QuicMoqConnectionDriver)> = None;
+    let mut server_driver: Option<(ConnectionHandle, QuicMoqConnectionDriver)> = None;
     let mut scratch = Vec::with_capacity(65536);
     let mut resp_buf = Vec::with_capacity(4096);
 
-    let exchange =
-        |now: Instant,
-         raw_client: &mut quinn_proto::Connection,
-         client_ep: &mut Endpoint,
-         server_ep: &mut Endpoint,
-         server_driver: &mut Option<(quinn_proto::ConnectionHandle, QuicMoqConnectionDriver)>,
-         scratch: &mut Vec<u8>,
-         resp_buf: &mut Vec<u8>| {
-            for _ in 0..16 {
-                let mut moved = false;
-                while let Some(ev) = raw_client.poll_endpoint_events() {
-                    if let Some(rev) = client_ep.handle_event(client_ch, ev) {
-                        raw_client.handle_event(rev);
+    let exchange = |now: Instant,
+                    raw_client: &mut moq_quinn_proto::Connection,
+                    client_ep: &mut Endpoint,
+                    server_ep: &mut Endpoint,
+                    server_driver: &mut Option<(ConnectionHandle, QuicMoqConnectionDriver)>,
+                    scratch: &mut Vec<u8>,
+                    resp_buf: &mut Vec<u8>| {
+        for _ in 0..16 {
+            let mut moved = false;
+            while let Some(ev) = raw_client.poll_endpoint_events() {
+                if let Some(rev) = client_ep.handle_event(client_ch, ev) {
+                    raw_client.handle_event(rev);
+                }
+            }
+            while let Some(tx) = {
+                scratch.clear();
+                raw_client.poll_transmit(now, 1, scratch)
+            } {
+                moved = true;
+                resp_buf.clear();
+                if let Some(ev) = server_ep.handle(
+                    now,
+                    client_addr,
+                    Some(server_addr.ip()),
+                    None,
+                    BytesMut::from(&scratch[..tx.size]),
+                    resp_buf,
+                ) {
+                    match ev {
+                        DatagramEvent::NewConnection(inc) => {
+                            let (sch, sconn) = server_ep.accept(inc, now, resp_buf, None).unwrap();
+                            *server_driver = Some((
+                                sch,
+                                QuicMoqConnectionDriver::new(
+                                    now,
+                                    sconn,
+                                    "/moq",
+                                    MoqtEngineConfig {
+                                        setup_timeout,
+                                        ..Default::default()
+                                    },
+                                ),
+                            ));
+                        }
+                        DatagramEvent::ConnectionEvent(_, cev) => {
+                            if let Some((_, drv)) = server_driver {
+                                drv.handle_connection_event(now, cev);
+                            }
+                        }
+                        DatagramEvent::Response(_) => {}
                     }
                 }
-                while let Some(tx) = {
-                    scratch.clear();
-                    raw_client.poll_transmit(now, 1, scratch)
-                } {
+            }
+            if let Some((sch, drv)) = server_driver {
+                let dpoll = drv.drive(now);
+                for ep_ev in dpoll.endpoint_events {
+                    if let Some(rev) = server_ep.handle_event(*sch, ep_ev) {
+                        drv.handle_connection_event(now, rev);
+                    }
+                }
+                while let Some(tx) = drv.poll_transmit(now, 1, scratch) {
                     moved = true;
                     resp_buf.clear();
-                    if let Some(ev) = server_ep.handle(
+                    if let Some(DatagramEvent::ConnectionEvent(_, cev)) = client_ep.handle(
                         now,
-                        client_addr,
-                        Some(server_addr.ip()),
+                        server_addr,
+                        Some(client_addr.ip()),
                         None,
                         BytesMut::from(&scratch[..tx.size]),
                         resp_buf,
                     ) {
-                        match ev {
-                            DatagramEvent::NewConnection(inc) => {
-                                let (sch, sconn) =
-                                    server_ep.accept(inc, now, resp_buf, None).unwrap();
-                                *server_driver = Some((
-                                    sch,
-                                    QuicMoqConnectionDriver::new(
-                                        now,
-                                        sconn,
-                                        "/moq",
-                                        MoqtEngineConfig {
-                                            setup_timeout,
-                                            ..Default::default()
-                                        },
-                                    ),
-                                ));
-                            }
-                            DatagramEvent::ConnectionEvent(_, cev) => {
-                                if let Some((_, drv)) = server_driver {
-                                    drv.handle_connection_event(now, cev);
-                                }
-                            }
-                            DatagramEvent::Response(_) => {}
-                        }
+                        raw_client.handle_event(cev);
                     }
-                }
-                if let Some((sch, drv)) = server_driver {
-                    let dpoll = drv.drive(now);
-                    for ep_ev in dpoll.endpoint_events {
-                        if let Some(rev) = server_ep.handle_event(*sch, ep_ev) {
-                            drv.handle_connection_event(now, rev);
-                        }
-                    }
-                    while let Some(tx) = drv.poll_transmit(now, 1, scratch) {
-                        moved = true;
-                        resp_buf.clear();
-                        if let Some(DatagramEvent::ConnectionEvent(_, cev)) = client_ep.handle(
-                            now,
-                            server_addr,
-                            Some(client_addr.ip()),
-                            None,
-                            BytesMut::from(&scratch[..tx.size]),
-                            resp_buf,
-                        ) {
-                            raw_client.handle_event(cev);
-                        }
-                    }
-                }
-                if !moved {
-                    break;
                 }
             }
-        };
+            if !moved {
+                break;
+            }
+        }
+    };
 
     exchange(
         t,
@@ -891,8 +888,8 @@ async fn webtransport_h3_client_stalling_before_extended_connect_times_out_at_se
 
     let mut peer_closed_code = None;
     while let Some(ev) = raw_client_conn.poll() {
-        if let quinn_proto::Event::ConnectionLost {
-            reason: quinn_proto::ConnectionError::ApplicationClosed(close),
+        if let moq_quinn_proto::Event::ConnectionLost {
+            reason: moq_quinn_proto::ConnectionError::ApplicationClosed(close),
         } = ev
         {
             peer_closed_code = Some(close.error_code.into_inner());

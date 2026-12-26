@@ -7,7 +7,7 @@ mod streams;
 
 use std::fmt;
 
-use quinn_proto::{Dir, Side, StreamId};
+use moq_quinn_proto::{Dir, Side, StreamId};
 use serde::{Deserialize, Serialize};
 use tokio_util::bytes::Bytes;
 

@@ -1,6 +1,6 @@
 //! Pure deterministic Sans-I/O Media over QUIC client engine (`MoqClientEngine<T>`).
 //!
-//! Couples `quinn_proto::Endpoint` + [`QuicMoqConnectionDriver`] + [`MoqIngestEngine`] +
+//! Couples `moq_quinn_proto::Endpoint` + [`QuicMoqConnectionDriver`] + [`MoqIngestEngine`] +
 //! [`moq_adapter::egress::MoqEgressEngine`] + monomorphized [`WireTap`] without touching sockets, async runtimes, or wall clocks.
 
 mod catalog;
@@ -43,7 +43,7 @@ use moq_proto::{
     moqt_engine::{DiscoveryEvent, MoqtEngineConfig, MoqtSessionEvent},
     underlay_engine::MoqUnderlayKind,
 };
-use quinn_proto::{
+use moq_quinn_proto::{
     ClientConfig as QuinnClientConfig, ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig,
     Transmit,
 };
@@ -288,7 +288,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         if params.transport_path.contains(['?', '#']) {
             return Err(MoqClientError::InvalidUrl("invalid transport route"));
         }
-        let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+        let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
         let (ch, conn) = ep
             .connect(
                 now,

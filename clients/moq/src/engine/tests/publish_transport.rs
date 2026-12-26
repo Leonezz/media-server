@@ -3,7 +3,7 @@ use moq_formats::transport::{
     error_codes::StreamResetErrorCode,
     messages::{RequestOkMessage, RequestStreamMessage, RequestUpdateMessage, SubscribeRequest},
 };
-use quinn_proto::{Dir, VarInt};
+use moq_quinn_proto::{Dir, VarInt};
 use wire_codec::{WireDecode, WireDecodeWith, WireEncode};
 
 use super::{transport::QuicLink, *};
@@ -139,7 +139,7 @@ fn keyframe(timestamp_ms: u64, size: usize) -> MediaFrame {
 #[tokio::test]
 async fn local_datagram_rejection_stops_publication_and_preserves_the_quic_cause() {
     use moq_formats::transport::{data_streams::ObjectDatagram, error_codes::SessionErrorCode};
-    use quinn_proto::SendDatagramError;
+    use moq_quinn_proto::SendDatagramError;
     use yams_diagnostics::{DiagnosticReport, find_source};
 
     let mut link = QuicLink::before_setup_mode(MoqSessionMode::Push {

@@ -599,8 +599,8 @@ async fn queued_oversized_audio_datagram_fails_push_on_both_transports() {
             .expect("publication did not terminate")
             .unwrap_err();
         assert_eq!(
-            yams_diagnostics::find_source::<quinn_proto::SendDatagramError>(&error),
-            Some(&quinn_proto::SendDatagramError::TooLarge)
+            yams_diagnostics::find_source::<moq_quinn_proto::SendDatagramError>(&error),
+            Some(&moq_quinn_proto::SendDatagramError::TooLarge)
         );
         let report = yams_diagnostics::DiagnosticReport::capture(&error);
         assert_eq!(report.code(), "quic.datagram_too_large");

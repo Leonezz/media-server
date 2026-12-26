@@ -21,7 +21,7 @@ use moq_formats::{
         params::MessageParameter,
     },
 };
-use quinn_proto::StreamId;
+use moq_quinn_proto::StreamId;
 
 use super::{MAX_PENDING_STREAMS, MoqtSessionEngine, MoqtSessionEvent, TokenScope};
 use crate::errors::{MoqProtoError, MoqProtoResult};

@@ -1,7 +1,7 @@
 //! A single CONNECT stream owns the WebTransport session. HTTP/3 streams
 //! can be reordered, so a complete request may still be waiting on SETTINGS.
 
-use quinn_proto::{Side, StreamId};
+use moq_quinn_proto::{Side, StreamId};
 use tokio_util::bytes::BytesMut;
 
 use moq_formats::webtransport::{

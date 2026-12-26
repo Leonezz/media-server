@@ -7,7 +7,7 @@ use moq_formats::transport::{
     messages::{RequestErrorMessage, RequestOkMessage, RequestStreamMessage, SubscribeOkMessage},
     params::SetupOption,
 };
-use quinn_proto::{Dir, StreamId, VarInt};
+use moq_quinn_proto::{Dir, StreamId, VarInt};
 use wire_codec::{ByteWriter, WireDecode, WireEncode, WireEncodeWith};
 
 use super::{transport::QuicLink, *};

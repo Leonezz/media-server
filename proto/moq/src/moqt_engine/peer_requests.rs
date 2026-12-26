@@ -19,7 +19,7 @@ use moq_formats::{
         params::{MessageParameter, TrackPropertySummary},
     },
 };
-use quinn_proto::StreamId;
+use moq_quinn_proto::StreamId;
 use tokio_util::bytes::BytesMut;
 use wire_codec::WireEncode;
 

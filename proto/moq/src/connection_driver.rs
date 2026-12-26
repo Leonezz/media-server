@@ -8,7 +8,7 @@ use moq_formats::{
     transport::{error_codes::SessionErrorCode, params::AuthToken},
     webtransport::error_code::WT_REQUIREMENTS_NOT_MET,
 };
-use quinn_proto::{
+use moq_quinn_proto::{
     Connection, ConnectionError, Dir, EndpointEvent, Event, ReadError, SendDatagramError,
     StreamEvent, StreamId, Transmit, VarInt,
 };
@@ -19,9 +19,11 @@ use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame};
 use crate::errors::{MoqProtoError, MoqProtoResult};
 
 mod delivery;
+mod reliable;
 mod subgroups;
 mod writes;
 use delivery::DeliveryWrites;
+use reliable::{DeferredReset, ReliableResets};
 pub use subgroups::{StoppedSubgroup, StreamProgress};
 
 use crate::{
@@ -40,6 +42,7 @@ struct OutboundStreamBuffer {
     // A partially accepted write already owns its release counter.
     partial: Option<Bytes>,
     fin_pending: bool,
+    reset: Option<DeferredReset>,
 }
 
 impl OutboundStreamBuffer {
@@ -218,7 +221,7 @@ impl ReadQueue {
     }
 }
 
-/// Unified Sans-I/O driver coupling `quinn_proto::Connection` + [`UnderlayFramingEngine`] + [`MoqtSessionEngine`]
+/// Unified Sans-I/O driver coupling `moq_quinn_proto::Connection` + [`UnderlayFramingEngine`] + [`MoqtSessionEngine`]
 /// symmetrically for both server and client endpoints, with full QUIC flow-control backpressure buffering
 /// (`Blocked` -> `Writable`) and stream-limit queuing.
 pub struct QuicMoqConnectionDriver {
@@ -238,6 +241,7 @@ pub struct QuicMoqConnectionDriver {
     reads: ReadQueue,
     send_buffers: HashMap<StreamId, OutboundStreamBuffer>,
     delivery: DeliveryWrites,
+    reliable: ReliableResets,
     pending_h3_ctrl_uni: Option<Bytes>,
     pending_client_wt_connect_bi: Option<Bytes>,
     pending_bi_opens: VecDeque<PendingBiOpen>,
@@ -273,6 +277,7 @@ impl QuicMoqConnectionDriver {
             reads: ReadQueue::default(),
             send_buffers: HashMap::new(),
             delivery: DeliveryWrites::default(),
+            reliable: ReliableResets::default(),
             pending_h3_ctrl_uni: None,
             pending_client_wt_connect_bi: None,
             pending_bi_opens: VecDeque::new(),
@@ -362,10 +367,12 @@ impl QuicMoqConnectionDriver {
     }
 
     /// Includes queued opens, reliable media (subgroups and FETCH/Fill)
-    /// and final request replies through FIN acknowledgement. An unrelated
+    /// and final request replies through FIN or reliable reset acknowledgement. An unrelated
     /// idle request or a live control stream is not an outstanding delivery.
     pub fn has_pending_delivery(&self) -> bool {
         self.delivery.pending()
+            || !self.reliable.awaiting_ack.is_empty()
+            || self.send_buffers.values().any(|buf| buf.reset.is_some())
             || self
                 .pending_uni_opens
                 .iter()
@@ -382,14 +389,18 @@ impl QuicMoqConnectionDriver {
             .is_some_and(MoqtSessionEngine::is_video_group_window_full)
     }
 
+    fn pending_send_streams(&self) -> usize {
+        self.send_buffers.len()
+            + self.delivery.unacknowledged_fins()
+            + self.reliable.awaiting_ack.len()
+            + self.pending_bi_opens.len()
+            + self.pending_uni_opens.len()
+    }
+
     /// Soft backpressure watermark below [`Self::within_send_budget`] so application producers
     /// pause reading input frames instead of overflowing the hard QUIC send queue limit.
     pub fn can_accept_application_send(&self) -> bool {
-        let streams = self.send_buffers.len()
-            + self.delivery.unacknowledged_fins()
-            + self.pending_bi_opens.len()
-            + self.pending_uni_opens.len();
-        if streams >= MAX_PENDING_STREAMS / 2 {
+        if self.pending_send_streams() >= MAX_PENDING_STREAMS / 2 {
             return false;
         }
         let max_bytes = crate::moqt_engine::MAX_QUEUED_STREAM_BYTES / 4;
@@ -470,7 +481,7 @@ impl QuicMoqConnectionDriver {
         self.close_reason.is_none()
     }
 
-    pub fn handle_connection_event(&mut self, now: Instant, ev: quinn_proto::ConnectionEvent) {
+    pub fn handle_connection_event(&mut self, now: Instant, ev: moq_quinn_proto::ConnectionEvent) {
         if self.begin_turn(now) {
             self.conn.handle_event(ev);
         }
@@ -487,7 +498,7 @@ impl QuicMoqConnectionDriver {
         self.pump_moqt_actions(now);
     }
 
-    /// Poll next outgoing UDP datagram transmit from `quinn_proto::Connection`.
+    /// Poll next outgoing UDP datagram transmit from `moq_quinn_proto::Connection`.
     pub fn poll_transmit(
         &mut self,
         now: Instant,
@@ -518,7 +529,7 @@ impl QuicMoqConnectionDriver {
         }
         let mut out = DriverPoll::default();
 
-        // 1. Drain `quinn_proto::Connection` events
+        // 1. Drain `moq_quinn_proto::Connection` events
         self.reads.resume_at = None;
         for i in 0..EVENTS_PER_TURN {
             if self.close_reason.is_some() {
@@ -529,7 +540,7 @@ impl QuicMoqConnectionDriver {
                 self.reads.resume_at = Some(now);
             }
             match ev {
-                Event::HandshakeDataReady => {}
+                Event::HandshakeDataReady | Event::HandshakeConfirmed | Event::PathUpdated => {}
                 Event::Connected => {
                     self.init_underlay_after_handshake(now);
                 }
@@ -552,6 +563,7 @@ impl QuicMoqConnectionDriver {
                         Dir::Uni => {}
                     },
                     StreamEvent::Finished { id } => {
+                        self.reliable.prefixes.remove(&id);
                         if let Some(request_id) = self.delivery.acknowledged(id)
                             && let Some(moqt) = &mut self.moqt
                         {
@@ -564,8 +576,12 @@ impl QuicMoqConnectionDriver {
                 },
                 Event::DatagramReceived => self.reads.datagrams = true,
                 Event::DatagramsUnblocked => {}
+                // Quinn may add further advisory connection events.
+                _ => {}
             }
         }
+
+        self.poll_resets(now);
 
         // 2. A stream can be readable before TLS reports Connected. Leave
         // early bytes in Quinn until ALPN and the peer transport parameters
@@ -592,7 +608,7 @@ impl QuicMoqConnectionDriver {
             }
         }
 
-        // 4. Collect EndpointEvents to feed back into `quinn_proto::Endpoint`
+        // 4. Collect EndpointEvents to feed back into `moq_quinn_proto::Endpoint`
         while let Some(ep_ev) = self.conn.poll_endpoint_events() {
             out.endpoint_events.push(ep_ev);
         }
@@ -631,7 +647,7 @@ impl QuicMoqConnectionDriver {
             return;
         }
         let alpn = self.conn.crypto_session().handshake_data().and_then(|hs| {
-            hs.downcast_ref::<quinn_proto::crypto::rustls::HandshakeData>()
+            hs.downcast_ref::<moq_quinn_proto::crypto::rustls::HandshakeData>()
                 .and_then(|d| d.protocol.clone())
         });
         let max_datagram_size = self.conn.datagrams().max_size();
@@ -675,6 +691,19 @@ impl QuicMoqConnectionDriver {
             return;
         }
 
+        // WebTransport over HTTP/3 §3.1 requires both QUIC extensions before
+        // SETTINGS. Raw MOQT §1.4 also supports peers without reliable reset.
+        if alpn_bytes == ALPN_H3 && !self.conn.peer_supports_reset_stream_at() {
+            self.failure = Some(MoqProtoError::Protocol(
+                "WebTransport requires QUIC RESET_STREAM_AT",
+            ));
+            self.close_webtransport(
+                now,
+                WT_REQUIREMENTS_NOT_MET,
+                "QUIC RESET_STREAM_AT not negotiated",
+            );
+            return;
+        }
         let ul_res = match self.role {
             MoqEndpointRole::Server => {
                 UnderlayFramingEngine::from_alpn(alpn_bytes, &self.wt_path_prefix)
@@ -773,7 +802,9 @@ impl QuicMoqConnectionDriver {
                                 match chunks.next(0) {
                                     Ok(None) => chunks_collected.push((Bytes::new(), true)),
                                     Ok(Some(_)) => self.reads.insert(sid),
-                                    Err(ReadError::Reset(code)) => reset = Some(code),
+                                    Err(ReadError::Reset {
+                                        error_code: code, ..
+                                    }) => reset = Some(code),
                                     Err(ReadError::Blocked) => {}
                                 }
                                 break;
@@ -784,7 +815,9 @@ impl QuicMoqConnectionDriver {
                             break;
                         }
                         Err(ReadError::Blocked) => break,
-                        Err(ReadError::Reset(code)) => {
+                        Err(ReadError::Reset {
+                            error_code: code, ..
+                        }) => {
                             reset = Some(code);
                             break;
                         }
@@ -875,8 +908,8 @@ impl QuicMoqConnectionDriver {
                     let code = VarInt::from_u64(code).unwrap_or(VarInt::MAX);
                     let _ = self.conn.recv_stream(stream_id).stop(code);
                     if stream_id.dir() == Dir::Bi {
-                        self.send_buffers.remove(&stream_id);
-                        let _ = self.conn.send_stream(stream_id).reset(code);
+                        // No WT prefix is sent on the response direction.
+                        self.submit_reset(now, stream_id, code);
                     }
                     self.release_underlay_stream(now, stream_id);
                 }
@@ -1003,6 +1036,9 @@ impl QuicMoqConnectionDriver {
                         bytes,
                         fin,
                     } => {
+                        if self.reset_in_progress(stream_id) {
+                            continue;
+                        }
                         self.delivery.track_write(stream_id, &bytes, fin);
                         self.enqueue_stream_write(now, stream_id, bytes, fin);
                     }
@@ -1133,10 +1169,6 @@ impl QuicMoqConnectionDriver {
     }
 
     fn within_send_budget(&self) -> bool {
-        let streams = self.send_buffers.len()
-            + self.delivery.unacknowledged_fins()
-            + self.pending_bi_opens.len()
-            + self.pending_uni_opens.len();
         let chunks = self
             .send_buffers
             .values()
@@ -1148,7 +1180,7 @@ impl QuicMoqConnectionDriver {
                     .iter()
                     .flat_map(MoqtSessionEngine::pending_subgroup_bytes),
             );
-        within_send_budget(streams, chunks)
+        within_send_budget(self.pending_send_streams(), chunks)
     }
 }
 
@@ -1165,10 +1197,10 @@ mod tests {
             wt_stream_error_to_h3,
         },
     };
-    use quinn_proto::Side;
+    use moq_quinn_proto::Side;
 
     fn pending_webtransport_driver(now: Instant) -> QuicMoqConnectionDriver {
-        use quinn_proto::{Endpoint, EndpointConfig};
+        use moq_quinn_proto::{Endpoint, EndpointConfig};
 
         use crate::tls::{MoqCertVerification, build_quic_client_config};
 
@@ -1179,7 +1211,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut endpoint = Endpoint::new(EndpointConfig::default().into(), None, true, None);
+        let mut endpoint = Endpoint::new(EndpointConfig::default().into(), None, true);
         let (_, conn) = endpoint
             .connect(now, config, "127.0.0.1:443".parse().unwrap(), "localhost")
             .unwrap();
@@ -1310,6 +1342,10 @@ mod tests {
     fn cancelled_fetch_retires_blocked_and_open_streams_including_submitted_fin() {
         let now = Instant::now();
         let mut driver = pending_webtransport_driver(now);
+        // This synthetic connection has no peer transport parameters.
+        driver.underlay = Some(
+            UnderlayFramingEngine::new_client_from_alpn(ALPN_MOQT, "localhost", "/moq").unwrap(),
+        );
         driver
             .pending_uni_opens
             .extend([pending_fetch(8), pending_fetch(12)]);

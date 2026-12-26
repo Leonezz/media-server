@@ -2,8 +2,8 @@
 use std::time::Duration;
 
 use moq_formats::transport::params::{GroupOrder, LocationFilter};
+use moq_quinn_proto::{ConnectionError, DatagramEvent, Endpoint, EndpointConfig, Event};
 use moq_server::{cert::build_quic_server_config, config::MoqServerConfig};
-use quinn_proto::{ConnectionError, DatagramEvent, Endpoint, EndpointConfig, Event};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -182,7 +182,6 @@ async fn assert_setup_timeout(
             Arc::new(EndpointConfig::default()),
             Some(Arc::new(server)),
             true,
-            None,
         );
         let mut rx = vec![0; DATAGRAM_CAPACITY];
         let mut tx = Vec::with_capacity(DATAGRAM_CAPACITY);
@@ -255,7 +254,7 @@ async fn assert_setup_timeout(
 async fn push_and_fetch_timeout_at_setup_deadline_when_server_sends_setup_but_withholds_admission()
 {
     use moq_formats::transport::messages::{ControlStreamMessage, SetupMessage};
-    use quinn_proto::Dir;
+    use moq_quinn_proto::Dir;
     use wire_codec::WireEncode;
 
     for (stage, is_fetch) in [
@@ -281,7 +280,6 @@ async fn push_and_fetch_timeout_at_setup_deadline_when_server_sends_setup_but_wi
                 Arc::new(EndpointConfig::default()),
                 Some(Arc::new(server)),
                 true,
-                None,
             );
             let mut rx = vec![0; DATAGRAM_CAPACITY];
             let mut tx = Vec::with_capacity(DATAGRAM_CAPACITY);

@@ -51,7 +51,6 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
             Arc::new(EndpointConfig::default()),
             Some(Arc::new(quic_server_cfg)),
             true,
-            None,
         );
         let mut srv_conn_slot: Option<(ConnectionHandle, QuicMoqConnectionDriver)> = None;
 
@@ -396,7 +395,6 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
         Arc::new(EndpointConfig::default()),
         Some(Arc::new(quic_server_cfg)),
         true,
-        None,
     );
     let mut srv_conn_slot: Option<(ConnectionHandle, QuicMoqConnectionDriver)> = None;
 
@@ -686,7 +684,7 @@ fn connect_keeps_the_quinn_error_without_exporting_the_authority_or_stream() {
     .unwrap();
     let report = yams_diagnostics::DiagnosticReport::capture(&error);
     assert_eq!(report.code(), "moq.connect");
-    assert!(yams_diagnostics::find_source::<quinn_proto::ConnectError>(&error).is_some());
+    assert!(yams_diagnostics::find_source::<moq_quinn_proto::ConnectError>(&error).is_some());
     assert!(!format!("{error:?} {error} {report}").contains("PRIVATE"));
 }
 
@@ -816,7 +814,12 @@ async fn oversized_request_token_keeps_the_encoding_error() {
         assert!(report.to_string().contains(&format!("method={kind}")));
         assert!(!format!("{error:?} {error} {report}").contains("PRIVATE_CREDENTIAL"));
         assert_eq!(link.client.driver.moqt().unwrap().requests_tx(), 0);
-        assert!(link.peer.streams().accept(quinn_proto::Dir::Bi).is_none());
+        assert!(
+            link.peer
+                .streams()
+                .accept(moq_quinn_proto::Dir::Bi)
+                .is_none()
+        );
         assert!(!link.client.is_push_drain_complete());
         assert!(!link.client.can_accept_clean_upstream_eof());
     }
@@ -847,7 +850,6 @@ async fn publisher_and_server<T: WireTap>(
         Arc::new(EndpointConfig::default()),
         Some(Arc::new(quic_server_cfg)),
         true,
-        None,
     );
     let cli_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51020);
     let srv_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443);

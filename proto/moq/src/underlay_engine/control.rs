@@ -1,7 +1,7 @@
 //! HTTP/3 critical streams and peer settings. Draft-17 uses a distinct
 //! SETTINGS_WT_ENABLED codepoint in both directions (§7.1).
 
-use quinn_proto::{Side, StreamId};
+use moq_quinn_proto::{Side, StreamId};
 use tokio_util::bytes::BytesMut;
 
 use moq_formats::webtransport::{
