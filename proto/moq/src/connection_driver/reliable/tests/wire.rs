@@ -8,60 +8,6 @@ use moq_formats::{
     transport::data_streams::{SubgroupHeader, SubgroupIdMode},
 };
 
-#[derive(Default)]
-struct Capture {
-    bytes: Vec<u8>,
-    reset: Option<(u64, u64)>,
-}
-
-impl Capture {
-    fn read(&mut self, receiver: &mut Peer, now: Instant, id: StreamId) {
-        let (ch, drv) = receiver.state.as_mut().unwrap();
-        let conn = &mut drv.conn;
-        if conn.poll_timeout().is_some_and(|due| due <= now) {
-            conn.handle_timeout(now);
-        }
-        while let Some(event) = conn.poll() {
-            match event {
-                Event::Stream(StreamEvent::Opened { dir }) => {
-                    while let Some(opened) = conn.streams().accept(dir) {
-                        assert_eq!(opened, id);
-                    }
-                }
-                Event::ConnectionLost { reason } => panic!("receive failed {reason:?}"),
-                _ => {}
-            }
-        }
-        while let Some(event) = conn.poll_endpoint_events() {
-            if let Some(reply) = receiver.ep.handle_event(*ch, event) {
-                conn.handle_event(reply);
-            }
-        }
-        if self.reset.is_some() {
-            return;
-        }
-        let mut recv = conn.recv_stream(id);
-        let Ok(mut chunks) = recv.read(true) else {
-            return;
-        };
-        loop {
-            match chunks.next(8192) {
-                Ok(Some(chunk)) => self.bytes.extend_from_slice(&chunk.bytes),
-                Ok(None) => panic!("unexpected FIN instead of reliable reset"),
-                Err(ReadError::Blocked) => break,
-                Err(ReadError::Reset {
-                    error_code,
-                    final_size,
-                }) => {
-                    self.reset = Some((error_code.into_inner(), final_size));
-                    break;
-                }
-            }
-        }
-        let _ = chunks.finalize();
-    }
-}
-
 fn expect_reset(
     mut now: Instant,
     mut sender: Peer,
@@ -94,7 +40,11 @@ fn expect_reset(
         for packet in sender.packets(now, &mut drop_reset) {
             receiver.receive(now, sender.addr, packet);
         }
-        capture.read(&mut receiver, now, id);
+        for opened in receiver.poll_raw(now).expect("QUIC receive failed") {
+            assert_eq!(opened, id);
+        }
+        capture.read(&mut receiver, id);
+        assert!(!capture.fin, "unexpected FIN instead of reliable reset");
         receiver.send(now, &mut sender);
         if capture.reset.is_some() && !sender.driver().has_pending_delivery() {
             break;
