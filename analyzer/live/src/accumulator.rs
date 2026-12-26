@@ -1924,7 +1924,7 @@ impl LiveSessionAccumulator {
                 "RX".to_owned(),
                 format!("MSF Catalog ({}B)", raw_json.len()),
                 Some(raw_json),
-                InspectTarget::RawBytes,
+                analyzer_inputs::targets::MSF_CATALOG,
                 SignalingEvidence::Metadata,
             ),
         };

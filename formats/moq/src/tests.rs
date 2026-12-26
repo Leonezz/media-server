@@ -1472,3 +1472,155 @@ fn http3_settings_and_goaway_retain_webtransport_context() {
         "RFC 9114 §7.2.6"
     );
 }
+
+#[test]
+fn msf_snapshot_fields_retain_order_escapes_and_original_byte_positions() {
+    use wire_codec::{BitHit, TextInspect};
+    let raw = r#" {
+        "tracks": [
+          {"name":"PRIVATE\u0020一","packaging":"loc","isLive":true,
+           "namespace":["PRIVATE","cam"],"initData":"PRIVATE_DATA",
+           "frame\u0072ate":29.97,"width":1920,"sframe":{"keyId":42,"cipherSuite":2}},
+          {"name":"二","packaging":"loc","isLive":false,"width":1920,"depends":["PRIVATE\u0020一"]}
+        ],
+        "vendor":{"token":"PRIVATE_KEY"},"version":1,"generatedAt":null
+    } "#;
+    let r = MsfCatalogDocument::inspect_text(raw);
+    let parsed = r.parsed.unwrap();
+    assert_eq!(
+        parsed,
+        MsfCatalogDocument::from_json_slice(raw.as_bytes()).unwrap()
+    );
+    let MsfCatalogDocument::Snapshot(snapshot) = &parsed else {
+        panic!()
+    };
+    assert_eq!(snapshot.tracks[0].name, "PRIVATE 一");
+    assert_eq!(
+        snapshot.tracks[1].depends,
+        [snapshot.tracks[0].name.clone()]
+    );
+    assert_eq!(snapshot.tracks[0].framerate, Some(29.97));
+    assert_eq!(*snapshot, serde_json::from_str::<MsfCatalog>(raw).unwrap());
+    assert!(!format!("{parsed:?}{:?}", r.tree).contains("PRIVATE"));
+    let mut last = 0;
+    for (path, expected) in [
+        ("tracks.item[0].name", r#""PRIVATE\u0020一""#),
+        ("tracks.item[0].namespace.item[1]", "\"cam\""),
+        ("tracks.item[0].initData", "\"PRIVATE_DATA\""),
+        ("tracks.item[0].framerate", "29.97"),
+        ("tracks.item[0].width", "1920"),
+        ("tracks.item[0].sframe.keyId", "42"),
+        ("tracks.item[1].width", "1920"),
+        ("version", "1"),
+    ] {
+        let n = r
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        let range = n.span.byte_range();
+        assert!(last <= range.start);
+        last = range.end;
+        assert_eq!(&raw[range], expected);
+        assert_eq!(
+            r.tree.node_at_bit(n.span.start),
+            BitHit::Node(n.id),
+            "{path}"
+        );
+    }
+    let encoded = parsed.to_json_vec().unwrap();
+    assert_eq!(
+        MsfCatalogDocument::from_json_slice(&encoded).unwrap(),
+        parsed
+    );
+}
+
+#[test]
+fn msf_late_discriminator_and_delta_array_members_share_the_same_grammar() {
+    use wire_codec::TextInspect;
+    let raw = r#"{"cloneTracks":[{"name":"child","parentName":"video","width":320}],"removeTracks":[{"name":"old"}],"addTracks":[{"name":"video","packaging":"loc","isLive":true}],"deltaUpdate":true}"#;
+    let report = MsfCatalogDocument::inspect_text(raw);
+    let parsed = report.parsed.unwrap();
+    let MsfCatalogDocument::Delta(delta) = &parsed else {
+        panic!()
+    };
+    assert_eq!(delta.clone_tracks[0].width, Some(320));
+    assert_eq!(
+        *delta,
+        serde_json::from_str::<MsfCatalogDelta>(raw).unwrap()
+    );
+    for (path, expected) in [
+        ("cloneTracks.item[0].parentName", "\"video\""),
+        ("removeTracks.item[0].name", "\"old\""),
+        ("addTracks.item[0].isLive", "true"),
+        ("deltaUpdate", "true"),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(&raw[node.span.byte_range()], expected);
+    }
+    assert_eq!(
+        MsfCatalogDocument::from_json_slice(raw.as_bytes()).unwrap(),
+        parsed
+    );
+    for end in 0..raw.len() {
+        assert!(
+            MsfCatalogDocument::from_json_slice(&raw.as_bytes()[..end]).is_err(),
+            "{end}"
+        );
+        assert!(
+            MsfCatalogDocument::inspect_text(&raw[..end])
+                .parsed
+                .is_err(),
+            "{end}"
+        );
+    }
+}
+
+#[test]
+fn msf_bad_members_preserve_prefix_and_fail_in_both_entry_points() {
+    use wire_codec::{NodeStatus, TextInspect};
+    for raw in [
+        r#"{"version":1,"ver\u0073ion":1,"tracks":[]}"#,
+        r#"{"version":1,"tracks":[{"name":"a","name":"b","packaging":"loc","isLive":true}]}"#,
+        r#"{"version":1,"tracks":[],"deltaUpdate":"true"}"#,
+        r#"{"version":1,"tracks":[]} {}"#,
+        r#"{"version":1,"tracks":["#,
+    ] {
+        let r = MsfCatalogDocument::inspect_text(raw);
+        assert!(r.parsed.is_err(), "{raw}");
+        assert!(MsfCatalogDocument::from_json_slice(raw.as_bytes()).is_err());
+        assert!(serde_json::from_str::<MsfCatalog>(raw).is_err());
+        assert!(r.tree.find_by_path("version").is_some(), "{raw}");
+    }
+    for (raw, path, expected) in [
+        (r#"{"version":2,"tracks":[]}"#, "version", "2"),
+        (
+            r#"{"version":1,"tracks":[{"name":"a","packaging":"loc","isLive":true,"width":"PRIVATE"}]}"#,
+            "tracks.item[0].width",
+            "\"PRIVATE\"",
+        ),
+        (
+            r#"{"addTracks":[{"name":"a","packaging":"loc","isLive":true,"sframe":{"cipherSuite":9,"keyId":2}}],"deltaUpdate":true}"#,
+            "addTracks.item[0].sframe.cipherSuite",
+            "9",
+        ),
+    ] {
+        let r = MsfCatalogDocument::inspect_text(raw);
+        let err = r.parsed.unwrap_err();
+        let ordinary = MsfCatalogDocument::from_json_slice(raw.as_bytes()).unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&ordinary),
+            std::mem::discriminant(&err)
+        );
+        let n = r
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(n.status, NodeStatus::Invalid);
+        assert_eq!(&raw[n.span.byte_range()], expected);
+        assert!(!format!("{err:?}{err}{:?}", r.tree).contains("PRIVATE"));
+    }
+    assert!(MsfCatalogDocument::from_json_slice(&[0xff]).is_err());
+}
