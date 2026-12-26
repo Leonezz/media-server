@@ -12,7 +12,7 @@ use observability::{
     Counter, Introspectable, LatencyStats, LatencyWindow, RateWindow, StallStats, StallTracker,
     StateCell,
 };
-use stream_center::events::{PublicationId, SubscriptionId};
+use stream_types::{PublicationId, SubscriptionId};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpFmp4SessionSnapshot {

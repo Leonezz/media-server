@@ -1099,10 +1099,7 @@ async fn whip_video_only_does_not_offer_the_unselected_aac_from_the_source_snaps
                 if let Ok(desc) = edge.center.describe(&stream("out")).await
                     && desc.video_config.is_some()
                 {
-                    assert_eq!(
-                        desc.snapshot.audio,
-                        stream_center::events::TrackState::Absent
-                    );
+                    assert_eq!(desc.snapshot.audio, stream_types::TrackState::Absent);
                     stop.cancel();
                     break;
                 }

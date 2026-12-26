@@ -28,7 +28,7 @@ server-utils = { workspace = true, features = ["tcp-server", "tls-server"] }
 utils = { workspace = true }
 observability = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
 metrics.workspace = true

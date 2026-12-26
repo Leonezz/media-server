@@ -37,7 +37,7 @@ base64 = { workspace = true }
 tracing = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
+uuid = { workspace = true, features = ["serde", "v7", "fast-rng", "macro-diagnostics"] }
 
 observability = { workspace = true }
 utils = { workspace = true }

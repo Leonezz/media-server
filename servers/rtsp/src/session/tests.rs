@@ -1147,7 +1147,7 @@ async fn describe_bounds_cold_lookahead_and_shares_one_fin_deadline() {
     impl SourceProvider for Stalled {
         fn retain(
             &self,
-            _: &stream_center::events::PublicationKey,
+            _: &stream_types::PublicationKey,
         ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
         {
             panic!("initial playback must acquire by authorized stream")
@@ -1274,11 +1274,11 @@ async fn describe_holds_one_source_through_play_and_cannot_renew_its_grant() {
             Box::pin(async { Ok(id) })
         }
     }
-    struct Source(stream_center::events::PublicationKey, Arc<Semaphore>);
+    struct Source(stream_types::PublicationKey, Arc<Semaphore>);
     impl SourceProvider for Source {
         fn retain(
             &self,
-            _: &stream_center::events::PublicationKey,
+            _: &stream_types::PublicationKey,
         ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
         {
             panic!("initial playback must acquire by authorized stream")

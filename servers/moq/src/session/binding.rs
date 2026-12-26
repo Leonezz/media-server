@@ -15,11 +15,10 @@ use server_utils::auth::{AdmissionService, AuthError, Grant};
 use server_utils::playback::Playback;
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
-    events::PublicationKey,
     gop::MediaFrame,
     stream_center::StreamCenterHandle,
 };
-use stream_types::StreamIdentifier;
+use stream_types::{PublicationKey, StreamIdentifier};
 use uuid::Uuid;
 use yams_diagnostics::{ContextError, ContextFrame, FailureCount, frame, log_failure, reason};
 

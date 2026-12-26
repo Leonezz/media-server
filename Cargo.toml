@@ -47,6 +47,7 @@ members = [
     "streamcenter",
     "stream-types",
     "media-core",
+    "media-events",
     "media-standards",
     "debug_tools",
     "yam_server",
@@ -105,7 +106,7 @@ serde = { version = "1.0.229", features = ["alloc", "derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["alloc", "preserve_order", "raw_value"] }
 config = "0.15.27"
 num = "0.4.3"
-uuid = { version = "1.29.3", features = ["v4", "v7", "fast-rng", "macro-diagnostics", "serde"] }
+uuid = "1.29.3"
 hmac = "0.12.1"
 md-5 = "0.10.6"
 sha1 = "0.10.7"
@@ -191,6 +192,7 @@ codec-g711 = { path = "codec/g711", default-features = false }
 codec-g722 = { path = "codec/g722", default-features = false }
 codec-mp3 = { path = "codec/mp3" }
 codec-common = { path = "codec/common" }
+codec-identity = { path = "codec/identity" }
 codec-h264 = { path = "codec/h264" }
 codec-h26x = { path = "codec/h26x" }
 codec-video-metadata = { path = "codec/video-metadata" }
@@ -276,6 +278,7 @@ media-standards = { path = "media-standards" }
 wire-macros = { path = "wire/macros" }
 
 media-core = { path = "media-core" }
+media-events = { path = "media-events" }
 stream-center = { path = "streamcenter" }
 stream-relay = { path = "relay" }
 stream-types = { path = "stream-types" }

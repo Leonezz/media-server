@@ -1385,7 +1385,7 @@ async fn only_authorized_playback_can_acquire_a_source_and_expiry_cancels_the_wa
     impl SourceProvider for Waiting {
         fn retain(
             &self,
-            _: &stream_center::events::PublicationKey,
+            _: &stream_types::PublicationKey,
         ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
         {
             panic!("initial playback must acquire by authorized stream")

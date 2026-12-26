@@ -3,11 +3,9 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use stream_center::{
-    errors::StreamCenterError,
-    events::{PublicationId, PublicationKey, PublicationTracks},
-    stream_center::StreamCenterHandle,
+    errors::StreamCenterError, events::PublicationTracks, stream_center::StreamCenterHandle,
 };
-use stream_types::{StreamIdentifier, TrackSelection};
+use stream_types::{PublicationId, PublicationKey, StreamIdentifier, TrackSelection};
 use tokio::{
     sync::{Mutex, Semaphore, SemaphorePermit, watch},
     time::{Instant, error::Elapsed, sleep_until, timeout},

@@ -6,11 +6,10 @@ use std::{
 
 use media_core::delivery::DeliveryError;
 use observability::{NodeGuard, ObservabilityHub, VideoProgress};
-use stream_types::{EndpointInfo, StreamIdentifier};
+use stream_types::{EndpointInfo, StreamIdentifier, SubscriptionId};
 use yams_diagnostics::FailureCount;
 
 use crate::{
-    events::SubscriptionId,
     gop::{GopQueue, MediaFrame},
     metadata::StreamMetadata,
     mix_queue::MixQueue,
@@ -82,7 +81,7 @@ impl StreamCenterObs {
         (center_obs, source_obs)
     }
 
-    pub(crate) fn on_published(&self, id: crate::events::PublicationId) {
+    pub(crate) fn on_published(&self, id: stream_types::PublicationId) {
         let Some(guard) = self.guard.as_ref().filter(|g| g.events().enabled()) else {
             return;
         };

@@ -131,6 +131,9 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p observability --no-default-features --features host-logging
           cargo test --target-dir "$MIN_TARGET" -p observability --no-default-features --features otlp-config
           check_deps stream-types 'media-core|stream-center|server-utils|codec-[a-z0-9-]+|http|hyper|tower|tokio'
+          check_deps codec-identity 'codec-common|wire-codec|media-core|tokio|tokio-util' --no-default-features
+          check_deps media-events 'getrandom|rand|tokio|tokio-util|tracing|observability|media-core|codec-common|wire-codec|stream-center|stream-relay|server-utils|[a-z0-9-]+-client|[a-z0-9-]+-formats' --no-default-features
+          cargo test --target-dir "$MIN_TARGET" -p stream-types -p codec-identity -p media-events --no-default-features
           check_deps server-utils 'stream-center|stream-relay' --no-default-features
           check_deps server-utils 'stream-relay|[a-z0-9-]+-client' --no-default-features --features playback
           cargo check -p server-utils --no-default-features --features playback

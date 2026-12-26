@@ -7,10 +7,9 @@ use codec_common::{
     video::VideoConfig,
 };
 use observability::StallStats;
-use stream_types::EndpointInfo;
+use stream_types::{EndpointInfo, SubscriptionId};
 
 use crate::{
-    events::SubscriptionId,
     metadata::StreamMetadata,
     stream_source::{PlayProtocol, PublishProtocol, SubscribeHandler},
 };

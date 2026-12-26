@@ -1,7 +1,10 @@
-use std::{collections::HashMap, fmt, time::SystemTime};
+use std::{collections::HashMap, time::SystemTime};
+use stream_types::{
+    EndpointInfo, PublicAttributes, PublicationId, PublicationKey, StreamIdentifier, TrackRevision,
+    TrackState,
+};
 #[cfg(any(test, feature = "test-support"))]
-use stream_types::PlaybackOptions;
-use stream_types::{EndpointInfo, PublicAttributes, StreamIdentifier};
+use stream_types::{PlaybackOptions, SubscriptionId};
 
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig},
@@ -81,39 +84,6 @@ pub use ownership::{
     SubscriptionEvent, TryRecvError,
 };
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
-pub struct PublicationId(Uuid);
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-pub struct SubscriptionId(Uuid);
-
-impl SubscriptionId {
-    pub(crate) fn new() -> Self {
-        Self(Uuid::now_v7())
-    }
-}
-
-impl fmt::Display for SubscriptionId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl fmt::Display for PublicationId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PublicationKey {
-    pub stream_id: StreamIdentifier,
-    pub id: PublicationId,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TrackRevision(pub u64);
-
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct SubscriberInfo {
@@ -164,42 +134,6 @@ impl StreamDescription {
             stream_id: self.stream_id.clone(),
             id: self.snapshot.publication_id,
         }
-    }
-}
-
-/// Unknown is distinct from an explicitly absent track (e.g. a video-only offer).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum TrackState<C> {
-    #[default]
-    Unknown,
-    Absent,
-    Present {
-        codec: C,
-        revision: TrackRevision,
-    },
-}
-
-impl<C: Copy> TrackState<C> {
-    pub fn codec(&self) -> Option<C> {
-        match self {
-            Self::Present { codec, .. } => Some(*codec),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn revision(&self) -> Option<TrackRevision> {
-        match self {
-            Self::Present { revision, .. } => Some(*revision),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn observe(&mut self, codec: C, changed: bool) {
-        let revision = self.revision().map_or(0, |revision| revision.0);
-        *self = Self::Present {
-            codec,
-            revision: TrackRevision(revision + u64::from(changed)),
-        };
     }
 }
 
@@ -265,7 +199,7 @@ impl TrackSnapshot {
         }
         let video = initial(ids.announced_video_codec, ids.complete);
         Self {
-            publication_id: PublicationId(Uuid::now_v7()),
+            publication_id: PublicationId::from(Uuid::now_v7()),
             audio: initial(ids.announced_audio_codec, ids.complete),
             video,
             layers: ids

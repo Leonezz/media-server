@@ -96,7 +96,7 @@ async fn full_packager_rejects_cold_and_already_published_misses_before_source_a
 
         fn retain(
             &self,
-            key: &stream_center::events::PublicationKey,
+            key: &stream_types::PublicationKey,
         ) -> StreamCenterResult<Option<SourceLease>> {
             if self.is_mapped(&key.stream_id) {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -207,9 +207,9 @@ async fn unpinned_manifests_reselect_a_retiring_publication_before_starting_a_wo
     use server_utils::playback::{Playback, SourceLease, SourceProvider, SourceReply};
     use stream_center::{
         errors::{StreamCenterError, StreamCenterResult},
-        events::PublicationKey,
         stream_center::StreamCenterHandle,
     };
+    use stream_types::PublicationKey;
     struct Retiring {
         center: StreamCenterHandle,
         old: std::sync::Mutex<Option<Publication>>,
@@ -319,14 +319,14 @@ async fn only_live_windows_retain_a_source_and_cached_assets_never_reacquire_it(
     use tokio::sync::Semaphore;
 
     struct Source {
-        key: stream_center::events::PublicationKey,
+        key: stream_types::PublicationKey,
         owners: Arc<Semaphore>,
         calls: Arc<AtomicUsize>,
     }
     impl SourceProvider for Source {
         fn retain(
             &self,
-            key: &stream_center::events::PublicationKey,
+            key: &stream_types::PublicationKey,
         ) -> stream_center::errors::StreamCenterResult<Option<SourceLease>> {
             assert_eq!(key, &self.key);
             self.calls.fetch_add(1, Ordering::SeqCst);

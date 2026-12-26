@@ -11,52 +11,7 @@ use crate::{
 };
 pub mod reader;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AudioCodecCommon {
-    LinearPCM,
-    ADPCM,
-    MP3,
-    LinearPCMLittleEndian,
-    NellyMoser16KHZ,
-    NellyMoser8KHZ,
-    NellyMoser,
-    G711ALawLogarithmicPCM,  // reserved
-    G711MULawLogarithmicPCM, // reserved
-    AAC,
-    Speex,
-    MP38KHZ,
-    DeviceSpecific,
-    AC3,
-    EAC3,
-    G722,
-    OPUS,
-    FLAC,
-}
-
-impl AudioCodecCommon {
-    pub fn get_codec_name(&self) -> &'static str {
-        match self {
-            Self::LinearPCM => "LinearPCM",
-            Self::ADPCM => "ADPCM",
-            Self::MP3 => "MP3",
-            Self::LinearPCMLittleEndian => "LinearPCMLittleEndian",
-            Self::NellyMoser16KHZ => "NellyMoser16KHZ",
-            Self::NellyMoser8KHZ => "NellyMoser8KHZ",
-            Self::NellyMoser => "NellyMoser",
-            Self::G711ALawLogarithmicPCM => "G711ALowLogarithmicPCM",
-            Self::G711MULawLogarithmicPCM => "G711MULawLogarithmicPCM",
-            Self::AAC => "AAC",
-            Self::Speex => "Speex",
-            Self::MP38KHZ => "MP38KHZ",
-            Self::DeviceSpecific => "DeviceSpecific",
-            Self::AC3 => "AC3",
-            Self::EAC3 => "EAC3",
-            Self::G722 => "G722",
-            Self::OPUS => "OPUS",
-            Self::FLAC => "FLAC",
-        }
-    }
-}
+pub use codec_identity::AudioCodecCommon;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum SampleRate {

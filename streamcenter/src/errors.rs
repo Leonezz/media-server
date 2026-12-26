@@ -21,7 +21,7 @@ pub enum StreamCenterError {
     #[error("stream not found")]
     StreamNotFound(StreamIdentifier),
     #[error("subscriber not found: {0}")]
-    SubscriberNotFound(crate::events::SubscriptionId),
+    SubscriberNotFound(stream_types::SubscriptionId),
     #[error("stream control queue is busy")]
     Busy,
     #[error("stream center or subscription is closed")]

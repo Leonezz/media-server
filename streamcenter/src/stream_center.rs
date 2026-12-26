@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     sync::Arc,
 };
-use stream_types::{LayerId, StreamIdentifier};
+use stream_types::{LayerId, PublicationId, PublicationKey, StreamIdentifier};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::{Id, JoinError, JoinSet},
@@ -23,7 +23,7 @@ pub(crate) use requests::{Cleanup, CleanupTicket, NewSubscription, SourceCommand
 
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
-    events::{IngressSender, Publication, PublicationId, PublicationKey, PublishRequest},
+    events::{IngressSender, Publication, PublishRequest},
     obs::StreamCenterObs,
     stream_source::StreamSource,
 };

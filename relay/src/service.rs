@@ -2,11 +2,8 @@
 //! connection attempts sequentially, including cleanup and retry deadlines.
 use std::{fmt, sync::Arc};
 
-use stream_center::{
-    events::{PublicationId, PublicationTracks},
-    stream_center::StreamCenterHandle,
-};
-use stream_types::StreamIdentifier;
+use stream_center::{events::PublicationTracks, stream_center::StreamCenterHandle};
+use stream_types::{PublicationId, StreamIdentifier};
 use tokio::{
     sync::watch,
     task::JoinError,
@@ -17,22 +14,9 @@ use uuid::Uuid;
 use yams_diagnostics::{Diagnostic, DiagnosticReport, Reason, log_failure, reason};
 
 use crate::{
-    Direction, Protocol, RelayError, SessionEnd, Transfer, retry::Backoff, session::Attempt,
+    Direction, JobPhase, Protocol, RelayError, SessionEnd, Transfer, retry::Backoff,
+    session::Attempt,
 };
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum JobPhase {
-    #[default]
-    Pending,
-    Dormant,
-    Waiting,
-    Connecting,
-    Delivering,
-    Releasing,
-    Backoff,
-    Failed,
-    Stopped,
-}
 
 /// A latest-value view. No endpoint, credential, transport message or media.
 #[derive(Clone, Debug, Default)]

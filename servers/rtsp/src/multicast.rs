@@ -23,12 +23,12 @@ use sdp_formats::{
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use stream_center::{
-    events::{NegotiationSnapshot, PublicationKey, SubscribeRequest},
+    events::{NegotiationSnapshot, SubscribeRequest},
     gop::MediaFrame,
     stream_center::StreamCenterHandle,
     stream_source::PlayProtocol,
 };
-use stream_types::{EffectiveTracks, EndpointInfo, PlaybackOptions};
+use stream_types::{EffectiveTracks, EndpointInfo, PlaybackOptions, PublicationKey};
 use tokio::{net::UdpSocket, sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use utils::random::{random_u32, uniform_random_f64};

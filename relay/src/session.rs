@@ -5,9 +5,9 @@ use futures::future::BoxFuture;
 use media_core::MediaFrame;
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
-    events::{PublicationId, PublicationTracks},
+    events::PublicationTracks,
 };
-use stream_types::EndpointInfo;
+use stream_types::{EndpointInfo, PublicationId};
 use tokio::{
     sync::{mpsc, watch},
     time::{Instant, timeout, timeout_at},
