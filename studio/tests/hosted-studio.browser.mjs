@@ -2,6 +2,8 @@
 // isolated browser. Only static assets are intercepted. The API and live media
 // go over the network to the real, separately bound, loopback yam_server.
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,18 +13,22 @@ export const pagesOrigin = 'https://yams.zhuwenq.cc';
 // WebTransport uses an HTTP/3 CONNECT with an Origin header, not an HTTP
 // preflight. Keep the endpoint, pin and browser permission identical for both
 // origins so the second handshake exercises the server's origin policy.
-async function checkWebTransport(browser, base, moq) {
+async function checkWebTransport(browser, base, moq, { requireMedia = false } = {}) {
   assert.ok(moq?.enabled && moq.cert_sha256_hashes?.length, 'MoQ endpoint and certificate pins required');
   const endpoint = new URL(moq.webtransport_path, base);
   endpoint.protocol = 'https:';
   endpoint.port = String(moq.port);
-  for (const origin of [pagesOrigin, 'https://other.example']) {
-    const page = await browser.newPage();
+
+  // ready rejects with the same WebTransportError for a QUIC close, a
+  // certificate failure and a rejected CONNECT. Keep NetLog isolated from
+  // Studio, tokens and media. Both probes run in one Chrome, in this order.
+  const probe = async (client, origin) => {
+    const page = await client.newPage();
     try {
       await page.context().grantPermissions(['local-network-access'], { origin });
       await page.route(origin + '/**', route => route.fulfill({ contentType: 'text/html', body: '<title>MoQ</title>' }));
       await page.goto(origin + '/');
-      const result = await page.evaluate(async ({ url, hashes }) => {
+      return await page.evaluate(async ({ url, hashes }) => {
         if (!globalThis.WebTransport || !('protocol' in WebTransport.prototype)) return 'unsupported';
         const serverCertificateHashes = hashes.map(hex => ({
           algorithm: 'sha-256', value: Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16)),
@@ -38,10 +44,55 @@ async function checkWebTransport(browser, base, moq) {
           transport.close();
         }
       }, { url: endpoint.href, hashes: moq.cert_sha256_hashes });
-      assert.equal(result, origin === pagesOrigin ? 'moqt-23' : 'rejected', `WebTransport handshake for ${origin}`);
     } finally {
       await page.close();
     }
+  };
+  const dir = await mkdtemp(join(tmpdir(), 'studio-wt-'));
+  const netlog = join(dir, 'handshakes.json');
+  try {
+    const client = await chromium.launch({
+      executablePath: process.env.STUDIO_CHROME, channel: process.env.STUDIO_CHROME_CHANNEL,
+      args: ['--log-net-log=' + netlog],
+    });
+    let allowed, denied;
+    try {
+      assert.equal(client.version(), browser.version());
+      allowed = await probe(client, pagesOrigin);
+      denied = await probe(client, 'https://other.example');
+    } finally {
+      await client.close(); // flush the isolated NetLog
+    }
+    assert.equal(denied, 'rejected', 'Unexpected WebTransport result for the untrusted origin');
+    const { constants: { logEventTypes: type }, events } = JSON.parse(await readFile(netlog, 'utf8'));
+    const probes = events.filter(e => e.type === type.QUIC_SESSION_WEBTRANSPORT_CLIENT_ALIVE &&
+      e.params?.url === endpoint.href);
+    assert.equal(probes.length, 2, 'Expected exactly two WebTransport handshakes for this endpoint');
+    assert.notEqual(probes[0].source.id, probes[1].source.id);
+    const session = probe => events.filter(e => e.source.id === probe.source.id);
+    if (allowed === 'moqt-23') {
+      // The server returns HTTP 403 only when the origin check fails.
+      const forbidden = session(probes[1]).some(e => e.type === type.HTTP3_HEADERS_DECODED &&
+        Array.isArray(e.params?.headers) && e.params.headers.includes(':status: 403'));
+      assert.ok(forbidden, 'Expected an HTTP/3 403 for the untrusted WebTransport origin');
+      console.log('WebTransport origins passed with moqt-23 and HTTP 403');
+      return;
+    }
+    assert.equal(allowed, 'rejected', 'Expected moqt-23 or a verified transport requirements failure');
+    const reasons = probes.map(p => {
+      const close = session(p).find(e => e.type === type.QUIC_SESSION_CONNECTION_CLOSE_FRAME_RECEIVED)?.params;
+      const unmet = close?.close_type === 'Application' && close.quic_wire_error === 0x212c0d48 &&
+        ['QUIC RESET_STREAM_AT not negotiated', 'missing required WebTransport SETTINGS'].includes(close.details);
+      assert.ok(unmet, 'Expected WT_REQUIREMENTS_NOT_MET before CONNECT on both origins');
+      return close.details;
+    });
+    assert.equal(reasons[0], reasons[1], 'WebTransport failed at different stages for the two origins');
+    const message = 'Chrome ' + browser.version() + ' received WT_REQUIREMENTS_NOT_MET for both origins (' +
+      reasons[0] + '). WebTransport Origin checks were not reached.';
+    if (requireMedia) assert.fail(message);
+    console.warn(message);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 }
 
@@ -164,7 +215,7 @@ async function measureMoqOutput(tracks) {
 
 // STUDIO_CHROME_CHANNEL=chrome npm --prefix studio run test:browser -- --moq
 export async function testHostedMoq(browser, base, api, sleepUntil) {
-  await checkWebTransport(browser, base, (await api('server-info')).moq);
+  await checkWebTransport(browser, base, (await api('server-info')).moq, { requireMedia: true });
   const key = 'live/moq_browser';
   const stream = async () => (await api('streams')).find(n =>
     n.meta.key === key && n.lifecycle.state === 'active')?.snapshot;
@@ -575,7 +626,7 @@ export async function testHostedStudio(browser, base, api, sleepUntil) {
     await page.getByRole('button', { name: '连接服务器' }).click();
     await page.getByText('本机服务指标与会话归档').waitFor();
     assert.deepEqual(errors, []);
-    console.log('Hosted Studio: WebTransport origins, explicit connect, HTTPS to loopback, WHIP/WHEP, disconnect and deep links passed');
+    console.log('Hosted Studio: explicit connect, HTTPS to loopback, WHIP/WHEP, disconnect and deep links passed');
   } catch (error) {
     // Never dump DOM text, session URLs, request bodies or browser exceptions.
     console.error('Hosted Studio failure', JSON.stringify({

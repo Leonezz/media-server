@@ -287,11 +287,46 @@ test('MSF ignores unknown extensions but rejects stale schemas and nonconforming
     { version: 'draft-02', tracks: [{ ...track, namespace: 'x//y' }] },
     { version: 'draft-02', tracks: [{ ...track, initRef: 'not-declared' }] },
     { version: 'draft-02', tracks: [{ ...track, bitrate: undefined }] },
+    { version: 'draft-02', tracks: [{ ...track, trackDuration: 3000 }] },
+    { version: 'draft-02', tracks: [{ ...track, role: undefined, samplerate: undefined }] },
+    { version: 'draft-02', tracks: [{ ...track, role: undefined, bitrate: undefined }] },
     { version: 'draft-02', tracks: [track, { ...track, namespace: 'live' }] },
     { version: 'draft-02', tracks: [track], isComplete: true },
   ]) assert.throws(() => apply(body), RangeError);
-  assert.equal(apply({ version: 'draft-02', tracks: [track], appExtension: 7 }), 'applied');
+  assert.equal(apply({ version: 'draft-02', tracks: [{ ...track, duration: 7 }], appExtension: 7 }), 'applied');
   assert.deepEqual(catalog.tracks[0].namespace, ['live']);
+});
+
+test('MSF derives missing media roles without changing the descriptor used by deltas', () => {
+  const catalog = new MsfCatalog(['live']);
+  const apply = (objectId, body) => catalog.apply(
+    { groupId: 0n, objectId: BigInt(objectId) }, encodeUtf8(JSON.stringify(body)),
+  );
+  const base = { packaging: 'loc', isLive: true, bitrate: 100000 };
+  const video = ['vp8', 'avc1.42001f', 'avc3.64001F', 'hvc1.1.6.L120.B0', 'hev1.2.4.H153.B0',
+    'vp09.00.31.08.00.01.01.01.00', 'av01.0.08M.08', 'av01.0.13H.10.0.112.09.16.09.0'];
+  const audio = ['opus', 'mp4a.40.2', 'mp4a.6B', 'flac', 'pcm', 'mp3', '.mp3', 'ac-3', 'ec-3'];
+  const unknown = ['vp8extra', 'avc1.+2001f', 'av01.0.05H.08', 'mp4a.future', 'av02.1.0'];
+  const tracks = [
+    ...video.map(codec => ({ ...base, name: codec, codec })),
+    ...audio.map(codec => ({ ...base, name: codec, codec, samplerate: 48000, channelConfig: '2' })),
+    ...unknown.map(codec => ({ ...base, name: codec, codec, bitrate: undefined })),
+    { ...base, name: 'caption', codec: 'vp8', role: 'caption' },
+    { ...base, name: 'encrypted', codec: 'vp8', encryptionScheme: 'future' },
+    { ...base, name: 'other', codec: 'vp8', packaging: 'other' },
+  ];
+  assert.equal(apply(0, { version: 'draft-02', tracks }), 'applied');
+  assert.deepEqual(catalog.tracks.filter(t => t.mediaRole === 'video').map(t => t.trackName), video);
+  assert.deepEqual(catalog.tracks.filter(t => t.mediaRole === 'audio').map(t => t.trackName), audio);
+  assert.deepEqual(catalog.tracks.map(t => t.descriptor), JSON.parse(JSON.stringify(tracks)));
+  const update = fields => ({ generatedAt: 1, deltaUpdate: [
+    { op: 'update', tracks: [{ parentName: 'vp8', ...fields }] },
+  ] });
+  assert.throws(() => apply(1, update({ role: 'video' })), RangeError); // explicit video requires framerate
+  assert.throws(() => apply(1, update({ codec: 'opus' })), RangeError); // inferred audio needs its format
+  assert.equal(apply(1, update({ codec: 'opus', samplerate: 48000, channelConfig: '2' })), 'applied');
+  assert.equal(catalog.tracks[0].mediaRole, 'audio');
+  assert.equal('role' in catalog.tracks[0].descriptor, false);
 });
 
 test('MSF compression honors its scope and expansion limit', async () => {
@@ -572,6 +607,30 @@ test('catalog-driven requests use the actual full name and join the fill to earl
   group(2, 42, 1, [22], [16, 11]);
   await setImmediate();
   assert.deepEqual(video.decoded.map(c => c.timestamp), [10, 11, 12, 13]);
+  assert.deepEqual(calls.errors, []);
+});
+
+test('roleless LOC tracks subscribe by codec and full name even when video framerate is unavailable', async t => {
+  const { calls, profile, group, requests, audioReady, videoReady } = fixture(t, { initial: null });
+  const opening = startMoqPlay({ ...profile, tracks: 'auto' });
+  await setImmediate();
+  const base = { packaging: 'loc', isLive: true, bitrate: 100000 };
+  group(1, 0, 0, encodeUtf8(JSON.stringify({ version: 'draft-02', tracks: [
+    { ...base, name: 'video', codec: 'future' },
+    { ...base, name: 'protected', codec: 'vp8', encryptionScheme: 'future' },
+    { ...base, name: 'cam', codec: 'avc1.42001f' },
+    { ...base, name: 'mic', codec: 'opus', samplerate: 48000, channelConfig: '2' },
+  ] })));
+  const player = await opening;
+  t.after(player.stop);
+  assert.equal(calls.requests, 4);
+  for (const [i, trackName, priority] of [[2, 'cam', 64], [3, 'mic', 32]]) {
+    assert.deepEqual(requests.get(i), [encodeSubscribeRequest({
+      requestId: 2 * (i - 1), namespace: ['yams', 'live', 'cam'], trackName, priority,
+    })]);
+  }
+  assert.equal((await videoReady.promise).config.codec, 'avc1.42001f');
+  assert.equal((await audioReady.promise).config.codec, 'opus');
   assert.deepEqual(calls.errors, []);
 });
 

@@ -16,6 +16,7 @@ export interface MsfTrackDescriptor {
   isLive: boolean;
   role?: string;
   codec?: string;
+  encryptionScheme?: string;
   width?: number;
   height?: number;
   framerate?: number;
@@ -42,6 +43,7 @@ export interface MsfCatalogSnapshot {
 export interface CatalogTrack extends TrackName {
   key: string;
   descriptor: MsfTrackDescriptor;
+  mediaRole?: 'audio' | 'video';
   init?: InitSource;
   mapping: 'group' | 'object';
 }
@@ -111,6 +113,25 @@ export function initProperty(source: InitSource, properties: Properties) {
   return bytes instanceof Uint8Array ? bytes : undefined;
 }
 
+// MSF-02 §5.2.7 makes role optional. Mirror WebCodecsCodec::is_video /
+// is_audio for selection, without writing a guessed role into a snapshot
+// that subsequent deltas can clone or change.
+function codecRole(codec: string): CatalogTrack['mediaRole'] {
+  const id = codec.trim();
+  if (/^vp8$/i.test(id) || /^avc[13]\.[\da-fA-F]{6}$/.test(id)) return 'video';
+  if (/^(?:opus|flac|pcm|\.?mp3|ac-3|ec-3)$/i.test(id)) return 'audio';
+  const aac = /^mp4a\.([\da-fA-F]+)(?:\.(\d+))?$/.exec(id);
+  if (aac && parseInt(aac[1], 16) <= 255 && (aac[2] === undefined || Number(aac[2]) <= 255)) return 'audio';
+  const hevc = /^(?:hvc1|hev1)\.[ABC]?(\d+)\.[\da-fA-F]{1,8}\.[LH](\d+)(?:\.[\da-fA-F]{1,2}){0,6}$/.exec(id);
+  if (hevc && Number(hevc[1]) <= 31 && Number(hevc[2]) <= 255) return 'video';
+  const vp9 = /^vp09\.0([0-3])\.(?:[1-4][01]|[56][0-2])\.(08|10|12)(?:\.0([0-3])\.\d{2}\.\d{2}\.(\d{2})\.0[01])?$/.exec(id);
+  if (vp9 && (Number(vp9[1]) < 2) === (vp9[2] === '08') &&
+      (vp9[3] === undefined || ((Number(vp9[1]) % 2 === 0) === (Number(vp9[3]) < 2) &&
+        (vp9[4] !== '00' || vp9[3] === '3')))) return 'video';
+  const av1 = /^av01\.[0-2]\.(\d{2})([MmHh])\.(?:0?8|10|12)(?:\.[01](?:\.[01][01][0-3](?:\.\d{1,3}){0,3}(?:\.[01])?)?)?$/.exec(id);
+  if (av1 && Number(av1[1]) <= 31 && (Number(av1[1]) >= 8 || av1[2].toLowerCase() === 'm')) return 'video';
+}
+
 function trackInfo(
   input: Record<string, unknown>, root: string[], sources: Map<string, InitSource>,
 ): CatalogTrack {
@@ -118,22 +139,34 @@ function trackInfo(
   const name = resolveName(root, input.namespace, input.name);
   const packaging = string(input.packaging);
   if (typeof input.isLive !== 'boolean') invalid();
-  if (input.role !== undefined) string(input.role);
-  if (packaging === 'loc' && (input.role === 'video' || input.role === 'audio')) {
-    string(input.codec);
-    positive(input.bitrate);
-    if (input.role === 'video') positive(input.framerate);
-    else { positive(input.samplerate); string(input.channelConfig); }
+  const role = input.role === undefined ? undefined : string(input.role);
+  const inferred = input.codec === undefined ? undefined : codecRole(string(input.codec));
+  const video = role === 'video' || role === 'signlanguage';
+  const audio = role === 'audio' || role === 'audiodescription';
+  if (packaging === 'loc') {
+    if ((video || audio) && input.codec === undefined) invalid();
+    if (video && input.framerate === undefined) invalid();
+    if (role === 'audiodescription') string(input.lang);
   }
-  if (input.isLive && 'duration' in input) invalid();
+  if (input.framerate !== undefined) positive(input.framerate);
+  if (role === 'video' || role === 'audio' || inferred) positive(input.bitrate);
+  if (audio || inferred === 'audio') {
+    positive(input.samplerate);
+    string(input.channelConfig);
+  }
+  if (input.isLive && 'trackDuration' in input) invalid();
+  if (input.encryptionScheme !== undefined) string(input.encryptionScheme);
+  const selected = role ?? inferred;
+  const mediaRole = packaging === 'loc' && input.encryptionScheme === undefined &&
+    (selected === 'video' || selected === 'audio') ? selected : undefined;
   const init = input.initRef === undefined ? undefined : sources.get(string(input.initRef));
   if (input.initRef !== undefined && !init) invalid();
-  if (init && init.type !== 'inline' && (input.role === 'audio' || input.role === 'video')) {
+  if (init && init.type !== 'inline' && mediaRole) {
     const property = Number.parseInt(init.data, 16);
-    if (property !== (input.role === 'video' ? LOC_PROP_VIDEO_CONFIG : LOC_PROP_AUDIO_CONFIG)) invalid();
+    if (property !== (mediaRole === 'video' ? LOC_PROP_VIDEO_CONFIG : LOC_PROP_AUDIO_CONFIG)) invalid();
   }
   const mapping = streamMapping(input.packagingMetadata, packaging);
-  return { ...name, descriptor: input as unknown as MsfTrackDescriptor, init, mapping };
+  return { ...name, descriptor: input as unknown as MsfTrackDescriptor, mediaRole, init, mapping };
 }
 
 /** Catalog group zero-object snapshots and strictly ordered, transactional deltas (§5). */

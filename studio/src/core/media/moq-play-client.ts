@@ -321,9 +321,9 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
     // A final empty catalog may overtake the last media streams. Their
     // PUBLISH_DONE stream counts, including fills, decide when to retire.
     if (catalog.isComplete && !catalog.tracks.length && subscriptionsSettled) return;
-    const choices = catalog.tracks.filter(track => track.descriptor.packaging === 'loc');
-    const video = wantVideo && choices.find(track => track.descriptor.role === 'video');
-    const audio = receiveAudio && audioDest && choices.find(track => track.descriptor.role === 'audio');
+    const choices = catalog.tracks;
+    const video = wantVideo && choices.find(track => track.mediaRole === 'video');
+    const audio = receiveAudio && audioDest && choices.find(track => track.mediaRole === 'audio');
     if (audio) {
       const issue = playbackIssue('moq', { audioCodec: audio.descriptor.codec });
       if (issue) throw new MediaFailure(issue);
