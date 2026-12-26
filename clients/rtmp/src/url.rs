@@ -81,7 +81,7 @@ impl RtmpTargetUrl {
                 "userinfo and fragments are not supported",
             ));
         }
-        let host = client_utils::dial::url_dial_host(url)
+        let host = client_utils::host::url_dial_host(url)
             .ok_or(RtmpClientError::InvalidUrl("URL missing host"))?
             .to_owned();
         let default_port = if is_tls {

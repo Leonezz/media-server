@@ -71,6 +71,39 @@ fn rejected(result: AppResult<AppConfig>) -> AppError {
 }
 
 #[test]
+fn example_has_one_opt_in_gb28181_listener() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/config.example.ini");
+    let ini = std::fs::read_to_string(example).unwrap();
+    assert_eq!(ini.matches("[gb28181_server]").count(), 1);
+    let args = ["--config", example];
+    assert!(!load(&args, &[]).unwrap().gb28181_server.enable);
+    let cfg = load(
+        &args,
+        &[
+            ("YAM_GB28181_ENABLE", "true"),
+            ("YAM_GB28181_PASSWORD", "example-test-only"),
+        ],
+    )
+    .unwrap();
+    assert!(cfg.gb28181_server.enable);
+    let gb = cfg.gb28181_server.config;
+    assert_eq!(gb.sip_port, 5060);
+    assert_eq!(gb.server_id.to_string(), "34020000002000000001");
+    assert_eq!(gb.domain, "3402000000");
+    assert_eq!(gb.announced_media_ip, None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("custom.ini");
+    std::fs::write(
+        &path,
+        ini.replacen("domain = 3402000000", "domain = 3101000000", 1),
+    )
+    .unwrap();
+    let cfg = load(&["--config", path.to_str().unwrap()], &[]).unwrap();
+    assert_eq!(cfg.gb28181_server.config.domain, "3101000000");
+}
+
+#[test]
 fn gb28181_announced_media_ip_resolves_file_and_environment() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("gb28181.ini");
