@@ -1640,7 +1640,7 @@ async fn rist_egress_delivers_large_initial_hd_keyframe_and_blocks_spoofed_first
                 MediaFrameTimestamp::with_timestamp_ms(0),
             ),
             payload: VideoFrameUnit::H264 {
-                nal_units: vec![sps_nal, pps_nal, big_idr_nal],
+                nal_units: vec![sps_nal, pps_nal, big_idr_nal.clone()],
             },
         };
 
@@ -1679,8 +1679,8 @@ async fn rist_egress_delivers_large_initial_hd_keyframe_and_blocks_spoofed_first
         );
         pub_handle.send(cfg_frame).await.unwrap();
         pub_handle.send(key_frame).await.unwrap();
-        // Send trailing frames past StreamCenter's 50ms mix-queue hold window so the
-        // 120 KiB initial keyframe flushes immediately to the confirmed subscriber.
+        // The next PES delimits the unbounded video PES. Its RTP packets
+        // also let RIST detect and repair a gap at the end of the first burst.
         for ts_ms in [40u64, 80, 120] {
             pub_handle
                 .send(MediaFrame::Video {
@@ -1697,23 +1697,45 @@ async fn rist_egress_delivers_large_initial_hd_keyframe_and_blocks_spoofed_first
                 .unwrap();
         }
 
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        // The video-only mix queue can retain the following PES until its
+        // drain deadline. Wait for actual delivery before stopping the pull.
+        let first_video = timeout(Duration::from_secs(3), async {
+            while let Some(frame) = rx.recv().await {
+                if matches!(frame, MediaFrame::Video { .. }) {
+                    return Some(frame);
+                }
+            }
+            None
+        })
+        .await;
         let _ = ctrl_tx.send(client_utils::sink::ClientControl::Stop).await;
         let report = timeout(Duration::from_secs(2), pull_task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(
-            report.bytes_received >= 120 * 1024,
-            "{profile:?}: expected >= 120 KiB delivered without truncation, got {report:?}"
-        );
-        while rx.try_recv().is_ok() {}
         let _ = pub_handle.close().await;
         stop.cancel();
         let _ = srv_task.await;
         let _ = srv_b_task.await;
         let _ = c_task.await;
+
+        let Ok(Some(MediaFrame::Video {
+            frame_info,
+            payload: VideoFrameUnit::H264 { nal_units },
+        })) = first_video
+        else {
+            panic!("{profile:?}: no H.264 video delivered before Stop, got {report:?}");
+        };
+        assert_eq!(frame_info.frame_type, FrameType::KeyFrame);
+        assert!(
+            nal_units.contains(&big_idr_nal),
+            "{profile:?}: first frame did not contain the complete initial IDR, got {report:?}"
+        );
+        assert!(
+            report.bytes_received >= mux_buf.len() as u64,
+            "{profile:?}: {report:?}"
+        );
     }
 }
 
