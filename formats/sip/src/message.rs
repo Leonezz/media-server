@@ -9,6 +9,8 @@ use crate::{
     id::SipUri,
 };
 
+const SIP_VERSION: &str = "SIP/2.0";
+
 pub const MAX_SIP_HEADER_BYTES: usize = 8 * 1024;
 pub const MAX_SIP_HEADERS: usize = 64;
 pub const MAX_SIP_CONTENT_LENGTH: usize = 64 * 1024;
@@ -60,10 +62,24 @@ impl SipMethod {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
+#[wire(name="sip_header",spec=media_standards::RFC3261,syntax="7.3")]
 pub struct SipHeader {
+    /// Case-insensitive SIP header field name.
+    #[wire(rename = "header_name")]
     pub name: String,
+    /// Field value without surrounding whitespace.
+    #[wire(rename = "header_value")]
     pub value: String,
+}
+
+impl fmt::Debug for SipHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SipHeader")
+            .field("name", &self.name)
+            .field("value_len", &self.value.len())
+            .finish()
+    }
 }
 
 pub(crate) fn contains_ctl(s: &str) -> bool {
@@ -142,22 +158,21 @@ impl SipHeader {
 /// Parsed SIP `Via` header (first/top hop).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sip_via", spec = media_standards::RFC3261, syntax = "20.42")]
-#[wire_transient(transport, doc = "Transport token such as UDP or TCP.")]
-#[wire_transient(host, doc = "Sent-by host name or IP literal.")]
-#[wire_transient(port, doc = "Optional sent-by port number.")]
-#[wire_transient(param, doc = "Semicolon-delimited Via header parameter.")]
+#[wire_scope(param, doc = "One semicolon-delimited Via parameter.")]
+#[wire_opaque(extension, doc = "Unrecognized Via extension parameter.")]
+#[wire_transient(name, doc = "Literal parameter name before an equals sign.")]
 pub struct SipVia {
-    #[wire(skip)]
+    /// Transport protocol of the sending hop.
     pub transport: String,
-    #[wire(skip)]
+    /// Sent-by host name or IP literal.
     pub host: String,
-    #[wire(skip)]
+    /// Optional sent-by port number.
     pub port: Option<u16>,
-    #[wire(skip)]
+    /// Transaction branch identifier.
     pub branch: Option<String>,
-    #[wire(skip)]
+    /// Source address observed by the receiving hop.
     pub received: Option<String>,
-    #[wire(skip)]
+    /// Request for symmetric routing or the observed source port.
     pub rport: Option<Option<u16>>,
 }
 
@@ -211,24 +226,36 @@ impl TextInspect for SipVia {
             if p.is_empty() {
                 continue;
             }
-            c.record_str_indexed(f.param, idx as u32, p);
-            if let Some((k, v)) = p.split_once('=') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim();
-                match key.as_str() {
-                    "branch" => branch = Some(val.to_owned()),
-                    "received" => received = Some(val.to_owned()),
-                    "rport" => {
-                        let parsed = val
-                            .parse::<u16>()
-                            .map_err(|_| SipFormatError::InvalidHeader { header: "Via" })?;
-                        rport = Some(Some(parsed));
+            c.scope_str_indexed(f.param, idx as u32, p, |pc| -> SipFormatResult<()> {
+                if let Some((k, v)) = p.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if key.eq_ignore_ascii_case("branch") {
+                        pc.record_str(f.name, key);
+                        branch = Some(pc.record_str(f.branch, val).to_owned());
+                    } else if key.eq_ignore_ascii_case("received") {
+                        pc.record_str(f.name, key);
+                        received = Some(pc.record_str(f.received, val).to_owned());
+                    } else if key.eq_ignore_ascii_case("rport") {
+                        pc.record_str(f.name, key);
+                        let port = pc.try_map_uint_str(f.rport, val, |raw| {
+                            let n = raw
+                                .parse::<u16>()
+                                .map_err(|_| SipFormatError::InvalidHeader { header: "Via" })?;
+                            Ok::<_, SipFormatError>((u64::from(n), n))
+                        })?;
+                        rport = Some(Some(port));
+                    } else {
+                        pc.try_map_redacted_str(f.extension, p, |_| Ok::<_, SipFormatError>(()))?;
                     }
-                    _ => {}
+                } else if p.eq_ignore_ascii_case("rport") {
+                    pc.record_str(f.rport, p);
+                    rport = Some(None);
+                } else {
+                    pc.try_map_redacted_str(f.extension, p, |_| Ok::<_, SipFormatError>(()))?;
                 }
-            } else if p.eq_ignore_ascii_case("rport") {
-                rport = Some(None);
-            }
+                Ok(())
+            })?;
         }
         c.take_bytes(full.len())?;
         Ok(Self {
@@ -267,15 +294,13 @@ fn split_sent_by(raw: &str) -> SipFormatResult<(&str, Option<&str>)> {
 /// Parsed `From`, `To`, or `Contact` address header with optional `tag`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sip_address", spec = media_standards::RFC3261, syntax = "20.20")]
-#[wire_transient(display_name, doc = "Optional human-readable display name.")]
-#[wire_transient(uri, doc = "SIP or SIPS address URI.")]
-#[wire_transient(tag, doc = "Optional dialog tag header parameter.")]
+#[wire_opaque(extension, doc = "Additional address header parameter.")]
 pub struct SipAddress {
-    #[wire(skip)]
+    /// Optional display name of the addressed party.
     pub display_name: Option<String>,
-    #[wire(skip)]
+    /// SIP or SIPS URI of the addressed party.
     pub uri: SipUri,
-    #[wire(skip)]
+    /// Dialog tag associated with the address.
     pub tag: Option<String>,
 }
 
@@ -309,12 +334,7 @@ impl TextInspect for SipAddress {
         if let Some(dn) = display_slice {
             c.record_str(f.display_name, dn);
         }
-        let mut parsed_uri = None;
-        c.try_map_str(f.uri, uri_str, |tok| {
-            parsed_uri = Some(SipUri::parse(tok)?);
-            Ok::<_, SipFormatError>("sip_uri")
-        })?;
-        let uri = parsed_uri.expect("try_map_str succeeded");
+        let uri = c.try_map_redacted_str(f.uri, uri_str, SipUri::parse)?;
         let mut tag = None;
         for param in params_str.split(';') {
             if let Some((k, v)) = param.trim().split_once('=')
@@ -323,6 +343,8 @@ impl TextInspect for SipAddress {
                 let tag_slice = v.trim().trim_matches('"');
                 c.record_str(f.tag, tag_slice);
                 tag = Some(tag_slice.to_owned());
+            } else if !param.trim().is_empty() {
+                c.try_map_redacted_str(f.extension, param.trim(), |_| Ok::<_, SipFormatError>(()))?;
             }
         }
         c.take_bytes(full.len())?;
@@ -388,41 +410,47 @@ impl fmt::Display for SipCSeq {
 /// Parsed `Authorization` / `WWW-Authenticate` parameters.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sip_auth_header", spec = media_standards::RFC3261, syntax = "20.7")]
-#[wire_transient(scheme, doc = "Authentication scheme name such as Digest.")]
-#[wire_transient(param, doc = "Authentication challenge or credential parameter.")]
+#[wire_scope(
+    param,
+    doc = "One attribute of an authentication challenge or credential."
+)]
+#[wire_transient(
+    name,
+    doc = "Literal attribute name identifying a challenge or response field."
+)]
+#[wire_opaque(extension, doc = "Value of an unrecognized authentication attribute.")]
 pub struct SipAuthHeader {
-    #[wire(skip)]
+    /// Authentication scheme name such as Digest.
     pub scheme: String,
-    #[wire(skip)]
+    /// User identity for the challenge realm.
     pub username: Option<String>,
-    #[wire(skip)]
+    /// Authentication protection space.
     pub realm: Option<String>,
-    #[wire(skip)]
+    /// Server nonce associated with the challenge.
     pub nonce: Option<String>,
-    #[wire(skip)]
+    /// Request URI covered by the authorization response.
     pub uri: Option<String>,
-    #[wire(skip)]
+    /// Digest response for the challenge.
     pub response: Option<String>,
-    #[wire(skip)]
+    /// Digest algorithm identifier.
     pub algorithm: Option<String>,
-    #[wire(skip)]
+    /// Quality of protection selection or offer.
     pub qop: Option<String>,
-    #[wire(skip)]
+    /// Number of requests using this nonce.
     pub nc: Option<String>,
-    #[wire(skip)]
+    /// Client nonce.
     pub cnonce: Option<String>,
-    #[wire(skip)]
+    /// Opaque challenge data echoed by the client.
     pub opaque: Option<String>,
-    #[wire(skip)]
+    /// Whether the previous challenge nonce has expired.
     pub stale: Option<bool>,
     /// GB 35114 `Capability` / `Bidirectional` signature parameters.
-    #[wire(skip)]
     pub signature: Option<String>,
-    #[wire(skip)]
+    /// Version of the GB 35114 signing key.
     pub keyversion: Option<String>,
-    #[wire(skip)]
+    /// First random challenge in bidirectional authentication.
     pub random1: Option<String>,
-    #[wire(skip)]
+    /// Second random challenge in bidirectional authentication.
     pub random2: Option<String>,
 }
 
@@ -470,28 +498,15 @@ impl TextInspect for SipAuthHeader {
             random1: None,
             random2: None,
         };
-        for (idx, (k_slice, v_slice)) in parse_auth_param_slices(rest).into_iter().enumerate() {
-            c.record_str_indexed(f.param, idx as u32, k_slice);
-            let k = k_slice.to_ascii_lowercase();
-            let v = v_slice.to_owned();
-            match k.as_str() {
-                "username" => out.username = Some(v),
-                "realm" => out.realm = Some(v),
-                "nonce" => out.nonce = Some(v),
-                "uri" => out.uri = Some(v),
-                "response" => out.response = Some(v),
-                "algorithm" => out.algorithm = Some(v),
-                "qop" => out.qop = Some(v),
-                "nc" => out.nc = Some(v),
-                "cnonce" => out.cnonce = Some(v),
-                "opaque" => out.opaque = Some(v),
-                "stale" => out.stale = Some(v.eq_ignore_ascii_case("true")),
-                "signature" => out.signature = Some(v),
-                "keyversion" => out.keyversion = Some(v),
-                "random1" => out.random1 = Some(v),
-                "random2" => out.random2 = Some(v),
-                _ => {}
-            }
+        let mut rest = rest.trim();
+        let mut index = 0;
+        while !rest.is_empty() {
+            // Bound every scope by the comma outside a quoted string. A quoted-pair
+            // keeps the following quote or backslash within the attribute value.
+            let (param, tail) = next_auth_parameter(rest);
+            c.scope_str_indexed(f.param, index, param, |pc| out.read_parameter(pc, param))?;
+            rest = tail.trim_start();
+            index += 1;
         }
         c.take_bytes(full.len())?;
         Ok(out)
@@ -502,45 +517,105 @@ impl fmt::Debug for SipAuthHeader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SipAuthHeader")
             .field("scheme", &self.scheme)
-            .field("username", &self.username)
-            .field("realm", &self.realm)
-            .field("algorithm", &self.algorithm)
-            .field("qop", &self.qop)
-            .field("nonce", &self.nonce.as_ref().map(|_| "[redacted]"))
-            .field("response", &self.response.as_ref().map(|_| "[redacted]"))
-            .field("cnonce", &self.cnonce.as_ref().map(|_| "[redacted]"))
-            .field("opaque", &self.opaque.as_ref().map(|_| "[redacted]"))
-            .field("signature", &self.signature.as_ref().map(|_| "[redacted]"))
+            .field("has_username", &self.username.is_some())
+            .field("has_response", &self.response.is_some())
+            .field("has_signature", &self.signature.is_some())
             .finish()
     }
 }
 
-fn parse_auth_param_slices(input: &str) -> Vec<(&str, &str)> {
-    let mut out = Vec::new();
-    let mut rest = input.trim();
-    while !rest.is_empty() {
-        let Some((k, after_eq)) = rest.split_once('=') else {
-            break;
-        };
-        let key = k.trim().trim_start_matches(',').trim();
-        let after_eq = after_eq.trim_start();
-        let (val, tail) = if let Some(inner) = after_eq.strip_prefix('"') {
-            if let Some(end) = inner.find('"') {
-                (&inner[..end], &inner[end + 1..])
-            } else {
-                (inner, "")
-            }
-        } else if let Some((v, t)) = after_eq.split_once(',') {
-            (v.trim(), t)
-        } else {
-            (after_eq.trim(), "")
-        };
-        if !key.is_empty() {
-            out.push((key, val));
+fn next_auth_parameter(input: &str) -> (&str, &str) {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (offset, b) in input.bytes().enumerate() {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b',' if !quoted => return (input[..offset].trim_end(), &input[offset + 1..]),
+            _ => {}
         }
-        rest = tail.trim_start_matches(',').trim_start();
     }
-    out
+    (input.trim_end(), &input[input.len()..])
+}
+
+fn invalid_auth_attribute() -> SipFormatError {
+    SipFormatError::InvalidHeader {
+        header: "Authorization",
+    }
+}
+
+fn auth_attribute_value(raw: &str) -> SipFormatResult<String> {
+    let Some(inner) = raw.strip_prefix('"') else {
+        if raw.is_empty() || raw.contains('"') {
+            return Err(invalid_auth_attribute());
+        }
+        return Ok(raw.to_owned());
+    };
+    let inner = inner.strip_suffix('"').ok_or_else(invalid_auth_attribute)?;
+    let mut value = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => value.push(chars.next().ok_or_else(invalid_auth_attribute)?),
+            '"' => return Err(invalid_auth_attribute()),
+            ch => value.push(ch),
+        }
+    }
+    Ok(value)
+}
+
+impl SipAuthHeader {
+    fn read_parameter<'a, C: TextCursor<'a>>(
+        &mut self,
+        c: &mut C,
+        input: &'a str,
+    ) -> SipFormatResult<()> {
+        let f = Self::F;
+        let (key, raw) = input.split_once('=').ok_or_else(invalid_auth_attribute)?;
+        let key = key.trim_end();
+        let raw = raw.trim_start();
+        if key.is_empty() || key.contains(['"', ' ', '\t']) {
+            return Err(invalid_auth_attribute());
+        }
+        c.record_str(f.name, key);
+        let lower = key.to_ascii_lowercase();
+        let (field, slot) = match lower.as_str() {
+            "username" => (f.username, &mut self.username),
+            "realm" => (f.realm, &mut self.realm),
+            "nonce" => (f.nonce, &mut self.nonce),
+            "uri" => (f.uri, &mut self.uri),
+            "response" => (f.response, &mut self.response),
+            "algorithm" => (f.algorithm, &mut self.algorithm),
+            "qop" => (f.qop, &mut self.qop),
+            "nc" => (f.nc, &mut self.nc),
+            "cnonce" => (f.cnonce, &mut self.cnonce),
+            "opaque" => (f.opaque, &mut self.opaque),
+            "signature" => (f.signature, &mut self.signature),
+            "keyversion" => (f.keyversion, &mut self.keyversion),
+            "random1" => (f.random1, &mut self.random1),
+            "random2" => (f.random2, &mut self.random2),
+            "stale" => {
+                self.stale = Some(c.try_map_redacted_str(f.stale, raw, |text| {
+                    let value = auth_attribute_value(text)?;
+                    if value.eq_ignore_ascii_case("true") {
+                        Ok(true)
+                    } else if value.eq_ignore_ascii_case("false") {
+                        Ok(false)
+                    } else {
+                        Err(invalid_auth_attribute())
+                    }
+                })?);
+                return Ok(());
+            }
+            _ => {
+                c.try_map_redacted_str(f.extension, raw, auth_attribute_value)?;
+                return Ok(());
+            }
+        };
+        *slot = Some(c.try_map_redacted_str(field, raw, auth_attribute_value)?);
+        Ok(())
+    }
 }
 
 /// Top-level parsed SIP request or response.
@@ -579,7 +654,7 @@ impl fmt::Debug for SipStartLine {
                 .debug_struct("Response")
                 .field("version", version)
                 .field("status_code", status_code)
-                .field("reason", reason)
+                .field("reason_len", &reason.len())
                 .finish(),
         }
     }
@@ -588,42 +663,21 @@ impl fmt::Debug for SipStartLine {
 /// Parsed SIP request or response message.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sip_message", spec = media_standards::RFC3261, syntax = "7")]
-#[wire_transient(start_line, doc = "SIP request line or response status line.")]
-#[wire_scope(header, doc = "Single SIP header line.")]
-#[wire_transient(header_name, doc = "Case-insensitive SIP header field name.")]
-#[wire_transient(header_value, doc = "SIP header field value.")]
-#[wire_transient(body, doc = "Raw SIP message body payload.")]
 pub struct SipMessage {
-    #[wire(skip)]
+    /// Request line or response status line.
     pub start_line: SipStartLine,
-    #[wire(skip)]
+    /// Header fields including repetitions in message order.
+    #[wire(rename = "header")]
     pub headers: Vec<SipHeader>,
-    #[wire(skip)]
+    /// Payload delimited by Content-Length or the end of the datagram.
     pub body: String,
 }
 
 impl fmt::Debug for SipMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let safe_headers: Vec<(&str, &str)> = self
-            .headers
-            .iter()
-            .map(|h| {
-                let redacted = h.name.eq_ignore_ascii_case("authorization")
-                    || h.name.eq_ignore_ascii_case("www-authenticate")
-                    || h.name.eq_ignore_ascii_case("proxy-authorization");
-                (
-                    h.name.as_str(),
-                    if redacted {
-                        "[redacted]"
-                    } else {
-                        h.value.as_str()
-                    },
-                )
-            })
-            .collect();
         f.debug_struct("SipMessage")
             .field("start_line", &self.start_line)
-            .field("headers", &safe_headers)
+            .field("headers", &self.headers)
             .field("body_len", &self.body.len())
             .finish()
     }
@@ -635,7 +689,7 @@ impl SipMessage {
             start_line: SipStartLine::Request {
                 method,
                 uri,
-                version: "SIP/2.0".to_owned(),
+                version: SIP_VERSION.to_owned(),
             },
             headers: Vec::new(),
             body: String::new(),
@@ -645,7 +699,7 @@ impl SipMessage {
     pub fn response(status_code: u16, reason: impl Into<String>) -> Self {
         Self {
             start_line: SipStartLine::Response {
-                version: "SIP/2.0".to_owned(),
+                version: SIP_VERSION.to_owned(),
                 status_code,
                 reason: reason.into(),
             },
@@ -844,8 +898,9 @@ impl SipMessage {
         validate_header_crlf(&input.as_bytes()[..sep_pos])?;
         let start_offset = c.current_offset();
         let start_raw = c.next_line().ok_or(SipFormatError::InvalidStartLine)?;
-        c.record_str(f.start_line, start_raw);
-        let start_line = parse_start_line(start_raw)?;
+        let start_line = c.scope_str(f.start_line, start_raw, |sc| {
+            parse_start_line(sc, start_raw)
+        })?;
 
         let mut headers = Vec::new();
         let mut content_length: Option<usize> = None;
@@ -866,7 +921,8 @@ impl SipMessage {
                     limit: MAX_SIP_HEADERS,
                 });
             }
-            let (name, value) = c.scope_str_indexed(f.header, idx, line, |hc| {
+            let (name, value) = c.scope_str_indexed(f.headers, idx, line, |hc| {
+                let f = SipHeader::F;
                 let (raw_name, raw_value) = line
                     .split_once(':')
                     .ok_or(SipFormatError::InvalidHeader { header: "line" })?;
@@ -875,14 +931,15 @@ impl SipMessage {
                 if name.is_empty() {
                     return Err(SipFormatError::InvalidHeader { header: "name" });
                 }
-                hc.record_str(f.header_name, name);
+                hc.record_str(f.name, name);
                 if is_content_length(name) {
-                    content_length = Some(hc.try_map_uint_str(f.header_value, value, |tok| {
+                    content_length = Some(hc.try_map_uint_str(f.value, value, |tok| {
                         let parsed = parse_content_length(tok, content_length)?;
                         Ok::<_, SipFormatError>((parsed as u64, parsed))
                     })?);
-                } else if !value.is_empty() {
-                    hc.record_str(f.header_value, value);
+                } else {
+                    // Headers are interpreted lazily. Even extensions may carry credentials.
+                    hc.try_map_redacted_str(f.value, value, |_| Ok::<_, SipFormatError>(()))?;
                 }
                 Ok::<_, SipFormatError>((name, value))
             })?;
@@ -908,7 +965,7 @@ impl SipMessage {
         }
         let body = c.take_bytes(expected_len)?;
         if !body.is_empty() {
-            c.record_str(f.body, body);
+            c.try_map_redacted_str(f.body, body, |_| Ok::<_, SipFormatError>(()))?;
         }
         Ok(Self {
             start_line,
@@ -918,35 +975,97 @@ impl SipMessage {
     }
 }
 
-fn parse_start_line(line: &str) -> SipFormatResult<SipStartLine> {
-    if let Some(rest) = line.strip_prefix("SIP/2.0 ") {
-        let (code_str, reason) = rest.split_once(' ').unwrap_or((rest, ""));
-        let status_code = code_str
-            .parse::<u16>()
-            .map_err(|_| SipFormatError::InvalidStatusCode)?;
-        if !(100..=699).contains(&status_code) {
-            return Err(SipFormatError::InvalidStatusCode);
-        }
-        return Ok(SipStartLine::Response {
-            version: "SIP/2.0".to_owned(),
+#[derive(WireSchema)]
+#[wire(name="sip_request_line",spec=media_standards::RFC3261,syntax="7.1")]
+struct RequestLine {
+    /// Operation to perform on the addressed resource.
+    method: SipMethod,
+    /// Request target URI.
+    uri: SipUri,
+    /// SIP protocol version.
+    version: String,
+}
+
+#[derive(WireSchema)]
+#[wire(name="sip_status_line",spec=media_standards::RFC3261,syntax="7.2")]
+struct StatusLine {
+    /// SIP protocol version.
+    version: String,
+    /// Three-digit response status.
+    status_code: u16,
+    /// Human-readable text associated with the response.
+    reason: String,
+}
+
+fn parse_start_line<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    line: &'a str,
+) -> SipFormatResult<SipStartLine> {
+    let (first, rest) = line
+        .split_once(' ')
+        .ok_or(SipFormatError::InvalidStartLine)?;
+    if first.starts_with("SIP/") {
+        let f = StatusLine::F;
+        let version = c.try_map_str(f.version, first, parse_version)?;
+        let (code_str, reason) = rest.split_once(' ').unwrap_or((rest, &rest[rest.len()..]));
+        let status_code = c.try_map_uint_str(f.status_code, code_str, |raw| {
+            let code = raw
+                .parse::<u16>()
+                .map_err(|_| SipFormatError::InvalidStatusCode)?;
+            if raw.len() != 3 || !(100..=699).contains(&code) {
+                return Err(SipFormatError::InvalidStatusCode);
+            }
+            Ok((u64::from(code), code))
+        })?;
+        let reason =
+            c.try_map_redacted_str(f.reason, reason, |v| Ok::<_, SipFormatError>(v.to_owned()))?;
+        return Ok(StatusLine {
+            version,
             status_code,
-            reason: reason.to_owned(),
-        });
+            reason,
+        }
+        .into());
     }
-    let mut parts = line.split(' ');
-    let method_str = parts.next().ok_or(SipFormatError::InvalidStartLine)?;
-    let uri_str = parts.next().ok_or(SipFormatError::InvalidStartLine)?;
-    let version = parts.next().ok_or(SipFormatError::InvalidStartLine)?;
-    if parts.next().is_some() || version != "SIP/2.0" {
-        return Err(SipFormatError::InvalidStartLine);
-    }
-    let method = SipMethod::parse(method_str)?;
-    let uri = SipUri::parse(uri_str)?;
-    Ok(SipStartLine::Request {
+    let f = RequestLine::F;
+    let method = c.try_map_str(f.method, first, SipMethod::parse)?;
+    let (uri_str, version) = rest
+        .split_once(' ')
+        .ok_or(SipFormatError::InvalidStartLine)?;
+    let uri = c.try_map_redacted_str(f.uri, uri_str, SipUri::parse)?;
+    let version = c.try_map_str(f.version, version, parse_version)?;
+    Ok(RequestLine {
         method,
         uri,
-        version: version.to_owned(),
-    })
+        version,
+    }
+    .into())
+}
+
+impl From<StatusLine> for SipStartLine {
+    fn from(line: StatusLine) -> Self {
+        Self::Response {
+            version: line.version,
+            status_code: line.status_code,
+            reason: line.reason,
+        }
+    }
+}
+
+impl From<RequestLine> for SipStartLine {
+    fn from(line: RequestLine) -> Self {
+        Self::Request {
+            method: line.method,
+            uri: line.uri,
+            version: line.version,
+        }
+    }
+}
+
+fn parse_version(raw: &str) -> SipFormatResult<String> {
+    if raw != SIP_VERSION {
+        return Err(SipFormatError::InvalidStartLine);
+    }
+    Ok(raw.to_owned())
 }
 
 impl TextInspect for SipMessage {
@@ -1007,5 +1126,179 @@ pub fn extract_sip_frame(buf: &[u8]) -> SipFormatResult<SipFrameStatus> {
         Ok(SipFrameStatus::NeedMoreData)
     } else {
         Ok(SipFrameStatus::Frame { len: total })
+    }
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::*;
+    use wire_codec::{BitHit, NodeStatus};
+
+    #[test]
+    fn request_fields_are_lazy_and_keep_ranges_without_copying_private_text() {
+        let wire = concat!(
+            "INVITE sip:cam:PRIVATE_PW@[::1]:5060?token=PRIVATE_Q SIP/2.0\r\n",
+            "Via: bad\r\n",
+            "Authorization: Digest username=\"PRIVATE_USER\", nonce=\"PRIVATE_NONCE\"\r\n",
+            "P-Extension: PRIVATE_EXTENSION\r\n",
+            "Proxy-Authenticate: Digest realm=\"PRIVATE_REALM\"\r\n",
+            "Content-Length: 7\r\n\r\nPRIVATE"
+        );
+        let report = SipMessage::inspect_text(wire);
+        let msg = SipMessage::parse_text(wire).unwrap();
+        assert_eq!(report.parsed.unwrap(), msg);
+        assert!(msg.via().is_err());
+        assert_eq!(
+            msg.authorization().unwrap().unwrap().username.as_deref(),
+            Some("PRIVATE_USER")
+        );
+        assert!(!format!("{msg:?}{:?}{:?}", msg.headers, report.tree).contains("PRIVATE"));
+        for (path, expected) in [
+            ("start_line.method", "INVITE"),
+            (
+                "start_line.uri",
+                "sip:cam:PRIVATE_PW@[::1]:5060?token=PRIVATE_Q",
+            ),
+            ("start_line.version", "SIP/2.0"),
+            ("header[1].header_name", "Authorization"),
+            ("header[2].header_value", "PRIVATE_EXTENSION"),
+            ("body", "PRIVATE"),
+        ] {
+            let n = report
+                .tree
+                .find_by_path(path)
+                .unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(&wire[n.span.byte_range()], expected);
+            assert_eq!(report.tree.node_at_bit(n.span.start), BitHit::Node(n.id));
+        }
+        for prefix in 0..wire.len() {
+            let input = &wire[..prefix];
+            assert!(SipMessage::parse_text(input).is_err(), "{prefix}");
+            assert!(SipMessage::inspect_text(input).parsed.is_err(), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn response_and_errors_point_to_the_original_tokens() {
+        let wire = "SIP/2.0 200 已完成\r\n\r\n";
+        let r = SipMessage::inspect_text(wire);
+        assert_eq!(r.parsed.unwrap(), SipMessage::parse_text(wire).unwrap());
+        for (path, expected) in [
+            ("start_line.status_code", "200"),
+            ("start_line.reason", "已完成"),
+        ] {
+            let node = r.tree.find_by_path(path).unwrap();
+            assert_eq!(&wire[node.span.byte_range()], expected);
+        }
+        for (wire, path, expected) in [
+            ("SIP/2.0 777 bad\r\n\r\n", "start_line.status_code", "777"),
+            (
+                "INVITE foo:PRIVATE SIP/2.0\r\n\r\n",
+                "start_line.uri",
+                "foo:PRIVATE",
+            ),
+            (
+                "MESSAGE sip:cam@host SIP/3.0\r\n\r\n",
+                "start_line.version",
+                "SIP/3.0",
+            ),
+            (
+                "SIP/2.0 200 OK\r\nContent-Length: 2\r\nl: 3\r\n\r\n123",
+                "header[1].header_value",
+                "3",
+            ),
+        ] {
+            assert!(SipMessage::parse_text(wire).is_err());
+            let r = SipMessage::inspect_text(wire);
+            assert!(r.parsed.is_err());
+            let n = r
+                .tree
+                .find_by_path(path)
+                .unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(n.status, NodeStatus::Invalid);
+            assert_eq!(&wire[n.span.byte_range()], expected);
+            assert!(!format!("{:?}", r.tree).contains("PRIVATE"));
+        }
+        let no_length = "SIP/2.0 200 OK\r\n\r\nabc";
+        assert_eq!(SipMessage::parse_text(no_length).unwrap().body, "abc");
+        assert!(matches!(
+            extract_sip_frame(no_length.as_bytes()),
+            Err(SipFormatError::MissingHeader {
+                header: "Content-Length"
+            })
+        ));
+    }
+
+    #[test]
+    fn via_rport_and_address_tags_keep_their_original_ranges() {
+        let raw = "SIP/2.0/TCP [fe80::1]:5060;branch=z9;received=::1;rport=8080";
+        let r = SipVia::inspect_text(raw);
+        let via = r.parsed.unwrap();
+        assert_eq!(via, SipVia::parse(raw).unwrap());
+        assert_eq!(via.rport, Some(Some(8080)));
+        for (path, expected) in [
+            ("host", "fe80::1"),
+            ("param[0].branch", "z9"),
+            ("param[1].received", "::1"),
+            ("param[2].rport", "8080"),
+        ] {
+            let node = r.tree.find_by_path(path).unwrap();
+            assert_eq!(&raw[node.span.byte_range()], expected);
+        }
+        let flag = SipVia::inspect_text("SIP/2.0/UDP host;rport");
+        assert_eq!(flag.parsed.unwrap().rport, Some(None));
+        assert!(flag.tree.find_by_path("param[0].rport").is_some());
+        let bad = "SIP/2.0/UDP host;rport=70000";
+        let r = SipVia::inspect_text(bad);
+        assert!(r.parsed.is_err() && SipVia::parse(bad).is_err());
+        assert_eq!(
+            r.tree.find_by_path("param[0].rport").unwrap().status,
+            NodeStatus::Invalid
+        );
+        let address = "\"入口\" <sip:cam:PRIVATE@host>;tag=abc";
+        let r = SipAddress::inspect_text(address);
+        assert_eq!(r.parsed.unwrap(), SipAddress::parse(address).unwrap());
+        assert_eq!(
+            &address[r.tree.find_by_path("tag").unwrap().span.byte_range()],
+            "abc"
+        );
+        assert!(!format!("{:?}", r.tree).contains("PRIVATE"));
+    }
+
+    #[test]
+    fn quoted_auth_parameters_keep_ranges_and_do_not_leak_their_values() {
+        let raw = r#"Digest username="A,\"B", nonce="PRIVATE", qop="auth,auth-int", stale=false, vendor="PRIVATE_X""#;
+        let r = SipAuthHeader::inspect_text(raw);
+        let auth = r.parsed.unwrap();
+        assert_eq!(auth, SipAuthHeader::parse(raw).unwrap());
+        assert_eq!(auth.username.as_deref(), Some("A,\"B"));
+        assert_eq!(auth.qop.as_deref(), Some("auth,auth-int"));
+        assert_eq!(auth.stale, Some(false));
+        assert!(!format!("{auth:?}{:?}", r.tree).contains("PRIVATE"));
+        for (path, expected) in [
+            ("param[1].name", "nonce"),
+            ("param[1].nonce", "\"PRIVATE\""),
+            ("param[2].qop", "\"auth,auth-int\""),
+            ("param[4].extension", "\"PRIVATE_X\""),
+        ] {
+            let node = r
+                .tree
+                .find_by_path(path)
+                .unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(&raw[node.span.byte_range()], expected);
+            assert_eq!(r.tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+        }
+        for (raw, path) in [
+            ("Digest nonce=\"PRIVATE", "param[0].nonce"),
+            ("Digest stale=PRIVATE", "param[0].stale"),
+        ] {
+            let r = SipAuthHeader::inspect_text(raw);
+            assert!(r.parsed.is_err() && SipAuthHeader::parse(raw).is_err());
+            assert_eq!(
+                r.tree.find_by_path(path).unwrap().status,
+                NodeStatus::Invalid
+            );
+            assert!(!format!("{:?}", r.tree).contains("PRIVATE"));
+        }
     }
 }
