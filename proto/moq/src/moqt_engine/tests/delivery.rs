@@ -507,3 +507,95 @@ fn publisher_auth_update_rejection_requires_publish_done_before_stream_closure()
     assert!(publisher.send_request_update(id, vec![]).unwrap().is_none());
     assert!(!subscriber.is_closed() && !publisher.is_closed());
 }
+
+#[test]
+fn crossed_publish_updates_keep_independent_response_queues() {
+    for fragmented in [false, true] {
+        let (mut publisher, mut subscriber, id, sid) = published();
+        let refresh = publisher
+            .send_request_update(
+                id,
+                vec![MessageParameter::AuthorizationToken(AuthToken::UseValue {
+                    token_type: 9,
+                    token_value: Bytes::from_static(b"refresh"),
+                })],
+            )
+            .unwrap()
+            .unwrap();
+        let pause = subscriber
+            .send_request_update(id, vec![MessageParameter::Paused(true)])
+            .unwrap()
+            .unwrap();
+        let write = |peer: &mut MoqtSessionEngine| {
+            let outgoing = peer.drain_actions();
+            let [
+                MoqtTransportAction::WriteStream {
+                    stream_id,
+                    bytes,
+                    fin: false,
+                },
+            ] = outgoing.as_slice()
+            else {
+                panic!("{outgoing:?}")
+            };
+            assert_eq!(*stream_id, sid);
+            bytes.clone()
+        };
+        // The publisher's update was sent before the OK for the subscriber's
+        // update. Receiving both in one read must give the same result.
+        let auth = write(&mut publisher);
+        publisher.handle_bi_stream_data(sid, &write(&mut subscriber), false);
+        assert!(publisher.update_active(id, pause));
+        publisher.accept_update(id, pause, None);
+        let ok = write(&mut publisher);
+        let bytes = [auth.as_ref(), ok.as_ref()].concat();
+        for chunk in bytes.chunks(if fragmented { 1 } else { bytes.len() }) {
+            subscriber.handle_bi_stream_data(sid, chunk, false);
+        }
+        let accepted = subscriber.drain_events();
+        assert!(
+            matches!(accepted.as_slice(),
+                [MoqtSessionEvent::RequestUpdated { request_id, update_id, .. }]
+                    if *request_id == id && *update_id == pause
+            ),
+            "{accepted:?}"
+        );
+        assert!(!subscriber.is_closed() && !subscriber.has_outgoing_updates(id));
+        assert!(
+            subscriber
+                .send_request_update(id, vec![])
+                .unwrap()
+                .is_none()
+        );
+
+        publisher.handle_bi_stream_data(sid, &write(&mut subscriber), false);
+        let failed = publisher.poll();
+        assert!(
+            failed.events.iter().any(|e| matches!(e,
+                MoqtSessionEvent::RequestRejected {request_id, ..} if *request_id == refresh
+            )),
+            "{failed:?}"
+        );
+        let [
+            MoqtTransportAction::WriteStream {
+                stream_id,
+                bytes,
+                fin: true,
+            },
+        ] = failed.actions.as_slice()
+        else {
+            panic!("{failed:?}")
+        };
+        assert_eq!(*stream_id, sid);
+        subscriber.handle_bi_stream_data(sid, bytes, true);
+        let done = subscriber.poll();
+        assert!(
+            matches!(done.events.as_slice(),
+                [MoqtSessionEvent::PublishDone {request_id, status_code: PublishDoneCode::UpdateFailed, ..}]
+                    if *request_id == id
+            ),
+            "{done:?}"
+        );
+        assert!(!subscriber.is_closed() && !publisher.is_closed());
+    }
+}

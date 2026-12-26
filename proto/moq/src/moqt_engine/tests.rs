@@ -4,6 +4,7 @@ mod control;
 mod delivery;
 mod discovery;
 mod fetch;
+mod inbound;
 mod requests;
 
 use moq_quinn_proto::{Dir, Side};
@@ -888,7 +889,7 @@ fn racing_subscribe_ok_after_cancel_retires_alias_and_evicts_subgroups() {
         client
             .inbound_alias_to_track
             .get(&alias)
-            .is_some_and(|binding| binding.track == low_track && binding.active().is_none())
+            .is_some_and(|binding| binding.track == low_track && !binding.active())
     );
 
     // Late stream for retired alias is discarded even if another track is pending.

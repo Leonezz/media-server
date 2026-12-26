@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use moq_formats::{
-    primitives::{RequestId, TrackAlias},
+    primitives::RequestId,
     transport::{
         error_codes::PublishDoneCode,
         messages::{PublishDoneMessage, RequestStreamMessage},
@@ -145,23 +145,7 @@ impl MoqtSessionEngine {
         }
     }
 
-    fn recipient(&self, alias: TrackAlias) -> Option<RequestId> {
-        self.inbound_alias_to_track.get(&alias)?.request_id
-    }
-
-    pub(in crate::moqt_engine) fn note_inbound_stream(&mut self, alias: TrackAlias, sid: StreamId) {
-        if let Some(id) = self.recipient(alias) {
-            self.note_inbound_fill(id, sid);
-        }
-    }
-
-    pub(in crate::moqt_engine) fn end_inbound_stream(&mut self, alias: TrackAlias, sid: StreamId) {
-        if let Some(id) = self.recipient(alias) {
-            self.end_inbound_fill(id, sid);
-        }
-    }
-
-    pub(in crate::moqt_engine) fn note_inbound_fill(&mut self, id: RequestId, sid: StreamId) {
+    pub(in crate::moqt_engine) fn note_inbound_stream(&mut self, id: RequestId, sid: StreamId) {
         if let Some(sub) = self.subscriptions.get_mut(&id)
             && sub.open.insert(sid)
         {
@@ -169,7 +153,7 @@ impl MoqtSessionEngine {
         }
     }
 
-    pub(in crate::moqt_engine) fn end_inbound_fill(&mut self, id: RequestId, sid: StreamId) {
+    pub(in crate::moqt_engine) fn end_inbound_stream(&mut self, id: RequestId, sid: StreamId) {
         if let Some(sub) = self.subscriptions.get_mut(&id)
             && sub.open.remove(&sid)
         {
@@ -207,7 +191,7 @@ impl MoqtSessionEngine {
         self.complete_inbound(id);
     }
 
-    fn complete_inbound(&mut self, id: RequestId) {
+    pub(super) fn complete_inbound(&mut self, id: RequestId) {
         let Some(sub) = self.subscriptions.get(&id) else {
             return;
         };

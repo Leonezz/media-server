@@ -204,7 +204,7 @@ impl MoqtSessionEngine {
         if self
             .inbound_alias_to_track
             .get(&alias)
-            .is_some_and(|p| p.track != track && p.active().is_some())
+            .is_some_and(|p| p.track != track && p.active())
         {
             return self.fail_session(
                 SessionErrorCode::DuplicateTrackAlias,
@@ -217,13 +217,7 @@ impl MoqtSessionEngine {
         ) {
             return;
         }
-        self.inbound_alias_to_track.insert(
-            alias,
-            super::InboundTrack {
-                track,
-                request_id: Some(id),
-            },
-        );
+        self.bind_inbound_alias(id, alias, &track);
         self.establish_inbound_publish(id, alias);
         self.replay_pending_uni_streams_for_alias(alias);
     }
@@ -544,7 +538,7 @@ impl MoqtSessionEngine {
                 if self
                     .inbound_alias_to_track
                     .get(&request.track_alias)
-                    .is_some_and(|a| a.track != request.track && a.active().is_some())
+                    .is_some_and(|a| a.track != request.track && a.active())
                 {
                     return self.fail_session(
                         SessionErrorCode::DuplicateTrackAlias,

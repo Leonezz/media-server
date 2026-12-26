@@ -3,6 +3,7 @@
 //! its entire lifetime, even after the update response releases its credit.
 mod aliases;
 mod delivery;
+mod inbound;
 mod updates;
 
 use std::{
@@ -24,6 +25,7 @@ use moq_quinn_proto::StreamId;
 use super::{MAX_PENDING_STREAMS, MoqtSessionEngine};
 use crate::errors::{MoqProtoError, MoqProtoResult};
 pub(super) use delivery::OutboundDelivery;
+pub(super) use inbound::{LiveObject, SubgroupRecipients};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Role {
@@ -60,15 +62,25 @@ pub(super) struct Subscription {
     role: Role,
     phase: Phase,
     settings: SubscriptionSettings,
+    // Resolve relative filters against the acceptance snapshot once. A
+    // later status notification or a fill must not move the live boundary.
+    live: SubscriptionRange,
     dynamic_groups: bool,
     largest: Option<Location>,
     initial_fill: Option<LocationFilter>,
-    sent: VecDeque<(RequestId, Option<LocationFilter>)>,
+    sent: VecDeque<SentUpdate>,
     received: VecDeque<(RequestUpdateMessage, Option<RequestErrorCode>)>,
     // Stream IDs are retained only while their owner is still processing them.
     seen: u64,
     open: HashSet<StreamId>,
     drain_timeout: Duration,
+}
+
+#[derive(Debug)]
+struct SentUpdate {
+    id: RequestId,
+    fill: Option<LocationFilter>,
+    location: Option<LocationFilter>,
 }
 
 impl Subscription {
@@ -118,6 +130,7 @@ impl MoqtSessionEngine {
                 role,
                 phase: Phase::Pending,
                 settings,
+                live: SubscriptionRange::new(settings.filter, None),
                 dynamic_groups: false,
                 largest: None,
                 initial_fill,
@@ -143,6 +156,7 @@ impl MoqtSessionEngine {
         };
         sub.phase = Phase::Active(alias);
         sub.largest = largest;
+        sub.live = SubscriptionRange::new(sub.settings.filter, largest);
         sub.dynamic_groups = properties.dynamic_groups;
         sub.drain_timeout = sub
             .drain_timeout
@@ -163,6 +177,7 @@ impl MoqtSessionEngine {
             return;
         };
         sub.phase = Phase::Active(alias);
+        sub.live = SubscriptionRange::new(sub.settings.filter, sub.largest);
         if sub
             .initial_fill
             .take()
@@ -178,6 +193,7 @@ impl MoqtSessionEngine {
             return;
         };
         sub.phase = Phase::Active(alias);
+        sub.live = SubscriptionRange::new(sub.settings.filter, sub.largest);
         if sub
             .initial_fill
             .take()
@@ -209,7 +225,10 @@ impl MoqtSessionEngine {
             for p in &msg.parameters {
                 match p {
                     MessageParameter::Paused(p) => sub.settings.paused = *p,
-                    MessageParameter::LocationFilter(f) => sub.settings.filter = *f,
+                    MessageParameter::LocationFilter(f) => {
+                        sub.settings.filter = *f;
+                        sub.live = SubscriptionRange::new(*f, msg.largest_object().or(sub.largest));
+                    }
                     _ => {}
                 }
             }
@@ -254,21 +273,6 @@ impl MoqtSessionEngine {
         }
     }
 
-    fn retire_inbound_alias(&mut self, id: RequestId, alias: TrackAlias) {
-        if let Some(binding) = self.inbound_alias_to_track.get_mut(&alias)
-            && binding.request_id == Some(id)
-        {
-            binding.request_id = self
-                .subscriptions
-                .iter()
-                .find(|(_, s)| s.role == Role::Subscriber && s.phase.alias() == Some(alias))
-                .map(|(&id, _)| id);
-            if binding.request_id.is_none() {
-                self.evict_subgroups(Some(alias));
-            }
-        }
-    }
-
     /// STOP_SENDING for one fill does not cancel the live subscription.
     pub fn cancel_fill(&mut self, id: RequestId) -> bool {
         let Some(fetch) = self.inbound_fetches.get(&id) else {
@@ -281,7 +285,7 @@ impl MoqtSessionEngine {
         self.inbound_fetches.remove(&id);
         self.evict_inbound_fetch_streams(id);
         if let Some(stream_id) = stream {
-            self.end_inbound_fill(subscription, stream_id);
+            self.end_inbound_stream(subscription, stream_id);
         }
         true
     }
