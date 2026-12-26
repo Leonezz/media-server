@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
+import wire from './fixtures/moqt-23.json' with { type: 'json' };
 import { useStudioStore } from '../src/core/store.ts';
 import { publishFromBrowser, useBrowserPublishStore } from '../src/components/drawer/browser-publish-store.ts';
 import { AccessError } from '../src/core/api-client.ts';
@@ -15,6 +16,7 @@ import {
   MSG_SUBSCRIBE_OK, MSG_REQUEST_OK, MSG_REQUEST_ERROR, mediaTimestampUs,
   decodeSubscribeOk, validatePublishOk, requestErrorCode, encodePublishRequest, decodeDatagram,
   encodeFillUpdate, validateServerSetup, Close, concatBytes,
+  MSG_GOAWAY, MSG_PUBLISH_DONE, decodeGoaway, decodePublishDone, publishDone,
 } from '../src/core/media/moq-wire.ts';
 
 import { MsfCatalog, msfPayload } from '../src/core/media/moq-catalog.ts';
@@ -22,66 +24,81 @@ import { LocClock, TrackDelivery } from '../src/core/media/moq-delivery.ts';
 import { gzipSync } from 'node:zlib';
 
 test('vi64 accepts all prefix widths and waits for every required octet', () => {
-  for (const [value, raw] of [
-    [37n, [0x25]], [15_293n, [0xbb, 0xbd]], [226_442_877n, [0xed, 0x7f, 0x3e, 0x7d]],
-    [2_893_212_287_960n, [0xfa, 0xa1, 0xa0, 0xe4, 3, 0xd8]], [(1n << 64n) - 1n, Array(9).fill(0xff)],
-  ]) {
-    assert.deepEqual([...encodeVi64(value)], raw);
-    assert.deepEqual(tryDecodeVi64(Uint8Array.from(raw)), { value, bytesRead: raw.length });
-  }
-  assert.deepEqual(tryDecodeVi64(Uint8Array.of(0x80, 37)), { value: 37n, bytesRead: 2 });
-  for (let width = 1; width <= 9; width++) {
-    const value = 1n << BigInt(7 * (width - 1));
-    const bytes = encodeVi64(value);
-    assert.equal(bytes.length, width);
-    for (let cut = 0; cut < width; cut++) assert.equal(tryDecodeVi64(bytes.subarray(0, cut)), null);
-    assert.deepEqual(tryDecodeVi64(bytes), { value, bytesRead: width });
+  // These are hand-written bytes, shared with moq-formats. Decimal strings
+  // keep the expected integers exact across JSON readers, including u64::MAX.
+  for (const [n, raw] of wire.vi64) assert.deepEqual([...encodeVi64(BigInt(n))], raw);
+  for (const [n, raw] of [...wire.vi64, ...wire.non_minimal_vi64]) {
+    const bytes = Uint8Array.from(raw);
+    for (let cut = 0; cut < bytes.length; cut++) assert.equal(tryDecodeVi64(bytes.subarray(0, cut)), null);
+    const expected = { value: BigInt(n), bytesRead: raw.length };
+    assert.deepEqual(tryDecodeVi64(bytes), expected);
+    assert.deepEqual(tryDecodeVi64(Uint8Array.of(0, ...raw, 42), 1), expected);
   }
   assert.throws(() => encodeVi64(-1), RangeError);
   assert.throws(() => encodeVi64(1n << 64n), RangeError);
 });
 
 test('draft-23 control messages match independent vi64 bytes, no old request IDs or WT PATH', async () => {
-  const setup = encodeSetupMessage();
-  assert.deepEqual([...setup.slice(0, 5)], [0xaf, 0x00, 23, 7, 21]);
-  assert.deepEqual(await subgroupReader([0xaf, 0, 0]).readUniHeader(), { kind: 'setup' });
+  assert.deepEqual([...encodeSetupMessage()], wire.studio_setup);
+  for (const raw of [wire.setup, wire.studio_setup, wire.setup_max]) {
+    assert.deepEqual(await subgroupReader(raw).readUniHeader(), { kind: 'setup' });
+  }
   await assert.rejects(subgroupReader([0x6f, 0, 0, 0]).readUniHeader(), { code: Close.invalidHeader });
-  for (const malformed of [[0xaf, 0], [0xaf, 0, 2, 7], [0xaf, 0, 3, 1, 1, 47]]) {
-    await assert.rejects(subgroupReader(malformed).readUniHeader(), RangeError);
+  await assert.rejects(subgroupReader([0xaf, 0, 3, 1, 1, 47]).readUniHeader(), { code: Close.path });
+  for (const raw of wire.truncated_setup) {
+    await assert.rejects(subgroupReader(raw).readUniHeader(), { code: Close.malformedMessage });
   }
   assert.deepEqual([...encodeFullTrackName(['x'.repeat(64)], 'y'.repeat(128)).slice(66, 68)], [0x80, 0x80]);
   assert.throws(() => encodeFullTrackName(['a', ''], 'video'), RangeError);
   assert.throws(() => encodeFullTrackName(['é'.repeat(2048)], 'v'), RangeError);
   assert.throws(() => encodeFullTrackName(['x'], '\ud800'), RangeError);
   const target = { requestId: 128, namespace: ['a'], trackName: 'b' };
-  assert.deepEqual([...encodeSubscribeRequest({ ...target, priority: 128 })], [
-    3, 19, 0x80, 0x80, 1, 1, 97, 1, 98, 4, 0x20, 0x80, 1, 5, 1, 1, 1, 1, 0x21, 1, 1,
+  assert.deepEqual([...encodeSubscribeRequest({ ...target, priority: 128 })], wire.subscribe);
+  assert.deepEqual([...encodePublishRequest({ ...target, trackAlias: 64 })], wire.publish);
+  assert.deepEqual([...encodeFillUpdate(2)], wire.fill_update);
+  assert.deepEqual([...publishDone('ended', 0)], wire.publish_done);
+  const reader = subgroupReader([
+    ...wire.subscribe_ok, ...wire.non_minimal_subscribe_ok, ...wire.request_ok,
+    ...wire.request_error, ...wire.publish_done, ...wire.goaway,
   ]);
-  assert.deepEqual([...encodePublishRequest({ ...target, trackAlias: 64 })], [0x1d, 9, 0x80, 0x80, 1, 1, 97, 1, 98, 64, 0]);
-  assert.deepEqual([...encodeFillUpdate(2)], [2, 9, 2, 2, 0x21, 5, 2, 1, 0x21, 1, 1]);
-  const reader = subgroupReader([4, 2, 64, 0, 7, 1, 0, 5, 5, 0x10, 0, 0, 2, 7]);
   const subscription = await reader.readControlFrame();
   assert.equal(subscription.msgType, MSG_SUBSCRIBE_OK);
   assert.equal(decodeSubscribeOk(subscription.payload).alias, 64n);
-  validatePublishOk((await reader.readControlFrame()).payload);
-  assert.equal(requestErrorCode((await reader.readControlFrame()).payload), 0x10n);
+  assert.deepEqual(await reader.readControlFrame(), subscription);
+  const ok = await reader.readControlFrame();
+  assert.equal(ok.msgType, MSG_REQUEST_OK);
+  validatePublishOk(ok.payload);
+  const error = await reader.readControlFrame();
+  assert.equal(error.msgType, MSG_REQUEST_ERROR);
+  assert.equal(requestErrorCode(error.payload), 0x10n);
+  const done = await reader.readControlFrame();
+  assert.equal(done.msgType, MSG_PUBLISH_DONE);
+  assert.deepEqual(decodePublishDone(done.payload), { status: 2n, streams: 0n });
+  const goaway = await reader.readControlFrame();
+  assert.equal(goaway.msgType, MSG_GOAWAY);
+  assert.equal(decodeGoaway(goaway.payload), 0n);
   assert.equal(await reader.readControlFrame(), null);
 });
 
 test('SETUP ignores unknown extensions, honors odd 0x09 and rejects old or malformed fields', async () => {
   const setup = Uint8Array.of(9, 3, 0xc0, 0xff, 0xff, 1, 42, 0, 43);
   validateServerSetup(setup);
-  for (const payload of [[9, 1, 2], [9, 4, 0xc0, 0xff, 0xff, 0], [5, 0], [6, 0, 0, 0]]) {
+  await assert.rejects(subgroupReader(wire.setup_size_trailing).readUniHeader(), { code: Close.malformedKvp });
+  for (const payload of [[9, 1, 2], [5, 0], [6, 0, 0, 0]]) {
     assert.throws(() => validateServerSetup(Uint8Array.from(payload)), RangeError);
   }
   for (const raw of [[0x30, 2], [0x0e, 0x81, 0], [0x22, 0], [0x0b, 0, 0, 0]]) {
     assert.throws(() => decodeSubscribeOk(Uint8Array.of(1, 0, ...raw)), { code: Close.malformedKvp });
   }
   assert.throws(() => validatePublishOk(Uint8Array.of(0, 2, 4)), RangeError);
-  assert.throws(() => decodeSubscribeOk(Uint8Array.of(2, 1, 0x20, 64)), { code: Close.invalidParameter });
+  const badOk = await subgroupReader(wire.invalid_subscribe_ok).readControlFrame();
+  assert.throws(() => decodeSubscribeOk(badOk.payload), { code: Close.invalidParameter });
+  const badGoaway = await subgroupReader(wire.missing_goaway_timeout).readControlFrame();
+  assert.throws(() => decodeGoaway(badGoaway.payload), RangeError);
+  assert.equal(requestErrorCode(Uint8Array.of(0x10, 0, 0, 2, 7)), 0x10n);
   assert.throws(() => requestErrorCode(Uint8Array.of(1, 2)), RangeError);
-  await assert.rejects(subgroupReader([3, 0xc1, 0, 0]).readControlFrame(), { code: Close.length });
-  await assert.rejects(subgroupReader([3, 0x80]).readControlFrame(), { code: Close.malformedMessage });
+  await assert.rejects(subgroupReader(wire.oversized_request).readControlFrame(), { code: Close.length });
+  await assert.rejects(subgroupReader(wire.truncated_request).readControlFrame(), { code: Close.malformedMessage });
   const reply = decodeSubscribeOk(Uint8Array.of(1, 2, 8, 64, 1, 42, 7, 8, 64));
   assert.deepEqual(reply.largest, { groupId: 42n, objectId: 7n });
   assert.equal(reply.properties.get(8n), 64n);
@@ -110,34 +127,34 @@ function subgroupReader(bytes) {
 
 const sampleHeader = { groupId: 0n, subgroupId: 0n, hasProperties: true };
 
-test('MoQ reads the Rust subgroup vectors one byte at a time and writes matching LOC properties', async () => {
-  // Same independent bytes as formats/moq/src/tests.rs, including the First Object bit.
-  const reader = subgroupReader([0x70, 64, 0x80, 0x80]);
+test('MoQ reads shared subgroup and FETCH vectors one byte at a time with matching LOC properties', async () => {
+  const reader = subgroupReader(wire.subgroup_header);
   assert.deepEqual(await reader.readUniHeader(), {
     kind: 'subgroup', trackAlias: 64n, groupId: 128n, subgroupId: 0n, hasProperties: false, endOfGroupOnFin: false,
   });
-  const record = [0, 5, 8, 64, 8, 0x80, 0x80, 1, 120];
+  const record = wire.subgroup_object;
   assert.deepEqual([...encodeSubgroupObject({
     objectIdDelta: 0, hasProperties: true,
     properties: [{ key: 8, varint: 64 }, { key: 16, varint: 128 }], payload: Uint8Array.of(120),
   })], record);
   const obj = await subgroupReader(record).readSubgroupObject(sampleHeader);
+  const fetch = await subgroupReader(wire.fetch_object).readFetchRecord();
+  assert.equal(fetch.object.groupId, 1n);
+  assert.equal(fetch.object.objectId, 2n);
+  assert.deepEqual(fetch.object.properties, obj.properties);
+  assert.deepEqual(fetch.object.payload, obj.payload);
   assert.equal(mediaTimestampUs(obj.properties, new Map()), 2_000_000);
   assert.equal(obj.properties.get(8n), 64n);
   assert.deepEqual([...obj.payload], [120]);
 });
 
 test('MoQ rejects invalid or incomplete objects instead of consuming the next record', async () => {
-  for (const bytes of [
-    [0, 0, 0, 1], // not a draft-23 status
-    [0, 2, 16, 1, 0, 3], // properties on EndOfGroup
-    [0, 2, 8, 0, 1, 120], // zero timescale
-    [0, 2, 16, 0x80, 1, 120], // truncated LOC value inside a bounded block
-    [0, 0, 0x81], // truncated vi64
-    [0, 0, 2, 120], // truncated payload
-    [0, 0, 0xe1, 0, 0, 0], // 16 MiB plus framing
-  ]) {
-    await assert.rejects(subgroupReader(bytes).readSubgroupObject(sampleHeader), RangeError);
+  await assert.rejects(subgroupReader(wire.status_with_properties).readSubgroupObject(sampleHeader), {
+    code: Close.invalidStatus,
+  });
+  // Forbidden status, zero timescale, truncated property/length/payload and an oversized object.
+  for (const bytes of wire.invalid_subgroups) {
+    await assert.rejects(subgroupReader(bytes).readSubgroupObject(sampleHeader), RangeError, String(bytes));
   }
 });
 
@@ -167,16 +184,7 @@ test('MoQ preserves payload boundaries, frame marking and timestamps across adja
 });
 
 test('FETCH rules preserve prior fields across missing ranges without reusing SUBGROUP status', async () => {
-  const stream = subgroupReader([
-    5, 0x80, 0x80,
-    0x3f, 42, 2, 7, 128, 2, 16, 10, 1, 88,
-    1, 0,                             // prior subgroup; empty payload, no status
-    0x81, 0x0c, 0, 1,                 // Unknown through (42,10)
-    0x06, 1, 1, 89,                   // skip two: prior ID + 1 + 2 = 13
-    0x80, 0x80,                       // end of group
-    0x0c, 0, 0, 1, 90,
-    0x80, 0x81,
-  ]);
+  const stream = subgroupReader([...wire.fetch_header, ...wire.fetch_records.flat()]);
   assert.deepEqual(await stream.readUniHeader(), { kind: 'fetch', requestId: 128n });
   const first = (await stream.readFetchRecord()).object;
   assert.equal(first.objectId, 7n);
@@ -212,13 +220,14 @@ test('invalid, truncated and overflowing FETCH fields fail before consuming late
 });
 
 test('datagrams share immutable properties, preserve full-width aliases and reject invalid combinations', () => {
-  const packet = decodeDatagram(Uint8Array.of(0x0d, ...Array(9).fill(255), 1, 4, 11, 2, 16, 5, 99));
+  const packet = decodeDatagram(Uint8Array.from(wire.immutable_datagram));
   assert.equal(packet.trackAlias, (1n << 64n) - 1n);
   assert.equal(packet.objectId, 0n);
   assert.equal(mediaTimestampUs(packet.properties, new Map()), 5);
   assert.equal(mediaTimestampUs(packet.properties, new Map([[8n, 10n]])), 500000);
   assert.deepEqual([...packet.payload], [99]);
-  for (const raw of [[0x10], [0x22], [0x0d, 2, 0, 0], [0x2c, 2, 0, 1],
+  assert.throws(() => decodeDatagram(Uint8Array.from(wire.invalid_datagram_status)), { code: Close.invalidStatus });
+  for (const raw of [[0x10], [0x22], [0x0d, 2, 0, 0],
     [0x2d, 2, 0, 2, 16, 1, 3], [0x0d, 2, 0, 4, 11, 2, 11, 0]]) {
     assert.throws(() => decodeDatagram(Uint8Array.from(raw)), RangeError);
   }
