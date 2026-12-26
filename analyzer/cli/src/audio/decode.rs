@@ -5,8 +5,8 @@ use analyzer_core::{
     export::{ExistingFile, write_export},
 };
 use analyzer_playback::{
-    AudioAnalysis, AudioContext, AudioDecoder, AudioOrigin, AudioRegion, DecodedAudioChunk,
-    frame::measured_ranges,
+    AudioAnalysis, AudioChannels, AudioContext, AudioDecoder, AudioOrigin, AudioRegion,
+    DecodedAudioChunk, frame::measured_ranges,
 };
 use analyzer_runtime::context::{analyze_audio_context, bin_samples, decode_audio_interval};
 use serde_json::{Value, json};
@@ -87,6 +87,15 @@ fn sources(origins: &[AudioOrigin]) -> Vec<Value> {
 }
 
 fn region(index: usize, region: &AudioRegion, series: bool) -> Value {
+    let channels = match &region.channels {
+        AudioChannels::Output(i) => json!({"kind":"output","outputs":[i]}),
+        AudioChannels::Shared(group) => {
+            json!({"kind":"shared","outputs":group.outputs(),"reason":group.reason.label()})
+        }
+        AudioChannels::Global => json!({"kind":"global"}),
+        AudioChannels::Unmapped => json!({"kind":"unmapped"}),
+        AudioChannels::Unknown => json!({"kind":"unknown"}),
+    };
     let measurements = region
         .series
         .iter()
@@ -99,7 +108,7 @@ fn region(index: usize, region: &AudioRegion, series: bool) -> Value {
             row
         })
         .collect::<Vec<_>>();
-    json!({"index":index,"label":region.label,"samples":region.samples,"fields":region.fields,
+    json!({"index":index,"channels":channels,"label":region.label,"samples":region.samples,"fields":region.fields,
         "sources":sources(&region.sources),"series":measurements})
 }
 
@@ -132,18 +141,22 @@ fn measure(q: &Request, a: &AudioAnalysis, report: &mut Report) -> Result<(), Pr
             report.data["value"] = json!(a.sample(channel, index));
         }
         if let Some(probe) = &a.probe {
-            let mut rows = q.page.collect(
-                probe
-                    .regions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| q.sample.is_none_or(|i| r.samples.contains(&i)))
-                    .map(|(index, r)| region(index, r, q.series)),
+            let page = a.region_page(filter, q.sample, q.page.cursor, q.page.limit as usize);
+            if page.partial {
+                report.partial(json!({"code":"partial_audio_attribution",
+                    "truncated":probe.truncated, "synthesized":probe.synthesis.is_some()}));
+            }
+            report.data["rows"] = Value::Array(
+                page.indices
+                    .into_iter()
+                    .map(|index| region(index, &probe.regions[index], q.series))
+                    .collect(),
             );
-            report.data["rows"] = rows["rows"].take();
-            report.data["next_cursor"] = rows["next_cursor"].clone();
+            report.data["next_cursor"] = json!(page.next_cursor);
             report.data["probe"] = json!({"title":probe.title,"fields":probe.fields,
-                "sources":sources(&probe.sources),"region_count":probe.regions.len()});
+                "sources":sources(&probe.sources),"region_count":probe.regions.len(),
+                "truncated":probe.truncated,
+                "synthesis":probe.synthesis.map(|s| json!({"transform":s.transform,"history":s.history}))});
         } else {
             report.partial(json!({"code":"not_captured","operation":"audio_regions"}));
         }

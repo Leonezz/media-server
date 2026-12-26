@@ -630,10 +630,17 @@ fn native_pcm_seeks_spectra_and_windows_survive_track_changes() {
                     assert!((hz - tone[ch]).abs() < 3., "channel {ch}, frequency {hz}");
                 }
                 if count == 1152 {
-                    assert_eq!(probe.regions.len(), 4);
-                    assert_eq!(probe.regions[2].samples, 576..1152);
+                    let individual = probe
+                        .regions
+                        .iter()
+                        .filter(|r| {
+                            matches!(r.channels, analyzer_playback::AudioChannels::Output(_))
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(individual.len(), 4);
+                    assert_eq!(individual[2].samples, 576..1152);
                     assert!(probe.sources.iter().any(|a| a.frame_id < ids[i]));
-                    for r in &probe.regions {
+                    for r in individual {
                         assert!(!r.series[0].values.is_empty());
                         let bits: u64 = r.sources.iter().map(|s| s.bits.end - s.bits.start).sum();
                         assert_eq!(r.fields[1].1, format!("{bits} bits"));

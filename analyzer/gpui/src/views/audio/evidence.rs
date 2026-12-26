@@ -33,6 +33,10 @@ struct Evidence {
     source: SourceId,
     frame: FrameId,
     probe: Arc<AudioProbe>,
+    channel: usize,
+    visible: Vec<usize>,
+    selected: Vec<usize>,
+    partial: bool,
     sample: Option<usize>,
     ranges: Vec<Range<usize>>,
     samples: usize,
@@ -43,24 +47,26 @@ impl Evidence {
         source: SourceId,
         frame: FrameId,
         analysis: &AudioAnalysis,
+        channel: usize,
         sample: Option<usize>,
     ) -> Option<Self> {
         let probe = analysis.probe.as_ref()?.clone();
         let count = analysis.samples_per_channel;
         if count == 0
             || sample.is_some_and(|n| n >= count)
-            || analysis.layout.is_empty()
+            || channel >= analysis.layout.len()
             || analysis.layout.len() != analysis.channels.len()
         {
             return None;
         }
         // Multiple channels and coupling can describe the very same interval.
         // Give the time axis one stop per interval, preserving all details below.
-        let mut ranges: Vec<_> = probe
-            .regions
+        let limit = probe.regions.len().max(1);
+        let frame_page = analysis.region_page(Some(channel), None, 0, limit);
+        let visible = frame_page.indices;
+        let mut ranges: Vec<_> = visible
             .iter()
-            .map(|region| region.samples.clone())
-            .filter(|r| !r.is_empty() && r.end <= count)
+            .map(|&i| probe.regions[i].samples.clone())
             .collect();
         if ranges.is_empty()
             && probe.fields.is_empty()
@@ -70,7 +76,22 @@ impl Evidence {
         }
         ranges.sort_unstable_by_key(|r| (r.start, r.end));
         ranges.dedup();
+        let (selected, partial) = if sample.is_some() {
+            let page = analysis.region_page(Some(channel), sample, 0, limit);
+            (page.indices, page.partial)
+        } else {
+            let first = visible
+                .iter()
+                .copied()
+                .filter(|&i| ranges.first() == Some(&probe.regions[i].samples))
+                .collect();
+            (first, frame_page.partial)
+        };
         Some(Self {
+            channel,
+            visible,
+            selected,
+            partial,
             source,
             frame,
             probe,
@@ -108,22 +129,22 @@ impl Evidence {
                 }
             }
         };
-        Self::new(tab.session.source_id, frame_id, analysis, sample)
+        let channel = super::frame::channel_index(services, tab, analysis, cx);
+        Self::new(tab.session.source_id, frame_id, analysis, channel, sample)
     }
 
     /// An unpinned frame previews its first time unit. Never substitute a
     /// neighboring region for a selected sample that lacks evidence.
     fn matches(&self, range: &Range<usize>) -> bool {
-        self.ranges.contains(range)
-            && self.sample.map_or_else(
-                || self.ranges.first() == Some(range),
-                |sample| range.contains(&sample),
-            )
+        self.selected
+            .iter()
+            .any(|&i| &self.probe.regions[i].samples == range)
     }
 
     fn same_selection(&self, other: &Self) -> bool {
         self.source == other.source
             && self.frame == other.frame
+            && self.channel == other.channel
             && self.sample == other.sample
             && Arc::ptr_eq(&self.probe, &other.probe)
     }
@@ -161,9 +182,9 @@ impl Evidence {
             let svc = services.clone();
             let evidence = self.clone();
             let labels = self
-                .probe
-                .regions
+                .visible
                 .iter()
+                .map(|&i| &self.probe.regions[i])
                 .filter(|r| &r.samples == range)
                 .map(|r| r.label.as_str())
                 .collect::<Vec<_>>()
@@ -278,6 +299,16 @@ impl Evidence {
         {
             summary = summary.child(note(t!("audio_no_region")));
         }
+        if self.partial {
+            summary = summary.child(note(t!("audio_partial_attribution")));
+        }
+        if self.sample.is_some()
+            && let Some(synthesis) = self.probe.synthesis
+        {
+            summary = summary
+                .child(note(synthesis.transform))
+                .child(note(synthesis.history));
+        }
         panel = panel.child(summary);
         let (summaries, measured) = self.regions();
         let has_region = !summaries.is_empty() || !measured.is_empty();
@@ -317,8 +348,9 @@ impl Evidence {
     // Fields and source fragments that describe the whole time unit remain
     // visible when inspecting an individual channel or a shared spectrum.
     fn regions(&self) -> (Vec<usize>, Vec<usize>) {
-        (0..self.probe.regions.len())
-            .filter(|&i| self.matches(&self.probe.regions[i].samples))
+        self.selected
+            .iter()
+            .copied()
             .partition(|&i| self.probe.regions[i].series.is_empty())
     }
 
@@ -344,6 +376,9 @@ impl Evidence {
                 )
                 .into_owned(),
             ));
+        if let Some(scope) = region.channels.scope_label() {
+            section = section.child(note(scope));
+        }
         if !region.fields.is_empty() {
             section = section.child(facts(layout, region.fields.iter().cloned()));
         }
@@ -365,8 +400,9 @@ impl RenderOnce for RegionPicker {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let first = self.measured[0];
         let key = format!(
-            "audio-region-{:p}-{first}",
-            Arc::as_ptr(&self.evidence.probe)
+            "audio-region-{:p}-{}-{first}",
+            Arc::as_ptr(&self.evidence.probe),
+            self.evidence.channel
         );
         let selected = window.use_keyed_state(key, cx, |_, _| first);
         let current = *selected.read(cx);
@@ -488,6 +524,7 @@ mod tests {
 
     fn frame() -> AudioAnalysis {
         let region = |label: &str, samples| AudioRegion {
+            channels: analyzer_playback::AudioChannels::Global,
             label: label.into(),
             samples,
             fields: Vec::new(),
@@ -501,6 +538,8 @@ mod tests {
             samples: vec![0.; 2 * 1152],
             probe: Some(Arc::new(AudioProbe {
                 title: "Time measurements",
+                truncated: false,
+                synthesis: None,
                 fields: Vec::new(),
                 regions: vec![
                     region("second", 576..1152),
@@ -525,7 +564,7 @@ mod tests {
         let analysis = frame();
         let selected = focus.frame_sample(analysis.samples_per_channel);
         let evidence =
-            Evidence::new(SourceId::allocate(), FrameId(4), &analysis, selected).unwrap();
+            Evidence::new(SourceId::allocate(), FrameId(4), &analysis, 0, selected).unwrap();
         assert_eq!(evidence.sample, None);
         assert!(evidence.matches(&(0..576)));
         assert_eq!(focus.frame_sample(1_920), Some(1_200));
@@ -541,7 +580,7 @@ mod tests {
             (Some(1151), vec!["second"]),
         ] {
             let evidence =
-                Evidence::new(SourceId::allocate(), FrameId(3), &analysis, sample).unwrap();
+                Evidence::new(SourceId::allocate(), FrameId(3), &analysis, 0, sample).unwrap();
             assert_eq!(evidence.ranges, [0..576, 576..1152]);
             let labels = evidence
                 .probe
@@ -555,11 +594,36 @@ mod tests {
     }
 
     #[test]
+    fn switching_output_invalidates_source_actions_and_keeps_shared_rows() {
+        use analyzer_playback::{AudioChannels, AudioSharing};
+        let mut analysis = frame();
+        let probe = Arc::make_mut(analysis.probe.as_mut().unwrap());
+        let mut shared = probe.regions[1].clone();
+        shared.channels = AudioChannels::routed([0, 1], AudioSharing::MidSide);
+        probe.regions.truncate(3);
+        probe.regions[1].channels = AudioChannels::Output(0);
+        probe.regions[2].channels = AudioChannels::Output(1);
+        probe.regions.push(shared);
+        let source = SourceId::allocate();
+        let left = Evidence::new(source, FrameId(4), &analysis, 0, Some(115)).unwrap();
+        let right = Evidence::new(source, FrameId(4), &analysis, 1, Some(115)).unwrap();
+        assert_eq!(left.regions().0, [1, 3]);
+        assert_eq!(right.regions().0, [2, 3]);
+        assert!(!left.same_selection(&right));
+        assert!(!right.visible.contains(&1));
+        assert!(Evidence::new(source, FrameId(4), &analysis, 2, Some(115)).is_none());
+        analysis.gaps = std::iter::once(100..200).collect::<Vec<_>>().into();
+        let gap = Evidence::new(source, FrameId(4), &analysis, 0, Some(115)).unwrap();
+        assert!(gap.partial && gap.selected.is_empty());
+        assert!(!gap.matches(&(0..576)));
+    }
+
+    #[test]
     fn stale_origin_actions_expire_on_sample_change_or_redecode_of_the_same_frame() {
         let analysis = frame();
         let source = SourceId::allocate();
         let select = |source, frame, analysis: &AudioAnalysis, sample| {
-            Evidence::new(source, FrameId(frame), analysis, Some(sample)).unwrap()
+            Evidence::new(source, FrameId(frame), analysis, 0, Some(sample)).unwrap()
         };
         let before = select(source, 4, &analysis, 575);
         assert!(before.same_selection(&select(source, 4, &analysis, 575)));
@@ -589,10 +653,11 @@ mod tests {
             probe.regions.push(measured);
         }
         let evidence =
-            Evidence::new(SourceId::allocate(), FrameId(10), &analysis, Some(256)).unwrap();
+            Evidence::new(SourceId::allocate(), FrameId(10), &analysis, 0, Some(256)).unwrap();
         assert_eq!(evidence.ranges.len(), 1);
         assert_eq!(evidence.regions(), (vec![0], (1..=7).collect()));
-        let next = Evidence::new(SourceId::allocate(), FrameId(10), &analysis, Some(512)).unwrap();
+        let next =
+            Evidence::new(SourceId::allocate(), FrameId(10), &analysis, 0, Some(512)).unwrap();
         assert_eq!(next.regions(), (vec![], vec![]));
     }
 
@@ -601,11 +666,11 @@ mod tests {
         let mut analysis = frame();
         Arc::make_mut(analysis.probe.as_mut().unwrap()).regions[0].samples = 600..1152;
         let id = SourceId::allocate();
-        let evidence = Evidence::new(id, FrameId(7), &analysis, Some(580)).unwrap();
+        let evidence = Evidence::new(id, FrameId(7), &analysis, 0, Some(580)).unwrap();
         assert!(!evidence.ranges.iter().any(|r| evidence.matches(r)));
-        assert!(Evidence::new(id, FrameId(7), &analysis, Some(1152)).is_none());
+        assert!(Evidence::new(id, FrameId(7), &analysis, 0, Some(1152)).is_none());
         analysis.probe = None;
-        assert!(Evidence::new(id, FrameId(7), &analysis, None).is_none());
+        assert!(Evidence::new(id, FrameId(7), &analysis, 0, None).is_none());
     }
 
     fn decoded_track(
@@ -657,10 +722,17 @@ mod tests {
             store.active_tab().session.source_id,
             frame,
             &analysis,
+            0,
             Some(503),
         )
         .unwrap();
-        assert_eq!(evidence.regions(), (vec![], vec![0, 1]));
+        let (summary, measured) = evidence.regions();
+        assert_eq!(measured, [0]);
+        assert!(
+            summary
+                .iter()
+                .all(|&i| evidence.probe.regions[i].channels.sharing().is_some())
+        );
         assert!(evidence.probe.sources.len() >= 2);
         assert!(evidence.probe.sources.iter().any(|p| p.frame_id < frame));
         store.engine.reduce(AppCommand::SetAudioSample(Some(503)));
@@ -781,6 +853,7 @@ mod tests {
                 store.active_tab().session.source_id,
                 frame,
                 &analysis,
+                0,
                 Some(block * 256),
             )
             .unwrap();
@@ -810,8 +883,27 @@ mod tests {
             );
             store.engine.reduce(AppCommand::NavigateBack);
             assert_eq!(store.active_tab().audio_focus.sample, Some(block * 256));
-            assert!(measured.len() >= analysis.layout.len());
+            assert!(!measured.is_empty());
             for i in 0..analysis.layout.len() {
+                let channel_view = Evidence::new(
+                    store.active_tab().session.source_id,
+                    frame,
+                    &analysis,
+                    i,
+                    Some(block * 256),
+                )
+                .unwrap();
+                let (_, measured) = channel_view.regions();
+                assert_eq!(
+                    measured
+                        .iter()
+                        .filter(|&&n| matches!(
+                            evidence.probe.regions[n].channels,
+                            analyzer_playback::AudioChannels::Output(_)
+                        ))
+                        .count(),
+                    1
+                );
                 let label = analysis.layout.label(i);
                 let region = measured
                     .iter()
@@ -853,18 +945,19 @@ mod tests {
                     .all(|c| !c.samples.is_empty() && !c.spectrum.magnitudes.is_empty())
             );
             if let Some(probe) = &analysis.probe {
-                let evidence = Evidence::new(session.source_id, frame, &analysis, None).unwrap();
+                let evidence = Evidence::new(session.source_id, frame, &analysis, 0, None).unwrap();
                 assert!(Arc::ptr_eq(probe, &evidence.probe));
                 for region in &probe.regions {
                     assert!(evidence.ranges.contains(&region.samples));
                     let sample = region.samples.end - 1;
                     let selected =
-                        Evidence::new(session.source_id, frame, &analysis, Some(sample)).unwrap();
+                        Evidence::new(session.source_id, frame, &analysis, 0, Some(sample))
+                            .unwrap();
                     assert!(selected.matches(&region.samples));
                 }
             }
             analysis.probe = None;
-            assert!(Evidence::new(session.source_id, frame, &analysis, None).is_none());
+            assert!(Evidence::new(session.source_id, frame, &analysis, 0, None).is_none());
         }
     }
 
@@ -874,11 +967,11 @@ mod tests {
         let id = SourceId::allocate();
         let frame_id = FrameId(4);
         Arc::make_mut(audio.probe.as_mut().unwrap()).regions.clear();
-        assert!(Evidence::new(id, frame_id, &audio, None).is_none());
+        assert!(Evidence::new(id, frame_id, &audio, 0, None).is_none());
         Arc::make_mut(audio.probe.as_mut().unwrap())
             .fields
             .push(("Rate", "48000 Hz".into()));
-        let summary = Evidence::new(id, frame_id, &audio, None).unwrap();
+        let summary = Evidence::new(id, frame_id, &audio, 0, None).unwrap();
         assert!(summary.ranges.is_empty());
         assert_eq!(summary.probe.fields[0].1, "48000 Hz");
     }

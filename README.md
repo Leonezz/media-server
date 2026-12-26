@@ -140,7 +140,7 @@ Check the [available analysis commands](docs/reference.md#从命令行查询索�
 ./yams-probe audio sample train-passage.mp4 --record 452 --channel 0 --sample 512 --format json
 ```
 
-On this sample, the native Y value at (326, 325) is 80. The audio command reads sample 512 from the first channel of record #452.
+On this sample, the native Y value at (326, 325) is 80. The audio command reads sample 512 from the first channel of record #452. Its evidence includes regions for that output and identifies contributions shared with other channels. A partial trace can still include an exact PCM reading.
 
 The [film](landing/media/analyzer/en/promo.mp4?raw=1) shows [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2) on macOS. The 12.012-second H.264/AAC sample and field sound are adapted from [Benoît Prieur’s train footage](https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm) under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
 

@@ -1,6 +1,9 @@
 //! The channel stream carries coefficients in window-group order. Keep the
 //! band index separate from the deinterleaved bin and the PCM sample index.
-use analyzer_playback::{AudioProbe, AudioRegion, AudioSeries, ChannelLayout, Speaker};
+use analyzer_playback::{
+    AudioChannels, AudioProbe, AudioRegion, AudioSeries, AudioSharing, AudioSynthesis,
+    ChannelLayout, Speaker,
+};
 use codec_aac::{
     decode::{
         AdtsBlock, BandEvidence, ChannelEvidence, CouplingPoint, DecodedFrame, OutputProfile,
@@ -173,7 +176,49 @@ pub(super) fn build(
     let n = decoded.pcm.len() / layout.len();
     let core = self::layout(config, config.channels())?;
     let has_sbr = decoded.profile != OutputProfile::Lc;
+    let ps = decoded.profile == OutputProfile::HeV2;
+    let output = |channel| {
+        if ps {
+            AudioChannels::routed(0..layout.len(), AudioSharing::ParametricStereo)
+        } else {
+            AudioChannels::Output(channel)
+        }
+    };
     let mut regions = Vec::new();
+    // Both channels of a CPE share the same element header span. The
+    // interleaved speaker order need not leave this pair adjacent.
+    let mut stereo = Vec::new();
+    for (i, left) in decoded.channels.iter().enumerate() {
+        let Some(right) = decoded.channels[i + 1..]
+            .iter()
+            .find(|ch| ch.header_bits == left.header_bits)
+        else {
+            continue;
+        };
+        let bands = || left.bands.iter().chain(&right.bands);
+        let Some(reason) =
+            AudioSharing::stereo(bands().any(|b| b.mid_side), bands().any(|b| b.intensity))
+        else {
+            continue;
+        };
+        let mut sources = origins(left.header_bits.clone())?;
+        sources.extend(origins(left.bits.clone())?);
+        sources.extend(origins(right.bits.clone())?);
+        stereo.push(AudioRegion {
+            channels: AudioChannels::routed(
+                [usize::from(left.channel), usize::from(right.channel)],
+                reason,
+            ),
+            label: format!("{} {} · {}", left.element, left.tag, reason.label()),
+            samples: 0..n,
+            sources,
+            fields: vec![(
+                "Contribution",
+                "Pair header and both coded channel streams".into(),
+            )],
+            series: Vec::new(),
+        });
+    }
     for ch in decoded.channels {
         let channel = usize::from(ch.channel);
         let mut sources = origins(ch.header_bits.clone())?;
@@ -212,6 +257,7 @@ pub(super) fn build(
         }
         let speaker = core.label(channel);
         regions.push(AudioRegion {
+            channels: output(channel),
             label: format!("{} {} · {speaker}", ch.element, ch.tag),
             samples: 0..n,
             sources,
@@ -241,6 +287,7 @@ pub(super) fn build(
         // sub-interval, even when the frame contains eight short windows.
         for (i, filter) in ch.tns_filters.into_iter().enumerate() {
             regions.push(AudioRegion {
+                channels: output(channel),
                 label: format!("TNS {i} · {speaker}"),
                 samples: 0..n,
                 fields: vec![
@@ -263,6 +310,7 @@ pub(super) fn build(
             });
         }
     }
+    regions.extend(stereo);
     // A coupling channel contributes to one or more program channels.
     // It has no speaker of its own. Keep the source spectrum, selection
     // flags and gain lists separate from the post-coupling output.
@@ -299,6 +347,17 @@ pub(super) fn build(
             series.push(plot("Prior overlap", "Core sample", "FS", source.overlap));
         }
         regions.push(AudioRegion {
+            channels: if ps {
+                output(0)
+            } else {
+                AudioChannels::routed(
+                    coupling
+                        .targets
+                        .iter()
+                        .flat_map(|t| t.channels.iter().copied().map(usize::from)),
+                    AudioSharing::Coupling,
+                )
+            },
             label: format!("CCE {tag} · Source"),
             samples: 0..n,
             sources: origins(coupling.bits)?,
@@ -321,6 +380,14 @@ pub(super) fn build(
             sources.extend(origins(target.bits)?);
             let per_band = target.gains.len() > 1;
             regions.push(AudioRegion {
+                channels: if ps {
+                    output(0)
+                } else {
+                    AudioChannels::routed(
+                        target.channels.iter().copied().map(usize::from),
+                        AudioSharing::Coupling,
+                    )
+                },
                 label: format!("CCE {tag} → {outputs}"),
                 samples: 0..n,
                 sources,
@@ -353,12 +420,21 @@ pub(super) fn build(
         }
     }
     for pending in decoded.pending_sbr {
+        let channels = if ps {
+            output(0)
+        } else {
+            AudioChannels::routed(
+                pending.channels.clone().map(usize::from),
+                AudioSharing::BandReplication,
+            )
+        };
         let speakers = pending
             .channels
             .map(|ch| core.label(usize::from(ch)))
             .collect::<Vec<_>>()
             .join(" + ");
         regions.push(AudioRegion {
+            channels,
             label: format!("SBR · {speakers}"),
             samples: 0..n,
             sources: origins(pending.bits)?,
@@ -374,7 +450,27 @@ pub(super) fn build(
     let slot = 32 * n / config.samples_per_frame();
     let interval =
         |slots: &std::ops::Range<usize>| (slots.start * slot).min(n)..(slots.end * slot).min(n);
-    for ext in decoded.sbr {
+    // A coupled FIL describes level and balance for the entire pair.
+    // Keep the reconstructed envelopes scoped to their actual outputs.
+    let routes = decoded
+        .sbr
+        .iter()
+        .map(|ext| {
+            if ps || !ext.coupled {
+                output(usize::from(ext.channel))
+            } else {
+                AudioChannels::routed(
+                    decoded
+                        .sbr
+                        .iter()
+                        .filter(|other| other.bits == ext.bits)
+                        .map(|other| usize::from(other.channel)),
+                    AudioSharing::BandReplication,
+                )
+            }
+        })
+        .collect::<Vec<_>>();
+    for (ext, channels) in decoded.sbr.into_iter().zip(routes) {
         let speaker = core.label(usize::from(ext.channel));
         let extension_sources = origins(ext.bits)?;
         let qmf_hz = config.sample_rate() as f32 / 64.;
@@ -387,6 +483,7 @@ pub(super) fn build(
             )
         };
         regions.push(AudioRegion {
+            channels,
             label: format!("SBR · {speaker}"),
             samples: 0..n,
             sources: extension_sources.clone(),
@@ -443,6 +540,7 @@ pub(super) fn build(
                 return Err(AudioIssue::Configuration);
             }
             regions.push(AudioRegion {
+                channels: output(usize::from(ext.channel)),
                 label: format!("SBR {i} · {speaker}"),
                 samples,
                 sources: extension_sources.clone(),
@@ -477,6 +575,10 @@ pub(super) fn build(
                 series.retain(|plot| !plot.values.is_empty());
                 let mode = |m: Option<u8>| m.map_or_else(|| "Off".into(), |v| v.to_string());
                 regions.push(AudioRegion {
+                    channels: AudioChannels::routed(
+                        0..layout.len(),
+                        AudioSharing::ParametricStereo,
+                    ),
                     label: format!("Parametric stereo · {i}"),
                     samples,
                     sources: sources.clone(),
@@ -500,28 +602,28 @@ pub(super) fn build(
         }
     }
     if has_sbr {
-        regions.push(AudioRegion {
-            label: "Output PCM".into(),
-            samples: 0..n,
-            sources: origins(0..bytes.len() * 8)?,
-            fields: vec![("Output rate", format!("{rate} Hz"))],
-            series: (0..layout.len())
-                .map(|i| {
-                    plot(
-                        &format!("PCM · {}", layout.label(i)),
-                        "Output sample",
-                        "FS",
-                        decoded
-                            .pcm
-                            .iter()
-                            .skip(i)
-                            .step_by(layout.len())
-                            .copied()
-                            .collect(),
-                    )
-                })
-                .collect(),
-        });
+        let sources = origins(0..bytes.len() * 8)?;
+        for i in 0..layout.len() {
+            regions.push(AudioRegion {
+                channels: AudioChannels::Output(i),
+                label: format!("Output PCM · {}", layout.label(i)),
+                samples: 0..n,
+                sources: sources.clone(),
+                fields: vec![("Output rate", format!("{rate} Hz"))],
+                series: vec![plot(
+                    &format!("PCM · {}", layout.label(i)),
+                    "Output sample",
+                    "FS",
+                    decoded
+                        .pcm
+                        .iter()
+                        .skip(i)
+                        .step_by(layout.len())
+                        .copied()
+                        .collect(),
+                )],
+            });
+        }
     }
     let profile = match decoded.profile {
         OutputProfile::Lc => "AAC-LC",
@@ -530,6 +632,19 @@ pub(super) fn build(
     };
     let probe = AudioProbe {
         title: "AAC",
+        truncated: false,
+        synthesis: Some(AudioSynthesis {
+            transform: if has_sbr {
+                "Inverse MDCT, window, overlap-add and QMF synthesis"
+            } else {
+                "Inverse MDCT, window and overlap-add"
+            },
+            history: if has_sbr {
+                "Prior core overlap and extension filter state can span earlier blocks."
+            } else {
+                "The prior overlap curve is the preceding block tail added to the windowed core."
+            },
+        }),
         fields: vec![
             ("Object type", profile.into()),
             ("Core sampling rate", format!("{} Hz", config.sample_rate())),

@@ -5,8 +5,9 @@ use std::{ops::Range, sync::Arc};
 use analyzer_core::{AnalysisSession, FrameId, InspectView, SubUnit};
 use analyzer_inputs::{codecs::MP3_ID, effective_audio_config, units};
 use analyzer_playback::{
-    AudioDecoder, AudioOrigin, AudioProbe, AudioPurpose, AudioRegion, AudioSeries, ChannelLayout,
-    DecodeError, DecodeResult, DecodedAudioChunk, FrameError, Speaker,
+    AudioChannels, AudioDecoder, AudioOrigin, AudioProbe, AudioPurpose, AudioRegion, AudioSeries,
+    AudioSharing, AudioSynthesis, ChannelLayout, DecodeError, DecodeResult, DecodedAudioChunk,
+    FrameError, Speaker,
 };
 use codec_common::audio::AudioConfig;
 use codec_mp3::{
@@ -179,6 +180,7 @@ fn probe(
             }));
         }
         regions.push(AudioRegion {
+            channels: AudioChannels::Output(usize::from(ch.channel)),
             label: format!(
                 "Granule {} · {}",
                 ch.granule,
@@ -199,7 +201,44 @@ fn probe(
             series: plots,
         });
     }
+    // The two coded spectra may also contribute to both outputs. Keep the
+    // original per-channel plots and reservoir fragments independently
+    // addressable. Do not join physical ranges across a reservoir boundary.
+    if layout.len() == 2 {
+        for pair in output.channels.as_chunks::<2>().0 {
+            let bands = || pair.iter().flat_map(|ch| &ch.bands);
+            let Some(reason) =
+                AudioSharing::stereo(bands().any(|b| b.mid_side), bands().any(|b| b.intensity))
+            else {
+                continue;
+            };
+            let start = usize::from(pair[0].granule) * 576;
+            let mut sources = Vec::new();
+            for ch in pair {
+                sources.extend(origins(access, &output.sources, ch.main_data_bits.clone())?);
+            }
+            regions.push(AudioRegion {
+                channels: AudioChannels::routed(
+                    pair.iter().map(|ch| usize::from(ch.channel)),
+                    reason,
+                ),
+                samples: start..start + 576,
+                label: format!("Granule {} · {}", pair[0].granule, reason.label()),
+                fields: vec![(
+                    "Contribution",
+                    "Both coded spectra feed the stereo reconstruction".into(),
+                )],
+                sources,
+                series: Vec::new(),
+            });
+        }
+    }
     Ok(AudioProbe {
+        truncated: false,
+        synthesis: Some(AudioSynthesis {
+            transform: "Hybrid IMDCT, overlap-add and polyphase synthesis",
+            history: "The preceding two granules can feed the overlap and synthesis delay lines. Reservoir bits are mapped separately.",
+        }),
         title: "MPEG Audio Layer III",
         fields: vec![
             (

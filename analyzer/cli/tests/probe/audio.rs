@@ -67,7 +67,11 @@ fn native_audio_sample_regions_retain_untrimmed_coordinates_and_bit_ranges() {
         assert!(row["samples"]["end"].as_u64().unwrap() > 512);
         let bits = &row["sources"][0]["media_bits"];
         assert!(bits["start"].as_u64().unwrap() < bits["end"].as_u64().unwrap());
-        assert_eq!(r["data"]["next_cursor"], 1);
+        let full = report(&["audio", "sample", file, "--record", id, "--sample", "512"]);
+        let more = full["data"]["rows"].as_array().unwrap().len() > 1;
+        assert_eq!(r["data"]["next_cursor"], json!(more.then_some(1)));
+        assert_eq!(r["status"], "partial");
+        assert!(r["data"]["probe"]["synthesis"]["history"].is_string());
         for series in row["series"].as_array().unwrap() {
             assert_eq!(
                 series["values"].as_array().unwrap().len() as u64,
@@ -75,6 +79,61 @@ fn native_audio_sample_regions_retain_untrimmed_coordinates_and_bit_ranges() {
             );
         }
     }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn sample_pages_keep_the_output_shared_contributions_and_physical_indices() {
+    let sample = |id: &str, channel: &str, cursor: &str, limit: &str| {
+        report(&[
+            "audio",
+            "sample",
+            "../decode/tests/audio.mp4",
+            "--record",
+            id,
+            "--sample",
+            "512",
+            "--channel",
+            channel,
+            "--series",
+            "--cursor",
+            cursor,
+            "--limit",
+            limit,
+        ])
+    };
+    for (channel, row) in [("0", 0), ("1", 1)] {
+        let mp3 = sample("1", channel, "0", "1");
+        let rows = mp3["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["index"], row);
+        assert_eq!(
+            rows[0]["channels"],
+            json!({"kind":"output","outputs":[row]})
+        );
+        assert!(mp3["data"]["next_cursor"].is_null());
+        assert!(rows[0]["sources"][0]["media_bits"].is_object());
+        let ac3 = sample("3", channel, "0", "2");
+        assert_eq!(ac3["data"]["next_cursor"], 2);
+        let rows = ac3["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows[0]["channels"]["kind"], "global");
+        let coupling = &rows[1]["channels"];
+        assert_eq!(coupling["kind"], "shared");
+        assert_eq!(coupling["reason"], "Channel coupling");
+        let participants = coupling["outputs"].as_array().unwrap();
+        assert!(participants.contains(&json!(row)));
+        assert!(!participants.contains(&json!(3)));
+        let next = sample("3", channel, "2", "2");
+        assert_eq!(next["data"]["rows"][0]["index"], 18 + row);
+        assert_eq!(next["data"]["rows"][0]["channels"]["outputs"], json!([row]));
+        assert!(next["data"]["next_cursor"].is_null());
+    }
+    let lfe = sample("3", "3", "0", "20");
+    let rows = lfe["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["channels"]["kind"], "global");
+    assert_eq!(rows[1]["channels"]["outputs"], json!([3]));
+    assert_eq!(rows[1]["series"][0]["count"], 7);
 }
 
 #[cfg(feature = "deep-analysis")]

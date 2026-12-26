@@ -140,7 +140,7 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 ./yams-probe audio sample train-passage.mp4 --record 452 --channel 0 --sample 512 --format json
 ```
 
-在这份样片中，坐标 (326, 325) 的原始 Y 值为 80。音频命令读取记录 #452 第一个声道中序号为 512 的采样。
+在这份样片中，坐标 (326, 325) 的原始 Y 值为 80。音频命令读取记录 #452 第一个声道中序号为 512 的采样，列出该声道对应的编码区域，并说明哪些数据由多个声道共享。即使来源只能部分追溯，仍可读取准确的 PCM 采样值。
 
 [短片](landing/media/analyzer/zh/promo.mp4?raw=1)录自 macOS 上的 [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2)。12.012 秒的 H.264/AAC 样片及现场声节选自 [Benoît Prieur 拍摄的列车视频](https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm)，采用 [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)。
 

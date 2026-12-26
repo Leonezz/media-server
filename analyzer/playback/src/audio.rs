@@ -139,8 +139,128 @@ pub struct AudioSeries {
     pub values: Vec<f32>,
 }
 
+/// Why more than one interleaved PCM output depends on the same coded data.
+/// These describe a contribution, not the speaker position of a coded channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioSharing {
+    MidSide,
+    Intensity,
+    JointStereo,
+    Coupling,
+    Rematrix,
+    ParametricStereo,
+    BandReplication,
+    CoupledStream,
+    ChannelMapping,
+    Projection,
+}
+
+impl AudioSharing {
+    pub fn stereo(mid_side: bool, intensity: bool) -> Option<Self> {
+        match (mid_side, intensity) {
+            (true, true) => Some(Self::JointStereo),
+            (true, false) => Some(Self::MidSide),
+            (false, true) => Some(Self::Intensity),
+            (false, false) => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MidSide => "Mid/side stereo",
+            Self::Intensity => "Intensity stereo",
+            Self::JointStereo => "Mid/side and intensity stereo",
+            Self::Coupling => "Channel coupling",
+            Self::Rematrix => "Stereo rematrixing",
+            Self::ParametricStereo => "Parametric stereo",
+            Self::BandReplication => "Shared spectral band replication",
+            Self::CoupledStream => "Coupled stream",
+            Self::ChannelMapping => "Channel mapping",
+            Self::Projection => "Projection matrix",
+        }
+    }
+}
+
+/// A sorted, duplicate-free set of at least two output indices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedOutputs {
+    outputs: Arc<[usize]>,
+    pub reason: AudioSharing,
+}
+
+impl SharedOutputs {
+    pub fn outputs(&self) -> &[usize] {
+        &self.outputs
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioChannels {
+    Output(usize),
+    Shared(SharedOutputs),
+    /// Applies to the entire frame or block, independent of speaker layout.
+    Global,
+    /// A coded stream may intentionally be routed to no PCM output.
+    Unmapped,
+    /// The decoder cannot establish which outputs are affected.
+    Unknown,
+}
+
+impl AudioChannels {
+    pub fn routed(outputs: impl IntoIterator<Item = usize>, reason: AudioSharing) -> Self {
+        let mut outputs: Vec<_> = outputs.into_iter().collect();
+        outputs.sort_unstable();
+        outputs.dedup();
+        match outputs.as_slice() {
+            [] => Self::Unmapped,
+            [one] => Self::Output(*one),
+            _ => Self::Shared(SharedOutputs {
+                outputs: outputs.into(),
+                reason,
+            }),
+        }
+    }
+
+    /// The codec's explanation for evidence spanning multiple PCM outputs.
+    pub fn sharing(&self) -> Option<AudioSharing> {
+        match self {
+            Self::Shared(shared) => Some(shared.reason),
+            _ => None,
+        }
+    }
+
+    /// Extra scope information for clients showing one output at a time.
+    pub fn scope_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Output(_) => None,
+            Self::Shared(group) => Some(group.reason.label()),
+            Self::Global => Some("All channels"),
+            Self::Unmapped => Some("No mapped output"),
+            Self::Unknown => Some("Unknown routing"),
+        }
+    }
+
+    fn valid_for(&self, count: usize) -> bool {
+        match self {
+            Self::Output(i) => *i < count,
+            Self::Shared(group) => group.outputs.last().is_some_and(|&i| i < count),
+            Self::Global | Self::Unknown | Self::Unmapped => true,
+        }
+    }
+
+    fn includes(&self, channel: usize) -> bool {
+        match self {
+            Self::Output(i) => *i == channel,
+            Self::Shared(group) => group.outputs.binary_search(&channel).is_ok(),
+            Self::Global | Self::Unknown => true,
+            Self::Unmapped => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioRegion {
+    pub channels: AudioChannels,
     pub label: String,
     /// Half-open sample interval per channel in the untrimmed access unit.
     pub samples: Range<usize>,
@@ -149,10 +269,189 @@ pub struct AudioRegion {
     pub series: Vec<AudioSeries>,
 }
 
+/// A decoded sample combines a transform or prediction stage and decoder
+/// history. These descriptions give the scope of the available evidence.
+/// They do not attribute an individual PCM value to an individual bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioSynthesis {
+    pub transform: &'static str,
+    pub history: &'static str,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioProbe {
+    pub synthesis: Option<AudioSynthesis>,
     pub title: &'static str,
     pub fields: Vec<(&'static str, String)>,
+    /// True when the decoder reached its evidence budget.
+    pub truncated: bool,
     pub regions: Vec<AudioRegion>,
     pub sources: Vec<AudioOrigin>,
+}
+
+/// Indices address the original probe. The cursor is an offset in the
+/// filtered sequence, so unrelated speakers cannot consume a page.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AudioRegionPage {
+    pub indices: Vec<usize>,
+    pub next_cursor: Option<usize>,
+    /// The provider omitted details, routing is unknown, or the selected
+    /// sample has no measured PCM. Layered synthesis is not a one-bit trace.
+    pub partial: bool,
+}
+
+impl crate::AudioAnalysis {
+    pub fn region_page(
+        &self,
+        channel: Option<usize>,
+        sample: Option<usize>,
+        cursor: usize,
+        limit: usize,
+    ) -> AudioRegionPage {
+        let mut page = AudioRegionPage::default();
+        let count = self.layout.len();
+        let Some(probe) = &self.probe else {
+            page.partial = true;
+            return page;
+        };
+        if count == 0
+            || count != self.channels.len()
+            || limit == 0
+            || channel.is_some_and(|ch| ch >= count)
+            || sample.is_some_and(|i| {
+                i >= self.samples_per_channel || self.sample(channel.unwrap_or(0), i).is_none()
+            })
+        {
+            page.partial = true;
+            return page;
+        }
+        page.partial = probe.truncated || (sample.is_some() && probe.synthesis.is_some());
+        let mut skipped = 0;
+        for (index, region) in probe.regions.iter().enumerate() {
+            if region.samples.is_empty()
+                || region.samples.end > self.samples_per_channel
+                || !region.channels.valid_for(count)
+            {
+                page.partial = true;
+                continue;
+            }
+            if sample.is_some_and(|i| !region.samples.contains(&i))
+                || channel.is_some_and(|ch| !region.channels.includes(ch))
+            {
+                continue;
+            }
+            page.partial |= region.channels == AudioChannels::Unknown;
+            if skipped < cursor {
+                skipped += 1;
+            } else if page.indices.len() < limit {
+                page.indices.push(index);
+            } else {
+                page.next_cursor = cursor.checked_add(page.indices.len());
+                break;
+            }
+        }
+        page
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AudioAnalysis, DecodedAudioChunk};
+
+    fn region(channels: AudioChannels) -> AudioRegion {
+        AudioRegion {
+            channels,
+            label: "Same label for every region".into(),
+            samples: 0..4,
+            fields: Vec::new(),
+            sources: Vec::new(),
+            series: Vec::new(),
+        }
+    }
+
+    fn analysis(regions: Vec<AudioRegion>) -> AudioAnalysis {
+        DecodedAudioChunk {
+            sample_rate: 48_000,
+            layout: ChannelLayout::stereo(),
+            samples: vec![0., 1., 0., 0., 0., 0., 0., -1.],
+            gaps: std::iter::once(2..3).collect(),
+            probe: Some(Arc::new(AudioProbe {
+                title: "Test",
+                fields: Vec::new(),
+                synthesis: None,
+                truncated: false,
+                regions,
+                sources: Vec::new(),
+            })),
+        }
+        .analysis()
+    }
+
+    #[test]
+    fn filter_before_paginating_and_preserve_physical_indices() {
+        let shared = AudioChannels::routed([1, 0, 1], AudioSharing::Coupling);
+        let AudioChannels::Shared(group) = &shared else {
+            panic!("two distinct outputs")
+        };
+        assert_eq!(group.outputs(), &[0, 1]);
+        assert_eq!(
+            AudioChannels::routed([0, 0], AudioSharing::ChannelMapping),
+            AudioChannels::Output(0)
+        );
+        assert_eq!(
+            AudioChannels::routed([], AudioSharing::ChannelMapping),
+            AudioChannels::Unmapped
+        );
+        let mut regions = vec![region(AudioChannels::Output(1)); 300];
+        regions.extend([
+            region(AudioChannels::Output(0)),
+            region(AudioChannels::Unmapped),
+            region(shared),
+            region(AudioChannels::Global),
+        ]);
+        let a = analysis(regions);
+        // Measured zero and a gap filled with zero have different evidence.
+        assert_eq!(a.sample(0, 0), Some(0.));
+        let first = a.region_page(Some(0), Some(0), 0, 2);
+        assert_eq!(first.indices, [300, 302]);
+        assert_eq!(first.next_cursor, Some(2));
+        assert!(!first.partial);
+        let last = a.region_page(Some(0), Some(0), first.next_cursor.unwrap(), 2);
+        assert_eq!(last.indices, [303]);
+        assert_eq!(last.next_cursor, None);
+        assert_eq!(a.region_page(None, None, 301, 2).indices, [301, 302]);
+        let gap = a.region_page(Some(0), Some(2), 0, 1);
+        assert!(gap.indices.is_empty() && gap.partial);
+        assert!(a.region_page(Some(0), Some(4), 0, 1).indices.is_empty());
+    }
+
+    #[test]
+    fn unknown_routing_budget_and_layout_changes_are_explicit() {
+        let mut invalid = region(AudioChannels::Global);
+        invalid.samples = 2..5;
+        let mut a = analysis(vec![
+            region(AudioChannels::Unknown),
+            invalid,
+            region(AudioChannels::routed([0, 1], AudioSharing::Projection)),
+            region(AudioChannels::Output(1)),
+        ]);
+        for ch in [0, 1] {
+            let page = a.region_page(Some(ch), Some(3), 0, 1);
+            assert_eq!(page.indices, [0]);
+            assert!(page.partial);
+        }
+        a.layout = ChannelLayout::mono();
+        assert!(a.region_page(Some(0), None, 0, 8).indices.is_empty());
+        a.channels.truncate(1);
+        assert!(a.region_page(Some(1), None, 0, 8).indices.is_empty());
+        let page = a.region_page(Some(0), None, 0, 8);
+        assert_eq!(page.indices, [0]);
+        assert!(page.partial);
+        let probe = Arc::make_mut(a.probe.as_mut().unwrap());
+        probe.truncated = true;
+        probe.regions = vec![region(AudioChannels::Global)];
+        let partial = a.region_page(Some(0), Some(0), 0, 2);
+        assert!(partial.partial && partial.next_cursor.is_none());
+    }
 }

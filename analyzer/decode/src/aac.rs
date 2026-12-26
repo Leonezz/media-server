@@ -636,15 +636,32 @@ mod tests {
             (chunk.sample_rate, chunk.layout.len(), chunk.samples.len()),
             (48_000, 2, 4096)
         );
+        let analysis = chunk.analysis();
         let probe = chunk.probe.unwrap();
         assert!(probe.fields.contains(&("Object type", "HE-AACv2".into())));
-        let output = probe
-            .regions
-            .iter()
-            .find(|r| r.label == "Output PCM")
-            .unwrap();
-        assert_eq!(output.series.len(), 2);
-        assert!(output.series.iter().all(|curve| curve.values.len() == 2048));
+        for channel in [0, 1] {
+            let page = analysis.region_page(Some(channel), Some(1024), 0, 50);
+            let regions = page
+                .indices
+                .iter()
+                .map(|&i| &probe.regions[i])
+                .collect::<Vec<_>>();
+            assert!(
+                regions.iter().any(|r| r.channels.sharing()
+                    == Some(analyzer_playback::AudioSharing::ParametricStereo))
+            );
+            let mut outputs = regions
+                .into_iter()
+                .filter(|r| matches!(r.channels, analyzer_playback::AudioChannels::Output(_)));
+            let output = outputs.next().unwrap();
+            assert_eq!(
+                output.channels,
+                analyzer_playback::AudioChannels::Output(channel)
+            );
+            assert_eq!(output.series.len(), 1);
+            assert_eq!(output.series[0].values.len(), 2048);
+            assert!(outputs.next().is_none());
+        }
         let view = audio::expanded_unit(&session, id);
         assert!(view.tree.find_by_path("global_gain").is_some());
         assert!(view.tree.find_by_path("bs_header_flag").is_none());
