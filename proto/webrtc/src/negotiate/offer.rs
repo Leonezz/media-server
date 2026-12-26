@@ -12,8 +12,9 @@ use webrtc_formats::sdp_extension::{
 };
 
 use super::{
-    ClientNegotiatedSession, NegotiatedExtMap, NegotiatedRtx, NegotiatedSession,
-    NegotiatedSimulcastLayer, NegotiatedTrack, ServerDescriptionParams, SessionRole,
+    ClientNegotiatedSession, NegotiatedAudioFec, NegotiatedDataChannel, NegotiatedExtMap,
+    NegotiatedRtx, NegotiatedSession, NegotiatedSimulcastLayer, NegotiatedTrack,
+    NegotiatedVideoFec, OfferExtensions, ServerDescriptionParams, SessionRole,
     WhepClientOfferParams, WhipClientOfferParams, build_local_candidates,
     codec::{OPUS_FMTP, VIDEO_CODECS, default_video_fmtp, whip_audio_codec},
     media::LocalDescription,
@@ -21,12 +22,16 @@ use super::{
 };
 use crate::{
     errors::{WebRtcProtoError, WebRtcProtoResult},
+    sctp::{DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_SCTP_PORT},
     types::IceMode,
 };
 
 struct Offer {
     video: Option<NegotiatedTrack<RtpVideoCodec>>,
     audio: Option<NegotiatedTrack<RtpAudioCodec>>,
+    video_fec: Option<NegotiatedVideoFec>,
+    audio_fec: Option<NegotiatedAudioFec>,
+    datachannel: Option<NegotiatedDataChannel>,
     extensions: NegotiatedExtMap,
 }
 
@@ -41,15 +46,33 @@ impl Offer {
         if let Some(video) = &self.video {
             mids.push(video.mid.clone());
             let section = if matches!(direction, MediaDirection::RecvOnly) {
-                local.video_offer(&video.mid, &self.extensions, video.codec)
+                local.video_offer(&video.mid, &self.extensions, video.codec, self.video_fec)
             } else {
-                local.media(video, direction, &self.extensions, true)
+                local.media_with_fec(
+                    video,
+                    direction,
+                    &self.extensions,
+                    true,
+                    self.video_fec,
+                    None,
+                )
             };
             sections.push(section);
         }
         if let Some(audio) = &self.audio {
             mids.push(audio.mid.clone());
-            sections.push(local.media(audio, direction, &self.extensions, sections.is_empty()));
+            sections.push(local.media_with_fec(
+                audio,
+                direction,
+                &self.extensions,
+                sections.is_empty(),
+                None,
+                self.audio_fec,
+            ));
+        }
+        if let Some(dc) = &self.datachannel {
+            mids.push(dc.mid.clone());
+            sections.push(local.datachannel(dc, sections.is_empty()));
         }
         let semantic = collect_tracks_msid_semantic(self.video.as_ref(), self.audio.as_ref());
         Ok((local.session(mids, sections, &semantic)?, semantic))
@@ -95,20 +118,59 @@ impl Offer {
             msid_semantic,
             video: self.video,
             audio: self.audio,
+            video_fec: self.video_fec,
+            audio_fec: self.audio_fec,
+            datachannel: self.datachannel,
         })
     }
+}
+
+fn make_extensions(
+    has_video: bool,
+    has_audio: bool,
+    used_ssrcs: &[u32],
+    preferred_video_ssrc: Option<u32>,
+    ext: OfferExtensions,
+) -> (
+    Option<NegotiatedVideoFec>,
+    Option<NegotiatedAudioFec>,
+    Option<NegotiatedDataChannel>,
+) {
+    let video_fec = if has_video && ext.video_fec {
+        let ssrc = super::alloc_distinct_ssrc(
+            used_ssrcs,
+            preferred_video_ssrc.unwrap_or(100_000).wrapping_add(2),
+        );
+        Some(NegotiatedVideoFec::FlexFec {
+            payload_type: 118,
+            ssrc,
+            remote_ssrc: None,
+            repair_window_us: 200_000,
+        })
+    } else {
+        None
+    };
+    let audio_fec = (has_audio && ext.audio_red).then_some(NegotiatedAudioFec { red_pt: 63 });
+    let datachannel = ext.datachannel.then(|| NegotiatedDataChannel {
+        mid: (usize::from(has_video) + usize::from(has_audio)).to_string(),
+        local_sctp_port: DEFAULT_SCTP_PORT,
+        remote_sctp_port: DEFAULT_SCTP_PORT,
+        max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+    });
+    (video_fec, audio_fec, datachannel)
 }
 
 fn audio_track(
     video: bool,
     codec: RtpAudioCodec,
     msids: Vec<Msid>,
+    used_ssrcs: &[u32],
 ) -> NegotiatedTrack<RtpAudioCodec> {
     NegotiatedTrack {
         mid: if video { "1" } else { "0" }.to_owned(),
         payload_type: codec.default_payload_type(),
         clock_rate: codec.default_clock_rate(),
-        ssrc: rand::rng().random_range(100_000..u32::MAX),
+        ssrc: super::alloc_distinct_ssrc(used_ssrcs, rand::rng().random_range(100_000..u32::MAX)),
         remote_ssrc: None,
         codec,
         fmtp: Some(OPUS_FMTP.to_owned()),
@@ -180,6 +242,7 @@ fn whip_video_track(
                 } else {
                     None
                 },
+                fec_ssrc: None,
             });
         }
         let first = &params.simulcast_layers[0];
@@ -239,6 +302,14 @@ fn whip_video_track(
 pub fn build_whip_client_offer(
     params: WhipClientOfferParams<'_>,
 ) -> WebRtcProtoResult<ClientNegotiatedSession> {
+    build_whip_client_offer_with_extensions(params, OfferExtensions::default())
+}
+
+/// Construct a client WHIP Offer SDP with optional DataChannel (`m=application`) and FEC.
+pub fn build_whip_client_offer_with_extensions(
+    params: WhipClientOfferParams<'_>,
+    ext: OfferExtensions,
+) -> WebRtcProtoResult<ClientNegotiatedSession> {
     if params.video_codec.is_none() && params.audio_codec.is_none() {
         return Err(WebRtcProtoError::Negotiation(
             "WHIP client offer requires at least one video or audio track".into(),
@@ -250,16 +321,35 @@ pub fn build_whip_client_offer(
         .transpose()?;
 
     let stream_id = sanitize_msid_token(params.stream_id, "yams-whip");
-    let video = params
+    let mut video = params
         .video_codec
         .map(|codec| whip_video_track(&params, codec, &stream_id));
+    let mut used_ssrcs = Vec::new();
+    if let Some(v) = &video {
+        used_ssrcs.push(v.ssrc);
+        if let Some(rtx) = v.rtx {
+            used_ssrcs.push(rtx.ssrc);
+        }
+        for l in &v.simulcast_layers {
+            if let Some(s) = l.ssrc {
+                used_ssrcs.push(s);
+            }
+            if let Some(rs) = l.rtx_ssrc {
+                used_ssrcs.push(rs);
+            }
+        }
+    }
     let audio = audio_codec.map(|codec| {
         audio_track(
             video.is_some(),
             codec,
             vec![Msid::with_track(stream_id, "audio0")],
+            &used_ssrcs,
         )
     });
+    if let Some(a) = &audio {
+        used_ssrcs.push(a.ssrc);
+    }
     let mut extensions = NegotiatedExtMap::offer();
     if video
         .as_ref()
@@ -268,9 +358,30 @@ pub fn build_whip_client_offer(
         extensions.rtp_stream_id = Some(10);
         extensions.repaired_rtp_stream_id = params.enable_video_rtx.then_some(11);
     }
+    let (video_fec, audio_fec, datachannel) = make_extensions(
+        video.is_some(),
+        audio.is_some(),
+        &used_ssrcs,
+        video.as_ref().map(|v| v.ssrc),
+        ext,
+    );
+    if let (Some(v), Some(NegotiatedVideoFec::FlexFec { ssrc: base_fec, .. })) =
+        (&mut video, video_fec)
+        && v.simulcast_layers.len() >= 2
+    {
+        for (idx, layer) in v.simulcast_layers.iter_mut().enumerate() {
+            let fec_ssrc =
+                super::alloc_distinct_ssrc(&used_ssrcs, base_fec.wrapping_add(idx as u32));
+            used_ssrcs.push(fec_ssrc);
+            layer.fec_ssrc = Some(fec_ssrc);
+        }
+    }
     Offer {
         video,
         audio,
+        video_fec,
+        audio_fec,
+        datachannel,
         extensions,
     }
     .client(
@@ -288,6 +399,14 @@ pub fn build_whip_client_offer(
 pub fn build_whep_client_offer(
     params: WhepClientOfferParams<'_>,
 ) -> WebRtcProtoResult<ClientNegotiatedSession> {
+    build_whep_client_offer_with_extensions(params, OfferExtensions::default())
+}
+
+/// Construct a client WHEP Offer SDP with optional DataChannel (`m=application`) and FEC.
+pub fn build_whep_client_offer_with_extensions(
+    params: WhepClientOfferParams<'_>,
+    ext: OfferExtensions,
+) -> WebRtcProtoResult<ClientNegotiatedSession> {
     if !params.want_video && !params.want_audio {
         return Err(WebRtcProtoError::Negotiation(
             "WHEP client offer requires want_video or want_audio".into(),
@@ -300,12 +419,37 @@ pub fn build_whep_client_offer(
             Vec::new(),
         )
     });
-    let audio = params
-        .want_audio
-        .then(|| audio_track(params.want_video, RtpAudioCodec::Opus, Vec::new()));
+    let mut used_ssrcs = Vec::new();
+    if let Some(v) = &video {
+        used_ssrcs.push(v.ssrc);
+        if let Some(rtx) = v.rtx {
+            used_ssrcs.push(rtx.ssrc);
+        }
+    }
+    let audio = params.want_audio.then(|| {
+        audio_track(
+            params.want_video,
+            RtpAudioCodec::Opus,
+            Vec::new(),
+            &used_ssrcs,
+        )
+    });
+    if let Some(a) = &audio {
+        used_ssrcs.push(a.ssrc);
+    }
+    let (video_fec, audio_fec, datachannel) = make_extensions(
+        video.is_some(),
+        audio.is_some(),
+        &used_ssrcs,
+        video.as_ref().map(|v| v.ssrc),
+        ext,
+    );
     Offer {
         video,
         audio,
+        video_fec,
+        audio_fec,
+        datachannel,
         extensions: NegotiatedExtMap::offer(),
     }
     .client(
@@ -321,6 +465,14 @@ pub fn build_whep_client_offer(
 /// Generate a server-initiated WHEP Offer SDP for empty-`POST` requests (`draft-ietf-wish-whep` §4.1).
 pub fn generate_whep_offer(
     params: ServerDescriptionParams<'_>,
+) -> WebRtcProtoResult<NegotiatedSession> {
+    generate_whep_offer_with_extensions(params, OfferExtensions::default())
+}
+
+/// Generate a server-initiated WHEP Offer SDP with optional DataChannel and FEC extensions.
+pub fn generate_whep_offer_with_extensions(
+    params: ServerDescriptionParams<'_>,
+    ext: OfferExtensions,
 ) -> WebRtcProtoResult<NegotiatedSession> {
     if !params.has_video && !params.has_audio {
         return Err(WebRtcProtoError::Negotiation(
@@ -346,6 +498,13 @@ pub fn generate_whep_offer(
         );
         whep_video_track(codec, msids)
     });
+    let mut used_ssrcs = Vec::new();
+    if let Some(v) = &video {
+        used_ssrcs.push(v.ssrc);
+        if let Some(rtx) = v.rtx {
+            used_ssrcs.push(rtx.ssrc);
+        }
+    }
     let audio = params.has_audio.then(|| {
         let msids = resolve_outbound_msids(
             &params.whep_msid.audio_msids,
@@ -357,8 +516,18 @@ pub fn generate_whep_offer(
                 "audio-0"
             },
         );
-        audio_track(params.has_video, RtpAudioCodec::Opus, msids)
+        audio_track(params.has_video, RtpAudioCodec::Opus, msids, &used_ssrcs)
     });
+    if let Some(a) = &audio {
+        used_ssrcs.push(a.ssrc);
+    }
+    let (video_fec, audio_fec, datachannel) = make_extensions(
+        video.is_some(),
+        audio.is_some(),
+        &used_ssrcs,
+        video.as_ref().map(|v| v.ssrc),
+        ext,
+    );
     let local = LocalDescription {
         ufrag: params.local_ufrag,
         pwd: params.local_pwd,
@@ -373,6 +542,9 @@ pub fn generate_whep_offer(
     let offer = Offer {
         video,
         audio,
+        video_fec,
+        audio_fec,
+        datachannel,
         extensions: NegotiatedExtMap::offer(),
     };
     let (answer_sdp, msid_semantic) = offer.render(&local, MediaDirection::SendOnly)?;
@@ -389,6 +561,9 @@ pub fn generate_whep_offer(
         msid_semantic,
         video: offer.video,
         audio: offer.audio,
+        video_fec: offer.video_fec,
+        audio_fec: offer.audio_fec,
+        datachannel: offer.datachannel,
         answer_sdp,
     })
 }

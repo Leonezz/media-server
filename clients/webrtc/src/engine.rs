@@ -31,6 +31,9 @@ use webrtc_proto::{
     ice::{IceAgent, IceEvent},
     negotiate::{ClientNegotiatedSession, SessionRole},
     peer::{CloseReason, ReceivedMedia, TransportEngine, TransportEvent, TransportInput},
+    sctp::{
+        DataChannelEvent, DataChannelMessage, DataChannelPayload, SctpConfig, SctpDataChannelEngine,
+    },
     srtp::srtp_profile_name,
     transport::TransportId,
 };
@@ -49,6 +52,8 @@ use tracks::ClientMedia;
 const DEFAULT_CLIENT_MTU: usize = 1200;
 const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(50);
 const RTCP_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_SCTP_BURST_PACKETS: usize = 8;
+const MAX_SCTP_BURST_BYTES: usize = 8 * 1024;
 
 pub use webrtc_proto::peer::Transmit as ClientTransmit;
 
@@ -61,6 +66,8 @@ pub enum WebRtcClientEvent {
     MediaEstablished,
     /// Depacketized & timestamp-sequenced `MediaFrame` received on a WHEP session.
     MediaFrame(Box<SequencedMediaFrame>),
+    /// DataChannel message received over SCTP/DCEP.
+    DataMessage(DataChannelMessage),
     /// Upstream server requested an immediate video keyframe (`PLI` or `FIR`) on a WHIP session.
     KeyframeRequested {
         media_ssrc: u32,
@@ -76,6 +83,7 @@ impl std::fmt::Debug for WebRtcClientEvent {
             Self::TrickleLocalCandidate(_) => "TrickleLocalCandidate(..)",
             Self::MediaEstablished => "MediaEstablished",
             Self::MediaFrame(_) => "MediaFrame(..)",
+            Self::DataMessage(_) => "DataMessage(..)",
             Self::KeyframeRequested { .. } => "KeyframeRequested(..)",
             Self::Closed(_) => "Closed(..)",
         })
@@ -89,6 +97,8 @@ pub struct WebRtcClientEngine<T: WireTap = NoopTap> {
     negotiated: ClientNegotiatedSession,
     clock_anchor: ClockAnchor,
     mux_engine: RtpMuxedEngine,
+    sctp: Option<SctpDataChannelEngine>,
+    sctp_drain_pending: Option<Instant>,
     media: ClientMedia,
     mtu: usize,
     next_maintenance_at: Option<Instant>,
@@ -100,6 +110,7 @@ pub struct WebRtcClientEngine<T: WireTap = NoopTap> {
     invalid_srtp: FailureCount,
     invalid_rtp: FailureCount,
     invalid_rtcp: FailureCount,
+    sctp_failures: FailureCount,
 }
 
 impl<T: WireTap> WebRtcClientEngine<T> {
@@ -129,6 +140,15 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         let cname = format!("yams-cli-{}", ice.local_ufrag());
 
         let media = ClientMedia::new(now, &negotiated, &mut mux_engine, &cname, mtu)?;
+        let sctp = negotiated.datachannel.as_ref().map(|dc| {
+            let mut cfg = SctpConfig::new(
+                dc.local_sctp_port,
+                dc.remote_sctp_port,
+                !matches!(negotiated.dtls_setup, SetupRole::Passive),
+            );
+            cfg.max_message_size = dc.max_message_size;
+            SctpDataChannelEngine::new(cfg)
+        });
 
         ice.set_remote_credentials(
             negotiated.remote_ufrag.clone(),
@@ -141,6 +161,8 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             negotiated,
             clock_anchor,
             mux_engine,
+            sctp,
+            sctp_drain_pending: None,
             media,
             mtu,
             next_maintenance_at: None,
@@ -151,6 +173,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             invalid_srtp: FailureCount::default(),
             invalid_rtp: FailureCount::default(),
             invalid_rtcp: FailureCount::default(),
+            sctp_failures: FailureCount::default(),
         };
 
         let candidates = engine.negotiated.remote_candidates.clone();
@@ -310,6 +333,10 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         [
             self.transport.next_timeout(),
             self.media_deadline(),
+            self.sctp
+                .as_ref()
+                .and_then(SctpDataChannelEngine::next_timeout),
+            self.sctp_drain_pending,
             self.next_maintenance_at,
             self.next_rtcp_report_at,
         ]
@@ -326,6 +353,21 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         }
 
         self.poll_watchdogs(now)?;
+        if let Some(sctp) = self.sctp.as_mut()
+            && let Err(err) = sctp.handle_timeout(now)
+            && let Some(count) = self.sctp_failures.record()
+        {
+            log_failure!(
+                WARN,
+                "webrtc.client.sctp.timeout",
+                &err,
+                yams_diagnostics::reason!("webrtc.sctp_timeout"),
+                "SCTP timer handling failed",
+                count = count
+            );
+        }
+        self.drain_sctp_events();
+        self.drain_sctp_outbound(now)?;
 
         if let Some(maint_at) = self.next_maintenance_at
             && now >= maint_at
@@ -366,6 +408,109 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         while let Some(packet) = self.transport.pop_received() {
             self.handle_media(now, packet)?;
         }
+        while let Some(app_data) = self.transport.pop_received_app_data() {
+            if T::ENABLED
+                && let Some(dc) = &self.negotiated.datachannel
+            {
+                self.tap.on_event(
+                    now,
+                    TapEvent::TransportUnit {
+                        id: self.tap_seq.next_unit_id(),
+                        direction: TapDir::Rx,
+                        kind: TapTransportKind::Sctp {
+                            local_port: dc.local_sctp_port,
+                            remote_port: dc.remote_sctp_port,
+                        },
+                        payload: app_data.clone(),
+                    },
+                );
+            }
+            if let Some(sctp) = self.sctp.as_mut()
+                && let Err(err) = sctp.handle_packet(now, &app_data)
+                && let Some(count) = self.sctp_failures.record()
+            {
+                log_failure!(
+                    WARN,
+                    "webrtc.client.sctp.rx",
+                    &err,
+                    yams_diagnostics::reason!("webrtc.sctp_rx"),
+                    "SCTP packet handling failed",
+                    count = count
+                );
+            }
+        }
+        self.drain_sctp_events();
+        self.drain_sctp_outbound(now)?;
+        Ok(())
+    }
+
+    /// Send a DataChannel message (lazily opening/queuing across the SCTP handshake).
+    pub fn send_datachannel_message(
+        &mut self,
+        now: Instant,
+        label: &str,
+        protocol: &str,
+        payload: DataChannelPayload,
+    ) -> WebRtcClientResult<bool> {
+        let Some(sctp) = self.sctp.as_mut() else {
+            return Ok(false);
+        };
+        let queued = sctp.send_or_queue(now, label, protocol, payload)?;
+        self.drain_sctp_outbound(now)?;
+        Ok(queued)
+    }
+
+    fn drain_sctp_events(&mut self) {
+        let Some(sctp) = self.sctp.as_mut() else {
+            return;
+        };
+        while let Some(ev) = sctp.pop_event() {
+            if let DataChannelEvent::Message(msg) = ev {
+                self.events.push_back(WebRtcClientEvent::DataMessage(msg));
+            }
+        }
+    }
+
+    pub(crate) fn drain_sctp_outbound(&mut self, now: Instant) -> WebRtcClientResult<()> {
+        if !self.transport.can_send_media() {
+            self.sctp_drain_pending = None;
+            return Ok(());
+        }
+        let mut packets = 0usize;
+        let mut bytes = 0usize;
+        while packets < MAX_SCTP_BURST_PACKETS && bytes < MAX_SCTP_BURST_BYTES {
+            let Some(pkt) = self
+                .sctp
+                .as_mut()
+                .and_then(SctpDataChannelEngine::pop_outgoing)
+            else {
+                break;
+            };
+            bytes += pkt.len();
+            packets += 1;
+            if T::ENABLED
+                && let Some(dc) = &self.negotiated.datachannel
+            {
+                self.tap.on_event(
+                    now,
+                    TapEvent::TransportUnit {
+                        id: self.tap_seq.next_unit_id(),
+                        direction: TapDir::Tx,
+                        kind: TapTransportKind::Sctp {
+                            local_port: dc.local_sctp_port,
+                            remote_port: dc.remote_sctp_port,
+                        },
+                        payload: pkt.clone(),
+                    },
+                );
+            }
+            let _ = self.transport.send_app_data(now, &pkt)?;
+        }
+        let has_more = self
+            .sctp
+            .as_ref()
+            .is_some_and(SctpDataChannelEngine::has_pending_outbound);
+        self.sctp_drain_pending = has_more.then_some(now);
         Ok(())
     }
 
@@ -443,6 +588,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 peer_fingerprint,
                 peer_cert_len,
                 keying_material,
+                ..
             } => {
                 if T::ENABLED {
                     let srtp_keying_material =
@@ -470,6 +616,12 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             self.next_maintenance_at = Some(now + MAINTENANCE_INTERVAL);
             self.next_rtcp_report_at = Some(now + RTCP_REPORT_INTERVAL);
             self.request_initial_keyframe(now);
+            if !self.transport.is_dtls_server()
+                && let Some(sctp) = self.sctp.as_mut()
+            {
+                let _ = sctp.connect(now);
+            }
+            self.drain_sctp_outbound(now)?;
         }
         Ok(())
     }

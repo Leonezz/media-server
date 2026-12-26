@@ -22,7 +22,7 @@ tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
 tokio-util = { workspace = true }
 url = { workspace = true }
 
-client-utils = { workspace = true, default-features = false, features = ["media-sink"] }
+client-utils = { workspace = true, default-features = false, features = ["media-sink", "ws-client"] }
 media-core = { workspace = true }
 mp4-adapter = { workspace = true }
 mp4-formats = { workspace = true }

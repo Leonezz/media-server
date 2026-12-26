@@ -28,7 +28,11 @@ mod tracks;
 
 pub use answer::{apply_client_offer_answer, apply_whep_answer};
 pub use codec::whip_audio_codec;
-pub use offer::{build_whep_client_offer, build_whip_client_offer, generate_whep_offer};
+pub use offer::{
+    build_whep_client_offer, build_whep_client_offer_with_extensions, build_whip_client_offer,
+    build_whip_client_offer_with_extensions, generate_whep_offer,
+    generate_whep_offer_with_extensions,
+};
 pub use respond::{
     PreparedClientOffer, WhepCapabilities, negotiate_sdp, negotiate_whep_server_offer_as_client,
 };
@@ -42,6 +46,44 @@ pub enum SessionRole {
     WhipPublish,
     /// WHEP client plays media from server (Server Answer/Offer is `sendonly`, Client Offer/Answer is `recvonly`).
     WhepPlay,
+}
+
+/// Negotiated WebRTC DataChannel (`m=application ... UDP/DTLS/SCTP webrtc-datachannel`, RFC 8841).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiatedDataChannel {
+    pub mid: String,
+    pub local_sctp_port: u16,
+    pub remote_sctp_port: u16,
+    pub max_message_size: u64,
+}
+
+/// Negotiated video Forward Error Correction scheme (`RED+ULPFEC` or `FlexFEC-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NegotiatedVideoFec {
+    RedUlpFec {
+        red_pt: u8,
+        ulpfec_pt: u8,
+    },
+    FlexFec {
+        payload_type: u8,
+        ssrc: u32,
+        remote_ssrc: Option<u32>,
+        repair_window_us: u64,
+    },
+}
+
+/// Negotiated audio redundancy (`audio/red`, RFC 2198).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NegotiatedAudioFec {
+    pub red_pt: u8,
+}
+
+/// Optional DataChannel and FEC extensions requested when creating an offer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OfferExtensions {
+    pub datachannel: bool,
+    pub video_fec: bool,
+    pub audio_red: bool,
 }
 
 /// Negotiated RFC 4588 RTX stream associated with a primary media track (`FID` pair).
@@ -66,6 +108,7 @@ pub struct NegotiatedSimulcastLayer {
     pub max_br: Option<u64>,
     pub ssrc: Option<u32>,
     pub rtx_ssrc: Option<u32>,
+    pub fec_ssrc: Option<u32>,
 }
 
 impl fmt::Debug for NegotiatedSimulcastLayer {
@@ -196,6 +239,9 @@ pub struct NegotiatedSession {
     pub msid_semantic: MsidSemantic,
     pub video: Option<NegotiatedTrack<RtpVideoCodec>>,
     pub audio: Option<NegotiatedTrack<RtpAudioCodec>>,
+    pub video_fec: Option<NegotiatedVideoFec>,
+    pub audio_fec: Option<NegotiatedAudioFec>,
+    pub datachannel: Option<NegotiatedDataChannel>,
     pub answer_sdp: String,
 }
 
@@ -345,6 +391,9 @@ pub struct ClientNegotiatedSession {
     pub msid_semantic: MsidSemantic,
     pub video: Option<NegotiatedTrack<RtpVideoCodec>>,
     pub audio: Option<NegotiatedTrack<RtpAudioCodec>>,
+    pub video_fec: Option<NegotiatedVideoFec>,
+    pub audio_fec: Option<NegotiatedAudioFec>,
+    pub datachannel: Option<NegotiatedDataChannel>,
 }
 
 impl fmt::Debug for ClientNegotiatedSession {
@@ -393,21 +442,134 @@ pub fn build_client_local_candidates(
     out
 }
 
+pub(super) fn alloc_distinct_ssrc(used: &[u32], preferred: u32) -> u32 {
+    let mut cand = preferred;
+    while cand == 0 || used.contains(&cand) {
+        cand = cand.wrapping_add(1);
+    }
+    cand
+}
+
+pub(super) fn effective_max_message_size(peer_max: u64) -> u64 {
+    if peer_max == 0 {
+        crate::sctp::HARD_MAX_MESSAGE_SIZE
+    } else {
+        peer_max.min(crate::sctp::HARD_MAX_MESSAGE_SIZE)
+    }
+}
+
+pub(super) fn parse_unique_mid(
+    media: &sdp_formats::session::SDPMediaDescription,
+    section: &str,
+) -> crate::errors::WebRtcProtoResult<Option<String>> {
+    use sdp_formats::attributes::extension::SdpAttributeExtension;
+    use webrtc_formats::sdp_extension::rfc8843::Mid;
+    let mut mids = media
+        .attributes
+        .iter()
+        .filter(|a| a.name().eq_ignore_ascii_case("mid"))
+        .map(Mid::try_from_attr);
+    let Some(first_mid) = mids.next() else {
+        return Ok(None);
+    };
+    let mid = first_mid?.0;
+    if mids.next().is_some() {
+        return Err(crate::errors::WebRtcProtoError::Negotiation(format!(
+            "{section} contains duplicate a=mid"
+        )));
+    }
+    Ok(Some(mid))
+}
+
+pub(super) fn parse_datachannel_attrs(
+    media: &sdp_formats::session::SDPMediaDescription,
+    default_port: u16,
+    default_max: u64,
+) -> crate::errors::WebRtcProtoResult<(u16, u64)> {
+    use sdp_formats::attributes::extension::SdpAttributeExtension;
+    use webrtc_formats::sdp_extension::rfc8841::{MaxMessageSize, SctpPort};
+    let mut port = None;
+    let mut max_size = None;
+    for attr in &media.attributes {
+        if attr.name().eq_ignore_ascii_case("sctp-port") {
+            if port.is_some() {
+                return Err(crate::errors::WebRtcProtoError::Negotiation(
+                    "duplicate a=sctp-port attribute".into(),
+                ));
+            }
+            port = Some(SctpPort::try_from_attr(attr)?.0);
+        } else if attr.name().eq_ignore_ascii_case("max-message-size") {
+            if max_size.is_some() {
+                return Err(crate::errors::WebRtcProtoError::Negotiation(
+                    "duplicate a=max-message-size attribute".into(),
+                ));
+            }
+            max_size = Some(MaxMessageSize::try_from_attr(attr)?.0);
+        }
+    }
+    Ok((
+        port.unwrap_or(default_port),
+        max_size.unwrap_or(default_max),
+    ))
+}
+
+pub(super) fn bundle_contains_mid(
+    sdp: &sdp_formats::session::Sdp,
+    mid: &str,
+) -> crate::errors::WebRtcProtoResult<bool> {
+    use sdp_formats::attributes::extension::SdpAttributeExtension;
+    use webrtc_formats::sdp_extension::rfc8843::Group;
+    let mut has_bundle = false;
+    for attr in &sdp.attributes {
+        if attr.name().eq_ignore_ascii_case("group") {
+            let group = Group::try_from_attr(attr)?;
+            if group.is_bundle() {
+                has_bundle = true;
+                if group.mids.iter().any(|m| m == mid) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(!has_bundle)
+}
+
 fn validate_bundle(
     video: Option<&NegotiatedTrack<RtpVideoCodec>>,
     audio: Option<&NegotiatedTrack<RtpAudioCodec>>,
+    video_fec: Option<NegotiatedVideoFec>,
+    audio_fec: Option<NegotiatedAudioFec>,
 ) -> crate::errors::WebRtcProtoResult<()> {
-    if let Some(video) = video {
-        let audio = audio.map(|track| track.payload_type);
-        if audio == Some(video.payload_type)
-            || video.rtx.is_some_and(|rtx| {
-                rtx.payload_type == video.payload_type || audio == Some(rtx.payload_type)
-            })
-        {
+    let mut pts: Vec<u8> = Vec::with_capacity(6);
+    let mut push = |pt: u8| -> crate::errors::WebRtcProtoResult<()> {
+        if pts.contains(&pt) {
             return Err(crate::errors::WebRtcProtoError::Negotiation(
                 "conflicting payload types in BUNDLE".into(),
             ));
         }
+        pts.push(pt);
+        Ok(())
+    };
+    if let Some(video) = video {
+        push(video.payload_type)?;
+        if let Some(rtx) = video.rtx {
+            push(rtx.payload_type)?;
+        }
+    }
+    if let Some(vf) = video_fec {
+        match vf {
+            NegotiatedVideoFec::FlexFec { payload_type, .. } => push(payload_type)?,
+            NegotiatedVideoFec::RedUlpFec { red_pt, ulpfec_pt } => {
+                push(red_pt)?;
+                push(ulpfec_pt)?;
+            }
+        }
+    }
+    if let Some(audio) = audio {
+        push(audio.payload_type)?;
+    }
+    if let Some(af) = audio_fec {
+        push(af.red_pt)?;
     }
     Ok(())
 }

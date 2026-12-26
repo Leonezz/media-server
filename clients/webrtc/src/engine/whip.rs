@@ -7,6 +7,7 @@ use media_core::MediaFrame;
 use rtp_formats::{packet::RtpTrivialPacket, payload_types::RtpAudioCodec};
 use smallvec::SmallVec;
 use webrtc_proto::negotiate::whip_audio_codec;
+use yams_diagnostics::{log_failure, reason};
 
 use super::{
     WebRtcClientEngine,
@@ -167,7 +168,41 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         };
         let more = track.has_pending();
         let wall_now = self.clock_anchor.wall_at(now);
+        let mut seq_shift = 0u16;
         for mut packet in packets {
+            if frame.video && seq_shift != 0 {
+                packet.header.sequence_number =
+                    packet.header.sequence_number.wrapping_add(seq_shift);
+            }
+            if !frame.video
+                && let ClientMedia::Publish(tx) = &mut self.media
+                && let Some(red) = tx.audio_red_tx.as_mut()
+            {
+                let before = red.stats().fec_bytes_tx;
+                match red.wrap(&packet) {
+                    Ok(wrapped) => {
+                        packet = wrapped;
+                        let added = red.stats().fec_bytes_tx.saturating_sub(before);
+                        if added > 0
+                            && let Some(a) = &self.negotiated.audio
+                        {
+                            self.mux_engine.record_fec_tx(a.ssrc, added);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(count) = tx.fec_failures.record() {
+                            log_failure!(
+                                WARN,
+                                "webrtc.whip.audio_red",
+                                &err,
+                                reason!("webrtc.fec_wrap"),
+                                "failed to wrap outbound WHIP audio RED packet",
+                                count = count
+                            );
+                        }
+                    }
+                }
+            }
             let result = self
                 .attach_rtp_header_extensions(&mut packet, wall_now, rid, false)
                 .and_then(|()| self.send_rtp_packet(now, &packet, true, false));
@@ -177,6 +212,76 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     frame.all_sent &= sent;
                     if let Some(id) = maybe_id {
                         frame.units.push(id);
+                    }
+                    if sent && frame.video {
+                        let mut allocated_red = false;
+                        let fec_res = if let ClientMedia::Publish(tx) = &mut self.media {
+                            tx.select_layer(rid)
+                                .and_then(|layer| layer.video_fec_tx.as_mut())
+                                .map(|fec_tx| {
+                                    let media_seq = packet.header.sequence_number;
+                                    fec_tx.on_media_packet(&packet, || {
+                                        allocated_red = true;
+                                        seq_shift = seq_shift.wrapping_add(1);
+                                        media_seq.wrapping_add(1)
+                                    })
+                                })
+                        } else {
+                            None
+                        };
+                        if allocated_red
+                            && let ClientMedia::Publish(tx) = &mut self.media
+                            && let Some(layer) = tx.select_layer(rid)
+                        {
+                            let _ = layer.egress.alloc_sequence();
+                        }
+                        match fec_res {
+                            Some(Ok(Some(mut repair))) => {
+                                let repair_len = repair.encoded_len() as u64;
+                                let send_res = self
+                                    .attach_rtp_header_extensions(&mut repair, wall_now, rid, false)
+                                    .and_then(|()| {
+                                        self.send_rtp_packet(now, &repair, false, false)
+                                    });
+                                match send_res {
+                                    Ok((true, _)) => {
+                                        if let Some(v) = &self.negotiated.video {
+                                            self.mux_engine.record_fec_tx(v.ssrc, repair_len);
+                                        }
+                                    }
+                                    Ok((false, _)) => {}
+                                    Err(err) => {
+                                        if let ClientMedia::Publish(tx) = &mut self.media
+                                            && let Some(count) = tx.fec_failures.record()
+                                        {
+                                            log_failure!(
+                                                WARN,
+                                                "webrtc.whip.video_fec_send",
+                                                &err,
+                                                reason!("webrtc.fec_send"),
+                                                "failed to send outbound WHIP video FEC repair packet",
+                                                count = count
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Err(err)) => {
+                                if let ClientMedia::Publish(tx) = &mut self.media
+                                    && let Some(count) = tx.fec_failures.record()
+                                {
+                                    log_failure!(
+                                        WARN,
+                                        "webrtc.whip.video_fec_gen",
+                                        &err,
+                                        reason!("webrtc.fec_generate"),
+                                        "failed to generate outbound WHIP video FEC repair packet",
+                                        count = count
+                                    );
+                                }
+                            }
+                            Some(Ok(None)) | None => {}
+                        }
                     }
                 }
                 Err(err) => {
@@ -241,10 +346,11 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         let ClientMedia::Publish(tx) = &mut self.media else {
             return Ok(());
         };
-        let video = tx
-            .layers
-            .iter()
-            .any(|l| l.egress.ssrc() == pkt.header.ssrc || l.rtx_ssrc == Some(pkt.header.ssrc));
+        let video = tx.layers.iter().any(|l| {
+            l.egress.ssrc() == pkt.header.ssrc
+                || l.rtx_ssrc == Some(pkt.header.ssrc)
+                || l.fec_ssrc == Some(pkt.header.ssrc)
+        });
         let mid = if video {
             self.negotiated.video.as_ref().map(|v| v.mid.as_str())
         } else {

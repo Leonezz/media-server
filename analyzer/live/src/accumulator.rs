@@ -1120,6 +1120,21 @@ impl LiveSessionAccumulator {
                             _ => format!("RIST GRE 0x{protocol_type:04x} ({}B)", payload.len()),
                         },
                     ),
+                    TapTransportKind::Sctp {
+                        local_port,
+                        remote_port,
+                    } => (
+                        "SCTP".to_owned(),
+                        None,
+                        analyzer_inputs::targets::SCTP_PACKET,
+                        format!("SCTP {local_port}->{remote_port} ({}B)", payload.len()),
+                    ),
+                    TapTransportKind::WebSocketFrame { opcode, fin } => (
+                        "WS".to_owned(),
+                        None,
+                        analyzer_inputs::targets::WS_FRAME,
+                        format!("WS op={opcode} fin={fin} ({}B)", payload.len()),
+                    ),
                     TapTransportKind::IsobmffBox { .. } | TapTransportKind::MpegTsPacket { .. } => {
                         unreachable!("indexed above")
                     }

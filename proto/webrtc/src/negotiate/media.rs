@@ -2,10 +2,10 @@
 
 use std::net::Ipv4Addr;
 
-use iana_formats::media_types::SUBTYPE_RTX;
+use iana_formats::media_types::{SUBTYPE_FLEXFEC, SUBTYPE_RED, SUBTYPE_RTX, SUBTYPE_ULPFEC};
 use rand::Rng;
 use rtp_formats::{
-    codec::rtx::RtxFmtp,
+    codec::{flexfec::FlexFecFmtp, red::RedFmtp, rtx::RtxFmtp},
     payload_types::{RtpCodec, RtpVideoCodec},
 };
 use sdp_formats::{
@@ -27,12 +27,14 @@ use webrtc_formats::sdp_extension::{
     rfc8122::{Fingerprint, Setup, SetupRole},
     rfc8445::{Candidate, IceLite, IceOptions, IcePwd, IceUfrag},
     rfc8830::MsidSemantic,
+    rfc8841::{MaxMessageSize, SctpPort},
     rfc8843::{Group, Mid},
     rfc8851::Rid,
 };
 
 use super::{
-    NegotiatedExtMap, NegotiatedTrack,
+    NegotiatedAudioFec, NegotiatedDataChannel, NegotiatedExtMap, NegotiatedSimulcastLayer,
+    NegotiatedTrack, NegotiatedVideoFec,
     codec::{OPUS_FMTP, VIDEO_CODECS, default_video_fmtp},
 };
 
@@ -142,6 +144,7 @@ impl LocalDescription<'_> {
         mid: &str,
         extensions: &NegotiatedExtMap,
         preferred: RtpVideoCodec,
+        video_fec: Option<NegotiatedVideoFec>,
     ) -> SdpMediaBuilder {
         let mut attrs = self.attributes(mid, extensions, MediaDirection::RecvOnly, false);
         let mut section = active_section(SDPMediaType::Video, preferred.default_payload_type());
@@ -164,7 +167,12 @@ impl LocalDescription<'_> {
             );
         }
         self.add_candidates(&mut attrs);
-        attrs.into_iter().fold(section, SdpMediaBuilder::attribute)
+        let section = attrs.into_iter().fold(section, SdpMediaBuilder::attribute);
+        if let Some(vf) = video_fec {
+            append_video_fec(section, 0, &[], &self.cname, false, vf)
+        } else {
+            section
+        }
     }
 
     pub fn media<C: Into<RtpCodec> + Copy>(
@@ -229,6 +237,75 @@ impl LocalDescription<'_> {
         if let Some(rtx) = track.rtx {
             section = section.media_format(rtx.payload_type.to_string());
         }
+        attrs.into_iter().fold(section, SdpMediaBuilder::attribute)
+    }
+
+    pub fn media_with_fec<C: Into<RtpCodec> + Copy>(
+        &self,
+        track: &NegotiatedTrack<C>,
+        direction: MediaDirection,
+        extensions: &NegotiatedExtMap,
+        bundle_tag: bool,
+        video_fec: Option<NegotiatedVideoFec>,
+        audio_fec: Option<NegotiatedAudioFec>,
+    ) -> SdpMediaBuilder {
+        let mut section = self.media(track, direction, extensions, bundle_tag);
+        let sending = matches!(direction, MediaDirection::SendOnly);
+        if let Some(vf) = video_fec {
+            section = append_video_fec(
+                section,
+                track.ssrc,
+                &track.simulcast_layers,
+                &self.cname,
+                sending,
+                vf,
+            );
+        }
+        if let Some(af) = audio_fec {
+            let red_fmtp = RedFmtp {
+                encodings: vec![track.payload_type, track.payload_type],
+            };
+            section = section
+                .media_format(af.red_pt.to_string())
+                .attribute(SDPAttribute::RtpMap(RtpMap {
+                    payload_type: af.red_pt,
+                    encoding_name: SUBTYPE_RED.to_owned(),
+                    clock_rate: u64::from(track.clock_rate),
+                    encoding_params: Some(2),
+                }))
+                .attribute(SDPAttribute::Fmtp(FormatParameters {
+                    fmt: af.red_pt,
+                    params: red_fmtp.to_string(),
+                }));
+        }
+        section
+    }
+
+    pub fn datachannel(&self, dc: &NegotiatedDataChannel, bundle_tag: bool) -> SdpMediaBuilder {
+        let mut attrs = vec![
+            Mid(dc.mid.clone()).into_attr(),
+            IceUfrag(self.ufrag.to_owned()).into_attr(),
+            IcePwd(self.pwd.to_owned()).into_attr(),
+        ];
+        if self.trickle {
+            attrs.push(IceOptions::trickle().into_attr());
+        }
+        attrs.push(Fingerprint::sha256(self.fingerprint).into_attr());
+        attrs.push(Setup(self.setup).into_attr());
+        attrs.push(SctpPort(dc.local_sctp_port).into_attr());
+        attrs.push(MaxMessageSize(crate::sctp::DEFAULT_MAX_MESSAGE_SIZE).into_attr());
+        if bundle_tag {
+            self.add_candidates(&mut attrs);
+        }
+        let section = SdpMediaBuilder::new(
+            SDPMediaType::Application,
+            9.into(),
+            SDPMediaProtocol::UdpDtlsSctp,
+            "webrtc-datachannel".to_owned(),
+        )
+        .connection(SDPConnectionInformation::unicast(
+            Ipv4Addr::UNSPECIFIED.into(),
+        ));
         attrs.into_iter().fold(section, SdpMediaBuilder::attribute)
     }
 }
@@ -332,6 +409,83 @@ fn add_video_codec(
             fmt: rtx_pt,
             params: rtx_fmtp.to_string(),
         }));
+    }
+}
+
+fn append_video_fec(
+    section: SdpMediaBuilder,
+    track_ssrc: u32,
+    simulcast_layers: &[NegotiatedSimulcastLayer],
+    cname: &str,
+    sending: bool,
+    vf: NegotiatedVideoFec,
+) -> SdpMediaBuilder {
+    match vf {
+        NegotiatedVideoFec::RedUlpFec { red_pt, ulpfec_pt } => section
+            .media_format(red_pt.to_string())
+            .media_format(ulpfec_pt.to_string())
+            .attribute(SDPAttribute::RtpMap(RtpMap {
+                payload_type: red_pt,
+                encoding_name: SUBTYPE_RED.to_owned(),
+                clock_rate: 90_000,
+                encoding_params: None,
+            }))
+            .attribute(SDPAttribute::RtpMap(RtpMap {
+                payload_type: ulpfec_pt,
+                encoding_name: SUBTYPE_ULPFEC.to_owned(),
+                clock_rate: 90_000,
+                encoding_params: None,
+            })),
+        NegotiatedVideoFec::FlexFec {
+            payload_type,
+            ssrc,
+            repair_window_us,
+            ..
+        } => {
+            let section = section
+                .media_format(payload_type.to_string())
+                .attribute(SDPAttribute::RtpMap(RtpMap {
+                    payload_type,
+                    encoding_name: SUBTYPE_FLEXFEC.to_owned(),
+                    clock_rate: 90_000,
+                    encoding_params: None,
+                }))
+                .attribute(SDPAttribute::Fmtp(FormatParameters {
+                    fmt: payload_type,
+                    params: FlexFecFmtp { repair_window_us }.to_string(),
+                }));
+            if sending {
+                if simulcast_layers.len() >= 2 {
+                    let mut section = section;
+                    for layer in simulcast_layers {
+                        if let (Some(primary_ssrc), Some(fec_ssrc)) = (layer.ssrc, layer.fec_ssrc) {
+                            section = section
+                                .attribute(
+                                    SsrcGroup {
+                                        semantics: SsrcGroupSemantics::FecFr,
+                                        ssrcs: vec![primary_ssrc, fec_ssrc],
+                                    }
+                                    .into_attr(),
+                                )
+                                .attribute(Ssrc::cname(fec_ssrc, cname).into_attr());
+                        }
+                    }
+                    section
+                } else {
+                    section
+                        .attribute(
+                            SsrcGroup {
+                                semantics: SsrcGroupSemantics::FecFr,
+                                ssrcs: vec![track_ssrc, ssrc],
+                            }
+                            .into_attr(),
+                        )
+                        .attribute(Ssrc::cname(ssrc, cname).into_attr())
+                }
+            } else {
+                section
+            }
+        }
     }
 }
 

@@ -83,6 +83,7 @@ pub(crate) struct StreamSource {
 
     request: PublishRequest,
     data_receiver: mpsc::Receiver<IngressFrame>,
+    data_hub: crate::events::DataChannelHub,
     sequence: u64,
     clean_exit: bool,
     media: MediaBudget,
@@ -100,9 +101,11 @@ pub(crate) struct StreamSource {
 }
 
 impl StreamSource {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         request: PublishRequest,
         data_receiver: mpsc::Receiver<IngressFrame>,
+        data_hub: crate::events::DataChannelHub,
         signal_receiver: mpsc::Receiver<SourceCommand>,
         publisher_control_sender: mpsc::Sender<StreamControl>,
         obs: StreamSourceObs,
@@ -125,6 +128,7 @@ impl StreamSource {
             media,
             publish_start_time: SystemTime::now(),
             data_receiver,
+            data_hub,
             subscribers: HashMap::new(),
             timeline,
             signal_receiver,
@@ -408,6 +412,7 @@ impl StreamSource {
 }
 impl Drop for StreamSource {
     fn drop(&mut self) {
+        self.data_hub.close();
         if !self.clean_exit {
             for handler in self.subscribers.values_mut() {
                 handler.data_sender.failed();

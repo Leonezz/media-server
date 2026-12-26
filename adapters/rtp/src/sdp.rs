@@ -158,6 +158,14 @@ impl RtpMediaParameters {
     }
 }
 
+/// Validated optional FEC payload associations declared in an SDP media section.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RtpFecAssociations {
+    pub red_pt: Option<u8>,
+    pub ulpfec_pt: Option<u8>,
+    pub flexfec: Option<(u8, u64)>,
+}
+
 /// A media payload selected independently of RTP control and transport policy.
 #[derive(Debug, Clone)]
 pub struct RtpTrackSpec {
@@ -310,6 +318,86 @@ impl RtpTrackSpec {
         mtu: usize,
     ) -> RtpAdapterResult<crate::RtpEgressTrackEngine> {
         crate::RtpEgressTrackEngine::from_sdp(ssrc, &self.map, self.fmtp.as_ref(), mtu)
+    }
+
+    /// Validate optional `RED`, `ULPFEC`, and `FlexFEC-03` payload associations declared
+    /// in the same SDP media section as `primary_pt`.
+    pub fn validate_fec_associations(
+        media: &SDPMediaDescription,
+        primary_pt: u8,
+    ) -> RtpAdapterResult<RtpFecAssociations> {
+        let mut out = RtpFecAssociations::default();
+        let is_video = matches!(media.media_line.media_type, SDPMediaType::Video);
+        let is_audio = matches!(media.media_line.media_type, SDPMediaType::Audio);
+        for candidate in media.rtp_payloads()? {
+            let map = candidate.map;
+            let name = map.encoding_name.as_str();
+            if name.eq_ignore_ascii_case("red") {
+                if is_video {
+                    if map.clock_rate != 90_000 || map.encoding_params.is_some() {
+                        return Err(RtpAdapterError::InvalidMapping {
+                            field: "red_rtpmap",
+                            payload_type: map.payload_type,
+                            clock_rate: map.clock_rate,
+                        });
+                    }
+                    out.red_pt = Some(map.payload_type);
+                } else if is_audio {
+                    if map.clock_rate != 48_000 || map.encoding_params != Some(2) {
+                        return Err(RtpAdapterError::InvalidMapping {
+                            field: "audio_red_rtpmap",
+                            payload_type: map.payload_type,
+                            clock_rate: map.clock_rate,
+                        });
+                    }
+                    let Some(fmtp) = candidate.fmtp else {
+                        return Err(RtpAdapterError::InvalidMapping {
+                            field: "audio_red_fmtp",
+                            payload_type: map.payload_type,
+                            clock_rate: map.clock_rate,
+                        });
+                    };
+                    let parsed = fmtp.params.parse::<rtp_formats::codec::red::RedFmtp>()?;
+                    if parsed.encodings.is_empty()
+                        || parsed.encodings.iter().any(|&pt| pt != primary_pt)
+                    {
+                        return Err(RtpAdapterError::InvalidMapping {
+                            field: "audio_red_apt",
+                            payload_type: map.payload_type,
+                            clock_rate: map.clock_rate,
+                        });
+                    }
+                    out.red_pt = Some(map.payload_type);
+                }
+            } else if name.eq_ignore_ascii_case("ulpfec") {
+                if !is_video || map.clock_rate != 90_000 || map.encoding_params.is_some() {
+                    return Err(RtpAdapterError::InvalidMapping {
+                        field: "ulpfec_rtpmap",
+                        payload_type: map.payload_type,
+                        clock_rate: map.clock_rate,
+                    });
+                }
+                out.ulpfec_pt = Some(map.payload_type);
+            } else if name.eq_ignore_ascii_case("flexfec-03") {
+                if !is_video || map.clock_rate != 90_000 || map.encoding_params.is_some() {
+                    return Err(RtpAdapterError::InvalidMapping {
+                        field: "flexfec_rtpmap",
+                        payload_type: map.payload_type,
+                        clock_rate: map.clock_rate,
+                    });
+                }
+                let repair_window_us = match candidate.fmtp {
+                    Some(fmtp) => {
+                        fmtp.params
+                            .parse::<rtp_formats::codec::flexfec::FlexFecFmtp>()?
+                            .repair_window_us
+                    }
+                    None => 200_000,
+                };
+                out.flexfec = Some((map.payload_type, repair_window_us));
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) fn validate(
@@ -520,5 +608,70 @@ impl PreparedPayload {
                 Self::Av1
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sdp_formats::session::Sdp;
+
+    #[test]
+    fn validate_fec_associations_checks_red_ulpfec_and_flexfec_constraints() {
+        let video_sdp = Sdp::reader()
+            .read_from(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+                 m=video 9 UDP/TLS/RTP/SAVPF 96 116 117 118\r\n\
+                 a=rtpmap:96 H264/90000\r\n\
+                 a=rtpmap:116 red/90000\r\n\
+                 a=rtpmap:117 ulpfec/90000\r\n\
+                 a=rtpmap:118 flexfec-03/90000\r\n\
+                 a=fmtp:118 repair-window=200000\r\n",
+            )
+            .unwrap();
+        let assoc =
+            RtpTrackSpec::validate_fec_associations(&video_sdp.media_description[0], 96).unwrap();
+        assert_eq!(assoc.red_pt, Some(116));
+        assert_eq!(assoc.ulpfec_pt, Some(117));
+        assert_eq!(assoc.flexfec, Some((118, 200_000)));
+
+        let bad_flex = Sdp::reader()
+            .read_from(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+                 m=video 9 UDP/TLS/RTP/SAVPF 96 118\r\n\
+                 a=rtpmap:96 H264/90000\r\n\
+                 a=rtpmap:118 flexfec-03/90000\r\n\
+                 a=fmtp:118 repair-window=0\r\n",
+            )
+            .unwrap();
+        assert!(
+            RtpTrackSpec::validate_fec_associations(&bad_flex.media_description[0], 96).is_err()
+        );
+
+        let audio_sdp = Sdp::reader()
+            .read_from(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+                 m=audio 9 UDP/TLS/RTP/SAVPF 111 63\r\n\
+                 a=rtpmap:111 opus/48000/2\r\n\
+                 a=rtpmap:63 red/48000/2\r\n\
+                 a=fmtp:63 111/111\r\n",
+            )
+            .unwrap();
+        let a_assoc =
+            RtpTrackSpec::validate_fec_associations(&audio_sdp.media_description[0], 111).unwrap();
+        assert_eq!(a_assoc.red_pt, Some(63));
+
+        let bad_apt = Sdp::reader()
+            .read_from(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+                 m=audio 9 UDP/TLS/RTP/SAVPF 111 63\r\n\
+                 a=rtpmap:111 opus/48000/2\r\n\
+                 a=rtpmap:63 red/48000/2\r\n\
+                 a=fmtp:63 99/99\r\n",
+            )
+            .unwrap();
+        assert!(
+            RtpTrackSpec::validate_fec_associations(&bad_apt.media_description[0], 111).is_err()
+        );
     }
 }

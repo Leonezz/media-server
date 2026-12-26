@@ -1438,4 +1438,36 @@ async fn only_authorized_playback_can_acquire_a_source_and_expiry_cancels_the_wa
         assert_eq!(calls.load(Ordering::SeqCst), before + 1);
         assert!(start.elapsed() < std::time::Duration::from_millis(100));
     }
+
+    // WS-FLV and WS-fMP4 must also route through ctx.playback.
+    for uri in [
+        "/ws/v1/flv/live/cam.flv?tracks=video",
+        "/ws/v1/fmp4/live/cam.mp4?tracks=video",
+    ] {
+        let ws_req = || {
+            Request::builder()
+                .method(Method::GET)
+                .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
+                .uri(uri)
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::SEC_WEBSOCKET_VERSION, "13")
+                .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let before = calls.load(Ordering::SeqCst);
+        assert_eq!(
+            denied.clone().oneshot(ws_req()).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            approved.clone().oneshot(ws_req()).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+        assert!(start.elapsed() < std::time::Duration::from_millis(100));
+    }
 }

@@ -384,8 +384,8 @@ pub(crate) struct ReportInterval {
 mod tests {
     use std::time::Duration;
 
+    use bytes::Bytes;
     use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
-    use tokio_util::bytes::Bytes;
 
     use super::*;
 

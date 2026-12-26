@@ -176,6 +176,9 @@ pub enum ClientUtilsError {
     #[cfg(feature = "media-sink")]
     #[error("invalid media budget: {0}")]
     Limits(#[from] media_core::delivery::InvalidLimits),
+    #[cfg(feature = "ws-client")]
+    #[error("websocket protocol error: {0}")]
+    Ws(#[from] ws_formats::WsFormatError),
     #[error("client session cancelled")]
     Cancelled,
     #[error("media sink stalled")]
@@ -262,6 +265,8 @@ impl ClientUtilsError {
             }
             #[cfg(feature = "media-sink")]
             Self::Limits(_) => reason!("client.invalid_budget"),
+            #[cfg(feature = "ws-client")]
+            Self::Ws(_) => reason!("client.ws_protocol"),
             Self::Cancelled => reason!("client.cancelled"),
             Self::DeliveryTimeout => reason!("client.delivery_timeout"),
             Self::SinkClosed => reason!("client.sink_closed"),

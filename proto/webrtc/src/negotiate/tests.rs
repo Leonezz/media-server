@@ -1176,7 +1176,196 @@ fn bundle_rejects_audio_collisions_with_video_and_rtx() {
     let mut audio = offer.audio.unwrap();
     for pt in [video.payload_type, video.rtx.unwrap().payload_type] {
         audio.payload_type = pt;
-        assert!(super::validate_bundle(Some(&video), Some(&audio)).is_err());
+        assert!(super::validate_bundle(Some(&video), Some(&audio), None, None).is_err());
+    }
+    // FEC PT collisions with video, RTX, or audio must also fail.
+    audio.payload_type = 111;
+    let colliding_flex = NegotiatedVideoFec::FlexFec {
+        payload_type: audio.payload_type,
+        ssrc: video.ssrc.wrapping_add(9),
+        remote_ssrc: None,
+        repair_window_us: 200_000,
+    };
+    assert!(
+        super::validate_bundle(Some(&video), Some(&audio), Some(colliding_flex), None).is_err()
+    );
+    let colliding_red = NegotiatedVideoFec::RedUlpFec {
+        red_pt: video.rtx.unwrap().payload_type,
+        ulpfec_pt: 117,
+    };
+    assert!(super::validate_bundle(Some(&video), Some(&audio), Some(colliding_red), None).is_err());
+    let colliding_audio_red = NegotiatedAudioFec { red_pt: 118 };
+    let ok_flex = NegotiatedVideoFec::FlexFec {
+        payload_type: 118,
+        ssrc: video.ssrc.wrapping_add(9),
+        remote_ssrc: None,
+        repair_window_us: 200_000,
+    };
+    assert!(
+        super::validate_bundle(
+            Some(&video),
+            Some(&audio),
+            Some(ok_flex),
+            Some(colliding_audio_red),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn sdp_datachannel_zero_limit_fail_closed_attrs_unoffered_fec_and_non_colliding_ssrc() {
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    // Offer with max-message-size:0 is valid per RFC 8841 §6, and Answer advertises local receive limit (not 0).
+    let (client, _) = pending_offers();
+    let dc_offer = format!(
+        "{}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+         c=IN IP4 0.0.0.0\r\n\
+         a=mid:2\r\n\
+         a=sctp-port:5000\r\n\
+         a=max-message-size:0\r\n",
+        client
+            .local_sdp
+            .replace("a=group:BUNDLE 0 1", "a=group:BUNDLE 0 1 2")
+    );
+    let negotiated = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &dc_offer,
+        local_ufrag: "srvU",
+        local_pwd: "srvPassword12345678901234",
+        cert_fingerprint: fp,
+        candidate_ips: &[],
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    let dc = negotiated.datachannel.unwrap();
+    assert_eq!(dc.max_message_size, crate::sctp::HARD_MAX_MESSAGE_SIZE);
+    assert!(
+        negotiated.answer_sdp.contains(&format!(
+            "a=max-message-size:{}",
+            crate::sctp::DEFAULT_MAX_MESSAGE_SIZE
+        )),
+        "answer must advertise local receive limit, not min(local, remote)"
+    );
+
+    // Malformed explicit sctp-port and max-message-size fail closed.
+    for bad in [
+        dc_offer.replace("a=sctp-port:5000", "a=sctp-port:0"),
+        dc_offer.replace("a=sctp-port:5000", "a=sctp-port:bad"),
+        dc_offer.replace("a=max-message-size:0", "a=max-message-size:abc"),
+    ] {
+        assert!(
+            negotiate_sdp(NegotiateParams {
+                role: SessionRole::WhipPublish,
+                offer_sdp: &bad,
+                local_ufrag: "srvU",
+                local_pwd: "srvPassword12345678901234",
+                cert_fingerprint: fp,
+                candidate_ips: &[],
+                udp_port: 8000,
+                tcp_port: None,
+                ice_mode: IceMode::Lite,
+                has_video: true,
+                has_audio: true,
+                whep_msid: WhepMsidConfig::default(),
+            })
+            .is_err()
+        );
+    }
+
+    // Answer introducing un-offered video FlexFEC must be rejected.
+    let (mut client_no_fec, _) = pending_offers();
+    let unoffered_fec_answer = recvonly_answer(9, 9, "").replace(
+        "m=video 9 UDP/TLS/RTP/SAVPF 96",
+        "m=video 9 UDP/TLS/RTP/SAVPF 96 118",
+    )
+    .replace(
+        "a=rtpmap:96 H264/90000\r\n",
+        "a=rtpmap:96 H264/90000\r\na=rtpmap:118 flexfec-03/90000\r\na=fmtp:118 repair-window=200000\r\n",
+    );
+    assert!(apply_client_offer_answer(&mut client_no_fec, &unoffered_fec_answer).is_err());
+
+    // Malformed FlexFEC repair-window fails closed.
+    let bad_flex = dc_offer
+        .replace(
+            "m=video 9 UDP/TLS/RTP/SAVPF 96",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 118",
+        )
+        .replace(
+            "a=rtpmap:96 H264/90000\r\n",
+            "a=rtpmap:96 H264/90000\r\na=rtpmap:118 flexfec-03/90000\r\na=fmtp:118 repair-window=0\r\n",
+        );
+    assert!(
+        negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp: &bad_flex,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword12345678901234",
+            cert_fingerprint: fp,
+            candidate_ips: &[],
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        })
+        .is_err()
+    );
+
+    // Simulcast FlexFEC SSRC must not collide with any layer SSRC.
+    let layers = vec![
+        crate::negotiate::WhipSimulcastLayerSpec {
+            rid: "l".into(),
+            paused: false,
+            max_width: Some(320),
+            max_height: Some(180),
+            max_br: Some(200_000),
+            ssrc: 100_000,
+            rtx_ssrc: Some(100_001),
+        },
+        crate::negotiate::WhipSimulcastLayerSpec {
+            rid: "h".into(),
+            paused: false,
+            max_width: Some(640),
+            max_height: Some(360),
+            max_br: Some(800_000),
+            ssrc: 100_002, // deliberately equals primary.wrapping_add(2)!
+            rtx_ssrc: Some(100_003),
+        },
+    ];
+    let whip = build_whip_client_offer_with_extensions(
+        WhipClientOfferParams {
+            video_codec: Some(RtpVideoCodec::H264),
+            video_fmtp: None,
+            audio_codec: None,
+            enable_video_rtx: true,
+            enable_trickle: true,
+            stream_id: "s",
+            local_ufrag: "u",
+            local_pwd: "password1234567890123456",
+            cert_fingerprint: fp,
+            local_candidates: &[],
+            simulcast_layers: &layers,
+        },
+        OfferExtensions {
+            datachannel: false,
+            video_fec: true,
+            audio_red: false,
+        },
+    )
+    .unwrap();
+    if let Some(NegotiatedVideoFec::FlexFec { ssrc, .. }) = whip.video_fec {
+        assert!(
+            !matches!(ssrc, 100_000..=100_003),
+            "colliding fec ssrc {ssrc}"
+        );
+    } else {
+        panic!("expected FlexFec");
     }
 }
 
@@ -1249,4 +1438,384 @@ fn rtcp_rsize_is_negotiated_only_when_every_accepted_section_supports_it() {
     apply_client_offer_answer(&mut cli_one, &ans_one).unwrap();
     apply_whep_answer(&mut srv_one, &ans_one).unwrap();
     assert!(cli_one.rtcp_rsize && srv_one.rtcp_rsize);
+}
+
+#[test]
+fn datachannel_bundle_and_fec_offer_answer_roundtrip() {
+    let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let cli_fp = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+    let srv_fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+
+    let mut whip_cli = build_whip_client_offer_with_extensions(
+        WhipClientOfferParams {
+            local_ufrag: "cliU",
+            local_pwd: "cliPassword123456789012",
+            cert_fingerprint: cli_fp,
+            local_candidates: &[],
+            stream_id: "cam",
+            video_codec: Some(RtpVideoCodec::H264),
+            video_fmtp: None,
+            enable_video_rtx: true,
+            simulcast_layers: &[],
+            audio_codec: Some(RtpAudioCodec::Opus),
+            enable_trickle: false,
+        },
+        OfferExtensions {
+            datachannel: true,
+            video_fec: true,
+            audio_red: true,
+        },
+    )
+    .unwrap();
+    assert!(
+        whip_cli
+            .local_sdp
+            .contains("m=application 9 UDP/DTLS/SCTP webrtc-datachannel")
+    );
+    assert!(whip_cli.local_sdp.contains("a=sctp-port:5000"));
+    assert!(whip_cli.local_sdp.contains("a=max-message-size:"));
+    assert!(whip_cli.local_sdp.contains("flexfec-03/90000"));
+    assert!(whip_cli.local_sdp.contains("red/48000/2"));
+
+    let whip_srv = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &whip_cli.local_sdp,
+        local_ufrag: "srvU",
+        local_pwd: "srvPassword123456789012",
+        cert_fingerprint: srv_fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    assert!(whip_srv.datachannel.is_some());
+    assert!(matches!(
+        whip_srv.video_fec,
+        Some(NegotiatedVideoFec::FlexFec {
+            payload_type: 118,
+            ..
+        })
+    ));
+    assert_eq!(whip_srv.audio_fec, Some(NegotiatedAudioFec { red_pt: 63 }));
+    assert!(whip_srv.rtcp_rsize);
+    assert!(whip_srv.answer_sdp.contains("a=group:BUNDLE 0 1 2"));
+
+    apply_client_offer_answer(&mut whip_cli, &whip_srv.answer_sdp).unwrap();
+    assert!(whip_cli.datachannel.is_some());
+    assert!(matches!(
+        whip_cli.video_fec,
+        Some(NegotiatedVideoFec::FlexFec {
+            payload_type: 118,
+            ..
+        })
+    ));
+    assert_eq!(whip_cli.audio_fec, Some(NegotiatedAudioFec { red_pt: 63 }));
+
+    // Also verify RED+ULPFEC fallback when FlexFEC is absent.
+    let red_ulpfec_offer = SAMPLE_OFFER
+        .replace("SAVPF 96 102 103", "SAVPF 96 102 103 116 117")
+        .replace(
+            "a=rtpmap:103 rtx/90000\r\n",
+            "a=rtpmap:103 rtx/90000\r\na=rtpmap:116 red/90000\r\na=rtpmap:117 ulpfec/90000\r\n",
+        );
+    let red_ans = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &red_ulpfec_offer,
+        local_ufrag: "srvU",
+        local_pwd: "srvPassword123456789012",
+        cert_fingerprint: srv_fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    assert_eq!(
+        red_ans.video_fec,
+        Some(NegotiatedVideoFec::RedUlpFec {
+            red_pt: 116,
+            ulpfec_pt: 117,
+        })
+    );
+    assert!(red_ans.answer_sdp.contains("a=rtpmap:116 red/90000"));
+    assert!(red_ans.answer_sdp.contains("a=rtpmap:117 ulpfec/90000"));
+}
+
+#[test]
+fn sdp_fail_closed_duplicates_bundle_audio_red_mid_dc_only_and_simulcast_fec_fr() {
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    let (client, _) = pending_offers();
+    let dc_offer = format!(
+        "{}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+         c=IN IP4 0.0.0.0\r\n\
+         a=mid:2\r\n\
+         a=sctp-port:5000\r\n\
+         a=max-message-size:65536\r\n",
+        client
+            .local_sdp
+            .replace("a=group:BUNDLE 0 1", "a=group:BUNDLE 0 1 2")
+    );
+    let call = |sdp: &str, role: SessionRole| {
+        negotiate_sdp(NegotiateParams {
+            role,
+            offer_sdp: sdp,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword12345678901234",
+            cert_fingerprint: fp,
+            candidate_ips: &[],
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        })
+    };
+
+    // Duplicate sctp-port / max-message-size must fail closed.
+    let dup_port = dc_offer.replace(
+        "a=sctp-port:5000\r\n",
+        "a=sctp-port:5000\r\na=sctp-port:5001\r\n",
+    );
+    assert!(call(&dup_port, SessionRole::WhipPublish).is_err());
+    let dup_max = dc_offer.replace(
+        "a=max-message-size:65536\r\n",
+        "a=max-message-size:65536\r\na=max-message-size:1024\r\n",
+    );
+    assert!(call(&dup_max, SessionRole::WhipPublish).is_err());
+
+    // Malformed a=group:BUNDLE must fail closed instead of treating offer as unbundled.
+    let bad_bundle = dc_offer.replace("a=group:BUNDLE 0 1 2", "a=group:");
+    assert!(call(&bad_bundle, SessionRole::WhipPublish).is_err());
+
+    // Malformed audio RED fmtp must fail closed both in offers and answers.
+    let bad_audio_red_offer = SAMPLE_OFFER.replace("SAVPF 111", "SAVPF 111 63").replace(
+        "a=rtpmap:111 opus/48000/2\r\n",
+        "a=rtpmap:111 opus/48000/2\r\na=rtpmap:63 red/48000/2\r\na=fmtp:63 not-a-pt\r\n",
+    );
+    assert!(call(&bad_audio_red_offer, SessionRole::WhipPublish).is_err());
+
+    let mut cli_no_red = build_whep_client_offer_with_extensions(
+        WhepClientOfferParams {
+            local_ufrag: "cliU",
+            local_pwd: "cliPassword12345678901234",
+            cert_fingerprint: fp,
+            local_candidates: &[],
+            want_video: false,
+            want_audio: true,
+            preferred_video_codec: None,
+            enable_trickle: true,
+        },
+        OfferExtensions {
+            datachannel: true,
+            video_fec: false,
+            audio_red: false,
+        },
+    )
+    .unwrap();
+    let bad_audio_red_answer = format!(
+        "v=0\r\n\
+         o=- 1 2 IN IP4 127.0.0.1\r\n\
+         s=-\r\n\
+         t=0 0\r\n\
+         a=group:BUNDLE 0 1\r\n\
+         m=audio 9 UDP/TLS/RTP/SAVPF 111 63\r\n\
+         c=IN IP4 0.0.0.0\r\n\
+         a=mid:0\r\n\
+         a=ice-ufrag:srvU\r\n\
+         a=ice-pwd:srvPassword12345678901234\r\n\
+         a=fingerprint:sha-256 {fp}\r\n\
+         a=setup:passive\r\n\
+         a=rtcp-mux\r\n\
+         a=sendonly\r\n\
+         a=rtpmap:111 opus/48000/2\r\n\
+         a=rtpmap:63 red/48000/2\r\n\
+         a=fmtp:63 111/bad\r\n\
+         m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+         c=IN IP4 0.0.0.0\r\n\
+         a=mid:1\r\n\
+         a=sctp-port:5000\r\n"
+    );
+    assert!(apply_client_offer_answer(&mut cli_no_red, &bad_audio_red_answer).is_err());
+
+    // Missing or duplicate a=mid on accepted DataChannel answer fails closed.
+    let valid_dc_answer = bad_audio_red_answer
+        .replace("SAVPF 111 63", "SAVPF 111")
+        .replace("a=rtpmap:63 red/48000/2\r\na=fmtp:63 111/bad\r\n", "");
+    let missing_mid = valid_dc_answer.replace("a=mid:1\r\n", "");
+    let dup_mid = valid_dc_answer.replace("a=mid:1\r\n", "a=mid:1\r\na=mid:1\r\n");
+    assert!(apply_client_offer_answer(&mut cli_no_red.clone(), &missing_mid).is_err());
+    assert!(apply_client_offer_answer(&mut cli_no_red.clone(), &dup_mid).is_err());
+
+    // DataChannel-only WHEP offer is rejected consistently by playback_capabilities() and respond().
+    let dc_only_offer = format!(
+        "v=0\r\n\
+         o=- 1 2 IN IP4 127.0.0.1\r\n\
+         s=-\r\n\
+         t=0 0\r\n\
+         a=group:BUNDLE 0\r\n\
+         m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+         c=IN IP4 0.0.0.0\r\n\
+         a=mid:0\r\n\
+         a=ice-ufrag:cliU\r\n\
+         a=ice-pwd:cliPassword12345678901234\r\n\
+         a=fingerprint:sha-256 {fp}\r\n\
+         a=setup:actpass\r\n\
+         a=sctp-port:5000\r\n"
+    );
+    let parsed_dc_only = sdp_formats::session::Sdp::parse(&dc_only_offer).unwrap();
+    let prepared = PreparedClientOffer::prepare(&parsed_dc_only, SessionRole::WhepPlay).unwrap();
+    assert!(prepared.playback_capabilities().is_err());
+    assert!(call(&dc_only_offer, SessionRole::WhepPlay).is_err());
+
+    // Simulcast WHIP offer with FlexFEC emits distinct per-layer a=ssrc-group:FEC-FR entries.
+    let sim_layers = [
+        WhipSimulcastLayerSpec::new("l", 1001, Some(1002)),
+        WhipSimulcastLayerSpec::new("h", 2001, Some(2002)),
+    ];
+    let sim_offer = build_whip_client_offer_with_extensions(
+        WhipClientOfferParams {
+            local_ufrag: "cliU",
+            local_pwd: "cliPassword12345678901234",
+            cert_fingerprint: fp,
+            local_candidates: &[],
+            stream_id: "sim",
+            video_codec: Some(RtpVideoCodec::H264),
+            video_fmtp: None,
+            enable_video_rtx: true,
+            simulcast_layers: &sim_layers,
+            audio_codec: Some(RtpAudioCodec::Opus),
+            enable_trickle: true,
+        },
+        OfferExtensions {
+            datachannel: false,
+            video_fec: true,
+            audio_red: false,
+        },
+    )
+    .unwrap();
+    let sim_v = sim_offer.video.as_ref().unwrap();
+    let fec0 = sim_v.simulcast_layers[0].fec_ssrc.unwrap();
+    let fec1 = sim_v.simulcast_layers[1].fec_ssrc.unwrap();
+    assert_ne!(fec0, fec1);
+    assert!(
+        sim_offer
+            .local_sdp
+            .contains(&format!("a=ssrc-group:FEC-FR 1001 {fec0}"))
+    );
+    assert!(
+        sim_offer
+            .local_sdp
+            .contains(&format!("a=ssrc-group:FEC-FR 2001 {fec1}"))
+    );
+    let sim_srv = call(&sim_offer.local_sdp, SessionRole::WhipPublish).unwrap();
+    let srv_v = sim_srv.video.as_ref().unwrap();
+    assert_eq!(srv_v.simulcast_layers[0].fec_ssrc, Some(fec0));
+    assert_eq!(srv_v.simulcast_layers[1].fec_ssrc, Some(fec1));
+    // Verify audio SSRC is distinct from video, RTX, and FlexFEC SSRCs.
+    let srv_a = sim_srv.audio.as_ref().unwrap();
+    let mut used = vec![srv_v.ssrc];
+    if let Some(rtx) = srv_v.rtx {
+        used.push(rtx.ssrc);
+    }
+    if let Some(NegotiatedVideoFec::FlexFec { ssrc, .. }) = sim_srv.video_fec {
+        used.push(ssrc);
+    }
+    assert!(!used.contains(&srv_a.ssrc));
+}
+
+#[test]
+fn accepted_media_and_datachannel_attrs_fail_closed_and_unbundled_offer_works() {
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    let (client, server) = pending_offers();
+    let good = recvonly_answer(9, 9, "");
+
+    // Missing, duplicate, malformed, or wrong-case a=mid on active media answers fail closed.
+    for bad in [
+        good.replace("a=mid:0\r\n", ""),
+        good.replace("a=mid:0\r\n", "a=mid:0\r\na=mid:0\r\n"),
+        good.replace("a=mid:0\r\n", "a=mid:\r\n"),
+        good.replace("a=mid:0\r\n", "a=MID:0\r\n"),
+        good.replace("a=mid:1\r\n", ""),
+        good.replace("a=mid:1\r\n", "a=mid:1\r\na=mid:2\r\n"),
+    ] {
+        let mut c = client.clone();
+        let mut s = server.clone();
+        assert!(apply_client_offer_answer(&mut c, &bad).is_err());
+        assert!(apply_whep_answer(&mut s, &bad).is_err());
+        assert!(c.remote_ufrag.is_empty() && s.remote_ufrag.is_empty());
+    }
+
+    // Rejected (port 0) or inactive audio section omitting a=mid is still accepted.
+    let rejected_no_mid = good
+        .replace("m=audio 9", "m=audio 0")
+        .replace("a=mid:1\r\n", "");
+    let inactive_no_mid = good
+        .replacen("a=recvonly", "a=inactive", 1)
+        .replace("a=mid:1\r\n", "");
+    for ok_ans in [rejected_no_mid, inactive_no_mid] {
+        let mut c = client.clone();
+        apply_client_offer_answer(&mut c, &ok_ans).unwrap();
+        assert!(c.video.is_some() && c.audio.is_none());
+    }
+
+    // Case-insensitive sctp-port / max-message-size fail closed on wrong-case or mixed-case duplicates.
+    let dc_offer = format!(
+        "{}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+         c=IN IP4 0.0.0.0\r\n\
+         a=mid:2\r\n\
+         a=sctp-port:5000\r\n\
+         a=max-message-size:65536\r\n",
+        client
+            .local_sdp
+            .replace("a=group:BUNDLE 0 1", "a=group:BUNDLE 0 1 2")
+    );
+    let call_whip = |offer: &str| {
+        negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp: offer,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword12345678901234",
+            cert_fingerprint: fp,
+            candidate_ips: &[],
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        })
+    };
+    for bad_dc in [
+        dc_offer.replace("a=sctp-port:5000", "a=SCTP-PORT:5000"),
+        dc_offer.replace(
+            "a=sctp-port:5000\r\n",
+            "a=sctp-port:5000\r\na=SCTP-PORT:5001\r\n",
+        ),
+        dc_offer.replace("a=max-message-size:65536", "a=Max-Message-Size:65536"),
+        dc_offer.replace(
+            "a=max-message-size:65536\r\n",
+            "a=max-message-size:65536\r\na=MAX-MESSAGE-SIZE:1024\r\n",
+        ),
+        dc_offer.replace("a=mid:2\r\n", "a=mid:2\r\na=mid:3\r\n"),
+        dc_offer.replace("a=mid:2\r\n", "a=mid:\r\n"),
+    ] {
+        assert!(call_whip(&bad_dc).is_err());
+    }
+
+    // Valid RFC 8866 unbundled offer omitting BUNDLE and a=mid still negotiates cleanly.
+    let unbundled = SAMPLE_OFFER
+        .replace("a=group:BUNDLE 0 1\r\n", "")
+        .replace("a=mid:0\r\n", "")
+        .replace("a=mid:1\r\n", "");
+    let ans = call_whip(&unbundled).unwrap();
+    assert_eq!(ans.video.unwrap().mid, "0");
+    assert_eq!(ans.audio.unwrap().mid, "1");
 }

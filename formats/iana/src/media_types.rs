@@ -245,6 +245,15 @@ define_media_types!(
         None,
         refs!(RFC2250, RFC3555)
     ),
+    (
+        VIDEO_FLEXFEC,
+        Video,
+        "video",
+        "flexfec-03",
+        None,
+        None,
+        refs!(RFC8627)
+    ),
     // Audio RTP Payload Format Media Types
     (
         AUDIO_MPA,
@@ -312,6 +321,15 @@ define_media_types!(
         None,
         refs!(RFC5109)
     ),
+    (
+        AUDIO_FLEXFEC,
+        Audio,
+        "audio",
+        "flexfec-03",
+        None,
+        None,
+        refs!(RFC8627)
+    ),
 );
 
 inspect_registry!(
@@ -365,6 +383,8 @@ pub const SUBTYPE_RED: &str = VIDEO_RED::SUBTYPE;
 pub const SUBTYPE_ULPFEC: &str = VIDEO_ULPFEC::SUBTYPE;
 /// RFC 2250 / RFC 3555: `video/MP2T` IANA media subtype (`"MP2T"`).
 pub const SUBTYPE_MP2T: &str = VIDEO_MP2T::SUBTYPE;
+/// RFC 8627 §5.1: `video/flexfec-03` & `audio/flexfec-03` media subtype (`"flexfec-03"`).
+pub const SUBTYPE_FLEXFEC: &str = VIDEO_FLEXFEC::SUBTYPE;
 
 /// Strip optional `; parameter=value` suffixes from an HTTP/RTSP `Content-Type` header value
 /// (RFC 9110 §8.3.1) and trim surrounding ASCII whitespace.

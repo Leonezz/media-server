@@ -1,5 +1,6 @@
 pub mod clock;
 pub mod errors;
+pub mod fec;
 pub mod loss_detector;
 pub mod mux;
 pub mod packet_history;

@@ -135,6 +135,9 @@ impl<B: HttpClientBackend, T: WireTap> HttpFlvClient<B, T> {
         sink: &mut S,
         mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> HttpFlvClientResult<HttpFlvPullReport> {
+        if matches!(url.scheme(), "ws" | "wss") {
+            return crate::ws::pull_ws(url, &self.config, self.tap, sink, control_rx).await;
+        }
         let mut headers = Vec::with_capacity(self.config.extra_headers.len() + 1);
         headers.push(("Accept".to_owned(), "video/x-flv, */*".to_owned()));
         headers.extend(self.config.extra_headers.iter().cloned());

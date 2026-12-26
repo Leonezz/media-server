@@ -137,6 +137,25 @@ impl<'de> Deserialize<'de> for MsfStreamMapping {
     }
 }
 
+/// RFC 9605 SFrame end-to-end encryption metadata advertised on an MSF track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MsfSFrameConfig {
+    pub cipher_suite: u16,
+    pub key_id: u64,
+}
+
+impl MsfSFrameConfig {
+    pub fn validate(&self) -> MoqFormatResult<()> {
+        if !(0x0001..=0x0005).contains(&self.cipher_suite) {
+            return Err(MoqFormatError::UnsupportedSFrameCipherSuite(
+                self.cipher_suite,
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Strongly-typed MSF Track descriptor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,6 +188,8 @@ pub struct MsfTrack {
     /// Base64-encoded codec initialization extradata (`AvcDecoderConfigurationRecord`, `AudioSpecificConfig`, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sframe: Option<MsfSFrameConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_group: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,11 +293,21 @@ impl MsfCatalogDocument {
             == Some(true)
         {
             let delta: MsfCatalogDelta = serde_json::from_value(raw_val)?;
+            for track in &delta.add_tracks {
+                if let Some(sframe) = &track.sframe {
+                    sframe.validate()?;
+                }
+            }
             Ok(Self::Delta(delta))
         } else {
             let snap: MsfCatalog = serde_json::from_value(raw_val)?;
             if snap.version != MSF_CATALOG_VERSION {
                 return Err(MoqFormatError::CatalogVersion(snap.version));
+            }
+            for track in &snap.tracks {
+                if let Some(sframe) = &track.sframe {
+                    sframe.validate()?;
+                }
             }
             Ok(Self::Snapshot(snap))
         }

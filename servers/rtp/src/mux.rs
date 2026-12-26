@@ -408,6 +408,41 @@ impl RtpMuxedEngine {
             .is_some_and(RtpTrackEngine::has_sent_rtp)
     }
 
+    pub fn set_nack_holdoff(&mut self, ssrc: u32, holdoff: std::time::Duration) {
+        if let Some(track) = self.tracks.get_mut(&ssrc) {
+            track.set_nack_holdoff(holdoff);
+        }
+    }
+
+    pub fn mark_fec_repaired(&mut self, local_ssrc: u32, media_ssrc: u32, seq: u16) -> bool {
+        let repaired = self
+            .tracks
+            .get_mut(&media_ssrc)
+            .is_some_and(|track| track.repair_loss_fec(seq));
+        if repaired && let Some(local) = self.tracks.get_mut(&local_ssrc) {
+            local.record_fec_repaired(1);
+        }
+        repaired
+    }
+
+    pub fn record_fec_packet_rx(&mut self, local_ssrc: u32, packets: u64, bytes: u64) {
+        if let Some(local) = self.tracks.get_mut(&local_ssrc) {
+            local.record_fec_packet_rx(packets, bytes);
+        }
+    }
+
+    pub fn record_fec_repaired(&mut self, local_ssrc: u32, repaired: u64) {
+        if let Some(local) = self.tracks.get_mut(&local_ssrc) {
+            local.record_fec_repaired(repaired);
+        }
+    }
+
+    pub fn record_fec_tx(&mut self, media_ssrc: u32, bytes: u64) {
+        if let Some(track) = self.tracks.get_mut(&media_ssrc) {
+            track.record_fec_tx(bytes);
+        }
+    }
+
     /// Record an incoming RTP packet against an explicit local receiver track `local_ssrc`
     /// so that `build_rtcp_report(local_ssrc, ...)` includes a Receiver Report block for the remote sender.
     pub fn record_remote_rtp_for_receiver(

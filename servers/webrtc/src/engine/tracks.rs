@@ -18,7 +18,7 @@ use rtp_formats::{
     },
     payload_types::RtpVideoCodec,
 };
-use rtp_session::mux::RtpMuxedEngine;
+use rtp_session::{fec::FecReceiver, mux::RtpMuxedEngine};
 use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
 use crate::negotiate::{NegotiatedSession, NegotiatedTrack, SessionRole};
@@ -95,6 +95,7 @@ pub(super) struct InboundVideoLayer {
     pub(super) local_rx_ssrc: u32,
     pub(super) primary_ssrc: Option<u32>,
     pub(super) rtx_ssrc: Option<u32>,
+    pub(super) fec_rx: Option<FecReceiver>,
     reorder_failures: FailureCount,
     pub(super) rejected_packets: FailureCount,
     pub(super) rejected_units: FailureCount,
@@ -118,6 +119,7 @@ impl InboundVideoLayer {
         rid: Option<String>,
         primary_ssrc: Option<u32>,
         rtx_ssrc: Option<u32>,
+        has_fec: bool,
     ) -> Self {
         let layer_id = rid;
         let rid = layer_id.clone().unwrap_or_else(|| "main".into());
@@ -147,6 +149,8 @@ impl InboundVideoLayer {
             local_rx_ssrc,
             primary_ssrc,
             rtx_ssrc,
+            fec_rx: has_fec
+                .then(|| FecReceiver::new(primary_ssrc).with_media_pt(track.payload_type)),
             reorder_failures: FailureCount::default(),
             rejected_packets: FailureCount::default(),
             rejected_units: FailureCount::default(),

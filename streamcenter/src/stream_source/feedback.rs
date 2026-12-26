@@ -146,6 +146,7 @@ mod tests {
         let mut source = StreamSource::new(
             request,
             IngressSender::channel().1,
+            crate::events::DataChannelHub::new(),
             mpsc::channel(1).1,
             control,
             obs,

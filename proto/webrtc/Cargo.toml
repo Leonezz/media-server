@@ -13,10 +13,12 @@ crate-type = ["lib"]
 yams-diagnostics = { workspace = true, features = ["macros"] }
 dimpl = { workspace = true }
 futures = { workspace = true }
+hmac = { workspace = true }
 p256 = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+sha2 = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }

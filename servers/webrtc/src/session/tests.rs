@@ -114,6 +114,9 @@ async fn build_test_session(
         msid_semantic: webrtc_formats::sdp_extension::rfc8830::MsidSemantic::wms_empty(),
         video: None,
         audio: None,
+        video_fec: None,
+        audio_fec: None,
+        datachannel: None,
         answer_sdp: String::new(),
     };
 

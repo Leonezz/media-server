@@ -41,11 +41,23 @@ impl sdp_formats::attributes::extension::SdpExtensionInspector for RtpFmtpSdpIns
             // scope_str retains failed nodes and diagnostics on the cursor.
             let _ = c.scope_str(T::SCHEMA.root, params, T::decode_text);
         }
-        // RTX is an auxiliary payload, not a primary media codec.
+        // RTX, RED, and FlexFEC are auxiliary/redundancy payloads.
         if encoding_name
             .is_some_and(|name| name.eq_ignore_ascii_case(crate::payload_types::RTP_ENCODING_RTX))
         {
             expand::<super::rtx::RtxFmtp>(c, params);
+            return true;
+        }
+        if encoding_name
+            .is_some_and(|name| name.eq_ignore_ascii_case(crate::payload_types::RTP_ENCODING_RED))
+        {
+            expand::<super::red::RedFmtp>(c, params);
+            return true;
+        }
+        if encoding_name.is_some_and(|name| {
+            name.eq_ignore_ascii_case(crate::payload_types::RTP_ENCODING_FLEXFEC)
+        }) {
+            expand::<super::flexfec::FlexFecFmtp>(c, params);
             return true;
         }
         // Static MPA also carries fmtp when the sender omits a=rtpmap:14.

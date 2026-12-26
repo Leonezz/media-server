@@ -62,6 +62,9 @@ pub enum WebRtcProtoError {
 
     #[error("ice error: {0}")]
     Ice(String),
+
+    #[error("SCTP/DataChannel error: {0}")]
+    Sctp(#[from] crate::sctp::SctpError),
 }
 
 impl Diagnostic for WebRtcProtoError {
@@ -102,6 +105,7 @@ impl Diagnostic for WebRtcProtoError {
                 )
             }
             Self::Ice(_) => reason!("webrtc.ice"),
+            Self::Sctp(_) => reason!("webrtc.sctp"),
         })
     }
 }

@@ -119,6 +119,7 @@ impl StreamSource {
             cleanup_center: center,
             lifetime: ticket.lifetime.clone(),
             ticket: Arc::downgrade(&ticket),
+            data_hub: self.data_hub.clone(),
         };
         let handler = SubscribeHandler {
             owner: ResourceOwner::new(ticket),
@@ -156,10 +157,16 @@ impl StreamSource {
         if announced_video && !started {
             self.request_keyframe(rid.clone());
         }
+        let data_rx = self
+            .data_hub
+            .subscribe(id, crate::events::SlowDataSubscriberPolicy::default());
         Ok(Subscription {
             publication_trace: self.obs.publication_trace.clone(),
             registration,
             frames,
+            data_rx,
+            prefer_data_next: false,
+            data_closed: false,
             control: self.subscriber_control_sender.clone(),
             tracks: self.observe_tracks(),
             snapshot,

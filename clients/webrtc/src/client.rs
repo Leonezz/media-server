@@ -101,6 +101,12 @@ pub enum WebRtcControl {
     /// Bind a brand-new local ephemeral UDP port (simulating NAT rebinding / network migration)
     /// and perform an RFC 9725 §4.2 zero-downtime ICE Restart.
     RebindUdpAndRestart,
+    /// Send a DataChannel message over the negotiated SCTP/DCEP association.
+    SendDataChannel {
+        label: String,
+        protocol: String,
+        payload: webrtc_proto::sctp::DataChannelPayload,
+    },
 }
 
 impl From<ClientControl> for WebRtcControl {
@@ -148,6 +154,11 @@ pub struct WebRtcClientConfig {
     pub want_video: bool,
     pub want_audio: bool,
     pub enable_video_rtx: bool,
+    pub enable_video_fec: bool,
+    pub enable_audio_red: bool,
+    pub enable_datachannel: bool,
+    /// Optional bounded sink for DataChannel messages received on WHEP/WHIP sessions.
+    pub data_message_tx: Option<mpsc::Sender<webrtc_proto::sctp::DataChannelMessage>>,
     pub trickle_ice: bool,
     pub ice_timeout: Duration,
     /// Maximum interval without a positive transport write while output is pending.
@@ -182,6 +193,10 @@ impl Default for WebRtcClientConfig {
             want_video: true,
             want_audio: true,
             enable_video_rtx: true,
+            enable_video_fec: false,
+            enable_audio_red: false,
+            enable_datachannel: false,
+            data_message_tx: None,
             trickle_ice: true,
             ice_timeout: Duration::from_secs(15),
             write_timeout: Duration::from_secs(5),

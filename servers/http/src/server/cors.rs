@@ -50,7 +50,7 @@ impl Endpoint {
             Self::RelayOperation => "POST, OPTIONS",
             Self::Ingest => "POST, PUT, OPTIONS",
             Self::Signaling => "POST, OPTIONS",
-            Self::Resource => "PATCH, DELETE, OPTIONS",
+            Self::Resource => "GET, PATCH, DELETE, OPTIONS",
         }
     }
 

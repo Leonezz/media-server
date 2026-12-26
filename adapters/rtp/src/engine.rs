@@ -882,6 +882,14 @@ impl RtpEgressTrackEngine {
         Ok(packets)
     }
 
+    /// Allocate the next wire RTP sequence number on this track's SSRC so auxiliary
+    /// packets (e.g., RFC 2198 RED+ULPFEC) share the single monotonic sequence space.
+    pub fn alloc_sequence(&mut self) -> u16 {
+        let seq = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        seq
+    }
+
     #[cfg(test)]
     fn packetize_frame(&mut self, frame: MediaFrame) -> RtpAdapterResult<Vec<RtpTrivialPacket>> {
         self.begin_frame(frame)?;

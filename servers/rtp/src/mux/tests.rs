@@ -1,5 +1,6 @@
 use std::time::{Duration, SystemTime};
 
+use bytes::Bytes;
 use rtp_formats::{
     header::RtpHeaderBuilder,
     rtcp::{
@@ -10,7 +11,6 @@ use rtp_formats::{
         simple_ntp::SimpleShortNtp,
     },
 };
-use tokio_util::bytes::Bytes;
 use wire_codec::WireEncode;
 
 use super::*;

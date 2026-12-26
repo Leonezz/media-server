@@ -1,9 +1,9 @@
 //! RTP payload matching and codec preferences used by both offerers and answerers.
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
-use iana_formats::media_types::SUBTYPE_RTX;
+use iana_formats::media_types::{SUBTYPE_FLEXFEC, SUBTYPE_RED, SUBTYPE_RTX, SUBTYPE_ULPFEC};
 use rtp_formats::{
-    codec::rtx::RtxFmtp,
+    codec::{flexfec::FlexFecFmtp, red::RedFmtp, rtx::RtxFmtp},
     payload_types::{RtpAudioCodec, RtpVideoCodec},
 };
 use sdp_formats::session::{RtpPayload, SDPMediaDescription, SDPMediaType};
@@ -170,4 +170,65 @@ pub(super) fn match_rtx_for_pt(
         };
         (params.apt == primary_pt).then_some((map.payload_type, params.rtx_time))
     })
+}
+
+pub(super) fn match_red_ulpfec(payloads: &[RtpPayload<'_>]) -> Option<(u8, u8)> {
+    let red_pt = payloads.iter().find_map(|candidate| {
+        let map = candidate.map;
+        (map.encoding_name.eq_ignore_ascii_case(SUBTYPE_RED)
+            && map.clock_rate == 90_000
+            && map.encoding_params.is_none())
+        .then_some(map.payload_type)
+    })?;
+    let ulpfec_pt = payloads.iter().find_map(|candidate| {
+        let map = candidate.map;
+        (map.encoding_name.eq_ignore_ascii_case(SUBTYPE_ULPFEC)
+            && map.clock_rate == 90_000
+            && map.encoding_params.is_none())
+        .then_some(map.payload_type)
+    })?;
+    Some((red_pt, ulpfec_pt))
+}
+
+pub(super) fn match_flexfec(
+    payloads: &[RtpPayload<'_>],
+) -> crate::errors::WebRtcProtoResult<Option<(u8, u64)>> {
+    for candidate in payloads {
+        let map = candidate.map;
+        if !map.encoding_name.eq_ignore_ascii_case(SUBTYPE_FLEXFEC)
+            || map.clock_rate != 90_000
+            || map.encoding_params.is_some()
+        {
+            continue;
+        }
+        let repair_window_us = match candidate.fmtp {
+            Some(f) => f.params.parse::<FlexFecFmtp>()?.repair_window_us,
+            None => 200_000,
+        };
+        return Ok(Some((map.payload_type, repair_window_us)));
+    }
+    Ok(None)
+}
+
+pub(super) fn match_audio_red(
+    payloads: &[RtpPayload<'_>],
+    opus_pt: u8,
+) -> crate::errors::WebRtcProtoResult<Option<u8>> {
+    for candidate in payloads {
+        let map = candidate.map;
+        if !map.encoding_name.eq_ignore_ascii_case(SUBTYPE_RED)
+            || map.clock_rate != 48_000
+            || map.encoding_params != Some(2)
+        {
+            continue;
+        }
+        let Some(fmtp) = candidate.fmtp else {
+            continue;
+        };
+        let params = fmtp.params.parse::<RedFmtp>()?;
+        if !params.encodings.is_empty() && params.encodings.iter().all(|&pt| pt == opus_pt) {
+            return Ok(Some(map.payload_type));
+        }
+    }
+    Ok(None)
 }

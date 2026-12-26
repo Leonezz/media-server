@@ -1,0 +1,25 @@
+[package]
+name = "sframe-formats"
+description = "RFC 9605 SFrame end-to-end encrypted frame wire syntax, WireInspect, and optional crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+crypto = ["dep:aes", "dep:aes-gcm", "dep:ctr", "dep:hmac", "dep:ring", "dep:sha2"]
+
+[dependencies]
+aes = { workspace = true, optional = true }
+aes-gcm = { workspace = true, optional = true }
+bytes = { workspace = true }
+ctr = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+media-standards = { workspace = true }
+ring = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+thiserror = { workspace = true }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true }

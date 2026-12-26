@@ -57,14 +57,10 @@ impl ProtocolKind {
         match self {
             Self::Rtmp => matches!(scheme, "rtmp" | "rtmps"),
             Self::Rtsp => matches!(scheme, "rtsp" | "rtsps"),
-            Self::HttpFlv
-            | Self::Httpfmp4
-            | Self::HttpTs
-            | Self::Hls
-            | Self::Dash
-            | Self::Cmaf
-            | Self::Whip
-            | Self::Whep => matches!(scheme, "http" | "https"),
+            Self::HttpFlv | Self::Httpfmp4 => matches!(scheme, "http" | "https" | "ws" | "wss"),
+            Self::HttpTs | Self::Hls | Self::Dash | Self::Cmaf | Self::Whip | Self::Whep => {
+                matches!(scheme, "http" | "https")
+            }
             Self::UdpTs => scheme == "udp",
             Self::RtpTs => scheme == "rtp",
             Self::Srt => scheme == "srt",
@@ -78,14 +74,10 @@ impl ProtocolKind {
         match self {
             Self::Rtmp => "rtmp:// or rtmps://",
             Self::Rtsp => "rtsp:// or rtsps://",
-            Self::HttpFlv
-            | Self::Httpfmp4
-            | Self::HttpTs
-            | Self::Hls
-            | Self::Dash
-            | Self::Cmaf
-            | Self::Whip
-            | Self::Whep => "http:// or https://",
+            Self::HttpFlv | Self::Httpfmp4 => "http://, https://, ws://, or wss://",
+            Self::HttpTs | Self::Hls | Self::Dash | Self::Cmaf | Self::Whip | Self::Whep => {
+                "http:// or https://"
+            }
             Self::UdpTs => "udp://",
             Self::RtpTs => "rtp://",
             Self::Srt => "srt://",
@@ -184,6 +176,21 @@ fn resolve_kind(
         "rist" => ProtocolKind::Rist,
         "moqt" | "moq" | "quic" => ProtocolKind::MoqRawQuic,
         "wt" => ProtocolKind::MoqWebTransport,
+        "ws" | "wss" => {
+            let path = url.path();
+            if path.contains("/ws/v1/flv/") || path.ends_with(".flv") {
+                ProtocolKind::HttpFlv
+            } else if path.contains("/ws/v1/fmp4/")
+                || path.contains("/fmp4/")
+                || path.ends_with(".mp4")
+            {
+                ProtocolKind::Httpfmp4
+            } else {
+                return Err(ClientError::InvalidArgument(
+                    "WebSocket URLs require an explicit protocol (--protocol / --in-protocol: httpflv or httpfmp4)".into(),
+                ));
+            }
+        }
         "http" => {
             return match direction {
                 Direction::Push => Err(ClientError::InvalidArgument(

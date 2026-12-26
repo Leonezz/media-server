@@ -1,0 +1,17 @@
+[package]
+name = "ws-formats"
+description = "Pure Sans-I/O RFC 6455 WebSocket frame syntax, WireInspect, assembler, and handshake helpers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+bytes = { workspace = true }
+media-standards = { workspace = true }
+sha1 = { workspace = true }
+thiserror = { workspace = true }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true }

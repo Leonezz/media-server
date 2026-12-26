@@ -147,15 +147,18 @@ pub fn spawn_protocol_push_sink(
             Endpoint::Whip(ref url) => {
                 let http = build_http_config(&cfg.global)?;
                 let ice_servers = parse_ice_servers(&cfg.ice_servers)?;
-                let client_cfg = WebRtcClientConfig {
-                    session,
-                    http,
-                    ice_servers,
-                    transport_policy: map_ice_policy(cfg.ice_policy),
-                    ice_timeout: cfg.global.connect_timeout,
-                    write_timeout: cfg.global.idle_timeout,
-                    ..Default::default()
-                };
+                let client_cfg = crate::pipeline::configure_webrtc_interfaces(
+                    WebRtcClientConfig {
+                        session,
+                        http,
+                        ice_servers,
+                        transport_policy: map_ice_policy(cfg.ice_policy),
+                        ice_timeout: cfg.global.connect_timeout,
+                        write_timeout: cfg.global.idle_timeout,
+                        ..Default::default()
+                    },
+                    url,
+                );
                 let client = WebRtcClient::<DefaultHttpBackend>::new(client_cfg).with_tap(tap);
                 let report = if cfg.simulcast.is_empty() && cfg.ice_restart_after.is_none() {
                     let (ctrl_tx, ctrl_rx) = mpsc::channel(4);

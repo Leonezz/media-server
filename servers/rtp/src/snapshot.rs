@@ -35,6 +35,14 @@ pub struct RtpInboundTrackSnapshot {
     pub rtx_repaired_pkts: u64,
     #[serde(default)]
     pub rtx_padding_pkts: u64,
+    #[serde(default)]
+    pub fec_packets_rx: u64,
+    #[serde(default)]
+    pub fec_bytes_rx: u64,
+    #[serde(default)]
+    pub fec_repaired_pkts: u64,
+    #[serde(default)]
+    pub nack_suppressed_by_fec: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -69,4 +77,8 @@ pub struct RtpOutboundTrackSnapshot {
     pub rtx_packets_tx: u64,
     #[serde(default)]
     pub rtx_bytes_tx: u64,
+    #[serde(default)]
+    pub fec_packets_tx: u64,
+    #[serde(default)]
+    pub fec_bytes_tx: u64,
 }

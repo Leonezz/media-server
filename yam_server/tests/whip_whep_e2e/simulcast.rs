@@ -2,8 +2,8 @@
 use super::{
     http::{extract_header, send_http_request, wait_for_session},
     peer::{
-        WHEP_OFFER, establish_ice_dtls_srtp_client, offer_with_fingerprint,
-        parse_answer_ice_and_port,
+        WHEP_OFFER, establish_ice_dtls_srtp_client, is_srtcp_packet, is_srtp_packet,
+        offer_with_fingerprint, parse_answer_ice_and_port,
     },
     services,
 };
@@ -385,7 +385,7 @@ pub(super) async fn switch_layers(valid_audio: bool) {
             continue;
         };
         let raw = &recv_buf[..n];
-        if raw.len() >= 2 && (192..=223).contains(&raw[1]) {
+        if !is_srtp_packet(raw) {
             continue;
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
@@ -463,7 +463,7 @@ pub(super) async fn switch_layers(valid_audio: bool) {
             break;
         };
         let raw_rtcp = &recv_buf[..n];
-        if !(raw_rtcp.len() >= 2 && (192..=223).contains(&raw_rtcp[1])) {
+        if !is_srtcp_packet(raw_rtcp) {
             continue;
         }
         let plain_rtcp = whip_srtp.inbound.unprotect_rtcp(raw_rtcp).unwrap();
@@ -560,7 +560,7 @@ pub(super) async fn switch_layers(valid_audio: bool) {
             continue;
         };
         let raw = &recv_buf[..n];
-        if raw.len() >= 2 && (192..=223).contains(&raw[1]) {
+        if !is_srtp_packet(raw) {
             continue;
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();

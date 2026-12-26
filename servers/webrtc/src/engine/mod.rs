@@ -12,10 +12,14 @@ use std::{
 use dimpl::DtlsCertificate;
 use rtp_formats::{packet::RtpTrivialPacket, rtcp::compound_packet::RtcpCompoundPacket};
 use rtp_session::{clock::ClockAnchor, mux::RtpMuxedEngine};
-use stream_center::gop::MediaFrame;
+use stream_center::{
+    events::{TimedDataMessage, TimedDataPayload},
+    gop::MediaFrame,
+};
 use webrtc_formats::sdp_extension::rfc8122::SetupRole;
-use webrtc_proto::peer::{
-    CloseReason, ReceivedMedia, TransportEngine, TransportEvent, TransportInput,
+use webrtc_proto::{
+    peer::{CloseReason, ReceivedMedia, TransportEngine, TransportEvent, TransportInput},
+    sctp::{DataChannelEvent, DataChannelPayload, SctpConfig, SctpDataChannelEngine},
 };
 use wire_codec::WireEncode;
 use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
@@ -40,6 +44,8 @@ use ingress::WhipIngress;
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(100);
 const RTCP_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_SCTP_BURST_PACKETS: usize = 8;
+const MAX_SCTP_BURST_BYTES: usize = 8 * 1024;
 
 pub use webrtc_proto::peer::Transmit as PeerTransmit;
 
@@ -47,6 +53,8 @@ pub use webrtc_proto::peer::Transmit as PeerTransmit;
 pub enum WebRtcPeerEvent {
     /// Depacketized `MediaFrame` (or initial Opus/in-band sequence config) ready for `StreamCenter`.
     IngressMediaFrame(MediaFrame),
+    /// Timed DataChannel message received from a WHIP publisher over SCTP/DCEP.
+    IngressDataMessage(TimedDataMessage),
     /// Downstream WHEP receiver requested an upstream keyframe (DTLS ready, RTCP PLI/FIR).
     RequestKeyFrame,
     /// Nominated UDP peer address bound or migrated (`SessionNotify::PeerAddrBound`).
@@ -63,6 +71,7 @@ impl std::fmt::Debug for WebRtcPeerEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::IngressMediaFrame(_) => "IngressMediaFrame(..)",
+            Self::IngressDataMessage(_) => "IngressDataMessage(..)",
             Self::RequestKeyFrame => "RequestKeyFrame",
             Self::PeerAddrBound(_) => "PeerAddrBound(..)",
             Self::UfragRotated(_) => "UfragRotated(..)",
@@ -83,6 +92,9 @@ pub struct WebRtcPeerEngine {
     bound_udp_peer: Option<SocketAddr>,
 
     mux_engine: RtpMuxedEngine,
+    sctp: Option<SctpDataChannelEngine>,
+    sctp_drain_pending: Option<Instant>,
+    sctp_failures: yams_diagnostics::FailureCount,
     ingress: WhipIngress,
     egress: WhepEgress,
     next_maintenance_at: Instant,
@@ -161,6 +173,15 @@ impl WebRtcPeerEngine {
         );
         let ingress = WhipIngress::new(now, &negotiated, &mut mux_engine, &mut events);
         let egress = WhepEgress::new(&negotiated, whep_initial_layers, &obs)?;
+        let sctp = negotiated.datachannel.as_ref().map(|dc| {
+            let mut cfg = SctpConfig::new(
+                dc.local_sctp_port,
+                dc.remote_sctp_port,
+                !dtls_is_server(&negotiated),
+            );
+            cfg.max_message_size = dc.max_message_size;
+            SctpDataChannelEngine::new(cfg)
+        });
 
         Ok(Self {
             session_id,
@@ -171,6 +192,9 @@ impl WebRtcPeerEngine {
             negotiated,
             bound_udp_peer: None,
             mux_engine,
+            sctp,
+            sctp_drain_pending: None,
+            sctp_failures: yams_diagnostics::FailureCount::default(),
 
             ingress,
             egress,
@@ -280,6 +304,10 @@ impl WebRtcPeerEngine {
         [
             self.transport.next_timeout(),
             self.ingress.next_gap_timeout(),
+            self.sctp
+                .as_ref()
+                .and_then(SctpDataChannelEngine::next_timeout),
+            self.sctp_drain_pending,
             maintenance,
         ]
         .into_iter()
@@ -294,6 +322,21 @@ impl WebRtcPeerEngine {
             return Ok(());
         }
         self.poll_ingress_gaps(now);
+        if let Some(sctp) = self.sctp.as_mut()
+            && let Err(err) = sctp.handle_timeout(now)
+            && let Some(count) = self.sctp_failures.record()
+        {
+            yams_diagnostics::log_failure!(
+                WARN,
+                "webrtc.sctp.timeout",
+                &err,
+                reason!("webrtc.sctp_timeout"),
+                "SCTP timer handling failed",
+                count = count
+            );
+        }
+        self.drain_sctp_events(now);
+        self.drain_sctp_outbound(now)?;
 
         if self.is_srtp_ready() && now >= self.next_maintenance_at {
             self.next_maintenance_at = now + MAINTENANCE_INTERVAL;
@@ -332,6 +375,98 @@ impl WebRtcPeerEngine {
         while let Some(packet) = self.transport.pop_received() {
             self.handle_media(now, packet)?;
         }
+        while let Some(app_data) = self.transport.pop_received_app_data() {
+            if let Some(sctp) = self.sctp.as_mut()
+                && let Err(err) = sctp.handle_packet(now, &app_data)
+                && let Some(count) = self.sctp_failures.record()
+            {
+                yams_diagnostics::log_failure!(
+                    WARN,
+                    "webrtc.sctp.rx",
+                    &err,
+                    reason!("webrtc.sctp_rx"),
+                    "SCTP packet handling failed",
+                    count = count
+                );
+            }
+        }
+        self.drain_sctp_events(now);
+        self.drain_sctp_outbound(now)?;
+        Ok(())
+    }
+
+    /// Send a timed DataChannel message to a WHEP subscriber (queuing during SCTP handshake).
+    pub fn send_data_message(
+        &mut self,
+        now: Instant,
+        msg: &TimedDataMessage,
+    ) -> WebRtcServerResult<bool> {
+        let Some(sctp) = self.sctp.as_mut() else {
+            return Ok(false);
+        };
+        let payload = match &msg.payload {
+            TimedDataPayload::Text(s) => DataChannelPayload::Text(s.clone()),
+            TimedDataPayload::Binary(b) => DataChannelPayload::Binary(b.clone()),
+        };
+        let queued = sctp.send_or_queue(now, &msg.label, &msg.protocol, payload)?;
+        if queued {
+            self.obs.on_datachannel_tx(msg.payload.len());
+        }
+        self.drain_sctp_outbound(now)?;
+        Ok(queued)
+    }
+
+    fn drain_sctp_events(&mut self, now: Instant) {
+        let Some(sctp) = self.sctp.as_mut() else {
+            return;
+        };
+        let ts_ms = now
+            .saturating_duration_since(self.clock_anchor.mono)
+            .as_millis() as u64;
+        while let Some(ev) = sctp.pop_event() {
+            if let DataChannelEvent::Message(msg) = ev {
+                let payload = match msg.payload {
+                    DataChannelPayload::Text(s) => TimedDataPayload::Text(s),
+                    DataChannelPayload::Binary(b) => TimedDataPayload::Binary(b),
+                };
+                self.obs.on_datachannel_rx(payload.len());
+                self.events
+                    .push_back(WebRtcPeerEvent::IngressDataMessage(TimedDataMessage {
+                        label: msg.label,
+                        protocol: msg.protocol,
+                        payload,
+                        timestamp_ms: ts_ms,
+                    }));
+            }
+        }
+    }
+
+    /// Cap outbound SCTP drain per poll cycle so DataChannel bursts never starve A/V media.
+    /// When queued chunks remain after hitting the burst cap, schedule immediate continuation.
+    pub(crate) fn drain_sctp_outbound(&mut self, now: Instant) -> WebRtcServerResult<()> {
+        if !self.transport.can_send_media() {
+            self.sctp_drain_pending = None;
+            return Ok(());
+        }
+        let mut packets = 0usize;
+        let mut bytes = 0usize;
+        while packets < MAX_SCTP_BURST_PACKETS && bytes < MAX_SCTP_BURST_BYTES {
+            let Some(pkt) = self
+                .sctp
+                .as_mut()
+                .and_then(SctpDataChannelEngine::pop_outgoing)
+            else {
+                break;
+            };
+            bytes += pkt.len();
+            packets += 1;
+            let _ = self.transport.send_app_data(now, &pkt)?;
+        }
+        let has_more = self
+            .sctp
+            .as_ref()
+            .is_some_and(SctpDataChannelEngine::has_pending_outbound);
+        self.sctp_drain_pending = has_more.then_some(now);
         Ok(())
     }
 
@@ -387,8 +522,10 @@ impl WebRtcPeerEngine {
             TransportEvent::Established {
                 profile,
                 peer_fingerprint,
+                dtls_version,
                 ..
             } => {
+                self.obs.on_dtls_version(dtls_version.as_str());
                 self.obs.on_dtls_connected(
                     now,
                     profile,
@@ -411,8 +548,16 @@ impl WebRtcPeerEngine {
                 self.events.push_back(WebRtcPeerEvent::Closed(reason));
             }
         })?;
-        if !was_ready && self.transport.can_send_media() && self.has_whep_video() {
-            self.events.push_back(WebRtcPeerEvent::RequestKeyFrame);
+        if !was_ready && self.transport.can_send_media() {
+            if self.has_whep_video() {
+                self.events.push_back(WebRtcPeerEvent::RequestKeyFrame);
+            }
+            if !self.transport.is_dtls_server()
+                && let Some(sctp) = self.sctp.as_mut()
+            {
+                let _ = sctp.connect(now);
+            }
+            self.drain_sctp_outbound(now)?;
         }
         Ok(())
     }
@@ -501,6 +646,10 @@ impl WebRtcPeerEngine {
             || self.ingress.simulcast_samples(),
         );
     }
+}
+
+fn dtls_is_server(negotiated: &NegotiatedSession) -> bool {
+    !matches!(negotiated.dtls_setup, SetupRole::Active)
 }
 
 #[cfg(test)]

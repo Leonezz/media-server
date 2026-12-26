@@ -71,6 +71,7 @@ futures = { workspace = true }
 hls-client = { workspace = true }
 hls-formats = { workspace = true }
 httpflv-client = { workspace = true }
+httpfmp4-client = { workspace = true }
 iana-formats = { workspace = true }
 media-core = { workspace = true }
 moq-client = { workspace = true }
@@ -85,9 +86,11 @@ rist-client = { workspace = true }
 rist-formats = { workspace = true }
 rtmp-client = { workspace = true }
 rtp-formats = { workspace = true }
+rtp-session = { workspace = true }
 rtsp-client = { workspace = true }
 rtsp-formats = { workspace = true }
 scte35-formats = { workspace = true }
+sframe-formats = { workspace = true, features = ["crypto"] }
 srt-client = { workspace = true }
 srt-formats = { workspace = true }
 stun_client_core = { workspace = true }
@@ -101,6 +104,8 @@ turn-formats = { workspace = true }
 turn-server = { workspace = true }
 webrtc-client = { workspace = true }
 webrtc-formats = { workspace = true }
+webrtc-proto = { workspace = true }
 webrtc-signaling = { workspace = true, features = ["test-support"] }
 webvtt-formats = { workspace = true }
 wire-codec = { workspace = true }
+ws-formats = { workspace = true }

@@ -19,7 +19,7 @@ use server_utils::playback::LiveSubscription;
 use stream_center::{
     control::StreamControl,
     errors::{StreamCenterError, StreamCenterResult},
-    events::{PrimaryCodecs, Publication, PublishError},
+    events::{PrimaryCodecs, Publication, PublishError, TimedDataMessage},
     gop::MediaFrame,
 };
 use tokio::{net::UdpSocket, sync::mpsc, time};
@@ -546,6 +546,17 @@ impl WebRtcSession {
                             tracing::info!(session_id = %self.session_id, "stream source closed, ending WHEP session");
                             break Some("stream_closed");
                         }
+                        StreamLoopEvent::SubscribeData(msg) => {
+                            if let Err(err) = self.engine.send_data_message(Instant::now(), &msg) {
+                                report_engine_error(&self.session_id, &mut self.failures.egress, "datachannel_tx", self.engine.is_closed(), err);
+                            }
+                        }
+                        StreamLoopEvent::SubscribeDataClosed => {
+                            tracing::debug!(
+                                session_id = %self.session_id,
+                                "sidecar data channel closed"
+                            );
+                        }
                     }
                 }
             }
@@ -689,6 +700,22 @@ impl WebRtcSession {
                         }
                     }
                 }
+                WebRtcPeerEvent::IngressDataMessage(msg) => {
+                    if let StreamHandle::Publish(ref publication) = self.stream_handle
+                        && let Err(err) = publication.send_data_message(msg)
+                        && let Some(count) = self.failures.publish_drops.record()
+                    {
+                        log_failure!(
+                            DEBUG,
+                            "whip.datachannel",
+                            &err,
+                            err.reason(),
+                            "WHIP DataChannel message dropped",
+                            session_id = self.session_id.as_str(),
+                            count = count
+                        );
+                    }
+                }
                 WebRtcPeerEvent::RequestKeyFrame => {
                     if let StreamHandle::Subscribe(ref sub) = self.stream_handle
                         && let Err(err) = sub.request_keyframe()
@@ -728,6 +755,15 @@ impl WebRtcSession {
                 }
                 WebRtcPeerEvent::Closed(_) => {}
             }
+        }
+        if let Err(err) = self.engine.drain_sctp_outbound(Instant::now()) {
+            report_engine_error(
+                &self.session_id,
+                &mut self.failures.egress,
+                "sctp_drain",
+                self.engine.is_closed(),
+                err,
+            );
         }
         outbound.select(self.engine.selected_transport());
         while let Some(tx) = self.engine.pop_transmit() {
@@ -866,6 +902,8 @@ async fn recv_turn(
 enum StreamLoopEvent {
     PublishControl(Option<StreamControl>),
     SubscribeFrame(StreamCenterResult<Option<MediaFrame>>),
+    SubscribeData(TimedDataMessage),
+    SubscribeDataClosed,
 }
 
 async fn recv_stream_event(handle: &mut StreamHandle) -> StreamLoopEvent {
@@ -873,9 +911,17 @@ async fn recv_stream_event(handle: &mut StreamHandle) -> StreamLoopEvent {
         StreamHandle::Publish(publication) => {
             StreamLoopEvent::PublishControl(publication.recv_control().await)
         }
-        StreamHandle::Subscribe(subscription) => {
-            StreamLoopEvent::SubscribeFrame(subscription.recv().await)
-        }
+        StreamHandle::Subscribe(subscription) => match subscription.recv_media_or_data().await {
+            stream_center::events::SubscriptionEvent::Media(frame) => {
+                StreamLoopEvent::SubscribeFrame(frame)
+            }
+            stream_center::events::SubscriptionEvent::Data(msg) => {
+                StreamLoopEvent::SubscribeData(msg)
+            }
+            stream_center::events::SubscriptionEvent::DataClosed => {
+                StreamLoopEvent::SubscribeDataClosed
+            }
+        },
     }
 }
 

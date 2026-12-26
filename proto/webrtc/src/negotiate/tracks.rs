@@ -120,6 +120,15 @@ pub(super) fn extract_simulcast_info(
         .filter_map(|a| SsrcGroup::try_from_attr(a).ok())
         .filter_map(|g| g.fid_pair())
         .collect();
+    let fec_fr_pairs: Vec<(u32, u32)> = media
+        .attributes
+        .iter()
+        .filter_map(|a| SsrcGroup::try_from_attr(a).ok())
+        .filter_map(|g| {
+            (g.semantics == SsrcGroupSemantics::FecFr && g.ssrcs.len() == 2)
+                .then_some((g.ssrcs[0], g.ssrcs[1]))
+        })
+        .collect();
     let sim_ssrcs: Vec<u32> = media
         .attributes
         .iter()
@@ -138,6 +147,11 @@ pub(super) fn extract_simulcast_info(
                     .iter()
                     .find_map(|&(prim, rtx)| (prim == s).then_some(rtx))
             });
+            let fec_ssrc = ssrc.and_then(|s| {
+                fec_fr_pairs
+                    .iter()
+                    .find_map(|&(prim, fec)| (prim == s).then_some(fec))
+            });
             layers.push(NegotiatedSimulcastLayer {
                 rid: alt.rid.clone(),
                 paused: alt.paused,
@@ -146,6 +160,7 @@ pub(super) fn extract_simulcast_info(
                 max_br: rid_meta.and_then(Rid::max_br),
                 ssrc,
                 rtx_ssrc,
+                fec_ssrc,
             });
         }
     } else if sim_ssrcs.len() >= 2 {
@@ -158,6 +173,9 @@ pub(super) fn extract_simulcast_info(
             let rtx_ssrc = fid_pairs
                 .iter()
                 .find_map(|&(prim, rtx)| (prim == ssrc).then_some(rtx));
+            let fec_ssrc = fec_fr_pairs
+                .iter()
+                .find_map(|&(prim, fec)| (prim == ssrc).then_some(fec));
             layers.push(NegotiatedSimulcastLayer {
                 rid,
                 paused: false,
@@ -166,6 +184,7 @@ pub(super) fn extract_simulcast_info(
                 max_br: None,
                 ssrc: Some(ssrc),
                 rtx_ssrc,
+                fec_ssrc,
             });
         }
     }
@@ -187,4 +206,19 @@ pub(super) fn extract_media_ssrcs(media: &SDPMediaDescription) -> (Option<u32>, 
         .find_map(|a| Ssrc::try_from_attr(a).ok())
         .map(|s| s.id);
     (first_ssrc, None)
+}
+
+pub(super) fn extract_fec_fr_ssrc(
+    media: &SDPMediaDescription,
+    primary_ssrc: Option<u32>,
+) -> Option<u32> {
+    media.attributes.iter().find_map(|attr| {
+        let group = SsrcGroup::try_from_attr(attr).ok()?;
+        if group.semantics == SsrcGroupSemantics::FecFr && group.ssrcs.len() == 2 {
+            let matches_primary = primary_ssrc.is_none_or(|p| p == group.ssrcs[0]);
+            matches_primary.then_some(group.ssrcs[1])
+        } else {
+            None
+        }
+    })
 }

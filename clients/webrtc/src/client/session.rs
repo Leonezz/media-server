@@ -22,9 +22,10 @@ use webrtc_proto::{
     cert::WebRtcCertificate,
     ice::{IceAgent, IceRole},
     negotiate::{
-        ClientNegotiatedSession, SessionRole, WhepClientAnswerParams, WhepClientOfferParams,
-        WhipClientOfferParams, apply_client_offer_answer, build_whep_client_offer,
-        build_whip_client_offer, negotiate_whep_server_offer_as_client,
+        ClientNegotiatedSession, OfferExtensions, SessionRole, WhepClientAnswerParams,
+        WhepClientOfferParams, WhipClientOfferParams, apply_client_offer_answer,
+        build_whep_client_offer_with_extensions, build_whip_client_offer_with_extensions,
+        negotiate_whep_server_offer_as_client,
     },
     peer::CloseReason,
     transport::WriteError,
@@ -99,36 +100,47 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         cert: &WebRtcCertificate,
         candidates: &[Candidate],
     ) -> WebRtcClientResult<Option<ClientNegotiatedSession>> {
+        let extensions = OfferExtensions {
+            datachannel: self.config.enable_datachannel,
+            video_fec: self.config.enable_video_fec,
+            audio_red: self.config.enable_audio_red,
+        };
         let (kind, offer) = if let Some(spec) = publish {
             (
                 "whip-offer",
-                build_whip_client_offer(WhipClientOfferParams {
-                    local_ufrag: ice.local_ufrag(),
-                    local_pwd: ice.local_pwd(),
-                    cert_fingerprint: &cert.sha256_fingerprint,
-                    local_candidates: candidates,
-                    stream_id: spec.stream_id.as_deref().unwrap_or("yams-whip-stream"),
-                    video_codec: spec.video_codec,
-                    video_fmtp: spec.video_fmtp.clone(),
-                    enable_video_rtx: self.config.enable_video_rtx,
-                    simulcast_layers: &spec.simulcast_layers,
-                    audio_codec: spec.audio_codec,
-                    enable_trickle: self.config.trickle_ice,
-                })?,
+                build_whip_client_offer_with_extensions(
+                    WhipClientOfferParams {
+                        local_ufrag: ice.local_ufrag(),
+                        local_pwd: ice.local_pwd(),
+                        cert_fingerprint: &cert.sha256_fingerprint,
+                        local_candidates: candidates,
+                        stream_id: spec.stream_id.as_deref().unwrap_or("yams-whip-stream"),
+                        video_codec: spec.video_codec,
+                        video_fmtp: spec.video_fmtp.clone(),
+                        enable_video_rtx: self.config.enable_video_rtx,
+                        simulcast_layers: &spec.simulcast_layers,
+                        audio_codec: spec.audio_codec,
+                        enable_trickle: self.config.trickle_ice,
+                    },
+                    extensions,
+                )?,
             )
         } else if self.config.whep_mode == WhepSignalingMode::ClientOffer {
             (
                 "whep-offer",
-                build_whep_client_offer(WhepClientOfferParams {
-                    local_ufrag: ice.local_ufrag(),
-                    local_pwd: ice.local_pwd(),
-                    cert_fingerprint: &cert.sha256_fingerprint,
-                    local_candidates: candidates,
-                    want_video: self.config.want_video,
-                    want_audio: self.config.want_audio,
-                    preferred_video_codec: self.config.preferred_video_codec,
-                    enable_trickle: self.config.trickle_ice,
-                })?,
+                build_whep_client_offer_with_extensions(
+                    WhepClientOfferParams {
+                        local_ufrag: ice.local_ufrag(),
+                        local_pwd: ice.local_pwd(),
+                        cert_fingerprint: &cert.sha256_fingerprint,
+                        local_candidates: candidates,
+                        want_video: self.config.want_video,
+                        want_audio: self.config.want_audio,
+                        preferred_video_codec: self.config.preferred_video_codec,
+                        enable_trickle: self.config.trickle_ice,
+                    },
+                    extensions,
+                )?,
             )
         } else {
             return Ok(None);
@@ -415,6 +427,20 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                         WebRtcClientEvent::MediaEstablished => {
                             self.media.on_media_established(self.engine.negotiated());
                         }
+                        WebRtcClientEvent::DataMessage(msg) => {
+                            if let Some(tx) = &client.config.data_message_tx
+                                && let Err(err) = tx.try_send(msg)
+                            {
+                                tracing::warn!(
+                                    operation = "webrtc.datachannel.rx_deliver",
+                                    full = matches!(
+                                        err,
+                                        tokio::sync::mpsc::error::TrySendError::Full(_)
+                                    ),
+                                    "dropped inbound DataChannel message"
+                                );
+                            }
+                        }
                         WebRtcClientEvent::Closed(reason) => {
                             return Ok(DriveEnd::EngineClosed(Some(reason)));
                         }
@@ -487,6 +513,18 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                                 queue.restart(true)?;
                             }
                         }
+                        WebRtcControl::SendDataChannel {
+                            label,
+                            protocol,
+                            payload,
+                        } => {
+                            let _ = self.engine.send_datachannel_message(
+                                time::Instant::now().into_std(),
+                                &label,
+                                &protocol,
+                                payload,
+                            )?;
+                        }
                     },
                     response = &mut exchange, if !idle => {
                         if let Some(answer) = response? {
@@ -512,6 +550,9 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                         }
                         MediaAction::End if playback => return Ok(DriveEnd::Complete),
                         MediaAction::End => {
+                            if let Err(error) = self.transport.flush(&mut self.engine) {
+                                return transport_failure(&mut self.controls, error);
+                            }
                             let drain = self.transport.finish(self.engine.ice().selected_route());
                             client.config.session.until_cancelled(drain_until_stop(&mut self.controls, drain)).await?;
                             return Ok(DriveEnd::Complete);
@@ -576,7 +617,12 @@ mod tests {
     };
     use rtp_formats::payload_types::RtpVideoCodec;
     use tokio_util::bytes::Bytes;
-    use webrtc_proto::{ice::IceAgentConfig, transport::TransportId, types::IceMode};
+    use webrtc_proto::{
+        ice::IceAgentConfig,
+        negotiate::{build_whep_client_offer, build_whip_client_offer},
+        transport::TransportId,
+        types::IceMode,
+    };
 
     use super::*;
     use crate::client::{

@@ -22,12 +22,14 @@ use yams_diagnostics::FailureCount;
 
 use crate::{
     demux::{DemuxKind, demux_packet},
-    dtls::{DtlsPollResult, DtlsSession},
+    dtls::{DtlsPollResult, DtlsSession, DtlsVersion},
     errors::{WebRtcProtoError, WebRtcProtoResult},
     ice::{IceAgent, IceCredentials, IceEvent, IceFailure, IcePoll},
     srtp::SrtpContextPair,
     transport::TransportId,
 };
+
+const MAX_PENDING_APP_PACKETS: usize = 256;
 
 #[cfg(test)]
 mod tests;
@@ -193,6 +195,7 @@ pub enum TransportEvent<'a> {
     Established {
         protocol_version: &'static str,
         profile: SrtpProfile,
+        dtls_version: DtlsVersion,
         peer_fingerprint: &'a str,
         peer_cert_len: Option<usize>,
         keying_material: &'a [u8],
@@ -244,6 +247,8 @@ pub struct TransportEngine {
     regather: bool,
     transmits: VecDeque<Transmit>,
     received: VecDeque<ReceivedMedia>,
+    received_app_data: VecDeque<Bytes>,
+    app_data_drops: FailureCount,
 }
 
 impl TransportEngine {
@@ -260,7 +265,13 @@ impl TransportEngine {
             regather: false,
             transmits: VecDeque::new(),
             received: VecDeque::new(),
+            received_app_data: VecDeque::new(),
+            app_data_drops: FailureCount::default(),
         }
+    }
+
+    pub fn dtls_version(&self) -> Option<DtlsVersion> {
+        self.dtls.version()
     }
 
     pub fn ice(&self) -> &IceAgent {
@@ -297,6 +308,7 @@ impl TransportEngine {
         self.closed = true;
         self.srtp = None;
         self.received.clear();
+        self.received_app_data.clear();
     }
 
     /// Queue a final authenticated alert on the nominated pair. The driver
@@ -331,6 +343,23 @@ impl TransportEngine {
 
     pub fn pop_received(&mut self) -> Option<ReceivedMedia> {
         self.received.pop_front()
+    }
+
+    pub fn pop_received_app_data(&mut self) -> Option<Bytes> {
+        self.received_app_data.pop_front()
+    }
+
+    /// Encrypt and queue one DTLS application-data datagram (e.g. SCTP packet).
+    pub fn send_app_data(&mut self, now: Instant, data: &[u8]) -> WebRtcProtoResult<bool> {
+        if !self.dtls.is_connected() || self.closed || self.ice.selected_pair().is_none() {
+            return Ok(false);
+        }
+        let poll = self.dtls.send_application_data(now, data)?;
+        let mut queued = false;
+        for packet in poll.outgoing_packets {
+            queued |= self.queue(now, Bytes::from(packet), false, None);
+        }
+        Ok(queued)
     }
 
     /// A server offer has no authenticated DTLS peer until its answer commits.
@@ -621,13 +650,29 @@ impl TransportEngine {
                 profile,
                 self.dtls.is_server(),
             )?);
+            let dtls_version = self.dtls.version().unwrap_or(DtlsVersion::Dtls12);
             observe(TransportEvent::Established {
                 protocol_version: "DTLS 1.2",
                 profile,
+                dtls_version,
                 peer_fingerprint,
                 peer_cert_len: self.dtls.peer_cert_len(),
                 keying_material: &material,
             });
+        }
+        if !self.closed && self.srtp.is_some() {
+            for app in poll.app_data {
+                if self.received_app_data.len() < MAX_PENDING_APP_PACKETS {
+                    self.received_app_data.push_back(app);
+                } else if let Some(count) = self.app_data_drops.record() {
+                    tracing::warn!(
+                        operation = "webrtc.dtls.app_data",
+                        dropped = count,
+                        limit = MAX_PENDING_APP_PACKETS,
+                        "dropping DTLS app_data because pending queue is full"
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -743,5 +788,45 @@ impl TransportEngine {
             bytes,
         });
         true
+    }
+}
+
+#[cfg(test)]
+mod app_data_tests {
+    use super::*;
+    use crate::{cert::ServerCertificate, ice::IceAgentConfig};
+
+    #[test]
+    fn transport_engine_guards_app_data_before_verification_and_clears_on_close() {
+        let now = Instant::now();
+        let cert = ServerCertificate::generate().unwrap();
+        let ice = IceAgent::new(now, IceAgentConfig::default());
+        let dtls = DtlsSession::new_server(cert.dtls_cert.clone(), now).unwrap();
+        let mut engine = TransportEngine::new(ice, dtls, Some(cert.sha256_fingerprint.clone()));
+
+        // Before SRTP/fingerprint verification completes, app_data must NOT be queued.
+        let mut saw_event = false;
+        let poll = DtlsPollResult {
+            outgoing_packets: vec![],
+            app_data: vec![Bytes::from_static(b"early")],
+            peer_fingerprint: None,
+            srtp_keys: None,
+            negotiated_version: None,
+            next_timeout: None,
+            connected: false,
+            closed: false,
+        };
+        engine
+            .apply_dtls(now, poll, None, &mut |_| saw_event = true)
+            .unwrap();
+        assert!(!saw_event);
+        assert!(engine.pop_received_app_data().is_none());
+
+        // `close()` must clear any previously buffered app_data.
+        engine
+            .received_app_data
+            .push_back(Bytes::from_static(b"queued"));
+        engine.close();
+        assert!(engine.pop_received_app_data().is_none());
     }
 }
