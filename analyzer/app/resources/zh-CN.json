@@ -1307,7 +1307,7 @@
   "overview_track_reason_unsupported_aac_core_coder": "AAC 预览暂不支持依赖其他核心编码器的码流",
   "overview_track_reason_unsupported_aac_er_tools": "AAC 预览暂不支持此码流使用的错误保护或容错工具",
   "overview_track_reason_unsupported_aac_profile": "预览支持 AAC-LC、HE-AAC、HE-AACv2、AAC-LD 和 AAC-ELD 核心",
-  "overview_track_reason_unsupported_aac_ld_sbr": "AAC-ELD 预览暂不支持低延迟频带复制（LD-SBR）",
+  "overview_track_reason_unsupported_aac_ld_sbr": "AAC-ELD 预览不支持当前的低延迟频带复制（LD-SBR）配置",
   "overview_track_reason_unsupported_aac_ld_mps": "AAC-ELD 预览暂不支持低延迟 MPEG 环绕声重建（LD-MPS）",
   "overview_track_reason_unsupported_aac_eld_extension": "AAC-ELD 预览暂不支持此配置扩展",
   "overview_track_reason_unsupported_aac_sample_rate": "此采样率没有对应的 AAC 比例因子频带表",

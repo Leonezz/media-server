@@ -11,6 +11,48 @@ use super::{
     RawDataBlockUnit, Routing, SpecificConfig,
 };
 use crate::errors::{AACCodecError, AACCodecResult};
+use crate::mpeg4_configuration::{eld_specific_config::LdSbr, sbr_header::SbrHeader};
+
+/// An ASC header is attached to a coded element, never to an arbitrary
+/// speaker or the last channel decoded before the ELD extension section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SbrElement {
+    pub channel: u8,
+    pub pair: bool,
+    pub header: SbrHeader,
+    pub crc: bool,
+}
+
+pub(super) const MAX_SBR_ELEMENTS: usize = 4;
+pub(super) type SbrElements = [Option<SbrElement>; MAX_SBR_ELEMENTS];
+
+pub(super) fn sbr_elements(
+    sbr: &LdSbr,
+    routing: &Routing,
+    rate: u32,
+) -> Result<SbrElements, AacCoreConfigError> {
+    let mut elements = [None; MAX_SBR_ELEMENTS];
+    let mut headers = sbr.ld_sbr_header.iter();
+    for (index, (channel, pair)) in routing.full_range_elements().enumerate() {
+        let header = *headers.next().ok_or(AacCoreConfigError::LowDelaySbr)?;
+        header
+            .frequency_bands(rate)
+            .ok_or(AacCoreConfigError::LowDelaySbr)?;
+        let slot = elements
+            .get_mut(index)
+            .ok_or(AacCoreConfigError::LowDelaySbr)?;
+        *slot = Some(SbrElement {
+            channel,
+            pair,
+            header,
+            crc: sbr.ld_sbr_crc_flag,
+        });
+    }
+    if headers.next().is_some() {
+        return Err(AacCoreConfigError::LowDelaySbr);
+    }
+    Ok(elements)
+}
 
 /// Only attach the ordered grammar when the stream framing is known.
 /// Synthesis separately checks whether band tables exist at the core rate.
@@ -56,9 +98,8 @@ pub(super) fn layout(
         if !eld.eld_ext_data.is_empty() {
             return Err(AacCoreConfigError::EldExtension);
         }
-        if eld.ld_sbr.is_some() {
-            return Err(AacCoreConfigError::LowDelaySbr);
-        }
+        eld.validate_layout(asc.channel_configuration)
+            .map_err(|_| AacCoreConfigError::LowDelaySbr)?;
     }
     let layout = asc.channel_configuration;
     if !matches!(layout, 1..=7 | 11 | 12) {

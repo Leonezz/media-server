@@ -7,7 +7,7 @@ use analyzer_playback::{
 use codec_aac::{
     decode::{
         AdtsBlock, BandEvidence, ChannelEvidence, CouplingPoint, DecodedFrame, OutputProfile,
-        StereoBand, WindowSequence,
+        SbrHeaderSource, StereoBand, WindowSequence,
     },
     raw_data_block::{AacCoreConfig, MsMask, RawDataBlockPrefix},
 };
@@ -190,7 +190,10 @@ pub(super) fn build(
     };
     let n = decoded.pcm.len() / layout.len();
     let core = self::layout(config, config.channels())?;
-    let has_sbr = matches!(decoded.profile, OutputProfile::He | OutputProfile::HeV2);
+    let has_sbr = matches!(
+        decoded.profile,
+        OutputProfile::He | OutputProfile::HeV2 | OutputProfile::EldSbr
+    );
     let leading = if config.low_delay().is_some() {
         // The channel layout supplies the kind. The ELD single-channel
         // element has no header. Its first real field is global_gain.
@@ -506,7 +509,7 @@ pub(super) fn build(
     let slot = 32 * n / config.samples_per_frame();
     let interval =
         |slots: &std::ops::Range<usize>| (slots.start * slot).min(n)..(slots.end * slot).min(n);
-    // One coupled FIL shares the grid and inverse filtering. Harmonics
+    // A coupled element shares the grid and inverse filtering. Harmonics
     // and the reconstructed envelope energy still belong to each output.
     let qmf_hz = config.sample_rate() as f32 / 64.;
     let edges = |name, axis, bands: &[u8]| {
@@ -538,28 +541,44 @@ pub(super) fn build(
         } else {
             (output(channel), core.label(channel))
         };
+        let mut fields = vec![
+            (
+                "Header",
+                match ext.header {
+                    SbrHeaderSource::InBand => "In this frame",
+                    SbrHeaderSource::PreviousFrame => "Inherited",
+                    SbrHeaderSource::Configuration => "AudioSpecificConfig",
+                }
+                .into(),
+            ),
+            ("Coupling", ext.coupled.to_string()),
+            (
+                "Crossover",
+                format!("{} Hz · QMF {}", qmf_hz * f32::from(ext.kx), ext.kx),
+            ),
+            ("Envelopes", ext.envelopes.len().to_string()),
+        ];
+        if let Some(grid) = ext.low_delay_grid {
+            fields.push((
+                "Low-delay grid",
+                match grid.transient_position() {
+                    Some(slot) => format!("Transient at slot {slot}"),
+                    None => "Fixed".into(),
+                },
+            ));
+            if let Some(coarse) = grid.amplitude_override() {
+                fields.push((
+                    "Amplitude override",
+                    if coarse { "3 dB" } else { "1.5 dB" }.into(),
+                ));
+            }
+        }
         regions.push(AudioRegion {
             channels,
             label: format!("SBR · {speaker}"),
             samples: 0..n,
             sources: origins(ext.bits.clone())?,
-            fields: vec![
-                (
-                    "Header",
-                    if ext.header {
-                        "In this frame"
-                    } else {
-                        "Inherited"
-                    }
-                    .into(),
-                ),
-                ("Coupling", ext.coupled.to_string()),
-                (
-                    "Crossover",
-                    format!("{} Hz · QMF {}", qmf_hz * f32::from(ext.kx), ext.kx),
-                ),
-                ("Envelopes", ext.envelopes.len().to_string()),
-            ],
+            fields,
             series: vec![
                 edges("High-resolution grid", "High band edge", &ext.high_bands),
                 edges("Low-resolution grid", "Low band edge", &ext.low_bands),
@@ -697,6 +716,7 @@ pub(super) fn build(
         OutputProfile::Lc => "AAC-LC",
         OutputProfile::Ld => "AAC-LD",
         OutputProfile::Eld => "AAC-ELD",
+        OutputProfile::EldSbr => "AAC-ELD + LD-SBR",
         OutputProfile::He => "HE-AAC",
         OutputProfile::HeV2 => "HE-AACv2",
     };
@@ -704,14 +724,18 @@ pub(super) fn build(
         title: "AAC",
         truncated: false,
         synthesis: Some(AudioSynthesis {
-            transform: if decoded.profile == OutputProfile::Eld {
+            transform: if decoded.profile == OutputProfile::EldSbr {
+                "Inverse low-delay MDCT, asymmetric window, overlap-add and low-delay QMF synthesis"
+            } else if decoded.profile == OutputProfile::Eld {
                 "Inverse low-delay MDCT, asymmetric window and overlap-add"
             } else if has_sbr {
                 "Inverse MDCT, window, overlap-add and QMF synthesis"
             } else {
                 "Inverse MDCT, window and overlap-add"
             },
-            history: if decoded.profile == OutputProfile::Eld {
+            history: if decoded.profile == OutputProfile::EldSbr {
+                "The preceding three core blocks contribute overlap. Earlier SBR envelopes and filter state also affect the output."
+            } else if decoded.profile == OutputProfile::Eld {
                 "The prior overlap curve sums contributions from the preceding three blocks."
             } else if has_sbr {
                 "Prior core overlap and extension filter state can span earlier blocks."

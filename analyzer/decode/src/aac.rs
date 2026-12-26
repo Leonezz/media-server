@@ -445,31 +445,31 @@ mod tests {
     #[test]
     fn inventory_agrees_with_the_aac_preview_backend() {
         for (bytes, supported) in [
-            (&[0x11, 0x88][..], true),                      // mono
-            (&[0x11, 0x90, 0x56, 0xe5, 0], true),           // stereo
-            (&[0x11, 0xb0, 0x56, 0xe5, 0], true),           // 5.1
-            (&[0x11, 0x94], true),                          // 960 samples
-            (&[0x11, 0xb8], true),                          // 7.1 wide
-            (&[0x2b, 0x11, 0x88, 0], true),                 // explicit HE-AAC
-            (&[0xeb, 0x09, 0x88, 0], true),                 // explicit HE-AACv2
-            (&[0x11, 0xd8], true),                          // 6.1
-            (&[0x11, 0xe0], true),                          // 7.1
-            (&[0x11, 0xe8], true),                          // 22.2
-            (&[0x11, 0xf0], true),                          // 5.1.2
-            (&[0xb9, 0x91, 0x00], true),                    // AAC-LD 512
-            (&[0xb9, 0x95, 0x00], true),                    // AAC-LD 480
-            (&[0xb9, 0x91, 0x80], false),                   // section data resilience
-            (&[0xb9, 0x91, 0x04], false),                   // epConfig 1
-            (&[0xf8, 0xe6, 0x40, 0x00], true),              // ELD 512
-            (&[0xf8, 0xe6, 0x50, 0x00], true),              // ELD 480
-            (&[0xf8, 0xe6, 0x41, 0x34, 0xe0, 0x00], false), // ELD with LD-SBR
+            (&[0x11, 0x88][..], true),                     // mono
+            (&[0x11, 0x90, 0x56, 0xe5, 0], true),          // stereo
+            (&[0x11, 0xb0, 0x56, 0xe5, 0], true),          // 5.1
+            (&[0x11, 0x94], true),                         // 960 samples
+            (&[0x11, 0xb8], true),                         // 7.1 wide
+            (&[0x2b, 0x11, 0x88, 0], true),                // explicit HE-AAC
+            (&[0xeb, 0x09, 0x88, 0], true),                // explicit HE-AACv2
+            (&[0x11, 0xd8], true),                         // 6.1
+            (&[0x11, 0xe0], true),                         // 7.1
+            (&[0x11, 0xe8], true),                         // 22.2
+            (&[0x11, 0xf0], true),                         // 5.1.2
+            (&[0xb9, 0x91, 0x00], true),                   // AAC-LD 512
+            (&[0xb9, 0x95, 0x00], true),                   // AAC-LD 480
+            (&[0xb9, 0x91, 0x80], false),                  // section data resilience
+            (&[0xb9, 0x91, 0x04], false),                  // epConfig 1
+            (&[0xf8, 0xe6, 0x40, 0x00], true),             // ELD 512
+            (&[0xf8, 0xe6, 0x50, 0x00], true),             // ELD 480
+            (&[0xf8, 0xe6, 0x41, 0x34, 0xe0, 0x00], true), // ELD with LD-SBR
             (
                 &[
                     0xf8, 0xec, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0x6f, 0x2e, 0x10, 0, 0,
                 ],
                 false,
             ), // LD-MPS
-            (&[0x09, 0x90], false),                         // AAC Main
+            (&[0x09, 0x90], false),                        // AAC Main
         ] {
             let asc = AudioSpecificConfig::parse(bytes).unwrap();
             assert_eq!(
@@ -480,10 +480,10 @@ mod tests {
         }
     }
 
-    use codec_aac::raw_data_block::LowDelayProfile::{self, Eld, Ld};
+    use codec_aac::decode::OutputProfile::{self, Eld, EldSbr, Ld};
 
     struct LowDelayStream {
-        profile: LowDelayProfile,
+        profile: OutputProfile,
         name: &'static str,
         n: usize,
         count: usize,
@@ -493,8 +493,8 @@ mod tests {
 
     // The same 48 kHz synthetic stereo bursts and isolated impulses. AudioToolbox
     // -f mp4f -d aacl@48000#<length> -b 96000 or aace@48000#<length> -b 64000.
-    // These ELD streams have an edit of N/2 + 33 samples. Use the actual edit,
-    // never a hard-coded nominal codec delay.
+    // aace edits skip N/2 + 33 samples. The aacf@48000#<length> -b 64000
+    // edits skip N/2 samples, plus one decoder QMF slot in the raw PCM.
     fn low_delay_streams() -> impl Iterator<Item = LowDelayStream> {
         [
             (
@@ -528,6 +528,22 @@ mod tests {
                 51,
                 273,
                 include_bytes!("../tests/aac-eld-480.mp4").as_slice(),
+            ),
+            (
+                EldSbr,
+                "aac-eld-sbr-512.mp4",
+                512,
+                49,
+                288,
+                include_bytes!("../tests/aac-eld-sbr-512.mp4").as_slice(),
+            ),
+            (
+                EldSbr,
+                "aac-eld-sbr-480.mp4",
+                480,
+                52,
+                272,
+                include_bytes!("../tests/aac-eld-sbr-480.mp4").as_slice(),
             ),
         ]
         .into_iter()
@@ -571,15 +587,15 @@ mod tests {
                     .unwrap()
                     .audible_samples(frame.id, chunk.sample_rate)
                     .unwrap();
-                if decoded.is_empty() {
-                    if priming == n {
-                        assert!(range.is_empty(), "{name}: {range:?}");
-                    } else {
-                        assert_eq!(range, priming..n, "{name}");
-                    }
-                }
-                if decoded.len() + 1 == count {
-                    assert_eq!(range, 0..24_000 + priming - (count - 1) * n, "{name}");
+                // The encoder may emit a whole final padding unit after the
+                // packet containing the end of the edit.
+                let offset = decoded.len() * n;
+                let from = priming.saturating_sub(offset).min(n);
+                let to = (priming + 24_000).saturating_sub(offset).min(n);
+                if from == to {
+                    assert!(range.is_empty(), "{name}: {range:?}");
+                } else {
+                    assert_eq!(range, from..to, "{name}");
                 }
                 audible.extend_from_slice(&chunk.samples[range.start * 2..range.end * 2]);
                 assert_eq!(frame.sub_units.len(), 1);
@@ -607,11 +623,21 @@ mod tests {
                     (21346, [0.2979024, -0.0713102], [0.296731, -0.0905663]),
                     (22782, [0.0108536, -0.029318], [-0.0149752, -0.0108315]),
                 ],
+                EldSbr => [
+                    (870, [0.0009295, -0.0047425], [0.0003163, 0.0048795]),
+                    (2391, [-0.0630237, 0.0358599], [-0.0395765, 0.042846]),
+                    (7654, [0.1757135, -0.0778669], [0.1526193, -0.0734662]),
+                    (13177, [0.218574, -0.0870252], [0.226134, -0.0898613]),
+                    (21346, [0.286792, -0.086064], [0.3225018, -0.0934897]),
+                    (22782, [0.0153759, 0.0040639], [-0.0039271, -0.0139322]),
+                ],
+                _ => panic!("unexpected low-delay fixture: {name}"),
             } {
                 let expected = if n == 512 { long } else { short };
+                let tolerance = if profile == EldSbr { 5e-5 } else { 2e-6 };
                 for (channel, value) in expected.into_iter().enumerate() {
                     assert!(
-                        (audible[2 * sample + channel] - value).abs() < 2e-6,
+                        (audible[2 * sample + channel] - value).abs() < tolerance,
                         "{name}: PCM {sample} channel {channel}"
                     );
                 }
@@ -631,11 +657,20 @@ mod tests {
                                 == match profile {
                                     Ld => "AAC-LD",
                                     Eld => "AAC-ELD",
+                                    EldSbr => "AAC-ELD + LD-SBR",
+                                    _ => unreachable!(),
                                 })
                 );
                 let view = audio::expanded_unit(&session, *id);
                 assert!(view.tree.find_by_path("id_syn_ele").is_none());
-                if profile == Eld {
+                if profile == EldSbr {
+                    assert!(
+                        view.tree
+                            .find_by_path("ld_sbr_data[0].bs_header_flag")
+                            .is_some()
+                    );
+                }
+                if matches!(profile, Eld | EldSbr) {
                     for absent in [
                         "element_instance_tag",
                         "common_window",
@@ -697,7 +732,7 @@ mod tests {
             count,
             session,
             ..
-        } in low_delay_streams().filter(|s| s.profile == Eld || s.n == 512)
+        } in low_delay_streams().filter(|s| s.profile == Eld || (s.profile == Ld && s.n == 512))
         {
             let reference = std::process::Command::new("ffmpeg")
                 .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"))
@@ -1064,6 +1099,105 @@ mod tests {
             );
             assert!(harmonics.next().is_none());
         }
+    }
+
+    #[test]
+    fn eld_dual_rate_replays_six_speakers_but_has_no_lfe_replication_grid() {
+        use analyzer_playback::{AudioSharing, Speaker};
+
+        // FDK-AAC 2.0.3, 48 kHz swept tones and broadband impulses, 144 kb/s,
+        // 480 core samples. Reference signed 16-bit PCM from the complex
+        // filterbank (AAC_QMF_LOWPOWER=0), before removing encoder priming.
+        let bytes = include_bytes!("../tests/aac-eld-sbr-5_1.flv");
+        let session = analyzer_inputs::Inputs::from_bytes(
+            "aac-eld-sbr-5_1.flv",
+            Bytes::from_static(bytes),
+            None,
+        )
+        .unwrap();
+        let mut playback = AacDecoder::default();
+        let decoded: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|frame| frame.kind == FrameKind::Audio)
+            .map(|frame| {
+                let chunk = playback
+                    .decode_request(&session, frame.id, AudioPurpose::Pcm, &mut || false)
+                    .unwrap();
+                assert_eq!(chunk.sample_rate, 48_000);
+                assert_eq!(chunk.samples.len(), 960 * 6);
+                assert_eq!(chunk.layout.speakers()[3], Speaker::Lfe);
+                (frame.id, chunk)
+            })
+            .collect();
+        assert_eq!(decoded.len(), 46);
+        for (frame, reference) in [
+            (2, [3180, 4009, 7538, 1388, 7395, -5380]),
+            (4, [6546, -4476, 3483, 1194, -837, 4910]),
+            (16, [1372, -6985, 2027, -645, -3473, 5020]),
+            (18, [-4281, 2525, -1595, -991, -2337, 5467]),
+            (35, [-2336, -2713, -3202, 358, -1621, -2924]),
+            (41, [-600, 996, 3351, -650, 1559, -2535]),
+        ] {
+            let (_, chunk) = &decoded[frame];
+            for (channel, value) in reference.into_iter().enumerate() {
+                let actual = chunk.samples[705 * 6 + channel];
+                assert!(
+                    (actual - value as f32 / 32768.).abs() < 1e-4,
+                    "frame {frame}, channel {channel}"
+                );
+            }
+        }
+        for index in [41, 2, 35] {
+            let (id, expected) = &decoded[index];
+            let seek = decode(&session, *id);
+            assert_seek_matches(&seek, expected);
+        }
+        let id = decoded[2].0;
+        let analysis = decode(&session, id).analysis();
+        let probe = analysis.probe.as_ref().unwrap();
+        for channel in 0..6 {
+            let page = analysis.region_page(Some(channel), Some(705), 0, 128);
+            let mut grid = page
+                .indices
+                .iter()
+                .map(|&i| &probe.regions[i])
+                .filter(|region| {
+                    region
+                        .series
+                        .iter()
+                        .any(|s| s.label == "High-resolution grid")
+                });
+            if channel != 3 {
+                let region = grid.next().unwrap();
+                assert!(
+                    region
+                        .fields
+                        .contains(&("Header", "AudioSpecificConfig".into()))
+                );
+                if channel < 2 {
+                    assert_eq!(
+                        region.channels.sharing(),
+                        Some(AudioSharing::BandReplication)
+                    );
+                    assert!(
+                        region
+                            .fields
+                            .contains(&("Low-delay grid", "Transient at slot 7".into()))
+                    );
+                }
+            }
+            assert!(grid.next().is_none(), "channel {channel}");
+        }
+        let tree = audio::expanded_unit(&session, id).tree;
+        let position = tree
+            .find_by_path("ld_sbr_data[1].sbr_grid[0].bs_transient_position")
+            .unwrap();
+        assert_eq!(position.span.wire_bits(), 4);
+        assert_eq!(
+            tree.node_at_bit(position.span.start),
+            wire_codec::BitHit::Node(position.id)
+        );
     }
 
     #[test]

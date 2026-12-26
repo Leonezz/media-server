@@ -22,7 +22,7 @@ use crate::{
 };
 
 /// A checked synthesis configuration, available without linking the decoder.
-/// Extension signalling belongs to the LC core. Error-resilient cores use
+/// Low-delay streams can carry SBR headers in the ASC. Ordered cores use
 /// the channel configuration to determine the order of syntactic elements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AacCoreConfig {
@@ -40,6 +40,10 @@ enum CoreProfile {
         ps: Option<bool>,
     },
     LowDelay(LowDelayProfile),
+    EldSbr {
+        output_rate: u32,
+        elements: low_delay::SbrElements,
+    },
 }
 
 /// Low-delay streams have ordered elements and distinct syntax and synthesis.
@@ -61,7 +65,7 @@ pub enum AacCoreConfigError {
     CoreCoder,
     #[error("unsupported AAC error protection or resilience tools")]
     ErrorProtection,
-    #[error("unsupported AAC-ELD low-delay SBR")]
+    #[error("unsupported AAC-ELD low-delay SBR configuration")]
     LowDelaySbr,
     #[error("unsupported AAC-ELD low-delay MPEG Surround")]
     LowDelaySurround,
@@ -95,15 +99,28 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
                 .core_sample_rate()
                 .filter(|hz| matches!(hz, 48000 | 44100 | 32000 | 24000 | 22050))
                 .ok_or(AacCoreConfigError::SampleRate)?;
+            let routing = Routing::indexed(layout)?;
+            let profile = if let SpecificConfig::ELD(eld) = &asc.specific_config
+                && let Some(sbr) = &eld.ld_sbr
+            {
+                CoreProfile::EldSbr {
+                    output_rate: asc
+                        .output_sample_rate()
+                        .ok_or(AacCoreConfigError::SampleRate)?,
+                    elements: low_delay::sbr_elements(sbr, &routing, sample_rate)?,
+                }
+            } else {
+                CoreProfile::LowDelay(profile)
+            };
             return Ok(Self {
                 sample_rate,
                 layout,
-                routing: Routing::indexed(layout)?,
+                routing,
                 samples_per_frame: asc
-                    .output_samples_per_frame()
+                    .core_samples_per_frame()
                     .ok_or(AacCoreConfigError::SampleRate)?
                     as usize,
-                profile: CoreProfile::LowDelay(profile),
+                profile,
             });
         }
         let SpecificConfig::Ga(ga) = &asc.specific_config else {
@@ -159,8 +176,18 @@ impl AacCoreConfig {
     pub const fn low_delay(self) -> Option<LowDelayProfile> {
         match self.profile {
             CoreProfile::LowDelay(profile) => Some(profile),
+            CoreProfile::EldSbr { .. } => Some(LowDelayProfile::Eld),
             CoreProfile::Lc { .. } => None,
         }
+    }
+
+    #[cfg(feature = "decode")]
+    pub(crate) fn ld_sbr_elements(&self) -> impl Iterator<Item = &low_delay::SbrElement> {
+        let all: &[Option<_>] = match &self.profile {
+            CoreProfile::EldSbr { elements, .. } => elements,
+            _ => &[],
+        };
+        all.iter().flatten()
     }
 
     /// History required to reproduce the core at a random access boundary.
@@ -236,7 +263,7 @@ impl AacCoreConfig {
             CoreProfile::Lc {
                 output_rate: Some(_),
                 ..
-            }
+            } | CoreProfile::EldSbr { .. }
         )
     }
 
@@ -260,6 +287,9 @@ impl AacCoreConfig {
             CoreProfile::Lc {
                 output_rate: Some(rate),
                 ..
+            }
+            | CoreProfile::EldSbr {
+                output_rate: rate, ..
             } => rate,
             _ => self.sample_rate,
         }

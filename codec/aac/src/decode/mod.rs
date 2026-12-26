@@ -29,7 +29,10 @@ use crate::{
 };
 pub use adts::AdtsBlock;
 use filterbank::Overlap;
-pub use sbr::{Envelope, PendingSbr, PsEnvelope, PsEvidence, SbrEvidence, SbrStartup};
+pub use sbr::{
+    Envelope, LowDelayGrid, PendingSbr, PsEnvelope, PsEvidence, SbrEvidence, SbrHeaderSource,
+    SbrStartup,
+};
 pub use syntax::{
     CouplingEvidence, CouplingPoint, CouplingTarget, ExtensionPayload, ExtensionType, RawDataBlock,
 };
@@ -205,6 +208,7 @@ pub enum OutputProfile {
     Lc,
     Ld,
     Eld,
+    EldSbr,
     He,
     HeV2,
 }
@@ -275,7 +279,8 @@ impl Decoder {
     }
 
     /// Select the next coded block's position in the elementary stream. A
-    /// stable ordinal keeps PNS reproducible on a seek with bounded pre-roll.
+    /// stable ordinal keeps PNS and fixed-grid LD-SBR phase reproducible
+    /// on a seek with bounded pre-roll.
     /// Successful decodes advance automatically.
     pub fn set_frame_index(&mut self, index: u64) {
         self.frame_index = index;
@@ -416,6 +421,7 @@ impl Decoder {
                 packets,
                 &pcm,
                 self.config,
+                self.frame_index,
                 !raw.pending_sbr.is_empty(),
                 evidence,
             )?;
@@ -435,6 +441,7 @@ impl Decoder {
         let profile = if let Some(low_delay) = state.config.low_delay() {
             match low_delay {
                 LowDelayProfile::Ld => OutputProfile::Ld,
+                LowDelayProfile::Eld if state.config.has_sbr() => OutputProfile::EldSbr,
                 LowDelayProfile::Eld => OutputProfile::Eld,
             }
         } else if state.sbr.first().is_some_and(sbr::Channel::has_ps) {

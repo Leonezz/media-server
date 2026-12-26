@@ -70,8 +70,14 @@ pub(super) struct Adjustment {
 }
 
 impl Adjustment {
-    pub fn process(&mut self, low: &[Row], packet: &Packet, previous: Option<&Packet>) -> Vec<Row> {
-        let slots = low.len() - 8;
+    pub fn process(
+        &mut self,
+        low: &[Row],
+        slots: usize,
+        packet: &Packet,
+        previous: Option<&Packet>,
+        frame_index: u64,
+    ) -> Vec<Row> {
         let reset = previous.is_none_or(|prev| {
             let (a, b) = (packet.settings, prev.settings);
             a.bs_start_freq != b.bs_start_freq
@@ -82,6 +88,15 @@ impl Adjustment {
         if reset {
             self.noise_index = 0;
             self.curves.clear();
+        }
+        if previous.is_none() && packet.grid.ld.is_some() {
+            // ELD always consumes the full 15 or 16 slots. When a seek
+            // starts partway through a configuration, skip the corresponding
+            // noise cells and sinusoid phases for its initial frequency grid.
+            // A subsequent in-band grid change resets noise normally.
+            let rows = (frame_index % NOISE.len() as u64) as usize * slots;
+            self.noise_index = rows * packet.bands.range().len() % NOISE.len();
+            self.phase = rows % 4;
         }
         for (i, &mode) in packet.invf.iter().enumerate() {
             let old = previous.and_then(|p| p.invf.get(i)).copied().unwrap_or(0);
@@ -126,10 +141,14 @@ impl Adjustment {
         }
         let mut predictors = [None; 32];
         let time = p.grid.borders[0]..p.grid.borders[p.grid.high.len()];
-        for (m, source) in p.bands.patches.iter().cloned().flatten().enumerate() {
+        for (m, source) in p.bands.patches().iter().cloned().flatten().enumerate() {
             let k = start + m;
             let (a, b) = *predictors[source].get_or_insert_with(|| predictor(low, source));
-            let group = p.bands.noise.partition_point(|&edge| edge as usize <= k) - 1;
+            let group = p
+                .bands
+                .noise_borders()
+                .partition_point(|&edge| edge as usize <= k)
+                - 1;
             let bw = self.bw[group];
             let (a, b) = (a * bw, b * bw * bw);
             for t in time.clone() {
@@ -141,7 +160,7 @@ impl Adjustment {
 
     fn tones(&self, p: &Packet, envelope: usize) -> u64 {
         let mut tones = 0;
-        for (range, &active) in p.bands.high.windows(2).zip(&p.harmonics) {
+        for (range, &active) in p.bands.grid(true).windows(2).zip(&p.harmonics) {
             let center = (range[0] + range[1]) / 2;
             if active
                 && (p.grid.attack.is_none_or(|i| envelope >= i)
@@ -187,7 +206,7 @@ impl Adjustment {
                     }
                 }
                 row[k] *= gain;
-                self.noise_index = (self.noise_index + 1) & 511;
+                self.noise_index = (self.noise_index + 1) % NOISE.len();
                 if sine != 0. {
                     let odd = if k % 2 == 0 { 1. } else { -1. };
                     match self.phase {
@@ -226,7 +245,11 @@ fn levels(rows: &[Row], p: &Packet, i: usize, tones: u64, attack: bool) -> Curve
         let tonal = k.clone().any(|j| tones & (1 << j) != 0);
         for j in k {
             target[j] = energy;
-            let q = noise[p.bands.noise.partition_point(|&x| x as usize <= j) - 1];
+            let q = noise[p
+                .bands
+                .noise_borders()
+                .partition_point(|&x| x as usize <= j)
+                - 1];
             let signal = energy / (1. + q);
             let residual = signal * q;
             let adjusted = if tonal {
@@ -249,7 +272,7 @@ fn levels(rows: &[Row], p: &Packet, i: usize, tones: u64, attack: bool) -> Curve
     }
     let setting = p.settings.extra2.map_or(2, |s| s.bs_limiter_gains);
     let ceiling = [0.70795, 1., 1.41254, 1e10][setting as usize];
-    for edges in p.bands.limiter.windows(2) {
+    for edges in p.bands.limiter_borders().windows(2) {
         let range = edges[0] as usize..edges[1] as usize;
         let power = 1e-12 + target[range.clone()].iter().sum::<f64>();
         let raw = 1e-12 + measured[range.clone()].iter().sum::<f64>();

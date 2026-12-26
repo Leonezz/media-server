@@ -76,7 +76,7 @@ pub(crate) fn aac_error_protection() -> TrackCapabilityReason {
 pub(crate) fn aac_ld_sbr() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_aac_ld_sbr"),
-        "AAC-ELD preview cannot synthesize low-delay SBR",
+        "AAC-ELD preview cannot use the signalled low-delay SBR configuration",
     ))
 }
 pub(crate) fn aac_ld_mps() -> TrackCapabilityReason {

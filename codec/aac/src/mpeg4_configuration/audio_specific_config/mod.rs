@@ -202,19 +202,38 @@ impl AudioSpecificConfig {
         Some(core)
     }
 
-    /// Duration of one raw data block in ticks of the declared output clock.
-    /// Implicit extensions keep the core clock until the payload is decoded.
-    /// Explicit SBR can double the sample count without changing wall time.
-    pub fn output_samples_per_frame(&self) -> Option<u32> {
+    /// The low-delay QMF synthesis bank produces one slot of latency after
+    /// the coded ELD signal. This is a decoder offset in output samples,
+    /// separate from encoder priming. A spatial renderer has its own delay.
+    pub fn ld_sbr_synthesis_delay(&self) -> Option<u32> {
+        let SpecificConfig::ELD(eld) = &self.specific_config else {
+            return None;
+        };
+        if eld.spatial().is_some() {
+            return None;
+        }
+        let sbr = eld.ld_sbr.as_ref()?;
+        Some(if sbr.ld_sbr_sampling_rate { 64 } else { 32 })
+    }
+
+    /// Transform length at the core clock, before replication or downscaling.
+    pub(crate) fn core_samples_per_frame(&self) -> Option<u32> {
         let low_delay = |short| if short { 480 } else { 512 };
-        let samples = match (&self.specific_config, self.audio_object_type) {
+        Some(match (&self.specific_config, self.audio_object_type) {
             (SpecificConfig::Ga(ga), AudioObjectType::ERAACLD) => low_delay(ga.frame_length_flag),
             (SpecificConfig::ELD(eld), AudioObjectType::ERAACELD) => {
                 low_delay(eld.frame_length_flag)
             }
             (SpecificConfig::Ga(ga), aot) if aot.is_aac_core() => ga.aac_core_samples(),
             _ => return None,
-        };
+        })
+    }
+
+    /// Duration of one raw data block in ticks of the declared output clock.
+    /// Implicit extensions keep the core clock until the payload is decoded.
+    /// Explicit SBR can double the sample count without changing wall time.
+    pub fn output_samples_per_frame(&self) -> Option<u32> {
+        let samples = self.core_samples_per_frame()?;
         // ELD downscaling can reduce the sample count. Divide only
         // after multiplying to preserve an exact fractional clock ratio.
         let ticks = u64::from(samples) * u64::from(self.output_sample_rate()?);

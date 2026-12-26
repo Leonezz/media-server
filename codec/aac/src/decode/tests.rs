@@ -1,6 +1,7 @@
 mod adts;
 mod coupling;
 mod extensions;
+mod ld_sbr;
 mod routing;
 
 use std::{collections::VecDeque, f64::consts::PI};
@@ -1212,20 +1213,13 @@ fn eld_pair_header_and_extension_limits_agree_across_entry_points() {
         assert_eq!(mask.status, NodeStatus::Invalid);
         assert_eq!(mask.span.start, BitPos::new(0, 6));
     }
-    for (bytes, limit) in [
-        (
-            &[0xf8, 0xe6, 0x41, 0x34, 0xe0, 0x00][..],
-            AacCoreConfigError::LowDelaySbr,
-        ),
-        (
-            &[
-                0xf8, 0xec, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0x6f, 0x2e, 0x10, 0x00, 0x00,
-            ],
-            AacCoreConfigError::LowDelaySurround,
-        ),
-    ] {
-        let extended = AudioSpecificConfig::parse(bytes).unwrap();
-        assert_eq!(FirstElement::from_config(&extended), None);
-        assert_eq!(AacCoreConfig::try_from(&extended), Err(limit));
-    }
+    let extended = AudioSpecificConfig::parse(&[
+        0xf8, 0xec, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0x6f, 0x2e, 0x10, 0x00, 0x00,
+    ])
+    .unwrap();
+    assert_eq!(FirstElement::from_config(&extended), None);
+    assert_eq!(
+        AacCoreConfig::try_from(&extended),
+        Err(AacCoreConfigError::LowDelaySurround)
+    );
 }

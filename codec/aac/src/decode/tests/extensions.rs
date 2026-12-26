@@ -86,7 +86,14 @@ fn sbr_uses_the_same_header_and_predictors_for_inspection_and_pcm() {
         for (i, sbr) in frame.sbr.iter().enumerate() {
             assert_eq!(sbr.channel, i as u8);
             assert!(sbr.coupled);
-            assert_eq!(sbr.header, n == 0);
+            assert_eq!(
+                sbr.header,
+                if n == 0 {
+                    SbrHeaderSource::InBand
+                } else {
+                    SbrHeaderSource::PreviousFrame
+                }
+            );
             assert_eq!(sbr.kx, 25);
             assert_eq!(sbr.noise_bands, [25, 36, 55]);
             assert_eq!(sbr.high_bands.len(), 13);
@@ -273,7 +280,12 @@ fn declared_sbr_can_start_with_core_audio_until_a_header_arrives() {
             );
             assert_eq!(frame.sbr.len(), 2);
             assert!(frame.pending_sbr.is_empty());
-            assert!(frame.sbr.iter().all(|ext| ext.header == (index == 0)));
+            assert!(
+                frame
+                    .sbr
+                    .iter()
+                    .all(|ext| (ext.header == SbrHeaderSource::InBand) == (index == 0))
+            );
         }
     }
 }

@@ -4,6 +4,33 @@ use wire_codec::{BitCursor, WireSchema};
 
 use super::{DecodeError, Input};
 
+/// ISO/IEC 14496-3 §4.6.19.3.2. The LD grid uses one bit to distinguish
+/// fixed borders from a transmitted transient position. Each step is
+/// exactly one analysis slot, including the 15th slot of a 480 sample frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ISO_14496_3_2019, syntax = "4.6.19.3.2", semantics = "4.6.19.3.2")]
+#[wire_transient(bs_frame_class, doc = "Presence of a low-delay transient position.")]
+pub struct LowDelayGrid {
+    /// Index of the transient in the interval of this frame.
+    #[wire(unit = "slots")]
+    bs_transient_position: Option<u8>,
+    /// Per-frame override in a single fixed envelope.
+    bs_amp_res: Option<bool>,
+}
+
+impl LowDelayGrid {
+    /// The attack slot, absent for a fixed grid.
+    pub fn transient_position(self) -> Option<u8> {
+        self.bs_transient_position
+    }
+
+    /// The 3 dB (true) or 1.5 dB (false) override for one fixed envelope.
+    /// Multi-envelope grids use the header's resolution.
+    pub fn amplitude_override(self) -> Option<bool> {
+        self.bs_amp_res
+    }
+}
+
 /// SBR time-frequency envelope grid (sbr_grid()) expressed in analysis QMF time slots.
 #[derive(Clone, Debug, WireSchema)]
 #[wire(
@@ -68,6 +95,8 @@ use super::{DecodeError, Input};
 )]
 pub(super) struct Grid {
     #[wire(skip)]
+    pub ld: Option<LowDelayGrid>,
+    #[wire(skip)]
     pub borders: Vec<usize>,
     #[wire(skip)]
     pub high: Vec<bool>,
@@ -81,27 +110,84 @@ pub(super) struct Grid {
 }
 
 impl Grid {
+    fn low_delay_transient(
+        b: &mut impl BitCursor,
+        r: &mut Input<'_>,
+        slots: usize,
+        coarse: bool,
+    ) -> Result<Self, DecodeError> {
+        let f = &Self::F;
+        let field = LowDelayGrid::F.bs_transient_position;
+        let index = r.read(b, field, 4)?;
+        let position = usize::from(index);
+        if position >= slots {
+            return Err(r.invalid(b, field, r.pos - 4, index));
+        }
+        // Keep four slots from the attack. Merge a one-slot remainder
+        // into the adjacent envelope at either edge of the frame.
+        let mut borders = vec![0];
+        if position >= 2 {
+            borders.push(position);
+        }
+        let attack = borders.len() - 1;
+        if position + 4 <= slots - 2 {
+            borders.push(position + 4);
+        }
+        borders.push(slots);
+        let mut high = Vec::with_capacity(borders.len() - 1);
+        for i in 0..borders.len() - 1 {
+            high.push(b.scope_indexed(f.resolution, i as u32, |b| r.flag(b, f.bs_freq_res))?);
+        }
+        Ok(Self {
+            ld: Some(LowDelayGrid {
+                bs_transient_position: Some(index),
+                bs_amp_res: None,
+            }),
+            borders,
+            high,
+            coarse,
+            attack: Some(attack),
+            middle: 1,
+        })
+    }
+
     pub fn read(
         b: &mut impl BitCursor,
         r: &mut Input<'_>,
         coarse: bool,
     ) -> Result<Self, DecodeError> {
         let f = &Self::F;
-        let slots = r.config.samples_per_frame() / 64;
-        let class = r.read(b, f.bs_frame_class, 2)?;
+        let ld = r.config.low_delay().is_some();
+        let step = if ld { 1 } else { 2 };
+        let slots = r.config.samples_per_frame() / (32 * step);
+        let class = if ld {
+            if r.flag(b, LowDelayGrid::F.bs_frame_class)? {
+                return Self::low_delay_transient(b, r, slots, coarse);
+            }
+            0
+        } else {
+            r.read(b, f.bs_frame_class, 2)?
+        };
         if class == 0 {
             let exponent = r.read(b, f.bs_num_env, 2)?;
             if exponent == 3 {
                 return Err(r.invalid(b, f.bs_num_env, r.pos - 2, exponent));
             }
             let count = 1 << exponent;
-            let step = (slots + count / 2) / count;
-            let mut borders: Vec<_> = (0..count).map(|i| 2 * i * step).collect();
-            borders.push(2 * slots);
+            let bs_amp_res = (ld && count == 1)
+                .then(|| r.flag(b, LowDelayGrid::F.bs_amp_res))
+                .transpose()?;
+            let width = (slots + count / 2) / count;
+            let mut borders: Vec<_> = (0..count).map(|i| step * i * width).collect();
+            borders.push(step * slots);
             return Ok(Self {
+                ld: ld.then_some(LowDelayGrid {
+                    bs_transient_position: None,
+                    bs_amp_res,
+                }),
                 borders,
                 high: vec![r.flag(b, f.bs_freq_res)?; count],
-                coarse: coarse && count != 1,
+                coarse: bs_amp_res.unwrap_or(coarse && count != 1),
                 attack: None,
                 middle: count.div_ceil(2),
             });
@@ -169,6 +255,7 @@ impl Grid {
             high[j] = b.scope_indexed(f.resolution, j as u32, |b| r.flag(b, f.bs_freq_res))?;
         }
         Ok(Self {
+            ld: None,
             borders,
             high,
             coarse,

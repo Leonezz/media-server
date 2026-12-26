@@ -1,8 +1,7 @@
 //! Spectral band replication, ISO/IEC 14496-3 subpart 4 §4.6.18.
-//! The extension is attached to its immediately preceding channel element.
+//! FIL binds the preceding element. ELD binds each payload in the ordered tail.
 //! Coupling is resolved before any per-channel synthesis.
 
-mod bands;
 mod grid;
 mod hf;
 mod ps;
@@ -12,13 +11,13 @@ mod tables;
 
 use std::ops::Range;
 
-use crate::mpeg4_configuration::sbr_header::SbrHeader;
+use crate::mpeg4_configuration::sbr_header::{SbrBands, SbrHeader};
 
 use super::{DecodeError, syntax::Input};
-use bands::Bands;
 use grid::Grid;
+pub use grid::LowDelayGrid;
 pub use ps::{PsEnvelope, PsEvidence};
-pub(super) use syntax::read;
+pub(super) use syntax::{read, read_low_delay};
 
 /// A seek needs an independent starting point. A continuous decoder can
 /// already render the LC core when the ASC specifies the output rate.
@@ -52,12 +51,21 @@ pub struct Envelope {
     pub noise: Vec<f32>,
 }
 
+/// Origin of the frequency tables actually used for this element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SbrHeaderSource {
+    Configuration,
+    InBand,
+    PreviousFrame,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SbrEvidence {
     pub channel: u8,
     pub bits: Range<usize>,
-    pub header: bool,
+    pub header: SbrHeaderSource,
     pub coupled: bool,
+    pub low_delay_grid: Option<LowDelayGrid>,
     pub kx: u8,
     pub high_bands: Vec<u8>,
     pub low_bands: Vec<u8>,
@@ -72,10 +80,10 @@ pub struct SbrEvidence {
 pub(super) struct Packet {
     channel: u8,
     bits: Range<usize>,
-    header: bool,
+    header: SbrHeaderSource,
     coupled: bool,
     settings: SbrHeader,
-    bands: Bands,
+    bands: SbrBands,
     grid: Grid,
     invf: Vec<u8>,
     harmonics: Vec<bool>,
@@ -95,10 +103,11 @@ impl Packet {
             bits: self.bits.clone(),
             header: self.header,
             coupled: self.coupled,
-            kx: self.bands.high[0],
-            high_bands: self.bands.high.clone(),
-            low_bands: self.bands.low.clone(),
-            noise_bands: self.bands.noise.clone(),
+            low_delay_grid: self.grid.ld,
+            kx: self.bands.grid(true)[0],
+            high_bands: self.bands.grid(true).to_vec(),
+            low_bands: self.bands.grid(false).to_vec(),
+            noise_bands: self.bands.noise_borders().to_vec(),
             envelopes: self
                 .energy
                 .iter()
@@ -215,10 +224,16 @@ pub(super) fn render(
     mut packets: Vec<Packet>,
     core: &[f32],
     config: super::AacCoreConfig,
+    frame_index: u64,
     pending_header: bool,
     evidence: bool,
 ) -> Result<Output, DecodeError> {
     let channels = config.channels();
+    let bank = if config.low_delay().is_some() {
+        qmf::Bank::LowDelay
+    } else {
+        qmf::Bank::Standard
+    };
     let double = !config.has_sbr() || config.output_sample_rate() > config.sample_rate();
     let ps_active = config.has_ps()
         || previous.first().is_some_and(Channel::has_ps)
@@ -257,13 +272,18 @@ pub(super) fn render(
             }
         };
         let kx = next.last.as_ref().map_or(32, |p| p.bands.range().start);
-        let low = next.analysis.split(core, channels, i, kx);
+        let low = next.analysis.split(core, channels, i, kx, bank);
         let rows = if let Some(p) = &next.last {
             if evidence {
                 output.evidence.push(p.evidence());
             }
-            next.adjustment
-                .process(&low, p, previous.get(i).and_then(|c| c.last.as_ref()))
+            next.adjustment.process(
+                &low,
+                slots,
+                p,
+                previous.get(i).and_then(|c| c.last.as_ref()),
+                frame_index,
+            )
         } else {
             // LFE and channels awaiting a header use the low bands only.
             // Advance the filterbanks at the same cadence as normal SBR.
@@ -288,20 +308,20 @@ pub(super) fn render(
                 .and_then(|p| p.ps.as_ref().map(|ps| (ps, p.bands.range().end)))
             {
                 let (left, right) = state.stereo(&rows, ps, upper);
-                write(0, next.synthesis.join(&left, double))?;
-                write(1, state.right.join(&right, double))?;
+                write(0, next.synthesis.join(&left, double, bank))?;
+                write(1, state.right.join(&right, double, bank))?;
             } else {
                 // A missing PS element resets decorrelation while the
                 // two output filterbanks retain their own delayed samples.
                 let mut right = std::mem::take(&mut state.right);
-                write(0, next.synthesis.join(&rows[..slots], double))?;
-                write(1, right.join(&rows[..slots], double))?;
+                write(0, next.synthesis.join(&rows[..slots], double, bank))?;
+                write(1, right.join(&rows[..slots], double, bank))?;
                 *state = ps::State::default();
                 state.right = right;
             }
         } else {
             next.stereo = None;
-            write(i, next.synthesis.join(&rows[..slots], double))?;
+            write(i, next.synthesis.join(&rows[..slots], double, bank))?;
         }
         output.channels.push(next);
     }

@@ -197,6 +197,10 @@ struct Element {
     common_window,
     doc = "1-bit CPE flag indicating both channels share one ics_info() and optional M/S stereo mask."
 )]
+#[wire_scope(
+    ld_sbr_data,
+    doc = "One low-delay SBR payload following the ordered core elements."
+)]
 #[wire_transient(
     byte_alignment,
     binary,
@@ -444,6 +448,14 @@ impl RawDataBlock {
             }
         }
         if config.low_delay().is_some() {
+            // ER AAC-ELD has no FIL wrapper. Complete the entire ordered
+            // core first, then read one SBR payload per non-LFE element.
+            for (index, element) in config.ld_sbr_elements().enumerate() {
+                let packets = b.scope_indexed(f.ld_sbr_data, index as u32, |b| {
+                    sbr::read_low_delay(b, &mut input, element)
+                })?;
+                block.sbr.extend(packets);
+            }
             extensions::ordered_tail(b, &mut input, bytes * 8, &mut block)?;
         }
         input.align(b)?;
