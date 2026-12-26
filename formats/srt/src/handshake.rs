@@ -7,8 +7,8 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode, WireEncode,
-    WireInspect, WireSchema,
+    ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, TextInspect, WireDecode,
+    WireEncode, WireInspect, WireSchema,
 };
 
 use crate::{
@@ -369,6 +369,25 @@ impl HsExtension {
                             Ok::<_, SrtFormatError>(RedactedStreamId(s))
                         })
                     })?;
+                    if C::TRACING {
+                        // Word reversal and zero padding change the coordinate space.
+                        // Attach a redacted byte view of the same length, never credentials.
+                        let report = crate::SrtStreamId::inspect_text(&s.0);
+                        let mut visible = vec![b'*'; s.0.len()];
+                        for node in &report.tree.nodes {
+                            if let wire_codec::SyntaxValue::Text(value) = &node.value
+                                && value.as_ref() != "[redacted]"
+                                && value.len() == node.span.byte_range().len()
+                            {
+                                visible[node.span.byte_range()].copy_from_slice(value.as_bytes());
+                            }
+                        }
+                        sub.attach_decoded_to_last(
+                            "redacted_stream_id",
+                            Bytes::from(visible),
+                            report.tree,
+                        );
+                    }
                     Self::StreamId(s)
                 }
                 6 => {

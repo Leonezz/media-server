@@ -453,6 +453,7 @@ async fn handle_conclusion(
                 username: None,
                 session_id: None,
                 host: None,
+                extensions: Vec::new(),
             }
         }
     };
@@ -677,6 +678,7 @@ mod tests {
             username: u.map(str::to_owned),
             session_id: s.map(str::to_owned),
             host: None,
+            extensions: Vec::new(),
         };
         assert_eq!(build_credential(&mk(None, None)), Ok(AuthCredential::None));
         assert!(matches!(

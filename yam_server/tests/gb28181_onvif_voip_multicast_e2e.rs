@@ -252,10 +252,7 @@ async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
     .expect("GB/T 28181 stream should become live");
 
     // Verify PTZ command flows end-to-end.
-    let expected_ptz = GbPtzCommand {
-        address: 1,
-        action: GbPtzAction::PanRight { speed: 16 },
-    };
+    let expected_ptz = GbPtzCommand::try_new(1, GbPtzAction::PanRight { speed: 16 }).unwrap();
     ctrl.send_ptz(device_id.clone(), channel_id.clone(), expected_ptz)
         .await
         .unwrap();
