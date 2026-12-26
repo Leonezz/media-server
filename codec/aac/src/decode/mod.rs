@@ -38,6 +38,15 @@ pub use syntax::{
     RawInspector, spatial,
 };
 
+/// Which extension state a cold parser could not recover from this block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SbrReference {
+    FrequencyTables,
+    Envelope,
+    StereoHeader,
+    StereoParameters,
+}
+
 #[derive(Debug, Error)]
 pub enum DecodeError {
     #[error("AAC configuration: {0}")]
@@ -65,7 +74,7 @@ pub enum DecodeError {
     #[error("unsupported AAC {tool} at bit {bit}")]
     Unsupported { tool: &'static str, bit: usize },
     #[error("AAC extension at bit {bit} needs an earlier header or differential reference")]
-    MissingHeader { bit: usize },
+    MissingHeader { bit: usize, reference: SbrReference },
     #[error("AAC element at bit {bit} does not fit the {channels}-channel layout")]
     Layout { bit: usize, channels: usize },
     #[error("AAC channel {channel} produced a non-finite signal")]
@@ -86,7 +95,7 @@ impl Diagnostic for DecodeError {
             Self::FrameSize { bytes, limit } => reason!("aac.frame_size", bytes, limit),
             Self::Invalid { field, bit, value } => reason!("aac.invalid_field", field, bit, value),
             Self::Unsupported { tool, bit } => reason!("aac.unsupported_tool", tool, bit),
-            Self::MissingHeader { bit } => reason!("aac.missing_header", bit),
+            Self::MissingHeader { bit, .. } => reason!("aac.missing_header", bit),
             Self::Layout { bit, channels } => reason!("aac.channel_layout", bit, channels),
             Self::NonFinite { channel } => reason!("aac.non_finite", channel),
         })

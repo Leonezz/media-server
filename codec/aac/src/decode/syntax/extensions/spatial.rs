@@ -95,11 +95,12 @@ pub(super) fn read(
     } else {
         None
     };
+    // A segment must carry data. In particular, the last frame-header
+    // bit cannot double as the first bit of an OTT parameter set.
+    input.reserve(b, f.spatial_payload, 1)?;
     let spatial_payload = input.pos..input.limit;
-    if !spatial_payload.is_empty() {
-        b.bit_range(f.spatial_payload, spatial_payload.len() as u32)?;
-        input.pos = spatial_payload.end;
-    }
+    b.bit_range(f.spatial_payload, spatial_payload.len() as u32)?;
+    input.pos = spatial_payload.end;
     Ok(SpatialData {
         anc_type,
         anc_start_stop,

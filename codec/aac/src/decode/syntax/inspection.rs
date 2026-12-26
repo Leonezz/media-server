@@ -58,11 +58,12 @@ impl<'a> RawInspector<'a> {
         self
     }
 
-    /// ELD can override each element's configuration header independently.
-    /// Recover those predictors in order instead of trying every block
-    /// backwards in search of a single global header.
-    pub fn has_ld_sbr(&self) -> bool {
-        self.frame.core.has_ld_sbr()
+    /// A partial set of in-band headers can still supply predictors to
+    /// another element. Such streams, and ELD's ASC overrides, need an
+    /// ordered pass rather than a search for one independent packet.
+    pub fn needs_ordered_replay(&self) -> bool {
+        let core = self.frame.core;
+        core.has_ld_sbr() || (core.has_sbr() && core.ordered_element(1).is_some())
     }
 
     /// Commit the syntax history only after an entire block parsed.

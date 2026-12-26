@@ -4,6 +4,7 @@
 use wire_codec::{BitCursor, FieldSpec, SyntaxValue, WireSchema};
 
 use super::{Cues, Data, DecodeError, Header, Input, books};
+use crate::decode::{SbrReference, SbrStartup};
 
 /// Parametric Stereo side-information payload (ps_data()) and extensions carried inside SBR.
 #[derive(WireSchema)]
@@ -191,7 +192,10 @@ pub(in crate::decode::sbr) fn read(
         let Some(prev) = previous else {
             return Err(b.field_error(
                 f.enable_ps_header,
-                DecodeError::MissingHeader { bit: start },
+                DecodeError::MissingHeader {
+                    bit: start,
+                    reference: SbrReference::StereoHeader,
+                },
             ));
         };
         prev.settings
@@ -203,6 +207,21 @@ pub(in crate::decode::sbr) fn read(
     } else {
         [0, 1, 2, 4][code]
     };
+    // A repeated PS header does not reset the preceding parameters.
+    // Zero envelopes explicitly hold the last row on the same grid.
+    if n == 0
+        && (settings.iid.is_some() || settings.icc.is_some())
+        && previous.is_none()
+        && r.history.startup() == SbrStartup::RequireInBand
+    {
+        return Err(b.field_error(
+            f.num_env_idx,
+            DecodeError::MissingHeader {
+                bit: r.pos - 2,
+                reference: SbrReference::StereoParameters,
+            },
+        ));
+    }
     let slots = r.config.samples_per_frame() / 32;
     let mut ends = Vec::with_capacity(n + 1);
     for i in 0..n {
@@ -350,6 +369,19 @@ fn parameter(
         Param::Opd => (f.opd_dt, 8, 0..=7),
     };
     let time = r.flag(b, field)?;
+    if time
+        && prior.is_empty()
+        && r.history.startup() == SbrStartup::RequireInBand
+        && r.history.previous(0).is_none()
+    {
+        return Err(b.field_error(
+            field,
+            DecodeError::MissingHeader {
+                bit: r.pos - 1,
+                reference: SbrReference::StereoParameters,
+            },
+        ));
+    }
     let count = if book >= 6 { [5, 11, 17] } else { [10, 20, 34] }[(mode % 3) as usize];
     if time && !prior.is_empty() && prior.len() != count {
         return Err(r.invalid(b, field, r.pos - 1, 1));

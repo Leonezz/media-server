@@ -169,8 +169,29 @@ fn non_power_of_two_slot_count_checks_the_declared_extent_not_just_the_bit_width
         };
         config.bs_frame_length = value;
     }
+    frame_length(&mut asc, 31);
+    let mut reader = RawInspector::try_new(&asc).unwrap();
+    let empty = packet(&[0x93, 0x80]);
+    let report = reader.inspect(empty.clone());
+    assert!(report.tree.find_by_path("bs_independency_flag").is_some());
+    assert_eq!(
+        report.parsed.unwrap_err().to_string(),
+        reader.advance(empty).unwrap_err().to_string()
+    );
+    assert!(!report.tree.diagnostics.is_empty());
     frame_length(&mut asc, 14);
     let reader = RawInspector::try_new(&asc).unwrap();
+    let frame = reader
+        .inspect(packet(&[0x93, 0x40, 0]))
+        .parsed
+        .unwrap()
+        .extensions
+        .remove(0)
+        .ld_spatial
+        .unwrap()
+        .spatial_frame
+        .unwrap();
+    assert_eq!(frame.bs_param_slot, [6, 14]);
     let report = reader.inspect(packet(&[0x93, 0xc7, 0xdf]));
     assert!(matches!(
         report.parsed,
@@ -214,6 +235,31 @@ fn non_power_of_two_slot_count_checks_the_declared_extent_not_just_the_bit_width
         RawInspector::try_new(&asc),
         Err(AacCoreConfigError::LowDelaySurround)
     ));
+}
+
+#[test]
+fn empty_spatial_segments_cannot_claim_complete_coverage() {
+    let asc = AudioSpecificConfig::parse(ASC).unwrap();
+    let mut reader = RawInspector::try_new(&asc).unwrap();
+    for octet in [0x97, 0x90, 0x91, 0x92, 0x9b, 0x9f] {
+        let bytes = packet(&[octet]);
+        let report = reader.inspect(bytes.clone());
+        let error = report.parsed.unwrap_err();
+        assert!(matches!(
+            error,
+            DecodeError::Invalid {
+                field: "spatial_payload",
+                bit: 87,
+                ..
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            reader.advance(bytes).unwrap_err().to_string()
+        );
+        assert!(!report.tree.diagnostics.is_empty());
+        assert!(report.tree.find_by_path("anc_start_stop").is_some());
+    }
 }
 
 #[test]
