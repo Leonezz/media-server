@@ -27,7 +27,7 @@ use quinn_proto::{
     WriteError,
 };
 use rustls::{ServerConfig as RustlsServerConfig, server::ResolvesServerCert};
-use server_utils::tls::ValidatedCertBundle;
+use server_utils::{tls::ValidatedCertBundle, udp::is_transient_udp_recv_error};
 use tokio::{
     net::UdpSocket,
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
@@ -40,7 +40,7 @@ use tokio_util::{
 };
 use tower::ServiceExt as _;
 use wire_codec::{ByteReader, ByteWriter, WireEncode};
-use yams_diagnostics::{ContextError, FailureCount, frame, reason};
+use yams_diagnostics::{ContextError, Diagnostic, FailureCount, frame, log_failure, reason};
 
 use crate::{
     errors::{HttpServerError, HttpServerResult},
@@ -68,6 +68,8 @@ const H3_REQUEST_CHUNK_BYTES: usize = 16 * 1024;
 const H3_REQUEST_BODY_QUEUE_CAP: usize = 4;
 const H3_RESPONSE_CHUNK_BYTES: usize = 64 * 1024;
 const SESSION_CHANNEL_CAP: usize = 512;
+const ENDPOINT_FEEDBACK_CHANNEL_CAP: usize = MAX_H3_SESSIONS * 8;
+const MAX_PENDING_EP_EVENTS: usize = 64;
 const STREAM_RESP_CHANNEL_CAP: usize = 64;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -316,13 +318,14 @@ impl PreparedHttp3Server {
             true,
             None,
         );
-        let (ep_tx, mut ep_rx) = mpsc::channel::<EndpointFeedback>(SESSION_CHANNEL_CAP);
+        let (ep_tx, mut ep_rx) = mpsc::channel::<EndpointFeedback>(ENDPOINT_FEEDBACK_CHANNEL_CAP);
         let mut tasks = JoinSet::new();
         let mut sessions: HashMap<ConnectionHandle, SessionRoute> = HashMap::new();
         let conn_shutdown = CancellationToken::new();
         let mut recv_buf = vec![0u8; 65536];
         let mut resp_buf = Vec::with_capacity(4096);
         let mut refused = FailureCount::default();
+        let mut recv_failures = FailureCount::default();
 
         loop {
             tokio::select! {
@@ -333,7 +336,19 @@ impl PreparedHttp3Server {
                 recv = self.socket.recv_from(&mut recv_buf) => {
                     let (n, src_addr) = match recv {
                         Ok(pair) => pair,
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(err) if is_transient_udp_recv_error(&err) => {
+                            if let Some(count) = recv_failures.record() {
+                                log_failure!(
+                                    WARN,
+                                    "h3.udp.recv",
+                                    &err,
+                                    err.diagnostic_or("io.failure"),
+                                    "transient HTTP/3 UDP recv error ignored",
+                                    count = count
+                                );
+                            }
+                            continue;
+                        }
                         Err(err) => return Err(err.into()),
                     };
                     let now = Instant::now();
@@ -899,6 +914,7 @@ async fn run_h3_connection(
     let mut active_handlers: HashMap<StreamId, ActiveStreamHandler> = HashMap::new();
     let mut sent_goaway = false;
     let mut drain_until: Option<time::Instant> = None;
+    let mut pending_ep_events: VecDeque<EndpointEvent> = VecDeque::new();
 
     loop {
         let now = Instant::now();
@@ -956,19 +972,32 @@ async fn run_h3_connection(
             tx_buf.clear();
         }
 
-        // Forward EndpointEvents back to endpoint task.
+        // Forward EndpointEvents back to endpoint task without blocking against the endpoint loop.
         let mut drained = false;
         while let Some(ep_ev) = conn.poll_endpoint_events() {
             if ep_ev.is_drained() {
                 drained = true;
             }
-            let _ = ep_tx
-                .send(EndpointFeedback {
-                    handle,
-                    generation,
-                    event: ep_ev,
-                })
-                .await;
+            if pending_ep_events.len() < MAX_PENDING_EP_EVENTS || ep_ev.is_drained() {
+                pending_ep_events.push_back(ep_ev);
+            }
+        }
+        while let Some(ep_ev) = pending_ep_events.pop_front() {
+            match ep_tx.try_send(EndpointFeedback {
+                handle,
+                generation,
+                event: ep_ev,
+            }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(fb)) => {
+                    pending_ep_events.push_front(fb.event);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    drained = true;
+                    break;
+                }
+            }
         }
         if drained {
             break;
@@ -986,11 +1015,12 @@ async fn run_h3_connection(
         }
 
         let quic_deadline = conn.poll_timeout().map(time::Instant::from_std);
-        let wake_deadline = match (quic_deadline, drain_until) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        let feedback_retry = (!pending_ep_events.is_empty())
+            .then(|| time::Instant::now() + Duration::from_millis(5));
+        let wake_deadline = [quic_deadline, drain_until, feedback_retry]
+            .into_iter()
+            .flatten()
+            .min();
 
         let demand_fut = body_demand.notified();
         tokio::pin!(demand_fut);

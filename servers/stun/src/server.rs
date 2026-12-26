@@ -10,6 +10,7 @@ use server_utils::{
     auth::{AuthProtocol, RequestMeta, SharedStunProvider, StunAction, StunAuthRequest},
     dtls::{ServerDtlsSession, validate_dtls_certificate},
     tls::{DynamicServerCertResolver, ServerTlsAcceptor},
+    udp::is_transient_udp_recv_error,
 };
 use stun_formats::message::{Message, MessageFramed};
 use tokio::{
@@ -105,6 +106,7 @@ impl STUNServer {
         let mut tasks = tokio::task::JoinSet::new();
         let mut peers = HashMap::new();
         let mut send_failures = FailureCount::default();
+        let mut recv_failures = FailureCount::default();
         let engine = Arc::new(self.engine);
         // One extra byte distinguishes a truncated datagram from a complete request.
         let mut buf = [0u8; 4097];
@@ -138,7 +140,18 @@ impl STUNServer {
                     }
                 }
                 recv=socket.recv_from(&mut buf)=>{
-                    let (n,peer)=match recv{Ok(v)=>v,Err(e)=>break Err(e.into())};
+                    let (n,peer)=match recv{
+                        Ok(v)=>v,
+                        Err(e) if is_transient_udp_recv_error(&e)=>{
+                            if let Some(count) = recv_failures.record() {
+                                log_failure!(WARN, "stun.udp.recv", &e,
+                                    e.diagnostic_or("io.failure"),
+                                    "transient STUN UDP recv error ignored", count = count);
+                            }
+                            continue;
+                        }
+                        Err(e)=>break Err(e.into()),
+                    };
                     obs.on_rx_bytes(n);
                     if n==buf.len(){obs.on_discard(StunDiscardReason::Malformed);continue;}
                     if tasks.len()>=128 || peers.values().filter(|ip|**ip==peer.ip()).count()>=8 {
@@ -193,6 +206,7 @@ impl STUNServer {
         let mut peers_dtls: HashMap<SocketAddr, PeerSlot> = HashMap::new();
         let mut tasks = tokio::task::JoinSet::new();
         let mut send_failures = FailureCount::default();
+        let mut recv_failures = FailureCount::default();
         let mut dtls_failures = FailureCount::default();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut buf = [0u8; 4097];
@@ -286,6 +300,14 @@ impl STUNServer {
                 recv = socket.recv_from(&mut buf) => {
                     let (n, peer) = match recv {
                         Ok(v) => v,
+                        Err(e) if is_transient_udp_recv_error(&e) => {
+                            if let Some(count) = recv_failures.record() {
+                                log_failure!(WARN, "stun.dtls.recv", &e,
+                                    e.diagnostic_or("io.failure"),
+                                    "transient STUNS UDP recv error ignored", count = count);
+                            }
+                            continue;
+                        }
                         Err(e) => break Err(e.into()),
                     };
                     if n == buf.len() {
