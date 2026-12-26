@@ -545,12 +545,12 @@ mod tests {
 
     #[test]
     fn timestamp_boundary_commits_before_a_bad_packet_and_waits_for_a_clean_pack() {
-        use mpegps_formats::{PsPesPacket, PtsDtsFlags};
+        use mpegps_formats::PsPesPacket;
         let pack = h264_pack();
         let bad = PsPesPacket {
             stream_id: stream_id::AUDIO_MIN,
-            pes_packet_length: 0,
-            pts_dts_flags: PtsDtsFlags::None,
+            header_flags: Default::default(),
+            extra_header_bytes: Bytes::new(),
             pts: None,
             dts: None,
             payload: Bytes::from_static(&[0xff, 0xf1, 0x4c, 0x80, 0, 0xff, 0xfc]),

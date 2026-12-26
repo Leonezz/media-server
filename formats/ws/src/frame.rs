@@ -84,6 +84,10 @@ pub fn is_valid_close_code(code: u16) -> bool {
     payload_len,
     doc = "Resolved payload length in bytes from inline or extended length fields."
 )]
+#[wire_transient(
+    masked,
+    doc = "Mask flag indicating whether a 4-byte masking key follows and payload is masked."
+)]
 pub struct WsFrameHeader {
     /// Final fragment flag indicating whether this frame completes a message.
     pub fin: bool,
@@ -95,8 +99,6 @@ pub struct WsFrameHeader {
     pub rsv3: bool,
     /// Four-bit opcode identifying frame interpretation.
     pub opcode: WsOpcode,
-    /// Mask flag indicating whether a 4-byte masking key follows and payload is masked.
-    pub masked: bool,
     /// Seven-bit payload length or sentinel selecting 16-bit (126) or 64-bit (127) extended length.
     pub payload_len_code: u8,
     /// Unsigned 16-bit extended payload length present when length code is 126.
@@ -198,7 +200,6 @@ impl WsFrameHeader {
             rsv2,
             rsv3,
             opcode,
-            masked,
             payload_len_code,
             ext_payload_len_16,
             ext_payload_len_64,
@@ -238,7 +239,7 @@ impl WireEncode for WsFrameHeader {
             ));
         }
         let byte0 = (u8::from(self.fin) << 7) | (self.opcode as u8 & 0x0F);
-        let byte1 = (u8::from(self.masked) << 7) | (self.payload_len_code & 0x7F);
+        let byte1 = (u8::from(self.masking_key.is_some()) << 7) | (self.payload_len_code & 0x7F);
         writer.write_u8(byte0);
         writer.write_u8(byte1);
         if let Some(n) = self.ext_payload_len_16 {
@@ -259,7 +260,7 @@ impl WireEncode for WsFrameHeader {
 pub struct WsFrame {
     /// Base frame header specifying framing flags, opcode, length, and optional masking key.
     pub header: WsFrameHeader,
-    /// Frame payload bytes as carried on the wire (masked if header.masked is true).
+    /// Frame payload bytes as carried on the wire (masked if a masking key is present).
     pub payload: Bytes,
 }
 
@@ -297,7 +298,6 @@ impl WsFrame {
                 rsv2: false,
                 rsv3: false,
                 opcode,
-                masked: mask.is_some(),
                 payload_len_code: code,
                 ext_payload_len_16: ext16,
                 ext_payload_len_64: ext64,

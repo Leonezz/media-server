@@ -18,10 +18,11 @@ pub struct SchedSel {
     rbsp,
     doc = "RBSP bitstream of standalone HRD parameters after emulation-prevention removal."
 )]
+#[wire_transient(
+    cpb_cnt_minus1,
+    doc = "Number of CPB schedules minus one, derived from sched_sels."
+)]
 pub struct HrdParameters {
-    /// Number of alternative CPB delivery schedules minus one, allowing one to 32 schedules.
-    #[allow(unused)]
-    pub(crate) cpb_cnt_minus1: u8, // ue(v), in [0, 31]
     /// Scale exponent applied to bit_rate_value_minus1 as a multiplier of 2^(6 + bit_rate_scale) bits per second.
     pub bit_rate_scale: u8, // u(4)
     /// Scale exponent applied to cpb_size_value_minus1 as a multiplier of 2^(4 + cpb_size_scale) bits.

@@ -102,7 +102,7 @@ impl WsMessageAssembler {
             }
             Err(e) => return Err(e),
         };
-        if header.masked != self.cfg.require_masked {
+        if header.masking_key.is_some() != self.cfg.require_masked {
             return Err(WsFormatError::MaskingViolation);
         }
         let payload_len =

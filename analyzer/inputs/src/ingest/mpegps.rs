@@ -508,16 +508,15 @@ pub fn inspect_sip_bytes(slice: &Bytes) -> (Bytes, wire_codec::SyntaxTree, Optio
 mod tests {
     use super::*;
     use mpegps_formats::{
-        ProgramStreamMap, PsPackHeader, PsPesPacket, PtsDtsFlags, ScrClock, Timestamp33,
-        stream_type,
+        ProgramStreamMap, PsPackHeader, PsPesPacket, ScrClock, Timestamp33, stream_type,
     };
     use wire_codec::WireEncode;
 
     fn packet(sid: u8, pts: u64, payload: &[u8]) -> Vec<u8> {
         PsPesPacket {
             stream_id: sid,
-            pes_packet_length: 0,
-            pts_dts_flags: PtsDtsFlags::PtsOnly,
+            header_flags: Default::default(),
+            extra_header_bytes: Bytes::new(),
             pts: Some(Timestamp33::new_masked(pts)),
             dts: None,
             payload: Bytes::copy_from_slice(payload),
@@ -627,8 +626,8 @@ mod tests {
             .unwrap();
         let continuation = PsPesPacket {
             stream_id: sid,
-            pes_packet_length: 0,
-            pts_dts_flags: PtsDtsFlags::None,
+            header_flags: Default::default(),
+            extra_header_bytes: Bytes::new(),
             pts: None,
             dts: None,
             payload: Bytes::from_static(&[0x88, 0x84, 0x21]),
@@ -890,8 +889,8 @@ mod tests {
         let audio_bytes = vec![0xD5u8; 160];
         let pes = PsPesPacket {
             stream_id: 0xC0,
-            pes_packet_length: 0,
-            pts_dts_flags: PtsDtsFlags::PtsOnly,
+            header_flags: Default::default(),
+            extra_header_bytes: Bytes::new(),
             pts: Some(Timestamp33::new_masked(0)),
             dts: None,
             payload: Bytes::from(audio_bytes.clone()),
