@@ -98,11 +98,121 @@ mod tests {
     }
 
     #[test]
-    fn manscdp_ptz_and_gb28181_sdp_roundtrip() {
-        let ptz = GbPtzCommand {
-            address: 1,
-            action: GbPtzAction::PanRight { speed: 0x20 },
+    fn ptz_control_word_uses_one_checked_binary_and_embedded_grammar() {
+        use bytes::{Buf, Bytes};
+        use wire_codec::{BitHit, BitPos, NodeStatus, WireDecode, WireEncode, WireInspect};
+
+        #[derive(Clone)]
+        struct Split<'a>(&'a [u8], &'a [u8]);
+        impl Buf for Split<'_> {
+            fn remaining(&self) -> usize {
+                self.0.len() + self.1.len()
+            }
+            fn chunk(&self) -> &[u8] {
+                if self.0.is_empty() { self.1 } else { self.0 }
+            }
+            fn advance(&mut self, n: usize) {
+                let first = n.min(self.0.len());
+                self.0.advance(first);
+                self.1.advance(n - first);
+            }
+        }
+
+        let raw = [0xa5, 0x0f, 0xbc, 0x10, 0, 0, 0x5a, 0xda];
+        let word = GbPtzCommand::try_new(0xabc, GbPtzAction::ZoomIn { speed: 5 }).unwrap();
+        assert_eq!(word.address(), 0xabc);
+        assert_eq!(word.action(), GbPtzAction::ZoomIn { speed: 5 });
+        assert_eq!(word.to_bytes(), raw);
+        assert_eq!(word.encode_to_vec().unwrap(), raw);
+        let inspected = GbPtzCommand::inspect_bytes(Bytes::copy_from_slice(&raw));
+        assert_eq!(inspected.parsed.unwrap(), word);
+        for (path, start, end) in [
+            ("version_byte.version_check", 12, 16),
+            ("data_three.zoom_speed", 48, 52),
+            ("data_three.address_high", 52, 56),
+            ("checksum", 56, 64),
+        ] {
+            let node = inspected
+                .tree
+                .find_by_path(&format!("gb_ptz_command.{path}"))
+                .unwrap();
+            assert_eq!(node.span.start, BitPos::from_total_bits(0, start));
+            assert_eq!(node.span.end, BitPos::from_total_bits(0, end));
+            assert_eq!(
+                inspected.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+        }
+        for i in 0..raw.len() {
+            assert!(GbPtzCommand::from_bytes(&raw[..i]).is_err());
+            let short = GbPtzCommand::inspect_bytes(Bytes::copy_from_slice(&raw[..i]));
+            assert!(short.parsed.is_err());
+            assert!(!short.tree.diagnostics.is_empty());
+            assert_eq!(
+                GbPtzCommand::decode_exact(Split(&raw[..i], &raw[i..])).unwrap(),
+                word
+            );
+        }
+        let mut extra = raw.to_vec();
+        extra.push(0);
+        assert!(GbPtzCommand::from_bytes(&extra).is_err());
+        assert!(
+            GbPtzCommand::inspect_bytes(Bytes::from(extra))
+                .parsed
+                .is_err()
+        );
+        for (i, value, path) in [
+            (1, 0x0e, "version_byte.version_check"),
+            (3, 3, "command"),
+            (7, 0, "checksum"),
+        ] {
+            let mut bad = raw;
+            bad[i] = value;
+            if i != 7 {
+                bad[7] = ptz_checksum(&bad[..7]);
+            }
+            assert!(GbPtzCommand::from_bytes(&bad).is_err());
+            let report = GbPtzCommand::inspect_bytes(Bytes::copy_from_slice(&bad));
+            assert!(report.parsed.is_err());
+            assert_eq!(
+                report
+                    .tree
+                    .find_by_path(&format!("gb_ptz_command.{path}"))
+                    .unwrap()
+                    .status,
+                NodeStatus::Invalid
+            );
+        }
+        assert!(GbPtzCommand::try_new(0x1000, GbPtzAction::Stop).is_err());
+        assert!(GbPtzCommand::try_new(0, GbPtzAction::ZoomIn { speed: 16 }).is_err());
+
+        let msg = ManscdpMessage::DeviceControlPtz {
+            sn: 7,
+            device_id: "34020000001320000001".into(),
+            ptz_cmd: word,
         };
+        let xml = msg.to_xml().unwrap();
+        let report = ManscdpMessage::inspect_text(&xml);
+        assert_eq!(report.parsed.unwrap(), msg);
+        let node = report
+            .tree
+            .find_by_path("manscdp_message.root.ptz_cmd")
+            .unwrap();
+        assert_eq!(&xml[node.span.byte_range()], "A50FBC1000005ADA");
+        let attachment = report.tree.attachments_for(node.id).next().unwrap();
+        assert_eq!(attachment.label, "ptz_command");
+        assert_eq!(attachment.bytes.as_ref(), &raw);
+        assert!(
+            attachment
+                .tree
+                .find_by_path("gb_ptz_command.data_three.address_high")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn manscdp_ptz_and_gb28181_sdp_roundtrip() {
+        let ptz = GbPtzCommand::try_new(1, GbPtzAction::PanRight { speed: 0x20 }).unwrap();
         assert_eq!(GbPtzCommand::from_hex(&ptz.to_hex()).unwrap(), ptz);
 
         let cat = ManscdpMessage::CatalogResponse {

@@ -27,14 +27,14 @@ pub use km::{
 };
 pub use packet::{SrtControlPacket, SrtDataPacket, SrtPacket};
 pub use seq::{MSG_MASK, MsgNumber, SEQ_HALF, SEQ_MASK, SeqNumber, seq_cmp, seq_diff};
-pub use streamid::{STREAM_ID_PREFIX, SrtStreamId, SrtStreamMode};
+pub use streamid::{STREAM_ID_PREFIX, SrtStreamExtension, SrtStreamId, SrtStreamMode};
 
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     use bytes::{Bytes, BytesMut};
-    use wire_codec::{ByteWriter, WireDecode, WireEncode, WireInspect};
+    use wire_codec::{ByteWriter, TextInspect, WireDecode, WireEncode, WireInspect};
 
     use super::*;
 
@@ -147,6 +147,22 @@ mod tests {
 
         let report = SrtPacket::inspect_bytes(bytes.clone());
         assert_eq!(report.parsed.unwrap(), hs);
+        let attachment = report
+            .tree
+            .attachments
+            .iter()
+            .find(|a| a.label == "redacted_stream_id")
+            .unwrap();
+        let token = attachment
+            .tree
+            .find_by_path("srt_stream_id.parameter[2].session_id")
+            .unwrap();
+        assert_eq!(&sid_text[token.span.byte_range()], "PRIVATE_TOKEN");
+        assert!(
+            attachment.bytes[token.span.byte_range()]
+                .iter()
+                .all(|b| *b == b'*')
+        );
         let debug_tree = format!("{:?}", report.tree);
         assert!(!debug_tree.contains("PRIVATE_TOKEN"));
         assert!(!debug_tree.contains("aabb"));
@@ -183,6 +199,48 @@ mod tests {
         assert!(matches!(err, SrtFormatError::IncompleteNakRange));
         let report = SrtPacket::inspect_bytes(truncated);
         assert!(report.parsed.is_err());
+    }
+
+    #[test]
+    fn streamid_tree_pins_duplicate_keys_and_redacts_sensitive_tokens() {
+        let text = "  #!::r=/live/cam,m=publish,s=PRIVATE,x=OPAQUE  ";
+        let report = SrtStreamId::inspect_text(text);
+        let sid = report.parsed.unwrap();
+        assert_eq!(sid, SrtStreamId::parse(text).unwrap());
+        assert_eq!(sid.extensions[0].value(), "OPAQUE");
+        assert_eq!(
+            SrtStreamId::parse(&sid.format_access_control()).unwrap(),
+            sid
+        );
+        let token = report
+            .tree
+            .find_by_path("srt_stream_id.parameter[2].session_id")
+            .unwrap();
+        assert_eq!(&text[token.span.byte_range()], "PRIVATE");
+        assert_eq!(
+            report.tree.node_at_bit(token.span.start),
+            wire_codec::BitHit::Node(token.id)
+        );
+        let debug = format!("{:?}", report.tree);
+        assert!(!debug.contains("PRIVATE") && !debug.contains("OPAQUE"));
+        let text = "#!::r=a/b,r=c/d";
+        let duplicate = SrtStreamId::inspect_text(text);
+        assert!(matches!(
+            duplicate.parsed,
+            Err(SrtFormatError::DuplicateStreamIdKey)
+        ));
+        let key = duplicate
+            .tree
+            .find_by_path("srt_stream_id.parameter[1].key")
+            .unwrap();
+        assert_eq!(key.status, wire_codec::NodeStatus::Invalid);
+        assert_eq!(key.span.byte_range(), 10..11);
+        for end in 0..=text.len() {
+            assert_eq!(
+                SrtStreamId::parse(&text[..end]).ok(),
+                SrtStreamId::inspect_text(&text[..end]).parsed.ok()
+            );
+        }
     }
 
     #[test]

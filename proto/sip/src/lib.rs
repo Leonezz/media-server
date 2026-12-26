@@ -110,10 +110,7 @@ mod tests {
             assert!(srv_cat.iter().any(|e| matches!(e, Gb28181ServerEvent::CatalogUpdated { items, .. } if items.len() == 1)));
 
             // PTZ command
-            let ptz = GbPtzCommand {
-                address: 1,
-                action: GbPtzAction::ZoomIn { speed: 5 },
-            };
+            let ptz = GbPtzCommand::try_new(1, GbPtzAction::ZoomIn { speed: 5 }).unwrap();
             let ptz_msg = srv.build_ptz_control(&dev_id, &ch_id, ptz).unwrap();
             let dev_ptz = dev.handle_message(ptz_msg.message).unwrap();
             assert!(

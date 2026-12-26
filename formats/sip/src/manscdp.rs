@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use wire_codec::{
-    StructSchema, TextCursor, TextInspect, WireSchema,
+    StructSchema, TextCursor, TextInspect, WireInspect, WireSchema,
     xml::{XmlReader, write_escaped},
 };
 
@@ -246,7 +246,8 @@ impl ManscdpMessage {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, WireSchema)]
+#[wire(name="manscdp_fields",spec=media_standards::GB_T_28181_2022, syntax="Annex A.2")]
 struct ManscdpScratch {
     cmd_type: String,
     sn: Option<u32>,
@@ -258,7 +259,7 @@ struct ManscdpScratch {
     model: String,
     firmware: String,
     result: String,
-    ptz_hex: String,
+    ptz_cmd: Option<SipFormatResult<GbPtzCommand>>,
     source_id: String,
     target_id: String,
 }
@@ -314,7 +315,24 @@ impl TextInspect for ManscdpMessage {
                     "Model" => scratch.model = reader.text(rc, f.token)?.1,
                     "Firmware" => scratch.firmware = reader.text(rc, f.token)?.1,
                     "Result" => scratch.result = reader.text(rc, f.token)?.1,
-                    "PTZCmd" => scratch.ptz_hex = reader.text(rc, f.token)?.1,
+                    "PTZCmd" => {
+                        let (raw, text) = reader.text(rc, f.token)?;
+                        scratch.ptz_cmd = Some(
+                            rc.try_map_str(ManscdpScratch::F.ptz_cmd, raw, |_| {
+                                GbPtzCommand::hex_bytes(&text)
+                            })
+                            .and_then(|bytes| {
+                                if C::TRACING {
+                                    let decoded = bytes::Bytes::copy_from_slice(&bytes);
+                                    let report = GbPtzCommand::inspect_bytes(decoded.clone());
+                                    rc.attach_decoded_to_last("ptz_command", decoded, report.tree);
+                                    report.parsed
+                                } else {
+                                    GbPtzCommand::from_bytes(&bytes)
+                                }
+                            }),
+                        );
+                    }
                     "SourceID" => scratch.source_id = reader.text(rc, f.token)?.1,
                     "TargetID" => scratch.target_id = reader.text(rc, f.token)?.1,
                     "DeviceList" => {
@@ -404,7 +422,9 @@ impl TextInspect for ManscdpMessage {
                 result: scratch.result,
             }),
             ("Control", "DeviceControl") => {
-                let ptz_cmd = GbPtzCommand::from_hex(&scratch.ptz_hex)?;
+                let ptz_cmd = scratch.ptz_cmd.ok_or(SipFormatError::InvalidManscdp {
+                    reason: "missing PTZCmd element",
+                })??;
                 Ok(Self::DeviceControlPtz {
                     sn,
                     device_id: scratch.device_id,

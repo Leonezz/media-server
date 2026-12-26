@@ -79,9 +79,7 @@ impl ControlStreamMessage {
         let f = &Self::F;
         Ok(match msg_type {
             MSG_SETUP => {
-                let bytes = payload.remaining_bytes(f.message_payload);
-                let mut r = ByteReader::new(bytes);
-                let raw_kvps = decode_single_stream_kvps(&mut r, "setup.options")?;
+                let raw_kvps = decode_single_stream_kvps(payload, "setup.options")?;
                 let options = raw_kvps
                     .into_iter()
                     .map(SetupOption::from_raw)

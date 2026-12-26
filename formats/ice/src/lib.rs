@@ -1,12 +1,22 @@
 //! Shared WebRTC ICE mode, ICE server configuration, and RFC 8288 / RFC 9725 `Link` header codecs.
 
-use std::{net::Ipv6Addr, str::FromStr};
+mod endpoint;
+mod links;
+
+pub use links::{IceLinkHeader, Link, LinkParameter};
+use std::str::FromStr;
+use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireCodecError, WireSchema};
 
 use serde::{Deserialize, Serialize};
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
 /// ICE operating mode selectable globally or per-session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, WireSchema, InspectLabel,
+)]
+#[wire(name = "ice_mode", spec = media_standards::RFC8445, syntax = "2.5")]
+#[wire_transient(value, doc = "Discriminant selecting the ICE implementation.")]
+#[wire_transient(padding, doc = "Surrounding whitespace.")]
 #[serde(rename_all = "lowercase")]
 pub enum IceMode {
     #[default]
@@ -31,16 +41,38 @@ impl FromStr for IceMode {
     type Err = InvalidIceMode;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "lite" | "ice-lite" => Ok(Self::Lite),
-            "full" | "ice-full" => Ok(Self::Full),
-            _ => Err(InvalidIceMode),
-        }
+        Self::parse_text(s)
+    }
+}
+
+impl TextInspect for IceMode {
+    type Error = InvalidIceMode;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> Result<Self, Self::Error> {
+        let len = c.remaining_str().len();
+        let mode = c.with_trimmed_str(Self::F.padding, |c, token| {
+            c.try_map_str(Self::F.value, token, |value| {
+                if value.eq_ignore_ascii_case("lite") || value.eq_ignore_ascii_case("ice-lite") {
+                    Ok(Self::Lite)
+                } else if value.eq_ignore_ascii_case("full")
+                    || value.eq_ignore_ascii_case("ice-full")
+                {
+                    Ok(Self::Full)
+                } else {
+                    Err(InvalidIceMode)
+                }
+            })
+        })?;
+        c.take_bytes(len).map_err(|_| InvalidIceMode)?;
+        Ok(mode)
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum IceServerError {
+    #[error(transparent)]
+    Wire(#[from] WireCodecError),
     #[error("empty ICE server entry")]
     Empty,
     #[error("expected a STUN or TURN scheme")]
@@ -62,6 +94,7 @@ pub enum IceServerError {
 impl Diagnostic for IceServerError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
+            Self::Wire(error) => return error.diagnostic(),
             Self::Empty => reason!("ice.empty_server"),
             Self::Scheme => reason!("ice.scheme"),
             Self::Host => reason!("ice.host"),
@@ -75,7 +108,7 @@ impl Diagnostic for IceServerError {
 }
 
 /// Wire transport implied by RFC 7064 (`stun:`/`stuns:`) and RFC 7065 (`turn:`/`turns:`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum IceWireTransport {
     Udp,
     Tcp,
@@ -84,7 +117,9 @@ pub enum IceWireTransport {
 }
 
 /// ICE server advertisement & Full-ICE gatherer entry (`stun:` or `turn:` URI).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, WireSchema)]
+#[wire(name = "ice_server", spec = media_standards::RFC9725, syntax = "4.6")]
+#[wire_transient(padding, doc = "Surrounding whitespace.")]
 pub struct IceServerConfig {
     pub url: String,
     #[serde(default)]
@@ -129,129 +164,33 @@ impl IceServerConfig {
     /// - `turn:user:pass@host:port` (normalized to `url = "turn:host:port"` + `username`/`credential`)
     /// - `turn:host:port`
     pub fn parse_entry(entry: &str) -> Result<Self, IceServerError> {
-        let trimmed = entry.trim();
-        if trimmed.is_empty() {
-            return Err(IceServerError::Empty);
-        }
-        let config = if let Some((scheme, rest)) = trimmed.split_once(':')
-            && (scheme.eq_ignore_ascii_case("turn") || scheme.eq_ignore_ascii_case("turns"))
-            && let Some((userinfo, hostpart)) = rest.rsplit_once('@')
-            && let Some((user, pass)) = userinfo.split_once(':')
-        {
-            Self::turn(
-                format!("{}:{hostpart}", scheme.to_ascii_lowercase()),
-                user,
-                pass,
-            )
-        } else {
-            Self::stun(trimmed)
-        };
-        config.host_port()?;
-        config.wire_transport()?;
-        Ok(config)
+        Self::parse_text(entry)
     }
 
     pub fn is_turn(&self) -> bool {
-        let lower = self.url.to_ascii_lowercase();
-        lower.starts_with("turn:") || lower.starts_with("turns:")
+        endpoint::scheme(&self.url).is_some_and(|scheme| scheme.turn())
     }
 
     pub fn is_stun(&self) -> bool {
-        let lower = self.url.to_ascii_lowercase();
-        lower.starts_with("stun:") || lower.starts_with("stuns:")
+        endpoint::scheme(&self.url).is_some_and(|scheme| !scheme.turn())
     }
 
     pub fn is_tls(&self) -> bool {
-        let lower = self.url.to_ascii_lowercase();
-        lower.starts_with("stuns:") || lower.starts_with("turns:")
+        endpoint::scheme(&self.url).is_some_and(|scheme| scheme.secure())
     }
 
-    /// Resolve the RFC 7064 / RFC 7065 wire transport from the URI scheme and optional `?transport=`.
+    /// Resolve the RFC 7064 / RFC 7065 wire transport from the URI and its optional query.
     pub fn wire_transport(&self) -> Result<IceWireTransport, IceServerError> {
-        let (scheme, body) = self.url.split_once(':').ok_or(IceServerError::Scheme)?;
-        let secure = if scheme.eq_ignore_ascii_case("stuns") || scheme.eq_ignore_ascii_case("turns")
-        {
-            true
-        } else if scheme.eq_ignore_ascii_case("stun") || scheme.eq_ignore_ascii_case("turn") {
-            false
-        } else {
-            return Err(IceServerError::Scheme);
-        };
-        let mut requested_udp = None;
-        if let Some((_, query)) = body.split_once('?') {
-            for pair in query.split('&') {
-                if pair.is_empty() {
-                    continue;
-                }
-                if let Some((k, v)) = pair.split_once('=')
-                    && k.eq_ignore_ascii_case("transport")
-                {
-                    if v.eq_ignore_ascii_case("udp") {
-                        requested_udp = Some(true);
-                    } else if v.eq_ignore_ascii_case("tcp") {
-                        requested_udp = Some(false);
-                    } else {
-                        return Err(IceServerError::Transport);
-                    }
-                }
-            }
-        }
-        Ok(match (secure, requested_udp) {
-            (false, Some(false)) => IceWireTransport::Tcp,
-            (false, _) => IceWireTransport::Udp,
-            (true, Some(true)) => IceWireTransport::Dtls,
-            (true, _) => IceWireTransport::Tls,
-        })
+        Ok(endpoint::parse_uri(&self.url)?.transport)
     }
 
-    /// Parse the host and port without resolving names or changing the advertised URI.
+    /// Borrow the validated host without resolving names or changing the advertised URI.
     pub fn host_port(&self) -> Result<(&str, u16), IceServerError> {
-        let (scheme, body) = self.url.split_once(':').ok_or(IceServerError::Scheme)?;
-        let default_port =
-            if scheme.eq_ignore_ascii_case("stuns") || scheme.eq_ignore_ascii_case("turns") {
-                5349
-            } else if scheme.eq_ignore_ascii_case("stun") || scheme.eq_ignore_ascii_case("turn") {
-                3478
-            } else {
-                return Err(IceServerError::Scheme);
-            };
-        let authority = body
-            .split_once('?')
-            .map_or(body, |(host, _)| host)
-            .trim_start_matches("//")
-            .trim();
-        let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
-            let (host, suffix) = ipv6.split_once(']').ok_or(IceServerError::Brackets)?;
-            host.parse::<Ipv6Addr>()?;
-            let port = if suffix.is_empty() {
-                default_port
-            } else {
-                suffix
-                    .strip_prefix(':')
-                    .ok_or(IceServerError::Brackets)?
-                    .parse()?
-            };
-            (host, port)
-        } else if authority.parse::<Ipv6Addr>().is_ok() {
-            (authority, default_port)
-        } else if let Some((host, port)) = authority.split_once(':') {
-            (host, port.parse()?)
-        } else {
-            (authority, default_port)
-        };
-        if host.is_empty()
-            || host.contains(['/', '@', '#', '[', ']'])
-            || host.contains(char::is_whitespace)
-        {
-            return Err(IceServerError::Host);
-        }
-        if port == 0 {
-            return Err(IceServerError::ZeroPort);
-        }
-        Ok((host, port))
+        let endpoint = endpoint::parse_uri(&self.url)?;
+        Ok((endpoint.host, endpoint.port))
     }
 
-    /// Format as an RFC 9725 §4.3 `Link` header value.
+    /// Format as an RFC 9725 §4.6 `Link` header value.
     pub fn to_link_header_value(&self) -> String {
         let mut out = format!("<{}>; rel=\"ice-server\"", self.url);
         if let Some(ref username) = self.username {
@@ -279,10 +218,10 @@ impl IceServerConfig {
     ) -> Vec<Self> {
         let mut servers = Vec::new();
         for raw_hdr in header_values {
-            for link in split_rfc8288_links(raw_hdr) {
-                let Some(parsed) = parse_single_link(link) else {
-                    continue;
-                };
+            let Ok(header) = IceLinkHeader::parse_text(raw_hdr) else {
+                continue;
+            };
+            for parsed in header.links {
                 if !parsed.has_rel("ice-server") {
                     continue;
                 }
@@ -292,7 +231,7 @@ impl IceServerConfig {
                     credential: None,
                     credential_type: None,
                 };
-                for (k, v) in parsed.params {
+                for LinkParameter { name: k, value: v } in parsed.params {
                     if k.eq_ignore_ascii_case("username") {
                         cfg.username = Some(v);
                     } else if k.eq_ignore_ascii_case("credential") {
@@ -317,153 +256,16 @@ pub fn find_link_uri_by_rel<'a>(
     target_rel: &str,
 ) -> Option<String> {
     for raw_hdr in header_values {
-        for link in split_rfc8288_links(raw_hdr) {
-            if let Some(parsed) = parse_single_link(link)
-                && parsed.has_rel(target_rel)
-            {
+        let Ok(header) = IceLinkHeader::parse_text(raw_hdr) else {
+            continue;
+        };
+        for parsed in header.links {
+            if parsed.has_rel(target_rel) {
                 return Some(parsed.uri);
             }
         }
     }
     None
-}
-
-struct ParsedLink {
-    uri: String,
-    params: Vec<(String, String)>,
-}
-
-impl ParsedLink {
-    fn has_rel(&self, expected: &str) -> bool {
-        self.params.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("rel")
-                && v.split_whitespace()
-                    .any(|tok| tok.eq_ignore_ascii_case(expected))
-        })
-    }
-}
-
-fn split_rfc8288_links(input: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = input.as_bytes();
-    let mut start = 0usize;
-    let mut in_angle = false;
-    let mut in_quote = false;
-    let mut idx = 0usize;
-
-    while idx < bytes.len() {
-        let b = bytes[idx];
-        if in_quote {
-            if b == b'\\' && idx + 1 < bytes.len() {
-                idx += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_quote = false;
-            }
-        } else if in_angle {
-            if b == b'>' {
-                in_angle = false;
-            }
-        } else {
-            match b {
-                b'<' => in_angle = true,
-                b'"' => in_quote = true,
-                b',' => {
-                    let seg = input[start..idx].trim();
-                    if !seg.is_empty() {
-                        out.push(seg);
-                    }
-                    start = idx + 1;
-                }
-                _ => {}
-            }
-        }
-        idx += 1;
-    }
-    let tail = input[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
-    out
-}
-
-fn parse_single_link(segment: &str) -> Option<ParsedLink> {
-    let trimmed = segment.trim();
-    let open = trimmed.find('<')?;
-    let after_open = &trimmed[open + 1..];
-    let close = after_open.find('>')?;
-    let uri = after_open[..close].trim().to_owned();
-    if uri.is_empty() {
-        return None;
-    }
-
-    let rest = &after_open[close + 1..];
-    let mut params = Vec::new();
-    for raw_param in split_semicolon_params(rest) {
-        let raw_param = raw_param.trim();
-        if raw_param.is_empty() {
-            continue;
-        }
-        let (k, v) = match raw_param.split_once('=') {
-            Some((k, v)) => (k.trim().to_owned(), unquote(v.trim())),
-            None => (raw_param.to_owned(), String::new()),
-        };
-        if !k.is_empty() {
-            params.push((k, v));
-        }
-    }
-
-    Some(ParsedLink { uri, params })
-}
-
-fn split_semicolon_params(input: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = input.as_bytes();
-    let mut start = 0usize;
-    let mut in_quote = false;
-    let mut idx = 0usize;
-
-    while idx < bytes.len() {
-        let b = bytes[idx];
-        if in_quote {
-            if b == b'\\' && idx + 1 < bytes.len() {
-                idx += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_quote = false;
-            }
-        } else if b == b'"' {
-            in_quote = true;
-        } else if b == b';' {
-            out.push(&input[start..idx]);
-            start = idx + 1;
-        }
-        idx += 1;
-    }
-    if start <= input.len() {
-        out.push(&input[start..]);
-    }
-    out
-}
-
-fn unquote(val: &str) -> String {
-    if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
-        let inner = &val[1..val.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            out.push(if ch == '\\' {
-                chars.next().unwrap_or(ch)
-            } else {
-                ch
-            });
-        }
-        out
-    } else {
-        val.to_owned()
-    }
 }
 
 fn escape_quoted(s: &str) -> String {
@@ -473,6 +275,84 @@ fn escape_quoted(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoint_inspection_preserves_utf8_offsets_defaults_and_redaction() {
+        let input = "  TURNS:用户:PRIVATE@报.test:5349?transport=udp&x=HIDDEN  ";
+        let report = IceServerConfig::inspect_text(input);
+        let config = report.parsed.unwrap();
+        assert_eq!(IceServerConfig::parse_entry(input).unwrap(), config);
+        assert_eq!(config.host_port().unwrap(), ("报.test", 5349));
+        assert_eq!(config.wire_transport().unwrap(), IceWireTransport::Dtls);
+        assert_eq!(config.credential.as_deref(), Some("PRIVATE"));
+        assert_eq!(config.username.as_deref(), Some("用户"));
+        for (path, value) in [
+            ("ice_server.url.credential", "PRIVATE"),
+            ("ice_server.url.username", "用户"),
+            ("ice_server.url.host", "报.test"),
+            ("ice_server.url.port", "5349"),
+            ("ice_server.url.parameter[0].transport", "udp"),
+        ] {
+            let node = report
+                .tree
+                .find_by_path(path)
+                .unwrap_or_else(|| panic!("missing {path}"));
+            assert_eq!(&input[node.span.byte_range()], value);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                wire_codec::BitHit::Node(node.id)
+            );
+        }
+        let debug = format!("{:?}", report.tree);
+        assert!(!debug.contains("PRIVATE") && !debug.contains("用户") && !debug.contains("HIDDEN"));
+        let default = IceServerConfig::inspect_text("stun:[::1]");
+        assert!(default.tree.find_by_path("ice_server.url.port").is_none());
+        assert_eq!(default.parsed.unwrap().host_port().unwrap(), ("::1", 3478));
+        for end in (0..=input.len()).filter(|&i| input.is_char_boundary(i)) {
+            let raw = &input[..end];
+            assert_eq!(
+                IceServerConfig::parse_entry(raw).ok(),
+                IceServerConfig::inspect_text(raw).parsed.ok()
+            );
+        }
+        let bad = "turns:host:65536";
+        let report = IceServerConfig::inspect_text(bad);
+        assert!(matches!(report.parsed, Err(IceServerError::Port(_))));
+        let node = report.tree.find_by_path("ice_server.url.port").unwrap();
+        assert_eq!(node.status, wire_codec::NodeStatus::Invalid);
+        assert_eq!(&bad[node.span.byte_range()], "65536");
+    }
+
+    #[test]
+    fn links_keep_quoted_delimiters_and_repeated_source_positions() {
+        let raw = r#"<https://a,b>; rel="other", <turn:host>; rel="ice-server"; username="a;b"; credential="PRIVATE,\";z", <turn:host>; rel="ice-server""#;
+        let report = IceLinkHeader::inspect_text(raw);
+        let header = report.parsed.unwrap();
+        assert_eq!(IceLinkHeader::parse_text(raw).unwrap(), header);
+        assert_eq!(header.links.len(), 3);
+        assert_eq!(
+            find_link_uri_by_rel([raw], "other").as_deref(),
+            Some("https://a,b")
+        );
+        let configs = IceServerConfig::parse_from_link_headers([raw]);
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[0].username.as_deref(), Some("a;b"));
+        assert_eq!(configs[0].credential.as_deref(), Some("PRIVATE,\";z"));
+        let credential = report
+            .tree
+            .find_by_path("ice_link_header.links[1].params[2].value")
+            .unwrap();
+        assert_eq!(&raw[credential.span.byte_range()], r#""PRIVATE,\";z""#);
+        let target = report
+            .tree
+            .find_by_path("ice_link_header.links[2].target.uri")
+            .unwrap();
+        assert_eq!(
+            target.span.byte_range().start,
+            raw.rfind("turn:host").unwrap()
+        );
+        assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
+    }
 
     #[test]
     fn preserves_cli_aliases_and_parses_endpoints_without_io() {
