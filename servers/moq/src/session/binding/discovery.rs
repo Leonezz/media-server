@@ -15,7 +15,7 @@ use server_utils::auth::{AdmissionService, Grant, MoqOperation, RequestMeta};
 use stream_center::{
     errors::StreamCenterResult,
     events::{PrimaryCodecs, PublicationObservation},
-    stream_center::StreamCenterHandle,
+    stream_center::{PublicationListener, StreamCenterHandle},
 };
 use stream_types::{PublicationKey, StreamIdentifier};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
@@ -31,7 +31,7 @@ type Observation = Option<PublicationObservation>;
 type Watched = (RequestId, StreamCenterResult<Observation>);
 
 enum InterestKind {
-    Namespaces(Option<PublicationKey>),
+    Namespaces(Observation),
     Tracks(Box<TrackInterest>),
 }
 
@@ -80,7 +80,10 @@ impl AuthorizedInterest {
 struct Interest {
     scope: AuthorizedInterest,
     kind: InterestKind,
-    waiter: AbortHandle,
+    listener: PublicationListener,
+    // No waiter during an authorized move to a new name. A result from the
+    // old task may already be queued when the application handles the update.
+    waiter: Option<AbortHandle>,
 }
 
 #[derive(Default)]
@@ -96,53 +99,44 @@ pub(in crate::session) enum Change {
     Expired,
 }
 
-// Check the listener quota before accepting the request. The long-lived
-// waiter re-arms and checks again, covering any handoff to the session.
-pub(super) async fn observe(
-    center: &StreamCenterHandle,
-    stream: &StreamIdentifier,
-) -> StreamCenterResult<Observation> {
-    let _arrival = center.publication_arrival(stream)?;
-    center.observe_publication(stream).await
-}
-
+// The owner has armed the listener before this future is scheduled. Recheck
+// the registry to cover an arrival between admission and this handoff.
 async fn changed(
     center: StreamCenterHandle,
     stream: StreamIdentifier,
     previous: Option<PublicationKey>,
     watch: Watch,
+    arrival: impl Future<Output = StreamCenterResult<()>>,
 ) -> StreamCenterResult<Observation> {
-    loop {
-        let arrival = center.publication_arrival(&stream)?;
-        let current = center
-            .observe_publication(&stream)
-            .await?
-            .filter(|p| p.lifetime.is_active());
-        if current.as_ref().map(|p| &p.key) != previous.as_ref() {
-            return Ok(current);
-        }
-        if let Some(source) = current {
-            // PublicationTracks::wait_for takes a fresh snapshot before it
-            // sleeps. A closed channel cannot subscribe to the replacement.
-            let changed_tracks = async {
-                if let Watch::Tracks(Some(codecs)) = &watch {
-                    source
-                        .tracks
-                        .wait_for(|state| state.codecs != *codecs)
-                        .await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            };
-            tokio::select! {
-                _ = source.lifetime.released() => {}
-                result = arrival => result?,
-                () = changed_tracks => return Ok(Some(source)),
-            }
-        } else {
-            arrival.await?;
-        }
+    let current = center
+        .observe_publication(&stream)
+        .await?
+        .filter(|p| p.lifetime.is_active());
+    if current.as_ref().map(|p| &p.key) != previous.as_ref() {
+        return Ok(current);
     }
+    if let Some(source) = current {
+        // PublicationTracks::wait_for takes a fresh snapshot before it
+        // sleeps. A closed channel cannot subscribe to the replacement.
+        let changed_tracks = async {
+            if let Watch::Tracks(Some(codecs)) = &watch {
+                source
+                    .tracks
+                    .wait_for(|state| state.codecs != *codecs)
+                    .await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = source.lifetime.released() => {}
+            result = arrival => result?,
+            () = changed_tracks => return Ok(Some(source)),
+        }
+    } else {
+        arrival.await?;
+    }
+    center.observe_publication(&stream).await
 }
 
 impl Discovery {
@@ -154,6 +148,41 @@ impl Discovery {
         self.interests.get(&id).map(|i| &i.scope).ok_or_else(|| {
             Rejection::new(RequestErrorCode::DoesNotExist, "discovery no longer active")
         })
+    }
+
+    pub(super) fn reserve(
+        &mut self,
+        center: &StreamCenterHandle,
+        event: &DiscoveryEvent,
+        stream: &StreamIdentifier,
+    ) -> StreamCenterResult<Option<PublicationListener>> {
+        let DiscoveryEvent::DiscoveryUpdated { request_id, .. } = event else {
+            return center.publication_listener(stream).map(Some);
+        };
+        let interest = self
+            .interests
+            .get_mut(request_id)
+            .expect("validated update");
+        // A failed update ends this request. After retargeting, nothing may
+        // commit an old wakeup while the replacement snapshot is pending.
+        interest.listener.retarget(stream)?;
+        if let Some(waiter) = interest.waiter.take() {
+            waiter.abort();
+        }
+        Ok(None)
+    }
+
+    // Policy-only changes reuse the committed state. A second asynchronous
+    // lookup could otherwise overwrite a more recent observation.
+    pub(super) fn refresh(&self, id: RequestId, stream: &StreamIdentifier) -> Option<Prepared> {
+        let interest = self.interests.get(&id)?;
+        if &interest.scope.stream != stream {
+            return None;
+        }
+        Some(Prepared::Observed(match &interest.kind {
+            InterestKind::Namespaces(announced) => announced.clone(),
+            InterestKind::Tracks(tracks) => tracks.current.clone(),
+        }))
     }
 
     pub(super) fn validate(
@@ -200,8 +229,10 @@ impl Discovery {
     pub(super) fn cancel(&mut self, moqt: &mut MoqtSessionEngine, id: RequestId) {
         self.offers.withdraw(moqt, id, None);
         self.offers.cancel(id);
-        if let Some(old) = self.interests.remove(&id) {
-            old.waiter.abort();
+        if let Some(old) = self.interests.remove(&id)
+            && let Some(waiter) = old.waiter
+        {
+            waiter.abort();
         }
     }
 
@@ -240,10 +271,10 @@ impl SessionBindings {
         moqt: &mut MoqtSessionEngine,
         work: Admission,
         grant: Grant,
-        resource: Prepared,
+        current: Observation,
+        mut listener: Option<PublicationListener>,
     ) -> RequestResult<()> {
-        let (MoqtSessionEvent::Discovery(event), TokenScope::Play(_), Prepared::Observed(current)) =
-            (work.event, work.scope, resource)
+        let (MoqtSessionEvent::Discovery(event), TokenScope::Play(_)) = (work.event, work.scope)
         else {
             unreachable!("authorized observation")
         };
@@ -280,7 +311,10 @@ impl SessionBindings {
                     .interests
                     .remove(&id)
                     .expect("validated discovery update");
-                old.waiter.abort();
+                if let Some(waiter) = old.waiter {
+                    waiter.abort();
+                }
+                listener = Some(old.listener);
                 match old.kind {
                     // §9.5.2: OK implicitly withdraws names outside the new prefix.
                     InterestKind::Namespaces(announced) => InterestKind::Namespaces(
@@ -296,7 +330,14 @@ impl SessionBindings {
             }
             _ => unreachable!(),
         };
-        self.watch_interest(moqt, id, scope, kind, current);
+        self.watch_interest(
+            moqt,
+            id,
+            scope,
+            kind,
+            current,
+            listener.expect("reserved before registry lookup"),
+        );
         Ok(())
     }
 
@@ -333,7 +374,8 @@ impl SessionBindings {
             .discovery
             .interests
             .get(&id)
-            .is_some_and(|i| i.waiter.id() == task)
+            .and_then(|i| i.waiter.as_ref())
+            .is_some_and(|waiter| waiter.id() == task)
         {
             return; // A cancellation or a freshly authorized update won.
         }
@@ -349,7 +391,7 @@ impl SessionBindings {
             self.discovery.finish(moqt, id);
             return;
         }
-        self.watch_interest(moqt, id, state.scope, state.kind, current);
+        self.watch_interest(moqt, id, state.scope, state.kind, current, state.listener);
     }
 
     fn watch_interest(
@@ -359,19 +401,20 @@ impl SessionBindings {
         scope: AuthorizedInterest,
         mut kind: InterestKind,
         current: Observation,
+        listener: PublicationListener,
     ) {
         let current = current.filter(|p| p.lifetime.is_active());
         let key = current.as_ref().map(|p| p.key.clone());
         let watch = match &mut kind {
             InterestKind::Namespaces(previous) => {
-                if *previous != key {
+                if previous.as_ref().map(|p| &p.key) != key.as_ref() {
                     if (previous.is_some() && !moqt.send_namespace_done(id, &scope.namespace))
                         || (key.is_some() && !moqt.send_namespace(id, &scope.namespace, vec![]))
                     {
                         self.discovery.finish(moqt, id);
                         return;
                     }
-                    *previous = key.clone();
+                    *previous = current;
                 }
                 Watch::Namespace
             }
@@ -387,7 +430,13 @@ impl SessionBindings {
                 Watch::Tracks(codecs)
             }
         };
-        let next = changed(self.center.clone(), scope.stream.clone(), key, watch);
+        let next = changed(
+            self.center.clone(),
+            scope.stream.clone(),
+            key,
+            watch,
+            listener.notified(),
+        );
         let waiter = self
             .discovery
             .waiters
@@ -397,7 +446,8 @@ impl SessionBindings {
             Interest {
                 scope,
                 kind,
-                waiter,
+                listener,
+                waiter: Some(waiter),
             },
         );
     }
